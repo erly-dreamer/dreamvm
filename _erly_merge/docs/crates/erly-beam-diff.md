@@ -390,18 +390,23 @@ user diffing their own modules.
 
 ## Test strategy
 
-- **Unit tests.** Hand-construct `CompiledModule` values for
-  each axis; assert the produced `ModuleDiff` shape. Hand-
-  construct one input per `BeamDiffError` variant; assert the
-  variant fires. ASCII fixtures.
-- **Real-fixture diff tests.** Decode committed BEAM pairs
-  via `erly-beam-format`, run `from_parsed_beam` on each side,
-  call `diff_modules`, and assert directly on `ModuleDiff`
-  fields (e.g. `d.exports.added` contains the expected
-  `FunRef`). A digest-style fingerprint plus a
-  `cargo xtask gen-beam-diff-fixtures` automation is a
-  potential future direction once the corpus grows; neither
-  exists today.
+- **Unit tests**: `src/diff.rs` (29 tests, per-axis empty-diff /
+  add-only / remove-only / both-sides-changed for all six diff
+  axes -- exports, imports, attributes, behaviours, compile_info,
+  absform sub-diffs); `src/build.rs` (20 tests,
+  `from_parsed_beam` field-extraction and `CompiledModule`
+  construction from committed fixtures); `src/error.rs` (3 tests,
+  per-`BeamDiffError` variant construction and display).
+- **Real-fixture diff tests** (`tests/realfixture.rs`, 4 tests):
+  decode committed BEAM pairs via `erly-beam-format`, run
+  `from_parsed_beam` on each side, call `diff_modules`, and
+  assert directly on `ModuleDiff` fields (e.g.
+  `d.exports.added` contains the expected `FunRef`; empty-diff
+  for the identity pair). This is the only test that exercises
+  the full `from_parsed_beam` -> `diff_modules` pipeline with
+  real OTP-produced bytes. A digest-style fingerprint plus a
+  `cargo xtask gen-beam-diff-fixtures` automation is a potential
+  future direction once the corpus grows; neither exists today.
 - **Property tests.** Idempotence: `diff_modules(m, m)` is
   empty for any `m` produced by `compiled_module_strategy()`,
   a small `proptest` generator that constructs

@@ -295,29 +295,39 @@ disassembles a whole release tree in a latency-sensitive loop.
 
 ## Test strategy
 
-- **Differential oracle (ADR 0008, the spine).** `cargo xtask
-  gen-beam-disasm-oracle` reads committed `.beam` fixtures built
-  against the pinned toolchain and captures
-  `term_to_binary(beam_disasm:file(Bytes))` per module. The Rust test
-  decodes the oracle ETF and compares structurally against our
-  `Disassembly` through an adapter that maps `beam_disasm`'s tuple
-  shapes onto ours (the adapter is the explicit, reviewed bridge between
-  the two operand models). The corpus must exercise: external calls
-  (`ExtFunc`), `select_val` lists, maps, binary construction
-  (`bs_create_bin`) and matching (`bs_match`), `make_fun`,
-  `init_yregs`, gc_bif, bif3, float ops, strings, native-record create /
-  update / match / access shapes, inline `i`-tag integers beyond `i64`
-  (`gc_bif '+'` with a `+/-2^64` argument -> `Operand::BigInteger`), and
-  a module with a `Line` chunk. A decode-only oracle is correct here
-  because there is no encode direction (see Out of domain).
-- **Unit tests** for the operand decoder's size-encoding boundaries
-  (4-bit / 11-bit / multi-byte / `n==7` nested-length), each extended
-  tag, and the `i`-tag `i64`/`BigInteger` boundary (positive and
-  negative inline integers exactly at and beyond `i64`), on constructed
-  bytes the corpus does not pin precisely.
-- **Corrupt-input tests:** truncated operand, opcode past table, arity
-  overrun, out-of-range string/literal/lambda index, non-label/line
-  instruction before the first `func_info` -> each its typed error.
+- **Differential oracle** (`tests/disasm_oracle.rs`, 2 tests,
+  ADR 0008, the spine): `cargo xtask gen-beam-disasm-oracle`
+  reads committed `.beam` fixtures built against the pinned
+  toolchain and captures `term_to_binary(beam_disasm:file(Bytes))`
+  per module. The Rust test decodes the oracle ETF and compares
+  structurally against our `Disassembly` through an adapter that
+  maps `beam_disasm`'s tuple shapes onto ours (the adapter is the
+  explicit, reviewed bridge between the two operand models). The
+  corpus must exercise: external calls (`ExtFunc`), `select_val`
+  lists, maps, binary construction (`bs_create_bin`) and matching
+  (`bs_match`), `make_fun`, `init_yregs`, gc_bif, bif3, float ops,
+  strings, native-record create / update / match / access shapes,
+  inline `i`-tag integers beyond `i64` (`gc_bif '+'` with a
+  `+/-2^64` argument -> `Operand::BigInteger`), and a module with
+  a `Line` chunk. A decode-only oracle is correct here because
+  there is no encode direction (see Out of domain).
+- **Smoke tests** (`tests/disasm_smoke.rs`, 3 tests): basic smoke
+  over committed fixtures -- module decoded, instruction count > 0,
+  function defs listed.
+- **Corrupt-input tests** (`tests/disasm_corrupt.rs`, 18 tests):
+  one test per typed error: truncated operand, opcode past table,
+  arity overrun, out-of-range string/literal/lambda index,
+  non-label/line instruction before the first `func_info` -> each
+  its typed error.
+- **Inline unit tests**: `src/operand.rs` (29 tests,
+  size-encoding boundary cases for all operand tag families --
+  4-bit, 11-bit, multi-byte, `n==7` nested-length; extended-tag
+  decoding; `i`-tag `i64`/`BigInteger` boundary at exactly
+  `i64::MAX` and beyond); `src/types.rs` (9 tests, `Operand`
+  variant construction and accessor correctness; `Instruction`
+  display; `Label` ordering); `src/opcodes.rs` (3 tests, opcode
+  table coverage -- all 191 OTP-29 opcodes present,
+  deprecated-opcode name lookups).
 - **Fuzz target.** Deferred (engineering reason: fuzz harness and
   corpus infrastructure are not yet in the workspace -- the same honest
   deferral as `erly-beam-format` and `erly-etf`; per
