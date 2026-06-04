@@ -79,7 +79,7 @@ fn make_connector_3(
     fixture2: &OtpFixture,
     fixture3: &OtpFixture,
     local_short: &str,
-) -> impl FnMut(&NodeName) -> Result<DistConnection, ConnectError> + 'static {
+) -> impl Fn(&NodeName) -> Result<DistConnection, ConnectError> + Send + Sync + 'static {
     let info1 = PeerConnectInfo::from_fixture(fixture1, local_short);
     let info2 = PeerConnectInfo::from_fixture(fixture2, local_short);
     let info3 = PeerConnectInfo::from_fixture(fixture3, local_short);
@@ -104,7 +104,7 @@ fn drain_until_peers_up(
 ) -> Vec<PoolEvent> {
     let mut all: Vec<PoolEvent> = Vec::new();
     while Instant::now() < deadline {
-        let events = pool.tick(SHORT_TICK);
+        let events = pool.poll_events(SHORT_TICK);
         all.extend(events);
         let up_count = all
             .iter()
@@ -150,7 +150,7 @@ fn warmup_fleet(
 
         // Drain the pool so it can process any pending PeerDown events and
         // re-arm connections that fell out of Up due to net_ticktime.
-        let events = pool.tick(SHORT_TICK);
+        let events = pool.poll_events(SHORT_TICK);
         for e in events {
             // If a peer dropped, re-arm it so the pool will reconnect.
             if let PoolEvent::PeerDown { node, .. } = e
@@ -163,8 +163,8 @@ fn warmup_fleet(
         // Wait for the re-armed peers to come back Up before trying the RPC.
         let reconnect_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < reconnect_deadline {
-            let evs = pool.tick(SHORT_TICK);
-            let _ = evs; // let the pool process events.
+            let evs = pool.poll_events(SHORT_TICK);
+            let _ = evs; // drain events // let the pool process events.
             if pool.healthy_count() >= expected_successes {
                 break;
             }
@@ -209,13 +209,13 @@ where
             for n in peers {
                 pool.add_peer(n.clone());
             }
-            let _ = pool.tick(SHORT_TICK);
+            let _ = pool.poll_events(SHORT_TICK);
 
             // Wait for healthy_count >= expected before running the survey, but cap
             // the inner wait so we don't burn the whole budget on a permanently-dead peer.
             let inner_deadline = (Instant::now() + Duration::from_secs(5)).min(deadline);
             while Instant::now() < inner_deadline && pool.healthy_count() < expected {
-                let _ = pool.tick(SHORT_TICK);
+                let _ = pool.poll_events(SHORT_TICK);
             }
 
             let mut fleet = FleetSession::new(pool, lc.clone());
@@ -266,7 +266,8 @@ fn process_count_three_nodes() {
         fan_out_wait_connecting: false,
         jitter_seed: None,
     };
-    let mut pool = Pool::with_connector(config, connector);
+    let lc = local_caller("fanout_pc_client");
+    let mut pool = Pool::with_connector(config, lc.clone(), connector);
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
@@ -283,7 +284,6 @@ fn process_count_three_nodes() {
         .count();
     assert!(up_count >= 3, "expected 3 PeerUp events, got: {up_count}");
 
-    let lc = local_caller("fanout_pc_client");
     // Warm up to clear fresh-connection NodeDown race and net_ticktime flaps.
     warmup_fleet(
         &mut pool,
@@ -369,7 +369,8 @@ fn one_node_down_mid_survey() {
         fan_out_wait_connecting: false,
         jitter_seed: None,
     };
-    let mut pool = Pool::with_connector(config, connector);
+    let lc = local_caller("fanout_down_client");
+    let mut pool = Pool::with_connector(config, lc.clone(), connector);
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
@@ -381,7 +382,6 @@ fn one_node_down_mid_survey() {
         deadline,
     );
 
-    let lc = local_caller("fanout_down_client");
     // Warm up to clear fresh-connection NodeDown race and net_ticktime flaps.
     warmup_fleet(
         &mut pool,
@@ -417,7 +417,7 @@ fn one_node_down_mid_survey() {
     // Give the pool time to observe the disconnect.
     let observe_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < observe_deadline {
-        let _ = pool.tick(SHORT_TICK);
+        let _ = pool.poll_events(SHORT_TICK);
         let snap = pool.peers();
         if snap
             .iter()
@@ -483,7 +483,8 @@ fn whereis_anywhere_finds_well_known_name() {
         fan_out_wait_connecting: false,
         jitter_seed: None,
     };
-    let mut pool = Pool::with_connector(config, connector);
+    let lc = local_caller("fanout_wi_client");
+    let mut pool = Pool::with_connector(config, lc.clone(), connector);
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
@@ -495,7 +496,6 @@ fn whereis_anywhere_finds_well_known_name() {
         deadline,
     );
 
-    let lc = local_caller("fanout_wi_client");
     // Warm up to clear fresh-connection NodeDown race and net_ticktime flaps.
     warmup_fleet(
         &mut pool,
@@ -588,7 +588,8 @@ fn partition_view_detects_isolated_peers() {
         fan_out_wait_connecting: false,
         jitter_seed: None,
     };
-    let mut pool = Pool::with_connector(config, connector);
+    let lc = local_caller("fanout_pv_client");
+    let mut pool = Pool::with_connector(config, lc.clone(), connector);
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
@@ -600,7 +601,6 @@ fn partition_view_detects_isolated_peers() {
         deadline,
     );
 
-    let lc = local_caller("fanout_pv_client");
     // Warm up to clear fresh-connection NodeDown race and net_ticktime flaps.
     warmup_fleet(
         &mut pool,
@@ -701,7 +701,8 @@ fn health_fingerprints_three_nodes() {
         fan_out_wait_connecting: false,
         jitter_seed: None,
     };
-    let mut pool = Pool::with_connector(config, connector);
+    let lc = local_caller("fanout_hf_client");
+    let mut pool = Pool::with_connector(config, lc.clone(), connector);
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
@@ -713,7 +714,6 @@ fn health_fingerprints_three_nodes() {
         deadline,
     );
 
-    let lc = local_caller("fanout_hf_client");
     // Warm up to clear fresh-connection NodeDown race and net_ticktime flaps.
     warmup_fleet(
         &mut pool,
