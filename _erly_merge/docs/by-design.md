@@ -1249,7 +1249,7 @@ multi-segment module names to avoid this asymmetry.
 
 ## Why did `erly-erpc-host` require a new spawn-request seam (ADR 0035), not just new ops?
 
-The four host-crate retrofits before erpc-host (genserver, pg, file, code) each
+The five host-crate retrofits before erpc-host (genserver, pg, file, code, global) each
 added only coarse, already-natural `NodeSubstrate` ops: spawn / send / monitor
 / exit / register / `reply_gen_call`, plus at most two small additions (gen_server's
 `SysCall` + `terminate_local`; global's `is_process_alive` + `is_local_pid`).
