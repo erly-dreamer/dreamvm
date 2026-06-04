@@ -286,19 +286,41 @@ the `Result<Term, Exception>` outcome including exception injection.
 
 ## Open questions
 
-**Q1: Waker / polling strategy.** `resume_completed_traps` polls
-with a no-op context. Works if every trap future is a tokio
-`JoinHandle` or `oneshot::Receiver`. Decision: enforce that all
-`BifReturn::Trap` futures resolve via a tokio channel (spawned task
--> sender -> future wraps receiver), documented as a contract.
-Alternative: register a waker that re-enqueues the process -- more
-complex, not needed for the current BIF set.
+**Q1: Waker / polling strategy.** RESOLVED (2026-06-04 fresh-eyes
+audit). Audit found that the original phrasing -- "no-op context
+works for tokio JoinHandle / oneshot::Receiver" -- is **structurally
+unsound** when combined with chunk 5's stated rewrite (delete the
+tokio spawn + channel, return `BifReturn::Trap(Box::new(fut))`
+directly). Raw tokio I/O futures (e.g. `gen_tcp:recv`, `ssl:read`)
+register interest with the tokio reactor through their `Waker`;
+polled with a `noop` waker they return `Pending` indefinitely and
+never re-poll. The chunk-5 rewrite as originally described is a
+**deadlock**.
 
-**Q2: Exception injection at resume_ip.** Confirm whether
-`ProcessImpl` already has a `pending_exception` field. If absent,
-add it. The field needs to be checked at the top of the slot
-(before the first instruction at `resume_ip`) so a BIF-raised async
-exception is catchable by `try` blocks in the calling Erlang code.
+Decision: keep the existing spawn-task + `std::sync::mpsc::channel()`
+indirection in `trap_io` ((see `crates/dreamvm-bif-inet/src/trap.rs`
+lines 62-73). `trap_io` still spawns the user future on the tokio
+runtime via `Handle::spawn`, the future sends its `Result<Term,
+Exception>` through a `oneshot::Sender`, and `BifReturn::Trap`
+wraps the `oneshot::Receiver`. The `Receiver` is itself a future that
+COMPLETES (rather than re-polls) when the sender side is dropped or
+sends a value -- so the scheduler's `try_recv`-equivalent (or
+`Future::poll` against the receiver with a no-op waker) succeeds
+because the future is already-ready by construction, not because the
+waker needs to drive it.
+
+Chunk 5 effort revised: the spawn-and-channel pattern is preserved;
+what changes is the `BifFn` return type from a placeholder Term to
+the actual receiver-wrapped future. The `CURRENT_PID` thread-local
+is the only thing that goes away.
+
+**Q2: Exception injection at resume_ip.** RESOLVED. `ProcessImpl`
+already has a `pub exception: Option<Exception>` field
+(`crates/dreamvm-interp/src/lib.rs` line 967). Chunk 4's scheduler-side
+poll writes to `task.interp.exception` (not `pending_exception` --
+naming corrected). The dispatch loop already consumes it at slot
+entry; `#[bif]` wrappers populate the same field on synchronous
+`Err`, so the async path piggy-backs on existing plumbing. Q2 closed.
 
 **Q3: Off-slot `block_on` fallback in `trap_io`.** Currently when
 `current_pid() == None`, `trap_io` does `block_on(fut)`. With the
@@ -317,26 +339,64 @@ own `BifFn` must return that. Every BIF-table type in every crate
 needs its local `BifFn` alias updated in chunk 1.
 
 **Q5: ssl/tls.rs lines 419, 693, 802** -- direct
-`async_bif::current_pid()` reads outside `trap_io`. Used for
-resource ownership attribution (recording which process owns a
-socket handle), not for arming the trap. They need a different
-mechanism after `CURRENT_PID` is deleted. Options: pass the owner
-PID explicitly through the BIF call chain (requires `BifFn` to
-carry the caller PID -- a bigger signature change), or keep
-`CURRENT_PID` solely for resource attribution. Decide scope before
-opening chunk 5.
+`async_bif::current_pid()` reads outside `trap_io`. RESOLVED
+(2026-06-04 audit). Decision: **keep `CURRENT_PID` solely for
+resource attribution**; rename the public surface to
+`owning_pid_attribution()` with a scope-doc note explicitly stating
+"MUST NOT be used for trap arming." The thread-local stays, but its
+purpose narrows to socket-handle ownership at construction time.
+Passing the owner PID through every `BifFn` would be a much larger
+signature change spreading across every BIF crate; the resource-
+attribution use case is bounded and well-localised. Chunk 5's
+"delete CURRENT_PID" goal is reframed: delete the
+`set_pending_trap` / `take_pending_trap` mechanism (`async_bif`
+chunk 6), but `CURRENT_PID` is preserved with a renamed surface and
+a scope-doc note pointing at this Q5 closure.
+
+**M1: pg's `Result<Term, Exception>` cleanup.** Audit finding from
+2026-06-04. The Why section advertises async-error injection as
+fixing pg's `PgClientError`-as-term workaround
+(`crates/dreamvm-bif-pg/src/dispatch.rs` line 194 documents this);
+no chunk in the migration ports pg's three `trap_io` calls to surface
+`Err(Exception)` through the inner future. Add **chunk 5.5**
+(or extend chunk 5): rewrite `pg`'s `bif_which_groups` /
+`bif_get_members` / `bif_get_local_members` so their inner
+`Result<Term, PgClientError>` becomes
+`Result<Term, Exception>` and surfaces through the trap future. The
+"PgClientError as term" wrapping is then deletable.
+
+**S1 (intermediate state between chunks 3 and 4)**: Chunks 3 and 4
+each say "standalone (compiles + passes tests on its own)" while also
+saying "3 and 4 must be sequential." Both can be true only if
+chunk 3 lands a transient bridge: `pending_trap` holds the future and
+the **old** drain still runs against it. Spell this out in chunk 3's
+DoD: "compiles; new `Process.pending_trap` field carries the future;
+the OLD `async_bif::Registry::drain` is still consulted; tests pass
+because both paths route to the same `Process.pending_trap`."
+Chunk 4 then deletes the old registry path.
+
+**T1/T2 (test list gaps)**: add to the "Tests that must stay green"
+table:
+- `dreamvm-bif-pg` async-Err round-trip: a constructed test where a
+  trapping BIF asynchronously returns `Err(Exception)` and the
+  calling `.beam` `try/catch` matches the reason.
+- `dreamvm-port` / `dreamvm-bif-pg` off-slot `block_on` fallback
+  path: explicitly named in chunk 5's DoD.
 
 ## Effort estimate
 
 | Chunk | Scope | Effort |
 | ----- | ----- | ------ |
-| 1 | BifReturn + BifFn signature | Mechanical, single session |
-| 2 | TrapFuture + Process.pending_trap | Small commit |
-| 3 | InterpError::Trapped + 6 interp sites | Single session, careful |
-| 4 | Scheduler poll + drain rewrite | Single session, careful |
-| 5 | trap_io rewrite + CURRENT_PID delete | Multi-crate sweep |
-| 6 | async_bif.rs cleanup | Small commit |
+| 1 | BifReturn + BifFn signature | Mechanical, single session; two prior agent attempts hit context wall, see plan.md |
+| 2 | TrapFuture + Process.pending_trap | DONE (commit `f8d4c9d`) |
+| 3 | `InterpError::Trapped` carries future; 6 interp sites; chunk-3 bridge per S1 | Single session, careful |
+| 4 | Scheduler poll + drain rewrite; delete old `async_bif::drain` | Single session, careful |
+| 5 | `trap_io` chunk: BifFn return shape (NOT removing spawn-task/channel per Q1); `CURRENT_PID` rename to `owning_pid_attribution()` per Q5 | Multi-crate sweep |
+| 5.5 | pg `PgClientError -> Exception` cleanup per M1 | Small commit |
+| 6 | `async_bif.rs` final cleanup (deletes the trap-arming side only) | Small commit |
 
-**Total: 4-6 focused sessions.** Chunks 1-2 are independent and
-can run in parallel. 3-4 must be sequential. 5 depends on 1+4. 6
-depends on everything.
+**Total: 5-7 focused sessions.** Chunks 1-2 are independent and
+can run in parallel; chunk 2 is DONE. Chunks 3-4 must be sequential
+with chunk 3's bridge per S1. Chunk 5 depends on 1+4. Chunk 5.5 is
+optional but unlocks the headline benefit. Chunk 6 depends on
+everything.
