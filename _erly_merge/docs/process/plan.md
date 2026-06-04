@@ -47,23 +47,15 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Axis-1 sweep continuation (~48 crates remaining).** Three
+- **Axis-1 sweep continuation (~24 crates remaining).** Five
   batches of 12 done. The remaining workspace deserves the same
   pass.
-- **Batch 3 follow-on drifts (9 drifts + 3 cosmetics).** Findings
-  at `docs/process/audit-findings/scope-doc-vs-code-axis-1-batch-3-2026-06.md`.
-  Standouts: `erly-trace-tokio` Status `anticipated` despite full
-  implementation (analogous to the recent erly-node-tokio walk);
-  recurring `rpc_timeout` / `set_rpc_timeout` doc gap across the
-  phase-9.5 client family (cross-cutting one-sweep candidate);
-  `CoverError::Otp26ClauseDataNotSupported` / `CoverClientError::
-  ActionCountOverflow` missing from error tables.
-- **`erly-dist-pool-blocking` `DistConnection::poll` -> `select(2)`
-  follow-up.** The pool's `WORKER_POLL_TIMEOUT = 100ms` is a
-  documented workaround for `DistConnection::poll` using
-  `set_read_timeout` rather than honouring the waker mid-poll.
-  Switching the connection's poll to `select(2)` removes the
-  100ms cmd-latency ceiling. Not gating; future hardening.
+- **Batch 4 + 5 follow-on drifts (12 entries total).** Standouts:
+  `erly-code-host-tokio` scope-doc claims a `'$gen_call'` decoding
+  asymmetry that doesn't match shipped code; `erly-cluster-fanout`
+  `fan_out` signature in scope doc omits `timeout` arg and uses
+  wrong closure bound; `erly-anchor` four undeclared public items;
+  `erly-epmd::negotiate` undocumented.
 - **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
   uniform N-node clusters (2..=5). Deferred until a consumer
   surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
@@ -87,47 +79,42 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Audit-fix + cluster-mutate v1 + node-tokio ready wave (2026-06).**
-Four parallel chunks landed (12 commits).
+**Audit batches 4+5 + batch-3 drifts + rpc_timeout sweep +
+DistConnection select(2) wave (2026-06).** Four parallel chunks
+landed (11 commits).
 
-- **`erly-cluster-mutate` v0.1 (2 commits, 17 files, 3540
-  insertions).** Six submodules shipped: `process` (exit/2,3,
-  suspend/1,2, resume), `code` (purge, soft_purge -- delegated
-  to erly-code), `app` (start/1,2, ensure_started/1,2, stop),
-  `name` (register/2, unregister/1), `flag` (process_flag/2 over
-  10 documented variants + set_save_calls/3), `supervisor`
-  (start/restart/terminate/delete_child -- delegated to
-  erly-supervisor). `MutateSession<A>` exposes 19 verb methods.
-  70 tests total (56 unit, 11 mock session, 3 realotp).
-  `TermDescription` re-imported from erly-etf; `is_badrpc` on
-  every `parse_*_reply`. Layer 6 entry added to xtask layer map.
-  Status flipped to `ready (v0.1)`; roadmap synced. Scope
-  decision beyond design doc: agent supplemented with the
-  `supervisor` wrappers since they are cohesive with the rest
-  of the mutating surface; design doc had not explicitly listed
-  them but the curated framing accommodates.
-- **Batch-2 audit fixes (6 commits).** All 15 drifts from
-  batch 2 closed: erly-erldist-tls-blocking OCSP + in-memory
-  PEM surface, erly-supervisor-blocking `start_child_typed` +
-  rpc_timeout, erly-supervisor-tokio rpc_timeout, erly-
-  supervisor-host-core surface additions, erly-supervisor-host-
-  blocking `start_dynamic_child` return type alignment,
-  erly-cluster `code` submodule recorded as in-domain (the
-  scope-doc's "future erly-cluster-code sibling" deferral was
-  invalidated; two thin delegated wrappers don't earn a sibling
-  crate).
-- **Axis-1 batch 3 sweep (1 commit).** Trace + instrument
-  capability triplets, cover triplet, msacc/system-info/process-
-  info blocking. 13 actionable findings (1 blocker, 9 drifts,
-  3 cosmetics). Standout: `rpc_timeout` doc gap is workspace-
-  wide across the phase-9.5 family.
-- **erly-node-tokio DoD authorship + Status ready (v0.1) (2
-  commits).** Added the ADR-0005-required DoD and Performance-
-  budget sections, plus a missing `pub use
-  erly_node_substrate::LinkTarget;` re-export the DoD walk
-  surfaced. Status flipped to ready; roadmap synced.
+- **Axis-1 audit batches 4 + 5 (2 commits).** Batch 4 covered
+  code/sys/erpc-host/global families (5 findings: 1 blocker,
+  3 drifts, 1 cosmetic). Batch 5 covered cluster-fanout / dist-
+  pool / anchor / epmd / pg / io-host-core (8 findings: 1
+  blocker, 5 drifts, 2 cosmetics). Standout discovery: shipped
+  `erly-code-host-tokio` code does NOT match the asymmetry
+  the scope doc claims (the doc described a never-shipped
+  design); `erly-cluster-fanout::fan_out` scope-doc signature
+  pre-dates the recent thread-per-peer pool rebuild.
+- **Batch-3 drift fixes + workspace-wide `rpc_timeout` sweep
+  (6 commits, 23 crates touched).** All 13 batch-3 actionable
+  findings closed. The `rpc_timeout` / `set_rpc_timeout`
+  workspace pattern documented across 12 blocking + 9 tokio
+  phase-9.5 client crates. `erly-trace-tokio` Status flipped
+  to `ready (v0.1)` per ADR-0005 readiness walk; roadmap synced.
+- **DistConnection select(2) refactor (3 commits).** Replaces
+  `set_read_timeout`-based polling with `select(2)` over the
+  socket + wakeup-pipe FDs in both `erly-erldist-blocking::
+  DistConnection::poll` and `erly-erldist-tls-blocking::
+  TlsDistConnection::poll`. `BlockingTransport` trait gains
+  `socket_fd()`; driver tests gain a `FakeSocketFd`
+  pre-signaled socketpair so scripted-transport tests stay
+  fast. Two new integration tests fail-when-reverted
+  (`wake_interrupts_*_poll`). `WORKER_POLL_TIMEOUT = 100ms`
+  kept as a mock-test perf floor; the workaround comment in
+  the pool is replaced with an accurate explanation.
 
 **Prior chunks (detail in git log):**
+2026-06 audit-fix + cluster-mutate v1 + node-tokio ready wave
+(erly-cluster-mutate v0.1 with six submodules / batch-2 audit
+fixes / axis-1 batch 3 sweep / erly-node-tokio DoD + ready
+flip);
 2026-06 pool-rebuild + audit + types-soundness wave (erly-dist-
 pool-blocking ADR 0030 Phase 2 thread-per-peer rebuild and
 consumer migration / 24-crate axis-1 audit batches 1+2 / six
@@ -162,12 +149,15 @@ wave (2026-06):
   scripted scope-doc patch (or for the next batch's brief to
   pre-empt as a workspace pattern, not a per-crate drift).
 
-- **Periodic-audit axis-1 yield per batch is consistent.** Three
-  batches now: 14 + 15 + 13 actionable findings, with 3 + 2 + 1
-  blockers per batch. Yield isn't tapering; the sweep is still
-  worth doing across the ~48 remaining crates. Worth noting:
-  blockers shrink batch-by-batch (3 -> 2 -> 1), drifts/cosmetics
-  stay constant.
+- **Periodic-audit axis-1 yield is tapering as expected.** Five
+  batches now: 14 + 15 + 13 + 5 + 8 = 55 actionable findings
+  across 60 audited crates, with 3 + 2 + 1 + 1 + 1 blockers per
+  batch. Yield IS now tapering (batches 4-5 found half what
+  batches 1-3 found). ~24 crates remain to sweep; expect 2-3
+  more batches to close axis 1 entirely. Blocker count
+  stabilising at ~1 per batch suggests we've drained the
+  egregious-drift backlog; remaining batches will mostly
+  surface cosmetics + minor drifts.
 
 - **`Status: anticipated` with shipped src/ is a recurring miss.**
   Three batches found three different crates in this state

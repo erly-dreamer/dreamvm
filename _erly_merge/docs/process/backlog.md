@@ -112,8 +112,12 @@ this doc becomes a graveyard.
   `erly-cover-blocking::ClusterCoverSession`. `MockAdapter` flipped
   workspace-wide from `Rc<RefCell>` to `Arc<Mutex>` for thread-per-peer
   use (27 test files swept). Pool flipped to `Status: ready (v0.1)`.
-  Open follow-up: `DistConnection::poll` -> `select(2)` migration
-  (the 100ms `WORKER_POLL_TIMEOUT` is the named workaround).
+  Followed up 2026-06: `DistConnection::poll` and
+  `TlsDistConnection::poll` migrated to `select(2)` over socket
+  + wakeup-pipe FDs; wakes now honoured mid-poll. The 100ms
+  `WORKER_POLL_TIMEOUT` is retained as a mock-test perf floor
+  (MockAdapter has no real waker), with an accurate doc comment
+  replacing the workaround framing.
 
 - **Tokio sibling-tier readiness fleet pass -- closed (capability
   siblings + Wave 2 wire-protocol crates).** Eight capability-tokio
