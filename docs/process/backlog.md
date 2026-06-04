@@ -123,19 +123,6 @@ the most other work first.
   BIF crate's dispatch wiring; not a single-session chunk, but
   the right shape post-1.0.
 
-- **Sunset the Rust-AC `ApplicationController` (ADR 0011).**
-  We support OTP-AC (interpret real `application_controller.
-  erl`) AND Rust-AC (`dreamvm-application`). The dual was
-  "temporary pending convergence" but convergence requires
-  erly-side work that may never get prioritized over the
-  BEAM-compat critical path. Two paths means two debug stories
-  and two BIF gap-fill priorities. **Fix:** move
-  `dreamvm-application` to a `rust-ac` branch (preserve the
-  shape for future revival), drop it from `main`, simplify
-  ADR 0011 to "OTP-AC is the boot driver," simplify
-  `dreamvm-cli/daemon_cmd.rs` boot logic to one path. Quick
-  win; no substrate prereqs.
-
 - **Adopt the `tracing` crate for substrate instrumentation.**
   Today every substrate-debugging session bolts on `eprintln!`
   guarded by env vars (`DREAMVM_TRACE_DISPATCH`,
@@ -301,12 +288,6 @@ scope-doc updates.
   fun via apply_fun -- but apply_fun park is the same gap).
   Most BEAM-faithful: drop intercepts + land trap+resume.
 
-- **`logger:macro_log/{3,4,5}` short-circuit -- CLOSED.** Option
-  (a) landed: native `logger:*` chain-bypassing BIFs dropped,
-  `logger.beam` drives the full handler chain, `dream_log_handler`
-  installed at daemon/test startup. Phase 4 follow-up test
-  `phase4_user_handler_fires_on_log_call` green.
-
 - **`erlang:monitor(process, RemotePid)` is a no-op (no DOWN on
   remote process death or connection drop).** Closing the
   Phase 6.3 broadcast wedge required short-circuiting the
@@ -412,28 +393,6 @@ Each names the trigger that promotes it.
 
 In-DREAM cleanup blocked on concrete dependencies.
 
-- **`cached_atom!` macro allocates a temporary AtomTable per
-  init.** The macro in `dreamvm-bif-erlang/src/process.rs:223`
-  creates a fresh `dreamvm_atom_table::AtomTable::default()`
-  inside the OnceLock init closure, calls `intern`, then drops
-  the table -- 47 call sites and counting. The pattern works
-  because `AtomIndex` equality is on the canonical
-  `erly_symbols::Atom` string (not the per-table index), but
-  the temporary-table dance is fragile and unidiomatic. The
-  cleaner pattern is the one in `cmp.rs` / `type_tests.rs` /
-  `io_format.rs` / `stdlib.rs`: a `OnceLock<erly_symbols::Atom>`
-  built directly via `Atom::from_utf8(b"name")`, wrapped with
-  `Term::atom(a.clone())`. One sweep replaces all sites with
-  the simpler form; no observable behaviour change. Worth doing
-  alongside the next `#[bif]` macro sweep or as a standalone
-  small cleanup.
-
-- **`bif_send_3` opt parser uses the fragile `cached_atom!`
-  pattern for `noconnect` / `nosuspend`.** Same temp-AtomTable
-  allocation per init, comparing against runtime atoms. Works
-  by canonical-string equality but the smell is the same as
-  the macro entry above. Fold into that sweep.
-
 - **More hardcoded `nonode@nohost` checks may exist.** A search
   in non-test code found one in `dreamvm-bif-pg::term_conv` (the
   caller passes the live node atom, so it's correctly
@@ -511,16 +470,17 @@ In-DREAM cleanup blocked on concrete dependencies.
   6 crates; coordinate with the inventory work above so the
   migration target is the final shape.
 
-- **`Repr::Map` sorted-key invariant still convention-only.** The
-  `Repr::Map(Vec<(Term, Term)>)` variant relies on every
-  construction site emitting pairs already in OTP map-key order.
-  No `Term::map_sorted(pairs) -> Term` constructor exists; raw
-  `Repr::Map(unsorted_vec)` is constructable anywhere. Cross-ref:
-  `docs/crates/dreamvm-term.md` Open Questions. The risk is a
-  future construction site (a new BIF, an ETF decode path, a test
-  fixture) emitting unsorted pairs and silently breaking
-  `maps:get/2` lookups. Real BEAM-compat hazard; the cost is one
-  small constructor + a deprecation sweep of raw construction.
+- **`Repr::Map` raw-construction sites still bypass the sorted-key
+  constructor.** `Term::map_from_sorted(pairs)` landed in 210de19
+  with a debug_assert on order, but raw `Repr::Map(unsorted_vec)`
+  remains constructable anywhere outside `dreamvm-term`'s own
+  helpers. A future construction site (a new BIF, an ETF decode
+  path, a test fixture) emitting unsorted pairs would silently
+  break `maps:get/2`. Cross-ref: `docs/crates/dreamvm-term.md`
+  Open Questions. Remaining work: sweep callers that build a
+  `Repr::Map` directly and migrate to `map_from_sorted` /
+  `map_from_pairs`; consider `#[non_exhaustive]` post-1.0 to
+  enforce the invariant at the type level.
 
 - **`run_blocking_io` duplicated across `dreamvm-bif-inet` +
   `dreamvm-bif-ssl`.** The Phase 6.1/6.2 fixes for the
@@ -542,23 +502,6 @@ In-DREAM cleanup blocked on concrete dependencies.
 Test infra glitches and design characteristics worth recording so
 a cold pickup sees them.
 
-- **Z4 perf test does not detect daemon early-death.**
-  `crates/dreamvm-acceptance/tests/perf.rs::g3a_cold_start_under_threshold`
-  polls the endpoint port until success or `DEADLINE_MS` elapses;
-  if the spawned daemon dies before the endpoint binds (panic,
-  config error, supervisor cascade), the test hangs to the
-  deadline (10s) instead of failing fast. The dropped `SingleDaemon`
-  guard cleans up the orphaned child but the test wastes the
-  deadline. Fix: poll `daemon.child.try_wait()` alongside the
-  port-connect poll; treat an exited child as immediate failure.
-  Low priority -- only matters when the daemon regresses, which
-  the wider preflight surface usually catches first.
-
-- **`acceptance/` has no README.** Persona 1's adversarial readout
-  flagged this. The directory contains a Phoenix project but no
-  description of what it proves or how to launch it on DREAM
-  outside `just acceptance`. Closed in this session with a
-  minimal README; cross-ref `acceptance/README.md`.
 
 
 
@@ -591,28 +534,6 @@ a cold pickup sees them.
   loop. Pre-condition for catching "concurrent shutdown vs.
   in-flight handshake" races cleanly.
 
-- **Phoenix-layer broadcast wedge -- CLOSED** by commit
-  `340b001`. Four substrate bugs fixed:
-  1. SEND_SENDER pid lookup miss on EPMD-stamped creation.
-     `strip_creation()` mirrors OTP `erts_pid2proc` (internal
-     pids ignore creation for slot-key lookup).
-  2. `erlang:monitor(process, RemotePid)` fell through to
-     `is_alive()` on local table -> immediate `noproc` DOWN ->
-     pg perpetual add/remove. Skip `is_alive` for remote pids;
-     dist-process-monitor signal deferred.
-  3. `{const, Value}` unsupported in match spec compile path
-     -> Phoenix.Tracker.State guards raised badarg ->
-     Tracker.Shard restart-stormed presence_diffs ahead of
-     `{:bump, 1}`. `compile_expr` recognises `{const, V}` as
-     `Expr::Literal(V)` per OTP `dmc_expr`.
-  4. `DREAMVM_TRACE_ETS_PG` durable diagnostic infra (mirrors
-     `DREAMVM_TRACE_PG_PAYLOAD` shape; env-gated trace on
-     `shim_insert_2` / `shim_lookup_2` / `shim_lookup_element_
-     3` / `_4`). Primary diagnostic for all four bugs.
-
-  `g1b_pubsub_broadcast_crosses_nodes` un-ignored and green.
-  See `340b001` commit message for full attribution.
-
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon
   signal race), a pid stays in `PriorityQueue` with no backing
@@ -622,23 +543,6 @@ a cold pickup sees them.
   `remove_task` time (PriorityQueue currently has no remove-
   by-pid op); skip works today because a dead pid in the queue
   is an OTP-faithful no-op for scheduling.
-
-- **`Pool::wake` can double-enqueue a pid.** `PriorityQueue::
-  enqueue` is `push_back` with no dedup, and `Pool::wake` only
-  checks task existence, not queue membership. Two signals
-  landing on the same Waiting process in quick succession,
-  where each path flips status Waiting->Runnable and pushes
-  to `pending_wakeups` before the drain runs, would queue the
-  pid twice. The ghost-pid skip above absorbs the symptom; the
-  proper fix is queue-membership tracking (a `HashSet<ErlPid>`
-  beside the queue, or a per-task `in_queue` bool checked by
-  `wake`). Latent today because the status flip is gated by
-  the `== Waiting` check (a single signal flips to Runnable
-  then subsequent signals see Runnable and skip the push).
-  Promote when a double-enqueue is observed.
-
-- **`erlang:node/0` returns hardcoded `nonode@nohost` -- CLOSED**
-  by this session's `Scheduler::with_node` plumbing.
 
 - **OTP `unlink/1` is async (Signal::Unlink + UnlinkAck);
   DREAM is sync.** `bif_unlink` calls `table.unlink(caller,
@@ -673,51 +577,6 @@ a cold pickup sees them.
   becomes deletable; until then a periodic perf-pass should
   measure actual worst-case stack depth so the number is
   evidence-backed.
-
-- **`ProcessTable::deliver_external` pushes to `pending_wakeups`
-  unconditionally.** The helper enqueues the wakeup whether the
-  target is `Waiting` (parked, status-flipped to `Runnable`
-  here), `Running` (already in slot, will get its wake via the
-  in-slot `ctx.wakeups` path), or `Runnable` (already on the run
-  queue). The unconditional push amplifies the `Pool::wake`
-  double-enqueue concern already in this doc -- if the target
-  is Runnable / Running, the wakeup is wasted (the scheduler
-  dequeues, finds nothing new to do, re-parks). Today the cost
-  is wasted slots, not correctness. A clean fix bundles with
-  the queue-membership tracking for `Pool::wake`; the same
-  `HashSet<ErlPid>` would gate `deliver_external`'s push too.
-
-- **`prim_tty:load/0` NIF-stub error storm at every daemon
-  boot.** `standard_error_sup` cascades `gen_server:terminate`
-  6+ times on each daemon's boot because `prim_tty:load/0`
-  calls `erlang:load_nif/2`, which is a NIF stub in DREAM and
-  raises `undefined`. The supervisor restart logic eventually
-  gives up and the boot proceeds (the test setup uses
-  `nouser`, so the failing TTY sub-tree is non-load-bearing),
-  but the log noise blindfolds any real boot-time crash
-  diagnostic. Two fixes possible: (a) stub `erlang:load_nif/2`
-  for `prim_tty` to return `ok` (the NIF is for line-editing
-  which DREAM doesn't need; the stub is acceptably
-  load-bearing wrong); (b) wire the supervision tree to drop
-  `prim_tty` / `standard_error` from the default child set
-  when no user driver is configured. (a) is one-line and
-  closes the noise.
-
-- **`Inspect.Reference.inspect/2` ArgumentError persists across
-  both `ref_to_list` fixes.** First fix shaped the output as
-  OTP `#Ref<0.id0.id1...>`; second fix moved the trio to
-  process-BIFs so the local-vs-remote test reads the live local
-  node atom from ProcessTable (the prior sentinel comparison
-  was wrong post-`Scheduler::with_node`). Unit tests pass for
-  all paths. Yet the runtime ArgumentError keeps appearing
-  under the Phoenix logger crash translator. Either the BIF
-  isn't being called for the failing values (Elixir-side
-  protocol-dispatch oddity, or inline expansion of
-  `:erlang.ref_to_list/1` in some hot path), or
-  `IO.iodata_to_binary` rejects something subtle in `rest`
-  (charlist contains a non-codepoint integer? a nested list?).
-  Next: env-gate a tracer at `bif_ref_to_list_proc` entry
-  during a failing test run to confirm dispatch.
 
 - **Inspect.Algebra / Macro.inspect_atom recursion bombs the
   debug-test stack.** Worked around in
@@ -772,147 +631,52 @@ a cold pickup sees them.
   the distributed-slice instead of the static array). Cross-ref
   the duplicate entry in *Internal cleanup* above.
 
-## v0.5 milestone prep (Phase 6.3 / Phase 7 scheduled work)
+## Post-v0.5 substrate / Phoenix-stack observations (queued)
 
-Not deferred; scheduled for the milestone gate. These open as
-their phase opens. Phase 6.2 closed (HTTPS endpoint bind +
-`g1a_endpoint_listens_on_each_node` driving TLS handshake green).
+Surfaced during the Phase 6.3 empirical loop; promote when a
+specific consumer or measurement forces the question.
 
-### Phase 6.3 readiness
-
-- **G1b live-endpoint assertions.** Four `#[ignore]`-d tests in
-  `crates/dreamvm-acceptance/tests/cluster.rs` flip one at a time
-  as the live-endpoint surface comes online: LiveView mount over
-  HTTPS, Phoenix.PubSub broadcast (cross-node), Presence diff
-  (cross-node), rolling-reload session survival. Phase 6.2 closed
-  the TLS handshake (the harness's `tls_client::https_connect`
-  now succeeds against any daemon's endpoint); the remaining work
-  is the request/response layer above the TLS stream -- HTTP
-  routing + WebSocket upgrade for `g1b_liveview_mounts_over_https`,
-  pg-backed PubSub delivery + `Phoenix.Presence` diffs for the
-  cross-node assertions. Rolling reload sits on top of those.
-
-### Phase 6.3 substrate (in-flight)
-
-The request-handling layer above TLS is a real substrate program,
-not a single chunk. Empirical loop instrumented this session:
-`crates/dreamvm/tests/phase6_3_liveview_mount.rs` (`#[ignore]`-d)
-boots the full Phoenix tree and drives an HTTP GET. Harness
-helpers landed: HTTP/1.1 + WebSocket clients over TLS in
-`crates/dreamvm-acceptance/tests/harness/tls_client.rs`.
-
-Discovery batch (open):
-- **Tokio runtime context for off-thread scheduler drive.** The
-  in-process probes that drive `sched.run_one()` from a non-tokio
-  thread must call `runtime.handle().enter()` first; otherwise
-  every async-BIF trap (`ssl:transport_accept`, `gen_tcp:recv`,
-  ...) hits `Handle::try_current() == Err` inside `trap_io` and
-  returns badarg. Daemon side gets this for free via
-  `runtime.block_on(run_node)`. Document the contract on the test
-  helpers; lift into a shared helper if a third probe pulls the
-  pattern.
 - **Acceptor pool serialises on one mutex.**
   `dreamvm-bif-ssl/src/resource.rs::tls_listener_accept` holds
   `Arc<Mutex<TlsListenerInner>>` across `l.accept().await`. N
   parked acceptors queue on that single mutex. Phase 6.2 fixed
   the deadlock; what remains is whether the queue depth scales
   (Bandit defaults to ~100 acceptors per listener). Trigger:
-  characterise under load when the GET path is otherwise green.
-- **Plug pipeline / Bandit HTTP/1.1 read loop -- entirely
-  untraversed.** Once an acceptor returns the SslSocket, Bandit's
-  per-connection process drives the request through the Plug
-  pipeline. The BIFs that path needs (`ssl:recv/setopts`,
-  `ssl:send`, `Plug.Conn` body io, the router dispatch) are
-  largely present but have not been exercised by a real client.
-  Each gap that surfaces is a single-chunk fix; iterate against
-  the in-process probe.
-- **`apply_fun` trap+resume still open.** Bandit / Phoenix hit
-  `telemetry:execute/3` at request-entry, plug-stop, channel
-  events. Today these are no-op intercepts (handlers silently
-  never fire). Watch the in-process probe trace: any test that
-  fails because a telemetry-driven handler didn't fire is the
-  trigger to land the trap+resume substrate fix.
-- **Daemon-vs-probe scheduler-drive divergence (THE current G1b
-  cluster-path blocker).** The in-process Phase 6.3 probe drives
-  `sched.run_one()` on a `std::thread::spawn`'d thread that calls
-  `runtime.handle().enter()`; it returns 200 OK with the rendered
-  LiveView HTML reliably. The daemon drives `sched.run_one()`
-  inside `runtime.block_on(run_node)` on a tokio worker; the same
-  GET against a daemon-spawned cluster returns 0 bytes / times
-  out (single-daemon bisection variant
-  `g1b_single_daemon_get_returns_liveview_html` reproduces, so it
-  is NOT cluster contention). Trace shows the TLS handshake
-  completes in ~916us and the trap_io `tx.send` returns Ok, but
-  the next `resume_completed_traps` does not pick up the trap
-  before the test SIGTERMs the daemon. Fix shape: drive the
-  scheduler on a dedicated OS thread; main thread runs
-  `runtime.block_on(...)` for dist polling. Substantial because
-  `poll_all` also borrows `&mut scheduler`; needs an ownership
-  split. See plan.md *Now* + *Up next* for the bisection plan and
-  three concrete next-iter candidates.
-- **Phoenix.Logger crash-flood under failed requests.** Whenever
-  a request fails (e.g. during empirical-loop iters before a BIF
-  gap is filled), Phoenix's plug-stop telemetry handler chain
+  characterise under load.
+- **Phoenix.Logger crash-flood under failed requests.** When a
+  request fails, Phoenix's plug-stop telemetry handler chain
   attempts to log a crash report. The handler chain takes the
   `erlang:raise/3` + `logger:log/3` fan-out path many times per
-  failed request, flooding the trace and slowing the loop. Two
-  things to chase once `apply_fun` trap+resume lands: (a) the
-  handler chain firing too eagerly (a real BEAM-faithful
-  characterisation), (b) `error_logger`-side filtering that OTP
-  applies under handler-failure that DREAM may not yet honour.
-  Investigate as part of the next telemetry-related iter.
-- **WebSocket-upgrade surface (g1b test 1's second leg).**
-  Bandit accepts the WS upgrade via `ThousandIsland`'s
-  upgrade-on-the-same-process pattern. Once GET / works, the WS
-  upgrade exercises a few more frame-encode / handler-routing
-  paths; each gap is a single-chunk fix.
-- **Rolling-reload TOCTOU serialisation seam (g1b test 4).** Local
-  `code:load_file` invocations must drain before a cluster prepare
-  acks. The D2/D3 2PC machinery exists; the per-node serialisation
-  point against in-flight local loads does not. Build alongside
-  the test 4 assertion; do not start before test 1 is green.
-
-- **Deferred crypto surface (low priority post-6.2).** The full
+  failed request, flooding the trace. Two things to chase once
+  `apply_fun` trap+resume lands: (a) the handler chain firing
+  too eagerly (a real BEAM-faithful characterisation), (b)
+  `error_logger`-side filtering that OTP applies under handler-
+  failure that DREAM may not yet honour.
+- **Tokio runtime context for off-thread scheduler drive.** The
+  in-process probes that drive `sched.run_one()` from a non-tokio
+  thread must call `runtime.handle().enter()` first; otherwise
+  every async-BIF trap hits `Handle::try_current() == Err` inside
+  `trap_io` and returns badarg. Daemon side gets this for free
+  via `runtime.block_on(run_node)`. Document the contract on the
+  test helpers; lift into a shared helper if a third probe pulls
+  the pattern.
+- **Deferred crypto surface (post-6.2 low priority).** The full
   crypto BIF lift the original 6.2 brief sketched
   (`crypto_one_time_aead/{6,7}`, `crypto:generate_key/{2,3}` +
   `compute_key/4`, ECDSA `sign/verify`, `hkdf_extract/expand`, and
-  the X.509 / `public_key` chain) turned out NOT to be needed once
-  we shimmed `ssl:listen/2` + `ssl:sockname/1` natively over
-  rustls and advertised the minimum-credible `crypto:supports/*`
-  proplist: the crypto math itself runs inside rustls, not BEAM.
-  Re-open if a real `.beam` user-module path drives a code path
-  that calls `crypto:crypto_one_time_aead` etc. directly
-  (application-level encryption, not TLS). RustCrypto crates
-  (`aes-gcm`, `chacha20poly1305`, `p256`, `x25519-dalek`,
-  `ecdsa`, `hkdf`, `x509-parser`) remain the natural backing.
-
-### Phase 7 prep
-
-- **Cold-start benchmark harness for Z4 perf.** Z4 gates the tag
-  on `<100ms cold start`. Spawn one `dreamvm-cli daemon`, time
-  until the HTTPS endpoint accepts a connection, report the
-  duration. Measure the release binary, not `cargo run`.
-
-- **Z4 perf workload definition for `<=1.5x C BEAM`.** Per
-  `~/projects/dreamvm-docs/roadmap/discussion.md`: Phoenix-stack
-  workload. Counter + PubSub broadcast is one candidate;
-  `n_clients * m_messages` synthetic is another. Decide before
-  Z4 opens so the comparison is reproducible.
-
-- **G2 smoke-persona scripts.** Phoenix dev adopting DREAM;
-  embedded operator deploying a daemon; evaluator reading docs
-  cold. Land the prompts before Z5 readiness walks.
-
-- **Quality tail (task IDs from earlier task-list):** pg churn
-  hardening (#59), K1 robustness follow-ups (#62), match-spec
-  `==` loose-equality verify/fix (#64), pdict-through-HO-BIF
-  visibility (#69), async-IO delivery hardening (#35).
-
+  the X.509 / `public_key` chain) is NOT needed once we shimmed
+  `ssl:listen/2` + `ssl:sockname/1` natively over rustls and
+  advertised the minimum-credible `crypto:supports/*` proplist:
+  the crypto math runs inside rustls, not BEAM. Re-open if a real
+  `.beam` user-module path drives a code path that calls
+  `crypto:crypto_one_time_aead` etc. directly (application-level
+  encryption, not TLS). RustCrypto crates remain the natural
+  backing.
 - **Next bif-gap-sweep batch.** The previous round
   (`float_to_binary` family, `binary_to_integer`) landed; re-run
-  the sweep against the Phase 6.3 empirical-loop trace to surface
-  the next BIF cliff (Phoenix request handlers + LiveView channel
-  handlers are the next code paths to characterise).
+  the sweep against the next Phoenix-feature empirical-loop trace
+  (channels, sessions, ecto / dbconnection) to surface the next
+  BIF cliff.
 
 ## Post-v0.5 doc gaps from G2 personas
 
