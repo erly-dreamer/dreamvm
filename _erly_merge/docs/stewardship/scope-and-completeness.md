@@ -359,15 +359,14 @@ Phase 9.5 of the roadmap names the current candidate set.
 
 ### Drift: "deferred until a consumer surfaces" language
 
-Some pre-existing scope docs say "this control / runner
-adapter is deferred until a consumer surfaces" (e.g.
-`erly-cprof::erly-cprof-control`,
-`erly-eprof::erly-eprof-control`). Under the toolbox
-philosophy this is too conservative for clean live-adapter
-shapes; they are candidates, not "waiting on a consumer."
-A future cleanup sweep should walk the existing scope docs
-and reclassify the runner / control / live entries as
-`candidate` per the roadmap status tier.
+The reclassification sweep ran: scope docs that said "deferred
+until a consumer surfaces" for control / runner adapter shapes
+(e.g. `erly-cprof::erly-cprof-control`,
+`erly-eprof::erly-eprof-control`) have been updated to
+`candidate`. Under the toolbox philosophy these are candidates,
+not "waiting on a consumer." The `candidate` status tier is now
+the correct classification for deferred-but-viable live-adapter
+shapes.
 
 ## When the bar gets contested
 
