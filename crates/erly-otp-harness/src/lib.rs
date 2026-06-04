@@ -45,7 +45,7 @@ use erly_rpc::{LocalCaller, Rpc};
 // Holding this lock for the duration of OtpFixture::start eliminates the
 // race at the cost of serialising fixture creation (startup is ~100ms; the
 // overhead is negligible compared to the test run time).
-static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
 
 use erly_app_runtime_blocking::{AppRuntimeClient, AppRuntimeClientError};
 use erly_epmd_blocking::PortResponse;
@@ -62,7 +62,10 @@ pub mod multi_mock;
 #[cfg(feature = "mock-tokio")]
 pub mod mock_async;
 
+pub mod cluster;
 pub mod otp_tls;
+
+pub use cluster::{OtpClusterFixture, OtpClusterSpec};
 
 /// Environment variable used by release-matrix tests to select the
 /// Erlang toolchain for `epmd`, `erl`, and `erlc` subprocesses.
@@ -225,10 +228,10 @@ pub fn elixir_command_for(
     }
 }
 
-const DEFAULT_COOKIE: &str = "erly_testcookie";
-const DEFAULT_EVAL: &str = "timer:sleep(infinity).";
-const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
-const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const DEFAULT_COOKIE: &str = "erly_testcookie";
+pub(crate) const DEFAULT_EVAL: &str = "timer:sleep(infinity).";
+pub(crate) const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Returns a free localhost TCP port. The kernel picks the port by binding
 /// to port 0; the listener is dropped immediately after reading the
@@ -261,7 +264,7 @@ pub fn epmd_available() -> bool {
     epmd_available_for(selected_otp_version().as_deref())
 }
 
-fn epmd_available_for(otp_version: Option<&str>) -> bool {
+pub(crate) fn epmd_available_for(otp_version: Option<&str>) -> bool {
     match otp_command_for(otp_version, "epmd")
         .arg("-version")
         .output()
@@ -290,7 +293,7 @@ pub fn erl_available() -> bool {
     erl_available_for(selected_otp_version().as_deref())
 }
 
-fn erl_available_for(otp_version: Option<&str>) -> bool {
+pub(crate) fn erl_available_for(otp_version: Option<&str>) -> bool {
     match otp_command_for(otp_version, "erl")
         .arg("-noshell")
         .arg("-eval")
@@ -346,6 +349,20 @@ fn matrix_required_unavailable(otp_version: Option<&str>, message: &str) -> bool
 fn fixture_unavailable<T>(spec: &OtpNodeSpec, message: impl AsRef<str>) -> Option<T> {
     let message = message.as_ref();
     if spec.otp_version.is_some() {
+        panic!("{message}");
+    }
+    eprintln!("erly-otp-harness: {message}; skipping");
+    None
+}
+
+/// Cluster-path variant: panics when an explicit OTP version (matrix
+/// mode) is set, otherwise logs and returns `None`.
+pub(crate) fn fixture_unavailable_cluster<T>(
+    otp_version: Option<&str>,
+    message: impl AsRef<str>,
+) -> Option<T> {
+    let message = message.as_ref();
+    if otp_version.is_some() {
         panic!("{message}");
     }
     eprintln!("erly-otp-harness: {message}; skipping");
@@ -532,7 +549,7 @@ impl Drop for EpmdGuard {
 /// Ephemeral `erl` child. Killed via `Child::kill` on `Drop`.
 #[derive(Debug)]
 pub struct OtpNodeGuard {
-    child: Child,
+    pub(crate) child: Child,
 }
 
 impl Drop for OtpNodeGuard {
@@ -752,19 +769,26 @@ impl OtpNodeSpec {
 /// any theoretical race on very slow nodes), and reads
 /// `ssl_dist.conf` for its lifetime (so the file must stay on disk
 /// until after the node process exits).
+///
+/// In the cluster path, `_epmd` is `None`: the shared `EpmdGuard` is
+/// owned by `OtpClusterFixture` and lives until after all nodes drop.
+/// In the single-node path (from `OtpFixture::start`), `_epmd` is
+/// `Some`.
 #[derive(Debug)]
 pub struct OtpFixture {
-    _node: OtpNodeGuard,
-    _epmd: EpmdGuard,
-    epmd_port: u16,
-    node_name: String,
-    cookie: String,
-    peer_node_name: NodeName,
-    otp_version: Option<String>,
-    _companion_tempdir: Option<tempfile::TempDir>,
+    pub(crate) _node: OtpNodeGuard,
+    /// `Some` in the single-node path; `None` for cluster members
+    /// (the cluster fixture owns the shared `EpmdGuard`).
+    pub(crate) _epmd: Option<EpmdGuard>,
+    pub(crate) epmd_port: u16,
+    pub(crate) node_name: String,
+    pub(crate) cookie: String,
+    pub(crate) peer_node_name: NodeName,
+    pub(crate) otp_version: Option<String>,
+    pub(crate) _companion_tempdir: Option<tempfile::TempDir>,
     /// Tempdir holding the per-fixture `ssl_dist.conf`. `None` when
     /// TLS is not enabled. Declared last so it outlives `_node`.
-    _tls_conf_tempdir: Option<tempfile::TempDir>,
+    pub(crate) _tls_conf_tempdir: Option<tempfile::TempDir>,
 }
 
 impl OtpFixture {
@@ -962,7 +986,7 @@ impl OtpFixture {
         };
         let fixture = Self {
             _node: node_guard,
-            _epmd: epmd,
+            _epmd: Some(epmd),
             epmd_port,
             node_name,
             cookie: spec.cookie.clone(),
@@ -1677,7 +1701,7 @@ impl OtpFixture {
 /// error, unexpected connection closure) abort the loop immediately
 /// and return `false` after logging; continuing to poll a broken
 /// endpoint wastes the entire readiness budget.
-fn poll_epmd_for_node(epmd_port: u16, short_name: &str, deadline: Duration) -> bool {
+pub(crate) fn poll_epmd_for_node(epmd_port: u16, short_name: &str, deadline: Duration) -> bool {
     use erly_epmd_blocking::EpmdBlockingError;
 
     let opts = erly_epmd_blocking::ConnectOptions {
