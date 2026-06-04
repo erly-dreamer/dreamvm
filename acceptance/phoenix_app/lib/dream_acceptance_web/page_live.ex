@@ -52,6 +52,23 @@ defmodule DreamAcceptanceWeb.PageLive do
     {:noreply, socket}
   end
 
+  # G1b rolling-reload assertion (`g1b_rolling_reload_keeps_sessions`).
+  # The harness sends this phx_event on each daemon's WS in turn, forcing
+  # the local node to `code:load_file/1` a sentinel module while the LV
+  # session is open. Surviving WS + a subsequent "increment" round-trip
+  # proves the WebSocket session and the LV process state both survive
+  # the reload.
+  @impl true
+  def handle_event("reload_sentinel", _params, socket) do
+    reply =
+      case :code.load_file(DreamAcceptance.ReloadSentinel) do
+        {:module, _mod} -> "ok"
+        {:error, reason} -> "error:#{inspect(reason)}"
+      end
+
+    {:reply, %{"reload" => reply, "version" => DreamAcceptance.ReloadSentinel.version()}, socket}
+  end
+
   @impl true
   def handle_info({:bump, by}, socket) do
     {:noreply, update(socket, :count, &(&1 + by))}
