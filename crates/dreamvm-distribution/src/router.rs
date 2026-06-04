@@ -530,6 +530,25 @@ pub fn collect_dist_events(
 // apply_events_to_table -- apply a batch of DistEvents to ProcessTable
 // ---------------------------------------------------------------------------
 
+/// Outcome of applying a batch of [`DistEvent`]s to the local `ProcessTable`.
+///
+/// Carries both the wire-level reply messages that must be flushed back over
+/// the connection AND a count of events that produced an observable effect.
+/// The count is what callers add to the `routed` metric so it mirrors the
+/// legacy `route_message` accounting (only delivered / signal-pushed /
+/// reply-only / monitor-removed outcomes count; silent drops do not).
+#[derive(Debug, Default)]
+pub(crate) struct ApplyOutcome {
+    /// Reply messages that must be sent back to the peer on the same
+    /// connection (`UNLINK_ID_ACK`, `MONITOR_P_EXIT noproc`).
+    pub replies: Vec<DistMessage>,
+    /// Number of events that produced an observable effect (signal push,
+    /// mailbox delivery, monitor-table mutation, or reply generated). Events
+    /// that were silently dropped (dead pid, unregistered name) are not
+    /// counted.
+    pub delivered: usize,
+}
+
 /// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
 ///
 /// This is the receiving half of `collect_dist_events`: it performs the
@@ -538,16 +557,23 @@ pub fn collect_dist_events(
 ///
 /// # Return value
 ///
-/// Returns the list of reply messages that must be sent back to the peer on
-/// the same connection:
+/// Returns an [`ApplyOutcome`] carrying:
 ///
-/// - `DistMessage::MonitorPExit { reason: noproc }` when a `MonitorP` event
-///   finds the target pid absent (OTP `dist.c:2379-2412`).
-/// - `DistMessage::UnlinkIdAck` for `Unlink` events with a non-zero `id`
-///   (OTP `erl_proc_sig_queue.c:2753`).
+/// - `replies`: the list of reply messages that must be sent back to the peer
+///   on the same connection:
+///   - `DistMessage::MonitorPExit { reason: noproc }` when a `MonitorP` event
+///     finds the target pid absent (OTP `dist.c:2379-2412`).
+///   - `DistMessage::UnlinkIdAck` for `Unlink` events with a non-zero `id`
+///     (OTP `erl_proc_sig_queue.c:2753`).
+/// - `delivered`: count of events that produced an observable effect (a
+///   mailbox delivery, signal push, monitor-table mutation, or reply). Events
+///   that were silently dropped (e.g. `Send` to a dead pid, `RegSend` to an
+///   unregistered name) do NOT contribute. This is what `route_events` adds
+///   to its `routed` metric so the metric mirrors the legacy `route_message`
+///   accounting (which only counted delivered / signal-pushed / reply-only).
 ///
 /// The caller (`PeerConnection::route_events`) is responsible for flushing
-/// these replies back over the wire.
+/// the `replies` back over the wire.
 ///
 /// # Layer note
 ///
@@ -560,7 +586,7 @@ pub(crate) fn apply_events_to_table(
     events: Vec<DistEvent>,
     table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
-) -> Vec<DistMessage> {
+) -> ApplyOutcome {
     // Invariant: all `ErlPid` fields in `DistEvent`s have been creation-stripped
     // at collect time by `collect_dist_events`. Do NOT call `strip_creation` here
     // -- doing so would be a double-strip and obscures where the strip contract lives.
@@ -570,12 +596,17 @@ pub(crate) fn apply_events_to_table(
     // and `Signal` types use `erly_symbols` types directly (ErlPid / ErlRef).
     // `.into_inner()` / `.inner()` unwrap the wrappers for table lookups and
     // signal construction.
-    let mut replies: Vec<DistMessage> = Vec::new();
+    let mut outcome = ApplyOutcome::default();
     for event in events {
         match event {
             DistEvent::Send { to, msg } => {
-                // `deliver_external` takes `&erly_symbols::Pid`.
-                table.deliver_external(to.inner(), msg);
+                // `deliver_external` takes `&erly_symbols::Pid`. Returns true
+                // when the pid is live -- false is a silent drop (dead pid),
+                // which legacy `route_message` reported as `Dropped` and did
+                // NOT count as routed.
+                if table.deliver_external(to.inner(), msg) {
+                    outcome.delivered += 1;
+                }
             }
 
             DistEvent::RegSend { to_name, msg } => {
@@ -589,7 +620,9 @@ pub(crate) fn apply_events_to_table(
                     continue;
                 };
                 // `target` is `erly_symbols::Pid` (from `RegName::Pid`).
-                table.deliver_external(&target, msg);
+                if table.deliver_external(&target, msg) {
+                    outcome.delivered += 1;
+                }
             }
 
             DistEvent::Exit {
@@ -628,6 +661,7 @@ pub(crate) fn apply_events_to_table(
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
+                    outcome.delivered += 1;
                 }
             }
 
@@ -639,6 +673,7 @@ pub(crate) fn apply_events_to_table(
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
+                    outcome.delivered += 1;
                 }
             }
 
@@ -653,6 +688,7 @@ pub(crate) fn apply_events_to_table(
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
+                    outcome.delivered += 1;
                 } else {
                     // Target absent: synthesise noproc reply per OTP
                     // dist.c:2379-2412. `DistMessage.to` and `from` are
@@ -660,12 +696,15 @@ pub(crate) fn apply_events_to_table(
                     let noproc = erly_etf::Term::Atom(
                         erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
                     );
-                    replies.push(DistMessage::MonitorPExit {
+                    outcome.replies.push(DistMessage::MonitorPExit {
                         from: MonitorTarget::Pid(to.into_inner()),
                         to: by.into_inner(),
                         ref_: ref_.into_inner(),
                         reason: noproc,
                     });
+                    // Reply IS the observable effect (mirrors legacy
+                    // `RouteOutcome::ReplyOnly` which counted as routed).
+                    outcome.delivered += 1;
                 }
             }
 
@@ -675,6 +714,9 @@ pub(crate) fn apply_events_to_table(
                 if let Some(proc) = table.get_mut(&key) {
                     // `monitors_in` keyed by `erly_symbols::Ref`.
                     proc.monitors_in.remove(ref_.inner());
+                    // Mirrors legacy `RouteOutcome::MonitorRemoved` which
+                    // counted as routed.
+                    outcome.delivered += 1;
                 }
                 // Target gone: no-op (OTP semantics).
             }
@@ -696,6 +738,7 @@ pub(crate) fn apply_events_to_table(
                     };
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
+                    outcome.delivered += 1;
                 }
             }
 
@@ -707,10 +750,11 @@ pub(crate) fn apply_events_to_table(
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key.clone());
+                    outcome.delivered += 1;
                     if id != 0 {
                         // UNLINK_ID_ACK: from = our local pid (to), to = remote (from).
                         // `DistMessage.from` and `.to` are `erly_symbols::Pid`.
-                        replies.push(DistMessage::UnlinkIdAck {
+                        outcome.replies.push(DistMessage::UnlinkIdAck {
                             id,
                             from: to.into_inner(),
                             to: from.into_inner(),
@@ -725,7 +769,7 @@ pub(crate) fn apply_events_to_table(
             DistEvent::NodeUp { .. } | DistEvent::NodeDown { .. } => {}
         }
     }
-    replies
+    outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -2258,8 +2302,12 @@ mod tests {
             msg: dreamvm_term::Term(dreamvm_term::Repr::Int(77)),
         };
 
-        let replies = apply_events_to_table(vec![event], &mut table, &at);
-        assert!(replies.is_empty(), "Send should produce no replies");
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+        assert!(outcome.replies.is_empty(), "Send should produce no replies");
+        assert_eq!(
+            outcome.delivered, 1,
+            "live-pid Send must count toward delivered"
+        );
 
         let proc = table.get(&raw_pid).unwrap();
         assert_eq!(
@@ -2329,5 +2377,201 @@ mod tests {
             at.by_name(payload_atom.as_str()).is_none(),
             "payload atoms from a hostile REG_SEND must not be interned before name resolution"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // S1 audit: apply_events_to_table.delivered accounts only observable effects
+    // -----------------------------------------------------------------------
+
+    /// `Send` to a dead pid does NOT count toward `delivered`.
+    ///
+    /// Mirrors legacy `RouteOutcome::Dropped` accounting in `route_message`:
+    /// a silent drop must not inflate the `routed` metric in `route_events`.
+    #[test]
+    fn apply_send_to_dead_pid_does_not_count_as_delivered() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::Pid as DreamPid;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let dead = make_erl_pid("nonode@nohost");
+
+        let event = DistEvent::Send {
+            to: DreamPid::new(dead),
+            msg: dreamvm_term::Term(dreamvm_term::Repr::Int(99)),
+        };
+
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+        assert!(outcome.replies.is_empty());
+        assert_eq!(
+            outcome.delivered, 0,
+            "dead-pid Send must not count toward delivered"
+        );
+    }
+
+    /// `RegSend` to an unregistered name does NOT count toward `delivered`.
+    #[test]
+    fn apply_reg_send_to_unregistered_name_does_not_count() {
+        use dreamvm_resources::DistEvent;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        // Intern the name so `by_name` succeeds; but do NOT register a pid
+        // under it -- `whereis_name` then returns None.
+        let _ = at.intern("unbound_name").unwrap();
+
+        let event = DistEvent::RegSend {
+            to_name: "unbound_name".to_string(),
+            msg: dreamvm_term::Term(dreamvm_term::Repr::Int(11)),
+        };
+
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+        assert_eq!(
+            outcome.delivered, 0,
+            "RegSend with unresolved name must not count toward delivered"
+        );
+    }
+
+    /// `MonitorP` against a dead pid synthesises a `noproc` reply AND counts
+    /// the reply as delivered (mirrors legacy `RouteOutcome::ReplyOnly`).
+    #[test]
+    fn apply_monitor_p_noproc_reply_counts_as_delivered() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let dead = make_erl_pid("nonode@nohost");
+        let watcher = make_erl_pid("remote@host");
+        let ref_ = make_erl_ref(99);
+
+        let event = DistEvent::MonitorP {
+            to: DreamPid::new(dead),
+            ref_: DreamRef::new(ref_),
+            by: DreamPid::new(watcher),
+        };
+
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+        assert_eq!(
+            outcome.replies.len(),
+            1,
+            "MonitorP to dead pid must produce a noproc reply"
+        );
+        assert!(
+            matches!(&outcome.replies[0], DistMessage::MonitorPExit { .. }),
+            "reply must be MONITOR_P_EXIT"
+        );
+        assert_eq!(
+            outcome.delivered, 1,
+            "noproc reply IS the observable effect; counts toward delivered"
+        );
+    }
+
+    /// `DemonitorP` against a live local pid removes the monitor AND counts as
+    /// delivered (mirrors legacy `RouteOutcome::MonitorRemoved`).
+    #[test]
+    fn apply_demonitor_p_removes_and_counts() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let watched = spawn_pid(&mut table);
+        let watcher = make_erl_pid("watcher@host");
+        let ref_ = make_erl_ref(123);
+
+        // Pre-record the inbound monitor as the MonitorP path would.
+        table
+            .get_mut(&watched)
+            .unwrap()
+            .monitors_in
+            .insert(ref_.clone(), watcher);
+
+        let event = DistEvent::DemonitorP {
+            to: DreamPid::new(watched.clone()),
+            ref_: DreamRef::new(ref_.clone()),
+        };
+
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+        assert_eq!(outcome.delivered, 1, "DemonitorP on live pid counts");
+        assert!(
+            !table.get(&watched).unwrap().monitors_in.contains_key(&ref_),
+            "monitor entry must be removed"
+        );
+    }
+
+    /// `DemonitorP` against a dead pid does NOT count (no-op per OTP).
+    #[test]
+    fn apply_demonitor_p_to_dead_pid_does_not_count() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let dead = make_erl_pid("nonode@nohost");
+        let ref_ = make_erl_ref(7);
+
+        let event = DistEvent::DemonitorP {
+            to: DreamPid::new(dead),
+            ref_: DreamRef::new(ref_),
+        };
+
+        let outcome = apply_events_to_table(vec![event], &mut table, &at);
+        assert_eq!(outcome.delivered, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // S2 audit: term_to_exit_reason / etf_term_to_exit_reason parity
+    // -----------------------------------------------------------------------
+
+    /// Verifies the two exit-reason converters agree on the representative
+    /// shapes that flow through DREAM at runtime. The chunk-2 split kept the
+    /// legacy `etf_term_to_exit_reason` (used by `route_message`) while
+    /// introducing `term_to_exit_reason` for the `DistEvent::Exit` apply
+    /// path. They should produce the SAME `ExitReason` for the same input;
+    /// drift between them is a silent BEAM-compat hazard.
+    ///
+    /// The mapping rule is identical: atom `kill` -> `ExitReason::Kill`,
+    /// atom `normal` -> `ExitReason::Normal`, anything else ->
+    /// `ExitReason::Abnormal(term)`.
+    #[test]
+    fn exit_reason_converters_agree_on_shapes() {
+        use dreamvm_etf::etf_to_dream;
+
+        let at = atom_table();
+
+        // Representative cases. `kill` and `normal` are the only two atoms with
+        // dedicated variants; everything else maps to `Abnormal`.
+        let cases = vec![
+            EtfTerm::Atom(ErlAtom::from_utf8(b"kill").unwrap()),
+            EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap()),
+            EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap()),
+            EtfTerm::Atom(ErlAtom::from_utf8(b"noproc").unwrap()),
+            EtfTerm::Integer(42),
+        ];
+
+        for case in cases {
+            let etf_reason = etf_term_to_exit_reason(&case, &at);
+            let dream_term = etf_to_dream(&case, &at).expect("representative shapes decode");
+            let term_reason = term_to_exit_reason(dream_term);
+            // The Kill / Normal arms have no payload; Abnormal carries the
+            // decoded term. Compare discriminants and (for Abnormal) the term
+            // structure via debug formatting (Term is not PartialEq).
+            match (&etf_reason, &term_reason) {
+                (ExitReason::Kill, ExitReason::Kill) => {}
+                (ExitReason::Normal, ExitReason::Normal) => {}
+                (ExitReason::Abnormal(a), ExitReason::Abnormal(b)) => {
+                    assert_eq!(
+                        format!("{a:?}"),
+                        format!("{b:?}"),
+                        "Abnormal payloads must match for input {case:?}"
+                    );
+                }
+                _ => panic!(
+                    "exit-reason converter parity violated for {case:?}: \
+                     etf={etf_reason:?} dream={term_reason:?}"
+                ),
+            }
+        }
     }
 }

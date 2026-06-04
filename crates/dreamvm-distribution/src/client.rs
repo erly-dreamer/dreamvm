@@ -395,8 +395,14 @@ impl PeerConnection {
                     if pushed {
                         // --- Phase 2: apply (ProcessTable mutations + wire replies) ---
                         let dream_events: Vec<DreamDistEvent> = rx.drain();
-                        let replies = apply_events_to_table(dream_events, proc_table, atom_table);
-                        routed += 1;
+                        let outcome = apply_events_to_table(dream_events, proc_table, atom_table);
+                        // S1 audit fix: count only events that produced an
+                        // observable effect (mailbox delivery, signal push,
+                        // reply, or monitor-table mutation). A `Send` to a
+                        // dead pid is silently dropped and must NOT inflate
+                        // the `routed` metric -- matching legacy
+                        // `RouteOutcome::Dropped` accounting.
+                        routed += outcome.delivered;
 
                         // Flush any wire-level replies (UNLINK_ID_ACK, noproc
                         // MONITOR_P_EXIT) back to the peer.
@@ -406,7 +412,7 @@ impl PeerConnection {
                         // from/to, the MONITOR_P_EXIT from = the to the peer
                         // monitored), which already carry DREAM's registered node as
                         // the peer observed them on the inbound frame.
-                        for reply in replies {
+                        for reply in outcome.replies {
                             self.conn.send(reply).await?;
                         }
                     } else {
