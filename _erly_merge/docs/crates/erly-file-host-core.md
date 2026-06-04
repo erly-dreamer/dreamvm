@@ -186,6 +186,20 @@ BYO-substrate consumer can use the file-host semantics without instantiating
   uses internally. Consumers like DREAM's host runtime call these directly
   rather than driving the gen_server request loop; the consumer enforces
   its own sandbox (path-resolution against `FileRoot` lives in the host).
+
+  **Note on `_all` variants, `get_cwd`, and `altname`:** the `read_link_all`
+  and `list_dir_all` request shapes reuse `fs_ops::read_link` and
+  `fs_ops::list_dir` respectively; the difference between the `_all` and
+  non-`_all` forms is entirely in the reply encoding (handled in
+  `encoding.rs` via `encode_read_link_all_reply` /
+  `encode_list_dir_all_ok`) rather than in the filesystem operation. They
+  do not have separate `fs_ops` entry points. `get_cwd` and `altname` are
+  dispatched inline by the host (`host.rs`) without a `std::fs` backend
+  call: `get_cwd` returns the configured `FileRoot` path as a charlist;
+  `altname` returns `{error, enotsup}` unconditionally on non-Windows
+  platforms. BYO-substrate consumers handling `ReadLinkAll` / `ListDirAll`
+  call `fs_ops::read_link` / `fs_ops::list_dir` and encode the reply
+  themselves using the `encoding` module helpers.
 - `pub mod posix` -- the `std::io::Error` -> OTP posix-atom mapping
   (`io_error_to_posix`) exposed for consumers building their own file-style
   surfaces (e.g. an analyser that wants posix-atom errors without hosting a
