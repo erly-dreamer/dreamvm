@@ -158,6 +158,20 @@ carve-out applies honestly: this crate threads codec bytes through the
   as `erly-anchor`; deferred until a consumer profile surfaces.
 - **Batched install / update.** Same as `erly-anchor`.
 
+## Test strategy
+
+- **Lifecycle tests** (`tests/lifecycle.rs`, 13 `#[tokio::test]`):
+  drive-loop sequential calls, drop-no-envelope, error-variant paths,
+  orphan semantics, via `MockAsyncAdapter`.
+- **Reply-unwrapping tests** (`tests/reply_unwrapping.rs`, 12
+  `#[tokio::test]`): per-BIF happy paths via `MockAsyncAdapter`.
+- **Real-OTP integration tests** (`tests/realotp.rs`, 3
+  `#[tokio::test(flavor = "multi_thread")]`): disconnect fires cleanup,
+  explicit cleanup_now, dismiss keeps state. Self-skipping via
+  `OtpFixture::start` returning `None`.
+- **Inline error tests** (`src/error.rs`, 12 `#[test]`): per-variant
+  `Display` and `From` impl coverage for `AnchorTokioClientError`.
+
 ## Definition of done for v0.1
 
 - `AsyncAnchorClient` + six async methods (`install`, `ping`, `update`,
