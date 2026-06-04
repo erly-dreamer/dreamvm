@@ -1,0 +1,147 @@
+# supervisor_oracle.toml -- committed differential oracle for
+# erly-supervisor's BIF decoders (which_children, count_children,
+# get_childspec, get_callback_module, start_child, restart_child,
+# terminate_child, delete_child).
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-supervisor-oracle
+#
+# OTP (mise-pinned canonical): 29.0.1
+# Probe:   crates/xtask/oracles/supervisor/probe.erl
+# Inputs:  crates/xtask/oracles/supervisor/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description  -- scenario label
+#   strategy     -- supervisor strategy
+#   children     -- 'name:type;...' child specs
+#   setup_ops    -- ops applied before the call
+#   bif          -- BIF called
+#   call_args    -- BIF arg (child id or '-')
+#   reply_hex    -- term_to_binary hex of the raw rpc:call reply
+
+[[entry]]
+description = "which_children empty"
+strategy = "one_for_one"
+children = ""
+setup_ops = ""
+bif = "which_children"
+call_args = "-"
+reply_hex = "836a"
+
+[[entry]]
+description = "which_children one worker running"
+strategy = "one_for_one"
+children = "worker_a:worker"
+setup_ops = ""
+bif = "which_children"
+call_args = "-"
+reply_hex = "836c0000000168047708776f726b65725f615877197375705f6f7261636c655f70656572403132372e302e302e3100000062000000006a21e0ee7706776f726b65726c00000001770c6f7261636c655f6368696c646a6a"
+
+[[entry]]
+description = "which_children terminated child undefined state"
+strategy = "one_for_one"
+children = "worker_b:worker"
+setup_ops = "terminate_child:worker_b"
+bif = "which_children"
+call_args = "-"
+reply_hex = "836c0000000168047708776f726b65725f627709756e646566696e65647706776f726b65726c00000001770c6f7261636c655f6368696c646a6a"
+
+[[entry]]
+description = "which_children supervisor type child"
+strategy = "one_for_one"
+children = "sup_child:supervisor"
+setup_ops = ""
+bif = "which_children"
+call_args = "-"
+reply_hex = "836c00000001680477097375705f6368696c645877197375705f6f7261636c655f70656572403132372e302e302e310000006f000000006a21e0ee770a73757065727669736f726c00000001770c6f7261636c655f6368696c646a6a"
+
+[[entry]]
+description = "count_children empty supervisor"
+strategy = "one_for_one"
+children = ""
+setup_ops = ""
+bif = "count_children"
+call_args = "-"
+reply_hex = "836c0000000468027705737065637361006802770661637469766561006802770b73757065727669736f7273610068027707776f726b65727361006a"
+
+[[entry]]
+description = "count_children one worker running"
+strategy = "one_for_one"
+children = "worker_c:worker"
+setup_ops = ""
+bif = "count_children"
+call_args = "-"
+reply_hex = "836c0000000468027705737065637361016802770661637469766561016802770b73757065727669736f7273610068027707776f726b65727361016a"
+
+[[entry]]
+description = "count_children worker terminated"
+strategy = "one_for_one"
+children = "worker_d:worker"
+setup_ops = "terminate_child:worker_d"
+bif = "count_children"
+call_args = "-"
+reply_hex = "836c0000000468027705737065637361016802770661637469766561006802770b73757065727669736f7273610068027707776f726b65727361016a"
+
+[[entry]]
+description = "get_childspec found"
+strategy = "one_for_one"
+children = "spec_child:worker"
+setup_ops = ""
+bif = "get_childspec"
+call_args = "spec_child"
+reply_hex = "83680277026f6b740000000777026964770a737065635f6368696c6477077265737461727477097065726d616e656e74770873687574646f776e770b62727574616c5f6b696c6c770573746172746803770c6f7261636c655f6368696c64770573746172746a7704747970657706776f726b657277076d6f64756c65736c00000001770c6f7261636c655f6368696c646a770b7369676e69666963616e74770566616c7365"
+
+[[entry]]
+description = "get_childspec not_found"
+strategy = "one_for_one"
+children = "spec_child:worker"
+setup_ops = ""
+bif = "get_childspec"
+call_args = "no_such_child"
+reply_hex = "83680277056572726f7277096e6f745f666f756e64"
+
+[[entry]]
+description = "get_callback_module returns module atom"
+strategy = "one_for_one"
+children = ""
+setup_ops = ""
+bif = "get_callback_module"
+call_args = "-"
+reply_hex = "83770d6f7261636c655f7375705f6362"
+
+[[entry]]
+description = "start_child simple_one_for_one ok"
+strategy = "simple_one_for_one"
+children = ""
+setup_ops = ""
+bif = "start_child"
+call_args = "-"
+reply_hex = "83680277026f6b5877197375705f6f7261636c655f70656572403132372e302e302e3100000099000000006a21e0ee"
+
+[[entry]]
+description = "terminate_child ok"
+strategy = "one_for_one"
+children = "worker_e:worker"
+setup_ops = ""
+bif = "terminate_child"
+call_args = "worker_e"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "delete_child ok after terminate"
+strategy = "one_for_one"
+children = "worker_f:worker"
+setup_ops = "terminate_child:worker_f"
+bif = "delete_child"
+call_args = "worker_f"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "restart_child ok after terminate"
+strategy = "one_for_one"
+children = "worker_g:worker"
+setup_ops = "terminate_child:worker_g"
+bif = "restart_child"
+call_args = "worker_g"
+reply_hex = "83680277026f6b5877197375705f6f7261636c655f70656572403132372e302e302e31000000ae000000006a21e0ee"

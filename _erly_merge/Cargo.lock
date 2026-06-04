@@ -2274,7 +2274,9 @@ dependencies = [
  "erly-rpc",
  "erly-symbols",
  "proptest",
+ "serde",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]

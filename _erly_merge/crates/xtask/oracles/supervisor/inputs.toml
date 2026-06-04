@@ -1,0 +1,161 @@
+# inputs.toml -- curated oracle scenarios for erly-supervisor.
+#
+# Each [[input]] covers one BIF call shape, one decoder branch, or one
+# error path. The probe compiles a fresh supervisor callback module
+# (oracle_sup_cb) and starts a new supervisor instance per scenario so
+# scenarios are fully isolated. The supervisor uses timer:sleep(infinity)
+# as the child start function so children stay alive without a real callback.
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   strategy     -- one_for_one | simple_one_for_one
+#   children     -- ';'-separated "name:type" child specs (ignored for soo)
+#   setup_ops    -- ';'-separated ops applied before the BIF call:
+#                   start_child_soo:X  -- start_child on soo sup (args=[])
+#                   terminate_child:ID -- terminate_child(SupRef, ID)
+#                   delete_child:ID    -- delete_child(SupRef, ID)
+#                   Empty string means no setup.
+#   bif          -- which_children | count_children | get_childspec |
+#                   get_callback_module |
+#                   start_child | restart_child | terminate_child | delete_child
+#   call_args    -- bif-specific arg (child id atom, or "-" when unused)
+
+# ---------------------------------------------------------------------------
+# which_children scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "which_children empty"
+strategy    = "one_for_one"
+children    = ""
+setup_ops   = ""
+bif         = "which_children"
+call_args   = "-"
+
+[[input]]
+description = "which_children one worker running"
+strategy    = "one_for_one"
+children    = "worker_a:worker"
+setup_ops   = ""
+bif         = "which_children"
+call_args   = "-"
+
+[[input]]
+description = "which_children terminated child undefined state"
+strategy    = "one_for_one"
+children    = "worker_b:worker"
+setup_ops   = "terminate_child:worker_b"
+bif         = "which_children"
+call_args   = "-"
+
+[[input]]
+description = "which_children supervisor type child"
+strategy    = "one_for_one"
+children    = "sup_child:supervisor"
+setup_ops   = ""
+bif         = "which_children"
+call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# count_children scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "count_children empty supervisor"
+strategy    = "one_for_one"
+children    = ""
+setup_ops   = ""
+bif         = "count_children"
+call_args   = "-"
+
+[[input]]
+description = "count_children one worker running"
+strategy    = "one_for_one"
+children    = "worker_c:worker"
+setup_ops   = ""
+bif         = "count_children"
+call_args   = "-"
+
+[[input]]
+description = "count_children worker terminated"
+strategy    = "one_for_one"
+children    = "worker_d:worker"
+setup_ops   = "terminate_child:worker_d"
+bif         = "count_children"
+call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# get_childspec scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_childspec found"
+strategy    = "one_for_one"
+children    = "spec_child:worker"
+setup_ops   = ""
+bif         = "get_childspec"
+call_args   = "spec_child"
+
+[[input]]
+description = "get_childspec not_found"
+strategy    = "one_for_one"
+children    = "spec_child:worker"
+setup_ops   = ""
+bif         = "get_childspec"
+call_args   = "no_such_child"
+
+# ---------------------------------------------------------------------------
+# get_callback_module scenario
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_callback_module returns module atom"
+strategy    = "one_for_one"
+children    = ""
+setup_ops   = ""
+bif         = "get_callback_module"
+call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# start_child scenario (simple_one_for_one)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "start_child simple_one_for_one ok"
+strategy    = "simple_one_for_one"
+children    = ""
+setup_ops   = ""
+bif         = "start_child"
+call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# terminate_child and delete_child scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "terminate_child ok"
+strategy    = "one_for_one"
+children    = "worker_e:worker"
+setup_ops   = ""
+bif         = "terminate_child"
+call_args   = "worker_e"
+
+[[input]]
+description = "delete_child ok after terminate"
+strategy    = "one_for_one"
+children    = "worker_f:worker"
+setup_ops   = "terminate_child:worker_f"
+bif         = "delete_child"
+call_args   = "worker_f"
+
+# ---------------------------------------------------------------------------
+# restart_child scenario
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "restart_child ok after terminate"
+strategy    = "one_for_one"
+children    = "worker_g:worker"
+setup_ops   = "terminate_child:worker_g"
+bif         = "restart_child"
+call_args   = "worker_g"

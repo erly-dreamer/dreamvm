@@ -377,6 +377,21 @@
 //!                              `persistent_term_oracle.toml` under
 //!                              `crates/erly-persistent-term/tests/fixtures/`. Requires `mise`
 //!                              and a reachable `epmd`. See ADR 0008.
+//!   gen-supervisor-oracle      Regenerate the erly-supervisor BIF-decoder oracle by
+//!                              driving `oracles/supervisor/probe.erl`: starts one real
+//!                              OTP peer node, compiles and loads an inline supervisor
+//!                              callback module, starts a fresh supervisor per scenario,
+//!                              applies setup ops (terminate_child, delete_child, etc.),
+//!                              invokes the BIF via rpc:call, and captures the raw reply
+//!                              as `term_to_binary` hex. 14 scenarios covering all decoder
+//!                              branches (which_children empty/running/terminated/supervisor,
+//!                              count_children empty/one-worker/terminated, get_childspec
+//!                              found/not_found, get_callback_module, start_child soo,
+//!                              terminate_child ok, delete_child ok, restart_child ok).
+//!                              Runs under the mise-pinned OTP. Writes
+//!                              `supervisor_oracle.toml` under
+//!                              `crates/erly-supervisor/tests/fixtures/`. Requires `mise`
+//!                              and a reachable `epmd`. See ADR 0008.
 //!   gen-pg-host-oracle         Regenerate the erly-pg-host peer-broadcast oracle by driving
 //!                              `oracles/pg-host/probe.erl`: two `peer`-started OTP nodes run
 //!                              the real `pg` / `data_publisher` protocol; captures the
@@ -534,6 +549,7 @@ fn main() {
         Some("gen-msacc-oracle") => exit_on_err(oracle::gen_msacc_oracle()),
         Some("gen-persistent-term-oracle") => exit_on_err(oracle::gen_persistent_term_oracle()),
         Some("gen-pg-host-oracle") => exit_on_err(oracle::gen_pg_host_oracle()),
+        Some("gen-supervisor-oracle") => exit_on_err(oracle::gen_supervisor_oracle()),
         Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
         Some("gen-instrument-oracle") => exit_on_err(oracle::gen_instrument_oracle()),
         Some("gen-io-lib-oracle") => exit_on_err(oracle::gen_io_lib_oracle()),
@@ -588,6 +604,7 @@ fn usage() {
          gen-msacc-fixtures, gen-msacc-oracle, \
          gen-persistent-term-oracle, \
          gen-pg-host-oracle, \
+         gen-supervisor-oracle, \
          gen-instrument-fixtures, gen-instrument-oracle, \
          gen-io-lib-oracle, \
          gen-behaviours-fixtures, \
