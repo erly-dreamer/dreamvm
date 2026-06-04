@@ -2083,8 +2083,31 @@ impl NodeCore {
                 self.dispatch_reg_send(from_peer, from, to_name, message);
             }
             DistMessage::Link { from, to } => {
-                // Peer established a link to one of our local pids.
-                self.link_registry.add(from, to);
+                // Peer established a link from `from` (remote) to `to` (local).
+                //
+                // OTP-faithful: if `to` is not alive, reply with an immediate
+                // EXIT(noproc) back to the linking pid and record nothing.
+                // dist.c:2244-2271 (DOP_LINK handler): when
+                // `erts_proc_sig_send_link` fails (process not found),
+                // `erts_dsig_send_exit(&ctx, to, from, am_noproc)` is sent.
+                // The wire shape is DOP_EXIT: `from` = dead local pid (to),
+                // `to` = the remote linking pid (from), `reason` = noproc.
+                if self.is_local_pid(&to) && !self.mailbox_manager.is_subscribed(&to) {
+                    // `to` is a dead local pid. Send EXIT(noproc) to the linker.
+                    let noproc = Atom::from_utf8(b"noproc").expect("noproc is valid UTF-8");
+                    let exit_msg = DistMessage::Exit {
+                        from: to,
+                        to: from,
+                        reason: Term::Atom(noproc),
+                        trace_token: None,
+                    };
+                    if let Some(entry) = self.peer_registry.get_mut(from_peer) {
+                        let _ = entry.connection.send(exit_msg);
+                    }
+                    // Record nothing: link_registry stays clean.
+                } else {
+                    self.link_registry.add(from, to);
+                }
             }
             DistMessage::UnlinkId { id, from, to } => {
                 // Remove the link and send back the ack.

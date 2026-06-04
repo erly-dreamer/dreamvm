@@ -58,6 +58,8 @@
 //! - `DistMessage::AltactSigSend` (DOP op 37) pid-targeted exit delivers as exit signal [F-0013]
 //! - `net_kernel:get_state/0` bare-atom '$gen_call' classifies as `GetState` and
 //!   receives the OTP map reply (net_kernel.erl:338, net_kernel.erl:1322-1343).
+//! - Inbound `DOP_LINK` to a dead local pid sends `EXIT(noproc)` back to the
+//!   linking peer and records no link entry [F-0014].
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -4691,6 +4693,101 @@ fn net_kernel_get_state_reply_shape_longnames() {
     assert!(
         matches!(get_key("name_domain"), Some(Term::Atom(a)) if a.as_str() == "longnames"),
         "name_domain must be longnames for host containing a dot"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// F-0014: Inbound DOP_LINK to dead local pid sends EXIT(noproc) [F-0014]
+// ---------------------------------------------------------------------------
+
+/// F-0014: an inbound `DOP_LINK` whose `to` pid is not alive (allocated but
+/// never subscribed) must immediately reply with `DOP_EXIT(noproc)` to the
+/// linking peer and record nothing in the link registry.
+///
+/// OTP reference: `dist.c:2244-2271` (DOP_LINK handler). When
+/// `erts_proc_sig_send_link` fails because the target process does not exist,
+/// OTP calls `erts_dsig_send_exit(&ctx, to, from, am_noproc)`. The wire
+/// shape is `DOP_EXIT {3, FromPid=dead_local, ToPid=remote_linker, Reason=noproc}`.
+///
+/// Before the fix: `dispatch_inbound` called `link_registry.add(from, to)`
+/// unconditionally, leaving an orphan entry and never notifying the peer.
+#[test]
+fn inbound_link_to_dead_pid_emits_noproc_exit_and_does_not_add() {
+    let cookie = "link_dead_cookie";
+    let node_name_str = "linkdeadnode@127.0.0.1";
+    let peer_name_str = "linkdeadpeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // Allocate a local pid but deliberately do NOT subscribe it -- it is dead.
+    let dead_local_pid = node.local_pid();
+    assert!(
+        !node.is_process_alive(&dead_local_pid),
+        "unsubscribed pid must not be alive"
+    );
+
+    // The remote linking pid is a plain peer-side pid (no mailbox on our node).
+    let remote_linking_pid = make_pid_for_peer(peer_name_str, 42);
+
+    // Drive: peer sends Link { from: remote, to: dead_local }.
+    peer_conn
+        .send(DistMessage::Link {
+            from: remote_linking_pid.clone(),
+            to: dead_local_pid.clone(),
+        })
+        .expect("send Link");
+
+    // Drain until the EXIT(noproc) appears on the peer's inbound channel.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut exit_msg: Option<(Pid, Pid, Term)> = None;
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in peer_events {
+            if let erly_erldist::DistEvent::Message(boxed) = ev {
+                match *boxed {
+                    DistMessage::Exit {
+                        from, to, reason, ..
+                    } => {
+                        exit_msg = Some((from, to, reason));
+                    }
+                    DistMessage::PayloadExit {
+                        from, to, reason, ..
+                    } => {
+                        exit_msg = Some((from, to, reason));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if exit_msg.is_some() {
+            break;
+        }
+    }
+
+    let (exit_from, exit_to, exit_reason) =
+        exit_msg.expect("node must reply with EXIT(noproc) when Link targets a dead local pid");
+    assert_eq!(
+        exit_from, dead_local_pid,
+        "EXIT from must be the dead local pid"
+    );
+    assert_eq!(
+        exit_to, remote_linking_pid,
+        "EXIT to must be the remote linking pid"
+    );
+    assert!(
+        matches!(&exit_reason, Term::Atom(a) if a.as_str() == "noproc"),
+        "EXIT reason must be noproc; got {exit_reason:?}"
     );
 
     node.shutdown().unwrap();
