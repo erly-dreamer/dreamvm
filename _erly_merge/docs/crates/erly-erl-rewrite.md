@@ -647,15 +647,16 @@ deferred for a concrete engineering reason.
   no calls to the configured bump-call `M:F`). The generators
   produce small well-formed `Module` values via `erly-erl-ast`'s
   public constructors.
-- **Real-OTP differential tests.** `#[ignore]` by default
-  (require an OTP toolchain via `erly-otp-harness`). For each
-  of the 3-5 representative modules in the v0.1 DoD: compile
-  original, compile rewritten (after each pass and after the
-  full pipeline), execute via `OtpFixture`, assert observed
-  outputs match. The bump call in `Instrument` is configured
-  to a no-op (`erlang:'+'(0, 0)`) so the equivalence check is
-  meaningful -- a real bump call would have observable side
-  effects.
+- **Real-OTP differential tests.** Self-skip by default via
+  `escript_available()` guard (runs automatically when the OTP
+  toolchain is present; skips cleanly when absent -- no
+  `#[ignore]`). For each of the 3-5 representative modules in
+  the v0.1 DoD: compile original, compile rewritten (after each
+  pass and after the full pipeline), execute via `OtpFixture`,
+  assert observed outputs match. The bump call in `Instrument`
+  is configured to a no-op (`erlang:'+'(0, 0)`) so the
+  equivalence check is meaningful -- a real bump call would
+  have observable side effects.
 - **Fixture-based tests.** Committed sample Erlang modules under
   `tests/fixtures/` (`bool_ops.erl`, `case_if.erl`,
   `guards.erl`, `comprehensions.erl`) each compiled on the
