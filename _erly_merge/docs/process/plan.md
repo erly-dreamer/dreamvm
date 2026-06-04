@@ -47,25 +47,19 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Axis-2 follow-on drifts (12 entries).** by-design.md
-  outside-repo-path discipline violations (2 `~/audits/...`
-  citations); 7 stale-anticipated / forward-looking framing
-  for shipped work (erly-node-tokio choice, cover-blocking +
-  cluster-mutate, pg-host, bootstrap.md "Current state"); 2
-  ADR-range drifts (CLAUDE.md "0001-0027", bootstrap.md
-  "0001-0021" -- both miss recent ADRs); 1 stale API
-  reference (CLAUDE.md cites ADR 0023 `SpawnHandler` removed
-  by ADR 0035); 1 cosmetic.
-- **Axis-3 batch 2 follow-on drifts (4 entries).** Scope-doc
-  prose drift, not test gaps: erldist-tls-blocking
-  `#[ignore]` claim vs actual self-skip + missing test file
-  references; otp-harness "no tests/" claim vs 5 actual
-  integration tests; erldist cite for non-existent
-  `erldist_unit.rs`; rpc-tokio bullet claiming an OtpFixture
-  integration that doesn't exist.
-- **Continue periodic-audit waves.** Axis 3 batch 3 (next 12
-  crates), axis 4 batch 2 (next format/protocol slice), and
-  the existing remaining test/oracle gaps from batch 1.
+- **Axis-3 batch 3 follow-on (2 entries) + axis-4 batch 2
+  polish (3 entries).** Batch 3 drift: erly-eprof-tokio
+  `EprofScope::AllProcesses` reply-unwrapping test gap (the
+  blocking gap was closed; tokio sibling has its own
+  reply-unwrapping path that's untested); erly-node-tokio
+  test-strategy omits `tests/substrate.rs` + `tests/
+  pending_events_notify.rs`. Axis-4 polish: erl-rewrite
+  `#[ignore]` claim vs escript_available self-skip; spec /
+  relup / appup ADR 0010 reasoning present but ADR number
+  not cited.
+- **Periodic-audit continuation.** Axis-2 batch 2 (next slice
+  of docs / readmes), axis-3 batch 4, axis-4 batch 3 -- the
+  per-axis sweeps continue.
 - **`erly-anchor-tokio` buildout (deferred-with-trigger).**
   Needed before cover-tokio's form-patch + ClusterCoverSession
   deferrals can close.
@@ -92,43 +86,43 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-3 batch 2 + axis-2 batch 1 + axis-4 batch 1 + eprof
-golden tests wave (2026-06).** Four parallel chunks landed
-(4 commits) -- three audit batches opening axis 2, 3, 4 plus
-one concrete code change.
+**Axis-2 fixes + axis-3-b2 fixes + axis-3-b3 + axis-4-b2 wave
+(2026-06).** Four parallel chunks landed (15 commits).
 
-- **Axis-3 (test-discipline) batch 2 (1 commit).** 12-crate
-  slice (erldist + rpc + harness + supervisor + genserver +
-  cluster-fanout + dist-pool + tls-tokio + anchor + sans-io
-  cores). 4 findings (2 drift, 2 cosmetic, 0 blockers).
-  Cross-cutting pattern: scope-doc text drifting from
-  implementation rather than test-coverage gaps; `#[ignore]`
-  absent across all 12 crates; self-skip discipline uniform.
-- **Axis-2 (cross-crate prose / by-design drift) batch 1
-  (1 commit).** First-ever axis-2 sweep. by-design.md +
-  CLAUDE.md + bootstrap.md + 6 stewardship docs. 12 findings:
-  7 stale-anticipated / forward-looking framing on shipped
-  work; 2 ADR-range drifts (CLAUDE.md "0001-0027",
-  bootstrap.md "0001-0021"); 1 outside-repo-path discipline
-  violation (`~/audits/...` cited in by-design.md); 1 stale
-  ADR 0023 / SpawnHandler reference; 1 cosmetic.
-- **Axis-4 (oracle-discipline) batch 1 (1 commit).**
-  First-ever axis-4 sweep across 12 format/protocol crates
-  (etf, beam-format, crashdump, disk-log, dets, erldist,
-  epmd, erl-ast, erl-term, ets-snapshot, cover, trace-
-  events). 0 blockers. All 12 have committed oracle TOML +
-  xtask generator + oracle test files + scope-doc ADR 0008
-  citations. Six documented coverage gaps; all properly
-  deferred with engineering reasons + named triggers.
-- **erly-eprof-blocking golden wire-encoding tests (1
-  commit).** Closed the axis-3 batch-1 finding. Added 3
-  tests covering `encode_erlang_processes_call` and
-  `encode_start_profiling_pids_call` (the AllProcesses
-  step-1 and step-2 RPCs). Wire encoding tests: 20 -> 23.
-  Scope doc DoD updated to accurately describe twelve
-  envelope encoders (was claiming ten). erly-eprof-tokio
-  re-uses blocking's encoders via `_internals` so no mirror
-  needed.
+- **Axis-2 batch 1 drift fixes (6 commits).** All 12 findings
+  closed: by-design.md outside-repo `~/audits/...` citations
+  dropped; node-tokio / cover-blocking / cluster-mutate /
+  pg-host past-tense rewrites; CLAUDE.md ADR-range
+  (0001-0027) replaced with pointer to
+  `docs/decisions/README.md` + 0033-0036 descriptions;
+  ADR 0023 / SpawnHandler superseded by ADR 0035 noted
+  (incl. inside the ADR file's Status line); bootstrap.md
+  "Current state" + "First implementation steps" rewritten
+  to reflect shipped waves; erpc-host predecessor count
+  fix.
+- **Axis-3 batch 2 drift fixes (4 commits).** erldist-tls-
+  blocking `#[ignore]` claim removed + missing test files
+  added; otp-harness "no tests/" claim updated to describe
+  the 5 self-skipping integration tests; erldist
+  `erldist_unit.rs` -> `handshake_unit.rs` +
+  `connection_unit.rs`; rpc-tokio test bullet clarified
+  (live coverage inherited from erldist-tokio's
+  sibling_equivalence_oracle, no per-driver realotp test).
+- **Axis-3 batch 3 (1 commit).** 12-crate tokio slice. 2
+  drift findings: erly-eprof-tokio AllProcesses two-step
+  unwrapping test gap (mirrors batch 1's blocking gap);
+  erly-node-tokio test-strategy omits `substrate.rs` +
+  `pending_events_notify.rs`. Cross-cutting positives:
+  zero `#[ignore]` everywhere; uniform MockAsyncAdapter;
+  ADR 0016 oracle carve-outs consistently cited.
+- **Axis-4 batch 2 (1 commit).** 12-crate format/protocol
+  slice. 0 blockers. 3 polish gaps (erl-rewrite #[ignore]
+  claim, spec / relup / appup ADR 0010 reasoning needs
+  ADR number citation).
+
+**Prior chunks (detail in git log):**
+2026-06 axis-2 batch 1 + axis-3 batch 2 + axis-4 batch 1 +
+eprof-golden-tests wave;
 
 **Prior chunks (detail in git log):**
 2026-06 batch-13+14 drifts + with_adapter sweep + harness-TLS
