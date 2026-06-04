@@ -6,12 +6,15 @@
 //! - [`parse_log_reply`]: decodes `ok` or `{ok, [system_event()]}`.
 //! - [`parse_statistics_reply`]: decodes `ok`, `{ok, no_statistics}`, or
 //!   `{ok, [StatTuple]}`.
+//! - [`decode_datetime`]: decodes an OTP `calendar:datetime()` term.
 
-use erly_etf::{Term, describe_term, term_to_u64};
+use erly_etf::{
+    Term, TermDescription, describe_term, expect_nonneg_integer, expect_tuple_ref, term_to_u64,
+};
 use erly_rpc::is_badrpc;
 
 use crate::error::SysError;
-use crate::types::{LogReply, Statistics, StatisticsReply, SysState, SysStatus};
+use crate::types::{DateTime, LogReply, Statistics, StatisticsReply, SysState, SysStatus};
 
 // ---------------------------------------------------------------------------
 // get_status
@@ -264,6 +267,81 @@ fn decode_event_list(term: &Term, call: &'static str) -> Result<Vec<Term>, SysEr
 }
 
 // ---------------------------------------------------------------------------
+// DateTime
+// ---------------------------------------------------------------------------
+
+/// Decode an OTP `calendar:datetime()` term into a typed [`DateTime`].
+///
+/// OTP encodes `calendar:datetime()` as `{{Year, Month, Day}, {Hour, Min, Sec}}`
+/// -- a 2-tuple where the first element is a 3-tuple for the date and the
+/// second is a 3-tuple for the time (per `calendar.erl` type definitions for
+/// `datetime()`, `date()`, and `time()`, stable across OTP 26.0+).
+///
+/// Validates:
+/// - outer tuple arity 2, inner tuple arities 3 each;
+/// - all six elements are non-negative integers (via `expect_nonneg_integer`);
+/// - `month` 1-12, `day` 1-31, `hour` 0-23, `minute` 0-59, `second` 0-59.
+///
+/// Returns `Err(TermDescription)` on any shape or range violation so callers
+/// can map the error to their crate-local typed error variant without
+/// swallowing the diagnostic.
+// erly-no-badrpc-check: shape helper, not a reply decoder. Returns
+// TermDescription, not Result<_, SysError>; takes a borrowed Term that the
+// caller has already extracted from the reply. The reply-level decoder
+// (parse_statistics_reply) is the badrpc gate site.
+pub fn decode_datetime(term: &Term) -> Result<DateTime, TermDescription> {
+    let outer = expect_tuple_ref(term, 2)?;
+    let date = expect_tuple_ref(&outer[0], 3)?;
+    let time = expect_tuple_ref(&outer[1], 3)?;
+
+    // `calendar:datetime()` declares `year() :: integer()` (unbounded;
+    // calendar.erl line 170 models astronomical year numbering with year 0 =
+    // 1 BCE). The reply this helper decodes carries a running-node wall-
+    // clock time from `sys:statistics`, which is always a positive year on a
+    // live system; rejecting negatives here narrows the decoded type to
+    // `u16` without losing any value OTP would actually send for this call.
+    // A generic `calendar:datetime()` decoder (one a tool builder might
+    // reach for outside the `sys:statistics` reply) would need a signed
+    // intermediate.
+    let year = expect_nonneg_integer(&date[0])?;
+    let month = expect_nonneg_integer(&date[1])?;
+    let day = expect_nonneg_integer(&date[2])?;
+    let hour = expect_nonneg_integer(&time[0])?;
+    let minute = expect_nonneg_integer(&time[1])?;
+    let second = expect_nonneg_integer(&time[2])?;
+
+    // Range validation per calendar:datetime() / calendar:date() / calendar:time() types.
+    if !(1..=12).contains(&month) {
+        return Err(describe_term(term));
+    }
+    if !(1..=31).contains(&day) {
+        return Err(describe_term(term));
+    }
+    if hour > 23 {
+        return Err(describe_term(term));
+    }
+    if minute > 59 {
+        return Err(describe_term(term));
+    }
+    if second > 59 {
+        return Err(describe_term(term));
+    }
+
+    // year is u64 from expect_nonneg_integer; u16 covers any practical
+    // OTP-reported year (OTP won't report year > 65535).
+    let year = u16::try_from(year).map_err(|_| describe_term(term))?;
+
+    Ok(DateTime {
+        year,
+        month: month as u8,
+        day: day as u8,
+        hour: hour as u8,
+        minute: minute as u8,
+        second: second as u8,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // statistics
 // ---------------------------------------------------------------------------
 
@@ -325,8 +403,8 @@ fn decode_statistics_proplist(
     elements: &[Term],
     call: &'static str,
 ) -> Result<Statistics, SysError> {
-    let mut start_time: Option<Term> = None;
-    let mut current_time: Option<Term> = None;
+    let mut start_time: Option<DateTime> = None;
+    let mut current_time: Option<DateTime> = None;
     let mut reductions: Option<u64> = None;
     let mut messages_in: Option<u64> = None;
     let mut messages_out: Option<u64> = None;
@@ -342,8 +420,18 @@ fn decode_statistics_proplist(
             continue;
         };
         match key.as_str() {
-            "start_time" => start_time = Some(pair[1].clone()),
-            "current_time" => current_time = Some(pair[1].clone()),
+            "start_time" => {
+                start_time = Some(
+                    decode_datetime(&pair[1])
+                        .map_err(|got| SysError::DecodeStatistics { call, got })?,
+                );
+            }
+            "current_time" => {
+                current_time = Some(
+                    decode_datetime(&pair[1])
+                        .map_err(|got| SysError::DecodeStatistics { call, got })?,
+                );
+            }
             "reductions" => {
                 reductions = term_to_u64(&pair[1]);
                 if reductions.is_none() {

@@ -20,8 +20,9 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_symbols::{Atom, Pid};
 use erly_sys::{
-    LogReply, StatisticsReply, SysError, SysState, parse_get_state_reply, parse_get_status_reply,
-    parse_log_reply, parse_resume_reply, parse_statistics_reply, parse_suspend_reply,
+    DateTime, LogReply, StatisticsReply, SysError, SysState, decode_datetime,
+    parse_get_state_reply, parse_get_status_reply, parse_log_reply, parse_resume_reply,
+    parse_statistics_reply, parse_suspend_reply,
 };
 
 const GET_STATUS: &str = "sys:get_status";
@@ -420,6 +421,18 @@ fn statistics_get_full_proplist_returns_stats() {
             assert_eq!(s.reductions, 100);
             assert_eq!(s.messages_in, 10);
             assert_eq!(s.messages_out, 5);
+            // start_time and current_time are now typed DateTime;
+            // time_term() encodes {{2024,1,15},{10,30,0}}.
+            let expected = DateTime {
+                year: 2024,
+                month: 1,
+                day: 15,
+                hour: 10,
+                minute: 30,
+                second: 0,
+            };
+            assert_eq!(s.start_time, expected);
+            assert_eq!(s.current_time, expected);
         }
         other => panic!("expected Stats, got {other:?}"),
     }
@@ -578,6 +591,159 @@ fn statistics_non_integer_reduction_value_is_decode_statistics() {
     let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
     let err = parse_statistics_reply(reply, STATISTICS).expect_err("should fail");
     assert!(matches!(err, SysError::DecodeStatistics { .. }));
+}
+
+// ===========================================================================
+// decode_datetime
+// ===========================================================================
+
+fn datetime_term(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Term {
+    let date = Term::Tuple(vec![
+        Term::Integer(year),
+        Term::SmallInteger(month),
+        Term::SmallInteger(day),
+    ]);
+    let time = Term::Tuple(vec![
+        Term::SmallInteger(hour),
+        Term::SmallInteger(minute),
+        Term::SmallInteger(second),
+    ]);
+    Term::Tuple(vec![date, time])
+}
+
+#[test]
+fn decode_datetime_valid_input() {
+    let term = datetime_term(2024, 3, 15, 14, 30, 59);
+    let dt = decode_datetime(&term).expect("valid datetime");
+    assert_eq!(
+        dt,
+        DateTime {
+            year: 2024,
+            month: 3,
+            day: 15,
+            hour: 14,
+            minute: 30,
+            second: 59,
+        }
+    );
+}
+
+#[test]
+fn decode_datetime_epoch_midnight() {
+    // Boundary: all-zero time fields, first day of year.
+    let term = datetime_term(1970, 1, 1, 0, 0, 0);
+    let dt = decode_datetime(&term).expect("epoch midnight");
+    assert_eq!(dt.year, 1970);
+    assert_eq!(dt.month, 1);
+    assert_eq!(dt.day, 1);
+    assert_eq!(dt.hour, 0);
+    assert_eq!(dt.minute, 0);
+    assert_eq!(dt.second, 0);
+}
+
+#[test]
+fn decode_datetime_end_of_day_boundary() {
+    // Boundary: 23:59:59 is valid.
+    let term = datetime_term(2024, 12, 31, 23, 59, 59);
+    let dt = decode_datetime(&term).expect("end of day");
+    assert_eq!(dt.hour, 23);
+    assert_eq!(dt.minute, 59);
+    assert_eq!(dt.second, 59);
+}
+
+#[test]
+fn decode_datetime_wrong_outer_arity_is_err() {
+    // Outer tuple must be arity 2; a 3-tuple fails.
+    let term = Term::Tuple(vec![
+        Term::Tuple(vec![
+            Term::Integer(2024_i32),
+            Term::SmallInteger(1_u8),
+            Term::SmallInteger(1_u8),
+        ]),
+        Term::Tuple(vec![
+            Term::SmallInteger(0_u8),
+            Term::SmallInteger(0_u8),
+            Term::SmallInteger(0_u8),
+        ]),
+        atom_term("extra"),
+    ]);
+    assert!(decode_datetime(&term).is_err());
+}
+
+#[test]
+fn decode_datetime_inner_date_wrong_arity_is_err() {
+    // Date tuple must be arity 3; a 2-tuple fails.
+    let bad_date = Term::Tuple(vec![Term::Integer(2024_i32), Term::SmallInteger(1_u8)]);
+    let time = Term::Tuple(vec![
+        Term::SmallInteger(0_u8),
+        Term::SmallInteger(0_u8),
+        Term::SmallInteger(0_u8),
+    ]);
+    let term = Term::Tuple(vec![bad_date, time]);
+    assert!(decode_datetime(&term).is_err());
+}
+
+#[test]
+fn decode_datetime_inner_time_wrong_arity_is_err() {
+    // Time tuple must be arity 3; a 2-tuple fails.
+    let date = Term::Tuple(vec![
+        Term::Integer(2024_i32),
+        Term::SmallInteger(1_u8),
+        Term::SmallInteger(1_u8),
+    ]);
+    let bad_time = Term::Tuple(vec![Term::SmallInteger(0_u8), Term::SmallInteger(0_u8)]);
+    let term = Term::Tuple(vec![date, bad_time]);
+    assert!(decode_datetime(&term).is_err());
+}
+
+#[test]
+fn decode_datetime_non_tuple_input_is_err() {
+    assert!(decode_datetime(&atom_term("not_a_datetime")).is_err());
+    assert!(decode_datetime(&Term::SmallInteger(0)).is_err());
+}
+
+#[test]
+fn decode_datetime_month_zero_is_err() {
+    // month 0 is out of range (OTP calendar: 1-12).
+    let term = datetime_term(2024, 0, 1, 0, 0, 0);
+    assert!(decode_datetime(&term).is_err());
+}
+
+#[test]
+fn decode_datetime_month_13_is_err() {
+    let term = datetime_term(2024, 13, 1, 0, 0, 0);
+    assert!(decode_datetime(&term).is_err());
+}
+
+#[test]
+fn decode_datetime_day_zero_is_err() {
+    // day 0 is out of range (OTP calendar: 1-31).
+    let term = datetime_term(2024, 1, 0, 0, 0, 0);
+    assert!(decode_datetime(&term).is_err());
+}
+
+#[test]
+fn decode_datetime_day_32_is_err() {
+    let term = datetime_term(2024, 1, 32, 0, 0, 0);
+    assert!(decode_datetime(&term).is_err());
+}
+
+#[test]
+fn decode_datetime_hour_24_is_err() {
+    let term = datetime_term(2024, 1, 1, 24, 0, 0);
+    assert!(decode_datetime(&term).is_err());
+}
+
+#[test]
+fn decode_datetime_minute_60_is_err() {
+    let term = datetime_term(2024, 1, 1, 0, 60, 0);
+    assert!(decode_datetime(&term).is_err());
+}
+
+#[test]
+fn decode_datetime_second_60_is_err() {
+    let term = datetime_term(2024, 1, 1, 0, 0, 60);
+    assert!(decode_datetime(&term).is_err());
 }
 
 // ---------------------------------------------------------------------------

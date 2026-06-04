@@ -18,6 +18,42 @@ use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
 
 // ---------------------------------------------------------------------------
+// DateTime
+// ---------------------------------------------------------------------------
+
+/// A decoded `calendar:datetime()` value from OTP.
+///
+/// OTP represents datetime as `{{Year, Month, Day}, {Hour, Minute, Second}}`
+/// (per `calendar.erl` `datetime()`, `date()`, and `time()` type definitions),
+/// a 2-tuple of two 3-tuples of non-negative integers. This struct captures
+/// the typed, range-validated form.
+///
+/// Field ranges match the OTP calendar type constraints:
+/// - `month`: 1-12
+/// - `day`: 1-31
+/// - `hour`: 0-23
+/// - `minute`: 0-59
+/// - `second`: 0-59
+///
+/// Decoding is done by [`crate::decode_datetime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DateTime {
+    /// Four-digit year (e.g. 2024). `u16` accommodates the Gregorian range
+    /// OTP calendar supports without padding.
+    pub year: u16,
+    /// Month of the year: 1 (January) through 12 (December).
+    pub month: u8,
+    /// Day of the month: 1 through 31.
+    pub day: u8,
+    /// Hour of the day: 0 through 23.
+    pub hour: u8,
+    /// Minute of the hour: 0 through 59.
+    pub minute: u8,
+    /// Second of the minute: 0 through 59.
+    pub second: u8,
+}
+
+// ---------------------------------------------------------------------------
 // SysStatus
 // ---------------------------------------------------------------------------
 
@@ -123,15 +159,14 @@ pub enum StatisticsReply {
 /// (sys.erl `StatisticsTuple` type, lines 639-650).
 ///
 /// `start_time` and `current_time` are `file:date_time()` =
-/// `{{Year, Month, Day}, {Hour, Minute, Second}}` tuples returned opaque
-/// as `Term` at v0.1. Typed `DateTime` decoding earns its place when a
-/// consumer wants to compute durations.
-#[derive(Debug, Clone)]
+/// `{{Year, Month, Day}, {Hour, Minute, Second}}` per
+/// `calendar.erl`'s `datetime()` type, decoded as [`DateTime`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statistics {
-    /// When the statistics collection was enabled; `file:date_time()` opaque.
-    pub start_time: Term,
-    /// The current time at the moment of the `get` call; `file:date_time()` opaque.
-    pub current_time: Term,
+    /// When the statistics collection was enabled.
+    pub start_time: DateTime,
+    /// The current time at the moment of the `get` call.
+    pub current_time: DateTime,
     /// Total reductions consumed since stats were enabled.
     pub reductions: u64,
     /// Total messages received since stats were enabled.

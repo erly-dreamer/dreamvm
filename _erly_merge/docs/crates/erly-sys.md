@@ -135,9 +135,20 @@ pub enum StatisticsReply {
     Stats(Box<Statistics>),  // {ok, [StatTuple]} (get with stats on)
 }
 
+pub struct DateTime {
+    pub year: u16,
+    pub month: u8,    // 1-12
+    pub day: u8,      // 1-31
+    pub hour: u8,     // 0-23
+    pub minute: u8,   // 0-59
+    pub second: u8,   // 0-59
+}
+
+pub fn decode_datetime(term: &Term) -> Result<DateTime, TermDescription>;
+
 pub struct Statistics {
-    pub start_time: Term,    // {{Y,Mo,D},{H,Mi,S}}; typed DateTime deferred (see *Deferred*)
-    pub current_time: Term,  // {{Y,Mo,D},{H,Mi,S}}; typed DateTime deferred (see *Deferred*)
+    pub start_time: DateTime,    // {{Y,Mo,D},{H,Mi,S}}; calendar:datetime()
+    pub current_time: DateTime,  // {{Y,Mo,D},{H,Mi,S}}; calendar:datetime()
     pub reductions: u64,
     pub messages_in: u64,
     pub messages_out: u64,
@@ -249,10 +260,10 @@ brittle; same call as `count_children` in `erly-supervisor`).
 Missing required keys surface as `MissingStatisticsKey`.
 
 `start_time` and `current_time` are `file:date_time()` =
-`{{Year, Month, Day}, {Hour, Minute, Second}}` tuples. Currently
-returned as opaque `Term`; typed `DateTime` decoding is
-in-domain and deferred -- see *Deferred (with engineering reason)*
-for the work breakdown and trigger.
+`{{Year, Month, Day}, {Hour, Minute, Second}}` per
+`calendar.erl`'s `datetime()` / `date()` / `time()` types.
+Decoded as typed `DateTime` values by `decode_datetime`; shape
+and range violations surface as `DecodeStatistics`.
 
 ### Destructive verbs
 
@@ -328,8 +339,7 @@ path cannot fail.
    callback-module-specific with no stable sub-shape. `state`
    is opaque because it varies across gen_server / gen_statem
    / gen_event callbacks. `start_time` and `current_time` in
-   `Statistics` are typed `DateTime` pending a follow-on code
-   chunk (see *Deferred*).
+   `Statistics` are decoded as typed `DateTime` values.
 4. **Unknown statistics keys tolerated.** `parse_statistics_reply`
    skips unknown keys; only missing required keys surface as
    `MissingStatisticsKey`.
@@ -401,22 +411,6 @@ path cannot fail.
 
 ### Deferred (with engineering reason)
 
-- **Typed `DateTime` for `start_time` / `current_time`.** The
-  `Statistics` struct exposes both as opaque `Term`.
-  `file:date_time()` resolves to `calendar:datetime()` =
-  `{{Year, Month, Day}, {Hour, Minute, Second}}`, a fully-stable
-  OTP-documented nested tuple with integer fields (stable across
-  the supported OTP floor of 26.0+). A third-party tool computing
-  uptime or rate-deriving reductions-per-second from the stats
-  payload would need this typed. *Engineering reason:* add a
-  `DateTime` struct (`year: u16, month: u8, day: u8, hour: u8,
-  minute: u8, second: u8`) and a `decode_datetime(term) ->
-  Result<DateTime, TermDescription>` helper in the codec. The
-  `Statistics` struct fields change from `Term` to `DateTime`.
-  Bounded work; no new deps. *Trigger:* a focused code chunk that
-  adds the struct, the decoder, updates the `Statistics` field
-  types, and adds roundtrip unit tests against the
-  `{{Y,Mo,D},{H,Mi,S}}` ETF shape.
 - **Typed `system_event()` decoding for `LogReply::Events`.** OTP
   defines a 12-variant union plus `term()` escape hatch; events
   carry `Msg`, `State`, `From`, etc. as embedded opaque terms.
