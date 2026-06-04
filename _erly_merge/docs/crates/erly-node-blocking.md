@@ -261,6 +261,14 @@ ecosystem follows their lead):
   Pid-targeted and Name-targeted sub-cases (both send-style
   and exit-signal style); alias-targeted sub-cases remain
   deferred (no alias registry on the Rust side).
+- Inbound `DOP_LINK` to a dead local pid: when the `to` pid
+  has no subscribed mailbox (not alive), erly-node-blocking sends an
+  immediate `DOP_EXIT { from: to, to: from, reason: noproc }`
+  back to the linking peer and records nothing in the link
+  registry. Matches `dist.c:2244-2271`: when
+  `erts_proc_sig_send_link` fails, OTP calls
+  `erts_dsig_send_exit(&ctx, to, from, am_noproc)`.
+  See also `docs/by-design.md` "Inbound Link to dead local pid".
 - Pid / Reference wire format
   (`~/github/erlang/otp/erts/emulator/beam/external.h`):
   `NEW_PID_EXT = 'X' = 88`, `NEWER_REFERENCE_EXT = 'Z' = 90`,

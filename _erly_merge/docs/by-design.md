@@ -1979,3 +1979,26 @@ lives at the TLS-tier, not the `Adapter` tier:
 The scope-doc entry stays in *Pending implementation* with this
 layering observation recorded; the eventual test scaffolding is a
 TLS-tier verifier mock, not an `Adapter`-tier mode.
+
+## Inbound Link to dead local pid sends EXIT(noproc)
+
+Why does an inbound `DOP_LINK { from, to }` whose `to` pid is not alive
+trigger an immediate `DOP_EXIT(noproc)` reply rather than silently
+dropping the link or recording it anyway?
+
+**Answer.** OTP is explicit: `dist.c:2244-2271` (the `DOP_LINK` handler
+in `erts_net_message`). When `erts_proc_sig_send_link` fails because the
+target process does not exist, OTP executes:
+
+```c
+code = erts_dsig_send_exit(&ctx, to, from, am_noproc);
+```
+
+The wire shape is `DOP_EXIT { from = dead_local_pid, to = remote_linker,
+reason = noproc }`. Recording nothing is also correct: an orphan link
+entry for a dead pid would never fire (no process to exit) and would
+leak memory. Silently dropping without the EXIT reply leaves the remote
+linker in a permanently-linked state -- it waits for an EXIT that never
+arrives, and any exit of the remote linker later propagates a spurious
+EXIT to a pid that never existed, which OTP would then silently discard
+as a no-op, but the asymmetry is a protocol-level lie.

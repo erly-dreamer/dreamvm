@@ -67,7 +67,11 @@ loop.
   `DFLAG_EXIT_PAYLOAD` is set by default, so a default-configured OTP
   peer exclusively uses the Payload variants (ops 24 / 26 / 28); the
   plain variants (ops 3 / 8 / 21) cover non-default or older peers.
-- Inbound `LINK` (op 1) records to the `LinkRegistry` (`record_inbound_link`).
+- Inbound `LINK` (op 1): if `to` is alive, records to the `LinkRegistry`
+  (`record_inbound_link`). If `to` is dead (not subscribed), sends an
+  immediate `DOP_EXIT { from: to, to: from, reason: noproc }` back via
+  the peer sender and records nothing. Matches `dist.c:2244-2271`. See
+  also `docs/by-design.md` "Inbound Link to dead local pid".
 - Inbound `UNLINK_ID` (op 35) removes the link and sends back the `UNLINK_ID_ACK`.
 - Inbound `MONITOR_P` (op 19) records the entry in the monitor registry
   (`record_inbound_monitor` / `record_inbound_named_monitor`). Pid targets are
