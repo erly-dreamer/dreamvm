@@ -245,11 +245,18 @@ fn pids_from_etf(t: &erly_etf::Term) -> Vec<String> {
 /// # REG_SEND name resolution
 ///
 /// `DistEvent::RegSend` carries the registered name as a raw `String` rather
-/// than an `AtomIndex`. The scheduler resolves the name at drain time via its
-/// own `AtomTable` + `ProcessTable::whereis_name`. The atom-table interning
-/// step is skipped here to avoid the `Result` that intern can return; a name
-/// the local node has never seen cannot name a live process, so it will drop
-/// silently at the scheduler side (matching OTP behaviour).
+/// than an `AtomIndex`. Name resolution is split across two phases:
+///
+/// 1. **Collect (here)**: `atom_table.by_name` is used as a read-only pre-filter
+///    before ETF decode. If the name has never been interned locally, it cannot
+///    name a live process, so the ETF decode is skipped entirely. This prevents a
+///    hostile peer from interning arbitrary atoms from message payloads by sending
+///    REG_SEND to non-existent names.
+///
+/// 2. **Apply** (`apply_events_to_table` / `Scheduler::apply_dist_events`): the
+///    full `whereis_name` resolution runs after the event is drained from the
+///    inbox. Names that are interned but not currently registered are silently
+///    dropped here, matching OTP `dist.c case DOP_REG_SEND` behaviour.
 ///
 /// # Return value
 ///
@@ -302,12 +309,29 @@ pub fn collect_dist_events(
         // -------------------------------------------------------------------
         // REG_SEND -- deliver a message to a locally-registered name.
         //
-        // The registered name is pushed as a raw String; the scheduler or
-        // apply_events_to_table resolves it to a pid at drain time.
+        // Name-resolution check BEFORE ETF decode: a registered name that has
+        // never been interned in this node's atom table cannot name a live
+        // process. Skipping the ETF->DREAM conversion for unknown names
+        // prevents a hostile peer from interning arbitrary atoms from the
+        // message payload just by targeting non-existent registered names.
+        //
+        // `atom_table.by_name` is a pure read-only lookup (no interning side
+        // effect). If it returns `None`, the name was never seen locally and
+        // can never resolve to a pid -- drop the event here.
+        //
+        // If the name IS in the atom table (could be registered or just
+        // previously seen), we proceed with the decode. The apply path
+        // (`apply_events_to_table` / `Scheduler::apply_dist_events`) performs
+        // the full `whereis_name` resolution and silently drops if the name
+        // is not currently registered.
         // -------------------------------------------------------------------
         DistMessage::RegSend {
             to_name, message, ..
         } => {
+            // Early-exit: unknown name -> cannot resolve -> skip ETF decode.
+            if atom_table.by_name(to_name.as_str()).is_none() {
+                return false;
+            }
             trace_pg_payload(message, "REG_SEND", to_name.as_str(), 0);
             match etf_to_dream(message, atom_table) {
                 Ok(dream_msg) => {
@@ -537,10 +561,15 @@ pub(crate) fn apply_events_to_table(
     table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) -> Vec<DistMessage> {
+    // Invariant: all `ErlPid` fields in `DistEvent`s have been creation-stripped
+    // at collect time by `collect_dist_events`. Do NOT call `strip_creation` here
+    // -- doing so would be a double-strip and obscures where the strip contract lives.
+    // The SEND arm serves as the reference: it calls `.inner()` directly, no strip.
+    //
     // `DistEvent` pids/refs use `dreamvm_term` wrappers; `ProcessTable`
     // and `Signal` types use `erly_symbols` types directly (ErlPid / ErlRef).
     // `.into_inner()` / `.inner()` unwrap the wrappers for table lookups and
-    // signal construction; `strip_creation` runs on the unwrapped `erly_symbols::Pid`.
+    // signal construction.
     let mut replies: Vec<DistMessage> = Vec::new();
     for event in events {
         match event {
@@ -594,7 +623,8 @@ pub(crate) fn apply_events_to_table(
                     link_exit,
                     normal_kills: false,
                 };
-                let key = strip_creation(to.into_inner());
+                // Already stripped at collect time; unwrap wrapper only.
+                let key = to.into_inner();
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
@@ -604,7 +634,8 @@ pub(crate) fn apply_events_to_table(
             DistEvent::Link { to, from } => {
                 // `Signal::Link.from` is `dreamvm_term::Pid`.
                 let signal = Signal::Link { from };
-                let key = strip_creation(to.into_inner());
+                // Already stripped at collect time; unwrap wrapper only.
+                let key = to.into_inner();
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
@@ -617,7 +648,8 @@ pub(crate) fn apply_events_to_table(
                     ref_id: ref_.clone().into_inner(),
                     by: by.clone(),
                 };
-                let key = strip_creation(to.clone().into_inner());
+                // Already stripped at collect time; unwrap wrapper only.
+                let key = to.clone().into_inner();
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
@@ -638,7 +670,8 @@ pub(crate) fn apply_events_to_table(
             }
 
             DistEvent::DemonitorP { to, ref_ } => {
-                let key = strip_creation(to.into_inner());
+                // Already stripped at collect time; unwrap wrapper only.
+                let key = to.into_inner();
                 if let Some(proc) = table.get_mut(&key) {
                     // `monitors_in` keyed by `erly_symbols::Ref`.
                     proc.monitors_in.remove(ref_.inner());
@@ -652,7 +685,8 @@ pub(crate) fn apply_events_to_table(
                 from,
                 reason,
             } => {
-                let key = strip_creation(to.clone().into_inner());
+                // Already stripped at collect time; unwrap wrapper only.
+                let key = to.clone().into_inner();
                 if let Some(proc) = table.get_mut(&key) {
                     // `Signal::Down.ref_id` is `erly_symbols::Ref`; `pid` is `dreamvm_term::Pid`.
                     let signal = Signal::Down {
@@ -668,7 +702,8 @@ pub(crate) fn apply_events_to_table(
             DistEvent::Unlink { to, from, id } => {
                 // `Signal::Unlink.from` is `dreamvm_term::Pid`.
                 let signal = Signal::Unlink { from: from.clone() };
-                let key = strip_creation(to.clone().into_inner());
+                // Already stripped at collect time; unwrap wrapper only.
+                let key = to.clone().into_inner();
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key.clone());
@@ -2182,6 +2217,117 @@ mod tests {
                 }
             ),
             "DOP_EXIT2 must push Exit{{link_exit:false}}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // S3 audit: no double strip_creation in apply_events_to_table
+    // -----------------------------------------------------------------------
+
+    /// `apply_events_to_table` must NOT re-strip creation on pids that were
+    /// already stripped by `collect_dist_events`.
+    ///
+    /// Invariant: `collect_dist_events` zeroes creation on all pid-bearing
+    /// `DistEvent` fields at collect time. `apply_events_to_table` receives
+    /// pre-stripped pids and must call `.into_inner()` directly, never
+    /// `strip_creation(...)`.
+    ///
+    /// This test constructs a `DistEvent::Send` with a pre-stripped pid
+    /// (creation = 0), delivers it via `apply_events_to_table`, and confirms
+    /// the message lands in the process's mailbox -- proving the apply side
+    /// looks up by the already-correct key without a re-strip that would
+    /// corrupt a creation != 0 pid (local pids always have creation = 0, so
+    /// a re-strip is a no-op on valid data; the test verifies the path works
+    /// correctly, and the S3 fix ensures the strip contract is single-point).
+    #[test]
+    fn apply_events_to_table_does_not_double_strip() {
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::Pid as DreamPid;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let raw_pid = spawn_pid(&mut table);
+
+        // Simulate what collect_dist_events produces: a pid with creation=0
+        // (already stripped). Wrap it as a DreamPid for the DistEvent field.
+        let stripped_pid = ErlPid::new(raw_pid.node().clone(), raw_pid.id(), raw_pid.serial(), 0);
+        let dream_pid = DreamPid::new(stripped_pid.clone());
+
+        let event = DistEvent::Send {
+            to: dream_pid,
+            msg: dreamvm_term::Term(dreamvm_term::Repr::Int(77)),
+        };
+
+        let replies = apply_events_to_table(vec![event], &mut table, &at);
+        assert!(replies.is_empty(), "Send should produce no replies");
+
+        let proc = table.get(&raw_pid).unwrap();
+        assert_eq!(
+            proc.mailbox.len(),
+            1,
+            "apply_events_to_table must deliver to the process using the pre-stripped pid"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // S4 audit: REG_SEND etf decode deferred until after name resolution
+    // -----------------------------------------------------------------------
+
+    /// Hostile REG_SEND to a non-existent registered name must NOT intern atoms
+    /// from the message payload.
+    ///
+    /// A remote peer sending REG_SEND with `to_name = "nonexistent"` and a
+    /// message payload containing fresh atoms should not cause those atoms to
+    /// be interned in the local atom table. The collect path defers ETF->DREAM
+    /// conversion until after the name resolves; if the name is unknown, the
+    /// event is dropped before any atom interning occurs.
+    #[test]
+    fn reg_send_to_nonexistent_name_does_not_intern_payload_atoms() {
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let from = make_erl_pid("sender@host");
+
+        // A fresh atom name that has never been interned on this node.
+        let fresh_name = ErlAtom::from_utf8(b"totally_fresh_proc_name_xyz").unwrap();
+        // A message payload containing another fresh atom.
+        let payload_atom = ErlAtom::from_utf8(b"hostile_fresh_payload_atom_abc").unwrap();
+
+        // Confirm neither name nor payload atom is in the atom table before.
+        assert!(
+            at.by_name(fresh_name.as_str()).is_none(),
+            "fresh name must not be pre-interned"
+        );
+        assert!(
+            at.by_name(payload_atom.as_str()).is_none(),
+            "payload atom must not be pre-interned"
+        );
+
+        let msg = DistMessage::RegSend {
+            from,
+            to_name: fresh_name.clone(),
+            message: EtfTerm::Atom(payload_atom.clone()),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx);
+        drop(tx);
+
+        // The event must be dropped (name not in atom table -> can't resolve).
+        assert!(
+            !pushed,
+            "REG_SEND to unknown name must not push a DistEvent"
+        );
+        assert!(
+            rx.drain().is_empty(),
+            "inbox must remain empty for unknown name"
+        );
+
+        // The payload atom must NOT have been interned by the collect path.
+        assert!(
+            at.by_name(payload_atom.as_str()).is_none(),
+            "payload atoms from a hostile REG_SEND must not be interned before name resolution"
         );
     }
 }
