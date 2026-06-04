@@ -1,14 +1,21 @@
 # erly_companion
 
-Status: anticipated
-Release: v0.1
+Status: superseded (design history)
+
+> **Note:** the operator-deployed model described in this doc was
+> superseded by `erly-companion-beams` (`Status: ready (v0.1)`).
+> The shipped companion bundles pre-compiled `.beam` blobs and
+> delivers them to the peer at runtime via `code:load_binary/3`
+> over RPC -- the delivery mechanism this doc's rationale section
+> ruled out. See `docs/crates/erly-companion-beams.md` for the
+> current design. This doc is preserved as design-decision history;
+> the "Operator-deployed, not in-band loaded" section below
+> documents the abandoned alternative and the reasoning that was
+> ultimately weighed against deployment convenience.
+
 Type: Erlang library (OTP application), not a Rust crate
-Location in repo: `companion/erly_companion/` (sibling of
-`crates/`)
 Peer-OTP: 26.0+ (matches erly's peer-OTP floor per
 `docs/stewardship/peer-otp-range.md`)
-Distribution: source distribution from this repository; the
-operator builds and deploys onto the peer's code path
 
 ## What this library is
 
@@ -20,26 +27,24 @@ the BEAM -- principally the cleanup-on-disconnect mechanism
 behind `erly-anchor` and key-iteration helpers for
 `erly-cluster`'s ETS surface.
 
-The library exists because erly's stewardship explicitly rules
-out loading code on a peer in-band: `code:load_binary/3` is a
-trust decision the operator has not authorised, it carries
-version-skew risk against the supported OTP range, and it makes
-hot-code-reload semantics on the peer the Rust side's problem
-instead of the operator's. The alternative is to require the
-operator to deploy a known artifact -- this library -- as part
-of the peer's release. Trust then lives at the BEAM's code path,
-which is where the operator already manages code provenance.
+*Design note (superseded):* the pre-ship design required the
+operator to deploy `erly_companion` explicitly onto the peer's
+code path. The shipped design (`erly-companion-beams`) instead
+bundles pre-compiled `.beam` blobs and delivers them at runtime
+via `code:load_binary/3` over RPC. The rationale section at the
+bottom of this doc records why in-band loading was originally
+ruled out and the trade-offs that ultimately resolved in its
+favour.
 
-The library is operator-deployed: the operator builds the
-`erly_companion` application from this repository (via rebar3
-or as a rebar3 / mix.exs dep) and includes the resulting `.beam`
-files on the peer's code path alongside the rest of the
-application code. The Rust side detects presence and version
+The Erlang source lives at
+`crates/erly-companion-beams/companion/erly_companion.erl`;
+the compiled `.beam` artifacts are bundled into
+`erly-companion-beams` as `include_bytes!` constants. The Rust
+side loads the companion onto the peer at runtime via
+`code:load_binary/3` over RPC, then detects presence and version
 through a single probe RPC and surfaces a typed
 `CompanionError::NotInstalled` or `CompanionError::VersionMismatch`
-when the deployment is missing or stale. There is no in-band
-code load, no auto-deploy, and no fallback to "guess what the
-peer can do."
+when the deployment is missing or stale.
 
 ## Public API
 
@@ -469,7 +474,7 @@ Permanent, principled scope cuts.
   for processes spawned via `proc_lib`-style helpers without
   a supervisor parent depends on the broader HCR-safety
   primitives that downstream HCR safety analyzers (e.g.
-  rizer-hcr-safety in rizer-tools) will provide. v0.1's
+  a future HCR-safety analysis layer) will provide. v0.1's
   `update_anchor/2` is sufficient for swapping actions on a
   running anchor without restart; a full hot-reload story
   for the companion's own code lands when that HCR-safety
@@ -505,7 +510,7 @@ Permanent, principled scope cuts.
   (purge old, load new, suspend / resume processes that
   use the module). *Engineering reason:* the right
   surface depends on the HCR safety analyzer API
-  (rizer-hcr-safety in rizer-tools), which is itself
+  (a future HCR-safety analysis layer), which is itself
   anticipated. Hand-rolling a `code:load_binary/3`
   helper today would prejudice that design. The companion
   is the natural deployment surface for these helpers
@@ -635,18 +640,21 @@ trust model.
 Four load-bearing decisions, surfaced because the alternatives
 are tempting:
 
-- **Operator-deployed, not in-band loaded.** The natural
-  temptation is to ship a small Erlang module from the Rust
-  side via `code:load_binary/3` so the operator does not have
-  to deploy the companion separately. We deliberately do not.
-  Loading code on a remote node is its own trust decision (the
-  operator who has not authorised that code is now running it),
-  it carries version-skew risk against the supported OTP range,
-  and it makes hot-code-reload semantics on the peer the Rust
-  side's problem instead of the operator's. Requiring the
-  operator to deploy `erly_companion` keeps the trust boundary
-  at the BEAM's code path, where the operator already manages
-  code provenance.
+- **Operator-deployed model (abandoned alternative).** The
+  original design required the operator to deploy `erly_companion`
+  explicitly onto the peer's code path, ruling out in-band
+  `code:load_binary/3` delivery on the grounds that: loading code
+  on a remote node is its own trust decision (the operator who has
+  not authorised that code is now running it); it carries
+  version-skew risk against the supported OTP range; and it makes
+  hot-code-reload semantics on the peer the Rust side's problem
+  instead of the operator's. The shipped design (`erly-companion-
+  beams`) concluded that deployment convenience and the "no BEAM
+  build toolchain required on the peer" consumer profile outweigh
+  these concerns for the declared trust model -- the companion is
+  delivered only to peers the tool already has an authenticated
+  dist connection to, so trust is already established at the
+  cookie layer.
 - **Simple receive loop, not `gen_server`.** The anchor's
   surface is four message clauses and a defensive after-clause;
   the loop is trivially auditable in its current form. A
