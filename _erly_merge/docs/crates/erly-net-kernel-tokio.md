@@ -52,7 +52,7 @@ Reference: `lib/kernel/src/net_kernel.erl`.
   same reason as the blocking sibling: the layer rule prevents this crate
   (layer 5) from depending on the node crate (layer 7).
 - **Differential oracle** -- not applicable; this is a view crate over
-  `erly-net-kernel` per ADR 0010.
+  `erly-net-kernel` per ADR 0016.
 - **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
 - **TLS transport** -- out of domain; pass a TLS adapter via `with_adapter`
   or compose at the pool tier.
