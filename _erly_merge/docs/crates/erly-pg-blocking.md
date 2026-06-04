@@ -186,24 +186,29 @@ thousands of pg queries per second).
 
 ## Test strategy
 
-- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
-  `tests/reply_unwrapping.rs`): drive each blocking method through
-  `erly_otp_harness::mock::MockAdapter` with canned replies;
-  assert lifecycle invariants and reply-shape envelopes. Pure
-  decoder edge-cases live next to the codec in
+- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`
+  (6 tests), `tests/reply_unwrapping.rs` (12 tests)): drive each
+  blocking method through `erly_otp_harness::mock::MockAdapter`
+  with canned replies; assert lifecycle invariants and reply-shape
+  envelopes. Pure decoder edge-cases live next to the codec in
   `erly-pg::tests::decoding`; this crate covers the
   blocking-client surface.
-- **Real-OTP integration test** (`tests/realotp.rs`):
-  runs the three BIFs end-to-end against an
-  ephemeral `erl` node from `erly-otp-harness::OtpFixture`.
-  The default `pg` scope is started by the kernel app
-  (`start_pg` setting in `OtpNodeSpec`'s default args). The
-  test joins a transient process into a known group via
-  `erpc:call(Node, pg, join, [...])`, queries
-  `which_groups` / `get_members` / `get_local_members`, and
-  asserts the expected shape. Per ADR 0016, no separate
-  oracle file; the codec sibling's pure-function tests pin
-  the wire shape.
+- **Real-OTP integration test** (`tests/realotp.rs`, 1 test,
+  self-skips via `OtpFixture::start` when `epmd`/`erl` are
+  absent): runs the three BIFs end-to-end against an ephemeral
+  `erl` node from `erly-otp-harness::OtpFixture`. The default
+  `pg` scope is started by the kernel app (`start_pg` setting in
+  `OtpNodeSpec`'s default args). The test joins a transient
+  process into a known group via `erpc:call(Node, pg, join, [...])`,
+  queries `which_groups` / `get_members` / `get_local_members`,
+  and asserts the expected shape. Per ADR 0016, no separate oracle
+  file; the codec sibling's pure-function tests pin the wire shape.
+- **Inline error tests** (`src/error.rs`, 8 tests): per-variant
+  `Display` and `From` impl coverage for `PgClientError`,
+  including `from_pg_error_lifts_bad_rpc`,
+  `from_pg_error_flattens_unexpected_reply`,
+  `from_pg_error_flattens_decode_member`, and
+  `connect_error_displays_source_message`.
 
 ## Runtime stance
 

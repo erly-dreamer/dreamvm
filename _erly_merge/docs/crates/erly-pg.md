@@ -296,11 +296,11 @@ panics. No DoS hardening, no adversarial-input expectations.
 
 ## Test strategy
 
-- **Unit tests of decoders** (`tests/decoding.rs`): construct
-  reply `Term` values directly and call `parse_*_reply`
+- **Unit tests of decoders** (`tests/decoding.rs`, 23 tests):
+  construct reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
   Sans-io; no `Adapter`, no `PgClient`.
-- **Unit tests of encoders** (`tests/encoding.rs`): call
+- **Unit tests of encoders** (`tests/encoding.rs`, 15 tests): call
   `encode_*_call` and assert the `(module, function, args)`
   shape directly. Sans-io.
 - **Blocking-driven invariants** (in `erly-pg-blocking::
@@ -316,17 +316,20 @@ panics. No DoS hardening, no adversarial-input expectations.
   pid into a known group, queries it, and leaves. The
   `-blocking` crate inherits oracle discipline per ADR 0016
   (adapter-crate carve-out).
-- **Differential oracle** (`tests/oracle.rs`): 9 scenarios against
-  OTP-captured wire bytes. Covers `which_groups` populated / empty /
+- **Differential oracle** (`tests/oracle.rs`, 1 test): 9 scenarios
+  against OTP-captured wire bytes. Covers `which_groups` populated / empty /
   unknown-scope (BadRpc), `get_members` multi-member / single-member /
   absent-group / unknown-scope (empty), `get_local_members` populated /
   absent. Runs by default; regenerate with
   `cargo xtask gen-pg-oracle`. Per ADR 0008 + ADR 0017.
-- **Round-trip property tests** (`tests/proptest_round_trip.rs`):
-  proptest generators for arbitrary group-term lists
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`,
+  3 tests): proptest generators for arbitrary group-term lists
   (`which_groups`) and arbitrary `Vec<Pid>` values
   (`get_members`, `get_local_members`); assert that
   `build_term(x) |> parse_*_reply` recovers `x` unchanged.
+- **Inline error and term-description tests** (`src/error.rs`,
+  10 tests): per-`PgError` variant display and
+  `TermDescription`-family display tests.
 
 ## Runtime stance
 
