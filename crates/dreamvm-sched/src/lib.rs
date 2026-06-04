@@ -106,7 +106,9 @@ use dreamvm_interp::{Dispatcher, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_port::{PortMessage, PortTable};
 use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
-use dreamvm_resources::{DistEvent, async_bif, socket_delivery};
+use dreamvm_resources::{
+    DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, socket_delivery,
+};
 use dreamvm_term::{AtomIndex, Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -390,6 +392,24 @@ pub struct Scheduler {
     /// `init:get_argument(progname) -> {ok, [["foo"]]}` when the operator
     /// passed `-progname foo`.
     init_args: dreamvm_interp::InitArgs,
+    /// Dist-to-scheduler event inbox -- producer half (task #5 chunk 3).
+    ///
+    /// The dist coordinator clones this sender and pushes [`DistEvent`]s
+    /// onto it without touching the `ProcessTable`. The scheduler drains
+    /// the receiver at slot entry in [`Self::run_one`] via
+    /// [`Self::drain_dist_inbox`]. This is the same pattern as
+    /// [`dreamvm_resources::socket_delivery`] and
+    /// [`dreamvm_resources::async_bif`].
+    ///
+    /// The sender is exposed via [`Self::dist_inbox_sender`]; callers
+    /// (the daemon, future per-connection routing) clone it to fan out
+    /// events from multiple dist threads to the single scheduler consumer.
+    dist_inbox_tx: DistInboxSender,
+    /// Dist-to-scheduler event inbox -- consumer half (task #5 chunk 3).
+    ///
+    /// Drained at slot entry by [`Self::drain_dist_inbox`], before
+    /// `pool.dequeue`. Never blocks (uses `std::mem::take` under the lock).
+    dist_inbox_rx: DistInboxReceiver,
 }
 
 impl Scheduler {
@@ -511,6 +531,8 @@ impl Scheduler {
         // time).
         application_controller.ensure_ac_tab(&mut ets_registry, &atom_table);
 
+        let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
+
         Self {
             pool: Pool::new(),
             table,
@@ -529,6 +551,8 @@ impl Scheduler {
             code_server: CodeServer::new(),
             code_path: CodePath::new(),
             init_args: dreamvm_interp::InitArgs::new(),
+            dist_inbox_tx,
+            dist_inbox_rx,
         }
     }
 
@@ -932,6 +956,15 @@ impl Scheduler {
         // so a freshly-resumed process is on the run queue before the Drained
         // check. This is the resume half of the BIF trapping convention.
         self.resume_completed_traps();
+
+        // Drain the persistent DistInbox and apply every queued event to the
+        // ProcessTable (task #5 chunk 3). Non-blocking: the inbox uses
+        // Arc<Mutex<Vec>> and drain() returns immediately with an empty Vec if
+        // nothing is queued. Runs before pool.dequeue so events pushed by the
+        // dist coordinator in the previous cycle are visible to processes woken
+        // in this slot. This matches the BEAM slot-boundary semantics: messages
+        // queued externally are not visible until the next slot boundary.
+        self.drain_dist_inbox();
 
         // Loop past any ghost pids: a pid is "ghost" when it is in the run
         // queue but its task is already gone (the exit cleanup path removed
@@ -1749,8 +1782,40 @@ impl Scheduler {
     }
 
     // -----------------------------------------------------------------------
-    // apply_dist_events -- drain a DistEvent batch into ProcessTable (task #5)
+    // drain_dist_inbox / apply_dist_events -- dist inbox drain (task #5 chunk 3)
     // -----------------------------------------------------------------------
+
+    /// Drain the persistent [`DistInbox`] and apply every queued event.
+    ///
+    /// Called at slot entry from [`Self::run_one`], after
+    /// `resume_completed_traps` and before `pool.dequeue`. The drain is
+    /// non-blocking: `DistInboxReceiver::drain` acquires the lock for a
+    /// single `std::mem::take` and returns an empty `Vec` if nothing is
+    /// queued.
+    ///
+    /// # Chunk 3 wiring note
+    ///
+    /// Chunk 3 wires the inbox drain at slot entry. The dist coordinator
+    /// still calls `apply_events_to_table` directly (via the legacy
+    /// `&mut ProcessTable` path) in the same tick; the inbox may be empty
+    /// at first if nothing pushes onto the shared sender yet. Chunk 4
+    /// removes the `&mut ProcessTable` path and routes all events through
+    /// the inbox exclusively.
+    ///
+    /// # Scheduler never blocks
+    ///
+    /// The inbox uses `Arc<Mutex<Vec>>` -- the lock is only contested
+    /// during the single-call `Vec::push` on the dist side. The scheduler
+    /// holds the lock for one `std::mem::take`, so contention is
+    /// negligible.
+    fn drain_dist_inbox(&mut self) {
+        // chunk 3 wires the inbox drain at slot entry; scheduler never blocks
+        // on the inbox -- drain() is a single lock + std::mem::take.
+        let events = self.dist_inbox_rx.drain();
+        if !events.is_empty() {
+            self.apply_dist_events(events);
+        }
+    }
 
     /// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
     ///
@@ -1760,10 +1825,11 @@ impl Scheduler {
     /// calls this method at slot entry (chunk 3+) to perform all `ProcessTable`
     /// mutations.
     ///
-    /// At chunk 2 this method is also called directly by the node coordinator's
-    /// `poll_all` compatibility path via `process_table_mut()`. It will move
-    /// into `run_one` in chunk 3 when `&mut ProcessTable` is removed from
-    /// `DreamNode::poll_all`.
+    /// At chunk 2 this method was also called directly by the node coordinator's
+    /// `poll_all` compatibility path via `process_table_mut()`. In chunk 3 the
+    /// primary call site moves to [`Self::drain_dist_inbox`] (slot entry).
+    /// The `&mut ProcessTable` compat path in `DreamNode::poll_all` remains
+    /// as bridge state until chunk 4 removes it.
     ///
     /// # Q1 -- noproc MONITOR_P_EXIT reply
     ///
@@ -2480,6 +2546,20 @@ impl Scheduler {
     /// Mutable borrow of the `ProcessTable`.
     pub fn process_table_mut(&mut self) -> &mut ProcessTable {
         &mut self.table
+    }
+
+    /// Clone the dist-inbox sender half (task #5 chunk 3).
+    ///
+    /// The dist coordinator (daemon, future per-connection routing tasks)
+    /// calls this once after construction and holds the clone for the
+    /// lifetime of the connection. Each `push` on the returned sender
+    /// enqueues a [`DistEvent`] for the scheduler to drain at the next
+    /// [`Self::run_one`] slot entry via [`Self::drain_dist_inbox`].
+    ///
+    /// Multiple clones may push concurrently; the backing `Arc<Mutex<Vec>>`
+    /// keeps the inbox consistent.
+    pub fn dist_inbox_sender(&self) -> DistInboxSender {
+        self.dist_inbox_tx.clone()
     }
 
     /// Borrow the `AtomTable`.
@@ -4362,6 +4442,61 @@ mod tests {
             proc.monitors_in.get(&monitor_ref),
             Some(&remote),
             "pre-existing monitors_in entry must survive untouched"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // drain_dist_inbox tests (task #5 chunk 3)
+    // -----------------------------------------------------------------------
+
+    /// A `DistEvent::Send` pushed onto the scheduler's inbox sender arrives in
+    /// the target's mailbox after one `run_one` call.
+    ///
+    /// This is the focused integration test for the chunk-3 wiring: the
+    /// scheduler exposes a `dist_inbox_sender()`, the caller pushes a
+    /// `DistEvent::Send`, and `run_one` drains the inbox at slot entry and
+    /// delivers the message -- without the caller ever touching
+    /// `process_table_mut()`.
+    ///
+    /// The process has no runnable task (it was spawned directly into the
+    /// `ProcessTable`, not via `Scheduler::spawn`), so `run_one` returns
+    /// `Drained` after the drain step.  That is intentional: the test asserts
+    /// only that the drain ran, not that the process was scheduled.
+    #[test]
+    fn dist_inbox_drain_delivers_send_via_run_one() {
+        use dreamvm_term::{Pid as DreamPid, Repr};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // Spawn a process directly in the ProcessTable and park it Waiting.
+        let pid = spawn_waiting_pid(&mut sched);
+        let dream_pid = DreamPid::new(pid.clone());
+
+        // Obtain the inbox sender WITHOUT touching process_table_mut().
+        let tx = sched.dist_inbox_sender();
+
+        // Push a Send event -- this is what the dist coordinator will do in
+        // chunk 4 once route_events is fully migrated.
+        tx.push(DistEvent::Send {
+            to: dream_pid,
+            msg: dreamvm_term::Term(Repr::Int(99)),
+        });
+
+        // One run_one call: drain_dist_inbox fires at slot entry, delivers the
+        // message, then pool.dequeue finds no runnable tasks -> Drained.
+        let result = sched.run_one();
+        assert!(
+            matches!(result, RunResult::Drained),
+            "no runnable task -> Drained; got {result:?}"
+        );
+
+        // The message must be in the target's mailbox now.
+        let proc = sched.process_table().get(&pid).unwrap();
+        assert_eq!(
+            proc.mailbox.len(),
+            1,
+            "DistEvent::Send drained at run_one slot entry must land in mailbox"
         );
     }
 }
