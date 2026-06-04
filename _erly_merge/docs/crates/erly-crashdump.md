@@ -64,6 +64,18 @@ input.
 pub fn probe(bytes: &[u8]) -> bool;
 
 pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError>;
+
+/// Building blocks for the cross-process heap resolver (Open Q5).
+/// Parse a single inline term from crashdump heap text.
+/// Returns the parsed `TermValue` and the remaining unparsed input,
+/// or `None` if the input does not begin with a recognisable term.
+/// Reference: `erl_process_dump.c` encoding rules.
+pub fn parse_inline_term(input: &str) -> Option<(TermValue, &str)>;
+
+/// Parse a single heap entry (`addr: term`) from crashdump heap text.
+/// Returns `(address, HeapEntry)` on success or `None` on parse failure.
+/// Used by the heap-resolver sibling crate (Open Q5) to walk process heaps.
+pub fn parse_heap_entry(input: &str) -> Option<(u64, HeapEntry)>;
 ```
 
 Crash dumps are UTF-8 text. Bytes that are not valid UTF-8
@@ -398,6 +410,27 @@ impl<'a> SectionIndex<'a> {
     pub fn iter_sections(&self, tag: &str) -> impl Iterator<Item = &SectionRef<'a>>;
 }
 
+/// Per-section bloom filter used by `CrashDump::sections_containing_atom`.
+///
+/// Built during `from_bytes` by scanning term-section bodies for
+/// `A<hex_len>:<name>` atom tokens. `sections_containing_atom` consults
+/// the filters to skip sections that definitely do not contain the named
+/// atom; false positives are possible, false negatives are not.
+///
+/// Exported so the cross-process heap resolver (Open Q5) and similar
+/// analysis tools can drive atom-search without re-running `from_bytes`.
+pub struct AtomHints { /* ... */ }
+
+impl AtomHints {
+    /// Create an empty (all-zero) hints set.
+    pub fn new() -> Self;
+
+    /// Scan `body` for `A<hex_len>:<name>` tokens and record each
+    /// atom name's hash into the filter for `body_offset`. Sections
+    /// with no atoms are not stored (false-positive bias at lookup).
+    pub fn scan_section(&mut self, body_offset: usize, body: &[u8]);
+}
+
 pub enum ProcessState {
     Running,
     Runnable,
@@ -409,11 +442,49 @@ pub enum ProcessState {
     Other(String),
 }
 
-pub enum PortState {
+/// `PortState` is a struct carrying a bitfield of `PortFlag` values.
+pub struct PortState {
+    /// The set of flags active on the port.
+    pub flags: Vec<PortFlag>,
+}
+
+/// Individual flag bits extracted from the emulator's port-state bitmask.
+/// Reference: `erts/emulator/beam/erl_port.h` port-state flag constants.
+pub enum PortFlag {
     Connected,
+    Exiting,
+    Distribution,
+    BinaryIo,
+    SoftEof,
     Closing,
-    /// Verbatim string for shapes the parser does not classify.
-    Other(String),
+    SendClosed,
+    LinebufIo,
+    Free,
+    Initializing,
+    PortSpecificLock,
+    Invalid,
+    Halt,
+}
+
+/// One frame from the `=proc_stack` / stack section of a process.
+pub struct StackFrame {
+    /// Frame address, verbatim (e.g. `"0x00007fa9f8181f08"`).
+    pub address: String,
+    /// Raw return-info annotation before the parenthesised MFA.
+    /// `None` when the line lacks this prefix.
+    pub return_info: Option<String>,
+    /// `module:function/arity [+ offset]` extracted from the
+    /// parenthesised portion, when present and not a sentinel.
+    pub mfa: Option<String>,
+}
+
+/// Discriminates dirty CPU schedulers from dirty I/O schedulers.
+/// Used as a field in `DirtySchedulerInfo` and `DirtyRunQueue`.
+pub enum DirtySchedulerType {
+    /// Dirty CPU scheduler (long-running CPU-bound work).
+    DirtyCpu,
+    /// Dirty IO scheduler (long-running IO-bound work).
+    DirtyIo,
 }
 
 pub struct MfaArgs<'a> {
