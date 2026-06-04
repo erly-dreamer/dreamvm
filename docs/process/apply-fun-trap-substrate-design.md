@@ -2,8 +2,11 @@
 
 Closes task #54. Read-only design report (2026-06-04). Owner:
 post-v0.5 substrate sweep. Depends on the BifReturn shape proposed
-in `trap-state-on-process-design.md` (task #4); chunk 1 of that
-plan must land first.
+in `trap-state-on-process-design.md` (task #4); **chunks 1, 2, AND
+3 of that plan must land first** (audit revision 2026-06-04:
+chunk 3 introduces the `InterpError::Trapped { future }` carry +
+the 6 BifReturn match-arms that this design's chunk 3 dispatcher
+extends).
 
 ## 1. Why
 
@@ -226,46 +229,18 @@ pub enum ApplyFunContinuation {
 pre-snapshotted in the correct order). It's kept for diagnostic
 trace and for differentiating the resume site.
 
-### 3c. BifReturn::ApplyFunTrap
+### 3c. BifReturn::ApplyFunCall
 
-Extending the proposed `BifReturn` (per `trap-state-on-process-
-design.md` chunk 1):
-
-```rust
-// crates/dreamvm-bif-traits/src/lib.rs
-pub enum BifReturn {
-    Term(Term),
-    /// I/O trap (per task #4): BIF cannot complete synchronously,
-    /// hand the async future to the dispatcher.
-    Trap(Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>>),
-    /// HO BIF closure parked (or yielded): the closure's `dispatch_loop`
-    /// returned a Wait*/Yielded/Trapped signal. The BIF body has saved
-    /// its iteration state in `cont`. The scheduler:
-    ///   1. Parks the process per `wait_signal`'s normal semantics
-    ///      (receive park, yield re-enqueue, or trap-future poll).
-    ///   2. On wake, re-invokes the HO BIF with `cont`.
-    ApplyFunTrap {
-        cont: ApplyFunContinuation,
-        /// Why the inner loop returned -- determines the park action.
-        wait_signal: WaitSignal,
-    },
-}
-
-pub enum WaitSignal {
-    /// Closure called `receive` -- park, wake on message at `resume_ip`.
-    Receive { resume_ip: usize },
-    /// Closure called `receive` with finite timeout.
-    ReceiveTimeout { resume_ip: usize, timeout_ip: usize, timeout_ms: u64 },
-    /// Closure hit a reduction-boundary yield -- requeue, no park.
-    Yielded { resume_ip: usize },
-    /// Closure called a trapping I/O BIF -- park, drive the future.
-    AsyncTrap { resume_ip: usize, future: TrapFuture },
-}
-```
-
-`resume_ip` here is the closure's resume point, not the outer HO
-BIF's. The outer BIF resumes by re-invoking with `cont` once the
-closure-side wake fires.
+Audit revision (2026-06-04): an earlier draft of this section
+defined a richer `BifReturn::ApplyFunTrap { cont, wait_signal }`
+variant with a parallel `WaitSignal` enum. Per the audit, the
+`wait_signal` was premature elaboration -- section 3e's flatter
+design observed that the BIF doesn't need to know *why* the closure
+parked at return time; the scheduler observes that at the normal
+`Err(InterpError::*)` arms. Collapsed into 3e: only
+`ApplyFunCall { cont }` ships in chunk 1; the wait-signal classification
+is a `PendingApplyFun` field populated at park time, not a variant
+of `BifReturn`.
 
 ### 3d. Process-side storage
 
@@ -283,11 +258,25 @@ pub struct Process {
 
 pub struct PendingApplyFun {
     pub continuation: ApplyFunContinuation,
-    /// The closure-side parked process state. When this wakes
-    /// (message arrives, timeout fires, trap resolves, or yield
-    /// budget refills), the scheduler re-invokes the HO BIF with
-    /// `continuation`.
-    pub wait_signal: WaitSignal,
+    /// The closure-side parked process state. `None` when the
+    /// continuation was just installed (closure hasn't yet had a
+    /// chance to park); `Some` once the scheduler observes the park
+    /// reason at the `Err(InterpError::*)` arm. When the closure
+    /// wakes (message arrives, timeout fires, trap resolves, or
+    /// yield budget refills), the scheduler re-invokes the HO BIF
+    /// with `continuation`.
+    pub wait_signal: Option<WaitSignal>,
+}
+
+pub enum WaitSignal {
+    /// Closure called `receive` -- park, wake on message at `resume_ip`.
+    Receive { resume_ip: usize },
+    /// Closure called `receive` with finite timeout.
+    ReceiveTimeout { resume_ip: usize, timeout_ip: usize, timeout_ms: u64 },
+    /// Closure hit a reduction-boundary yield -- requeue, no park.
+    Yielded { resume_ip: usize },
+    /// Closure called a trapping I/O BIF -- park, drive the future.
+    AsyncTrap { resume_ip: usize, future: TrapFuture },
 }
 ```
 
@@ -358,7 +347,8 @@ match bif_table.dispatch(bif_ref, &expanded_args) {
         // re-invokes the HO BIF with the saved cont.
         self.process.pending_apply_fun = Some(PendingApplyFun {
             continuation: cont,
-            wait_signal: WaitSignal::None, // not parked yet
+            wait_signal: None, // not parked yet; populated by the scheduler at the
+                               // closure's next `Err(InterpError::*)` observation
         });
         return Some(Ok(DispatchStep::Continue));
     }
@@ -481,10 +471,20 @@ no-one writes to it yet.
 - Remove the `apply_fun_interp_fault` promotion arms (lines
   3308-3320 and 3546-3568).
 
-**DoD**: A constructed test (a `.beam` fixture whose HO closure
-calls `gen_server:call` then returns; the BIF must observe the
-closure return, not raise `apply_fun_interp_fault`) passes. The
-existing `maps_fold_throw_probe.rs` fixture continues to pass.
+**DoD**: A unit-level constructed test using a synthetic stub HO-BIF
+that returns `BifReturn::ApplyFunCall { cont: <test-cont> }`,
+exercising:
+  1. Dispatcher installs `pending_apply_fun`.
+  2. Closure runs through normal dispatch_loop.
+  3. On `APPLY_FUN_RETURN_SENTINEL`, dispatcher observes
+     `pending_apply_fun.is_some()`, calls the resume hook with the
+     stub continuation, and the test stub asserts `cont`'s identity
+     is preserved end-to-end.
+
+This DoD avoids leaning on chunks 4+ (which port real HO BIFs);
+chunk 3 must compile + pass tests standalone before chunk 4 begins.
+Audit-revised 2026-06-04 (the previous DoD's gen_server:call test
+required maps:update_with from chunk 4).
 
 ### Chunk 4: port `maps:update_with/{3,4}` to the new shape
 
@@ -660,6 +660,12 @@ remain "free" from the outer caller's perspective, which is
 *wrong* but matches v0.4 behaviour. Take (a). Differential testing
 against OTP should confirm.
 
+**Audit (2026-06-04)** added a chunk-3 DoD bullet to capture a
+reductions-per-fold baseline before/after via existing benchmark or
+new criterion micro-bench. Without that, the "more OTP-faithful"
+claim ships unmeasured against tests that depend on the old
+yield timing.
+
 **Q4: How does the existing six-trap-site pattern in dispatch.rs
 generalise?**
 The six existing `take_pending_trap()` sites (`crates/dreamvm-
@@ -692,6 +698,16 @@ field is *closer* to the running code (the closure's I/O); the
 apply_fun field is *outer* (the HO BIF's iteration). Document this
 ordering in `process.rs` next to the field defs.
 
+**Audit (2026-06-04)**: the invariant ("trap closer to running
+code than apply_fun") must ship as a `debug_assert!` in
+`Scheduler::resume_completed_traps` / the wake path, not just a
+doc comment. A future refactor that swaps install order would
+silently break the semantics; an assertion fails loudly. Specifically:
+when `pending_trap.is_some()` AND `pending_apply_fun.is_some()`, the
+scheduler MUST poll the trap before consulting the apply_fun cont;
+the trap arm should `debug_assert!(self.is_trap_closer_to_running())`
+or similar.
+
 ## 9. Effort estimate
 
 | Chunk | Scope | Effort |
@@ -704,5 +720,9 @@ ordering in `process.rs` next to the field defs.
 | 6 | telemetry intercept removal + acceptance | Multi-test sweep |
 | 7 | depth-cap retirement | Small commit (optional) |
 
-Total: 4-6 focused sessions, gated on `#4 chunks 1-4` landing
-first (BifReturn must exist before this stacks on it).
+Total: 4-6 focused sessions, gated on **#4 chunks 1-3 landing first**
+(audit-revised 2026-06-04: chunk 3 introduces the
+`InterpError::Trapped { future }` carry + the 6 BifReturn match-arms
+that this design's chunk 3 dispatcher extends). The previous "1-4"
+phrasing was wrong; chunk 4 (scheduler poll) is parallel to this
+chunk 3, not a prerequisite.
