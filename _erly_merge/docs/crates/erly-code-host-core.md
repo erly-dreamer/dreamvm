@@ -38,8 +38,9 @@ The `erly-code-host` family ships as **three** crates, not the usual two:
   integration tests.
 - **`erly-code-host-tokio`** -- the same bridge for `erly-node-tokio`'s
   `NodeSubstrateGuard` drive loop, plus tokio-runtime integration tests.
-  Decodes `'$gen_call'` from raw `MailboxEvent::Message` (the tokio node has
-  no structured `GenCall` variant, unlike the blocking node).
+  Uses the same `From<MailboxEvent>` lift as the blocking bridge; the tokio
+  node pre-decodes `'$gen_call'` into `MailboxEvent::GenCall` variants
+  symmetrically with `erly-node-blocking`.
 
 The split mirrors `erly-file-host-core` (the first `-host-core` in the fleet).
 ADR 0031 provides for `erly-<capability>-host-core` "if the seam is
@@ -48,9 +49,9 @@ load-bearing"; for code-host it is, for the same two reasons:
 1. **No runtime-divergent dispatch.** The host logic (table lookup, term
    encoding, reply routing) is identical across runtimes. Duplicating it in
    two concrete-node crates is pure copy-paste against the simplicity
-   discipline. The only per-runtime difference is how `'$gen_call'` arrives
-   (structured `MailboxEvent::GenCall` in blocking; raw `MailboxEvent::Message`
-   in tokio) -- and that is handled in the thin bridge, not in the core.
+   discipline. Both bridges use the same `From<MailboxEvent>` lift to
+   `SubstrateEvent`; the dispatch logic in the core is identical on either
+   path.
 2. **DREAM consumes `-core` directly.** The named near-term consumer is a
    BYO cooperative scheduler that implements `NodeSubstrate` on its own VM
    process table (ADR 0034). It must consume the host machinery *without*
@@ -68,7 +69,7 @@ load-bearing"; for code-host it is, for the same two reasons:
     (e.g. the name is already taken).
   - `CodeHost::pid() -> &Pid` -- the `code_server` pid.
   - `CodeHost::mailbox() -> &mut M` -- mailbox accessor for the drive loop.
-  - `CodeHost::handle_event<S: NodeSubstrate<Mailbox = M>>(&mut S, SubstrateEvent) -> Result<Option<CodeHostEvent>, CodeHostError<S::Error>>`
+  - `CodeHost::handle_event<S: NodeSubstrate<Mailbox = M>>(&mut self, substrate: &mut S, event: SubstrateEvent) -> Result<Option<CodeHostEvent>, CodeHostError<S::Error>>`
     -- single-event dispatch. Handles `Message({code_call, ...})` and
     `GenCall { envelope }`; all other event types are silently ignored.
     Unrecognised requests produce no reply.

@@ -15,7 +15,7 @@ design notes.
 (6).
 
 **Dependencies:** `erly-code-host-core` (the host machinery), `erly-node-tokio`
-(concrete `Node`, `AsyncMailbox`, `NodeSubstrateGuard`, `decode_gen_call`),
+(concrete `Node`, `AsyncMailbox`, `NodeSubstrateGuard`),
 `erly-node-substrate` (`SubstrateEvent`).
 
 ## What this crate is
@@ -25,10 +25,11 @@ design notes.
 - A concrete **`CodeHost` type alias** over
   `erly_code_host_core::CodeHost<erly_node_tokio::AsyncMailbox>`, hiding the
   mailbox type parameter from consumers.
-- An async **`handle_mailbox_event`** free function that inspects each
-  `MailboxEvent::Message` term, decodes it as a `'$gen_call'` envelope via
-  `decode_gen_call` if possible, acquires the `NodeSubstrateGuard`, and
-  dispatches to `CodeHost::handle_event`.
+- An async **`handle_mailbox_event`** free function that lifts an inbound
+  `MailboxEvent` to a `SubstrateEvent` via the `From<MailboxEvent>` impl
+  (the tokio node pre-decodes `'$gen_call'` into `MailboxEvent::GenCall`
+  variants, mirroring `erly-node-blocking`), acquires the
+  `NodeSubstrateGuard`, and dispatches to `CodeHost::handle_event`.
 - Re-exports of `CodeHostError`, `CodeHostEvent`, and `ModuleEntry` from
   `erly-code-host-core`.
 
@@ -38,21 +39,15 @@ Tokio async. Wraps `erly-node-tokio`'s async drive loop via
 `NodeSubstrateGuard`. `handle_mailbox_event` is `async fn`; the consumer
 awaits it from a tokio task.
 
-## Asymmetry vs the blocking bridge
+## Symmetry with the blocking bridge
 
-`erly-node-blocking` pre-decodes inbound `'$gen_call'` wire messages into
-structured `MailboxEvent::GenCall` variants before they reach the mailbox.
-**`erly-node-tokio` does NOT**: its `MailboxEvent` has no `GenCall` variant;
-inbound `'$gen_call'` messages arrive as raw `MailboxEvent::Message` terms.
-
-The bridge therefore inspects each `Message` term with `decode_gen_call`:
-
-- `'$gen_call'` shape -> forwarded to the core as
-  `SubstrateEvent::GenCall { envelope }`, handled by `reply_gen_call`.
-- Anything else -> forwarded as `SubstrateEvent::Message` (the `code_call`
-  path), handled or ignored by the core normally.
-
-Non-`Message` events (exit signals, monitor-down) are silently ignored.
+Both `erly-code-host-blocking` and this crate use the same `From<MailboxEvent>
+for SubstrateEvent` lift. `erly-node-tokio` pre-decodes inbound `'$gen_call'`
+wire messages into structured `MailboxEvent::GenCall` variants, mirroring
+`erly-node-blocking`. `handle_mailbox_event` in each bridge lifts the
+`MailboxEvent` through the `From` impl and dispatches the resulting
+`SubstrateEvent` to `CodeHost::handle_event`; no manual `decode_gen_call`
+inspection is needed on either side.
 
 ## Out of scope
 
@@ -64,8 +59,8 @@ Bridge-specific items: none.
 v0.1 ships:
 
 - **`CodeHost` type alias** over `CodeHost<erly_node_tokio::AsyncMailbox>`.
-- **`handle_mailbox_event`** async fn: decodes `'$gen_call'` from raw
-  `Message` terms via `decode_gen_call`, acquires `NodeSubstrateGuard`,
+- **`handle_mailbox_event`** async fn: lifts `MailboxEvent` to
+  `SubstrateEvent` via `From<MailboxEvent>`, acquires `NodeSubstrateGuard`,
   dispatches to the core.
 - **Re-exports** of `CodeHostError`, `CodeHostEvent`, `ModuleEntry`.
 - **11 async integration tests** (`#[tokio::test]`) in `tests/queries.rs`
@@ -75,8 +70,8 @@ v0.1 ships:
 
 ## Performance budget
 
-Inherits `erly-code-host-core`'s budget. The `decode_gen_call` inspection
-on every `Message` event is one term-shape check; no additional allocation.
+Inherits `erly-code-host-core`'s budget. The `From<MailboxEvent>` lift
+is a match on the event variant; no additional allocation.
 
 ## Test coverage
 
