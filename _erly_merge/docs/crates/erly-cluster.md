@@ -203,7 +203,24 @@ pub fn loaded_applications(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, Rep
 pub fn supervision_tree(rpc: &mut Rpc, root: SupervisorRef) -> Result<(PendingId, DistMessage, ReplyParser<SupervisionTree>), ClusterError>;
 
 pub fn application_master(rpc: &mut Rpc, app: Atom) -> Result<(PendingId, DistMessage, ReplyParser<Option<Pid>>), ClusterError>;
+
+pub fn count_children(rpc: &mut Rpc, root: SupervisorRef) -> Result<(PendingId, DistMessage, ReplyParser<ChildCounts>), ClusterError>;
+
+pub fn application_master_child(rpc: &mut Rpc, master: Pid) -> Result<(PendingId, DistMessage, ReplyParser<Option<Pid>>), ClusterError>;
 ```
+
+`count_children` calls `supervisor:count_children/1` for the given
+supervisor ref and returns a `ChildCounts` value with `specs`, `active`,
+`supervisors`, and `workers` counters. Complements
+`supervision_tree` (which returns child pids) with the four-counter
+summary that OTP's `supervisor:count_children/1` provides.
+
+`application_master_child` calls `application_master:get_child/1` for
+an application master pid and returns the root supervisor pid, or `None`
+when the master returns `error` (application not yet started or not
+running). Pairs with `application_master` (which gives you the master
+pid for an application name) to traverse from application name all the
+way down to the root supervisor.
 
 `ApplicationEntry` is `pub use erly_app_runtime::ApplicationEntry`
 -- the sans-io codec crate owns the canonical type per
@@ -236,6 +253,16 @@ enum ChildModules {
     Dynamic,           // `dynamic` sentinel (e.g. simple_one_for_one)
 }
 ```
+
+**Shape note**: `app::ChildSpec` and `app::ChildCounts` are local to this
+crate and intentionally differ in shape from `erly-supervisor::ChildSpec`
+and `erly-supervisor::ChildCounts`. The cluster shapes mirror OTP's
+`which_children/1` and `count_children/1` reply tuples (introspection
+output); `erly-supervisor::ChildSpec` is a spec-builder for starting
+children (input). The field sets do not overlap: the cluster shape has
+no `restart_type`, `shutdown`, or `significant` fields; the supervisor
+builder shape has no `pid` or `kind` fields. The duplication is
+by-design, not an oversight.
 
 `Session::supervision_tree` issues one `which_children/1` call
 against the requested supervisor and returns the immediate
@@ -345,12 +372,35 @@ pub fn memory(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Memo
 
 pub fn statistics(rpc: &mut Rpc, key: StatisticsKey) -> Result<(PendingId, DistMessage, ReplyParser<StatisticsValue>), ClusterError>;
 
+pub fn system_flag(rpc: &mut Rpc, flag: SystemFlag) -> Result<(PendingId, DistMessage, ReplyParser<SystemFlagPrevious>), ClusterError>;
+
+pub fn nodes_filtered(rpc: &mut Rpc, filter: NodeFilter) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError>;
+
 pub fn schedulers_online(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<u32>), ClusterError>;
 
 pub fn nodes(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError>;
 
+pub fn nodes_connected(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError>;
+
 pub fn node(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Atom>), ClusterError>;
 ```
+
+`system_flag` wraps `erlang:system_flag/2`. Delegates to `erly-system-info`
+for both encoding and decoding. Returns the previous value of the flag
+wrapped in `SystemFlagPrevious`. Encode errors (out-of-range values)
+surface as `ClusterError::InvalidArgument`.
+
+`nodes_filtered` wraps `erlang:nodes(Filter)`. `NodeFilter` is
+`erly_system_info::NodeFilter` (re-exported from `erly-system-info` per
+ADR 0017), covering the four OTP filter atoms: `connected` (all connected
+nodes, including hidden), `visible` (published nodes only), `hidden`
+(hidden nodes only), `this` (the local node itself). Returns a
+`Vec<NodeName>`.
+
+`nodes_connected` is a convenience wrapper around `nodes_filtered` with
+`NodeFilter::Connected` pre-applied. Preferred over `nodes/0` for
+partition diagnostics and topology surveys because hidden initiator-side
+peers are invisible to `erlang:nodes/0`.
 
 `node` wraps `erlang:node/0`. Zero side effects on the peer; returns the
 peer's own node name atom. This is the sans-io codec counterpart to
@@ -397,6 +447,45 @@ shaped per the OTP source (some are 2-tuples, some are lists of
 per-scheduler values). `erly-cluster` exposes the full enum
 unchanged via `Session::statistics`.
 
+### `code` submodule
+
+```text
+pub fn all_loaded(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<ModuleEntry>>), ClusterError>;
+
+pub fn module_status_all(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<(Atom, ModuleStatus)>>), ClusterError>;
+
+pub use erly_code::ModuleEntry;
+pub use erly_code::ModuleSource;
+pub use erly_code::ModuleStatus;
+```
+
+Read-only code-server introspection queries. Delegates to `erly-code` for
+envelope encoding and reply decoding per ADR 0017 (same delegation pattern
+as `cluster::system` to `erly-system-info` and `cluster::app` to
+`erly-app-runtime`).
+
+`all_loaded` wraps `code:all_loaded/0`: returns a `Vec<ModuleEntry>` where
+each entry carries the module atom and its `ModuleSource` (`Preloaded` for
+preloaded modules, or `Path(String)` for file-system modules).
+
+`module_status_all` wraps `code:module_status/0`: returns
+`Vec<(Atom, ModuleStatus)>` where `ModuleStatus` is one of `Loaded`
+(object code matches what is on disk), `Modified` (disk has a newer
+version), or `Removed` (the module's beam file no longer exists).
+
+`ModuleEntry`, `ModuleSource`, and `ModuleStatus` are re-exported from
+`erly-code` so consumers of `erly-cluster` do not need to add `erly-code`
+as a direct dependency for the common introspection case.
+
+**Rationale for inline placement.** Two thin wrappers that delegate their
+wire shape to `erly-code` do not justify a separate `erly-cluster-code`
+sibling crate. Cluster-survey use cases (finding which modules are loaded,
+checking for modified or removed modules relative to disk) want these
+alongside the process- and system-level introspection verbs, not in a
+separate crate. The no-shapeless-new-crates non-goal applies: splitting
+two helpers into their own crate produces a crate with no articulable
+differentiation from the existing module that delegates them.
+
 ### `Session` ergonomics layer
 
 ```text
@@ -423,11 +512,30 @@ impl<'a, A: Adapter> Session<'a, A> {
     // net_kernel / global delegation (sans-io codec siblings;
     // ADR 0017). Each method builds the RPC via the sibling's
     // `encode_*_call` and parses the reply via its `parse_*_reply`.
+    // app submodule delegation
+    pub fn supervision_tree(&mut self, root: SupervisorRef, timeout: Duration) -> Result<SupervisionTree, SessionError<A::Error>>;
+    pub fn count_children(&mut self, root: SupervisorRef, timeout: Duration) -> Result<app::ChildCounts, SessionError<A::Error>>;
+    pub fn application_master(&mut self, app_name: Atom, timeout: Duration) -> Result<Option<Pid>, SessionError<A::Error>>;
+    pub fn application_master_child(&mut self, master: Pid, timeout: Duration) -> Result<Option<Pid>, SessionError<A::Error>>;
+
+    // system submodule delegation
+    pub fn system_flag(&mut self, flag: system::SystemFlag, timeout: Duration) -> Result<system::SystemFlagPrevious, SessionError<A::Error>>;
+    pub fn nodes_filtered(&mut self, filter: system::NodeFilter, timeout: Duration) -> Result<Vec<NodeName>, SessionError<A::Error>>;
+    pub fn nodes_connected(&mut self, timeout: Duration) -> Result<Vec<NodeName>, SessionError<A::Error>>;
+
+    // ets companion verbs
+    pub fn ets_first_keys(&mut self, table: ets::EtsTableId, max: usize, timeout: Duration) -> Result<Vec<Term>, SessionError<A::Error>>;
+
+    // net_kernel / global delegation (sans-io codec siblings; ADR 0017)
     pub fn net_kernel_state(&mut self, timeout: Duration) -> Result<erly_net_kernel::DistState, SessionError<A::Error>>;
     pub fn peer_node_name(&mut self, timeout: Duration) -> Result<erly_net_kernel::NodeName, SessionError<A::Error>>;
     pub fn net_ticktime(&mut self, timeout: Duration) -> Result<erly_net_kernel::NetTicktime, SessionError<A::Error>>;
     pub fn globally_registered_names(&mut self, timeout: Duration) -> Result<Vec<Term>, SessionError<A::Error>>;
     pub fn whereis_globally(&mut self, name: Term, timeout: Duration) -> Result<Option<Pid>, SessionError<A::Error>>;
+
+    // code submodule delegation
+    pub fn code_all_loaded(&mut self, timeout: Duration) -> Result<Vec<code::ModuleEntry>, SessionError<A::Error>>;
+    pub fn code_module_status_all(&mut self, timeout: Duration) -> Result<Vec<(Atom, code::ModuleStatus)>, SessionError<A::Error>>;
 }
 ```
 
@@ -559,12 +667,14 @@ messages do not embed entire decoded terms.
 - **Bytecode-level introspection.** `code:get_object_code/1`
   and `beam_lib`-equivalent on the remote node is a separate
   concern that uses `erly-beam-format` + a different RPC
-  shape; not this crate. `code:all_loaded/0` and
-  `code:which/1` (read-only module-table queries) are
-  trivially addable but cleanly belong with the bytecode-
-  introspection crate (a sibling `erly-cluster-code` that
-  ships when its scope doc is nailed down), not as a
-  fragment in this one.
+  shape; not this crate. The two thin wrappers that are in
+  scope (`code:all_loaded/0` and `code:module_status/0`) are
+  documented in the `code` submodule section above.
+  `code:which/1` (per-module source-path lookup) is a
+  tool-builder-facing in-domain query that would follow the
+  same delegation pattern to `erly-code`; deferred until a
+  consumer surfaces it (the current `code` submodule is
+  complete and production-ready without it).
 - **Mutation operations.** `erlang:exit/2`,
   `erlang:suspend_process/1`, `code:purge/1`,
   `application:stop/1`, `process_flag/2`, `register/2`. v0.1
