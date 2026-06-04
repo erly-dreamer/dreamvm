@@ -28,7 +28,12 @@ defmodule DreamAcceptanceWeb.PageLive do
 
   @impl true
   def mount(_params, _session, socket) do
-    user_id = "user-#{System.unique_integer([:positive])}"
+    # Cluster-unique key: include the node name so users on different nodes
+    # can never collide. `System.unique_integer([:positive])` is per-VM, so
+    # two daemons spawning their first LV at the same time both produce the
+    # SAME integer -- which would group both presences under one Presence.list
+    # key and the cross-node join would not surface as a `:present` change.
+    user_id = "user-#{node()}-#{System.unique_integer([:positive])}"
 
     if connected?(socket) do
       Phoenix.PubSub.subscribe(DreamAcceptance.PubSub, @topic)

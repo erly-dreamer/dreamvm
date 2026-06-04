@@ -921,23 +921,23 @@ fn g1b_pubsub_broadcast_crosses_nodes() {
 }
 
 /// G1b: a Phoenix.Presence join on one node surfaces in another node's
-/// `presence_diff` frame.
+/// rendered LiveView diff.
 ///
 /// Shape: mount LiveViews on n1 and n3 in sequence. Each LV's
 /// `mount/3` calls `Presence.track(self(), @topic, user_id, %{...})`
 /// when the WS connects. Presence replicates that membership over
-/// Phoenix.PubSub, so when n3's LV connects (second), n1's LV --
-/// already subscribed -- receives a `presence_diff` frame announcing
-/// n3's user-id joining.
+/// Phoenix.PubSub (which rides pg cross-node). When n3's LV connects
+/// (second), n1's LV -- already subscribed -- receives a `presence_diff`
+/// broadcast, re-renders its present-user roster, and the LV channel
+/// pushes the diff frame to n1's WS.
 ///
-/// The load-bearing assertion: n1's WS frame stream carries a
-/// `presence_diff` message whose payload contains a non-empty `joins`
-/// map -- proof the Presence CRDT replicated across the dist mesh.
+/// The load-bearing assertion: n1's WS frame stream carries a `diff`
+/// frame whose rendered payload contains the `n3@` substring from n3's
+/// user_id -- proof the Presence CRDT replicated across the dist mesh
+/// and surfaced in n1's LiveView assigns. The LV uses
+/// `user-#{node()}-#{System.unique_integer/1}` for the user_id so each
+/// node's user is distinguishable in the rendered HTML.
 #[test]
-#[ignore = "Phase 6.3 substrate: same cross-node delivery gap as \
-            g1b_pubsub_broadcast_crosses_nodes. WS mount path is green; \
-            Presence rides Phoenix.PubSub which rides pg. Unblock when \
-            the pg-mesh substrate gap is closed."]
 fn g1b_presence_diff_crosses_nodes() {
     let Some(cluster) = start_cluster_with_acceptance_app() else {
         return;
@@ -961,14 +961,15 @@ fn g1b_presence_diff_crosses_nodes() {
         let n3 = mount_lv(&cluster.daemons[2], &ca_pem, cert, key, "n3ref").await;
         let mut n3 = n3;
 
-        // Look for a presence_diff on n1's WS that contains the
-        // `joins` payload (non-empty when a user joins). The diff
-        // ships through n1's LV's `handle_info(%Phoenix.Socket.Broadcast{
-        // event: "presence_diff"}, ...)`, which re-renders -- so the
-        // observable frame is a `diff` of the assigns OR a
-        // `presence_diff` event message routed at the channel layer.
-        // Either way the text contains the literal `presence_diff`
-        // tag emitted by Phoenix.Presence.
+        // Cross-node Presence propagation surfaces on n1's WS as a LiveView
+        // `diff` frame: the PageLive's `handle_info(%Phoenix.Socket.Broadcast{
+        // event: "presence_diff"}, ...)` consumes the broadcast, re-renders
+        // the present-user roster, and the channel pushes the diff to the WS.
+        // The rendered `<li>` for n3's user contains the n3 user_id -- the LV
+        // builds `user-#{node()}-#{integer}` so the node name surfaces in the
+        // diff. We look for the `n3@` substring in a frame addressed to n1's
+        // topic -- the load-bearing proof that n3's `Presence.track` replicated
+        // through the dist mesh and rendered into n1's LiveView assigns.
         let mut saw_diff = false;
         let deadline = std::time::Instant::now() + Duration::from_secs(45);
         while std::time::Instant::now() < deadline {
@@ -977,9 +978,7 @@ fn g1b_presence_diff_crosses_nodes() {
                 Err(e) => panic!("n1 WS read frame failed: {e}"),
             };
             let text = frame.text();
-            if text.contains(&n1.topic)
-                && (text.contains("presence_diff") || text.contains("\"joins\""))
-            {
+            if text.contains(&n1.topic) && text.contains("n3@") {
                 saw_diff = true;
                 break;
             }
