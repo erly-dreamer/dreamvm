@@ -521,7 +521,7 @@ when the crate actually lands. Scope docs at
 | `erly-eprof`                  | 3    | 9     | ready (v0.1) |
 | `erly-cprof`                  | 3    | 9     | ready (v0.1) |
 | `erly-project-probe`          | 4    | 9     | ready (v0.1) |
-| `erly-cover`                  | 3    | 9     | anticipated (widened scope) |
+| `erly-cover`                  | 3    | 9     | ready (v0.1) |
 | `erly-app-src`                | --   | 9     | declined |
 | `erly-beam-disasm`            | 3    | 9     | ready (v0.1) |
 | `erly-msacc`                  | 3    | 9     | ready (v0.1) |

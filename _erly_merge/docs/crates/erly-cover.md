@@ -1,34 +1,27 @@
 # erly-cover
 
-Status: anticipated (widened scope)
+Status: ready
 Release: v0.1
 Layer: 3 (see xtask layer map; depends on `erly-etf` and
 `erly-symbols`)
+Peer-OTP: 27.0+ (the fixture corpus and oracle are generated against
+OTP 27; OTP 26 `.coverdata` files are explicitly out of domain --
+see *Out of scope*)
 
 ## What this crate is
 
-Two complementary read-only surfaces for OTP's `cover` machinery:
-
-1. A parser for the `.coverdata` files OTP's `cover` tool writes
-   via `cover:export/1,2`. `cover` instruments BEAM modules with
-   line-coverage counters; `export/1,2` walks the in-process
-   `cover_collected_remote_data_table` ETS table and serialises
-   its contents to disk. Consumers re-load via `cover:import/1`.
-2. A sans-io codec for OTP 27+ native coverage BIFs
-   (`code:set_coverage_mode/1`, `code:get_coverage/2`,
-   `code:reset_coverage/1`, `code:coverage_support/0`). A
-   planned live-client `erly-cover-blocking` (lifecycle-oriented,
-   single-crate per ADR 0017's lifecycle carve-out) would
-   compose against this codec when its native path is selected;
-   the form-patch path does not need the BIFs. The `-live`
-   sibling is not yet on the roadmap.
+A parser for the `.coverdata` files OTP's `cover` tool writes via
+`cover:export/1,2`. `cover` instruments BEAM modules with line-coverage
+counters; `export/1,2` walks the in-process
+`cover_collected_remote_data_table` ETS table and serialises its
+contents to disk. Consumers re-load via `cover:import/1`.
 
 Input is a single `.coverdata` file (path or bytes); output is a
-typed [`CoverData`] containing a sequence of file-declaration
-items and bump-counter items in their on-disk order. The crate
-exposes both a "read-the-whole-file" `open` entry point and a
-streaming `parse_iter` for callers that want to fold over large
-exports without materialising everything.
+typed [`CoverData`] containing a sequence of file-declaration items
+and bump-counter items in their on-disk order. The crate exposes both
+a "read-the-whole-file" `open` entry point and a streaming
+`parse_iter` for callers that want to fold over large exports without
+materialising everything.
 
 The on-disk shape is a **custom 1-byte-prefix framing** carrying
 compressed `term_to_binary/2` blobs, with a `{'$size', BigSize}`
@@ -40,9 +33,9 @@ and `cover.erl::get_term/1`.
 
 This is the static-format parser in the cover family; the live
 runtime control surface (`cover:start/1`, `cover:compile/1`,
-`cover:analyse/1`, `cover:reset/0`) would belong to a planned
-sibling `erly-cover-blocking` crate at layer 5 and is not part of
-this crate's scope. The intended split mirrors `erly-cprof` /
+`cover:analyse/1`, `cover:reset/0`) belongs to the sibling
+`erly-cover-blocking` crate at layer 7 and is not part of this
+crate's scope. The intended split mirrors `erly-cprof` /
 `erly-cprof-blocking`, `erly-fprof` / `erly-fprof-blocking`, etc.
 
 Forcing function: CI integrations, coverage dashboards, and
@@ -79,48 +72,6 @@ The probe emits a TOML reduction (one row per
 bump count). The erly-cover output is collapsed to the same
 shape and compared exact-equal: bump counts are deterministic
 for a fixed workload.
-
-## Currently implemented / Pending implementation
-
-The `.coverdata` parser shipped at v0.1. The native coverage
-BIF codec is a foundation-buildout widening so the live-client
-sibling has a typed wire surface to compose against.
-
-**Currently implemented:**
-
-- `open` / `parse` / `parse_iter` entry points over
-  `.coverdata` bytes; `CoverData`, `CoverItem`, `Bump`,
-  `CoverError`, `CoverItemIter` types per the *Public API*
-  section.
-- 1-byte-prefix framing with `{'$size', N}` indirection per
-  `cover.erl::write/2` and `get_term/1`.
-- Differential oracle pinning the parser output against a real
-  OTP node's `cover:import/1` for the curated fixture corpus.
-
-**Pending implementation (widened scope):**
-
-- `CoverageMode` enum matching `code:set_coverage_mode/1`
-  (`None` / `Function` / `FunctionCounters` / `Line` /
-  `LineCounters`).
-- `CoverageLevel` enum matching `code:get_coverage/2`'s level
-  argument (`Function` / `Line` / `CoverIdLine`).
-- `RpcEnvelope`-shaped encoders for the four native BIFs:
-  `encode_set_coverage_mode_call(mode)`,
-  `encode_get_coverage_call(level, module)`,
-  `encode_reset_coverage_call(module)`,
-  `encode_coverage_support_call()`.
-- Typed reply parsers: `parse_set_coverage_mode_reply` (old
-  `CoverageMode`), `parse_get_coverage_reply` (typed
-  coverage-entry list per the requested level),
-  `parse_reset_coverage_reply` (bare `ok`),
-  `parse_coverage_support_reply` (`bool`).
-- `CoverageEntry` typed reply shape covering the three level
-  return shapes (`{Function/Arity, Covered|Counter}`,
-  `{Line, Covered|Counter}`, `{CoverId, Covered|Counter}`).
-- Codec error type (`CoverCodecError`) covering
-  unexpected-shape, bad-mode-atom, and bad-level-atom decode
-  failures, carrying a `TermDescription` re-exported from
-  `erly-etf`.
 
 ## Scope
 
@@ -368,164 +319,6 @@ exercise it via hand-built byte sequences.
 produces an empty file. The parser yields an empty
 [`CoverData`] / iterator without error.
 
-### Native coverage BIF codec
-
-Encoders for the four native coverage BIFs added in OTP 27.
-Each produces a `RpcEnvelope` ready to feed to
-`erly_rpc::Rpc::call`; each has a paired reply parser that
-turns the OTP-side return value into a typed Rust shape. The
-codec is sans-io: no `Adapter`, no I/O, no connection state.
-The live-client crate `erly-cover-blocking` composes these
-encoders + parsers when its native path is selected.
-
-References:
-
-- `~/github/erlang/otp/lib/kernel/src/code.erl`:
-  - `set_coverage_mode/1` spec lines 2318-2322 (return is the
-    *previous* mode).
-  - `get_coverage/2` spec lines 2220-2232 (return is a list of
-    `{Entity, CoverageInfo}` pairs).
-  - `reset_coverage/1` spec lines 2347-2350 (returns `ok`).
-  - `coverage_support/0` spec lines 2358-2359 (returns
-    `boolean()`).
-  - `coverage_mode/0` type at line 424:
-    `'none' | 'function' | 'function_counters' | 'line' |
-    'line_counters'`.
-- `~/github/erlang/otp/erts/emulator/beam/erl_bif_coverage.c`:
-  the BIF implementations (`code_coverage_support_0` at line
-  40, `code_set_coverage_mode_1` at line 50, get / reset at
-  the surrounding callsites).
-
-```text
-// ----- coverage-mode + level -------------------------------------
-
-/// The `coverage_mode()` set by `code:set_coverage_mode/1` and
-/// returned by `code:get_coverage_mode/0,1`. Mirrors the OTP
-/// `coverage_mode()` type at `code.erl:424`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoverageMode {
-    None,
-    Function,
-    FunctionCounters,
-    Line,
-    LineCounters,
-}
-
-/// The `Level` argument to `code:get_coverage/2`. Mirrors the
-/// type union in the spec at `code.erl:2222-2223`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoverageLevel {
-    Function,
-    Line,
-    CoverIdLine,
-}
-
-// ----- envelopes -------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct RpcEnvelope {
-    pub module: Atom,                // always `code`
-    pub function: Atom,              // BIF name
-    pub args: Term,                  // proper list or Nil
-    pub label: &'static str,         // diagnostic
-}
-
-// ----- encoders --------------------------------------------------
-
-/// `code:set_coverage_mode(Mode)` -- sets the coverage mode for
-/// subsequently-loaded modules; returns the previous mode.
-pub fn encode_set_coverage_mode_call(mode: CoverageMode) -> RpcEnvelope;
-
-/// `code:get_coverage(Level, Module)` -- returns the typed
-/// coverage data for `Module` at the requested resolution.
-pub fn encode_get_coverage_call(level: CoverageLevel, module: Atom) -> RpcEnvelope;
-
-/// `code:reset_coverage(Module)` -- zeroes the counters /
-/// flags for `Module`. Returns `ok` on success; the BIF errors
-/// `badarg` if the module is not loaded with coverage enabled.
-pub fn encode_reset_coverage_call(module: Atom) -> RpcEnvelope;
-
-/// `code:coverage_support()` -- capability probe; returns
-/// `true` if the runtime supports native coverage, `false`
-/// otherwise.
-pub fn encode_coverage_support_call() -> RpcEnvelope;
-
-// ----- typed reply shapes ----------------------------------------
-
-/// One entry from `code:get_coverage/2`'s reply list. The
-/// `Entity` shape depends on the `Level` argument; the
-/// `CoverageInfo` is either a boolean (function / line / counters
-/// off) or a non-negative counter (counters on).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CoverageEntry {
-    /// `Level = function`: `{{Function, Arity}, Covered|Counter}`.
-    Function { function: Atom, arity: u32, info: CoverageInfo },
-    /// `Level = line`: `{Line, Covered|Counter}`.
-    Line { line: u32, info: CoverageInfo },
-    /// `Level = cover_id_line`: `{CoverId, Covered|Counter}`.
-    CoverIdLine { cover_id: u32, info: CoverageInfo },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoverageInfo {
-    /// Boolean shape under `function` / `line` modes.
-    Covered(bool),
-    /// Counter shape under `function_counters` / `line_counters`
-    /// modes.
-    Counter(u64),
-}
-
-// ----- reply parsers ---------------------------------------------
-
-/// Parse the reply to `code:set_coverage_mode/1`; returns the
-/// previous `CoverageMode`.
-pub fn parse_set_coverage_mode_reply(reply: &Term) -> Result<CoverageMode, CoverCodecError>;
-
-/// Parse the reply to `code:get_coverage/2`. The `level` argument
-/// tells the parser which `Entity` shape to expect.
-pub fn parse_get_coverage_reply(level: CoverageLevel, reply: &Term) -> Result<Vec<CoverageEntry>, CoverCodecError>;
-
-/// Parse the reply to `code:reset_coverage/1`; succeeds only on
-/// the bare atom `ok`.
-pub fn parse_reset_coverage_reply(reply: &Term) -> Result<(), CoverCodecError>;
-
-/// Parse the reply to `code:coverage_support/0`; returns the
-/// boolean.
-pub fn parse_coverage_support_reply(reply: &Term) -> Result<bool, CoverCodecError>;
-
-// ----- codec error type ------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-pub enum CoverCodecError {
-    #[error("unexpected shape in {context}: {got}")]
-    UnexpectedShape { context: &'static str, got: TermDescription },
-    #[error("unknown coverage_mode atom: {got}")]
-    BadMode { got: TermDescription },
-    #[error("unknown coverage_level atom: {got}")]
-    BadLevel { got: TermDescription },
-    #[error("invalid integer in {field}: {detail}")]
-    InvalidInteger { field: &'static str, detail: String },
-}
-```
-
-`TermDescription` is `pub use erly_etf::TermDescription;`
-per the canonical-type rule (see the pitfalls section in
-`CLAUDE.md`).
-
-**Wire shape details.**
-
-- `set_coverage_mode/1` takes a single atom argument; the
-  encoder emits the appropriate atom (`'none'`, `'function'`,
-  ...) for the requested `CoverageMode`.
-- `get_coverage/2` takes a level atom plus the module atom; the
-  encoder serialises both as a 2-element proper list.
-- `reset_coverage/1` takes a single module atom.
-- `coverage_support/0` is zero-argument; encoder emits
-  `Term::Nil` for the argument list.
-
-All four BIFs live in the `code` module, so every envelope has
-`module = atom("code")`.
-
 ## Out of scope
 
 ### Out of domain
@@ -533,9 +326,7 @@ All four BIFs live in the `code` module, so every envelope has
 - **`cover` runtime control.** `cover:start/0..2`,
   `cover:stop/0..2`, `cover:compile/1..n`, `cover:analyse/1..3`,
   `cover:flush/1`, `cover:reset/0..2`. This crate is read-only;
-  control would belong to a planned sibling `erly-cover-blocking`
-  crate at layer 5 (phase 9.5 candidate, not yet on the
-  roadmap).
+  control belongs to the sibling `erly-cover-blocking` at layer 7.
 - **Coverage analysis & reporting.** Computing per-line / per-
   function / per-module hit-vs-miss percentages, generating
   HTML reports, ranking least-covered functions, and similar
@@ -567,40 +358,67 @@ All four BIFs live in the `code` module, so every envelope has
   (sum-by-`(module, function, arity, clause, line)`) are
   trivial enough that consumers can do it inline; the
   [`CoverData::from_items`] constructor is the primitive a
-  consumer composes the result into. Lifting it into this
-  crate earns its place when a consumer surfaces with a
-  non-trivial merge variant (e.g. weighted, time-windowed, or
-  per-PR-attributed). *Engineering reason:* not earned at
-  v0.1 -- waiting for a consumer's merge shape to pull from
-  would be premature.
+  consumer composes the result into. *Engineering reason:*
+  a merge helper earns its place when a consumer surfaces a
+  non-trivial merge variant (weighted, time-windowed, or
+  per-PR-attributed); the obvious shape is too simple to
+  justify the abstraction ahead of that signal.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern. *Engineering reason:* parse cost is dominated by
   ETF decode of small compressed blobs, sibling profiler
   crates (`erly-cprof`, `erly-fprof`) defensibly establish
-  the workload-described budget; measured budget belongs in
-  this crate when a consumer surfaces with a latency
-  regression.
+  the workload-described budget; a measured budget belongs in
+  this crate when a consumer surfaces a latency regression.
 - **Round-trip writer.** Writing a `CoverData` value back out
-  as a `.coverdata` file. *Engineering reason:* no consumer
-  needs this at v0.1; the typical workflow is read + analyse,
-  not read + transform + write. Adding when a consumer (e.g.
-  a coverage-data filtering or anonymising tool) surfaces.
+  as a `.coverdata` file. *Engineering reason:* the typical
+  workflow is read + analyse, not read + transform + write;
+  `term_to_binary([compressed])` output is non-deterministic
+  across zlib versions, so a byte-exact round-trip against OTP
+  requires re-encoding through the same runtime that wrote the
+  file. Lands when a consumer (e.g. a coverage-data filtering
+  or anonymising tool) surfaces with a write requirement.
+- **Native coverage BIF codec relocation.** The sans-io codec
+  helpers for OTP 27+'s four coverage BIFs --
+  `code:set_coverage_mode/1`, `code:get_coverage/2`,
+  `code:reset_coverage/1`, `code:coverage_support/0` -- were
+  built as part of the v0.1 `erly-cover-blocking` buildout and
+  currently reside in `crates/erly-cover-blocking/src/native.rs`
+  (`args_coverage_support`, `args_get_coverage`,
+  `args_reset_coverage`, `args_set_coverage_mode`,
+  `parse_coverage_support`, `parse_get_coverage`,
+  `parse_reset_coverage`, `parse_set_coverage_mode`,
+  `CoverageMode`, `CoverageLevel`, `CoverageEntry`,
+  `CoverageInfo`). By the ADR-0029 capability-triplet shape,
+  these codec helpers should live in this crate (the sans-io
+  tier) so that a future `erly-cover-tokio` sibling can depend
+  on the codec without depending on `erly-cover-blocking` (a
+  layer-rule violation). *Engineering reason:* relocating the
+  codec requires moving the source files, updating all
+  `erly-cover-blocking` import paths, and authoring a separate
+  differential oracle for the BIF codec replies distinct from
+  the existing `.coverdata` parser oracle. This is multi-step
+  code refactor work that is not a prerequisite for either
+  crate at v0.1 -- `erly-cover-blocking` ships with the codec
+  in-crate and `erly-cover-tokio` does not yet exist. *Trigger:*
+  the `erly-cover-tokio` buildout, which cannot import the
+  codec from `erly-cover-blocking` per the layer rule and
+  requires the codec at this tier.
 
 ## Definition of done for v0.1
 
 - `open`, `parse`, `parse_iter`, `CoverData`, `CoverItem`,
   `Bump`, `CoverError`, `CoverItemIter` implemented as
-  documented.
+  documented. Shipped.
 - Real-fixture corpus committed under
   `crates/erly-cover/tests/fixtures/`:
   - **empty.coverdata**: `cover:export/1` after
     `cover:start()` with no compiled modules; expected to be
-    a 0-byte file.
+    a 0-byte file. Shipped.
   - **single-module.coverdata**: one cover-compiled worker
     module with a deterministic workload that fires every
-    bump at known counts.
+    bump at known counts. Shipped.
   - **multi-module.coverdata**: two cover-compiled modules,
-    each with a deterministic workload.
+    each with a deterministic workload. Shipped.
 - Differential oracle (ADR 0008) at
   `crates/erly-cover/tests/fixtures/cover_oracle.toml`,
   generated by `cargo xtask gen-cover-oracle` driving
@@ -609,25 +427,23 @@ All four BIFs live in the `code` module, so every envelope has
   optional `{'$size', N}` indirection + `binary_to_term/1`)
   and emits a TOML reduction per fixture: one
   `(module, function, arity, clause, line) -> count` row.
+  Shipped.
 - Per-error-variant unit tests using hand-built byte
   sequences. Includes a synthesized `'$size'`-indirection
   fixture (cover never produces one in real workloads, but
-  the parser must accept it).
+  the parser must accept it). Shipped.
 - Property test (proptest): `parse_iter` never panics on
-  arbitrary bytes and always terminates.
+  arbitrary bytes and always terminates. Shipped.
 - Layer 3 entry in `crates/xtask/src/main.rs::layer_map`.
+  Shipped.
 - xtask subcommands `gen-cover-fixtures`, `gen-cover-oracle`
   with usage strings in the `main.rs` doc comment block.
+  Shipped.
 - All five gates green (build, test, clippy, fmt,
-  check-layers).
+  check-layers). Green.
 - Scope-doc Status set to `ready` (Release: v0.1) and the
   per-crate at-a-glance row in `02-roadmap.md` updated.
-  Roadmap prose entry (lines 818-829) corrected on two
-  points: (a) drop the "same disk_log halt-log framing as
-  `.ets` snapshots" claim, (b) drop `erly-disk-log` from
-  the `**Depends on:**` line. Cover uses its own
-  1-byte-prefix-with-`{'$size',N}`-overflow framing and
-  depends only on `erly-etf` and `erly-symbols`.
+  Done.
 
 ## Trust model
 
