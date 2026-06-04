@@ -1,9 +1,8 @@
 //! BIF bodies for `ssl:*`.
 //!
 //! Each function implements the OTP-canonical semantics for its BIF.
-//! All I/O calls use `tokio::runtime::Handle::current().block_on(...)` at
-//! v0.4 (synchronous blocking stance); see crate-level documentation for the
-//! v0.5 trap-resume upgrade path.
+//! Async I/O (accept, recv, send, socket close) routes through `trap_io`;
+//! sync-only operations (listener close, peercert) are called directly.
 //!
 //! ## Return-value conventions
 //!
@@ -19,23 +18,6 @@
 //! options list.  `rustls-pemfile` parses the PEM file; `rustls` builds the
 //! `ServerConfig` from the resulting `CertificateDer` and `PrivateKeyDer`.
 //! OTP cites: `lib/ssl/src/ssl.erl:listen/2`.
-//!
-//! ## Arc-clone bridging pattern (v0.4)
-//!
-//! `Resource<T>::with_value` gives a `&T` inside a closure boundary. Async
-//! methods on `&T` produce futures that borrow `T`, which cannot escape the
-//! closure. The fix: `TlsListenerState` and `TlsSocketState` expose a sync
-//! `clone_inner()` method that clones the inner `Arc<Mutex<...>>`. BIF callers
-//! call `clone_inner()` inside `with_value`, then drive async I/O via
-//! `block_on` on the cloned arc outside the closure.
-//!
-//! ## Blocking stance (v0.4)
-//!
-//! TLS handshake, accept, send, and recv all block the scheduler thread via
-//! `Handle::block_on`. The engineering reason is that `dreamvm-interp`'s
-//! trap-resume machinery is not wired at v0.4.  This is acceptable for single-
-//! process Phoenix acceptance loop testing; must be replaced by trap-resume
-//! before multi-process workloads land at v0.5.  See `docs/crates/dreamvm-bif-ssl.md`.
 //!
 //! ## OTP citations
 //!
@@ -63,7 +45,6 @@ use dreamvm_resources::Resource;
 use dreamvm_term::{Repr, Term};
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
 use tokio_rustls::TlsAcceptor;
 
 use crate::atoms::{
@@ -74,7 +55,7 @@ use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    TlsListenerInner, TlsListenerState, TlsSocketInner, TlsSocketState, spawn_tls_socket_reader,
+    TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState, spawn_tls_socket_reader,
     tls_listener_accept, tls_listener_close, tls_socket_close, tls_socket_peercert,
     tls_socket_recv, tls_socket_send,
 };
@@ -195,35 +176,11 @@ fn io_error_term(e: &std::io::Error) -> Term {
 
 /// Get the tokio runtime handle for the current thread.
 ///
-/// The VM enters a runtime handle on the scheduler thread at startup
-/// (`dreamvm::Vm::run`), so under normal operation this resolves. When no
-/// runtime is present, degrade gracefully to a catchable `error:no_runtime`
-/// rather than panicking and tearing down the scheduler thread: a crashing
-/// VM is worse than a typed error (resilience model).
+/// Used by `apply_active_mode` to spawn the reader task. Degrades gracefully
+/// to a catchable `error:no_runtime` rather than panicking.
 fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| Exception::error(Term::atom(atom_no_runtime())))
-}
-
-/// Drive an async future to completion from a synchronous BIF body, escaping
-/// the runtime context when this thread is already inside a `block_on`.
-///
-/// Mirror of `dreamvm-bif-inet::tcp::run_blocking_io`. Plain
-/// `handle.block_on(fut)` panics with "Cannot start a runtime from within a
-/// runtime" when called from a thread already driving a `block_on` (e.g. the
-/// daemon's `runtime.block_on(run_node(...))` -- the boot path then calls
-/// into BEAM bytecode, BEAM calls `ssl:close/1`, the BIF re-enters `block_on`
-/// on the same thread). On a multi-thread runtime `task::block_in_place` lets
-/// us nest safely; on a current-thread runtime (unit tests) plain `block_on`
-/// is the only option and only fails on the nested-on-current-thread case
-/// (which doesn't arise in our test set).
-fn run_blocking_io<F: std::future::Future>(handle: &tokio::runtime::Handle, fut: F) -> F::Output {
-    match handle.runtime_flavor() {
-        tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(fut))
-        }
-        _ => handle.block_on(fut),
-    }
 }
 
 /// Extract `iodata()` (`iolist() | binary()`) as a flat `Vec<u8>`.
@@ -720,7 +677,7 @@ pub(crate) fn bif_transport_accept_1_inner(listener_term: Term) -> Result<Term, 
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let inner_arc: Arc<Mutex<_>> = listener_res
+    let (cell, acceptor) = listener_res
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
@@ -732,7 +689,7 @@ pub(crate) fn bif_transport_accept_1_inner(listener_term: Term) -> Result<Term, 
     // would otherwise wedge the scheduler). The driver task registers the new
     // TLS socket + builds the result on completion. Shares the inet trap helper.
     trap_io(async move {
-        match tls_listener_accept(&inner_arc).await {
+        match tls_listener_accept(&cell, &acceptor).await {
             Ok((tls_stream, peer_addr)) => {
                 // Extract the peer certificate DER bytes from the handshake state.
                 let peer_cert_der = tls_stream
@@ -832,7 +789,7 @@ pub(crate) fn bif_accept_2_inner(
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let inner_arc: Arc<Mutex<_>> = listener_res
+    let (cell, acceptor) = listener_res
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
@@ -842,10 +799,10 @@ pub(crate) fn bif_accept_2_inner(
     // K1: trap (timeout applied inside the driver future).
     trap_io(async move {
         let result = match timeout_ms {
-            None => tls_listener_accept(&inner_arc).await,
+            None => tls_listener_accept(&cell, &acceptor).await,
             Some(ms) => {
                 let duration = std::time::Duration::from_millis(ms);
-                match tokio::time::timeout(duration, tls_listener_accept(&inner_arc)).await {
+                match tokio::time::timeout(duration, tls_listener_accept(&cell, &acceptor)).await {
                     Ok(r) => r,
                     Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
                 }
@@ -1022,11 +979,16 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
     };
 
     let key = rref.as_ptr() as usize;
-    let handle = tokio_handle()?;
 
-    // Try as a TLS socket first, then as a TLS listener. close/1 does not wait
-    // on a peer, so it stays a synchronous `block_on` (only accept/recv/send
-    // trap).
+    // Try as a TLS socket first, then as a TLS listener.
+    //
+    // Socket close: genuinely async -- `WriteHalf::shutdown().await` sends
+    // the TLS close_notify alert. Remove the table entry synchronously (so the
+    // socket is unreachable immediately), then route the actual close via
+    // `trap_io` so the close_notify drains without blocking the scheduler.
+    //
+    // Listener close: sync (just takes the TcpListener out of the cell; the fd
+    // closes when the last Arc drops).
     let socket_handles = tls_socket_table()
         .lock()
         .expect("tls socket table poisoned")
@@ -1036,16 +998,20 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
                 .ok()
         });
 
-    if let Some((arc, delivery_id)) = socket_handles {
+    if let Some((inner, delivery_id)) = socket_handles {
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
-        run_blocking_io(&handle, tls_socket_close(&arc));
         tls_socket_table()
             .lock()
             .expect("tls socket table poisoned")
             .remove(&key);
-        return Ok(Term::atom(atom_ok()));
+        // K1: trap so close_notify goes on the wire without blocking the
+        // scheduler thread. OTP: `ssl:close/1` -> `ssl_gen_statem:close/2`.
+        return trap_io(async move {
+            tls_socket_close(&inner).await;
+            Term::atom(atom_ok())
+        });
     }
 
     let listener_info = tls_listener_table()
@@ -1053,11 +1019,14 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
         .expect("tls listener table poisoned")
         .get(&key)
         .and_then(|res| {
-            res.with_value(|ls| (ls.clone_inner(), ls.owner(), ls.local_addr()))
-                .ok()
+            res.with_value(|ls| {
+                let (cell, _acceptor) = ls.clone_inner();
+                (cell, ls.owner(), ls.local_addr())
+            })
+            .ok()
         });
 
-    if let Some((arc, owner, local_addr)) = listener_info {
+    if let Some((cell, owner, local_addr)) = listener_info {
         // DREAMVM_TRACE_LISTENER_CLOSE: see matching comment in
         // `dreamvm-bif-inet::tcp::bif_close_1_inner`. Same semantics;
         // `owner` is the TLS listener's recorded owner pid.
@@ -1067,7 +1036,8 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
                 local_addr.port()
             );
         }
-        run_blocking_io(&handle, tls_listener_close(&arc));
+        // Sync: takes the Option<Arc<TcpListener>> out of the cell.
+        tls_listener_close(&cell);
         tls_listener_table()
             .lock()
             .expect("tls listener table poisoned")
@@ -1122,8 +1092,10 @@ pub fn close_owned_sockets_for_owner(
     let mut closed = 0usize;
 
     // Sockets: snapshot (key, inner-handle, delivery_id) for owner matches under
-    // the lock, then close + remove outside it (do not hold the table lock
-    // across `block_on`).
+    // the lock, then deregister + remove the table entry synchronously, and
+    // spawn a fire-and-forget close task for the async close_notify. The
+    // process is already dead; there is no caller to resume, so fire-and-forget
+    // is the correct shape (no trap_io -- that needs a live process slot).
     let socket_victims: Vec<(usize, TlsSocketInner, Option<u64>)> = tls_socket_table()
         .lock()
         .expect("tls socket table poisoned")
@@ -1145,16 +1117,20 @@ pub fn close_owned_sockets_for_owner(
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
-        run_blocking_io(handle, tls_socket_close(&inner));
         tls_socket_table()
             .lock()
             .expect("tls socket table poisoned")
             .remove(&key);
+        // Fire-and-forget: the process is dead; we just need the close_notify
+        // to eventually go on the wire. The `inner` Arc keeps the halves alive
+        // until the spawned task finishes.
+        handle.spawn(async move { tls_socket_close(&inner).await });
         closed += 1;
     }
 
     // Listeners: same shape, no delivery registration to clear.
-    let listener_victims: Vec<(usize, Arc<Mutex<TlsListenerInner>>, std::net::SocketAddr)> =
+    // tls_listener_close is synchronous (no async I/O).
+    let listener_victims: Vec<(usize, TlsListenerCell, std::net::SocketAddr)> =
         tls_listener_table()
             .lock()
             .expect("tls listener table poisoned")
@@ -1162,7 +1138,8 @@ pub fn close_owned_sockets_for_owner(
             .filter_map(|(key, res)| {
                 res.with_value(|ls| {
                     if ls.owner().as_ref() == Some(owner) {
-                        Some((*key, ls.clone_inner(), ls.local_addr()))
+                        let (cell, _acceptor) = ls.clone_inner();
+                        Some((*key, cell, ls.local_addr()))
                     } else {
                         None
                     }
@@ -1173,14 +1150,14 @@ pub fn close_owned_sockets_for_owner(
             .collect();
 
     let trace_listener_close = std::env::var_os("DREAMVM_TRACE_LISTENER_CLOSE").is_some();
-    for (key, inner, local_addr) in listener_victims {
+    for (key, cell, local_addr) in listener_victims {
         if trace_listener_close {
             eprintln!(
                 "dreamvm-trap-listener-close pid={owner:?} port={} kind=tls",
                 local_addr.port()
             );
         }
-        run_blocking_io(handle, tls_listener_close(&inner));
+        tls_listener_close(&cell);
         tls_listener_table()
             .lock()
             .expect("tls listener table poisoned")
@@ -1212,12 +1189,11 @@ pub(crate) fn bif_peercert_1_inner(socket_term: Term) -> Result<Term, Exception>
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
-    let inner_arc = socket_res
-        .with_value(|ss| ss.clone_inner())
+    // peer_cert_der is behind a std::sync::Mutex (written once at handshake
+    // time, never mutated) -- sync lock + clone, no block_on.
+    let cert_opt = socket_res
+        .with_value(|ss| tls_socket_peercert(&ss.clone_inner()))
         .map_err(|_| badarg())?;
-
-    let handle = tokio_handle()?;
-    let cert_opt = run_blocking_io(&handle, tls_socket_peercert(&inner_arc));
 
     match cert_opt {
         Some(der) => Ok(ok_tuple(Term(Repr::Binary(der)))),

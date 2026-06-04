@@ -29,13 +29,32 @@
 //! `dreamvm_resources::Resource<T>` and type-erased to `ResourceRef` before
 //! being returned to the Erlang term universe.
 //!
-//! ## Arc-clone pattern
+//! ## Arc-clone pattern (chunk 2 + 3 shape)
 //!
-//! Mirrors the pattern used in `dreamvm-bif-inet::resource`: each resource type
-//! stores mutable state in a `std::sync::Arc<tokio::sync::Mutex<...>>` and
-//! exposes a sync `clone_inner` method. BIF callers clone the `Arc` from within
-//! `Resource::with_value`, then drive async I/O via `block_on` outside the
-//! closure boundary.
+//! Mirrors the pattern used in `dreamvm-bif-inet::resource` after the
+//! block_on elimination (chunk 1):
+//!
+//! - `tls_listener_close`: sync. The `TcpListener` is stored as
+//!   `Option<Arc<TcpListener>>` behind a `std::sync::Mutex`. Close takes the
+//!   `Option` synchronously; the fd closes when the last `Arc<TcpListener>`
+//!   clone drops. `tls_listener_accept` clones the `Arc` under the brief std
+//!   lock, drops the lock, then awaits `accept()` on the clone -- no std mutex
+//!   held across any `.await`.
+//!
+//! - `tls_socket_close`: async (genuinely async -- `WriteHalf::shutdown().await`
+//!   sends the TLS close_notify alert over the network). BIF body routes via
+//!   `trap_io`; the owner-EOL sweep fires and forgets via `handle.spawn`.
+//!   Mirrors OTP's `ssl:close/1` -> `ssl_gen_statem:close/2` which also drives
+//!   async shutdown of the TLS connection.
+//!
+//! - `tls_socket_peercert`: sync. `peer_cert_der` is stored behind a
+//!   `std::sync::Mutex` (it is written once at handshake time and then only
+//!   read). The BIF body reads it synchronously inside `with_value` -- no
+//!   tokio mutex, no block_on.
+//!
+//! - `spawn_tls_socket_reader`: holds the tokio read-half mutex only once at
+//!   task start, takes the half out of the `Option`, then loops lock-free.
+//!   No mutex held across any `.await` in the loop.
 //!
 //! ## OTP citations
 //!
@@ -45,6 +64,7 @@
 //! - `ssl:send/2`:     `lib/ssl/src/ssl.erl:send/2`
 //! - `ssl:recv/2,3`:   `lib/ssl/src/ssl.erl:recv/2,3`
 //! - `ssl:close/1`:    `lib/ssl/src/ssl.erl:close/1`
+//! - `ssl:peercert/1`: `lib/ssl/src/ssl.erl:peercert/1`
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -52,7 +72,7 @@ use std::sync::Arc;
 use dreamvm_term::Pid;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as TokioMutex;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
@@ -60,11 +80,13 @@ use tokio_rustls::server::TlsStream;
 // TlsListenerState
 // ---------------------------------------------------------------------------
 
-/// Internal mutable state for a TLS listener.
-pub(crate) struct TlsListenerInner {
-    pub(crate) listener: Option<TcpListener>,
-    pub(crate) acceptor: TlsAcceptor,
-}
+/// The live-listener cell: an `Arc<TcpListener>` behind a `std::sync::Mutex`
+/// so that `tls_listener_close` can take it synchronously (no `.await`) while
+/// `tls_listener_accept` can clone the inner `Arc` under a brief lock, drop the
+/// lock, and then await `accept()` on the cloned reference.
+///
+/// Mirrors `dreamvm-bif-inet::resource::ListenerCell`.
+pub(crate) type TlsListenerCell = Arc<std::sync::Mutex<Option<Arc<TcpListener>>>>;
 
 /// Resource state for a bound-and-listening TLS socket.
 ///
@@ -72,10 +94,18 @@ pub(crate) struct TlsListenerInner {
 /// `rustls::ServerConfig` (certificate + private key).  After a TCP accept
 /// the acceptor drives the TLS handshake.
 ///
+/// The `TcpListener` is stored in a `TlsListenerCell` so that `tls_listener_close`
+/// can take it synchronously. The `TlsAcceptor` is stored directly in
+/// `TlsListenerState` (it is an `Arc<ServerConfig>` internally -- cheap to
+/// clone, never mutated).
+///
 /// OTP: `ssl:listen/2` -- `lib/ssl/src/ssl.erl:listen/2`.
 pub struct TlsListenerState {
-    /// Shared, async-lockable listener state.
-    inner: Arc<Mutex<TlsListenerInner>>,
+    /// Synchronously-lockable listener cell.
+    inner: TlsListenerCell,
+    /// The TLS acceptor (Arc<ServerConfig> internally). Immutable after
+    /// construction; stored separately so `tls_listener_close` never touches it.
+    acceptor: TlsAcceptor,
     /// Local address the listener is bound to, captured at construction.
     local_addr: SocketAddr,
     /// The owning process pid -- the process that called `ssl:listen/2`.
@@ -100,10 +130,8 @@ impl TlsListenerState {
             .local_addr()
             .expect("TcpListener::local_addr must succeed on a bound listener");
         Self {
-            inner: Arc::new(Mutex::new(TlsListenerInner {
-                listener: Some(listener),
-                acceptor,
-            })),
+            inner: Arc::new(std::sync::Mutex::new(Some(Arc::new(listener)))),
+            acceptor,
             local_addr,
             owner,
         }
@@ -119,59 +147,48 @@ impl TlsListenerState {
         self.owner.clone()
     }
 
-    /// Clone the inner `Arc` for async driving outside a `with_value` closure.
-    pub(crate) fn clone_inner(&self) -> Arc<Mutex<TlsListenerInner>> {
-        Arc::clone(&self.inner)
+    /// Clone the inner `TlsListenerCell` and the `TlsAcceptor` for driving
+    /// accept or close outside a `Resource::with_value` closure boundary.
+    pub(crate) fn clone_inner(&self) -> (TlsListenerCell, TlsAcceptor) {
+        (Arc::clone(&self.inner), self.acceptor.clone())
     }
 }
 
 /// Accept a TCP connection and complete the TLS handshake.
 ///
-/// Returns the resulting `TlsStream` on success.
+/// Clones the inner `Arc<TcpListener>` and the `TlsAcceptor` under a brief
+/// `std::sync::Mutex` lock, drops the lock, then awaits `accept()` on the
+/// cloned reference. The std mutex is never held across an `.await`.
 ///
 /// OTP: `ssl:transport_accept/1` + `ssl:handshake/1` --
 /// `lib/ssl/src/ssl.erl:transport_accept/1` and
 /// `lib/ssl/src/ssl.erl:handshake/1`.
 pub async fn tls_listener_accept(
-    inner: &Arc<Mutex<TlsListenerInner>>,
+    cell: &TlsListenerCell,
+    acceptor: &TlsAcceptor,
 ) -> Result<(TlsStream<tokio::net::TcpStream>, SocketAddr), std::io::Error> {
-    // Lock briefly to grab BOTH the acceptor handle (cheap Arc clone) AND the
-    // TCP accept future. Holding the listener lock across `l.accept().await`
-    // would block all sibling acceptors -- fine -- but releasing it before
-    // grabbing the acceptor and then re-locking creates a dependency cycle
-    // with the next acceptor in the wait queue: the next one grabs the lock
-    // first and parks on its own `l.accept().await`, leaving us unable to
-    // re-acquire to read `acceptor` (deadlock under load with N>=2 parked
-    // acceptors, which Bandit / ThousandIsland always have).
-    //
-    // The fix: clone the acceptor under the same lock acquisition as the
-    // accept future, so the TLS handshake driver is in hand BEFORE the TCP
-    // accept returns and the lock is released. The `acceptor.accept(...)`
-    // call then runs entirely outside the lock.
     let trace = std::env::var("DREAMVM_TRACE_TRAPS").is_ok();
-    let (tcp_stream, peer_addr, acceptor) = {
-        let guard = inner.lock().await;
-        let acceptor = guard.acceptor.clone();
-        match &guard.listener {
-            Some(l) => {
-                let (tcp, peer) = l.accept().await?;
-                if trace {
-                    eprintln!("dreamvm-tls-accept tcp ok peer={peer}");
-                }
-                (tcp, peer, acceptor)
-            }
-            None => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "listener is closed",
-                ));
-            }
+
+    // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
+    let listener_arc: Option<Arc<TcpListener>> =
+        cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let listener = match listener_arc {
+        Some(l) => l,
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "listener is closed",
+            ));
         }
     };
 
-    // Drive the TLS handshake outside the listener lock so concurrent accepts
-    // (now contending only for the lock itself, not for the acceptor handle)
-    // can proceed in parallel.
+    // Await the TCP accept outside the lock.
+    let (tcp_stream, peer_addr) = listener.accept().await?;
+    if trace {
+        eprintln!("dreamvm-tls-accept tcp ok peer={peer_addr}");
+    }
+
+    // Drive the TLS handshake outside the listener lock.
     let tls_result = acceptor.accept(tcp_stream).await;
     if trace {
         match &tls_result {
@@ -188,10 +205,14 @@ pub async fn tls_listener_accept(
     Ok((tls_stream, peer_addr))
 }
 
-/// Close the listener.
-pub async fn tls_listener_close(inner: &Arc<Mutex<TlsListenerInner>>) {
-    let mut guard = inner.lock().await;
-    let _ = guard.listener.take();
+/// Close the listener synchronously via a cloned `TlsListenerCell`.
+///
+/// Takes the `Arc<TcpListener>` out of the cell; when the last `Arc` clone
+/// releases, the OS listening fd is closed. This is synchronous (no `.await`).
+///
+/// OTP: `ssl:close/1` listener path -- `lib/ssl/src/ssl.erl:close/1`.
+pub fn tls_listener_close(cell: &TlsListenerCell) {
+    let _ = cell.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 // ---------------------------------------------------------------------------
@@ -207,15 +228,18 @@ type TlsWriteHalf = WriteHalf<TlsStream<tokio::net::TcpStream>>;
 ///
 /// The TLS stream is split into independent read/write halves so a parked
 /// `recv` (read half) does not block a concurrent `send` (write half). Each
-/// half is reached through its own `Arc<Mutex<...>>`; the two paths share no
-/// lock. `peer_cert_der` lives in its own `Arc<Mutex<...>>` so it remains
-/// readable without touching either I/O half.
+/// half is reached through its own `Arc<TokioMutex<...>>`; the two paths share
+/// no lock. `peer_cert_der` lives in its own `Arc<std::sync::Mutex<...>>` so
+/// it remains readable synchronously from inside a `Resource::with_value`
+/// closure, matching the `peercert` BIF's sync access pattern.
 #[derive(Clone)]
 pub(crate) struct TlsSocketInner {
-    pub(crate) read_half: Arc<Mutex<Option<TlsReadHalf>>>,
-    pub(crate) write_half: Arc<Mutex<Option<TlsWriteHalf>>>,
+    pub(crate) read_half: Arc<TokioMutex<Option<TlsReadHalf>>>,
+    pub(crate) write_half: Arc<TokioMutex<Option<TlsWriteHalf>>>,
     /// DER-encoded peer certificate, captured after handshake (if present).
-    pub(crate) peer_cert_der: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Uses `std::sync::Mutex` (not tokio's) so `tls_socket_peercert` can read
+    /// it synchronously without block_on or trap_io.
+    pub(crate) peer_cert_der: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
     /// Signals the active-mode reader to stop, so a `close/1` issued while the
     /// reader is parked in `read().await` does not deadlock on the read-half
     /// lock. See the matching field on `dreamvm_bif_inet`'s `SocketInner`.
@@ -223,9 +247,6 @@ pub(crate) struct TlsSocketInner {
 }
 
 /// Resource state for a connected TLS socket.
-///
-/// The inner `TlsStream` is wrapped in an `Arc<Mutex<...>>` for the same
-/// reason as `TlsListenerState`.
 ///
 /// OTP: `ssl:send/2`, `ssl:recv/2,3`, `ssl:close/1` --
 /// `lib/ssl/src/ssl.erl`.
@@ -287,9 +308,9 @@ impl TlsSocketState {
         let (read_half, write_half) = tokio::io::split(stream);
         Self {
             inner: TlsSocketInner {
-                read_half: Arc::new(Mutex::new(Some(read_half))),
-                write_half: Arc::new(Mutex::new(Some(write_half))),
-                peer_cert_der: Arc::new(Mutex::new(peer_cert_der)),
+                read_half: Arc::new(TokioMutex::new(Some(read_half))),
+                write_half: Arc::new(TokioMutex::new(Some(write_half))),
+                peer_cert_der: Arc::new(std::sync::Mutex::new(peer_cert_der)),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
             },
             peer_addr,
@@ -346,8 +367,17 @@ impl TlsSocketState {
 }
 
 /// Spawn a tokio reader task pumping the TLS socket's read half into the
-/// active-mode delivery channel. Mirrors `dreamvm_bif_inet::spawn_socket_reader`
-/// but over the split `TlsStream` read half.
+/// active-mode delivery channel.
+///
+/// ## No mutex held across `.await`
+///
+/// The read half lives behind `Arc<TokioMutex<Option<TlsReadHalf>>>`. At task
+/// start the task acquires the tokio lock *once*, takes the read half out of
+/// the `Option`, and then releases the lock. From that point on the task owns
+/// the half directly and loops with `tokio::select!` over
+/// `shutdown.notified()` vs `read_half.read()` -- no mutex is held across any
+/// `.await` in the loop. Mirrors `dreamvm-bif-inet::spawn_socket_reader`'s
+/// option (b).
 ///
 /// OTP analogue: the ssl connection process's active-mode delivery of
 /// `{ssl, S, Data}` / `{ssl_closed, S}` (`lib/ssl/src/ssl_gen_statem.erl`).
@@ -361,18 +391,24 @@ pub fn spawn_tls_socket_reader(
 
     let shutdown = Arc::clone(&inner.shutdown);
     handle.spawn(async move {
+        // Take the read half out of the Option under a single lock acquisition.
+        // After this the mutex is released and the loop runs lock-free.
+        let mut read_half: TlsReadHalf = {
+            let mut guard = inner.read_half.lock().await;
+            match guard.take() {
+                Some(rh) => rh,
+                None => return, // read half already taken (socket closed before reader started)
+            }
+        };
+
         let mut buf = vec![0u8; 4096];
         loop {
-            let read_result = {
-                let mut rh = inner.read_half.lock().await;
-                let Some(s) = rh.as_mut() else {
-                    break;
-                };
-                tokio::select! {
-                    biased;
-                    _ = shutdown.notified() => break,
-                    r = s.read(&mut buf) => r,
-                }
+            // Race one read against the shutdown notify. Neither branch holds
+            // a mutex: the read half is owned directly by this task.
+            let read_result = tokio::select! {
+                biased;
+                _ = shutdown.notified() => break,
+                r = read_half.read(&mut buf) => r,
             };
             match read_result {
                 Ok(0) => {
@@ -397,6 +433,7 @@ pub fn spawn_tls_socket_reader(
                 }
             }
         }
+        // `read_half` drops here; this closes the read side.
     });
 }
 
@@ -479,10 +516,15 @@ pub async fn tls_socket_recv(
 
 /// Close a TLS socket via a cloned `TlsSocketInner` arc.
 ///
-/// Sends a TLS close_notify alert before dropping the stream, matching OTP
-/// `ssl:close/1` semantics.
+/// Genuinely async: `WriteHalf::shutdown().await` sends the TLS close_notify
+/// alert over the network before dropping the stream halves.
 ///
-/// OTP: `ssl:close/1` -- `lib/ssl/src/ssl.erl:close/1`.
+/// This is called via `trap_io` from the BIF body and via `handle.spawn`
+/// (fire-and-forget) from the owner-EOL sweep, so it is never driven with
+/// `block_on` from a synchronous context.
+///
+/// OTP: `ssl:close/1` -> `ssl_gen_statem:close/2` --
+/// `lib/ssl/src/ssl.erl:close/1`.
 pub async fn tls_socket_close(inner: &TlsSocketInner) {
     use tokio::io::AsyncWriteExt;
     // Signal the active-mode reader to stop before contending for the read-half
@@ -500,9 +542,17 @@ pub async fn tls_socket_close(inner: &TlsSocketInner) {
     let _ = inner.read_half.lock().await.take();
 }
 
-/// Retrieve the DER-encoded peer certificate, if one was presented.
+/// Retrieve the DER-encoded peer certificate synchronously.
+///
+/// `peer_cert_der` is stored behind a `std::sync::Mutex` (written once at
+/// handshake time, never mutated again), so this is a sync lock + clone with no
+/// `.await` or `block_on`.
 ///
 /// OTP: `ssl:peercert/1` -- `lib/ssl/src/ssl.erl:peercert/1`.
-pub async fn tls_socket_peercert(inner: &TlsSocketInner) -> Option<Vec<u8>> {
-    inner.peer_cert_der.lock().await.clone()
+pub fn tls_socket_peercert(inner: &TlsSocketInner) -> Option<Vec<u8>> {
+    inner
+        .peer_cert_der
+        .lock()
+        .expect("peercert mutex poisoned")
+        .clone()
 }
