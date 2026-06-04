@@ -335,18 +335,28 @@ impl PeerConnection {
                     // happens in the signal drain via route_message.
                     match msg.as_ref() {
                         DistMessage::Link { from, to } => {
-                            self.dist_links.insert(to.clone(), from.clone());
+                            // Strip EPMD creation on `to` so the table key
+                            // matches the local pid (creation=0) when the
+                            // local process later exits and `notify_local_
+                            // exit` looks up by that local pid. See
+                            // `router::strip_creation`.
+                            self.dist_links
+                                .insert(crate::router::strip_creation(to.clone()), from.clone());
                         }
                         DistMessage::UnlinkId { from, to, .. } => {
-                            self.dist_links.remove(to, from);
+                            let key = crate::router::strip_creation(to.clone());
+                            self.dist_links.remove(&key, from);
                         }
                         DistMessage::MonitorP {
                             from,
                             to: MonitorTarget::Pid(target),
                             ref_,
                         } => {
-                            self.dist_monitors
-                                .insert(ref_.clone(), target.clone(), from.clone());
+                            self.dist_monitors.insert(
+                                ref_.clone(),
+                                crate::router::strip_creation(target.clone()),
+                                from.clone(),
+                            );
                         }
                         DistMessage::DemonitorP { ref_, .. } => {
                             self.dist_monitors.remove(ref_);

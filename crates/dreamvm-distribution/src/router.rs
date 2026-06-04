@@ -67,7 +67,7 @@ use crate::term_conv::etf_to_dream;
 /// creation in the process-slot key; external creation is only checked for
 /// remote pids. `erts_proc_lookup` (dist.c fast path) follows the same
 /// route: `is_internal_pid` + slot lookup, no creation comparison.
-fn strip_creation(pid: ErlPid) -> ErlPid {
+pub(crate) fn strip_creation(pid: ErlPid) -> ErlPid {
     ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0)
 }
 
