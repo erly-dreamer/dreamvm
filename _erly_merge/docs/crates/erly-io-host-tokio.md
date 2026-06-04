@@ -150,13 +150,14 @@ tokio task.
 
 ## Test strategy
 
-- **Unit tests** (`tests/io_host.rs`): request shapes, deep iolists, latin1,
-  shutdown/re-registration via a real `erly-node-tokio` `Node`.
-- **Real-OTP differential** (`tests/realotp.rs`): real OTP peer issues
-  `io_request` via `io:format/2` with the Rust io host as group-leader (gleader-
-  RPC mechanism, stable across the full supported OTP range). The sink text
-  is asserted. ADR-0036 "owns" posture -- see `erly-io-host-core.md` Test
-  strategy for the full rationale.
+- **Unit tests** (`tests/io_host.rs`, 20 tests): request shapes, deep
+  iolists, latin1, shutdown/re-registration via a real
+  `erly-node-tokio` `Node`.
+- **Real-OTP differential** (`tests/realotp.rs`, 1 test): real OTP peer
+  issues `io_request` via `io:format/2` with the Rust io host as
+  group-leader (gleader-RPC mechanism, stable across the full supported
+  OTP range). The sink text is asserted. ADR-0036 "owns" posture -- see
+  `erly-io-host-core.md` Test strategy for the full rationale.
 - A companion `erly_erldist_blocking::DistConnection` drives the RPC
   control path; the tokio `Node` drives the io_request receipt and io_reply
   routing. The two-thread `#[tokio::test]` runtime ensures the blocking
