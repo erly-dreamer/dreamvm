@@ -296,6 +296,18 @@ Detailed during pickup. Headline guarantees:
   is the final state. Consumers wanting the original source-
   written attribute use erly-exdoc.
 
+## Test strategy
+
+- **Unit tests** (`tests/unit.rs`, 36 tests): per-shape decode
+  and per-`DbgiError`-variant negative paths.
+- **Real-fixture tests** (`tests/fixture_beam.rs`, 11 tests):
+  per-fixture `.beam` parsing assertions against committed
+  Elixir-compiled fixtures under `tests/fixtures/`.
+- **Differential oracle** (`tests/elixir_dbgi_oracle.rs`, 1
+  test): ADR 0008 oracle against `tests/fixtures/
+  elixir_dbgi_oracle.toml`, generated via
+  `cargo xtask gen-elixir-dbgi-oracle`.
+
 ## Definition of done for v0.1
 
 - `ElixirDbgi`, `Definition`, `Clause`, `Attribute`,

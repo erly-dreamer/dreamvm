@@ -186,11 +186,15 @@ toolchain (the Dbgi chunk). Decode errors surface as typed
 
 ## Test strategy
 
-- **Unit tests:** per the DoD list, on constructed/real Term bodies.
-- **Real fixtures + cross-language differential oracle** (above) -- the
-  ADR 0008 obligation. The oracle is the strongest validation: it pins
-  that Elixir `@spec` and the equivalent Erlang `-spec` produce the same
-  typed `FunctionType`, which is the entire premise of the reuse design.
+- **Inline unit tests** (`src/adapter.rs`, 23 tests): per-kind unit
+  tests (`parse_spec_simple`, `parse_type_public`, `parse_type_private`,
+  `parse_type_opaque`, `parse_type_with_param`, bounded-fun, remote
+  type, user type, callback, macrocallback, error paths) against
+  hand-constructed `ElixirDbgi` values.
+- **Cross-language differential oracle**
+  (`tests/cross_language_oracle.rs`, 6 tests): ADR 0008 oracle asserting
+  structural equality of Elixir `@spec` and equivalent Erlang `-spec`
+  parses -- the strongest validation that the reuse premise holds.
 
 ## Runtime stance
 
