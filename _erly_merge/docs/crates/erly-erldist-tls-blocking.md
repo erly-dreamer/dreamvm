@@ -64,6 +64,19 @@ pub fn connect(
     options: &TlsConnectOptions,
 ) -> Result<TlsDistConnection, TlsDistBlockingError>;
 
+/// Connect to a peer at a known address, bypassing the EPMD lookup.
+/// Equivalent to `connect` but accepts a pre-resolved `SocketAddr`
+/// instead of a `NodeName`; useful when EPMD is unavailable or when
+/// the caller has already resolved the address through other means.
+/// Parity with `erly-erldist-tokio`'s `connect_at`.
+pub fn connect_at(
+    peer_addr: SocketAddr,
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &TlsConnectOptions,
+) -> Result<TlsDistConnection, TlsDistBlockingError>;
+
 pub struct TlsDistConnection { /* opaque */ }
 
 impl TlsDistConnection {
@@ -87,6 +100,17 @@ impl TlsDistConnection {
     pub fn peer_certificate(&self)
         -> Option<&rustls::pki_types::CertificateDer<'static>>;
     pub fn close(self) -> Result<(), TlsDistBlockingError>;
+
+    /// Install a traffic observer. Called on every send and receive
+    /// once the dist handshake completes. Replaces any prior observer.
+    /// Parity with the plaintext sibling's `set_traffic_observer`.
+    pub fn set_traffic_observer(&mut self, observer: Arc<dyn TrafficObserver>);
+    /// Remove the current traffic observer (no-op if none installed).
+    pub fn clear_traffic_observer(&mut self);
+    /// The local node name this connection was established from.
+    pub fn local_node_name(&self) -> &NodeName;
+    /// The local creation value used in this connection's handshake.
+    pub fn local_creation(&self) -> u32;
 
     /// Mirrors the plaintext sibling's lifecycle stream.
     /// `DistConnectionEvent` and `CloseReason` are re-exported from
@@ -112,10 +136,10 @@ impl Drop for TlsDistConnection { /* graceful shutdown */ }
 ```
 
 `HandshakeIdentity`, `DistMessage`, `DistEvent`, `Connection`,
-`PeerInfo`, `DFlags`, and `Adapter` are re-exported from
-`erly-erldist`. The TLS adapter adds no new dist-wire types; it
-converts bytes <-> typed values purely by delegating to the
-state machine.
+`PeerInfo`, `DFlags`, `Adapter`, and `TrafficObserver` are
+re-exported from `erly-erldist`. The TLS adapter adds no new
+dist-wire types; it converts bytes <-> typed values purely by
+delegating to the state machine.
 
 `DistConnectionEvent`, `CloseReason`, `TickConfig`,
 `TimeoutStage`, `AcceptDecision`, `ClockSource`, and the
@@ -282,6 +306,11 @@ pub struct TlsServerConfig {
     pub server_cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     pub server_private_key: rustls::pki_types::PrivateKeyDer<'static>,
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
+    /// Optional DER-encoded OCSP staple to attach to the TLS handshake.
+    /// When `Some`, passed to rustls 0.23's
+    /// `ConfigBuilder::with_single_cert_with_ocsp`. When `None`, no staple
+    /// is attached. Connector-side enforcement via `TlsConfig::require_ocsp_staple`.
+    pub ocsp_response: Option<Vec<u8>>,
 }
 
 pub trait ClientCertVerifier: Send + Sync {
@@ -400,6 +429,11 @@ pub struct TlsConfig {
     pub mode: TlsClientMode,
     pub server_name_override: Option<rustls::pki_types::ServerName<'static>>,
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
+    /// When `true`, the connector requires the peer to supply a non-empty
+    /// OCSP staple during the TLS handshake. Does not validate the staple's
+    /// content (rustls 0.23 does not ship built-in OCSP validation);
+    /// enforcement is at the "absent staple = rejected" level.
+    pub require_ocsp_staple: bool,
 }
 
 pub trait ServerCertVerifier: Send + Sync {
@@ -575,6 +609,11 @@ pub enum ConfigError {
     NoCertsInChain { path: PathBuf },
     VerifierBuild { source: rustls::server::VerifierBuilderError },
     TlsConfig { source: rustls::Error },
+    /// PEM bytes (in-memory path) contained invalid PEM data.
+    /// `label` identifies which bytes slice failed (e.g. "ca_pem").
+    InvalidPemBytes { label: &'static str, reason: String },
+    /// PEM bytes contained no certificate entries.
+    NoCertsInBytes { label: &'static str },
 }
 ```
 
@@ -586,6 +625,39 @@ different defaults build the structs by hand.
 
 `rustls-pemfile` does the parsing. The helpers do not invoke
 the network; failures are file I/O or PEM-shape problems.
+
+A second set of four helpers accepts in-memory PEM bytes (`&[u8]`)
+via `io::Cursor` rather than file paths:
+
+```text
+pub fn tls_config_server_auth_from_pem_bytes(
+    ca_pem: &[u8],
+) -> Result<TlsConfig, ConfigError>;
+
+pub fn tls_config_mutual_auth_from_pem_bytes(
+    ca_pem: &[u8],
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<TlsConfig, ConfigError>;
+
+pub fn tls_server_config_server_auth_from_pem_bytes(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<TlsServerConfig, ConfigError>;
+
+pub fn tls_server_config_mutual_auth_from_pem_bytes(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    client_cert_verifier: Arc<dyn ClientCertVerifier>,
+) -> Result<TlsServerConfig, ConfigError>;
+```
+
+Same shapes as the file-based helpers; errors use
+`ConfigError::InvalidPemBytes` and `ConfigError::NoCertsInBytes`
+(carrying a `label` string) instead of `InvalidPem` /
+`NoCertsInChain` (carrying a `PathBuf`). Useful for test fixtures,
+embedded-credential deployments, and environments where cert
+material arrives over the wire rather than from disk.
 
 The `MissingClientMaterial` and `MissingClientVerifier` error
 variants are gone: per-mode data now lives in the variant fields
