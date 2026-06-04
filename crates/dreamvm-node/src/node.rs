@@ -1600,11 +1600,26 @@ impl DreamNode {
         // origin monitors on remote pids, drain those entries and send
         // DOP_DEMONITOR_P so the remote target's `monitors_in` is cleaned up.
         // OTP: `erts_proc_exit_handle_monitor` -> `erts_dsig_send_demonitor`.
+        //
+        // RESILIENCE (audit S3): if one peer's socket fails mid-iteration,
+        // we MUST continue notifying the other peers. A short-circuit (the
+        // old `?` behaviour) on the first transport error would leak
+        // `dist_links` + `dist_monitors` entries pointing at the dead local
+        // pid on every other peer, because their `notify_local_exit` and
+        // `drain_by_watcher` never run. Collect errors per-peer and
+        // surface the first one at the end -- callers wanting per-peer
+        // detail can grow this to an aggregate later.
+        let mut first_error: Option<NodeCoordError> = None;
         for peer in self.pool.values_mut() {
             // TARGET side: remote watcher / link -> DOP_MONITOR_P_EXIT / DOP_EXIT.
-            peer.conn
+            if let Err(e) = peer
+                .conn
                 .notify_local_exit(pid, &reason_etf, local_id.as_ref())
-                .await?;
+                .await
+                && first_error.is_none()
+            {
+                first_error = Some(NodeCoordError::Transport(e));
+            }
 
             // WATCHER side: drain local-origin monitors where this pid was the
             // watcher. Each entry means the dying process was watching a remote
@@ -1622,7 +1637,8 @@ impl DreamNode {
                     None => pid.clone(),
                 };
                 use erly_erldist_tokio::{DistMessage, MonitorTarget};
-                peer.conn
+                if let Err(e) = peer
+                    .conn
                     .conn
                     .send(DistMessage::DemonitorP {
                         from: wire_watcher,
@@ -1630,10 +1646,16 @@ impl DreamNode {
                         ref_,
                     })
                     .await
-                    .map_err(NodeCoordError::Transport)?;
+                    && first_error.is_none()
+                {
+                    first_error = Some(NodeCoordError::Transport(e));
+                }
             }
         }
-        Ok(())
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     // -----------------------------------------------------------------------
