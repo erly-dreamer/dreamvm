@@ -917,7 +917,7 @@ crate (generic over `NodeSubstrate`, no runtime), with the
 `-blocking` / `-tokio` crates as thin bridges, so DREAM's
 cooperative scheduler drives the `-core` directly with no tokio and
 no channels. This is why the host-fleet `-core` retrofit
-(`file-host`, `code-host` done; `pg-host` next) is the right shape
+(`file-host`, `code-host`, `pg-host` done) is the right shape
 rather than per-runtime host forks, and why the retrofit is
 sequenced by DREAM's actual pull (`pg-host` is the host DREAM is
 bridging *today*), not by which extraction is easiest.
@@ -1365,13 +1365,13 @@ end. This is *not* a precedent for fragmenting wave-3-sized
 buildouts -- the norm there stands. The trigger for chunking is
 "the cohesive buildout exceeds either the sonnet context budget
 or the reviewer reader-cost budget." Future buildouts of similar
-size inherit the same exception; the two currently anticipated
-are `erly-cover-blocking` (Wave 5; composes `erly-cover` codec +
-`erly-rpc` + `erly-erl-rewrite` + `erly-anchor` +
-`erly-dist-pool-blocking` + `erly-cluster-fanout` + widened
-`erly-cluster` into one consumer-facing handle) and the planned
-post-Wave-5 `erly-cluster-mutate` (mutating sibling of
-`erly-cluster` across the same BIF surface).
+size inherit the same exception. Two subsequent buildouts
+followed the same pattern: `erly-cover-blocking` (Wave 5;
+composes `erly-cover` codec + `erly-rpc` + `erly-erl-rewrite` +
+`erly-anchor` + `erly-dist-pool-blocking` + `erly-cluster-fanout`
++ widened `erly-cluster` into one consumer-facing handle; Status:
+ready) and `erly-cluster-mutate` (mutating sibling of
+`erly-cluster` across the same BIF surface; Status: ready).
 
 The earlier "fragment buildouts into per-slice commits to give
 Q9 more transitions" guidance (now removed from `loop.md`) was
@@ -1458,9 +1458,12 @@ work-stealing pool requires task state to be `Send`. So
   public operations route via mpsc + oneshot reply.
 
 Neither is a syntactic port; both require redesigning the
-node's internal architecture. The choice is made during the
-host-tier-1 buildout, which stabilises the Node API on
-blocking first.
+node's internal architecture. The choice was made:
+`Arc<tokio::sync::Mutex<NodeCore>>` -- straight ownership
+translation, every borrow_mut becomes a lock acquire. The
+actor pattern was considered and declined (added coordination
+overhead without a measured contention problem). The rewrite
+shipped as `erly-node-tokio` Status: ready (v0.1).
 
 Detail in ADR 0028.
 
