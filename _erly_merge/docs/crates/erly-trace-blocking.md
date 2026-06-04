@@ -98,14 +98,21 @@ impl TraceClient {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, TraceClientError>;
+}
 
-    /// Node-bound construction lives on the host crate per ADR 0025:
-    /// see `Node::start_trace_blocking` in `erly-node-blocking`. It borrows a
-    /// real local pid from the Node's ProcessRegistry, wires this
-    /// client to the Node-owned adapter, and returns
-    /// `(TraceClient, Pid)`. The entry point cannot live on
-    /// `TraceClient` itself without violating the layer rule
-    /// (erly-node-blocking is layer 7, this crate is layer 5).
+impl<A: Adapter> TraceClient<A> {
+    /// Build a `TraceClient` from caller-supplied parts.
+    /// Test-only entry point; production code calls `connect`.
+    /// `#[doc(hidden)]`.
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
+
+    // Node-bound construction lives on the host crate per ADR 0025:
+    // see `Node::start_trace_blocking` in `erly-node-blocking`. It borrows a
+    // real local pid from the Node's ProcessRegistry, wires this
+    // client to the Node-owned adapter, and returns
+    // `(TraceClient, Pid)`. The entry point cannot live on
+    // `TraceClient` itself without violating the layer rule
+    // (erly-node-blocking is layer 7, this crate is layer 5).
 
     /// Start a trace session per the recipe. The returned
     /// `TraceSession` is an iterator of typed events.
@@ -158,6 +165,29 @@ impl<'a> Drop for TraceSession<'a> {
     fn drop(&mut self);
 }
 ```
+
+### Wire encoders (shared with `erly-trace-tokio` via `_recipe_internals`)
+
+Six free functions in `recipe.rs` are exported via the `#[doc(hidden)]`
+`pub mod _recipe_internals` module:
+
+```text
+pub fn encode_recipe_envelopes(recipe: &Recipe) -> Result<Vec<RpcEnvelope>, TraceClientError>;
+pub fn encode_tracer_call(port_fun: Term) -> RpcEnvelope;
+pub fn encode_trace_port_spec_call() -> RpcEnvelope;
+pub fn encode_trace_port_control_call(node: Atom) -> RpcEnvelope;
+pub fn encode_stop_clear_call() -> RpcEnvelope;
+pub fn encode_receive_match_spec_call() -> RpcEnvelope;
+```
+
+These are implementation-sharing utilities: `erly-trace-tokio` imports
+them via `erly_trace_blocking::_recipe_internals as recipe` so the two
+clients stay in sync without duplicating encoding logic. They are not
+part of the documented external API (`_recipe_internals` is
+`#[doc(hidden)]`) but are public by necessity of cross-crate sharing.
+External consumers that want lower-level access to RPC envelope
+construction can use them; the naming convention signals that the
+interface is internal to the capability triplet.
 
 ### Identity sources
 

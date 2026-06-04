@@ -119,6 +119,15 @@ impl<'a> Iterator for FrameStream<'a> {
 /// Pure; never panics on user input.
 pub fn parse_event(term: erly_etf::Term) -> Result<TraceEvent, TraceError>;
 
+/// Convenience: decode the raw ETF body bytes of an Op==0 frame
+/// (without the preceding Op/Size header) directly to a typed
+/// `TraceEvent`. Runs `erly_etf` decode + `parse_event` in one call.
+/// For consumers that have already framed and sliced their own body
+/// bytes -- e.g. custom framing adapters or `frames()` consumers
+/// that want to decode a specific frame without going through the
+/// full decoded `Term`.
+pub fn decode_event(body: &[u8]) -> Result<TraceEvent, TraceError>;
+
 /// Convenience: iterate frames, decode each `Frame::Term`'s
 /// payload via `erly_etf`, and feed the result through
 /// `parse_event`. Op==1 `Drop` frames surface as
