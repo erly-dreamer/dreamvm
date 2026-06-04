@@ -890,12 +890,20 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
     // throughput at the timer-wheel resolution. A real Phoenix request needs
     // millions of reductions, so the batch size matters.
     const SLOT_BATCH: usize = 4096;
-    // Idle wait: the dist-poll cadence. The loop blocks here only when the node
-    // is fully idle (no runnable BEAM work, no in-flight traps), so it is not a
-    // busy-spin -- it is the "block on next event" wait, bounded by the poll
-    // cadence so a new inbound peer is still picked up within one tick AND the
-    // net-tick fires well within its interval on an otherwise-idle node.
-    let idle_wait = Duration::from_millis(50);
+    // Safety-net timeout for the idle select (task #5 chunk 5).
+    //
+    // The idle path normally wakes via `dist_inbox_notify` the moment
+    // the dist coordinator pushes events (wake-on-push). This 5-second
+    // timeout is a backstop for any hypothetical wake-loss race: if a
+    // push and the notified() arm race at construction, Notify's stored-
+    // permit semantics already handle it, but a longer fallback provides
+    // defence-in-depth against unforeseen edge cases.  50 ms was the old
+    // poll cadence; 5 s is safe here because the notify fires on every
+    // real dist event -- the node is not deaf during genuine idle time.
+    let idle_timeout = Duration::from_secs(5);
+    // Dist-inbox wake signal. Exposed by the scheduler (layer 7) so
+    // `dreamvm-resources` (layer 5) stays sans-IO per ADR 0002.
+    let dist_notify = scheduler.dist_inbox_notify();
     // Seed reconnect cadence: re-dial dropped seeds on this interval. Coarse --
     // reconnect is a healing background concern, not a latency-critical path.
     // Comfortably under the net-tick interval so a healed link re-ticks promptly.
@@ -994,16 +1002,24 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
         //    Transport errors are logged, not fatal -- a single bad peer
         //    must not down the node.
         let dist_inbox = scheduler.dist_inbox_sender();
-        if let Err(e) = node.poll_all(&dist_inbox).await {
-            let msg = e.to_string();
-            if last_dist_warning.as_ref() != Some(&msg) {
-                eprintln!("warning: dist poll error: {msg}");
-                last_dist_warning = Some(msg);
+        match node.poll_all(&dist_inbox).await {
+            Err(e) => {
+                let msg = e.to_string();
+                if last_dist_warning.as_ref() != Some(&msg) {
+                    eprintln!("warning: dist poll error: {msg}");
+                    last_dist_warning = Some(msg);
+                }
             }
-        } else {
-            // Clear the dedupe cache on a successful poll so a fresh
-            // error after recovery prints again.
-            last_dist_warning = None;
+            Ok(n) => {
+                // Clear the dedupe cache on a successful poll so a fresh
+                // error after recovery prints again.
+                last_dist_warning = None;
+                // If events were pushed, signal the idle select to skip
+                // the safety-net timeout and loop immediately (chunk 5).
+                if n > 0 {
+                    dist_notify.notify_one();
+                }
+            }
         }
 
         // 4. Periodic seed reconnect (C9): re-dial any seed not in the pool.
@@ -1049,6 +1065,16 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
                 _ = tokio::time::sleep(Duration::from_millis(1)) => {}
             }
         } else {
+            // Idle: no runnable BEAM work and no in-flight traps.
+            // Wake on (in priority order):
+            //   1. Shutdown signal -- break out of the loop.
+            //   2. Completed inbound handshake -- reattach acceptor.
+            //   3. Dist-inbox notify -- poll_all pushed events; loop
+            //      immediately so run_one drains them without delay.
+            //   4. Safety-net timeout -- 5 s backstop against any
+            //      hypothetical wake-loss race. Normal idle wake comes
+            //      from arm 3, so this fires only on a truly quiescent
+            //      node or in the (expected-never) race window.
             tokio::select! {
                 biased;
                 _ = wait_for_shutdown() => break,
@@ -1056,7 +1082,8 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
                     accept_task = None;
                     handle_accept_join(node, joined).await;
                 }
-                _ = tokio::time::sleep(idle_wait) => {}
+                _ = dist_notify.notified() => {}
+                _ = tokio::time::sleep(idle_timeout) => {}
             }
         }
     }

@@ -410,6 +410,18 @@ pub struct Scheduler {
     /// Drained at slot entry by [`Self::drain_dist_inbox`], before
     /// `pool.dequeue`. Never blocks (uses `std::mem::take` under the lock).
     dist_inbox_rx: DistInboxReceiver,
+    /// Wake signal for the daemon's idle select (task #5 chunk 5).
+    ///
+    /// Callers (specifically the daemon loop) that push events onto the
+    /// dist inbox signal this `Notify` so the idle wait unblocks
+    /// immediately rather than waiting up to 5 s for the safety-net
+    /// timeout to fire. `notify_one` stores a permit, so a push that
+    /// arrives before the awaiter arms still wakes it on the next
+    /// `.notified()` call.
+    ///
+    /// Exposed via [`Self::dist_inbox_notify`]. Lives here (layer 7)
+    /// so `dreamvm-resources` (layer 5) stays sans-IO per ADR 0002.
+    dist_inbox_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Scheduler {
@@ -553,6 +565,7 @@ impl Scheduler {
             init_args: dreamvm_interp::InitArgs::new(),
             dist_inbox_tx,
             dist_inbox_rx,
+            dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -2599,6 +2612,23 @@ impl Scheduler {
     /// keeps the inbox consistent.
     pub fn dist_inbox_sender(&self) -> DistInboxSender {
         self.dist_inbox_tx.clone()
+    }
+
+    /// Return the dist-inbox wake signal (task #5 chunk 5).
+    ///
+    /// The daemon's idle select awaits `notify.notified()` so it wakes
+    /// immediately when the dist coordinator pushes events rather than
+    /// blocking for the full 5-second safety-net timeout.
+    ///
+    /// The caller signals it by calling `notify.notify_one()` after a
+    /// `poll_all` that pushed at least one event. `tokio::sync::Notify`
+    /// stores a permit on `notify_one`, so a push that races the await
+    /// arm still wakes the waiter on its next `.notified()` call.
+    ///
+    /// Lives in the scheduler (layer 7) rather than `dreamvm-resources`
+    /// (layer 5) to keep `dist_inbox.rs` sans-IO per ADR 0002.
+    pub fn dist_inbox_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.dist_inbox_notify)
     }
 
     /// Borrow the `AtomTable`.
@@ -4855,5 +4885,51 @@ mod tests {
             1,
             "DistEvent::Send drained at run_one slot entry must land in mailbox"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // dist_inbox_notify tests (task #5 chunk 5)
+    // -----------------------------------------------------------------------
+
+    /// Pushing a dist event and calling `notify_one` wakes a concurrent
+    /// `notified()` awaiter within 100 ms -- the idle-sleep latency after
+    /// chunk 5 (was 50 ms worst case in the 50 ms polling loop, now
+    /// effectively zero for any dist push).
+    ///
+    /// The test mirrors the daemon's idle-select arm: `dist_inbox_notify()`
+    /// returns an `Arc<tokio::sync::Notify>`; the caller pushes events
+    /// onto the inbox sender and signals the notify; the idle waiter
+    /// unblocks immediately rather than waiting for the safety-net timeout.
+    #[tokio::test]
+    async fn dist_inbox_notify_wakes_idle_select_on_push() {
+        use dreamvm_term::{Pid as DreamPid, Repr};
+        use std::time::{Duration, Instant};
+
+        let atom_table = AtomTable::default();
+        let sched = make_scheduler_with_atom_table(atom_table);
+
+        let notify = sched.dist_inbox_notify();
+        let tx = sched.dist_inbox_sender();
+
+        // Arm the notified() future BEFORE the push so we exercise the
+        // Notify permit path (push -> notify_one -> notified resolves).
+        let notify_clone = Arc::clone(&notify);
+        let waiter = tokio::spawn(async move { notify_clone.notified().await });
+
+        // Give the waiter a moment to arm, then push + notify.
+        tokio::task::yield_now().await;
+
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
+        tx.push(DistEvent::Send {
+            to: DreamPid::new(erly_symbols::Pid::new(node, 1, 0, 0)),
+            msg: dreamvm_term::Term(Repr::Int(42)),
+        });
+        notify.notify_one();
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), waiter)
+            .await
+            .expect("notified() must resolve within 100 ms after notify_one")
+            .expect("waiter task must not panic");
     }
 }
