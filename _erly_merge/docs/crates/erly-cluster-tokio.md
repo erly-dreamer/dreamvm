@@ -1,44 +1,361 @@
 # `erly-cluster-tokio`
 
-**Status**: in-progress (Wave 4 of the concurrency buildout; DoD + Performance-budget authorship pending before ready)
+Status: ready (v0.1)
+Release: v0.1
+Layer: 7 (depends on `erly-cluster`, `erly-erldist-tokio`,
+`erly-erldist`, `erly-rpc`, `erly-etf`, `erly-symbols`,
+`erly-net-kernel`, `erly-global`, plus the codec siblings
+already depended on by `erly-cluster`)
+Peer-OTP: inherits from `erly-cluster`
 
 Async tokio client for BEAM-cluster introspection. The async counterpart of
 `erly-cluster-blocking`. Drives the same `erly-cluster` codec
-(process, app, ets, system, net_kernel, global) over an `AsyncAdapter`.
+(process, app, code, ets, system, net_kernel, global) over an `AsyncAdapter`.
 
-## Scope
+## What this crate is
 
-**In scope** (matches `erly-cluster-blocking`):
-
-- `ClusterTokioClient<A>` with `connect` + `with_adapter` constructors.
-- `probe` (liveness sentinel).
-- process verbs: `process_list`, `process_info`, `registered`, `whereis`, `is_alive`.
-- app verbs: `which_applications`, `loaded_applications`, `supervision_tree`, `application_master`.
-- ets verbs: `ets_all`, `ets_info`, `ets_fixed`, `ets_fixation`.
-- system verbs: `system_info_one`, `memory`, `statistics`, `schedulers_online`, `nodes`.
-- net_kernel delegates: `net_kernel_state`, `peer_node_name`, `net_ticktime`.
-- global delegates: `globally_registered_names`, `whereis_globally`.
-
-**Out of scope (deferred)**:
-
-- `ets_first_keys` (requires async companion-probe; deferred pending async anchor
-  or companion-module query support in the tokio tier).
-- `system_info` (multi-key bulk form); deferred -- composable over `system_info_one`.
-- `nodes_connected` (`erlang:nodes(connected)`); deferred for consistency with
-  the blocking sibling's scope at time of build.
-
-## Design notes
+The tokio client half of the ADR-0029 capability triplet for the read-only
+BEAM-cluster introspection toolkit. Pairs with `erly-cluster` (the sans-io
+aggregator at layer 6) and mirrors `erly-cluster-blocking`.
 
 Unlike most `-tokio` crates, `ClusterTokioClient` does NOT wrap
 `erly-rpc-tokio::AsyncClient`. The cluster codec returns
 `(PendingId, DistMessage, ReplyParser<T>)` triples; `AsyncClient` expects
-`RpcEnvelope`. Rolling the own async drive loop (with the adapter + Rpc behind a
-`tokio::sync::Mutex`) preserves the cluster codec's per-verb reply parsers and
-mirrors the identical rationale in `erly-cluster-blocking`. Layer 7 per the
-xtask layer map.
+`RpcEnvelope`. Rolling a dedicated async drive loop (with the adapter + Rpc
+behind a `tokio::sync::Mutex`) preserves the cluster codec's per-verb reply
+parsers and mirrors the identical rationale in `erly-cluster-blocking`.
+
+## Scope
+
+### Public surface
+
+```text
+/// Default per-call timeout: 5s (matches the blocking sibling).
+pub const DEFAULT_TIMEOUT: Duration;
+
+pub struct ClusterTokioClient<A: AsyncAdapter + Send + 'static
+                               = erly_erldist_tokio::DistConnection>
+{
+    /* private: Mutex<Inner<A>>, peer_info, timeout_ns */
+}
+
+impl ClusterTokioClient<erly_erldist_tokio::DistConnection> {
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, ClusterTokioClientError>;
+
+    /// Flush write buffer + TCP half-close before drop.
+    pub async fn close_graceful(self);
+}
+
+impl<A: AsyncAdapter + Send + 'static> ClusterTokioClient<A>
+where A::Error: std::error::Error + Send + Sync + 'static
+{
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
+    pub fn peer(&self) -> &PeerInfo;
+
+    /// Drain outbound queue and drop the adapter.
+    pub async fn close(self);
+
+    /// Override the default per-call timeout. Initial default: 5s.
+    pub fn set_timeout(&mut self, timeout: Duration);
+
+    /// Zero-side-effect liveness probe (`erlang:node/0`).
+    pub async fn probe(&self) -> Result<Atom, ClusterTokioClientError>;
+
+    // process verbs
+    pub async fn process_list(&self)
+        -> Result<Vec<Pid>, ClusterTokioClientError>;
+    pub async fn process_info(&self, pid: Pid, keys: ProcessInfoKeys)
+        -> Result<Option<ProcessInfo>, ClusterTokioClientError>;
+    pub async fn registered(&self)
+        -> Result<Vec<RegisteredEntry>, ClusterTokioClientError>;
+    pub async fn whereis(&self, name: Atom)
+        -> Result<Option<WhereisTarget>, ClusterTokioClientError>;
+    pub async fn is_alive(&self, pid: Pid)
+        -> Result<bool, ClusterTokioClientError>;
+
+    // app verbs
+    pub async fn which_applications(&self)
+        -> Result<Vec<ApplicationEntry>, ClusterTokioClientError>;
+    pub async fn loaded_applications(&self)
+        -> Result<Vec<ApplicationEntry>, ClusterTokioClientError>;
+    pub async fn supervision_tree(&self, root: SupervisorRef)
+        -> Result<SupervisionTree, ClusterTokioClientError>;
+    pub async fn application_master(&self, app_name: Atom)
+        -> Result<Option<Pid>, ClusterTokioClientError>;
+    pub async fn application_master_child(&self, master: Pid)
+        -> Result<Option<Pid>, ClusterTokioClientError>;
+    pub async fn count_children(&self, root: SupervisorRef)
+        -> Result<ChildCounts, ClusterTokioClientError>;
+
+    // code verbs
+    pub async fn code_all_loaded(&self)
+        -> Result<Vec<ModuleEntry>, ClusterTokioClientError>;
+    pub async fn code_module_status_all(&self)
+        -> Result<Vec<(Atom, ModuleStatus)>, ClusterTokioClientError>;
+
+    // ets verbs
+    pub async fn ets_all(&self)
+        -> Result<Vec<EtsTableId>, ClusterTokioClientError>;
+    pub async fn ets_info(&self, table: EtsTableId, keys: EtsInfoKeys)
+        -> Result<EtsInfo, ClusterTokioClientError>;
+    pub async fn ets_fixed(&self, table: EtsTableId)
+        -> Result<Option<bool>, ClusterTokioClientError>;
+    pub async fn ets_fixation(&self, table: EtsTableId)
+        -> Result<Option<EtsFixation>, ClusterTokioClientError>;
+
+    // system verbs
+    pub async fn system_info_one(&self, key: SystemInfoKey)
+        -> Result<SystemInfoValue, ClusterTokioClientError>;
+    pub async fn memory(&self)
+        -> Result<MemorySnapshot, ClusterTokioClientError>;
+    pub async fn statistics(&self, key: StatisticsKey)
+        -> Result<StatisticsValue, ClusterTokioClientError>;
+    pub async fn schedulers_online(&self)
+        -> Result<u32, ClusterTokioClientError>;
+    pub async fn nodes(&self)
+        -> Result<Vec<NodeName>, ClusterTokioClientError>;
+    pub async fn nodes_filtered(&self, filter: NodeFilter)
+        -> Result<Vec<NodeName>, ClusterTokioClientError>;
+    pub async fn system_flag(&self, flag: SystemFlag)
+        -> Result<SystemFlagPrevious, ClusterTokioClientError>;
+
+    // net_kernel delegates
+    pub async fn net_kernel_state(&self)
+        -> Result<DistState, ClusterTokioClientError>;
+    pub async fn peer_node_name(&self)
+        -> Result<NodeName, ClusterTokioClientError>;  // erly_net_kernel::NodeName
+    pub async fn net_ticktime(&self)
+        -> Result<NetTicktime, ClusterTokioClientError>;
+
+    // global delegates
+    pub async fn globally_registered_names(&self)
+        -> Result<Vec<Term>, ClusterTokioClientError>;
+    pub async fn whereis_globally(&self, name: Term)
+        -> Result<Option<Pid>, ClusterTokioClientError>;
+}
+```
+
+Infrastructure methods: `connect`, `with_adapter`, `peer`, `close`,
+`close_graceful`, `set_timeout`, `probe` (7). Verb methods: 29, spanning
+process (5) / app (6) / code (2) / ets (4) / system (7) / net_kernel (3) /
+global (2) domains.
+
+`NodeName` in the method signatures above refers to `erly_net_kernel::NodeName`
+for `peer_node_name` and `erly_symbols::NodeName` (via `erly_net_kernel` re-
+export) for `nodes` / `nodes_filtered`.
+
+### Error type
+
+```text
+pub enum ClusterTokioClientError {
+    Connect(DistTokioError),
+    Cluster(SessionError<DistTokioError>),
+    Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
+    RpcTimeout { call: &'static str },
+    NodeDown { call: &'static str, reason: Option<NodeDownReason> },
+    ZeroCreation(erly_rpc::ZeroCreation),
+}
+
+/// Public mapping helper (used by integration tests to verify the mapping
+/// invariants directly).
+pub fn map_session_error<E>(err: SessionError<E>, call: &'static str)
+    -> ClusterTokioClientError
+where E: std::error::Error + Send + Sync + 'static;
+```
+
+`SessionError::Timeout` -> `RpcTimeout { call }`;
+`SessionError::NodeDown` -> `NodeDown { call, reason }`;
+`SessionError::Adapter(e)` -> `Adapter(Box::new(e))` (type-erased so the
+generic `ClusterTokioClient<A>` works with non-`DistTokioError` adapters);
+`Cluster / BadReply / BadRpc` -> `Cluster(SessionError::...)`.
+`NodeDown.reason` carries the OTP-`nodedown_reason`-faithful coarse cause
+from `DistEvent::Closed` per ADR 0026, or `None` if no `Closed` was observed
+in the same poll batch.
+`ZeroCreation` fires in `connect` before any network attempt.
+
+### Re-exports
+
+All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
+`erly-erldist` are re-exported so consumers need a single dep:
+
+- `erly_cluster::process::{BinaryRef, DictionaryEntry, GarbageCollection,
+  Item as ProcessInfoItem, LastCalls, LinkTarget, MaxHeapSize,
+  MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo,
+  ProcessInfoKeys, ProcessPriority, ProcessStatus, RegisteredEntry,
+  StackFrame, StackFrameArity, Suspending, WhereisTarget}`
+- `erly_cluster::app::{ApplicationEntry, ChildCounts, ChildKind, ChildModules,
+  ChildSpec, ChildState, SupervisionTree, SupervisorRef}`
+- `erly_cluster::code::{ModuleEntry, ModuleSource, ModuleStatus}`
+- `erly_cluster::ets::{EtsFixation, EtsInfo, EtsInfoKey, EtsInfoKeys,
+  EtsProtection, EtsTableId, EtsType, EtsWriteConcurrency}`
+- `erly_cluster::system::{BuildKind, EmuFlavor, MemorySnapshot, NodeFilter,
+  NodeInfo, NodeTypeInfo, SchedulerWallTime, StatisticsKey, StatisticsValue,
+  SystemFlag, SystemFlagPrevious, SystemInfo, SystemInfoKey, SystemInfoValue,
+  TimeOffset, TimeWarpMode}`
+- `erly_cluster::{ClusterError, ReplyParseError, SessionError, TermDescription}`
+- `erly_net_kernel::{DistState, NameDomain, NameType, NetTicktime, NodeName,
+  StartedKind}`
+- `erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole,
+  PeerInfo}`
+- `erly_erldist_tokio::ConnectOptions`
+
+## Out of scope
+
+### Out of domain
+
+- **Mutation operations.** Inherited from `erly-cluster`. `erly-cluster-mutate-tokio`
+  is the sibling for the mutating side once `erly-cluster-mutate` lands.
+- **Multi-node fan-out.** `erly-cluster-fanout` handles N-peer composition.
+  `ClusterTokioClient` is single-peer.
+- **Trace streaming.** `erly-trace-tokio` owns trace event subscription.
+- **Salsa / incremental layers.** Out of domain; adapter crates per ADR 0003.
+
+### Deferred (with engineering reason)
+
+- **`ets_first_keys`.** Requires an async companion-probe mechanism or
+  companion-module query support at the tokio tier. The blocking sibling uses
+  a synchronous companion load; the async equivalent needs a design pass.
+  Deferred pending async anchor or companion-module query support.
+- **`system_info` (multi-key bulk form).** Deferred -- composable over
+  `system_info_one`; no consumer has surfaced the need for the bulk form at
+  the tokio tier.
+- **`nodes_connected` (`erlang:nodes(connected)`).** Deferred for consistency
+  with the blocking sibling's scope at time of build; composable via
+  `nodes_filtered(NodeFilter::Connected)` once that is confirmed equivalent.
+- **`Node::start_cluster_tokio` constructor.** Per ADR 0025, the Node-bound
+  entry point lives on `erly-node-tokio`. Lands with the first Node-hosted
+  consumer.
+- **Per-call timeout overrides.** v0.1 carries a client-wide default plus
+  `set_timeout`. Per-call overrides are mechanical but multiply the surface;
+  lands if a consumer surfaces the need.
+- **Differential oracle.** Not applicable per ADR 0016; this is a view crate
+  (the wire-format oracle lives in `erly-cluster`, `erly-etf`, and the codec
+  siblings it aggregates). `ClusterTokioClient` exercises the same codec paths
+  as `erly-cluster-blocking`; the blocking sibling's real-OTP integration tests
+  are the cross-codec defense.
+
+## Definition of done for v0.1
+
+- `ClusterTokioClient::connect`, `with_adapter`, `peer`, `close`,
+  `close_graceful`, `probe`, `set_timeout` implemented per the Public surface
+  above.
+- 29 verb methods across process (5) / app (6) / code (2) / ets (4) /
+  system (7) / net_kernel (3) / global (2) domains. Each drives via
+  `drive_inner` (cluster codec triple API) or `drive_codec` (codec-delegated
+  `RpcEnvelope` API for net_kernel and global delegates).
+- `ClusterTokioClientError` with the mapping described above; `map_session_error`
+  public for integration-test coverage. `Send + Sync + 'static` verified via
+  compile-time assert.
+- All typed reply shapes re-exported at the crate level (consumers need only
+  one dep). Includes `WhereisTarget` (required by `whereis`) and
+  `erly_net_kernel::NodeName` (required by `peer_node_name`, `nodes`,
+  `nodes_filtered`).
+- Async drive loop: `Mutex<Inner<A>>` holds adapter + rpc; deadline arithmetic
+  via `tokio::time::timeout` + `Instant`; `is_badrpc` check before parser;
+  `take_outbound` drain after every `on_event` batch; `observe_close_reason`
+  captured before `on_event` to thread into `NodeDown.reason`.
+- `close()` drains `take_outbound` before dropping the adapter.
+  `close_graceful()` additionally flushes the TCP write buffer via
+  `DistConnection::close`.
+- Cancellation-state-safe: dropping a drive future releases the mutex;
+  pending entries may leak from `Rpc` state but no panic and no UB.
+- No `unsafe`, no `panic!` on user input, no `unwrap` outside tests.
+- Mock-adapter unit tests (`tests/lifecycle.rs`, 28 tests) covering:
+  lifecycle invariants (`peer`, `close`, `set_timeout`);
+  round-trip probe and process_list;
+  outbound auto-reply drain (MONITOR_P_EXIT);
+  error paths (Adapter, NodeDown, NodeDown-with-reason);
+  `map_session_error` mapping invariants (Timeout, NodeDown, Cluster,
+  BadRpc);
+  `close()` outbound drain;
+  drive-loop deadline for both `drive_inner` and `drive_codec` paths;
+  cancellation safety;
+  all five `drive_codec` methods (net_kernel_state, net_ticktime,
+  peer_node_name, globally_registered_names, whereis_globally) --
+  happy-path + bad-reply error path.
+- No real-OTP integration test at v0.1 for the tokio path. The blocking
+  sibling's real-OTP integration suite exercises the same codec paths; no
+  async-specific OTP scenario has emerged that the mock suite cannot cover.
+  Deferred until a consumer surfaces the need.
+- No oracle file per ADR 0016 (view-crate carve-out; wire-format oracle
+  lives in `erly-cluster`, `erly-etf`, and the codec siblings).
+- Layer 7 entry in `crates/xtask/src/main.rs::layer_map`.
+- Scope-doc Status `ready (v0.1)` and `02-roadmap.md` row updated.
 
 ## Performance budget
 
-Cold-path "don't be embarrassing". Bottleneck is the network round trip.
-Benchmark trigger: concrete evidence that the async drive loop overhead exceeds
-1% of total call latency.
+Per-call overhead dominated by the RPC round trip. The wrapper's own work --
+acquiring the `Mutex`, delegating to the codec triple API, sending the message,
+polling until reply, applying the parser, mapping errors -- is microseconds.
+Cold path; no benchmark earned at v0.1.
+
+Benchmark trigger: concrete evidence that the async drive loop overhead
+(mutex contention, tokio task scheduling, waker allocation) exceeds 1% of
+total call latency on a localhost peer.
+
+## Test strategy
+
+- **Mock-async-adapter tests** (`tests/lifecycle.rs`, 28 tests): lifecycle
+  invariants, round-trip calls, outbound-drain verification, all error paths,
+  all five `drive_codec` methods, deadline path, cancellation safety.
+  Uses `erly_otp_harness::mock_async::MockAsyncAdapter`.
+- **No oracle file.** Per ADR 0016: view crate; inherits oracle from
+  `erly-cluster` and `erly-etf`.
+- **No real-OTP integration test at v0.1.** The blocking sibling's integration
+  suite covers the codec paths. Deferred until a tokio-specific OTP scenario
+  surfaces.
+
+## Runtime stance
+
+Async (tokio). `Send + 'static` bounds on the adapter generic are required by
+`Mutex<Inner<A>>`. No salsa. No blocking I/O per ADR 0002's restriction at
+the foundation tier; this crate is the async-client tier and uses tokio
+throughout. Layer 7 per the xtask layer map; same-layer edge to
+`erly-cluster-blocking` per ADR 0009.
+
+## Design notes
+
+`ClusterTokioClient` holds `adapter` and `rpc` directly (behind
+`tokio::sync::Mutex`) and drives each round trip with its own async loop.
+This mirrors `erly-cluster-blocking` and `erly-cover-blocking`, which hold
+state directly for analogous reasons. The codec API returns
+`(PendingId, DistMessage, ReplyParser<T>)` triples, not `RpcEnvelope`s, so
+the `AsyncClient` slot in `erly-rpc-tokio` does not fit cleanly.
+
+Methods take `&self` -- the mutex makes concurrent calls sound (though in
+practice the BEAM RPC model is request-reply and calls are sequential).
+
+## Open questions
+
+1. **Should `process_info` surface "process exited" as a distinct error
+   variant?** `Session::process_info` returns `Option<ProcessInfo>` today.
+   Revisit if a consumer pattern benefits from the distinct error.
+
+2. **Should `supervision_tree` walk recursively in `ClusterTokioClient`?**
+   `Session::supervision_tree` walks one level. The recursive walk
+   lives in `Session` per the cluster scope doc's Open Question 3.
+   Lands here once it lands there.
+
+3. **`nodes_connected` vs `nodes_filtered(NodeFilter::Connected)`.** Whether
+   `nodes_connected` is exactly equivalent to `nodes_filtered(Connected)` is
+   worth a differential test before the deferred is retired.
+
+## Cross-references
+
+- ADR 0009 -- same-layer DAG rule.
+- ADR 0016 -- view-crate oracle carve-out.
+- ADR 0017 -- sans-io / -live split pattern.
+- ADR 0022 -- identity sources (standalone vs Node-bound constructors).
+- ADR 0026 -- `NodeDownReason` payload on `NodeDown`.
+- ADR 0028 -- tokio adoption strategy.
+- ADR 0029 -- capability triplet naming convention.
+- `docs/crates/erly-cluster.md` -- the sans-io aggregator this crate wraps.
+- `docs/crates/erly-cluster-blocking.md` -- the blocking sibling (canonical shape).
+- `docs/crates/erly-cluster-fanout.md` -- multi-peer composition.
+- `docs/stewardship/capability-family-shape.md` -- cross-crate shape conventions.
+- `docs/stewardship/test-discipline.md` -- test discipline.

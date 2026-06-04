@@ -67,7 +67,7 @@ pub use erly_cluster::process::{
     BinaryRef, DictionaryEntry, GarbageCollection, Item as ProcessInfoItem, LastCalls, LinkTarget,
     MaxHeapSize, MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo,
     ProcessInfoKeys, ProcessPriority, ProcessStatus, RegisteredEntry, StackFrame, StackFrameArity,
-    Suspending,
+    Suspending, WhereisTarget,
 };
 pub use erly_cluster::system::{
     BuildKind, EmuFlavor, MemorySnapshot, NodeFilter, NodeInfo, NodeTypeInfo, SchedulerWallTime,
@@ -76,5 +76,6 @@ pub use erly_cluster::system::{
 };
 pub use erly_cluster::{ClusterError, ReplyParseError, SessionError, TermDescription};
 
-// Re-export net_kernel types surfaced by net_kernel_state() and net_ticktime().
-pub use erly_net_kernel::{DistState, NameDomain, NameType, NetTicktime, StartedKind};
+// Re-export net_kernel types surfaced by net_kernel_state(), net_ticktime(),
+// and peer_node_name().
+pub use erly_net_kernel::{DistState, NameDomain, NameType, NetTicktime, NodeName, StartedKind};
