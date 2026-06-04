@@ -509,22 +509,10 @@ OR a v0.6 docs sprint that prioritises external adopter UX.
   Cross-ref: backlog *Substrate architecture cleanups* "Adopt
   the `tracing` crate" item is the substrate foundation.  Source:
   Persona 2.
-- **Diagnostic runbook.**  "Daemon is wedged" -> which knob to
-  read first?  Today the answer is "consult the substrate trace
-  catalogue"; an operator-facing first-look runbook is missing.
-  Source: Persona 2.
-- **BEAM-compat coverage matrix.**  Persona 1 could not tell from
-  the v0.5-tag-facing docs whether their Phoenix app boots today.
-  Needed: a matrix of stdlib + Phoenix-stack module coverage with
-  per-module status (faithful / stubbed / unimplemented).
-  Source: Persona 1.
 - **CONTRIBUTING + community surface.**  No issue tracker link,
   contributor guide, security contact, or maintainer-response
   SLA.  Trigger: external interest, which the 1.0 trigger names
   as the gate.  Source: Persona 1.
-- **`dreamvm-cli --help` reference doc.**  CLI flag inventory
-  with semantics + examples; today only `--help` itself is the
-  reference.  Source: Persona 2.
 - **Real measured v0.4 perf posture.**  Persona 3 noted that the
   v0.5 perf target ("within 1.5x of C BEAM on the cluster
   benchmark, <100ms cold start") has no published methodology
