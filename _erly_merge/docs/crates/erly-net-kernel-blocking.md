@@ -28,10 +28,10 @@ layer 4); this crate owns the connection-driving wrapper:
   client to the Node-owned adapter, and returns
   `(NetKernelClient, Pid)` so the consumer can `recv` on the
   mailbox. See *Identity sources* below.
-- Three typed methods, one per BIF (`nodename`, `get_state`,
-  `get_net_ticktime`), each of which encodes its arguments via the
-  sans-io sibling's encoder, drives the RPC round trip, and decodes the
-  reply via the sibling's decoder.
+- Four typed methods, one per BIF (`nodename`, `get_state`,
+  `get_net_ticktime`, `allowed`), each of which encodes its arguments
+  via the sans-io sibling's encoder, drives the RPC round trip, and
+  decodes the reply via the sibling's decoder.
 - `NetKernelClientError` -- the blocking error type, with nine variants
   covering both codec-side failures (re-surfaced via
   `From<NetKernelError>`) and blocking-only failures (`Connect`, `Adapter`,
@@ -102,7 +102,7 @@ What this crate adds on top of the codec:
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
   blocking method).
-- The three blocking methods that drive each BIF round trip through an
+- The four blocking methods that drive each BIF round trip through an
   `Adapter`.
 - The five blocking-only `NetKernelClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus `BadRpc`
@@ -134,7 +134,7 @@ What this crate adds on top of the codec:
 
 ## Definition of done for v0.1
 
-- All three methods (`nodename`, `get_state`, `get_net_ticktime`)
+- All four methods (`nodename`, `get_state`, `get_net_ticktime`, `allowed`)
   work end-to-end against a real OTP node (realotp integration test).
 - Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
   envelopes on drop, connection remains usable after a decoder error,
@@ -171,14 +171,18 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
   edge-cases live next to the codec in
   `erly-net-kernel::tests::decoding`; this crate covers the
   live-driven surface.
-- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]` by
-  default): runs the three BIFs end-to-end against an ephemeral `erl`
-  node from `erly-otp-harness::OtpFixture`. Assertions:
+- **Real-OTP integration test** (`tests/realotp.rs`): self-skips when
+  the OTP toolchain is absent (via `OtpFixture::start` returning `None
+  => return`); runs by default when the toolchain is present. Exercises
+  all four BIFs end-to-end against an ephemeral `erl` node from
+  `erly-otp-harness::OtpFixture`. Assertions:
   - `nodename()` matches the fixture peer node name.
   - `get_state()` returns `started = Static` (fixture uses `-sname`,
     so the `net_sup` supervisor path fires -- `net_kernel.erl`
     lines 1323-1325).
   - `get_net_ticktime()` returns `Seconds(n)` with `n > 0`.
+  - `allowed()` returns `Open` or `Restricted` (not `Ignored`,
+    since distribution is running on the fixture node).
   Per ADR 0016, no separate oracle file.
 
 ## Runtime stance
