@@ -56,8 +56,8 @@ Items in `backlog.md`, in priority order:
   (in flight as parallel oracle-build chunks), then
   app-runtime + net-kernel + pg + global, then the
   cluster/cluster-mutate inline-parsing entries.
-- **Periodic-audit continuation.** Axis-3 batch 7 (next
-  periodic-audit slice). Axis-4-b5 and axis-2-b3 closed.
+- **Periodic-audit continuation.** Axis-3 batch 8 (next
+  periodic-audit slice). Axis-4-b5, axis-2-b3, and axis-3-b7 closed.
 - **`erly-anchor-tokio` buildout (deferred-with-trigger).**
   Needed before cover-tokio's form-patch + ClusterCoverSession
   deferrals can close.
@@ -84,17 +84,17 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**BIF-codec oracle + multi-audit-wave close (2026-06).** All 8
-BIF-codec oracles landed (persistent-term, supervisor, process-info,
-system-info, app-runtime, net-kernel, pg, global). Four audit waves
-closed: axis-2-b3 (12 findings: by-design.md, 03-axes-of-growth.md,
-04-analysis-substrate.md, 08-cluster-member-walkthrough.md,
-glossary.md, scope-and-completeness.md), axis-4-b5 (1 DRIFT finding:
-erly-project.md ADR 0010 miscitation), axis-3-b6 (8 findings: scope
-docs for epmd, epmd-blocking, dialect, symbols, childspec,
-app-resource, boot-script, source), plus the axis-4-b4 blocker
-reframe wave (app-runtime, net-kernel, pg, global, cluster,
-cluster-mutate oracle posture). Total: 21 findings across 4 waves.
+**Axis-3 batch 7 drift-fix wave (2026-06).** 13 findings (11 DRIFT,
+2 COSMETIC) across 12 crates closed: erly-companion-beams (wrong
+dep name + undocumented test names), erly-ets-snapshot, erly-cprof,
+erly-dets, erly-disk-log, erly-gleam-cache, erly-erl-term (recurring
+probe.rs-absent-from-test-strategy pattern), erly-disk-log fixture
+count double drift (four-claimed / seven-actual, internal wrap-log
+inconsistency), erly-cover (serde_roundtrip.rs ADR 0014 invariant
+test undocumented), erly-fprof (test strategy had no filenames or
+counts; 90+ tests across 8 files now named), erly-eprof
+(unicode-module/ fixture absent from DoD table and count),
+erly-erl-rewrite (nested.erl missing from DoD and test strategy).
 
 **Prior chunks (detail in git log):**
 2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
