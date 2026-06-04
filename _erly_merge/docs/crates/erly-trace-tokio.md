@@ -1,6 +1,7 @@
 # erly-trace-tokio
 
-Status: anticipated (Wave 4 of the concurrency buildout)
+Status: ready (v0.1)
+Release: v0.1
 Layer: 5 (depends on `erly-symbols`, `erly-etf`,
 `erly-trace-events`, `erly-tracer-client`, `erly-trace-blocking`,
 `erly-rpc`, `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`)
@@ -38,14 +39,97 @@ References:
 
 ## In scope
 
-- `TraceTokioClient<A: AsyncAdapter>` with `connect` + `with_adapter`
-  constructors; `trace` async method returning `TraceTokioSession`.
-- `TraceTokioSession` with `next_event().await` (spawn_blocking-driven
-  TCP stream) and `stop().await` (issues `dbg:stop_clear()` RPC).
-- `recv` match-spec bootstrap (idempotent per `TraceTokioClient`, not
-  per session) when `ProcessFlags::recv` is set.
-- `TraceTokioClientError` with `From<DriveError<A::Error>>`.
-- `MockAsyncAdapter`-backed unit tests for control-plane reply shapes.
+```text
+pub struct TraceTokioClient<A: AsyncAdapter + Send + 'static> { /* private */ }
+
+impl TraceTokioClient<erly_erldist_tokio::DistConnection> {
+    // Standalone constructor per ADR 0022 (fabricated self_pid).
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &erly_erldist_tokio::ConnectOptions,
+    ) -> Result<Self, TraceTokioClientError>;
+}
+
+impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
+    /// Test-only entry point; production code calls `connect`.
+    /// `#[doc(hidden)]`.
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
+
+    // Per-client RPC timeout (default 5 s). Applies to every control-plane RPC.
+    pub fn rpc_timeout(&self) -> Duration;
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
+
+    pub fn peer(&self) -> &PeerInfo;
+    pub async fn close(self);
+
+    pub async fn trace(
+        &mut self,
+        recipe_cfg: &Recipe,
+    ) -> Result<TraceTokioSession<'_, A>, TraceTokioClientError>;
+}
+
+pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> { /* private */ }
+
+impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
+    /// Pull the next typed event. Awaits on a spawn_blocking-driven
+    /// TcpStream. Returns `Ok(None)` on clean stop (remote tracer
+    /// closed or `stop()` called).
+    pub async fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceTokioClientError>;
+
+    /// Stop early. Issues `dbg:stop_clear()` RPC and closes the
+    /// tracer-port TCP connection. Returns a `TraceSummary`.
+    pub async fn stop(self) -> Result<TraceSummary, TraceTokioClientError>;
+}
+
+/// Outcome of a [`TraceTokioSession`].
+#[derive(Debug, Clone)]
+pub struct TraceSummary {
+    pub stop_reason: StopReason,
+}
+
+/// Reason a [`TraceTokioSession`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    RemoteClosed,
+    UserStop,
+    Error,
+}
+```
+
+Note: `TraceSummary` and `StopReason` are defined independently in this crate
+(not re-exported from `erly-trace-blocking`), because the blocking and tokio
+session lifecycles differ (`LimitTracker` enforcement is deferred here). Type
+identity is a pre-1.0 question; see *Out of scope*.
+
+Re-exported from `erly-trace-blocking`: `Recipe`, `Limits`, `Pattern`,
+`PatternScope`, `PatternAction`, `ProcessSelector`, `ProcessFlags`.
+
+### Error type
+
+```text
+#[derive(Debug, thiserror::Error)]
+pub enum TraceTokioClientError {
+    Connect(DistTokioError),
+    Adapter(Box<dyn StdError + Send + Sync>),
+    BadRpc { call: &'static str, reason: Box<Term> },
+    UnexpectedReply { call: &'static str, term: Box<Term> },
+    RemoteRefused { call: &'static str, reason: Box<Term> },
+    TracePatternRefused { call: &'static str, node: Box<Term>, rpc_error: Box<Term> },
+    TracerListen(io::Error),
+    TraceStream(TracerError),
+    InvalidRecipe(&'static str),
+    SpawnNotNegotiated(SpawnNotNegotiated),
+    RpcTimeout { call: &'static str },
+    NodeDown { call: &'static str },
+    ZeroCreation(ZeroCreation),
+    DriverGone { call: &'static str },
+}
+```
+
+`From<DriveError<E>>` is implemented so `AsyncClient<A, TraceTokioClientError>`
+can propagate async driver errors.
 
 ## Out of scope
 
@@ -60,8 +144,50 @@ References:
   sibling enforces these via `LimitTracker`; porting that to async requires
   tracking start time and tying it to the `spawn_blocking` future. Deferred
   to a follow-up once a consumer anchors the API shape.
+- **`TraceSummary` / `StopReason` type unification with blocking sibling** --
+  the two session types have different lifecycles (blocking has `LimitTracker`;
+  tokio does not yet), so independently-defined types are the honest shape
+  today. Pre-1.0 the shapes may merge; post-1.0 they are a semver concern.
+
+## Definition of done for v0.1
+
+- `TraceTokioClient::connect`, `trace`, `peer`, `close`,
+  `rpc_timeout`, `set_rpc_timeout` implemented as documented.
+- `TraceTokioSession::next_event` (spawn_blocking-driven TcpStream)
+  and `stop` implemented.
+- `TraceSummary`, `StopReason`, `TraceTokioClientError` defined.
+- `with_adapter` constructor (`#[doc(hidden)]`) for test injection.
+- Mock-adapter unit tests: control-plane reply shapes (tracer-setup
+  RPCs), `BadRpc` detection, `RemoteRefused`, `UnexpectedReply`,
+  and `NodeDown` paths. Test count: 12 (8 inline in `session.rs`,
+  4 in `tests/reply_unwrapping.rs`).
+- No oracle file per ADR 0016 (view-crate carve-out; wire-format oracle
+  is `erly-trace-events` / `erly-etf`).
+- All five workspace gates green.
 
 ## Performance budget
 
 Cold-path "don't be embarrassing". Bottleneck is the network round trip
-for setup and the tracer TCP stream bandwidth.
+for setup and the tracer TCP stream bandwidth. Per-event overhead is
+dominated by the inherited `erly-tracer-client` / `erly-trace-events`
+framing; benchmarks deferred per ADR 0015.
+
+## Test strategy
+
+- **Mock-async-adapter tests** (`session.rs` inline, `tests/reply_unwrapping.rs`):
+  drive control-plane RPCs through `MockAsyncAdapter`; exercise
+  `BadRpc`, `RemoteRefused`, `UnexpectedReply`, `NodeDown` paths.
+- **No oracle file.** Per ADR 0016: view crate; inherits oracle from
+  `erly-trace-events` and `erly-etf`.
+- **No real-OTP integration test at v0.1** for the tokio path; the TCP
+  stream runs inside `spawn_blocking` and is covered end-to-end by the
+  blocking sibling's integration suite. Deferred until a consumer
+  surfaces the need for an async-specific integration scenario.
+
+## Runtime stance
+
+Async (tokio). Layer 5, same-layer edge to `erly-erldist-tokio` per
+ADR 0009. No salsa. The tracer data stream runs inside
+`tokio::task::spawn_blocking`; the control plane uses `AsyncClient`
+from `erly-rpc-tokio`. `Send + 'static` bounds on the adapter generic
+are required by `AsyncClient::spawn`.
