@@ -184,33 +184,6 @@ scope-doc updates.
   fun via apply_fun -- but apply_fun park is the same gap).
   Most BEAM-faithful: drop intercepts + land trap+resume.
 
-- **`erlang:monitor(process, RemotePid)` is a no-op (no DOWN on
-  remote process death or connection drop).** Closing the
-  Phase 6.3 broadcast wedge required short-circuiting the
-  remote-pid path before the local `is_alive()` check (was
-  raising immediate `noproc` DOWN which pg interpreted as
-  remote-scope death and torn down the entry, creating an
-  add/remove storm). The fix returns a fresh ref without
-  installing any monitor or signal-delivery hook -- so the
-  DOWN message never fires when the remote process actually
-  exits or the dist link goes down. **Real BEAM-compat gap.**
-  Code that depends on remote monitors (`Task.async` /
-  `Task.await` use remote-pid monitors when the spawned task
-  is on a different node; `gen_server:call` with `{Name, Node}`
-  uses monitors for timeout safety; `:erpc` likewise) will
-  silently hang or miss failure detection. **Fix:** implement
-  the dist monitor signal path (`DOP_MONITOR_P` for setup,
-  `DOP_MONITOR_P_EXIT` for the DOWN), route via the existing
-  `MonitorTarget` shape in `dreamvm-distribution`. Substantial:
-  needs the dist signal queue plumbing, monitor-table state on
-  ProcessTable, and the `nodedown` synthesis path that fires
-  DOWNs for every outstanding monitor when a peer connection
-  drops. v0.5 accepted the gap because pg.erl's monitor on the
-  scope-pid is purely a cleanup hint (nodedown covers the same
-  case); future consumers may be more sensitive. OTP source:
-  `erts_proc_sig_send_monitor` (`erl_proc_sig_queue.c`); dist
-  routing: `dist.c:DOP_MONITOR_P`.
-
 - **`strip_creation()` zeros creation on every inbound dist
   pid used as a ProcessTable / DistLinkTable / DistMonitor-
   Table key.** Sites: SEND / SEND_SENDER (340b001), Link /
