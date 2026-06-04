@@ -41,9 +41,22 @@ use crate::types::{
 // ---------------------------------------------------------------------------
 
 /// How long the worker blocks in `adapter.poll` before returning to drain
-/// commands. Long enough to be effectively idle-efficient while still
-/// bounding the latency for a cmd sent without an explicit wake.
-const WORKER_POLL_TIMEOUT: Duration = Duration::from_secs(30);
+/// commands.
+///
+/// The ADR 0030 design assumes adapters honour `waker.wake()` mid-poll
+/// (via `select(2)` on the wakeup pipe). `DistConnection::poll` in
+/// `erly-erldist-blocking` currently uses `set_read_timeout` rather than
+/// `select(2)`, so `wake()` is best-effort for that adapter. Until the
+/// adapter is updated to use `select(2)`, the pool uses a short poll slice
+/// (100 ms) so the worker returns regularly to drain commands. This bounds
+/// `with_peer` / `fan_out` latency at ~100 ms per worker poll cycle on
+/// adapters that ignore the waker, with essentially zero cost on adapters
+/// that honour it (they return immediately on a wake signal).
+///
+/// The 100 ms value matches the previous `tick_interval` default and the
+/// cluster-fanout realotp tests' `SHORT_TICK` constant; it is well below the
+/// `with_peer` / `fan_out` per-peer timeout budgets used in practice.
+const WORKER_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
 // ---------------------------------------------------------------------------
 // Commands coordinator -> worker
