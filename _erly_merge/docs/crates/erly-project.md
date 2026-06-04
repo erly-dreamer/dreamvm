@@ -333,13 +333,13 @@ genuine I/O failure).
   Per-error-variant tests with hand-constructed invalid inputs.
 - **Real fixtures.** Five committed project trees exercising
   the documented detection paths.
-- **No oracle.** Per ADR 0010 (view-crate inheritance criterion),
-  this crate is a typed projection over filesystem state +
-  config-file content. The "reference implementation" of project
-  layout is the build tool's own behaviour; for the heuristic
-  paths we cover, real fixtures pin the behaviour. A probe-tool
-  follow-on (deferred above) would have its own oracle against
-  the build tool's actual output.
+- **No oracle.** This crate performs heuristic detection over
+  well-understood filesystem conventions; there is no single
+  OTP wire format or upstream oracle-backed decoder to inherit
+  from. The "reference implementation" is the build tool's own
+  behaviour; for the heuristic paths covered here, real fixtures
+  pin the behaviour. The subprocess-driven path is covered by
+  `erly-project-probe`, which carries its own ADR-0008 oracle.
 - **No fuzz target.** Input space is well-bounded by the build
   config file shapes. Fuzzing the heuristic scanner earns its
   place when a real-world project trips it.
