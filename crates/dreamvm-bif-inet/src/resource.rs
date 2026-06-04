@@ -18,10 +18,9 @@
 //! `Resource<T>::with_value` gives a `&T` via a closure. Async methods on `T`
 //! that take `&self` produce futures that borrow `T` -- those borrows cannot
 //! escape the `with_value` closure boundary. To bridge this, each resource type
-//! stores the mutable state in a `std::sync::Arc<tokio::sync::Mutex<...>>` and
-//! exposes a sync `clone_inner` method that clones the `Arc`. BIF callers clone
-//! the `Arc` from within `with_value`, then drive the async operation with
-//! `block_on` outside the closure.
+//! stores the mutable state in a `std::sync::Arc<...>` and exposes a sync
+//! `clone_inner` method that clones the `Arc`. BIF callers clone the `Arc`
+//! from within `with_value`, then drive the operation outside the closure.
 //!
 //! ## Design note: read/write split (A6 v0.5 follow-up)
 //!
@@ -52,14 +51,45 @@
 //!
 //! Closing a socket is driven by dropping its owned halves: when the last
 //! `Arc` clone of an `OwnedReadHalf` / `OwnedWriteHalf` drops, the OS fd closes.
-//! `gen_tcp:close/1` takes the halves explicitly (`socket_close`) for a
-//! deterministic close; a process that exits without calling `close/1` still
-//! releases the fd once the last clone drops. `ListenerInner` carries an
-//! explicit `Drop` to make the listener-fd close deterministic at the drop
-//! point. Note: while the thread-local `SOCKET_TABLE` / `LISTENER_TABLE` holds a
-//! clone (until `gen_tcp:close/1` removes it), the last clone does not drop on
-//! its own -- that table-pinning limitation is the separate `ResourceTable`
-//! v0.5 item, not the drop hook itself.
+//! `gen_tcp:close/1` signals the active-mode reader to stop (via `shutdown`)
+//! and trusts that the fd closes when the last `Arc` clone of the `SocketInner`
+//! is released -- which happens immediately after the resource table entry is
+//! removed. `ListenerInner` carries an explicit `Drop` to make the listen-fd
+//! close deterministic at the drop point. Note: while the thread-local
+//! `SOCKET_TABLE` / `LISTENER_TABLE` holds a clone (until `gen_tcp:close/1`
+//! removes it), the last clone does not drop on its own -- that table-pinning
+//! limitation is the separate `ResourceTable` v0.5 item, not the drop hook
+//! itself.
+//!
+//! ## Design note: no block_on in close/addr paths
+//!
+//! All close and address-query operations are now synchronous (no `block_on` /
+//! `run_blocking_io`). The strategy per path:
+//!
+//! - `listener_close`: the `TcpListener` lives inside an
+//!   `Arc<std::sync::Mutex<Option<Arc<TcpListener>>>>`. Close takes the inner
+//!   `Arc` synchronously (brief mutex hold); the fd closes when the last
+//!   `Arc<TcpListener>` clone drops. `listener_accept` clones the inner `Arc`
+//!   under the std mutex, drops the mutex, then awaits `accept()` on the
+//!   cloned reference -- no async lock held.
+//!
+//! - `socket_close`: signals `shutdown.notify_one()`. The write half drops
+//!   when the last `Arc` clone of the `SocketInner` releases (after the resource
+//!   table entry is removed). The read half is either held by the active-mode
+//!   reader task (which exits on shutdown and drops it), or in the `Option`
+//!   and drops with the last Arc.
+//!
+//! - `socket_peer_addr` / `socket_local_addr`: addresses are cached at
+//!   `SocketState::new` (connected-socket addresses are immutable for the socket's
+//!   lifetime). Queries return the cached values synchronously, matching the
+//!   OTP semantics of `getpeername` / `getsockname` on a connected socket -- the
+//!   fd-level result is the same as caching since the addresses never change.
+//!
+//! - `spawn_socket_reader` (Q1 option b): takes the read half out of the
+//!   `Arc<tokio::sync::Mutex<Option<OwnedReadHalf>>>` at task start (one
+//!   async-lock acquisition), then loops using the owned half directly in a
+//!   `select!` against `shutdown.notified()`. The mutex is never held across
+//!   the per-iteration `read().await`.
 //!
 //! ## OTP citations
 //!
@@ -75,39 +105,36 @@ use std::sync::Arc;
 use dreamvm_term::Pid;
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as TokioMutex;
 
 // ---------------------------------------------------------------------------
 // ListenerState
 // ---------------------------------------------------------------------------
 
-/// Internal mutable state for a TCP listener.
-pub(crate) struct ListenerInner {
-    listener: Option<TcpListener>,
-}
-
-impl Drop for ListenerInner {
-    fn drop(&mut self) {
-        // Dropping the `TcpListener` closes the listening fd. The explicit take
-        // makes the close deterministic at the drop point (drop hook).
-        let _ = self.listener.take();
-    }
-}
+/// The live-listener cell: an `Arc<TcpListener>` behind a `std::sync::Mutex`
+/// so that `listener_close` can take it synchronously (no `.await`) while
+/// `listener_accept` can clone the inner `Arc` under a brief lock, drop the
+/// lock, and then await `accept()` on the cloned reference.
+///
+/// Using `Arc<TcpListener>` rather than `Option<TcpListener>` directly means
+/// `listener_accept` never has to hold the std mutex across an async call:
+/// it clones the `Arc`, releases the mutex, and drives `accept` on the clone.
+pub(crate) type ListenerCell = Arc<std::sync::Mutex<Option<Arc<TcpListener>>>>;
 
 /// Resource state for a bound-and-listening TCP socket.
 ///
-/// The inner `TcpListener` is wrapped in an `Arc<Mutex<...>>` so that BIF
-/// callers can clone the `Arc` within `Resource::with_value` and then drive
-/// async operations outside the closure boundary.
+/// The inner `TcpListener` is wrapped in a `ListenerCell` so that BIF callers
+/// can clone the cell from within `Resource::with_value` and then drive async
+/// or sync operations outside the closure boundary.
 ///
-/// Closing a `ListenerState` resource drops the `TcpListener`, which closes
-/// the OS file descriptor.
+/// Closing a `ListenerState` resource drops the `Arc<TcpListener>` in the
+/// cell, which closes the OS file descriptor when the last clone releases.
 ///
 /// OTP: `gen_tcp:listen/2` returns an opaque socket handle.
 /// `lib/kernel/src/gen_tcp.erl:listen/2`
 pub struct ListenerState {
-    /// Shared, async-lockable listener state.
-    inner: Arc<Mutex<ListenerInner>>,
+    /// Shared, synchronously-lockable listener cell.
+    inner: ListenerCell,
     /// The local address the listener is bound to, captured at construction.
     local_addr: SocketAddr,
     /// The owning process pid -- the process that called `gen_tcp:listen/2`.
@@ -132,9 +159,7 @@ impl ListenerState {
             .local_addr()
             .expect("TcpListener::local_addr must succeed on a bound listener");
         Self {
-            inner: Arc::new(Mutex::new(ListenerInner {
-                listener: Some(listener),
-            })),
+            inner: Arc::new(std::sync::Mutex::new(Some(Arc::new(listener)))),
             local_addr,
             owner,
         }
@@ -150,21 +175,27 @@ impl ListenerState {
         self.owner.clone()
     }
 
-    /// Clone the inner `Arc` so the caller can drive async operations outside
-    /// a `Resource::with_value` closure boundary.
-    pub(crate) fn clone_inner(&self) -> Arc<Mutex<ListenerInner>> {
+    /// Clone the inner `ListenerCell` so the caller can drive accept or close
+    /// outside a `Resource::with_value` closure boundary.
+    pub(crate) fn clone_inner(&self) -> ListenerCell {
         Arc::clone(&self.inner)
     }
 }
 
-/// Drive an accept on a cloned `ListenerInner` arc.
+/// Drive an accept on a cloned `ListenerCell`.
 ///
-/// Called by BIF code after cloning the arc from within `with_value`.
+/// Clones the inner `Arc<TcpListener>` under the std mutex (brief lock),
+/// drops the mutex, then awaits `accept()` on the cloned reference. The std
+/// mutex is never held across an `.await`.
+///
+/// OTP: `gen_tcp:accept/1,2` -- `lib/kernel/src/gen_tcp.erl:accept/1,2`.
 pub async fn listener_accept(
-    inner: &Arc<Mutex<ListenerInner>>,
+    cell: &ListenerCell,
 ) -> Result<(tokio::net::TcpStream, SocketAddr), std::io::Error> {
-    let guard = inner.lock().await;
-    match &guard.listener {
+    // Briefly lock to clone the Arc; drop the guard before any await.
+    let listener_arc: Option<Arc<TcpListener>> =
+        cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match listener_arc {
         Some(l) => l.accept().await,
         None => Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
@@ -173,10 +204,14 @@ pub async fn listener_accept(
     }
 }
 
-/// Close a listener via a cloned `ListenerInner` arc.
-pub async fn listener_close(inner: &Arc<Mutex<ListenerInner>>) {
-    let mut guard = inner.lock().await;
-    let _ = guard.listener.take();
+/// Close a listener synchronously via a cloned `ListenerCell`.
+///
+/// Takes the `Arc<TcpListener>` out of the cell; when the last `Arc` clone
+/// releases, the OS listening fd is closed. This is synchronous (no `.await`).
+///
+/// OTP: `gen_tcp:close/1` -- `lib/kernel/src/gen_tcp.erl:close/1`.
+pub fn listener_close(cell: &ListenerCell) {
+    let _ = cell.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 // ---------------------------------------------------------------------------
@@ -190,16 +225,33 @@ pub async fn listener_close(inner: &Arc<Mutex<ListenerInner>>) {
 /// half lives behind its own `Mutex` and is reached through its own `Arc`, so
 /// the read and write paths share no lock: a blocking `recv` holds only the
 /// read-half mutex, leaving the write-half mutex free for a concurrent `send`.
+///
+/// The read half uses a `tokio::sync::Mutex` because `socket_recv` awaits on
+/// it (`recv` is genuinely async). The write half likewise uses a tokio mutex
+/// for `socket_send`.
+///
+/// Addresses (`peer_addr`, `local_addr`) are cached at construction because
+/// they are immutable for a connected socket's lifetime.
 #[derive(Clone)]
 pub(crate) struct SocketInner {
-    pub(crate) read_half: Arc<Mutex<Option<OwnedReadHalf>>>,
-    pub(crate) write_half: Arc<Mutex<Option<OwnedWriteHalf>>>,
+    pub(crate) read_half: Arc<TokioMutex<Option<OwnedReadHalf>>>,
+    pub(crate) write_half: Arc<TokioMutex<Option<OwnedWriteHalf>>>,
     /// Signals the active-mode reader task to stop. Notified by `socket_close`
     /// so a `close/1` issued while the reader is parked in `read().await` (no
     /// inbound data, no EOF) does not deadlock: the reader races its read
     /// against this notify in a `select!` and, on notification, drops the read
-    /// future (releasing the read-half lock) before close takes the half.
+    /// future and exits.
     pub(crate) shutdown: Arc<tokio::sync::Notify>,
+    /// Remote peer address, cached at connect/accept time.
+    ///
+    /// `getpeername` on a connected socket returns the same value for its
+    /// lifetime; caching at construction avoids any mutex on the hot path.
+    /// OTP's `prim_inet:peername` calls `getpeername` per-call, but the
+    /// result is identical and this cache is observationally equivalent.
+    pub(crate) peer_addr: Option<SocketAddr>,
+    /// Local address, cached at connect/accept time. Same rationale as
+    /// `peer_addr`.
+    pub(crate) local_addr: Option<SocketAddr>,
 }
 
 /// Resource state for a connected TCP socket.
@@ -215,8 +267,8 @@ pub(crate) struct SocketInner {
 /// OTP: `gen_tcp:connect/3` and `gen_tcp:accept/1` both return an opaque
 /// socket handle. `lib/kernel/src/gen_tcp.erl`.
 pub struct SocketState {
-    /// Shared, async-lockable socket halves. Cheap to clone (clones the two
-    /// inner `Arc`s); each half is reached and locked independently.
+    /// Shared, async-lockable socket halves. Cheap to clone (clones the inner
+    /// `Arc`s); each half is reached and locked independently.
     inner: SocketInner,
     /// The controlling process pid (target of active-mode messages).
     ///
@@ -245,12 +297,19 @@ impl SocketState {
     /// later re-targets it via [`set_owner`][Self::set_owner]. `None` for
     /// off-slot construction (unit tests), which the sweep never runs against.
     pub fn new(stream: tokio::net::TcpStream, owner: Option<Pid>) -> Self {
+        // Cache addresses before splitting the stream. Both calls are sync
+        // (getsockname / getpeername on the fd) and succeed on a connected
+        // socket. On rare OS error, store None; the BIF will return {error, closed}.
+        let peer_addr = stream.peer_addr().ok();
+        let local_addr = stream.local_addr().ok();
         let (read_half, write_half) = stream.into_split();
         Self {
             inner: SocketInner {
-                read_half: Arc::new(Mutex::new(Some(read_half))),
-                write_half: Arc::new(Mutex::new(Some(write_half))),
+                read_half: Arc::new(TokioMutex::new(Some(read_half))),
+                write_half: Arc::new(TokioMutex::new(Some(write_half))),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
+                peer_addr,
+                local_addr,
             },
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
@@ -290,14 +349,25 @@ impl SocketState {
 /// Spawn a tokio reader task that pumps the socket's read half into the
 /// active-mode delivery channel.
 ///
-/// The task loops reading the read half; each successful read produces a
-/// [`SocketMessage::Data`], EOF produces [`SocketMessage::Closed`], and a read
-/// error produces [`SocketMessage::Error`]. It exits when the peer closes, on a
-/// read error, or when the channel receiver is dropped (socket deregistered).
+/// ## Q1 option (b): no mutex held across `.await`
 ///
-/// Using the read half (not a full duplex lock) means a concurrent `send` on the
-/// write half is never blocked by this reader (A6's split). The reader only ever
-/// holds the read-half mutex.
+/// The read half lives behind `Arc<tokio::sync::Mutex<Option<OwnedReadHalf>>>`.
+/// At task start the task acquires the tokio lock *once*, takes the read half
+/// out of the `Option`, and then releases the lock. From that point on the task
+/// owns the read half directly and loops with `tokio::select!` over
+/// `shutdown.notified()` vs `read_half.read()` -- no mutex is held across any
+/// `.await` in the loop. This avoids the blocking-inside-async antipattern that
+/// the original `lock().await` held-across-`select!` posed.
+///
+/// `socket_close` signals `shutdown.notify_one()`. The reader exits on the
+/// next `select!` iteration and drops the read half (closing the read side).
+/// The write half drops when the last `Arc` clone of `SocketInner` releases
+/// after the resource table entry is removed.
+///
+/// Using the read half (not a full duplex lock) means a concurrent `send` on
+/// the write half is never blocked by this reader (A6's split). In active mode
+/// the reader has exclusive ownership of the read half; `socket_recv` is only
+/// called in passive mode (mutually exclusive with the reader task).
 ///
 /// OTP analogue: the inet driver's `tcp_inet_input` read callback that, in
 /// active mode, posts `{tcp, S, Data}` / `{tcp_closed, S}` to the owner
@@ -312,22 +382,24 @@ pub fn spawn_socket_reader(
 
     let shutdown = Arc::clone(&inner.shutdown);
     handle.spawn(async move {
+        // Take the read half out of the Option under a single lock acquisition.
+        // After this the mutex is released and the loop runs lock-free.
+        let mut read_half: OwnedReadHalf = {
+            let mut guard = inner.read_half.lock().await;
+            match guard.take() {
+                Some(rh) => rh,
+                None => return, // read half already taken (socket closed before reader started)
+            }
+        };
+
         let mut buf = vec![0u8; 4096];
         loop {
-            // Race one read against the shutdown notify. On a read win we hold
-            // the read-half lock only for that read; on a shutdown win the read
-            // future is dropped (releasing the lock) so a concurrent `close/1`
-            // can take the read half without deadlocking.
-            let read_result = {
-                let mut rh = inner.read_half.lock().await;
-                let Some(s) = rh.as_mut() else {
-                    break; // read half taken (socket closed): stop.
-                };
-                tokio::select! {
-                    biased;
-                    _ = shutdown.notified() => break,
-                    r = s.read(&mut buf) => r,
-                }
+            // Race one read against the shutdown notify. Neither branch holds
+            // a mutex: the read half is owned directly by this task.
+            let read_result = tokio::select! {
+                biased;
+                _ = shutdown.notified() => break,
+                r = read_half.read(&mut buf) => r,
             };
             match read_result {
                 Ok(0) => {
@@ -346,6 +418,7 @@ pub fn spawn_socket_reader(
                 }
             }
         }
+        // `read_half` drops here; this closes the read side of the fd.
     });
 }
 
@@ -362,29 +435,26 @@ fn io_error_reason(e: &std::io::Error) -> String {
     .to_string()
 }
 
-/// Read the remote peer address live from the kernel via a cloned arc.
+/// Return the cached remote peer address for a socket.
 ///
-/// OTP's `inet:peername/1` makes a `getpeername` syscall on each call rather
-/// than returning a value cached at construction; this mirrors that by
-/// querying the live read half's `peer_addr()`. Returns `None` if the socket is
-/// closed.
-///
-/// OTP: `lib/kernel/src/inet.erl` `peername/1` -> `prim_inet:peername`.
-pub async fn socket_peer_addr(inner: &SocketInner) -> Option<SocketAddr> {
-    let rh = inner.read_half.lock().await;
-    rh.as_ref().and_then(|s| s.peer_addr().ok())
+/// Connected-socket addresses are immutable; the value is cached at
+/// `SocketState::new` from a synchronous `getpeername` call, matching the
+/// result OTP's `prim_inet:peername` would return from a live `getpeername`
+/// syscall (`lib/kernel/src/inet.erl` `peername/1`). Returns `None` if the
+/// address was not available at construction (socket already closed, or OS
+/// error -- rare).
+pub fn socket_peer_addr(inner: &SocketInner) -> Option<SocketAddr> {
+    inner.peer_addr
 }
 
-/// Read the local address live from the kernel via a cloned arc.
+/// Return the cached local address for a socket.
 ///
-/// OTP's `inet:sockname/1` makes a `getsockname` syscall on each call; this
-/// mirrors that via the live read half's `local_addr()`. Returns `None` if the
-/// socket is closed.
-///
-/// OTP: `lib/kernel/src/inet.erl` `sockname/1` -> `prim_inet:sockname`.
-pub async fn socket_local_addr(inner: &SocketInner) -> Option<SocketAddr> {
-    let rh = inner.read_half.lock().await;
-    rh.as_ref().and_then(|s| s.local_addr().ok())
+/// Cached at `SocketState::new` from a synchronous `getsockname` call.
+/// OTP's `prim_inet:sockname` calls `getsockname` per-call; the result is
+/// identical for a connected socket (`lib/kernel/src/inet.erl` `sockname/1`).
+/// Returns `None` if the address was not available at construction.
+pub fn socket_local_addr(inner: &SocketInner) -> Option<SocketAddr> {
+    inner.local_addr
 }
 
 /// Send bytes via a cloned `SocketInner` arc.
@@ -418,6 +488,7 @@ pub async fn socket_send(inner: &SocketInner, data: Vec<u8>) -> Result<(), std::
 /// - `length > 0`: read exactly `length` bytes.
 ///
 /// Locks only the read half, so a concurrent `socket_send` is not blocked.
+/// Only called in passive mode (no active-mode reader task running).
 ///
 /// OTP: `gen_tcp:recv/2,3` -- `lib/kernel/src/gen_tcp.erl:recv/2`.
 pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, std::io::Error> {
@@ -465,19 +536,24 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
     }
 }
 
-/// Close a socket via a cloned `SocketInner` handle.
+/// Close a socket synchronously via a cloned `SocketInner` handle.
 ///
-/// Takes both halves; dropping them closes the underlying fd. This is the
-/// deterministic drop-hook path (`gen_tcp:close/1`); an implicit drop of the
-/// last `Arc` clone of either half achieves the same close on its own.
-pub async fn socket_close(inner: &SocketInner) {
-    // Signal the active-mode reader to stop before contending for the read-half
-    // lock: if the reader is parked in `read().await`, the notify makes its
-    // `select!` drop the read and release the lock so this `take()` proceeds.
-    // `notify_one` latches a permit if the reader is not yet awaiting, so the
-    // signal is not lost to a race between this call and the reader's next
-    // `select!` registration.
+/// Signals the active-mode reader task to stop. The read half drops when the
+/// reader task exits (it owns the half directly after `spawn_socket_reader`
+/// takes it out of the `Option`), or when the last `Arc` clone of the
+/// `SocketInner` releases (passive mode -- no reader task). The write half
+/// drops with the last `Arc` clone after the resource table entry is removed.
+///
+/// This is synchronous (no `.await`). The actual fd close is deferred to
+/// the drop of the last `SocketInner` clone, which happens immediately after
+/// `gen_tcp:close/1` removes the resource table entry.
+///
+/// OTP: `gen_tcp:close/1` -- `lib/kernel/src/gen_tcp.erl:close/1`.
+pub fn socket_close(inner: &SocketInner) {
+    // Signal the active-mode reader to stop. If no reader is running, the
+    // notification is latched and harmlessly consumed on the next (never-)
+    // select! iteration.
     inner.shutdown.notify_one();
-    let _ = inner.read_half.lock().await.take();
-    let _ = inner.write_half.lock().await.take();
+    // The halves drop when the last Arc clone of SocketInner releases after
+    // the resource table entry is removed by the caller.
 }

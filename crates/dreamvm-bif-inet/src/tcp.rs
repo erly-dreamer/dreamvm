@@ -1,9 +1,11 @@
 //! BIF bodies for `gen_tcp:*` and `inet:*`.
 //!
 //! Each function implements the OTP-canonical semantics for its BIF.
-//! All I/O calls use `tokio::runtime::Handle::current().block_on(...)` at
-//! v0.4 (synchronous blocking stance); see crate-level documentation for the
-//! v0.5 trap-resume upgrade path.
+//! I/O calls for genuinely-async operations (accept, recv, send, connect) use
+//! `trap_io` to park the calling process and resume it when the future
+//! completes. Sync-compatible operations (close, peer_addr, local_addr) are
+//! synchronous -- no `block_on` or `run_blocking_io`. See `resource.rs` for
+//! the design rationale.
 //!
 //! ## Return-value conventions
 //!
@@ -13,14 +15,14 @@
 //! Hard type errors (wrong term shape for a required argument) raise
 //! `Exception::error(badarg)` matching OTP behaviour.
 //!
-//! ## Arc-clone bridging pattern (v0.4)
+//! ## Arc-clone bridging pattern
 //!
 //! `Resource<T>::with_value` gives a `&T` inside a closure boundary. Async
 //! methods on `&T` produce futures that borrow `T`, which cannot escape the
 //! closure. The fix: `ListenerState` and `SocketState` expose a sync
-//! `clone_inner()` method that clones the inner `Arc<Mutex<...>>`. BIF callers
-//! call `clone_inner()` inside `with_value`, then drive async I/O via
-//! `block_on` on the cloned arc outside the closure.
+//! `clone_inner()` method that clones the inner `Arc<...>`. BIF callers
+//! call `clone_inner()` inside `with_value`, then drive async or sync
+//! operations on the cloned arc outside the closure.
 //!
 //! ## OTP citations
 //!
@@ -38,7 +40,6 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
@@ -47,7 +48,6 @@ use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_term::{Repr, Term};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
 
 use crate::atoms::{
     atom_badarg, atom_closed, atom_eaddrinuse, atom_econnrefused, atom_error, atom_no_runtime,
@@ -56,7 +56,7 @@ use crate::atoms::{
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    ListenerInner, ListenerState, SocketInner, SocketState, listener_accept, listener_close,
+    ListenerCell, ListenerState, SocketInner, SocketState, listener_accept, listener_close,
     socket_close, socket_local_addr, socket_peer_addr, socket_recv, socket_send,
     spawn_socket_reader,
 };
@@ -283,36 +283,13 @@ fn service_name_to_port(name: &str) -> Option<u16> {
 /// runtime is present, degrade gracefully to a catchable `error:no_runtime`
 /// rather than panicking and tearing down the scheduler thread: a crashing
 /// VM is worse than a typed error (resilience model).
+///
+/// Used by BIFs that spawn tokio tasks (`spawn_socket_reader` via
+/// `apply_active_mode`) and by `bif_listen_2_inner` to verify a runtime is
+/// present before binding.
 fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| Exception::error(Term::atom(atom_no_runtime())))
-}
-
-/// Drive an async future to completion from a synchronous BIF body, escaping
-/// the runtime context when this thread is already inside a `block_on`.
-///
-/// Plain `handle.block_on(fut)` panics with "Cannot start a runtime from
-/// within a runtime" when called from a thread already driving a
-/// `block_on` (e.g. the daemon's `runtime.block_on(run_node(...))` -- the
-/// boot path then calls into BEAM bytecode, BEAM calls `gen_tcp:close/1`,
-/// the BIF re-enters block_on on the same thread). On a multi-thread
-/// runtime we can use `task::block_in_place` to mark the thread as
-/// "blocking" so the runtime moves outstanding tasks off it, then nest
-/// the block_on safely. On a current-thread runtime (the
-/// `dreamvm-test-harness` tests, the in-process probes) there is no
-/// other worker to migrate to, so `block_in_place` is unavailable; fall
-/// back to plain `block_on` which only fails on the
-/// nested-on-current-thread case (the runtime flavor's invariant).
-///
-/// Inlining keeps the typical BIF body short -- the helper is a couple of
-/// lines but it is called from every close / peer_addr / local_addr arm.
-fn run_blocking_io<F: std::future::Future>(handle: &tokio::runtime::Handle, fut: F) -> F::Output {
-    match handle.runtime_flavor() {
-        tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(fut))
-        }
-        _ => handle.block_on(fut),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -389,8 +366,8 @@ pub(crate) fn bif_accept_1_inner(listener_term: Term) -> Result<Term, Exception>
     };
 
     let listener_res = lookup_listener(&rref).ok_or_else(badarg)?;
-    // Clone the Arc inside with_value; drive async outside the closure.
-    let inner_arc: Arc<Mutex<_>> = listener_res
+    // Clone the listener cell inside with_value; drive async outside the closure.
+    let cell = listener_res
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
@@ -404,7 +381,7 @@ pub(crate) fn bif_accept_1_inner(listener_term: Term) -> Result<Term, Exception>
     // and builds the `{ok, Socket}` / `{error, Reason}` term itself. The
     // scheduler parks the caller and resumes it with this term.
     trap_io(async move {
-        match listener_accept(&inner_arc).await {
+        match listener_accept(&cell).await {
             Ok((stream, _peer)) => {
                 let state = Resource::new(SocketState::new(stream, owner));
                 let (_key, rref) = register_socket(state);
@@ -436,7 +413,7 @@ pub(crate) fn bif_accept_2_inner(
     };
 
     let listener_res = lookup_listener(&rref).ok_or_else(badarg)?;
-    let inner_arc: Arc<Mutex<_>> = listener_res
+    let cell = listener_res
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
 
@@ -446,10 +423,10 @@ pub(crate) fn bif_accept_2_inner(
     // K1: trap (with the optional timeout applied inside the driver future).
     trap_io(async move {
         let result = match timeout_ms {
-            None => listener_accept(&inner_arc).await,
+            None => listener_accept(&cell).await,
             Some(ms) => {
                 let duration = std::time::Duration::from_millis(ms);
-                match tokio::time::timeout(duration, listener_accept(&inner_arc)).await {
+                match tokio::time::timeout(duration, listener_accept(&cell)).await {
                     Ok(r) => r,
                     Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
                 }
@@ -798,11 +775,11 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
     };
 
     let key = rref.as_ptr() as usize;
-    let handle = tokio_handle()?;
 
-    // Try as a socket first, then as a listener. close/1 is non-blocking (it
-    // does not wait on a peer event), so it stays a synchronous `block_on` --
-    // only the wait-for-peer BIFs (accept/recv/send/connect) trap.
+    // Try as a socket first, then as a listener. close/1 is synchronous
+    // (signals shutdown + removes the table entry; the fd closes when the
+    // last Arc clone of the inner halves releases). Only the wait-for-peer
+    // BIFs (accept/recv/send/connect) trap.
     let socket_handles = socket_table()
         .lock()
         .expect("socket table poisoned")
@@ -812,13 +789,13 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
                 .ok()
         });
 
-    if let Some((arc, delivery_id)) = socket_handles {
+    if let Some((inner, delivery_id)) = socket_handles {
         // Deregister active-mode delivery (drops the channel receiver, which
-        // makes the reader task exit on its next send) before closing the fd.
+        // makes the reader task exit on its next send) before signalling close.
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
-        run_blocking_io(&handle, socket_close(&arc));
+        socket_close(&inner);
         socket_table()
             .lock()
             .expect("socket table poisoned")
@@ -835,25 +812,19 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
                 .ok()
         });
 
-    if let Some((arc, owner, local_addr)) = listener_info {
+    if let Some((cell, owner, local_addr)) = listener_info {
         // DREAMVM_TRACE_LISTENER_CLOSE: emit a pid-keyed line so the
         // corresponding `dreamvm-trap-drain owner=... -> DISCONNECTED` event
         // (which fires when the parked acceptor's tx sender dies) can be
-        // back-traced to the close that caused it.
-        //
-        // `owner` is the listener's recorded owner pid (set at listen/2 time);
-        // this is the closest pid to "the closer" available without adding a
-        // cross-crate process-registry lookup. For the supervised teardown path
-        // (supervisor exits, close_owned_sockets_for_owner runs) it will
-        // already match; for an explicit gen_tcp:close/1 call from a different
-        // process it will be the listener owner, not the caller.
+        // back-traced to the close that caused it. `owner` is the listener's
+        // recorded owner pid (set at listen/2 time).
         if std::env::var_os("DREAMVM_TRACE_LISTENER_CLOSE").is_some() {
             eprintln!(
                 "dreamvm-trap-listener-close pid={owner:?} port={} kind=tcp",
                 local_addr.port()
             );
         }
-        run_blocking_io(&handle, listener_close(&arc));
+        listener_close(&cell);
         listener_table()
             .lock()
             .expect("listener table poisoned")
@@ -911,13 +882,13 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
 /// driver/port release; sockets follow the same owner-release discipline.
 pub fn close_owned_sockets_for_owner(
     owner: &dreamvm_term::Pid,
-    handle: &tokio::runtime::Handle,
+    _handle: &tokio::runtime::Handle,
 ) -> usize {
     let mut closed = 0usize;
 
     // Sockets: collect (key, inner-handle, delivery_id) for owner matches under
-    // the lock, then close + remove. We snapshot first so the fd close and the
-    // table mutation do not hold the table lock across `block_on`.
+    // the lock, then close + remove. Snapshot first so the table lock is
+    // not held across the close operations.
     let socket_victims: Vec<(usize, SocketInner, Option<u64>)> = socket_table()
         .lock()
         .expect("socket table poisoned")
@@ -939,7 +910,7 @@ pub fn close_owned_sockets_for_owner(
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
-        run_blocking_io(handle, socket_close(&inner));
+        socket_close(&inner);
         socket_table()
             .lock()
             .expect("socket table poisoned")
@@ -948,33 +919,32 @@ pub fn close_owned_sockets_for_owner(
     }
 
     // Listeners: same shape, no delivery registration to clear.
-    let listener_victims: Vec<(usize, Arc<Mutex<ListenerInner>>, std::net::SocketAddr)> =
-        listener_table()
-            .lock()
-            .expect("listener table poisoned")
-            .iter()
-            .filter_map(|(key, res)| {
-                res.with_value(|ls| {
-                    if ls.owner().as_ref() == Some(owner) {
-                        Some((*key, ls.clone_inner(), ls.local_addr()))
-                    } else {
-                        None
-                    }
-                })
-                .ok()
-                .flatten()
+    let listener_victims: Vec<(usize, ListenerCell, std::net::SocketAddr)> = listener_table()
+        .lock()
+        .expect("listener table poisoned")
+        .iter()
+        .filter_map(|(key, res)| {
+            res.with_value(|ls| {
+                if ls.owner().as_ref() == Some(owner) {
+                    Some((*key, ls.clone_inner(), ls.local_addr()))
+                } else {
+                    None
+                }
             })
-            .collect();
+            .ok()
+            .flatten()
+        })
+        .collect();
 
     let trace_listener_close = std::env::var_os("DREAMVM_TRACE_LISTENER_CLOSE").is_some();
-    for (key, inner, local_addr) in listener_victims {
+    for (key, cell, local_addr) in listener_victims {
         if trace_listener_close {
             eprintln!(
                 "dreamvm-trap-listener-close pid={owner:?} port={} kind=tcp",
                 local_addr.port()
             );
         }
-        run_blocking_io(handle, listener_close(&inner));
+        listener_close(&cell);
         listener_table()
             .lock()
             .expect("listener table poisoned")
@@ -1363,12 +1333,12 @@ pub(crate) fn bif_peername_1_inner(socket_term: Term) -> Result<Term, Exception>
     };
 
     let socket_res = lookup_socket(&rref).ok_or_else(badarg)?;
-    let inner_arc = socket_res
+    let inner = socket_res
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
 
-    let handle = tokio_handle()?;
-    match run_blocking_io(&handle, socket_peer_addr(&inner_arc)) {
+    // socket_peer_addr is synchronous (returns the cached address).
+    match socket_peer_addr(&inner) {
         Some(addr) => Ok(ok_tuple(sockaddr_to_term(addr))),
         None => Ok(error_tuple(Term::atom(atom_closed()))),
     }
@@ -1395,11 +1365,11 @@ pub(crate) fn bif_sockname_1_inner(socket_term: Term) -> Result<Term, Exception>
     };
 
     if let Some(res) = lookup_socket(&rref) {
-        let inner_arc = res
+        let inner = res
             .with_value(|ss| ss.clone_inner())
             .map_err(|_| badarg())?;
-        let handle = tokio_handle()?;
-        return match run_blocking_io(&handle, socket_local_addr(&inner_arc)) {
+        // socket_local_addr is synchronous (returns the cached address).
+        return match socket_local_addr(&inner) {
             Some(addr) => Ok(ok_tuple(sockaddr_to_term(addr))),
             None => Ok(error_tuple(Term::atom(atom_closed()))),
         };
@@ -1429,11 +1399,11 @@ pub(crate) fn bif_port_1_inner(socket_term: Term) -> Result<Term, Exception> {
     };
 
     if let Some(res) = lookup_socket(&rref) {
-        let inner_arc = res
+        let inner = res
             .with_value(|ss| ss.clone_inner())
             .map_err(|_| badarg())?;
-        let handle = tokio_handle()?;
-        return match run_blocking_io(&handle, socket_local_addr(&inner_arc)) {
+        // socket_local_addr is synchronous (returns the cached address).
+        return match socket_local_addr(&inner) {
             Some(addr) => Ok(ok_tuple(Term::from(addr.port() as i64))),
             None => Ok(error_tuple(Term::atom(atom_closed()))),
         };
