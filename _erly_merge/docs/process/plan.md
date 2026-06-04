@@ -47,22 +47,43 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **`erly-dist-pool-blocking` thread-per-peer re-architecture**
-  (ADR 0030; trigger: before promoting the blocking pool to `Status:
-  ready`). The big-engineering remaining item, gated.
+- **Audit batch 1 + batch 2 follow-on drifts (8 + 13 entries).**
+  The two coherence-sweep findings files at
+  `docs/process/audit-findings/scope-doc-vs-code-axis-1-2026-06.md`
+  and `...-batch-2-2026-06.md` list remaining drifts after the
+  blocker-fix sweep. Batch 1's 3 blockers + Findings 9-13 closed.
+  Remaining batch 2 blockers: Finding 13
+  (`erly-supervisor-host-blocking::start_dynamic_child` return-type
+  mismatch) and Finding 17 (`erly-cluster::code` submodule shipped
+  but scope doc says Out of domain -- needs a scope decision,
+  not just a doc edit).
+- **Axis-1 sweep continuation (~60 crates remaining).** Two batches
+  of 12 done. The remaining workspace deserves the same pass.
+- **`erly-cluster-mutate` v1 implementation.** Design landed
+  resolving the four open questions (`docs/crates/erly-cluster-mutate.md`).
+  Implementation pending; the design names five submodules
+  (process / code / app / name / flag) plus supervisor wrappers.
+  Pull when a consumer surfaces a concrete mutating-verb need.
 - **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
   uniform N-node clusters (2..=5). Deferred until a consumer
   surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
   for per-node specs, and lifting the size cap above 5.
-- **Cross-cutting scope-doc-vs-code coherence sweep (post-audit
-  follow-up).** Periodic-audit axis-1 sweep across all crates. Cheap
-  per-crate cost; high cumulative value. Worth a single sweep pass
-  via `docs/process/periodic-audit.md`.
 - **Small followups (XS each, opportunistic):**
   - **`erly-supervisor` `significant` map key**: ChildSpec builder
     currently omits the OTP-24+ `significant => boolean()` flag;
     deferred with the `auto_shutdown` supervisor-flags pairing
     note. Earns its place if a consumer needs the matched pair.
+  - **`erly-node-tokio` DoD + Performance-budget authorship.** The
+    Status was flipped from `anticipated` to `in-progress` per the
+    audit; the next gate to `ready (v0.1)` is authoring the missing
+    DoD and Performance-budget sections per ADR-0005's release-
+    readiness checklist.
+  - **`erly-dist-pool-blocking` `DistConnection::poll` -> `select(2)`
+    follow-up.** The pool's `WORKER_POLL_TIMEOUT = 100ms` is a
+    documented workaround for `DistConnection::poll` using
+    `set_read_timeout` rather than honouring the waker mid-poll.
+    Switching the connection's poll to `select(2)` removes the
+    100ms cmd-latency ceiling. Not gating; future hardening.
 
 Three `MockAdapter` modes remain design-blocked per
 `by-design.md`: mode 5 (`with_lifecycle_script`, needs a
@@ -77,100 +98,74 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Consumer-migration + start_cluster v1 + Link-noproc wave (2026-06).**
-Four parallel chunks landed:
+**Pool-rebuild + audit + types-soundness wave (2026-06).** Three
+parallel passes through the backlog. 26 commits total across
+seven worktrees.
 
-- **`OtpFixture::start_cluster(n)` v1 (3 commits).** New
-  `cluster.rs` module: `OtpClusterSpec` builder (size 2..=5,
-  prefix, cookie, timeouts, OTP version) + `OtpClusterFixture`
-  wrapper owning shared `EpmdGuard` + `Vec<OtpFixture>`. Boot
-  sequence: spawn shared EPMD, boot N nodes against it,
-  initiator-driven `net_kernel:connect_node/1` from node[0],
-  then a full-mesh cross-connect pass (agent chose v1 = full-
-  mesh per the design doc's phasing section; my brief had
-  suggested hub-and-spoke as the v1 option). Realotp tests
-  cover 2-node and 3-node clusters asserting `erlang:nodes/0`
-  on each member sees the other N-1. v2 deferrals:
-  `from_specs(Vec<OtpNodeSpec>)` per-node-spec form, raising
-  the size cap above 5. The original "blocked by
-  erly-net-kernel" deferral was invalidated by the prior wave's
-  design doc.
-- **`erly-cover-blocking` realotp migration (1 commit).** The
-  coarse `selected_otp_major() >= 27` heuristic dropped in
-  favour of `OtpNodeSpec::with_coverage_support()`. 12 tests
-  still passing against mise-pinned OTP 29; 45 lines down to
-  5 net.
-- **`erly-erldist-tls-blocking` realotp migration (1 commit).**
-  Hand-rolled `EpmdGuard::start` + `write_ssl_dist_conf` +
-  manual `erl` boot dropped in favour of
-  `OtpFixture::start(&OtpNodeSpec::new(...).with_tls(...))`.
-  365 lines down to 57 net; the test now lives on the standard
-  fixture path.
-- **Inbound `DistMessage::Link` to dead local pid (3 commits,
-  real bug).** Both `erly-node-blocking` and `erly-node-tokio`
-  unconditionally called `link_registry.add(from, to)` on
-  inbound LINK, leaving orphan link entries when the local `to`
-  pid was dead. OTP-faithful behaviour (verified against
-  `dist.c:2244-2271`) is to send `DOP_EXIT { from: dead_local,
-  to: remote_linker, reason: noproc }` and record nothing.
-  Fix landed on both nodes with per-node unit tests; new
-  `docs/by-design.md` entry explains the rationale. Subagent
-  argued correctly that the conformance battery is the wrong
-  venue for the rule (it's above the substrate seam, not at
-  it); per-crate tests are load-bearing.
+- **`erly-dist-pool-blocking` ADR 0030 Phase 2 (13 commits).**
+  Thread-per-peer rebuild: `Pool<A: Adapter + Send>` with one
+  worker thread per peer running a `select(2)` loop over adapter
+  + wakeup pipe; crossbeam-channel cmd/event/reply channels.
+  Public API redesigned -- `tick` / `get` / `get_or_connect`
+  REMOVED; `with_peer<F, R>` / `fan_out<F, R>` / `poll_events` /
+  `shutdown` added; `PeerDownReason::WorkerPanicked` variant
+  added. `Pool::with_connector` takes `LocalCaller`. Consumers
+  migrated: `erly-cluster-fanout::FleetSession` and
+  `erly-cover-blocking::ClusterCoverSession`. Workspace-wide
+  side effect: `MockAdapter` flipped from `Rc<RefCell>` to
+  `Arc<Mutex>` for thread-per-peer use, swept across 27 test
+  files. Three flaky-test fixes landed alongside: (1)
+  `MockAdapter::poll` now honours `timeout` (was 100% CPU
+  hot-spin under load); (2) waker `try_send` instead of blocking
+  `send` (deadlock on full bounded channel during reconnect);
+  (3) `reconnect_within_window` wait condition requires both
+  `PeerDown` and a subsequent `PeerUp`. `WORKER_POLL_TIMEOUT =
+  100ms` is the named workaround for
+  `DistConnection::poll`'s `set_read_timeout`-vs-`select(2)`
+  mismatch (queued as a follow-up). Pool flipped to
+  `Status: ready (v0.1)` with scope doc + roadmap synced.
+- **Scope-doc-vs-code coherence audit (2 commits, two batches).**
+  Twelve crates each, foundation + protocol + node + harness in
+  batch 1; TLS dist + supervisor/genserver capability triplets +
+  supervisor-host triplet + erly-cluster in batch 2. Findings:
+  14 + 15 drifts total. Batch 1 = 3 blockers, 8 drifts, 3
+  cosmetics; batch 2 = 2 blockers, 10 drifts, 3 cosmetics.
+- **Audit-blocker fixes (6 commits).** Batch 1's 3 blockers +
+  Findings 9-13 closed: erly-node-blocking scope doc aligned
+  (subscribe + connect return types, Ref vs Reference naming,
+  9 missing Node methods, node_down_reason_term); erly-node-
+  tokio Status flipped from `anticipated` -> `in-progress` (DoD
+  + perf-budget authorship is the gate to `ready`); erly-etf /
+  erly-erldist / erly-erldist-blocking / erly-rpc scope-doc
+  drifts closed.
+- **erly-types ImproperList soundness (2 commits).** New
+  `pub struct ImproperListAtom { head, term }` with `pub(crate)
+  fn new()` newtype encapsulating the raw BDD atom previously
+  exposed as `AtomKind::ImproperList(Type, Type)`. Construction
+  paths now structurally unreachable from outside the crate.
+  External pattern-match site in `xtask/oracle/types_stdlib.rs`
+  uses the new `head()` / `term()` accessors. Deferred entry in
+  erly-types scope doc closed.
+- **`erly-node-blocking::tests/unit.rs` Node::reply_gen_call
+  integration test (1 commit).** Cross-crate `$gen_call` ->
+  `reply_gen_call` -> `AliasSend` round-trip via two in-process
+  TCP-connected nodes. Closes the harness-pilot follow-up
+  cosmetic item.
+- **`erly-cluster-mutate` design (2 commits).** The stub scope
+  doc's four open questions resolved: curated five-submodule
+  surface (process/code/app/name/flag) + supervisor wrappers;
+  flat `ProcessFlag` enum covering all 10 documented variants
+  with `error_handler` deferred; `start()` + `start_typed()`
+  plus `ensure_started`/`ensure_started_typed`; authorization
+  composed externally via `erly-authorization` wrapping. Scope
+  doc rewritten to ADR-0005 shape; implementation pending.
 
-**Prior wave -- OtpFixture extensions (2026-06).** Three of the
-four queued extensions shipped + the fourth (start_cluster)
-landed as a design doc:
-
-- **`with_companion_library()` (2 commits).** New
-  `OtpNodeSpec::with_companion_library()` builder; at fixture
-  start, the harness looks up the OTP-major-matching `.beam`
-  from `erly-companion-beams`, writes it to a per-fixture
-  `tempfile::TempDir` as `erly_companion.beam`, and adds the
-  dir to the boot args via `-pa <path>`. Tempdir held in a
-  Drop-ordered fixture field (last-declared, cleans up after
-  node death). Unsupported OTP majors surface via
-  `fixture_unavailable`. Realotp test calls `code:which/1` and
-  asserts a non-`non_existing` charlist reply. Subagent caught
-  a brief error (the reply shape is a charlist, not
-  `{file, _}`) and corrected it empirically.
-- **`with_tls(OtpTlsConfig)` (3 commits).** New `otp_tls`
-  module exposes `OtpTlsConfig` (CA + server + client cert/key
-  paths, `verify_peer` toggle, `tls_versions` list) and a
-  sans-io `render_ssl_dist_conf` that produces the
-  `[{client, [...]}, {server, [...]}]` Erlang-term shape OTP's
-  `-ssl_dist_optfile` expects. The fixture wiring writes the
-  rendered conf to a per-fixture tempdir and threads
-  `-proto_dist inet_tls -ssl_dist_optfile <path>` into the
-  boot args. Realotp test references the committed
-  `erly-erldist-tls-blocking/tests/fixtures/tls/` cert pair via
-  a relative path and round-trips an
-  `rpc:call(erlang, node, [])`. Added `erly-erldist-tls-blocking`,
-  `erly-epmd-blocking`, `rustls`, `rustls-pki-types` as
-  dev-deps (harness is layer-excluded so the layer rule does
-  not fire).
-- **`with_coverage_support()` (2 commits).** New
-  `OtpNodeSpec::with_coverage_support()` builder runs a
-  short-lived `erl -noshell` probe (no EPMD, no net_kernel) at
-  fixture creation that calls `code:coverage_support/0`;
-  non-`true` returns `None` (skip-fixture shape). Replaces the
-  coarse `selected_otp_major() >= 27` heuristic
-  `erly-cover-blocking::tests/realotp.rs` currently uses.
-  Subagent verified against OTP source that
-  `code:coverage_support/0`'s spec is `boolean()`, not the
-  list-of-atoms shape my brief incorrectly stated; corrected
-  the probe accordingly.
-- **`start_cluster(n)` design doc** (1 commit). 412-line
-  markdown sketch covering API shape, EPMD topology (shared
-  EPMD on a wrapper `OtpClusterFixture`), boot sequence
-  (initiator-driven `connect_node/1` plus full-mesh cross-
-  connect), readiness contract, failure modes, hidden-vs-
-  visible posture, v1 phasing, and consumer-test prototypes
-  across the three named consumer crates. Invalidates the
-  prior "blocked by erly-net-kernel" deferral rationale.
-
-**Prior chunks (detail in git log):** Wave A+B+C+D 2026-06
+**Prior chunks (detail in git log):**
+2026-06 Consumer-migration + start_cluster v1 + Link-noproc
+wave (start_cluster v1 / cover + tls realotp migrations / inbound
+Link-to-dead-pid noproc fix on both nodes); OtpFixture extensions
+wave (`with_companion_library` / `with_tls` / `with_coverage_support`
+shipped, `start_cluster` design landed); Wave A+B+C+D 2026-06
 (harness pilot follow-ups, weak-deferral code follow-on across
 6 crates, MockAdapter mode 6 / mode 7 deferral, Wave-2 tokio
 DoD walks for erldist-tokio / erldist-tls-tokio / rpc-tokio);
@@ -182,28 +177,38 @@ across ~26 fix commits).
 
 ## Recent discoveries
 
-Routed from the OtpFixture-extensions wave (2026-06):
+Routed from the pool-rebuild + audit wave (2026-06):
 
-- **Per-agent-branch + sequential rebase-onto-main works well for
-  shared-scope-doc waves.** Four parallel subagents each on their
-  own worktree branch produced clean attribution and clean
-  rebase-resolution conflicts (mostly textual union of independent
-  additions to the same struct / impl block / scope-doc list).
-  No commit-message-vs-content mismatches like Wave D's
-  shared-worktree dispatch. The cost is the PM-side serial
-  rebase + conflict resolution step (~5 minutes per branch with
-  ~3 conflict sites each, all union-resolve). Worth the cost when
-  agents touch the same handful of files; the parallel-on-shared-
-  tree approach is right only when files genuinely don't overlap.
-- **Subagent-caught brief errors are signal, not noise.** Two of
-  the three implementation agents flagged factual errors in my
-  brief: (a) `code:which/1` returns a charlist path, not `{file,
-  Path}`; (b) `code:coverage_support/0` returns `boolean()`, not
-  the list-of-atoms shape. Both verified against OTP source by
-  the agent before adapting. This is the inverse of
-  `feedback_verify_reviewer_citations` and the same discipline
-  the project's own auditor briefs require. Worth surfacing as
-  "good catch" telemetry rather than treating as deviation.
+- **`MockAdapter::poll` busy-spinning was the root cause of
+  multiple flaky test failures under parallel load.** Three
+  separate symptoms (lifecycle `fan_out_failed_peer_is_skipped`,
+  cluster-fanout `reconnect_within_window_works_with_worker_rpc`,
+  random timeout-bound stalls) all traced to a single root cause:
+  `MockAdapter::poll` ignored its timeout parameter and returned
+  immediately. Pool worker threads call `poll` in a tight loop;
+  under thread-per-peer, workers spinning at 100% CPU caused
+  scheduler starvation of sibling workers. Fix: `MockAdapter::poll`
+  now sleeps `timeout` when no events ready. Two follow-on bugs
+  (waker-channel deadlock on full bounded channel, test wait
+  condition too loose) surfaced once the spin was removed. Worth a
+  by-design.md entry if other mock impls in the workspace risk the
+  same shape.
+
+- **`DistConnection::poll` uses `set_read_timeout`, not `select(2)`
+  -- waker is best-effort.** Documented and worked around with a
+  100ms `WORKER_POLL_TIMEOUT` in `erly-dist-pool-blocking`. Real
+  fix is to switch `DistConnection::poll` to `select(2)` over the
+  socket + wakeup pipe; queued as a follow-up. Not gating but
+  bounds command latency.
+
+- **Periodic-audit axis-1 (scope-doc-vs-code) is genuinely
+  productive.** Two batches of 12 crates each surfaced 29 drifts
+  total (5 blockers, 18 drifts, 6 cosmetics). The blockers are
+  doc-vs-code-API mismatches that would cause real consumer-side
+  compile errors. `check-scope-docs` and `check-roadmap-status`
+  xtask gates cover only error-tables + Status / roadmap-row
+  coherence; the wider behavioural / surface-claim axis needs
+  the periodic audit pass. ~60 crates remain to sweep.
 
 ## Eventually
 

@@ -103,12 +103,17 @@ this doc becomes a graveyard.
   `FileHost` parameterized by the mailbox type, not the substrate?"
   for the exemplar derivation.
 
-- **`erly-dist-pool-blocking` thread-per-peer re-architecture** (ADR 0030):
-  adapter `waker()` + per-peer thread + remove `tick` + add `with_peer` /
-  `fan_out` / `poll_events` / `shutdown`. Consumer migration affects
-  `erly-cluster-fanout`, `erly-cover-blocking`, `erly-anchor`, possibly
-  `erly-node-blocking`. **Trigger:** before promoting the blocking pool to
-  `Status: ready`.
+- ~~**`erly-dist-pool-blocking` thread-per-peer re-architecture** (ADR
+  0030).~~ **Shipped 2026-06.** Pool rebuilt around thread-per-peer
+  workers + crossbeam-channel cmd/event/reply channels; `tick`/`get`/
+  `get_or_connect` removed; `with_peer`/`fan_out`/`poll_events`/
+  `shutdown` added; `PeerDownReason::WorkerPanicked` variant added.
+  Consumers migrated: `erly-cluster-fanout::FleetSession` and
+  `erly-cover-blocking::ClusterCoverSession`. `MockAdapter` flipped
+  workspace-wide from `Rc<RefCell>` to `Arc<Mutex>` for thread-per-peer
+  use (27 test files swept). Pool flipped to `Status: ready (v0.1)`.
+  Open follow-up: `DistConnection::poll` -> `select(2)` migration
+  (the 100ms `WORKER_POLL_TIMEOUT` is the named workaround).
 
 - **Tokio sibling-tier readiness fleet pass -- closed (capability
   siblings + Wave 2 wire-protocol crates).** Eight capability-tokio
@@ -338,10 +343,11 @@ this doc becomes a graveyard.
   threads exit, the host accepts + refuses forever with no signal;
   `JoinHandle`s never observed). Detail:
   `docs/crates/erly-erpc-host-blocking.md` Out of scope.
-- **`erly-types`:** `ImproperList` structural invariant (soundness depends on
-  the raw atom always being wrapped by the ctx constructors -- convention, not
-  structure; investigate a crate-private raw ctor / newtype). Detail:
-  `docs/crates/erly-types.md` Deferred.
+- ~~**`erly-types`:** `ImproperList` structural invariant.~~ **Shipped
+  2026-06.** `pub struct ImproperListAtom { head, term }` newtype with
+  crate-private constructor encapsulates the raw BDD atom previously
+  exposed as `AtomKind::ImproperList(Type, Type)`. External
+  construction structurally unreachable.
 - **`erly-mnesia`:** differential-oracle coverage for a *populated* `snmp`
   ustruct and `Storage::External` per-node classification -- both toolchain
   -blocked (need the `snmp` app configured at table creation / a committed
