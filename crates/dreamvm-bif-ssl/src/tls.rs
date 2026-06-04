@@ -1048,13 +1048,25 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
         return Ok(Term::atom(atom_ok()));
     }
 
-    let listener_arc = tls_listener_table()
+    let listener_info = tls_listener_table()
         .lock()
         .expect("tls listener table poisoned")
         .get(&key)
-        .and_then(|res| res.with_value(|ls| ls.clone_inner()).ok());
+        .and_then(|res| {
+            res.with_value(|ls| (ls.clone_inner(), ls.owner(), ls.local_addr()))
+                .ok()
+        });
 
-    if let Some(arc) = listener_arc {
+    if let Some((arc, owner, local_addr)) = listener_info {
+        // DREAMVM_TRACE_LISTENER_CLOSE: see matching comment in
+        // `dreamvm-bif-inet::tcp::bif_close_1_inner`. Same semantics;
+        // `owner` is the TLS listener's recorded owner pid.
+        if std::env::var_os("DREAMVM_TRACE_LISTENER_CLOSE").is_some() {
+            eprintln!(
+                "dreamvm-trap-listener-close pid={owner:?} port={} kind=tls",
+                local_addr.port()
+            );
+        }
         run_blocking_io(&handle, tls_listener_close(&arc));
         tls_listener_table()
             .lock()
@@ -1142,24 +1154,32 @@ pub fn close_owned_sockets_for_owner(
     }
 
     // Listeners: same shape, no delivery registration to clear.
-    let listener_victims: Vec<(usize, Arc<Mutex<TlsListenerInner>>)> = tls_listener_table()
-        .lock()
-        .expect("tls listener table poisoned")
-        .iter()
-        .filter_map(|(key, res)| {
-            res.with_value(|ls| {
-                if ls.owner().as_ref() == Some(owner) {
-                    Some((*key, ls.clone_inner()))
-                } else {
-                    None
-                }
+    let listener_victims: Vec<(usize, Arc<Mutex<TlsListenerInner>>, std::net::SocketAddr)> =
+        tls_listener_table()
+            .lock()
+            .expect("tls listener table poisoned")
+            .iter()
+            .filter_map(|(key, res)| {
+                res.with_value(|ls| {
+                    if ls.owner().as_ref() == Some(owner) {
+                        Some((*key, ls.clone_inner(), ls.local_addr()))
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten()
             })
-            .ok()
-            .flatten()
-        })
-        .collect();
+            .collect();
 
-    for (key, inner) in listener_victims {
+    let trace_listener_close = std::env::var_os("DREAMVM_TRACE_LISTENER_CLOSE").is_some();
+    for (key, inner, local_addr) in listener_victims {
+        if trace_listener_close {
+            eprintln!(
+                "dreamvm-trap-listener-close pid={owner:?} port={} kind=tls",
+                local_addr.port()
+            );
+        }
         run_blocking_io(handle, tls_listener_close(&inner));
         tls_listener_table()
             .lock()

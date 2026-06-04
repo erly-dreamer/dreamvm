@@ -826,13 +826,33 @@ pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
         return Ok(Term::atom(atom_ok()));
     }
 
-    let listener_arc = listener_table()
+    let listener_info = listener_table()
         .lock()
         .expect("listener table poisoned")
         .get(&key)
-        .and_then(|res| res.with_value(|ls| ls.clone_inner()).ok());
+        .and_then(|res| {
+            res.with_value(|ls| (ls.clone_inner(), ls.owner(), ls.local_addr()))
+                .ok()
+        });
 
-    if let Some(arc) = listener_arc {
+    if let Some((arc, owner, local_addr)) = listener_info {
+        // DREAMVM_TRACE_LISTENER_CLOSE: emit a pid-keyed line so the
+        // corresponding `dreamvm-trap-drain owner=... -> DISCONNECTED` event
+        // (which fires when the parked acceptor's tx sender dies) can be
+        // back-traced to the close that caused it.
+        //
+        // `owner` is the listener's recorded owner pid (set at listen/2 time);
+        // this is the closest pid to "the closer" available without adding a
+        // cross-crate process-registry lookup. For the supervised teardown path
+        // (supervisor exits, close_owned_sockets_for_owner runs) it will
+        // already match; for an explicit gen_tcp:close/1 call from a different
+        // process it will be the listener owner, not the caller.
+        if std::env::var_os("DREAMVM_TRACE_LISTENER_CLOSE").is_some() {
+            eprintln!(
+                "dreamvm-trap-listener-close pid={owner:?} port={} kind=tcp",
+                local_addr.port()
+            );
+        }
         run_blocking_io(&handle, listener_close(&arc));
         listener_table()
             .lock()
@@ -928,24 +948,32 @@ pub fn close_owned_sockets_for_owner(
     }
 
     // Listeners: same shape, no delivery registration to clear.
-    let listener_victims: Vec<(usize, Arc<Mutex<ListenerInner>>)> = listener_table()
-        .lock()
-        .expect("listener table poisoned")
-        .iter()
-        .filter_map(|(key, res)| {
-            res.with_value(|ls| {
-                if ls.owner().as_ref() == Some(owner) {
-                    Some((*key, ls.clone_inner()))
-                } else {
-                    None
-                }
+    let listener_victims: Vec<(usize, Arc<Mutex<ListenerInner>>, std::net::SocketAddr)> =
+        listener_table()
+            .lock()
+            .expect("listener table poisoned")
+            .iter()
+            .filter_map(|(key, res)| {
+                res.with_value(|ls| {
+                    if ls.owner().as_ref() == Some(owner) {
+                        Some((*key, ls.clone_inner(), ls.local_addr()))
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten()
             })
-            .ok()
-            .flatten()
-        })
-        .collect();
+            .collect();
 
-    for (key, inner) in listener_victims {
+    let trace_listener_close = std::env::var_os("DREAMVM_TRACE_LISTENER_CLOSE").is_some();
+    for (key, inner, local_addr) in listener_victims {
+        if trace_listener_close {
+            eprintln!(
+                "dreamvm-trap-listener-close pid={owner:?} port={} kind=tcp",
+                local_addr.port()
+            );
+        }
         run_blocking_io(handle, listener_close(&inner));
         listener_table()
             .lock()
