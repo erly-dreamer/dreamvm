@@ -89,6 +89,21 @@
 //!                              functions) against curated content+mode inputs in
 //!                              `oracles/cookie/inputs.toml`. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
+//!   gen-code-oracle            Regenerate the erly-code BIF-decoder oracle by driving
+//!                              `oracles/code/probe.erl`: starts one real OTP peer node
+//!                              (all kernel/stdlib modules loaded at boot), loads two
+//!                              ephemeral modules (`oracle_eph`, `oracle_eph2`) for the
+//!                              purge/soft_purge scenarios, then invokes each curated BIF
+//!                              (all_loaded, which, module_status, get_path, get_mode,
+//!                              purge, soft_purge) via rpc:call. 10 scenarios covering
+//!                              all distinct decoder branches (Vec<ModuleEntry> non-empty,
+//!                              Some(File), None for non_existing, Some(Preloaded),
+//!                              Loaded status, NotLoaded status, Vec<String> path list,
+//!                              Interactive mode, PurgeResult did_kill false,
+//!                              SoftPurgeResult Purged). Runs under the mise-pinned OTP.
+//!                              Writes `code_oracle.toml` under
+//!                              `crates/erly-code/tests/fixtures/`. Requires `mise`
+//!                              and a reachable `epmd`. See ADR 0008.
 //!   gen-companion-beams        Compile `erly_companion.erl` against every OTP major
 //!                              in the supported matrix and write the resulting .beam
 //!                              blobs to `crates/erly-companion-beams/beams/`.
@@ -562,6 +577,7 @@ fn main() {
         Some("gen-beam-format-oracle") => exit_on_err(oracle::gen_beam_format_oracle()),
         Some("gen-beam-disasm-oracle") => exit_on_err(oracle::gen_beam_disasm_oracle()),
         Some("gen-cookie-oracle") => exit_on_err(oracle::gen_cookie_oracle()),
+        Some("gen-code-oracle") => exit_on_err(oracle::gen_code_oracle()),
         Some("gen-companion-beams") => exit_on_err(oracle::gen_companion_beams()),
         Some("check-companion-beams") => exit_on_err(oracle::check_companion_beams()),
         Some("test-companion-beams") => exit_on_err(oracle::test_companion_beams()),
@@ -653,6 +669,7 @@ fn usage() {
          gen-app-runtime-oracle, \
          gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
          gen-etf-oracle, gen-beam-format-oracle, gen-beam-disasm-oracle, gen-cookie-oracle, \
+         gen-code-oracle, \
          gen-companion-beams, \
          check-companion-beams, test-companion-beams, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \

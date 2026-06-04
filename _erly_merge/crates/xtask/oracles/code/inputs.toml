@@ -1,0 +1,100 @@
+# inputs.toml -- curated oracle scenarios for erly-code.
+#
+# Goal: one scenario per distinct decode branch in the code BIF decoder
+# surface. The probe starts a real OTP peer node (all kernel/stdlib modules
+# are loaded at boot) and loads two ephemeral modules for purge/soft_purge.
+#
+# Decoder branches covered:
+#   all_loaded        -> Vec<ModuleEntry> non-empty (all loaded modules)
+#   which             -> Some(ModuleSource::File(path))  (kernel, file-loaded)
+#   which             -> None                            (module not found)
+#   which             -> Some(ModuleSource::Preloaded)   (erlang, preloaded)
+#   module_status     -> ModuleStatus::Loaded            (kernel, loaded)
+#   module_status     -> ModuleStatus::NotLoaded         (absent module)
+#   get_path          -> Vec<String> non-empty           (code path list)
+#   get_mode          -> CodeMode::Interactive           (default peer mode)
+#   purge             -> PurgeResult { did_kill: false } (no old code slot)
+#   soft_purge        -> SoftPurgeResult::Purged         (no blocking procs)
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   bif          -- see probe.erl for the full bif name set
+#   call_arg     -- module arg string, or "-" when unused
+
+# ---------------------------------------------------------------------------
+# all_loaded
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "all_loaded returns non-empty list of module/source pairs"
+bif         = "all_loaded"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# which -- three distinct source branches
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "which kernel returns Some File path (file-loaded module)"
+bif         = "which_present"
+call_arg    = "-"
+
+[[input]]
+description = "which oracle_absent_xyz returns None (non_existing)"
+bif         = "which_absent"
+call_arg    = "-"
+
+[[input]]
+description = "which erlang returns Some Preloaded (preloaded module)"
+bif         = "which_preloaded"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# module_status -- two distinct status atoms
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "module_status kernel returns loaded"
+bif         = "module_status_loaded"
+call_arg    = "-"
+
+[[input]]
+description = "module_status oracle_absent_xyz returns not_loaded"
+bif         = "module_status_not_loaded"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# get_path
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_path returns non-empty list of directory strings"
+bif         = "get_path"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# get_mode
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "get_mode returns interactive (default peer code-server mode)"
+bif         = "get_mode"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# purge -- did_kill false (no old-code slot, no processes to kill)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "purge oracle_eph returns did_kill false (no old code slot)"
+bif         = "purge_no_kill"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# soft_purge -- Purged (no blocking processes)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "soft_purge oracle_eph2 returns Purged (no blocking procs)"
+bif         = "soft_purge_purged"
+call_arg    = "-"
