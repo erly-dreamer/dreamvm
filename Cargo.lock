@@ -1286,6 +1286,7 @@ name = "dreamvm-port"
 version = "0.4.0"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-inet",
  "dreamvm-error",
  "dreamvm-mailbox",
  "dreamvm-process",

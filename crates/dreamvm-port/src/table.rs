@@ -26,6 +26,8 @@
 
 use std::collections::HashMap;
 
+use dreamvm_error::Exception;
+use dreamvm_term::Term;
 use erly_symbols::Port as ErlPort;
 
 use crate::port::{Port, PortConfig, PortMessage};
@@ -93,18 +95,18 @@ impl PortTable {
 
     /// Write data to a port's stdin.
     ///
-    /// Returns `Err` if the port is not open or if the write fails.
-    pub fn write(
-        &mut self,
-        port_id: u64,
-        data: &[u8],
-        handle: &tokio::runtime::Handle,
-    ) -> Result<(), std::io::Error> {
+    /// Returns `Ok(true_atom)` on success, `Err(badarg)` if the port is not
+    /// open or if the write fails (pipe broken / stdin closed).
+    ///
+    /// The write is driven via `trap_io` (see [`Port::write`]): in a scheduler
+    /// slot the caller is parked until the write completes; off-slot it blocks
+    /// synchronously.
+    pub fn write(&mut self, port_id: u64, data: &[u8]) -> Result<Term, Exception> {
         let port = self
             .ports
             .get_mut(&port_id)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "port not open"))?;
-        port.write(data, handle)
+            .ok_or_else(Exception::badarg_no_interner)?;
+        port.write(data)
     }
 
     /// Close a specific port by ID.

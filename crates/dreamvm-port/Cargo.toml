@@ -8,6 +8,7 @@ description = "Erlang Port driver mechanism; OS-process + pipe wrapper with toki
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-process = { path = "../dreamvm-process" }

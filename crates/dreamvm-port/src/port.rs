@@ -14,9 +14,15 @@
 //! ## Stdin writes
 //!
 //! `port_command/2` writes Data (binary or iolist flattened to bytes) to
-//! the child's stdin pipe.  At v0.3 this is a synchronous `tokio::task::block_in_place`
-//! call on the `ChildStdin` handle.  A full async write path defers to v0.4
-//! (multi-pool scheduler).
+//! the child's stdin pipe.  The write is driven via `trap_io`: when called
+//! from a scheduler slot (`async_bif::current_pid()` is set), the write is
+//! scheduled as a tokio task and the caller process is parked until it
+//! completes.  When called off-slot (unit tests), `trap_io` falls back to
+//! a synchronous `block_on`.
+//!
+//! OTP: `erts_port_command` drives the write asynchronously via the
+//! port-driver I/O infrastructure (`erts/emulator/beam/erl_port.c`); the
+//! BEAM process is suspended until the command is accepted.
 //!
 //! ## Stdout reading
 //!
@@ -34,10 +40,13 @@
 //!   `erts_port_command` / `close_port` paths.
 
 use std::process::Stdio;
+use std::sync::Arc;
 
+use dreamvm_error::Exception;
+use dreamvm_term::Term;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use erly_symbols::Port as ErlPort;
 
@@ -143,8 +152,13 @@ pub struct Port {
     /// The OS PID of the child process (for `port_info(os_pid)`).
     pub os_pid: Option<u32>,
 
-    /// Stdin write handle.  `None` after the port is closed.
-    pub stdin: Option<ChildStdin>,
+    /// Stdin write handle, shared with the async write future.
+    ///
+    /// Wrapped in `Arc<AsyncMutex<Option<_>>>` so that a `trap_io` future can
+    /// borrow it across an `.await` point without holding an exclusive reference
+    /// to `Port`.  `None` after the port is closed or after a write error
+    /// (broken pipe).
+    pub stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
 
     /// Pending messages from the stdout-reader task.
     pub messages: mpsc::Receiver<PortMessage>,
@@ -189,8 +203,17 @@ impl Port {
             cmd.current_dir(cd);
         }
 
-        // Spawn the child within the provided runtime context.
-        let mut child = handle.block_on(async { cmd.spawn() })?;
+        // `tokio::process::Command::spawn` is synchronous (it calls
+        // `std::process::Command::spawn` internally -- fork/exec -- with no
+        // async I/O). The original `handle.block_on(async { cmd.spawn() })`
+        // wrapper was unnecessary. We just need a runtime context active so
+        // tokio can register the child process for SIGCHLD handling; `enter`
+        // does that without driving any futures.
+        //
+        // OTP: `open_port` returns synchronously once the OS fork succeeds
+        // (`erts/emulator/beam/io.c` `open_driver`); there is no yield.
+        let _enter = handle.enter();
+        let mut child = cmd.spawn()?;
 
         let os_pid = child.id();
         let stdin = child.stdin.take();
@@ -261,7 +284,7 @@ impl Port {
                 owner_id,
                 name: config.program.clone(),
                 os_pid,
-                stdin,
+                stdin: Arc::new(AsyncMutex::new(stdin)),
                 messages: rx,
                 child: None, // child moved into reader task
                 closed: false,
@@ -273,7 +296,7 @@ impl Port {
             owner_id,
             name: config.program.clone(),
             os_pid,
-            stdin,
+            stdin: Arc::new(AsyncMutex::new(stdin)),
             messages: rx,
             child: Some(child),
             closed: false,
@@ -282,37 +305,83 @@ impl Port {
 
     /// Write bytes to the child's stdin.
     ///
-    /// Returns `Ok(())` on success or `Err(io::Error)` if the write fails
-    /// (child exited / pipe broken).  The caller converts an `Err` to a
-    /// `badarg` exception per OTP semantics for `port_command/2`.
+    /// Returns `Ok(true_atom)` on success.  Returns `Err(badarg)` if the port
+    /// stdin is closed or if the write fails (child exited / pipe broken).
     ///
-    /// At v0.3 this is a synchronous write using the provided tokio handle.
+    /// The write is driven via `trap_io`: when called during a scheduler slot
+    /// (`async_bif::current_pid()` is set), the write is scheduled as a tokio
+    /// task and the calling BEAM process is parked until completion. When called
+    /// off-slot (unit tests), `trap_io` falls back to synchronous `block_on`.
+    ///
+    /// The stdin handle is shared via `Arc<AsyncMutex<_>>` so it can be moved
+    /// into the async future without exclusive ownership of `Port`.
     ///
     /// OTP: `port_command(Port, Data)` -- `erl_port.c` `erts_port_command`.
-    pub fn write(&mut self, data: &[u8], handle: &tokio::runtime::Handle) -> std::io::Result<()> {
-        let stdin = self.stdin.as_mut().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "port stdin is closed")
-        })?;
-        handle.block_on(async { stdin.write_all(data).await })
+    /// The BEAM process is suspended until the port accepts the command; the
+    /// write is genuinely async (the pipe buffer may be full).
+    pub fn write(&mut self, data: &[u8]) -> Result<Term, Exception> {
+        let stdin_arc = Arc::clone(&self.stdin);
+        let data = data.to_vec();
+        let fut = async move {
+            let true_atom =
+                Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"));
+            let error_atom =
+                Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"));
+            let mut guard = stdin_arc.lock().await;
+            match guard.as_mut() {
+                None => {
+                    // Stdin was already closed (port closed or prior write error).
+                    // Return the error atom; the caller raises `badarg`.
+                    error_atom
+                }
+                Some(stdin) => match stdin.write_all(&data).await {
+                    Ok(()) => true_atom,
+                    Err(_) => {
+                        // Broken pipe: clear the handle so subsequent writes
+                        // immediately fail rather than hanging on a closed pipe.
+                        *guard = None;
+                        error_atom
+                    }
+                },
+            }
+        };
+        dreamvm_bif_inet::trap_io(fut)
     }
 
-    /// Close the port: kill the child (if still running), close stdin, and
+    /// Close the port: signal the child (if still running), close stdin, and
     /// mark the port as closed.
     ///
     /// Does NOT deliver the `{Port, closed}` mailbox message -- that is the
     /// caller's responsibility after this function returns, using the port's
     /// `id` and `owner_id`.
     ///
-    /// OTP: `port_close/1` -- `erl_port.c` `close_port`.
+    /// The child kill + wait is fire-and-forget via `handle.spawn`. OTP's
+    /// `port_close/1` (`erl_port.c` `close_port`) does not require the owner
+    /// to synchronously block on child exit: the driver infrastructure handles
+    /// cleanup asynchronously. Blocking the scheduler thread here would freeze
+    /// every other BEAM process until the OS reaps the child.
     pub fn close(&mut self, handle: &tokio::runtime::Handle) {
         self.closed = true;
-        // Drop stdin to close the write end of the pipe.
-        self.stdin.take();
-        // Kill and wait for the child to avoid zombie processes.
+        // Close the write end of the pipe by clearing the stdin handle.  This
+        // signals EOF to the child's stdin reader.
+        {
+            // Best-effort: if we can lock synchronously, clear; otherwise the
+            // AsyncMutex will be dropped when the Arc refcount reaches zero.
+            if let Ok(mut guard) = self.stdin.try_lock() {
+                *guard = None;
+            }
+        }
+        // Kill the child and reap it asynchronously to avoid zombies.  Using
+        // `handle.spawn` (fire-and-forget) rather than `handle.block_on` so
+        // the scheduler thread is not stalled while the OS reaps the child.
+        //
+        // OTP: `close_port` sends SIGKILL and returns; the driver infrastructure
+        // waits on the child asynchronously (`erts/emulator/beam/erl_port.c`
+        // `erts_do_exit_port`).  DREAM's fire-and-forget matches this model.
         if let Some(mut child) = self.child.take() {
-            let _ = handle.block_on(async {
+            handle.spawn(async move {
                 let _ = child.kill().await;
-                child.wait().await
+                let _ = child.wait().await;
             });
         }
     }
@@ -412,8 +481,14 @@ mod tests {
         let id = make_port_id(2);
         let mut port = Port::spawn(&cfg, id, 0, &handle).expect("spawn /bin/cat must succeed");
 
-        // Write a line to cat's stdin.
-        port.write(b"ping\n", &handle).expect("write must succeed");
+        // Write a line to cat's stdin.  `trap_io` falls back to `block_on`
+        // when no scheduler slot is active.  Enter the runtime context so
+        // `Handle::try_current()` inside `trap_io` succeeds.
+        let result = {
+            let _guard = handle.enter();
+            port.write(b"ping\n")
+        };
+        result.expect("write must succeed");
 
         // Give the reader task time to echo the output.
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(100)).await });

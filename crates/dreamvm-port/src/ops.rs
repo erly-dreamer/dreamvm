@@ -250,26 +250,27 @@ fn parse_one_opt(
 /// `port_term` must be a `Repr::Port(...)` term.
 /// `data` must be a binary or a proper iolist of binaries/bytes.
 ///
-/// Returns `true` on success.  Raises `error:badarg` if the port is unknown,
-/// closed, or if the write fails.
+/// Returns `true` on success (via `trap_io`; may be a placeholder if the
+/// write trapped).  Raises `error:badarg` if the port is unknown, closed,
+/// or if the write fails.
 ///
 /// OTP: `erlang:port_command(Port, Data)` --
 /// `erts/preloaded/src/erlang.erl` line 11944;
 /// `erts/emulator/beam/erl_port.c` `erts_port_command`.
-pub fn port_command(
-    port_term: Term,
-    data: Term,
-    table: &mut PortTable,
-    handle: &tokio::runtime::Handle,
-) -> Result<Term, Exception> {
+pub fn port_command(port_term: Term, data: Term, table: &mut PortTable) -> Result<Term, Exception> {
     let port_id = extract_port_id(&port_term)?;
     let bytes = flatten_iodata(data)?;
-    table.write(port_id, &bytes, handle).map_err(|_| badarg())?;
-    static TRUE_ATOM: OnceLock<Atom> = OnceLock::new();
-    let true_atom = TRUE_ATOM
-        .get_or_init(|| Atom::from_utf8(b"true").expect("true atom"))
-        .clone();
-    Ok(Term::atom(true_atom))
+    // `PortTable::write` uses `trap_io`: on the scheduler hot path this
+    // parks the caller and resumes with the write result. Off-slot (tests)
+    // it falls back to `block_on`. The return value is the `true` atom on
+    // success, or an error atom which the caller treats as `badarg`.
+    let result = table.write(port_id, &bytes)?;
+    // `trap_io` returns `true` atom on success, `error` atom on write failure.
+    // Map the error atom to a badarg exception.
+    match &result.0 {
+        dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "error" => Err(badarg()),
+        _ => Ok(result),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -535,8 +536,14 @@ mod tests {
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
 
+        // Enter the runtime context so `trap_io` inside `Port::write` can
+        // find the current handle and drive the write synchronously via
+        // `block_on` (the off-slot fallback path).
         let data = Term(Repr::Binary(b"ping\n".to_vec()));
-        let result = port_command(port_term, data, &mut table, &handle);
+        let result = {
+            let _guard = handle.enter();
+            port_command(port_term, data, &mut table)
+        };
         assert!(result.is_ok(), "port_command must succeed");
         assert_eq!(result.unwrap(), atom_term("true"));
     }
@@ -555,7 +562,7 @@ mod tests {
         table.close_port(port_id, &handle);
 
         let data = Term(Repr::Binary(b"hello".to_vec()));
-        let result = port_command(port_term, data, &mut table, &handle);
+        let result = port_command(port_term, data, &mut table);
         assert!(
             result.is_err(),
             "port_command on closed port must raise badarg"
@@ -564,13 +571,11 @@ mod tests {
 
     #[test]
     fn port_command_non_port_term_raises_badarg() {
-        let handle = local_handle();
         let mut table = PortTable::new();
         let result = port_command(
             atom_term("not_a_port"),
             Term(Repr::Binary(b"data".to_vec())),
             &mut table,
-            &handle,
         );
         assert!(result.is_err());
     }

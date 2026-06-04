@@ -193,10 +193,15 @@ fn integration_cat_echo() {
         .open_port(&cat_config, 42, &handle)
         .expect("spawn /bin/cat must succeed");
 
-    // port_command(Port, <<"line\n">>)
+    // port_command(Port, <<"line\n">>).  Enter the runtime context so
+    // `trap_io` inside `Port::write` can find the handle and fall back to
+    // the synchronous `block_on` path (off-slot test mode).
     let port_term = Term::from(dreamvm_term::Port::new(erl_port_id.clone()));
     let data = Term(Repr::Binary(b"line\n".to_vec()));
-    let result = port_command(port_term, data, &mut table, &handle);
+    let result = {
+        let _guard = handle.enter();
+        port_command(port_term, data, &mut table)
+    };
     assert!(result.is_ok(), "port_command must succeed");
 
     // Wait for the reader task to forward the echoed output.
