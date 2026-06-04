@@ -53,6 +53,9 @@ clap = { workspace = true }
 # poll) plus SIGTERM/SIGINT handling, so it adds the `signal` feature on top of
 # the workspace set (additive; does not affect other crates).
 tokio = { workspace = true, features = ["signal"] }
+# Structured tracing for substrate diagnostics (e.g. flush_pending_dist_
+# demonitors error attribution).
+tracing = { workspace = true }
 
 
 [dev-dependencies]

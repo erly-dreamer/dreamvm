@@ -1268,20 +1268,38 @@ async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Sched
 /// path (`nodedown_fanout`'s walk over `local_monitors`); the
 /// `Ok(false)` from `send_demonitor_p` is silently absorbed since
 /// there is no peer to inform.
+///
+/// Audit S2 (2026-06-04): transport errors (Err) are now traced
+/// rather than silently dropped. A swallowed transport error left the
+/// local `monitors_out` cleared (b4a05ea dead-target arm) but the
+/// wire frame unsent + remote `monitors_in` dirty -- a hard-to-debug
+/// asymmetry. Tracing makes the desync observable; a future iteration
+/// can grow this to a per-retryable-error re-queue.
 async fn flush_pending_dist_demonitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.process_table_mut().take_pending_dist_demonitors();
     if pending.is_empty() {
         return;
     }
     for entry in pending {
-        let _ = node
+        match node
             .send_demonitor_p(
                 &entry.target_node,
                 &entry.watcher,
                 &entry.target,
                 &entry.ref_,
             )
-            .await;
+            .await
+        {
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_cli::dist_demonitor",
+                    target_node = %entry.target_node,
+                    error = %e,
+                    "send_demonitor_p transport error; remote monitors_in may be dirty"
+                );
+            }
+        }
     }
 }
 
