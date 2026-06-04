@@ -395,6 +395,18 @@ adversarial-input expectations.
 - **Unit tests of encoders** (`tests/encoding.rs`): call
   `encode_*_call` and assert the `(module, function, args)`
   shape directly. Sans-io.
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`,
+  8 tests): generative structural and reply-side assertions.
+  Encoder structural: `which_applications` (no-arg mf check),
+  `which_applications_with_timeout` (full u32 Millis range,
+  Integer/BigInt encoding paths), `get_all_env` (arbitrary app
+  atom), `get_key` (all 13 ApplicationKey variants x arbitrary
+  app atom), and `get_application` Pid-branch. Decoder
+  round-trips: `parse_which_applications_reply`
+  (Vec<ApplicationEntry> with arbitrary names/descriptions/
+  versions via binary encoding), `parse_get_all_env_reply`
+  (Vec<(Atom, Term)> proplist), `parse_get_application_reply`
+  (Some(Atom) and None / undefined paths).
 - **Live-driven invariants** (in `erly-app-runtime-blocking::
   tests::lifecycle` / `reply_unwrapping`): mock-adapter tests
   cover lifecycle invariants (reentrant in sequence, no extra
