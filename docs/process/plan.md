@@ -395,6 +395,21 @@ questions* section.
 - `erly-file-host` host-loop shape (driver-supplied waiting) vs DREAM's
   trap/resume convention -- confirm the seam matches the K1 async-BIF
   trap model when a Phase 3 iteration drives `file_server_2`.
+- **OTP `unlink/1` is async; DREAM is sync.** OTP queues a
+  `Signal::Unlink + UnlinkAck` pair; DREAM calls
+  `table.unlink(caller, target)` synchronously, removing the link
+  from both sides before returning. The observable difference:
+  OTP races the unlink against the partner's exit (an exit signal
+  may arrive after the unlink; the receiver rejects it via the
+  unlink ID); DREAM's sync path never generates the race. For v0.5
+  / v0.6 single-tenant this is acceptable -- the link is gone
+  either way and tests that depend on the race window are
+  vanishingly rare. **Decision for v1.0:** align with OTP for
+  BEAM-compat, OR document the divergence as an explicit
+  deviation. Async path requires adding `Signal::Unlink` +
+  `Signal::UnlinkAck` to the signal queue, plus unlink-ID tracking
+  on `Process` (small struct field). OTP source:
+  `erts_proc_sig_send_unlink` (erl_proc_sig_queue.c).
 
 ## Erly drift watch
 

@@ -367,17 +367,6 @@ a cold pickup sees them.
   by-pid op); skip works today because a dead pid in the queue
   is an OTP-faithful no-op for scheduling.
 
-- **OTP `unlink/1` is async (Signal::Unlink + UnlinkAck);
-  DREAM is sync.** `bif_unlink` calls `table.unlink(caller,
-  target)` synchronously, removing the link from both sides
-  before returning. OTP queues a `Signal::Unlink` and waits
-  for the acknowledgement. The sync path is simpler and
-  passes every test we have today; the divergence is a latent
-  BEAM-compat note. Real-OTP code that relies on the async
-  window (e.g. testing for race conditions in supervisor
-  shutdown) would observe the difference. Open question on
-  whether this needs aligning before v1.0.
-
 - **`BEAM_INTERP_STACK_SIZE = 32 MiB` is empirical, not
   justified.** Five call sites (tokio runtime worker, daemon
   scheduler thread, three test probes) reference this single
