@@ -110,25 +110,25 @@ sequencing. The tier sketch below is for orientation.
   `Spec`, `Docs`).
 - `erly-erl-ast`: Erlang abstract format AST + parser.
 - `erly-cookie`: `~/.erlang.cookie` reader.
-- `erly-source` (anticipated): tree-sitter + rowan per language.
-- `erly-gleam-cache` (anticipated): Gleam build cache reader.
+- `erly-source`: tree-sitter + rowan per language.
+- `erly-gleam-cache`: Gleam build cache reader.
 
 ### Tier 3: project / build-tool, EPMD, smaller readers
 
-- `erly-project` (anticipated): Mix / rebar3 / Gleam discovery.
-- `erly-app-resource` (anticipated): `.app` / `.app.src`.
+- `erly-project`: Mix / rebar3 / Gleam discovery.
+- `erly-app-resource`: `.app` / `.app.src`.
 - `erly-epmd`: port mapper client.
 - `erly-spec`: spec / type / callback parser.
 - `erly-beam-diff`: binary-level module diff.
 - `erly-appup`, `erly-relup`, `erly-release`.
-- `erly-crashdump`, `erly-trace-events` (anticipated).
+- `erly-crashdump`, `erly-trace-events`.
 
 ### Tier 4: protocol core, code model
 
 - `erly-erldist`: distribution protocol (sans-io).
 - `erly-rpc`: typed RPC.
 - `erly-epmd-blocking`: sync adapter for EPMD.
-- `erly-core-erlang` (anticipated): Core Erlang AST + lifter.
+- `erly-core-erlang`: Core Erlang AST + lifter.
 
 ### Tier 5: protocol adapter, HCR primitives
 
@@ -161,9 +161,10 @@ The phased plan with per-crate scope sketches lives in
    foundation under non-trivial use before we layer more on top.
 4. **HCR safety primitives.** `erly-spec`, `erly-beam-diff`,
    `erly-appup`, `erly-relup`, `erly-release`.
-5. **Source / static analysis.** Land only when an analyzer
-   consumer demands them. `erly-types` is deferred until
-   a second consumer materialises.
+5. **Source / static analysis.** `erly-types`, `erly-spec-lower`,
+   and `erly-types-stdlib` shipped (phase 10 partial). The deferred
+   tier is `erly-ir` and above (trigger: a concrete analyser
+   consumer).
 6. **Rollout.** `erly-rollout` is the user-facing safe-deploy
    orchestrator, far enough out that we revisit its design when
    phases 5-7 land.

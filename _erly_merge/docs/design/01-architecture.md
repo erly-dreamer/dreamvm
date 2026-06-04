@@ -104,8 +104,8 @@ erly-beam-diff   erly-epmd   erly-appup          <- layer 3: small diffs /
                           erly-rollout (anticipated)<- layer 9: deployment app
 
 erly-app-resource  erly-crashdump  erly-trace-events  <- layer 2-3: .app / crash
-erly-config        erly-profiling  erly-dets               dump / trace events /
-erly-disk-log                                               config / profiling / DETS
+erly-config        erly-fprof erly-eprof erly-cprof      dump / trace events /
+erly-disk-log      erly-msacc  erly-dets                   config / profiling / DETS
 
 erly-mnesia  erly-ttb  erly-project-probe         <- layer 3-4: Mnesia /
                                                                 TTB / project-probe
@@ -117,10 +117,9 @@ erly-source           erly-gleam-cache            <- layer 2: source CST /
 erly-core-erlang      erly-project                <- layer 3: Core Erlang AST /
                                                                 project layout
 
-(anticipated; tool-builder test applies as for all crates)
    erly-behaviours  erly-edoc  erly-exdoc        <- layer 3-4: behaviour analysis /
-   erly-elixir-ast  erly-project-lock                         doc extraction /
-                                                                Elixir AST / lock files
+   erly-elixir-quoted erly-elixir-dbgi              doc extraction /
+   erly-project-lock                                Elixir AST / lock files
    erly-ets-snapshot                               <- layer 2: ETS snapshot reader
    [rizer-diagnostics]                              <- layer 2: shared diagnostic model
    [rizer-xref  rizer-callgraph]                    <- layer 5+ (analysis pipeline)
@@ -152,9 +151,9 @@ tracks status per crate.
 ```
 
 This pipeline is what an external static analyzer would build on
-top of `erly`. The `erly-types` and analysis crates are
-deferred to "second consumer demands them"; `erly-types` is a
-standalone crate once a second consumer appears.
+top of `erly`. `erly-types`, `erly-spec-lower`, and
+`erly-types-stdlib` shipped (phase 10 partial). The deferred
+tier is `erly-ir` and above (trigger: a concrete analyser consumer).
 
 ### Cluster introspection flow
 
