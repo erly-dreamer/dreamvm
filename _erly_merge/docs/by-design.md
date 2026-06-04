@@ -2007,3 +2007,47 @@ linker in a permanently-linked state -- it waits for an EXIT that never
 arrives, and any exit of the remote linker later propagates a spurious
 EXIT to a pid that never existed, which OTP would then silently discard
 as a no-op, but the asymmetry is a protocol-level lie.
+
+
+## Why do tokio capability clients use AsyncClient + mpsc instead of `tokio::sync::Mutex<(Adapter, Rpc)>`?
+
+The "obvious" tokio shape for a capability client (cprof / fprof / eprof
+/ cover / cluster / sys etc.) is to hold `(Adapter, Rpc)` behind a
+`tokio::sync::Mutex` so every async verb can lock, drive the RPC, and
+unlock. This shape **does not work**: the `MutexGuard` gives you
+`&mut (A, Rpc)`, not independent `&mut A` and `&mut Rpc`. Most underlying
+helpers (`erly_rpc::send_msg`, `drive_pending`, `bootstrap_gleader_on_rpc`)
+take both as separate `&mut` references; once you have a guard there is
+no way to split the borrow without `unsafe`. The borrow-checker hazard
+surfaced once on the original `erly-eprof-tokio` attempt and was
+recorded as the "earlier attempt left borrow-checker errors" note in
+the Wave-4 backlog.
+
+**Pattern.** Use an `AsyncClient`-driver pair:
+
+1. The CLIENT (e.g. `EprofTokioClient`) is a `Clone + Send + Sync`
+   handle holding an mpsc command sender.
+2. A separate `tokio::spawn`'d DRIVER task owns the adapter + Rpc by
+   value (no guards, no shared references). It loops over the command
+   receiver, executes each command (which can freely `&mut adapter` +
+   `&mut rpc`), and replies via per-command `oneshot::channel`.
+3. Verb methods on the client construct a `Command` enum variant, send
+   it, and `.await` the oneshot reply.
+
+Concrete exemplars:
+
+- `crates/erly-cprof-tokio/src/client.rs` (the canonical implementation
+  the four siblings copy from)
+- `crates/erly-fprof-tokio/src/client.rs`
+- `crates/erly-eprof-tokio/src/client.rs` -- specifically notes that
+  `bootstrap_gleader_on_rpc(&mut A, &mut Rpc)` is the call that fights
+  any `Mutex`-based shape.
+- `crates/erly-cover-tokio/src/client.rs` (the most recent adoption)
+
+The cost is one channel allocation + one task spawn per client; the
+benefit is the borrow-checker rejects the failure mode at compile time.
+For higher-level lifecycle clients (`cluster-tokio` ships its own
+internal `Mutex<Inner<A>>`) the pattern differs because the cluster
+codec returns triples that don't fit `AsyncClient`'s `RpcEnvelope`
+shape; the four capability-tokio crates are the home of the mpsc
+pattern.

@@ -24,6 +24,39 @@ this doc becomes a graveyard.
 
 ## Cross-cutting work
 
+- **Template-copy ADR-citation drift -- meta-discipline.** Three
+  distinct workspace patterns this session show that when a NEW
+  scope doc is copied from a SIBLING template, ADR citations get
+  copied without per-instance validation. Evidence: (a) 7 phase-9.5
+  BIF codec crates miscited ADR 0016 ("adapter-crate oracle
+  carve-out") to defer their own ADR 0008 oracle obligations, despite
+  ADR 0016's "What this does not say" section explicitly excluding
+  BIF reply parsing; (b) 10 phase-9.5 client crates shipped ADR 0024
+  `with_adapter` constructors without documenting them in scope
+  docs; (c) 23 phase-9.5 client crates lacked rpc_timeout doc
+  coverage. `check-scope-docs` catches error-table drift but not
+  citation-misuse. Options: (1) brief sibling-copy buildouts to
+  validate each ADR citation against the target ADR's scope
+  section; (2) add an xtask check parsing `"per ADR XXXX"` patterns
+  against ADR file content (would require ADR-side machine-readable
+  metadata or a Naive grep heuristic). Currently a periodic-audit
+  catches these; the meta-discipline could prevent them at write
+  time. Worth a `docs/process/loop.md` discipline note + a memory
+  entry for subagent briefs.
+
+- **Phase-9.5 BIF-codec oracle implementation -- 4 crates queued.**
+  Reframed in axis-4-b3 fix wave 2026-06: erly-process-info,
+  erly-persistent-term, erly-supervisor, erly-system-info each
+  classified as deferred-with-engineering-reason. Implementation
+  is its own chunk per crate; recommended sequencing per the
+  reframing agent: persistent-term (simplest) -> supervisor ->
+  process-info -> system-info (largest at 50+ key variants).
+  Each chunk: xtask `gen-<crate>-oracle` subcommand + escript
+  probe + committed TOML fixture + `tests/oracle.rs`. Plus
+  axis-4-b4 surfaced 4 more in the same pattern (erly-app-
+  runtime, erly-net-kernel, erly-pg, erly-global) plus
+  erly-cluster + erly-cluster-mutate inline-parsing cases.
+
 - **Scope-doc-vs-code coherence sweep (post-audit follow-up).** The
   2026-06-03 audit round surfaced scope-doc-vs-code drift in eight
   crates as incidental finds (eprof-blocking's Pids variant + behaviour
@@ -250,6 +283,25 @@ this doc becomes a graveyard.
   finding lands that the single-version fixtures cannot reproduce.
 
 ## Known bugs (latent)
+
+- **realotp tests flake under workspace-parallel test execution.**
+  Across this session multiple realotp tests intermittently failed
+  in `just preflight` runs but passed in isolation or on second
+  run: `erly-cover-blocking::native_function_mode_begin_snapshot_
+  reset_end`, `erly-node-blocking::otp_tls_node_dials_erly_tls_
+  listener`, `erly-dist-pool-blocking::fan_out_failed_peer_is_
+  skipped` (latter fixed via pool rebuild). Cross-cutting pattern:
+  EPMD port contention. `OtpFixture::start` allocates a free port
+  via `free_port` and then spawns the EPMD daemon on it, but the
+  bind isn't atomic with the allocation -- another test's
+  `free_port` can return the same port between allocation and
+  EpmdGuard spawn under heavy parallelism. The fix options: (a)
+  reserve+bind atomically in the harness; (b) serialize realotp
+  test execution via a workspace-level lock or a per-binary mutex;
+  (c) use a single shared EPMD across the test binary (limits
+  parallelism but eliminates contention); (d) retry with a fresh
+  port if EpmdGuard::start fails on EADDRINUSE. Investigation +
+  fix queued; recurrence is real and visible.
 
 - **`erly-erldist-tls-tokio::TlsConnectOptions::alive_resolution`
   default flipped from accept-takeover (`true`) to `Decline`.** The
