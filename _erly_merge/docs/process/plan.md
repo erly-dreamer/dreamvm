@@ -47,23 +47,23 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **erly-cluster-tokio readiness walk + Status flip to ready
-  (v0.1).** The gate now catches the crate as anticipated-with-
-  shipped-src; Status flipped to `in-progress` as a safe
-  minimum unblock. Full ADR-0005 DoD walk + Performance-budget
-  authorship + flip-to-ready remains. Mirrors the recent
-  node-tokio readiness path.
-- **erly-cover-tokio buildout** (the last Wave-4 remaining
-  crate after erly-eprof-tokio shipped). Native-path async
-  session can ship now; form-patch + `ClusterCoverSession`
-  wait on `erly-anchor-tokio` and async `erly-cluster-fanout`.
-- **Axis-1 sweep continuation (~38 crates remain unaudited).**
-  Eleven batches of 12 done; ~38 still unaudited.
-- **Batch 10 + 11 follow-on drifts (~15 entries).** Batch 10
-  found 7 drifts (boot-script Mfa-vs-ApplyMfa, cluster-blocking
-  "26 methods" count, code-server-model gaps, config TrailingTerm).
-  Batch 11 found 2 blockers (boot-script + release type drift)
-  plus 5 drifts and 1 cosmetic.
+- **Axis-1 sweep continuation (~26 crates remain unaudited).**
+  Twelve batches of 12 done; ~26 still unaudited.
+- **Batch 12 follow-on drifts (2 blockers + 7 drifts).** Two
+  blockers in `erly-dist-pool-types`: `FanOutResult<R>` scope-
+  doc signature missing the `E` parameter; `PoolConfig` doc
+  declares `poll_slice` + `connect_timeout` but code has
+  `tick_interval` with no `connect_timeout`. Plus `ConnectError`
+  scope doc says newtype struct but code is single-variant
+  enum. Other drifts: erly-edoc missing `probe()` per ADR 0018;
+  erly-eprof-tokio constants undocumented; erly-file-blocking
+  `DEFAULT_MAX_BYTES` not re-exported at crate root; erly-
+  cluster-tokio surface block undercounts 6 methods (now
+  resolved by the readiness walk).
+- **`erly-anchor-tokio` buildout (deferred-with-trigger).**
+  Blocking sibling exists; needed before erly-cover-tokio's
+  form-patch and ClusterCoverSession deferrals can close.
+  Trigger: an async-consumer needs anchor functionality.
 - **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
   uniform N-node clusters (2..=5). Deferred until a consumer
   surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
@@ -87,46 +87,41 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Audit batches 10+11 + batch-8+9 drifts + eprof-tokio + gate-
-parser fix wave (2026-06).** Four parallel chunks plus an
-inline gate fix (11 commits).
+**Cluster-tokio readiness + cover-tokio buildout + audit batch
+12 + batch-10+11 drift fixes wave (2026-06).** Four parallel
+chunks landed (14 commits).
 
-- **Axis-1 audit batches 10 + 11 (2 commits).** Batch 10
-  covered host families round 2 + adapters (7 findings, 0
-  blockers, 4 drifts; standout: erly-cluster-tokio anticipated-
-  but-shipped slipped past the gate due to a parser gap).
-  Batch 11 covered specs/ASTs/analysis tier (8 findings, 2
-  blockers in erly-boot-script + erly-release type-shape
-  drifts, 5 drifts, 1 cosmetic).
-- **Batch-8+9 drift fixes (7 commits, 7 crates).** All 15
-  drifts closed: erly-cluster-mutate SupervisorRef +
-  RestartChildOk + ExitOpts/SuspendOpts/ReplyParser surface,
-  net-kernel-blocking "three methods" count + test-strategy
-  description, persistent-term-tokio ADR 0036 -> 0016 fix,
-  crashdump heap-resolver/AtomHints/PortFlag/StackFrame/
-  DirtySchedulerType surface, file-host-core fs_ops claim
-  correction (no impl needed; the `_all` distinction is
-  reply-encoding only), cluster-strategy CombinedStrategy
-  formal block, dialect re-exports.
-- **`erly-eprof-tokio` shipped at `ready (v0.1)` (1 commit,
-  ~2300 insertions).** Async tokio eprof client mirroring the
-  blocking sibling's 9 verbs. Borrow-checker hazard from prior
-  attempt resolved by avoiding tokio::sync::Mutex entirely;
-  `bootstrap_gleader_on_rpc` consumes both `&mut A` + `&mut Rpc`
-  on the connect-function's stack before `AsyncClient::spawn`
-  takes ownership. 48 tests (20 unit, 28 reply-unwrapping
-  integration). Wave-4 remaining list now has just
-  erly-cover-tokio + erly-statistics-tokio left.
-- **xtask `check-anticipated-stub` parser fix (1 commit).**
-  Parser handled `Status:` and `**Status:**` but missed
-  `**Status**:` (colon outside bold markers). The batch-10
-  audit's pre-empt-B walk surfaced erly-cluster-tokio as
-  anticipated-with-shipped-src while the gate passed -- the
-  parser-format gap. Added third form to the parser; flipped
-  erly-cluster-tokio Status to `in-progress` (safe minimum
-  unblock; full DoD walk queued).
+- **erly-cluster-tokio flipped to `ready (v0.1)` (2 commits).**
+  Scope doc was a stub: no Public surface block, no DoD, no
+  Out-of-scope section, minimal perf budget. Full doc
+  authored mirroring the blocking sibling. Two missing
+  re-exports surfaced and fixed: `WhereisTarget` (return type
+  of `whereis()`) and `erly_net_kernel::NodeName` (return type
+  of `peer_node_name()`). 28 tests pass; 29 verb methods across
+  7 domains documented.
+- **erly-cover-tokio shipped at `ready (v0.1)` (4 commits).**
+  Wave-4 capstone -- async sibling of erly-cover-blocking's
+  native path. No borrow-checker hazard (AsyncClient owns the
+  adapter via a driver task + mpsc channels; no
+  tokio::sync::Mutex needed). 36 tests (13 unit + 23 reply-
+  unwrapping). Form-patch + ClusterCoverSession deferred-with-
+  trigger pending erly-anchor-tokio. Wave 4 now has just
+  `erly-statistics-tokio` remaining.
+- **Axis-1 audit batch 12 (1 commit).** 12-crate slice
+  covering cluster-tokio + dist-pool-types + edoc/exdoc + file
+  family + global-blocking + io-lib. 9 findings (2 blockers in
+  erly-dist-pool-types scope-doc signatures vs shipped code, 7
+  drifts).
+- **Batch-10+11 drift fixes (7 commits, 7 crates).** All 15
+  findings closed: boot-script Mfa->ApplyMfa rename, release
+  SourceParse typed-source, cluster-blocking 32-methods
+  count, code-server-model would_atomic_load promotion,
+  config TrailingTerm/InvalidIncludeCodepoint surface,
+  gleam-cache SCHEMA_FLOOR, source NodeOrToken re-export.
 
 **Prior chunks (detail in git log):**
+2026-06 audit batches 10+11 + batch-8+9 drift fixes +
+eprof-tokio + gate-parser fix wave;
 2026-06 anticipated-stub readiness flips + gate-to-preflight
 wave (6 Wave-4 tokio crates flipped to ready / node-substrate
 flipped with trait-crate DoD shape / check-anticipated-stub
