@@ -971,6 +971,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-cover-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-cover-blocking",
+ "erly-cover-types",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "erly-cover-types"
 version = "0.0.0"
 dependencies = [

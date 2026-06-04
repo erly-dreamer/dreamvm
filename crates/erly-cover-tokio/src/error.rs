@@ -1,0 +1,295 @@
+//! Error type for `erly-cover-tokio`.
+//!
+//! Mirrors `erly-cover-blocking::CoverClientError`, replacing blocking
+//! transport variants with tokio-specific `DriveError` variants.
+//!
+//! The canonical [`TermDescription`] type is re-exported from `erly-etf`
+//! per the project-level pitfall note -- no local redefinition.
+
+use std::error::Error as StdError;
+
+use erly_rpc::SpawnNotNegotiated;
+use erly_rpc_tokio::DriveError;
+use erly_symbols::Atom;
+
+pub use erly_etf::TermDescription;
+
+use crate::CoverPath;
+use crate::CoverageMode;
+
+/// Errors returned by [`CoverTokioClient`](crate::CoverTokioClient).
+#[allow(missing_docs)] // Struct fields within error variants are self-documenting.
+#[derive(Debug, thiserror::Error)]
+pub enum CoverTokioClientError {
+    /// Connect / dist-handshake failure during
+    /// [`CoverTokioClient::connect`](crate::CoverTokioClient::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] erly_erldist_tokio::DistTokioError),
+
+    /// Mid-call control-plane error from the underlying [`AsyncAdapter`].
+    ///
+    /// [`AsyncAdapter`]: erly_erldist::AsyncAdapter
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// Peer reported `coverage_support() = false` and the consumer asked for
+    /// `CoverPath::Native` explicitly (or `Auto` resolved to no viable native
+    /// path).
+    #[error("native coverage not available on peer: {reason}")]
+    CoverNotAvailable {
+        /// Human-readable reason from the peer-side error term.
+        reason: String,
+    },
+
+    /// Requested mode is not supported on the resolved path (e.g. `Branch` on
+    /// `Native`, `Line` on `Native` for a module compiled without
+    /// `[line_coverage]`).
+    #[error("coverage mode {mode:?} is not supported on path {path:?}")]
+    CoverModeUnsupported {
+        /// The mode that was requested.
+        mode: CoverageMode,
+        /// The path that does not support it.
+        path: CoverPath,
+    },
+
+    /// The form-patch path is not implemented in v0.1. Returned when
+    /// `CoverPath::FormPatch` (or `Auto` resolving to `FormPatch`) is
+    /// selected.
+    #[error("form-patch path deferred: {reason}")]
+    FormPatchDeferred {
+        /// Static description of why form-patch was needed but not available.
+        reason: &'static str,
+    },
+
+    /// The underlying connection did not negotiate `DFLAG_SPAWN`; erpc methods
+    /// require it.
+    #[error("spawn flag not negotiated: {0}")]
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
+
+    /// Reply term did not match any expected shape for the driven BIF.
+    #[error("unexpected reply in {context}: {term:?}")]
+    UnexpectedReply {
+        /// The BIF or RPC call whose reply was malformed.
+        context: &'static str,
+        /// Description of the unexpected term.
+        term: TermDescription,
+    },
+
+    /// `get_coverage/2` called on a module that was never instrumented by
+    /// this session (loaded before `set_coverage_mode` was called, or sticky
+    /// stdlib).
+    #[error("module {module} is not covered by this session")]
+    NotCovered {
+        /// The module that was not instrumented.
+        module: Atom,
+    },
+
+    /// `code:reset_coverage/1` returned `{error, Reason}`. Distinct from
+    /// [`CoverNotAvailable`], which covers the `coverage_support() = false`
+    /// path only.
+    ///
+    /// [`CoverNotAvailable`]: CoverTokioClientError::CoverNotAvailable
+    #[error("reset_coverage failed: {reason}")]
+    ResetFailed {
+        /// Human-readable reason from the peer-side error term.
+        reason: String,
+    },
+
+    /// Round-trip exceeded the per-call timeout.
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    ///
+    /// In the async tier, adapter send errors drain all pending wakers with
+    /// `Status::Unknown` before the driver exits, so transport-level errors
+    /// surface as `NodeDown` rather than `Adapter`.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+
+    /// The async driver task exited unexpectedly while the call was in flight.
+    #[error("async driver task ended unexpectedly during {call}")]
+    DriverGone {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+
+    /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
+    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    ///
+    /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
+    #[error("handshake identity has zero creation: {0}")]
+    ZeroCreation(erly_rpc::ZeroCreation),
+}
+
+// ---------------------------------------------------------------------------
+// From<DriveError<E>> -- required by AsyncClient<A, CoverTokioClientError>
+// ---------------------------------------------------------------------------
+
+impl<E> From<DriveError<E>> for CoverTokioClientError
+where
+    E: StdError + Send + Sync + 'static,
+{
+    fn from(e: DriveError<E>) -> Self {
+        match e {
+            DriveError::Timeout { label, .. } => Self::RpcTimeout { call: label },
+            DriveError::NodeDown { label, .. } => Self::NodeDown { call: label },
+            DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
+            DriveError::DriverGone { label } => Self::DriverGone { call: label },
+        }
+    }
+}
+
+impl From<SpawnNotNegotiated> for CoverTokioClientError {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        CoverTokioClientError::SpawnNotNegotiated(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_etf::TermDescription;
+    use erly_otp_harness::mock_async::MockAsyncError;
+    use erly_rpc_tokio::ClosedReason;
+    use erly_symbols::Atom;
+
+    fn known_atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn unexpected_reply_displays_context() {
+        let err = CoverTokioClientError::UnexpectedReply {
+            context: "code:coverage_support/0",
+            term: TermDescription::Atom("nope".to_owned()),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("code:coverage_support/0"), "{msg}");
+    }
+
+    #[test]
+    fn cover_not_available_displays_reason() {
+        let err = CoverTokioClientError::CoverNotAvailable {
+            reason: "peer is OTP 26".to_owned(),
+        };
+        assert!(err.to_string().contains("peer is OTP 26"));
+    }
+
+    #[test]
+    fn form_patch_deferred_displays_reason() {
+        let err = CoverTokioClientError::FormPatchDeferred {
+            reason: "not yet implemented",
+        };
+        assert!(err.to_string().contains("not yet implemented"));
+    }
+
+    #[test]
+    fn cover_mode_unsupported_displays_mode_and_path() {
+        let err = CoverTokioClientError::CoverModeUnsupported {
+            mode: CoverageMode::Branch,
+            path: CoverPath::Native,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("Branch"), "{msg}");
+        assert!(msg.contains("Native"), "{msg}");
+    }
+
+    #[test]
+    fn not_covered_displays_module() {
+        let err = CoverTokioClientError::NotCovered {
+            module: known_atom("my_mod"),
+        };
+        assert!(err.to_string().contains("my_mod"));
+    }
+
+    #[test]
+    fn reset_failed_displays_reason() {
+        let err = CoverTokioClientError::ResetFailed {
+            reason: "some_reason".to_owned(),
+        };
+        assert!(err.to_string().contains("some_reason"));
+    }
+
+    #[test]
+    fn rpc_timeout_displays_call() {
+        let err = CoverTokioClientError::RpcTimeout {
+            call: "code:get_coverage/2",
+        };
+        assert!(err.to_string().contains("code:get_coverage/2"));
+    }
+
+    #[test]
+    fn node_down_displays_call() {
+        let err = CoverTokioClientError::NodeDown {
+            call: "code:set_coverage_mode/1",
+        };
+        assert!(err.to_string().contains("code:set_coverage_mode/1"));
+    }
+
+    #[test]
+    fn driver_gone_displays_call() {
+        let err = CoverTokioClientError::DriverGone {
+            call: "code:reset_coverage/1",
+        };
+        assert!(err.to_string().contains("code:reset_coverage/1"));
+    }
+
+    #[test]
+    fn from_drive_error_timeout_maps_to_rpc_timeout() {
+        use std::time::Duration;
+        let err: CoverTokioClientError = DriveError::<MockAsyncError>::Timeout {
+            label: "code:get_coverage/2",
+            timeout: Duration::from_secs(5),
+        }
+        .into();
+        assert!(
+            matches!(err, CoverTokioClientError::RpcTimeout { .. }),
+            "expected RpcTimeout, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_node_down_maps_to_node_down() {
+        let err: CoverTokioClientError = DriveError::<MockAsyncError>::NodeDown {
+            label: "code:get_coverage/2",
+            reason: ClosedReason::ConnectionClosed,
+        }
+        .into();
+        assert!(
+            matches!(err, CoverTokioClientError::NodeDown { .. }),
+            "expected NodeDown, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_not_negotiated_from_impl() {
+        let err = CoverTokioClientError::from(SpawnNotNegotiated);
+        assert!(matches!(err, CoverTokioClientError::SpawnNotNegotiated(_)));
+    }
+
+    #[test]
+    fn adapter_error_wraps_box() {
+        #[derive(Debug)]
+        struct MockErr;
+        impl std::fmt::Display for MockErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock adapter err")
+            }
+        }
+        impl std::error::Error for MockErr {}
+
+        let err = CoverTokioClientError::Adapter(Box::new(MockErr));
+        assert!(err.to_string().contains("mock adapter err"));
+    }
+}

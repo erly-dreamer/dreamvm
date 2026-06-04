@@ -2437,6 +2437,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-cluster-blocking", 7),
         ("erly-cluster-tokio", 7),
         ("erly-cover-blocking", 7),
+        ("erly-cover-tokio", 7),
         ("erly-node-blocking", 7),
         ("erly-node-tokio", 7),
         // Layer 8: host crates (genserver, supervisor-host, pg-host, erpc-host, code-host).

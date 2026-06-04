@@ -1,0 +1,34 @@
+[package]
+name = "erly-cover-tokio"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Async tokio client for BEAM native-path coverage (OTP 27+ JIT-level instrumentation via code:set_coverage_mode/1 et al)."
+
+# Layer 7 per crates/xtask/src/main.rs::layer_map. Lifecycle-oriented
+# single crate (ADR 0017 sans-io / -blocking split does NOT apply; value-add
+# is composition + lifecycle, not BIF wrapping). The BIF codec is erly-cover
+# (sans-io); the blocking sibling is erly-cover-blocking. This crate is the
+# tokio half of the erly-cover capability triplet (ADR 0029).
+#
+# v0.1 scope: native-path single-peer async session only.
+# Form-patch path and ClusterCoverSession are deferred (see scope doc).
+# See docs/crates/erly-cover-tokio.md for scope, behavioural guarantees,
+# and design notes.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-cover-types = { path = "../erly-cover-types" }
+erly-cover-blocking = { path = "../erly-cover-blocking" }
+erly-erldist = { path = "../erly-erldist" }
+erly-rpc = { path = "../erly-rpc" }
+erly-rpc-tokio = { path = "../erly-rpc-tokio" }
+erly-erldist-tokio = { path = "../erly-erldist-tokio" }
+erly-etf = { path = "../erly-etf" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+erly-otp-harness = { path = "../erly-otp-harness", features = ["mock-tokio"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

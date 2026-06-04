@@ -118,6 +118,7 @@ members = [
     "crates/erly-cover",
     "crates/erly-cover-types",
     "crates/erly-cover-blocking",
+    "crates/erly-cover-tokio",
     "crates/erly-msacc",
     "crates/erly-instrument",
     "crates/erly-trace-blocking",
