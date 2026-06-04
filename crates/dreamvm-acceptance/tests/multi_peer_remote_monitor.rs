@@ -71,10 +71,11 @@ use std::time::Duration;
 
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::PROCESS_BIF_REGISTRY;
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::DreamNode;
 use dreamvm_process::{ExitReason, PidGenerator, ProcessTable, SpawnOpts, signal_queue::Signal};
-use dreamvm_term::Repr;
+use dreamvm_term::{Pid as DvmPid, Repr, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
 use harness::{EpmdGuard, epmd_available};
@@ -514,4 +515,223 @@ async fn nodedown_delivers_noconnection_down() {
         n1.node.disconnect(&peer).await;
     }
     n1.node.stop_listening();
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: BIF-surface round-trip (audit D2)
+// ---------------------------------------------------------------------------
+
+/// `bif_monitor_2` drives the full remote-monitor signal path end-to-end.
+///
+/// This is the BIF-surface audit (D2, ticket #97): instead of calling
+/// `DreamNode::send_monitor_p` directly (as tests 1-3 do), this test
+/// drives the actual `erlang:monitor/2` BIF shim from `PROCESS_BIF_REGISTRY`.
+///
+/// ## What this proves over tests 1-3
+///
+/// Tests 1-3 start at leg 1 (the `send_monitor_p` wire call).  This test
+/// starts one step earlier at the BIF dispatch boundary:
+///
+/// 1. `bif_monitor_2_shim` is looked up in `PROCESS_BIF_REGISTRY` (the
+///    same table the interpreter uses) and called with the remote-pid
+///    target term.
+/// 2. The BIF must:
+///    a. Recognise the target as remote (`target.node() != local_node()`).
+///    b. Push one `PendingDistMonitor` onto `ProcessTable::pending_dist_monitors`.
+///    c. Record the ref in the watcher's `monitors_out`.
+///    d. Return a `Term::Ref`.
+/// 3. The test drains `take_pending_dist_monitors()` and forwards each entry
+///    to `DreamNode::send_monitor_p` -- mirroring the daemon's
+///    `flush_pending_dist_monitors` tick loop.
+/// 4. n2 absorbs the inbound DOP_MONITOR_P.
+/// 5. The target exits on n2; n2 emits DOP_MONITOR_P_EXIT.
+/// 6. n1 polls until `Signal::Down` arrives in the watcher's signal queue.
+/// 7. The DOWN ref matches the ref the BIF returned.
+///
+/// Coverage: reverting `0776eef` (the BIF wire-up) causes the BIF to omit
+/// the `PendingDistMonitor` push; step 3 sends nothing, step 6 never fires.
+#[tokio::test(flavor = "multi_thread")]
+async fn bif_monitor_2_round_trip_delivers_remote_down() {
+    if !epmd_available() {
+        return;
+    }
+    let Some(epmd) = EpmdGuard::start() else {
+        eprintln!("SKIP: could not start a private epmd");
+        return;
+    };
+    let epmd_addr: SocketAddr = epmd.address().parse().expect("epmd addr parses");
+    let pki = ClusterPki::generate("monitor-bif-d2", NODE_NAMES.len());
+
+    let (c0, k0, ca) = leaf_paths(&pki, 0);
+    let mut n1 = MonitorNode::start(NODE_NAMES[0], epmd_addr, c0, k0, ca).await;
+    let (c1, k1, _) = leaf_paths(&pki, 1);
+    let mut n2 = MonitorNode::start(NODE_NAMES[1], epmd_addr, c1, k1, ca).await;
+
+    // Form the link: n1 dials n2.
+    link(&mut n1, &mut n2).await;
+
+    // Spawn the target on n2, the watcher on n1.
+    let target: ErlPid = n2.spawn();
+    let watcher: ErlPid = n1.spawn();
+
+    // -----------------------------------------------------------------------
+    // Step 1: Drive the BIF surface.
+    //
+    // Look up `erlang:monitor/2` in PROCESS_BIF_REGISTRY -- the same static
+    // table the interpreter consults -- and call the shim directly with a
+    // remote-pid target term.  The shim unpacks args, calls the macro-
+    // generated `bif_monitor_2_inner`, and returns a `Term::Ref`.
+    // -----------------------------------------------------------------------
+
+    // Locate the erlang:monitor/2 shim.
+    let monitor_bif = PROCESS_BIF_REGISTRY
+        .iter()
+        .find(|e| e.module == "erlang" && e.function == "monitor" && e.arity == 2)
+        .expect("erlang:monitor/2 must be in PROCESS_BIF_REGISTRY");
+
+    // Build the caller handle (the `wants_process = true` convention: first
+    // argument to the shim is a `&dreamvm_term::Pid` wrapping the caller's
+    // erly_symbols::Pid).
+    let caller_dvm = DvmPid::new(watcher.clone());
+
+    // Build the two BIF arguments: `process` atom + remote-pid term.
+    let process_atom =
+        Term::atom(Atom::from_utf8(b"process").expect("'process' is a valid BEAM atom"));
+    let target_term = Term::from(DvmPid::new(target.clone()));
+    let args = [process_atom, target_term];
+
+    // Call the BIF.  A `ProcessBifFn` is `fn(&Pid, &[Term], &mut ProcessTable)
+    // -> Result<Term, Exception>`.
+    let bif_result = (monitor_bif.func)(&caller_dvm, &args, &mut n1.proc_table)
+        .expect("erlang:monitor/2 must not raise on a valid remote-pid target");
+
+    // The BIF must return a Ref term.
+    let Repr::Ref(dvm_ref) = &bif_result.0 else {
+        panic!("erlang:monitor/2 must return a Ref; got {:?}", bif_result);
+    };
+    let monitor_ref = dvm_ref.inner().clone();
+
+    // -----------------------------------------------------------------------
+    // Step 2: Verify BIF side-effects on the ProcessTable.
+    // -----------------------------------------------------------------------
+
+    // The BIF must have pushed exactly one PendingDistMonitor entry.
+    assert_eq!(
+        n1.proc_table.pending_dist_monitors.len(),
+        1,
+        "bif_monitor_2 must push one PendingDistMonitor for a remote-pid target"
+    );
+
+    // The watcher's monitors_out must record the ref -> target mapping.
+    {
+        let watcher_proc = n1
+            .proc_table
+            .get(&watcher)
+            .expect("watcher process must exist");
+        assert_eq!(
+            watcher_proc.monitors_out.len(),
+            1,
+            "bif_monitor_2 must record the ref in the watcher's monitors_out"
+        );
+        let recorded_target = watcher_proc
+            .monitors_out
+            .get(&monitor_ref)
+            .expect("monitors_out must contain the BIF-issued ref");
+        assert_eq!(
+            *recorded_target, target,
+            "monitors_out[ref] must map to the remote target pid"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 3: Drain pending_dist_monitors -- mirrors flush_pending_dist_monitors
+    // in the daemon run-loop.
+    // -----------------------------------------------------------------------
+
+    let pending = n1.proc_table.take_pending_dist_monitors();
+    assert_eq!(
+        pending.len(),
+        1,
+        "exactly one pending dist monitor to drain"
+    );
+
+    for entry in pending {
+        let sent = n1
+            .node
+            .send_monitor_p(
+                &entry.target_node,
+                &entry.watcher,
+                &entry.target,
+                entry.ref_,
+            )
+            .await
+            .expect("send_monitor_p must not error");
+        assert!(
+            sent,
+            "send_monitor_p must return true; n2 is connected to n1"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 4: Let n2 absorb the inbound DOP_MONITOR_P.
+    // -----------------------------------------------------------------------
+
+    for _ in 0..50 {
+        let _ = n2.node.poll_all(&mut n2.proc_table).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 5: Exit the target on n2; n2 emits DOP_MONITOR_P_EXIT.
+    // -----------------------------------------------------------------------
+
+    n2.node
+        .exit_local_process(&target, ExitReason::Normal, &mut n2.proc_table)
+        .await
+        .expect("exit_local_process must succeed");
+
+    // -----------------------------------------------------------------------
+    // Step 6: n1 polls until Signal::Down arrives in the watcher's queue.
+    // -----------------------------------------------------------------------
+
+    // Capture the signal so we can assert on its ref.
+    let mut captured_down: Option<Signal> = None;
+    let got_down = n1
+        .poll_until(200, |mn| {
+            if let Some(sig) = mn.take_down_signal(&watcher) {
+                captured_down = Some(sig);
+                true
+            } else {
+                false
+            }
+        })
+        .await;
+
+    assert!(
+        got_down,
+        "watcher on {} must receive Signal::Down after the remote target exits",
+        NODE_NAMES[0],
+    );
+
+    // -----------------------------------------------------------------------
+    // Step 7: Assert the DOWN carries the ref the BIF issued.
+    // -----------------------------------------------------------------------
+
+    let Signal::Down { ref_id, .. } = captured_down.expect("DOWN must have been captured") else {
+        panic!("captured signal must be Signal::Down");
+    };
+    assert_eq!(
+        ref_id, monitor_ref,
+        "Signal::Down ref_id must match the ref that erlang:monitor/2 returned"
+    );
+
+    // Teardown.
+    for peer in n1.node.nodes_connected() {
+        n1.node.disconnect(&peer).await;
+    }
+    n1.node.stop_listening();
+    for peer in n2.node.nodes_connected() {
+        n2.node.disconnect(&peer).await;
+    }
+    n2.node.stop_listening();
 }

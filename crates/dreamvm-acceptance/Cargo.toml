@@ -38,6 +38,7 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 # expose no control-plane RPC to read their pool from outside yet). Same
 # test-only dev-dep stance as the dist-TLS initiator probe above.
 dreamvm-node = { path = "../dreamvm-node" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
