@@ -71,6 +71,19 @@ output. `erly-dialect` is where they converge.
 
 - **`UnknownDialect`** -- the error type returned by `FromStr`.
 
+### Re-exports
+
+The crate re-exports the following types at the top level so consumers
+do not need a separate dep to name the identity types they are formatting:
+
+```text
+pub use erly_etf::Term;
+pub use erly_symbols::{Atom, FunctionRef, Mfa, NodeName, Pid, Port, Ref};
+```
+
+These are additive conveniences; the canonical definitions remain in
+`erly-etf` and `erly-symbols`.
+
 ### Cross-dialect rendering matrix
 
 | Value | Erlang dialect | Elixir dialect | Gleam dialect |
