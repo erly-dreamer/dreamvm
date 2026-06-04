@@ -508,6 +508,21 @@ impl EpmdGuard {
     }
 
     /// Spawn `epmd` for an explicit OTP version.
+    ///
+    /// After spawning, probes the daemon via a `port_please` query to
+    /// confirm it successfully bound to `port`. Returns `None` when:
+    /// - the spawn itself fails (e.g. `epmd` not on PATH),
+    /// - the post-spawn liveness probe cannot establish a TCP connection
+    ///   within 200 ms -- indicating that another process already owns
+    ///   `port` and our daemon silently failed to bind (the double-fork
+    ///   in `epmd -daemon` hides the `EADDRINUSE` from our `Child`).
+    ///
+    /// A probe that CONNECTS successfully (returning `NotFound` for the
+    /// sentinel name) is considered healthy regardless of which epmd
+    /// process owns the socket -- the caller retries with a fresh port
+    /// if `None` is returned, so the common cross-binary collision case
+    /// (both processes pick the same free port) surfaces here and
+    /// resolves on retry.
     pub fn start_with_version(port: u16, otp_version: Option<&str>) -> Option<Self> {
         // `-relaxed_command_check` lets the `epmd -port P -kill` in `Drop`
         // succeed even when a node is still (transiently) registered. Without
@@ -521,11 +536,23 @@ impl EpmdGuard {
             .arg(port.to_string())
             .spawn()
             .ok()?;
-        Some(Self {
+        let guard = Self {
             child,
             port,
             otp_version: otp_version.map(str::to_string),
-        })
+        };
+        // Probe that epmd is actually accepting connections on `port`.
+        // `epmd -daemon` double-forks: our Child is the already-exited
+        // launcher, so we cannot detect a bind failure from the exit status.
+        // If another process already owns `port`, epmd silently exits without
+        // binding; the probe catches this by failing to connect.
+        if probe_epmd_bound(port) {
+            Some(guard)
+        } else {
+            // Drop the guard (runs `epmd -kill` + child cleanup) and signal
+            // failure to the caller so it can retry with a fresh port.
+            None
+        }
     }
 
     /// The port this epmd instance is listening on.
@@ -878,11 +905,46 @@ impl OtpFixture {
         let _guard = FIXTURE_START_LOCK
             .lock()
             .expect("FIXTURE_START_LOCK poisoned");
-        let epmd_port = free_port();
-        let dist_port = free_port();
-        let epmd = match EpmdGuard::start_with_version(epmd_port, spec.otp_version.as_deref()) {
-            Some(epmd) => epmd,
-            None => return fixture_unavailable(spec, "failed to spawn epmd"),
+        // Retry port allocation + epmd spawn up to 5 times to recover from
+        // cross-binary EPMD port contention. `free_port()` has a TOCTOU
+        // window: a different test binary can bind the same port between
+        // our `TcpListener` probe and the `epmd -daemon` bind. The probe
+        // inside `EpmdGuard::start_with_version` detects the failure (epmd
+        // silently exits on `EADDRINUSE` due to double-forking), at which
+        // point we discard the port and try again with a fresh one.
+        const EPMD_START_RETRIES: u32 = 5;
+        let (epmd_port, dist_port, epmd) = {
+            let mut result = None;
+            for attempt in 0..EPMD_START_RETRIES {
+                let ep = free_port();
+                let dp = free_port();
+                match EpmdGuard::start_with_version(ep, spec.otp_version.as_deref()) {
+                    Some(guard) => {
+                        result = Some((ep, dp, guard));
+                        break;
+                    }
+                    None => {
+                        eprintln!(
+                            "erly-otp-harness: epmd did not bind on port {ep} \
+                             (attempt {}/{EPMD_START_RETRIES}); retrying with \
+                             a fresh port",
+                            attempt + 1,
+                        );
+                    }
+                }
+            }
+            match result {
+                Some(tuple) => tuple,
+                None => {
+                    return fixture_unavailable(
+                        spec,
+                        format!(
+                            "failed to spawn epmd after {EPMD_START_RETRIES} attempts \
+                             (cross-binary EPMD port contention)"
+                        ),
+                    );
+                }
+            }
         };
         let node_name = format!("{}@127.0.0.1", spec.short_name);
 
@@ -1750,6 +1812,77 @@ impl OtpFixture {
                 }
             }
         }
+    }
+}
+
+/// Probe whether `epmd` is actually bound and responding on `port`.
+///
+/// Used by [`EpmdGuard::start_with_version`] immediately after spawning
+/// the daemon to detect the cross-binary EPMD port-contention race:
+/// `epmd -daemon` double-forks, so our `Child` handle is the already-
+/// exited launcher process. If another test binary has already bound
+/// `port`, our daemon exits silently with `EADDRINUSE`; the `Child`
+/// exit status looks identical to a healthy start. The only reliable
+/// signal is whether `port` accepts TCP connections within a short
+/// budget.
+///
+/// Sends a `port_please` request for a sentinel name that will never
+/// be registered (`_erly_probe_`). An `Ok(NotFound)` reply means epmd
+/// is up and accepting requests. A TCP-connect failure within the
+/// 200ms budget means our daemon lost the bind race; the caller should
+/// retry with a fresh `free_port()`.
+///
+/// A successful connection to ANOTHER process's epmd (the collision
+/// scenario) is treated as healthy here -- the `OtpFixture::start`
+/// retry loop handles the rare case where both processes picked the
+/// same port AND our epmd happened not to get its turn first.
+fn probe_epmd_bound(port: u16) -> bool {
+    use erly_epmd_blocking::EpmdBlockingError;
+
+    let opts = erly_epmd_blocking::ConnectOptions {
+        port,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        address_family: AddressFamily::V4,
+        // Tight budget: if our daemon failed to bind, we do not want to
+        // wait long before retrying with a fresh port. 200 ms is enough
+        // for any healthy daemon to accept the first connection.
+        connect_timeout: Duration::from_millis(200),
+        read_timeout: Duration::from_millis(200),
+        write_timeout: Duration::from_millis(200),
+    };
+    // Retry for up to ~300 ms to give the daemon time to finish its
+    // double-fork and start listening.  The inner loop attempts a
+    // connection every 20 ms; 15 attempts covers 300 ms of wall time.
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        match erly_epmd_blocking::port_please("_erly_probe_", "127.0.0.1", &opts) {
+            // Any response (Found or NotFound) means the daemon is up.
+            Ok(_) => return true,
+            // Connection refused: daemon still starting. Retry.
+            Err(EpmdBlockingError::Connect { ref source, .. })
+                if source.kind() == std::io::ErrorKind::ConnectionRefused =>
+            {
+                // transient -- daemon is still in its fork/exec sequence
+            }
+            // OS-level timeout or would-block on a slow machine. Retry.
+            Err(EpmdBlockingError::Timeout { .. }) => {}
+            Err(EpmdBlockingError::Read { ref source })
+            | Err(EpmdBlockingError::Write { ref source })
+                if source.kind() == std::io::ErrorKind::WouldBlock
+                    || source.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                // transient
+            }
+            // Anything else (Resolve, NoAddress, Decode, Closed, ...)
+            // indicates a persistent failure; report as not bound.
+            Err(_) => return false,
+        }
+        if Instant::now() >= deadline {
+            // Exhausted budget without a successful connection.
+            // The daemon did not bind (or is unreachably slow).
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
