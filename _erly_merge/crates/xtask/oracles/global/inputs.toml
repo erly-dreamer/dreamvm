@@ -1,0 +1,61 @@
+# inputs.toml -- curated oracle scenarios for erly-global.
+#
+# Goal: one scenario per distinct decode branch in the global BIF decoder
+# surface. The probe registers four names with distinct term shapes
+# (two atoms, one tuple, one integer) so the read-side BIFs return
+# controlled, non-trivial results.
+#
+# Decoder branches covered:
+#   registered_names -> Vec<Term> non-empty (all four names visible)
+#   whereis_name     -> Some(Pid)  (atom name oracle_alpha present)
+#   whereis_name     -> Some(Pid)  (atom name oracle_beta present)
+#   whereis_name     -> None       (name oracle_absent not registered)
+#   whereis_name     -> Some(Pid)  (tuple name {oracle_tuple, 1} present)
+#   whereis_name     -> Some(Pid)  (integer name 42 present)
+#
+# Fields:
+#   description  -- human-readable label (echoed back in the oracle)
+#   bif          -- see probe.erl for the full bif name set
+#   call_arg     -- name arg string, or "-" when unused
+
+# ---------------------------------------------------------------------------
+# registered_names
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "registered_names non-empty returns list of terms"
+bif         = "registered_names"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# whereis_name -- present cases (distinct name term shapes)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "whereis_name atom name oracle_alpha returns Some Pid"
+bif         = "whereis_name_present"
+call_arg    = "-"
+
+[[input]]
+description = "whereis_name atom name oracle_beta returns Some Pid"
+bif         = "whereis_name_beta"
+call_arg    = "-"
+
+[[input]]
+description = "whereis_name tuple name returns Some Pid"
+bif         = "whereis_name_tuple"
+call_arg    = "-"
+
+[[input]]
+description = "whereis_name integer name returns Some Pid"
+bif         = "whereis_name_integer"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# whereis_name -- absent case (undefined sentinel)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "whereis_name absent name returns undefined sentinel"
+bif         = "whereis_name_absent"
+call_arg    = "-"

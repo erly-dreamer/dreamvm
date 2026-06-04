@@ -1,0 +1,152 @@
+//! global oracle (erly-global BIF decoders vs the real OTP `global` module)
+//!
+//! The probe (`oracles/global/probe.erl`) starts one real OTP peer node via
+//! the `peer` module. Before running scenarios it compiles and loads a
+//! long-lived looper module (`oracle_looper`) on the peer, then registers four
+//! names with distinct term shapes (two atoms, one tuple, one integer) via
+//! `global:register_name/2`.
+//!
+//! For each scenario the probe:
+//!
+//!   1. Invokes the declared BIF via `rpc:call(PeerNode, ...)`, capturing
+//!      the raw reply with its exception-wrapping intact.
+//!   2. Emits one TSV line:
+//!      `<description>\t<reply_hex>`
+//!
+//! The Rust oracle test (`crates/erly-global/tests/oracle.rs`) decodes the
+//! captured `reply_hex` bytes with erly-etf, feeds them through the matching
+//! `parse_*_reply` decoder, and asserts typed results against the scenario's
+//! declared inputs.
+//!
+//! See ADR 0008 for the oracle discipline.
+
+use serde::{Deserialize, Serialize};
+
+use super::shared::{load_inputs, mise_exec, render_body, run_probe, write_oracle_file, xtask_dir};
+
+const PROBE_REL: &str = "oracles/global/probe.erl";
+const INPUTS_REL: &str = "oracles/global/inputs.toml";
+const ORACLE_REL: &str = "../erly-global/tests/fixtures/global_oracle.toml";
+
+/// One curated global scenario.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GlobalInput {
+    /// Human-readable scenario label, echoed back by the probe.
+    description: String,
+    /// BIF to call (see probe.erl for the full list).
+    bif: String,
+    /// Call arg or `-` when unused.
+    call_arg: String,
+}
+
+/// One committed oracle entry.
+#[derive(Serialize, Deserialize)]
+struct GlobalEntry {
+    /// Human-readable scenario label.
+    description: String,
+    /// The BIF that was called (mirrors input, for provenance).
+    bif: String,
+    /// The call_arg passed (for provenance and test reconstruction).
+    call_arg: String,
+    /// `term_to_binary` hex of the raw `rpc:call` reply.
+    reply_hex: String,
+}
+
+fn input_to_tsv(input: &GlobalInput) -> String {
+    format!("{}\t{}\t{}", input.description, input.bif, input.call_arg)
+}
+
+fn parse_line(input: &GlobalInput, line: &str) -> Result<GlobalEntry, String> {
+    let parts: Vec<&str> = line.splitn(2, '\t').collect();
+    if parts.len() < 2 {
+        return Err(format!(
+            "malformed probe output for {:?}: expected 2 tab-separated fields, \
+             got {}: {line:?}",
+            input.description,
+            parts.len()
+        ));
+    }
+    if parts[0] != input.description {
+        return Err(format!(
+            "description echo mismatch for {:?}: got {:?}",
+            input.description, parts[0]
+        ));
+    }
+    Ok(GlobalEntry {
+        description: input.description.clone(),
+        bif: input.bif.clone(),
+        call_arg: input.call_arg.clone(),
+        reply_hex: parts[1].to_string(),
+    })
+}
+
+/// Regenerate the erly-global differential oracle by driving
+/// `oracles/global/probe.erl` against the pinned OTP via `mise exec`.
+///
+/// Requires the `mise.toml`-pinned OTP installed (`mise install`), a
+/// reachable `epmd` (the probe launches a daemon), and the `peer` module
+/// (available since OTP 25). See ADR 0008.
+pub fn gen_global_oracle() -> Result<(), String> {
+    let dir = xtask_dir();
+    let probe = dir.join(PROBE_REL);
+    let output = dir.join(ORACLE_REL);
+
+    let inputs: Vec<GlobalInput> = load_inputs(&dir.join(INPUTS_REL))?;
+    let stdin_lines: Vec<String> = inputs.iter().map(input_to_tsv).collect();
+
+    let matrix = crate::otp_matrix::load()?;
+    let vsn = matrix.canonical.erlang.clone();
+
+    let mut probe_cmd = mise_exec(&vsn, "escript");
+    probe_cmd.arg(&probe);
+    let lines = run_probe(probe_cmd, &stdin_lines)?;
+
+    let entries: Vec<GlobalEntry> = inputs
+        .iter()
+        .zip(&lines)
+        .map(|(input, line)| parse_line(input, line))
+        .collect::<Result<_, _>>()?;
+
+    let header = format!(
+        "# global_oracle.toml -- committed differential oracle for\n\
+         # erly-global's BIF decoders (registered_names, whereis_name).\n\
+         #\n\
+         # DO NOT HAND-EDIT. Regenerate with:\n\
+         #   cargo xtask gen-global-oracle\n\
+         #\n\
+         # OTP (mise-pinned canonical): {vsn}\n\
+         # Probe:   crates/xtask/oracles/global/probe.erl\n\
+         # Inputs:  crates/xtask/oracles/global/inputs.toml\n\
+         #\n\
+         # Schema:\n\
+         #   [[entry]]\n\
+         #   description  -- scenario label\n\
+         #   bif          -- BIF called\n\
+         #   call_arg     -- call arg or '-'\n\
+         #   reply_hex    -- term_to_binary hex of the raw rpc:call reply\n",
+    );
+    let count = entries.len();
+    let body = render_body(entries)?;
+    write_oracle_file(&output, &header, &body)?;
+    eprintln!(
+        "wrote {count} global oracle entries to {} (OTP {vsn})",
+        output.display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GlobalInput;
+
+    #[test]
+    fn global_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\n\
+                    bif = \"registered_names\"\n\
+                    call_arg = \"-\"\n\
+                    typo = 1\n";
+        let result: Result<GlobalInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "GlobalInput must reject unknown field");
+    }
+}
