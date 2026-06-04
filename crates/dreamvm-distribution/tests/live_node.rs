@@ -41,7 +41,6 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_process::ProcessTable;
 
 /// Connect DREAM to a live OTP node and assert the handshake completes.
 ///
@@ -64,7 +63,6 @@ async fn dream_connects_to_live_otp_node() {
     let peer_node = format!("{sname}@{host}");
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
 
     // The local node name is arbitrary in initiator-only mode.
     let local_node = format!("dream_test@{host}");
@@ -75,7 +73,7 @@ async fn dream_connects_to_live_otp_node() {
     // mandatory OTP-26 flags (incl. DFLAG_V4_NC) advertised, an OTP 26+ peer
     // accepts the connection; without them it replies `not_allowed`.
     client
-        .connect(&peer_node, &mut proc_table)
+        .connect(&peer_node)
         .await
         .unwrap_or_else(|e| panic!("handshake to {peer_node} must complete: {e}"));
 

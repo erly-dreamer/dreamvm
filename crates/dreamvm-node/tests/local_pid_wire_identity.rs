@@ -374,7 +374,6 @@ async fn pre_registration_local_pid_stays_nonode() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
     // DREAM does NOT listen -- it is a non-distributed (client-only) node, so it
     // has no registered identity and `local_identity()` is None.
     let mut node = DreamNode::with_epmd(
@@ -390,7 +389,7 @@ async fn pre_registration_local_pid_stays_nonode() {
         "an unregistered node reports creation 0"
     );
 
-    node.connect("erlyacc_c4c@127.0.0.1", &mut proc_table)
+    node.connect("erlyacc_c4c@127.0.0.1")
         .await
         .expect("DREAM must dial the erly acceptor");
 

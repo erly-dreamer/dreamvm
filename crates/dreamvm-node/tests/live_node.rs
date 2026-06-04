@@ -82,7 +82,7 @@ async fn dream_node_connects_and_routes_reg_send() {
 
     // Connecting drives the full EPMD port_please + dist handshake through the
     // coordinator's pool.
-    node.connect(&peer_node, &mut proc_table)
+    node.connect(&peer_node)
         .await
         .unwrap_or_else(|e| panic!("handshake to {peer_node} must complete: {e}"));
     assert!(

@@ -806,11 +806,7 @@ impl DistClient {
     /// # OTP citation
     ///
     /// The connect flow follows `lib/kernel/src/dist_util.erl:handshake_we_started/1`.
-    pub async fn connect(
-        &mut self,
-        peer_node: &str,
-        _proc_table: &mut ProcessTable,
-    ) -> Result<(), DistError> {
+    pub async fn connect(&mut self, peer_node: &str) -> Result<(), DistError> {
         let peer = self.connect_peer(peer_node).await?;
         self.connections.insert(peer_node.to_owned(), peer);
         Ok(())

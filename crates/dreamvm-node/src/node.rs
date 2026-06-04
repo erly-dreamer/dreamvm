@@ -1018,11 +1018,7 @@ impl DreamNode {
     ///
     /// `lib/kernel/src/dist_util.erl::handshake_we_started/1` -- initiator
     /// side of the dist handshake.
-    pub async fn connect(
-        &mut self,
-        peer_node: &str,
-        _proc_table: &mut ProcessTable,
-    ) -> Result<(), NodeCoordError> {
+    pub async fn connect(&mut self, peer_node: &str) -> Result<(), NodeCoordError> {
         let conn = self.dialer.connect_peer(peer_node).await.map_err(|e| {
             NodeCoordError::ConnectFailed {
                 peer: peer_node.to_owned(),
@@ -1067,11 +1063,7 @@ impl DreamNode {
     /// the node connects to each configured node at startup. `libcluster`'s
     /// `Cluster.Strategy.Epmd` reduces to the same "for each configured node,
     /// `Node.connect/1`, retry the failures on a poll interval".
-    pub async fn dial_seeds(
-        &mut self,
-        seeds: &[String],
-        proc_table: &mut ProcessTable,
-    ) -> SeedDialOutcome {
+    pub async fn dial_seeds(&mut self, seeds: &[String]) -> SeedDialOutcome {
         let mut connected = Vec::new();
         let mut failed = Vec::new();
         let local = self.local_name.as_str().to_owned();
@@ -1081,7 +1073,7 @@ impl DreamNode {
             if seed == &local || self.is_connected(seed) {
                 continue;
             }
-            match self.connect(seed, proc_table).await {
+            match self.connect(seed).await {
                 Ok(()) => connected.push(seed.clone()),
                 Err(e) => failed.push((seed.clone(), e.to_string())),
             }

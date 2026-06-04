@@ -90,7 +90,7 @@ pub fn run(args: ClusterArgs) -> std::process::ExitCode {
 /// usage / connect failure.
 async fn dial(args: &ProbeArgs) -> Result<(DreamNode, ProcessTable), u8> {
     let atoms = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atoms));
+    let proc_table = ProcessTable::new(Arc::clone(&atoms));
     let mut node = match DreamNode::start(&args.name, &args.cookie, atoms) {
         Ok(n) => n,
         Err(e) => {
@@ -98,7 +98,7 @@ async fn dial(args: &ProbeArgs) -> Result<(DreamNode, ProcessTable), u8> {
             return Err(EXIT_USAGE);
         }
     };
-    match node.connect(&args.peer, &mut proc_table).await {
+    match node.connect(&args.peer).await {
         Ok(()) => Ok((node, proc_table)),
         Err(e) => {
             eprintln!("error: could not reach {}: {e}", args.peer);

@@ -167,7 +167,7 @@ async fn link(dialer: &mut MeshNode, target: &mut MeshNode) {
     let dial = async {
         dialer
             .node
-            .dial_seeds(std::slice::from_ref(&target_name), &mut dialer.proc_table)
+            .dial_seeds(std::slice::from_ref(&target_name))
             .await
     };
     let accept = target.accept_off_tick();
@@ -391,8 +391,8 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
     // Both nodes dial each other AT THE SAME TIME (the boot race).
     let seed2 = vec![NODE_NAMES[1].to_string()];
     let seed1 = vec![NODE_NAMES[0].to_string()];
-    let dial1 = n1.node.dial_seeds(&seed2, &mut n1.proc_table);
-    let dial2 = n2.node.dial_seeds(&seed1, &mut n2.proc_table);
+    let dial1 = n1.node.dial_seeds(&seed2);
+    let dial2 = n2.node.dial_seeds(&seed1);
     let (out1, out2) = tokio::join!(dial1, dial2);
     assert!(out1.failed.is_empty(), "n1 dial failed: {:?}", out1.failed);
     assert!(out2.failed.is_empty(), "n2 dial failed: {:?}", out2.failed);

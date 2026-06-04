@@ -194,7 +194,7 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     assert!(b_port > 0, "B got a real listen port");
 
     rt.block_on(async {
-        let connect_a = a.node.connect(node_b_name, &mut a.table);
+        let connect_a = a.node.connect(node_b_name);
         let accept_b = b.node.accept_one();
         let (ca, ab) = tokio::join!(connect_a, accept_b);
         ca.expect("A dials B via EPMD");

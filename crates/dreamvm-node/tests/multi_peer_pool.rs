@@ -152,7 +152,7 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
             .await
             .expect("erly outbound peer must accept DREAM's dial")
     });
-    node.connect("peer_out@127.0.0.1", &mut proc_table)
+    node.connect("peer_out@127.0.0.1")
         .await
         .expect("DREAM must dial the outbound peer via EPMD");
     let mut peer_out_conn = out_accept.await.expect("outbound accept task");

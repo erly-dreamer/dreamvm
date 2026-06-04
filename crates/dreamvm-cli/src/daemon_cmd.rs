@@ -915,7 +915,7 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
     // quietly. An unreachable seed at boot (it is still starting) is expected,
     // not an error -- the sweep heals it.
     if !seeds.is_empty() {
-        let outcome = node.dial_seeds(seeds, scheduler.process_table_mut()).await;
+        let outcome = node.dial_seeds(seeds).await;
         for name in &outcome.connected {
             println!("dreamvm daemon: connected to seed {name}");
         }
@@ -1014,7 +1014,7 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
         //    unreachable seed during bring-up retries on the next sweep -- it is
         //    not an error worth printing on every cycle).
         if !seeds.is_empty() && Instant::now() >= next_reconnect {
-            let outcome = node.dial_seeds(seeds, scheduler.process_table_mut()).await;
+            let outcome = node.dial_seeds(seeds).await;
             for name in &outcome.connected {
                 println!("dreamvm daemon: connected to seed {name}");
             }

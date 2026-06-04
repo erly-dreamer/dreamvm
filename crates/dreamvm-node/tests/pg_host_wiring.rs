@@ -279,7 +279,7 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
     let shutdown_handle = handle.clone();
 
     rt.block_on(async move {
-        let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+        let _proc_table = ProcessTable::new(Arc::clone(&atom_table));
 
         // DREAM hub with an attached pg host (so peer_connected fires on dial).
         let mut node = DreamNode::with_epmd(HOST_NODE, COOKIE, Arc::clone(&atom_table), epmd_addr)
@@ -310,7 +310,7 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
 
         let out_accept =
             tokio::spawn(async move { out_listener.accept().await.expect("erly peer accepts") });
-        node.connect(peer_node, &mut proc_table)
+        node.connect(peer_node)
             .await
             .expect("DREAM dials the erly peer via EPMD");
         let mut peer_conn = out_accept.await.expect("accept task");
