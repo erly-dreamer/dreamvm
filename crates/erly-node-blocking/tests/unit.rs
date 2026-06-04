@@ -60,6 +60,10 @@
 //!   receives the OTP map reply (net_kernel.erl:338, net_kernel.erl:1322-1343).
 //! - Inbound `DOP_LINK` to a dead local pid sends `EXIT(noproc)` back to the
 //!   linking peer and records no link entry [F-0014].
+//! - `Node::reply_gen_call` alias-tag round-trip: a peer-sent `$gen_call`
+//!   with an OTP-24+ alias tag delivers to a mailbox as
+//!   `MailboxEvent::GenCall`; `reply_gen_call` routes the reply as
+//!   `DistMessage::AliasSend` back to the peer.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -4789,6 +4793,160 @@ fn inbound_link_to_dead_pid_emits_noproc_exit_and_does_not_add() {
         matches!(&exit_reason, Term::Atom(a) if a.as_str() == "noproc"),
         "EXIT reason must be noproc; got {exit_reason:?}"
     );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Node::reply_gen_call alias-tag round-trip
+// ---------------------------------------------------------------------------
+//
+// An inbound `$gen_call` with an OTP-24+ alias tag must:
+//   1. Be decoded by dispatch_reg_send into MailboxEvent::GenCall and
+//      delivered to the registered name's mailbox.
+//   2. When the consumer calls `Node::reply_gen_call`, the node routes the
+//      reply as DistMessage::AliasSend back through the peer connection.
+//
+// The harness mock's `with_inbound_call_send_captures_reply` tests that the
+// MockAdapter recording captures an AliasSend, but it hand-rolls the outbound
+// directly rather than going through `Node::reply_gen_call`. This test
+// exercises the consumer-side seam: the full path from inbound RegSend ->
+// mailbox GenCall delivery -> reply_gen_call -> outbound AliasSend.
+//
+// Addresses the harness-pilot follow-up cosmetic item noted in
+// docs/process/backlog.md.
+
+/// A peer-sent `{'$gen_call', {From, [alias|AliasRef]}, Payload}` (the OTP
+/// 24+ alias path) addressed to a registered name reaches the mailbox as
+/// `MailboxEvent::GenCall`; calling `Node::reply_gen_call` with the decoded
+/// envelope and a reply term sends back an `AliasSend` carrying the reply.
+#[test]
+fn inbound_gen_call_reply_round_trips_through_node() {
+    use erly_erldist::DistEvent;
+
+    let cookie = "gencall_rt_cookie";
+    let node_name_str = "gencall_rt_node@127.0.0.1";
+    let peer_name_str = "gencall_rt_peer@127.0.0.1";
+    let service_name = atom("erly_rt_svc");
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+
+    // Register a named local process backed by a mailbox so the node delivers
+    // inbound gen_calls as MailboxEvent::GenCall (dispatch_reg_send path).
+    let local_pid = node.local_pid();
+    let mut mailbox = node.subscribe(local_pid.clone()).expect("subscribe ok");
+    node.register_name(service_name.clone(), local_pid.clone())
+        .expect("register_name ok");
+
+    // Establish a real TCP peer (the drive loop requires a live connection so
+    // reply_gen_call can route the AliasSend back through the peer registry).
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // Build a `$gen_call` envelope with an OTP 24+ alias tag.
+    //
+    // Wire shape: {'$gen_call', {FromPid, [alias|AliasRef]}, Payload}
+    // This matches what MockAdapter::with_inbound_call fabricates (alias path,
+    // not the bare-mref local path), so the node's reply will use AliasSend.
+    let caller_pid = make_pid_for_peer(peer_name_str, 1);
+    let alias_ref = Ref::new(atom(peer_name_str), 1, &[10, 20, 30]).expect("valid ref");
+    let alias_tag = Term::List {
+        elements: vec![Term::Atom(atom("alias"))],
+        tail: Box::new(Term::Reference(alias_ref.clone())),
+    };
+    let gen_call_term = Term::Tuple(vec![
+        Term::Atom(atom("$gen_call")),
+        Term::Tuple(vec![Term::Pid(caller_pid.clone()), alias_tag]),
+        Term::Atom(atom("ping")),
+    ]);
+
+    peer_conn
+        .send(DistMessage::RegSend {
+            from: caller_pid.clone(),
+            to_name: service_name.clone(),
+            message: gen_call_term,
+            trace_token: None,
+        })
+        .expect("send RegSend ok");
+
+    // Drive the node until the GenCall event arrives in the mailbox.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let gen_call_event = loop {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+        if let Ok(Some(ev)) = mailbox.try_recv() {
+            break ev;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out waiting for GenCall in mailbox");
+        }
+    };
+
+    // The node must have decoded the alias-tagged $gen_call envelope and
+    // delivered it to the registered pid's mailbox as GenCall.
+    let envelope = match gen_call_event {
+        MailboxEvent::GenCall { envelope } => envelope,
+        other => panic!("expected MailboxEvent::GenCall, got: {other:?}"),
+    };
+    assert_eq!(
+        envelope.request,
+        Term::Atom(atom("ping")),
+        "envelope request must be 'ping'"
+    );
+    assert!(
+        matches!(&envelope.tag, GenCallTag::Alias(r) if *r == alias_ref),
+        "envelope tag must be Alias(alias_ref); got {:?}",
+        envelope.tag
+    );
+
+    // Reply via Node::reply_gen_call. The alias path routes as AliasSend.
+    node.reply_gen_call(&envelope, Term::Atom(atom("pong")))
+        .expect("reply_gen_call ok");
+
+    // Drive both sides until the peer's connection receives the AliasSend.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut alias_send: Option<(Ref, Term)> = None;
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        for ev in peer_conn.poll(Duration::from_millis(5)).unwrap_or_default() {
+            if let DistEvent::Message(boxed) = ev
+                && let DistMessage::AliasSend { alias, message, .. } = *boxed
+            {
+                alias_send = Some((alias, message));
+            }
+        }
+        if alias_send.is_some() {
+            break;
+        }
+    }
+
+    let (reply_alias, reply_message) =
+        alias_send.expect("peer must receive an AliasSend reply from reply_gen_call");
+
+    // The alias must match the one we put in the $gen_call envelope.
+    assert_eq!(
+        reply_alias, alias_ref,
+        "AliasSend alias must be the tag ref from the $gen_call"
+    );
+
+    // OTP gen.erl:549-550 wraps the reply in {[alias|AliasRef], Reply}, so
+    // the message field is a 2-tuple whose second element is our reply payload.
+    match reply_message {
+        Term::Tuple(ref parts) if parts.len() == 2 => {
+            assert_eq!(
+                parts[1],
+                Term::Atom(atom("pong")),
+                "reply payload must be 'pong'; got {:?}",
+                parts[1]
+            );
+        }
+        other => panic!("AliasSend message must be a 2-tuple {{Tag, Reply}}; got {other:?}"),
+    }
 
     node.shutdown().unwrap();
 }
