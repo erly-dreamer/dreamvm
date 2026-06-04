@@ -212,6 +212,44 @@ pub struct PendingDistSend {
     pub msg: Term,
 }
 
+/// One pending outbound `DOP_MONITOR_P` to a remote pid.
+///
+/// Produced by `erlang:monitor/2,3` when the target pid lives on a remote
+/// node. The BIF only sees `&mut ProcessTable`, so it parks the monitor
+/// intent on the table; the daemon drains the queue once per loop
+/// iteration and:
+///
+/// 1. Calls `DreamNode::send_monitor_p(target_node, &watcher, &target, ref_)`
+///    -- this both emits the wire-level `DOP_MONITOR_P` to the peer and
+///    records the local-origin monitor in the connection's
+///    `local_monitors` table (so a later `DOP_MONITOR_P_EXIT` or nodedown
+///    can resolve the ref back to the watcher).
+/// 2. If the peer is not reachable (`send_monitor_p` returns `Ok(false)`
+///    or errors), delivers an immediate `DOWN` with reason `noconnection`
+///    to `watcher` locally -- matching OTP's behaviour for monitoring a
+///    pid on an unreachable node.
+///
+/// Without this queue, `bif_monitor_2`'s remote-pid arm would have no way
+/// to call into the dist substrate (the `DreamNode::send_monitor_p`
+/// method is async and lives at layer 9; BIFs live at layer 6 and only
+/// see ProcessTable).
+///
+/// OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_monitor`.
+#[derive(Debug, Clone)]
+pub struct PendingDistMonitor {
+    /// The remote node's name (e.g. `"node@host"`). Resolved at drain
+    /// time against the peer pool.
+    pub target_node: String,
+    /// The local watcher pid (the caller of `erlang:monitor/2`).
+    pub watcher: ErlPid,
+    /// The remote target pid being monitored.
+    pub target: ErlPid,
+    /// The monitor reference. Identifies this monitor in the
+    /// connection's `local_monitors` table; same ref is used by the
+    /// later `DOP_MONITOR_P_EXIT` / nodedown DOWN delivery.
+    pub ref_: ErlRef,
+}
+
 /// The process registry for a single DREAM node.
 ///
 /// Keyed by the canonical `erly_symbols::Pid` (the globally-unique identifier).
@@ -260,6 +298,19 @@ pub struct ProcessTable {
     /// [`ProcessTable::take_pending_dist_sends`]; the daemon's run loop
     /// routes each entry via `DreamNode::send` / `send_reg`.
     pub pending_dist_sends: Vec<PendingDistSend>,
+
+    /// Pending outbound `DOP_MONITOR_P` requests accumulated by
+    /// `bif_monitor_2` / `bif_monitor_3` when the target pid lives on a
+    /// remote node.
+    ///
+    /// Drain pattern mirrors `pending_dist_sends`: BIF queues; daemon's
+    /// run loop drains via [`ProcessTable::take_pending_dist_monitors`]
+    /// and routes each entry via `DreamNode::send_monitor_p` (which both
+    /// sends the wire frame and records the monitor in the connection's
+    /// `local_monitors` table). If `send_monitor_p` returns `Ok(false)`
+    /// (peer not connected), the daemon delivers an immediate `DOWN`
+    /// with reason `noconnection` to the watcher.
+    pub pending_dist_monitors: Vec<PendingDistMonitor>,
 
     /// Process alias table.
     ///
@@ -338,6 +389,7 @@ impl ProcessTable {
             atom_table,
             pending_wakeups: Vec::new(),
             pending_dist_sends: Vec::new(),
+            pending_dist_monitors: Vec::new(),
             alias_table: HashMap::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
@@ -354,6 +406,7 @@ impl ProcessTable {
             atom_table,
             pending_wakeups: Vec::new(),
             pending_dist_sends: Vec::new(),
+            pending_dist_monitors: Vec::new(),
             alias_table: HashMap::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
@@ -393,6 +446,16 @@ impl ProcessTable {
     /// the message).
     pub fn take_pending_dist_sends(&mut self) -> Vec<PendingDistSend> {
         std::mem::take(&mut self.pending_dist_sends)
+    }
+
+    /// Drain accumulated `PendingDistMonitor` entries (analogous to
+    /// `take_pending_dist_sends`). Called by the daemon's drive loop
+    /// between BEAM batches; each drained entry is routed through
+    /// `DreamNode::send_monitor_p` to emit `DOP_MONITOR_P` on the wire
+    /// and record the local-origin monitor in the connection's
+    /// `local_monitors` table for later DOWN delivery.
+    pub fn take_pending_dist_monitors(&mut self) -> Vec<PendingDistMonitor> {
+        std::mem::take(&mut self.pending_dist_monitors)
     }
 
     /// The atom name a pid is registered under, if any.

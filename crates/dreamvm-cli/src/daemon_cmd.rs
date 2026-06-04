@@ -983,6 +983,7 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
         //     and before the inbound poll so a fan-out send is observable
         //     on the next peer poll.
         flush_pending_dist_sends(node, scheduler).await;
+        flush_pending_dist_monitors(node, scheduler).await;
 
         // 3b. Deliver `{nodeup, Node}` to monitor_nodes subscribers for
         //     any peer that joined since the last drain. Required by
@@ -1199,6 +1200,61 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
                     eprintln!("dreamvm-dist-send reg_name -> err: {e}");
                 }
             }
+        }
+    }
+}
+
+/// Drain `pending_dist_monitors` accumulated by `bif_monitor_2` /
+/// `bif_monitor_3` and route each entry through the dist mesh.
+///
+/// `bif_monitor_2` sees only `&mut ProcessTable`, so a remote-pid
+/// target gets parked on the table's `pending_dist_monitors` queue.
+/// This helper runs once per daemon loop iteration (between the BEAM
+/// batch and the inbound poll) and:
+///
+/// - Calls `DreamNode::send_monitor_p(target_node, &watcher, &target,
+///   ref)` -- emits the wire DOP_MONITOR_P AND records the local-origin
+///   monitor in the connection's `local_monitors` table so a later
+///   DOP_MONITOR_P_EXIT / nodedown can fire a DOWN to the watcher.
+/// - If `send_monitor_p` returns `Ok(false)` (peer not connected) or
+///   errors (transport failure), delivers an immediate
+///   `{'DOWN', Ref, process, Target, noconnection}` to the watcher --
+///   matching OTP's behaviour for monitoring a pid on an unreachable
+///   node (`dist.c::erts_dsig_send_monitor` error path).
+///
+/// OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_monitor`.
+async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.process_table_mut().take_pending_dist_monitors();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        let result = node
+            .send_monitor_p(
+                &entry.target_node,
+                &entry.watcher,
+                &entry.target,
+                entry.ref_.clone(),
+            )
+            .await;
+        let delivered = matches!(result, Ok(true));
+        if !delivered {
+            // Synthesise an immediate `{DOWN, Ref, process, Target, noconnection}`
+            // to the watcher. Uses the same shape as
+            // dreamvm_process::signal_queue::down_message.
+            let atom_table = scheduler.arc_atom_table();
+            let down = dreamvm_process::signal_queue::down_message(
+                &entry.ref_,
+                &dreamvm_term::Pid::new(entry.target.clone()),
+                dreamvm_term::Term::atom(
+                    erly_symbols::Atom::from_utf8(b"noconnection")
+                        .expect("noconnection is a valid atom"),
+                ),
+                &atom_table,
+            );
+            scheduler
+                .process_table_mut()
+                .deliver_external(&entry.watcher, down);
         }
     }
 }

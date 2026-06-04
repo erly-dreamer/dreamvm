@@ -1490,11 +1490,25 @@ fn bif_monitor_2(
             // v0.5 scale; the cleanup gap is a known deferred item.
             let is_remote = target_erl.node() != table.local_node();
             if is_remote {
-                // Remote pid: return ref, no local monitor setup, no noproc.
-                // The monitor "exists" in name but never fires in this v0.5
-                // implementation. This is correct per the OTP spec: a monitor
-                // on a remote pid must NOT fire noproc unless the dist link
-                // confirms the process is absent.
+                // Remote pid: queue an outbound DOP_MONITOR_P. The daemon
+                // drains the queue between BEAM batches via
+                // `DreamNode::send_monitor_p`, which both emits the wire
+                // frame and records the local-origin monitor in the
+                // connection's `local_monitors` table -- so a later
+                // DOP_MONITOR_P_EXIT or nodedown can resolve the ref back
+                // to this watcher and deliver the DOWN.
+                //
+                // OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_
+                // monitor` (`{DOP_MONITOR_P, Local pid, Remote pid, Ref}`).
+                let target_node = target_erl.node().as_str().to_string();
+                table
+                    .pending_dist_monitors
+                    .push(dreamvm_process::PendingDistMonitor {
+                        target_node,
+                        watcher: caller_erl.clone(),
+                        target: target_erl.clone(),
+                        ref_: mref.clone(),
+                    });
             } else if !table.is_alive(&target_erl)
                 || table
                     .monitor(&caller_erl, &target_erl, mref.clone())
