@@ -223,6 +223,20 @@ post-handshake state machine.
   `HandshakeState::AwaitingPendingResolution`. Useful for
   adapters that inspect state before deciding whether to call
   `resolve_pending`.
+- `pub fn Handshake::into_connection_with_remainder(self) -> Result<(Connection, Vec<u8>), Box<Handshake>>`
+  -- variant of `into_connection` that also returns any post-handshake
+  bytes already buffered in the handshake state machine. Useful for
+  adapters where the TCP read arrives in a single buffer that straddles
+  the handshake/post-handshake boundary. Same error semantics as
+  `into_connection` (returns the boxed handshake if not yet complete).
+- `pub fn Connection::establish(negotiated_flags: DFlags, local_creation: u32, peer_creation: u32) -> Self`
+  -- construct a `Connection` directly from a completed handshake's
+  negotiated flag set and creation values, bypassing the
+  `Handshake::into_connection` path. Useful for tests and for the
+  `AllowSimultaneous` acceptor path that previously needed an in-memory
+  TCP loopback pair to obtain a `Connection`. The caller is responsible
+  for providing values that match a real completed handshake; there is
+  no enforced invariant beyond what `DFlags` and `u32` express.
 - `pub fn Connection::feed_bytes(&mut self, bytes: &[u8]) -> Vec<DistEvent>`
   -- post-handshake byte input. Consumes one or more
   4-byte-prefixed dist messages per call
@@ -1485,16 +1499,14 @@ rather than kept for history.
    it is a breaking change. (Pre-1.0; the parameter is
    removed in the next surface-shaping pass and the change
    does not need to wait on an external trigger.)
-2. **Streaming `into_connection` shape** (deferred; adapter
-   friction). The handoff from `Handshake` to `Connection`
-   is `into_connection(self)`, which discards any
-   post-handshake bytes already in the handshake buffer.
-   v0.1 disallows mid-frame handoff (the adapter must drain
-   `feed_bytes` until `HandshakeComplete` before calling
-   `into_connection`); the additive shape
-   `into_connection_with_remainder(self) -> (Connection,
-   Vec<u8>)` lands if an adapter pattern surfaces friction
-   with the current design.
+2. **Streaming `into_connection` shape** -- *Resolved.*
+   `Handshake::into_connection_with_remainder(self) ->
+   Result<(Connection, Vec<u8>), Box<Handshake>>` shipped
+   (see Entry points). The adapter can choose between the
+   discarding `into_connection` path and the remainder-
+   preserving `into_connection_with_remainder` path depending
+   on whether its read buffer can straddle the handshake
+   boundary.
 3. **`DistMessage` vs raw control tuple** (deferred;
    escape-hatch shape design). v0.1 surfaces a typed enum;
    consumers cannot send arbitrary control-tuple shapes
