@@ -157,13 +157,13 @@ behind Phase 7.  This session's landed work since the `v0.5.0` tag:
   at `bif_ref_to_list_proc` entry so the Inspect.Reference
   ArgumentError investigation (#34) can confirm whether the BIF
   is reached for the failing refs.
-- **`#[bif]` macro migration** -- three BIF crates ported per
+- **`#[bif]` macro migration** -- 5 of 6 BIF crates ported per
   ADR 0003: dreamvm-bif-asn1 (`014c5fa`+`1acc0e1`, 3 BIFs),
   dreamvm-bif-crypto (`bfaa192`, 10 BIFs), dreamvm-bif-file
-  (`a16a26f`, 8 BIFs).  21 hand-written shims deleted; macro
-  emits `_inner` / `_bif` / `_cost` / `_shim` from each
-  annotation.  Remaining: dreamvm-bif-inet (in flight),
-  dreamvm-bif-ssl (in flight), dreamvm-bif-pg (deferred --
+  (`a16a26f`, 8 BIFs), dreamvm-bif-ssl (`7586242`, 19 BIFs),
+  dreamvm-bif-inet (`93ea984`, 16 BIFs).  ~56 hand-written shims
+  deleted; macro emits `_inner` / `_bif` / `_cost` / `_shim`
+  from each annotation.  Remaining: dreamvm-bif-pg (deferred --
   struct-dispatch path).
 - **Backlog grooming**: 320 lines pruned from `backlog.md`; stale
   DONE-in-place entries deleted (commit `5cd893d`).
