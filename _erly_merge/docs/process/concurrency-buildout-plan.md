@@ -1,8 +1,14 @@
 # Sweep plan: rename and async buildout
 
-This document is the concrete action plan for landing the
-concurrency direction. It assumes the docs in `design/`,
-`decisions/`, and `updates/` have been copied into the repo and
+> **Note: this was the pre-execution plan. All phases (0-9)
+> completed 2026-06.** This doc is retained as design history.
+> Current concurrency state is in `backlog.md` and the git log;
+> the concurrency direction itself is in
+> `docs/design/06-concurrency-direction.md`.
+
+This document was the concrete action plan for landing the
+concurrency direction. It assumed the docs in `design/`,
+`decisions/`, and `updates/` had been copied into the repo and
 committed (a docs-only PR for traceability).
 
 ## Phase 0 -- docs land first
@@ -192,9 +198,9 @@ required in the same commit as the crate skeleton.
 
 4. **Crate `Cargo.toml`**: standard workspace-inherited
    fields (`edition.workspace = true`, `license.workspace =
-   true`, `publish.workspace = true`, `rust-version =
-   "1.75"` per ADR 0028's MSRV bump if not inherited from
-   workspace).
+   true`, `publish.workspace = true`,
+   `rust-version.workspace = true` per ADR 0033; workspace
+   floor is 1.88).
 
 5. **`src/lib.rs`**: at minimum, `#![forbid(unsafe_code)]`
    and `#![warn(missing_docs)]` per workspace convention.
