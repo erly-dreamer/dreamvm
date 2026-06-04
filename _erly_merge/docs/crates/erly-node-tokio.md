@@ -330,22 +330,166 @@ Contract test: `crates/erly-node-tokio/tests/substrate.rs` drives the
 guard through the full `NodeSubstrate` surface, parallel to the blocking
 node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
 
-## Performance
+## Definition of done for v0.1
 
-**Workload**: long-running async node with N outbound and inbound
-peers, continuous RPC traffic.
+- The full public surface implemented per the *Scope* section.
+  `#![forbid(unsafe_code)]` in `lib.rs`; no `panic!` on user
+  input; no `unwrap` on user-supplied terms in non-test code.
+- `Node::new(NodeConfig)` builds a Mode-A node; `Node::start`
+  binds a listener, registers with EPMD, and spawns the accept
+  loop; `Node::start_no_epmd` is the Mode-B test helper.
+- `Node::connect_to` / `Node::connect_to_addr` complete the async
+  dist handshake and spawn a per-peer drive task; the returned
+  `NodePeerHandle` is live. Covered by `mode_bc.rs` and
+  `realotp_exit_signals.rs`.
+- Mode B and Mode C both functional:
+  - Mode B advertises `DFLAG_PUBLISHED = 0`; handshake completes
+    with a peer tokio node; covered by
+    `mode_b_accepts_inbound_peer_without_epmd`.
+  - Mode C registers with EPMD and accepts a lookup-connect from
+    a second peer; covered by
+    `mode_c_registers_with_epmd_and_accepts_lookup_connect`.
+- `NodeSubstrate` conformance battery
+  (`erly-node-substrate-conformance::run_all`) passes against a
+  real `NodeSubstrateGuard`. Covered by `conformance.rs`.
+- All six Exit and MonitorPExit opcodes routed:
+  `PayloadMonitorPExit` (op 28), `PayloadExit` (op 24),
+  `PayloadExit2` (op 26) routed to local mailboxes; plain
+  `Exit` (op 3) and `Exit2` (op 8) inherited via shared
+  `deliver_inbound_exit`. Regression-tested in
+  `realotp_exit_signals.rs` (ops 28/24 via injected frames;
+  op 26 via a real OTP `erlang:exit/2`).
+- Inbound `MONITOR_P` (op 19) / `DEMONITOR_P` (op 20) recorded /
+  removed. Outbound link EXIT on local pid death wired
+  (`propagate_links_on_death`). Both covered by
+  `realotp_inbound_monitor.rs` against a real OTP fixture.
+- `NodeEvent::SpawnRequest` surfaces on inbound `SPAWN_REQUEST`;
+  `reply_spawn_request` dispatches the matching `SPAWN_REPLY`.
+  Covered by `mode_b_surfaces_spawn_request_without_handler` and
+  `mode_b_spawn_request_consumer_replies_via_reply_spawn_request`.
+- `substrate.rs` drives the full `NodeSubstrate` surface
+  (identity allocation, `spawn_local_named`, `send`, `reply_gen_call`,
+  `reply_spawn_request` for unknown ref) against a guard.
+- `MailboxOverflowPolicy::Unbounded` and
+  `MailboxOverflowPolicy::DropNewest` both exercised in
+  `mode_a.rs` (subscribe / send round-trips).
+  TCP-backpressure-aware policy is deferred (see *Deferred*).
+- `AltactSigSend` (op 37) Pid-targeted message and exit routed;
+  covered by `mode_b_routes_altact_sig_send_message_to_local_pid`
+  and `mode_b_routes_altact_sig_send_exit_to_local_pid`.
+- `NodeError` variants reachable from the public API exercised:
+  `InvalidConfig` (creation=0), `AlreadySubscribed`,
+  `NameAlreadyRegistered` / `NameNotRegistered`,
+  `PidNotLocal`, `ProcessNotAlive`, `PidAlreadyRegistered`
+  all covered in `mode_a.rs`. Variants tied to live I/O
+  (`BindFailed`, `ConnectFailed`, `HandshakeFailed`) surface
+  naturally through the realotp paths and are not
+  individually constructed in unit tests.
+- Layer 7 entry in `crates/xtask/src/main.rs::layer_map` --
+  confirmed at line 2410.
+- All five `just gate` gates green: `cargo fmt --check --all`,
+  `cargo build --workspace`, `cargo clippy --workspace
+  --all-targets -- -D warnings`, `cargo xtask check-layers`,
+  `cargo test -p erly-node-tokio`.
 
-**Budget** (informal, not yet benchmarked):
+**Remaining gap before Status flip to `ready (v0.1)`:**
 
-- `Node::send` / `Node::local_pid`: sub-microsecond; one mutex
-  acquire, one channel send.
-- Per-peer drive task: idle CPU proportional to tick rate only
-  (tokio's scheduler parks the task between ticks).
-- Accept loop: idle CPU near zero; each accepted socket gets a
-  handshake-completion task so slow handshakes do not block TCP
-  accept.
+- `LinkTarget` (from `erly-node-substrate`) is used in the public
+  signatures of `Node::link` / `Node::unlink` but is not
+  re-exported from `erly-node-tokio::lib.rs`. The scope doc
+  claims `LinkTarget (re-export)`. Consumers calling these
+  methods must currently add `erly-node-substrate` as a
+  direct dependency to name the type. One-line fix:
+  add `pub use erly_node_substrate::LinkTarget;` to `lib.rs`.
+  Status stays `in-progress` until this lands.
 
-Benchmarks deferred to v0.1 release prep per ADR 0015.
+## Performance budget
+
+- **Workload.** Long-running async node with steady-state
+  inbound + outbound peers and continuous dist-protocol traffic.
+  Tool-builder profile: a hosted BEAM cluster service, a
+  substrate under `erly-erpc-host-tokio`, or a DREAM VM node
+  driving many peer tasks concurrently. Not a high-throughput
+  message bus.
+- **Cold path.** `Node::start` involves a tokio-async EPMD
+  registration round trip plus TCP bind; `Node::new` (Mode A)
+  is allocation-only. Both are one-per-process. Budget is
+  dominated by network round-trip latency. "Don't be
+  embarrassing" -- sub-second on a healthy host.
+- **Warm path -- mutex.** `Node::send` and identity ops
+  (`local_pid`, `local_ref`) acquire the `Arc<tokio::sync::
+  Mutex<NodeCore>>` for one operation then release it. No I/O
+  behind the lock. Target: sub-microsecond per call on a
+  lightly-contended node.
+- **Warm path -- per-peer task.** Each peer drive task parks in
+  `tokio::select!` between the outbound MPSC channel and
+  `AsyncAdapter::poll().await`. Idle CPU is proportional to
+  tick rate only; the scheduler parks the task between ticks.
+  Target: idle CPU near zero (matching the blocking pool's
+  stewardship-level Pi-class constraint, per
+  `docs/stewardship/performance-bar.md`).
+- **Accept loop.** Each accepted TCP socket gets a
+  handshake-completion task; slow handshakes do not block TCP
+  accept. Idle CPU near zero.
+- **Cancellation safety.** Every async public API is
+  cancellation-state-safe: dropping a future leaves
+  `NodeCore` state consistent (the mutex is either not held
+  or released cleanly by the `Drop` of the guard). This is a
+  correctness property, not a throughput claim.
+- **Benchmarks.** Deferred-with-trigger per ADR 0015.
+  Trigger: a consumer workload where per-message dispatch
+  latency or per-peer task scheduling overhead becomes
+  visible (e.g. a DREAM node driving tens of peers with
+  thousands of messages per second, or a
+  `erly-erpc-host-tokio` deployment where latency measurements
+  under load surface a bottleneck in the tokio drive path).
+  The blocking node's same-trigger benchmark (if it
+  lands first) provides a cross-runtime baseline.
+
+## Runtime stance
+
+Async only. Tokio runtime required (tasks spawned by
+`Node::start` / `connect_to`). `Node` is `Send + Sync +
+Clone` (`Arc<tokio::sync::Mutex<NodeCore>>`); consumer
+can share the handle freely across tasks. `!Send` is
+deliberately rejected: the ownership model is the
+rewrite-vs-port distinction from ADR 0028.
+
+No salsa. `tracing` events emitted at lifecycle transitions
+(peer connect / disconnect, accept-loop events) per ADR 0028's
+"pool tier and above may log" allowance. No `mio`; all I/O via
+tokio.
+
+## Test strategy
+
+- **Unit tests.** `mode_a.rs`: `NodeConfig` validation
+  (creation=0 -> `InvalidConfig`); identity allocation
+  (monotonic Pid + Reference); peer registry add / remove;
+  name registry insert / collision / unregister / whereis;
+  mailbox enqueue / drain; `spawn_local` / `spawn_local_named`
+  atomic allocation; outbound-capture enable / drain; exit
+  semantics (`trap_exit`, `kill`, `normal` filter).
+- **Mock-driven / inter-node tests (no OTP).** `mode_bc.rs`:
+  two tokio nodes talking to each other over loopback without
+  a real OTP fixture. Covers inbound accept, reg-send delivery,
+  spawn-request surface, monitor disconnect DOWN, AltactSigSend
+  routing, gen_call decode.
+- **NodeSubstrate conformance.** `conformance.rs` runs
+  `erly-node-substrate-conformance::run_all` against a real
+  `NodeSubstrateGuard`, proving the async node satisfies the
+  cross-substrate executable spec.
+- **Real-OTP integration tests (live by default).**
+  `realotp_exit_signals.rs` and `realotp_inbound_monitor.rs`:
+  injected dist frames (ops 28/24) plus live OTP fixture paths
+  (op 26 via `erlang:exit/2`; inbound `MonitorP` + outbound
+  link EXIT via dedicated per-test OTP helpers). Tests
+  self-skip when `epmd` / `erl` are absent; no `#[ignore]`
+  gates -- self-skip is the project discipline.
+- **No oracle file.** Per ADR 0016 (adapter-crate oracle
+  carve-out), wire-format oracles live one layer down in
+  `erly-erldist`. The integration tests are the live
+  differential for this crate's lifecycle and dispatch
+  contracts.
 
 ## References
 
