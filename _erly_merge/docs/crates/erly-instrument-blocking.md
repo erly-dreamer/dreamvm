@@ -189,6 +189,23 @@ where each entry is independent and there are exactly three
 possible values; the struct shape is more ergonomic and rejects
 duplicates by construction.
 
+### Wire encoders (shared with `erly-instrument-tokio` via `_internals`)
+
+Two free functions in `options.rs` are exported via the `#[doc(hidden)]`
+`pub mod _internals` module:
+
+```text
+pub fn encode_allocations_call(opts: &AllocationsOptions) -> RpcEnvelope;
+pub fn encode_carriers_call(opts: &CarriersOptions) -> RpcEnvelope;
+```
+
+`erly-instrument-tokio` imports them via `erly_instrument_blocking::_internals`
+so the two clients stay in sync without duplicating encoding logic. They are not
+part of the documented external API but are public by necessity of cross-crate
+sharing. External consumers that want lower-level access to RPC envelope
+construction can use them; the `_internals` naming convention signals the
+interface is internal to the capability triplet.
+
 ### Identity sources
 
 Per ADR 0022, every client-style crate that synthesises caller

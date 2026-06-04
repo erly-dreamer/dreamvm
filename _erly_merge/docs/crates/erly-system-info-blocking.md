@@ -98,10 +98,19 @@ strategy live in `docs/crates/erly-system-info.md`.
 What this crate adds on top of the codec:
 
 - The `SystemInfoClient` type and its `connect` constructor.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every
+  blocking method).
 - The eleven blocking methods (`system_info`, `system_info_many`,
   `statistics`, `memory`, `memory_one`, `nodes`,
   `nodes_filtered`, `nodes_with_info`, `nodes_with_info_iter`,
   `system_flag`, `schedulers_online`).
+- `pub struct NodesWithInfoIter` -- the return type of
+  `nodes_with_info_iter`. Pre-fetches all node-info data in one
+  RPC, then yields `Result<NodeInfo, SystemInfoClientError>` items
+  from an in-memory `Vec`. Callers that need explicit type
+  annotation (e.g. storing the iterator in a struct field) use
+  this name.
 - The four blocking-only `SystemInfoClientError` variants.
 - `From<SystemInfoError> for SystemInfoClientError`.
 

@@ -95,6 +95,9 @@ and test strategy live in `docs/crates/erly-process-info.md`.
 What this crate adds on top of the codec:
 
 - The `ProcessInfoClient` type and its `connect` constructor.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every
+  blocking method).
 - The three blocking methods (`info`, `info_items`,
   `list_processes`).
 - The four blocking-only `ProcessInfoClientError` variants (`Connect`,
