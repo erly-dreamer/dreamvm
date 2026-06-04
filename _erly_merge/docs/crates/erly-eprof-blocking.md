@@ -356,9 +356,11 @@ pub enum EprofClientError {
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
 - Unit tests:
-  - `tests/wire_encoding.rs`: argument encoding for all ten
+  - `tests/wire_encoding.rs`: argument encoding for all twelve
     envelope encoders (eprof:start, eprof:stop, eprof:log,
-    start_profiling Empty/Named-single/Named-multiple/AllProcesses,
+    start_profiling Empty/Named-single/Named-multiple/Pids,
+    erlang:processes/0 (AllProcesses step 1),
+    start_profiling_pids (AllProcesses step 2, non-empty + empty),
     stop_profiling, analyze (total), analyze (procs), file:read_file,
     file:delete, timer:sleep). Small/Integer boundary verified for
     sleep args.

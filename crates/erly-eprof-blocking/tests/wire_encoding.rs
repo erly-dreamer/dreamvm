@@ -9,8 +9,9 @@
 
 use erly_eprof_blocking::_internals::{
     encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
-    encode_eprof_start_call, encode_eprof_stop_call, encode_log_call, encode_read_file_call,
-    encode_sleep_call, encode_start_profiling_call, encode_stop_profiling_call,
+    encode_eprof_start_call, encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call,
+    encode_read_file_call, encode_sleep_call, encode_start_profiling_call,
+    encode_start_profiling_pids_call, encode_stop_profiling_call,
 };
 use erly_eprof_blocking::{EprofPattern, EprofScope};
 use erly_etf::Term;
@@ -436,5 +437,83 @@ fn sleep_256ms_is_integer_not_small() {
             assert_eq!(elements[0], Term::Integer(256));
         }
         other => panic!("expected List, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:processes/0  (AllProcesses expansion -- step 1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erlang_processes_encodes_no_args_call() {
+    // AllProcesses expands to two RPCs: first erlang:processes/0 to
+    // fetch the live pid list, then eprof:start_profiling/2 with that list.
+    // This test covers the first envelope.
+    let env = encode_erlang_processes_call();
+    assert_eq!(env.module.as_str(), "erlang");
+    assert_eq!(env.function.as_str(), "processes");
+    assert_eq!(env.args, Term::Nil, "processes/0 takes no args");
+    assert_eq!(env.label, "erlang:processes/0");
+}
+
+// ---------------------------------------------------------------------------
+// eprof:start_profiling/2  (AllProcesses expansion -- step 2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn start_profiling_pids_call_non_empty_encodes_pid_list() {
+    // encode_start_profiling_pids_call is the dedicated function used by
+    // the AllProcesses expansion after fetching erlang:processes/0.
+    // Non-empty pid slice -> proper Erlang list of Term::Pid.
+    let pid = Pid::new(atom("app@127.0.0.1"), 12, 0, 1);
+    let env = encode_start_profiling_pids_call(std::slice::from_ref(&pid), &EprofPattern::ANY);
+    assert_eq!(env.module.as_str(), "eprof");
+    assert_eq!(env.function.as_str(), "start_profiling");
+    assert_eq!(env.label, "eprof:start_profiling/2");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 2);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            // First arg: rootset = [pid]
+            match &elements[0] {
+                Term::List {
+                    elements: inner,
+                    tail: inner_tail,
+                } => {
+                    assert!(matches!(inner_tail.as_ref(), Term::Nil));
+                    assert_eq!(inner, &vec![Term::Pid(pid)]);
+                }
+                other => panic!("expected pid rootset list, got {other:?}"),
+            }
+            // Second arg: pattern = {'_','_','_'}
+            match &elements[1] {
+                Term::Tuple(parts) => {
+                    assert_eq!(parts.len(), 3);
+                    assert_eq!(parts[0], atom_term("_"));
+                    assert_eq!(parts[1], atom_term("_"));
+                    assert_eq!(parts[2], atom_term("_"));
+                }
+                other => panic!("expected pattern tuple, got {other:?}"),
+            }
+        }
+        other => panic!("expected outer List, got {other:?}"),
+    }
+}
+
+#[test]
+fn start_profiling_pids_call_empty_encodes_nil_rootset() {
+    // Empty pid slice from erlang:processes/0 (pathological: no live
+    // processes) -> Nil rootset, not a list with zero elements.
+    let env = encode_start_profiling_pids_call(&[], &EprofPattern::ANY);
+    assert_eq!(env.module.as_str(), "eprof");
+    assert_eq!(env.function.as_str(), "start_profiling");
+    match &env.args {
+        Term::List { elements, .. } => {
+            assert!(
+                matches!(&elements[0], Term::Nil),
+                "empty pid slice must produce Nil rootset"
+            );
+        }
+        other => panic!("expected outer List, got {other:?}"),
     }
 }
