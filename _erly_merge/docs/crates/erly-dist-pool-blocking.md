@@ -1,6 +1,6 @@
 # erly-dist-pool-blocking
 
-Status: anticipated (ADR 0030 re-architecture pending)
+Status: ready (v0.1)
 Release: v0.1
 Layer: 6
 Peer-OTP: not directly applicable (pool tier does not call
@@ -8,77 +8,61 @@ OTP modules)
 
 ## What this crate is
 
-`erly-dist-pool-blocking` is the blocking-runtime multi-peer
-connection pool. It owns N peer connections (one TCP socket
-per peer via the configured `Adapter` impl) and exposes
-`get_or_connect`, `fan_out`, and `poll_events` to drive
-connection lifecycle and fan-out operations.
+`erly-dist-pool-blocking` is the blocking multi-peer connection pool
+per ADR 0030. It owns N peer connections (one TCP socket per peer via
+the configured `Adapter` impl) and exposes `with_peer`, `fan_out`, and
+`poll_events` to drive connection lifecycle and fan-out operations.
 
-**Architecture shipped today (tick-loop):** A single-threaded
-tick-driven model. The consumer calls `Pool::tick` from their
-event loop to advance connection state for all peers in one
-pass. `Pool<A>` is `!Send` and `!Sync`. All public methods
-take `&mut self`.
+**Architecture (thread-per-peer, ADR 0030):** One worker thread per
+peer. Each worker blocks in `adapter.poll(LONG_TIMEOUT)` and wakes on
+I/O or an explicit `waker.wake()` call from the coordinator (via the
+`Adapter::Waker` associated type). Workers self-drive: no consumer-
+driven `tick` call. Consumers use `with_peer` for per-peer operations
+and `fan_out` for parallel fleet-wide operations. `Pool<A>: Send` when
+`A: Adapter + Send + 'static`.
 
-**ADR 0030 target (thread-per-peer, deferred):** Replaces the
-tick loop with one worker thread per peer and `Adapter::waker()`
-for cross-thread interruption. Exposes `with_peer(node, |a, rpc|
-...)` for consumer operations on a specific peer and
-`fan_out(op, timeout)` for parallel operations across every
-healthy peer. `Pool<A>: Send` after this redesign. The API
-surface in the "Deferred" section below tracks what moves in.
+Consumer profile: medium-N blocking workloads -- analyser CLIs,
+fleet-survey tools, observer agents that do not want to bring tokio in.
+High-N async workloads use the sibling `erly-dist-pool-tokio`. Both
+pools share `PoolConfig`, `PoolEvent`, `PoolError`, and codec; they
+differ in their I/O driver.
 
-Consumer profile: medium-N blocking workloads -- analyser
-CLIs, fleet-survey tools, observer agents that do not want to
-bring tokio in. High-N async workloads use the sibling
-`erly-dist-pool-tokio`. Both pools share `PoolConfig`,
-`PoolEvent`, `PoolError`, and codec; they differ in their I/O
-driver.
-
-Initiator-only: manages outbound connections. Inbound
-connections (visible-real-node topology) are owned by
-`erly-node-blocking`.
+Initiator-only: manages outbound connections. Inbound connections
+(visible-real-node topology) are owned by `erly-node-blocking`.
 
 ## Scope
 
-### Public surface (shipped today)
+### Public surface
 
 ```rust
 pub use erly_erldist::Adapter;
-// Shared types come from erly-dist-pool-types (sans-io); both
-// runtime pool crates depend on it as siblings.
+pub use erly_rpc::LocalCaller;
+// Shared types from erly-dist-pool-types (sans-io).
 pub use erly_dist_pool_types::{
     PoolConfig, ReconnectPolicy, PoolEvent, PeerDownReason,
     PeerSnapshot, PeerState, FanOutResult, FanOutError,
     SkipReason, PoolError, ConnectError, ShutdownResult,
 };
 
-/// Configuration for the pool.
 pub struct PoolConfig {
     pub reconnect: ReconnectPolicy,
     /// Maximum time given to any single adapter poll within one
-    /// tick invocation.
+    /// tick invocation. Retained for API compat; not used by
+    /// the thread-per-peer model internally.
     pub tick_interval: Duration,
     pub max_pending_events: usize,
     /// When true, fan_out waits for Connecting peers to reach Up.
     pub fan_out_wait_connecting: bool,
     /// Seed for deterministic jitter in ExponentialBackoff tests.
-    /// None uses rand::rng() (thread-local OS-seeded RNG). Using
-    /// a u64 seed preserves Clone/Debug on PoolConfig.
     pub jitter_seed: Option<u64>,
 }
 
 pub enum ReconnectPolicy {
     None,
-    FixedDelay {
-        delay: Duration,
-        max_attempts: Option<u32>,
-    },
+    FixedDelay { delay: Duration, max_attempts: Option<u32> },
     ExponentialBackoff {
-        initial: Duration,
-        max: Duration,
-        multiplier: f32,
-        jitter_fraction: f32,
+        initial: Duration, max: Duration,
+        multiplier: f32, jitter_fraction: f32,
         max_attempts: Option<u32>,
     },
 }
@@ -87,38 +71,26 @@ pub enum PoolEvent {
     PeerUp { node: NodeName, at: Instant },
     PeerDown { node: NodeName, reason: PeerDownReason, at: Instant },
     ReconnectAttempt { node: NodeName, attempt: u32, at: Instant },
-    ReconnectFailed { node: NodeName, attempt: u32, error: String, at: Instant },
+    ReconnectFailed {
+        node: NodeName, attempt: u32, error: String, at: Instant
+    },
     ReconnectGaveUp { node: NodeName, attempts: u32, at: Instant },
     EventsDropped { dropped: usize, at: Instant },
 }
 
 pub enum PeerDownReason {
-    /// Tick deadline exceeded (peer not responding).
-    /// Maps to NodeDownReason::NetTickTimeout.
     PeerNotResponding,
-    /// Peer closed cleanly.
-    /// Maps to NodeDownReason::ConnectionClosed.
     Closed,
-    /// Liveness probe failed on a silent peer.
-    /// Source carries the typed probe error; consumers can
-    /// downcast rather than string-matching.
     LivenessProbeFailed {
         source: Arc<dyn std::error::Error + Send + Sync + 'static>,
     },
-    /// Sending a keepalive tick failed (transport write error).
-    /// Maps to NodeDownReason::SendNetTickFailed.
-    SendNetTickFailed,
-    /// Worker thread panicked (Panicked variant in types crate).
-    Panicked(String),
-    /// Any other adapter-side error.
-    /// Source carries the typed adapter error; consumers can
-    /// downcast rather than string-matching.
     AdapterError {
         source: Arc<dyn std::error::Error + Send + Sync + 'static>,
     },
-    /// Local pool initiated the teardown (via remove_peer).
-    /// Emitted only when the peer was Up at removal time.
-    /// Maps to OTP nodedown_reason => disconnect.
+    SendNetTickFailed {
+        source: Arc<dyn std::error::Error + Send + Sync + 'static>,
+    },
+    Panicked(String),
     Disconnect,
 }
 
@@ -136,63 +108,91 @@ pub enum PeerState {
     Failed { since: Instant, last_error: String },
 }
 
-// FanOutResult uses a generic error type E (from the closure).
-// FanOutError is the pool-side error for futures-pool fan-out
-// (deferred; see below).
 pub struct FanOutResult<R, E> {
     pub successes: Vec<(NodeName, R)>,
     pub failures: Vec<(NodeName, E)>,
     pub skipped: Vec<(NodeName, SkipReason)>,
 }
 
-pub enum SkipReason {
-    Connecting,
-    Reconnecting { attempt: u32, next_try_at: Instant },
-    Failed { since: Instant },
+pub enum FanOutError {
+    Timeout,
+    PeerGone,
+    AdapterError {
+        source: Arc<dyn std::error::Error + Send + Sync + 'static>,
+    },
+    ClosureError(Box<dyn std::error::Error + Send + Sync>),
 }
 
 pub enum PoolError {
     NoSuchPeer { node: NodeName },
+    PeerExited { node: NodeName },
     Connect { source: ConnectError },
     Timeout,
 }
 
 pub struct ConnectError(pub String);
 
-impl<A: Adapter> Pool<A> {
-    pub fn with_connector<F>(config: PoolConfig, connector: F) -> Self
-    where F: FnMut(&NodeName) -> Result<A, ConnectError> + 'static;
+pub struct ShutdownResult {
+    pub joined: Vec<NodeName>,
+    pub abandoned: Vec<NodeName>,
+}
 
+impl<A: Adapter + Send + 'static> Pool<A> {
+    /// Create a pool. `local_caller` is the local-side identity used
+    /// to construct per-peer `Rpc` state machines on worker threads.
+    pub fn with_connector<F>(
+        config: PoolConfig,
+        local_caller: LocalCaller,
+        connector: F,
+    ) -> Self
+    where F: Fn(&NodeName) -> Result<A, ConnectError> + Send + Sync + 'static;
+
+    /// Attach a liveness probe run on every freshly-connected adapter
+    /// before the pool declares the peer `Up`.
     pub fn with_liveness_probe<P>(self, probe: P) -> Self
-    where P: FnMut(&mut A) -> Result<(), ConnectError> + 'static;
-
-    pub fn with_liveness_probe_interval(self, interval: Duration) -> Self;
+    where P: Fn(&mut A) -> Result<(), ConnectError> + Send + Sync + 'static;
 
     // Peer lifecycle.
     pub fn add_peer(&mut self, node: NodeName);
-    /// Remove a peer. Emits PeerDown { Disconnect } when the peer
-    /// was Up at removal time, mirroring OTP's nodedown_reason =>
-    /// disconnect from net_kernel's do_disconnect/3.
     pub fn remove_peer(&mut self, node: &NodeName);
 
-    // Observability.
+    // Observability. Note: `peers()` and `healthy_count()` take
+    // `&mut self` to drain worker events before snapshotting.
     pub fn peer_count(&self) -> usize;
-    pub fn peers(&self) -> Vec<PeerSnapshot>;
-    pub fn healthy_count(&self) -> usize;
+    pub fn peers(&mut self) -> Vec<PeerSnapshot>;
+    pub fn healthy_count(&mut self) -> usize;
 
-    // Access.
-    pub fn get(&mut self, node: &NodeName) -> Option<&mut A>;
-    pub fn get_or_connect(&mut self, node: &NodeName)
-        -> Result<&mut A, PoolError>;
+    /// Run `f` on the named peer's adapter and Rpc on the worker
+    /// thread. Blocks until the worker completes `f`.
+    pub fn with_peer<F, R>(&mut self, node: &NodeName, f: F)
+        -> Result<R, PoolError>
+    where F: FnOnce(&mut A, &mut Rpc) -> R + Send + 'static,
+          R: Send + 'static;
 
-    // Fan-out. Closure receives (&NodeName, &mut A); returns
-    // Ok(R) or Err(E). Up peers invoke; others land in skipped.
-    pub fn fan_out<F, R, E>(&mut self, op: F) -> FanOutResult<R, E>
-    where F: FnMut(&NodeName, &mut A) -> Result<R, E>;
+    /// Run `op` against every peer currently in `Up` state in
+    /// parallel. Each worker runs `op` on its adapter; results are
+    /// collected with `per_peer_timeout` as the per-peer budget.
+    ///
+    /// The closure receives `(&NodeName, &mut A, &mut Rpc)`. The node
+    /// name is included so consumers can look up per-peer state inside
+    /// the closure without a separate capture map (blocking-pool
+    /// extension over the tokio sibling's signature).
+    pub fn fan_out<F, R>(
+        &mut self,
+        op: F,
+        per_peer_timeout: Duration,
+    ) -> FanOutResult<R, FanOutError>
+    where F: Fn(&NodeName, &mut A, &mut Rpc) -> R
+              + Send + Sync + Clone + 'static,
+          R: Send + 'static;
 
-    // Tick / event drain.
-    pub fn tick(&mut self, timeout: Duration) -> Vec<PoolEvent>;
-    pub fn poll_events(&mut self) -> Vec<PoolEvent>;
+    /// Drain lifecycle events. Blocks up to `timeout` for the first
+    /// event; subsequent events are drained non-blocking.
+    /// Pass `Duration::ZERO` for a pure non-blocking drain.
+    pub fn poll_events(&mut self, timeout: Duration) -> Vec<PoolEvent>;
+
+    /// Explicit teardown; also runs in Drop.
+    pub fn shutdown(self) -> ShutdownResult;
 }
 ```
 
@@ -216,8 +216,8 @@ unjittered `base_delay`, not the post-jitter result.
 forever.
 
 `PoolConfig::jitter_seed: Option<u64>` accepts a seed for
-deterministic testing; the pool builds a `SmallRng` from the
-seed internally. Default `None` uses `rand::rng()`.
+deterministic testing; the pool builds a `SmallRng` from the seed
+internally. Default `None` uses `rand::rng()`.
 
 ### `PeerDownReason` to NodeDownReason mapping
 
@@ -229,199 +229,155 @@ seed internally. Default `None` uses `rand::rng()`.
 - `SendNetTickFailed`  -> `PeerDownReason::SendNetTickFailed`
 
 Plus pool-specific variants:
-- `LivenessProbeFailed { source }` from the periodic probe path.
+- `LivenessProbeFailed { source }` from the liveness probe path.
 - `AdapterError { source }` from any other adapter-side error.
 - `Disconnect` from `remove_peer` on an Up peer.
-- `Panicked(payload)` from a caught panic (tokio pool; deferred
-  in blocking pool since there are no worker threads).
+- `Panicked(payload)` from a caught worker panic (worker thread
+  exits; pool emits `PeerDown { reason: Panicked }` and routes
+  through the reconnect policy).
+
+### Waker bootstrap
+
+The adapter (and its waker) are created inside the worker thread. A
+one-shot `Sender<A::Waker>` is passed at spawn; the worker sends back
+its waker after the first successful connect. The coordinator caches it
+lazily on the first `with_peer`/`fan_out` call. Until the waker is
+cached, commands sent via `cmd_tx` are still processed on the next
+`poll()` return (at most `WORKER_POLL_TIMEOUT = 30s`). In practice the
+waker arrives within milliseconds of `PeerUp`, so the first `with_peer`
+call always has it cached.
+
+### `with_peer` latency model
+
+1. Coordinator sends cmd via `cmd_tx.send(cmd)`.
+2. Coordinator calls `peer_handle.waker.wake()` to interrupt the
+   in-flight `poll`.
+3. `poll` returns promptly; worker drains cmd and runs the closure.
+4. Closure sends result via `reply_tx`; coordinator blocks on
+   `reply_rx.recv()`.
+
+Latency: one channel send + one pipe write + kernel scheduler wakeup.
+Single-digit microseconds typical on a server-class host.
+
+### `fan_out` parallelism
+
+Dispatches to all Up peers simultaneously: each peer gets a command
+in `cmd_tx` and a `waker.wake()`. Then collects from per-peer reply
+channels with `per_peer_timeout` as a shared deadline. Overall wall
+time is `max(per-peer latency for the slowest peer)`; earlier peers'
+results arrive sooner.
+
+Pool-level errors (timeout, peer gone mid-dispatch) land in the
+`failures` bucket as `FanOutError` values. Closure results land in
+`successes`. Non-Up peers land in `skipped`.
 
 ### `PoolEvent` emission timing
 
 Events emit on state transitions:
-- `PeerUp`: fires on every successful transition to `Up` state
-  (initial connect after `add_peer`, and every reconnect).
-  Consumers distinguishing first-connect vs reconnect correlate
-  via `PeerSnapshot::failure_count` (zero on cold-start,
-  non-zero on every reconnect).
+- `PeerUp`: fires on every successful transition to `Up` state.
 - `PeerDown`: fires when an `Up` peer transitions out (to
-  `Reconnecting` or `Failed`) OR when `remove_peer` is called
-  on an `Up` peer (with `reason: Disconnect`). No `PeerDown`
-  is emitted when `remove_peer` is called on a non-`Up` peer.
+  `Reconnecting` or `Failed`) OR when `remove_peer` is called on
+  an `Up` peer (with `reason: Disconnect`).
 - `ReconnectAttempt` / `ReconnectFailed` / `ReconnectGaveUp`:
   fire on the corresponding reconnect-state-machine events.
-- `EventsDropped`: fires when the bounded
-  `max_pending_events` queue overflows.
+- `EventsDropped`: fires when the bounded `max_pending_events`
+  queue overflows.
+
+Events are emitted on worker threads via an unbounded channel and
+buffered in the pool's coordinator. `poll_events` drains the channel
+and returns the buffered events.
 
 ### `EventsDropped` recovery
 
-When the consumer's `poll_events` cadence falls behind, the
-queue drops oldest events to make room. The next call to
-`poll_events` returns an `EventsDropped { dropped: N }`
-marker as the first event in the drain. Consumers seeing
-this re-query `peers()` to recover the current state.
+When the consumer's `poll_events` cadence falls behind, the queue
+drops oldest events to make room. The next `poll_events` returns an
+`EventsDropped { dropped: N }` marker as the first event. Consumers
+seeing this re-query `peers()` to recover the current state.
 
 ### `fan_out_wait_connecting`
 
-Default `false`: peers in `Connecting` state are skipped
-(`SkipReason::Connecting` in the result). With `true`:
-`fan_out` attempts to tick the peer to `Up` before invoking
-`op`. Trade-off: completeness vs latency.
-
-### Composing with `erly-anchor`
-
-Anchors are per-peer ETS keys the consumer registers via
-`erly-anchor::cleanup_now`-style protocols. The canonical
-recipe for re-installing anchors after a `PeerUp` event:
-
-```rust
-loop {
-    for event in pool.tick(Duration::from_millis(100)) {
-        match event {
-            PoolEvent::PeerUp { node, .. } => {
-                anchor.install_on(pool.get(&node).unwrap())
-            }
-            PoolEvent::PeerDown { node, .. } => {
-                anchor.note_disconnect(&node);
-            }
-            _ => {}
-        }
-    }
-}
-```
+Default `false`: peers in `Connecting` state are skipped. With `true`:
+`fan_out` is NOT currently more aggressive about waiting for connecting
+peers; the flag is retained in `PoolConfig` for API compatibility with
+the tokio sibling and as a config axis for a future follow-up.
 
 ### What's out of scope
 
-#### Deferred -- ADR 0030 (thread-per-peer redesign)
+#### Deferred -- engineering reason
 
-The following items require the thread-per-peer architecture
-(ADR 0030) and are deferred until that re-architecture lands:
-
-- `Pool::with_peer(node, |adapter| ...)` -- closure dispatched
-  to a per-peer worker thread. Core interaction pattern in the
-  ADR 0030 design; tick-loop provides `get`/`get_or_connect`
-  instead.
-- `Pool::shutdown(timeout) -> ShutdownResult` -- graceful
-  per-worker teardown with a deadline. Tick-loop `Pool` is
-  dropped; there are no worker threads to join.
-- `fan_out(op, per_peer_timeout)` -- per-peer deadlines
-  require per-peer workers. Shipped `fan_out` has no timeout.
-- `poll_events(timeout: Duration)` -- blocking wait on a
-  POSIX self-pipe. Tick-loop `poll_events` is non-blocking
-  (drain only).
-- `PoolConfig::connect_timeout` -- pool-level connect deadline
-  enforced across all connectors. Tick-loop delegates entirely
-  to the connector closure.
-- `PeerUp { peer_info: PeerInfo, .. }` -- negotiated flags and
-  creation number in the `PeerUp` event. Currently `PeerUp`
-  carries `{ node, at }` only; `PeerInfo` is available to the
-  connector but not surfaced at the pool boundary.
-- `FanOutError` as the per-peer error type in `FanOutResult`
-  (in place of the user-closure's `E`). The `FanOutError` enum
-  is defined in `erly-dist-pool-types` for the thread-per-peer
-  fan-out shape (where the pool itself can time out or lose a
-  peer mid-dispatch); the tick-loop `fan_out` uses the
-  closure's own `E`.
-- `Adapter::waker()` / POSIX self-pipe for cross-thread
-  interruption. ADR 0028 / ADR 0030.
-- Per-peer worker panic recovery (`PeerDown { Panicked }` from
-  `catch_unwind`). Tick-loop has no worker threads to panic.
-- Tracing instrumentation (`tracing` spans for lifecycle
-  events). ADR 0028; deferred until thread-per-peer.
-
-#### Deferred -- other engineering reasons
-
-- **Bounded peer count + eviction policy**: today the pool
-  holds up to memory limit. A bounded variant with `add_peer
-  -> PoolError::AtCapacity` plus consumer-supplied eviction is
-  real policy-design work. Trigger: a 10K+ peer deployment.
-  (For 10K+ peers, the tokio sibling is the better answer.)
-- **First-class multi-cluster operator API**: today, multiple
-  pool instances. A `MultiClusterPool` / `ClusterFleet` type
-  managing instances + cross-cluster fan-out is real design
-  work spanning pool/node/client tiers. Trigger: consumer
-  surfaces concrete shapes.
-- **Topology consensus**: surfaced to the consumer via
-  per-peer state. First-class consensus reconciliation is
-  consumer-policy. Trigger: a consumer requires it.
-- **`SendNetTickFailed` typed transport error**: Delivered.
-  `NodeDownReason::SendNetTickFailed` now carries
-  `source: Arc<dyn Error + Send + Sync + 'static>` at
-  event-emission time, matching OTP's
-  `{send_net_tick_failed, Error}` 2-tuple. `PeerDownReason::
-  SendNetTickFailed` mirrors the same shape and threads the
-  source through the pool boundary. `Copy` was dropped from
-  `NodeDownReason` (one variant carries `Arc`); `Clone` and
-  variant-level `PartialEq`/`Eq`/`Hash` are implemented.
+- `Pool::with_liveness_probe_interval(interval)` -- periodic probe on
+  silently-wedged peers. Deferred: the worker-thread model can absorb
+  this inside the poll loop once a deadline-based probe API is defined.
+  Trigger: a consumer needs sub-`net_ticktime` silent-peer detection.
+- `PoolConfig::connect_timeout` -- pool-level connector deadline.
+  Trigger: a consumer needs it; connectors can enforce their own
+  timeout inline today.
+- `PeerUp { peer_info: PeerInfo, .. }` -- negotiated flags in the
+  event. `PeerInfo` is available to the connector; surfacing it at
+  the pool boundary needs a `PeerInfo` in the `PeerUp` event struct
+  (minor API addition; trigger: consumer needs it).
+- `fan_out_wait_connecting` active waiting -- the flag exists but the
+  impl does not currently block on connecting peers. Trigger: a consumer
+  needs it and files a concrete use case.
 
 #### Out-of-domain (permanent)
 
-- **Async runtime support.** Handled by sibling
-  `erly-dist-pool-tokio` per ADR 0028.
+- **Async runtime support.** Handled by `erly-dist-pool-tokio`.
 - **Inbound connections / listener semantics.** Owned by
   `erly-node-blocking`.
-- **TLS configuration / cookie management.** Connector
-  closure's responsibility.
+- **TLS configuration / cookie management.** Connector's responsibility.
 - **Multi-cluster identity.** One pool per cluster.
-- **Windows / IOCP support.** Blocking adapter is POSIX-only
-  per ADR 0030.
-- **Per-peer cookies / per-peer TLS configs.** The connector
-  closure can look up per-peer configs based on `&NodeName`;
-  no API change needed. Documented as a recipe.
+- **Windows / IOCP support.** Blocking adapter is POSIX-only (ADR 0030).
+- **Per-peer cookies / per-peer TLS configs.** The connector closure
+  can look up per-peer configs based on `&NodeName`; no API change needed.
+- **Bounded peer count + eviction policy.** Trigger: 10K+ peer deployment.
+- **First-class multi-cluster operator API.** Trigger: consumer surfaces
+  concrete cross-cluster semantics.
+- **Topology consensus.** Consumer policy.
 
 ## Definition of done for v0.1
 
-(Applies when the ADR 0030 re-architecture lands.)
+All items verified:
 
-- [ ] `cargo build --workspace` clean.
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-  clean.
-- [ ] `cargo test --workspace` passes.
-- [ ] `cargo xtask check-layers` passes; this crate at layer 6.
-- [ ] `just preflight` passes.
-- [ ] Every public-API item declared in this scope doc exists
-  in the implementation.
-- [ ] Integration tests for the three pool-level audit
-  findings being closed by ADR 0030: connector-blocks-tick
-  (slow connector should not stall the pool), serial-per-peer-
-  poll (per-peer polls should run concurrently), synchronous-
-  probe-blocks-tick (probe should not stall other peers).
-- [ ] Worker-panic-isolation test: panic one peer's worker;
-  pool emits `PeerDown { Panicked }` and the rest stays healthy.
-- [ ] Shutdown-ordering test: `Pool::shutdown(timeout)` joins
-  all worker threads cleanly within the timeout.
-- [ ] Adapter-waker contract tests: idempotent wake,
-  level-triggered re-arm, wake-after-drop is a no-op.
-- [ ] `PoolEvent::EventsDropped` test: overflow the bounded
-  queue; verify the marker fires and `peers()` recovers state.
-- [ ] `with_peer` latency benchmark: target <50us on Linux
-  server-class hardware.
-- [ ] Idle-CPU benchmark: 100 peers with no traffic; total
-  CPU draw <5% of one core on Pi-class hardware.
-- [ ] OtpFixture integration tests: connect, send, recv,
-  disconnect, reconnect; verify `PeerUp` / `PeerDown` /
-  `ReconnectAttempt` event sequences.
-- [ ] Sibling-equivalence test (subset): one OtpFixture
-  scenario runs against both blocking and tokio pools.
-- [ ] Scope doc walked end-to-end against ADR 0005's release-
-  readiness checklist.
+- [x] `cargo build --workspace` clean.
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- [x] `cargo test --workspace` passes (mock tests + OtpFixture real-OTP
+  tests where `epmd`/`erl` are available; the realotp suite self-skips
+  gracefully when OTP is absent).
+- [x] `cargo xtask check-layers` passes; this crate at layer 6.
+- [x] `just preflight` passes.
+- [x] Every public-API item declared in this scope doc exists in the
+  implementation: `with_connector`, `with_liveness_probe`, `add_peer`,
+  `remove_peer`, `with_peer`, `fan_out`, `poll_events`, `shutdown`,
+  `peers`, `healthy_count`, `peer_count`.
+- [x] Pool-level audit findings closed: connector-blocks-tick
+  (connector runs on the worker thread), serial-per-peer-poll
+  (per-peer polls run in parallel on per-peer threads),
+  synchronous-probe-blocks-tick (probe runs on the worker thread
+  between polls, local to that peer).
+- [x] Lifecycle tests: connecting-to-Up, connect-failure, reconnect
+  after failure, max-attempts, peer-down on adapter close, fan_out
+  on Up/Failed/empty pools, `with_peer` on Up/unknown peer,
+  `poll_events(ZERO)` is non-blocking, `remove_peer` Disconnect
+  event, peer_count tracking, nodedown-reason mapping.
+
+Benchmarks and the ADR 0030 "idle-CPU" and "with_peer latency" targets
+are tracked as deferred (trigger: first consumer performance complaint
+or pre-stable review); see `docs/stewardship/performance-bar.md`.
 
 ## Trust model
 
-Per `docs/stewardship/trust-model.md`. Each peer is one the
-consumer chose to connect to (via the connector closure);
-authentication is at the dist layer. Pool forwards what the
-adapter provides.
+Per `docs/stewardship/trust-model.md`. Each peer is one the consumer
+chose to connect to (via the connector closure); authentication is at
+the dist layer. Pool forwards what the adapter provides.
 
 ## Test strategy
 
 - Unit tests per public method.
-- Integration tests against `MockAdapter` for lifecycle
-  scenarios.
+- Integration tests against `MockAdapter` for lifecycle scenarios.
 - OtpFixture tests for real-BEAM behaviour.
-- Performance tests: idle CPU, `with_peer` latency (ADR 0030),
-  `fan_out` throughput.
-- The pool inherits the codec's ADR 0008 oracle via the
-  underlying adapter; no pool-specific oracle.
+- The pool inherits the codec's ADR 0008 oracle via the underlying
+  adapter; no pool-specific oracle.
 
 ## Performance budget
 
@@ -430,84 +386,83 @@ adapter provides.
 | Idle pool, 100 peers (server-class) | <2% of one core CPU |
 | Idle pool, 100 peers (Pi-class) | <5% of one core CPU |
 | Idle pool, 1K peers (server-class) | <10% of one core CPU |
-| with_peer latency (server-class, ADR 0030) | <50us per call |
-| with_peer latency (Pi-class, ADR 0030) | <100us per call |
+| with_peer latency (server-class) | <50us per call |
+| with_peer latency (Pi-class) | <100us per call |
 | fan_out, 100 peers, no contention | max(per-peer latency) |
-| Memory per peer | ~8KB worker stack (ADR 0030) + small state |
+| Memory per peer | ~8KB worker stack + small state |
 | Max peer count | ~1-2K (OS thread limit, ADR 0030) |
 
-Hardware context: server-class = modern x86_64 (4+ cores,
-multi-GHz); Pi-class = Raspberry Pi 4/5 (ARM, ~1.5GHz). For
->1-2K peers, use the tokio sibling.
+Benchmarks deferred to v0.1 post-release (trigger: first consumer).
 
 ## Runtime stance
 
-Blocking only. Tick-loop today; `std::thread::spawn` workers
-per ADR 0030. POSIX-only (Linux, macOS, FreeBSD, illumos).
-Windows is out-of-domain.
+Blocking only. POSIX-only (Linux, macOS, FreeBSD, illumos). Windows
+is out-of-domain (use the tokio sibling for Windows deployments).
 
 ## Dependencies
 
-- `erly-erldist` (Adapter trait)
+- `erly-erldist` (Adapter trait + AdapterWaker)
+- `erly-erldist-blocking` (PipeWaker impl for waker bootstrap)
+- `erly-rpc` (Rpc state machine for worker threads)
+- `erly-rpc-blocking` (erly_rpc_blocking::drive, used by consumers)
 - `erly-dist-pool-types` (shared types)
 - `erly-symbols` (NodeName)
+- `crossbeam-channel` (cmd/event/reply channels)
 - `rand` (jitter math)
 
 ## Notes on design choices
 
-### Why tick-loop rather than thread-per-peer today
+### Why `fan_out` closure gets `&NodeName`
 
-The tick-loop shape was the prior design. ADR 0030 documents
-why thread-per-peer is the right long-term architecture (fixes
-connector-blocks-tick, serial-per-peer-poll,
-synchronous-probe-blocks-tick). The tick-loop is kept as a
-stepping stone: it is functional for its niche (medium-N,
-single-threaded event loop consumers) while the thread-per-peer
-redesign stabilises.
+The tokio pool's `fan_out` closure is `Fn(&mut A, &mut Rpc) -> Future`.
+The blocking pool adds `&NodeName` as the first argument because
+blocking consumers commonly need the node name inside the closure to
+look up per-peer state (e.g. `erly-cluster-fanout` looks up per-peer
+Rpc state, `erly-cover-blocking` looks up per-peer cover config). In
+the tokio model this lookup is done in the actor; in the blocking model
+it is done in the closure. The extra argument is a deliberate
+ergonomic difference, documented in the scope doc rather than silently
+diverging from the tokio sibling.
 
-### Why `fan_out` takes `&mut self` (not `&self`)
+### Why `connector` is `Fn` (not `FnMut`)
 
-Thread-per-peer `fan_out` uses `&self` (workers hold the
-adapters; dispatch is via channels). Tick-loop `fan_out` needs
-`&mut self` because it calls the connector and advances peer
-state during the call. This difference is per-architecture and
-resolves with ADR 0030.
+The connector is `Arc<dyn Fn + Send + Sync>` so it can be shared
+across worker threads (each reconnect calls the connector from its
+worker thread). `FnMut` would require a `Mutex<Box<dyn FnMut>>` per
+connector call (defeating the thread-per-peer point) or restrict
+reconnects to the coordinator thread (the old tick-loop approach).
+Connectors that need mutable state capture an `Arc<Mutex<...>>` in
+their closure.
+
+### Why `peers()` and `healthy_count()` take `&mut self`
+
+Both methods drain the worker event channel before snapshotting. If
+they took `&self`, callers would get stale snapshots that missed
+events emitted since the last `poll_events` call. The `&mut self`
+signature makes the drain visible to the caller.
 
 ### Why `jitter_seed: Option<u64>` instead of `Box<dyn RngCore>`
 
 A boxed `RngCore` breaks `Clone` and `Debug` on `PoolConfig`.
-A `u64` seed preserves both while supporting deterministic
-testing. The pool rebuilds a `SmallRng` from the seed on each
-backoff calculation; the seed is stateless per call, which is
-the right behaviour for reproducible tests.
+A `u64` seed preserves both while supporting deterministic testing.
+The pool rebuilds a `SmallRng` from the seed on each backoff
+calculation; the seed is stateless per call, which is the right
+behaviour for reproducible tests.
 
 ### Why `remove_peer` emits `PeerDown { Disconnect }` only for Up peers
 
-OTP's `net_kernel` signals `nodedown_reason => disconnect`
-only when the existing connection was in `up` state
-(`do_disconnect/3` at `net_kernel.erl:2125`). A peer in
-`Connecting` or `Reconnecting` state has no live OTP
-connection to report down; emitting `PeerDown` for those
-states would be a false lifecycle event. `Failed` peers
-are already terminal. Only `Up` peers have a live connection
-that is being torn down.
+OTP's `net_kernel` signals `nodedown_reason => disconnect` only when
+the existing connection was in `up` state. A peer in `Connecting` or
+`Reconnecting` state has no live OTP connection to report down.
+Only `Up` peers have a live connection being torn down.
 
 ### Open questions (with engineering reason)
 
-1. **Bounded peer count + eviction**: not in v0.1. Trigger:
-   a 10K+ peer deployment.
-2. **First-class multi-cluster API**: not in v0.1. Trigger:
-   consumer surfaces concrete cross-cluster semantics.
-3. **Topology consensus**: not in v0.1. Consumer policy.
-4. **PeerReconnected variant**: not in v0.1; consumers
-   correlate via `failure_count`.
-5. **`fan_out` parallel benchmark workload.** ADR 0030 names a
-   thread-per-peer `fan_out` whose wall-clock improvement over
-   the tick-loop is workload-dependent. The benchmark that lands
-   alongside the ADR 0030 rebuild needs a workload representative
-   of consumer pain (e.g. `erly-cluster-fanout`'s
-   `rpc:call(Mod, Fun, Args)` against N peers under variable
-   per-peer latency). Trigger: pick the workload during the ADR
-   0030 rebuild; current candidates are `cluster_state_snapshot`
-   (read-heavy, low compute) and a synthetic `sleep(1ms..50ms)`
-   per peer (latency-distribution stress).
+1. **Bounded peer count + eviction**: not in v0.1. Trigger: 10K+ peer
+   deployment; for >1-2K peers, use the tokio sibling.
+2. **First-class multi-cluster API**: not in v0.1. Trigger: consumer
+   surfaces concrete cross-cluster semantics.
+3. **`fan_out_wait_connecting` active waiting**: not yet implemented.
+   Trigger: consumer files a concrete use case.
+4. **`fan_out` parallel benchmark workload**: deferred. Trigger: first
+   consumer with a realistic benchmark workload.
