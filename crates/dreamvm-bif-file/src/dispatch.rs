@@ -5,13 +5,10 @@
 //! body in `ops`; the registry exposes a `BifEntry` slice the canonical
 //! builder merges in.
 
-use dreamvm_error::Exception;
-use dreamvm_term::Term;
-
-/// Local BIF function pointer alias. Mirrors `dreamvm_bif_erlang::BifFn`; the
+/// Local BIF function pointer alias. Re-exported from `dreamvm_error` -- the
 /// canonical builder in `dreamvm` casts entries to that pointer at merge
 /// time, so the alias is structurally identical.
-pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
+pub use dreamvm_error::BifFn;
 
 use crate::ops::{
     bif_erl_prim_loader_read_file_1_shim, bif_file_native_name_encoding_0_shim,

@@ -38,7 +38,7 @@ use crate::iteration::{maps_keys_shim, maps_values_shim};
 // ---------------------------------------------------------------------------
 
 /// The BIF function pointer type (mirrors `dreamvm-bif-erlang`).
-pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
+pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
 // Per-arity shims

@@ -133,7 +133,7 @@ use crate::unicode::{
 /// The interner parameter from v0.1 is gone: all BIF bodies that need atom-
 /// valued exception reasons use `Exception::badarith_no_interner()` and
 /// siblings, which cache the atom via `OnceLock`.
-pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
+pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
 // Per-arity shims

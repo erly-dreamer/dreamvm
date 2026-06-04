@@ -25,7 +25,7 @@ use crate::supports::{bif_supports_0_shim, bif_supports_1_shim};
 // ---------------------------------------------------------------------------
 
 /// The v0.4 BIF function pointer type (matches `dreamvm-bif-erlang`'s shape).
-pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
+pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
 // Reduction costs

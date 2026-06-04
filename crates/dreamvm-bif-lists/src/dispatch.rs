@@ -51,7 +51,7 @@ use crate::sort::{
 // ---------------------------------------------------------------------------
 
 /// The v0.3 BIF function pointer type (matches `dreamvm-bif-erlang`'s shape).
-pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
+pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
 // Per-arity shims (one per BIF; extracts args and calls _inner)

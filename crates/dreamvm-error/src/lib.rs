@@ -46,6 +46,16 @@ pub use flags::ExceptionFlags;
 pub use interner::AtomInterner;
 pub use stack_trace::{Location, StackFrame, StackTrace};
 
+/// Signature for a hand-written or macro-emitted BIF shim.
+///
+/// Every BIF crate's dispatch table holds entries of this type. Changing
+/// this signature (e.g. for the BifReturn refactor) updates one place.
+///
+/// The type was previously duplicated verbatim across all 12 BIF crates;
+/// it now lives here because `dreamvm-error` already defines `Exception`
+/// and is a dependency of every BIF crate.
+pub type BifFn = fn(args: &[dreamvm_term::Term]) -> Result<dreamvm_term::Term, Exception>;
+
 /// Default maximum stack-trace depth.
 ///
 /// Matches OTP's `DEFAULT_BACKTRACE_SIZE` (`erts/emulator/beam/error.h:207`).

@@ -42,7 +42,7 @@ use erly_symbols::Atom;
 /// Port BIFs are not dispatchable through this signature at v0.3 (they require
 /// mutable `PortTable` + tokio handle).  The type alias is retained for
 /// registry consistency with other BIF crates.
-pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
+pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
 // BifEntry

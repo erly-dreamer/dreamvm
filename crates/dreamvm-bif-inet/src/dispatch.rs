@@ -25,7 +25,7 @@ use crate::tcp::{
 // ---------------------------------------------------------------------------
 
 /// The v0.4 BIF function pointer type (matches `dreamvm-bif-erlang`'s shape).
-pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
+pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
 // prim_inet:open/{3,4} -- kernel on_load boot stubs

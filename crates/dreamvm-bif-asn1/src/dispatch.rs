@@ -27,7 +27,7 @@ use crate::per::encode_per_complete_shim;
 
 /// BIF function pointer type (matches the shape used in `dreamvm-bif-erlang`
 /// and `dreamvm-bif-lists`).
-pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
+pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
 // BifEntry
