@@ -25,10 +25,11 @@ The sans-io codec for `erlang:process_info/1,2` and
 This crate owns the wire encoders, the reply decoders, the
 closed `Item` enum (41 variants mirroring `pi_args[]`), the
 typed reply shapes (`ProcessInfo`, `Mfa`, `MfaLocation`,
-`StackFrame`, `LinkTarget`, `MonitorTarget`, `MonitorBy`,
-`MaxHeapSize`, `BinaryRef`, `LastCall`, `LastCalls`, `Suspending`,
-`DictionaryEntry`, `GarbageCollection`), and the codec error
-type `ProcessInfoError`. Pure functions over
+`StackFrame`, `StackFrameArity`, `LinkTarget`, `MonitorTarget`,
+`MonitorBy`, `MaxHeapSize`, `BinaryRef`, `LastCall`, `LastCalls`,
+`Suspending`, `DictionaryEntry`, `GarbageCollection`,
+`ProcessStatus`, `ProcessPriority`, `MessageQueueData`), and the
+codec error type `ProcessInfoError`. Pure functions over
 `erly_etf::Term`; no I/O, no connection management.
 
 Two consumer profiles compose against this surface:
@@ -141,8 +142,14 @@ integer arity from captured args via `StackFrameArity::Arity(u8)
 `Mfa(Mfa) | Send | Receive | Timeout` -- OTP emits bare atoms
 `send`, `receive`, `timeout` for built-in pseudo-operations
 alongside `{M,F,A}` tuples (the `erlang.erl` type spec is
-incomplete; see `erl_bif_info.c` lines 2216-2221). Full
-field-by-field documentation lives in the source
+incomplete; see `erl_bif_info.c` lines 2216-2221);
+`ProcessStatus` is a 5-variant enum (`exiting`,
+`garbage_collecting`, `waiting`, `running`, `runnable`) decoded
+from the `status` item; `ProcessPriority` is a 4-variant enum
+(`low`, `normal`, `high`, `max`) decoded from the `priority`
+item; `MessageQueueData` is a 3-variant enum (`off_heap`,
+`on_heap`, `mixed`) decoded from the `message_queue_data` item.
+Full field-by-field documentation lives in the source
 (`src/types.rs`).
 
 ### Error type
@@ -158,10 +165,8 @@ pub enum ProcessInfoError {
     },
 }
 
-pub enum TermDescription {
-    Atom(String), Integer(i64), Tuple(usize),
-    List, Pid, Port, Map, Binary, OtherShape,
-}
+// Re-exported from erly-etf (canonical type per CLAUDE.md pitfalls).
+pub use erly_etf::TermDescription;
 ```
 
 The blocking wrapping (`erly-process-info-blocking::
