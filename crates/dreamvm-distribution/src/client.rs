@@ -671,7 +671,7 @@ impl PeerConnection {
 /// ).expect("valid node name");
 ///
 /// // Connect to a peer C BEAM node.
-/// client.connect("peer@localhost", &mut proc_table).await.unwrap();
+/// client.connect("peer@localhost").await.unwrap();
 /// # }
 /// ```
 pub struct DistClient {

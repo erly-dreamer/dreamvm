@@ -247,7 +247,7 @@ impl InboundAcceptor {
 /// let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
 ///
 /// // Connect to a peer.
-/// node.connect("peer@localhost", &mut proc_table).await?;
+/// node.connect("peer@localhost").await?;
 ///
 /// // Poll for incoming messages and route them.
 /// node.poll_all(&mut proc_table).await?;
