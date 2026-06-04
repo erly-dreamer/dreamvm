@@ -141,7 +141,7 @@ without inter-tier dependency).
                   | Layer 2: erly-erldist, erly-epmd, erly-rpc  |
    Protocol     --|          (sans-io, shared)                     |
                   +------------------------------------------------+
-                  | Layer 1: erly-symbols, erly-etf, erly-iff,  |
+                  | Layer 1: erly-symbols, erly-etf, erly-beam-format, |
    Foundation   --|          ...  (sans-io, shared)                |
                   +------------------------------------------------+
 ```
@@ -175,7 +175,7 @@ Tiers from bottom up, with runtime allowance at each:
 
 | Tier | Examples | Runtime allowed |
 |---|---|---|
-| Foundation (formats, identity) | `erly-etf`, `erly-symbols`, `erly-iff` | sans-io only |
+| Foundation (formats, identity) | `erly-etf`, `erly-symbols`, `erly-beam-format` | sans-io only |
 | Protocol (sans-io codecs) | `erly-erldist`, `erly-epmd`, `erly-rpc` | sans-io only |
 | I/O adapter | `erly-erldist-blocking`, `erly-erldist-tokio` | runtime-specific |
 | Capability codec | `erly-supervisor`, `erly-pg`, `erly-cluster` | sans-io only |
@@ -184,7 +184,7 @@ Tiers from bottom up, with runtime allowance at each:
 | Pool (sync) | `erly-dist-pool-blocking` | blocking |
 | Pool (async) | `erly-dist-pool-tokio` | tokio |
 | Node (sync) | `erly-node-blocking` (rename from `erly-node`) | blocking |
-| Node (async) | `erly-node-tokio` (rewrite, see below) | tokio |
+| Node (async) | `erly-node-tokio` | tokio |
 | Protocol host (sync) | `erly-pg-host-blocking`, `erly-supervisor-host-blocking` | blocking (paired with sync Node) |
 | Protocol host (async) | `erly-pg-host-tokio`, `erly-supervisor-host-tokio` | tokio (paired with async Node) |
 | Application | end-user binaries / libraries | whatever the consumer picks |
@@ -196,8 +196,8 @@ runtime. The protocol stays sans-io so any future runtime can
 slot in by adding a new I/O adapter, without touching the
 protocol tier.
 
-The architecture doc (`docs/design/01-architecture.md`) will be
-updated alongside the rename pass to reflect this.
+The architecture doc (`docs/design/01-architecture.md`) reflects the
+runtime-tiered topology in its "Runtime axis (added by ADR 0028)" section.
 
 ## Adapter trait split
 
@@ -660,11 +660,12 @@ shape.
 ## `-live` rename sweep
 
 Every `-live` capability crate already has a sans-io codec
-sibling. The sweep is pure rename: `erly-X-live` becomes
+sibling. The sweep was pure rename: `erly-X-live` became
 `erly-X-blocking`. The unsuffixed `erly-dist-pool` and
-`erly-node` gain the `-blocking` suffix as well. See ADR 0032
-for the full convention and `sweep/rename-and-async-buildout.md`
-for the execution plan.
+`erly-node` gained the `-blocking` suffix as well. The rename
+sweep is complete; no `-live` crates remain in the workspace.
+See ADR 0032 for the full convention and
+`docs/process/concurrency-buildout-plan.md` for the execution plan.
 
 ## Host crates: local protocol participation
 
@@ -680,43 +681,41 @@ messages and reply on their behalf.
 
 ### Initial set
 
-- `erly-pg-host` -- local participation in `pg` process-group
-  scopes. Cluster-wide multi-node lock-set protocol; non-trivial
-  but well-documented in OTP `kernel/src/pg.erl`.
-- `erly-global-host` -- local participation in `global` (cluster-
-  wide name registry with quorum locking). Heavier than pg
-  (`new_nodes`, `lock_set`, `async_del_name`, ...). Many
-  consumers will not need this and can use pg instead.
-- `erly-supervisor-host` -- local supervisor tree built atop
-  `erly-node-blocking`'s mailbox + spawn + link/monitor machinery.
-  Restart strategies (`one_for_one`, `one_for_all`,
+All host crates shipped as `-{core,blocking,tokio}` triplets,
+generic over the `NodeSubstrate` trait (ADR 0034). The full set:
+
+- `erly-pg-host-{core,blocking,tokio}` -- local participation in
+  `pg` process-group scopes. Cluster-wide multi-node lock-set
+  protocol; documented in OTP `kernel/src/pg.erl`.
+- `erly-global-host-{core,blocking,tokio}` -- local participation
+  in `global` (cluster-wide name registry with quorum locking).
+  Heavier than pg (`new_nodes`, `lock_set`, `async_del_name`, ...).
+- `erly-supervisor-host-{core,blocking,tokio}` -- local supervisor
+  tree. Restart strategies (`one_for_one`, `one_for_all`,
   `rest_for_one`, `simple_one_for_one`).
-- `erly-genserver` -- gen_server callback model. `init`,
-  `handle_call`, `handle_cast`, `handle_info`, `terminate`.
-  Sync (consumer-drives) and async (tokio task-per-process)
-  variants both useful.
-- `erly-code-host` -- respond to peer `code:*` queries
-  against a consumer-supplied module table.
-- `erly-erpc-host` -- ergonomic wrapper over the inbound
-  `SpawnRequest` event with a worker pool. Sync and
-  tokio variants; the sync variant uses a `crossbeam` channel
-  with a thread pool, the tokio variant spawns a task per
-  request.
-- `erly-io-host` -- handle io_protocol messages targeting our
-  group leader. Peer-side `io:format` traffic gets dispatched
-  to a consumer-supplied sink (stdout, log, capture buffer).
-An `erly-net-kernel-host` was previously planned here; it was deleted
-as shapeless. The future custom-reply / `allowed/0`-policy variant
-would re-earn the slot. See `docs/by-design.md` "Why isn't there an
-`erly-net-kernel-host` crate?".
+- `erly-genserver-{core,blocking,tokio}` -- gen_server callback
+  model. `init`, `handle_call`, `handle_cast`, `handle_info`,
+  `terminate`. Sync and async variants.
+- `erly-code-host-{core,blocking,tokio}` -- respond to peer
+  `code:*` queries against a consumer-supplied module table.
+- `erly-erpc-host-{blocking,tokio}` -- ergonomic wrapper over the
+  inbound `SpawnRequest` event with a worker pool.
+- `erly-io-host-{core,blocking,tokio}` -- handle io_protocol
+  messages targeting our group leader.
+
+An `erly-net-kernel-host` was previously planned here; it was
+deleted as shapeless. The future custom-reply / `allowed/0`-policy
+variant would re-earn the slot. See `docs/by-design.md` "Why isn't
+there an `erly-net-kernel-host` crate?".
 
 ### Layer position
 
-`erly-X-host` crates are inherently `erly-node-blocking`-bound (or `-tokio`). They
-sit above `erly-node-blocking` / `erly-node-tokio` in the
-layer map. They are not sans-io; they hold mutable state
-(registries, group memberships, supervision trees) and run
-inside the node's drive loop or task.
+`erly-X-host` crates are generic over a `NodeSubstrate` impl (ADR
+0034); `erly-node-blocking` and `erly-node-tokio` are the two
+standard implementors. They sit above `erly-node-blocking` /
+`erly-node-tokio` in the layer map. They are not sans-io; they hold
+mutable state (registries, group memberships, supervision trees) and
+run inside the node's drive loop or task.
 
 ### Naming distinction with codecs
 
@@ -725,11 +724,10 @@ are two different things:
 
 - `erly-X` (codec): encode/decode the wire shape; used both by
   clients (calling out) and by hosts (responding in).
-- `erly-X-host`: the hosting machinery, registration, callbacks.
-
-A future `erly-pg-host` would depend on `erly-pg` (codec) for
-wire encoding and `erly-node-tokio` (or `-blocking`) for the
-node it composes with.
+- `erly-X-host-{blocking,tokio}`: the hosting machinery,
+  registration, callbacks. Depends on `erly-X` (codec) for
+  wire encoding and `erly-node-{blocking,tokio}` (or a
+  `NodeSubstrate` impl) for the node it composes with.
 
 ADR 0031 formalises the host-crate family.
 
@@ -970,67 +968,49 @@ blocks when full).
 
 ## `erly-node-tokio` is a rewrite, not a port
 
-`erly-node-blocking` today is single-threaded by design, with state in
+`erly-node-blocking` is single-threaded by design, with state in
 `Rc<RefCell<NodeCore>>` -- `Node` is `!Send`. Cross-thread work hands
 results back to the owning drive thread (a `Send` `GenCallEnvelope`
 channeled back, etc.) rather than mutating node state from another
 thread.
 
-The tokio sibling cannot be a mechanical translation. The
-ownership model needs redesign:
+`erly-node-tokio` was a rewrite, not a mechanical translation.
+`Arc<tokio::sync::Mutex<NodeCore>>` was chosen (Option A) over the
+actor pattern: simpler to audit, acceptable contention profile at
+the node's call granularity. The host-tier-1 buildout on
+`erly-node-blocking` settled the API surface first, then
+`erly-node-tokio` was written against it. Both are `Status: ready
+(v0.1)`.
 
-- **Option A**: replace `Rc<RefCell<NodeCore>>` with
-  `Arc<Mutex<NodeCore>>`. Every public method becomes a lock
-  acquisition. Contention on the drive-loop hot path. Simple
-  to reason about.
-- **Option B**: the Node becomes a tokio actor. One task owns
-  `NodeCore` exclusively; all public operations route via
-  command channel + oneshot reply. Higher per-op latency, no
-  lock contention.
+## Stewardship updates applied
 
-The right choice surfaces with the host-tier-1 buildout  -- 
-host crates (`erly-genserver`, `erly-supervisor-host`) need
-specific Node API patterns (handler registration, sys-message
-routing) not yet built. Building those host crates on
-`erly-node-blocking` first lets the API surface stabilise
-before it's locked into both runtimes. `erly-node-tokio`
-therefore lands after host tier 1 (blocking) settles the Node
-API; host tier 1 (tokio) follows `erly-node-tokio`. See
-the roadmap for the full sequence.
+The strategy contradicted several existing repo statements;
+they were updated when the strategy landed. The key changes:
 
-## Stewardship updates required
-
-The strategy contradicts several existing repo statements. They
-need to be updated before this strategy lands (else fresh-eyes
-agents reading the existing docs will push back). See
-`updates/stewardship-and-scope-updates.md` for the full list.
-Headline items:
-
-- ADR 0002 keeps the sans-io discipline at foundation and
-  protocol tiers; it explicitly carves out the pool tier and
-  above as runtime-permissive. ADR 0028 supersedes the
-  pool-tier ban implied in 0002's prose.
-- ADR 0017 broadens from "phase-9.5 BIF wrappers" to "the
+- ADR 0002 kept the sans-io discipline at foundation and
+  protocol tiers; ADR 0028 superseded the pool-tier ban
+  implied in 0002's prose, explicitly carving out the pool
+  tier and above as runtime-permissive.
+- ADR 0017 was broadened from "phase-9.5 BIF wrappers" to "the
   general capability-triplet pattern" -- ADR 0029 supersedes
   with the broader framing.
-- `docs/crates/erly-dist-pool.md` is rewritten as
+- `docs/crates/erly-dist-pool.md` was rewritten as
   `erly-dist-pool-blocking.md` plus a sibling
   `erly-dist-pool-tokio.md`. The "async runtimes are out of
-  scope" section is removed.
-- `docs/crates/erly-node.md` is rewritten as
-  `erly-node-blocking.md` plus a sibling
-  `erly-node-tokio.md`.
-- The roadmap (`docs/design/02-roadmap.md`) gains the host-crate
+  scope" section was removed.
+- `docs/crates/erly-node.md` was rewritten as
+  `erly-node-blocking.md` plus a sibling `erly-node-tokio.md`.
+- The roadmap (`docs/design/02-roadmap.md`) gained the host-crate
   tier and the tokio-buildout wave.
-- The architecture doc (`docs/design/01-architecture.md`) is
+- The architecture doc (`docs/design/01-architecture.md`) was
   rewritten to reflect the runtime-tiered topology.
-- The bootstrap doc (`docs/process/bootstrap.md`) gains a
+- The bootstrap doc (`docs/process/bootstrap.md`) gained a
   pointer to `06-concurrency-direction.md`.
-- The triage doc (`docs/stewardship/triage.md`) gets updated
-  example shapes to match the new direction.
-- The "common shapes -> outcomes" list in `CLAUDE.md` is
+- The triage doc (`docs/stewardship/triage.md`) was updated with
+  example shapes matching the new direction.
+- The "common shapes -> outcomes" list in `CLAUDE.md` was
   updated: tokio at pool tier is now permitted; the old
-  "decline" rule moves to "decline at foundation/protocol".
+  "decline" rule was narrowed to "decline at foundation/protocol".
 
 ## Concurrency patterns
 
@@ -1053,12 +1033,6 @@ closure direction:
   a coordinator task that drives N actors via
   `FuturesUnordered`. ~200 lines on top of the task-per-peer
   path. No reason to ship it later.
-
-- **Single-threaded async pool** (`erly-dist-pool-tokio-local`):
-  ships in Wave 3 alongside `erly-dist-pool-tokio`. Serves
-  Pattern G consumers. ~200 lines of internal differences
-  (Rc / LocalAsyncAdapter instead of Arc / AsyncAdapter);
-  same public API surface.
 
 - **`Pool::shutdown(timeout)` helper on the blocking pool**:
   shipped in v0.1, symmetric with the tokio pool's
@@ -1088,13 +1062,9 @@ closure direction:
 
 These remain deferred with named engineering reasons:
 
-1. **`erly-node-tokio` ownership model**: `Arc<Mutex<NodeCore>>`
-   vs actor pattern. Decision deferred to the Wave 5 host
-   tier 1 buildout, which stabilises the Node API surface
-   first. Not a "no consumer yet" deferral; sequencing.
-2. **`parking_lot` adoption**: deferred until profiling shows
+1. **`parking_lot` adoption**: deferred until profiling shows
    std `Mutex` contention. Pre-optimisation otherwise.
-3. **Multi-cluster controller first-class API**: today a
+2. **Multi-cluster controller first-class API**: today a
    consumer composes multiple `Pool` / `Node` instances
    manually. A `MultiClusterPool` or `ClusterFleet` type
    that manages instances + cross-cluster fan-out is real
@@ -1102,14 +1072,14 @@ These remain deferred with named engineering reasons:
    a consumer surfaces concrete shapes (cross-cluster
    transactional fan-out semantics, per-cluster identity
    negotiation, etc.).
-4. **Bounded peer count + eviction policy on the pool**:
+3. **Bounded peer count + eviction policy on the pool**:
    today the pool grows unboundedly (subject to OS thread
    limit for blocking, tokio task budget for async). A
    bounded variant with `add_peer -> PoolError::AtCapacity`
    plus an eviction callback is real consumer-policy design.
    Trigger: a 10K+ peer deployment that needs admission
    control.
-5. **`AbortHandle` exposure on per-peer tasks** (tokio pool):
+4. **`AbortHandle` exposure on per-peer tasks** (tokio pool):
    today `remove_peer` is the only way to terminate. Direct
    `AbortHandle` exposure is an ergonomic question; defer to
    first consumer asking for the shape.

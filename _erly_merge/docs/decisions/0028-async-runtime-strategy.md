@@ -42,7 +42,7 @@ idle.
 
 ADR 0002's sans-io discipline is preserved for:
 
-- **Foundation tier**: `erly-etf`, `erly-symbols`, `erly-iff`,
+- **Foundation tier**: `erly-etf`, `erly-symbols`, `erly-beam-format`,
   every format crate. No runtime, ever.
 - **Protocol tier**: `erly-erldist`, `erly-epmd`, `erly-rpc`,
   every state-machine crate. No runtime, ever. Trait machinery

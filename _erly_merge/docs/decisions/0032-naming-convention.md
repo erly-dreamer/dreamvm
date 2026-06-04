@@ -153,7 +153,7 @@ counterpart and a suffix would be noise:
 
 - `erly-symbols` -- sans-io types only.
 - `erly-etf` -- sans-io codec.
-- `erly-iff` -- sans-io format.
+- `erly-beam-format` -- sans-io format (IFF logic included).
 - `erly-erldist` -- sans-io codec.
 - `erly-rpc` -- sans-io state machine. Adds `-blocking` and
   `-tokio` siblings under ADR 0028.
