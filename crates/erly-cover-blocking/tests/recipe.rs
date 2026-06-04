@@ -128,7 +128,7 @@ fn between_returns_closure_result_and_snapshot() {
     assert_eq!(snap.modules.len(), 1);
     assert_eq!(snap.modules[0].module.as_str(), "my_worker");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 3 begin + 1 end snapshot.
     assert_eq!(msgs.len(), 4, "expected 4 RPCs, got {}", msgs.len());
     let (m, f) = extract_mf(&msgs[3]);
@@ -167,7 +167,7 @@ fn between_runs_cleanup_and_reraises_when_closure_panics() {
     );
 
     // Despite the panic, end() ran: the final RPC is the anchor cleanup.
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     let last = extract_mf(msgs.last().expect("at least the begin RPCs"));
     assert_eq!(
         (last.0.as_str(), last.1.as_str()),
@@ -199,7 +199,7 @@ fn watch_next_snapshot_yields_a_snapshot() {
     assert_eq!(snap.modules[0].module.as_str(), "my_worker");
     assert_eq!(snap.modules[0].functions[0].hit, Some(true));
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 3 begin + 1 watcher snapshot.
     assert_eq!(msgs.len(), 4, "expected 4 RPCs, got {}", msgs.len());
     let (m, f) = extract_mf(&msgs[3]);
@@ -227,7 +227,7 @@ fn watch_end_runs_session_cleanup() {
     let watcher = session.watch(Duration::from_millis(1));
     watcher.end(TIMEOUT).expect("watcher end");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     let last = extract_mf(msgs.last().expect("RPCs present"));
     assert_eq!(
         (last.0.as_str(), last.1.as_str()),

@@ -173,7 +173,7 @@ fn begin_sends_coverage_support_then_anchor_install_then_native_setup() {
     let session =
         CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 1 coverage_support + 3 anchor (probe-first, companion already loaded)
     // + 1 loaded + 1 set_coverage_mode + 1 update_anchor = 7
     assert_eq!(msgs.len(), 7, "expected 7 RPCs, got {}", msgs.len());
@@ -233,7 +233,7 @@ fn snapshot_sends_get_coverage_per_module() {
 
     let snap = session.snapshot(TIMEOUT).expect("snapshot");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 7 begin + 1 snapshot
     assert_eq!(msgs.len(), 8, "expected 8 RPCs, got {}", msgs.len());
     let (ms, fs) = extract_mf(&msgs[7]);
@@ -273,7 +273,7 @@ fn reset_sends_reset_coverage_per_module() {
 
     session.reset(TIMEOUT).expect("reset");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 7 begin + 1 reset
     assert_eq!(msgs.len(), 8, "expected 8 RPCs, got {}", msgs.len());
     let (mr, fr) = extract_mf(&msgs[7]);
@@ -307,7 +307,7 @@ fn snapshot_and_reset_sends_get_then_reset() {
         .snapshot_and_reset(TIMEOUT)
         .expect("snapshot_and_reset");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 7 begin + 1 get_coverage + 1 reset_coverage
     assert_eq!(msgs.len(), 9, "expected 9 RPCs, got {}", msgs.len());
     let (m7, f7) = extract_mf(&msgs[7]);
@@ -344,7 +344,7 @@ fn end_sends_final_snapshot_and_cleanup_anchor() {
 
     let _snap = session.end(TIMEOUT).expect("end");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 7 begin + 1 get_coverage + 1 cleanup_anchor
     assert_eq!(msgs.len(), 9, "expected 9 RPCs, got {}", msgs.len());
     let (m7, f7) = extract_mf(&msgs[7]);
@@ -381,7 +381,7 @@ fn drop_without_end_emits_cleanup_anchor_when_anchor_pid_is_some() {
         // Drop fires here without calling end().
     }
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 7 begin + 1 cleanup_anchor from Drop
     assert!(
         msgs.len() >= 8,
@@ -421,7 +421,7 @@ fn no_anchor_begin_issues_no_install_rpcs() {
 
     let _ = session.snapshot(TIMEOUT).expect("snapshot");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 3 begin (coverage_support + loaded + set_coverage_mode) + 1 snapshot
     assert_eq!(
         msgs.len(),
@@ -474,7 +474,7 @@ fn anchor_pid_stashed_flows_to_cleanup_on_end() {
     let session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
     session.end(TIMEOUT).expect("end");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // Verify cleanup_anchor was actually sent (anchor_pid flowed through).
     let last_mf = extract_mf(msgs.last().unwrap());
     assert_eq!(last_mf.0, "erly_companion");
@@ -598,7 +598,7 @@ fn fp_begin_no_anchor_sends_get_object_code_then_cover_instrument() {
     let session =
         CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 1 loaded + 1 persistent_term:get + 1 get_object_code
     // + 1 cover_instrument = 4
     assert_eq!(msgs.len(), 4, "expected 4 RPCs, got {}", msgs.len());
@@ -646,7 +646,7 @@ fn fp_begin_require_anchor_sends_probe_then_get_object_code() {
     let session =
         CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 3 anchor RPCs (probe-first, companion already loaded) + 1 loaded
     // + 1 function_exported + 1 persistent_term:get + 1 get_object_code
     // + 1 cover_instrument + 1 update_anchor = 9
@@ -704,7 +704,7 @@ fn fp_snapshot_sends_cover_read_per_module() {
     let mut session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
     let snap = session.snapshot(TIMEOUT).expect("snapshot");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 4 begin + 1 cover_read
     assert_eq!(msgs.len(), 5, "expected 5 RPCs, got {}", msgs.len());
 
@@ -741,7 +741,7 @@ fn fp_reset_sends_cover_instrument_per_module() {
     let mut session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
     session.reset(TIMEOUT).expect("reset");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 4 begin + 1 cover_instrument (reset)
     assert_eq!(msgs.len(), 5, "expected 5 RPCs, got {}", msgs.len());
 
@@ -775,7 +775,7 @@ fn fp_end_sends_cover_read_then_cover_uncover() {
     let session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
     let _snap = session.end(TIMEOUT).expect("end");
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 4 begin + 1 cover_read + 1 cover_uncover
     assert_eq!(msgs.len(), 6, "expected 6 RPCs, got {}", msgs.len());
 
@@ -813,7 +813,7 @@ fn fp_drop_without_end_fires_cover_uncover() {
         // Drop fires here without calling end().
     }
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 4 begin + 1 cover_uncover from Drop (fire-and-forget)
     assert!(
         msgs.len() >= 5,
@@ -862,7 +862,7 @@ fn fp_begin_already_covered_when_persistent_term_present() {
     }
 
     // No instrumentation work happened: get_object_code / cover_instrument never sent.
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     for m in msgs.iter() {
         let (_, f) = extract_mf(m);
         assert_ne!(
@@ -933,7 +933,7 @@ fn begin_cleans_up_anchor_when_query_loaded_modules_fails() {
         "error must be UnexpectedReply from erlang:loaded/0, got {err:?}"
     );
 
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     // 1 coverage_support + 3 anchor + 1 loaded (fails) + 1 cleanup_anchor = 6
     // The cleanup is the last sent message.
     assert!(

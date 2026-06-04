@@ -1,18 +1,19 @@
 //! Cluster-wide coverage session (`ClusterCoverSession`).
 //!
 //! Wraps a `Pool<A>` and drives per-peer coverage instrumentation, survey,
-//! and cleanup. Uses the pool's `fan_out` primitive directly so we can carry
-//! per-peer anchor pids and instrumented-module sets alongside the per-peer
-//! Rpc state machines.
+//! and cleanup. Uses the pool's `fan_out` primitive directly. Per-peer Rpc
+//! state machines live on the pool's worker threads (ADR 0030 thread-per-peer);
+//! this session owns only the per-peer coverage metadata (`PeerCoverState`).
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use erly_anchor::{Anchor, AnchorError, CleanupAction};
 use erly_cluster_fanout::{FleetError, FleetResult};
-use erly_dist_pool_blocking::{FanOutResult, PeerState, Pool};
+use erly_dist_pool_blocking::{FanOutError, FanOutResult, PeerState, Pool, PoolError};
 use erly_erldist::{Adapter, DistMessage};
 use erly_etf::{Term, TermDescription};
 use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc};
@@ -68,8 +69,7 @@ fn drive_pending<A: Adapter>(
 // ---------------------------------------------------------------------------
 
 struct PeerCoverState {
-    /// Stashed anchor pid and registered action count. The action count is
-    /// required by `cleanup_anchor/2` to compute a scaled reply timeout.
+    /// Stashed anchor pid and registered action count.
     anchor_pid: Option<(Pid, usize)>,
     instrumented: Vec<Atom>,
     resolved_path: CoverPath,
@@ -77,9 +77,6 @@ struct PeerCoverState {
     /// Per-module form-patch state; empty on the native path.
     form_patch_states: Vec<FormPatchModuleState>,
 }
-
-/// Peer begin outcome: (node, (rpc, cover_state)) for each successful peer.
-type BeginOutcome = (Vec<(NodeName, (Rpc, PeerCoverState))>, Vec<NodeName>);
 
 // ---------------------------------------------------------------------------
 // ClusterCoverSession
@@ -90,13 +87,18 @@ type BeginOutcome = (Vec<(NodeName, (Rpc, PeerCoverState))>, Vec<NodeName>);
 /// Each peer gets its own instrumentation, anchor, and cleanup. Surveys use
 /// the pool's `fan_out` primitive. A failed peer lands in
 /// [`FleetResult::failures`]; the session continues on the rest.
-pub struct ClusterCoverSession<'a, A: Adapter> {
+///
+/// Per-peer Rpc state machines live on the pool's worker threads. This
+/// session owns only per-peer coverage metadata (`PeerCoverState`), shared
+/// as an `Arc<HashMap<...>>` so closures dispatched to worker threads can
+/// read per-peer config without a lock per call.
+pub struct ClusterCoverSession<'a, A: Adapter + Send + 'static> {
     pool: &'a mut Pool<A>,
-    /// Per-peer Rpc state machines.
-    rpcs: HashMap<NodeName, Rpc>,
     /// Per-peer coverage metadata (instrumented modules, anchor pid, etc.).
-    cover_state: HashMap<NodeName, PeerCoverState>,
-    /// Local caller identity used to create per-peer Rpcs on begin.
+    /// Arc'd for sharing into fan_out closures without a per-call clone of
+    /// the full map.
+    cover_state: Arc<HashMap<NodeName, PeerCoverState>>,
+    /// Local caller identity retained for reference.
     #[allow(dead_code)]
     local_caller: LocalCaller,
     /// Config used at begin time; retained for diagnostics.
@@ -106,32 +108,30 @@ pub struct ClusterCoverSession<'a, A: Adapter> {
 
 impl<'a, A> ClusterCoverSession<'a, A>
 where
-    A: Adapter,
+    A: Adapter + Send + 'static,
     A::Error: fmt::Display,
 {
     /// Begin a cluster-wide coverage session.
     ///
-    /// Fans out `begin_peer` over every `Up` peer. The first-contact RPC may
-    /// hit a transient `DistEvent::Closed` rex-readiness race on freshly-opened
-    /// dist connections. A per-peer retry loop (up to 5 attempts total, 100 ms
-    /// backoff) absorbs the race: the pool is ticked between attempts so it can
-    /// process the `Closed` event, transition the peer through `Reconnecting`,
-    /// and re-establish the connection before the next attempt. Once the first
-    /// call answers, the connection is ready and the rest of `begin_peer`
-    /// proceeds without retrying.
+    /// Fans out `begin_peer` over every `Up` peer. A per-peer retry loop
+    /// (up to 5 attempts total, 100 ms backoff) absorbs the transient
+    /// first-contact `DistEvent::Closed` race that can fire on freshly-opened
+    /// dist connections. The pool's workers self-drive reconnects; the retry
+    /// loop waits for them via `poll_events`.
     pub fn begin(
         pool: &'a mut Pool<A>,
         local_caller: LocalCaller,
         config: CoverConfig,
         timeout: Duration,
     ) -> Result<Self, CoverClientError> {
-        let local = local_caller.clone();
         let cfg = config.clone();
 
         // First pass: fan_out to all currently-Up peers.
-        let initial: FanOutResult<(Rpc, PeerCoverState), CoverClientError> =
-            pool.fan_out(|_node, adapter| {
-                let mut rpc = Rpc::new(local.clone(), false);
+        let initial: FanOutResult<
+            Result<(NodeName, PeerCoverState), CoverClientError>,
+            FanOutError,
+        > = pool.fan_out(
+            move |node, adapter, rpc| {
                 let mut cs = PeerCoverState {
                     anchor_pid: None,
                     instrumented: Vec::new(),
@@ -139,35 +139,44 @@ where
                     mode: cfg.mode,
                     form_patch_states: Vec::new(),
                 };
-                begin_peer(&mut rpc, adapter, &mut cs, &cfg, timeout).map(|()| (rpc, cs))
-            });
+                begin_peer(rpc, adapter, &mut cs, &cfg, timeout).map(|()| (node.clone(), cs))
+            },
+            timeout,
+        );
 
-        let mut rpcs: HashMap<NodeName, Rpc> = HashMap::new();
         let mut cover_state: HashMap<NodeName, PeerCoverState> = HashMap::new();
-        for (node, (rpc, cs)) in initial.successes {
-            rpcs.insert(node.clone(), rpc);
-            cover_state.insert(node, cs);
+        let mut pending_nodes: Vec<NodeName> = Vec::new();
+
+        for (node, result) in initial.successes {
+            match result {
+                Ok((n, cs)) => {
+                    cover_state.insert(n, cs);
+                }
+                Err(_) => {
+                    pending_nodes.push(node);
+                }
+            }
         }
+        for (node, _) in initial.failures {
+            pending_nodes.push(node);
+        }
+        // Skipped peers are not retried (they weren't Up).
 
         // Retry loop: absorb transient first-contact Closed races.
-        // OTP may close a freshly-opened dist connection before rex is wired
-        // into the kernel. Up to 4 more attempts (5 total) with a 100 ms
-        // backoff; the pool tick between attempts drives reconnect.
-        let mut pending: Vec<NodeName> = initial.failures.into_iter().map(|(n, _)| n).collect();
         for _ in 0..4 {
-            if pending.is_empty() {
+            if pending_nodes.is_empty() {
                 break;
             }
-            // Let the pool process the Closed event and schedule a reconnect.
             thread::sleep(Duration::from_millis(100));
-            pool.tick(Duration::from_millis(200));
+            // Let pool process events (workers self-drive reconnect).
+            let _ = pool.poll_events(Duration::from_millis(200));
 
-            let (new_ok, still_failed) = retry_begin_peers(pool, pending, &local, &cfg, timeout);
-            for (node, (rpc, cs)) in new_ok {
-                rpcs.insert(node.clone(), rpc);
+            let (new_ok, still_failed) =
+                retry_begin_peers(pool, pending_nodes, &local_caller, &config, timeout);
+            for (node, cs) in new_ok {
                 cover_state.insert(node, cs);
             }
-            pending = still_failed;
+            pending_nodes = still_failed;
         }
 
         if cover_state.is_empty() {
@@ -178,41 +187,22 @@ where
 
         Ok(ClusterCoverSession {
             pool,
-            rpcs,
-            cover_state,
+            cover_state: Arc::new(cover_state),
             local_caller,
             config,
         })
     }
 
-    /// Keep the pool's connections alive and reconnect any that dropped while
-    /// the session was idle, before an operation that fans out over them.
-    ///
-    /// `erly-dist-pool-blocking` is sans-io with no background tick thread: connections
-    /// are only serviced when the consumer calls `Pool::tick`. A
-    /// `ClusterCoverSession` that sits idle between `begin` and a survey (e.g. a
-    /// consumer doing other work, or this crate's realotp tests driving the
-    /// peers over auxiliary connections) stops ticking the pool, so its dist
-    /// connections fall silent and the peer tears them down on `net_ticktime`
-    /// expiry (~60s). The dropped connection's `Closed` event then drains the
-    /// per-peer `Rpc` pending map, and the next survey RPC polls a drained
-    /// pending -> `Status::Unknown`.
-    ///
-    /// This ticks the pool over a bounded `budget`: buffered `Closed` events are
-    /// processed, `FixedDelay` reconnects fire (the peer BEAM node is still
-    /// alive, so its coverage state -- `set_coverage_mode` / `persistent_term`
-    /// counters -- survives the blip and re-survey is valid), and live
-    /// connections are pumped. Returns as soon as every session peer is `Up`,
-    /// or when the budget expires -- a peer that genuinely stays down (e.g. a
-    /// killed node) is left for the subsequent `fan_out` to skip, so this never
-    /// blocks the full budget once the recoverable peers are back.
+    /// Tick the pool's event loop briefly to keep connections alive and
+    /// reconnect any that dropped while the session was idle.
     fn warm_pool(&mut self, budget: Duration) {
         let deadline = Instant::now() + budget;
         loop {
-            self.pool.tick(Duration::from_millis(50));
-            let peers = self.pool.peers();
+            // Drain events so workers can process reconnects.
+            let _ = self.pool.poll_events(Duration::from_millis(50));
             let all_up = self.cover_state.keys().all(|node| {
-                peers
+                self.pool
+                    .peers()
                     .iter()
                     .any(|p| &p.node == node && matches!(p.state, PeerState::Up))
             });
@@ -226,69 +216,81 @@ where
     /// Survey all peers. Returns a [`FleetResult`] with one snapshot per peer.
     pub fn survey(&mut self, timeout: Duration) -> FleetResult<CoverageSnapshot> {
         self.warm_pool(Duration::from_secs(3));
-        let rpcs = &mut self.rpcs;
-        let cover = &mut self.cover_state;
-        let fan: FanOutResult<CoverageSnapshot, CoverClientError> =
-            self.pool.fan_out(|node, adapter| {
-                if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
-                    peer_snapshot(rpc, adapter, cs, timeout)
-                } else {
-                    Err(CoverClientError::UnexpectedReply {
-                        context: "survey: no cover state for peer",
-                        term: TermDescription::OtherShape,
-                    })
-                }
-            });
+        let cover = Arc::clone(&self.cover_state);
+        let fan: FanOutResult<Result<CoverageSnapshot, CoverClientError>, FanOutError> =
+            self.pool.fan_out(
+                move |node, adapter, rpc| {
+                    cover
+                        .get(node)
+                        .map(|cs| peer_snapshot(rpc, adapter, cs, timeout))
+                        .unwrap_or_else(|| {
+                            Err(CoverClientError::UnexpectedReply {
+                                context: "survey: no cover state for peer",
+                                term: TermDescription::OtherShape,
+                            })
+                        })
+                },
+                timeout,
+            );
         fan_to_fleet(fan)
     }
 
     /// Survey + reset.
     pub fn survey_and_reset(&mut self, timeout: Duration) -> FleetResult<CoverageSnapshot> {
         self.warm_pool(Duration::from_secs(3));
-        let rpcs = &mut self.rpcs;
-        let cover = &mut self.cover_state;
-        let fan: FanOutResult<CoverageSnapshot, CoverClientError> =
-            self.pool.fan_out(|node, adapter| {
-                if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
-                    let snap = peer_snapshot(rpc, adapter, cs, timeout)?;
-                    peer_reset(rpc, adapter, cs, timeout)?;
-                    Ok(snap)
-                } else {
-                    Err(CoverClientError::UnexpectedReply {
-                        context: "survey_and_reset: no cover state for peer",
-                        term: TermDescription::OtherShape,
-                    })
-                }
-            });
+        let cover = Arc::clone(&self.cover_state);
+        let fan: FanOutResult<Result<CoverageSnapshot, CoverClientError>, FanOutError> =
+            self.pool.fan_out(
+                move |node, adapter, rpc| {
+                    cover
+                        .get(node)
+                        .map(|cs| {
+                            let snap = peer_snapshot(rpc, adapter, cs, timeout)?;
+                            peer_reset(rpc, adapter, cs, timeout)?;
+                            Ok(snap)
+                        })
+                        .unwrap_or_else(|| {
+                            Err(CoverClientError::UnexpectedReply {
+                                context: "survey_and_reset: no cover state for peer",
+                                term: TermDescription::OtherShape,
+                            })
+                        })
+                },
+                timeout,
+            );
         fan_to_fleet(fan)
     }
 
     /// End the session. Runs per-peer cleanup. Returns a final snapshot per peer.
     pub fn end(mut self, timeout: Duration) -> FleetResult<CoverageSnapshot> {
         self.warm_pool(Duration::from_secs(3));
-        let rpcs = &mut self.rpcs;
-        let cover = &mut self.cover_state;
-        let fan: FanOutResult<CoverageSnapshot, CoverClientError> =
-            self.pool.fan_out(|node, adapter| {
-                if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
-                    let snap = peer_snapshot(rpc, adapter, cs, timeout)?;
-                    // Form-patch: uncover modules (best-effort; first error returned).
-                    if cs.resolved_path == CoverPath::FormPatch && !cs.form_patch_states.is_empty()
-                    {
-                        fp_uncover_all(rpc, adapter, &cs.form_patch_states, timeout)?;
-                    }
-                    if let Some((ref pid, action_count)) = cs.anchor_pid {
-                        // Best-effort anchor cleanup; ignore errors.
-                        let _ = cleanup_anchor(rpc, adapter, pid, action_count, timeout);
-                    }
-                    Ok(snap)
-                } else {
-                    Err(CoverClientError::UnexpectedReply {
-                        context: "end: no cover state for peer",
-                        term: TermDescription::OtherShape,
-                    })
-                }
-            });
+        let cover = Arc::clone(&self.cover_state);
+        let fan: FanOutResult<Result<CoverageSnapshot, CoverClientError>, FanOutError> =
+            self.pool.fan_out(
+                move |node, adapter, rpc| {
+                    cover
+                        .get(node)
+                        .map(|cs| {
+                            let snap = peer_snapshot(rpc, adapter, cs, timeout)?;
+                            if cs.resolved_path == CoverPath::FormPatch
+                                && !cs.form_patch_states.is_empty()
+                            {
+                                fp_uncover_all(rpc, adapter, &cs.form_patch_states, timeout)?;
+                            }
+                            if let Some((ref pid, action_count)) = cs.anchor_pid {
+                                let _ = cleanup_anchor(rpc, adapter, pid, action_count, timeout);
+                            }
+                            Ok(snap)
+                        })
+                        .unwrap_or_else(|| {
+                            Err(CoverClientError::UnexpectedReply {
+                                context: "end: no cover state for peer",
+                                term: TermDescription::OtherShape,
+                            })
+                        })
+                },
+                timeout,
+            );
         fan_to_fleet(fan)
     }
 }
@@ -297,8 +299,8 @@ where
 // Per-peer operations
 // ---------------------------------------------------------------------------
 
-/// Attempt `begin_peer` once for each node in `pending` using the pool's live
-/// adapter. Returns `(successes, still-failing)`. Used by the retry loop in
+/// Attempt `begin_peer` via `pool.with_peer` for each node in `pending`.
+/// Returns `(successes, still-failing)`. Used by the retry loop in
 /// [`ClusterCoverSession::begin`].
 fn retry_begin_peers<A>(
     pool: &mut Pool<A>,
@@ -306,32 +308,34 @@ fn retry_begin_peers<A>(
     local: &LocalCaller,
     config: &CoverConfig,
     timeout: Duration,
-) -> BeginOutcome
+) -> (Vec<(NodeName, PeerCoverState)>, Vec<NodeName>)
 where
-    A: Adapter,
+    A: Adapter + Send + 'static,
     A::Error: fmt::Display,
 {
+    let _ = local; // Rpc is now managed by the worker thread
     let mut successes = Vec::new();
     let mut failures = Vec::new();
     for node in pending {
-        let adapter = match pool.get_or_connect(&node) {
-            Ok(a) => a,
+        let cfg = config.clone();
+        let result = pool.with_peer(&node, move |adapter, rpc| {
+            let mut cs = PeerCoverState {
+                anchor_pid: None,
+                instrumented: Vec::new(),
+                resolved_path: CoverPath::Native,
+                mode: cfg.mode,
+                form_patch_states: Vec::new(),
+            };
+            begin_peer(rpc, adapter, &mut cs, &cfg, timeout).map(|()| cs)
+        });
+        match result {
+            Ok(Ok(cs)) => successes.push((node, cs)),
+            Ok(Err(_)) | Err(PoolError::NoSuchPeer { .. }) | Err(PoolError::PeerExited { .. }) => {
+                failures.push(node);
+            }
             Err(_) => {
                 failures.push(node);
-                continue;
             }
-        };
-        let mut rpc = Rpc::new(local.clone(), false);
-        let mut cs = PeerCoverState {
-            anchor_pid: None,
-            instrumented: Vec::new(),
-            resolved_path: CoverPath::Native,
-            mode: config.mode,
-            form_patch_states: Vec::new(),
-        };
-        match begin_peer(&mut rpc, adapter, &mut cs, config, timeout) {
-            Ok(()) => successes.push((node, (rpc, cs))),
-            Err(_) => failures.push(node),
         }
     }
     (successes, failures)
@@ -349,8 +353,7 @@ fn begin_peer<A: Adapter>(
     config: &CoverConfig,
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
-    // Step 1: resolve the path. Explicit FormPatch does not need the native
-    // coverage probe, which is absent before OTP 27.
+    // Step 1: resolve the path.
     let resolved_path = if config.path == CoverPath::FormPatch {
         CoverPath::FormPatch
     } else {
@@ -365,15 +368,14 @@ fn begin_peer<A: Adapter>(
         resolve_path(config.path, coverage_support, config.mode)?
     };
 
-    // Step 2: query loaded modules and apply filter (needed before anchor install
-    // for UncoverModule action list, and before form-patch instrumentation).
+    // Step 2: query loaded modules and apply filter.
     let (pending_id, msg) = rpc.call(atom("erlang"), atom("loaded"), Term::Nil);
     send_msg(adapter, msg)?;
     let loaded_reply = drive_pending(adapter, rpc, pending_id, timeout, "erlang:loaded/0")?;
     let loaded = parse_loaded_atoms(loaded_reply)?;
     let modules = apply_module_filter(&config.module_filter, &loaded);
 
-    // Step 3: derive local node name (same technique as CoverSession::begin in session.rs).
+    // Step 3: derive local node name.
     let local_node: NodeName = {
         let node_atom = rpc.self_pid().node();
         NodeName::parse(node_atom.as_str()).unwrap_or_else(|_| {
@@ -381,10 +383,7 @@ fn begin_peer<A: Adapter>(
         })
     };
 
-    // Step 4: install the per-peer anchor per AnchorPolicy. Each peer carries its own
-    // anchor with UncoverModule actions scoped to that peer's instrumented set.
-    // See docs/crates/erly-cover-blocking.md "Per-peer anchor disposition in
-    // cluster sessions": one Anchor per peer.
+    // Step 4: install the per-peer anchor per AnchorPolicy.
     let anchor_pid: Option<(Pid, usize)> = match config.anchor_policy {
         AnchorPolicy::RequireAnchor => {
             let anchor = Anchor::install(rpc, adapter, local_node, vec![], timeout)
@@ -407,10 +406,7 @@ fn begin_peer<A: Adapter>(
         AnchorPolicy::NoAnchor => None,
     };
 
-    // Step 5: B2 -- probe companion presence for form-patch AFTER anchor install
-    // (RequireAnchor loads the companion; probe must run after so it passes).
-    // For NoAnchor / OptionalAnchor-without-companion the probe fires here and
-    // returns CompanionRequired before any instrumentation work starts.
+    // Step 5: probe companion presence for form-patch.
     if resolved_path == CoverPath::FormPatch && config.companion_required_for_form_patch {
         probe_companion_present(rpc, adapter, timeout)?;
     }
@@ -435,9 +431,6 @@ fn begin_peer<A: Adapter>(
             vec![]
         }
         CoverPath::FormPatch => {
-            // B1: instrument modules via the form-patch path (same as CoverSession::begin).
-            // On partial failure, uncover any already-instrumented modules before
-            // returning the error (same discipline as CoverSession::begin_after_anchor).
             match fp_instrument_modules(rpc, adapter, &modules, config.mode, timeout) {
                 Ok(states) => states,
                 Err((partial_states, instrument_err)) => {
@@ -451,7 +444,7 @@ fn begin_peer<A: Adapter>(
         CoverPath::Auto => unreachable!("resolve_path must not return CoverPath::Auto"),
     };
 
-    // Step 7: register per-peer UncoverModule cleanup actions with the anchor.
+    // Step 7: register per-peer UncoverModule cleanup actions.
     let anchor_pid = if let Some((ref pid, _)) = anchor_pid {
         let actions: Vec<CleanupAction> = modules
             .iter()
@@ -509,7 +502,6 @@ fn update_anchor_actions_peer<A: Adapter>(
     }
 }
 
-/// Snapshot coverage data for one peer, dispatching on the resolved path.
 fn peer_snapshot<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
@@ -523,7 +515,6 @@ fn peer_snapshot<A: Adapter>(
     }
 }
 
-/// Reset coverage counters for one peer, dispatching on the resolved path.
 fn peer_reset<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
@@ -539,7 +530,6 @@ fn peer_reset<A: Adapter>(
 
 // erly-no-badrpc-check: the `match` here is on the Result returned by
 // parse_get_coverage (same-crate native.rs), not on a raw RPC reply Term.
-// parse_get_coverage discriminates the {badrpc, _} envelope internally.
 fn native_snapshot<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
@@ -560,7 +550,6 @@ fn native_snapshot<A: Adapter>(
         );
         send_msg(adapter, msg)?;
         let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_coverage/2")?;
-        // Best-effort per module: skip NotCovered (module not instrumented).
         match parse_get_coverage(cs.mode, module.clone(), reply, &mut snap) {
             Ok(()) => {}
             Err(CoverClientError::NotCovered { .. }) => {}
@@ -673,14 +662,52 @@ fn parse_loaded_atoms(reply: Term) -> Result<Vec<Atom>, CoverClientError> {
 // FanOutResult -> FleetResult
 // ---------------------------------------------------------------------------
 
-fn fan_to_fleet<T>(fan: FanOutResult<T, CoverClientError>) -> FleetResult<T> {
+fn fan_to_fleet<T>(fan: FanOutResult<Result<T, CoverClientError>, FanOutError>) -> FleetResult<T> {
+    let mut successes = Vec::new();
+    let mut failures = Vec::new();
+
+    for (node, result) in fan.successes {
+        match result {
+            Ok(v) => successes.push((node, v)),
+            Err(e) => failures.push((node, FleetError::Adapter(Box::new(e)))),
+        }
+    }
+    for (node, e) in fan.failures {
+        let fleet_err = match e {
+            FanOutError::Timeout => FleetError::Timeout,
+            FanOutError::PeerGone => FleetError::NodeDown { reason: None },
+            FanOutError::AdapterError { source } => FleetError::Adapter(Box::new(ArcError(source))),
+            FanOutError::ClosureError(e) => FleetError::Adapter(e),
+        };
+        failures.push((node, fleet_err));
+    }
+
+    let skipped: Vec<NodeName> = fan.skipped.into_iter().map(|(n, _)| n).collect();
+
     FleetResult {
-        successes: fan.successes,
-        failures: fan
-            .failures
-            .into_iter()
-            .map(|(n, e)| (n, FleetError::Adapter(Box::new(e))))
-            .collect(),
-        skipped: fan.skipped.into_iter().map(|(n, _)| n).collect(),
+        successes,
+        failures,
+        skipped,
+    }
+}
+
+/// Wraps Arc<dyn Error> so it can be boxed.
+struct ArcError(Arc<dyn std::error::Error + Send + Sync + 'static>);
+
+impl std::fmt::Debug for ArcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Display for ArcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::error::Error for ArcError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
     }
 }

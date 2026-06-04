@@ -147,7 +147,7 @@ fn make_connector_3(
     f2: &OtpFixture,
     f3: &OtpFixture,
     local_short: &str,
-) -> impl FnMut(&NodeName) -> Result<DistConnection, ConnectError> + 'static {
+) -> impl Fn(&NodeName) -> Result<DistConnection, ConnectError> + Send + Sync + 'static {
     let info1 = PeerConnectInfo::from_fixture(f1, local_short);
     let info2 = PeerConnectInfo::from_fixture(f2, local_short);
     let info3 = PeerConnectInfo::from_fixture(f3, local_short);
@@ -171,7 +171,7 @@ fn drain_until_peers_up(
 ) -> Vec<PoolEvent> {
     let mut all: Vec<PoolEvent> = Vec::new();
     while Instant::now() < deadline {
-        let events = pool.tick(SHORT_TICK);
+        let events = pool.poll_events(SHORT_TICK);
         all.extend(events);
         let up_count = all
             .iter()
@@ -225,12 +225,17 @@ fn make_pool(
     // microseconds, up_pending at the probe timeout -- so the pool retries
     // with a fresh connect instead of handing out a dead connection whose
     // first RPC eats the full net_ticktime.
-    let mut pool =
-        Pool::with_connector(config, connector).with_liveness_probe(|conn: &mut DistConnection| {
+    let local_caller = {
+        let ln = NodeName::parse(&format!("{local_short}@127.0.0.1")).unwrap();
+        erly_rpc::LocalCaller::try_from_raw(ln, 1).expect("nonzero creation")
+    };
+    let mut pool = Pool::with_connector(config, local_caller, connector).with_liveness_probe(
+        |conn: &mut DistConnection| {
             conn.health_check(Duration::from_secs(2))
                 .map(|_| ())
                 .map_err(|e| ConnectError::Underlying(format!("health_check: {e}")))
-        });
+        },
+    );
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());

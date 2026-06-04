@@ -420,7 +420,7 @@ fn form_patch_explicit_path_proceeds_past_path_resolution() {
         !matches!(err, CoverClientError::FormPatchDeferred { .. }),
         "FormPatch path must NOT return FormPatchDeferred (chunk B implemented): {err:?}"
     );
-    let msgs = sent.borrow();
+    let msgs = sent.lock().unwrap();
     assert_eq!(msgs.len(), 1, "expected only erlang:loaded/0");
     let (module, function) = extract_mf(&msgs[0]);
     assert_eq!(module, "erlang");
