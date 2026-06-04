@@ -616,6 +616,33 @@ expensive mistakes.
   silent error swallow. This pattern recurs in subagent-generated I/O
   loop code.
 
+- **Parallel subagent commits sweeping up other agents' staged files.**
+  When dispatching N sonnet subagents in parallel on the same worktree,
+  each is briefed to "stage only paths X, Y" via `git add X Y`. But
+  `git commit -m "..."` (no `-a`) commits *all* staged files in the
+  index -- not just the ones that agent staged. If agent A finishes
+  `git add` and then agent B runs `git commit` before A commits, B's
+  commit sweeps A's staged files into B's commit (wrong attribution,
+  ride-along diffs). Saw this three times in the 2026-06 weak-deferral
+  and tokio-readiness sweeps. **Brief subagents to run
+  `git diff --cached --name-only` after `git add` and verify the
+  staged set matches the expected paths; if extra files appear, reset
+  them with `git reset HEAD <path>` before commit.** Per-commit
+  attribution is then correct even under parallel dispatch.
+
+- **Subagent-fabricated OTP source line citations rot fast.** The
+  2026-06 weak-deferral sweep landed a `supervisor.erl lines 1023-1047`
+  citation that actually pointed at `do_start_child_i`; the real
+  `check_childspec/2` clauses sit at lines 2136-2154. Same shape
+  surfaced in a fresh-eyes review of MockAdapter mode 3
+  (`message.rs:142-149` cited; actual at 143-151). Subagents draft
+  citations from context rather than grep-verifying. **Brief
+  subagents to grep the cited symbol in the cited file before
+  writing the line number** (`grep -n '^check_childspec(' ~/github/erlang/otp/...`).
+  Existing fabrication-axis check in `docs/process/periodic-audit.md`
+  (axis 7) catches *file-name* fabrication but not line-number drift;
+  this is a per-brief-instruction safeguard, not a sweep target.
+
 ## Surfacing new ecosystem footguns
 
 When OTP or ecosystem behaviour genuinely surprises you -- the
