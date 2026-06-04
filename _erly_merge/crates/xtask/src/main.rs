@@ -2379,6 +2379,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-cprof-blocking", 5),
         ("erly-cprof-tokio", 5),
         ("erly-eprof-blocking", 5),
+        ("erly-eprof-tokio", 5),
         ("erly-fprof-blocking", 5),
         ("erly-fprof-tokio", 5),
         ("erly-instrument-tokio", 5),

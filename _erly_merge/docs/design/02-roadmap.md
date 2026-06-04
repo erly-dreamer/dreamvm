@@ -537,6 +537,7 @@ when the crate actually lands. Scope docs at
 | `erly-trace-blocking`         | 5    | 9.5   | ready (v0.1) |
 | `erly-trace-tokio`            | 5    | 4     | ready (v0.1) |
 | `erly-cprof-tokio`            | 5    | 4     | ready (v0.1) |
+| `erly-eprof-tokio`            | 5    | 4     | ready (v0.1) |
 | `erly-process-info` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-process-info-tokio`         | 5    | 4     | ready (v0.1) |
 | `erly-system-info` + `-blocking`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |

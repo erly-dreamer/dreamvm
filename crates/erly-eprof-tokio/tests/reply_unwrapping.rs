@@ -1,0 +1,512 @@
+//! Reply-shape unwrapping tests for the async eprof client.
+//!
+//! Mirrors `erly-eprof-blocking/tests/reply_unwrapping.rs` and
+//! `tests/lifecycle.rs` with async shapes. Uses `MockAsyncAdapter` to
+//! exercise the encode -> AsyncClient -> decode path end-to-end.
+//!
+//! Coverage:
+//! - `start` happy paths: fresh start, already_started treated as Ok.
+//! - `start` error paths: badrpc, unexpected term.
+//! - `stop` happy / error paths.
+//! - `log` happy, posix error (FileRead), badrpc.
+//! - `start_profiling` happy, already_profiling, set_process_trace_failed.
+//! - `stop_profiling` happy (profiling_stopped, profiling_already_stopped).
+//! - `analyze` happy, nothing_to_analyze, badrpc.
+//! - `analyze_procs` happy.
+//! - `probe` happy, badrpc.
+//! - `sample` zero-duration -> InvalidWindow, happy flow.
+//! - `sample` sleep badrpc -> BadRpc (cleanup stop attempted).
+//! - NodeDown (failing adapter).
+//! - `peer()` roundtrip.
+
+use std::time::Duration;
+
+use erly_eprof_tokio::{EprofPattern, EprofScope, EprofTokioClient, EprofTokioClientError};
+use erly_etf::Term;
+use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+use erly_symbols::{Atom, Pid};
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).unwrap()
+}
+
+fn atom_term(s: &str) -> Term {
+    Term::Atom(atom(s))
+}
+
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+fn build_live(replies: Vec<Term>) -> EprofTokioClient<MockAsyncAdapter> {
+    let (adapter, _sent) = MockAsyncAdapter::new(replies);
+    EprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+fn build_failing_live() -> EprofTokioClient<MockAsyncAdapter> {
+    let (adapter, _sent) = MockAsyncAdapter::failing();
+    EprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+/// Build an `{ok, Pid}` start reply (fresh gen_server start).
+fn ok_pid_reply() -> Term {
+    let pid = Term::Pid(Pid::new(atom("nonode@nohost"), 1, 0, 1));
+    Term::Tuple(vec![atom_term("ok"), pid])
+}
+
+/// Build an `{error, {already_started, Pid}}` start reply.
+fn already_started_reply() -> Term {
+    let pid = Term::Pid(Pid::new(atom("nonode@nohost"), 1, 0, 1));
+    let inner = Term::Tuple(vec![atom_term("already_started"), pid]);
+    Term::Tuple(vec![atom_term("error"), inner])
+}
+
+/// Build a simple file content response: `{ok, <<"text">>}`.
+/// Note: we use a valid eprof total-mode text so parse succeeds.
+fn valid_file_read_reply() -> Term {
+    // A minimal valid total-mode eprof output.
+    let text =
+        b"FUNCTION                                       CALLS        %  TIME  [uS / CALLS]\n\
+--------                                       -----  -------  ----  [----------]\n\
+lists:seq/2                                        1   100.00   100  [    100.00]\n\
+--------                                       -----  -------  ----  [----------]\n\
+Total:                                             1   100.00%  100  [    100.00]\n";
+    Term::Tuple(vec![atom_term("ok"), Term::Binary(text.to_vec())])
+}
+
+// ---------------------------------------------------------------------------
+// eprof:start/0 reply paths
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_fresh_start_returns_ok() {
+    let live = build_live(vec![ok_pid_reply()]);
+    let result = live.start().await;
+    assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+}
+
+#[tokio::test]
+async fn start_already_started_returns_ok() {
+    let live = build_live(vec![already_started_reply()]);
+    let result = live.start().await;
+    assert!(result.is_ok(), "already_started should be treated as Ok");
+}
+
+#[tokio::test]
+async fn start_badrpc_surfaces_as_badrpc() {
+    let live = build_live(vec![badrpc(atom_term("nodedown"))]);
+    let err = live.start().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:start/0",
+                ..
+            }
+        ),
+        "expected BadRpc for start, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn start_unexpected_atom_is_unexpected_reply() {
+    let live = build_live(vec![atom_term("nope")]);
+    let err = live.start().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::UnexpectedReply {
+                call: "eprof:start/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for start, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// eprof:stop/0 reply paths
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stop_stopped_returns_ok() {
+    let live = build_live(vec![atom_term("stopped")]);
+    let result = live.stop().await;
+    assert!(result.is_ok(), "expected Ok for stopped, got {result:?}");
+}
+
+#[tokio::test]
+async fn stop_unexpected_atom_is_unexpected_reply() {
+    let live = build_live(vec![atom_term("nope")]);
+    let err = live.stop().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::UnexpectedReply {
+                call: "eprof:stop/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for stop, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_badrpc_surfaces_as_badrpc() {
+    let live = build_live(vec![badrpc(atom_term("timeout"))]);
+    let err = live.stop().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:stop/0",
+                ..
+            }
+        ),
+        "expected BadRpc for stop, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// eprof:log/1 reply paths
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn log_ok_returns_unit() {
+    let live = build_live(vec![atom_term("ok")]);
+    let result = live.log().await;
+    assert!(result.is_ok(), "expected Ok for log, got {result:?}");
+}
+
+#[tokio::test]
+async fn log_posix_error_returns_file_read() {
+    use erly_file::FileError;
+    let posix_reply = Term::Tuple(vec![atom_term("error"), atom_term("enoent")]);
+    let live = build_live(vec![posix_reply]);
+    let err = live.log().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::FileRead(FileError::Posix { .. })
+        ),
+        "expected FileRead(Posix) for posix error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn log_badrpc_surfaces_as_badrpc() {
+    let live = build_live(vec![badrpc(atom_term("nodedown"))]);
+    let err = live.log().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:log/1",
+                ..
+            }
+        ),
+        "expected BadRpc for log, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// eprof:start_profiling/2 reply paths
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_profiling_happy_path_returns_ok() {
+    // start_profiling implicitly calls eprof:start first, then start_profiling.
+    let replies = vec![
+        ok_pid_reply(),         // eprof:start
+        atom_term("profiling"), // eprof:start_profiling
+    ];
+    let live = build_live(replies);
+    let result = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .await;
+    assert!(
+        result.is_ok(),
+        "expected Ok for start_profiling, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn start_profiling_already_profiling_returns_typed_error() {
+    let already_profiling = Term::Tuple(vec![atom_term("error"), atom_term("already_profiling")]);
+    let replies = vec![
+        ok_pid_reply(),    // eprof:start
+        already_profiling, // eprof:start_profiling
+    ];
+    let live = build_live(replies);
+    let err = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EprofTokioClientError::AlreadyProfiling),
+        "expected AlreadyProfiling, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn start_profiling_set_process_trace_failed_returns_typed_error() {
+    let failed_pid = Pid::new(atom("nonode@nohost"), 42, 0, 1);
+    let inner = Term::Tuple(vec![
+        atom_term("set_process_trace_failed"),
+        Term::Pid(failed_pid.clone()),
+    ]);
+    let error_reply = Term::Tuple(vec![atom_term("error"), inner]);
+    let replies = vec![
+        ok_pid_reply(), // eprof:start
+        error_reply,    // eprof:start_profiling
+    ];
+    let live = build_live(replies);
+    let err = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EprofTokioClientError::SetProcessTraceFailed { .. }),
+        "expected SetProcessTraceFailed, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// eprof:stop_profiling/0 reply paths
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stop_profiling_profiling_stopped_returns_ok() {
+    let live = build_live(vec![atom_term("profiling_stopped")]);
+    let result = live.stop_profiling().await;
+    assert!(
+        result.is_ok(),
+        "expected Ok for profiling_stopped, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_profiling_already_stopped_returns_ok() {
+    let live = build_live(vec![atom_term("profiling_already_stopped")]);
+    let result = live.stop_profiling().await;
+    assert!(
+        result.is_ok(),
+        "expected Ok for profiling_already_stopped, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_profiling_badrpc_surfaces_as_badrpc() {
+    let live = build_live(vec![badrpc(atom_term("timeout"))]);
+    let err = live.stop_profiling().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:stop_profiling/0",
+                ..
+            }
+        ),
+        "expected BadRpc for stop_profiling, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// eprof:analyze/2 reply paths
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn analyze_ok_then_reads_parses_file() {
+    // analyze: ok -> file:read_file -> {ok, bytes} -> file:delete -> ok
+    let replies = vec![
+        atom_term("ok"),         // eprof:analyze(total,...)
+        valid_file_read_reply(), // file:read_file
+        atom_term("ok"),         // file:delete
+    ];
+    let live = build_live(replies);
+    let result = live.analyze().await;
+    assert!(result.is_ok(), "expected Ok(EprofAnalysis), got {result:?}");
+}
+
+#[tokio::test]
+async fn analyze_nothing_to_analyze_returns_typed_error() {
+    let live = build_live(vec![atom_term("nothing_to_analyze")]);
+    let err = live.analyze().await.unwrap_err();
+    assert!(
+        matches!(err, EprofTokioClientError::NothingToAnalyze),
+        "expected NothingToAnalyze, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyze_badrpc_surfaces_as_badrpc() {
+    let live = build_live(vec![badrpc(atom_term("timeout"))]);
+    let err = live.analyze().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected BadRpc for analyze, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyze_procs_ok_returns_analysis() {
+    let replies = vec![
+        atom_term("ok"),         // eprof:analyze(procs,...)
+        valid_file_read_reply(), // file:read_file
+        atom_term("ok"),         // file:delete
+    ];
+    let live = build_live(replies);
+    let result = live.analyze_procs().await;
+    assert!(result.is_ok(), "expected Ok(EprofAnalysis), got {result:?}");
+}
+
+#[tokio::test]
+async fn analyze_procs_nothing_to_analyze_returns_typed_error() {
+    let live = build_live(vec![atom_term("nothing_to_analyze")]);
+    let err = live.analyze_procs().await.unwrap_err();
+    assert!(
+        matches!(err, EprofTokioClientError::NothingToAnalyze),
+        "expected NothingToAnalyze for analyze_procs, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// probe reply paths
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn probe_returns_atom_on_success() {
+    let live = build_live(vec![atom_term("mynode@localhost")]);
+    let result = live.probe().await;
+    assert!(result.is_ok(), "expected Ok(Atom), got {result:?}");
+}
+
+#[tokio::test]
+async fn probe_badrpc_surfaces_as_badrpc() {
+    let live = build_live(vec![badrpc(atom_term("nodedown"))]);
+    let err = live.probe().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "erlang:node/0",
+                ..
+            }
+        ),
+        "expected BadRpc for probe, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sample sugar
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sample_zero_duration_returns_invalid_window() {
+    let live = build_live(vec![]);
+    let err = live
+        .sample(&EprofScope::Empty, &EprofPattern::ANY, Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EprofTokioClientError::InvalidWindow(_)),
+        "expected InvalidWindow, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn sample_happy_flow_returns_analysis() {
+    // sample() calls eprof:start directly (step 1), then calls
+    // sample_after_eprof_start which calls start_profiling_inner (NOT
+    // start_profiling, so NO implicit second eprof:start).
+    // Sequence: start(ok) + log(ok) + start_profiling(profiling) +
+    //           sleep(ok) + stop_profiling(ok) + analyze(ok) +
+    //           file:read_file + file:delete + stop(ok)
+    let replies = vec![
+        ok_pid_reply(),                 // eprof:start (step 1)
+        atom_term("ok"),                // eprof:log (step 2)
+        atom_term("profiling"),         // eprof:start_profiling (step 3)
+        atom_term("ok"),                // timer:sleep (step 4)
+        atom_term("profiling_stopped"), // eprof:stop_profiling (step 5)
+        atom_term("ok"),                // eprof:analyze (step 6)
+        valid_file_read_reply(),        // file:read_file (step 7)
+        atom_term("ok"),                // file:delete
+        atom_term("stopped"),           // eprof:stop (step 9)
+    ];
+    let live = build_live(replies);
+    let result = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .await;
+    assert!(result.is_ok(), "expected Ok(EprofAnalysis), got {result:?}");
+}
+
+#[tokio::test]
+async fn sample_sleep_badrpc_surfaces_as_badrpc() {
+    // sample() calls eprof:start directly (step 1), then calls
+    // sample_after_eprof_start which calls start_profiling_inner (no second start).
+    // Sequence: start(ok) + log(ok) + start_profiling(profiling) +
+    //           sleep({badrpc,_}) + stop_profiling(ok) + stop(ok)
+    let replies = vec![
+        ok_pid_reply(),                 // eprof:start (step 1)
+        atom_term("ok"),                // eprof:log (step 2)
+        atom_term("profiling"),         // eprof:start_profiling (step 3)
+        badrpc(atom_term("timeout")),   // timer:sleep -> badrpc
+        atom_term("profiling_stopped"), // eprof:stop_profiling (cleanup)
+        atom_term("stopped"),           // eprof:stop (step 9)
+    ];
+    let live = build_live(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "timer:sleep/1",
+                ..
+            }
+        ),
+        "expected BadRpc for sleep, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// NodeDown path (async adapter send error drains wakers)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn failing_adapter_surfaces_as_node_down() {
+    // In the async tier, adapter errors drain all pending wakers with
+    // Status::Unknown, so they surface as NodeDown (not Adapter).
+    let live = build_failing_live();
+    let err = live.start().await.unwrap_err();
+    assert!(
+        matches!(err, EprofTokioClientError::NodeDown { .. }),
+        "expected NodeDown from failing adapter, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// peer() accessor
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn peer_roundtrip() {
+    let live = build_live(vec![]);
+    let _ = live.peer(); // must not panic
+}

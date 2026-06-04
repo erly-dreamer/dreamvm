@@ -1202,6 +1202,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-eprof-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-eprof",
+ "erly-eprof-blocking",
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-file",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "erly-erl-ast"
 version = "0.0.0"
 dependencies = [

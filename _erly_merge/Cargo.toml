@@ -149,6 +149,7 @@ members = [
     "crates/erly-cprof-tokio",
     "crates/erly-instrument-tokio",
     "crates/erly-fprof-tokio",
+    "crates/erly-eprof-tokio",
     "crates/erly-trace-tokio",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each

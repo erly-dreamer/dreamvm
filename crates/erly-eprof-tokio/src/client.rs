@@ -1,0 +1,913 @@
+//! `EprofTokioClient` connection type and async BIF wrappers.
+
+use std::time::Duration;
+
+use erly_eprof::{EprofAnalysis, parse};
+use erly_eprof_blocking::_internals::{
+    DEFAULT_RPC_TIMEOUT, duration_to_ms, encode_analyze_call, encode_analyze_procs_call,
+    encode_delete_file_call, encode_eprof_start_call, encode_eprof_stop_call,
+    encode_erlang_processes_call, encode_log_call, encode_sleep_call, encode_start_profiling_call,
+    encode_start_profiling_pids_call, encode_stop_profiling_call, sample_sleep_timeout,
+};
+use erly_eprof_blocking::{EprofPattern, EprofScope};
+use erly_erldist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
+use erly_etf::Term;
+use erly_file::encode_read_file_call;
+use erly_rpc::{LocalCaller, PendingId, Rpc, Status, is_badrpc};
+use erly_rpc_tokio::AsyncClient;
+use erly_symbols::{Atom, NodeName, Pid};
+
+use crate::error::EprofTokioClientError;
+
+/// Per-call timeout for `eprof:stop_profiling/0` and `eprof:analyze/2`.
+///
+/// With a restricted `EprofPattern` (e.g. `EprofPattern::module(...)`)
+/// these calls are fast: only the traced MFAs are iterated. With the
+/// wildcard `EprofPattern::ANY` on a real OTP node with hundreds of
+/// loaded modules, `stop_profiling` + `analyze` can take many seconds.
+/// The 30s budget covers the wildcard case; callers using a restricted
+/// pattern will return well within `DEFAULT_RPC_TIMEOUT`.
+pub const ANALYZE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Produce a per-instance temp file path for `eprof:log/1` + `file:read_file/1`.
+///
+/// Mirrors `erly-eprof-blocking::eprof_log_path` but uses a different infix
+/// (`_tokio_`) so two concurrent sessions on the same host (one blocking,
+/// one tokio) connected to the same peer do not race on the same file.
+fn eprof_log_path(peer_name: &str) -> String {
+    format!("/tmp/erly_eprof_tokio_{}.log", sanitize_for_path(peer_name))
+}
+
+/// Replace characters that could escape path semantics.
+///
+/// `/` is the only character that has path meaning; others (`:`, whitespace,
+/// control chars) are rare in valid OTP node names but are sanitised for
+/// safety. `@` and `.` are filesystem-safe on all target platforms and common
+/// in node names; they are left as-is.
+fn sanitize_for_path(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '/' | ':' | ' ' | '\t' | '\n' | '\r' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect()
+}
+
+/// An async connection to a remote BEAM node for call-time profiling via
+/// `eprof:start_profiling/2`, `eprof:stop_profiling/0`, `eprof:analyze/2`,
+/// and `eprof:log/1`.
+///
+/// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
+/// correlation state machine, and the per-call timeout); this type adds the
+/// typed eprof query surface. Generic over the control-plane adapter so
+/// tests can substitute a recording mock; production code uses the default
+/// [`erly_erldist_tokio::DistConnection`] adapter via
+/// [`EprofTokioClient::connect`].
+///
+/// ## Lifecycle
+///
+/// The typical profiling session is either the `sample` sugar (start
+/// the gen_server, log to file, start_profiling, sleep remotely,
+/// stop_profiling, analyze, read_file, stop the gen_server, parse)
+/// or the fine-grained sequence: [`start`], [`start_profiling`], do
+/// some work on the remote, [`stop_profiling`], [`analyze`], [`stop`].
+///
+/// eprof is a singleton gen_server: calling `start_profiling` while
+/// already profiling returns `{error, already_profiling}` (surfaced
+/// as [`EprofTokioClientError::AlreadyProfiling`]). The caller is
+/// responsible for ensuring the correct sequence.
+///
+/// ## Gleader bootstrap
+///
+/// At connect time, `EprofTokioClient::connect` bootstraps the default
+/// group leader via `erlang:whereis(user)`. This is mandatory: eprof's
+/// gen_server inherits the rex worker's group leader, which defaults to the
+/// synthesised `self_pid`. When `io:format/2` fires inside the gen_server
+/// (notably `eprof.erl:791`), it blocks forever waiting for a reply from
+/// our dead synthesised pid. Setting the peer-side `user` pid as the
+/// default group leader prevents that hang. See `docs/upstream-footguns.md`
+/// and `erly-eprof-blocking::EprofClient::connect` for the full rationale.
+///
+/// [`start`]: EprofTokioClient::start
+/// [`start_profiling`]: EprofTokioClient::start_profiling
+/// [`stop_profiling`]: EprofTokioClient::stop_profiling
+/// [`analyze`]: EprofTokioClient::analyze
+/// [`stop`]: EprofTokioClient::stop
+pub struct EprofTokioClient<A: AsyncAdapter + Send + 'static>(
+    AsyncClient<A, EprofTokioClientError>,
+    PeerInfo,
+);
+
+impl EprofTokioClient<erly_erldist_tokio::DistConnection> {
+    /// Connect to a remote BEAM node and prepare for call-time profiling.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`erly_erldist_tokio::connect`], bootstraps the default group leader
+    /// (see struct-level doc), then synthesises the local caller identity.
+    ///
+    /// The bootstrap runs before the async driver task is spawned so the
+    /// `Rpc` state machine can be configured with the real peer-side `user`
+    /// pid before the first profiling RPC is issued.
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &erly_erldist_tokio::ConnectOptions,
+    ) -> Result<Self, EprofTokioClientError> {
+        let conn = erly_erldist_tokio::connect(local, peer, cookie, options)
+            .await
+            .map_err(EprofTokioClientError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let lc = LocalCaller::try_from(local).map_err(EprofTokioClientError::ZeroCreation)?;
+        let mut rpc = Rpc::new(lc, false);
+        // Bootstrap the group leader before handing the adapter to AsyncClient.
+        // Bounded by DEFAULT_RPC_TIMEOUT (5s); the driver task does not exist
+        // yet so the bound must live here.
+        let mut conn = conn;
+        bootstrap_gleader_on_rpc(&mut conn, &mut rpc, DEFAULT_RPC_TIMEOUT).await?;
+        let inner = AsyncClient::spawn(conn, rpc);
+        Ok(Self(inner, peer_info))
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
+    /// Build an `EprofTokioClient` from caller-supplied parts.
+    ///
+    /// Test-only entry point used to drive the lifecycle through a mock async
+    /// adapter; production code calls [`EprofTokioClient::connect`].
+    /// The gleader bootstrap is intentionally skipped here; tests supply a
+    /// pre-configured [`Rpc`] (typically via `mock_rpc()` from
+    /// `erly-otp-harness`).
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self(AsyncClient::spawn(adapter, rpc), peer_info)
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`EprofTokioClientError::RpcTimeout`]).
+    /// Defaults to 5s.
+    ///
+    /// Note: `stop_profiling` and `analyze` always use `ANALYZE_RPC_TIMEOUT`
+    /// (30s) regardless of this setting.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment. Applies to every subsequent query on this client,
+    /// except `stop_profiling` and `analyze` which always use
+    /// `ANALYZE_RPC_TIMEOUT`.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.1
+    }
+
+    /// Graceful shutdown of the async driver task.
+    ///
+    /// Equivalent to dropping the client; surfaced explicitly so callers
+    /// can `await` the clean exit.
+    pub async fn close(self) {
+        let _ = self.0.shutdown().await;
+    }
+
+    /// Per-instance temp file path for `eprof:log/1` and `file:read_file/1`.
+    fn log_path(&self) -> String {
+        eprof_log_path(self.1.name.as_str())
+    }
+
+    /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
+    /// peer is reachable and the dist control plane is alive.
+    ///
+    /// Returns the peer's `node()` atom on success.
+    pub async fn probe(&self) -> Result<Atom, EprofTokioClientError> {
+        use erly_rpc::RpcEnvelope;
+        let env = RpcEnvelope {
+            module: Atom::from_utf8(b"erlang").expect("statically-known atom"),
+            function: Atom::from_utf8(b"node").expect("statically-known atom"),
+            args: Term::Nil,
+            label: "erlang:node/0",
+        };
+        let reply = self.0.run_rpc(env).await?;
+        if let Some(reason) = is_badrpc(&reply) {
+            return Err(EprofTokioClientError::BadRpc {
+                call: "erlang:node/0",
+                reason: Box::new(reason.clone()),
+            });
+        }
+        match reply {
+            Term::Atom(a) => Ok(a),
+            other => Err(EprofTokioClientError::UnexpectedReply {
+                call: "erlang:node/0",
+                term: Box::new(other),
+            }),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Fine-grained controls
+    // -------------------------------------------------------------------------
+
+    /// Start the eprof gen_server via `eprof:start/0`.
+    ///
+    /// Optional before `start_profiling` -- `start_profiling` calls this
+    /// implicitly. Returns `Ok(())` when the server started or was already
+    /// running.
+    ///
+    /// OTP returns `{ok, Pid}` on fresh start or
+    /// `{error, {already_started, Pid}}` when already running. Both
+    /// indicate the server is available.
+    ///
+    /// Reference: `eprof.erl` `start/0` (line 93).
+    pub async fn start(&self) -> Result<(), EprofTokioClientError> {
+        let reply = self.0.run_rpc(encode_eprof_start_call()).await?;
+        extract_start_reply(reply)
+    }
+
+    /// Redirect eprof output to the per-instance temp file via `eprof:log(Path)`.
+    ///
+    /// Must be called before `analyze`. The path is derived from the peer
+    /// node name so sessions on different peers on the same host write to
+    /// distinct files.
+    ///
+    /// Reference: `eprof.erl` `log/1` (line 323).
+    pub async fn log(&self) -> Result<(), EprofTokioClientError> {
+        let path = self.log_path();
+        let reply = self.0.run_rpc(encode_log_call(path.as_bytes())).await?;
+        extract_log_reply(reply)
+    }
+
+    /// Enable call-time tracing via `eprof:start_profiling(Rootset, Pattern)`.
+    ///
+    /// The scope maps to the rootset:
+    /// - `Empty`          -> `eprof:start_profiling([], Pattern)`: no processes.
+    /// - `Named(names)`   -> `eprof:start_profiling([name1, ...], Pattern)`.
+    /// - `Pids(pids)`     -> `eprof:start_profiling([pid1, ...], Pattern)`.
+    /// - `AllProcesses`   -> pre-calls `erlang:processes/0` then
+    ///   `eprof:start_profiling(pids, Pattern)`.
+    ///
+    /// Mirrors OTP's `eprof:start_profiling/3` (eprof.erl:375-377) which calls
+    /// `start_internal()` before the gen_server call.  This method does the
+    /// same: `eprof:start/0` is called first and `already_started` is treated
+    /// as success, so `start_profiling` is self-healing -- callers do not need
+    /// a separate `start()` call.
+    ///
+    /// Returns `Ok(())` when profiling started (`profiling` atom).
+    /// Returns [`EprofTokioClientError::AlreadyProfiling`] when the gen_server
+    /// is already running a profiling session.
+    /// Returns [`EprofTokioClientError::SetProcessTraceFailed`] when
+    /// `erlang:trace/3` could not be set on a pid in the rootset.
+    ///
+    /// Reference: `eprof.erl` `start_profiling/3` (line 375).
+    pub async fn start_profiling(
+        &self,
+        scope: &EprofScope,
+        pattern: &EprofPattern,
+    ) -> Result<(), EprofTokioClientError> {
+        // OTP's start_profiling/3 calls start_internal() first (eprof.erl:375-377).
+        let start_reply = self.0.run_rpc(encode_eprof_start_call()).await?;
+        extract_start_reply(start_reply)?;
+        self.start_profiling_inner(scope, pattern).await
+    }
+
+    /// Issue the `eprof:start_profiling/2` RPC (and the preceding
+    /// `erlang:processes/0` for `AllProcesses`). Does not call
+    /// `eprof:start/0` first.
+    async fn start_profiling_inner(
+        &self,
+        scope: &EprofScope,
+        pattern: &EprofPattern,
+    ) -> Result<(), EprofTokioClientError> {
+        if matches!(scope, EprofScope::AllProcesses) {
+            let proc_reply = self.0.run_rpc(encode_erlang_processes_call()).await?;
+            let pids = extract_processes_reply(proc_reply)?;
+            let reply = self
+                .0
+                .run_rpc(encode_start_profiling_pids_call(&pids, pattern))
+                .await?;
+            extract_profiling_reply(reply)
+        } else {
+            let reply = self
+                .0
+                .run_rpc(encode_start_profiling_call(scope, pattern))
+                .await?;
+            extract_profiling_reply(reply)
+        }
+    }
+
+    /// Stop call-time tracing via `eprof:stop_profiling/0`.
+    ///
+    /// Returns `Ok(())` for both `profiling_stopped` and
+    /// `profiling_already_stopped`. Both indicate tracing is no longer
+    /// active.
+    ///
+    /// Reference: `eprof.erl` `stop_profiling/0` (line 379).
+    pub async fn stop_profiling(&self) -> Result<(), EprofTokioClientError> {
+        // stop_profiling triggers eprof's collect_bpd which queries
+        // trace_info for every MFA in every loaded module. Use the longer
+        // ANALYZE_RPC_TIMEOUT, not DEFAULT_RPC_TIMEOUT.
+        let reply = self
+            .0
+            .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
+            .await?;
+        extract_stop_profiling_reply(reply)
+    }
+
+    /// Collect call-time data via `eprof:analyze(total, [])`, read the
+    /// resulting file, and parse it into an `EprofAnalysis`.
+    ///
+    /// Must be called after `stop_profiling` and `log`. The analysis is
+    /// written to the per-instance temp file (see `log_path`) by eprof and
+    /// retrieved via `file:read_file/1`. Returns `NothingToAnalyze` when
+    /// eprof reports no data.
+    ///
+    /// The temp file is deleted after a successful parse. Deletion errors
+    /// are ignored (best-effort cleanup).
+    ///
+    /// Reference: `eprof.erl` `analyze/2` (line 145).
+    pub async fn analyze(&self) -> Result<EprofAnalysis, EprofTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc_with_timeout(encode_analyze_call(), ANALYZE_RPC_TIMEOUT)
+            .await?;
+        let analyzed = extract_analyze_reply(reply)?;
+        if !analyzed {
+            return Err(EprofTokioClientError::NothingToAnalyze);
+        }
+        self.read_and_parse_log().await
+    }
+
+    /// Collect per-process call-time data via `eprof:analyze(procs, [])`,
+    /// read the resulting file, and parse it into an `EprofAnalysis`.
+    ///
+    /// Mirrors [`analyze`] but requests procs mode. The returned analysis has
+    /// `mode() == EprofMode::Procs` and one `EprofProcess` entry per traced
+    /// pid (rather than a single aggregate block from total mode).
+    ///
+    /// Must be called after `stop_profiling` and `log`. Returns
+    /// `NothingToAnalyze` when eprof reports no data. The temp file is
+    /// deleted after a successful parse (best-effort cleanup).
+    ///
+    /// [`analyze`]: EprofTokioClient::analyze
+    ///
+    /// Reference: `eprof.erl` `analyze/2` (line 145).
+    pub async fn analyze_procs(&self) -> Result<EprofAnalysis, EprofTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc_with_timeout(encode_analyze_procs_call(), ANALYZE_RPC_TIMEOUT)
+            .await?;
+        let analyzed = extract_analyze_reply(reply)?;
+        if !analyzed {
+            return Err(EprofTokioClientError::NothingToAnalyze);
+        }
+        self.read_and_parse_log().await
+    }
+
+    /// Stop the eprof gen_server via `eprof:stop/0`.
+    ///
+    /// Returns `Ok(())` when the server acknowledged the stop (`stopped` atom).
+    ///
+    /// Reference: `eprof.erl` `stop/0` (line 98).
+    pub async fn stop(&self) -> Result<(), EprofTokioClientError> {
+        let reply = self.0.run_rpc(encode_eprof_stop_call()).await?;
+        extract_stopped_reply(reply)
+    }
+
+    // -------------------------------------------------------------------------
+    // Sample sugar
+    // -------------------------------------------------------------------------
+
+    /// Run a controlled measurement window and return call-time data.
+    ///
+    /// This is the ergonomic entry point for the common profiling pattern:
+    /// 1. `eprof:start/0`                          -- ensure gen_server is running.
+    /// 2. `eprof:log(log_path())`                  -- redirect output to a temp file.
+    /// 3. `eprof:start_profiling(scope, pattern)` -- enable call-time tracing.
+    /// 4. `timer:sleep(duration_ms)`            -- let the remote accumulate data.
+    /// 5. `eprof:stop_profiling/0`              -- disable tracing (always).
+    /// 6. `eprof:analyze(total, [])`            -- write data to the log file.
+    /// 7. `file:read_file(path)`                -- retrieve the text.
+    /// 8. Parse locally via `erly_eprof::parse`.
+    /// 9. `eprof:stop/0`                        -- shut down the gen_server.
+    ///
+    /// `pattern` restricts which MFAs are instrumented. Use
+    /// [`EprofPattern::module`] to scope to a single module and keep
+    /// `stop_profiling` + `analyze` fast on a real OTP node.
+    /// [`EprofPattern::ANY`] matches all MFAs (OTP's default) but causes
+    /// the post-profiling sweep to iterate every loaded module.
+    ///
+    /// The remote BEAM blocks for `duration` during the sleep step; the
+    /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
+    /// duration` so the deadline is not exhausted by the window itself.
+    ///
+    /// `duration` must be non-zero; `Duration::ZERO` is rejected with
+    /// [`EprofTokioClientError::InvalidWindow`] without sending any RPC.
+    ///
+    /// `stop_profiling` is attempted if `start_profiling` succeeded.
+    /// `eprof:stop/0` is attempted after any post-step-1 failure so the
+    /// gen_server does not leak. The first failure is returned; cleanup
+    /// errors are dropped.
+    pub async fn sample(
+        &self,
+        scope: &EprofScope,
+        pattern: &EprofPattern,
+        duration: Duration,
+    ) -> Result<EprofAnalysis, EprofTokioClientError> {
+        if duration.is_zero() {
+            return Err(EprofTokioClientError::InvalidWindow(
+                "sample requires a non-zero window",
+            ));
+        }
+
+        // Step 1: ensure gen_server is running.
+        let start_reply = self.0.run_rpc(encode_eprof_start_call()).await?;
+        extract_start_reply(start_reply)?;
+
+        // From here on the gen_server is running; any error must attempt
+        // eprof:stop so the gen_server does not leak.
+        let analysis_result = self
+            .sample_after_eprof_start(scope, pattern, duration)
+            .await;
+
+        // Step 9: stop gen_server -- always attempted.
+        let _ = self.0.run_rpc(encode_eprof_stop_call()).await;
+        // Ignore stop errors; the analysis result is more informative.
+
+        analysis_result
+    }
+
+    /// Steps 2-8 of `sample`, executed after the eprof gen_server is running.
+    ///
+    /// Extracted so `sample` can call `eprof:stop` unconditionally after
+    /// this helper returns.
+    // erly-no-badrpc-check: the first match is on Result<Term,_>; is_badrpc is
+    // called inside the Ok arm before any term-level match -- ordering correct.
+    async fn sample_after_eprof_start(
+        &self,
+        scope: &EprofScope,
+        pattern: &EprofPattern,
+        duration: Duration,
+    ) -> Result<EprofAnalysis, EprofTokioClientError> {
+        // Step 2: redirect output to per-instance temp file.
+        let path = self.log_path();
+        let log_reply = self.0.run_rpc(encode_log_call(path.as_bytes())).await?;
+        extract_log_reply(log_reply)?;
+
+        // Step 3: start profiling (expands AllProcesses if needed).
+        self.start_profiling_inner(scope, pattern).await?;
+
+        // Step 4: sleep remotely for the measurement window.
+        let duration_ms = duration_to_ms(duration);
+        let sleep_result = self
+            .0
+            .run_rpc_with_timeout(
+                encode_sleep_call(duration_ms),
+                sample_sleep_timeout(duration),
+            )
+            .await;
+
+        // Step 5: stop profiling -- always attempted so tracing is removed.
+        let _ = self
+            .0
+            .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
+            .await;
+        // Ignore stop_profiling errors; the sleep failure is more informative.
+
+        // Propagate sleep error after stop_profiling attempt.
+        let sleep_ok = match sleep_result {
+            Ok(sleep_reply) => {
+                if let Some(reason) = is_badrpc(&sleep_reply) {
+                    Err(EprofTokioClientError::BadRpc {
+                        call: "timer:sleep/1",
+                        reason: Box::new(reason.clone()),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            Err(e) => Err(e),
+        };
+
+        // Steps 6+7+8: analyze, read file, parse -- only if sleep succeeded.
+        match sleep_ok {
+            Ok(()) => self.analyze_and_collect().await,
+            Err(e) => Err(e),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal helpers
+    // -------------------------------------------------------------------------
+
+    /// Issue `eprof:analyze(total, [])` and collect the result.
+    async fn analyze_and_collect(&self) -> Result<EprofAnalysis, EprofTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc_with_timeout(encode_analyze_call(), ANALYZE_RPC_TIMEOUT)
+            .await?;
+        let analyzed = extract_analyze_reply(reply)?;
+        if !analyzed {
+            return Err(EprofTokioClientError::NothingToAnalyze);
+        }
+        self.read_and_parse_log().await
+    }
+
+    /// Retrieve the per-instance temp log file and parse it.
+    async fn read_and_parse_log(&self) -> Result<EprofAnalysis, EprofTokioClientError> {
+        let path = self.log_path();
+        let read_result = self.0.run_rpc(encode_read_file_call(&path)).await;
+
+        // Best-effort cleanup: delete the temp file regardless of read outcome.
+        let _ = self
+            .0
+            .run_rpc(encode_delete_file_call(path.as_bytes()))
+            .await;
+
+        let bytes = erly_file::parse_read_file_reply(read_result?, None)
+            .map_err(EprofTokioClientError::FileRead)?;
+        let text = String::from_utf8(bytes).map_err(|_| EprofTokioClientError::FileReadUtf8)?;
+
+        parse(&text).map_err(|source| EprofTokioClientError::Decode {
+            call: "eprof:analyze/2",
+            source,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connect-time gleader bootstrap (async)
+// ---------------------------------------------------------------------------
+
+/// Run `erlang:whereis(user)` synchronously against a raw async adapter
+/// before handing it to `AsyncClient`, then install the returned pid as
+/// the `Rpc`'s default group leader.
+///
+/// Called once during `EprofTokioClient::connect`. The adapter is consumed
+/// by `AsyncClient::spawn` after this returns; no concurrent access.
+///
+/// Mirroring `erly-eprof-blocking::bootstrap_default_gleader` but driving
+/// the adapter asynchronously via its `send` + `poll` methods rather than
+/// through `BlockingClient`.
+///
+/// Bounded by `timeout`: the `AsyncClient` driver task does not exist yet.
+/// On elapse an [`EprofTokioClientError::RpcTimeout`] is returned.
+pub async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    timeout: Duration,
+) -> Result<(), EprofTokioClientError> {
+    const WHEREIS_LABEL: &str = "erlang:whereis(user) (gleader bootstrap)";
+
+    let user_atom = Atom::from_utf8(b"user").expect("statically-known atom");
+    let erlang_atom = Atom::from_utf8(b"erlang").expect("statically-known atom");
+    let whereis_atom = Atom::from_utf8(b"whereis").expect("statically-known atom");
+    let args = Term::List {
+        elements: vec![Term::Atom(user_atom)],
+        tail: Box::new(Term::Nil),
+    };
+
+    let (pending_id, msg) = rpc.call(erlang_atom, whereis_atom, args);
+    adapter
+        .send(msg)
+        .await
+        .map_err(|e| EprofTokioClientError::Adapter(Box::new(e)))?;
+
+    let reply = match tokio::time::timeout(
+        timeout,
+        drive_one_rpc(adapter, rpc, pending_id, WHEREIS_LABEL),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_elapsed) => {
+            return Err(EprofTokioClientError::RpcTimeout {
+                call: WHEREIS_LABEL,
+            });
+        }
+    };
+
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofTokioClientError::BadRpc {
+            call: WHEREIS_LABEL,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::Pid(p) => rpc.set_default_gleader(Some(p)),
+        // Atom `undefined` is the legitimate "user is not registered" reply on
+        // stripped-down BEAMs. Leave the default unset; the self_pid fallback
+        // applies and the consumer accepts the documented hang risk.
+        Term::Atom(a) if a.as_str() == "undefined" => {}
+        other => {
+            return Err(EprofTokioClientError::UnexpectedReply {
+                call: WHEREIS_LABEL,
+                term: Box::new(other),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Drive a single in-flight RPC to completion by polling the adapter
+/// until the pending id resolves.
+///
+/// Used only by `bootstrap_gleader_on_rpc` which runs before the
+/// `AsyncClient` driver task is spawned -- so there is no concurrent
+/// access to the adapter or the `Rpc` state machine.
+async fn drive_one_rpc<A: AsyncAdapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    pending_id: PendingId,
+    label: &'static str,
+) -> Result<Term, EprofTokioClientError> {
+    loop {
+        let events = adapter
+            .poll()
+            .await
+            .map_err(|e| EprofTokioClientError::Adapter(Box::new(e)))?;
+        for event in &events {
+            rpc.on_event(event);
+            if let DistEvent::Closed { .. } = event {
+                return Err(EprofTokioClientError::NodeDown { call: label });
+            }
+        }
+        match rpc.poll(pending_id) {
+            Status::Ready(term) => return Ok(term),
+            Status::Unknown => return Err(EprofTokioClientError::NodeDown { call: label }),
+            Status::Pending => continue,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reply decoding helpers
+// ---------------------------------------------------------------------------
+
+/// Decode an `eprof:start/0` reply.
+fn extract_start_reply(reply: Term) -> Result<(), EprofTokioClientError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofTokioClientError::BadRpc {
+            call: "eprof:start/0",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &reply {
+        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
+            Term::Atom(a) if a.as_str() == "ok" => return Ok(()),
+            Term::Atom(a) if a.as_str() == "error" => {
+                if let Term::Tuple(inner) = &fields[1]
+                    && let Some(Term::Atom(reason)) = inner.first()
+                    && reason.as_str() == "already_started"
+                {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    Err(EprofTokioClientError::UnexpectedReply {
+        call: "eprof:start/0",
+        term: Box::new(reply),
+    })
+}
+
+/// Decode an `eprof:stop/0` reply.
+fn extract_stopped_reply(reply: Term) -> Result<(), EprofTokioClientError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofTokioClientError::BadRpc {
+            call: "eprof:stop/0",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &reply {
+        Term::Atom(a) if a.as_str() == "stopped" => Ok(()),
+        _ => Err(EprofTokioClientError::UnexpectedReply {
+            call: "eprof:stop/0",
+            term: Box::new(reply),
+        }),
+    }
+}
+
+/// Decode an `eprof:log/1` reply.
+fn extract_log_reply(reply: Term) -> Result<(), EprofTokioClientError> {
+    use erly_file::{FileError, PosixError};
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofTokioClientError::BadRpc {
+            call: "eprof:log/1",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::Atom(ref a) if a.as_str() == "ok" => Ok(()),
+        Term::Tuple(ref elems)
+            if elems.len() == 2
+                && matches!(&elems[0], Term::Atom(a) if a.as_str() == "error")
+                && matches!(&elems[1], Term::Atom(_)) =>
+        {
+            let posix_str = match &elems[1] {
+                Term::Atom(a) => a.as_str().to_owned(),
+                _ => unreachable!(),
+            };
+            Err(EprofTokioClientError::FileRead(FileError::Posix {
+                call: "eprof:log/1",
+                reason: PosixError::from_atom_str(&posix_str),
+            }))
+        }
+        _ => Err(EprofTokioClientError::UnexpectedReply {
+            call: "eprof:log/1",
+            term: Box::new(reply),
+        }),
+    }
+}
+
+/// Decode an `erlang:processes/0` reply into a `Vec<Pid>`.
+fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofTokioClientError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofTokioClientError::BadRpc {
+            call: "erlang:processes/0",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::Nil => Ok(vec![]),
+        Term::List { elements, tail } => {
+            if !matches!(*tail, Term::Nil) {
+                return Err(EprofTokioClientError::UnexpectedReply {
+                    call: "erlang:processes/0",
+                    term: Box::new(Term::List { elements, tail }),
+                });
+            }
+            let mut pids = Vec::with_capacity(elements.len());
+            for el in elements {
+                match el {
+                    Term::Pid(p) => pids.push(p),
+                    other => {
+                        return Err(EprofTokioClientError::UnexpectedReply {
+                            call: "erlang:processes/0",
+                            term: Box::new(other),
+                        });
+                    }
+                }
+            }
+            Ok(pids)
+        }
+        other => Err(EprofTokioClientError::UnexpectedReply {
+            call: "erlang:processes/0",
+            term: Box::new(other),
+        }),
+    }
+}
+
+/// Decode an `eprof:start_profiling/2` reply.
+fn extract_profiling_reply(reply: Term) -> Result<(), EprofTokioClientError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofTokioClientError::BadRpc {
+            call: "eprof:start_profiling/2",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::Atom(ref a) if a.as_str() == "profiling" => Ok(()),
+        Term::Tuple(ref elems)
+            if elems.len() == 2
+                && matches!(&elems[0], Term::Atom(a) if a.as_str() == "error")
+                && matches!(&elems[1], Term::Atom(a) if a.as_str() == "already_profiling") =>
+        {
+            Err(EprofTokioClientError::AlreadyProfiling)
+        }
+        Term::Tuple(ref elems)
+            if elems.len() == 2
+                && matches!(&elems[0], Term::Atom(a) if a.as_str() == "error")
+                && matches!(&elems[1], Term::Tuple(inner)
+                    if inner.len() == 2
+                        && matches!(&inner[0], Term::Atom(a) if a.as_str() == "set_process_trace_failed")
+                        && matches!(&inner[1], Term::Pid(_))) =>
+        {
+            let failed_pid = match &elems[1] {
+                Term::Tuple(inner) => match &inner[1] {
+                    Term::Pid(p) => p.clone(),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            };
+            Err(EprofTokioClientError::SetProcessTraceFailed { failed_pid })
+        }
+        _ => Err(EprofTokioClientError::UnexpectedReply {
+            call: "eprof:start_profiling/2",
+            term: Box::new(reply),
+        }),
+    }
+}
+
+/// Decode an `eprof:stop_profiling/0` reply.
+fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofTokioClientError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofTokioClientError::BadRpc {
+            call: "eprof:stop_profiling/0",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &reply {
+        Term::Atom(a)
+            if a.as_str() == "profiling_stopped" || a.as_str() == "profiling_already_stopped" =>
+        {
+            Ok(())
+        }
+        _ => Err(EprofTokioClientError::UnexpectedReply {
+            call: "eprof:stop_profiling/0",
+            term: Box::new(reply),
+        }),
+    }
+}
+
+/// Decode an `eprof:analyze/2` reply.
+///
+/// Returns `true` when the reply was `ok` (data written to file),
+/// `false` when `nothing_to_analyze`.
+fn extract_analyze_reply(reply: Term) -> Result<bool, EprofTokioClientError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofTokioClientError::BadRpc {
+            call: "eprof:analyze/2",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &reply {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(true),
+        Term::Atom(a) if a.as_str() == "nothing_to_analyze" => Ok(false),
+        _ => Err(EprofTokioClientError::UnexpectedReply {
+            call: "eprof:analyze/2",
+            term: Box::new(reply),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use erly_erldist::PeerInfo;
+    use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+    use erly_symbols::NodeName;
+
+    use super::*;
+
+    /// Two instances with different peer names produce distinct log paths.
+    #[tokio::test]
+    async fn log_path_differs_across_peer_names() {
+        let make_live = |peer_name: &str| {
+            let peer_info = PeerInfo {
+                name: NodeName::parse(peer_name).expect("valid node name"),
+                creation: 1,
+            };
+            let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+            EprofTokioClient::with_adapter(adapter, mock_rpc(), peer_info)
+        };
+
+        let live_a = make_live("eproflivetest@localhost");
+        let live_b = make_live("eproflivetest2@localhost");
+
+        let path_a = live_a.log_path();
+        let path_b = live_b.log_path();
+
+        assert_ne!(path_a, path_b, "log paths must differ for different peers");
+        assert!(
+            path_a.contains("eproflivetest@localhost"),
+            "path should contain peer name: {path_a}"
+        );
+        assert!(
+            path_b.contains("eproflivetest2@localhost"),
+            "path should contain peer name: {path_b}"
+        );
+    }
+
+    /// `sanitize_for_path` maps the common node-name characters faithfully.
+    #[test]
+    fn sanitize_for_path_handles_node_name_characters() {
+        assert_eq!(
+            sanitize_for_path("mynode@myhost.example.com"),
+            "mynode@myhost.example.com"
+        );
+        assert_eq!(sanitize_for_path("a/b"), "a_b");
+        assert_eq!(sanitize_for_path("a:b"), "a_b");
+        assert_eq!(sanitize_for_path("a b\tc"), "a_b_c");
+    }
+
+    /// The log path for the canonical mock peer is stable and human-readable.
+    #[tokio::test]
+    async fn log_path_for_mock_peer_is_stable() {
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+        let live = EprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        // mock_peer_info() is "target@127.0.0.1".
+        assert_eq!(
+            live.log_path(),
+            "/tmp/erly_eprof_tokio_target@127.0.0.1.log"
+        );
+    }
+}
