@@ -193,6 +193,20 @@ enum Mode {
         per_send_polls: u32,
         pending_polls: u32,
     },
+    /// One-shot inbound `'$gen_call'` delivery. The first `poll` emits
+    /// a single `DistEvent::Message(Box<DistMessage::RegSend { .. }>)`
+    /// carrying a `{'$gen_call', {From, [alias | Tag]}, Payload}` envelope
+    /// addressed to `target`; subsequent polls return `[]`. `send`
+    /// silently records into `sent` -- this is how the consumer's reply
+    /// (sent via `Node::reply_gen_call`) is captured.
+    ///
+    /// The fabricated `From` pid and alias `Tag` ref are returned to the
+    /// caller at construction time (see [`MockAdapter::with_inbound_call`]).
+    ///
+    /// Boxed to keep the enum footprint in line with the other variants
+    /// (`DistMessage` is large; without boxing it would dominate the enum
+    /// size and trigger `clippy::large_enum_variant`).
+    InboundCall { pending: Option<Box<DistMessage>> },
 }
 
 impl MockAdapter {
@@ -313,6 +327,95 @@ impl MockAdapter {
             mode: Mode::Ticking,
         };
         (adapter, sent)
+    }
+
+    /// Build a `MockAdapter` that delivers one inbound `'$gen_call'`
+    /// envelope addressed to `target` on the first `poll`, then returns
+    /// `[]` on all subsequent polls.
+    ///
+    /// **Consumer test pattern.** The consumer calls `Node::poll`, which
+    /// returns a `NodeEvent::GenCall { envelope, .. }` (or routes through a
+    /// mailbox subscription); the test then calls `Node::reply_gen_call` with
+    /// the envelope and the expected reply term. That call dispatches either a
+    /// `DistMessage::AliasSend` (OTP 24+ alias path) or a `DistMessage::Send`
+    /// (legacy mref path) back through the adapter's `send`, which records it
+    /// in the shared `sent` handle. The test then asserts against `sent`.
+    ///
+    /// **4-tuple return.** Returns `(adapter, sent, fabricated_from,
+    /// fabricated_tag)`:
+    ///
+    /// - `sent` -- shared `Vec<DistMessage>` recording every `send` call.
+    /// - `fabricated_from` -- the synthetic peer pid embedded as `From` in
+    ///   the envelope's `{From, Tag}` pair. `reply_gen_call` routes via this
+    ///   pid's node name to find the dist connection, so the caller does not
+    ///   normally need to inspect it beyond asserting the reply target.
+    /// - `fabricated_tag` -- the alias `[alias | Ref]` cons cell embedded as
+    ///   `Tag`. For the OTP 24+ alias path the consumer's
+    ///   `Node::reply_gen_call` sends back a `DistMessage::AliasSend` whose
+    ///   `alias` field matches the `Ref` inside this list; the test can assert
+    ///   the captured reply by destructuring `sent`.
+    ///
+    /// **Wire shape.** `poll` emits
+    /// `DistEvent::Message(Box<DistMessage::RegSend { from, to_name: target,
+    /// message: {'$gen_call', {From, [alias | Tag]}, payload}, trace_token:
+    /// None }>)`. The `from` (dist-layer pid) and the envelope `From` are the
+    /// same fabricated pid. Uses op 6 (`DOP_REG_SEND`), not op 16
+    /// (`DOP_REG_SEND_TT`); `trace_token` is always `None`. The alias path
+    /// (`[alias | Ref]`) is the modern OTP 24+ shape per `gen.erl:254` --
+    /// `Node::reply_gen_call` handles both paths, but the mock picks the
+    /// modern path so tests exercise the primary code route.
+    ///
+    /// **Fabricated identity.** The synthetic peer pid uses node
+    /// `mockpeer@nohost` with creation 1; the alias ref uses the same node
+    /// name with creation 1 and ids `[1, 2, 3]`. Both are deterministic so
+    /// tests can pin them in assertions.
+    ///
+    /// **`send` behaviour.** Silently records every inbound `DistMessage`
+    /// into `sent`. No alias is captured and no reply is synthesised; the test
+    /// asserts the recorded messages directly.
+    ///
+    /// **One-shot.** The first `poll` emits the `RegSend` event; all
+    /// subsequent polls return `[]`.
+    pub fn with_inbound_call(
+        target: Atom,
+        payload: Term,
+    ) -> (Self, Rc<RefCell<Vec<DistMessage>>>, Pid, Term) {
+        let mock_node = atom("mockpeer@nohost");
+
+        // Fabricate a stable peer pid: mockpeer@nohost, id=100, serial=0, creation=1.
+        let from_pid = Pid::new(mock_node.clone(), 100, 0, 1);
+
+        // Fabricate a stable alias ref: mockpeer@nohost, creation=1, ids=[1,2,3].
+        let tag_ref = Ref::new(mock_node, 1, &[1, 2, 3]).expect("valid ref ids");
+
+        // OTP 24+ alias tag: [alias | Ref] (improper list).
+        let tag_term = Term::List {
+            elements: vec![Term::Atom(atom("alias"))],
+            tail: Box::new(Term::Reference(tag_ref.clone())),
+        };
+
+        // '$gen_call' envelope: {'$gen_call', {From, Tag}, Payload}.
+        let envelope = Term::Tuple(vec![
+            Term::Atom(atom("$gen_call")),
+            Term::Tuple(vec![Term::Pid(from_pid.clone()), tag_term.clone()]),
+            payload,
+        ]);
+
+        let message = DistMessage::RegSend {
+            from: from_pid.clone(),
+            to_name: target,
+            message: envelope,
+            trace_token: None,
+        };
+
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            mode: Mode::InboundCall {
+                pending: Some(Box::new(message)),
+            },
+        };
+        (adapter, sent, from_pid, tag_term)
     }
 
     /// Build a `MockAdapter` that replies normally for the first
@@ -549,6 +652,11 @@ impl Adapter for MockAdapter {
                 self.sent.borrow_mut().push(msg);
                 Ok(())
             }
+            Mode::InboundCall { .. } => {
+                // Capture the consumer's reply without synthesising anything back.
+                self.sent.borrow_mut().push(msg);
+                Ok(())
+            }
         }
     }
 
@@ -652,6 +760,12 @@ impl Adapter for MockAdapter {
             Mode::SlowDrain { pending_polls, .. } => {
                 *pending_polls = pending_polls.saturating_sub(1);
                 Ok(vec![])
+            }
+            Mode::InboundCall { pending } => {
+                let Some(msg) = pending.take() else {
+                    return Ok(vec![]);
+                };
+                Ok(vec![DistEvent::Message(msg)])
             }
             Mode::Replies {
                 pending_alias,
@@ -1164,6 +1278,162 @@ mod tests {
             matches!(events[0], DistEvent::Message(ref m) if matches!(m.as_ref(), DistMessage::Exit { .. })),
             "expected DistMessage::Exit, got {events:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // WithInboundCall mode
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn with_inbound_call_emits_gen_call_envelope_on_first_poll() {
+        use erly_erldist::DistMessage;
+
+        let target = atom("my_server");
+        let payload = Term::Atom(atom("do_something"));
+
+        let (mut adapter, _sent, fabricated_from, fabricated_tag) =
+            MockAdapter::with_inbound_call(target.clone(), payload.clone());
+
+        let events = adapter.poll(NO_WAIT).expect("poll ok");
+        assert_eq!(events.len(), 1, "expected one event on first poll");
+
+        match &events[0] {
+            DistEvent::Message(msg) => match msg.as_ref() {
+                DistMessage::RegSend {
+                    from,
+                    to_name,
+                    message,
+                    trace_token,
+                } => {
+                    assert_eq!(from, &fabricated_from, "dist-layer from pid mismatch");
+                    assert_eq!(to_name, &target, "to_name mismatch");
+                    assert!(trace_token.is_none(), "trace_token should be None (op 6)");
+
+                    // Verify envelope shape: {'$gen_call', {From, Tag}, Payload}.
+                    match message {
+                        Term::Tuple(elems) if elems.len() == 3 => {
+                            assert_eq!(
+                                elems[0],
+                                Term::Atom(atom("$gen_call")),
+                                "first element must be '$gen_call'"
+                            );
+                            match &elems[1] {
+                                Term::Tuple(from_tag) if from_tag.len() == 2 => {
+                                    assert_eq!(
+                                        from_tag[0],
+                                        Term::Pid(fabricated_from.clone()),
+                                        "envelope From pid mismatch"
+                                    );
+                                    assert_eq!(
+                                        from_tag[1], fabricated_tag,
+                                        "envelope Tag mismatch"
+                                    );
+                                }
+                                other => panic!("expected {{From, Tag}} 2-tuple, got {other:?}"),
+                            }
+                            assert_eq!(elems[2], payload, "payload mismatch");
+                        }
+                        other => panic!("expected 3-tuple message, got {other:?}"),
+                    }
+                }
+                other => panic!("expected DistMessage::RegSend, got {other:?}"),
+            },
+            other => panic!("expected DistEvent::Message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_inbound_call_subsequent_polls_empty() {
+        let (mut adapter, _sent, _, _) =
+            MockAdapter::with_inbound_call(atom("server"), Term::Atom(atom("req")));
+
+        // First poll: consumes the pending message.
+        let events1 = adapter.poll(NO_WAIT).expect("first poll ok");
+        assert_eq!(events1.len(), 1, "expected one event on first poll");
+
+        // Second and third polls: empty.
+        let events2 = adapter.poll(NO_WAIT).expect("second poll ok");
+        assert!(
+            events2.is_empty(),
+            "expected empty on second poll, got {events2:?}"
+        );
+        let events3 = adapter.poll(NO_WAIT).expect("third poll ok");
+        assert!(
+            events3.is_empty(),
+            "expected empty on third poll, got {events3:?}"
+        );
+    }
+
+    #[test]
+    fn with_inbound_call_send_captures_reply() {
+        use erly_erldist::DistMessage;
+        use erly_symbols::Ref;
+
+        let (mut adapter, sent, fabricated_from, _fabricated_tag) =
+            MockAdapter::with_inbound_call(atom("server"), Term::Atom(atom("get_state")));
+
+        // Simulate what Node::reply_gen_call sends: an AliasSend carrying
+        // the reply. (Real code sends this; we hand-roll it here to verify
+        // the send path captures it without a full Node setup.)
+        let reply_ref = Ref::new(atom("mockpeer@nohost"), 1, &[1, 2, 3]).unwrap();
+        let alias_term = Term::List {
+            elements: vec![Term::Atom(atom("alias"))],
+            tail: Box::new(Term::Reference(reply_ref.clone())),
+        };
+        let reply_payload = Term::Atom(atom("idle"));
+        let reply_message = Term::Tuple(vec![alias_term, reply_payload]);
+        let reply_msg = DistMessage::AliasSend {
+            from: fabricated_from,
+            alias: reply_ref,
+            message: reply_message,
+            trace_token: None,
+        };
+
+        adapter.send(reply_msg).expect("send ok");
+
+        let recorded = sent.borrow();
+        assert_eq!(recorded.len(), 1, "expected one recorded reply");
+        assert!(
+            matches!(recorded[0], DistMessage::AliasSend { .. }),
+            "expected AliasSend in sent, got {:?}",
+            recorded[0]
+        );
+    }
+
+    #[test]
+    fn with_inbound_call_envelope_is_three_tuple_with_gen_call_atom() {
+        // Structural assertion: the envelope is a proper 3-tuple with
+        // '$gen_call' atom at position 0, without exercising reply routing.
+        use erly_erldist::DistMessage;
+
+        let (mut adapter, _sent, _, _) =
+            MockAdapter::with_inbound_call(atom("target"), Term::Integer(42));
+
+        let events = adapter.poll(NO_WAIT).expect("poll ok");
+        let event = events.into_iter().next().expect("expected an event");
+        match event {
+            DistEvent::Message(msg) => match *msg {
+                DistMessage::RegSend { message, .. } => {
+                    let Term::Tuple(elems) = message else {
+                        panic!("message is not a tuple");
+                    };
+                    assert_eq!(elems.len(), 3, "expected 3-tuple envelope");
+                    assert_eq!(
+                        elems[0],
+                        Term::Atom(atom("$gen_call")),
+                        "element 0 must be '$gen_call'"
+                    );
+                    // element 1 is {From, Tag}, element 2 is the payload.
+                    assert!(
+                        matches!(&elems[1], Term::Tuple(ft) if ft.len() == 2),
+                        "element 1 must be a 2-tuple {{From, Tag}}"
+                    );
+                    assert_eq!(elems[2], Term::Integer(42), "element 2 is the payload");
+                }
+                other => panic!("expected RegSend, got {other:?}"),
+            },
+            other => panic!("expected DistEvent::Message, got {other:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------

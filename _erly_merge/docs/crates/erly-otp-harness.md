@@ -560,13 +560,25 @@ for what the harness owes those consumers.
    `to` slot. `trace_token` always `None` (op 3, not op 13
    `DOP_EXIT_TT`). Matches the partial-strikethrough convention
    used for shipped item 6 (`compile_and_load`).
-2. **Inbound `$gen_call` delivery.** A mode that delivers a
+2. **Inbound `$gen_call` delivery.** ~~A mode that delivers a
    `RegSend` to a named pid carrying a `$gen_call`
    envelope, and records the consumer's reply (via
    `Node::reply_gen_call` once that surface exists) for
    shape assertion. Shape: `MockAdapter::with_inbound_call
    (target, payload)`; the recording buffer captures the
-   outbound reply and the test asserts against it.
+   outbound reply and the test asserts against it.~~ Shipped:
+   `MockAdapter::with_inbound_call(target: Atom, payload: Term)`
+   returns a 4-tuple `(adapter, sent, fabricated_from, fabricated_tag)`
+   so the test can pin the fabricated identity without accessor
+   methods. The first `poll` emits one
+   `DistEvent::Message(Box<DistMessage::RegSend { .. }>)` carrying
+   `{'$gen_call', {From, [alias | Tag]}, payload}` (OTP 24+ alias
+   path, op 6 `DOP_REG_SEND`); subsequent polls return `[]`.
+   `send` silently records into `sent`, capturing the consumer's
+   `Node::reply_gen_call` dispatch (an `AliasSend` or `Send`)
+   for test assertion. Fabricated identity is deterministic:
+   `mockpeer@nohost` pid (id=100, creation=1), alias ref
+   (node=`mockpeer@nohost`, creation=1, ids=`[1,2,3]`).
 3. **Multi-pid mailbox dispatch.** ~~Pending: a mode that
    delivers messages addressed to N distinct local pids in
    one `poll`.~~ Shipped:
