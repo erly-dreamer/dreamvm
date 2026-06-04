@@ -201,6 +201,10 @@ initial handshake.
 
 ## Test strategy
 
+No separate oracle file. Per ADR 0016 (adapter-crate oracle carve-out),
+the wire-format oracle lives in `erly-file` and `erly-etf`. This crate's
+added value is the drive loop and typed client surface.
+
 **Lifecycle unit tests** (`tests/lifecycle.rs`, 9 tests): mock-adapter
 tests for the drive loop: sequential-call ordering, drop-no-envelope,
 codec-error-then-recovery, send-failure (`Adapter` variant), NodeDown,

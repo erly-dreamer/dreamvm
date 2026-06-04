@@ -158,6 +158,10 @@ per-call. Benchmarks deferred-with-trigger per ADR 0015.
 
 ## Test strategy
 
+No separate oracle file. Per ADR 0016 (adapter-crate oracle carve-out),
+the wire-format oracle lives in `erly-code` and `erly-etf`. This crate's
+added value is the drive loop and typed client surface.
+
 **`tests/lifecycle.rs` (7 tests)** (MockAdapter). Reentrant-in-sequence
 invariant for sequential calls, drop-does-not-send, codec-error recovery,
 adapter failure, peer accessor, NodeDown routing.
