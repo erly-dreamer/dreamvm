@@ -792,7 +792,11 @@ fn push_exit_signal(
             .registered_name(&key)
             .map(|atom| atom.as_str().to_string());
         if to_label.as_deref() == Some(target_name.as_str()) {
-            let via = if link_exit { "dist-link-prop" } else { "dist-exit/2" };
+            let via = if link_exit {
+                "dist-link-prop"
+            } else {
+                "dist-exit/2"
+            };
             eprintln!(
                 "dreamvm-exit-to from={from:?} to={key:?}:{target_name} reason={reason:?} link_exit={link_exit} via={via}",
             );
@@ -1126,17 +1130,23 @@ mod tests {
     // SEND wakeup propagation (must-fix 1 regression)
     // -----------------------------------------------------------------------
 
-    /// Inbound SEND to a live pid must push the pid into
+    /// Inbound SEND to a *Waiting* pid must push the pid into
     /// `pending_wakeups` so the scheduler can wake a parked process.
     ///
     /// Regression test for C2 fix-pass: SEND delivery previously deposited
     /// the message without recording a wakeup, leaving Waiting processes
-    /// stranded.
+    /// stranded. Post-#46: `deliver_external` only generates a wakeup
+    /// when the receiver is parked (`Waiting`) -- a `Runnable` receiver
+    /// is already scheduled and a redundant wake would just feed the
+    /// dedup guard. Test parks the receiver first to exercise the live
+    /// case.
     #[test]
-    fn send_to_live_pid_populates_wakeup_vec() {
+    fn send_to_waiting_pid_populates_wakeup_vec() {
+        use dreamvm_process::ProcessStatus;
         let at = atom_table();
         let mut table = process_table(&at);
         let pid = spawn_pid(&mut table);
+        table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
 
         let msg = Box::new(DistMessage::Send {
             to: pid.clone(),
@@ -1148,7 +1158,7 @@ mod tests {
 
         assert!(
             !table.pending_wakeups.is_empty(),
-            "wakeup must be recorded after SEND delivery"
+            "wakeup must be recorded after SEND to a Waiting receiver"
         );
         assert_eq!(
             table.pending_wakeups[0], pid,
@@ -1156,12 +1166,39 @@ mod tests {
         );
     }
 
-    /// Inbound SEND_SENDER to a live pid must also populate `pending_wakeups`.
+    /// Inbound SEND to a *Runnable* pid must NOT generate a redundant
+    /// wakeup: the receiver is already on the run queue. Post-#46 fix
+    /// dedup at `deliver_external` saves the scheduler one drain entry
+    /// per cross-node message to an already-scheduled process.
     #[test]
-    fn send_sender_to_live_pid_populates_wakeup_vec() {
+    fn send_to_runnable_pid_skips_redundant_wakeup() {
         let at = atom_table();
         let mut table = process_table(&at);
         let pid = spawn_pid(&mut table);
+        // Default spawn leaves the process Runnable.
+
+        let msg = Box::new(DistMessage::Send {
+            to: pid.clone(),
+            message: EtfTerm::Integer(42),
+            trace_token: None,
+        });
+
+        route_message(msg, &mut table, &at);
+
+        assert!(
+            table.pending_wakeups.is_empty(),
+            "no wakeup obligation for a Runnable receiver (already scheduled)"
+        );
+    }
+
+    /// Inbound SEND_SENDER to a *Waiting* pid must populate `pending_wakeups`.
+    #[test]
+    fn send_sender_to_waiting_pid_populates_wakeup_vec() {
+        use dreamvm_process::ProcessStatus;
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let pid = spawn_pid(&mut table);
+        table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
         let from = make_erl_pid("sender@host");
 
         let msg = Box::new(DistMessage::SendSender {
@@ -1175,7 +1212,7 @@ mod tests {
 
         assert!(
             !table.pending_wakeups.is_empty(),
-            "wakeup must be recorded after SEND_SENDER delivery"
+            "wakeup must be recorded after SEND_SENDER to a Waiting receiver"
         );
         assert_eq!(
             table.pending_wakeups[0], pid,
@@ -1234,14 +1271,19 @@ mod tests {
     }
 
     /// REG_SEND to a registered name resolves via the name table and
-    /// delivers to the resolved pid's mailbox, recording a wakeup.
+    /// delivers to the resolved pid's mailbox, recording a wakeup when
+    /// the resolved process is parked (Waiting).
     #[test]
     fn reg_send_to_registered_name_delivers() {
+        use dreamvm_process::ProcessStatus;
         let at = atom_table();
         let mut table = process_table(&at);
         let pid = spawn_pid(&mut table);
         let name_idx = at.intern("worker").unwrap();
         table.register_name(name_idx, pid.clone()).unwrap();
+        // Park the receiver so the wakeup obligation is exercised; a
+        // Runnable receiver would not generate one post-#46.
+        table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
         let from = make_erl_pid("sender@host");
 
         let msg = Box::new(DistMessage::RegSend {
@@ -1258,7 +1300,7 @@ mod tests {
         assert_eq!(proc.mailbox.len(), 1, "message must reach the named pid");
         assert!(
             !table.pending_wakeups.is_empty(),
-            "REG_SEND delivery must record a wakeup"
+            "REG_SEND delivery must record a wakeup for a Waiting receiver"
         );
     }
 

@@ -17,7 +17,7 @@
 //! the pool focused on scheduling mechanics (queue management, task storage)
 //! without coupling it to the lifecycle registry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dreamvm_interp::SchedulingPolicy;
 use erly_symbols::Pid as ErlPid;
@@ -35,6 +35,19 @@ pub struct Pool<P: SchedulingPolicy> {
     /// order. PIDs of processes that are waiting (blocked on receive) are
     /// NOT in this queue.
     run_queue: PriorityQueue,
+    /// Membership set mirroring `run_queue`. Set on every enqueue,
+    /// cleared on every dequeue / remove_task. `wake` and signal-driven
+    /// re-enqueues consult this to skip pushing a PID that is already on
+    /// the run queue, preventing double-enqueue under two-signal races.
+    ///
+    /// `PriorityQueue::enqueue` is `push_back` with no dedup, and two
+    /// signals landing on the same Waiting process in quick succession
+    /// (where each flips Waiting -> Runnable before the scheduler drains
+    /// the wakeups list) would otherwise push the PID twice -- the
+    /// second drain would see a Runnable process and dequeue something
+    /// that is already in slot, breaking the run-queue/task-map
+    /// invariant. With this set, the second wake is a no-op.
+    in_queue: HashSet<ErlPid>,
     /// All tasks this pool owns, keyed by canonical PID. Includes both
     /// runnable and waiting tasks. The `run_queue` holds a subset of these
     /// keys (the runnable ones).
@@ -46,6 +59,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     pub fn new() -> Self {
         Self {
             run_queue: PriorityQueue::new(),
+            in_queue: HashSet::new(),
             tasks: HashMap::new(),
         }
     }
@@ -55,9 +69,14 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Inserts `task` into the task map and `pid` into the run queue.
     /// The task's `process.status` should be `Runnable` at this point;
     /// `Pool` does not enforce this -- it is the caller's responsibility.
+    /// A PID already on the queue is a no-op on the queue side (the task
+    /// map still gets the new task), preserving the run-queue-membership
+    /// invariant.
     pub fn enqueue(&mut self, pid: ErlPid, task: Task<P>, priority: Priority) {
         self.tasks.insert(pid.clone(), task);
-        self.run_queue.enqueue(pid, priority);
+        if self.in_queue.insert(pid.clone()) {
+            self.run_queue.enqueue(pid, priority);
+        }
     }
 
     /// Dequeue the next runnable PID from the run queue.
@@ -66,7 +85,9 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// `self.tasks`; the caller drives it via `get_task_mut` and then either
     /// re-enqueues it (yield) or removes it (exit).
     pub fn dequeue(&mut self) -> Option<ErlPid> {
-        self.run_queue.dequeue()
+        let pid = self.run_queue.dequeue()?;
+        self.in_queue.remove(&pid);
+        Some(pid)
     }
 
     /// Re-enqueue a yielded task.
@@ -74,10 +95,15 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Called when a process used its reduction budget but has not exited.
     /// Re-adds the PID to the run queue at the task's stored priority.
     /// The task itself remains in `self.tasks` (no re-insert needed).
+    /// If the PID is somehow already on the queue (defensive: a stray
+    /// wake landed between dequeue and yield-cycle) the re-enqueue
+    /// silently no-ops on the queue side.
     pub fn reenqueue(&mut self, pid: ErlPid) {
         if let Some(task) = self.tasks.get(&pid) {
             let prio = task.priority;
-            self.run_queue.enqueue(pid, prio);
+            if self.in_queue.insert(pid.clone()) {
+                self.run_queue.enqueue(pid, prio);
+            }
         }
     }
 
@@ -95,8 +121,15 @@ impl<P: SchedulingPolicy> Pool<P> {
     }
 
     /// Remove a task from the pool (process has exited or raised).
+    ///
+    /// Also clears membership tracking so a stale wake that races with
+    /// the remove cannot inject a ghost pid via the membership set.
+    /// (The PID may still sit in `run_queue` -- removal-by-pid from a
+    /// VecDeque is O(n); the scheduler skips ghost dequeues by
+    /// re-checking `tasks.contains_key` after dequeue.)
     pub fn remove_task(&mut self, pid: &ErlPid) {
         self.tasks.remove(pid);
+        self.in_queue.remove(pid);
     }
 
     /// Move a process from runnable to waiting (blocked on receive).
@@ -118,10 +151,19 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// Called when a message is sent to a `Waiting` process (by the
     /// `ProcessTable::send` path). The process's `status` has already been
     /// set to `Runnable` by `ProcessTable::send`.
+    ///
+    /// Idempotent on a PID that is already on the run queue (two signals
+    /// landing in quick succession on the same Waiting process):
+    /// returns without re-pushing. Without this guard, the run queue
+    /// could carry two entries for the same PID; the second dequeue
+    /// would touch a task already in slot, breaking the
+    /// run-queue/task-map invariant.
     pub fn wake(&mut self, pid: ErlPid) {
         if let Some(task) = self.tasks.get(&pid) {
             let prio = task.priority;
-            self.run_queue.enqueue(pid, prio);
+            if self.in_queue.insert(pid.clone()) {
+                self.run_queue.enqueue(pid, prio);
+            }
         }
     }
 

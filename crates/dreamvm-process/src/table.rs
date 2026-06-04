@@ -762,12 +762,24 @@ impl ProcessTable {
         if !self.send(target, msg) {
             return false;
         }
-        if let Some(proc) = self.processes.get_mut(target)
-            && proc.status == ProcessStatus::Waiting
-        {
-            proc.status = ProcessStatus::Runnable;
+        // Only generate a wakeup obligation when the receiver was actually
+        // parked. A Runnable / Running process is already scheduled (or
+        // about to be) and will pick up the message at its next signal
+        // drain; pushing into `pending_wakeups` here would just feed the
+        // scheduler an entry whose `wake` is a no-op against the
+        // queue-membership guard in `Pool::wake`. (Pool dedup absorbs the
+        // hazard either way; this is the cycle-saving half of the same
+        // fix.)
+        let needs_wake = matches!(
+            self.processes.get_mut(target),
+            Some(proc) if proc.status == ProcessStatus::Waiting
+        );
+        if needs_wake {
+            if let Some(proc) = self.processes.get_mut(target) {
+                proc.status = ProcessStatus::Runnable;
+            }
+            self.pending_wakeups.push(target.clone());
         }
-        self.pending_wakeups.push(target.clone());
         true
     }
 
