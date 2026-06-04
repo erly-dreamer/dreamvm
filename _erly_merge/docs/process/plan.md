@@ -40,26 +40,30 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**No active *Now* item.** The recent session shipped the tokio
-sibling-tier readiness fleet pass (8 capability-tokio sibling
-crates flipped from `anticipated (Wave 4)` to `ready (v0.1)`),
-the `erly-cover` parser scope flipped to `ready (v0.1)` with the
-BIF-codec relocation deferred with a concrete engineering reason,
-the 2026-06 sweep-tail XS scope-doc fixes, and the weak-deferral
-tool-builder-test sweep across 14 sites (3 in-flight commits +
-1 review-fix). Pull the next item into *Now* from `backlog.md`
-when work begins on it.
+**No active *Now* item.** The session shipped the tokio
+sibling-tier readiness fleet pass, `erly-cover` parser scope
+flip, 2026-06 sweep-tail XS scope-doc fixes, the weak-deferral
+tool-builder-test sweep (14 sites), and 4 of 8
+`MockAdapter` pending-implementation modes
+(`with_exit`, `with_inbound_call`, `with_fanout`,
+`with_slow_drain`). Pull the next item into *Now* from
+`backlog.md` when work begins on it.
 
 ## Up next
 
 Items in `backlog.md`, in priority order:
 
-- **`erly-otp-harness` pending-implementation backlog.** Five
-  MockAdapter modes + four OtpFixture extensions + MultiMockAdapter,
-  each blocking specific consumer-tier tests. Substantial code
-  work (real Rust + tests), unlike the doc sweeps that closed this
-  session. Per-mode bounded, parallelisable across the 5+4+1 = 10
-  units. Detail in `backlog.md` Cross-cutting work.
+- **`erly-otp-harness` pending-implementation backlog --
+  remaining items.** Four `MockAdapter` modes left
+  (5: `with_lifecycle_script`, 6: multi-peer factory /
+  `MultiMockAdapter`, 7: `with_handshake_cert`, 8:
+  `with_panicking_handler`); each has a specific design
+  complication called out in the backlog entry. Plus four
+  `OtpFixture` extensions (`with_companion_library`,
+  `with_tls`, `start_cluster`, `with_coverage_support`) --
+  each is bigger than the mock-mode adders (real OTP-node
+  config / BEAMASM probe / multi-node coordination). Detail
+  in `backlog.md` Cross-cutting work.
 - **Weak-deferral sweep follow-on -- "in-domain" code chunks.**
   The 2026-06 weak-deferral sweep reclassified several entries
   as in-domain-deferred-with-engineering-reason but did NOT do
@@ -91,12 +95,47 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Weak-deferral tool-builder-test sweep (2026-06).** 14 scope-doc
-*Deferred* entries triaged across four parallel subagent batches
-plus a fresh-eyes-review-fix commit. Each entry resolved to one
-of: (a) in-domain deferred-with-engineering-reason and concrete
-trigger naming the follow-on code work, or (b) out-of-domain
-with principled reason citing OTP source.
+**`erly-otp-harness` MockAdapter pending-implementation pilot
+(2026-06).** Four of the eight pending `MockAdapter` modes shipped
+in serial sonnet subagent commits on the same worktree, each
+following the partial-strikethrough scope-doc convention
+established by the `compile_and_load` precedent:
+
+- **`with_exit(from, to, reason)`** -- one-shot `DistMessage::Exit`
+  emission for `trap_exit` consumer-test scenarios. 3-arg
+  signature (not the doc's 2-arg `peer_pid, reason`) chosen for
+  OTP-wire fidelity and consumer control over the `to` slot.
+- **`with_fanout(pairs)`** -- one-shot all-at-once
+  `DistMessage::Send` fan-out to N distinct local pids for
+  mailbox-routing consumer tests.
+- **`with_slow_drain(per_send_polls)`** -- counter semantics:
+  each `send` adds N to `pending_polls`; each `poll` decrements;
+  no events emitted. Lets `send_blocking` drain-loop latency
+  tests run without wall-clock.
+- **`with_inbound_call(target, payload)`** -- emits a
+  `DistMessage::RegSend` carrying the OTP `$gen_call` envelope
+  `{$gen_call, {From, Tag}, Payload}` per `gen.erl:252-262`;
+  returns the fabricated `From` pid + `Tag` (OTP 24+ alias-path
+  `Reference`) so the test can assert against the consumer's
+  `Node::reply_gen_call` reply captured in `sent`.
+
+Pilot lessons (recorded in the plan for the remaining modes):
+the mock test suite runs only under `cargo test -p erly-otp-harness
+--features mock` (the plain command runs zero tests); every new
+`Mode` variant requires a `send` arm (exhaustive match); the
+partial-strikethrough scope-doc markup distinguishes shipped from
+pending without losing the shipped-shape's prose. Mode 5
+(`with_lifecycle_script`) was deliberately skipped: `DistConnectionEvent`
+lives at `erly-erldist-blocking`'s tier, not the sans-io `Adapter`
+tier the mock implements -- it needs a `MockDistConnection` or a
+broader adapter abstraction, surfaced in the backlog.
+
+**Prior chunk -- weak-deferral tool-builder-test sweep (2026-06).**
+14 scope-doc *Deferred* entries triaged across four parallel
+subagent batches plus a fresh-eyes-review-fix commit. Each entry
+resolved to one of: (a) in-domain deferred-with-engineering-reason
+and concrete trigger naming the follow-on code work, or (b)
+out-of-domain with principled reason citing OTP source.
 
 Sites resolved per family:
 

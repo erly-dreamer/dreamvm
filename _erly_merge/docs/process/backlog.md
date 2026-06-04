@@ -158,26 +158,59 @@ this doc becomes a graveyard.
   per-crate code chunks (see plan.md *Up next* "Weak-deferral
   sweep follow-on").
 
-- **`erly-otp-harness` pending-implementation backlog.** The harness
-  scope doc carries a "Pending implementation (foundation buildout)"
-  list whose entries block real consumer tests:
-  - **MockAdapter modes:** `with_exit`, `with_inbound_call`,
-    `with_fanout`, `with_slow_drain`, `with_lifecycle_script` --
-    each unblocks specific consumer test suites that currently work
-    around the gap with hand-rolled mocks.
-  - **OtpFixture extensions:** `with_companion_library()`,
-    `with_tls()`, `start_cluster()`, `with_coverage_support()` --
-    named consumer crates wait on these (e.g. `erly-anchor` needs
-    companion_library; TLS-tier integration tests need with_tls;
-    cluster-fanout needs start_cluster; cover-blocking needs
-    coverage_support).
-  - **`MultiMockAdapter` / `pair(n_peers)`:** blocks
+- **`erly-otp-harness` pending-implementation backlog -- partial.**
+  Four of the eight `MockAdapter` modes shipped in the 2026-06
+  pilot chunk (`with_exit`, `with_inbound_call`, `with_fanout`,
+  `with_slow_drain` -- see plan.md *Last completed*). Remaining:
+  - **`MockAdapter` mode 5: `with_lifecycle_script`** --
+    DELIBERATELY SKIPPED in the pilot. The scoped event type
+    (`DistConnectionEvent`) lives at `erly-erldist-blocking`'s
+    tier, not the sans-io `Adapter` tier the mock implements.
+    Implementing this mode requires either (a) a new
+    `MockDistConnection` type alongside `MockAdapter`, or (b)
+    broadening the adapter abstraction to span both tiers.
+    Design call needed before implementation.
+  - **`MockAdapter` mode 6: multi-peer factory /
+    `MultiMockAdapter`** -- adds a new factory type
+    `MockAdapter::pair(n_peers)` returning
+    `Vec<MockAdapter>` plus a shared
+    `Rc<RefCell<HashMap<PeerInfo, Vec<DistMessage>>>>` keyed by
+    peer. Cleanest shape: a new `MultiMockAdapter` struct that
+    wraps a `MockAdapter` + a per-peer recording-buffer
+    interceptor on `send`. Blocks
     `erly-dist-pool-blocking` multi-peer unit tests.
+  - **`MockAdapter` mode 7: `with_handshake_cert`** -- TLS
+    cert verifier hook scenarios. Needs context from the TLS
+    adapter (`erly-erldist-tls-blocking::ServerCertVerifier` /
+    `ClientCertVerifier`); the mock must accept a verifier
+    callback + drive it with a known cert chain. Cross-crate
+    dependency.
+  - **`MockAdapter` mode 8: `with_panicking_handler`** -- runs
+    consumer's event handler under `catch_unwind`, asserts
+    `NodeEvent::HandlerPanicked` fires. Beyond the
+    `Adapter` trait; needs a wrapper around event dispatch at
+    the consumer-event level.
+  - **`OtpFixture` extensions (4 remaining):**
+    - `with_companion_library()` -- adds `erly_companion` to
+      the started node's code path; needed by `erly-anchor`,
+      `erly-cluster::ets::first_keys`,
+      `erly-cover-blocking`'s form-patch path.
+    - `with_tls(TlsConfig)` -- starts node with `inet_tls_dist`
+      enabled; needed by `erly-erldist-tls-blocking::tests/realotp.rs`.
+    - `start_cluster(n)` -- returns `Vec<OtpFixture>` with peers
+      pre-connected via `net_kernel:connect_node/1`; needed by
+      `erly-cluster-fanout`, `erly-dist-pool-blocking`,
+      `erly-node-blocking` multi-peer tests.
+    - `with_coverage_support()` -- ensures BEAMASM build is
+      started so `code:coverage_support/0` returns non-empty;
+      needed by `erly-cover-blocking`'s native-path realotp tests.
 
-  These are foundation test infra. Adding them is bounded engineering;
-  the gap perpetuates the local-mock-per-crate pattern the harness
-  exists to eliminate. **Trigger:** maintainer-pulled, ideally
-  ahead of any test-discipline tightening on the consumer crates.
+  **Trigger:** maintainer-pulled per remaining item; the pilot
+  pattern (1 commit per mode, serial sonnet dispatch, partial-
+  strikethrough scope-doc convention) is proven and applies
+  cleanly to modes 6 and 7. Modes 5 and 8 need a design pass first.
+  OtpFixture extensions each carry their own setup complexity
+  (TLS cert config, BEAMASM build probe, multi-node coordination).
 
 - **Multi-toolchain fixture regeneration infrastructure.** The
   workspace pins one OTP version in `mise.toml`; per-row fixture
