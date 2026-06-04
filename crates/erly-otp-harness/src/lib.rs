@@ -350,6 +350,97 @@ fn fixture_unavailable<T>(spec: &OtpNodeSpec, message: impl AsRef<str>) -> Optio
     None
 }
 
+// ---------------------------------------------------------------------------
+// Coverage-support probe
+// ---------------------------------------------------------------------------
+
+/// Result of [`probe_coverage_support`].
+#[derive(Debug, PartialEq, Eq)]
+enum CoverageSupportResult {
+    /// `code:coverage_support()` returned a non-empty list; the OTP
+    /// build has BEAMASM-backed native coverage.
+    Supported,
+    /// `code:coverage_support()` returned `[]`; BEAMASM not compiled
+    /// into this OTP build.
+    Unsupported,
+    /// The probe process failed to spawn, timed out, or exited with an
+    /// unexpected code.
+    ProbeFailed(String),
+}
+
+/// Probe `code:coverage_support/0` using a short-lived `erl -noshell`
+/// process. No EPMD or net_kernel is started, so the probe stays out
+/// of the fixture-registry traffic entirely.
+///
+/// `code:coverage_support/0` was introduced in OTP 27 and returns a
+/// boolean. Pre-OTP-27 builds do not have the function; the `catch`
+/// wrapper maps that to exit code 2 (treated as `Unsupported`).
+///
+/// Exit code mapping:
+///   0 => `true`  (BEAMASM supported) => `Supported`
+///   1 => `false` (BEAMASM absent)    => `Unsupported`
+///   2 => exception (pre-OTP-27)      => `Unsupported`
+///   other / timeout                  => `ProbeFailed`
+fn probe_coverage_support(otp_version: Option<&str>) -> CoverageSupportResult {
+    // `code:coverage_support/0` was introduced in OTP 27 and returns a
+    // boolean: `true` when BEAMASM-backed native coverage is compiled in,
+    // `false` otherwise. Pre-OTP-27, the function does not exist at all.
+    let eval = "case (catch code:coverage_support()) of \
+                true -> erlang:halt(0); \
+                false -> erlang:halt(1); \
+                _ -> erlang:halt(2) \
+                end.";
+    let mut child = match otp_command_for(otp_version, "erl")
+        .arg("-noshell")
+        .arg("-noinput")
+        .arg("-eval")
+        .arg(eval)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return CoverageSupportResult::ProbeFailed(format!(
+                "failed to spawn erl for coverage probe: {e}"
+            ));
+        }
+    };
+
+    // Wait with a hard timeout so a hung probe never stalls fixture startup.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => CoverageSupportResult::Supported,
+                    // Exit 1: BEAMASM not compiled in.
+                    // Exit 2: `catch` trapped an exception (pre-OTP-27
+                    //          build where the function does not exist).
+                    Some(1) | Some(2) => CoverageSupportResult::Unsupported,
+                    other => CoverageSupportResult::ProbeFailed(format!(
+                        "coverage probe exited with unexpected code: {other:?}"
+                    )),
+                };
+            }
+            Ok(None) => {
+                // Still running; check deadline.
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return CoverageSupportResult::ProbeFailed(
+                        "coverage probe timed out after 5s".to_string(),
+                    );
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                return CoverageSupportResult::ProbeFailed(format!(
+                    "coverage probe wait error: {e}"
+                ));
+            }
+        }
+    }
+}
+
 /// Return the `lib/elixir/ebin` directory for the `elixirc` binary
 /// currently on PATH, if it can be determined.
 ///
@@ -485,6 +576,13 @@ pub struct OtpNodeSpec {
     /// the peer's code path contains the companion library at boot time.
     /// See [`OtpNodeSpec::with_companion_library`].
     pub with_companion_library: bool,
+    /// When `true`, run a `code:coverage_support/0` probe before
+    /// starting the fixture. `code:coverage_support/0` returns `true`
+    /// when BEAMASM-backed native coverage is compiled in; `false`
+    /// (or a missing function on pre-OTP-27 builds) causes
+    /// `OtpFixture::start` to return `None` -- the same self-skip
+    /// shape as a missing toolchain. Default: `false`.
+    pub with_coverage_support: bool,
 }
 
 impl OtpNodeSpec {
@@ -500,6 +598,7 @@ impl OtpNodeSpec {
             extra_pa: Vec::new(),
             otp_version: selected_otp_version(),
             with_companion_library: false,
+            with_coverage_support: false,
         }
     }
 
@@ -577,6 +676,30 @@ impl OtpNodeSpec {
         self.with_companion_library = true;
         self
     }
+
+    /// Opt in to a `code:coverage_support/0` probe at fixture
+    /// creation time.
+    ///
+    /// When set, `OtpFixture::start` spawns a short-lived
+    /// `erl -noshell` process (no EPMD, no net_kernel) and calls
+    /// `code:coverage_support()` before starting the main fixture.
+    /// `code:coverage_support/0` returns `true` when the OTP build
+    /// was compiled with BEAMASM; the fixture proceeds normally.
+    /// `false` (or an exception on pre-OTP-27 builds where the
+    /// function does not exist) returns `None` -- the same
+    /// self-skip shape the harness uses for a missing toolchain.
+    ///
+    /// This replaces the coarse `selected_otp_major() >= 27`
+    /// heuristic used by `erly-cover-blocking::tests/realotp.rs`
+    /// with an actual capability probe against the resolved OTP
+    /// build.
+    ///
+    /// See `code:coverage_support/0` in the OTP `code` module
+    /// documentation.
+    pub fn with_coverage_support(mut self) -> Self {
+        self.with_coverage_support = true;
+        self
+    }
 }
 
 /// A booted-and-ready epmd + erl pair.
@@ -620,6 +743,24 @@ impl OtpFixture {
             || !erl_available_for(spec.otp_version.as_deref())
         {
             return None;
+        }
+        if spec.with_coverage_support {
+            match probe_coverage_support(spec.otp_version.as_deref()) {
+                CoverageSupportResult::Supported => {}
+                CoverageSupportResult::Unsupported => {
+                    return fixture_unavailable(
+                        spec,
+                        "coverage_support probe returned false -- BEAMASM \
+                         not compiled into this OTP build",
+                    );
+                }
+                CoverageSupportResult::ProbeFailed(msg) => {
+                    return fixture_unavailable(
+                        spec,
+                        format!("coverage_support probe failed: {msg}"),
+                    );
+                }
+            }
         }
         let _guard = FIXTURE_START_LOCK
             .lock()
@@ -1313,6 +1454,25 @@ fn decode_load_binary_reply(reply: Term, module: Atom) -> Result<Atom, CompileAn
         }
     }
     Err(CompileAndLoadError::UnexpectedReply(reply))
+}
+
+#[cfg(test)]
+mod coverage_probe_tests {
+    use super::{CoverageSupportResult, erl_available, probe_coverage_support};
+
+    /// The mise-pinned OTP (OTP 29 by default) is compiled with BEAMASM.
+    /// `probe_coverage_support(None)` must therefore return `Supported`.
+    /// Self-skips when `erl` is not on PATH (CI without OTP).
+    #[test]
+    fn probe_returns_supported_on_beamasm_otp() {
+        if !erl_available() {
+            return; // erl not available; skip gracefully.
+        }
+        assert_eq!(
+            probe_coverage_support(None),
+            CoverageSupportResult::Supported,
+        );
+    }
 }
 
 #[cfg(test)]

@@ -665,14 +665,27 @@ for what the harness owes those consumers.
    `erly-cluster-fanout`, `erly-dist-pool-blocking`, and
    `erly-node-blocking`'s multi-peer tests rather than waiting on
    `erly-net-kernel`.
-4. **Coverage mode pre-arming.**
+4. ~~**Coverage mode pre-arming.**
    `OtpFixture::with_coverage_support()` ensuring the
    BEAMASM build is the one started so
    `code:coverage_support/0` returns a non-empty list.
    Required for `erly-cover-blocking`'s native-path realotp
    tests; without this the fixture defaults to whichever
    `erl` `mise` resolves first, which may or may not have
-   coverage support compiled in.
+   coverage support compiled in.~~ Shipped:
+   `OtpNodeSpec::with_coverage_support()` builder method
+   (field `with_coverage_support: bool`, default `false`).
+   Before the main fixture starts, `OtpFixture::start`
+   spawns a short-lived `erl -noshell` probe (no EPMD, no
+   net_kernel) and calls `code:coverage_support/0`, which
+   returns a boolean in OTP 27+. `true` => BEAMASM present,
+   fixture proceeds. `false` or exception (pre-OTP-27
+   builds where the function does not exist) =>
+   `OtpFixture::start` returns `None`, the same
+   self-skip shape as a missing toolchain. Replaces the
+   coarse `selected_otp_major() >= 27` heuristic in
+   `erly-cover-blocking::tests/realotp.rs` with an actual
+   capability probe against the resolved OTP build.
 5. **Eval / load helpers.** ~~`OtpFixture::compile_and_load`~~
    shipped in the tool-builder wishlist sweep. The
    final signature parses the module name from the
