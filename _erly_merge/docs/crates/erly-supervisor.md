@@ -329,7 +329,7 @@ pid-not-sup_ref calling convention was correct, so the argument is typed
   a `Term`. *Engineering reason:* the builder must emit one of two input
   forms: map-form (canonical since OTP-18; the form `get_childspec/2`
   always returns) or legacy 6-tuple (accepted for backward compat per
-  supervisor.erl lines 1023-1047). A map-only builder is well-defined and
+  supervisor.erl lines 2136-2154). A map-only builder is well-defined and
   testable, but shipping it without a scope decision on the 6-tuple path
   leaves the `child_spec()` type coverage incomplete; and round-trip
   property tests and the `start_child` realotp fixture currently exercise
@@ -421,7 +421,7 @@ the `supervisor` codec.
    the legacy tuple path belongs in the builder at all, given that
    `get_childspec/2` has exclusively returned map-form since OTP-18.0 and
    OTP's own supervisor.erl normalises 6-tuple specs to maps at the
-   `check_childspec` boundary (lines 1023-1047). If tuple support is
+   `check_childspec` boundary (lines 2136-2154). If tuple support is
    deferred as an explicit out-of-domain decision, the builder becomes
    unambiguous. Resolve at the same time as the builder fixture trigger.
 2. **Cluster delegation.** `erly-cluster` does not currently expose
