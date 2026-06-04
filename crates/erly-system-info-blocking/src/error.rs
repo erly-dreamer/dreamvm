@@ -7,7 +7,9 @@ use std::error::Error as StdError;
 
 use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
-use erly_system_info::{ErrorKey, SystemInfoError, TermDescription};
+use erly_system_info::{ErrorKey, SystemInfoError};
+
+pub use erly_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // SystemInfoClientError

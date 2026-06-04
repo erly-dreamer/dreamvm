@@ -11,7 +11,9 @@ use std::error::Error as StdError;
 
 use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
-use erly_net_kernel::{NetKernelError, TermDescription};
+use erly_net_kernel::NetKernelError;
+
+pub use erly_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // NetKernelClientError

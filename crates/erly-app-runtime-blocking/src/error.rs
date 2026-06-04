@@ -9,9 +9,11 @@
 
 use std::error::Error as StdError;
 
-use erly_app_runtime::{AppRuntimeError, ErrorKey, TermDescription};
+use erly_app_runtime::{AppRuntimeError, ErrorKey};
 use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
+
+pub use erly_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // AppRuntimeClientError

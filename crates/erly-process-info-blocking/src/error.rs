@@ -12,7 +12,9 @@ use std::error::Error as StdError;
 
 use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
-use erly_process_info::{Item, ProcessInfoError, TermDescription};
+use erly_process_info::{Item, ProcessInfoError};
+
+pub use erly_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // ProcessInfoClientError

@@ -10,7 +10,9 @@ use std::error::Error as StdError;
 
 use erly_erldist_blocking::DistBlockingError;
 use erly_etf::Term;
-use erly_sys::{SysError, TermDescription};
+use erly_sys::SysError;
+
+pub use erly_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // SysClientError
