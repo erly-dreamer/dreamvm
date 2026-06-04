@@ -87,13 +87,15 @@ Blocking bridge. Pairs with `erly-node-blocking` or any blocking
 - `start_child(&mut S, ChildSpec<S>) -> Result<Pid, _>` -- validates,
   invokes the start closure, registers the pid with the core, drains pending
   starts. Rejected for `SimpleOneForOne`.
-- `start_dynamic_child(&mut S) -> Result<Pid, _>` -- spawns a fresh dynamic
-  child instance under a `SimpleOneForOne` supervisor using the shared spec
-  stashed at `with_substrate_dynamic` time. Takes NO spec arg: OTP semantics
-  give every dynamic child the same `#child{}` record, and per-instance
-  state is encoded via the closure's captures. Rejected with
-  `SimpleOneForOneRequiresDynamic` on supervisors not constructed via
-  `with_substrate_dynamic`.
+- `start_dynamic_child(&mut S) -> Result<Option<Pid>, _>` -- spawns a fresh
+  dynamic child instance under a `SimpleOneForOne` supervisor using the shared
+  spec stashed at `with_substrate_dynamic` time. Takes NO spec arg: OTP
+  semantics give every dynamic child the same `#child{}` record, and
+  per-instance state is encoded via the closure's captures. Returns
+  `Ok(Some(pid))` on a normal start and `Ok(None)` when the closure returns
+  `StartOutcome::Ignored` (the child returned `{ok, undefined}`); the spec is
+  retained in both cases. Rejected with `SimpleOneForOneRequiresDynamic` on
+  supervisors not constructed via `with_substrate_dynamic`.
 - `request_terminate_child(&mut S, &Atom) -> Result<(), _>` -- the
   substrate-neutral half: sends the exit signal and records the
   `PendingTermination`, then returns. Not blocking; use `terminate_child` on
