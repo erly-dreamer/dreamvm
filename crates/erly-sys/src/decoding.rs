@@ -311,25 +311,28 @@ pub fn decode_datetime(term: &Term) -> Result<DateTime, TermDescription> {
     let second = expect_nonneg_integer(&time[2])?;
 
     // Range validation per calendar:datetime() / calendar:date() / calendar:time() types.
+    // Each range failure surfaces the specific failing inner field via
+    // describe_term so diagnostics name the bad value (e.g. month=13) rather
+    // than re-describing the outer two-tuple.
     if !(1..=12).contains(&month) {
-        return Err(describe_term(term));
+        return Err(describe_term(&date[1]));
     }
     if !(1..=31).contains(&day) {
-        return Err(describe_term(term));
+        return Err(describe_term(&date[2]));
     }
     if hour > 23 {
-        return Err(describe_term(term));
+        return Err(describe_term(&time[0]));
     }
     if minute > 59 {
-        return Err(describe_term(term));
+        return Err(describe_term(&time[1]));
     }
     if second > 59 {
-        return Err(describe_term(term));
+        return Err(describe_term(&time[2]));
     }
 
     // year is u64 from expect_nonneg_integer; u16 covers any practical
     // OTP-reported year (OTP won't report year > 65535).
-    let year = u16::try_from(year).map_err(|_| describe_term(term))?;
+    let year = u16::try_from(year).map_err(|_| describe_term(&date[0]))?;
 
     Ok(DateTime {
         year,
