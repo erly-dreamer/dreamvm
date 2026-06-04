@@ -85,30 +85,31 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-3 batch 8 + axis-4 batch 6 drift-fix waves (2026-06).**
+**Axis-2 batch 4 drift-fix wave (2026-06). 11 findings closed
+across 8 documents (4 ADRs + README index + 2 misc ADRs).**
 
-- **Axis-4 batch 6 (4 DRIFT closed):** erly-rpc-tokio ADR-0016
-  citation replaced with first-principles "ADR 0008 N/A" framing;
-  erly-cluster-blocking oracle-discipline statement added;
-  erly-cluster-tokio "view-crate carve-out" mislabel corrected
-  to "adapter-crate carve-out" in four places (ADR 0016 vs ADR
-  0010 confusion); erly-cluster-fanout ADR 0016 over-extension
-  replaced with first-principles statement noting the cluster
-  oracle gap dependency.
-- **Axis-3 batch 8 (10 DRIFT closed across 11 crates;
-  erly-exdoc clean):** erly-trace-events probe.rs 16 tests
-  absent (recurring pattern); erly-instrument tests/unit.rs +
-  tests/oracle.rs; erly-instrument-blocking 5 ext + 3 inline
-  modules, 70 tests; erly-trace-blocking 6 ext + 3 inline, 56
-  tests; erly-mnesia src/cstruct.rs 22 inline tests for
-  dominant_storage precedence; erly-beam-disasm 64 tests across
-  6 locations including src/operand.rs 29; erly-beam-diff
-  tests/realfixture.rs + 3 inline modules 52 tests;
-  erly-types-stdlib tests/resolution.rs 5 tests for
-  D-OPAQUE-VIEW + src/template.rs 3 tests; erly-spec-lower 56
-  inline tests across 3 source files; erly-edoc 27 per-tag-name
-  tests upgraded from "spot-check"; erly-core-erlang
-  src/print.rs 32 tests for render().
+- **1 DISCIPLINE closed (ADR 0033):** outside-repo path
+  ~/projects/dreamvm/ removed from Consequences section;
+  replaced with "The DREAM companion workspace adopts the same
+  1.85 floor."
+- **6 DRIFT closed (-live suffix post-ADR-0032 rename):** ADR 0017
+  Decision + Naming + Consequences sections updated to -blocking
+  throughout; ADR 0022 pattern-generalises paragraph updated
+  (XLive -> XBlocking, with_node note pointing at ADR 0025);
+  ADR 0024 all -live-wrapper references updated to -blocking-client
+  including Scope, Consequences, Alternatives, References sections;
+  ADR 0025 Context lines 13 + 28 and amendment method name
+  start_process_info_live -> start_process_info_blocking; README
+  ADR 0017 and ADR 0024 entries updated.
+- **1 DRIFT closed (ADR 0034 host-fleet forward-looking):**
+  "Why now (cheap)" section updated to past tense -- all named
+  host crates are Status: ready; historical rationale preserved.
+- **1 DRIFT closed (ADR 0002 phantom crate):** erly-iff ->
+  erly-beam-format in foundation-tier example list.
+- **2 DRIFT closed (README ADR 0023 + ADR 0028):** ADR 0023 entry
+  rewrote SpawnHandler/NodeReplyHandle description to describe the
+  principle and note ADR 0035 supersession; ADR 0028 entry notes
+  "MSRV 1.75 (superseded by ADR 0033: now 1.88)".
 
 **Prior chunks (detail in git log):**
 2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
