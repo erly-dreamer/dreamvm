@@ -822,6 +822,79 @@ Discovery batch (open):
   the next BIF cliff (Phoenix request handlers + LiveView channel
   handlers are the next code paths to characterise).
 
+## Post-v0.5 doc gaps from G2 personas
+
+Surfaced by the Z5 readiness walk's adversarial persona pass
+(`docs/process/v0.5-readiness-walk.md`).  Personas 1 (Phoenix dev)
+and 2 (SRE/operator) evaluated against external-adopter goals
+which are NOT v0.5's stated audience; their findings are real
+load-bearing gaps for v0.6+ when the 1.0-eligibility trigger
+matures.  Persona 3 (evaluator) returned READY on the v0.5
+audience; its two AMBIGUOUS findings (Comparable-to-alt-BEAMs,
+Roadmap precision) close at v0.5 tag and with a small comparison-
+table writeup respectively.
+
+**Trigger to promote any of these from queued to active:** the
+first external-consumer engagement (the 1.0 trigger per ADR 0007),
+OR a v0.6 docs sprint that prioritises external adopter UX.
+
+- **`mix release` -> DREAM runtime story.**  How does an Elixir
+  team point their existing release flow at DREAM?  Needed: a
+  walk-through covering ERTS_BIN/ROOTDIR swap, `bin/<app>` script
+  replacement, `vm.args`/`rel/env.sh` flag translation table,
+  whether `+S`/`+P`/`+K`/`-name`/`-setcookie` work verbatim.
+  Source: Persona 1.
+- **`dream.toml` schema reference.**  ADR 0011's example showed
+  `[boot] controller`; ADR 0012 removed it; there is no current
+  consolidated reference for what `dream.toml` accepts today.
+  Needed: a schema doc covering every section + key + default +
+  legal value range.  Source: Persona 2.
+- **Deploy guide.**  systemd unit + k8s manifest examples,
+  foreground/signal/exit-code contract, pidfile/working-dir/log-
+  destination defaults, restart-on-crash story.  Source:
+  Persona 2.
+- **Operator observability surface.**  Today `DREAMVM_TRACE_*`
+  env vars are the only knobs and they are developer-facing.
+  Needed: a `/metrics` endpoint (or scrape-shape equivalent)
+  with process count, MQ depth, dist-link health; a structured
+  log to journald; a `:observer_cli`-shape introspection path.
+  Cross-ref: backlog *Substrate architecture cleanups* "Adopt
+  the `tracing` crate" item is the substrate foundation.  Source:
+  Persona 2.
+- **Diagnostic runbook.**  "Daemon is wedged" -> which knob to
+  read first?  Today the answer is "consult the substrate trace
+  catalogue"; an operator-facing first-look runbook is missing.
+  Source: Persona 2.
+- **BEAM-compat coverage matrix.**  Persona 1 could not tell from
+  the v0.5-tag-facing docs whether their Phoenix app boots today.
+  Needed: a matrix of stdlib + Phoenix-stack module coverage with
+  per-module status (faithful / stubbed / unimplemented).
+  Source: Persona 1.
+- **Alt-BEAM comparison table.**  Persona 3 (the evaluator)
+  noted that DREAM's overview dismisses Lumen/Erjang as "stalled"
+  but does not characterise Lumen's MLIR/AOT vs DREAM's
+  Cranelift JIT, nor GleamVM/Caramel.  A short table (~half page)
+  comparing architectural choices closes this.  Source: Persona 3.
+- **`acceptance/` README.**  The acceptance app directory has
+  no README explaining how it is launched on DREAM, what it
+  proves, or how to extend it.  A short README covering the
+  Counter + PubSub + Presence assertions + run instructions
+  closes this.  Source: Persona 1.
+- **CONTRIBUTING + community surface.**  No issue tracker link,
+  contributor guide, security contact, or maintainer-response
+  SLA.  Trigger: external interest, which the 1.0 trigger names
+  as the gate.  Source: Persona 1.
+- **`dreamvm-cli --help` reference doc.**  CLI flag inventory
+  with semantics + examples; today only `--help` itself is the
+  reference.  Source: Persona 2.
+- **Real measured v0.4 perf posture.**  Persona 3 noted that the
+  v0.5 perf target ("within 1.5x of C BEAM on the cluster
+  benchmark, <100ms cold start") has no published methodology
+  or v0.4 baseline.  The cold-start harness (#57) is the first
+  numbered measurement; the throughput half lands when the
+  companion script does.  Until then "competitive by v0.5" is
+  not citable for an academic survey.  Source: Persona 3.
+
 ## v0.6+ (out of v0.5 scope)
 
 Genuine v0.6+ work per `docs/design/02-roadmap.md`. Named here so a

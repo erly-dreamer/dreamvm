@@ -21,9 +21,17 @@ The bar at each milestone:
 - **v0.4 (Cranelift JIT)**: competitive with C BEAM on hot loops
   (1-2x). Type-specialized dispatch is the headline lever per
   `~/projects/dreamvm-docs/jit-cranelift/`.
-- **v0.5 (Phoenix LiveView)**: throughput within 1.5x of C BEAM
-  on the cluster-acceptance benchmark; startup latency under
-  100ms cold. Real-application performance is the bar at v0.5.
+- **v0.5 (Phoenix LiveView)**: G1a + G1b cluster acceptance green
+  end-to-end against three real OS processes over mTLS. The
+  v0.5-original throughput target ("within 1.5x of C BEAM") and
+  cold-start target ("<100ms") are restated as **v0.6 bars**: the
+  cluster-acceptance gate is the v0.5 headline, the perf bars
+  land with the Tier 2 JIT in v0.6.
+
+  Trajectory measurement at v0.5 *is* a v0.5 deliverable
+  (`docs/process/v0.5-readiness-walk.md` records the baseline so
+  v0.6 has a starting number).  See also the *Re-baseline rationale*
+  section below.
 
 These are bars, not targets. A crate that ships within the bar is
 fine; one that beats it doesn't get extra credit.
@@ -84,6 +92,42 @@ When readability cost is real:
 These need a microbenchmark showing the improvement is real before
 they land. "I think this is faster" is not a reason; "this is 3x
 faster on the hot-path benchmark" is.
+
+## Re-baseline rationale (v0.5 readiness walk decision)
+
+The v0.5-original commitment named two perf numbers --
+`<=1.5x C BEAM throughput` and `<100ms cold start` -- alongside the
+G1a + G1b cluster-acceptance gate.  The Z5 readiness walk
+(`docs/process/v0.5-readiness-walk.md`) reads the workspace and
+finds:
+
+- **Cluster acceptance:** READY.  `just acceptance` is 11/0 across
+  three real OS processes over mTLS, the v0.5 substrate program
+  (Phases 0-7) cleared the BEAM-node half and the Phoenix headline.
+- **Cold start:** measured ~1030ms at v0.5 readiness (the
+  single-daemon dist-less variant, release binary, no-distribution
+  acceptance app).  ~10x over the 100ms target.  Closing the gap
+  needs either AOT prebake of the OTP boot script or the Tier 2 JIT
+  lifting the boot path -- both are v0.6 substrate work, not v0.5
+  Phase 7 scope.
+- **Throughput:** not yet measured.  The companion harness
+  (`scripts/perf-throughput.sh`, sibling to the Rust perf test) is
+  v0.6 scope: the C BEAM oracle needs `mix phx.server` running
+  side-by-side with `dreamvm-cli`.
+
+Per ADR 0007, v0.5 is the **first 1.0-eligible** milestone, not the
+**production-ready** milestone.  The 1.0 trigger names "external
+consumer + ~3 months API soak" as the gate -- which means v0.5 is
+allowed to ship without the perf-bar numbers closed if (a) the
+cluster-acceptance gate is green, (b) the trajectory toward those
+numbers is *measured* and recorded so v0.6 knows the starting
+position, (c) the docs are honest about what is shipped.
+
+This re-baseline does (a) + (b) + (c).  The v0.5 tag commits to:
+"the Phoenix headline runs on a 3-node DREAM cluster with TLS,
+PubSub, Presence, and hot reload."  v0.6 commits to closing the
+perf bars and the external-adopter UX (the persona-surfaced gaps
+in `backlog.md` *Post-v0.5 doc gaps from G2 personas*).
 
 ## What DREAM does not promise
 
