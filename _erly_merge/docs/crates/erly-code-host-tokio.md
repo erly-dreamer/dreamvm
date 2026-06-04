@@ -73,7 +73,7 @@ v0.1 ships:
 Inherits `erly-code-host-core`'s budget. The `From<MailboxEvent>` lift
 is a match on the event variant; no additional allocation.
 
-## Test coverage
+## Test strategy
 
 `tests/queries.rs` -- 11 async integration tests (`#[tokio::test]`) against a
 real `erly-node-tokio` node:

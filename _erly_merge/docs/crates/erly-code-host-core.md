@@ -140,7 +140,7 @@ v0.1 ships:
 - **No-reply on unrecognised requests**: faithful to `code_server:handle_call/3`
   catch-all (`code_server.erl:383-385`).
 - **`ModuleEntry`**, **`CodeHostEvent`**, **`CodeHostError<E>`** as specified.
-- **Unit tests via `StubSubstrate`** in `tests/dispatch.rs`: 13 tests covering
+- **Unit tests via `StubSubstrate`** in `tests/dispatch.rs`: 14 tests covering
   all dispatch shapes (happy paths, no-reply paths, miss paths) without any
   concrete-Node dependency.
 - **Bridge integration tests**: 11 tests in each bridge crate against a real
@@ -162,16 +162,19 @@ async-std dependency.
 - Deferred benchmarks per ADR 0015 (trigger: profiling shows host dispatch on
   a measured-hot path).
 
-## Test discipline
+## Test strategy
 
-- **Unit tests in `erly-code-host-core/tests/dispatch.rs`:** drive `CodeHost`
-  through `StubSubstrate` (node-agnostic, keeping the core free of any
-  concrete-Node dependency even in tests). Assert recorded `Send` /
-  `GenCallReply` ops for the happy paths; assert zero ops for the no-reply
-  paths.
+- **Unit tests in `erly-code-host-core/tests/dispatch.rs`** (14 tests):
+  drive `CodeHost` through `StubSubstrate` (node-agnostic, keeping the
+  core free of any concrete-Node dependency even in tests). Assert
+  recorded `Send` / `GenCallReply` ops for the happy paths; assert zero
+  ops for the no-reply paths.
+- **Inline charlist encoder tests** (`src/host.rs`, 2 tests, including
+  `#[cfg(unix)]` non-UTF-8 path preservation): the only coverage for the
+  charlist path encoder, a protocol-significant path.
 - **Integration tests** in `erly-code-host-blocking/tests/` and
-  `erly-code-host-tokio/tests/`: drive against real `erly-node-blocking` and
-  `erly-node-tokio` nodes.
+  `erly-code-host-tokio/tests/`: drive against real `erly-node-blocking`
+  and `erly-node-tokio` nodes.
 - **Differential oracle (ADR 0008):** deferred-with-trigger per ADR 0036.
   See Open questions.
 

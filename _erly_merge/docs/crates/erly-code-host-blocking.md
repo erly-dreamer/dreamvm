@@ -67,7 +67,7 @@ v0.1 ships:
 Inherits `erly-code-host-core`'s budget. No per-bridge overhead beyond the
 `From<MailboxEvent>` conversion and one indirection into the core dispatch.
 
-## Test coverage
+## Test strategy
 
 `tests/queries.rs` -- 11 integration tests against a real `erly-node-blocking`
 node:
