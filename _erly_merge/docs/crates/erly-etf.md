@@ -130,11 +130,13 @@ introduced silent divergence (some local copies mis-described
   messages by every codec crate that surfaces "I got this unexpected
   shape." Variants cover Atom, Integer, Tuple { arity }, List { length },
   Pid, Port, Map { size }, NativeRecord { fields }, Binary { size },
-  OtherShape (the catch-all for `BigInt`, `Float`, `Nil`, `BitBinary`,
-  `Reference`, `Export`, `NewFun`). Wider local variants -- e.g. `erly-erl-ast` and
-  `erly-cluster` distinguishing `BitBinary`, `Reference`, etc. --
-  stay local to those crates because their absform / cluster decoders
-  need the discrimination.
+  `AtomCacheRef { index: u8 }` (arrived here means an upstream
+  invariant was violated; surfaced as data so forensic diagnostic
+  paths stay live), OtherShape (the catch-all for `BigInt`, `Float`,
+  `Nil`, `BitBinary`, `Reference`, `Export`, `NewFun`). Wider local
+  variants -- e.g. `erly-erl-ast` and `erly-cluster` distinguishing
+  `BitBinary`, `Reference`, etc. -- stay local to those crates because
+  their absform / cluster decoders need the discrimination.
 - `describe_term(&Term) -> TermDescription` -- the canonical
   conversion. Maps `BigInt` to `OtherShape` (never to `Integer(0)`,
   which actively lies in error messages).
@@ -146,6 +148,11 @@ introduced silent divergence (some local copies mis-described
   accumulation otherwise). Returns `None` for any non-integer
   variant. Decoders that need a typed error wrap the `None` at
   the call site.
+- `term_to_i64(&Term) -> Option<i64>` -- signed integer extraction.
+  Covers the same three wire shapes as `term_to_u64` but accepts
+  negative `Integer(i32)` values and negative `BigInt`s (sign byte
+  1, digit list at most 8 bytes). Returns `None` for any non-integer
+  variant. Use when the protocol field is signed.
 - `etf_map_get_atom_strict(&[(Term, Term)], &str) -> Result<Option<Atom>, TermDescription>`
   -- atom-keyed map lookup that distinguishes the three relevant
   cases: `Ok(None)` for key absent, `Ok(Some(atom))` for key
