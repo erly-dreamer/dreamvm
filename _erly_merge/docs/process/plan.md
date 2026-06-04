@@ -76,26 +76,45 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-4 ADR-citation proactive sweep (2026-06).**
+**Two proactive workspace sweeps (2026-06).**
 
-Workspace-wide sweep after axis-4 audit batches 1-11 reached
-saturation (149/149 crates). Four recurring patterns eliminated
-in one pass across all remaining scope docs (1 commit, 12 files):
+After axis-3 + axis-4 audits reached saturation, two sweeps
+closed the recurring drift patterns workspace-wide rather than
+per-batch.
 
-- **Pattern 1 (1 instance):** "view crate per ADR 0016" mislabel
-  -- ADR 0016 is adapter-crate carve-out; ADR 0010 is view-crate
-  criterion. Fixed in erly-eprof-tokio.
-- **Pattern 2 (1 instance):** Wrong ADR number -- "ADR 0010
-  adapter-crate oracle carve-out" in erly-pg-host-core; corrected
-  to ADR 0016.
-- **Pattern 3 (11 instances):** Bare "Per ADR 0016" citations
-  expanded to include "(adapter-crate oracle carve-out)" label
-  across erly-tracer-client, erly-trace-blocking, erly-pg-blocking,
-  erly-app-runtime-{blocking,tokio}, erly-instrument-{blocking,tokio},
-  erly-process-info-{blocking,tokio}, erly-supervisor-blocking.
-- **Pattern 4 (1 instance):** "view over" prose adjacent to ADR
-  0016 in erly-process-info-tokio oracle-posture block; clarified
-  to "adapter wrapper over" to avoid ADR 0010 ambiguity.
+- **ADR-citation sweep (1 commit, 12 files):**
+  - Pattern 1 (1 instance): "view crate per ADR 0016" mislabel
+    -- ADR 0016 is adapter-crate; ADR 0010 is view-crate. Fixed
+    in erly-eprof-tokio.
+  - Pattern 2 (1 instance): Wrong ADR number -- "ADR 0010
+    adapter-crate" in erly-pg-host-core; corrected to ADR 0016.
+  - Pattern 3 (11 instances): Bare "Per ADR 0016" citations
+    expanded to include "(adapter-crate oracle carve-out)" label
+    across erly-tracer-client, erly-trace-blocking,
+    erly-pg-blocking, erly-app-runtime-{blocking,tokio},
+    erly-instrument-{blocking,tokio},
+    erly-process-info-{blocking,tokio}, erly-supervisor-blocking.
+  - Pattern 4 (1 instance): "view over" prose adjacent to ADR
+    0016 in erly-process-info-tokio; clarified to "adapter wrapper
+    over" to avoid ADR 0010 ambiguity.
+
+- **TermDescription re-export sweep (2 commits, 13 crates):**
+  Pattern caught by erly-anchor-tokio fresh-eyes review --
+  `TermDescription` appears in a public error variant but no
+  `pub use erly_etf::TermDescription;` in error.rs, forcing
+  consumers to add erly-etf as a direct dep to name the type.
+  - Tokio wave: erly-app-runtime-tokio, erly-net-kernel-tokio,
+    erly-pg-tokio, erly-process-info-tokio, erly-supervisor-tokio,
+    erly-system-info-tokio.
+  - Blocking wave: erly-app-runtime-blocking,
+    erly-net-kernel-blocking, erly-pg-blocking,
+    erly-process-info-blocking, erly-supervisor-blocking,
+    erly-sys-blocking, erly-system-info-blocking.
+  - Already clean: erly-anchor-tokio, erly-cover-tokio,
+    erly-cover-blocking.
+  - Transparent-Codec pattern (not fix targets):
+    erly-code-{blocking,tokio}, erly-file-blocking,
+    erly-port-info-blocking.
 
 **Axis-4 batch 10 fix wave (2026-06).**
 
