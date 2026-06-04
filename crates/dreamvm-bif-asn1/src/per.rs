@@ -62,7 +62,7 @@ use crate::iolist::flatten_iolist;
 /// line 1224) is the C NIF's allocation-failure branch (`complete_len == 0`),
 /// which cannot occur in DREAM's allocating `Vec` model -- so the observable
 /// error code is always 49. Verified against OTP 28.3:
-/// `asn1rt_nif:encode_per_complete(<<99>>)` returns `{error, 49}` (a value,
+/// `asn1rt_nif:encode_per_complete_inner(<<99>>)` returns `{error, 49}` (a value,
 /// not an exit -- the exported function is the NIF itself).
 const PER_ASN1_ERROR_CODE: i64 = '1' as i64;
 
@@ -79,7 +79,7 @@ const PER_ASN1_ERROR_CODE: i64 = '1' as i64;
 /// the NIF (see the `-nifs([...])` attribute in `asn1rt_nif.erl`), so the
 /// `handle_error`/`exit` Erlang clauses in that module are dead code. The
 /// observable behaviour is a normal `{error, Code}` return -- verified against
-/// OTP 28.3: `asn1rt_nif:encode_per_complete(<<99>>)` returns `{error, 49}`
+/// OTP 28.3: `asn1rt_nif:encode_per_complete_inner(<<99>>)` returns `{error, 49}`
 /// as a value, not an exit.
 #[dreamvm_bif_macro::bif(
     module = "asn1rt_nif",
@@ -552,7 +552,7 @@ mod tests {
     /// Helper: run `encode_per_complete` over raw instruction bytes and return
     /// the output bytes, asserting success.
     fn complete(bytes: &[u8]) -> Vec<u8> {
-        let result = encode_per_complete(Term(Repr::Binary(bytes.to_vec())))
+        let result = encode_per_complete_inner(Term(Repr::Binary(bytes.to_vec())))
             .expect("encode_per_complete must succeed");
         match result.into_repr() {
             Repr::Binary(b) => b,
@@ -587,6 +587,6 @@ mod tests {
     /// Non-iolist input returns badarg.
     #[test]
     fn non_iolist_input_errors() {
-        assert!(encode_per_complete(Term(Repr::Int(5))).is_err());
+        assert!(encode_per_complete_inner(Term(Repr::Int(5))).is_err());
     }
 }

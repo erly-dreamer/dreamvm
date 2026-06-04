@@ -506,11 +506,11 @@ mod tests {
     }
 
     /// UNIVERSAL PRIMITIVE INTEGER zero.
-    /// OTP: `decode_ber_tlv(<<2,1,0>>)` -> `{{2,<<0>>},<<>>}`.
+    /// OTP: `decode_ber_tlv_inner(<<2,1,0>>)` -> `{{2,<<0>>},<<>>}`.
     #[test]
     fn decode_integer_zero() {
         let input = Term(Repr::Binary(vec![0x02, 0x01, 0x00]));
-        let result = decode_ber_tlv(input).expect("decode INTEGER zero");
+        let result = decode_ber_tlv_inner(input).expect("decode INTEGER zero");
         let (tag, value, rest) = unwrap_decode(result);
         assert_eq!(tag, Term(Repr::Int(2)), "UNIVERSAL INTEGER tag = 2");
         assert!(matches!(value.0, Repr::Binary(ref b) if b == &[0x00u8]));
@@ -518,13 +518,13 @@ mod tests {
     }
 
     /// UNIVERSAL CONSTRUCTED SEQUENCE containing two INTEGERs.
-    /// OTP: `decode_ber_tlv(<<48,6,2,1,1,2,1,2>>)` -> `{{16,[{2,<<1>>},{2,<<2>>}]},<<>>}`.
+    /// OTP: `decode_ber_tlv_inner(<<48,6,2,1,1,2,1,2>>)` -> `{{16,[{2,<<1>>},{2,<<2>>}]},<<>>}`.
     #[test]
     fn decode_sequence_two_ints() {
         let input = Term(Repr::Binary(vec![
             0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02,
         ]));
-        let result = decode_ber_tlv(input).expect("decode SEQUENCE");
+        let result = decode_ber_tlv_inner(input).expect("decode SEQUENCE");
         let (tag, value, rest) = unwrap_decode(result);
         assert_eq!(tag, Term(Repr::Int(16)), "SEQUENCE tag = 16");
         assert!(matches!(rest.0, Repr::Binary(ref b) if b.is_empty()));
@@ -533,7 +533,7 @@ mod tests {
     }
 
     /// iolist input is accepted (F-0007).
-    /// OTP: `decode_ber_tlv([2,1,[0]])` -> `{{2,<<0>>},<<>>}`.
+    /// OTP: `decode_ber_tlv_inner([2,1,[0]])` -> `{{2,<<0>>},<<>>}`.
     #[test]
     fn decode_accepts_iolist() {
         // Build [2, 1, [0]] -- a nested iolist equivalent to <<2,1,0>>.
@@ -542,7 +542,7 @@ mod tests {
             Term(Repr::Int(2)),
             cons(Term(Repr::Int(1)), cons(inner, Term(Repr::Nil))),
         );
-        let result = decode_ber_tlv(list).expect("decode iolist");
+        let result = decode_ber_tlv_inner(list).expect("decode iolist");
         let (tag, value, _) = unwrap_decode(result);
         assert_eq!(tag, Term(Repr::Int(2)));
         assert!(matches!(value.0, Repr::Binary(ref b) if b == &[0x00u8]));
@@ -556,13 +556,13 @@ mod tests {
     #[test]
     fn roundtrip_sequence_large_int() {
         let original: Vec<u8> = vec![0x30, 0x05, 0x02, 0x03, 0x00, 0xFF, 0xE1];
-        let decoded =
-            decode_ber_tlv(Term(Repr::Binary(original.clone()))).expect("decode for roundtrip");
+        let decoded = decode_ber_tlv_inner(Term(Repr::Binary(original.clone())))
+            .expect("decode for roundtrip");
         let tlv = match decoded.0 {
             Repr::Tuple(ref e) => e[0].clone(),
             _ => panic!("expected {{TLV, Rest}}"),
         };
-        let re_encoded = encode_ber_tlv(tlv).expect("encode for roundtrip");
+        let re_encoded = encode_ber_tlv_inner(tlv).expect("encode for roundtrip");
         assert!(matches!(re_encoded.0, Repr::Binary(ref b) if b == &original));
     }
 
@@ -570,72 +570,72 @@ mod tests {
     #[test]
     fn decode_with_trailing_bytes() {
         let input = Term(Repr::Binary(vec![0x02, 0x01, 0x07, 0xDE, 0xAD]));
-        let result = decode_ber_tlv(input).expect("decode with trailing");
+        let result = decode_ber_tlv_inner(input).expect("decode with trailing");
         let (_, _, rest) = unwrap_decode(result);
         assert!(matches!(rest.0, Repr::Binary(ref b) if b == &[0xDEu8, 0xAD]));
     }
 
     /// Truncated input returns the OTP exit shape with position (F-0005).
-    /// OTP: `decode_ber_tlv(<<2>>)` -> `exit({error,{asn1,{invalid_value,0}}})`.
+    /// OTP: `decode_ber_tlv_inner(<<2>>)` -> `exit({error,{asn1,{invalid_value,0}}})`.
     #[test]
     fn decode_truncated_carries_position() {
         let input = Term(Repr::Binary(vec![0x02]));
-        let err = decode_ber_tlv(input).expect_err("truncated must error");
+        let err = decode_ber_tlv_inner(input).expect_err("truncated must error");
         let reason = exit_reason(&err);
         // {error, {asn1, {invalid_value, 0}}}
         assert_error_asn1_reason_pos(&reason, "invalid_value", 0);
     }
 
     /// Length-overrun error reports the position of the length byte (F-0005).
-    /// OTP: `decode_ber_tlv(<<2,5,0>>)` -> `exit({error,{asn1,{invalid_value,1}}})`.
+    /// OTP: `decode_ber_tlv_inner(<<2,5,0>>)` -> `exit({error,{asn1,{invalid_value,1}}})`.
     #[test]
     fn decode_length_overrun_position() {
         let input = Term(Repr::Binary(vec![0x02, 0x05, 0x00]));
-        let err = decode_ber_tlv(input).expect_err("length overrun must error");
+        let err = decode_ber_tlv_inner(input).expect_err("length overrun must error");
         let reason = exit_reason(&err);
         assert_error_asn1_reason_pos(&reason, "invalid_value", 1);
     }
 
     /// Indefinite-length on a primitive errors with invalid_length at pos 2.
-    /// OTP: `decode_ber_tlv(<<2,16#80,0,0>>)` -> `exit({error,{asn1,{invalid_length,2}}})`.
+    /// OTP: `decode_ber_tlv_inner(<<2,16#80,0,0>>)` -> `exit({error,{asn1,{invalid_length,2}}})`.
     #[test]
     fn decode_indefinite_primitive_position() {
         let input = Term(Repr::Binary(vec![0x02, 0x80, 0x00, 0x00]));
-        let err = decode_ber_tlv(input).expect_err("indefinite primitive must error");
+        let err = decode_ber_tlv_inner(input).expect_err("indefinite primitive must error");
         let reason = exit_reason(&err);
         assert_error_asn1_reason_pos(&reason, "invalid_length", 2);
     }
 
     /// Bad long-form tag errors with invalid_tag at pos 2.
-    /// OTP: `decode_ber_tlv(<<16#1F,16#FF,16#FF,16#FF>>)` ->
+    /// OTP: `decode_ber_tlv_inner(<<16#1F,16#FF,16#FF,16#FF>>)` ->
     ///   `exit({error,{asn1,{invalid_tag,2}}})`.
     #[test]
     fn decode_bad_long_tag_position() {
         let input = Term(Repr::Binary(vec![0x1F, 0xFF, 0xFF, 0xFF]));
-        let err = decode_ber_tlv(input).expect_err("bad long tag must error");
+        let err = decode_ber_tlv_inner(input).expect_err("bad long tag must error");
         let reason = exit_reason(&err);
         assert_error_asn1_reason_pos(&reason, "invalid_tag", 2);
     }
 
     /// Long length-of-length overflow reports invalid_length at pos 6.
-    /// OTP: `decode_ber_tlv(<<2,16#88,255,255,255,255,255,255,255,255>>)` ->
+    /// OTP: `decode_ber_tlv_inner(<<2,16#88,255,255,255,255,255,255,255,255>>)` ->
     ///   `exit({error,{asn1,{invalid_length,6}}})`.
     #[test]
     fn decode_lenoflen_overflow_position() {
         let input = Term(Repr::Binary(vec![
             0x02, 0x88, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
         ]));
-        let err = decode_ber_tlv(input).expect_err("lenoflen overflow must error");
+        let err = decode_ber_tlv_inner(input).expect_err("lenoflen overflow must error");
         let reason = exit_reason(&err);
         assert_error_asn1_reason_pos(&reason, "invalid_length", 6);
     }
 
     /// `encode_ber_tlv` on malformed input returns `{error, -1}`, not an
     /// exception (F-0006).
-    /// OTP: `encode_ber_tlv(foo)` -> `{error,-1}` (a value).
+    /// OTP: `encode_ber_tlv_inner(foo)` -> `{error,-1}` (a value).
     #[test]
     fn encode_invalid_returns_error_tuple() {
-        let result = encode_ber_tlv(Term::atom("foo".parse().expect("static atom")))
+        let result = encode_ber_tlv_inner(Term::atom("foo".parse().expect("static atom")))
             .expect("encode must return a value, not raise");
         match result.into_repr() {
             Repr::Tuple(ref e) if e.len() == 2 => {
@@ -646,13 +646,13 @@ mod tests {
         }
     }
 
-    /// `encode_ber_tlv({2, 1})` (value is a bare int, not binary/list) also
+    /// `encode_ber_tlv_inner({2, 1})` (value is a bare int, not binary/list) also
     /// returns `{error, -1}`.
-    /// OTP: `encode_ber_tlv({2,1})` -> `{error,-1}`.
+    /// OTP: `encode_ber_tlv_inner({2,1})` -> `{error,-1}`.
     #[test]
     fn encode_bad_value_returns_error_tuple() {
         let tlv = Term(Repr::Tuple(vec![Term(Repr::Int(2)), Term(Repr::Int(1))]));
-        let result = encode_ber_tlv(tlv).expect("encode must return a value");
+        let result = encode_ber_tlv_inner(tlv).expect("encode must return a value");
         match result.into_repr() {
             Repr::Tuple(ref e) if e.len() == 2 => {
                 assert_eq!(e[1], Term(Repr::Int(-1)));
