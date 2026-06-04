@@ -319,11 +319,12 @@ For deeper orientation (when designing or evaluating proposals):
    doc(s). `triage.md` is the routing tool when an answer is not
    self-evident.
 6. `docs/by-design.md` for specific callouts.
-7. `docs/decisions/README.md` -> ADR index, then any ADRs
-   touching the area you are working on. ADRs 0001-0027 are the
-   current set; 0008 is the differential-testing / oracle
-   discipline; 0009 amends ADR 0001's sibling clause to allow
-   same-layer DAGs; 0010 amends ADR 0008 with the view-crate
+7. `docs/decisions/README.md` -> ADR index (canonical; see it
+   for the full list), then any ADRs touching the area you are
+   working on. Key decisions by number:
+   0008 is the differential-testing / oracle discipline;
+   0009 amends ADR 0001's sibling clause to allow same-layer
+   DAGs; 0010 amends ADR 0008 with the view-crate
    oracle-inheritance criterion; 0011 amends ADR 0004 with the
    consolidation-sweep enumeration discipline; 0012 amends
    ADR 0004 to accept creation=0 in identity types; 0013
@@ -342,10 +343,12 @@ For deeper orientation (when designing or evaluating proposals):
    `erly-dialect` as the consolidated language-dialect
    rendering crate; 0022 splits client-style crate constructors
    into standalone (fabricated identity) vs Node-bound (real pid
-   from `erly-node-blocking`); 0023 establishes the consumer-controlled
-   deferred-reply pattern for `erly-node-blocking`'s `SpawnHandler`
-   (erly-node-blocking owns no executor; consumers compose with whatever
-   runtime / thread pool they already use); 0024 closes
+   from `erly-node-blocking`); 0023 establishes the consumer-
+   controlled deferred-reply principle (erly-node-blocking owns no
+   executor; consumers compose with whatever runtime / thread pool
+   they already use); the original `SpawnHandler`/`NodeReplyHandle`
+   mechanism was superseded by ADR 0035's event model -- the
+   principle stands, the surface changed; 0024 closes
    ADR 0017's deferred multi-family question by establishing
    `with_node(&Node)` as the canonical multi-family adapter-
    sharing entry point on phase-9.5 `-live` wrappers, with
@@ -372,6 +375,16 @@ For deeper orientation (when designing or evaluating proposals):
    (codec + sync + async clients); 0030 blocking pool design
    (adapter waker + thread-per-peer); 0031 host crates for
    local protocol participation; 0032 naming convention.
+   0033 sets MSRV to 1.85 for edition 2024 (amended to 1.88 for
+   let-chain support); 0034 establishes the `NodeSubstrate` seam
+   as the abstraction between host-logic `-core` crates and
+   concrete runtimes (blocking / tokio / DREAM); 0035 establishes
+   the inbound spawn-request seam -- `SPAWN_REQUEST` becomes a
+   driver-fed `SubstrateEvent`; `SpawnHandler` / `SpawnDecision`
+   removed; 0036 extends the oracle carve-out (ADR 0016) to host
+   crates: a `-host-{blocking,tokio}` pair that is a thin bridge
+   over a tested `-core` crate does not need its own differential
+   oracle.
 8. `docs/design/00-overview.md` -> ecosystem vision, planned
    tiers; includes the future `erly-` / `erly-` split
    direction (generic BEAM building blocks vs analysis-
@@ -587,10 +600,11 @@ expensive mistakes.
 - **Treating `erly-node-tokio` as a port of `erly-node-blocking`.**
   It is a rewrite. The blocking node holds state in
   `Rc<RefCell<NodeCore>>` (it is `!Send` by design). The tokio
-  sibling requires a different ownership model -- either
-  `Arc<Mutex<NodeCore>>` or the actor pattern. The choice
-  surfaces during the host-tier-1 buildout (which stabilises
-  the API surface on blocking first). Sequencing per ADR 0028.
+  sibling requires a different ownership model. The choice was
+  made: `Arc<tokio::sync::Mutex<NodeCore>>` -- straight ownership
+  translation with a per-drive-loop lock acquire. The actor
+  pattern was considered and declined. `erly-node-tokio` shipped
+  as Status: ready (v0.1). Detail in ADR 0028.
 - **Mistaking state-safe for promptly-cancellable in async APIs.**
   Every async public API in the workspace is cancellation-state-
   safe: dropping the future leaves the pool / RPC / adapter
