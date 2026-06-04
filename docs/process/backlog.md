@@ -308,16 +308,6 @@ Each names the trigger that promotes it.
 
 In-DREAM cleanup blocked on concrete dependencies.
 
-- **More hardcoded `nonode@nohost` checks may exist.** A search
-  in non-test code found one in `dreamvm-bif-pg::term_conv` (the
-  caller passes the live node atom, so it's correctly
-  parameterised), one in `term_to_binary.rs` (test helper),
-  and the legacy sentinel constant in `dreamvm-distribution::
-  local_identity`. Worth a wider audit before v1.0: any check
-  of the form `node.as_str() == "nonode@nohost"` that runs
-  during normal operation (not just non-distributed startup)
-  is a candidate for the live-identity treatment.
-
 - **`BifTable::resolve_bif` only covers `BIF_REGISTRY`, not
   `PROCESS_BIF_REGISTRY`.** IR lowering's `require_bif` calls
   `bif_resolver.resolve_bif(...)`. The resolver is implemented
@@ -403,19 +393,6 @@ a cold pickup sees them.
   entry to log what gets passed -- if the impl is never called
   for the failing refs, the dispatch is going somewhere else.
 
-- **`trap-driver task aborted on listener-close` is silent in
-  trace.** When `tls_listener_close` (or any other listener
-  teardown path) drops the listener `Mutex`, the parked
-  `inner.lock().await -> l.accept().await` futures in sibling
-  acceptor traps panic or get dropped; their `tx` senders die;
-  the trap drain sees `TryRecvError::Disconnected`. Phase 6.3's
-  new `dreamvm-trap-drain owner=... -> DISCONNECTED` trace line
-  exposes the count, but the cause (which listener closed?
-  which supervisor cascaded?) is still inferred. A pid-keyed
-  "which listener close triggered this" log would close the
-  loop. Pre-condition for catching "concurrent shutdown vs.
-  in-flight handshake" races cleanly.
-
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon
   signal race), a pid stays in `PriorityQueue` with no backing
@@ -436,17 +413,6 @@ a cold pickup sees them.
   window (e.g. testing for race conditions in supervisor
   shutdown) would observe the difference. Open question on
   whether this needs aligning before v1.0.
-
-- **`dreamvm-exit-to` trace covers link prop + exit/2; kill
-  signals from supervisor shutdown still uncovered.**
-  `DREAMVM_TRACE_EXIT_TO=name` fires in
-  `ProcessTable::exit_process` when iterating `proc.links`
-  AND in `bif_exit_2` (`do_exit_2` in
-  `dreamvm-bif-erlang/src/process.rs`). It does NOT cover
-  supervisor-shutdown kill signals. Extending to cover all
-  signal-based exits would close the diagnostic gap. Low
-  effort; defer until
-  the next round of substrate diagnostics work.
 
 - **`BEAM_INTERP_STACK_SIZE = 32 MiB` is empirical, not
   justified.** Five call sites (tokio runtime worker, daemon
@@ -503,15 +469,6 @@ a cold pickup sees them.
   future test that does will trip the hidden default and look like
   a regression. If the spread grows, plumb a default
   `Arc<ExportRegistry>` into `ProcessTable::new`.
-
-- **`#[bif]` macro `BifEntry` array entries still hand-listed.** The
-  shim auto-emission landed this session; `BIF_REGISTRY` /
-  `PROCESS_BIF_REGISTRY` entries themselves still need a hand-typed
-  `BifEntry { module, function, arity, cost, func }` line per BIF.
-  Closing that fully needs `inventory` / `linkme` collection (the
-  macro emits `inventory::submit!` per BIF; `BifTable::new` walks
-  the distributed-slice instead of the static array). Cross-ref
-  the duplicate entry in *Internal cleanup* above.
 
 ## Post-v0.5 substrate / Phoenix-stack observations (queued)
 
