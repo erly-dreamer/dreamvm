@@ -454,6 +454,18 @@ tokio.
   `erly-node-substrate-conformance::run_all` against a real
   `NodeSubstrateGuard`, proving the async node satisfies the
   cross-substrate executable spec.
+- **NodeSubstrate surface tests.** `substrate.rs` (8 tests)
+  drives the full `NodeSubstrate` surface -- identity
+  allocation, `spawn_local_named`, `send`, `reply_gen_call`,
+  `reply_spawn_request` -- against a real `NodeSubstrateGuard`.
+  Mirrors `crates/erly-node-blocking/tests/substrate.rs`.
+- **Pending-events wakeup tests.** `pending_events_notify.rs`
+  (4 tests) pins the `Node::pending_events_notified` wakeup
+  contract: basic wakeup, lost-wakeup-window (notify fires
+  before arm; subsequent take still sees events), coalescing
+  (two pushes between notify calls produce one notification),
+  and pre-arm-push (events pushed before notify is armed are
+  visible on first take).
 - **Real-OTP integration tests (live by default).**
   `realotp_exit_signals.rs` and `realotp_inbound_monitor.rs`:
   injected dist frames (ops 28/24) plus live OTP fixture paths
