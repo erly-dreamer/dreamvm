@@ -1,6 +1,6 @@
 //! Unit tests for core scanning behaviour.
 
-use erly_edoc::{TagName, extract_docs};
+use erly_edoc::{TagName, extract_docs, probe};
 
 #[test]
 fn empty_source_yields_no_sections() {
@@ -341,4 +341,29 @@ fn empty_double_percent_line_in_body_contributes_two_spaces() {
     let tag = &sections.sections[0].tags[0];
     assert_eq!(tag.name, TagName::Doc);
     assert_eq!(tag.body, "first\n  \n   third");
+}
+
+// ---------------------------------------------------------------------------
+// probe() -- ADR 0018 format-detection entry point
+// ---------------------------------------------------------------------------
+
+#[test]
+fn probe_returns_false_for_empty_source() {
+    assert!(!probe(""));
+}
+
+#[test]
+fn probe_returns_false_when_no_edoc_tags() {
+    assert!(!probe("%% plain comment\nfoo() -> ok.\n"));
+}
+
+#[test]
+fn probe_returns_true_when_edoc_tag_present() {
+    assert!(probe("%% @doc Does the thing.\nfoo() -> ok.\n"));
+}
+
+#[test]
+fn probe_returns_true_when_only_unknown_tag_present() {
+    // Unknown tags still produce a section with TagName::Unknown.
+    assert!(probe("%% @made_up body\nfoo() -> ok.\n"));
 }

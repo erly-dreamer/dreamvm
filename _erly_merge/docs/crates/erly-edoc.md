@@ -61,9 +61,15 @@ References:
 ### Crate-wide shape
 
 ```text
-// One entry point. Input is a UTF-8 source string; output is a
+// Primary entry point. Input is a UTF-8 source string; output is a
 // typed list of doc sections. The function is total (no Result).
 pub fn extract_docs(source: &str) -> DocSections;
+
+// Cheap format-detection probe per ADR 0018. Returns `true` when
+// `source` contains at least one EDoc comment block with a recognised
+// tag (i.e. when `extract_docs` would return a non-empty sections vec).
+// Suitable as a fast pre-filter before committing to a full scan.
+pub fn probe(source: &str) -> bool;
 
 pub struct DocSections {
     /// Each contiguous comment block that contained at least
@@ -253,6 +259,10 @@ is added in a future release (to match the format-crate pattern), an
   its input.
 - `extract_docs` entry point is total (no `Result`; `&str` input
   is already valid UTF-8 -- see error-type notes above).
+- `probe(source: &str) -> bool` implemented per ADR 0018;
+  returns `true` when `extract_docs` would produce a non-empty
+  sections vec. Tested in `tests/scanning.rs` (4 cases:
+  empty source, no tags, tag present, unknown tag present).
 - `TagName::as_str` returns the canonical lowercase
   name for each known variant.
 - Aliases (`@return` -> `Returns`, `@TODO` -> `Todo`)

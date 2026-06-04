@@ -69,3 +69,15 @@ pub use types::{DocSection, DocSections, EdocTag, TagName};
 pub fn extract_docs(source: &str) -> DocSections {
     scanner::extract_docs(source)
 }
+
+/// Cheap format-detection probe per ADR 0018.
+///
+/// Returns `true` when `source` contains at least one EDoc comment block with
+/// a recognised tag -- i.e. when [`extract_docs`] would return a non-empty
+/// [`DocSections`].
+///
+/// Suitable for use as a fast pre-filter: run `probe` before committing to a
+/// full `extract_docs` call when scanning many files for EDoc content.
+pub fn probe(source: &str) -> bool {
+    !scanner::extract_docs(source).sections.is_empty()
+}
