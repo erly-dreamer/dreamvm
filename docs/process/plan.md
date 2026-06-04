@@ -110,82 +110,103 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**v0.5 -- DONE.**  Phase 7 closure landed across this session:
+**v0.5 SHIPPED**; **post-v0.5 substrate grind underway.**  The current
+focus is closing the substrate cleanups + BEAM-compat bugs queued
+behind Phase 7.  This session's landed work since the `v0.5.0` tag:
 
-- **G2 smoke personas dispatched + folded** -- three persona reports
-  (Phoenix dev, SRE/operator, evaluator) ran read-only against the
-  docs.  Personas 1 + 2 flagged external-adopter gaps (build flow,
-  observability, ops shape) which are v0.6+ scope per the
-  stewardship audience definition; folded into `backlog.md`
-  *Post-v0.5 doc gaps from G2 personas*.  Persona 3 (evaluator)
-  returned READY on the v0.5 audience.
-- **Z4 cold-start harness landed** at `crates/dreamvm-acceptance/
-  tests/perf.rs`.  Baseline measured ~1030ms.  Perf bars
-  re-baselined to v0.6 in `docs/stewardship/performance-bar.md`
-  with explicit rationale: v0.5 ships the cluster-acceptance
-  headline + records the trajectory number; the <100ms cold-start
-  + <=1.5x throughput commitments shift to v0.6 alongside Tier 2
-  JIT lifting the boot path.
-- **Z5 release-readiness walk** at `docs/process/v0.5-readiness-
-  walk.md` records the per-axis verdict (all READY or READY-by-
-  rebaseline) and the audit trail.
-- **Z6 tag cut** -- `v0.5.0` cut on `main`.
+- **nodedown delivery unified through `ProcessFlags` counters**
+  (commit `a2270e0`).  Real BEAM-compat fix: BIF-style subscribers
+  via `:net_kernel.monitor_nodes(true)` now receive nodedown messages
+  (they always received nodeups; the nodedown path walked a separate
+  test-only Vec).  `monitor_nodes_with_reason_count` added; the
+  separate `node_monitors` Vec on `DreamNode` deleted.
+- **`exit_process` walks `monitors_out` to clean stale `monitors_in`
+  on targets** (commit `e4fa562`).  Root-cause fix for the
+  'Supervisor received unexpected message: {:DOWN, ...}' log noise:
+  a dying watcher left dangling refs on each monitored target; a
+  later exit on the target would walk a stale ref + dead-pid tuple.
+  OTP analogue: `erts_proc_exit_handle_monitor` in the origin arm.
+- **Match-spec `eval_expr -> Option<Term>` + full guard_tab[]**
+  (commit `1a360fb`).  Arithmetic + bitwise + BIF-guard surface now
+  covered; badarg propagates as guard-fail (matching OTP
+  matchCatch semantics).  Single-test crate covers 123 new arms.
+- **`run_blocking_io` deleted from `dreamvm-bif-inet`** (commit
+  `d2a2d83`, chunk 1 of 5 per `block-on-elimination-survey.md`).
+  Listener + socket mutexes switched from `tokio::sync::Mutex` to
+  `std::sync::Mutex`; reader task restructured so the read half
+  is owned by the task rather than locked across `.await`.
+- **`Repr::Map(_)` raw-construction sweep** (commit `e940b47`).
+  Callers across 11 crates migrated to
+  `Term::map_from_pairs` / `map_from_sorted`; sorted-key invariant
+  is now enforced by the API (debug_assert under
+  `cargo test`/`cargo run`).
+- **`DREAMVM_TRACE_EXIT_TO` covers node-teardown** (commit `61eadfa`):
+  the application-master shutdown delivery in
+  `Scheduler::deliver_node_teardown` now traces.
+- **Pid-keyed trap-listener-close trace** (commit `471891e`):
+  `DREAMVM_TRACE_LISTENER_CLOSE` env-gates a line at
+  `tls_listener_close` / `socket_close` so a
+  `dreamvm-trap-drain owner=... -> DISCONNECTED` event can be
+  back-traced to its trigger.
+- **`DREAMVM_TRACE_REF_TO_LIST`** (commit `4408960`): diagnostic
+  at `bif_ref_to_list_proc` entry so the Inspect.Reference
+  ArgumentError investigation (#34) can confirm whether the BIF
+  is reached for the failing refs.
+- **Backlog grooming**: 320 lines pruned from `backlog.md`; stale
+  DONE-in-place entries deleted (commit `5cd893d`).
+- **`docs/process/block-on-elimination-survey.md`** (commit
+  `8a98911`): 14-site inventory + 5-chunk landing plan for the
+  `block_on` substrate cleanup; chunk 1 (inet) landed; chunk 2
+  (ssl) in flight; chunks 3-5 queued.
 
-Quality-tail cleanup that landed alongside Phase 7 (substrate +
-mechanical):
-
-- `bif-erlang`: `erlang:load_nif/2` stub closes the `prim_tty` boot
-  storm.
-- Rust-AC sunset per ADR 0012 (commit `610a2f8`).
-- `DREAMVM_TRACE_EXIT_TO` extended to cover the link-to-dead-target
-  noproc-to-caller arm and dist-inbound exits.
-- `nonode@nohost` audit + bootstrap-only construction site cleanup
-  in `init_otp_logger_ets`.
-- `Term::map_from_sorted` constructor + two latent unsorted-map
-  bug fixes (`init_otp_logger_ets`'s primary_config, pg
-  `monitor_scope` snapshot).
-- `Pool::wake` double-enqueue dedup via `in_queue: HashSet<ErlPid>`
-  + conditional `deliver_external` wake (skip when receiver is
-  Runnable / Running / TrapWaiting).
-- `{nodeup, Node, Info}` 3-tuple delivery for info-style
-  subscriptions via `monitor_nodes_with_info_count`.
-- Match-spec guard extension: `andalso`, `orelse`, `xor` +
-  `is_reference`, `is_port`, `is_function`, `is_map`, `is_boolean`.
-- `cached_atom!` macro + inline temp-AtomTable sites swept to the
-  cleaner `AtomIndex::pack(Atom, 0, 0)` pattern.
+The v0.5 closure work (Z4 + Z5 + Z6) is summarised in commit
+history before the tag (`0e2828a`) and in
+`docs/process/v0.5-readiness-walk.md`.
 
 ## Up next
 
-v0.5 is shipped.  The next focus is the **post-v0.5 substrate
-roadmap** -- the cleanups queued behind Phase 7 + the persona-
-surfaced doc gaps that the 1.0 trigger (per ADR 0007) names as
-gating.  Open backlog items:
+The substrate-cleanup queue ordered by leverage; each is a
+distinct task in the session task list and may run across
+multiple sessions:
 
-- **Sync `block_on` in BIF bodies** (task #2).  Highest priority
-  substrate per `backlog.md`; deletes the pattern, replaces sync
-  syscalls with `std::net` types, routes genuine async through
-  `trap_io`.  Unblocks ~6 BIF crates' deepest tokio coexistence
-  friction.
+- **`block_on` chunks 2-5** (task #2).  Chunk 2 (dreamvm-bif-ssl
+  Category 1 -- listener close + peercert) + chunk 3 (ssl socket
+  close trap + sweep) currently in flight as a subagent.
+  Remaining: chunk 4 (dreamvm-port: `cmd.spawn` + write/close
+  trap) and chunk 5 (dreamvm-bif-pg, substantial -- struct-
+  dispatch path).  See `block-on-elimination-survey.md`.
 - **Move trap state onto `Process`** (task #4).  Kills the global
   `async_bif::registry`; trap Future + result slot live on the
-  `Process` directly.  Substantial: touches 6+ crates.
+  `Process` directly.  Best landed *after* the `block_on` chunks
+  so the trap shape is stable.
 - **Event-queue dist -> scheduler delivery** (task #5).
   Precondition for cleanly splitting the scheduler onto its own
   thread without `Mutex<Scheduler>` wrap.
 - **`erlang:monitor(process, RemotePid)` dist signal path**
-  (task #38).  DOWN delivery on remote process exit + connection
-  drop.
+  (task #38).  DOP_MONITOR_P setup + DOP_MONITOR_P_EXIT inbound /
+  outbound + nodedown synthesis.  Substantial.  A prior agent
+  attempt was killed (escaped its worktree); re-dispatch with
+  strict CWD guards.
 - **`apply_fun` trap+resume substrate** (task #54).  Unblocks
-  telemetry handler dispatch + ets:foldl/foldr / maps:fold on
-  blocking closures.
+  telemetry handler dispatch + `ets:foldl/foldr` / `maps:fold`
+  with blocking closures.
 - **`Inspect.Reference` ArgumentError root cause** (task #34).
-  Investigative.
+  Investigative; `DREAMVM_TRACE_REF_TO_LIST` env-gate landed in
+  commit `4408960` -- next failing-acceptance run confirms
+  whether the BIF is reached at all.
+- **`#[bif]` macro migration** (task #74).  Six hand-written-shim
+  BIF crates (asn1 / pg / crypto / inet / ssl / file).
+  dreamvm-bif-asn1 in flight as the trailblazer.
+- **Adopt `tracing` crate for substrate instrumentation**
+  (task #73).  Replace the env-gated `eprintln!` zoo with
+  structured spans + `EnvFilter`.
+- **Sweep raw `Repr::Map(_)` callers**.  CLOSED (commit `e940b47`).
 - **Persona-surfaced doc gaps for v0.6+** -- `mix release` story,
   `dream.toml` schema reference, deploy guide, operator
   observability surface, diagnostic runbook, BEAM-compat coverage
-  matrix, alt-BEAM comparison table, `acceptance/` README,
-  CONTRIBUTING, `dreamvm-cli --help` reference doc.  Source:
-  `backlog.md` *Post-v0.5 doc gaps from G2 personas*.
+  matrix, alt-BEAM comparison table, CONTRIBUTING,
+  `dreamvm-cli --help` reference doc.  Source: `backlog.md`
+  *Post-v0.5 doc gaps from G2 personas*.
 
 The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
 `DREAMVM_TRACE_EXCEPTIONS`, `DREAMVM_TRACE_EXIT_TO=name` (covers
