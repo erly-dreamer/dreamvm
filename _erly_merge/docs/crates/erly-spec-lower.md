@@ -246,19 +246,26 @@ hot work). "Don't be embarrassing" budget; no benchmark gate at v0.1.
 
 ## Test strategy
 
-- **Real-fixture lowering:** lower the `-spec`s extracted from a committed
-  `.beam`'s Dbgi (reuses the `gen_server.beam` fixture committed under
-  `erly-behaviours`) and assert the lattice types by subtyping (e.g.
+- **Real-fixture lowering** (`tests/realfixture.rs`): lower the
+  `-spec`s extracted from a committed `.beam`'s Dbgi (reuses the
+  `gen_server.beam` fixture committed under `erly-behaviours`) and
+  assert the lattice types by subtyping (e.g.
   `gen_server:reqids_size/1` returns `non_neg_integer()`,
-  `reply/2` returns the singleton atom `ok`). See `tests/realfixture.rs`.
-- **Per-form unit tests:** each `TypeExpr` variant lowers to the expected
-  lattice shape (unions, ranges, maps required/optional, records, funs,
-  bounded funs with constraints, user/remote types, type vars).
-- **Body resolution:** a recursive `-type tree() :: {node, tree(),
-  tree()} | leaf` registers and resolves without diverging; an `-opaque`
-  is nominal outside its module and transparent inside.
-- **Fallback:** an unrecognised / forward-compat form lowers to `any()`,
-  not a panic.
+  `reply/2` returns the singleton atom `ok`).
+- **Per-form unit tests** (`src/lower.rs`, 34 tests): each
+  `TypeExpr` variant lowers to the expected lattice shape (unions,
+  ranges, maps required/optional, records lowering to `tuple()`,
+  funs, bounded funs with constraints, user/remote types, type
+  vars, empty union / `none()`, `any()`).
+- **Body resolution** (`src/spec_db.rs`, 20 tests): `SpecDb`
+  construction from hand-built `Form` values; spec/type/callback
+  insertion; forward-ref resolution; recursive type registration
+  without diverging; opaque-vs-transparent distinction inside vs
+  outside the defining module.
+- **Scope lookup** (`src/scope.rs`, 2 tests): registered vs
+  unregistered type lookup.
+- **Fallback:** an unrecognised / forward-compat form lowers to
+  `any()`, not a panic.
 
 ## Open questions
 

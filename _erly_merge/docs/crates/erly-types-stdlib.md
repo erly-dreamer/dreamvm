@@ -221,9 +221,10 @@ documented function; none is needed today.
   metadata (not assumed).
 - `register_stdlib_types(ctx)` registers every transparent local `-type`
   body across the corpus, so a transparent reference inside any covered
-  signature resolves rather than dangling; a test asserts a referencing
-  signature sees through its alias after registration. Opaque references
-  stay nominal by construction.
+  signature resolves rather than dangling; `tests/resolution.rs` asserts
+  that a referencing signature sees through its alias after registration
+  and that an opaque reference stays nominal outside its defining module
+  per D-OPAQUE-VIEW.
 - Completeness is gate-enforced: `cargo xtask check-types-stdlib-coverage`
   asserts every *documented* function in the module set carries a `-spec`
   (so it has a builder). No overrides exist (none needed -- extraction is
@@ -343,6 +344,18 @@ no benchmark gate at v0.1.
     through to `calendar:datetime/0`;
   - resolution edges -- out-of-coverage module, unknown name, wrong
     arity all return `None`.
+- **Type-reference resolution tests** (`tests/resolution.rs`,
+  5 tests): transparent alias resolution through
+  `maps:iterator_order(Key)` body (verified against
+  `lib/stdlib/src/maps.erl`); opaque nominal isolation for
+  `maps:iterator(Key, Value)` outside the defining module per
+  D-OPAQUE-VIEW. These are distinct from `tests/lookup.rs` in
+  that they verify the *resolution* contract, not just that
+  signatures are registered and buildable.
+- **Inline unit tests** (`src/template.rs`, 3 tests): `fresh_ctx()`
+  resolves stdlib aliases; two forks of `fresh_ctx()` are
+  independent (body tables diverge after fork);
+  `fresh_ctx_with_widening` overrides widening params correctly.
 - **Completeness gate** (`cargo xtask check-types-stdlib-coverage`,
   wired into `just preflight`): asserts the corpus covers every documented
   function in the module set (no documented `-spec`-less export). This is
