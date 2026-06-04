@@ -62,10 +62,9 @@ routing several submodules through sans-io codec sibling crates
   `tests/realotp.rs` self-skips when `epmd`/`erl` are absent and
   runs by default otherwise (every v0.1 verb, including the codec-
   delegated ones and the ETS fixation verbs against a real fixed
-  table). No committed oracle file at this layer -- the wire-format
-  truth lives in `erly-rpc` / `erly-erldist`, which are
-  oracle-backed; ADR-0015 oracle-file generation here stays
-  deferred until a consumer surfaces the need.
+  table). No committed oracle file at this layer; the ADR-0008
+  oracle for the inline `ets` reply parsing is deferred with an
+  engineering reason -- see the *Deferred* section.
 
 **Deferred (not blocking ready):**
 
@@ -791,6 +790,37 @@ record of what the ready bar required lives in git history.
   per-supervisor recursive walk is correct and serviceable;
   the batched variant earns its place when explorer surfaces
   a "thousands of supervisors" workload.
+- **Differential oracle against OTP (ADR 0008) for the `ets`
+  submodule's inline reply parsing.** The codec-sibling-
+  delegated verbs (`process`, `app`, `system`) inherit oracle
+  coverage from the sibling crates they delegate to
+  (`erly-process-info`, `erly-system-info`, `erly-app-runtime`,
+  `erly-net-kernel`, `erly-global`) per the ADR-0017 design.
+  ADR 0016 (adapter-crate carve-out) does not apply to this
+  crate: `erly-cluster` is not a byte-threading adapter but a
+  layer-6 composition crate that owns its own inline `ets`
+  reply parsing (discriminant dispatch over `Reference | Name`
+  for `EtsTableId`; `EtsInfoKey` proplist decode for `info`;
+  fixation state shape for `fixed` / `fixation`). A
+  `gen-cluster-ets-oracle` probe would drive `ets:all/0`,
+  `ets:info/1`, `ets:info/2` (fixation keys) against real OTP
+  ETS tables and commit a TOML with structural oracle entries
+  under `crates/erly-cluster/tests/fixtures/
+  cluster_ets_oracle.toml`.
+  *Engineering reason:* the inline `ets` parsing is
+  interspersed with cluster topology operations; isolating a
+  fixture surface for `all`, `info`, `fixed`, and `fixation`
+  requires standing up a live OTP node with known ETS tables
+  including a fixed one (the `safe_fixtable` pattern), which
+  adds non-trivial fixture-lifecycle design beyond the simple
+  read-only BIF probes. The `erly-ets` sans-io codec crate
+  (Open Question 8) is the longer-term vehicle: once that
+  lands, `cluster::ets` delegates to it and the oracle
+  migrates there.
+  *Trigger:* when a consumer surfaces a wire-shape divergence
+  in the `ets` inline parsing that the hand-built unit tests
+  could not catch, or when the `erly-ets` codec crate lands
+  and cluster delegates the `ets` submodule to it.
 
 ## Definition of done for v0.1
 
@@ -858,16 +888,22 @@ record of what the ready bar required lives in git history.
   assert the typed result. Per `ReplyParseError` variant:
   hand-construct a malformed reply, assert the specific
   error.
-- **Real-OTP integration test (ADR 0016 adapter posture).**
+- **Real-OTP integration test.**
   `tests/realotp.rs` -- self-skips when `epmd`/`erl` are absent,
   runs by default otherwise. Walks every v0.1 verb against a real
   `erl` node; asserts the typed shape of each result. The
   fixation verbs stand up a real `safe_fixtable`-held table via a
   boot `-eval` holder process (a single `rpc:call` cannot leave a
   table fixed -- the `rex` worker dies and releases it). The
-  integration test is the live differential surface; no oracle
-  file at this layer (the wire-format truth lives in `erly-rpc` /
-  `erly-erldist`).
+  integration test is the live differential for the full crate
+  surface. For the codec-sibling-delegated verbs, the sibling
+  oracles cover the reply-shape truth; for the `ets` inline
+  parsing, the oracle is deferred (see *Deferred*).
+- **Differential oracle (deferred for `ets` inline parsing).**
+  See the *Deferred* section. The codec-sibling-delegated verbs
+  inherit oracle discipline from their respective sibling crates
+  per ADR 0017; ADR 0016 does not apply here (this is not an
+  adapter crate).
 - **Session-layer tests** (`tests/session.rs`). Exercises the
   `Session` wrapper against `MockAdapter` -- verifying the
   (build, send, poll, parse) flow collapses correctly. Coverage:
