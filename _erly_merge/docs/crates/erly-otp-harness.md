@@ -837,6 +837,15 @@ completes within one or two iterations (50-100ms).
   harness compiles only when its dependents compile (both
   with and without the `mock` feature); the layer-rule
   check confirms the dev-dep graph stays sane.
+- **`with_slow_drain` models poll-count latency, not
+  wall-clock time.** The `pending_polls` counter decrements
+  once per `poll` call regardless of wall-clock elapsed
+  time. A consumer using `send_blocking(deadline=100ms)`
+  under this mock observes drain latency in poll-count
+  terms; the mock does not block for any measurable wall-
+  time duration, so a deadline expressed in milliseconds
+  has no bearing on how many poll calls the adapter
+  accepts before the counter reaches zero.
 
 ## Runtime stance
 
