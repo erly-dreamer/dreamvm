@@ -75,8 +75,13 @@ peer-disconnect direction (`nodedown_fanout`) lives here for the same reason.
   pool. Returns `NoConnection` for an unreachable peer; the `!` BIF adapter
   absorbs that and returns the message (OTP fire-and-forget), while RPC-style
   callers can observe it.
-- `DreamNode::poll_all(proc_table)` -- drive the receive loop on all peer
-  connections; routes incoming messages and signals.
+- `DreamNode::poll_all(dist_inbox)` -- drive the receive loop on all peer
+  connections; pushes dist events into the `DistInboxSender` rather than
+  directly routing into a `&mut ProcessTable`. The scheduler drains the inbox
+  at each slot entry via `drain_dist_inbox`. (Signature changed post-v0.5
+  chunk #5 3b; the old `proc_table` parameter is gone.)
+  `drain_pending_nodeups` is deleted -- NodeUp events are pushed to the inbox
+  in `poll_all` and delivered by the scheduler's drain path.
 - `DreamNode::push_signal(to, signal, proc_table)` -- push a typed signal onto
   a local PID's `SignalQueue` and record a wakeup in `pending_wakeups`.
 - `DreamNode::exit_local_process(pid, reason, proc_table)` -- run the local exit

@@ -721,6 +721,18 @@ panic). `cur_module` is persisted into `dispatch_module` on a miss so an
 ahead of the auto-load fallback so a `code:*` call does not try to
 auto-load `code.beam`.
 
+**`standard_error:start_link/0` intercept (landed).** On kernel boot under
+`-nouser` mode OTP's `standard_error_sup` always starts a server that calls
+`prim_tty:load/0` -> `erlang:load_nif/2`. DREAM has no NIF runtime, so the
+cascade raised `error:undefined` and flooded logs with 6+ supervisor crash
+lines per boot. The fix: `try_intercept_standard_error` fires before the
+autoload path for calls to `standard_error:start_link/0` and returns a
+synthetic `{ok, Pid}` immediately (a spawned do-nothing process), so
+`standard_error_sup` reports a normal start and the `prim_tty` NIF path
+never runs. `standard_error.beam` is intentionally NOT autoloaded by this
+path. Regression test: `standard_error_sup_absent_under_nouser` (boots kernel
+and asserts `standard_error.beam` is absent from the code server).
+
 **BIF precedence over auto-loaded stubs (landed, Phase 0, task #71).**
 The auto-load path exposed a dispatch-precedence asymmetry: `CallExt` /
 `CallExtOnly` checked the BIF registry before the `module_table`, but
@@ -751,11 +763,14 @@ Companion landings:
   needs a runtime `PgHostHandle` that does not exist until the daemon
   attaches the supervised host; wiring it requires its own scheduler
   context slot (parallel to `ProcessBifCtx`), tracked as a follow-up.
-- `dispatch_trace.rs` adds an env-gated trace surface
-  (`DREAMVM_TRACE_DISPATCH=1`): every BIF / process-BIF / user-module /
-  autoload / undef decision emits one line to stderr with site +
-  `M:F/A`. Zero-cost when the gate is off (one atomic load + early
-  return). This is the Phase 3-5 empirical-boot-loop instrument.
+- `dispatch_trace.rs` adds a structured trace surface: every BIF /
+  process-BIF / user-module / autoload / undef decision emits a
+  `tracing::trace!` event at target `dreamvm_interp::dispatch` with
+  site + `M:F/A`. Enable with `DREAM_LOG=dreamvm_interp::dispatch=trace`.
+  Zero-cost when the filter is off (tracing callsite interest check).
+  Migrated from the old `DREAMVM_TRACE_DISPATCH=1` env-gated eprintln!
+  approach (#73 chunk 1). This is the Phase 3-5 empirical-boot-loop
+  instrument.
 - Regression matrix: `crates/dreamvm-sched/tests/
   bif_precedence_over_stub.rs` registers a synthetic `d1c_stub:stub_fn/1`
   native BIF, places a real `.beam` whose body is

@@ -1,7 +1,7 @@
 # dreamvm-error
 
 Status: ready
-Milestone: v0.2 (badarg_no_interner / badarith_no_interner added at B3b); v0.4 (BigInt exception, undef_no_interner, flag-mask fix, stacktrace plumbing)
+Milestone: v0.2 (badarg_no_interner / badarith_no_interner added at B3b); v0.4 (BigInt exception, undef_no_interner, flag-mask fix, stacktrace plumbing); post-v0.5 (BifFn type alias hoisted here from 12 BIF crates; BifReturn enum added for trap-state-on-process refactor)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -109,6 +109,24 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
   - `Exception::error(reason: Term)` -- generic error class.
   - `Exception::exit(reason: Term)` -- generic exit class.
   - `Exception::throw(value: Term)` -- generic throw class.
+
+- **`pub type BifFn`** -- the canonical BIF function-pointer alias, hoisted here
+  from the 12 BIF crates that previously each redefined it verbatim. Current
+  signature: `fn(args: &[Term], interner: &dyn AtomInterner) -> Result<BifReturn, Exception>`.
+  Every BIF crate re-exports it via `pub use dreamvm_error::BifFn`. The return
+  type changed from `Result<Term, Exception>` to `Result<BifReturn, Exception>` as
+  part of the trap-state-on-process refactor (#84). Inner `#[bif]` function bodies
+  still return `Result<Term, Exception>`; the shim layer wraps the term in
+  `BifReturn::Term`.
+
+- **`pub enum BifReturn`** -- the outcome of a synchronous BIF dispatch call:
+  - `Term(Term)` -- the BIF returned a value; execution continues normally.
+  - `Trap(Pin<Box<dyn Future<Output = Term> + Send>>)` -- the BIF needs to
+    wait for async I/O. The calling process is parked in `TrapWaiting` state;
+    the scheduler resumes it with the future's result via `resume_completed_traps`.
+    This is the chunk-1 shape of the trap-state-on-process refactor; chunk 3
+    wires `InterpError::Trapped` to consume it.
+  Impls: `Debug`, `PartialEq`, `Clone`, `From<Term>` (wraps `BifReturn::Term`).
 
 - **`pub struct CatchFrame`** -- the data shape a try/catch entry
   pushes: catch counter delta + resume-target opcode offset. The

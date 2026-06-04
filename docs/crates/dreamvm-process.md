@@ -1,7 +1,7 @@
 # dreamvm-process
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state)
+Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -38,10 +38,18 @@ redefine it.
 - **heap** (`dreamvm_gc::ProcessHeap`): generational copying GC heap.
 - **mailbox** (`dreamvm_mailbox::Mailbox`): FIFO with BEAM selective-receive.
 - **links** (`HashSet<erly_symbols::Pid>`): bidirectional link set (local PIDs only at v0.2).
-- **monitors_out** (`HashMap<ErlRef, ErlPid>`): monitors this process placed on others. Keyed by the ref issued at `monitor` time; lookup is by ref.
+- **monitors_out** (`HashMap<ErlRef, ErlPid>`): monitors this process placed on others. Keyed by the ref issued at `monitor` time; lookup is by ref. Holds both local-pid and remote-pid targets (dist monitor/2 adds remote refs). **Cleanup contract (two-half invariant):** on watcher exit, local-pid refs are cleaned up by `ProcessTable::exit_process`; remote-pid refs are cleaned up by `DreamNode::exit_local_process`. The two halves are SEPARATE by design -- do NOT merge them. A `table.get_mut(remote_pid)` silently returns `None` (the remote process is not in the local table); this is correct, not a bug. See `docs/crates/dreamvm-node.md` for the `DreamNode::exit_local_process` hook.
 - **monitors_in** (`HashMap<ErlRef, ErlPid>`): monitors others placed on this process. Keyed by monitor ref; supports multiple monitors from the same observer (each with a distinct ref).
 - **flags** (`ProcessFlags`): `trap_exit`, `min_heap_size`, `priority`.
 - **status** (`ProcessStatus`): `Created | Runnable | Running | Waiting | TrapWaiting | Hibernated | Exiting(reason) | Exited`. `TrapWaiting` (v0.5 K1) is a blocking-I/O BIF trap park: distinct from `Waiting` because it has the opposite wakeup semantics -- a message/signal/monitor-DOWN must NOT wake it (only the scheduler's trap-completion path does). Every Waiting -> Runnable wake gates on `== Waiting`, so `TrapWaiting` is skipped structurally; the arriving message is still delivered to the mailbox, only the premature wake is suppressed. An abnormal kill still sets `Exiting` unconditionally. See `docs/design/03-concurrency-run-loop.md`.
+- **pending_trap** (`Option<TrapFuture>`): the per-process async-BIF completion
+  slot for the trap-state-on-process refactor (#4 chunk 2). When a blocking I/O
+  BIF traps, the future is installed here rather than in the global
+  `async_bif::Registry`; the scheduler polls it at slot entry. `TrapFuture =
+  Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>>`. The
+  `Result<Term, Exception>` output lets an async BIF inject an exception at
+  resume (not possible with the old `TrapResult = Term` channel). New processes
+  start with `pending_trap: None`.
 
 `ProcessImpl<P>` in `dreamvm-interp` (layer 7) holds execution state (registers, instruction pointer, `fcalls`). The scheduler (B2, layer 7) composes both. This keeps `dreamvm-process` at layer 6 without a layer violation.
 

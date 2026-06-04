@@ -57,10 +57,10 @@ Exception-raising (each `cost = 1`):
 
 ### Dispatcher
 
-The v0.1 hand-written dispatcher entry point:
+The v0.1 hand-written dispatcher entry point (signature updated at #84):
 
 ```rust
-pub fn dispatch(bif: BifRef, args: &[Term]) -> Result<Term, Exception>
+pub fn dispatch(bif: BifRef, args: &[Term]) -> Result<BifReturn, Exception>
 ```
 
 `BifRef(u32)` is an index into a static BIF table built at VM startup
@@ -81,7 +81,12 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
 ];
 ```
 
-where `BifFn = fn(&[Term], &dyn AtomInterner) -> Result<Term, Exception>`.
+where `BifFn` is the canonical type alias from `dreamvm-error`
+(`pub use dreamvm_error::BifFn`); current signature:
+`fn(&[Term], &dyn AtomInterner) -> Result<BifReturn, Exception>`.
+(The return changed from `Result<Term, Exception>` to `Result<BifReturn, Exception>`
+as part of the trap-state-on-process refactor, #84. The `BifFn` alias itself
+moved from 12 per-crate definitions to the canonical `dreamvm-error` home.)
 `BifTable::new()` walks the registry and builds a `HashMap<(module,
 function, arity), BifRef>` for `lookup`; the `BifRef(u32)` is the
 position in `BIF_REGISTRY` and stable within a VM instance, re-resolved

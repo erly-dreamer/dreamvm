@@ -54,15 +54,23 @@ These cover Phoenix.PubSub's pg-based broadcast membership query surface.
   pids / non-pid list elements to `error:{nolocal, Bad}`, client errors to
   `error:{pg_error, Msg}`.
 
-### Design note: why not `BIF_REGISTRY` / `BifFn`
+### Design note: why not `BIF_REGISTRY` / `BifFn` (ADR 0003 permanent exemption)
 
-The `BifFn = fn(&[Term]) -> Result<Term, Exception>` function-pointer
-pattern used by `dreamvm-bif-erlang`, `dreamvm-bif-crypto`, and
-`dreamvm-bif-lists` is for **stateless** BIFs. The pg BIFs are backed by a
-live network connection and require state (`PgScope` holds the
-`PgClient`). `PgBifDispatch` is a struct-based dispatch table that holds
-the connection state. Stateless BIFs use `BifFn` pointers; stateful /
-network BIFs use struct-dispatch.
+The `BifFn` function-pointer pattern (from `dreamvm-error`) used by
+`dreamvm-bif-erlang`, `dreamvm-bif-crypto`, and `dreamvm-bif-lists` is for
+**stateless** BIFs. The pg BIFs are backed by live async infrastructure
+(`PgScope` holds a `PgClient`; `PgHostBifDispatch` holds a `PgHostHandle`).
+`PgBifDispatch` / `PgHostBifDispatch` are struct-based dispatch tables that
+carry that state. Stateless BIFs use `BifFn` pointers; stateful / network BIFs
+use struct-dispatch.
+
+This exemption from ADR 0003 is **permanent** (ADR 0003 amendment, commit
+`c4d9d4e`, 2026-06-04). Forcing pg into the free-function shim model would
+require pushing the live infrastructure into a thread-local or global --
+the inverse of the scheduler-on-its-own-thread direction. The 5 hand-rolled BIF
+crates that completed the `#[bif]` migration (asn1, crypto, file, ssl, inet) all
+use the free-function model; pg is the single principled holdout. See
+`docs/decisions/0003-bif-macro-discipline.md`.
 
 ### Test approach: Option B (mock adapter, smoke deferred)
 

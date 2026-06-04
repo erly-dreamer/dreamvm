@@ -37,7 +37,11 @@ generated code references types in the consumer crate's context.
   `P::COST_MULTIPLIER_NUMERATOR / COST_MULTIPLIER_DENOMINATOR`, calls the
   inner function, isolates Rust panics (converting them to `error:rust_panic`
   exceptions), and returns `Term::NON_VALUE` with the exception recorded on
-  the process if the inner function raises or panics.
+  the process if the inner function raises or panics. The shim return type is
+  `Result<BifReturn, Exception>` (post-#84); the inner `#[bif]` body still
+  returns `Result<Term, Exception>` unchanged, and the shim wraps a successful
+  `Ok(t)` as `Ok(BifReturn::Term(t))`. See `dreamvm-error` for the `BifReturn`
+  enum.
 
 - **Generated metadata constants** -- `<FN_NAME>_MODULE: &str`,
   `<FN_NAME>_NAME: &str`, `<FN_NAME>_ARITY: u32`. Useful for introspection

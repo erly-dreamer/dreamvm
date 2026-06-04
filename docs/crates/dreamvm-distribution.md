@@ -249,6 +249,17 @@ nodedown fan-out; this L8 wire crate ships the primitives those consume:
       single-peer callers. Letting the coordinator gather all peers concurrently
       then route sequentially is what unblocks G1's responsive loop without
       touching this crate's layer.
+- [x] `PeerConnection::route_events_to_inbox` -- the inbox-only sibling of
+      `route_events`. Called by `DreamNode::poll_all` (post-v0.5 #5 3b): instead
+      of routing directly into a `&mut ProcessTable`, it collects `DistEvent`
+      values and pushes them into a `DistInboxSender`. `route_events` (the
+      proc_table variant) is retained for `DistClient`/`DistServer` compatibility
+      (the loopback_acceptor and tls_dist integration tests use it); the two
+      paths coexist at L8. NodeUp events are pushed to the inbox in
+      `DreamNode::poll_all`; the former `drain_pending_nodeups` on `DreamNode` is
+      deleted. Wire-level `UNLINK_ID_ACK` is emitted optimistically without
+      `ProcessTable`; the `MONITOR_P` noproc reply is deferred (design Q1,
+      chunk 4 of #5).
 - [x] `NodeDownCause` enum: DREAM's L9-facing projection of erly's wire
       `NodeDownReason` (`DistEvent::Closed { reason }`), so the coordinator maps a
       disconnect to the correct link/monitor-exit reason

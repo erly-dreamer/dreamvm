@@ -1,7 +1,7 @@
 # dreamvm-sched
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (Rust-AC sunset: `ApplicationController` + `AcDispatch` moved here from deleted `dreamvm-application`; `otp-interp-boot` feature gate removed)
+Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path); v0.4 (A4-fixup BifCtx, A5 wiring, G2-main port-EOL, G1f link wakeups); v0.5 A4 (idle-process timer wakeup: park/unpark + receive-after timer); v0.5 K1 (blocking-I/O BIF trap/resume arm in run_one + per-BIF + ETS-scan reduction charging); v0.5 Phase 2 (`boot_executor::BootExecutor` -- live OTP-path `.boot`-script executor, unconditional since ADR 0012); ADR 0012 (Rust-AC sunset: `ApplicationController` + `AcDispatch` moved here from deleted `dreamvm-application`; `otp-interp-boot` feature gate removed); post-v0.5 #5 (DistInbox: dist-event queue threaded from DreamNode through Scheduler; `drain_dist_inbox` at slot entry; `dist_inbox_sender` accessor)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -66,6 +66,17 @@ straightforward once the JIT machinery lands.
 - `EntryPoint`: carries the function atom index and arguments for the
   initial scheduler-side function call.
 - `RunResult`: outcome enum (`Drained`, `Yielded`, `Exited`, `Exception`).
+- `DistInbox`: the bounded channel that carries `DistEvent` values from
+  `DreamNode::poll_all` to the scheduler without handing a `&mut ProcessTable`
+  across the crate boundary. `Scheduler` holds `dist_inbox_tx: DistInboxSender`
+  and `dist_inbox_rx: DistInboxReceiver`, constructed at `Scheduler::build`.
+  `Scheduler::dist_inbox_sender()` exposes a clone of the sender so the daemon
+  (and future per-connection routing) can push events.
+  `drain_dist_inbox()` (private) drains the receiver at each `run_one` slot
+  entry and applies events via `apply_dist_events`, delivering NodeUp/NodeDown to
+  subscribers and routing SEND/signal events to the process table.
+  NodeUp/NodeDown delivery now flows through this inbox; the former
+  `drain_pending_nodeups` path on `DreamNode` is deleted.
 - Reduction-budget preemption: `fcalls` is reset to `SLOT_BUDGET` at
   the start of each slot; the result of `Dispatcher::run()` determines
   whether the process exits, raises, or (at v0.3+) yields mid-run.
