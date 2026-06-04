@@ -161,6 +161,17 @@ pub struct OtpNodeSpec {
     /// Erlang/OTP version used for `epmd`, `erl`, and `erlc`
     /// subprocesses. Defaults to `ERLY_OTP_VERSION` when set.
     pub otp_version: Option<String>,
+    /// When `Some`, boots the peer with `inet_tls_dist` enabled.
+    /// `OtpFixture::start` renders `ssl_dist.conf` from the config
+    /// and threads `-proto_dist inet_tls -ssl_dist_optfile <path>`
+    /// into the `erl` boot args. Auto-chains `skip_application_readiness`.
+    pub tls: Option<otp_tls::OtpTlsConfig>,
+    /// When `true`, the `wait_for_applications` RPC probe inside
+    /// `OtpFixture::start` is skipped. EPMD registration is still
+    /// confirmed. Use when the peer cannot accept plaintext dist
+    /// connections (e.g. `-proto_dist inet_tls`). Auto-set by
+    /// `with_tls`. Default: `false`.
+    pub skip_application_readiness: bool,
 }
 
 impl OtpNodeSpec {
@@ -174,6 +185,16 @@ impl OtpNodeSpec {
     pub fn net_ticktime(self, secs: u32) -> Self;
     pub fn extra_pa(self, path: impl Into<String>) -> Self;
     pub fn otp_version(self, version: impl Into<String>) -> Self;
+    /// Boot with `inet_tls_dist` enabled. Renders `ssl_dist.conf`,
+    /// wires `-proto_dist inet_tls -ssl_dist_optfile <path>`, and
+    /// auto-chains `skip_application_readiness` (TLS-only nodes reject
+    /// the plaintext dist probe). `fail_if_no_peer_cert` is gated to
+    /// the server section only; the client section omits it so
+    /// `ssl:connect` does not reject it as a server-only option.
+    pub fn with_tls(self, cfg: otp_tls::OtpTlsConfig) -> Self;
+    /// Skip the `wait_for_applications` RPC probe. EPMD registration
+    /// is still confirmed. Auto-set by `with_tls`.
+    pub fn skip_application_readiness(self) -> Self;
 }
 
 /// A booted-and-ready epmd + erl pair.
@@ -665,8 +686,18 @@ for what the harness owes those consumers.
    threads `-proto_dist inet_tls -ssl_dist_optfile <path>` into
    the `erl` boot args. The tempdir is held in a Drop-ordered
    `OtpFixture` field (declared last, outlives `_node`) so the
-   conf file stays on disk for the node's lifetime. Migration
-   target: `erly-erldist-tls-blocking::tests/realotp.rs`.
+   conf file stays on disk for the node's lifetime. Two bugs
+   fixed post-initial-ship:
+   - `render_ssl_dist_conf` now gates `fail_if_no_peer_cert` to
+     the server section only; the client section omits it.
+     `ssl:connect` rejects `fail_if_no_peer_cert` as a
+     server-only option when OTP dials out as a TLS client.
+   - `OtpFixture::start` now skips the `wait_for_applications`
+     RPC probe when `skip_application_readiness` is set (auto-set
+     by `with_tls`); a TLS-only node rejects the plaintext dist
+     probe and the fixture was returning `None` silently.
+   Migration target: `erly-erldist-tls-blocking::tests/realotp.rs`
+   and `erly-node-blocking::tests/realotp_tls_inbound.rs`.
 3. ~~**Multi-node fixture.** `OtpFixture::start_cluster(n)`
    returning `Vec<OtpFixture>` with peers pre-connected via
    `net_kernel:connect_node/1`. The single existing deferral
