@@ -718,7 +718,10 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
     if want_node_type {
         info_pairs.push((atom_named("node_type"), atom_named("this")));
     }
-    let info_map = Term(Repr::Map(info_pairs));
+    // `connection_id` < `node_type` in BEAM atom order; pushed in that
+    // order regardless of which flags are set, so the vec is sorted by
+    // construction.
+    let info_map = Term::map_from_sorted(info_pairs);
     let entry = Term(Repr::Tuple(vec![atom_nonode(), info_map]));
     Ok(Term(Repr::Cons(Box::new((entry, Term::nil())))))
 }
@@ -3623,7 +3626,7 @@ mod phase4_iter_tests {
             .fold(Term::nil(), |acc, t| Term(Repr::Cons(Box::new((t, acc)))))
     }
     fn map_of(pairs: &[(Term, Term)]) -> Term {
-        Term(Repr::Map(pairs.to_vec()))
+        Term::map_from_pairs(pairs.to_vec())
     }
 
     #[test]

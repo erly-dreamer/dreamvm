@@ -376,11 +376,12 @@ fn bigint_to_etf(n: &NumBigInt) -> EtfTerm {
 /// the last value; decode of MAP_EXT preserves wire pair order, but DREAM
 /// normalises to sorted key order (a documented BEAM-safe choice, since OTP
 /// map iteration order is implementation-defined).
-fn make_map(mut pairs: Vec<(Term, Term)>) -> Term {
-    pairs.reverse();
-    pairs.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
-    pairs.dedup_by(|(ka, _), (kb, _)| ka == kb);
-    Term(Repr::Map(pairs))
+fn make_map(pairs: Vec<(Term, Term)>) -> Term {
+    // `map_from_pairs` is stable-sort + last-value-wins for duplicate keys
+    // (matching OTP `flatmap_from_validated_list`: duplicate keys -> last
+    // value in list wins). Wire pair order is the input here, so the right
+    // value falls out by construction.
+    Term::map_from_pairs(pairs)
 }
 
 /// Flatten a Cons chain into `(head_elements, tail)` for ETF List encoding.

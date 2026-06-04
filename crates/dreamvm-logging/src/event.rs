@@ -238,10 +238,10 @@ mod tests {
     #[test]
     fn render_report_map() {
         // {report, #{what => crash, id => 7}}
-        let report = Term(Repr::Map(vec![
+        let report = Term::map_from_pairs(vec![
             (atom("id"), Term::int(7)),
             (atom("what"), atom("crash")),
-        ]));
+        ]);
         let msg = Term(Repr::Tuple(vec![atom("report"), report]));
         let s = render_msg(&msg);
         assert!(s.contains("id: 7"), "got {s:?}");

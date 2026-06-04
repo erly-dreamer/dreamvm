@@ -172,9 +172,9 @@ fn json_object_to_term(obj: serde_json::Map<String, serde_json::Value>) -> Resul
         let val = json_to_term(v)?;
         pairs.push((key, val));
     }
-    // Sort by key in BEAM term order to maintain the Repr::Map sorted-Vec
-    // invariant. serde_json preserves JSON object key order (insertion order);
-    // JSON does not mandate any order, so we must sort ourselves.
-    pairs.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
-    Ok(Term(Repr::Map(pairs)))
+    // serde_json preserves JSON object key order (insertion order); JSON
+    // does not mandate any order, so we delegate sort + dedup to
+    // `map_from_pairs` (which enforces BEAM term order + last-value-wins
+    // for duplicates, matching `maps:from_list/1`).
+    Ok(Term::map_from_pairs(pairs))
 }

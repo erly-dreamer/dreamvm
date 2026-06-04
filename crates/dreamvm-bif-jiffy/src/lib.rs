@@ -441,10 +441,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn map(pairs: Vec<(Term, Term)>) -> Term {
-        // Sort by BEAM term order to satisfy the Repr::Map sorted-Vec invariant.
-        let mut sorted = pairs;
-        sorted.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
-        Term(Repr::Map(sorted))
+        Term::map_from_pairs(pairs)
     }
 
     #[test]

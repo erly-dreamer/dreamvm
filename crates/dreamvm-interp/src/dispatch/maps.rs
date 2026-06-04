@@ -149,7 +149,9 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
                     Err(idx) => merged.insert(idx, (k, v)),
                 }
             }
-            let new_map = Term(Repr::Map(merged));
+            // `merged` was constructed by binary-search insert into a
+            // pre-sorted vec, so the sort invariant holds by construction.
+            let new_map = Term::map_from_sorted(merged);
             store_register(dst, new_map, process)?;
             process.ip += 1;
         }
@@ -205,7 +207,9 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                         merged[idx].1 = v;
                     }
                 }
-                let new_map = Term(Repr::Map(merged));
+                // In-place updates to a pre-sorted vec preserve the sort
+                // invariant -- put_map_exact replaces only, never inserts.
+                let new_map = Term::map_from_sorted(merged);
                 store_register(dst, new_map, process)?;
                 process.ip += 1;
             } else if fail == Label::NO_FAIL {

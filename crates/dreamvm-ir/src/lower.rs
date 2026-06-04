@@ -3265,9 +3265,10 @@ fn convert_etf_to_term(
                     Ok((dk, dv))
                 })
                 .collect();
-            let mut sorted = dream_pairs?;
-            sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
-            Ok(Term(Repr::Map(sorted)))
+            // `map_from_pairs` sorts (stable, BEAM term order) and
+            // de-duplicates by key with last-value-wins -- matching
+            // OTP `erl_map.c::flatmap_from_validated_list`.
+            Ok(Term::map_from_pairs(dream_pairs?))
         }
         E::Export(export) => {
             // `fun M:F/A` literal (EXPORT_EXT) -- a reference to an external

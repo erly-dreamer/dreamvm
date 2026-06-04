@@ -367,7 +367,7 @@ pub fn bif_counters_info(ref_term: Term) -> Result<Term, Exception> {
     with_counters(&ref_term, |backend, c| {
         let size = c.cells.len() as i64;
         let memory = size * (std::mem::size_of::<AtomicI64>() as i64);
-        let mut pairs = match backend {
+        let pairs = match backend {
             Backend::Atomics => vec![
                 (atom("max"), Term(Repr::Int(i64::MAX))),
                 (atom("memory"), Term(Repr::Int(memory))),
@@ -379,9 +379,6 @@ pub fn bif_counters_info(ref_term: Term) -> Result<Term, Exception> {
                 (atom("size"), Term(Repr::Int(size))),
             ],
         };
-        // Keep the Repr::Map sorted-key invariant honest regardless of insertion
-        // order (BEAM maps are stored in canonical term order).
-        pairs.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
-        Ok(Term(Repr::Map(pairs)))
+        Ok(Term::map_from_pairs(pairs))
     })
 }

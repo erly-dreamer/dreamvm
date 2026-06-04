@@ -248,14 +248,16 @@ fn atom_named(s: &str) -> Term {
 }
 
 fn state_tuple(state: [u64; 4]) -> Term {
-    let handler = Term(Repr::Map(vec![
+    // Source-ordered (type/bits/max) for readability; `map_from_pairs`
+    // sorts to BEAM key order (bits < max < type). `bits = 58` and
+    // `max = 2^58 - 1` match OTP's exsss handler shape; a caller that
+    // reads them gets values consistent with OTP rather than fabricated
+    // nonsense.
+    let handler = Term::map_from_pairs(vec![
         (atom_named("type"), atom_named("exsss")),
-        // `bits = 58` and `max = 2^58 - 1` match OTP's exsss handler
-        // shape; a caller that reads them gets values consistent with
-        // OTP rather than fabricated nonsense.
         (atom_named("bits"), Term(Repr::Int(58))),
         (atom_named("max"), Term(Repr::Int((1i64 << 58) - 1))),
-    ]));
+    ]);
     let alg_state = Term(Repr::Tuple(vec![
         Term(Repr::Int(state[0] as i64)),
         Term(Repr::Int(state[1] as i64)),

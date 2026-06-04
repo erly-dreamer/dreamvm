@@ -29,29 +29,24 @@ pub fn as_map(t: &Term) -> Option<&Vec<(Term, Term)>> {
 ///
 /// **Invariant**: the caller must ensure `pairs` is sorted by key in BEAM
 /// term order. Use `make_map_from_unsorted` if the order is unknown.
+/// Under `debug_assertions` the invariant is asserted by
+/// [`Term::map_from_sorted`].
 #[inline]
 pub fn make_map_sorted(pairs: Vec<(Term, Term)>) -> Term {
-    Term(Repr::Map(pairs))
+    Term::map_from_sorted(pairs)
 }
 
 /// Construct a `Term::Map` from an unsorted key-value vec.
 ///
-/// Sorts by key in BEAM term order. If a key appears more than once,
-/// the last (rightmost) value wins (matching OTP's `maps:from_list/1`
-/// semantics: `lib/stdlib/src/maps.erl:from_list/1` last-write-wins).
-pub fn make_map_from_unsorted(mut pairs: Vec<(Term, Term)>) -> Term {
-    // Last-write-wins for duplicate keys. Reverse the input so the
-    // rightmost (= "last") occurrence of each key becomes the leftmost.
-    // Stable sort by key preserves that relative ordering, so the first
-    // element of each consecutive same-key group is the last-in-original.
-    // `Vec::dedup_by` keeps the first element of each consecutive group,
-    // leaving the result sorted ascending by key with the correct value.
-    // OTP source: erl_map.c `flatmap_from_validated_list` (line ~350) --
-    // duplicate keys: last value in list wins.
-    pairs.reverse();
-    pairs.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
-    pairs.dedup_by(|(ka, _), (kb, _)| ka == kb);
-    Term(Repr::Map(pairs))
+/// Delegates to [`Term::map_from_pairs`], which stably sorts by BEAM term
+/// order and de-duplicates by key with last-value-wins semantics
+/// (`maps:from_list/1`, OTP `erl_map.c::flatmap_from_validated_list`).
+///
+/// Wrapper retained so this crate's call sites read consistently against
+/// the rest of the BIF helper surface.
+#[inline]
+pub fn make_map_from_unsorted(pairs: Vec<(Term, Term)>) -> Term {
+    Term::map_from_pairs(pairs)
 }
 
 /// Look up a key in a sorted map Vec.
