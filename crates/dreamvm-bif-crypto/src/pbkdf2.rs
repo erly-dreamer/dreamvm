@@ -49,7 +49,8 @@ use dreamvm_term::{Repr, Term};
 use crate::hash::{atom_badarg, atom_notsup, flatten_iodata};
 
 /// `crypto:pbkdf2_hmac(HashAlgo, Password, Salt, Iterations, Length) -> binary()`
-pub(crate) fn bif_pbkdf2_hmac_5_inner(
+#[dreamvm_bif_macro::bif(module = "crypto", name = "pbkdf2_hmac", arity = 5, cost = 100)]
+pub fn bif_pbkdf2_hmac_5(
     hash_algo: Term,
     password: Term,
     salt: Term,

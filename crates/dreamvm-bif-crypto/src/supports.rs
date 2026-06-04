@@ -196,7 +196,8 @@ fn kem_atoms() -> Vec<Term> {
 /// ```
 /// matching `lib/crypto/src/crypto.erl:843` exactly (hashs/ciphers/kems first,
 /// then the comprehension over public_keys/macs/curves/rsa_opts).
-pub(crate) fn bif_supports_0_inner() -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "crypto", name = "supports", arity = 0, cost = 1)]
+pub fn bif_supports_0() -> Result<Term, Exception> {
     static HASHS: OnceLock<Atom> = OnceLock::new();
     static CIPHERS: OnceLock<Atom> = OnceLock::new();
     static KEMS: OnceLock<Atom> = OnceLock::new();
@@ -236,7 +237,8 @@ pub(crate) fn bif_supports_0_inner() -> Result<Term, Exception> {
 /// `error:badarg` for an unknown category atom or non-atom input.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:889`.
-pub(crate) fn bif_supports_1_inner(category: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "crypto", name = "supports", arity = 1, cost = 1)]
+pub fn bif_supports_1(category: Term) -> Result<Term, Exception> {
     let atoms = match &category.0 {
         Repr::Atom(a) => match a.atom().as_str() {
             "hashs" => hash_atoms(),

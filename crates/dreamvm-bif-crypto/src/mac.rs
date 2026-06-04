@@ -53,7 +53,8 @@ use crate::hash::{atom_badarg, atom_notsup, flatten_iodata};
 ///
 /// Raises `error:badarg` if Key or Data are not binaries.
 /// Raises `error:notsup` if mac_type is not `hmac` or hash_algo is unknown.
-pub(crate) fn bif_mac_4_inner(
+#[dreamvm_bif_macro::bif(module = "crypto", name = "mac", arity = 4, cost = 50)]
+pub fn bif_mac_4(
     mac_type: Term,
     hash_algo: Term,
     key: Term,

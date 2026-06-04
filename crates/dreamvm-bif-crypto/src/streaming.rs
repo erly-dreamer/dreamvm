@@ -256,7 +256,8 @@ fn downcast_hash_resource_ref(resource_ref: &ResourceRef) -> Result<&HashStateRe
 ///
 /// Raises `error:notsup` for unknown or XOF algorithms.
 /// Raises `error:badarg` if Algorithm is not an atom.
-pub(crate) fn bif_hash_init_1_inner(algo: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "crypto", name = "hash_init", arity = 1, cost = 10)]
+pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
     let inner = match &algo.0 {
         Repr::Atom(a) => match a.atom().as_str() {
             "sha" | "sha1" => HashStateInner::Sha1(RingSha1Ctx::new()),
@@ -294,7 +295,8 @@ pub(crate) fn bif_hash_init_1_inner(algo: Term) -> Result<Term, Exception> {
 /// C NIF:      `lib/crypto/c_src/hash.c:hash_update_nif`
 ///
 /// Raises `error:badarg` if State is not a hash resource or Data is not binary.
-pub(crate) fn bif_hash_update_2_inner(state: Term, data: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "crypto", name = "hash_update", arity = 2, cost = 10)]
+pub fn bif_hash_update_2(state: Term, data: Term) -> Result<Term, Exception> {
     let data_bytes = crate::hash::flatten_iodata(&data)?;
 
     let resource_ref = match &state.0 {
@@ -315,7 +317,8 @@ pub(crate) fn bif_hash_update_2_inner(state: Term, data: Term) -> Result<Term, E
 /// C NIF:      `lib/crypto/c_src/hash.c:hash_final_nif`
 ///
 /// Raises `error:badarg` if State is not a hash resource.
-pub(crate) fn bif_hash_final_1_inner(state: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "crypto", name = "hash_final", arity = 1, cost = 10)]
+pub fn bif_hash_final_1(state: Term) -> Result<Term, Exception> {
     let resource_ref = match state.into_repr() {
         Repr::Resource(r) => r,
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),

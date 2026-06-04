@@ -10,6 +10,7 @@ description = "crypto:hash/2, crypto:hash_xof/3, crypto:mac/4, crypto:hash_init/
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-symbols = { workspace = true }
 ring = { workspace = true }

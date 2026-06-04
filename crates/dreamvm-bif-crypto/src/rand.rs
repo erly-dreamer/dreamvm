@@ -68,7 +68,8 @@ fn system_random() -> &'static SystemRandom {
 /// C NIF:      `lib/crypto/c_src/rand.c:strong_rand_bytes_nif`
 ///
 /// Raises `error:badarg` if N is not a non-negative integer or is negative.
-pub(crate) fn bif_strong_rand_bytes_1_inner(n: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "crypto", name = "strong_rand_bytes", arity = 1, cost = 10)]
+pub fn bif_strong_rand_bytes_1(n: Term) -> Result<Term, Exception> {
     let len = match n.0 {
         Repr::Int(i) if i >= 0 => i as usize,
         _ => {

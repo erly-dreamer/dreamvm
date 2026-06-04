@@ -174,7 +174,8 @@ fn badarg() -> Exception {
 /// Raises `error:notsup` if the algorithm atom is not a fixed-length algorithm.
 /// Note: SHAKE128/SHAKE256 are XOF algorithms -- they raise `error:notsup` here
 ///       and are only accessible via `crypto:hash_xof/3`.
-pub(crate) fn bif_hash_2_inner(algo: Term, data: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "crypto", name = "hash", arity = 2, cost = 10)]
+pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
     let bytes = flatten_iodata(&data)?;
     let bytes = bytes.as_slice();
 
@@ -268,11 +269,8 @@ pub(crate) fn bif_hash_2_inner(algo: Term, data: Term) -> Result<Term, Exception
 /// Raises `error:badarg` if Data is not a binary or OutputLength is not a
 /// non-negative integer.
 /// Raises `error:notsup` if Algorithm is not a supported XOF algorithm.
-pub(crate) fn bif_hash_xof_3_inner(
-    algo: Term,
-    data: Term,
-    output_length: Term,
-) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "crypto", name = "hash_xof", arity = 3, cost = 10)]
+pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Term, Exception> {
     let bytes = flatten_iodata(&data)?;
     let bytes = bytes.as_slice();
 

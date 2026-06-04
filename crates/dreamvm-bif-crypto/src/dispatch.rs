@@ -13,12 +13,12 @@ use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
-use crate::hash::{bif_hash_2_inner, bif_hash_xof_3_inner};
-use crate::mac::bif_mac_4_inner;
-use crate::pbkdf2::bif_pbkdf2_hmac_5_inner;
-use crate::rand::bif_strong_rand_bytes_1_inner;
-use crate::streaming::{bif_hash_final_1_inner, bif_hash_init_1_inner, bif_hash_update_2_inner};
-use crate::supports::{bif_supports_0_inner, bif_supports_1_inner};
+use crate::hash::{bif_hash_2_shim, bif_hash_xof_3_shim};
+use crate::mac::bif_mac_4_shim;
+use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
+use crate::rand::bif_strong_rand_bytes_1_shim;
+use crate::streaming::{bif_hash_final_1_shim, bif_hash_init_1_shim, bif_hash_update_2_shim};
+use crate::supports::{bif_supports_0_shim, bif_supports_1_shim};
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -62,71 +62,6 @@ const CRYPTO_SUPPORTS_COST: u32 = 3;
 const CRYPTO_PBKDF2_HMAC_COST: u32 = 100;
 
 // ---------------------------------------------------------------------------
-// Per-arity shims
-// ---------------------------------------------------------------------------
-
-fn shim_hash_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_hash_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_hash_xof_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_hash_xof_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_mac_4(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 4);
-    bif_mac_4_inner(
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        args[3].clone(),
-    )
-}
-
-fn shim_hash_init_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_hash_init_1_inner(args[0].clone())
-}
-
-fn shim_hash_update_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_hash_update_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_hash_final_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_hash_final_1_inner(args[0].clone())
-}
-
-fn shim_strong_rand_bytes_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_strong_rand_bytes_1_inner(args[0].clone())
-}
-
-fn shim_supports_0(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    bif_supports_0_inner()
-}
-
-fn shim_supports_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_supports_1_inner(args[0].clone())
-}
-
-fn shim_pbkdf2_hmac_5(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 5);
-    bif_pbkdf2_hmac_5_inner(
-        args[0].clone(),
-        args[1].clone(),
-        args[2].clone(),
-        args[3].clone(),
-        args[4].clone(),
-    )
-}
-
-// ---------------------------------------------------------------------------
 // BifEntry
 // ---------------------------------------------------------------------------
 
@@ -164,49 +99,49 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "hash",
         arity: 2,
         cost: CRYPTO_HASH_COST,
-        func: shim_hash_2,
+        func: bif_hash_2_shim,
     },
     BifEntry {
         module: "crypto",
         function: "hash_xof",
         arity: 3,
         cost: CRYPTO_HASH_XOF_COST,
-        func: shim_hash_xof_3,
+        func: bif_hash_xof_3_shim,
     },
     BifEntry {
         module: "crypto",
         function: "mac",
         arity: 4,
         cost: CRYPTO_MAC_COST,
-        func: shim_mac_4,
+        func: bif_mac_4_shim,
     },
     BifEntry {
         module: "crypto",
         function: "hash_init",
         arity: 1,
         cost: CRYPTO_HASH_INIT_COST,
-        func: shim_hash_init_1,
+        func: bif_hash_init_1_shim,
     },
     BifEntry {
         module: "crypto",
         function: "hash_update",
         arity: 2,
         cost: CRYPTO_HASH_UPDATE_COST,
-        func: shim_hash_update_2,
+        func: bif_hash_update_2_shim,
     },
     BifEntry {
         module: "crypto",
         function: "hash_final",
         arity: 1,
         cost: CRYPTO_HASH_FINAL_COST,
-        func: shim_hash_final_1,
+        func: bif_hash_final_1_shim,
     },
     BifEntry {
         module: "crypto",
         function: "strong_rand_bytes",
         arity: 1,
         cost: CRYPTO_RAND_COST,
-        func: shim_strong_rand_bytes_1,
+        func: bif_strong_rand_bytes_1_shim,
     },
     // crypto:supports/0 + supports/1 -- TLS-1.3 discovery surface.
     // Required by ssl:versions/0 which Bandit invokes during HTTPS
@@ -216,21 +151,21 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "supports",
         arity: 0,
         cost: CRYPTO_SUPPORTS_COST,
-        func: shim_supports_0,
+        func: bif_supports_0_shim,
     },
     BifEntry {
         module: "crypto",
         function: "supports",
         arity: 1,
         cost: CRYPTO_SUPPORTS_COST,
-        func: shim_supports_1,
+        func: bif_supports_1_shim,
     },
     BifEntry {
         module: "crypto",
         function: "pbkdf2_hmac",
         arity: 5,
         cost: CRYPTO_PBKDF2_HMAC_COST,
-        func: shim_pbkdf2_hmac_5,
+        func: bif_pbkdf2_hmac_5_shim,
     },
 ];
 
