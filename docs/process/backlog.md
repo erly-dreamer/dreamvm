@@ -51,16 +51,6 @@ due. Each item below is "do this and a whole class of bugs goes away"
 rather than "this specific bug needs fixing." Ranked by what unblocks
 the most other work first.
 
-- **Eliminate sync `Handle::block_on` from BIF bodies.** CLOSED
-  this session per `block-on-elimination-survey.md`: all 5
-  chunks landed (inet `d2a2d83`, ssl `57a9bd7`, port `270051a`,
-  pg `aaf436d`). `run_blocking_io` helper deleted. Workspace-wide
-  pattern eliminated. Sub-issue surfaced by pg: the
-  `Result<Term, Exception>` -> `Term`-only `TrapResult` channel
-  cannot inject exceptions at resume, so pg encodes
-  `PgClientError` as a term. The exception-injection substrate
-  is task #4 (move trap state onto Process) territory.
-
 - **Move trap state onto the `Process`; kill the global
   `async_bif::registry`.** Today the trap registry is a global
   `HashMap<Pid, PendingTrap>` behind a Mutex. Every `arm` and
@@ -319,15 +309,6 @@ In-DREAM cleanup blocked on concrete dependencies.
 Test infra glitches and design characteristics worth recording so
 a cold pickup sees them.
 
-- **`fresh_ref` `nonode@nohost` sentinel.** CLOSED this session
-  via option (a) -- commit `082b0fc` documents the wire-encode
-  substitution at `dreamvm-distribution::local_identity::resolve`
-  as a load-bearing invariant + adds `fresh_ref_carries_nonode_
-  sentinel` / `fresh_ref_is_unique_across_calls` tests pinning
-  the BIF behaviour. OTP analogue is
-  `_unchecked_internal_ref_node`/`erts_this_node` --
-  `dmc_expr`-style substitution at the local-to-wire boundary.
-
 - **`ProcessTable::new()` uses `nonode@nohost` pid_gen by
   default.** Surfaced by the dist-monitor end-to-end test
   (`multi_peer_remote_monitor.rs`): when test paths construct a
@@ -360,9 +341,6 @@ a cold pickup sees them.
   the new connection's local_monitors until that connection
   drops too. Latent leak under reconnect-heavy load. Promote when
   a real consumer's reconnect rate makes the leak measurable.
-
-
-
 
 
 
