@@ -85,8 +85,21 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-2 batch 4 drift-fix wave (2026-06). 11 findings closed
-across 8 documents (4 ADRs + README index + 2 misc ADRs).**
+**Axis-3 batch 9 + axis-2 batch 4 drift-fix waves (2026-06).**
+
+- **Axis-3 batch 9 (1 BLOCKER + 8 DRIFT closed across 7 crates):**
+  BLOCKER on erly-dist-pool-types -- Status: ready (v0.1) with all
+  DoD unchecked and phantom `#[non_exhaustive]` lint test promise.
+  Resolved (option a, scope-doc drift): DoD ticked, phantom bullet
+  replaced with accurate "compile-time coverage via pool crates"
+  account. DRIFT closures: inline tests absent from strategies
+  (erly-node-substrate 5, erly-erpc-host-blocking 5,
+  erly-erpc-host-tokio 8, erly-app-runtime 24);
+  erly-supervisor-host-tokio missing 16th test;
+  erly-erpc-host-tokio count 8->9; erly-code-server-model
+  tests/otp_fidelity.rs (9 proptest) absent + wrong ADR 0010
+  citation corrected.
+- **Axis-2 batch 4 (11 findings closed across 8 documents):**
 
 - **1 DISCIPLINE closed (ADR 0033):** outside-repo path
   ~/projects/dreamvm/ removed from Consequences section;
