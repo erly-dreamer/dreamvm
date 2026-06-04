@@ -76,7 +76,34 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Two proactive workspace sweeps (2026-06).**
+**Realotp-citation workspace sweep (2026-06).**
+
+Two drift patterns surfaced at axis-4 audit saturation (batches
+7-11) swept workspace-wide.
+
+- **Pattern A -- stale `#[ignore]` claims in scope docs
+  (1 fix, 1 crate):**
+  `erly-erldist-blocking.md` claimed its realotp tests were
+  `#[ignore]`-gated in four places (two test-description bullets,
+  an intro paragraph, and a deferred-item entry). The actual tests
+  use inline `epmd_available()` / `erl_available()` self-skip
+  guards. All four sites updated to self-skip language; the
+  acceptor-half deferred items clarified as "not yet scripted,
+  will self-skip when written." 1 commit.
+  Already clean: all other crates with realotp tests already use
+  OtpFixture self-skip language or explicit "no `#[ignore]`"
+  phrasing.
+
+- **Pattern B -- missing ADR 0036 bridge-inheritance citations
+  (0 fixes):**
+  Bridges with a core oracle: only `erly-pg-host-{blocking,tokio}`
+  (oracle at `erly-pg-host-core/tests/fixtures/pg_host_oracle.toml`).
+  Both already carry the ADR 0036 inheritance citation.
+  All other bridge pairs (`erly-code-host-*`, `erly-erpc-host-*`,
+  `erly-file-host-*`, `erly-global-host-*`, `erly-io-host-*`,
+  `erly-supervisor-host-*`) have no core oracle; no citation to add.
+
+**Prior: Two proactive workspace sweeps (2026-06).**
 
 After axis-3 + axis-4 audits reached saturation, two sweeps
 closed the recurring drift patterns workspace-wide rather than
