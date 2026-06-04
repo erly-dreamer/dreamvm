@@ -790,6 +790,20 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
 /// `guard_tab[]` and routes to the corresponding compile step.
 fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, String> {
     match (op, args.len()) {
+        // `{const, Value}` -- an explicit constant in guard/body position.
+        //
+        // OTP: `erl_db_util.c::dmc_expr` handles `{const, Value}` as a
+        // "constant wrapper" that forces the value to be treated as a literal
+        // rather than as a function call or further-compiled expression. This
+        // is used by Phoenix.Tracker.State's CRDT match-spec guards to embed
+        // runtime values (e.g. `{:"/=", :"$1", {:const, local_replica}}`
+        // where `local_replica` is a `{node, vsn}` tuple) -- without `const`,
+        // the runtime tuple would be misinterpreted at compile time as a
+        // function-call form.
+        //
+        // OTP source: `erl_db_util.c::dmc_expr` -- the `{const, Expr}` arm
+        // emits `matchPushC` (push-constant) + `matchReturn`.
+        ("const", 1) => Ok(Expr::Literal(args[0].clone())),
         // --- arithmetic ---
         ("+", 2) => Ok(Expr::Add(
             Box::new(compile_expr(&args[0])?),
@@ -2259,6 +2273,49 @@ mod tests {
             tuple(vec![rep_a.clone(), int(0)]),
         ]);
         assert!(spec.run(&obj_a).is_none());
+    }
+
+    #[test]
+    fn guard_const_wrapper_treats_value_as_literal() {
+        // OTP: `{const, V}` in expr position forces V to be a literal
+        // (rather than re-compiled as a function call). Phoenix.Tracker.State's
+        // `observe_removes` guard is `[{'/=', '$1', {const, local_replica}}]`
+        // where `local_replica` is a runtime `{node, vsn}` tuple. Without the
+        // `const` arm, the tuple is misinterpreted as a function call, the
+        // compile fails, and `ets:select/3` raises badarg -- crashing
+        // Phoenix.Tracker.Shard on every cross-node heartbeat.
+        //
+        // OTP source: `erl_db_util.c::dmc_expr` `am_const` arm.
+        let rep_a = tuple(vec![atom("n1"), int(101)]);
+        let rep_b = tuple(vec![atom("n2"), int(202)]);
+        // Head: `{_, _, {'$1', _}}` matches Phoenix.Tracker.State.values shape.
+        let head = tuple(vec![
+            atom("_"),
+            atom("_"),
+            tuple(vec![atom("$1"), atom("_")]),
+        ]);
+        // Guard: `{'/=', '$1', {const, rep_a}}` -- "$1 must not equal rep_a".
+        let const_rep = tuple(vec![atom("const"), rep_a.clone()]);
+        let guard = tuple(vec![atom("/="), atom("$1"), const_rep]);
+        let body = list(vec![atom("$_")]);
+        let clause = tuple(vec![head, list(vec![guard]), body]);
+        let spec = compile_match_spec(&list(vec![clause])).unwrap();
+
+        // Object whose replica is rep_a -> guard `/=` is false -> filtered out.
+        let obj_a = tuple(vec![
+            atom("topic"),
+            atom("pid"),
+            tuple(vec![rep_a.clone(), int(0)]),
+        ]);
+        assert!(spec.run(&obj_a).is_none());
+
+        // Object whose replica is rep_b -> guard `/=` is true -> returned.
+        let obj_b = tuple(vec![
+            atom("topic"),
+            atom("pid"),
+            tuple(vec![rep_b.clone(), int(0)]),
+        ]);
+        assert_eq!(spec.run(&obj_b), Some(obj_b.clone()));
     }
 
     #[test]
