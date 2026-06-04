@@ -610,6 +610,13 @@ pub struct OtpNodeSpec {
     /// boot args. The rendered file is written to a per-fixture tempdir
     /// that stays on disk for the node's lifetime.
     ///
+    /// Automatically chains [`skip_application_readiness`]: a TLS-only
+    /// node rejects the plaintext dist connection that
+    /// `wait_for_applications` uses internally, so the RPC-based
+    /// readiness probe is skipped when TLS is enabled. EPMD
+    /// registration is still confirmed (the EPMD protocol is plaintext
+    /// regardless of dist crypto).
+    ///
     /// Migration target for
     /// `erly-erldist-tls-blocking::tests/realotp.rs`, which currently
     /// hand-rolls `EpmdGuard::start` + TLS boot args outside the
@@ -618,7 +625,24 @@ pub struct OtpNodeSpec {
     /// `connect_options`, etc.) on a TLS-enabled peer.
     ///
     /// Default: `None` (plaintext dist).
+    ///
+    /// [`skip_application_readiness`]: OtpNodeSpec::skip_application_readiness
     pub tls: Option<otp_tls::OtpTlsConfig>,
+    /// When `true`, the `wait_for_applications` RPC readiness probe
+    /// inside [`OtpFixture::start`] is skipped. EPMD registration is
+    /// still confirmed; only the plaintext dist RPC call is omitted.
+    ///
+    /// Set this when the peer node cannot accept plaintext dist
+    /// connections (e.g. booted with `-proto_dist inet_tls`). Consumers
+    /// that need application readiness confirmation on a TLS peer can
+    /// call [`OtpFixture::wait_for_applications`] post-connect via a
+    /// TLS-capable client.
+    ///
+    /// Automatically set by [`OtpNodeSpec::with_tls`]. Can also be
+    /// set directly via [`OtpNodeSpec::skip_application_readiness`].
+    ///
+    /// Default: `false`.
+    pub skip_application_readiness: bool,
 }
 
 impl OtpNodeSpec {
@@ -636,6 +660,7 @@ impl OtpNodeSpec {
             with_companion_library: false,
             with_coverage_support: false,
             tls: None,
+            skip_application_readiness: false,
         }
     }
 
@@ -744,14 +769,37 @@ impl OtpNodeSpec {
     /// `cfg` via `otp_tls::render_ssl_dist_conf`, writes it to a
     /// per-fixture tempdir, and threads
     /// `-proto_dist inet_tls -ssl_dist_optfile <path>` into the `erl`
-    /// boot args.  The tempdir stays on disk for the node's lifetime.
+    /// boot args. The tempdir stays on disk for the node's lifetime.
+    ///
+    /// Automatically chains [`skip_application_readiness`]: a TLS-only
+    /// node rejects the plaintext dist connection used by the
+    /// `wait_for_applications` probe inside `OtpFixture::start`. EPMD
+    /// registration is still confirmed unconditionally.
     ///
     /// Migration target for
     /// `erly-erldist-tls-blocking::tests/realotp.rs`, which currently
     /// hand-rolls the TLS boot sequence outside the `OtpFixture`
     /// lifecycle.
+    ///
+    /// [`skip_application_readiness`]: OtpNodeSpec::skip_application_readiness
     pub fn with_tls(mut self, cfg: otp_tls::OtpTlsConfig) -> Self {
         self.tls = Some(cfg);
+        self.skip_application_readiness = true;
+        self
+    }
+
+    /// Skip the `wait_for_applications` RPC readiness probe in
+    /// [`OtpFixture::start`].
+    ///
+    /// EPMD registration is still confirmed; only the plaintext dist
+    /// RPC call to `application:which_applications/0` is omitted.
+    /// Use this when the peer cannot accept plaintext dist connections
+    /// (e.g. booted with `-proto_dist inet_tls`). Automatically set
+    /// by [`with_tls`].
+    ///
+    /// [`with_tls`]: OtpNodeSpec::with_tls
+    pub fn skip_application_readiness(mut self) -> Self {
+        self.skip_application_readiness = true;
         self
     }
 }
@@ -1009,7 +1057,21 @@ impl OtpFixture {
         // on a transient connection that we discard before returning,
         // so the test gets a fresh connection against an already-ready
         // peer.
-        if !fixture.wait_for_applications(&["kernel", "stdlib"], spec.readiness_timeout) {
+        //
+        // The probe uses a plaintext dist connection. Skip it when the
+        // spec has opted out (e.g. via `with_tls`, which auto-sets the
+        // flag): a TLS-only peer rejects every plaintext handshake with
+        // a TLS alert, causing the probe to time out and the fixture to
+        // return `None`. EPMD registration (above) is sufficient to
+        // confirm the node is up in the TLS case.
+        if spec.skip_application_readiness {
+            eprintln!(
+                "erly-otp-harness: node `{}`: skip_application_readiness set -- \
+                 skipping wait_for_applications probe (plaintext dist not available \
+                 on a TLS-only node)",
+                spec.short_name,
+            );
+        } else if !fixture.wait_for_applications(&["kernel", "stdlib"], spec.readiness_timeout) {
             eprintln!(
                 "erly-otp-harness: node `{}` did not promote kernel + stdlib \
                  to application_controller running set within {:?}; skipping",
