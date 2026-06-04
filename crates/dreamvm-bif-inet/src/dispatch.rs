@@ -14,10 +14,10 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::tcp::{
-    bif_accept_1_inner, bif_accept_2_inner, bif_close_1_inner, bif_connect_3_inner,
-    bif_controlling_process_2_inner, bif_getopts_2_inner, bif_listen_2_inner, bif_peername_1_inner,
-    bif_port_1_inner, bif_recv_2_inner, bif_recv_3_inner, bif_send_2_inner, bif_setopts_2_inner,
-    bif_sockname_1_inner,
+    bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim,
+    bif_controlling_process_2_shim, bif_getopts_2_shim, bif_listen_2_shim, bif_peername_1_shim,
+    bif_port_1_shim, bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim,
+    bif_sockname_1_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -28,89 +28,32 @@ use crate::tcp::{
 pub type BifFn = fn(args: &[Term]) -> Result<Term, Exception>;
 
 // ---------------------------------------------------------------------------
-// Reduction costs
+// prim_inet:open/{3,4} -- kernel on_load boot stubs
 // ---------------------------------------------------------------------------
-
-/// `gen_tcp:listen/2` -- bind syscall; moderate cost.
-const LISTEN_COST: u32 = 20;
-
-/// `gen_tcp:accept/1,2` -- blocks on OS accept; highest cost (will trap at v0.5).
-const ACCEPT_COST: u32 = 50;
-
-/// `gen_tcp:connect/3` -- OS connect syscall; moderate-high cost.
-const CONNECT_COST: u32 = 30;
-
-/// `gen_tcp:send/2` -- write syscall; moderate cost.
-const SEND_COST: u32 = 15;
-
-/// `gen_tcp:recv/2,3` -- read syscall; moderate-high cost (blocks at v0.4).
-const RECV_COST: u32 = 20;
-
-/// `gen_tcp:close/1` -- close syscall; low cost.
-const CLOSE_COST: u32 = 5;
-
-/// `gen_tcp:controlling_process/2` -- ownership re-target; low cost.
-const CONTROLLING_PROCESS_COST: u32 = 5;
-
-/// `inet:setopts/2` -- setsockopt syscall; low cost.
-const SETOPTS_COST: u32 = 5;
-
-/// `inet:getopts/2` -- getsockopt syscall; low cost.
-const GETOPTS_COST: u32 = 5;
-
-/// `inet:peername/1` -- getpeername syscall; low cost.
-const PEERNAME_COST: u32 = 3;
-
-/// `inet:sockname/1` -- getsockname syscall; low cost.
-const SOCKNAME_COST: u32 = 3;
-
-/// `inet:port/1` -- cached local port; minimal cost.
-const PORT_COST: u32 = 2;
-
-/// `prim_inet:open/6` -- preloaded NIF stub. v0.5 Phase 3 returns
-/// `{error, eafnosupport}` unconditionally; see [`shim_prim_inet_open_6`].
-const PRIM_INET_OPEN_COST: u32 = 5;
-
-// ---------------------------------------------------------------------------
-// Per-arity shims
-// ---------------------------------------------------------------------------
-
-/// `prim_inet:open/{3,4}` -- kernel-on_load boot stub.
-///
-/// `prim_inet.beam` is the preloaded module that bridges Erlang to the
-/// inet port driver; its body ends at `open/6` which calls
-/// `erlang:open_port({spawn_driver, Drv}, _)` -- a port-driver primitive
-/// DREAM does not implement at v0.5 Phase 3 (port drivers land for real
-/// in Phase 5 alongside the Phoenix HTTPS endpoint).
-///
-/// The cross-module call sites that need shadowing are `open/3` /
-/// `open/4` (called from `inet:open_opts/8`, `inet_udp:open/2`, etc.).
-/// `open/6` is a *local* call within prim_inet.beam and does not go
-/// through the BIF dispatch table, so a stub there would not fire.
-///
-/// Returning `{error, eafnosupport}` lets `inet_config:set_hostname/0`
-/// fall through to its `{ok, []}` branch ("nohost"), so
-/// `inet_db:start_link/0` completes initialization without resolver
-/// state and the kernel supervisor's child boot continues.
-///
-/// Honest stub: DNS lookups (`inet:getaddr/2` etc.) and TCP listen /
-/// accept will surface the missing-socket reality when they next run.
-/// The right replacement is a real port-driver host (Phase 5 work,
-/// paired with `gen_tcp:listen` actually binding) -- not a
-/// pretend-this-works synthetic socket.
-///
-/// OTP source: `erts/preloaded/src/prim_inet.erl` `open/{3,4,6}`.
-fn shim_prim_inet_open_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    let _ = args;
-    Ok(eafnosupport_error())
-}
-
-fn shim_prim_inet_open_4(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 4);
-    let _ = args;
-    Ok(eafnosupport_error())
-}
+//
+// `prim_inet.beam` is the preloaded module that bridges Erlang to the
+// inet port driver; its body ends at `open/6` which calls
+// `erlang:open_port({spawn_driver, Drv}, _)` -- a port-driver primitive
+// DREAM does not implement at v0.5 Phase 3 (port drivers land for real
+// in Phase 5 alongside the Phoenix HTTPS endpoint).
+//
+// The cross-module call sites that need shadowing are `open/3` /
+// `open/4` (called from `inet:open_opts/8`, `inet_udp:open/2`, etc.).
+// `open/6` is a *local* call within prim_inet.beam and does not go
+// through the BIF dispatch table, so a stub there would not fire.
+//
+// Returning `{error, eafnosupport}` lets `inet_config:set_hostname/0`
+// fall through to its `{ok, []}` branch ("nohost"), so
+// `inet_db:start_link/0` completes initialization without resolver
+// state and the kernel supervisor's child boot continues.
+//
+// Honest stub: DNS lookups (`inet:getaddr/2` etc.) and TCP listen /
+// accept will surface the missing-socket reality when they next run.
+// The right replacement is a real port-driver host (Phase 5 work,
+// paired with `gen_tcp:listen` actually binding) -- not a
+// pretend-this-works synthetic socket.
+//
+// OTP source: `erts/preloaded/src/prim_inet.erl` `open/{3,4,6}`.
 
 fn eafnosupport_error() -> Term {
     use crate::atoms::{atom_eafnosupport, atom_error};
@@ -120,74 +63,22 @@ fn eafnosupport_error() -> Term {
     ]))
 }
 
-fn shim_listen_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_listen_2_inner(args[0].clone(), args[1].clone())
+/// `prim_inet:open/3` -- kernel on_load boot stub; returns `{error, eafnosupport}`.
+///
+/// See module-level comment for rationale. OTP source:
+/// `erts/preloaded/src/prim_inet.erl` `open/3`.
+#[dreamvm_bif_macro::bif(module = "prim_inet", name = "open", arity = 3, cost = 5)]
+pub fn bif_prim_inet_open_3(_a: Term, _b: Term, _c: Term) -> Result<Term, Exception> {
+    Ok(eafnosupport_error())
 }
 
-fn shim_accept_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_accept_1_inner(args[0].clone())
-}
-
-fn shim_accept_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_accept_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_connect_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_connect_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_send_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_send_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_recv_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_recv_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_recv_3(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    bif_recv_3_inner(args[0].clone(), args[1].clone(), args[2].clone())
-}
-
-fn shim_close_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_close_1_inner(args[0].clone())
-}
-
-fn shim_controlling_process_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_controlling_process_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_setopts_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_setopts_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_getopts_2(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    bif_getopts_2_inner(args[0].clone(), args[1].clone())
-}
-
-fn shim_peername_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_peername_1_inner(args[0].clone())
-}
-
-fn shim_sockname_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_sockname_1_inner(args[0].clone())
-}
-
-fn shim_port_1(args: &[Term]) -> Result<Term, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    bif_port_1_inner(args[0].clone())
+/// `prim_inet:open/4` -- kernel on_load boot stub; returns `{error, eafnosupport}`.
+///
+/// See module-level comment for rationale. OTP source:
+/// `erts/preloaded/src/prim_inet.erl` `open/4`.
+#[dreamvm_bif_macro::bif(module = "prim_inet", name = "open", arity = 4, cost = 5)]
+pub fn bif_prim_inet_open_4(_a: Term, _b: Term, _c: Term, _d: Term) -> Result<Term, Exception> {
+    Ok(eafnosupport_error())
 }
 
 // ---------------------------------------------------------------------------
@@ -204,7 +95,7 @@ pub struct BifEntry {
     pub arity: u32,
     /// Reduction cost charged to the calling process.
     pub cost: u32,
-    /// The BIF body function pointer (via per-arity shim).
+    /// The BIF body function pointer (via macro-generated shim).
     pub func: BifFn,
 }
 
@@ -246,99 +137,99 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         module: "gen_tcp",
         function: "listen",
         arity: 2,
-        cost: LISTEN_COST,
-        func: shim_listen_2,
+        cost: 20,
+        func: bif_listen_2_shim,
     },
     BifEntry {
         module: "gen_tcp",
         function: "accept",
         arity: 1,
-        cost: ACCEPT_COST,
-        func: shim_accept_1,
+        cost: 50,
+        func: bif_accept_1_shim,
     },
     BifEntry {
         module: "gen_tcp",
         function: "accept",
         arity: 2,
-        cost: ACCEPT_COST,
-        func: shim_accept_2,
+        cost: 50,
+        func: bif_accept_2_shim,
     },
     BifEntry {
         module: "gen_tcp",
         function: "connect",
         arity: 3,
-        cost: CONNECT_COST,
-        func: shim_connect_3,
+        cost: 30,
+        func: bif_connect_3_shim,
     },
     BifEntry {
         module: "gen_tcp",
         function: "send",
         arity: 2,
-        cost: SEND_COST,
-        func: shim_send_2,
+        cost: 15,
+        func: bif_send_2_shim,
     },
     BifEntry {
         module: "gen_tcp",
         function: "recv",
         arity: 2,
-        cost: RECV_COST,
-        func: shim_recv_2,
+        cost: 20,
+        func: bif_recv_2_shim,
     },
     BifEntry {
         module: "gen_tcp",
         function: "recv",
         arity: 3,
-        cost: RECV_COST,
-        func: shim_recv_3,
+        cost: 20,
+        func: bif_recv_3_shim,
     },
     BifEntry {
         module: "gen_tcp",
         function: "close",
         arity: 1,
-        cost: CLOSE_COST,
-        func: shim_close_1,
+        cost: 5,
+        func: bif_close_1_shim,
     },
     BifEntry {
         module: "gen_tcp",
         function: "controlling_process",
         arity: 2,
-        cost: CONTROLLING_PROCESS_COST,
-        func: shim_controlling_process_2,
+        cost: 5,
+        func: bif_controlling_process_2_shim,
     },
     BifEntry {
         module: "inet",
         function: "setopts",
         arity: 2,
-        cost: SETOPTS_COST,
-        func: shim_setopts_2,
+        cost: 5,
+        func: bif_setopts_2_shim,
     },
     BifEntry {
         module: "inet",
         function: "getopts",
         arity: 2,
-        cost: GETOPTS_COST,
-        func: shim_getopts_2,
+        cost: 5,
+        func: bif_getopts_2_shim,
     },
     BifEntry {
         module: "inet",
         function: "peername",
         arity: 1,
-        cost: PEERNAME_COST,
-        func: shim_peername_1,
+        cost: 3,
+        func: bif_peername_1_shim,
     },
     BifEntry {
         module: "inet",
         function: "sockname",
         arity: 1,
-        cost: SOCKNAME_COST,
-        func: shim_sockname_1,
+        cost: 3,
+        func: bif_sockname_1_shim,
     },
     BifEntry {
         module: "inet",
         function: "port",
         arity: 1,
-        cost: PORT_COST,
-        func: shim_port_1,
+        cost: 2,
+        func: bif_port_1_shim,
     },
     // v0.5 Phase 3 (iter 44): minimal stub to unblock the kernel
     // on_load chain's downstream child boot via inet_db. Returns
@@ -352,15 +243,15 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         module: "prim_inet",
         function: "open",
         arity: 3,
-        cost: PRIM_INET_OPEN_COST,
-        func: shim_prim_inet_open_3,
+        cost: 5,
+        func: bif_prim_inet_open_3_shim,
     },
     BifEntry {
         module: "prim_inet",
         function: "open",
         arity: 4,
-        cost: PRIM_INET_OPEN_COST,
-        func: shim_prim_inet_open_4,
+        cost: 5,
+        func: bif_prim_inet_open_4_shim,
     },
     // Note: `rand:seed/{1,2}` and `rand:uniform/{0,1}` previously lived
     // here as iter-46 boot-path stubs. They moved to

@@ -845,6 +845,7 @@ dependencies = [
 name = "dreamvm-bif-inet"
 version = "0.4.0"
 dependencies = [
+ "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-resources",

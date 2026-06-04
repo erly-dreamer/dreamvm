@@ -9,6 +9,7 @@ description = "gen_tcp / inet / socket BIFs for HTTP/HTTPS transport in DREAM (v
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-symbols = { workspace = true }

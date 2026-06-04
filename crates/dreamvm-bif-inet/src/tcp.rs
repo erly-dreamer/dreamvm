@@ -307,7 +307,8 @@ fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
 /// At v0.4 opts are accepted and ignored. Full option support deferred to v0.5.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:listen/2`
-pub(crate) fn bif_listen_2_inner(port_term: Term, _opts: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "listen", arity = 2, cost = 20)]
+pub fn bif_listen_2(port_term: Term, _opts: Term) -> Result<Term, Exception> {
     let port: u16 = resolve_port(&port_term)?;
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
@@ -359,7 +360,8 @@ pub(crate) fn bif_listen_2_inner(port_term: Term, _opts: Term) -> Result<Term, E
 /// the v0.5 trap-resume upgrade path.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:accept/1`
-pub(crate) fn bif_accept_1_inner(listener_term: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 1, cost = 50)]
+pub fn bif_accept_1(listener_term: Term) -> Result<Term, Exception> {
     let rref = match &listener_term.0 {
         Repr::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -397,10 +399,8 @@ pub(crate) fn bif_accept_1_inner(listener_term: Term) -> Result<Term, Exception>
 /// Accept with a timeout in milliseconds.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:accept/2`
-pub(crate) fn bif_accept_2_inner(
-    listener_term: Term,
-    timeout_term: Term,
-) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 2, cost = 50)]
+pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<Term, Exception> {
     let timeout_ms: Option<u64> = match &timeout_term.0 {
         Repr::Int(n) if *n >= 0 => Some(*n as u64),
         Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
@@ -463,11 +463,8 @@ pub(crate) fn bif_accept_2_inner(
 /// OTP: `lib/kernel/src/gen_tcp.erl:connect/3` (address guard at `connect/3`);
 /// `lib/kernel/src/inet.erl` `getaddrs_tm/3` (atom/tuple address handling) and
 /// `inet_res` / `inet_gethost_native` (DNS resolution).
-pub(crate) fn bif_connect_3_inner(
-    host_term: Term,
-    port_term: Term,
-    _opts: Term,
-) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "connect", arity = 3, cost = 30)]
+pub fn bif_connect_3(host_term: Term, port_term: Term, _opts: Term) -> Result<Term, Exception> {
     let host = parse_connect_host(&host_term)?;
 
     let port: u16 = match &port_term.0 {
@@ -638,7 +635,8 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
 /// payload is flattened before writing, matching the inet driver.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:send/2`
-pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "send", arity = 2, cost = 15)]
+pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -678,7 +676,8 @@ pub(crate) fn bif_send_2_inner(socket_term: Term, data_term: Term) -> Result<Ter
 /// the v0.5 trap-resume upgrade path.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:recv/2`
-pub(crate) fn bif_recv_2_inner(socket_term: Term, length_term: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "recv", arity = 2, cost = 20)]
+pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<Term, Exception> {
     let length: usize = match &length_term.0 {
         Repr::Int(n) if *n >= 0 => *n as usize,
         _ => return Err(badarg()),
@@ -709,7 +708,8 @@ pub(crate) fn bif_recv_2_inner(socket_term: Term, length_term: Term) -> Result<T
 /// Receive bytes with a timeout in milliseconds.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:recv/3`
-pub(crate) fn bif_recv_3_inner(
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "recv", arity = 3, cost = 20)]
+pub fn bif_recv_3(
     socket_term: Term,
     length_term: Term,
     timeout_term: Term,
@@ -768,7 +768,8 @@ pub(crate) fn bif_recv_3_inner(
 /// was already closed.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:close/1`
-pub(crate) fn bif_close_1_inner(socket_term: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "close", arity = 1, cost = 5)]
+pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -989,10 +990,8 @@ pub fn close_owned_sockets_for_owner(
 /// OTP: `lib/kernel/src/inet.erl:4584` (`tcp_controlling_process/2`), reached
 /// via `gen_tcp:controlling_process/2`
 /// (`lib/kernel/src/gen_tcp.erl:controlling_process/2`).
-pub(crate) fn bif_controlling_process_2_inner(
-    socket_term: Term,
-    pid_term: Term,
-) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "controlling_process", arity = 2, cost = 5)]
+pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     // Head guard: `is_port(S), is_pid(NewOwner)`. A non-socket or non-pid
     // argument has no matching clause -> badarg.
     let (rref, new_owner) = match (&socket_term.0, &pid_term.0) {
@@ -1059,7 +1058,8 @@ pub(crate) fn bif_controlling_process_2_inner(
 ///
 /// OTP: `lib/kernel/src/inet.erl:setopts/2`; active-state machine in
 /// `erts/emulator/drivers/common/inet_drv.c:1554`.
-pub(crate) fn bif_setopts_2_inner(socket_term: Term, opts_term: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "inet", name = "setopts", arity = 2, cost = 5)]
+pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Exception> {
     // Validate the socket term.
     match &socket_term.0 {
         Repr::Resource(_) => {}
@@ -1246,7 +1246,8 @@ fn apply_active_mode(
 /// default values; the actual kernel socket state is not read.
 ///
 /// OTP: `lib/kernel/src/inet.erl:getopts/2`
-pub(crate) fn bif_getopts_2_inner(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "inet", name = "getopts", arity = 2, cost = 5)]
+pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
     match &socket_term.0 {
         Repr::Resource(_) => {}
         _ => return Err(badarg()),
@@ -1326,7 +1327,8 @@ fn active_mode_term(mode: ActiveMode) -> Term {
 /// `prim_inet:peername` rather than returning a value cached at construction.
 ///
 /// OTP: `lib/kernel/src/inet.erl:peername/1`
-pub(crate) fn bif_peername_1_inner(socket_term: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "inet", name = "peername", arity = 1, cost = 3)]
+pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -1358,7 +1360,8 @@ pub(crate) fn bif_peername_1_inner(socket_term: Term) -> Result<Term, Exception>
 /// value.
 ///
 /// OTP: `lib/kernel/src/inet.erl:sockname/1`
-pub(crate) fn bif_sockname_1_inner(socket_term: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "inet", name = "sockname", arity = 1, cost = 3)]
+pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -1392,7 +1395,8 @@ pub(crate) fn bif_sockname_1_inner(socket_term: Term) -> Result<Term, Exception>
 /// Return the port number of a socket or listener.
 ///
 /// OTP: `lib/kernel/src/inet.erl:port/1`
-pub(crate) fn bif_port_1_inner(socket_term: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "inet", name = "port", arity = 1, cost = 2)]
+pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
         _ => return Err(badarg()),
