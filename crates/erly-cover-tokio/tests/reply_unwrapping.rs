@@ -1,0 +1,488 @@
+//! Reply-shape unwrapping tests for the async cover tokio client.
+//!
+//! Uses `MockAsyncAdapter` to exercise the encode -> AsyncClient -> decode
+//! path end-to-end against the native-path BIFs:
+//!   - `coverage_support/0`
+//!   - `begin` (set_coverage_mode + erlang:loaded)
+//!   - `snapshot` (get_coverage per module)
+//!   - `reset` (reset_coverage per module)
+//!   - `snapshot_and_reset`
+//!   - `end`
+//!   - form-patch rejection paths
+//!
+//! Real-OTP integration tests (live dist connection) are deferred; this
+//! module is the primary test surface for v0.1.
+
+use erly_cover_tokio::{
+    CoverConfig, CoverPath, CoverTokioClient, CoverTokioClientError, CoverageMode,
+};
+use erly_etf::Term;
+use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).unwrap()
+}
+
+fn atom_term(s: &str) -> Term {
+    Term::Atom(atom(s))
+}
+
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+fn error_tuple(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("error"), reason])
+}
+
+/// Build a proper list term from a Vec of terms.
+fn proper_list(elems: Vec<Term>) -> Term {
+    if elems.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: elems,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+/// Build a list of atom terms (e.g. loaded modules).
+fn atom_list(names: &[&str]) -> Term {
+    proper_list(names.iter().map(|s| atom_term(s)).collect())
+}
+
+/// Build a function-level coverage entry: `{{FName, Arity}, true}`.
+fn fn_coverage_entry(fname: &str, arity: i32, hit: bool) -> Term {
+    let key = Term::Tuple(vec![atom_term(fname), Term::Integer(arity)]);
+    Term::Tuple(vec![key, atom_term(if hit { "true" } else { "false" })])
+}
+
+/// Build a line-level coverage entry: `{Line, true|false}`.
+fn line_coverage_entry(line: i32, hit: bool) -> Term {
+    Term::Tuple(vec![
+        Term::Integer(line),
+        atom_term(if hit { "true" } else { "false" }),
+    ])
+}
+
+/// Build a native client backed by the given reply queue.
+///
+/// The reply queue must contain enough terms to serve every RPC the test
+/// exercises. Replies are consumed FIFO by the MockAsyncAdapter.
+fn build_client(replies: Vec<Term>) -> CoverTokioClient<MockAsyncAdapter> {
+    let (adapter, _sent) = MockAsyncAdapter::new(replies);
+    CoverTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+fn build_failing_client() -> CoverTokioClient<MockAsyncAdapter> {
+    let (adapter, _sent) = MockAsyncAdapter::failing();
+    CoverTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+/// Default config for the native path, single module.
+fn native_config_include(module: &str) -> CoverConfig {
+    CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        module_filter: erly_cover_tokio::ModuleFilter::Include(vec![atom(module)]),
+        ..Default::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// coverage_support/0 reply paths
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn coverage_support_true_reply() {
+    let client = build_client(vec![atom_term("true")]);
+    let result = client.coverage_support().await;
+    assert!(result.unwrap());
+}
+
+#[tokio::test]
+async fn coverage_support_false_reply() {
+    let client = build_client(vec![atom_term("false")]);
+    let result = client.coverage_support().await;
+    assert!(!result.unwrap());
+}
+
+#[tokio::test]
+async fn coverage_support_undef_badrpc_returns_false() {
+    // OTP < 27: coverage_support/0 is undefined; the badrpc EXIT undef maps to false.
+    let undef_reason = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("undef"), Term::Nil]),
+    ]);
+    let reply = badrpc(undef_reason);
+    let client = build_client(vec![reply]);
+    let result = client.coverage_support().await;
+    assert!(!result.unwrap(), "undef should map to false");
+}
+
+#[tokio::test]
+async fn coverage_support_unexpected_atom_is_error() {
+    let client = build_client(vec![atom_term("maybe")]);
+    let err = client.coverage_support().await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// begin / form-patch rejection
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn begin_explicit_form_patch_returns_deferred() {
+    let mut client = build_client(vec![]);
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        ..Default::default()
+    };
+    let err = client.begin(config).await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::FormPatchDeferred { .. }),
+        "expected FormPatchDeferred, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn begin_auto_branch_mode_returns_deferred() {
+    // Auto + Branch -> resolve_path returns FormPatch -> FormPatchDeferred.
+    // coverage_support probe returns true; resolve_path still routes Branch to
+    // FormPatch (no native branch hook).
+    let mut client = build_client(vec![atom_term("true")]);
+    let config = CoverConfig {
+        path: CoverPath::Auto,
+        mode: CoverageMode::Branch,
+        ..Default::default()
+    };
+    let err = client.begin(config).await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::FormPatchDeferred { .. }),
+        "expected FormPatchDeferred for Branch mode, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn begin_explicit_native_no_support_returns_cover_not_available() {
+    // Explicit Native + coverage_support = false -> CoverNotAvailable.
+    let mut client = build_client(vec![atom_term("false")]);
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        ..Default::default()
+    };
+    let err = client.begin(config).await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::CoverNotAvailable { .. }),
+        "expected CoverNotAvailable, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn begin_native_success_function_mode() {
+    // begin sequence: coverage_support -> set_coverage_mode -> erlang:loaded
+    let replies = vec![
+        atom_term("true"),      // coverage_support
+        atom_term("function"),  // set_coverage_mode returns previous mode atom
+        atom_list(&["my_mod"]), // erlang:loaded
+    ];
+    let mut client = build_client(replies);
+    let config = native_config_include("my_mod");
+    let result = client.begin(config).await;
+    assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+}
+
+#[tokio::test]
+async fn begin_coverage_support_badrpc_surfaces_as_unexpected_reply() {
+    let mut client = build_client(vec![badrpc(atom_term("nodedown"))]);
+    let config = CoverConfig {
+        path: CoverPath::Auto,
+        mode: CoverageMode::Function,
+        ..Default::default()
+    };
+    // non-undef badrpc from coverage_support is unexpected
+    let err = client.begin(config).await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for non-undef badrpc, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// snapshot
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn snapshot_not_begun_returns_unexpected_reply() {
+    let client = build_client(vec![]);
+    let err = client.snapshot().await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply when session not begun, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_function_mode_returns_snapshot() {
+    // begin: coverage_support + set_coverage_mode + erlang:loaded
+    // snapshot: get_coverage for "my_mod"
+    let fn_entry = fn_coverage_entry("go", 0, true);
+    let replies = vec![
+        atom_term("true"),
+        atom_term("function"),
+        atom_list(&["my_mod"]),
+        proper_list(vec![fn_entry]),
+    ];
+    let mut client = build_client(replies);
+    let config = native_config_include("my_mod");
+    client.begin(config).await.unwrap();
+    let snap = client.snapshot().await.unwrap();
+    assert_eq!(snap.modules.len(), 1);
+    assert_eq!(snap.modules[0].functions.len(), 1);
+    let f = &snap.modules[0].functions[0];
+    assert_eq!(f.function.as_str(), "go");
+    assert_eq!(f.hit, Some(true));
+}
+
+#[tokio::test]
+async fn snapshot_not_covered_module_skipped() {
+    // get_coverage/2 raises badarg for a module loaded before set_coverage_mode.
+    // OTP wraps it as {badrpc, {'EXIT', {badarg, _}}} on the rex path.
+    let exit_badarg = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("badarg"), Term::Nil]),
+    ]);
+    let not_covered_reply = badrpc(exit_badarg);
+    let replies = vec![
+        atom_term("true"),
+        atom_term("function"),
+        atom_list(&["my_mod"]),
+        not_covered_reply,
+    ];
+    let mut client = build_client(replies);
+    let config = native_config_include("my_mod");
+    client.begin(config).await.unwrap();
+    // NotCovered is silently skipped; snapshot is empty (module not included).
+    let snap = client.snapshot().await.unwrap();
+    assert_eq!(
+        snap.modules.len(),
+        0,
+        "not-covered module should be skipped"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// reset
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reset_not_begun_returns_unexpected_reply() {
+    let client = build_client(vec![]);
+    let err = client.reset().await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply when session not begun, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn reset_ok_reply_succeeds() {
+    let replies = vec![
+        atom_term("true"),
+        atom_term("function"),
+        atom_list(&["my_mod"]),
+        atom_term("ok"), // reset_coverage returns ok
+    ];
+    let mut client = build_client(replies);
+    let config = native_config_include("my_mod");
+    client.begin(config).await.unwrap();
+    let result = client.reset().await;
+    assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+}
+
+#[tokio::test]
+async fn reset_error_reply_surfaces_reset_failed() {
+    let error_reply = error_tuple(atom_term("not_supported"));
+    let replies = vec![
+        atom_term("true"),
+        atom_term("function"),
+        atom_list(&["my_mod"]),
+        error_reply,
+    ];
+    let mut client = build_client(replies);
+    let config = native_config_include("my_mod");
+    client.begin(config).await.unwrap();
+    let err = client.reset().await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::ResetFailed { .. }),
+        "expected ResetFailed, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// snapshot_and_reset
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn snapshot_and_reset_returns_snapshot_and_zeroes() {
+    let fn_entry = fn_coverage_entry("go", 0, true);
+    let replies = vec![
+        atom_term("true"),
+        atom_term("function"),
+        atom_list(&["my_mod"]),
+        proper_list(vec![fn_entry]), // snapshot get_coverage
+        atom_term("ok"),             // reset reset_coverage
+    ];
+    let mut client = build_client(replies);
+    let config = native_config_include("my_mod");
+    client.begin(config).await.unwrap();
+    let snap = client.snapshot_and_reset().await.unwrap();
+    assert_eq!(snap.modules.len(), 1);
+    let f = &snap.modules[0].functions[0];
+    assert_eq!(f.hit, Some(true));
+}
+
+// ---------------------------------------------------------------------------
+// end
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn end_not_begun_returns_unexpected_reply() {
+    let mut client = build_client(vec![]);
+    let err = client.end().await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply when session not begun, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn end_returns_final_snapshot() {
+    let fn_entry = fn_coverage_entry("run", 1, false);
+    let replies = vec![
+        atom_term("true"),
+        atom_term("function"),
+        atom_list(&["my_mod"]),
+        proper_list(vec![fn_entry]),
+    ];
+    let mut client = build_client(replies);
+    let config = native_config_include("my_mod");
+    client.begin(config).await.unwrap();
+    let snap = client.end().await.unwrap();
+    assert_eq!(snap.modules.len(), 1);
+    let f = &snap.modules[0].functions[0];
+    assert_eq!(f.function.as_str(), "run");
+    assert_eq!(f.hit, Some(false));
+}
+
+#[tokio::test]
+async fn end_then_begin_again_is_allowed() {
+    // after end(), state is reset; a second begin should work.
+    let fn_entry = fn_coverage_entry("run", 0, true);
+    let replies = vec![
+        // first begin
+        atom_term("true"),
+        atom_term("function"),
+        atom_list(&["my_mod"]),
+        // first end snapshot
+        proper_list(vec![fn_entry.clone()]),
+        // second begin
+        atom_term("true"),
+        atom_term("function"),
+        atom_list(&["my_mod"]),
+    ];
+    let mut client = build_client(replies);
+    let config = native_config_include("my_mod");
+    client.begin(config.clone()).await.unwrap();
+    client.end().await.unwrap();
+    client.begin(config).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// line coverage mode
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn snapshot_line_mode_returns_line_entries() {
+    let line1 = line_coverage_entry(3, true);
+    let line2 = line_coverage_entry(7, false);
+    let replies = vec![
+        atom_term("true"),
+        atom_term("line"),
+        atom_list(&["my_mod"]),
+        proper_list(vec![line1, line2]),
+    ];
+    let mut client = build_client(replies);
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Line,
+        module_filter: erly_cover_tokio::ModuleFilter::Include(vec![atom("my_mod")]),
+        ..Default::default()
+    };
+    client.begin(config).await.unwrap();
+    let snap = client.snapshot().await.unwrap();
+    // Lines are collected under a placeholder function entry.
+    assert_eq!(snap.modules.len(), 1);
+    let placeholder = &snap.modules[0].functions[0];
+    let lines = &placeholder.line_coverage;
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].line, 3);
+    assert!(lines[0].hit);
+    assert_eq!(lines[1].line, 7);
+    assert!(!lines[1].hit);
+}
+
+// ---------------------------------------------------------------------------
+// NodeDown from failing adapter
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn coverage_support_node_down_surfaces_node_down() {
+    let client = build_failing_client();
+    let err = client.coverage_support().await.unwrap_err();
+    assert!(
+        matches!(err, CoverTokioClientError::NodeDown { .. }),
+        "expected NodeDown from failing adapter, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// peer()
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn peer_returns_mock_peer_info() {
+    let client = build_client(vec![]);
+    let peer = client.peer();
+    // mock_peer_info() returns "target@127.0.0.1".
+    assert_eq!(
+        peer.name.as_str(),
+        "target@127.0.0.1",
+        "peer name mismatch: {peer:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// rpc_timeout / set_rpc_timeout
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rpc_timeout_is_configurable() {
+    use std::time::Duration;
+    let mut client = build_client(vec![]);
+    let default_timeout = client.rpc_timeout();
+    client.set_rpc_timeout(Duration::from_secs(30));
+    assert_eq!(client.rpc_timeout(), Duration::from_secs(30));
+    assert_ne!(client.rpc_timeout(), default_timeout);
+}
