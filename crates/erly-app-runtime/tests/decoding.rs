@@ -23,7 +23,7 @@
 use erly_app_runtime::{
     AppRuntimeError, ApplicationKey, ApplicationKeyValue, ErrorKey, IntegerOrInfinity, ModCallback,
     TermDescription, parse_get_all_env_reply, parse_get_all_key_reply, parse_get_application_reply,
-    parse_get_key_reply, parse_which_applications_reply,
+    parse_get_key_reply, parse_loaded_applications_reply, parse_which_applications_reply,
 };
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom_term, binary_str, charlist, ok_reply, proper_list};
@@ -857,4 +857,169 @@ fn term_description_display_variants() {
     );
     assert_eq!(TermDescription::Pid.to_string(), "pid");
     assert_eq!(TermDescription::OtherShape.to_string(), "other term shape");
+}
+
+// ===========================================================================
+// BadRpc detection -- every parse_*_reply must surface AppRuntimeError::BadRpc
+// before attempting shape-level decoding.
+//
+// OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
+// (rpc.erl::execute_call/3 lines 306-323). Without first-check detection,
+// a {badrpc, nodedown} tuple would either decode as `Ok(...)` via fabrication
+// or be swallowed as `UnexpectedReply` -- both discard the typed source.
+// ===========================================================================
+
+/// Build a `{badrpc, Reason}` envelope.
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+/// Build a `{'EXIT', Reason}` tuple (common inner shape for badrpc envelopes).
+fn exit_tuple(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("EXIT"), reason])
+}
+
+// ---- which_applications ----
+
+#[test]
+fn which_applications_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_which_applications_reply(reply, WHICH_APPLICATIONS).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppRuntimeError::BadRpc {
+                call: "application:which_applications",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn which_applications_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("system_limit"));
+    let err =
+        parse_which_applications_reply(badrpc(reason.clone()), WHICH_APPLICATIONS).unwrap_err();
+    let AppRuntimeError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+// ---- loaded_applications (delegates to parse_which_applications_reply,
+//      but exposes a distinct call label "application:loaded_applications";
+//      the BadRpc check fires inside the delegate, so the label comes through
+//      only because parse_loaded_applications_reply passes the correct string)
+// ----
+
+#[test]
+fn loaded_applications_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_loaded_applications_reply(reply).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppRuntimeError::BadRpc {
+                call: "application:loaded_applications",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn loaded_applications_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("system_limit"));
+    let err = parse_loaded_applications_reply(badrpc(reason.clone())).unwrap_err();
+    let AppRuntimeError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+// ---- get_all_env ----
+
+#[test]
+fn get_all_env_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_get_all_env_reply(reply, GET_ALL_ENV).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppRuntimeError::BadRpc {
+                call: "application:get_all_env",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn get_all_env_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("system_limit"));
+    let err = parse_get_all_env_reply(badrpc(reason.clone()), GET_ALL_ENV).unwrap_err();
+    let AppRuntimeError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+// ---- get_all_key ----
+
+#[test]
+fn get_all_key_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_get_all_key_reply(reply, GET_ALL_KEY).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppRuntimeError::BadRpc {
+                call: "application:get_all_key",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn get_all_key_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("system_limit"));
+    let err = parse_get_all_key_reply(badrpc(reason.clone()), GET_ALL_KEY).unwrap_err();
+    let AppRuntimeError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+// ---- get_application ----
+
+#[test]
+fn get_application_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_get_application_reply(reply, GET_APPLICATION).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppRuntimeError::BadRpc {
+                call: "application:get_application",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn get_application_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("system_limit"));
+    let err = parse_get_application_reply(badrpc(reason.clone()), GET_APPLICATION).unwrap_err();
+    let AppRuntimeError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
 }
