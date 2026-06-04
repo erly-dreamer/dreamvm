@@ -47,21 +47,54 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **`erly-otp-harness` pending-implementation backlog --
-  remaining items.** Four `OtpFixture` extensions
-  (`with_companion_library`, `with_tls`, `start_cluster`,
-  `with_coverage_support`) -- each is bigger than the mock-mode
-  adders (real OTP-node config / BEAMASM probe / multi-node
-  coordination). Two `MockAdapter` modes remain design-blocked per
+- **`erly-otp-harness` `OtpFixture` extensions.** Four separate
+  follow-on items, each load-bearing for downstream tests and bigger
+  than the MockAdapter mode adders:
+  - `with_companion_library()` -- adds `erly_companion` to the
+    started node's code path; needed by `erly-anchor`,
+    `erly-cluster::ets::first_keys`, and
+    `erly-cover-blocking`'s form-patch path.
+  - `with_tls(TlsConfig)` -- starts the node with `inet_tls_dist`;
+    needed by `erly-erldist-tls-blocking::tests/realotp.rs` and
+    `erly-erldist-tls-tokio`'s deferred OTP-live integration test.
+  - `start_cluster(n)` -- returns `Vec<OtpFixture>` with peers
+    pre-connected; needed by `erly-cluster-fanout`,
+    `erly-dist-pool-blocking`, and `erly-node-blocking` multi-peer
+    tests.
+  - `with_coverage_support()` -- ensures the BEAMASM build is
+    started so `code:coverage_support/0` returns non-empty; needed
+    by `erly-cover-blocking`'s native-path realotp tests.
+
+  Three `MockAdapter` modes remain design-blocked per
   `by-design.md`: mode 5 (`with_lifecycle_script`, needs a
-  `MockDistConnection` at the blocking tier) and mode 8
-  (`with_panicking_handler`, needs a Node-tier wrapper). Mode 7
-  (`with_handshake_cert`) is deferred with layering rationale
-  (TLS-tier verifier mock, not Adapter-tier). Detail in
-  `backlog.md` Cross-cutting work.
+  `MockDistConnection` at the blocking tier), mode 7
+  (`with_handshake_cert`, TLS-tier verifier mock, not Adapter-tier),
+  and mode 8 (`with_panicking_handler`, needs a Node-tier
+  wrapper).
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   (ADR 0030; trigger: before promoting the blocking pool to `Status:
   ready`). The big-engineering remaining item, gated.
+- **Small followups (XS each).** Bundle when convenient:
+  - **`erly-sys-blocking` DateTime assertion in tests.** The
+    -blocking `reply_unwrapping.rs` builds a `time_term()` but
+    never asserts the decoded `Statistics::start_time` /
+    `::current_time` fields equal the expected `DateTime`. Fresh-
+    eyes review concern from the 2026-06 Wave-B walk.
+  - **`erly-sys` BigInt year test for `decode_datetime`.** No
+    test covers the path where a year encoded as `Term::BigInt`
+    (year > i32::MAX) flows through `expect_nonneg_integer`'s
+    bigint branch. Low-likelihood OTP shape but the helper claims
+    to cover it.
+  - **`erly-supervisor` realotp `worker3` cleanup.** The new
+    `start_child_typed_against_real_otp` test does not call
+    `terminate_child` + `delete_child` before `live.close()`,
+    diverging from the cleanup discipline every other realotp
+    test in the file follows. Fresh OTP fixture per test makes
+    this minor; consistency win.
+  - **`erly-supervisor` `significant` map key**: ChildSpec builder
+    currently omits the OTP-24+ `significant => boolean()` flag;
+    deferred with the `auto_shutdown` supervisor-flags pairing
+    note. Earns its place if a consumer needs the matched pair.
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
@@ -253,6 +286,35 @@ Routed from the audit-round close (still relevant):
   Result-vs-Term reason. `erly-cprof-blocking::client::sample` carries
   the precedent. Future cleanup-wrapping patterns will hit the same
   shape -- worth a by-design.md entry if the pattern recurs.
+
+Routed from the Wave-D walk:
+
+- **Subagent brief gaps: `cargo doc` + `check-roadmap-status`.**
+  Subagent buildout / DoD-walk briefs that ask for "per-crate gates"
+  reliably miss two PM-side gates: the rustdoc gate (which trips
+  `cargo doc --workspace`) and the `check-roadmap-status` xtask
+  gate (which requires the roadmap-table row to track scope-doc
+  Status when a Status flips). The Wave-B supervisor commit shipped
+  with a broken intra-doc link; the three Wave-D agents flipped
+  Status but did not sync `docs/design/02-roadmap.md`. Memory
+  entries cover the rustdoc gap
+  (`feedback_preflight_gates_rustdoc.md`); add an analogous entry
+  for the roadmap-status gate. PM-side mitigation in brief
+  templates: include "Run `cargo doc -p <crate> --no-deps`" and,
+  for Status flips, "Update the row in `docs/design/02-roadmap.md`."
+
+- **Parallel-dispatch attribution race recurrence.** Wave D hit the
+  index-sweep race again: one agent's `git commit` swept up a
+  sibling agent's staged files, producing a commit-message-vs-
+  content mismatch (the commit body named `erly-erldist-tls-tokio`
+  but the touched files were `erly-erldist-tokio/`). PM caught it
+  via post-merge `git show --stat <sha>` review. The existing
+  memory entry (`feedback_parallel_subagent_dispatch.md`) covers
+  imperfect attribution; this case was content-vs-message
+  divergence, worse than attribution drift. Strengthen the
+  discipline: PM-side post-merge `git show --stat` per commit
+  before deciding to ff-merge, OR brief subagents to commit on
+  per-agent branches and cherry-pick after.
 
 (Prior discoveries pre-audit: routed to scope docs / by-design /
 git log.)
