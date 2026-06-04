@@ -536,6 +536,7 @@ when the crate actually lands. Scope docs at
 | `erly-instrument-tokio`       | 5    | 4     | ready (v0.1) |
 | `erly-trace-blocking`         | 5    | 9.5   | ready (v0.1) |
 | `erly-trace-tokio`            | 5    | 4     | ready (v0.1) |
+| `erly-cprof-tokio`            | 5    | 4     | ready (v0.1) |
 | `erly-process-info` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-process-info-tokio`         | 5    | 4     | ready (v0.1) |
 | `erly-system-info` + `-blocking`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
@@ -827,10 +828,10 @@ Landed: `erly-supervisor-tokio`, `erly-pg-tokio`, `erly-global-tokio`,
 `erly-app-runtime-tokio`, `erly-net-kernel-tokio`, `erly-cluster-tokio`,
 `erly-code-tokio`, `erly-process-info-tokio`, `erly-system-info-tokio`,
 `erly-msacc-tokio`, `erly-persistent-term-tokio`, `erly-instrument-tokio`,
-`erly-trace-tokio`.
+`erly-trace-tokio`, `erly-cprof-tokio`.
 
 Remaining: `erly-statistics-tokio`,
-`erly-cover-tokio`, `erly-cprof-tokio`, `erly-eprof-tokio`,
+`erly-cover-tokio`, `erly-eprof-tokio`,
 `erly-fprof-tokio`.
 
 ### Wave 4.7 -- NodeSubstrate seam (Wave-5 prerequisite, ADR 0034)

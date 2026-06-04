@@ -1,6 +1,7 @@
 # erly-cprof-tokio
 
-Status: anticipated (Wave 4 of the concurrency buildout)
+Status: ready (v0.1)
+Release: v0.1
 Layer: 5 (depends on `erly-symbols`, `erly-etf`,
 `erly-cprof`, `erly-cprof-blocking`, `erly-rpc`,
 `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`)
@@ -44,23 +45,315 @@ References:
 
 ## In scope
 
-- `CprofTokioClient<A: AsyncAdapter>` with `connect` + `with_adapter`
-  constructors; `start`, `analyse`, `analyse_limit`, `analyse_module`,
-  `stop`, `restart`, and `sample` async methods.
-- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
-  and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
-- Window-aware `run_rpc_with_timeout` for the `timer:sleep/1` leg.
-- `CprofTokioClientError` with `From<DriveError<A::Error>>`.
-- `MockAsyncAdapter`-backed unit tests mirroring the blocking sibling.
+### Crate-wide shape
+
+```text
+pub struct CprofTokioClient<A: AsyncAdapter + Send + 'static> { /* private */ }
+
+impl CprofTokioClient<erly_erldist_tokio::DistConnection> {
+    // Standalone constructor per ADR 0022 (fabricated self_pid).
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, CprofTokioClientError>;
+}
+
+impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
+    /// Test-only entry point; production code calls `connect`.
+    /// `#[doc(hidden)]`.
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
+
+    // Per-client RPC timeout (default 5 s). Applies to every BIF method.
+    pub fn rpc_timeout(&self) -> Duration;
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
+
+    pub fn peer(&self) -> &PeerInfo;
+    pub async fn close(self);
+
+    // Sugar: start -> sleep -> analyse -> stop.
+    pub async fn sample(
+        &self,
+        scope: &CprofScope,
+        duration: Duration,
+    ) -> Result<CprofAnalysis, CprofTokioClientError>;
+
+    // Fine-grained controls.
+    pub async fn start(&self, scope: &CprofScope) -> Result<u64, CprofTokioClientError>;
+    pub async fn analyse(&self) -> Result<CprofAnalysis, CprofTokioClientError>;
+    pub async fn analyse_limit(&self, limit: u32) -> Result<CprofAnalysis, CprofTokioClientError>;
+    pub async fn analyse_module(
+        &self,
+        module: &Atom,
+        limit: u32,
+    ) -> Result<CprofAnalysis, CprofTokioClientError>;
+    pub async fn stop(&self) -> Result<u64, CprofTokioClientError>;
+    pub async fn restart(&self) -> Result<u64, CprofTokioClientError>;
+}
+```
+
+`CprofScope` and `WireEncodeError` are re-exported from `erly-cprof-blocking`.
+`CprofAnalysis`, `CprofError`, `CprofFunction`, `CprofMfa`, `CprofModule` are
+re-exported from `erly-cprof`. `DFlags`, `HandshakeIdentity`, `HandshakeRole`,
+`PeerInfo` are re-exported from `erly-erldist`. `ConnectOptions` is
+re-exported from `erly-erldist-tokio`.
+
+Note: all BIF methods take `&self` (not `&mut self`) because the async
+driver task owns the adapter; the client is a handle, not a state machine
+with mutable per-call state.
+
+### Error type
+
+```text
+#[derive(Debug, thiserror::Error)]
+pub enum CprofTokioClientError {
+    Connect(erly_erldist_tokio::DistTokioError),
+    Adapter(Box<dyn StdError + Send + Sync>),
+    BadRpc { call: &'static str, reason: Box<Term> },
+    UnexpectedReply { call: &'static str, term: Box<Term> },
+    Decode { call: &'static str, source: CprofError },
+    InvalidWindow(&'static str),
+    SpawnNotNegotiated(SpawnNotNegotiated),
+    WireEncode(WireEncodeError),
+    RpcTimeout { call: &'static str },
+    NodeDown { call: &'static str },
+    ZeroCreation(ZeroCreation),
+    DriverGone { call: &'static str },
+}
+```
+
+`From<DriveError<E>>` implemented (maps Timeout -> RpcTimeout, NodeDown ->
+NodeDown, Adapter -> Adapter, DriverGone -> DriverGone).
+
+Note: in the async tier, adapter send errors drain all pending wakers with
+`Status::Unknown` before the driver exits, so transport-level errors surface
+as `NodeDown` rather than `Adapter` (unlike the blocking sibling, which
+surfaces them as `Adapter`). `DriverGone` fires when the async driver task
+itself exits unexpectedly mid-call.
+
+### Behavioural guarantees
+
+1. **`sample` drives a complete start-sleep-analyse-stop sequence.**
+   The remote BIF breakpoints are removed regardless of whether the
+   start reply arrived. `stop` is attempted in all post-start failure
+   branches:
+   - *Start reply is a `{badrpc,_}` or non-integer shape:* `stop` is
+     attempted before returning the decode error. Breakpoints may have
+     been installed before the bad reply was sent.
+   - *Sleep step fails:* `stop` is always attempted after
+     `sample_after_start` returns (error or ok), so breakpoints are
+     removed even on sleep failure.
+   - *Analyse fails:* `stop` is still attempted; the original error
+     is returned.
+   - *Analyse succeeds but `stop` fails:* the analyse result is
+     returned; the `stop` error is silently discarded, leaving the
+     consumer aware that breakpoints may remain on the remote.
+   - *Caller wants to detect `stop` failure:* use the fine-grained
+     API (`start` / `analyse` / `stop` called separately) and inspect
+     the `stop` result. The trade-off is documented in `docs/by-design.md`
+     under "Why do `-live` `sample()` wrappers silently discard cleanup
+     errors?".
+2. **`start`/`stop`/`restart` return counts, not unit.** The OTP
+   BIFs return the number of matching instrumented functions as a
+   non-negative integer. This count is surfaced as `u64` so consumers
+   can confirm scope (e.g. `start(Module(m)) == 0` means `m` has no
+   BEAM functions to instrument).
+3. **`analyse/*` passes the reply verbatim to `erly_cprof::parse_term`.**
+   No defensive coercion. `UnexpectedReply` fires for non-tuple shapes;
+   `Decode` fires for tuple shapes that fail parse.
+4. **Sleep timeout is window-aware.** The `timer:sleep/1` RPC deadline
+   is `DEFAULT_RPC_TIMEOUT + duration` so a consumer-supplied 30-second
+   window does not trip the baseline 5-second timeout.
+5. **`is_badrpc` is checked before any term-level match.** `extract_count`
+   and `decode_analyse_reply` both call `is_badrpc(&reply)` before
+   pattern-matching the success shape, per the phase-9.5 codec discipline
+   (CLAUDE.md pitfall).
+6. **Decode errors do not invalidate the connection.** A `Decode` or
+   `UnexpectedReply` error ends the call but leaves `CprofTokioClient`
+   usable for subsequent calls. Errors at the dist layer (`Adapter`,
+   `NodeDown`, `DriverGone`) invalidate the connection.
+7. **No Drop cleanup RPC.** `cprof:stop/0` is only called explicitly
+   (by the consumer or by `sample`'s cleanup step). `close()` shuts down
+   the async driver task cleanly. This matches the blocking sibling's
+   pattern: lifecycle responsibility stays with the caller for the
+   fine-grained API; `sample` handles its own teardown.
 
 ## Out of scope
 
+### Out of domain
+
 - **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6).
-- **Differential oracle** -- not applicable; this is a view crate per ADR 0016.
-- **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
+  The layer rule prevents `CprofTokioClient` (layer 5) from depending on
+  `erly-node-tokio` (layer 7). Per ADR 0025, Node-bound construction
+  lands as `Node::start_cprof_tokio` on `erly-node-tokio`.
+- **Differential oracle** -- not applicable; this is a view crate per
+  ADR 0016. The wire-format oracle lives in `erly-cprof` and `erly-etf`.
+- **Connection pooling** -- out of domain; compose with
+  `erly-dist-pool-tokio`.
 - **TLS transport** -- out of domain.
+- **`to_file` / output formatting.** I/O and presentation; out-of-domain
+  for a live RPC adapter.
+- **Multi-node fan-out.** Composes `erly-cluster` for membership with one
+  `CprofTokioClient` per node. This crate stays single-node.
+- **Logging.** Foundation rule: return data, don't log.
+
+### Deferred (with engineering reason)
+
+- **`cprof:pause/*` wrappers.** The use case (suspend counting, read a
+  clean snapshot, resume counting) is real but the "clean snapshot" goal
+  is served better by restart + analyse. Engineering reason: surfacing
+  pause as a separate wrapper invites consumers to build pause/resume
+  state machines that are harder to reason about than a clean
+  start/restart/stop sequence. Lands when a consumer surfaces a workload
+  that specifically needs the pause semantics.
+- **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
+  `restart/1,2,3` mirror the `start/*` arity table. Engineering reason:
+  scoped teardown is only useful if multiple overlapping scopes are
+  active simultaneously, which the current single-scope session model
+  does not encourage. Lands when a consumer surfaces multi-scope
+  interleaving.
+- **`sample` with immediate analysis (no sleep).** A variant of `sample`
+  that issues start, triggers a single RPC on the remote (e.g. a
+  user-supplied function call), then analyses. Engineering reason:
+  requires a way to express the "workload RPC" generically, which is a
+  separate API design question. Lands when a consumer surfaces it.
+- **Real-OTP integration tests for the async path.** The blocking
+  sibling's `tests/realotp.rs` exercises the same OTP BIFs end-to-end;
+  the async path exercises the same wire protocol via the shared
+  `_internals`. Engineering reason: a parallel async integration test
+  requires a tokio runtime around the same OTP test node fixture, which
+  adds infra complexity with no new signal beyond what the blocking test
+  already covers. Lands when a consumer surfaces an async-specific
+  integration scenario.
+- **Criterion benchmarks.** Per ADR 0015. Trigger: a consumer with a
+  sustained high-frequency profiling workload.
+
+## Definition of done for v0.1
+
+- `CprofTokioClient::connect`, `with_adapter`, `start`, `analyse`,
+  `analyse_limit`, `analyse_module`, `stop`, `restart`, `sample`,
+  `rpc_timeout`, `set_rpc_timeout`, `peer`, `close` implemented and
+  documented.
+- `CprofTokioClientError` defined with all variants listed in this doc,
+  including `WireEncode`, `ZeroCreation`, and `DriverGone`.
+- `From<DriveError<E>>` implemented for `CprofTokioClientError`.
+- `CprofScope` and `WireEncodeError` re-exported from `erly-cprof-blocking`.
+- Analysis output types re-exported from `erly-cprof`.
+- Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
+- Workspace `Cargo.toml` member entry.
+- Unit tests (25 total):
+  - `src/error.rs` inline (9): per-variant display, From<DriveError>
+    for Timeout, NodeDown, Adapter, DriverGone paths; Connect, InvalidWindow,
+    RpcTimeout, NodeDown variant coverage.
+  - `tests/reply_unwrapping.rs` (16): `start` SmallInteger / Integer /
+    atom (UnexpectedReply) / badrpc (BadRpc); `stop` and `restart` count
+    paths; `analyse` valid all-call-count / non-tuple (UnexpectedReply) /
+    badrpc; `analyse_limit` and `analyse_module` happy paths; `sample`
+    zero-duration (InvalidWindow) / happy path / sleep-badrpc cleanup;
+    failing-adapter surfaces as NodeDown; peer() roundtrip.
+- All five preflight gates green.
+- Roadmap row added as `ready (v0.1)`.
 
 ## Performance budget
 
-Cold-path "don't be embarrassing". Bottleneck is the network round trip
-plus the window duration.
+- Workload: one profiling pass per diagnostic run or test iteration.
+  Not a high-frequency polling crate.
+- Budget: per-call wrapper overhead under 100 microseconds at typical
+  reply sizes (same bound as the blocking sibling; bottleneck is the
+  network round trip plus window duration).
+- Memory: O(reply size). The decoder allocates the full `CprofAnalysis`
+  value; v0.1 does not stream.
+- Benchmarks: deferred per ADR 0015. Trigger: a consumer with a
+  sustained high-frequency profiling workload.
+
+## Test strategy
+
+- **Unit tests** for per-error-variant display coverage and
+  `From<DriveError<E>>` mapping (9 tests in `src/error.rs`).
+- **Mock-async-adapter tests** (`tests/reply_unwrapping.rs`, 16 tests):
+  drive BIF methods through `MockAsyncAdapter`; exercise `BadRpc`,
+  `UnexpectedReply`, `NodeDown`, `InvalidWindow`, and `sample` cleanup
+  paths.
+- **No oracle file.** Per ADR 0016: view crate; wire-format oracle lives
+  in `erly-cprof` and `erly-etf`.
+- **No real-OTP integration test at v0.1** for the async path; the same
+  wire protocol is covered end-to-end by the blocking sibling's
+  `tests/realotp.rs`. Deferred; see Out of scope.
+
+## Runtime stance
+
+Async (tokio). Layer 5, same-layer edge to `erly-erldist-tokio` (also
+layer 5) per ADR 0009. The drive loop uses `AsyncClient` from
+`erly-rpc-tokio`; the adapter generic `A: AsyncAdapter + Send + 'static`
+is required by `AsyncClient::spawn`. No salsa, no sync/blocking I/O in
+the hot path.
+
+## Open questions
+
+1. **Should `sample` expose a configurable per-call timeout?** v0.1 uses
+   `DEFAULT_RPC_TIMEOUT` (5s) plus `duration` for the sleep step and
+   `DEFAULT_RPC_TIMEOUT` for the other steps. A consumer with very large
+   modules (slow `analyse`) or very tight latency budgets may want to
+   tune this. Same trigger as the blocking sibling: surfaces when a
+   consumer hits the default.
+2. **Scoped `stop/restart`.** Deferred; see Out of scope. If a consumer
+   builds a multi-scope profiling harness, scoped teardown becomes
+   necessary. The `CprofScope` enum is already in place; encoding
+   scoped stop/restart is mechanical once the need surfaces.
+
+## Notes on design choices
+
+- **`&self` on all BIF methods.** The async driver task owns the adapter.
+  `CprofTokioClient` is a handle to a spawned task, not a state machine
+  that needs exclusive access for each call. `&self` allows callers to
+  issue overlapping calls if needed, though cprof semantics are
+  inherently global on the remote node.
+- **`sample(scope, duration)` calls `timer:sleep/1` remotely.** Unlike
+  `msacc:start(Tmo)` which blocks on the BEAM side internally, cprof has
+  no built-in windowed start. The cleanest way to hold the remote for a
+  measurement window without requiring the consumer to orchestrate a
+  second connection or a process-based timer is a single `timer:sleep/1`
+  RPC between start and analyse. The remote-sleep approach is standard
+  practice in OTP profiling scripts.
+- **`CprofScope` over raw arities.** Exposing `start/0,1,2,3` as
+  separate methods would work, but a single `start(&scope)` entry point
+  is cleaner for consumers building configurable profiling harnesses.
+- **`analyse`, `analyse_limit`, `analyse_module` as separate methods.**
+  Three distinct signatures are cleaner than a single overloaded
+  `analyse` that accepts optional parameters. The names directly mirror
+  the OTP BIF arities.
+- **`start` and `stop` return `u64` counts.** The raw OTP return value
+  is the number of functions instrumented. Surfacing it lets consumers
+  detect scope misses. Discarding it would require a separate probe call.
+- **No Drop cleanup RPC.** Fine-grained lifecycle is the consumer's
+  responsibility. `sample` handles its own stop cleanup. Mirrors the
+  blocking sibling and avoids surprising network calls during drop.
+- **`DriverGone` as a distinct error variant.** In the blocking tier,
+  the driver runs on the caller's thread; task disappearance cannot
+  happen. In the async tier, the spawned driver task can exit (panic,
+  channel close under rare shutdown orderings) while a caller is
+  suspended in `run_rpc`. `DriverGone` makes this class of failure
+  diagnosable rather than manifesting as a hung future.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `erly-erldist` (sans-io tier, next to
+  `DistMessage` / `DistEvent`); concrete impl in
+  `erly-erldist-tokio::DistConnection` (plaintext). The `A: AsyncAdapter`
+  generic on `CprofTokioClient` accepts any transport without code change
+  at the call site.
+- **Cleanup on disconnect (high relevance).** `cprof:start/*` installs
+  call-count breakpoints on the remote node; if the consumer hard-exits
+  mid-window, those breakpoints persist until an operator runs
+  `cprof:stop/0`. Pair the start with `erly-anchor` so a remote anchor
+  process trapping EXIT runs `cprof:stop()` when the dist channel drops.
+  `sample()` already wraps `stop` in its cleanup path for graceful exits;
+  anchor closes the kill-9 gap.
+- **Multi-peer.** Drive multiple `CprofTokioClient` instances from a
+  `erly-dist-pool-tokio::Pool` for cluster-wide call-count profiling.
+- **Discovery + fan-out.** `erly-cluster-strategy` for peer discovery;
+  `erly-cluster-fanout` for "sample every cluster member's call counts
+  during this window."
