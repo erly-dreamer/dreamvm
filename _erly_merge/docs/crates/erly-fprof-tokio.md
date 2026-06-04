@@ -1,6 +1,7 @@
 # erly-fprof-tokio
 
-Status: anticipated (Wave 4 of the concurrency buildout)
+Status: ready (v0.1)
+Release: v0.1
 Layer: 5 (depends on `erly-symbols`, `erly-etf`,
 `erly-fprof`, `erly-fprof-blocking`, `erly-rpc`,
 `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`)
@@ -52,16 +53,99 @@ References:
 
 ## In scope
 
-- `FprofTokioClient<A: AsyncAdapter>` with `connect` + `with_adapter`
-  constructors; `trace_start`, `trace_stop`, `profile`, `profile_file`,
-  and `sample` async methods.
-- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
-  and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
-- Connect-time gleader bootstrap via async single-RPC drive before
-  `AsyncClient::spawn`.
-- Window-aware `run_rpc_with_timeout` for the `timer:sleep/1` leg.
-- `FprofTokioClientError` with `From<DriveError<A::Error>>`.
-- `MockAsyncAdapter`-backed unit tests mirroring the blocking sibling.
+```text
+pub const DEFAULT_TRACE_FILE: &str = "fprof.trace";
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Generic over adapter; default is erly_erldist_tokio::DistConnection.
+pub struct FprofTokioClient<A: AsyncAdapter + Send + 'static> { ... }
+
+impl FprofTokioClient<erly_erldist_tokio::DistConnection> {
+    // Standalone constructor per ADR 0022 (fabricated self_pid).
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, FprofTokioClientError>;
+}
+
+impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
+    /// Test-only constructor; production code uses connect().
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
+
+    // Per-client RPC timeout (default 30 s). Applies to every BIF method.
+    pub fn rpc_timeout(&self) -> Duration;
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
+
+    pub fn peer(&self) -> &PeerInfo;
+    pub async fn close(self);
+
+    // ----- fine-grained controls -------------------------------------
+
+    pub async fn trace_start(
+        &self,
+        filename: &str,
+        procs: &FprofProcs,
+    ) -> Result<(), FprofTokioClientError>;
+
+    pub async fn trace_stop(&self) -> Result<(), FprofTokioClientError>;
+
+    pub async fn profile(&self) -> Result<(), FprofTokioClientError>;
+
+    pub async fn profile_file(&self, filename: &str) -> Result<(), FprofTokioClientError>;
+
+    // ----- sample sugar ----------------------------------------------
+
+    pub async fn sample(
+        &self,
+        filename: &str,
+        procs: &FprofProcs,
+        duration: Duration,
+    ) -> Result<(), FprofTokioClientError>;
+}
+
+// ----- error type ----------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum FprofTokioClientError {
+    Connect(DistTokioError),
+    Adapter(Box<dyn StdError + Send + Sync>),
+    BadRpc { call: &'static str, reason: Box<Term> },
+    OperationFailed { call: &'static str, reason: Box<Term> },
+    UnexpectedReply { call: &'static str, term: Box<Term> },
+    Decode(FprofError),
+    InvalidFilename(&'static str),
+    InvalidWindow(&'static str),
+    SpawnNotNegotiated(SpawnNotNegotiated),
+    RpcTimeout { call: &'static str },
+    NodeDown  { call: &'static str },
+    ZeroCreation(ZeroCreation),
+    DriverGone { call: &'static str },   // async-tier only: driver task exited unexpectedly
+}
+```
+
+`DEFAULT_TRACE_FILE` matches `?TRACE_FILE` in `fprof.erl`. `DEFAULT_RPC_TIMEOUT`
+is 30 s (not 5 s); the longer budget covers the profile step, which reads
+potentially large trace files on the remote. For `sample`, the sleep leg uses
+`DEFAULT_RPC_TIMEOUT + duration` (window-aware timeout). The `with_adapter`
+constructor does not override the default; it keeps the `AsyncClient` default
+of 5 s unless the caller calls `set_rpc_timeout`.
+
+`DriverGone` is the async-only variant: the async driver task exited
+unexpectedly while the call was in flight. Not present on the blocking sibling.
+
+Re-exports: `FprofError`, `FprofEvent`, `FprofMfa`, `FprofMfaArgs`,
+`FprofProfile`, `GcKind` (from `erly-fprof`); `AsyncAdapter`, `DFlags`,
+`HandshakeIdentity`, `HandshakeRole`, `PeerInfo` (from `erly-erldist`);
+`ConnectOptions` (from `erly-erldist-tokio`); `FprofProcs` (from
+`erly-fprof-blocking`).
+
+Connect-time gleader bootstrap runs as a single async RPC against the raw
+adapter before `AsyncClient::spawn`; the drive loop polls `rpc.poll(pending_id)`
+until the reply arrives. Bounded by `DEFAULT_RPC_TIMEOUT`; returns
+`RpcTimeout` on elapse.
 
 ## Out of scope
 
@@ -71,7 +155,50 @@ References:
 - **TLS transport** -- out of domain.
 - **Trace file transfer** -- out of domain; retrieval is the operator's concern.
 
+## Definition of done for v0.1
+
+- `FprofTokioClient`, `FprofTokioClientError`, `FprofProcs` (re-export)
+  implemented as documented.
+- Fine-grained BIFs: `trace_start(filename, procs)`, `trace_stop`,
+  `profile`, `profile_file`.
+- `sample` sugar: `trace_start(filename, procs)` + sleep +
+  `trace_stop` + `profile_file`.
+- `connect` (gleader bootstrap + `AsyncClient::spawn`), `with_adapter`
+  (doc(hidden)), `peer`, `close`.
+- `DEFAULT_TRACE_FILE` and `DEFAULT_RPC_TIMEOUT` constants exported.
+- Re-exports listed above present.
+- Two test files: `tests/bootstrap_timeout.rs` (1 test) and
+  `tests/reply_unwrapping.rs` (15 tests), all without `#[ignore]`.
+  Inline error unit tests in `error.rs` (12 tests).
+- `("erly-fprof-tokio", 5)` in `crates/xtask/src/main.rs::layer_map`.
+- `crates/erly-fprof-tokio` in root `Cargo.toml` members.
+- All five preflight gates green.
+
+## Trust model
+
+Same as `erly-fprof-blocking`. Cookie-authenticated peer; reply terms decoded
+defensively; non-ok replies surface as typed errors; client never panics on
+unexpected input from the peer.
+
 ## Performance budget
 
 Cold-path "don't be embarrassing". Bottleneck is the network round trip
-plus the trace window duration.
+plus the trace window duration. Benchmarks deferred per ADR 0015.
+
+## Test strategy
+
+- **Bootstrap-timeout test** (`tests/bootstrap_timeout.rs`): asserts
+  that the gleader bootstrap returns `RpcTimeout` within its bound when
+  the peer never replies, rather than hanging `connect` forever.
+- **Reply-unwrapping tests** (`tests/reply_unwrapping.rs`): all ok /
+  non-ok reply paths; `BadRpc`, `OperationFailed`, `InvalidFilename`,
+  `InvalidWindow`, `NodeDown`; `sample` happy flow and guard-rails.
+  Mirrors the blocking sibling's `reply_unwrapping.rs` with async shapes.
+- **Inline error unit tests** (`src/error.rs`): display contract for all
+  error variants; `From<DriveError>` and `From<SpawnNotNegotiated>` impls.
+
+## Runtime stance
+
+Async (tokio). Layer 5, same-layer DAG over `erly-erldist-tokio` per
+ADR 0009. No salsa. `Send + 'static` bounds on the adapter generic are
+required by `AsyncClient::spawn`.

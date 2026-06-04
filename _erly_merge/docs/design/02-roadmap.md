@@ -829,11 +829,10 @@ Landed: `erly-supervisor-tokio`, `erly-pg-tokio`, `erly-global-tokio`,
 `erly-app-runtime-tokio`, `erly-net-kernel-tokio`, `erly-cluster-tokio`,
 `erly-code-tokio`, `erly-process-info-tokio`, `erly-system-info-tokio`,
 `erly-msacc-tokio`, `erly-persistent-term-tokio`, `erly-instrument-tokio`,
-`erly-trace-tokio`, `erly-cprof-tokio`.
+`erly-trace-tokio`, `erly-cprof-tokio`, `erly-fprof-tokio`.
 
 Remaining: `erly-statistics-tokio`,
-`erly-cover-tokio`, `erly-eprof-tokio`,
-`erly-fprof-tokio`.
+`erly-cover-tokio`, `erly-eprof-tokio`.
 
 ### Wave 4.7 -- NodeSubstrate seam (Wave-5 prerequisite, ADR 0034)
 

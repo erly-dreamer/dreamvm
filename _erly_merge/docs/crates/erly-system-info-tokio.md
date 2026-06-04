@@ -1,6 +1,7 @@
 # erly-system-info-tokio
 
-Status: anticipated (Wave 4 of the concurrency buildout)
+Status: ready (v0.1)
+Release: v0.1
 Layer: 5 (depends on `erly-system-info`, `erly-symbols`, `erly-etf`,
 `erly-rpc`, `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`)
 Peer-OTP: 26.0+ (inherits from `erly-system-info`)
@@ -38,15 +39,81 @@ Reference: `erts/preloaded/src/erlang.erl`.
 
 ## In scope
 
-- `SystemInfoTokioClient<A: AsyncAdapter>` with the same BIF surface as the
-  blocking sibling.
-- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
-  and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
-- Async connect via `erly-erldist-tokio`.
-- `SystemInfoTokioClientError` with `From<DriveError<A::Error>>` and
-  `From<SystemInfoError>`.
-- `MockAsyncAdapter`-backed unit tests mirroring the blocking sibling's
-  `reply_unwrapping.rs` test file.
+```text
+/// Generic over adapter; default is erly_erldist_tokio::DistConnection.
+pub struct SystemInfoTokioClient<A: AsyncAdapter + Send + 'static> { ... }
+
+impl SystemInfoTokioClient<erly_erldist_tokio::DistConnection> {
+    // Standalone constructor per ADR 0022 (fabricated self_pid).
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, SystemInfoTokioClientError>;
+}
+
+impl<A: AsyncAdapter + Send + 'static> SystemInfoTokioClient<A> {
+    /// Test-only constructor; production code uses connect().
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
+
+    // Per-client RPC timeout (default 5 s). Applies to every BIF method.
+    pub fn rpc_timeout(&self) -> Duration;
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
+
+    pub fn peer(&self) -> &PeerInfo;
+    pub async fn close(self);
+
+    pub async fn system_info(&self, key: SystemInfoKey)
+        -> Result<SystemInfoValue, SystemInfoTokioClientError>;
+    pub async fn system_info_many(&self, keys: &[SystemInfoKey])
+        -> Result<SystemInfo, SystemInfoTokioClientError>;
+    pub async fn statistics(&self, key: StatisticsKey)
+        -> Result<StatisticsValue, SystemInfoTokioClientError>;
+    pub async fn memory(&self) -> Result<MemorySnapshot, SystemInfoTokioClientError>;
+    pub async fn memory_one(&self, ty: MemoryType)
+        -> Result<u64, SystemInfoTokioClientError>;
+    pub async fn nodes(&self) -> Result<Vec<NodeName>, SystemInfoTokioClientError>;
+    pub async fn nodes_filtered(&self, filter: NodeFilter)
+        -> Result<Vec<NodeName>, SystemInfoTokioClientError>;
+    pub async fn nodes_with_info(&self, filter: NodeFilter, opts: NodesInfoOptions)
+        -> Result<Vec<NodeInfo>, SystemInfoTokioClientError>;
+    pub async fn system_flag(&self, flag: SystemFlag)
+        -> Result<SystemFlagPrevious, SystemInfoTokioClientError>;
+    pub async fn schedulers_online(&self) -> Result<u32, SystemInfoTokioClientError>;
+}
+
+// ----- error type ----------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum SystemInfoTokioClientError {
+    Connect(DistTokioError),
+    Adapter(Box<dyn StdError + Send + Sync>),
+    BadRpc { call: &'static str, reason: Box<Term> },
+    UnexpectedReply { call: &'static str, term: Box<Term> },
+    DecodeKey { call: &'static str, key: ErrorKey, got: TermDescription },
+    FlagValueOverflow { flag: &'static str, value: u32 },
+    NestedMultiFilter,
+    RpcTimeout { call: &'static str },
+    NodeDown { call: &'static str },
+    ZeroCreation(ZeroCreation),
+    DriverGone { call: &'static str },   // async-tier only: driver task exited unexpectedly
+}
+```
+
+`DriverGone` is the async-only variant not present on the blocking sibling.
+`From<SystemInfoError>` flattens the five codec-side error variants
+(`BadRpc`, `UnexpectedReply`, `DecodeKey`, `FlagValueOverflow`,
+`NestedMultiFilter`) into the matching async variants.
+
+Re-exports from `erly-system-info`: all typed shapes and codec-public types
+(`SystemInfoKey`, `SystemInfoValue`, `SystemInfo`, `StatisticsKey`,
+`StatisticsValue`, `MemoryType`, `MemorySnapshot`, `NodeFilter`, `NodeInfo`,
+`NodesInfoOptions`, `SystemFlag`, `SystemFlagPrevious`, `SystemInfoError`,
+`ErrorKey`, `TermDescription`, and the remaining value and option types).
+Re-exports from `erly-erldist`: `AsyncAdapter`, `DFlags`, `HandshakeIdentity`,
+`HandshakeRole`, `PeerInfo`; `ConnectOptions` from `erly-erldist-tokio`.
 
 ## Out of scope
 
@@ -59,6 +126,47 @@ Reference: `erts/preloaded/src/erlang.erl`.
 - **TLS transport** -- out of domain; pass a TLS adapter via `with_adapter`
   or compose at the pool tier.
 
+## Definition of done for v0.1
+
+- `SystemInfoTokioClient` and `SystemInfoTokioClientError` implemented
+  as documented.
+- All ten async methods: `system_info`, `system_info_many`, `statistics`,
+  `memory`, `memory_one`, `nodes`, `nodes_filtered`, `nodes_with_info`,
+  `system_flag`, `schedulers_online`.
+- `connect` (standalone, ADR 0022), `with_adapter` (doc(hidden)), `peer`,
+  `close`, `rpc_timeout`, `set_rpc_timeout`.
+- `From<SystemInfoError>` and `From<DriveError<E>>` implemented.
+- Re-exports of all codec types listed above.
+- `tests/reply_unwrapping.rs` (13 tests) plus inline error unit tests
+  in `src/error.rs` (10 tests), all without `#[ignore]`.
+- `("erly-system-info-tokio", 5)` in `crates/xtask/src/main.rs::layer_map`.
+- `crates/erly-system-info-tokio` in root `Cargo.toml` members.
+- All five preflight gates green.
+
+## Trust model
+
+Inherits from `erly-erldist-tokio`'s peer model. Cookie-authenticated peer;
+reply terms decoded defensively via `From<SystemInfoError>`; client never
+panics on unexpected input.
+
 ## Performance budget
 
 Cold-path "don't be embarrassing". Bottleneck is the network round trip.
+Benchmarks deferred per ADR 0015.
+
+## Test strategy
+
+- **Reply-unwrapping tests** (`tests/reply_unwrapping.rs`): happy-path
+  decode for each BIF; `NodeDown` (adapter send error surfaces via
+  waker drain), `BadRpc`, `UnexpectedReply` via `From<SystemInfoError>`;
+  `schedulers_online` convenience wrapper; `system_info_many` empty-keys
+  path; `nodes` non-list atom decode.
+- **Inline error unit tests** (`src/error.rs`): display contract for all
+  error variants; `From<DriveError>` and `From<SystemInfoError>` impls.
+  Per-decoder edge cases live in `erly-system-info`'s `tests/decoding.rs`.
+
+## Runtime stance
+
+Async (tokio). Layer 5, same-layer DAG over `erly-erldist-tokio` per
+ADR 0009. No salsa. `Send + 'static` bounds on the adapter generic are
+required by `AsyncClient::spawn`.
