@@ -148,6 +148,14 @@ behind Phase 7.  This session's landed work since the `v0.5.0` tag:
   encodes the `PgClientError` as a term rather than injecting an
   exception (documented; non-issue because production auto-loads
   `pg.beam`). **Sync `block_on` pattern eliminated workspace-wide.**
+- **Dist monitor signal path closed end-to-end** (commit
+  `f20193a` infrastructure, `0776eef` BIF wire-up, `21cad69`
+  demonitor wire-up). `erlang:monitor(process, RemotePid)` and
+  `erlang:demonitor(Ref, [flush])` now round-trip through the dist
+  wire: DOP_MONITOR_P setup + record in `local_monitors` +
+  monitors_out, DOP_MONITOR_P_EXIT inbound delivers Signal::Down,
+  DOP_MONITOR_P_EXIT outbound on local exit, nodedown synthesis
+  fires `noconnection` DOWNs. Closes #38 in full.
 - **`Repr::Map(_)` raw-construction sweep** (commit `e940b47`).
   Callers across 11 crates migrated to
   `Term::map_from_pairs` / `map_from_sorted`; sorted-key invariant
