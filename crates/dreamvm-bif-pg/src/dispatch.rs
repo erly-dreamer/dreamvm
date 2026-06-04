@@ -26,40 +26,40 @@
 //! this client dispatch). This module remains the v0.4 *client* surface
 //! (read-only RPC to a remote C BEAM pg host).
 //!
-//! ## Async bridge (K1 trap_io)
+//! ## Async bridge (chunk 5.5: BifReturn::Trap)
 //!
 //! Each pg BIF is a genuine async RPC -- the underlying `PgScope` methods
 //! drive a real network round-trip over the distribution connection.
-//! `PgBifDispatch::dispatch` uses [`dreamvm_bif_inet::trap_io`] (the shared K1
-//! blocking-I/O trap helper) for each BIF:
+//! `PgBifDispatch::dispatch` returns `Result<BifReturn, Exception>`:
 //!
-//! - On the in-scheduler path (`current_pid()` is set), `trap_io` spawns a
-//!   tokio task, arms the result channel, and parks the caller. The scheduler
-//!   drains the channel and resumes the caller with the RPC result.
-//! - On the off-slot path (unit tests, no scheduler slot), `trap_io` falls back
-//!   to synchronous `block_on` -- matching the v0.4 semantics.
+//! - On the in-scheduler path (`owning_pid_attribution()` is set), each BIF
+//!   spawns a tokio task that drives the async work and sends its
+//!   `Result<Term, Exception>` over a `tokio::sync::oneshot` channel.
+//!   `BifReturn::Trap(Box::pin(receiver_future))` is returned; the scheduler
+//!   installs the future on `Process.pending_trap`, parks the caller, and polls
+//!   the receiver with a noop waker each slot. The receiver is already-ready by
+//!   the time the scheduler polls it because the tokio runtime drives the task
+//!   between scheduler slots (Q1 in the design doc).
+//! - On the off-slot path (unit tests, no scheduler slot), the future is driven
+//!   synchronously via `block_on` and `BifReturn::Term(result)` is returned --
+//!   the same observable shape as a synchronous BIF from the test's perspective.
 //!
-//! **Error-path note (dead BIFs).** These three BIFs are NOT in
-//! `build_bif_table()` at v0.5 (the daemon auto-loads the real `pg.beam`
-//! instead). The dispatch wiring exists for future revival. Because the
-//! `TrapResult` type is `Term` (the trap substrate delivers a plain term at
-//! resume, not an exception), RPC failures are encoded as the error-term that
-//! the exception would have carried -- `{pg_error, <<"message">>}` for genuine
-//! connection failures, `badarg` for a stopped scope. When these BIFs are
-//! revived for in-scheduler use, the trap substrate will need exception
-//! injection to fully reproduce OTP `pg` error semantics; that is a future
-//! substrate task (substrate-cleanup-02).
+//! **Error path.** `PgClientError` now surfaces as a real BEAM exception
+//! (`Err(Exception)`) rather than a term-encoded workaround. The
+//! `pg_bif_error_to_term` helper is deleted (substrate-cleanup-02 resolved).
 //!
 //! OTP references:
 //! - `pg:which_groups/1`: `lib/kernel/src/pg.erl` lines 406-413.
 //! - `pg:get_members/2`: `lib/kernel/src/pg.erl` lines 357-375.
 //! - `pg:get_local_members/2`: `lib/kernel/src/pg.erl` lines 380-398.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_inet::trap_io;
-use dreamvm_error::Exception;
+use dreamvm_error::{BifReturn, Exception};
+use dreamvm_resources::async_bif;
 use dreamvm_term::{Repr, Term};
 use erly_erldist_tokio::AsyncAdapter;
 
@@ -133,12 +133,16 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// Dispatch a pg BIF call by id.
     ///
     /// `args` must have the arity registered for `id` (enforced by
-    /// `debug_assert`). Returns the BIF result or an `Exception` on failure.
+    /// `debug_assert`). Returns `Ok(BifReturn)` on success or `Err(Exception)`
+    /// on synchronous failure (bad arguments).
     ///
     /// Argument-validation errors (non-atom Scope etc.) are raised
-    /// synchronously before the async RPC. The RPC itself is driven via
-    /// `trap_io` (K1 trap-and-resume substrate).
-    pub fn dispatch(&self, id: PgBifId, args: &[Term]) -> Result<Term, Exception> {
+    /// synchronously as `Err(Exception)` before the async RPC fires.
+    /// The RPC itself is driven asynchronously: the BIF returns
+    /// `Ok(BifReturn::Trap(future))` and the scheduler polls the future
+    /// (chunk 4 per-process pending_trap path) or, in off-slot contexts (unit
+    /// tests), falls back to synchronous execution inside the BIF body.
+    pub fn dispatch(&self, id: PgBifId, args: &[Term]) -> Result<BifReturn, Exception> {
         match id {
             PgBifId::WHICH_GROUPS => self.bif_which_groups(args),
             PgBifId::GET_MEMBERS => self.bif_get_members(args),
@@ -164,14 +168,12 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// Error behaviour inherited from OTP (`lib/kernel/src/pg.erl` line 412):
     /// - A non-atom `Scope` misses the `when is_atom(Scope)` clause guard and
     ///   raises `error:function_clause` (synchronous, before the async RPC).
-    /// - A stopped or unknown scope makes `ets:match` raise `error:badarg`; on
-    ///   the RPC path this arrives as `{badrpc, {'EXIT', {badarg, _}}}`, which
-    ///   `PgBifError::into_exception` unwraps back to `error:badarg`. Because
-    ///   the trap substrate delivers a plain term (not an exception), this
-    ///   surfaces as the `badarg` atom term on the in-scheduler path.
+    /// - A stopped or unknown scope raises `error:badarg` asynchronously (via
+    ///   the trap future's `Err` arm on the in-scheduler path, or directly on
+    ///   the off-slot / test path).
     ///
     /// OTP reference: `lib/kernel/src/pg.erl` which_groups/1 lines 406-413.
-    fn bif_which_groups(&self, args: &[Term]) -> Result<Term, Exception> {
+    fn bif_which_groups(&self, args: &[Term]) -> Result<BifReturn, Exception> {
         debug_assert_eq!(args.len(), 1, "pg:which_groups/1 needs exactly 1 arg");
         // Argument validation is synchronous: a non-atom Scope raises
         // function_clause before the async RPC fires (OTP clause guard
@@ -184,22 +186,14 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
         let scope = Arc::clone(&self.scope);
         let atom_table = Arc::clone(&self.atom_table);
 
-        // K1: trap the async RPC. On the in-scheduler path this parks the
-        // caller and resumes it with the result term. On the off-slot path
-        // (unit tests) it falls back to synchronous block_on.
-        //
-        // Error encoding: if the RPC fails, the future produces the error
-        // term (badarg atom or {pg_error, ...}) rather than raising -- the
-        // trap substrate delivers plain terms, not exceptions. These BIFs are
-        // dead in production (pg.beam is auto-loaded), so this deviation from
-        // the synchronous-raise behaviour is a documented non-issue until the
-        // trap substrate gains exception injection (substrate-cleanup-02).
-        trap_io(async move {
-            match scope.which_groups(scope_atom).await {
-                Ok(groups) => etf_groups_to_dream_list(groups, &atom_table)
-                    .unwrap_or_else(pg_bif_error_to_term),
-                Err(e) => pg_bif_error_to_term(PgBifError::Client(e)),
-            }
+        pg_trap_async(async move {
+            scope
+                .which_groups(scope_atom)
+                .await
+                .map_err(|e| PgBifError::Client(e).into_exception())
+                .and_then(|groups| {
+                    etf_groups_to_dream_list(groups, &atom_table).map_err(|e| e.into_exception())
+                })
         })
     }
 
@@ -217,21 +211,22 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// (`lib/kernel/src/pg.erl` lines 369-375).
     ///
     /// OTP reference: `lib/kernel/src/pg.erl` get_members/2 lines 357-375.
-    fn bif_get_members(&self, args: &[Term]) -> Result<Term, Exception> {
+    fn bif_get_members(&self, args: &[Term]) -> Result<BifReturn, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_members/2 needs exactly 2 args");
         // No `is_atom(Scope)` guard in OTP: a non-atom Scope yields `[]`.
         let Some(scope_atom) = scope_atom_opt(&args[0]) else {
-            return Ok(Term(Repr::Nil));
+            return Ok(BifReturn::Term(Term(Repr::Nil)));
         };
         let group_etf = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
 
         let scope = Arc::clone(&self.scope);
 
-        trap_io(async move {
-            match scope.get_members(scope_atom, group_etf).await {
-                Ok(pids) => etf_pids_to_dream_list(pids),
-                Err(e) => pg_bif_error_to_term(PgBifError::Client(e)),
-            }
+        pg_trap_async(async move {
+            scope
+                .get_members(scope_atom, group_etf)
+                .await
+                .map(etf_pids_to_dream_list)
+                .map_err(|e| PgBifError::Client(e).into_exception())
         })
     }
 
@@ -247,21 +242,22 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// `get_members/2` (`lib/kernel/src/pg.erl` lines 392-398).
     ///
     /// OTP reference: `lib/kernel/src/pg.erl` get_local_members/2 lines 380-398.
-    fn bif_get_local_members(&self, args: &[Term]) -> Result<Term, Exception> {
+    fn bif_get_local_members(&self, args: &[Term]) -> Result<BifReturn, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_local_members/2 needs exactly 2 args");
         // No `is_atom(Scope)` guard in OTP: a non-atom Scope yields `[]`.
         let Some(scope_atom) = scope_atom_opt(&args[0]) else {
-            return Ok(Term(Repr::Nil));
+            return Ok(BifReturn::Term(Term(Repr::Nil)));
         };
         let group_etf = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
 
         let scope = Arc::clone(&self.scope);
 
-        trap_io(async move {
-            match scope.get_local_members(scope_atom, group_etf).await {
-                Ok(pids) => etf_pids_to_dream_list(pids),
-                Err(e) => pg_bif_error_to_term(PgBifError::Client(e)),
-            }
+        pg_trap_async(async move {
+            scope
+                .get_local_members(scope_atom, group_etf)
+                .await
+                .map(etf_pids_to_dream_list)
+                .map_err(|e| PgBifError::Client(e).into_exception())
         })
     }
 }
@@ -270,54 +266,68 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 // helpers
 // ---------------------------------------------------------------------------
 
-/// Convert a `PgBifError` to the error-term the corresponding exception would
-/// carry, for use as the `TrapResult` when an async pg RPC fails.
+/// Drive a pg async-RPC future as a `BifReturn::Trap`.
 ///
-/// The trap substrate delivers plain terms (not exceptions); this encodes the
-/// error value without the exception wrapper. The shapes match what
-/// `PgBifError::into_exception()` builds:
-/// - `Client({badrpc, {'EXIT', {badarg, _}}})` -> `badarg` atom
-/// - other `Client(e)` -> `{pg_error, <<"message">>}`
-/// - `AtomTableFull` | `UnsupportedGroupShape` -> `badarg` atom
+/// `fut` resolves to `Result<Term, Exception>`: `Ok(term)` is placed in the
+/// resumed process's `X[0]`; `Err(exc)` injects an exception at resume (the
+/// per-process `pending_trap` path -- chunk 4).
 ///
-/// See the module doc for why the error path deviates from synchronous raise.
-fn pg_bif_error_to_term(e: PgBifError) -> Term {
-    use erly_pg_tokio::PgClientError;
-    use std::sync::OnceLock;
-
-    let atom = |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("static error atom"));
-
-    match e {
-        PgBifError::Client(PgClientError::BadRpc { reason, .. })
-            if crate::error::rpc_exit_reason_is_badarg_pub(&reason) =>
-        {
-            atom(b"badarg")
+/// ## In-scheduler path
+///
+/// When `owning_pid_attribution()` returns `Some(_)` (a scheduler slot is
+/// active), the function:
+/// 1. Spawns the future on the tokio runtime as a task.
+/// 2. Wraps the `JoinHandle` in a `Box<dyn Future>` that maps the join result
+///    to `Result<Term, Exception>`.
+/// 3. Returns `Ok(BifReturn::Trap(future))` so the dispatcher installs it on
+///    `Process.pending_trap` and parks the caller.
+///
+/// The scheduler's `resume_completed_traps` polls the future with a noop waker
+/// on each iteration. The `JoinHandle` is ready as soon as the spawned task
+/// finishes; the noop waker is sufficient because the tokio runtime drives the
+/// task between scheduler slots and the future is already-ready by the time the
+/// scheduler polls it (Q1 from the trap-state-on-process design doc).
+///
+/// ## Off-slot path (unit tests)
+///
+/// When no scheduler slot is active, the future is driven synchronously via
+/// `block_on`. `BifReturn::Term(result)` or `Err(exception)` is returned
+/// directly. This preserves the off-slot test ergonomics without requiring the
+/// test to set up a scheduler.
+fn pg_trap_async<F>(fut: F) -> Result<BifReturn, Exception>
+where
+    F: Future<Output = Result<Term, Exception>> + Send + 'static,
+{
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(h) => h,
+        Err(_) => {
+            // No tokio runtime -- cannot drive the async work at all.
+            return Err(Exception::badarg_no_interner());
         }
-        PgBifError::Client(client_err) => {
-            // {pg_error, <<"message">>}
-            static PG_ERROR_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-            let tag_atom = PG_ERROR_ATOM
-                .get_or_init(|| {
-                    erly_symbols::Atom::from_utf8(b"pg_error")
-                        .expect("pg_error is a valid ASCII atom")
-                })
-                .clone();
-            let tag = Term::atom(tag_atom);
-            let msg = Term(Repr::Binary(client_err.to_string().into_bytes()));
-            Term(Repr::Tuple(vec![tag, msg]))
+    };
+
+    if async_bif::owning_pid_attribution().is_some() {
+        // In-scheduler slot: spawn the task and return a Trap future wrapping
+        // the JoinHandle. The scheduler polls it with a noop waker; the handle
+        // is already-ready by then because tokio runs the task between slots.
+        let join_handle = handle.spawn(fut);
+        let trap_future: Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>> =
+            Box::pin(async move {
+                match join_handle.await {
+                    Ok(result) => result,
+                    Err(_join_err) => {
+                        // Spawned task panicked or was cancelled. Surface as
+                        // badarg rather than leaking a wedged process.
+                        Err(Exception::badarg_no_interner())
+                    }
+                }
+            });
+        Ok(BifReturn::Trap(trap_future))
+    } else {
+        // Off-slot (unit test / HO-BIF re-entry): drive synchronously.
+        match handle.block_on(fut) {
+            Ok(term) => Ok(BifReturn::Term(term)),
+            Err(exc) => Err(exc),
         }
-        PgBifError::ScopeNotAtom
-        | PgBifError::ScopeNotAtomFunctionClause
-        | PgBifError::UnsupportedGroupShape(_)
-        | PgBifError::AtomTableFull
-        | PgBifError::PidOrPidsGuardMiss
-        | PgBifError::NotLocal(_)
-        | PgBifError::NotAPid
-        | PgBifError::NotARef
-        | PgBifError::Host(_) => atom(b"badarg"),
     }
 }
-
-// Pub re-export for the inline helper needed by pg_bif_error_to_term.
-// `rpc_exit_reason_is_badarg` is private to error.rs; we need a pub alias
-// accessible within this crate. This is the only callsite outside error.rs.

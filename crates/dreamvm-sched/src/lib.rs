@@ -2654,8 +2654,29 @@ impl Scheduler {
     /// (all processes parked, nothing pending -> block on the next event) from
     /// one merely awaiting async I/O (a trap in flight -> keep interleaving
     /// reductions with the tokio reactor so the trap result is drained promptly).
+    ///
+    /// Checks both paths:
+    /// - **Old path** (`async_bif::has_pending`): processes whose trap channel
+    ///   is held in the global registry (inet/ssl/port BIFs using the existing
+    ///   `arm`/`drain` convention). This path is removed in chunk 5.
+    /// - **New path** (per-process `pending_trap`): processes whose `pending_trap`
+    ///   future was installed by the `Trapped` arm (chunk 3+). Identified by
+    ///   `TrapWaiting` status AND a non-`None` `pending_trap` field.
+    ///
+    /// O(n_processes) for the new path, but called once per idle drive loop
+    /// iteration, not per process slot.
     pub fn has_pending_traps(&self) -> bool {
-        async_bif::has_pending()
+        // Old path: global registry (inet/ssl/port BIFs).
+        if async_bif::has_pending() {
+            return true;
+        }
+        // New path: per-process pending_trap futures (pg BIFs after chunk 5.5).
+        self.table.iter_pids().any(|pid| {
+            self.table
+                .get(&pid)
+                .map(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
+                .unwrap_or(false)
+        })
     }
 
     /// Borrow the `ProcessTable`.

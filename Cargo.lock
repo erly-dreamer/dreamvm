@@ -929,6 +929,7 @@ dependencies = [
  "dreamvm-distribution",
  "dreamvm-error",
  "dreamvm-host-runtime",
+ "dreamvm-resources",
  "dreamvm-term",
  "erly-erldist-tokio",
  "erly-etf",

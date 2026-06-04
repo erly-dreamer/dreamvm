@@ -166,6 +166,20 @@ pub fn current_pid() -> Option<Pid> {
     CURRENT_PID.with(|c| c.borrow().clone())
 }
 
+/// The pid of the process whose socket resources are being attributed.
+///
+/// Renamed surface for [`current_pid`] with a narrowed scope: **MUST NOT be
+/// used for trap arming** (that is the role of [`current_pid`] / [`arm`]; this
+/// surface is purely for recording socket-handle ownership at construction time,
+/// e.g. `tcp.rs:340` and `tls.rs:419`). The thread-local stays; the name
+/// communicates intent.
+///
+/// The `CURRENT_PID` thread-local and the full `arm` / `drain` / `cancel` path
+/// will be cleaned up in chunk 6 of the trap-state-on-process refactor (#4).
+pub fn owning_pid_attribution() -> Option<Pid> {
+    CURRENT_PID.with(|c| c.borrow().clone())
+}
+
 /// Register an in-flight trap for `owner`, attaching the result channel the
 /// driver task will push onto.
 ///
