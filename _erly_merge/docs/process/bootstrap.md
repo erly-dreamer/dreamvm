@@ -17,30 +17,31 @@ common pitfalls.
 
 ## Current state
 
-Foundation tier is scope-doc-complete and largely implemented.
-The next major buildout adopts tokio at the I/O adapter, pool,
-client, and node tiers per ADR 0028. Sequencing per the
-roadmap:
-1. Naming sweep: `-live` -> `-blocking` workspace-wide; `erly-
-   dist-pool` and `erly-node` gain `-blocking` suffix
-   (ADR 0032).
-2. Async adapter tier: `erly-erldist-tokio`,
-   `erly-erldist-tls-tokio`, `erly-epmd-tokio`,
-   `erly-rpc-tokio`.
-3. Async pool: `erly-dist-pool-tokio`.
-4. Async capability clients: one `erly-X-tokio` per
-   existing capability codec.
-5. Host tier 1 (blocking): `erly-genserver-blocking`,
-   `erly-supervisor-host-blocking` -- surfaces Node API
-   extensions in `erly-node-blocking`.
-6. `erly-node-tokio` rewrite against the now-stable API.
-7. Host tier 1 (tokio).
-8-9. Host tier 2 and 3.
+Foundation tier is scope-doc-complete and implemented. The
+concurrency-direction waves (ADRs 0028-0032) have largely
+shipped:
 
-The current *Now* item in `plan.md` may be a different in-
-flight buildout (the loop runs one stream at a time); the
-concurrency-direction waves are *Up next* unless `plan.md`
-indicates otherwise.
+- Naming sweep (`-live` -> `-blocking`, `erly-dist-pool`,
+  `erly-node` gain `-blocking` suffix) -- complete.
+- Async adapter tier (`erly-erldist-tokio`,
+  `erly-erldist-tls-tokio`, `erly-epmd-tokio`,
+  `erly-rpc-tokio`) -- Status: ready.
+- Blocking pool (`erly-dist-pool-blocking`) -- Status: ready.
+- `erly-dist-pool-tokio` -- Status: in progress (the one
+  remaining open wave item).
+- Async capability clients -- Status: ready across the suite.
+- `erly-node-tokio` rewrite (`Arc<Mutex<NodeCore>>`
+  model) -- Status: ready (v0.1).
+- Host fleet (`erly-genserver-blocking`,
+  `erly-supervisor-host-blocking`, `erly-pg-host-core`,
+  `erly-file-host-core`, `erly-code-host-core`,
+  `erly-global-host-core`, `erly-erpc-host-blocking`) --
+  all Status: ready.
+
+The current primary activity is periodic-audit sweeps
+(axis-1 through axis-N) and pulling the next item from
+`backlog.md`. Check `plan.md` *Now* for the current in-
+flight item.
 
 ## Environment setup
 
@@ -135,8 +136,8 @@ Disciplines and decisions:
   `ecosystem-citizenship.md`, `multi-otp-fixtures.md`,
   `triage.md` (routing tool when stewardship answer is not
   self-evident), and others.
-- `docs/decisions/` -- ADRs 0001 through 0021. `README.md`
-  indexes them.
+- `docs/decisions/` -- ADR repository; see `README.md` for the
+  full indexed list.
 - `docs/by-design.md` -- intentional asymmetries; "someone might
   ask about this exact thing" callouts.
 - `docs/upstream-footguns.md` -- inward-facing ecosystem
@@ -146,26 +147,10 @@ Disciplines and decisions:
 
 ## First implementation steps
 
-If you are starting implementation today, the literal next
-action depends on what's already done. Check `plan.md` *Now*
-first. Likely Wave 1 of the concurrency buildout (the rename
-sweep per ADR 0032 + `docs/process/concurrency-buildout-plan.md`)
-is the head of the queue:
-
-- Pick a `-live` crate; rename to `-blocking` per ADR 0032.
-- Update `Cargo.toml` package name, workspace member entry,
-  all transitive dep references, all `use erly_X_live::` ->
-  `use erly_X_blocking::`.
-- Update scope-doc filename and reference.
-- `just preflight` must pass.
-- Commit per the loop.
-
-Each rename is a focused mechanical PR. Parallelise across
-agents per the sweep doc.
-
-After the sweep settles, async adapter tier (Wave 2 of the
-roadmap) is the next forcing function. See
-`docs/design/02-roadmap.md` for the per-wave detail.
+Check `plan.md` *Now* first. The literal next action depends on
+what is in the queue. If *Now* is empty, pull from `backlog.md`.
+See `docs/design/02-roadmap.md` for per-wave sequencing context
+when assessing what remains.
 
 ## Project disciplines
 
