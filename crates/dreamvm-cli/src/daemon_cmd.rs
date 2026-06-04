@@ -1230,6 +1230,18 @@ async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Sched
         return;
     }
     for entry in pending {
+        // Audit S1 (2026-06-04): if the watcher has already exited
+        // between bif_monitor_2's queue + this drain, skip the wire
+        // emission. `exit_local_process` has already drained
+        // `local_monitors.drain_by_watcher(pid)` for monitors that
+        // DID reach the wire; this PendingDistMonitor entry never
+        // made it that far, so there is no `local_monitors` entry to
+        // clean up. Without the skip, send_monitor_p would record a
+        // phantom monitor for a dead watcher -- no one will ever
+        // receive the DOWN and no demonitor will ever clear it.
+        if !scheduler.process_table_mut().is_alive(&entry.watcher) {
+            continue;
+        }
         let result = node
             .send_monitor_p(
                 &entry.target_node,
