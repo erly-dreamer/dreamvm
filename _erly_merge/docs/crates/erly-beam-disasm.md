@@ -162,6 +162,22 @@ pub struct BeamType {
     pub numeric_range: Option<BeamTypeRange>,
     pub bitstring_unit: Option<u16>,
 }
+
+/// Primary type bits decoded from the `Type` chunk entry.
+/// Consumers pattern-match on `BeamType::kinds` to determine
+/// which value sets the register can hold at this program point.
+pub enum BeamTypeKind {
+    Atom, Bitstring, Cons, Float, Fun, Integer,
+    Map, Nil, Pid, Port, Reference, Tuple, NativeRecord,
+}
+
+/// Bound endpoint for the numeric range metadata in a `Type` chunk entry.
+/// Used as `BeamTypeRange::low` and `BeamTypeRange::high`.
+pub enum BeamTypeBound {
+    NegInf,          // negative infinity
+    Value(i64),      // finite signed bound
+    PosInf,          // positive infinity
+}
 ```
 
 `probe()` is not provided: this crate does not detect a file format; it

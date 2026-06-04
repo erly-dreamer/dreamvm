@@ -174,6 +174,21 @@ Both constructors share the rest of the public surface (sample,
 start, analyse, stop, restart, peer, close); state-machine
 logic does not branch on which constructor was used.
 
+### Wire-encode error
+
+```text
+/// Encode-side error from the wire layer; re-exported at the crate root.
+pub enum WireEncodeError {
+    /// `cprof:start/3` arity exceeds the u8 SMALL_INTEGER wire range (0..=255).
+    ArityOutOfRange { arity: u32 },
+}
+```
+
+`WireEncodeError` is returned by `encode_start_call` (via `_internals`) when
+the `Mfa` arity in `CprofScope::Mfa` exceeds 255. It is re-exported at the
+crate root (`pub use wire::WireEncodeError`) so callers handling the encode
+path do not need to reach into the internal module.
+
 ### Error type
 
 ```text
