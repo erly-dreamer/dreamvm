@@ -180,17 +180,23 @@ after the initial handshake.
 
 Per ADR 0017, the blocking crate owns:
 
-- `tests/lifecycle.rs` -- drive-loop invariants: reentrant-in-sequence,
-  drop-sends-no-envelope, decode-error-recovery, send-failure,
-  channel-close-surfaces-as-NodeDown, PortDead / None signals for info
-  and info_item.
-- `tests/reply_unwrapping.rs` -- per-BIF happy paths through the drive
-  loop; malformed reply surfaces as `Codec(_)`; blocking-only variants
-  (`Adapter`, `NodeDown`, `PortDead`).
-- `tests/realotp.rs` -- real-OTP integration test. Self-skips when
-  `erl`/`epmd` absent. Asserts `ports()` non-empty, `info(port).id`
-  matches `port.id()`, `info_item(port, Item::Id)` matches. No oracle
-  file (per ADR 0016: adapter-crate oracle-inheritance criterion).
+- `tests/lifecycle.rs` (8 tests) -- drive-loop invariants:
+  reentrant-in-sequence, drop-sends-no-envelope, decode-error-recovery,
+  send-failure, channel-close-surfaces-as-NodeDown, PortDead / None
+  signals for info and info_item.
+- `tests/reply_unwrapping.rs` (14 tests) -- per-BIF happy paths through
+  the drive loop; malformed reply surfaces as `Codec(_)`; blocking-only
+  variants (`Adapter`, `NodeDown`, `PortDead`).
+- `tests/realotp.rs` (1 test) -- real-OTP integration test. Self-skips
+  when `erl`/`epmd` absent. Asserts `ports()` non-empty,
+  `info(port).id` matches `port.id()`, `info_item(port, Item::Id)`
+  matches. No oracle file (per ADR 0016: adapter-crate oracle-
+  inheritance criterion).
+- `src/error.rs` (8 tests) -- per-variant `Display` and `From` impl
+  coverage for `PortInfoClientError`, including
+  `from_port_info_error_lifts_bad_rpc`,
+  `from_port_info_error_non_badrpc_goes_to_codec`, and
+  `connect_error_displays_source_message`.
 
 ## Runtime stance
 
