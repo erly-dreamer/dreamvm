@@ -47,36 +47,22 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **`OtpFixture::start_cluster(n)` implementation.** Design landed
-  in `docs/design/otp-fixture-start-cluster.md`: builder-style
-  `OtpClusterSpec` + `start_cluster(&spec) -> Option<OtpClusterFixture>`
-  wrapper owning a shared `EpmdGuard` + `Vec<OtpFixture>`; initiator-
-  driven `net_kernel:connect_node/1` from node[0] then full-mesh
-  cross-connect. The original "blocked by erly-net-kernel" rationale
-  is invalidated -- the harness already drives arbitrary RPCs today
-  and `connect_node/1` is out-of-domain for `erly-net-kernel`
-  (mutating lifecycle verb, not read-only query). Phasing in the
-  design doc: ship 2-node + uniform-spec convenience first, then
-  arbitrary N + per-node spec.
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   (ADR 0030; trigger: before promoting the blocking pool to `Status:
   ready`). The big-engineering remaining item, gated.
-- **Small followups (XS each, after `start_cluster` lands or when
-  convenient):**
+- **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
+  uniform N-node clusters (2..=5). Deferred until a consumer
+  surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
+  for per-node specs, and lifting the size cap above 5.
+- **Cross-cutting scope-doc-vs-code coherence sweep (post-audit
+  follow-up).** Periodic-audit axis-1 sweep across all crates. Cheap
+  per-crate cost; high cumulative value. Worth a single sweep pass
+  via `docs/process/periodic-audit.md`.
+- **Small followups (XS each, opportunistic):**
   - **`erly-supervisor` `significant` map key**: ChildSpec builder
     currently omits the OTP-24+ `significant => boolean()` flag;
     deferred with the `auto_shutdown` supervisor-flags pairing
     note. Earns its place if a consumer needs the matched pair.
-  - **`erly-cover-blocking` realotp `native_coverage_available` ->
-    `with_coverage_support` migration.** The existing realotp tests
-    use a coarse `selected_otp_major() >= 27` heuristic; the new
-    `OtpNodeSpec::with_coverage_support()` probe is the right
-    replacement. Touch when next in the file.
-  - **`erly-erldist-tls-blocking` realotp `OtpFixture::with_tls`
-    migration.** The hand-rolled `EpmdGuard::start` + TLS boot
-    args in `tests/realotp.rs` can move onto the harness's new
-    `with_tls(OtpTlsConfig)` path, giving the test access to
-    `compile_and_load` / `wait_for_applications` / etc.
 
 Three `MockAdapter` modes remain design-blocked per
 `by-design.md`: mode 5 (`with_lifecycle_script`, needs a
@@ -91,9 +77,51 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**OtpFixture extensions wave (2026-06).** Three of the four
-queued extensions shipped + the fourth (start_cluster) landed as
-a design doc:
+**Consumer-migration + start_cluster v1 + Link-noproc wave (2026-06).**
+Four parallel chunks landed:
+
+- **`OtpFixture::start_cluster(n)` v1 (3 commits).** New
+  `cluster.rs` module: `OtpClusterSpec` builder (size 2..=5,
+  prefix, cookie, timeouts, OTP version) + `OtpClusterFixture`
+  wrapper owning shared `EpmdGuard` + `Vec<OtpFixture>`. Boot
+  sequence: spawn shared EPMD, boot N nodes against it,
+  initiator-driven `net_kernel:connect_node/1` from node[0],
+  then a full-mesh cross-connect pass (agent chose v1 = full-
+  mesh per the design doc's phasing section; my brief had
+  suggested hub-and-spoke as the v1 option). Realotp tests
+  cover 2-node and 3-node clusters asserting `erlang:nodes/0`
+  on each member sees the other N-1. v2 deferrals:
+  `from_specs(Vec<OtpNodeSpec>)` per-node-spec form, raising
+  the size cap above 5. The original "blocked by
+  erly-net-kernel" deferral was invalidated by the prior wave's
+  design doc.
+- **`erly-cover-blocking` realotp migration (1 commit).** The
+  coarse `selected_otp_major() >= 27` heuristic dropped in
+  favour of `OtpNodeSpec::with_coverage_support()`. 12 tests
+  still passing against mise-pinned OTP 29; 45 lines down to
+  5 net.
+- **`erly-erldist-tls-blocking` realotp migration (1 commit).**
+  Hand-rolled `EpmdGuard::start` + `write_ssl_dist_conf` +
+  manual `erl` boot dropped in favour of
+  `OtpFixture::start(&OtpNodeSpec::new(...).with_tls(...))`.
+  365 lines down to 57 net; the test now lives on the standard
+  fixture path.
+- **Inbound `DistMessage::Link` to dead local pid (3 commits,
+  real bug).** Both `erly-node-blocking` and `erly-node-tokio`
+  unconditionally called `link_registry.add(from, to)` on
+  inbound LINK, leaving orphan link entries when the local `to`
+  pid was dead. OTP-faithful behaviour (verified against
+  `dist.c:2244-2271`) is to send `DOP_EXIT { from: dead_local,
+  to: remote_linker, reason: noproc }` and record nothing.
+  Fix landed on both nodes with per-node unit tests; new
+  `docs/by-design.md` entry explains the rationale. Subagent
+  argued correctly that the conformance battery is the wrong
+  venue for the rule (it's above the substrate seam, not at
+  it); per-crate tests are load-bearing.
+
+**Prior wave -- OtpFixture extensions (2026-06).** Three of the
+four queued extensions shipped + the fourth (start_cluster)
+landed as a design doc:
 
 - **`with_companion_library()` (2 commits).** New
   `OtpNodeSpec::with_companion_library()` builder; at fixture

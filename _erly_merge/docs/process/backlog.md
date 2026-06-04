@@ -60,21 +60,15 @@ this doc becomes a graveyard.
   caught the wave-1 starting condition). Trigger: an
   `anticipated`-with-shipped-`src/` crate surfaces in the next audit.
 
-- **Small follow-ups (live items).** Two surviving items from the
+- **Small follow-ups (live items).** Surviving items from the
   MonitorP/Link chunk; sweep together when a forcing function appears.
-  - *Inbound `DistMessage::Link` records on a dead local pid (both
-    nodes).* When a peer sends `LINK` and the local `to` pid does not
-    exist, both nodes unconditionally call `link_registry.add(from, to)`,
-    leaving an orphan link entry. OTP replies with an immediate
-    `EXIT(noproc)` signal back to the peer's linking pid and records
-    nothing (`erl_proc_sig_queue.c`). The leak is bounded by peer link
-    attempts per active connection (peer-disconnect cleanup removes
-    them), but the *peer-side* consequence is real: the remote linking
-    pid never receives the noproc EXIT and the link is silently
-    orphaned on its side. Worth folding in alongside an `inbound
-    MonitorP` noproc-reply implementation when that lands. Reference:
-    `erly-node-blocking::node.rs` DistMessage::Link arm, and the tokio
-    sibling on `erly-node-tokio::src/conn.rs`.
+  - ~~*Inbound `DistMessage::Link` records on a dead local pid (both
+    nodes).*~~ **Shipped 2026-06.** Both `erly-node-blocking` and
+    `erly-node-tokio` now check local-pid liveness on inbound LINK
+    and emit `DOP_EXIT { from: dead_local, to: remote_linker,
+    reason: noproc }` when the target is dead; nothing recorded.
+    OTP-faithful per `dist.c:2244-2271`. Per-crate unit tests cover
+    the path; `docs/by-design.md` carries the rationale entry.
   - *xtask `check-scope-docs` block-comment edge case.* The test-count
     heuristic strips `//`-prefixed lines but would still inflate on
     block-commented `#[test]` (inside `/* ... */`). No instances
@@ -196,16 +190,18 @@ this doc becomes a graveyard.
       via relative path. Eventual migration target for
       `erly-erldist-tls-blocking::tests/realotp.rs`'s hand-rolled
       TLS boot sequence.
-    - **`start_cluster(n)` -- design landed, implementation
-      queued.** Returns `OtpClusterFixture` wrapping shared
-      `EpmdGuard` + `Vec<OtpFixture>`; initiator-driven
-      `net_kernel:connect_node/1` from node[0] then full-mesh
-      cross-connect. Design at
-      `docs/design/otp-fixture-start-cluster.md`. v1 phasing:
-      uniform-spec 2-node first, then arbitrary N + per-node
-      spec. The original "blocked by erly-net-kernel" rationale
-      is invalidated (harness already drives arbitrary RPCs;
-      `connect_node/1` is out-of-domain for `erly-net-kernel`).
+    - ~~`start_cluster(n)` -- returns `Vec<OtpFixture>` with
+      peers pre-connected.~~ **Shipped 2026-06:**
+      `OtpClusterSpec` builder + `OtpFixture::start_cluster(&spec)
+      -> Option<OtpClusterFixture>`. Boots N nodes (2..=5) on a
+      shared EPMD, then initiator-driven `connect_node/1` from
+      node[0] followed by a full-mesh cross-connect pass.
+      Cluster fixture's Drop tears down nodes then epmd. Realotp
+      tests cover 2-node and 3-node clusters asserting
+      `erlang:nodes/0` on each member sees the other N-1.
+      Design at `docs/design/otp-fixture-start-cluster.md`. v2
+      deferrals: `from_specs(Vec<OtpNodeSpec>)` per-node-spec
+      form, lifting the size cap above 5.
     - ~~`with_coverage_support()` -- ensures BEAMASM build is
       started.~~ **Shipped 2026-06:**
       `OtpNodeSpec::with_coverage_support()` runs a short-lived
@@ -218,8 +214,9 @@ this doc becomes a graveyard.
 
   **Trigger:** maintainer-pulled per remaining item. Modes 5, 7,
   and 8 are deferred with layering rationale in `by-design.md`.
-  Remaining OtpFixture extension is `start_cluster`; its design
-  doc is ready, implementation chunk pending.
+  All four OtpFixture extensions shipped 2026-06; v2 enhancements
+  on `OtpClusterFixture` (per-node specs, size > 5) are deferred
+  until a consumer needs them.
 
   Pilot follow-ups (cosmetic, batch when convenient):
   - **`with_inbound_call` companion round-trip test in
