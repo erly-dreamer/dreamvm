@@ -370,46 +370,12 @@ In-DREAM cleanup blocked on concrete dependencies.
   state-mutation + `DispatchStep`). Worth a real chunk; defer until
   the ProcessBif divergence forces it.
 
-- **Six BIF crates still hand-roll their shims (no `#[bif]`
-  macro).** `dreamvm-bif-pg`, `dreamvm-bif-crypto`,
-  `dreamvm-bif-asn1`, `dreamvm-bif-inet`, `dreamvm-bif-ssl`,
-  `dreamvm-bif-file` define `fn shim_X(args)` + hand-written
-  registries directly; they never went through ADR 0003's `#[bif]`
-  authoring surface. ~48 hand-written shims total. Migrating to
-  the macro is per-BIF (annotate, rename `fn X` <- `fn shim_X`'s
-  user-fn target, drop the explicit shim) and the macro's
-  shim/cost emission would absorb the rest. Worthwhile: it makes
-  the BIF surface uniform across the workspace and gets the new
-  authors a single mental model. Scope: ~1-2 sessions for the
-  6 crates; coordinate with the inventory work above so the
-  migration target is the final shape.
-
-- **`Repr::Map` raw-construction sites still bypass the sorted-key
-  constructor.** `Term::map_from_sorted(pairs)` landed in 210de19
-  with a debug_assert on order, but raw `Repr::Map(unsorted_vec)`
-  remains constructable anywhere outside `dreamvm-term`'s own
-  helpers. A future construction site (a new BIF, an ETF decode
-  path, a test fixture) emitting unsorted pairs would silently
-  break `maps:get/2`. Cross-ref: `docs/crates/dreamvm-term.md`
-  Open Questions. Remaining work: sweep callers that build a
-  `Repr::Map` directly and migrate to `map_from_sorted` /
-  `map_from_pairs`; consider `#[non_exhaustive]` post-1.0 to
-  enforce the invariant at the type level.
-
-- **`run_blocking_io` duplicated across `dreamvm-bif-inet` +
-  `dreamvm-bif-ssl`.** The Phase 6.1/6.2 fixes for the
-  nested-block_on panic landed as identical 6-line helpers in
-  `crates/dreamvm-bif-inet/src/tcp.rs:309` and
-  `crates/dreamvm-bif-ssl/src/tls.rs:220` (the latter explicitly
-  documents itself as a mirror). Pattern is "MultiThread runtime ->
-  `block_in_place` + `block_on`; current-thread -> plain
-  `block_on`". A third bif crate that needs the same blocking-IO
-  pattern (likely `dreamvm-bif-file`-async-paths or a future
-  blocking BIF) will copy it again. Promote when a third copy
-  appears, or land proactively as a tiny `dreamvm-bif-runtime`-style
-  layer-5 helper if the layer rules allow (bif-inet + bif-ssl are
-  layer 6). Acceptable two-place duplication for now; tracked here
-  so it doesn't go feral.
+- **Hand-rolled BIF crates -- 3 of 6 migrated.**
+  dreamvm-bif-asn1 (014c5fa+1acc0e1), dreamvm-bif-crypto
+  (bfaa192), dreamvm-bif-file (a16a26f) landed this session.
+  Remaining: dreamvm-bif-inet (in flight), dreamvm-bif-ssl
+  (in flight), dreamvm-bif-pg (deferred -- struct-dispatch path
+  per `block-on-elimination-survey.md`).
 
 ## Known issues (latent)
 
