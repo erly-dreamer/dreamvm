@@ -47,12 +47,12 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Periodic-audit continuation.** Axis-2 batch 5 in progress;
-  axis-3 closed (10 batches); axis-4 closed (8 batches). See
-  `periodic-audit.md` for axis/batch status.
-- **`erly-anchor-tokio` buildout (deferred-with-trigger).**
-  Needed before cover-tokio's form-patch + ClusterCoverSession
-  deferrals can close.
+- **Periodic-audit continuation.** Axis-2 batches 1-5 closed;
+  axis-3 batches 1-11 closed (~138/149 crates audited; batch 12
+  approaching coverage saturation); axis-4 batches 1-8 closed
+  (batch 9 in progress). See `periodic-audit.md` for axis/batch
+  status. Fix waves track each audit one-for-one (drift /
+  cosmetic items resolved before next batch).
 - **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
   uniform N-node clusters (2..=5). Deferred until a consumer
   surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
