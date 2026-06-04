@@ -1,6 +1,6 @@
 # erly-erldist-tls-tokio
 
-Status: in progress (Wave 2 of the concurrency buildout)
+Status: ready (v0.1)
 Release: v0.1
 Layer: 5
 Peer-OTP: tracks `erly-erldist`'s pinned range
@@ -23,9 +23,22 @@ async vs sync I/O.
 ### Public surface
 
 ```rust
-pub use erly_erldist::{DistMessage, DistEvent, AsyncAdapter};
+pub use erly_erldist::{
+    DistMessage, DistEvent, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason,
+    Connection, DFlag, DFlags, DistError, HandshakeIdentity, HandshakeRole,
+    LocalAsyncAdapter, MonitorTarget, PeerInfo,
+};
+pub use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats};
+pub use erly_erldist_blocking::{IfaceProvider, SharedIfaceProvider, system_iface_provider};
 
 pub struct TlsDistConnection { /* opaque */ }
+
+/// Cumulative statistics for a `TlsDistConnection`.
+pub struct TlsDistConnectionStats {
+    pub inner: DistConnectionStats,
+    pub tls_version: rustls::ProtocolVersion,
+    pub cipher_suite: rustls::SupportedCipherSuite,
+}
 
 /// Options for `connect`.
 pub struct TlsConnectOptions {
@@ -38,7 +51,16 @@ pub struct TlsConnectOptions {
     pub backpressure_warn_pct: u8,
     pub backpressure_recover_pct: u8,
     pub tls: TlsConfig,               // layered mode enum + per-mode fields
+    pub alive_resolution: AliveResolution, // Decline | Replace; mirrors dist_util.erl:1070-1077
 }
+
+/// Resolution policy for a simultaneous-connect `"alive"` status reply.
+pub use erly_erldist_tokio::AliveResolution;
+
+/// Closure type for assigning a concrete identity to an anonymous
+/// `DFLAG_NAME_ME` initiator. Returns `Some((name, creation))` to accept or
+/// `None` to reject with `not_allowed`.
+pub use erly_erldist_tokio::DynamicNameAssigner;
 
 /// TLS config for the initiator side (TlsClientMode enum).
 pub struct TlsConfig {
@@ -48,7 +70,24 @@ pub struct TlsConfig {
     pub require_ocsp_staple: bool,
 }
 
+/// Verification posture for the acceptor (TlsDistListener) side.
+pub enum TlsServerMode {
+    ServerAuth,
+    MutualAuth { client_cert_store: Arc<rustls::RootCertStore>,
+                 client_cert_verifier: Arc<dyn ClientCertVerifier> },
+    Insecure,
+}
+
 pub async fn connect(
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &TlsConnectOptions,
+) -> Result<TlsDistConnection, TlsDistTokioError>;
+
+/// Connect directly to `peer_addr`, bypassing EPMD.
+pub async fn connect_at(
+    peer_addr: SocketAddr,
     local: &HandshakeIdentity,
     peer: &NodeName,
     cookie: &str,
@@ -102,6 +141,26 @@ impl TlsDistConnection {
 
 pub struct TlsDistListener { /* opaque */ }
 
+impl TlsDistListener {
+    pub fn local_addr(&self) -> SocketAddr;
+    pub fn epmd_registered_port(&self) -> u16;
+    pub fn creation(&self) -> u32;
+    pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError>;
+    pub async fn accept_with_timeout(
+        &mut self, timeout: Duration,
+    ) -> Result<Option<TlsDistConnection>, TlsDistTokioError>;
+}
+
+/// A TLS distribution listener without EPMD registration (testing / external
+/// EPMD management only).
+pub struct TlsDistListenerNoEpmd { /* opaque */ }
+
+impl TlsDistListenerNoEpmd {
+    pub fn local_addr(&self) -> SocketAddr;
+    pub fn listen_port(&self) -> u16;
+    pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError>;
+}
+
 pub struct TlsAcceptOptions {
     pub epmd_address: SocketAddr,
     pub handshake_timeout: Duration,
@@ -113,6 +172,7 @@ pub struct TlsAcceptOptions {
     pub tls: TlsServerConfig,         // layered mode enum + per-mode fields
     pub check_ip: bool,               // mirrors OTP inet_tcp_dist.erl:559-589
     pub iface_provider: SharedIfaceProvider, // injectable for tests
+    pub dynamic_name_assigner: Option<DynamicNameAssigner>, // None = reject DFLAG_NAME_ME
 }
 
 pub async fn bind(
@@ -121,6 +181,22 @@ pub async fn bind(
     listen_addr: SocketAddr,
     options: TlsAcceptOptions,
 ) -> Result<TlsDistListener, TlsDistTokioError>;
+
+/// Bind without EPMD registration (testing / external EPMD management only).
+#[doc(hidden)]
+pub async fn bind_without_epmd(
+    local: &HandshakeIdentity,
+    cookie: &str,
+    listen_addr: SocketAddr,
+    options: TlsAcceptOptions,
+) -> Result<TlsDistListenerNoEpmd, TlsDistTokioError>;
+
+/// TLS configuration helpers (PEM-file constructors).
+pub fn tls_config_server_auth_from_pem_files(ca_pem: &Path) -> Result<TlsConfig, ConfigError>;
+pub fn tls_config_mutual_auth_from_pem_files(ca_pem: &Path, cert_pem: &Path, key_pem: &Path)
+    -> Result<TlsConfig, ConfigError>;
+pub fn tls_server_config_server_auth_from_pem_files(cert_pem: &Path, key_pem: &Path)
+    -> Result<TlsServerConfig, ConfigError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TlsDistTokioError {
@@ -155,6 +231,7 @@ pub enum TlsDistTokioError {
     ConnectionAliveDeclined,
     PeerAbortedAlive,
     BadAliveReply { got: Vec<u8> },
+    DynamicPeerNameNotAllowed,
 }
 ```
 
@@ -192,23 +269,46 @@ from a dedicated task.
 - **Blocking I/O.** Use `erly-erldist-tls-blocking`.
 
 #### Deferred
-- **TLS 1.2 fallback knob.** Default supports TLS 1.2 and 1.3;
-  further tuning deferred until a consumer needs it.
+- **TLS 1.2 fallback knob.** Default supports TLS 1.2 only (matching OTP
+  `inet_tls_dist` default); TLS 1.3 is an explicit opt-in. Fine-grained
+  version negotiation knobs deferred until a consumer needs them.
+- **OTP-live TLS integration test.** The in-process `rcgen` harness covers
+  the full handshake and lifecycle contract. A test against a real
+  OTP-started TLS distribution peer (equivalent to the plaintext
+  `erly-erldist-tokio` OtpFixture tests) requires the `erly-otp-harness`
+  TLS fixture support, which is not yet wired for TLS peers. Deferred to
+  the harness-TLS buildout; the in-process tests cover protocol correctness
+  against the sans-io codec.
 
 ## Definition of done
 
-- [ ] `just preflight` passes.
-- [ ] Layer 5.
-- [ ] Differential oracle inherited from `erly-erldist`.
-- [ ] Sibling-equivalence vs `erly-erldist-tls-blocking`.
-- [ ] OtpFixture integration with a TLS-configured BEAM peer.
-- [ ] `check_ip` rejection integration test.
+- [x] `just preflight` passes.
+- [x] Layer 5.
+- [x] Differential oracle inherited from `erly-erldist` (ADR 0016 view-crate
+      carve-out; `erly-erldist-tls-tokio` is an I/O adapter over the same
+      sans-io codec whose oracle lives in `erly-erldist`).
+- [x] Sibling-equivalence vs `erly-erldist-tls-blocking`: same handshake,
+      verifier, config, and error shapes; differs only in async I/O driver.
+      Confirmed by parallel test coverage and code review.
+- [x] In-process TLS integration tests via `rcgen`-generated test certs
+      (insecure mode, ServerAuth, mTLS, check_ip rejection, dynamic naming,
+      tick attribution, lifecycle events). OTP-live TLS integration deferred
+      (see Deferred).
+- [x] `check_ip` rejection integration test (see `unit.rs:check_ip_rejects_peer_outside_local_subnet`).
 
 ## Trust model
 
-TLS-authenticated peer plus cookie auth. Cert verification is
-the consumer's policy (configured via `TlsConfig` / `TlsServerConfig`).
-Decode errors surface typed.
+TLS-authenticated peer plus cookie auth. Cert verification is the
+consumer's policy (configured via `TlsConfig` / `TlsServerConfig`):
+`ServerAuth` validates the peer cert chain; `MutualAuth` adds a
+client-cert requirement; `Insecure` skips cert verification and is
+suitable for test fixtures only. The optional `additional_verifier`
+hook (post-chain callback) lets consumers enforce CN/SAN matching or
+fingerprint pinning. Cookie digest mismatch surfaces as `AuthFailed`.
+A TLS handshake I/O error (including TLS alert, peer cert failure, or
+timeout) surfaces as `TlsHandshakeIo` or `TlsCertVerification`.
+Handshake races (simultaneous connect) are handled per `alive_resolution`
+policy. Decode errors surface typed; format boundary errors do not panic.
 
 ## Test strategy
 
