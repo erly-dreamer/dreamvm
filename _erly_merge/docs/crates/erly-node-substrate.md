@@ -1,7 +1,9 @@
 # erly-node-substrate
 
-**Status:** anticipated (Wave-5 prerequisite of the concurrency
-buildout; ADR 0034). The trait + lifted value types are built;
+**Status:** ready (v0.1)
+**Release:** v0.1
+
+The trait + lifted value types are built;
 `erly-node-blocking` and `erly-node-tokio` both implement it (the
 tokio node via `NodeSubstrateGuard<'a>`). The de-risking spike --
 since graduated to the permanent test-only conformance crate
@@ -358,6 +360,44 @@ allocators). The genuinely **new** Node surface is small:
 names `spawn_local_named` as a needed extension) and
 `start_timer` / `cancel_timer` (not on the Node surface yet at all).
 These land as Node API extensions when the first host needs them.
+
+## Definition of done for v0.1
+
+This is a trait-definition crate; the readiness criteria differ from a
+codec or I/O client crate. The standard "BIF methods round-trip via mock
+adapter" shape does not apply here.
+
+- **Trait surface complete and stable.** The `NodeSubstrate` trait
+  defines the full operation set the v0.1 host fleet calls: identity
+  allocation (`local_pid`, `local_ref`), spawn
+  (`spawn_local`, `spawn_local_named`, `terminate_local`), send,
+  monitor / demonitor, link / unlink, exit, name registry
+  (register / unregister / whereis), gen_call reply
+  (`reply_gen_call`), spawn-request reply (`reply_spawn_request`),
+  and node-state queries (`is_process_alive`, `is_local_pid`). Value
+  types in scope -- `SendTarget`, `LinkTarget`, `GenCallEnvelope`,
+  `GenCallTag`, `SpawnOptions`, `SubstrateEvent`, `SystemMessage`,
+  `SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse` -- are
+  lifted here and re-exported by the Node crates (ADR 0004; no
+  identity fork).
+- **All three `NodeSubstrate` implementations pass the conformance
+  battery.** `erly-node-substrate-conformance::run_all` (driven via
+  `tests/cross_substrate.rs`) passes against both the real
+  `erly-node-blocking::Node` and the foreign-scheduler stub.
+  `erly-node-blocking/tests/substrate.rs` and
+  `erly-node-tokio/tests/substrate.rs` each pass direct contract
+  tests against their respective substrates.
+- **Compile-time trait-shape guard.** The doc-test on `NodeSubstrate`
+  in `src/substrate.rs` pins the synchronous trait surface; a future
+  edit that adds `recv` / `async fn` to the trait fails the doc-test.
+- **No ADR-0008 differential oracle** -- this crate has no wire or
+  format surface. The correctness contract is the conformance battery
+  above.
+- **`cargo doc -p erly-node-substrate --no-deps` clean** -- all pub
+  items documented, no missing-docs warnings.
+- All five workspace gates green.
+- Scope-doc Status = `ready (v0.1)`, roadmap row updated in
+  `docs/design/02-roadmap.md`.
 
 ## Performance budget
 

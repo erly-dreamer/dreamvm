@@ -472,7 +472,7 @@ when the crate actually lands. Scope docs at
 | `erly_companion` (Erlang lib) | --   | 5     | anticipated |
 | `erly-cluster-blocking`       | 7    | 5     | ready (v0.1) |
 | `erly-cluster-fanout`         | 7    | 5     | ready (v0.1) |
-| `erly-node-substrate`         | 6    | 4.7   | anticipated (NodeSubstrate seam; Wave-5 prerequisite, ADR 0034) |
+| `erly-node-substrate`         | 6    | 4.7   | ready (v0.1, NodeSubstrate seam, ADR 0034) |
 | `erly-node-blocking`          | 7    | 5     | ready (v0.1) |
 | `erly-node-tokio`             | 7    | 6     | ready (v0.1) |
 | `erly-file-host-{core,blocking,tokio}` | 8 | 4.8 | ready (v0.1) |
