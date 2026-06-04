@@ -2859,7 +2859,7 @@ mod tests {
         let sub = spawn_pid(&mut pt);
 
         // Subscribe to node events (plain monitor_nodes(true)).
-        node.monitor_nodes(&sub, false, false);
+        node.monitor_nodes(&sub, false, false, &mut pt);
 
         // Fan-out for a node not in the pool (no links, no local_monitors).
         node.nodedown_fanout("peer@elsewhere", NodeDownCause::ConnectionClosed, &mut pt);
