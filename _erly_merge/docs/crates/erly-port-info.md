@@ -246,11 +246,11 @@ consumer whose performance profile makes the codec a bottleneck.
 
 ## Test strategy
 
-**Unit tests in `tests/encoding.rs`.** Verify module, function, args,
+**`tests/encoding.rs`** (12 tests). Verify module, function, args,
 and label for all three encoders. Each `Item` variant wire atom is
 tested. Pure-function; no `Adapter`, no `PortInfoClient`.
 
-**Unit tests in `tests/decoding.rs`.** Verify happy paths and typed-
+**`tests/decoding.rs`** (50 tests). Verify happy paths and typed-
 error paths for all three parse functions. Covers:
 - `ports/0`: empty, non-empty, non-list, non-port element.
 - `port_info/1`: `undefined`, nil, full proplist, `registered_name`,
@@ -258,6 +258,9 @@ error paths for all three parse functions. Covers:
   malformed entry, wrong types.
 - `port_info/2`: all 14 `Item` variants; `undefined`; `[]` for
   registered_name; wrong key; wrong value types; non-pid in lists.
+
+**`src/error.rs` inline tests** (5 tests). Per-`PortInfoError` variant
+`Display` and `From` coverage.
 
 Real-OTP integration test lives in `erly-port-info-blocking`.
 

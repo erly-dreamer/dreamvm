@@ -432,20 +432,22 @@ Same-access caveat: a user walking their own release.
 
 ## Test strategy
 
-- **Unit tests.** Hand-construct `Term` values for `.rel`
-  shapes; assert the produced `RelSpec`. Hand-construct
-  malformed tarballs (raw bytes assembled with the `tar`
-  crate's writer or pre-built fixture bytes) covering
-  every `ReleaseError` variant.
-- **Real-fixture walk tests.** Decode committed tarballs;
-  walk; assert the structural digest matches the committed
-  expected digest (per-axis: app names + versions, BEAM
-  count per app, `.rel` shape, raw-byte presence flags).
-- **Property tests.** A `proptest` generator over `RelSpec`
-  shapes; assert `from_rel_term(rel_to_term(spec)) ==
-  Ok(original)`. The generator avoids edge cases the .rel
-  format does not encode (empty application list, etc.) by
-  construction.
+- **`tests/unit_rel_term.rs`** (17 tests). Hand-constructed
+  `Term` values for per-`RelApplication`-arity shapes; asserts
+  the produced `RelSpec`.
+- **`tests/unit_walk_errors.rs`** (18 tests). Per-`ReleaseError`-
+  variant paths from hand-constructed malformed tarballs.
+- **`tests/unit_path_traversal.rs`** (7 tests). Path traversal
+  rejection tests (`../`, absolute paths).
+- **`tests/rel_source_bytes.rs`** (4 tests). `from_rel_source_bytes`
+  composed-entry tests.
+- **`tests/realfixture.rs`** (4 tests). Decode committed tarballs;
+  assert structural digests per the DoD.
+- **`tests/proptest_rel_round_trip.rs`** (5 tests). `from_rel_term` /
+  `rel_to_term` round-trip property tests plus concrete print
+  assertions.
+- **`src/walk.rs` inline tests** (5 tests). Path-role classification
+  coverage for the canonical tarball walk helper.
 - **No fuzz target at v0.1.** Input space is bounded by
   `tar` and `flate2`'s parsers, both of which already have
   fuzz coverage upstream. A targeted fuzz over our `from_

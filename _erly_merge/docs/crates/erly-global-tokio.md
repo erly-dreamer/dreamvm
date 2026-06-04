@@ -152,12 +152,13 @@ codec's two.
   `From<GlobalError>`; lifts `BadRpc` and `UnexpectedReply` top-level;
   adds `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`,
   `DriverGone`.
-- [x] `tests/reply_unwrapping.rs` -- async tests covering happy-path
-  drive-loop sanity per BIF, `undefined`-atom `whereis_name` (`Ok(None)`),
-  tuple name argument, malformed reply paths (`UnexpectedReply` for
-  non-list, non-pid/undefined, other-atom cases), adapter send error
+- [x] `tests/reply_unwrapping.rs` (12 async tests) -- async tests
+  covering happy-path drive-loop sanity per BIF,
+  `undefined`-atom `whereis_name` (`Ok(None)`), tuple name argument,
+  malformed reply paths (`UnexpectedReply` for non-list,
+  non-pid/undefined, other-atom cases), adapter send error
   (`NodeDown`), `BadRpc` detection, and `NodeDown` display assertion.
-- [x] `src/error.rs` inline tests -- `From` impl round-trips
+- [x] `src/error.rs` inline tests (8 tests) -- `From` impl round-trips
   (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown ->
   NodeDown`, `GlobalError::BadRpc -> BadRpc`, `GlobalError::UnexpectedReply
   -> UnexpectedReply`), display assertions, and `Connect` error
@@ -189,10 +190,10 @@ deferred-with-trigger per ADR 0015.
 
 ## Test strategy
 
-**`tests/reply_unwrapping.rs`** (`MockAsyncAdapter`). Happy-path
-drive-loop sanity tests for each BIF via `MockAsyncAdapter`. Mirrors the
-blocking sibling's `tests/reply_unwrapping.rs` with async shapes. Also
-covers the critical async-specific failure paths:
+**`tests/reply_unwrapping.rs`** (12 async tests, `MockAsyncAdapter`).
+Happy-path drive-loop sanity tests for each BIF via `MockAsyncAdapter`.
+Mirrors the blocking sibling's `tests/reply_unwrapping.rs` with async
+shapes. Also covers the critical async-specific failure paths:
 
 - Adapter send error surfaces as `NodeDown` (the async tier drains
   wakers on send failure; see *Notes on design choices*).
@@ -202,9 +203,9 @@ covers the critical async-specific failure paths:
   as `UnexpectedReply`.
 - Tuple names are passed and decoded verbatim.
 
-**`src/error.rs` inline tests.** Unit-level coverage of `From` impl
-round-trips (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown
--> NodeDown`, `GlobalError::BadRpc -> BadRpc`,
+**`src/error.rs` inline tests** (8 tests). Unit-level coverage of
+`From` impl round-trips (`DriveError::Timeout -> RpcTimeout`,
+`DriveError::NodeDown -> NodeDown`, `GlobalError::BadRpc -> BadRpc`,
 `GlobalError::UnexpectedReply -> UnexpectedReply`), display assertions,
 and `Connect` error propagation.
 

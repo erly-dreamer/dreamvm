@@ -308,11 +308,12 @@ never panics).
 
 ## Test strategy
 
-- **Unit tests** (`tests/rebar_lock.rs`,
-  `tests/mix_lock.rs`): per-shape decode tests with
-  hand-constructed source bytes; per-error-variant tests.
-- **Real fixtures** (`tests/realfixture.rs`): four
-  committed lock files, parsed and asserted per the DoD.
+- **`tests/rebar_lock.rs`** (15 tests): per-shape decode tests
+  with hand-constructed source bytes; per-error-variant tests.
+- **`tests/mix_lock.rs`** (17 tests): per-shape decode tests
+  with hand-constructed source bytes; per-error-variant tests.
+- **`tests/realfixture.rs`** (5 tests): four committed lock
+  files, parsed and asserted per the DoD.
 - **No oracle.** Per ADR 0010, this crate is a typed
   projection over `erly-erl-term` / `erly-source`
   outputs; both have their own oracles.

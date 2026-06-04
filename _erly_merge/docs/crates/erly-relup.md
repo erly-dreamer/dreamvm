@@ -326,20 +326,21 @@ caveat applies.
 
 ## Test strategy
 
-- **Unit tests.** Hand-construct `Term` values for each
-  low-level instruction tag; assert the produced
-  `LowLevelInstruction` shape. Hand-construct malformed terms
-  for each `RelupError` variant. Hand-construct one relup per
-  high-level instruction tag (the seven appup high-level tags)
-  and assert each fires `HighLevelInstructionInRelup`.
-- **Real-fixture round-trip.** Decode committed `.relup`
-  fixtures via the xtask pipeline; from_term; pretty-print;
-  re-feed through from_term; assert structural equality.
-- **Property tests.** A `proptest` generator over
-  `LowLevelInstruction` shapes; assert
-  `from_term(to_term(instr)) == Ok(original)` for the relup
-  context (3-tuple-per-entry, no regex versions). Re-use
-  erly-appup's per-variant generator helpers.
+- **`tests/unit_term_shapes.rs`** (22 tests). Hand-constructed
+  `Term` values for each low-level instruction tag; asserts the
+  produced `LowLevelInstruction` shape.
+- **`tests/unit_errors.rs`** (40 tests). Per-`RelupError`-variant
+  negative paths including high-level instruction tags that fire
+  `HighLevelInstructionInRelup`.
+- **`tests/realfixture.rs`** (2 tests). Decode committed `.relup`
+  fixtures; from_term; pretty-print; re-feed through from_term;
+  assert structural equality.
+- **`tests/source_bytes.rs`** (4 tests). `from_source_bytes`
+  composed-entry tests.
+- **`tests/proptest_round_trip.rs`** (4 tests). One `proptest!`
+  block asserting `from_term(to_term(instr)) == Ok(original)` for
+  `LowLevelInstruction` shapes; 3 unit assertions for print
+  helpers.
 - **Oracle posture (ADR 0008 + ADR 0010 inherit).** Nothing in
   this crate is wire-format; inputs come from `erly_etf::Term`
   (oracle-backed) and `erly-erl-term` (oracle-backed). Core

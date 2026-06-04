@@ -328,11 +328,17 @@ genuine I/O failure).
 
 ## Test strategy
 
-- **Unit tests.** Per-detector happy-path tests with hand-built
-  in-memory file trees (use `tempfile` to write the fixture).
-  Per-error-variant tests with hand-constructed invalid inputs.
-- **Real fixtures.** Five committed project trees exercising
-  the documented detection paths.
+- **`tests/detect.rs`** (13 tests). Per-fixture detection assertions
+  against the 5 committed project trees, plus negative cases.
+- **`tests/unit.rs`** (19 tests). Per-component unit tests with
+  hand-built inputs.
+- **`src/gleam.rs` inline tests** (9 tests). Gleam detector path
+  parsing, version extraction, and fallback behaviour.
+- **`src/rebar3.rs` inline tests** (13 tests). rebar3 multi-app
+  detection, app-name resolution from `.app.src`, `apps_dirs` /
+  `libs_dirs` paths.
+- **`src/mix.rs` inline tests** (23 tests). Mix umbrella detection,
+  `apps_path:` / `apps/` heuristics, app-name extraction.
 - **No oracle.** This crate performs heuristic detection over
   well-understood filesystem conventions; there is no single
   OTP wire format or upstream oracle-backed decoder to inherit

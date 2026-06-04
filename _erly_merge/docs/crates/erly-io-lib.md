@@ -120,3 +120,18 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
 - [x] Unit tests for the API surface and error paths.
 - [x] Layer registration in xtask; `check-layers` passes.
 - [x] Scope doc (this file).
+
+## Test strategy
+
+**`tests/api.rs`** (10 tests). Per-control-sequence and per-API-entry
+happy-path tests for `format`, `write`, and `write_limited`. Covers
+all implemented directive groups plus error paths for malformed
+format strings, argument count/type mismatches, and unsupported
+directives.
+
+**`tests/oracle.rs`** (1 test, ADR 0008 differential oracle). Loads
+`tests/fixtures/io_lib_oracle.toml` and feeds each captured scenario
+through the pure renderers, asserting byte-for-byte equality with the
+OTP-produced reference output. Runs by default (committed fixture;
+no toolchain needed at test time). Regenerate with
+`cargo xtask gen-io-lib-oracle`.

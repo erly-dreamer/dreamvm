@@ -270,32 +270,33 @@ bytes of a real OTP reply.
 
 ## Test strategy
 
-- **Encoder unit tests** (`tests/encoding.rs`): verify each
-  encoder's wire shape.
-- **Decoder unit tests** (`tests/decoding.rs`): construct
-  reply `Term` values directly and call `parse_*_reply`
-  functions; assert typed results and per-error-variant shape.
-  Sans-io; no `Adapter`, no `SystemInfoClient`.
-- **Lifecycle / reply-unwrapping invariants** live in
-  `erly-system-info-blocking::tests`.
-- **Round-trip property tests** (`tests/proptest_round_trip.rs`,
-  7 tests): generative structural assertions over the encoder
-  input space. Covers `encode_system_info_call` (10 atom-key
-  variants), `encode_statistics_call` (9 StatisticsKey
-  variants), `encode_memory_one_call` (9 MemoryType variants),
+- **`tests/encoding.rs`** (152 tests): verify each encoder's
+  wire shape.
+- **`tests/decoding.rs`** (122 tests): construct reply `Term`
+  values directly and call `parse_*_reply` functions; assert
+  typed results and per-error-variant shape. Sans-io; no
+  `Adapter`, no `SystemInfoClient`.
+- **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle).
+  Loads `tests/fixtures/system_info_oracle.toml` (21 scenarios
+  covering all distinct decoder branches); regenerate with
+  `cargo xtask gen-system-info-oracle`.
+- **`tests/proptest_round_trip.rs`** (7 tests): generative
+  structural assertions over the encoder input space. Covers
+  `encode_system_info_call` (10 atom-key variants),
+  `encode_statistics_call` (9 StatisticsKey variants),
+  `encode_memory_one_call` (9 MemoryType variants),
   `encode_nodes_filtered_call` (5 leaf NodeFilter variants),
   `encode_nodes_with_info_call` (filter x options
   combinations), and `encode_system_flag_call`
   BacktraceDepth/FullsweepAfter (full u32 range, exercising
   both Integer and BigInt encoding paths).
+- **`src/error.rs` inline tests** (4 tests): per-`SystemInfoError`
+  variant `Display` and `From` coverage.
+- **Lifecycle / reply-unwrapping invariants** live in
+  `erly-system-info-blocking::tests`.
 - **Real-OTP integration** lives in the blocking crate.
   The `-blocking` crate inherits oracle discipline from this
   crate per ADR 0016 (adapter-crate carve-out).
-- **Differential oracle.** Committed under
-  `crates/erly-system-info/tests/fixtures/system_info_oracle.toml`
-  (21 scenarios covering all distinct decoder branches).
-  Regenerate with `cargo xtask gen-system-info-oracle`.
-  See ADR 0008.
 
 ## Runtime stance
 

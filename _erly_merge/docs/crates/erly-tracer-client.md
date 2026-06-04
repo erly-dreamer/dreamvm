@@ -250,18 +250,15 @@ request gigabytes. Above the cap returns
 
 ## Test strategy
 
-- **Cursor-based unit tests.** Feed bytes from existing
-  erly-trace-events fixtures (no new fixture bytes need to
-  be invented). Assert the streaming reader yields events
-  matching what the slice-mode `events()` iterator yields
-  for the same bytes.
-- **Per-error-variant unit tests.** Truncated header /
-  truncated body / oversized frame / unknown op / clean
-  EOF at frame boundary / iterator stops after error.
-- **In-process TcpListener integration test.** Spawn a
-  thread running a `TcpListener` on `127.0.0.1:0`, accept
-  the connection, write fixture bytes, then wait for the
-  client to read them. Assert event stream matches.
+- **`tests/framing.rs`** (12 tests). Cursor-based unit tests feeding
+  bytes from existing `erly-trace-events` fixtures; per-error-variant
+  paths (truncated header, truncated body, oversized frame, unknown
+  op, clean EOF at frame boundary, iterator stops after error).
+- **`tests/tcp.rs`** (1 test). In-process `TcpListener` integration
+  test: spawns a thread on `127.0.0.1:0`, writes fixture bytes, and
+  asserts the event stream matches.
+- **`tests/timeouts.rs`** (2 tests). `TracerClientBuilder`
+  `connect_timeout` and `read_timeout` behavioural assertions.
 - **No oracle file.** Per ADR 0016: the wire-format
   oracle is owned by `erly-trace-events`; this crate's
   value-add is buffered framing from a Read source,
