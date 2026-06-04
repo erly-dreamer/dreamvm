@@ -1647,6 +1647,23 @@ impl Scheduler {
             self.atom_table.intern("shutdown").expect("atom table cap"),
         ));
         for (_app, master) in masters {
+            // DREAMVM_TRACE_EXIT_TO: node teardown delivers `shutdown` to each
+            // remaining application master. Match on the master's registered
+            // name so the delivery is observable.
+            if let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO") {
+                let to_label = self
+                    .table
+                    .registered_name(&master)
+                    .map(|atom| atom.as_str().to_string());
+                if to_label.as_deref() == Some(target_name.as_str()) {
+                    eprintln!(
+                        "dreamvm-exit-to from={:?} to={:?}:{} reason=Abnormal(shutdown) via=node-teardown",
+                        from.inner(),
+                        master,
+                        target_name,
+                    );
+                }
+            }
             if let Some(master_proc) = self.table.get_mut(&master) {
                 master_proc.push_signal(dreamvm_process::Signal::Exit {
                     from: from.clone(),
