@@ -43,8 +43,9 @@ OTP-equivalent applications. The same foundation crates underpin
 a short-lived analyser invocation and a long-running OTP-connected
 service; the toolbox does not assume one shape over the other.
 Both are first-class users; everything else follows from serving
-them well. See `docs/design/00-overview.md` for the `erly-` /
-`erly-` split that this audience framing anticipates.
+them well. See `docs/design/00-overview.md` ("Future direction: the
+generic/analysis split") for the crate-family split that this
+audience framing anticipates.
 
 **Secondary audiences served via the tools and services others
 build:**
