@@ -1,6 +1,7 @@
 # 0023: Consumer-controlled deferred replies for handler callbacks
 
-Status: Accepted
+Status: Accepted (principle stands; SpawnHandler/NodeReplyHandle
+mechanism superseded by ADR 0035's event-based spawn-request seam)
 Date: 2026-05-18
 
 ## Context
