@@ -382,6 +382,46 @@ requires a real DNS resolver (`trust-dns` or similar) which is
 not a workspace dependency yet. See Out of scope / Deferred and
 Open questions.
 
+### `CombinedStrategy`
+
+Composes multiple `DiscoveryStrategy` impls under additive-union
+semantics: a node is present if any inner reports it; a node is
+`removed` only once no inner still reports it. Useful when a
+deployment has multiple authoritative sources (e.g. a static
+bootstrap list plus a DNS-based dynamic set), where the union of
+all sources is the desired cluster view.
+
+```text
+pub struct CombinedStrategy {
+    inner: Vec<Box<dyn DiscoveryStrategy>>,
+    // per-inner last-known state; reconstructed from diffs
+}
+
+impl CombinedStrategy {
+    /// Construct a combined strategy over `inner`. Each element is
+    /// polled independently; their membership sets are unioned.
+    pub fn new(inner: Vec<Box<dyn DiscoveryStrategy>>) -> Self;
+
+    /// Number of inner strategies.
+    pub fn len(&self) -> usize;
+
+    /// True when there are no inner strategies.
+    pub fn is_empty(&self) -> bool;
+}
+
+impl DiscoveryStrategy for CombinedStrategy {
+    fn poll(&mut self) -> Result<DiscoveryUpdate, DiscoveryError>;
+    fn poll_interval(&self) -> Duration;
+}
+```
+
+`poll_interval` returns the minimum interval across all inners
+(so the combined strategy polls as fast as the fastest inner
+requests). `poll` propagates errors only when every inner fails;
+a single-inner failure retains that inner's last-known set
+(anti-flap). `steady` is `true` only when every inner's poll
+succeeds and every inner returns `steady = true`.
+
 ## Out of scope
 
 ### Out of domain
