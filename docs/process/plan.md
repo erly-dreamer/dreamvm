@@ -66,7 +66,7 @@ canonical reference an agent reads BEFORE starting that phase.
 | 5 -- Phoenix + bandit boot | DONE | the acceptance app at `acceptance/phoenix_app/` boots; the (plain HTTP) endpoint listens on the per-node port; PubSub + Presence are registered cross-node. Iter-8 commit drops `#[ignore]` from `phase5_phoenix_boot.rs`. HTTPS deferred to 6.2 pending crypto-BIF surface. | the acceptance app source + `acceptance/phoenix_app/lib/` |
 | 6.1 -- daemon endpoint bind | DONE | each daemon's `--start dream_acceptance` boot binds the Phoenix endpoint on the per-node port; `g1a_endpoint_listens_on_each_node` in `crates/dreamvm-acceptance/tests/cluster.rs` passes against three real daemons | `phase6_endpoint_bind.rs` + harness `start_cluster_with_acceptance_app` |
 | 6.2 -- HTTPS endpoint bind | DONE | each daemon's endpoint binds HTTPS on a per-node port; `g1a_endpoint_listens_on_each_node` drives a TLS handshake via `tls_client::https_connect` and passes against three real daemons | `phase6_endpoint_bind_https.rs` + `dreamvm-bif-crypto::supports` + `dreamvm-bif-ssl::tls::bif_sockname_1_inner` |
-| 6.3 -- G1b assertions | gate | the 4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`) flip from `#[ignore]`-d to passing (task #25) | `crates/dreamvm-acceptance/tests/cluster.rs` |
+| 6.3 -- G1b assertions | DONE | the 4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`) all green under `just acceptance` (11 passed / 0 ignored) | `crates/dreamvm-acceptance/tests/cluster.rs` |
 | 7 -- close-out (tag) | gate | G2 smoke personas (#26) green; Z4 perf <=1.5x C BEAM + cold start <100ms (#31, gates the tag); Z5 release-readiness walks (#32); Z6 tag cut (#33) | `docs/process/smoke-test-discipline.md` + `~/projects/dreamvm-docs/roadmap/discussion.md` for the perf bar |
 
 The headline tags only when the real 3-node Phoenix acceptance passes
@@ -110,97 +110,90 @@ the acceptance app. The pattern stays; the entry point shifts.
 
 ## Now
 
-**Phase 6.3 -- cross-node delivery substrate fully wired;
-remaining wedge is Phoenix-layer broadcast, not pg-mesh
-convergence.** The trio of substrate fixes that close the
-nodeup -> pg discover round-trip:
+**Phase 6.3 -- DONE. `just acceptance` reports 11 passed / 0
+ignored.** All 4 G1b assertions
+(`g1b_liveview_mounts_over_https`,
+`g1b_pubsub_broadcast_crosses_nodes`,
+`g1b_presence_diff_crosses_nodes`,
+`g1b_rolling_reload_keeps_sessions`) are green end to end
+against three real `dreamvm-cli daemon` OS processes over mTLS.
 
-- **Live node identity** is now stamped onto every pid at mint
-  time via `Scheduler::with_node`. `bif_node_0` is a process-BIF
-  reading `ProcessTable::local_node()`; `bif_node_1` reads the
-  per-term node atom. `erlang:node/0` returned `nonode@nohost`
-  on a fully distributed daemon -- pg.erl's
-  `Node =:= node()` guard would fire on the wrong clause if it
-  ever ran.
-- **External-delivery contract** consolidated via
-  `ProcessTable::deliver_external`. The three sites that
-  delivered messages from outside the slot dispatch
-  (`DistMessage::Send` / `SendSender` / `RegSend` in
-  `dreamvm-distribution::router`, plus
-  `DreamNode::drain_pending_nodeups`) all had the same broken
-  pattern: enqueue + push to `pending_wakeups` without flipping
-  the target's status. The scheduler's signal-wakeup drain only
-  wakes Runnable/Exiting processes -- pg stayed parked on
-  `receive` and never processed nodeup. The helper now flips
-  `Waiting -> Runnable` atomically with the mailbox push, mirroring
-  the in-slot `op_send` path's `ctx.wakeups` shape.
+The closing arc landed across four commits:
 
-Verified end-to-end: pg's `handle_info({nodeup, Node}, _)` fires,
-emits the discover send to `{Phoenix.PubSub, PeerNode}` over the
-dist queue, the remote pg receives it via `RegSend`, fires
-`handle_discover` which casts `{sync, ...}` and sends the
-return-discover, and the Remote map converges across all 3
-nodes. Trace shows 36k+ remote-pid sends from pg per test run
-(versus 0 before the fix), confirming the mesh is alive.
+- `340b001` -- four substrate bugs closing the broadcast path:
+  `strip_creation()` on inbound SEND / SEND_SENDER pids to
+  match OTP's `erts_pid2proc` (DREAM's process-table key
+  ignores creation, mirroring internal-pid semantics);
+  `erlang:monitor(process, RemotePid)` no longer falls through
+  to local `is_alive` for remote pids (was an immediate `noproc`
+  DOWN -> pg remote-add/remove storm); `{const, Value}`
+  recognised as `Expr::Literal(V)` in match-spec compile
+  (`dmc_expr`); `DREAMVM_TRACE_ETS_PG` durable diagnostic infra
+  mirroring `DREAMVM_TRACE_PG_PAYLOAD`.
 
-`just acceptance` remains 8 passed / 3 ignored. The 3 cross-node
-G1b tests time out on `n1 WS read frame failed`. The blocker is
-**precisely localised** by the `DREAMVM_TRACE_PG_PAYLOAD` agent
-investigation: pg sync casts ship the LOCAL PG2Worker pid n2 ->
-n1 / n3 (6 outbound + 6 inbound observed across the 3-node mesh,
-contents verified by the payload trace). The receiver `handle_
-cast({sync, Peer, Groups}, _)` -> `handle_sync` -> `sync_groups`
--> `join_remote_update_ets` -> `ets:insert(Scope, {Group,
-[Pid | All], Local})` is the OTP path. **The ETS insert NEVER
-runs on the receive side.** Pg's local ETS table on every node
-holds only the local PG2Worker, so `PG2.broadcast`'s `for pid
-<- pids, node(pid) != node()` filter returns empty and no cross-
-node `{:forward_to_local, ...}` send ever fires. The 36k+
-remote-pid sends are the cluster's pg discover / sync / monitor
-chatter, NOT broadcasts.
+- `7321c0e` -- `g1b_pubsub_broadcast_crosses_nodes` flipped
+  from `#[ignore]` to passing.
 
-Three hypotheses to verify next (each is a single-chunk fix):
-(a) `gen_server` cast-dispatch fails to pattern-match
-`handle_cast({sync, Peer, Groups}, _)` for cross-node Pid keys;
-(b) `notify_group` raises inside `join_remote_update_ets` and
-the failure silently crashes the receiver scope process;
-(c) the `ets:lookup` at the start of `join_remote_update_ets`
-fails for some substrate reason (table type, key shape).
+- `e6cec82` -- `g1b_rolling_reload_keeps_sessions` test body
+  wired; PageLive gains a `reload_sentinel` phx_event arm that
+  calls `:code.load_file/1` synchronously on the local node;
+  the test asserts rolling reloads across n1/n2/n3 do not drop
+  the n1 LV WebSocket session. (The D2/D3 cluster-prepare 2PC
+  serialisation seam stays queued as a substrate follow-up;
+  the headline claim is asserted end to end on its own.)
 
-**Definition of done (Phase 6.3):** the 4 G1b tests flip from
-`#[ignore]` to passing under `just acceptance`. 1/4 done; 3/4
-gated on the pg `handle_sync` substrate gap above.
+- `1a3054b` -- `g1b_presence_diff_crosses_nodes`: the substrate
+  was already converged after `340b001`; the failure was a
+  fixture + test-design gap.  PageLive's user_id now embeds
+  `node()` (was `user-#{integer}` -> n1 and n3 both produced
+  `user-1`, collapsing into one Presence key).  Assertion
+  looks for the `n3@` substring in n1's WS frame addressed to
+  n1's topic -- proves n3's Presence.track replicated through
+  pg and rendered into n1's LV.
+
+The G1b suite is the v0.5 cluster-acceptance gate. **Phase 6.3
+is closed.**
 
 ## Up next
 
-**Isolate the pg `handle_sync` substrate gap (task #37).** Next
-probe path:
+**Phase 7 -- close-out.** Per the Critical Path table:
 
-1. **Trace `ets:lookup` calls** on the Phoenix.PubSub table
-   paired with the existing `ets:insert` trace. If `join_remote_
-   update_ets` runs, both fire; if it never runs, neither fires.
-2. **Patch the on-disk `pg.beam`** (under
-   `~/.local/share/mise/installs/erlang/28.3/lib/kernel-10.5/`)
-   to add a `?LOG_NOTICE` at `join_remote_update_ets` entry.
-   That definitively answers "is the function ever reached" --
-   if no, hypothesis (a) wins; if yes, follow the body to find
-   where it derails.
-3. **Re-add the `DREAMVM_TRACE_PG_PAYLOAD` helper** the agent
-   prototyped (was reverted at end of investigation). The
-   helper trace_pg_payload(msg, kind, target_label, target_id)
-   in `dreamvm-distribution::router` (and the mirror
-   `trace_pg_payload_outbound` in `dreamvm-distribution::
-   client`) is durable diagnostic infra worth landing.
+1. **G2 smoke persona scripts** (#26) -- Phoenix-dev adopting
+   DREAM; embedded operator deploying a daemon; evaluator
+   reading docs cold.  Land before Z5 readiness walks.
+2. **Z4 perf bar** (#31) -- gates the tag.  Cold start <100ms
+   (release binary, daemon-spawn-to-endpoint-bind);
+   <=1.5x C BEAM on a Phoenix-stack workload (Counter +
+   PubSub broadcast is one candidate; `n_clients *
+   m_messages` synthetic is the other).
+3. **Z5 release-readiness walks** (#32).
+4. **Z6 tag cut** (#33).
 
-**Cross-cutting backlog items not gated on the broadcast wedge:**
+**High-leverage substrate cleanups queued behind Phase 7**
+(none gate the tag; all bias the post-1.0 trajectory):
 
-1. **g1b_rolling_reload_keeps_sessions** -- empty body + needs
-   the local-code-load / cluster-prepare 2PC serialisation seam.
-2. **Rust-AC sunset (ADR 0012).** Documented; the implementation
-   chunk (remove `dispatch_application_controller` intercept,
-   repoint `seed_sys_config` / `seed_app_env` to `ets:*` against
-   OTP's `ac_tab`, simplify daemon boot) is parked behind a
-   clear scope-doc but unblocked.
+- **Rust-AC sunset** (ADR 0012, task #28) -- remove
+  `dispatch_application_controller` intercept, repoint
+  `seed_sys_config` / `seed_app_env` to `ets:*` against OTP's
+  `ac_tab`, simplify daemon boot.
+- **`{nodeup, Node, Info}` 3-tuple shape** (task #35) -- store
+  `MapOpts` per-subscription so the `connection_id` /
+  `node_type` / `nodedown_reason` payloads ship correctly;
+  global currently rejects the bare 2-tuple as "unexpected".
+- **Sync `block_on` in BIF bodies** (task #2) -- delete the
+  pattern; sync syscalls use `std::net` types, genuine async
+  uses trap_io.
+- **Trap state onto Process** (task #4) -- kill the global
+  trap registry; trap's Future + result slot live on the
+  Process directly.
+- **Event-queue dist->scheduler delivery** (task #5) --
+  collect inbound dist events on the dist side, drain at
+  scheduler slot entry; preconditional for cleanly splitting
+  the scheduler off onto its own thread without the
+  `Mutex<Scheduler>` wrap.
+- **`Inspect.Reference` ArgumentError** (task #34) -- cosmetic
+  shutdown-time logger noise; root cause still elsewhere despite
+  the OTP-shape `ref/pid/port_to_list` fix.
 
 The trap-substrate diagnostics (`DREAMVM_TRACE_TRAPS`,
 `DREAMVM_TRACE_EXCEPTIONS`, `DREAMVM_TRACE_EXIT_TO=name` (now
@@ -214,48 +207,39 @@ they stay on `main` to keep the next iter cheap.
 
 ## Last completed
 
-**Phase 6.3 cross-node delivery substrate: live node identity +
-external-delivery contract.** Three chunks landed this session
-(all `just preflight` green; `just acceptance` 8/3 throughout):
+**Phase 6.3 G1b assertions DONE -- 11 passed / 0 ignored.** The
+v0.5 cluster-acceptance gate is closed.  Four-commit closing arc:
 
-- **Live node identity** -- `Scheduler::with_node` (new ctor;
-  `Scheduler::new` keeps the `nonode@nohost` default) accepts a
-  configured node name, builds the `ProcessTable` with
-  `PidGenerator::new(node)`, and stamps the live atom onto every
-  pid the VM mints. `erlang:node/0` moves to
-  `PROCESS_BIF_REGISTRY` and reads `ProcessTable::local_node()`;
-  `erlang:node/1` reads the per-term node atom (pid / port / ref).
-  The daemon plumbs `config.node` through. Without this, pg's
-  `Node =:= node()` guard and every `{Mod, node()}` registered-
-  name shape would fire on the wrong clause on a real cluster.
+- **`340b001`** -- four substrate bugs in one chunk:
+  - `strip_creation()` on inbound SEND / SEND_SENDER `to`-field
+    pid before process-table lookup, mirroring OTP `erts_pid2proc`
+    (internal pids omit creation in the slot-key; DREAM's
+    `ErlPid` includes it, so EPMD-stamped inbound pids missed the
+    HashMap key).
+  - `erlang:monitor(process, RemotePid)` short-circuits before
+    the local-table `is_alive()` check; a missing remote pid in
+    the local table was raising immediate `noproc` DOWN ->
+    pg-receiver add/remove storm that kept the ETS table
+    local-only.
+  - `{const, Value}` recognised as `Expr::Literal(V)` in
+    match-spec compile per OTP `dmc_expr`; Phoenix.Tracker.State
+    CRDT guards `{:"=/=", :"$5", {:const, ref}}` previously
+    raised badarg.
+  - `DREAMVM_TRACE_ETS_PG` env-gated trace on
+    `shim_insert_2` / `shim_lookup_2` / `shim_lookup_element_3` /
+    `_4` -- primary diagnostic; durable.
+- **`7321c0e`** -- `g1b_pubsub_broadcast_crosses_nodes`
+  un-ignored.
+- **`e6cec82`** -- `g1b_rolling_reload_keeps_sessions` body
+  wired; PageLive's `reload_sentinel` phx_event triggers
+  `:code.load_file/1` per node; test asserts WS survives the
+  rolling reload.
+- **`1a3054b`** -- `g1b_presence_diff_crosses_nodes` was a
+  fixture + test-design gap, not a substrate bug.  PageLive's
+  user_id now embeds `node()`; assertion looks for `n3@`
+  substring in n1's WS LV diff.
 
-- **External-delivery contract via
-  `ProcessTable::deliver_external`** -- three call sites in
-  `dreamvm-distribution::router` (`Send` / `SendSender` /
-  `RegSend`) plus `DreamNode::drain_pending_nodeups` all had the
-  same broken shape: `table.send(target, msg)` + push to
-  `pending_wakeups`, never flipping the target's status. The
-  scheduler's signal-wakeup drain only wakes `Runnable`/`Exiting`
-  processes -- a parked pg receiver stayed `Waiting` and the
-  nodeup / discover / sync message rotted in its mailbox. The
-  helper now enqueues + flips `Waiting -> Runnable` + queues the
-  wakeup, mirroring the in-slot `op_send` `ctx.wakeups` shape
-  and the existing `Scheduler::deliver_to_mailbox` pattern for
-  socket / port deliveries. OTP analogue:
-  `erts_queue_message` raises `ERTS_PROC_LOCKS_NEED_WRITE`
-  atomically with the mailbox push.
-
-- **`distribution`: accommodate erly `NodeDownReason::
-  SendNetTickFailed`** which upstream changed from a unit variant
-  to a struct variant. Pattern matches `{ .. }` and keeps the
-  existing `NodeDownCause` mapping intact.
-
-Verified: pg's `handle_info({nodeup, Node}, _)` now fires the
-discover send; the discover travels via dist, the remote pg
-receives via `RegSend`, fires `handle_discover`, casts
-`{sync, ...}` back. The Remote map converges across the 3-daemon
-mesh. 36k+ remote-pid sends from pg per test run (versus 0
-before), confirming the mesh is alive end-to-end.
+`just acceptance` now reports 11/0; `just preflight` green.
 
 ## Scope decisions (v0.5, carried)
 
@@ -307,7 +291,7 @@ foundation ("what already works" above).
 | 5 -- Phoenix/bandit boot | (done; empirical loop, Phoenix leg) |
 | 6.1 -- daemon endpoint bind | (done; g1a_endpoint_listens_on_each_node) |
 | 6.2 -- HTTPS endpoint bind | (done; G1a TLS handshake green) |
-| 6.3 -- G1b assertions | #25 (Phoenix-boot acceptance) |
+| 6.3 -- G1b assertions | (done; 11 passed / 0 ignored under `just acceptance`) |
 | 7 -- close-out | #26, #31, #32, #33 + quality tail in `backlog.md` |
 
 **#72** ("boot the Elixir + logger + Phoenix OTP application tree") is
