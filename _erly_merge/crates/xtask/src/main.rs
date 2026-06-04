@@ -616,6 +616,10 @@ fn cmd_preflight() -> Result<(), String> {
             "xtask check-badrpc-discipline",
             &["xtask", "check-badrpc-discipline"],
         ),
+        (
+            "xtask check-anticipated-stub",
+            &["xtask", "check-anticipated-stub"],
+        ),
     ];
 
     let total_start = Instant::now();
