@@ -314,6 +314,15 @@ hardening per ADR's foundation-tier trust posture.
   for every fixture.
 - **Determinism property tests.** `parse(lang, src) == parse(lang,
   src)` for every fixture.
+- **Safety tests** (`tests/error_snippet.rs`, 3 tests):
+  `ParseError::message` safe truncation at UTF-8 codepoint
+  boundaries -- covers the multi-byte character near the 40-byte
+  truncation limit path that syntactically-clean fixtures do not
+  reach.
+- **Incremental re-parse test** (`tests/incremental.rs`, 1 test):
+  verifies `parse_with_options(prev_tree)` produces a correct
+  result after a source edit; exercises the
+  `tree_sitter::Tree::edit` + incremental-parse API.
 - **No differential oracle.** The only "other implementation" of
   each grammar is the upstream tree-sitter grammar itself; we
   *are* using it. ADR 0010's view-crate inheritance criterion

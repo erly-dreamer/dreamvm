@@ -308,6 +308,8 @@ as `erly-supervisor` and the rest of the phase-9.5 codecs.
 - Round-trip property test: proptest generators for each
   `Instruction` variant compose into a `BootScript` generator;
   `parse_bytes(encode_bytes(arbitrary)) == Ok(arbitrary)`.
+- ADR 0018 probe function tested via `tests/probe.rs` with
+  positive and mutual-exclusion negative cases.
 - Layer 2 entry in `crates/xtask/src/main.rs::layer_map`. All
   five workspace gates green.
 - Scope-doc Status set to `ready`; per-crate at-a-glance row
@@ -356,6 +358,12 @@ trust-model defaults apply.
   bounded MFA arg generation (depth <= 3 to keep the search
   space tractable); top-level invariant
   `parse_bytes(encode_bytes(arbitrary)) == Ok(arbitrary)`.
+- **ADR 0018 probe tests** (`tests/probe.rs`, 22 tests):
+  positive case for real `.boot` bytes; negative cases for 20
+  format families (plain ETF term, BEAM file, ETF nil, short
+  truncations, etc.); empty-input edge case. Covers the `pub fn
+  probe(bytes: &[u8]) -> bool` function declared in the public
+  API surface.
 - **No separate oracle.** Per ADR 0010 (view-crate inheritance
   criterion), this crate is a typed projection over
   `erly-etf` `Term`s; the ETF-decoding oracle in `erly-etf`

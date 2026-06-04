@@ -306,6 +306,13 @@ total over the typed tree.
     with Partial completeness.
   - `gen_server_tuple_state`: gen_server returning `{ok, {state_a, 0}}`
     (literal 2-tuple state); asserts `None` (the B2 shape-check rejection).
+- **Inline unit tests** (`src/extract.rs`, 6 tests): `Shutdown` type
+  boundary conditions -- small integer, positive integer, negative integer
+  rejection, BigInt fitting u64, BigInt overflow rejection, negative BigInt
+  rejection. These exercise OTP's `infinity` / `brutal_kill` / millisecond
+  u64 range including BigInt boundary paths that the real-fixture corpus
+  does not reach (OTP source files use named timeout constants, not
+  boundary integers).
 - **No new oracle.** Per ADR 0010, this crate inherits the
   erly-core-erlang oracle: the typed `Module` it consumes is already
   validated against OTP's cerl output. Extraction is structural selection

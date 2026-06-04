@@ -317,6 +317,9 @@ Ok(app.clone())`. Atom quoting follows `erly_symbols::push_atom_name`.
     `{vsn, git}`).
   - `rebar3_cmd_vsn.app.src` (synthetic; pins `Vsn::Cmd`
     via `{vsn, {cmd, "git describe --tags --always"}}`).
+  - `full_properties.app.src` (synthetic; exercises all
+    typed optional fields together: `start_phases`, `mod`,
+    `included_applications`, `env`, `registered`).
     The remaining directive shapes -- `File`, `VcsTagged`
     -- are exercised by hand-built unit-test terms (no
     fixture earned: `{file, "..."}` is rare in published
@@ -363,7 +366,7 @@ defend against adversarial input designed to exhaust resources
 - **Unit tests.** Per-error-variant tests with hand-constructed
   invalid inputs; per-property "happy path" tests with minimal
   in-memory `App` values asserted against the parsed result.
-- **Real fixtures.** Five committed `.app.src` files exercising
+- **Real fixtures.** Eight committed `.app.src` files exercising
   the OTP corpus. Test asserts the parsed `App` value for each
   has the expected name, module count, dependency list, and
   presence/absence of `mod_callback` / `start_phases`.

@@ -345,19 +345,23 @@ implemented or classified as out-of-domain above.
   test-infrastructure note in `02-roadmap.md`, fixtures may be
   borrowed from any other source of real BEAM artefacts and
   committed as bytes here.
+  - `tests/atom_realfixture.rs` (2 tests): interns every atom from
+    a committed real BEAM atom table; anchors that the full corpus
+    of real-world atoms loads without error.
 - **Property tests.** `proptest` targets:
-  - latin-1 round-trip: arbitrary `Vec<u8>` of length 0..=255 ->
-    `Atom::from_latin1` -> re-encode -> equals original.
-  - UTF-8 round-trip: arbitrary `String` -> `Atom::from_utf8` ->
-    `as_bytes` -> equals original UTF-8 bytes.
-  - ModuleRef round-trip: arbitrary parts vector per language ->
-    encode to atom -> decode -> equals normalised input. Pinned
-    edge cases include `Elixir.Foo.Bar` and `Foo.Bar` both
-    normalising to `["Elixir", "Foo", "Bar"]` (no double-prefix,
-    no missing-prefix), and Gleam single-segment vs multi-segment
-    decode behaviour.
-  - NodeName: well-formed names round-trip; malformed inputs
-    (zero / many `@`, empty parts, whitespace) reject.
+  - `tests/atom_props.rs` (11 tests, 5 proptest! blocks): latin-1
+    round-trip, UTF-8 round-trip, `NodeName` well-formed / malformed
+    rejection; the file carrying the four property-test axes
+    described below.
+  - `tests/identity_props.rs` (56 tests, 6 proptest! blocks): `Pid`,
+    `Port`, `Ref`, `NodeName`, `FunctionRef`, `TypeRef` constructor-
+    accessor round-trips; `Ref` trailing-zero normalisation; `Ref`
+    ids-length invariants; `Ord` stability; `BTreeMap`/`BTreeSet`
+    membership.
+  - `tests/module_ref_props.rs` (20 tests, 9 proptest! blocks):
+    `ModuleRef` encode/decode round-trip across Erlang / Elixir /
+    Gleam; edge cases including bare `Elixir`, double-prefix,
+    long-Elixir / long-Gleam `TooLong` paths.
 - **Differential / oracle tests.** Two committed oracles:
   - `crates/erly-symbols/tests/fixtures/atom_oracle.toml` captures
     OTP 28's behaviour for `binary_to_atom/2` on a curated set of
@@ -377,6 +381,15 @@ implemented or classified as out-of-domain above.
     joined by `@`) is mechanically simple and fully documented. If a
     future divergence is suspected, regenerating the realfixture or
     adding a `gen-gleam-module-oracle` subcommand is the path.
+- **Additional integration test files:**
+  - `tests/monitor_target.rs` (7 tests): `MonitorTarget` variant
+    construction, equality, and accessor correctness.
+  - `tests/serde_roundtrip.rs` (9 tests): `Atom`, `NodeName`,
+    `Pid`, `Port`, `Ref`, `MonitorTarget` serde feature round-trips
+    (requires `features = ["serde"]`).
+- **Inline tests in source files** (46 tests total):
+  `src/atom_quoting.rs` (19), `src/function_ref.rs` (10),
+  `src/mfa.rs` (9), `src/type_ref.rs` (7), `src/node_name.rs` (1).
 - **Fuzz targets.** Not in v0.1. Atom construction is finite
   (length-capped, single decode rule); ModuleRef conversions are
   pure string manipulation. Revisit if a real consumer surfaces
