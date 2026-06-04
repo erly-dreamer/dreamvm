@@ -170,21 +170,22 @@ this doc becomes a graveyard.
     `MockDistConnection` type alongside `MockAdapter`, or (b)
     broadening the adapter abstraction to span both tiers.
     Design call needed before implementation.
-  - **`MockAdapter` mode 6: multi-peer factory /
-    `MultiMockAdapter`** -- adds a new factory type
-    `MockAdapter::pair(n_peers)` returning
-    `Vec<MockAdapter>` plus a shared
-    `Rc<RefCell<HashMap<PeerInfo, Vec<DistMessage>>>>` keyed by
-    peer. Cleanest shape: a new `MultiMockAdapter` struct that
-    wraps a `MockAdapter` + a per-peer recording-buffer
-    interceptor on `send`. Blocks
-    `erly-dist-pool-blocking` multi-peer unit tests.
+  - ~~**SHIPPED 2026-06 -- `MockAdapter` mode 6:
+    `MultiMockAdapter`.**~~ `MultiMockAdapter::new(peers:
+    Vec<PeerInfo>)` shipped in `erly_otp_harness::multi_mock`
+    (under the `mock` feature). Factory holds `Vec<MockAdapter>`
+    plus a `Vec<(PeerInfo, Rc<RefCell<Vec<DistMessage>>>>)>` index;
+    `sent_for(&peer)` returns the per-peer Rc clone for keyed
+    lookup. Single-peer `MockAdapter` unchanged.
   - **`MockAdapter` mode 7: `with_handshake_cert`** -- TLS
-    cert verifier hook scenarios. Needs context from the TLS
-    adapter (`erly-erldist-tls-blocking::ServerCertVerifier` /
-    `ClientCertVerifier`); the mock must accept a verifier
-    callback + drive it with a known cert chain. Cross-crate
-    dependency.
+    cert verifier hook scenarios. **Layering rationale recorded in
+    `docs/by-design.md`** (same shape as modes 5 and 8): the
+    `ServerCertVerifier` / `ClientCertVerifier` hooks fire inside
+    the TLS handshake before the dist channel exists; `MockAdapter`
+    operates post-handshake at the sans-io `Adapter` tier. Right
+    test scaffolding is a separate `MockCertVerifier` impl in
+    `erly-erldist-tls-blocking`'s own tests or a future
+    `erly-otp-harness::mock_tls` module.
   - **`MockAdapter` mode 8: `with_panicking_handler`** -- runs
     consumer's event handler under `catch_unwind`, asserts
     `NodeEvent::HandlerPanicked` fires. Beyond the
@@ -205,13 +206,10 @@ this doc becomes a graveyard.
       started so `code:coverage_support/0` returns non-empty;
       needed by `erly-cover-blocking`'s native-path realotp tests.
 
-  **Trigger:** maintainer-pulled per remaining item; the pilot
-  pattern (1 commit per mode, serial sonnet dispatch, partial-
-  strikethrough scope-doc convention) is proven and applies
-  cleanly to modes 6 and 7. Modes 5 and 8 need a design pass first
-  (recorded in `by-design.md`). OtpFixture extensions each carry
-  their own setup complexity (TLS cert config, BEAMASM build probe,
-  multi-node coordination).
+  **Trigger:** maintainer-pulled per remaining item. Modes 5, 7,
+  and 8 are deferred with layering rationale in `by-design.md`.
+  OtpFixture extensions each carry their own setup complexity
+  (TLS cert config, BEAMASM build probe, multi-node coordination).
 
   Pilot follow-ups (cosmetic, batch when convenient):
   - **`with_inbound_call` companion round-trip test in
