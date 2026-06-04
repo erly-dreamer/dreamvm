@@ -333,9 +333,17 @@ text from the user's own toolchain. No DoS hardening.
 - **Unit tests** (`tests/scanning.rs`,
   `tests/tag_names.rs`, `tests/blocks.rs`): per the
   DoD bullet list.
-- **Real fixtures** (`tests/realfixture.rs`): two
-  committed `.erl` files; assert section count + spot-
-  check known-tag presence + assert no parse failures.
+- **Real fixtures** (`tests/realfixture.rs`, 27 tests):
+  per-tag presence for every recognised and Unknown tag name
+  against `comprehensive_edoc.erl` (15 tests: section-count
+  floor, triple-percent-banner exclusion, @doc, @deprecated,
+  @equiv, @private, @todo, @spec, @param, @returns, @return
+  alias normalisation, @throws, @hidden, @see, @author,
+  @since, @version, @made_up Unknown, total-tag-count
+  assertion); banner exclusion, alias normalisation, and
+  tag-vocabulary spot-checks against `simple_edoc.erl`
+  (12 tests: @return alias, uppercase @TODO alias,
+  Unknown tag, @spec, @param, and edge-case assertions).
 - **No differential oracle.** Running OTP `edoc:files/1`
   and comparing tag counts would conflate scanning with
   EDoc's higher-level semantics (EDoc filters on doc-

@@ -414,9 +414,12 @@ Curated inputs cover (each one a small, hand-written `.erl`):
   `crates/xtask/oracles/core-erlang/`.
 - `gen-core-erlang-oracle` xtask command regenerates the corpus
   against the `mise.toml`-pinned OTP.
-- Per-fixture structural assertion test (`oracle.rs`): for each
-  curated input, ETF-decoded `Module` passes module-name,
-  exports, and structural sentinel checks.
+- Per-fixture structural assertion test (`tests/oracle.rs`,
+  20 tests): for each curated input, ETF-decoded `Module` passes
+  module-name, exports, and structural sentinel checks.
+- `render` covered by `src/print.rs` (32 inline tests):
+  per-cerl-node rendering correctness; module-level `render`
+  round-trip over a minimal constructed `Module`.
 - Layer 3 entry in `crates/xtask/src/main.rs::layer_map`.
 - All five gates green.
 - Scope-doc Status set to `ready` (Release: v0.1) and
@@ -444,18 +447,28 @@ but are not tuned to defeat attackers.
 
 ## Test strategy
 
-- **Unit tests.** Per-error-variant tests with hand-constructed
-  invalid inputs; per-cerl-record happy-path decode tests built
-  in-memory using `from_term`. Note: c_record / c_record_pair /
-  c_opaque coverage lives entirely in unit tests because `no_copt`
-  lowers Erlang records to tagged tuples before the Core Erlang
-  stage -- these nodes do not appear in the oracle fixture ETF
-  outputs.
-- **Real fixtures.** Eight committed `.erl` inputs and their
-  generated Core Erlang ETF outputs.
-- **Differential oracle (ADR 0008).** Per-fixture structural
-  assertions confirm the ETF decoder produces correctly-shaped
-  `Module` values for every curated OTP-produced input.
+- **Unit tests** (`tests/unit.rs`, 28 tests): per-error-variant
+  tests with hand-constructed invalid inputs; per-cerl-record
+  happy-path decode tests via `from_term`. Note: c_record /
+  c_record_pair / c_opaque coverage lives entirely here because
+  `no_copt` lowers Erlang records to tagged tuples before the
+  Core Erlang stage -- these nodes do not appear in the oracle
+  fixture ETF outputs.
+- **Real fixtures** (`tests/realfixture.rs`, 1 test): iterates
+  the full oracle-output directory, runs `from_term` on each ETF
+  blob, asserts `min_exports` and `min_defs` per a static fixture
+  table. Complements `tests/oracle.rs` (structural sentinels per
+  fixture) with a completeness-style assertion.
+- **Differential oracle** (`tests/oracle.rs`, 20 tests, ADR 0008):
+  per-fixture structural assertions confirm the ETF decoder
+  produces correctly-shaped `Module` values for every curated
+  OTP-produced input.
+- **Inline `render` tests** (`src/print.rs`, 32 tests):
+  per-cerl-node rendering correctness; CVar / CAtom / CLit
+  display; tuple and list rendering; fun / letrec / apply;
+  try/catch; module-level `render` round-trip over a minimal
+  constructed `Module`. These are the only tests that exercise
+  `render` directly.
 - **No round-trip property tests at v0.1.** Deferred with the
   text parser; a round-trip requires a parser to round-trip with.
 - **No fuzz target at v0.1.** Input space is bounded by
