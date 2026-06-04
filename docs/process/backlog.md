@@ -120,20 +120,6 @@ Each is a real architecture chunk -- not blocked, just substantial.
 Scope each before opening as a chunk; they need real per-crate
 scope-doc updates.
 
-- **`prim_tty.tty_create/1` undefined-function noise survives the
-  `load_nif` stub.** The v0.5 `load_nif/2` stub (#33) closes the
-  `on_load` gate, but the actual NIF-stub function bodies
-  (`prim_tty.tty_create/1`, `prim_tty.read_signal/2`, etc.) still
-  fall through to `nif_error(undef)` because DREAM has no native
-  TTY surface. Under `nouser` mode the failing subtree is
-  non-load-bearing, but `standard_error_sup` cascades 6+
-  `gen_server:terminate` errors before giving up. Closes the
-  log-noise diagnostic gap that #33's commit message claimed was
-  fully closed; backlog entry corrects the claim. **Fix:** the
-  backlog's original (b) -- wire the supervision tree to drop
-  `prim_tty` / `standard_error` from the default child set when
-  no user driver is configured.
-
 - **`apply_fun` cannot park on closure-side receive.** HO BIFs
   (`lists:foldl/foldr/map/foreach/...`, `maps:fold/map/filter/...`,
   `ets:foldl/foldr`) invoke the user fun via `BifProcess::apply_
