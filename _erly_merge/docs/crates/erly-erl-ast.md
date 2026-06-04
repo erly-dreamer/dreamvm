@@ -68,6 +68,22 @@ representation and our typed AST is mechanical.
   `erl_parse` yields a form list equivalent to ours under the
   equivalence relation defined in Definition of done. Whitespace
   and parenthesisation may differ.
+- `pub fn for_equivalence(module: &Module) -> Module` --
+  normalises a `Module` for structural-equivalence comparison:
+  strips annotations from all forms and expressions, and
+  canonicalises literal values. Used by the round-trip oracle
+  and any consumer that wants to compare two modules without
+  caring about source-position metadata.
+- `pub struct EndLocation { pub line: u32, pub column: Option<u32> }`
+  -- the optional end-of-span coordinates carried by `Anno::end`
+  (the `set_end_location/2` shape from OTP 28+). Re-exported
+  from `anno` at the crate root alongside `Anno`.
+- `pub enum AnnoError` -- the typed decode error for annotation
+  terms (negative line, malformed property list). Re-exported at
+  the crate root; also surfaces as the source of
+  `ParseError::BadAnnotation`. Consumers that need to
+  distinguish bad-anno from other parse failures can match on
+  it directly.
 
 ### Module shape
 
@@ -302,10 +318,10 @@ A single `Anno` type, opaque-ish, carrying:
   `non_neg_integer()` and `0` denotes "no source position").
 - `column: Option<u32>` (per `erl_anno`, column is
   `pos_integer()`; absent when the compiler did not retain it).
-- `end_location: Option<(u32, Option<u32>)>` (the
-  `set_end_location/2` shape introduced in OTP 28 -- pair of
-  end-line plus optional end-column; absent for older
-  compilers).
+- `end: Option<EndLocation>` (the `set_end_location/2` shape
+  introduced in OTP 28; `EndLocation { line: u32, column:
+  Option<u32> }` is a public type exported at the crate root;
+  absent for older compilers).
 - `file: Option<String>` -- when an inner form's annotation
   diverges from the enclosing module's `-file` (re-set by
   `-file` directives or `-include` boundaries).
