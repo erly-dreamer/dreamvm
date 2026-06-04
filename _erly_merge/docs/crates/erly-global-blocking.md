@@ -93,6 +93,10 @@ authority.
 What this crate adds on top of the codec:
 
 - The `GlobalClient` type and its `connect` constructor.
+- `with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self` --
+  non-connecting constructor; used by tests with `MockAdapter` and by
+  consumers that bring their own pre-established adapter (TLS, bespoke
+  transport).
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
   blocking method).
