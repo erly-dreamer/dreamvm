@@ -201,20 +201,25 @@ initial handshake.
 
 ## Test strategy
 
-**Unit tests in `tests/lifecycle.rs`.** Mock-adapter tests for the drive
-loop: sequential-call ordering, drop-no-envelope, codec-error-then-
-recovery, send-failure (`Adapter` variant), NodeDown, default-cap
-enforcement, exact-fit-cap, list_dir entry decoding.
+**Lifecycle unit tests** (`tests/lifecycle.rs`, 9 tests): mock-adapter
+tests for the drive loop: sequential-call ordering, drop-no-envelope,
+codec-error-then-recovery, send-failure (`Adapter` variant), NodeDown,
+default-cap enforcement, exact-fit-cap, list_dir entry decoding,
+read_file_info path.
 
-**Unit tests in `tests/reply_unwrapping.rs`.** End-to-end encode ->
-drive -> decode sanity tests for each method. Happy paths, enoent
-routing through `Codec(Posix(Enoent))`, `FileTooLarge` routing through
-`Codec(FileTooLarge)`, malformed reply, adapter send failure, `NodeDown`
-display.
+**Reply-unwrapping unit tests** (`tests/reply_unwrapping.rs`, 19
+tests): end-to-end encode -> drive -> decode sanity tests for each
+method. Happy paths, enoent routing through `Codec(Posix(Enoent))`,
+`FileTooLarge` routing through `Codec(FileTooLarge)`, malformed reply,
+adapter send failure, `NodeDown` display.
 
-**Integration tests in `tests/realotp.rs`.** Self-skipping. Against a
-real OTP node: `read_file(/etc/hostname)`, `read_file(/nonexistent)`,
+**Real-OTP integration tests** (`tests/realotp.rs`, 1 test):
+self-skipping via `OtpFixture::start` returning `None`. Against a real
+OTP node: `read_file(/etc/hostname)`, `read_file(/nonexistent)`,
 `list_dir(/)`, `read_file_info(/etc/hostname)`. Verifies the complete
 encode -> dist -> OTP -> decode pipeline.
+
+**Inline error tests** (`src/error.rs`, 6 tests): per-`FileClientError`-
+variant `Display` and `From` impl coverage.
 
 ## Open questions
