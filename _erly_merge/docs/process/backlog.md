@@ -116,29 +116,37 @@ this doc becomes a graveyard.
   `erly-node-blocking`. **Trigger:** before promoting the blocking pool to
   `Status: ready`.
 
-- **Tokio sibling-tier readiness fleet pass** (analogous to the
-  host-tier pass that closed in the last wave). The 2026-06 scope-doc
-  sweep surfaced ~12 tokio sibling crates with `Status: anticipated`
-  framing on substantial shipped `src/`: `erly-code-tokio`,
-  `erly-global-tokio`, `erly-instrument-tokio`, `erly-msacc-tokio`,
-  `erly-persistent-term-tokio`, `erly-pg-tokio`, `erly-process-info-tokio`,
-  `erly-supervisor-tokio`, `erly-app-control` (DREAM consumer surfaced),
-  `erly-cover` (parser shipped; BIF codec genuinely deferred -- split-status
-  question), `erly-fprof` (aggregation oracle shipped but flagged
-  Deferred), and the three Wave-2 in-progress crates the prior wave
-  already flipped to `in progress` (`erly-erldist-tokio`,
-  `erly-erldist-tls-tokio`, `erly-rpc-tokio`) whose DoD walks are
-  still pending. Same shape as the host-tier pass: per-crate ADR-0005
-  readiness walk (DoD, scope-doc accuracy, oracle posture, Performance
-  budget), coherent `Status` flip; NOT a bulk status edit. The
-  short-doc tokio siblings (`instrument-tokio`, `msacc-tokio`,
-  `persistent-term-tokio`, `process-info-tokio`) need scope-doc
-  fill-in mirroring their blocking siblings before the flip.
+- **Tokio sibling-tier readiness fleet pass -- closed (capability
+  siblings) / partial (Wave 2 remaining).** Eight capability-tokio
+  sibling crates flipped to `Status: ready (v0.1)` across three rounds
+  (`erly-code-tokio`, `erly-instrument-tokio`, `erly-msacc-tokio`,
+  `erly-persistent-term-tokio`, `erly-process-info-tokio`,
+  `erly-global-tokio`, `erly-pg-tokio`, `erly-supervisor-tokio`).
+  `erly-cover` flipped to `ready (v0.1)` for the parser scope with the
+  BIF-codec relocation moved into a Deferred entry with concrete
+  engineering reason. `erly-app-control` confirmed to stay
+  `anticipated` (0 `src/`, DREAM as named future consumer);
+  `erly-fprof` was already at `Status: ready` and the XS sweep-tail
+  batch cleaned up its stale Deferred entries. Remaining: the three
+  Wave-2 in-progress crates' DoD walks (see the next entry). The
   CI-gate enhancement (cross-check `Status: anticipated` against
-  non-stub `src/`) would catch the starting condition; queued behind
-  the readiness walk so the gate doesn't fire on in-flight work.
-  **Trigger:** maintainer-pulled chunk; the host-tier-pass shape is
-  proven and DREAM consumes most of these.
+  non-stub `src/`) stays queued behind the Wave-2 walks so the gate
+  doesn't fire on in-flight work; trigger remains an
+  `anticipated`-with-shipped-`src/` crate surfacing in the next audit.
+
+- **Wave 2 in-progress tokio DoD walks.** The three Wave-2 crates
+  (`erly-erldist-tokio`, `erly-erldist-tls-tokio`, `erly-rpc-tokio`)
+  sit at `Status: in progress (Wave 2 of the concurrency buildout)`
+  with substantial scope docs (~250-340 lines each) and substantial
+  shipped `src/` (~750-3700 lines). Their ADR-0005 DoD walks and
+  Status flips are pending. Bigger walks than the Wave-4
+  capability-tokio-sibling flips that closed in the 2026-06 readiness
+  pass: these are wire-protocol / transport crates whose DoD walks
+  may surface real scope-doc-vs-code drift (like the audit-followup
+  wave's two-pass sweep) requiring code fixes, not just doc edits.
+  **Trigger:** maintainer-pulled chunk after the weak-deferral and
+  harness-pending rounds (which both feed into more reliable DoD-walk
+  findings on these wire-protocol crates).
 
 - **Weak-deferral tool-builder-test sweep.** The 2026-06 sweep found
   ~12 scope-doc *Deferred* entries with soft reasoning ("no consumer
@@ -304,32 +312,6 @@ this doc becomes a graveyard.
   -blocked (need the `snmp` app configured at table creation / a committed
   backend plugin module), not authoring-effort gaps. Detail:
   `docs/crates/erly-mnesia.md` Deferred.
-- **`erly-fprof`:** the analysis-tier `FprofAnalysis::compute` differential
-  oracle is implemented and tested (`tests/oracle.rs` against
-  `fprof_oracle.toml`) but the scope doc still lists it under
-  *Deferred (with engineering reason)*. XS scope-doc edit: flip the
-  entry to *Definition of done*, name the oracle file + test.
-- **`erly-spec`:** the OTP-28 *Nominal types* entry is listed under
-  *Deferred* but the entry text says "Already covered: TypeDeclKind::Nominal
-  is a v0.1 variant. Not deferred -- in scope." Doc structure bug; the
-  entry is mislabeled. Move to *Out-of-domain* or delete (the variant
-  ships at v0.1).
-- **`erly-erpc-host-blocking`:** the pool-death deferral has two different
-  framings in the scope doc -- *Out of scope* (trigger: consumer reporting
-  pool collapse) and *Open questions* (PoolShutdown is the current signal,
-  not a v0.1 blocker). Consolidate to one reason; PoolShutdown shipped so
-  there is nothing left for v0.1.
-- **`erly-trace-events`:** ADR-0020 streaming-resync iterators
-  (`iter_frames`, `event_stream`) defined in scope but DoD lists tests
-  only for the eager `frames()` / `events()` variants. Add streaming-
-  iterator tests to DoD covering `Corruption::bytes_skipped` (framing
-  recovery) and gap detection. XS.
-- **`erly-eprof-blocking`:** the `eprof:analyze/2` dual-write hang
-  on `-noshell` nodes (group-leader write blocks forever) is documented
-  as Open Q5 with the recommendation "real upstream finding; worth a
-  `docs/upstream-footguns.md` entry," but the entry has not been
-  authored. Land the footgun entry; revisit whether the four `#[ignore]`d
-  tests can move onto a redirected group_leader sink.
 - **`erly-etf`:** `Term::AtomCacheRef` forces non-dist consumers to write
   match arms for a distribution-only artifact (Open Q1). Pre-1.0 decision:
   either commit to the shape, or refactor (separate `DistTerm` /

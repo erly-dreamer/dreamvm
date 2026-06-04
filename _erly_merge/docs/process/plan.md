@@ -40,42 +40,44 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**No active *Now* item.** The recent session shipped the invariants-
-bypass audit (closing the class the prior chunk's
-`unregister_client_pid` find anticipated) plus the
-double-subscribe OTP-fidelity tightening. Pull the next item into
-*Now* from `backlog.md` when work begins on it.
+**No active *Now* item.** The recent session shipped the tokio
+sibling-tier readiness fleet pass (8 capability-tokio sibling
+crates flipped from `anticipated (Wave 4)` to `ready (v0.1)`,
+matching the host-tier pass shape), the `erly-cover` parser
+scope flipped to `ready (v0.1)` with the BIF-codec relocation
+deferred with a concrete engineering reason, and the 2026-06
+sweep-tail XS scope-doc fixes. Pull the next item into *Now*
+from `backlog.md` when work begins on it.
 
 ## Up next
 
 Items in `backlog.md`, in priority order:
 
-- **Tokio sibling-tier readiness fleet pass.** Analogous to the
-  host-tier pass that closed last wave. The 2026-06 scope-doc sweep
-  surfaced ~12 tokio sibling crates whose `Status: anticipated`
-  framing is stale against substantial shipped `src/`. Same shape as
-  the host-tier pass: per-crate ADR-0005 walk (DoD, scope-doc
-  accuracy, oracle posture, Performance budget), coherent `Status`
-  flip; NOT a bulk edit. Detail in `backlog.md` Cross-cutting work.
 - **Weak-deferral tool-builder-test sweep.** Pre-1.0 discipline pass
   across ~12 *Deferred* entries whose reasoning ("no consumer yet",
   "earns its place when") violates `scope-and-completeness.md`. Per
   site: run the tool-builder test, then promote / reclassify /
-  document the engineering blocker. Detail in `backlog.md`
-  Cross-cutting work.
+  document the engineering blocker. Some sites resolve to doc-only
+  edits (`erly-sys` typed sub-shapes); others (`erly-tracer-client`
+  connect/read timeouts, `erly-ttb` pid-info enrichment) likely
+  resolve to "in-domain, ship pre-1.0," meaning real code work.
+  Detail in `backlog.md` Cross-cutting work.
 - **`erly-otp-harness` pending-implementation backlog.** Five
   MockAdapter modes + four OtpFixture extensions + MultiMockAdapter,
   each blocking specific consumer-tier tests. Detail in `backlog.md`
   Cross-cutting work.
+- **Wave 2 in-progress DoD walks** (`erly-erldist-tokio`,
+  `erly-erldist-tls-tokio`, `erly-rpc-tokio`). The three Wave-2
+  crates are at `Status: in progress`; each carries a substantial
+  scope doc, but the ADR-0005 DoD walk and Status flip are still
+  pending. Bigger walks than the Wave-4 capability-tokio-sibling
+  flips that closed this session; wire-protocol crates whose DoD
+  walks may surface real scope-doc-vs-code drift findings (like the
+  audit-followup wave) requiring code fixes, not just doc edits.
+  Detail in `backlog.md` Cross-cutting work.
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   (ADR 0030; trigger: before promoting the blocking pool to `Status:
   ready`). The big-engineering remaining item, gated.
-- **Small per-crate scope-doc fixes** (sweep tail): `erly-fprof`
-  oracle-flip Deferred->DoD, `erly-spec` Nominal-types mislabeling,
-  `erly-erpc-host-blocking` deferral-framing consolidation,
-  `erly-trace-events` streaming-iterator tests in DoD,
-  `erly-eprof-blocking` upstream-footguns entry. Each XS, batch
-  together. Detail in `backlog.md` Per-crate deferrals.
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
@@ -83,35 +85,65 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Audit-followup wave #2 -- `erly-rpc` Cancelled-tombstone leak
-removal + ADR 0004 pub-type-alias amendment + downstream doc
-scrub.** Three commits on `audit-followup-2`:
+**Tokio sibling-tier readiness fleet pass (2026-06).** Nine
+scope-doc readiness commits across three rounds plus an XS
+sweep-tail batch, all merged to main:
 
-- **`erly-rpc::PendingEntry::Cancelled` variant removed.** Every
-  `cancel()` previously left a tombstone in `self.pending`
-  (~40 bytes per cancelled call) with no reaper but
-  `on_disconnect`; a long-running consumer with frequent
-  timeouts grew memory unboundedly. The defensive `None` arms
-  in the resolver functions (`resolve_if_not_cancelled`,
-  `handle_monitor_exit`, etc.) had always been safe -- the
-  tombstone was belt-and-suspenders, not load-bearing.
-  `cancel()` now cleans the alias / spawn index entries and
-  removes the pending entry; late replies short-circuit via
-  index-miss. Two new regression tests assert
-  `_test_pending_count() == 0` after N cancels. ~170 lines
-  in `state.rs`, +132 −68 in `rpc_unit.rs`.
+- **Round 1 (capability-tokio short-doc fill-ins).** Five tokio
+  sibling crates flipped from `anticipated (Wave 4)` to
+  `Status: ready (v0.1)`: `erly-code-tokio`,
+  `erly-instrument-tokio`, `erly-msacc-tokio`,
+  `erly-persistent-term-tokio`, `erly-process-info-tokio`. Each
+  scope doc rewritten from a 22-61-line stub to full
+  ADR-0005 template conformance, mirroring its `-blocking` sibling
+  with tokio-specific deltas (async signatures, runtime stance,
+  `NodeDown`/`DriverGone` async-only variants, ADR-0016 oracle
+  carve-out posture). Five sonnet subagents dispatched in
+  parallel; PM-applied review fixes consolidated header format
+  to `Status: ready` + `Release: v0.1` on separate lines and
+  replaced one "no consumer yet" deferral framing.
 
-- **ADR 0004 amended** to spell out that the identity-type
-  discipline extends to `pub type` aliases for shared closure
-  types (the `DynamicNameAssigner` consolidation worked
-  example).
+- **Round 2 (capability-tokio mid-doc readiness flips).** Three
+  more tokio sibling crates: `erly-global-tokio`, `erly-pg-tokio`,
+  `erly-supervisor-tokio`. Same pattern; review fixes filled in
+  prose for five supervisor-tokio error variants the code block
+  listed but didn't annotate, and aligned all three crates'
+  realotp deferral framing to the canonical ADR-0016 carve-out
+  reasoning.
 
-- **Four downstream doc-string scrubs** caught by fresh-eyes
-  review on the rpc refactor: `erly-anchor::AnchorError::Timeout`
-  / `drive_pending` / a test doc, plus a `erly-rpc-blocking`
-  test comment that attributed `Status::Unknown` from a
-  second cancel to "hitting the tombstone arm" (correct
-  observable result, wrong causal explanation post-refactor).
+- **Round 3 (cover split-status).** `erly-cover` restructured
+  from `anticipated (widened scope)` to `Status: ready` (v0.1).
+  The `.coverdata` parser was already complete with a differential
+  oracle against `cover:import/1`; the BIF-codec widening (encoders
+  / parsers / typed reply shapes for `code:set_coverage_mode/1` /
+  `code:get_coverage/2` / `code:reset_coverage/1` /
+  `code:coverage_support/0`) moved into a Deferred entry naming
+  the concrete engineering blocker: the helpers ship in
+  `erly-cover-blocking::native` and relocating them to the
+  sans-io tier requires moving sources, updating imports, and
+  authoring a sibling BIF differential oracle. Trigger: ahead of
+  `erly-cover-tokio`, which cannot depend on `erly-cover-blocking`
+  per layer rule.
+
+- **XS sweep-tail batch.** Five doc-only fixes from the 2026-06
+  sweep: `erly-fprof` Aggregation-oracle Deferred entry removed
+  (oracle shipped); `erly-spec` Nominal-types mislabel deleted;
+  `erly-erpc-host-blocking` deferral framing consolidated;
+  `erly-trace-events` DoD gained streaming-resync-iterator
+  test bullet; `erly-eprof-blocking` Open Q5 rewritten as
+  RESOLVED with mechanism corrected (group-leader inheritance,
+  not -noshell) and `Rpc::set_default_gleader` mitigation cited.
+
+Not flipped (correctly): `erly-app-control` stays `anticipated`
+(0 `src/`, DREAM as named future consumer); `erly-fprof` was
+already at `Status: ready`; the three Wave-2 in-progress crates
+(`erly-erldist-tokio`, `erly-erldist-tls-tokio`,
+`erly-rpc-tokio`) are bigger walks queued behind the
+weak-deferral sweep.
+
+**Prior chunk -- audit-followup wave #2 -- `erly-rpc`
+Cancelled-tombstone leak removal + ADR 0004 pub-type-alias
+amendment + downstream doc scrub.** Detail in git log.
 
 **Prior chunk -- audit-followup wave #1 (2026-06-03).**
 SendNetTickFailed typed-source widening (~30 sites, 14 crates,
