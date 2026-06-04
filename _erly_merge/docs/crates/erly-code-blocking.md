@@ -158,17 +158,17 @@ per-call. Benchmarks deferred-with-trigger per ADR 0015.
 
 ## Test strategy
 
-**`tests/lifecycle.rs`** (MockAdapter). Reentrant-in-sequence invariant
-for sequential calls, drop-does-not-send, codec-error recovery,
+**`tests/lifecycle.rs` (7 tests)** (MockAdapter). Reentrant-in-sequence
+invariant for sequential calls, drop-does-not-send, codec-error recovery,
 adapter failure, peer accessor, NodeDown routing.
 
-**`tests/reply_unwrapping.rs`** (MockAdapter). Happy-path drive-loop
-sanity tests for each of the eight BIFs. Includes the critical
+**`tests/reply_unwrapping.rs` (25 tests)** (MockAdapter). Happy-path
+drive-loop sanity tests for each of the eight BIFs. Includes the critical
 `soft_purge false -> BlockedByProcess` test: a `false` wire reply must
 produce `Ok(SoftPurgeResult::BlockedByProcess)`, not an error.
 
-**`tests/realotp.rs`** (real BEAM). Self-skipping when the pinned OTP
-toolchain is absent. Coverage:
+**`tests/realotp.rs` (3 tests)** (real BEAM). Self-skipping when the pinned
+OTP toolchain is absent. Coverage:
 - `all_loaded()` returns a non-empty list containing `kernel`.
 - `which(kernel)` returns `Some(_)`.
 - `which(nonexistent_xyzzy)` returns `None`.
@@ -177,6 +177,11 @@ toolchain is absent. Coverage:
   `Ok(PurgeResult { did_kill: false })`.
 - `soft_purge(trivial_module)` after two compile-and-loads (to leave an
   old version in place) returns `Ok(SoftPurgeResult::Purged)`.
+
+**Inline error tests (`src/error.rs`, 7 tests).** Per-variant `Display` and
+`From` impl coverage for `CodeClientError`, including
+`from_code_error_lifts_bad_rpc` and
+`from_code_error_non_badrpc_goes_to_codec`.
 
 **Test gap: `SoftPurgeResult::BlockedByProcess` via real BEAM.** Exercising
 this path via the integration test harness requires a live process on the

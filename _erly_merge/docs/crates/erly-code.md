@@ -288,11 +288,12 @@ consumer whose performance profile makes the codec a bottleneck.
 
 ## Test strategy
 
-**Unit tests in `tests/encoding.rs`.** Verify module, function, args, and
-label for all nine encoders. Pure-function; no `Adapter`, no `CodeClient`.
+**Unit tests in `tests/encoding.rs` (30 tests).** Verify module, function,
+args, and label for all nine encoders. Pure-function; no `Adapter`, no
+`CodeClient`.
 
-**Unit tests in `tests/decoding.rs`.** Verify happy paths and typed-error
-paths for all nine parse functions. Covers:
+**Unit tests in `tests/decoding.rs` (55 tests).** Verify happy paths and
+typed-error paths for all nine parse functions. Covers:
 - `all_loaded/0`: empty, `File`, `Preloaded`, `CoverCompiled`, multiple
   entries, non-list, non-tuple element, wrong module type, unknown loaded
   atom.
@@ -332,6 +333,16 @@ covering all distinct decoder branches:
 - `soft_purge` -> `SoftPurgeResult::Purged` (no blocking processes)
 
 Runs by default; committed bytes need no live OTP at test time.
+
+**Inline decoder and badrpc routing tests (`src/decoding.rs`, 58 tests).**
+Per-function unit cases at a lower abstraction level, plus per-BIF `nodedown`
+and `exit`-preserving badrpc routing for all eight BIFs (16 tests). These
+are the only systematic per-BIF badrpc coverage for `get_mode`, `get_path`,
+`purge`, `soft_purge`, and `module_status_all`; the external
+`tests/decoding.rs` does not carry the same 2-per-BIF badrpc grid.
+
+**Inline error tests (`src/error.rs`, 5 tests).** Per-variant `Display`
+and `From` impl coverage for `CodeError`.
 
 Real-OTP integration test lives in `erly-code-blocking`.
 
