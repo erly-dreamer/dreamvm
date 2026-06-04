@@ -165,7 +165,27 @@ pub enum SysConfigError {
     /// A proplist's key was not an atom.
     #[error("proplist key is not an atom (got: {kind})")]
     KeyNotAtom { kind: &'static str },
+    /// The sys.config file must contain ONE list ended by `<dot>`;
+    /// any trailing non-whitespace, non-comment content is rejected.
+    /// `count` is the number of additional terms the parser saw.
+    /// Matches OTP's `scan_file/1` -> `only_ws/1` -> `config_error/0`
+    /// path (`application_controller.erl::check_conf_sys/4`).
+    #[error("trailing terms after the first list ({count} additional)")]
+    TrailingTerm { count: usize },
+    /// A string-style include directive (list of codepoints) contained
+    /// a value outside the valid Unicode scalar-value range for a
+    /// UTF-8 path (UTF-16 surrogate in 0xD800..=0xDFFF, or > 0x10FFFF).
+    #[error("include-path codepoint 0x{value:X} is not valid Unicode")]
+    InvalidIncludeCodepoint { value: u32 },
 }
+
+/// Render a [`SysConfig`] back to its source text form. Intended
+/// primarily for round-trip property tests (parse -> render -> parse
+/// yields an equal `SysConfig`). Whitespace and comments are NOT
+/// preserved; no formatting options are exposed. A consumer that wants
+/// a human-readable, comment-preserving emitter should compose one at
+/// the application layer -- this function is structural fidelity only.
+pub fn render_sys_config(config: &SysConfig) -> String;
 
 // ----- vm.args -------------------------------------------------------
 
@@ -311,14 +331,11 @@ convention):
   format is trivial enough that an emitter would be one
   consumer-side helper, not a crate API.
 - **sys.config production-ready emitter.** `render_sys_config`
-  exists to back the structural round-trip proptest (parse ->
-  render -> parse yields an equal SysConfig). It is not a
-  release-builder tool: whitespace and comments are not
-  preserved, and no formatting options are exposed. A
-  full-featured, human-readable sys.config formatter (comment
-  preservation, configurable indentation) is out of domain --
-  the right shape is a release-builder concern outside this
-  crate's scope.
+  is in the Public API but is a structural-fidelity utility only
+  (whitespace and comments not preserved; no formatting options).
+  A full-featured, human-readable sys.config formatter (comment
+  preservation, configurable indentation) is out of domain -- the
+  right shape is a release-builder concern outside this crate's scope.
 - **Environment-variable substitution.** OTP processes
   `$ENV_VAR` references in vm.args via the shell that launches
   `erl`; not a property of the file format itself. v0.1
@@ -446,7 +463,8 @@ enforces.
 
 - **Unit tests.** Per-error-variant tests for both `SysConfigError`
   (`Empty`, `NotAList`, `InvalidEntry`, `AppNameNotAtom`,
-  `EnvNotProplist`, `KeyNotAtom`) and `VmArgsError`
+  `EnvNotProplist`, `KeyNotAtom`, `TrailingTerm`,
+  `InvalidIncludeCodepoint`) and `VmArgsError`
   (`InvalidUtf8`, `MalformedFlag`).
 - **Real fixtures.** Four committed input files (see DoD).
 - **Oracle posture.** sys.config inherits the erly-erl-term
