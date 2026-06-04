@@ -76,34 +76,31 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-4 batch 9 drift-fix wave (2026-06). 7 DRIFT findings closed
-across 7 scope docs (4 commits).**
+**Axis-3 saturation + axis-4 batch 9 fix waves (2026-06).**
 
-- **erly-trace-tokio (Finding 1):** replaced "view crate per ADR 0016"
-  / "view-crate carve-out" / "view crate" with "adapter-crate oracle
-  carve-out" in Out of scope, Definition of done, and Test strategy.
-  ADR 0016 is the adapter-crate carve-out; ADR 0010 is the view-crate
-  criterion. Same pattern as batch-8 profiler-tokio family.
-- **erly-app-runtime-blocking (Finding 2):** replaced stale
-  "#[ignore] by default" claim in Test strategy with "self-skips when
-  epmd/erl are absent". Actual file uses OtpFixture::start; no
-  #[ignore] attribute present.
-- **erly-app-runtime-tokio (Finding 3):** replaced ADR 0010 ("view
-  crate") citation in Out of scope with correct ADR 0016 wording.
-  Internal contradiction with the Test strategy's correct ADR 0016
-  citation is resolved.
-- **erly-code-blocking (Finding 4):** added oracle-discipline statement
-  to Test strategy: "No separate oracle file. Per ADR 0016 (adapter-
-  crate oracle carve-out), the wire-format oracle lives in erly-code
-  and erly-etf."
-- **erly-file-blocking (Finding 5):** same addition as erly-code-blocking,
-  citing erly-file and erly-etf as oracle owners.
-- **erly-code-host-blocking (Finding 6) + erly-code-host-tokio
-  (Finding 7):** added ADR 0036 oracle-inheritance statement to Test
-  strategy in both bridge scope docs. Model: erly-file-host-blocking /
-  -tokio, which already carried the equivalent statement.
+- **Axis-3 batch 12 (saturation; 11 DRIFT + 2 COSMETIC closed
+  across 14 crates):** Final batch reaching axis-3 full workspace
+  coverage (149/149). Slice: erly-global-tokio, erly-io-lib,
+  erly-pg-host-{blocking,tokio}, erly-pg-tokio, erly-port-info,
+  erly-project, erly-project-lock, erly-project-probe, erly-release,
+  erly-relup, erly-system-info, erly-tracer-client, erly-ttb.
+  Predominant pattern: test-strategy sections drifting from
+  category-bullet to file-with-count form; recurring inline
+  src/error.rs test coverage absent.
+
+- **Axis-4 batch 9 (7 DRIFT closed across 7 scope docs):**
+  erly-trace-tokio "view crate per ADR 0016" mislabel fixed (3
+  locations; carve-out is adapter, not view); erly-app-runtime-blocking
+  stale `#[ignore]` claim replaced with OtpFixture self-skip;
+  erly-app-runtime-tokio ADR 0010 citation corrected to ADR 0016;
+  erly-code-blocking + erly-file-blocking gained missing
+  oracle-discipline statements; erly-code-host-{blocking,tokio}
+  gained ADR 0036 oracle-inheritance statements matching the
+  file-host bridges.
+
 
 **Prior chunks (detail in git log):**
+axis-3 batch 11 + axis-2 batch 5 drift-fix waves;
 2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
 wave;
 2026-06 axis-2 fixes + axis-3-b2 fixes + axis-3-b3 +
