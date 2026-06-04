@@ -20,7 +20,10 @@
 //! - `status`: current lifecycle state.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 
+use dreamvm_error::Exception;
 use dreamvm_gc::ProcessHeap;
 use dreamvm_mailbox::Mailbox;
 use dreamvm_term::{AtomIndex, Pid, Term};
@@ -28,6 +31,23 @@ use erly_symbols::Pid as ErlPid;
 use erly_symbols::Ref as ErlRef;
 
 use crate::signal_queue::{Signal, SignalQueue};
+
+// ---------------------------------------------------------------------------
+// TrapFuture -- the per-process async-BIF completion slot
+// ---------------------------------------------------------------------------
+
+/// A BIF future parked on a process while its async work is in flight.
+///
+/// Replaces the global `async_bif::Registry` (Mutex<HashMap<Pid, PendingTrap>>)
+/// per task #4 (`docs/process/trap-state-on-process-design.md`). The trap's
+/// future lives on `Process::pending_trap`; the scheduler polls it at slot
+/// entry (`resume_completed_traps`) using a no-op `Waker`.
+///
+/// The `Result<Term, Exception>` resolution lets an async BIF inject an
+/// exception at resume -- something the old `TrapResult = Term` channel
+/// could not express (pg encoded `PgClientError` as a term to work around
+/// this; see commit `aaf436d`).
+pub type TrapFuture = Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>>;
 
 // ---------------------------------------------------------------------------
 // ProcessStatus
@@ -525,6 +545,22 @@ pub struct Process {
     /// `read_type`, `encoding`, `echo`, `expand_fun`, `save_history`, `log`.
     pub io_opts: HashMap<AtomIndex, Term>,
 
+    /// In-flight async-BIF future parked on this process.
+    ///
+    /// `Some` iff `status == ProcessStatus::TrapWaiting`. Installed by the
+    /// scheduler when the interpreter raises `InterpError::Trapped { future }`;
+    /// polled at slot entry by `Scheduler::resume_completed_traps` with a
+    /// no-op `Waker` (every trap future resolves via a tokio channel that
+    /// becomes ready independently, so the no-op waker suffices).
+    ///
+    /// Replaces the global `async_bif::Registry` per task #4. The per-process
+    /// slot is the multi-scheduler-ready shape: each scheduler polls only the
+    /// futures on processes it owns, with no cross-scheduler lock.
+    ///
+    /// The `Result<Term, Exception>` lets an async BIF inject an exception at
+    /// resume (the old `TrapResult = Term` channel could only return a value).
+    pub pending_trap: Option<TrapFuture>,
+
     /// Per-process PRNG state for `rand:*` BIFs.
     ///
     /// `None` means the process has not yet drawn from `rand:*`; the next
@@ -591,6 +627,7 @@ impl Process {
             pinned_code_gen: None,
             group_leader: None,
             io_opts: HashMap::new(),
+            pending_trap: None,
             rand_state: None,
         }
     }

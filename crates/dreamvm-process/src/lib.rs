@@ -62,6 +62,7 @@ mod table;
 pub use pid_gen::PidGenerator;
 pub use process::{
     CodePin, Process, ProcessFlags, ProcessPriority, ProcessStatus, SpawnIntent, SpawnOpts,
+    TrapFuture,
 };
 pub use signal_queue::{Signal, SignalQueue};
 pub use signals::{ExitReason, MonitorRef, SignalDispatch};
