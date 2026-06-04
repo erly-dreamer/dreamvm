@@ -99,6 +99,9 @@ authority.
 What this crate adds on top of the codec:
 
 - The `PersistentTermClient` type and its `connect` constructor.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every
+  blocking method).
 - The four blocking methods that drive each BIF round trip through an `Adapter`.
 - The five blocking-only `PersistentTermClientError` variants (`Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus `BadRpc` lifted from the codec

@@ -63,6 +63,8 @@ the codec's public surface.
 - **`CodeClient::with_adapter(adapter, rpc, peer_info)`** -- generic over
   the adapter; the first-class entry point for TLS, bespoke adapters, and
   tests using `MockAdapter`.
+- **`rpc_timeout() -> Duration` / `set_rpc_timeout(Duration)`** -- per-client
+  RPC timeout (default 5 s). Applies to every BIF method.
 - **Node-bound construction** lives on the host crate as
   [`Node::start_code_blocking`](erly-node-blocking.md), per ADR 0025. Multiple
   `-blocking` clients from different BIF families share one dist connection

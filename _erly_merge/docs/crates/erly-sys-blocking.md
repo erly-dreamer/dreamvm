@@ -98,6 +98,9 @@ not duplicated here: the codec doc is the authority.
 What this crate adds on top of the codec:
 
 - The `SysClient` type and its `connect` constructor.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every
+  blocking method).
 - The six blocking BIF methods (`get_status`, `get_state`, `log`,
   `statistics`, `suspend`, `resume`) that drive each round trip
   through an `Adapter`.

@@ -77,6 +77,9 @@ coverage, reply shapes, error type rationale, `FileType` / `Access` /
 What this crate adds:
 
 - `FileClient<A>` and its constructors.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every
+  blocking method).
 - `read_file(&mut self, path: &str) -> Result<Vec<u8>, FileClientError>`
   -- applies the 16 MiB default cap (`DEFAULT_MAX_BYTES`). The cap is a
   correctness bound, not a security limit; it prevents accidentally

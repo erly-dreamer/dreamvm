@@ -115,6 +115,10 @@ impl<A: Adapter> FprofClient<A> {
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
+    // Per-client RPC timeout (default 5 s). Applies to every BIF method.
+    pub fn rpc_timeout(&self) -> Duration;
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
+
     pub fn peer(&self) -> &PeerInfo;
     pub fn close(self);
 

@@ -168,6 +168,10 @@ impl<A: Adapter> EprofClient<A> {
     pub fn analyze_procs(&mut self) -> Result<EprofAnalysis, EprofClientError>;
     pub fn stop(&mut self) -> Result<(), EprofClientError>;
 
+    // Per-client RPC timeout (default 5 s). Applies to every BIF method.
+    pub fn rpc_timeout(&self) -> Duration;
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
+
     pub fn peer(&self) -> &PeerInfo;
     pub fn close(self);
 }

@@ -99,6 +99,9 @@ not duplicated here: the codec doc is the authority.
 What this crate adds on top of the codec:
 
 - The `NetKernelClient` type and its `connect` constructor.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every
+  blocking method).
 - The three blocking methods that drive each BIF round trip through an
   `Adapter`.
 - The five blocking-only `NetKernelClientError` variants (`Connect`,

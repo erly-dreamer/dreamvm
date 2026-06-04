@@ -82,6 +82,9 @@ performance budget, and design notes live in
 What this crate adds:
 
 - `PortInfoClient<A>` and its three constructors.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every
+  blocking method).
 - `ports(&mut self) -> Result<Vec<Port>, PortInfoClientError>`.
 - `info(&mut self, port: Port) -> Result<PortInfo, PortInfoClientError>`
   -- returns `PortInfoClientError::PortDead { port }` (a typed variant)

@@ -132,6 +132,10 @@ impl<A: Adapter> CprofClient<A> {
     pub fn stop(&mut self) -> Result<u64, CprofClientError>;
     pub fn restart(&mut self) -> Result<u64, CprofClientError>;
 
+    // Per-client RPC timeout (default 5 s). Applies to every BIF method.
+    pub fn rpc_timeout(&self) -> Duration;
+    pub fn set_rpc_timeout(&mut self, timeout: Duration);
+
     pub fn peer(&self) -> &PeerInfo;
     pub fn close(self);
 }

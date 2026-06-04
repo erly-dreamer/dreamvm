@@ -93,6 +93,9 @@ authority.
 What this crate adds on top of the codec:
 
 - The `GlobalClient` type and its `connect` constructor.
+- Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
+  and `set_rpc_timeout(Duration)` (default 5 s; applies to every
+  blocking method).
 - The two blocking methods that drive each BIF round trip through
   an `Adapter`.
 - Five blocking-only `GlobalClientError` variants (`Connect`,
