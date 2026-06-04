@@ -119,6 +119,12 @@ impl<A: Adapter> FprofClient<A> {
     pub fn rpc_timeout(&self) -> Duration;
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
 
+    // Connectivity probe: sends erlang:whereis(user) to bootstrap the
+    // default group-leader and returns the peer's user-process atom
+    // on success. Used internally at connect time; also available to
+    // callers as a lightweight GL-bootstrap check.
+    pub fn probe(&mut self) -> Result<Atom, FprofClientError>;
+
     pub fn peer(&self) -> &PeerInfo;
     pub fn close(self);
 
