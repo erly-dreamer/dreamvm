@@ -1130,6 +1130,21 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
             Term(Repr::Atom(idx))
         };
         let target_pid = Pid::new(target_erl.clone());
+        // DREAMVM_TRACE_EXIT_TO covers the synthesised noproc exit that
+        // link/1 delivers to the *caller* when the target is dead. The
+        // signal recipient is the caller (the linking process), not the
+        // dead target -- so match on the caller's registered name.
+        if let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO") {
+            let to_label = table
+                .registered_name(&caller_erl)
+                .map(|atom| atom.as_str().to_string());
+            if to_label.as_deref() == Some(target_name.as_str()) {
+                eprintln!(
+                    "dreamvm-exit-to from={:?} to={:?}:{} reason=Abnormal(noproc) via=link/1-dead-target",
+                    target_erl, caller_erl, target_name,
+                );
+            }
+        }
         if let Some(caller_proc) = table.get_mut(&caller_erl) {
             caller_proc.push_signal(Signal::Exit {
                 from: target_pid,
