@@ -72,12 +72,13 @@ pub(crate) fn strip_creation(pid: ErlPid) -> ErlPid {
     ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0)
 }
 
-/// Trace pg / data_publisher protocol payloads at the router boundary.
-/// Gated on `DREAMVM_TRACE_PG_PAYLOAD`. Default off; no-op when unset.
+/// Structured trace for pg / data_publisher protocol payloads at the router
+/// boundary.
 ///
-/// Prints the tag (first tuple element atom), the Peer pid (second element
-/// for sync/local_data/update/join/leave), and a one-line summary of the
-/// body (group memberships for sync/local_data; group + pids for join/leave).
+/// Enable with `DREAM_LOG=dreamvm_distribution::pg_payload=trace`. Emits the
+/// tag (first tuple element atom), the Peer pid (second element for
+/// sync/local_data/update/join/leave), and a one-line summary of the body
+/// (group memberships for sync/local_data; group + pids for join/leave).
 ///
 /// Unwraps `$gen_cast` wrappers so handle_cast-shaped payloads surface
 /// at the inner tag. See `docs/process/plan.md` Phase 6.3 narrative for the
@@ -90,7 +91,7 @@ pub(crate) fn trace_pg_payload(
     target_id: u32,
 ) {
     use erly_etf::Term as EtfTerm;
-    if std::env::var_os("DREAMVM_TRACE_PG_PAYLOAD").is_none() {
+    if !tracing::enabled!(target: "dreamvm_distribution::pg_payload", tracing::Level::TRACE) {
         return;
     }
     let EtfTerm::Tuple(fields) = msg else {
@@ -136,9 +137,15 @@ pub(crate) fn trace_pg_payload(
         "-".to_owned()
     };
     let body = summarize_pg_body(&effective_tag, &payload_fields[2..]);
-    eprintln!(
-        "dreamvm-pg-payload kind={kind} target={target_label}/{target_id} \
-         tag={effective_tag} peer={peer} {body}"
+    tracing::trace!(
+        target: "dreamvm_distribution::pg_payload",
+        kind,
+        target_label,
+        target_id,
+        tag = effective_tag.as_str(),
+        peer,
+        body,
+        "pg_payload",
     );
 }
 

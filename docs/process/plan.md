@@ -130,9 +130,7 @@ running session log moved out of *Now* on each completion -- a non-empty
 
 **Immediately next:**
 
-- **#73 chunk 3 (trap substrate trace)** -- DREAMVM_TRACE_TRAPS,
-  DREAMVM_TRACE_LISTENER_CLOSE, DREAMVM_TRACE_EXIT_TO migrations.
-  Picked up after the D2/prim_tty branches merge.
+- Next post-v0.5 substrate cleanup from the queue below.
 
 The v0.5 closure work (Z4 + Z5 + Z6) is summarised in commit
 history before the tag (`0e2828a`) and in
@@ -158,16 +156,17 @@ multiple sessions:
   telemetry handler dispatch + `ets:foldl/foldr` / `maps:fold`
   with blocking closures.
 - **`Inspect.Reference` ArgumentError root cause** (task #34).
-  Investigative; `DREAMVM_TRACE_REF_TO_LIST` env-gate landed in
-  commit `4408960` -- next failing-acceptance run confirms
-  whether the BIF is reached at all.
+  Investigative; `DREAM_LOG=dreamvm_bif_erlang::ref_to_list=trace`
+  (migrated from DREAMVM_TRACE_REF_TO_LIST in chunk 4) -- next
+  failing-acceptance run confirms whether the BIF is reached at all.
 - **`#[bif]` macro migration** (task #74).  5 of 6 landed this
   session.  Remaining: dreamvm-bif-pg (struct-dispatch path; the
   pg block_on chunk converted dispatch to `trap_io`; macro
   migration is now bounded but still a follow-up chunk).
 - **Adopt `tracing` crate for substrate instrumentation**
-  (task #73).  Replace the env-gated `eprintln!` zoo with
-  structured spans + `EnvFilter`.
+  (task #73).  CLOSED (chunks 1-4 landed; all eprintln! sites
+  migrated; no DREAMVM_TRACE_* env vars remain except chunk-2
+  sites on their worktree branch).
 - **Sweep raw `Repr::Map(_)` callers**.  CLOSED (commit `e940b47`).
 - **Persona-surfaced doc gaps for v0.6+** -- `mix release` story,
   `dream.toml` schema reference, deploy guide, operator
@@ -176,35 +175,41 @@ multiple sessions:
   `dreamvm-cli --help` reference doc.  Source: `backlog.md`
   *Post-v0.5 doc gaps from G2 personas*.
 
-The trap-substrate diagnostics (`DREAM_LOG=dreamvm_resources::trap=trace`
-for arm/drain/retain/future-send; `dreamvm_bif_ssl::tls_accept=trace`
-for TLS handshake; `dreamvm_sched::trap_resume=trace` for wake/drop;
+The substrate diagnostics (all `DREAM_LOG=<target>=trace`; no env vars
+remain): `dreamvm_resources::trap` for trap arm/drain/retain/future-send;
+`dreamvm_bif_ssl::tls_accept` for TLS handshake;
+`dreamvm_sched::trap_resume` for trap wake/drop;
 `dreamvm_bif_inet::listener_close` + `dreamvm_bif_ssl::listener_close`
 for listener teardown; `dreamvm_bif_erlang::exit_to`,
 `dreamvm_distribution::exit_to`, `dreamvm_process::exit_to`,
-`dreamvm_sched::exit_to` for `exit/2` BIF leg + dist-inbound + link-
-to-dead + node-teardown; `DREAMVM_TRACE_EXCEPTIONS`,
-`DREAMVM_TRACE_IOLIST_BADARG`, `DREAMVM_TRACE_SEND`,
-`DREAMVM_TRACE_DIST_SEND`, `DREAMVM_TRACE_NODEUP`,
-`dreamvm-trap-drain ... -> DISCONNECTED`) + the single-daemon
-no-dist variant + `cleanup_owned_ets_tables` are durable infra;
-they stay on `main` to keep the next iter cheap.
+`dreamvm_sched::exit_to` for `exit/2` + dist-inbound + link-to-dead
++ node-teardown; `dreamvm_process::send` for deliver_send shape/routing;
+`dreamvm_distribution::dist_send` for outbound dist flush;
+`dreamvm_node::nodeup` for nodeup subscriber delivery;
+`dreamvm_distribution::pg_payload` for pg/PubSub protocol payloads;
+`dreamvm_bif_erlang::ref_to_list` for `Inspect.Reference` path;
+`dreamvm_ets::pg_shim` for ETS insert/lookup on pg-related tables;
+`dreamvm_bif_erlang::monitor_nodes` for `process_flag(monitor_nodes,_)`;
+`dreamvm_sched::exceptions` for uncaught-exception class+reason+frame.
+All are durable infra; they stay on `main` to keep the next iter cheap.
 
 ## Last completed
 
-**#73 chunk 2 + chunk-2-audit closeouts** (`b84ae36` + `82bdfa3` +
-`f279d46` + `760e73e` + `5cabe06` + `93e3137`). Tracing migrated
+**#73 chunk 4 (final BIF + signal-path trace migration)**. Migrated
+SEND, DIST_SEND, NODEUP, PG_PAYLOAD, REF_TO_LIST, ETS_PG,
+MONITOR_NODES, and EXCEPTIONS to `tracing::trace!`. Added `tracing`
+dependency to `dreamvm-ets` and `dreamvm-node`. All chunk-4 targets
+now use `DREAM_LOG=<target>=trace`; no DREAMVM_TRACE_* env vars
+remain in crates/ for the chunk-4 set. Zero dead code; no OnceLock
+flags existed at these sites. `just gate` clean.
+
+**#73 chunk 3 (trap substrate + EXIT_TO migration)**. DREAMVM_TRACE_
+TRAPS, LISTENER_CLOSE, and EXIT_TO family migrated to tracing.
+
+**#73 chunk 2 + chunk-2-audit closeouts**. Tracing migrated
 the interp inline sites (RETURN / TAIL_RETURN / FUNCINFO) with
 `tracing::enabled!` guard on the FUNCINFO Vec<String> build;
-chunk-2 dist-event audit findings S1+S2+T1+T2 closed:
-`apply_events_to_table` now returns `ApplyOutcome { replies,
-delivered }` so `route_events.routed` mirrors legacy
-`route_message` accounting (silent drops uncounted); exit-reason
-converter parity test pins `term_to_exit_reason` ==
-`etf_term_to_exit_reason` for representative shapes;
-`Scheduler::apply_dist_events` + `collect_dist_events` per-arm
-coverage added (~24 tests, both functions now have first-class
-unit-test gates).
+chunk-2 dist-event audit findings S1+S2+T1+T2 closed.
 
 `just preflight` green after each merge.
 

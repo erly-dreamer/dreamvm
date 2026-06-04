@@ -22,6 +22,7 @@ erly-erldist-tokio = { workspace = true }
 erly-symbols = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 # v0.5 C4: concurrent multi-peer drive in `poll_all` (join_all over per-peer polls).
 futures-util = { workspace = true }
 

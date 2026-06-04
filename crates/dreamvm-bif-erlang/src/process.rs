@@ -367,25 +367,20 @@ fn bif_ref_to_list_proc(
     reference: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    // DREAMVM_TRACE_REF_TO_LIST: env-gated diagnostic for the
-    // `Inspect.Reference` ArgumentError investigation (task #34).
-    // Fires on every call so the failing-path test run can confirm
-    // whether the BIF is reached for the failing refs at all -- if
-    // not, the dispatch is going somewhere else (Elixir-side protocol
-    // dispatch oddity, inline expansion of `:erlang.ref_to_list/1` in
-    // a hot path, etc.) rather than the BIF body being the culprit.
-    if std::env::var_os("DREAMVM_TRACE_REF_TO_LIST").is_some() {
-        let _caller_pid = _caller;
-        eprintln!(
-            "dreamvm-ref-to-list caller={:?} term_kind={:?}",
-            _caller_pid.inner(),
-            match &reference.0 {
-                Repr::Ref(_) => "ref",
-                other => {
-                    eprintln!("  (non-ref repr: {other:?})");
-                    "non-ref"
-                }
-            }
+    // Diagnostic trace for the `Inspect.Reference` ArgumentError path
+    // (task #34). Enable with
+    // `DREAM_LOG=dreamvm_bif_erlang::ref_to_list=trace`.
+    if tracing::enabled!(target: "dreamvm_bif_erlang::ref_to_list", tracing::Level::TRACE) {
+        let (term_kind, non_ref_repr) = match &reference.0 {
+            Repr::Ref(_) => ("ref", None),
+            other => ("non-ref", Some(format!("{other:?}"))),
+        };
+        tracing::trace!(
+            target: "dreamvm_bif_erlang::ref_to_list",
+            caller = ?_caller.inner(),
+            term_kind,
+            non_ref_repr,
+            "ref_to_list",
         );
     }
     let Repr::Ref(r) = &reference.0 else {
@@ -1962,14 +1957,22 @@ fn bif_process_flag(
             }
             _ => Err(Exception::badarg_no_interner()),
         };
-        if result.is_ok() && std::env::var_os("DREAMVM_TRACE_MONITOR_NODES").is_some() {
+        if result.is_ok()
+            && tracing::enabled!(
+                target: "dreamvm_bif_erlang::monitor_nodes",
+                tracing::Level::TRACE
+            )
+        {
             let label = table
                 .registered_name(caller.inner())
                 .map(|a| a.as_str().to_string())
                 .unwrap_or_else(|| "?".to_string());
-            eprintln!(
-                "dreamvm-monitor-nodes pid={} name={label} prev={prev_count}",
-                caller.inner().id()
+            tracing::trace!(
+                target: "dreamvm_bif_erlang::monitor_nodes",
+                pid = caller.inner().id(),
+                name = label,
+                prev_count,
+                "monitor_nodes",
             );
         }
         result
@@ -2048,14 +2051,23 @@ fn bif_process_flag(
                 }
                 _ => Err(Exception::badarg_no_interner()),
             };
-            if result.is_ok() && std::env::var_os("DREAMVM_TRACE_MONITOR_NODES").is_some() {
+            if result.is_ok()
+                && tracing::enabled!(
+                    target: "dreamvm_bif_erlang::monitor_nodes",
+                    tracing::Level::TRACE
+                )
+            {
                 let label = table
                     .registered_name(caller.inner())
                     .map(|a| a.as_str().to_string())
                     .unwrap_or_else(|| "?".to_string());
-                eprintln!(
-                    "dreamvm-monitor-nodes pid={} name={label} prev={prev_count} via=tuple",
-                    caller.inner().id()
+                tracing::trace!(
+                    target: "dreamvm_bif_erlang::monitor_nodes",
+                    pid = caller.inner().id(),
+                    name = label,
+                    prev_count,
+                    via = "tuple",
+                    "monitor_nodes",
                 );
             }
             result

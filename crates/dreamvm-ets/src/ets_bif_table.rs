@@ -44,20 +44,20 @@ use crate::registry::{EtsRegistry, TableId, parse_table_options};
 use crate::table::atom_term;
 
 // ---------------------------------------------------------------------------
-// ETS pg trace (DREAMVM_TRACE_ETS_PG)
+// ETS pg trace (dreamvm_ets::pg_shim)
 // ---------------------------------------------------------------------------
 
-/// Trace ETS insert/lookup calls on pg-related tables.
+/// Structured trace for ETS insert/lookup calls on pg-related tables.
 ///
-/// Gated on `DREAMVM_TRACE_ETS_PG`. Prints the operation, table identifier,
-/// and key to stderr. Used to diagnose whether `join_remote_update_ets` in
-/// pg.erl ever fires on the receiver side of a cross-node sync cast.
+/// Enable with `DREAM_LOG=dreamvm_ets::pg_shim=trace`. Emits the operation,
+/// table identifier, and key. Used to diagnose whether `join_remote_update_ets`
+/// in pg.erl ever fires on the receiver side of a cross-node sync cast.
 ///
-/// Filter: only prints when the table argument is an atom whose name contains
+/// Filter: only traces when the table argument is an atom whose name contains
 /// "PubSub" or "pg" (case-sensitive). This avoids flooding with unrelated ETS
 /// noise while capturing the Phoenix.PubSub pg scope table.
 fn trace_ets_pg(op: &str, table_arg: &Term, key_arg: &Term, result_summary: Option<&str>) {
-    if std::env::var_os("DREAMVM_TRACE_ETS_PG").is_none() {
+    if !tracing::enabled!(target: "dreamvm_ets::pg_shim", tracing::Level::TRACE) {
         return;
     }
     let table_name = match &table_arg.0 {
@@ -73,10 +73,14 @@ fn trace_ets_pg(op: &str, table_arg: &Term, key_arg: &Term, result_summary: Opti
         return;
     }
     let key_repr = format!("{key_arg:?}");
-    match result_summary {
-        Some(r) => eprintln!("dreamvm-ets-pg op={op} table={table_name} key={key_repr} result={r}"),
-        None => eprintln!("dreamvm-ets-pg op={op} table={table_name} key={key_repr}"),
-    }
+    tracing::trace!(
+        target: "dreamvm_ets::pg_shim",
+        op,
+        table = table_name.as_str(),
+        key = key_repr.as_str(),
+        result = result_summary,
+        "ets_pg",
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -176,8 +180,7 @@ fn shim_lookup_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Resul
         .lookup(&args[0], caller, args[1].clone())
         .map_err(|e| e.into_exception())?;
     // Log result summary: found vs not-found.
-    if std::env::var_os("DREAMVM_TRACE_ETS_PG").is_some() {
-        let key_for_trace: Term = args[1].clone();
+    if tracing::enabled!(target: "dreamvm_ets::pg_shim", tracing::Level::TRACE) {
         let table_name = match &args[0].0 {
             Repr::Atom(idx) => idx.atom().as_str().to_string(),
             _ => String::new(),
@@ -187,8 +190,13 @@ fn shim_lookup_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Resul
             || table_name.starts_with("Elixir.")
         {
             let is_empty = matches!(&result.0, Repr::Nil);
-            eprintln!(
-                "dreamvm-ets-pg op=lookup-result table={table_name} key={key_for_trace:?} empty={is_empty}"
+            tracing::trace!(
+                target: "dreamvm_ets::pg_shim",
+                op = "lookup-result",
+                table = table_name.as_str(),
+                key = ?args[1],
+                is_empty,
+                "ets_pg",
             );
         }
     }
@@ -368,7 +376,7 @@ fn shim_lookup_element_3(
     let result = ets
         .lookup_element(&args[0], caller, args[1].clone(), pos)
         .map_err(|e| e.into_exception());
-    if std::env::var_os("DREAMVM_TRACE_ETS_PG").is_some() {
+    if tracing::enabled!(target: "dreamvm_ets::pg_shim", tracing::Level::TRACE) {
         let table_name = match &args[0].0 {
             Repr::Atom(idx) => idx.atom().as_str().to_string(),
             _ => String::new(),
@@ -378,13 +386,21 @@ fn shim_lookup_element_3(
             || table_name.starts_with("Elixir.")
         {
             match &result {
-                Ok(v) => eprintln!(
-                    "dreamvm-ets-pg op=lookup_element-result table={table_name} key={:?} ok={v:?}",
-                    args[1]
+                Ok(v) => tracing::trace!(
+                    target: "dreamvm_ets::pg_shim",
+                    op = "lookup_element-result",
+                    table = table_name.as_str(),
+                    key = ?args[1],
+                    ok = ?v,
+                    "ets_pg",
                 ),
-                Err(e) => eprintln!(
-                    "dreamvm-ets-pg op=lookup_element-result table={table_name} key={:?} err={e:?}",
-                    args[1]
+                Err(e) => tracing::trace!(
+                    target: "dreamvm_ets::pg_shim",
+                    op = "lookup_element-result",
+                    table = table_name.as_str(),
+                    key = ?args[1],
+                    err = ?e,
+                    "ets_pg",
                 ),
             }
         }
@@ -406,7 +422,7 @@ fn shim_lookup_element_default_4(
     let result = ets
         .lookup_element_default(&args[0], caller, args[1].clone(), pos, args[3].clone())
         .map_err(|e| e.into_exception());
-    if std::env::var_os("DREAMVM_TRACE_ETS_PG").is_some() {
+    if tracing::enabled!(target: "dreamvm_ets::pg_shim", tracing::Level::TRACE) {
         let table_name = match &args[0].0 {
             Repr::Atom(idx) => idx.atom().as_str().to_string(),
             _ => String::new(),
@@ -416,13 +432,23 @@ fn shim_lookup_element_default_4(
             || table_name.starts_with("Elixir.")
         {
             match &result {
-                Ok(v) => eprintln!(
-                    "dreamvm-ets-pg op=lookup_element_default-result table={table_name} key={:?} pos={pos} ok={v:?}",
-                    args[1]
+                Ok(v) => tracing::trace!(
+                    target: "dreamvm_ets::pg_shim",
+                    op = "lookup_element_default-result",
+                    table = table_name.as_str(),
+                    key = ?args[1],
+                    pos,
+                    ok = ?v,
+                    "ets_pg",
                 ),
-                Err(e) => eprintln!(
-                    "dreamvm-ets-pg op=lookup_element_default-result table={table_name} key={:?} pos={pos} err={e:?}",
-                    args[1]
+                Err(e) => tracing::trace!(
+                    target: "dreamvm_ets::pg_shim",
+                    op = "lookup_element_default-result",
+                    table = table_name.as_str(),
+                    key = ?args[1],
+                    pos,
+                    err = ?e,
+                    "ets_pg",
                 ),
             }
         }

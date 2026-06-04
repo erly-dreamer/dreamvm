@@ -1329,17 +1329,13 @@ impl Scheduler {
                 RunResult::Waiting(erl_pid)
             }
             Err(InterpError::Exception(exc)) => {
-                // Env-gated uncaught-exception trace. Surfaces the failing
-                // path's class + reason + first stack frame -- the diagnostic
-                // info a dispatch-only trace loses. Enable with
-                // `DREAMVM_TRACE_EXCEPTIONS=1` (sibling to
-                // `DREAM_LOG=dreamvm_interp=trace` (chunk 1 of task #73) /
-                // `DREAM_LOG=dreamvm_sched::trap_resume=trace` (chunk 3)).
-                // Reads the env var on every call (cold path; once per
-                // uncaught exception), so the gate is observable mid-process
-                // without a restart -- this site is rare enough that the var
-                // lookup is free.
-                if std::env::var("DREAMVM_TRACE_EXCEPTIONS").is_ok() {
+                // Uncaught-exception trace: surfaces class + reason + first
+                // stack frame. Enable with
+                // `DREAM_LOG=dreamvm_sched::exceptions=trace`.
+                if tracing::enabled!(
+                    target: "dreamvm_sched::exceptions",
+                    tracing::Level::TRACE
+                ) {
                     let frame0 = exc.captured_stack.as_deref().and_then(|s| {
                         if let dreamvm_term::Repr::Cons(pair) = &s.0 {
                             Some(format!("{:?}", pair.0))
@@ -1347,12 +1343,13 @@ impl Scheduler {
                             None
                         }
                     });
-                    eprintln!(
-                        "dreamvm-exception pid={} class={:?} reason={:?} frame0={}",
-                        self.fmt_pid(&erl_pid),
-                        exc.class,
-                        exc.value,
-                        frame0.as_deref().unwrap_or("none"),
+                    tracing::trace!(
+                        target: "dreamvm_sched::exceptions",
+                        pid = self.fmt_pid(&erl_pid).as_str(),
+                        class = ?exc.class,
+                        reason = ?exc.value,
+                        frame0 = frame0.as_deref().unwrap_or("none"),
+                        "uncaught_exception",
                     );
                 }
                 // Uncaught exception: extract the reason term and determine exit kind.

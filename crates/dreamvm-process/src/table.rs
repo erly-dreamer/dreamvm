@@ -148,30 +148,34 @@ pub enum SendError {
     BadTarget,
 }
 
-/// Compile-time-free env-gated trace for `deliver_send` resolution.
+/// Structured trace for `deliver_send` resolution.
 ///
-/// Enabled by `DREAMVM_TRACE_SEND=1`. The trace prints the target shape,
-/// the destination node (vs local) for pid targets, and the caller's pid
-/// -- enough to diagnose whether a remote send is routing through the
-/// dist queue. Useful when characterising cross-node pg /
-/// Phoenix.PubSub convergence gaps.
+/// Enable with `DREAM_LOG=dreamvm_process::send=trace`. Emits the target
+/// shape, destination node (vs local) for pid targets, and the caller's
+/// pid -- enough to diagnose whether a remote send is routing through the
+/// dist queue.
 fn trace_send(caller: &ErlPid, to: &Term, local_node: &erly_symbols::Atom) {
+    if !tracing::enabled!(target: "dreamvm_process::send", tracing::Level::TRACE) {
+        return;
+    }
     match &to.0 {
         Repr::Pid(p) => {
             let t = p.inner();
             let same = t.node() == local_node;
-            eprintln!(
-                "dreamvm-deliver-send pid target_node={} local={} same={} from={}",
-                t.node().as_str(),
-                local_node.as_str(),
+            tracing::trace!(
+                target: "dreamvm_process::send",
+                target_node = t.node().as_str(),
+                local = local_node.as_str(),
                 same,
-                caller.id()
+                from = caller.id(),
+                "deliver_send pid",
             );
         }
-        Repr::Atom(a) => eprintln!(
-            "dreamvm-deliver-send atom name={} from={}",
-            a.atom().as_str(),
-            caller.id()
+        Repr::Atom(a) => tracing::trace!(
+            target: "dreamvm_process::send",
+            name = a.atom().as_str(),
+            from = caller.id(),
+            "deliver_send atom",
         ),
         Repr::Tuple(t) if t.len() == 2 => {
             let name = match &t[0].0 {
@@ -182,16 +186,25 @@ fn trace_send(caller: &ErlPid, to: &Term, local_node: &erly_symbols::Atom) {
                 Repr::Atom(a) => a.atom().as_str().to_owned(),
                 _ => "<non-atom>".to_owned(),
             };
-            eprintln!(
-                "dreamvm-deliver-send tuple name={} node={} local={} from={}",
+            tracing::trace!(
+                target: "dreamvm_process::send",
                 name,
                 node,
-                local_node.as_str(),
-                caller.id()
+                local = local_node.as_str(),
+                from = caller.id(),
+                "deliver_send tuple",
             );
         }
-        Repr::Ref(_) => eprintln!("dreamvm-deliver-send ref from={}", caller.id()),
-        _ => eprintln!("dreamvm-deliver-send other from={}", caller.id()),
+        Repr::Ref(_) => tracing::trace!(
+            target: "dreamvm_process::send",
+            from = caller.id(),
+            "deliver_send ref",
+        ),
+        _ => tracing::trace!(
+            target: "dreamvm_process::send",
+            from = caller.id(),
+            "deliver_send other",
+        ),
     }
 }
 
@@ -555,9 +568,7 @@ impl ProcessTable {
         msg: Term,
         wake_target_on_success: bool,
     ) -> Result<Option<ErlPid>, SendError> {
-        if std::env::var_os("DREAMVM_TRACE_SEND").is_some() {
-            trace_send(caller, to, self.local_node());
-        }
+        trace_send(caller, to, self.local_node());
         match &to.0 {
             Repr::Pid(p) => {
                 let target = p.inner();

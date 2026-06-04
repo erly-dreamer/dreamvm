@@ -1989,7 +1989,7 @@ impl DreamNode {
         if self.pending_nodeups.is_empty() {
             return 0;
         }
-        let trace = std::env::var_os("DREAMVM_TRACE_NODEUP").is_some();
+        let trace = tracing::enabled!(target: "dreamvm_node::nodeup", tracing::Level::TRACE);
         let nodeup_atom_idx = self
             .atom_table
             .intern("nodeup")
@@ -2039,11 +2039,12 @@ impl DreamNode {
                         format!("{name}({}):total={total},info={with_info}", pid.id())
                     })
                     .collect();
-                eprintln!(
-                    "dreamvm-nodeup node={} subscribers={} ({})",
-                    node_name,
-                    subscribers.len(),
-                    labels.join(", ")
+                tracing::trace!(
+                    target: "dreamvm_node::nodeup",
+                    node = node_name.as_str(),
+                    subscriber_count = subscribers.len(),
+                    subscribers = labels.join(", ").as_str(),
+                    "nodeup",
                 );
             }
             for (pid, total, with_info) in subscribers {
