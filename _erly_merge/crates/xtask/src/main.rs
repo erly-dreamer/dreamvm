@@ -388,6 +388,17 @@
 //!                              under `crates/erly-exdoc/tests/fixtures/`. This command
 //!                              reports that and exits cleanly. No Elixir toolchain
 //!                              required.
+//!   check-anticipated-stub     Walk docs/crates/*.md and flag any crate that
+//!                              claims Status: anticipated but whose
+//!                              crates/<name>/src/ directory contains non-trivial
+//!                              source files (pub fn / pub struct / pub enum, or
+//!                              more than 20 substantive lines). A crate with no
+//!                              src/ directory at all is a genuine stub and passes.
+//!                              NOT wired into the default preflight because known
+//!                              instances are queued for DoD walks; included in
+//!                              preflight-matrix as a periodic sweep. Wire into
+//!                              default preflight once flagged crates have been
+//!                              walked and flipped.
 //!   check-fixtures-compile     Compile every hand-rolled source fixture under
 //!                              `crates/*/tests/fixtures/` against the mise.toml-pinned
 //!                              toolchain. Catches drift where a fixture is syntactically
@@ -437,6 +448,7 @@ fn main() {
         Some("check-deferrals") => exit_on_err(cmd_check_deferrals()),
         Some("check-scope-docs") => exit_on_err(cmd_check_scope_docs()),
         Some("check-badrpc-discipline") => exit_on_err(cmd_check_badrpc_discipline()),
+        Some("check-anticipated-stub") => exit_on_err(cmd_check_anticipated_stub()),
         Some("check-fixtures-compile") => exit_on_err(cmd_check_fixtures_compile()),
         Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
@@ -523,7 +535,8 @@ fn usage() {
     eprintln!(
         "available: preflight, preflight-matrix, check-otp-matrix, \
          check-layers, check-msrv, check-roadmap-status, check-deferrals, \
-         check-scope-docs, check-badrpc-discipline, check-fixtures-compile, \
+         check-scope-docs, check-badrpc-discipline, check-anticipated-stub, \
+         check-fixtures-compile, \
          sync-fixture-cache, \
          gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
          gen-etf-oracle, gen-beam-format-oracle, gen-beam-disasm-oracle, gen-cookie-oracle, \
@@ -778,6 +791,18 @@ fn cmd_preflight_matrix() -> Result<(), String> {
             stage_start.elapsed().as_secs_f32()
         );
     }
+
+    // check-anticipated-stub: periodic drift gate for Status: anticipated crates
+    // that have accumulated real shipped code without a DoD walk. Not in default
+    // preflight because known instances are queued for readiness walks; matrix
+    // preflight is the right cadence (less frequent, more thorough).
+    eprintln!("preflight-matrix: check-anticipated-stub ...");
+    let stage_start = Instant::now();
+    cmd_check_anticipated_stub()?;
+    eprintln!(
+        "preflight-matrix: check-anticipated-stub ok ({:.1}s)",
+        stage_start.elapsed().as_secs_f32()
+    );
 
     eprintln!(
         "preflight-matrix: all matrix gates green ({:.1}s total)",
@@ -4334,6 +4359,210 @@ fn inner_decode(t: Term) -> Result<(), E> {
 }
 
 // ---------------------------------------------------------------------------
+// check-anticipated-stub
+// ---------------------------------------------------------------------------
+
+/// A non-trivial source file is one where the content signals real
+/// implementation work: more than `LINE_THRESHOLD` non-blank, non-comment
+/// lines, OR the presence of at least one `pub fn`, `pub struct`, or
+/// `pub enum` definition.
+///
+/// A file that is only module-declaration glue (`pub mod foo;`, `pub use`,
+/// crate-level doc comments) stays below the threshold and does not trip
+/// the gate.
+const ANTICIPATED_STUB_LINE_THRESHOLD: usize = 20;
+
+/// Returns true when the source text looks like real implementation code
+/// rather than a thin module-declaration stub.
+fn src_file_is_nontrivial(content: &str) -> bool {
+    // Quick keyword check: any pub fn / pub struct / pub enum means real code.
+    if content.contains("pub fn ")
+        || content.contains("pub struct ")
+        || content.contains("pub enum ")
+    {
+        return true;
+    }
+    // Fallback: count non-blank, non-comment lines.
+    let substantive = content
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with("//") && !t.starts_with("/*") && !t.starts_with("*")
+        })
+        .count();
+    substantive > ANTICIPATED_STUB_LINE_THRESHOLD
+}
+
+/// Parse the bare status keyword from a scope doc `Status:` line.
+///
+/// Handles both `Status: anticipated (...)` (plain) and
+/// `**Status:** anticipated (...)` (bold) forms.
+fn parse_scope_status(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        // Plain form: `Status: <value>`
+        if let Some(rest) = trimmed.strip_prefix("Status:") {
+            return Some(rest.trim().to_string());
+        }
+        // Bold form: `**Status:** <value>`
+        if let Some(rest) = trimmed.strip_prefix("**Status:**") {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Describes a non-trivial src/ file found inside an anticipated crate.
+struct NontrivialFile {
+    name: String,
+    line_count: usize,
+}
+
+/// Walk `docs/crates/*.md` and flag any crate that claims
+/// `Status: anticipated` but whose `crates/<name>/src/` directory contains
+/// non-trivial source files.
+///
+/// The heuristic: a src/ file is "non-trivial" when it contains `pub fn`,
+/// `pub struct`, or `pub enum`, OR when it has more than
+/// `ANTICIPATED_STUB_LINE_THRESHOLD` substantive (non-blank, non-comment) lines.
+/// A crate with no `crates/<name>/src/` directory at all is a genuine stub --
+/// not flagged.
+fn cmd_check_anticipated_stub() -> Result<(), String> {
+    let metadata = MetadataCommand::new()
+        .exec()
+        .map_err(|e| format!("cargo metadata failed: {e}"))?;
+    let root = Path::new(metadata.workspace_root.as_str());
+
+    let scope_docs_dir = root.join("docs/crates");
+    let crates_dir = root.join("crates");
+
+    let mut entries: Vec<_> = std::fs::read_dir(&scope_docs_dir)
+        .map_err(|e| format!("cannot read {}: {e}", scope_docs_dir.display()))?
+        .filter_map(|e| e.ok())
+        .collect();
+    entries.sort_by_key(|e| e.path());
+
+    let mut mismatches: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+
+    for entry in entries {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !file_name.ends_with(".md") {
+            continue;
+        }
+        let crate_name = file_name.trim_end_matches(".md");
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+
+        let Some(status) = parse_scope_status(&content) else {
+            continue;
+        };
+        if !status
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("anticipated")
+        {
+            continue;
+        }
+        checked += 1;
+
+        // The corresponding crate lives at crates/<name>/src/.
+        let src_dir = crates_dir.join(crate_name).join("src");
+        if !src_dir.is_dir() {
+            // No src/ at all -- genuine stub, pass.
+            continue;
+        }
+
+        // Collect non-trivial files from src/ (non-recursive: we only care
+        // about top-level src/*.rs; sub-modules in deeper dirs are also covered
+        // by the sibling *.rs files at the top that declare them).
+        let mut nontrivial: Vec<NontrivialFile> = Vec::new();
+        let src_entries = std::fs::read_dir(&src_dir)
+            .map_err(|e| format!("cannot read {}: {e}", src_dir.display()))?;
+        let mut rs_files: Vec<PathBuf> = src_entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+            .collect();
+        rs_files.sort();
+
+        for rs_path in &rs_files {
+            let file_content = std::fs::read_to_string(rs_path)
+                .map_err(|e| format!("cannot read {}: {e}", rs_path.display()))?;
+            if src_file_is_nontrivial(&file_content) {
+                let name = rs_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("?")
+                    .to_string();
+                let line_count = file_content.lines().count();
+                nontrivial.push(NontrivialFile { name, line_count });
+            }
+        }
+
+        if !nontrivial.is_empty() {
+            let lib_lines = rs_files
+                .iter()
+                .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("lib.rs"))
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|c| c.lines().count())
+                .unwrap_or(0);
+
+            let file_list: Vec<String> = nontrivial
+                .iter()
+                .filter(|f| f.name != "lib.rs")
+                .map(|f| format!("{} ({} lines)", f.name, f.line_count))
+                .collect();
+
+            let lib_summary = if lib_lines > 0 {
+                format!("src/lib.rs is {lib_lines} lines; ")
+            } else {
+                String::new()
+            };
+
+            let files_summary = if file_list.is_empty() {
+                // lib.rs itself is non-trivial, no siblings
+                "non-trivial src/lib.rs".to_string()
+            } else {
+                format!("non-trivial src/ files: {}", file_list.join(", "))
+            };
+
+            mismatches.push(format!(
+                "  - {crate_name}\n    {lib_summary}{files_summary}"
+            ));
+        }
+    }
+
+    if mismatches.is_empty() {
+        eprintln!(
+            "check-anticipated-stub: ok ({checked} anticipated crates checked, all stubs verified)"
+        );
+        Ok(())
+    } else {
+        eprintln!("check-anticipated-stub: FAIL\n");
+        eprintln!("The following crates claim Status: anticipated but have non-stub src/:\n");
+        for m in &mismatches {
+            eprintln!("{m}");
+        }
+        eprintln!();
+        eprintln!("Each crate either:");
+        eprintln!(
+            "  (a) needs an ADR-0005 readiness walk + Status flip (in-progress or ready), or"
+        );
+        eprintln!(
+            "  (b) is genuinely a stub with accidental code under src/ -- in which case the code should be removed"
+        );
+        Err(format!(
+            "check-anticipated-stub: {} crate(s) claim anticipated but have non-stub src/",
+            mismatches.len()
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // check-deferrals helpers
 // ---------------------------------------------------------------------------
 
@@ -5041,5 +5270,100 @@ pub enum FooError {
         assert!(!findings[0].contains("Gamma") || findings[0].contains("code variants"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod anticipated_stub_tests {
+    use super::{parse_scope_status, src_file_is_nontrivial};
+
+    // ------------------------------------------------------------------
+    // parse_scope_status
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn plain_status_anticipated_parsed() {
+        let doc = "Status: anticipated (Wave 4)\n\nSome content.\n";
+        let s = parse_scope_status(doc).expect("should find status");
+        assert!(s.starts_with("anticipated"), "got: {s:?}");
+    }
+
+    #[test]
+    fn bold_status_anticipated_parsed() {
+        let doc = "**Status:** anticipated (further out)\n\nSome content.\n";
+        let s = parse_scope_status(doc).expect("should find status");
+        assert!(s.starts_with("anticipated"), "got: {s:?}");
+    }
+
+    #[test]
+    fn non_anticipated_status_is_not_anticipated() {
+        let doc = "Status: ready\n\nContent.\n";
+        let s = parse_scope_status(doc).expect("should find status");
+        assert!(!s.starts_with("anticipated"), "got: {s:?}");
+    }
+
+    #[test]
+    fn missing_status_returns_none() {
+        let doc = "## Some Section\n\nNo status line here.\n";
+        assert!(parse_scope_status(doc).is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // src_file_is_nontrivial
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn pub_fn_makes_nontrivial() {
+        let src = "//! doc\n\npub fn hello() {}\n";
+        assert!(src_file_is_nontrivial(src));
+    }
+
+    #[test]
+    fn pub_struct_makes_nontrivial() {
+        let src = "pub struct Foo { x: u32 }\n";
+        assert!(src_file_is_nontrivial(src));
+    }
+
+    #[test]
+    fn pub_enum_makes_nontrivial() {
+        let src = "pub enum Bar { A, B }\n";
+        assert!(src_file_is_nontrivial(src));
+    }
+
+    #[test]
+    fn stub_with_only_mod_decls_is_trivial() {
+        // A lib.rs that is purely module re-exports: no pub fn/struct/enum,
+        // and well under the line threshold.
+        let src = "//! Crate doc.\n\npub mod foo;\npub mod bar;\n";
+        assert!(!src_file_is_nontrivial(src));
+    }
+
+    #[test]
+    fn over_threshold_substantive_lines_is_nontrivial() {
+        // Build a file with more than 20 substantive lines but no pub
+        // fn/struct/enum keywords.
+        let src = vec!["use something::Other;"; 25].join("\n");
+        assert!(src_file_is_nontrivial(&src));
+    }
+
+    #[test]
+    fn comment_lines_do_not_count_toward_threshold() {
+        // Many comment lines but no real substance -- should be trivial.
+        let src = vec!["// This is a comment line."; 30].join("\n");
+        assert!(!src_file_is_nontrivial(&src));
+    }
+
+    #[test]
+    fn in_progress_status_is_not_anticipated() {
+        let doc = "Status: in-progress\n\nContent.\n";
+        let s = parse_scope_status(doc).expect("should find status");
+        assert!(!s.starts_with("anticipated"), "got: {s:?}");
+    }
+
+    #[test]
+    fn ready_status_is_not_anticipated() {
+        let doc = "Status: ready (v0.1)\n\nContent.\n";
+        let s = parse_scope_status(doc).expect("should find status");
+        assert!(!s.starts_with("anticipated"), "got: {s:?}");
     }
 }
