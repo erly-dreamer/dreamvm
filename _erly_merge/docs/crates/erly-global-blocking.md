@@ -182,8 +182,9 @@ trigger per ADR 0015).
   decoder edge-cases live next to the codec in
   `erly-global::tests::decoding`; this crate covers the
   blocking-driven surface.
-- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]`
-  by default): runs the two BIFs end-to-end against an
+- **Real-OTP integration test** (`tests/realotp.rs`, self-skips
+  via `OtpFixture::start` when `epmd`/`erl` are absent): runs
+  the two BIFs end-to-end against an
   ephemeral `erl` node from `erly-otp-harness::OtpFixture`.
   The realotp test boots the peer with an `-eval` expression
   that spawns a long-lived process and globally-registers it
