@@ -437,43 +437,27 @@ a cold pickup sees them.
   loop. Pre-condition for catching "concurrent shutdown vs.
   in-flight handshake" races cleanly.
 
-- **Phoenix-layer broadcast wedge -- precisely localised to a
-  pg `handle_sync` substrate gap on the receiver side.** Earlier
-  framings (WS-dead, LV-crashed, pg-storm-starvation) ruled out
-  by the `DREAMVM_TRACE_PG_PAYLOAD` agent investigation:
-  - n2 ships sync casts to n1 and n3 carrying its own LOCAL
-    PG2Worker pid (6 sync outbounds verified across 3-node mesh).
-  - Each peer's `SEND_SENDER` arm receives the sync payload
-    intact (6 inbounds verified, contents match outbounds).
-  - Receiver's `handle_cast({sync, Peer, Groups}, _)` should
-    run `handle_sync` -> `sync_groups` -> `join_remote_update_
-    ets` -> `ets:insert(Scope, {Group, [Pid | All], Local})`.
-    **The ETS insert NEVER fires on the receive side.** Local
-    pg ETS tables hold only the local PG2Worker on every node;
-    `PG2.broadcast`'s `for pid <- pids, node(pid) != node()`
-    returns empty; no cross-node `{:forward_to_local, ...}`
-    send ever reaches the remote PG2Worker. The 36k+ remote-pid
-    sends are cluster pg discover / sync / monitor chatter, not
-    broadcasts.
+- **Phoenix-layer broadcast wedge -- CLOSED** by commit
+  `340b001`. Four substrate bugs fixed:
+  1. SEND_SENDER pid lookup miss on EPMD-stamped creation.
+     `strip_creation()` mirrors OTP `erts_pid2proc` (internal
+     pids ignore creation for slot-key lookup).
+  2. `erlang:monitor(process, RemotePid)` fell through to
+     `is_alive()` on local table -> immediate `noproc` DOWN ->
+     pg perpetual add/remove. Skip `is_alive` for remote pids;
+     dist-process-monitor signal deferred.
+  3. `{const, Value}` unsupported in match spec compile path
+     -> Phoenix.Tracker.State guards raised badarg ->
+     Tracker.Shard restart-stormed presence_diffs ahead of
+     `{:bump, 1}`. `compile_expr` recognises `{const, V}` as
+     `Expr::Literal(V)` per OTP `dmc_expr`.
+  4. `DREAMVM_TRACE_ETS_PG` durable diagnostic infra (mirrors
+     `DREAMVM_TRACE_PG_PAYLOAD` shape; env-gated trace on
+     `shim_insert_2` / `shim_lookup_2` / `shim_lookup_element_
+     3` / `_4`). Primary diagnostic for all four bugs.
 
-  Three hypotheses (each a single-chunk fix):
-  - (a) `gen_server` cast-dispatch fails to pattern-match
-    `handle_cast({sync, Peer, Groups}, _)` for cross-node Pid
-    keys -- could be a subtle Pid-equality / `is_pid` predicate
-    gap when the Pid carries a non-local node atom.
-  - (b) `notify_group` raises inside `join_remote_update_ets`
-    and the failure silently crashes the receiver scope
-    process (no crash log surfaces).
-  - (c) the `ets:lookup` at the start of `join_remote_update_
-    ets` fails for a substrate-side reason (table type, key
-    shape, atom-interner mismatch on the Group key).
-
-  Next probe path: trace `ets:lookup` on the `Phoenix.PubSub`
-  table paired with the existing `ets:insert` trace; or patch
-  `pg.beam` (`~/.local/share/mise/installs/erlang/28.3/lib/
-  kernel-10.5/`) with a `?LOG_NOTICE` at `join_remote_update_
-  ets` entry to confirm whether the function is reached. See
-  task #37.
+  `g1b_pubsub_broadcast_crosses_nodes` un-ignored and green.
+  See `340b001` commit message for full attribution.
 
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon
