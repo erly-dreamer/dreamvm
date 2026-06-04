@@ -486,6 +486,40 @@ async fn sample_sleep_badrpc_surfaces_as_badrpc() {
 }
 
 // ---------------------------------------------------------------------------
+// EprofScope::AllProcesses two-step expansion
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_profiling_all_processes_expands_pid_list_and_starts() {
+    // AllProcesses path: first runs erlang:processes/0, gets a pid list,
+    // then runs eprof:start_profiling(pids, pattern).
+    //
+    // Sequence for start_profiling (which calls start first):
+    //   eprof:start         -> {ok, Pid}
+    //   erlang:processes/0  -> [Pid1, Pid2]   (two-step expansion, step 1)
+    //   eprof:start_profiling(pids, pattern) -> profiling  (step 2)
+    let pid1 = Term::Pid(Pid::new(atom("nonode@nohost"), 10, 0, 1));
+    let pid2 = Term::Pid(Pid::new(atom("nonode@nohost"), 11, 0, 1));
+    let pid_list = Term::List {
+        elements: vec![pid1, pid2],
+        tail: Box::new(Term::Nil),
+    };
+    let replies = vec![
+        ok_pid_reply(),         // eprof:start
+        pid_list,               // erlang:processes/0 -- pid list for AllProcesses
+        atom_term("profiling"), // eprof:start_profiling(pids, pattern) -- step 2
+    ];
+    let live = build_live(replies);
+    let result = live
+        .start_profiling(&EprofScope::AllProcesses, &EprofPattern::ANY)
+        .await;
+    assert!(
+        result.is_ok(),
+        "expected Ok for AllProcesses two-step expansion, got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // NodeDown path (async adapter send error drains wakers)
 // ---------------------------------------------------------------------------
 

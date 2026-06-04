@@ -249,21 +249,22 @@ async-specific notes:
 - Analysis output types re-exported from `erly-eprof`.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
-- Unit tests (20 in `src/`, 28 in `tests/reply_unwrapping.rs`):
+- Unit tests (20 in `src/`, 29 in `tests/reply_unwrapping.rs`):
   - `src/error.rs` inline (16): per-variant display, From impls,
     `From<DriveError>` for Timeout / NodeDown / Adapter / DriverGone;
     FileRead, FileReadUtf8, NothingToAnalyze, AlreadyProfiling,
     SetProcessTraceFailed variant coverage.
   - `src/client.rs` inline (3): log path per-peer uniqueness,
     sanitize_for_path character mapping, stable mock-peer path.
-  - `tests/reply_unwrapping.rs` (28): start happy/already_started/badrpc/
+  - `tests/reply_unwrapping.rs` (29): start happy/already_started/badrpc/
     unexpected; stop happy/badrpc/unexpected; log ok/posix-error/badrpc;
     start_profiling happy/already_profiling/set_process_trace_failed;
-    stop_profiling profiling_stopped/already_stopped/badrpc;
-    analyze ok+file+parse/nothing_to_analyze/badrpc; analyze_procs ok/
-    nothing_to_analyze; probe happy/badrpc; sample zero-duration
-    (InvalidWindow) / happy flow / sleep-badrpc cleanup; failing
-    adapter surfaces as NodeDown; peer() roundtrip.
+    start_profiling AllProcesses two-step expansion (pid-list reply then
+    profiling_started reply); stop_profiling profiling_stopped/
+    already_stopped/badrpc; analyze ok+file+parse/nothing_to_analyze/badrpc;
+    analyze_procs ok/nothing_to_analyze; probe happy/badrpc; sample
+    zero-duration (InvalidWindow) / happy flow / sleep-badrpc cleanup;
+    failing adapter surfaces as NodeDown; peer() roundtrip.
 - All five preflight gates green.
 - Roadmap row added as `ready (v0.1)`.
 
@@ -280,7 +281,8 @@ Benchmarks deferred per ADR 0015.
 - **Mock-async-adapter tests** (`tests/reply_unwrapping.rs`): drive BIF
   methods through `MockAsyncAdapter`; exercise `BadRpc`, `UnexpectedReply`,
   `NodeDown`, `InvalidWindow`, `NothingToAnalyze`, `AlreadyProfiling`,
-  `SetProcessTraceFailed`, `FileRead`, and `sample` cleanup paths.
+  `SetProcessTraceFailed`, `FileRead`, `sample` cleanup paths, and the
+  `AllProcesses` two-step expansion (pid-list then profiling-started).
 - **No oracle file.** Per ADR 0016: view crate; wire-format oracle lives
   in `erly-eprof` and `erly-etf`.
 - **No real-OTP integration test at v0.1** for the async path; deferred.
