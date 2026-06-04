@@ -261,28 +261,59 @@ fn fan_out_two_up_peers() {
 }
 
 /// `fan_out` skips peers in `Failed` state.
+///
+/// Uses a node-keyed connector so each peer always receives its own
+/// adapter regardless of which worker thread calls the connector first.
+/// A shared queue (`pool_from_list`) is non-deterministic across peers
+/// when workers race on connect under parallel test load.
 #[test]
 fn fan_out_failed_peer_is_skipped() {
-    let mut pool = pool_from_list(
-        vec![
-            Ok(healthy_adapter()),
-            Err(ConnectError::Underlying("refused".to_owned())),
-        ],
-        ReconnectPolicy::None,
-    );
     let n_up = node("fanout_up@127.0.0.1");
     let n_fail = node("fanout_fail@127.0.0.1");
+
+    // Node-keyed adapters: n_up gets a healthy adapter on every call;
+    // n_fail always gets a connect error. No ordering dependency.
+    let n_up_c = n_up.clone();
+    let n_fail_c = n_fail.clone();
+    let local = mock_local_caller();
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    let mut pool = Pool::with_connector(config, local, move |node| {
+        if *node == n_up_c {
+            Ok(healthy_adapter())
+        } else if *node == n_fail_c {
+            Err(ConnectError::Underlying("refused".to_owned()))
+        } else {
+            Err(ConnectError::Underlying("unknown peer".to_owned()))
+        }
+    });
     pool.add_peer(n_up.clone());
     pool.add_peer(n_fail.clone());
 
-    // Wait for n_up to come Up.
-    wait_for_event(
-        &mut pool,
-        |e| matches!(e, PoolEvent::PeerUp { node, .. } if *node == n_up),
-        BUDGET,
-    );
-    // Give n_fail time to fail.
-    wait_for_event(&mut pool, is_gave_up, BUDGET);
+    // Wait until we have seen both: PeerUp for n_up AND ReconnectGaveUp for
+    // n_fail. Accumulate all events in a single loop so we cannot miss an
+    // event that arrived before we started waiting for it.
+    let deadline = Instant::now() + BUDGET;
+    let mut saw_up = false;
+    let mut saw_gave_up = false;
+    while Instant::now() < deadline && (!saw_up || !saw_gave_up) {
+        let events = pool.poll_events(Duration::from_millis(10));
+        for e in &events {
+            if matches!(e, PoolEvent::PeerUp { node, .. } if *node == n_up) {
+                saw_up = true;
+            }
+            if is_gave_up(e) {
+                saw_gave_up = true;
+            }
+        }
+    }
+    assert!(saw_up, "n_up never became Up within {BUDGET:?}");
+    assert!(saw_gave_up, "n_fail never gave up within {BUDGET:?}");
 
     let result: FanOutResult<u32, FanOutError> = pool.fan_out(|_node, _adapter, _rpc| 1u32, BUDGET);
 

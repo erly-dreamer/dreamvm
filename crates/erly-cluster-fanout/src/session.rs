@@ -397,18 +397,21 @@ mod tests {
         });
         pool.add_peer(peer.clone());
 
-        // Wait for the peer to come Up.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        // Wait until the peer's snapshot is Up, not just until a PeerUp event
+        // has been seen. The closing adapter fires Closed on its first poll, so
+        // the event stream can contain PeerUp -> PeerDown -> PeerUp in rapid
+        // succession; breaking on the first PeerUp event leaves the snapshot in
+        // Reconnecting state by the time fan_out drains events. Checking
+        // healthy_count() ensures the drain has completed and the current
+        // snapshot reflects Up before proceeding.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let events = pool.poll_events(Duration::from_millis(10));
-            if events
-                .iter()
-                .any(|e| matches!(e, PoolEvent::PeerUp { node, .. } if node == &peer))
-            {
+            let _ = pool.poll_events(Duration::from_millis(10));
+            if pool.healthy_count() >= 1 {
                 break;
             }
             if std::time::Instant::now() >= deadline {
-                panic!("peer did not come Up");
+                panic!("peer did not become healthy within 5s");
             }
         }
 
