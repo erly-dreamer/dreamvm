@@ -1877,3 +1877,67 @@ without `node.substrate()` at all -- the liveness check needs the substrate,
 but a non-liveness-aware peek doesn't), so the slow path stays serialised
 and the fast path doesn't. That is a future host-API tightening, not a
 seam evolution.
+
+## Why isn't `MockAdapter::with_lifecycle_script` a `MockAdapter` mode?
+
+The harness's *Pending implementation* mode 5
+(`docs/crates/erly-otp-harness.md`) reads as if the mode would emit
+scripted `DistConnectionEvent`s on a `MockAdapter` schedule. The
+implementation never landed because `DistConnectionEvent` lives at the
+wrong tier for a `MockAdapter` mode.
+
+`MockAdapter` implements `erly_erldist::Adapter` -- the sans-io tier
+that emits `DistEvent` (handshake-decoded distribution messages, ticks,
+bad frames, post-handshake close). `DistConnectionEvent` is a
+`erly-erldist-blocking`-tier type emitted by
+`DistConnection::lifecycle_events()` (a separate **pull** API, not
+returned from `Adapter::poll`): `HandshakeBegin` / `HandshakeComplete`
+/ `TickSent` / `TickReceived` / `BackpressureWarning` /
+`BackpressureRecovered` / `PeerNotResponding` / `PeerClosed` / `Closed`.
+The lifecycle stream is the connection's own observability layer, not
+something the wire-level adapter sees.
+
+Implementing the scripted-lifecycle test capability needs one of:
+
+- A new `MockDistConnection` type alongside `MockAdapter` -- the
+  harness owns both the sans-io adapter mock and the blocking
+  connection-tier mock, each scoped to its own trait surface.
+- A broader adapter abstraction the consumer uses behind a trait that
+  covers both layers (probably wrong; it conflates concerns ADR 0017 /
+  ADR 0029 deliberately split).
+
+The first shape is the natural fit. Until the consumer-side test
+pattern that needs scripted-lifecycle assertions materialises (currently
+none -- the `erly-erldist-blocking` lifecycle tests use real
+state-machine transitions), the mode stays deliberately unshipped. The
+scope-doc entry stays in *Pending implementation* with this
+abstraction-tier reason recorded.
+
+## Why isn't `MockAdapter::with_panicking_handler` a `MockAdapter` mode?
+
+The harness's *Pending implementation* mode 8 says the mode "runs the
+consumer's event handler under `catch_unwind`, asserts the
+`NodeEvent::HandlerPanicked` event fires, and verifies the node
+continues running." That language puts the mode at the wrong layer of
+the consumer stack.
+
+`Adapter` has no consumer-event-handler concept. The Adapter emits
+`DistEvent` from `poll`; the **consumer's own drive loop** dispatches
+those events to whatever handler the consumer wires. The mock can't
+"run the consumer's event handler under `catch_unwind`" because the
+mock never sees the consumer's handler -- the consumer holds it.
+
+`NodeEvent::HandlerPanicked` is emitted by `erly-node-blocking::Node`
+when its own panic-catching event dispatch trips. That dispatch happens
+above the Adapter, inside `Node::poll`. The natural place for the test
+infrastructure is a `Node`-tier wrapper that wires a panicking handler
+to a Node and asserts the `HandlerPanicked` event -- not an Adapter
+mode.
+
+If the mode is reshaped as a Node-tier helper (e.g.
+`Node::with_panicking_handler(panic_at_event_n)` accessed via a
+`#[cfg(test)]` constructor) it can land in `erly-node-blocking::tests`
+or in a new `erly-node-blocking::test_support` module behind a feature
+gate. The scope-doc entry stays in *Pending implementation* with this
+layering observation recorded; reshaping is a Node-side design call,
+not a harness call.
