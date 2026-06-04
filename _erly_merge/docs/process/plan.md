@@ -47,54 +47,43 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **`erly-otp-harness` `OtpFixture` extensions.** Four separate
-  follow-on items, each load-bearing for downstream tests and bigger
-  than the MockAdapter mode adders:
-  - `with_companion_library()` -- adds `erly_companion` to the
-    started node's code path; needed by `erly-anchor`,
-    `erly-cluster::ets::first_keys`, and
-    `erly-cover-blocking`'s form-patch path.
-  - `with_tls(TlsConfig)` -- starts the node with `inet_tls_dist`;
-    needed by `erly-erldist-tls-blocking::tests/realotp.rs` and
-    `erly-erldist-tls-tokio`'s deferred OTP-live integration test.
-  - `start_cluster(n)` -- returns `Vec<OtpFixture>` with peers
-    pre-connected; needed by `erly-cluster-fanout`,
-    `erly-dist-pool-blocking`, and `erly-node-blocking` multi-peer
-    tests.
-  - `with_coverage_support()` -- ensures the BEAMASM build is
-    started so `code:coverage_support/0` returns non-empty; needed
-    by `erly-cover-blocking`'s native-path realotp tests.
-
-  Three `MockAdapter` modes remain design-blocked per
-  `by-design.md`: mode 5 (`with_lifecycle_script`, needs a
-  `MockDistConnection` at the blocking tier), mode 7
-  (`with_handshake_cert`, TLS-tier verifier mock, not Adapter-tier),
-  and mode 8 (`with_panicking_handler`, needs a Node-tier
-  wrapper).
+- **`OtpFixture::start_cluster(n)` implementation.** Design landed
+  in `docs/design/otp-fixture-start-cluster.md`: builder-style
+  `OtpClusterSpec` + `start_cluster(&spec) -> Option<OtpClusterFixture>`
+  wrapper owning a shared `EpmdGuard` + `Vec<OtpFixture>`; initiator-
+  driven `net_kernel:connect_node/1` from node[0] then full-mesh
+  cross-connect. The original "blocked by erly-net-kernel" rationale
+  is invalidated -- the harness already drives arbitrary RPCs today
+  and `connect_node/1` is out-of-domain for `erly-net-kernel`
+  (mutating lifecycle verb, not read-only query). Phasing in the
+  design doc: ship 2-node + uniform-spec convenience first, then
+  arbitrary N + per-node spec.
 - **`erly-dist-pool-blocking` thread-per-peer re-architecture**
   (ADR 0030; trigger: before promoting the blocking pool to `Status:
   ready`). The big-engineering remaining item, gated.
-- **Small followups (XS each).** Bundle when convenient:
-  - **`erly-sys-blocking` DateTime assertion in tests.** The
-    -blocking `reply_unwrapping.rs` builds a `time_term()` but
-    never asserts the decoded `Statistics::start_time` /
-    `::current_time` fields equal the expected `DateTime`. Fresh-
-    eyes review concern from the 2026-06 Wave-B walk.
-  - **`erly-sys` BigInt year test for `decode_datetime`.** No
-    test covers the path where a year encoded as `Term::BigInt`
-    (year > i32::MAX) flows through `expect_nonneg_integer`'s
-    bigint branch. Low-likelihood OTP shape but the helper claims
-    to cover it.
-  - **`erly-supervisor` realotp `worker3` cleanup.** The new
-    `start_child_typed_against_real_otp` test does not call
-    `terminate_child` + `delete_child` before `live.close()`,
-    diverging from the cleanup discipline every other realotp
-    test in the file follows. Fresh OTP fixture per test makes
-    this minor; consistency win.
+- **Small followups (XS each, after `start_cluster` lands or when
+  convenient):**
   - **`erly-supervisor` `significant` map key**: ChildSpec builder
     currently omits the OTP-24+ `significant => boolean()` flag;
     deferred with the `auto_shutdown` supervisor-flags pairing
     note. Earns its place if a consumer needs the matched pair.
+  - **`erly-cover-blocking` realotp `native_coverage_available` ->
+    `with_coverage_support` migration.** The existing realotp tests
+    use a coarse `selected_otp_major() >= 27` heuristic; the new
+    `OtpNodeSpec::with_coverage_support()` probe is the right
+    replacement. Touch when next in the file.
+  - **`erly-erldist-tls-blocking` realotp `OtpFixture::with_tls`
+    migration.** The hand-rolled `EpmdGuard::start` + TLS boot
+    args in `tests/realotp.rs` can move onto the harness's new
+    `with_tls(OtpTlsConfig)` path, giving the test access to
+    `compile_and_load` / `wait_for_applications` / etc.
+
+Three `MockAdapter` modes remain design-blocked per
+`by-design.md`: mode 5 (`with_lifecycle_script`, needs a
+`MockDistConnection` at the blocking tier), mode 7
+(`with_handshake_cert`, TLS-tier verifier mock, not Adapter-tier),
+and mode 8 (`with_panicking_handler`, needs a Node-tier
+wrapper).
 
 The Rust-OTP-service host fleet (`genserver` / `supervisor-host` /
 `erly-app-control`, on `NodeSubstrate`) remains the post-v0.5 Rust-path work,
@@ -102,222 +91,91 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Wave A + B + C + D (2026-06).** Four waves closed in this session:
+**OtpFixture extensions wave (2026-06).** Three of the four
+queued extensions shipped + the fourth (start_cluster) landed as
+a design doc:
 
-**Wave A (harness pilot follow-ups):** `WithExit` mode refactored to
-`Option::take` semantics; `with_slow_drain` scope-doc updated with
-wall-clock note; `OtpFixture` extensions renumbered after the
-`compile_and_load` precedent landed.
+- **`with_companion_library()` (2 commits).** New
+  `OtpNodeSpec::with_companion_library()` builder; at fixture
+  start, the harness looks up the OTP-major-matching `.beam`
+  from `erly-companion-beams`, writes it to a per-fixture
+  `tempfile::TempDir` as `erly_companion.beam`, and adds the
+  dir to the boot args via `-pa <path>`. Tempdir held in a
+  Drop-ordered fixture field (last-declared, cleans up after
+  node death). Unsupported OTP majors surface via
+  `fixture_unavailable`. Realotp test calls `code:which/1` and
+  asserts a non-`non_existing` charlist reply. Subagent caught
+  a brief error (the reply shape is a charlist, not
+  `{file, _}`) and corrected it empirically.
+- **`with_tls(OtpTlsConfig)` (3 commits).** New `otp_tls`
+  module exposes `OtpTlsConfig` (CA + server + client cert/key
+  paths, `verify_peer` toggle, `tls_versions` list) and a
+  sans-io `render_ssl_dist_conf` that produces the
+  `[{client, [...]}, {server, [...]}]` Erlang-term shape OTP's
+  `-ssl_dist_optfile` expects. The fixture wiring writes the
+  rendered conf to a per-fixture tempdir and threads
+  `-proto_dist inet_tls -ssl_dist_optfile <path>` into the
+  boot args. Realotp test references the committed
+  `erly-erldist-tls-blocking/tests/fixtures/tls/` cert pair via
+  a relative path and round-trips an
+  `rpc:call(erlang, node, [])`. Added `erly-erldist-tls-blocking`,
+  `erly-epmd-blocking`, `rustls`, `rustls-pki-types` as
+  dev-deps (harness is layer-excluded so the layer rule does
+  not fire).
+- **`with_coverage_support()` (2 commits).** New
+  `OtpNodeSpec::with_coverage_support()` builder runs a
+  short-lived `erl -noshell` probe (no EPMD, no net_kernel) at
+  fixture creation that calls `code:coverage_support/0`;
+  non-`true` returns `None` (skip-fixture shape). Replaces the
+  coarse `selected_otp_major() >= 27` heuristic
+  `erly-cover-blocking::tests/realotp.rs` currently uses.
+  Subagent verified against OTP source that
+  `code:coverage_support/0`'s spec is `boolean()`, not the
+  list-of-atoms shape my brief incorrectly stated; corrected
+  the probe accordingly.
+- **`start_cluster(n)` design doc** (1 commit). 412-line
+  markdown sketch covering API shape, EPMD topology (shared
+  EPMD on a wrapper `OtpClusterFixture`), boot sequence
+  (initiator-driven `connect_node/1` plus full-mesh cross-
+  connect), readiness contract, failure modes, hidden-vs-
+  visible posture, v1 phasing, and consumer-test prototypes
+  across the three named consumer crates. Invalidates the
+  prior "blocked by erly-net-kernel" deferral rationale.
 
-**Wave B (weak-deferral code follow-on, 6 crates):** `erly-sys`
-`DateTime` decoder; `erly-sys-blocking` `get_status_many` dispatcher;
-`erly-system-info-blocking` `nodes_with_info_iter` lazy wrapper;
-`erly-supervisor` typed `ChildSpec` builder (map-form-only); `erly-tracer-
-client` connect/read timeouts; `erly-ttb` `resolve_pid` accessor. Three
-parallel fresh-eyes reviews dispatched; three real findings fixed
-(supervisor `Shutdown` u32-as-i32 overflow -> BigInt path, system-info-
-blocking DoD count "ten"->"eleven", `erly-sys` negative-year rejection
-documented).
-
-**Wave C (MockAdapter mode 6 + mode 7 deferral):**
-- **Mode 6 shipped** as `MultiMockAdapter::new(peers: Vec<PeerInfo>)`
-  in `erly_otp_harness::multi_mock`. Companion factory (not a `Mode`
-  variant) holding `Vec<MockAdapter>` plus a
-  `Vec<(PeerInfo, Rc<RefCell<Vec<DistMessage>>>>)>` index.
-  `sent_for(&peer)` returns the per-peer Rc clone. 5 tests.
-- **Mode 7 deferred** with by-design.md layering rationale: the
-  `ServerCertVerifier` / `ClientCertVerifier` hooks live inside the TLS
-  handshake, before the dist channel exists; `MockAdapter` operates
-  post-handshake at the sans-io `Adapter` tier. Same shape as the
-  recorded reasons for modes 5 and 8.
-
-**Wave D (Wave-2 in-progress tokio DoD walks).** Three crates flipped
-to `Status: ready (v0.1)` via parallel ADR-0005 readiness walks on a
-shared worktree. Drift summary:
-
-- **`erly-erldist-tokio`** -- dead `HealthCheckMismatch` error variant
-  removed; `WaitPendingResolver` re-export added (blocking-sibling
-  parity); scope doc Public-surface block corrected (`NodeDownReason`
-  re-export, `AliveResolution` variants `{Decline, Replace}` not
-  `{Accept, Decline}`, `connect_at` signature, `ConnectOptions`
-  `alive_resolution` field).
-- **`erly-erldist-tls-tokio`** -- scope-doc-only walk; Public surface
-  substantially expanded (`connect_at`, `TlsDistListenerNoEpmd`,
-  `bind_without_epmd`, `TlsDistConnectionStats`, `TlsServerMode`,
-  `alive_resolution` / `dynamic_name_assigner` fields, lifecycle/stats
-  re-exports); `DynamicPeerNameNotAllowed` added to the error table;
-  Trust model expanded with TLS-specific posture. New Deferred entry:
-  OTP-live TLS integration test (engineering blocker -- `erly-otp-
-  harness` TLS fixture support not wired).
-- **`erly-rpc-tokio`** -- `shutdown` return type corrected to `()`;
-  `with_config` constructor, `DEFAULT_RPC_TIMEOUT`,
-  `rpc_timeout` / `set_rpc_timeout`, `ShutdownResult` added to scope
-  doc; new `driver_panic_produces_driver_gone` test for the
-  Driver-panic isolation DoD bullet. New Deferred entries:
-  multi-pending stress (harness-blocked), backpressure test (harness-
-  blocked), `step()` polling cadence question (no consumer yet).
-
-Roadmap at-a-glance table synced to the three new ready rows.
-
-**Pitfall observed (recorded to memory).** The shared-worktree parallel
-dispatch hit the `git commit` index-sweep race: one agent's commit
-message named its own crate but the committed contents were the
-sibling agent's staged files. PM caught it via the post-merge diff
-review and re-attributed with `git rebase reword`. Discipline
-reaffirmed: `git diff --cached --name-only` before commit is necessary
-but not sufficient under parallel dispatch -- PM-side post-merge
-attribution check belongs in the closure step.
-
-**Prior chunk -- `erly-otp-harness` MockAdapter pilot (2026-06).**
-Four modes shipped (`with_exit`, `with_inbound_call`, `with_fanout`,
-`with_slow_drain`). Detail in git log.
-
-**Prior chunk -- weak-deferral tool-builder-test sweep (2026-06).**
-14 scope-doc *Deferred* entries triaged across four parallel
-subagent batches plus a fresh-eyes-review-fix commit. Each entry
-resolved to one of: (a) in-domain deferred-with-engineering-reason
-and concrete trigger naming the follow-on code work, or (b)
-out-of-domain with principled reason citing OTP source.
-
-Sites resolved per family:
-
-- **`erly-sys` / `erly-sys-blocking` / `erly-system-info-blocking`** --
-  `pdict` / `debug` / `misc` typed sub-shapes reclassified out-of-
-  domain (no OTP-stable schema; `dbg_opt()` is `-opaque` per
-  `sys.erl:178`; `misc` is callback-defined). `DateTime`,
-  `get_status_many`, streaming `nodes_with_info` kept in-domain
-  with concrete engineering work + Triggers.
-
-- **`erly-supervisor` / `erly-supervisor-blocking`** -- typed
-  ChildSpec builder kept in-domain (map-form-vs-dual-form scope
-  decision named as concrete blocker, `check_childspec/2` at
-  `supervisor.erl:2136-2154` cited). `which_children` streaming
-  moved out-of-domain (OTP single-reply RPC; no wire-level
-  streaming exists).
-
-- **`erly-trace-blocking` / `erly-instrument-blocking`** --
-  match-spec helpers parked under the
-  `scope-and-completeness.md` "Where 'no consumer yet' *is* a
-  valid wait" carve-out (`PatternAction::Raw` is the complete
-  escape valve; helpers are speculative ergonomics).
-  Streaming snapshots kept in-domain with time-skew correctness
-  framing.
-
-- **`erly-etf` / `erly-tracer-client` / `erly-ttb`** -- structural-
-  atom substitution moved out-of-domain (substitution belongs in
-  a higher tier where caller knows the type expectation).
-  Connect/read timeouts and pid-info enrichment kept in-domain
-  with concrete engineering work + Triggers.
-
-- **`erly-node-blocking` Open Q11 / `erly-rpc` oracle**
-  reply-match -- spawn_request responder reframed with named
-  synthesised-pid lifecycle refactor + recogniser-table design
-  pass as the blocker; oracle reply-match coverage reframed
-  with unidirectional probe harness as the blocker requiring
-  reverse-direction session plumbing.
-
-Fresh-eyes review caught one wrong OTP-source line citation
-(`supervisor.erl 1023-1047` vs actual `2136-2154`); fixed in a
-follow-up commit.
-
-**Prior chunk -- tokio sibling-tier readiness fleet pass
-(2026-06).** 8 capability-tokio sibling crates flipped to
-`Status: ready (v0.1)` across three rounds (`code-tokio`,
-`instrument-tokio`, `msacc-tokio`, `persistent-term-tokio`,
-`process-info-tokio` in round 1; `global-tokio`, `pg-tokio`,
-`supervisor-tokio` in round 2; `cover` split-status in round 3
-with BIF-codec relocation deferred); XS sweep-tail batch
-(`fprof`, `spec`, `erpc-host-blocking`, `trace-events`,
-`eprof-blocking` doc fixes). Detail in git log.
-
-**Prior chunk -- audit-followup wave #2 -- `erly-rpc`
-Cancelled-tombstone leak removal + ADR 0004 pub-type-alias
-amendment + downstream doc scrub.** Detail in git log.
-
-**Prior chunk -- audit-followup wave #1 (2026-06-03).**
-SendNetTickFailed typed-source widening (~30 sites, 14 crates,
-dropped Copy); erpc-host-tokio bounded reply channel;
-supervisor-host Temporary branch deletion; DynamicNameAssigner
-consolidation; Status::Pending sweep (all CORRECT + incidental
-drive_install_pending leak fixed); two-pass scope-doc-vs-code
-coherence sweep (9 drifts fixed). Detail in git log.
-
-**Prior chunk -- external-auditor round (2026-05-29 ..
-2026-06-03) closed.** All 34 findings files triaged across ~26
-fix commits; OTP-fidelity ordering (genserver StopWithReply
-ordering), coerce-on-malformed sweep (fprof / io-lib / erl-term
-/ disk-log / code-host-core), resilience.md typed-source
-widenings (fprof-blocking / anchor / erpc-host / dist-pool-blocking
-/ trace-blocking), real protocol bugs (net_kernel:get_state /
-erldist-tls-tokio acceptor wiring / dist-pool-tokio attempt
-counter), in-domain feature gaps (erl-ast wildcard / NativeRecord,
-supervisor-host retain-spec + ignore, msacc tuple counters), pre-1.0
-dead-code (erly-spec never, crashdump CP arm). ~25 decline stanzas
-appended to false-positives.md. Detail in git log; this audit-
-followup wave addressed every concrete follow-up the round's
-discoveries surfaced.
+**Prior chunks (detail in git log):** Wave A+B+C+D 2026-06
+(harness pilot follow-ups, weak-deferral code follow-on across
+6 crates, MockAdapter mode 6 / mode 7 deferral, Wave-2 tokio
+DoD walks for erldist-tokio / erldist-tls-tokio / rpc-tokio);
+tokio sibling-tier readiness fleet (8 capability-tokio
+flips); audit-followup waves #1 + #2 (typed-source widening,
+Cancelled-tombstone leak removal, ADR 0004 amendment);
+external-auditor round 2026-05-29..2026-06-03 (34 findings
+across ~26 fix commits).
 
 ## Recent discoveries
 
-Routed from the audit-round close (still relevant):
+Routed from the OtpFixture-extensions wave (2026-06):
 
-- **Audit-snapshot drift is real.** ~30% of the round's findings were
-  ALREADY-DONE / STALE against late-May refactors. Future external rounds
-  benefit from a clear cutoff SHA or a pre-round "rebase your reading"
-  pass; otherwise PM spends triage cycles on shapes that no longer exist.
-  Surfaced for future audit briefing.
-
-- **Cross-cutting scope-doc-vs-code drift.** Eight crates had scope docs
-  asserting shapes the code no longer matches (`erly-eprof-blocking`'s
-  Pids variant + behaviour guarantee + error shape;
-  `erly-erldist-tls-tokio`'s dropped TlsHandshake variant; mnesia's
-  dcd_log header + temp-file extensions; supervisor-host scope/code
-  divergence; etc). Per `feedback_periodic_cross_cutting_audits`, sweep
-  siblings when a pattern surfaces. Worth a one-axis ADR 0005 release-
-  readiness coherence pass via the periodic audit.
-
-- **badrpc-gate ordering check + Result-match wrappers.** Cleanup-on-
-  transport-failure patterns (start RPC -> on Err best-effort stop ->
-  on Ok keep going) wrap the RPC in a `match Result<Term, _>` whose
-  first branch is the transport-outcome match, not the term-shape
-  match. xtask `check-badrpc-discipline`'s ordering subcheck doesn't
-  follow same-file helpers and flags this as a violation; the project
-  convention is the `// erly-no-badrpc-check:` annotation with a
-  Result-vs-Term reason. `erly-cprof-blocking::client::sample` carries
-  the precedent. Future cleanup-wrapping patterns will hit the same
-  shape -- worth a by-design.md entry if the pattern recurs.
-
-Routed from the Wave-D walk:
-
-- **Subagent brief gaps: `cargo doc` + `check-roadmap-status`.**
-  Subagent buildout / DoD-walk briefs that ask for "per-crate gates"
-  reliably miss two PM-side gates: the rustdoc gate (which trips
-  `cargo doc --workspace`) and the `check-roadmap-status` xtask
-  gate (which requires the roadmap-table row to track scope-doc
-  Status when a Status flips). The Wave-B supervisor commit shipped
-  with a broken intra-doc link; the three Wave-D agents flipped
-  Status but did not sync `docs/design/02-roadmap.md`. Memory
-  entries cover the rustdoc gap
-  (`feedback_preflight_gates_rustdoc.md`); add an analogous entry
-  for the roadmap-status gate. PM-side mitigation in brief
-  templates: include "Run `cargo doc -p <crate> --no-deps`" and,
-  for Status flips, "Update the row in `docs/design/02-roadmap.md`."
-
-- **Parallel-dispatch attribution race recurrence.** Wave D hit the
-  index-sweep race again: one agent's `git commit` swept up a
-  sibling agent's staged files, producing a commit-message-vs-
-  content mismatch (the commit body named `erly-erldist-tls-tokio`
-  but the touched files were `erly-erldist-tokio/`). PM caught it
-  via post-merge `git show --stat <sha>` review. The existing
-  memory entry (`feedback_parallel_subagent_dispatch.md`) covers
-  imperfect attribution; this case was content-vs-message
-  divergence, worse than attribution drift. Strengthen the
-  discipline: PM-side post-merge `git show --stat` per commit
-  before deciding to ff-merge, OR brief subagents to commit on
-  per-agent branches and cherry-pick after.
-
-(Prior discoveries pre-audit: routed to scope docs / by-design /
-git log.)
+- **Per-agent-branch + sequential rebase-onto-main works well for
+  shared-scope-doc waves.** Four parallel subagents each on their
+  own worktree branch produced clean attribution and clean
+  rebase-resolution conflicts (mostly textual union of independent
+  additions to the same struct / impl block / scope-doc list).
+  No commit-message-vs-content mismatches like Wave D's
+  shared-worktree dispatch. The cost is the PM-side serial
+  rebase + conflict resolution step (~5 minutes per branch with
+  ~3 conflict sites each, all union-resolve). Worth the cost when
+  agents touch the same handful of files; the parallel-on-shared-
+  tree approach is right only when files genuinely don't overlap.
+- **Subagent-caught brief errors are signal, not noise.** Two of
+  the three implementation agents flagged factual errors in my
+  brief: (a) `code:which/1` returns a charlist path, not `{file,
+  Path}`; (b) `code:coverage_support/0` returns `boolean()`, not
+  the list-of-atoms shape. Both verified against OTP source by
+  the agent before adapting. This is the inverse of
+  `feedback_verify_reviewer_citations` and the same discipline
+  the project's own auditor briefs require. Worth surfacing as
+  "good catch" telemetry rather than treating as deviation.
 
 ## Eventually
 

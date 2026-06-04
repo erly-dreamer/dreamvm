@@ -173,25 +173,53 @@ this doc becomes a graveyard.
     `NodeEvent::HandlerPanicked` fires. Beyond the
     `Adapter` trait; needs a wrapper around event dispatch at
     the consumer-event level.
-  - **`OtpFixture` extensions (4 remaining):**
-    - `with_companion_library()` -- adds `erly_companion` to
-      the started node's code path; needed by `erly-anchor`,
-      `erly-cluster::ets::first_keys`,
-      `erly-cover-blocking`'s form-patch path.
-    - `with_tls(TlsConfig)` -- starts node with `inet_tls_dist`
-      enabled; needed by `erly-erldist-tls-blocking::tests/realotp.rs`.
-    - `start_cluster(n)` -- returns `Vec<OtpFixture>` with peers
-      pre-connected via `net_kernel:connect_node/1`; needed by
-      `erly-cluster-fanout`, `erly-dist-pool-blocking`,
-      `erly-node-blocking` multi-peer tests.
-    - `with_coverage_support()` -- ensures BEAMASM build is
-      started so `code:coverage_support/0` returns non-empty;
-      needed by `erly-cover-blocking`'s native-path realotp tests.
+  - **`OtpFixture` extensions:**
+    - ~~`with_companion_library()` -- adds `erly_companion` to
+      the started node's code path.~~ **Shipped 2026-06:**
+      `OtpNodeSpec::with_companion_library()` resolves the
+      OTP-major-matching blob from `erly-companion-beams`,
+      writes it to a per-fixture `tempfile::TempDir` as
+      `erly_companion.beam`, and adds the dir to the boot args
+      via `-pa <path>`. Unsupported OTP majors return
+      `fixture_unavailable`. Realotp test verifies the load
+      via `code:which/1`.
+    - ~~`with_tls(TlsConfig)` -- starts node with `inet_tls_dist`
+      enabled.~~ **Shipped 2026-06:**
+      `OtpNodeSpec::with_tls(OtpTlsConfig)`. New `otp_tls`
+      module exposes `OtpTlsConfig` (CA + server + client
+      cert/key paths, `verify_peer` toggle, `tls_versions` list)
+      and a sans-io `render_ssl_dist_conf`. Fixture writes the
+      conf to a per-fixture tempdir and threads
+      `-proto_dist inet_tls -ssl_dist_optfile <path>` into the
+      boot args. Realotp test references committed
+      `erly-erldist-tls-blocking/tests/fixtures/tls/` cert pair
+      via relative path. Eventual migration target for
+      `erly-erldist-tls-blocking::tests/realotp.rs`'s hand-rolled
+      TLS boot sequence.
+    - **`start_cluster(n)` -- design landed, implementation
+      queued.** Returns `OtpClusterFixture` wrapping shared
+      `EpmdGuard` + `Vec<OtpFixture>`; initiator-driven
+      `net_kernel:connect_node/1` from node[0] then full-mesh
+      cross-connect. Design at
+      `docs/design/otp-fixture-start-cluster.md`. v1 phasing:
+      uniform-spec 2-node first, then arbitrary N + per-node
+      spec. The original "blocked by erly-net-kernel" rationale
+      is invalidated (harness already drives arbitrary RPCs;
+      `connect_node/1` is out-of-domain for `erly-net-kernel`).
+    - ~~`with_coverage_support()` -- ensures BEAMASM build is
+      started.~~ **Shipped 2026-06:**
+      `OtpNodeSpec::with_coverage_support()` runs a short-lived
+      `erl -noshell` probe at fixture creation;
+      `code:coverage_support/0` returning `true` proceeds,
+      anything else (`false`, missing function on pre-OTP-27)
+      returns `None` -- the skip-fixture shape. Replaces the
+      coarse `selected_otp_major() >= 27` heuristic
+      `erly-cover-blocking::tests/realotp.rs` currently uses.
 
   **Trigger:** maintainer-pulled per remaining item. Modes 5, 7,
   and 8 are deferred with layering rationale in `by-design.md`.
-  OtpFixture extensions each carry their own setup complexity
-  (TLS cert config, BEAMASM build probe, multi-node coordination).
+  Remaining OtpFixture extension is `start_cluster`; its design
+  doc is ready, implementation chunk pending.
 
   Pilot follow-ups (cosmetic, batch when convenient):
   - **`with_inbound_call` companion round-trip test in
