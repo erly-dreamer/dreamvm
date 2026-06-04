@@ -84,17 +84,19 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-3 batch 7 drift-fix wave (2026-06).** 13 findings (11 DRIFT,
-2 COSMETIC) across 12 crates closed: erly-companion-beams (wrong
-dep name + undocumented test names), erly-ets-snapshot, erly-cprof,
-erly-dets, erly-disk-log, erly-gleam-cache, erly-erl-term (recurring
-probe.rs-absent-from-test-strategy pattern), erly-disk-log fixture
-count double drift (four-claimed / seven-actual, internal wrap-log
-inconsistency), erly-cover (serde_roundtrip.rs ADR 0014 invariant
-test undocumented), erly-fprof (test strategy had no filenames or
-counts; 90+ tests across 8 files now named), erly-eprof
-(unicode-module/ fixture absent from DoD table and count),
-erly-erl-rewrite (nested.erl missing from DoD and test strategy).
+**Axis-4 batch-6 drift-fix wave (2026-06).** 4 DRIFT findings
+closed across 4 crates: erly-rpc-tokio (ADR 0016 cited for an
+orchestration driver -- replaced with first-principles "ADR 0008
+does not apply" framing matching erly-rpc-blocking; DoD oracle-
+inheritance bullet removed), erly-cluster-blocking (no oracle-
+discipline statement -- ADR 0016 inheritance bullet added to Test
+strategy), erly-cluster-tokio (ADR 0016 labelled "view-crate carve-
+out" in four places -- corrected to "adapter-crate carve-out" in
+all four; ADR 0016 is the adapter-crate ADR, ADR 0010 is the
+view-crate one), erly-cluster-fanout (ADR 0016 extended with
+"composition / adapter" qualifier the ADR does not support --
+replaced with first-principles statement noting the batch-4 cluster
+oracle gap dependency).
 
 **Prior chunks (detail in git log):**
 2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
