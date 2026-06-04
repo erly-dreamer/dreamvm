@@ -10003,6 +10003,28 @@ fn drain_signals(
                 pid,
                 reason,
             }) => {
+                // Audit B1 (2026-06-04): gate the mailbox push on the
+                // origin monitor still being live in `monitors_out`. OTP's
+                // `erl_proc_sig_queue.c::handle_monitor_down` (lines
+                // 1746-1770) gates on `erts_monitor_tree_lookup` finding
+                // the origin; if the watcher has already called
+                // `demonitor(Ref, [flush])` (which removed `monitors_
+                // out[ref_id]`), an in-flight `Signal::Down` carrying the
+                // same ref MUST be discarded. Without this gate
+                // `flush_down_message` only scrubs the mailbox (not the
+                // signal queue), so a Signal::Down already enqueued
+                // by an inbound DOP_MONITOR_P_EXIT survives flush and
+                // delivers a stale DOWN to the watcher.
+                let still_subscribed = ctx
+                    .table
+                    .get(caller_erl_pid)
+                    .map(|proc| proc.monitors_out.contains_key(&ref_id))
+                    .unwrap_or(false);
+                if !still_subscribed {
+                    // Discard: matches OTP's behaviour after a
+                    // demonitor pre-cleared the origin.
+                    continue;
+                }
                 let msg = dreamvm_process::signal_queue::down_message(
                     &ref_id,
                     &pid,
@@ -10011,6 +10033,10 @@ fn drain_signals(
                 );
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     proc.mailbox.push(msg);
+                    // Down is a one-shot; clear monitors_out so a later
+                    // demonitor on the same ref correctly returns "already
+                    // cancelled" rather than walking a stale entry.
+                    proc.monitors_out.remove(&ref_id);
                 }
             }
             Some(Signal::Monitor { ref_id, by }) => {
@@ -15265,7 +15291,15 @@ mod tests {
         let reason = Term::from(42i64);
 
         // Mailbox is EMPTY. Only a Down signal is pending.
+        //
+        // Audit B1 (2026-06-04): the interp `Signal::Down` arm now gates on
+        // `monitors_out[ref]` being present (OTP `handle_monitor_down`
+        // semantics). Set up the origin record here so the synthetic
+        // Down signal survives the gate; in production this record is
+        // populated by `monitor/2` at the BIF surface.
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            proc.monitors_out
+                .insert(mon_ref.clone(), sender_pid.inner().clone());
             proc.push_signal(Signal::Down {
                 ref_id: mon_ref.clone(),
                 pid: sender_pid.clone(),
