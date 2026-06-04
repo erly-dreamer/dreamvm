@@ -298,13 +298,14 @@ this doc becomes a graveyard.
 
 ## Wave buildout (concurrency waves, remaining)
 
-- **Wave 4 remaining (2 crates):** `erly-eprof-tokio` (gleader-discipline
-  async wrapper; an earlier attempt left borrow-checker errors on the
-  `tokio::sync::Mutex` guard's double-`&mut` -- re-attempt with `adapter` and
-  `rpc` in separate `Mutex` cells, or take-then-put, not one wrapping
-  `Mutex<(adapter, rpc)>`); `erly-cover-tokio` (capstone lifecycle wrapper;
-  native-path async session can ship now, form-patch + `ClusterCoverSession`
-  wait on `erly-anchor-tokio` and async `erly-cluster-fanout`).
+- **Wave 4 remaining (1 crate):** ~~`erly-eprof-tokio`~~ shipped
+  2026-06 at `ready (v0.1)` -- borrow-checker hazard avoided by
+  not using tokio::sync::Mutex at all (bootstrap_gleader consumes
+  &mut A + &mut Rpc on the connect-function's stack before
+  `AsyncClient::spawn` takes ownership). `erly-cover-tokio`
+  remains (capstone lifecycle wrapper; native-path async session
+  can ship now, form-patch + `ClusterCoverSession` wait on
+  `erly-anchor-tokio` and async `erly-cluster-fanout`).
 - **`erly-dist-pool-tokio-local`** (Pattern G: per-core `LocalSet` /
   `LocalAsyncAdapter`). Deferred-with-trigger: a thread-per-core consumer
   surfaces a concrete shape.

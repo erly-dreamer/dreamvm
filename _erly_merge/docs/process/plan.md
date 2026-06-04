@@ -47,16 +47,23 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Axis-1 sweep continuation (~62 crates remain unaudited).**
-  Nine batches of 12 done; ~62 still unaudited.
-- **Batch 8 + 9 follow-on drifts (~12 doc entries).** Batch-8
-  blockers were anticipated-stub instances (closed by the
-  readiness wave). Remaining: batch 9 erly-cluster-mutate
-  blockers (SupervisorRef pub-use vs local-define;
-  RestartChildResult naming -- both doc-vs-code claims), plus
-  batch-8 + batch-9 drifts (net-kernel-blocking "three methods"
-  claim, erl-ast/spec exports, cluster-mutate ReplyParser /
-  ExitOpts surface, file-host-core fs_ops module gap).
+- **erly-cluster-tokio readiness walk + Status flip to ready
+  (v0.1).** The gate now catches the crate as anticipated-with-
+  shipped-src; Status flipped to `in-progress` as a safe
+  minimum unblock. Full ADR-0005 DoD walk + Performance-budget
+  authorship + flip-to-ready remains. Mirrors the recent
+  node-tokio readiness path.
+- **erly-cover-tokio buildout** (the last Wave-4 remaining
+  crate after erly-eprof-tokio shipped). Native-path async
+  session can ship now; form-patch + `ClusterCoverSession`
+  wait on `erly-anchor-tokio` and async `erly-cluster-fanout`.
+- **Axis-1 sweep continuation (~38 crates remain unaudited).**
+  Eleven batches of 12 done; ~38 still unaudited.
+- **Batch 10 + 11 follow-on drifts (~15 entries).** Batch 10
+  found 7 drifts (boot-script Mfa-vs-ApplyMfa, cluster-blocking
+  "26 methods" count, code-server-model gaps, config TrailingTerm).
+  Batch 11 found 2 blockers (boot-script + release type drift)
+  plus 5 drifts and 1 cosmetic.
 - **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
   uniform N-node clusters (2..=5). Deferred until a consumer
   surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
@@ -80,34 +87,50 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Anticipated-stub readiness flips + gate-to-preflight wave
-(2026-06).** Four parallel readiness walks plus the gate
-promotion (10 commits across 5 worktree streams).
+**Audit batches 10+11 + batch-8+9 drifts + eprof-tokio + gate-
+parser fix wave (2026-06).** Four parallel chunks plus an
+inline gate fix (11 commits).
 
-- **Six Wave-4 tokio crates flipped to `ready (v0.1)`** via
-  ADR-0005 readiness walks: erly-cprof-tokio, erly-app-runtime-
-  tokio (with new realotp integration test exercising all 7
-  BIFs), erly-fprof-tokio (drift fixes for DEFAULT_RPC_TIMEOUT
-  + DEFAULT_TRACE_FILE), erly-system-info-tokio, erly-net-
-  kernel-tokio (with ADR 0010 -> 0016 citation fix). All four
-  walks found no engineering gaps -- the implementations were
-  shipped; only the scope docs were stragglers.
-- **erly-node-substrate flipped to `ready (v0.1)`** with a
-  trait-crate DoD shape (different from the typical capability-
-  tokio client template -- readiness criteria are: trait surface
-  complete, all NodeSubstrate impls pass the conformance battery,
-  doc-test compile-time trait-shape guard, no ADR-0008 oracle
-  needed). 7 conformance-battery pass criteria documented.
-- **`check-anticipated-stub` gate wired into default preflight.**
-  After the six flips, the gate reports "1 anticipated crates
-  checked, all stubs verified" (only erly-app-control left, a
-  genuine stub). Gate is now a hard preflight requirement; future
-  Wave-4-style anticipated-with-shipped-src/ drift is caught at
-  PR time, not via audit-batch hunting.
-
-**WAVE7MARK**2026-06 audit batches 6+7 + batch-4+5 drift fixes + node-tokio
+- **Axis-1 audit batches 10 + 11 (2 commits).** Batch 10
+  covered host families round 2 + adapters (7 findings, 0
+  blockers, 4 drifts; standout: erly-cluster-tokio anticipated-
+  but-shipped slipped past the gate due to a parser gap).
+  Batch 11 covered specs/ASTs/analysis tier (8 findings, 2
+  blockers in erly-boot-script + erly-release type-shape
+  drifts, 5 drifts, 1 cosmetic).
+- **Batch-8+9 drift fixes (7 commits, 7 crates).** All 15
+  drifts closed: erly-cluster-mutate SupervisorRef +
+  RestartChildOk + ExitOpts/SuspendOpts/ReplyParser surface,
+  net-kernel-blocking "three methods" count + test-strategy
+  description, persistent-term-tokio ADR 0036 -> 0016 fix,
+  crashdump heap-resolver/AtomHints/PortFlag/StackFrame/
+  DirtySchedulerType surface, file-host-core fs_ops claim
+  correction (no impl needed; the `_all` distinction is
+  reply-encoding only), cluster-strategy CombinedStrategy
+  formal block, dialect re-exports.
+- **`erly-eprof-tokio` shipped at `ready (v0.1)` (1 commit,
+  ~2300 insertions).** Async tokio eprof client mirroring the
+  blocking sibling's 9 verbs. Borrow-checker hazard from prior
+  attempt resolved by avoiding tokio::sync::Mutex entirely;
+  `bootstrap_gleader_on_rpc` consumes both `&mut A` + `&mut Rpc`
+  on the connect-function's stack before `AsyncClient::spawn`
+  takes ownership. 48 tests (20 unit, 28 reply-unwrapping
+  integration). Wave-4 remaining list now has just
+  erly-cover-tokio + erly-statistics-tokio left.
+- **xtask `check-anticipated-stub` parser fix (1 commit).**
+  Parser handled `Status:` and `**Status:**` but missed
+  `**Status**:` (colon outside bold markers). The batch-10
+  audit's pre-empt-B walk surfaced erly-cluster-tokio as
+  anticipated-with-shipped-src while the gate passed -- the
+  parser-format gap. Added third form to the parser; flipped
+  erly-cluster-tokio Status to `in-progress` (safe minimum
+  unblock; full DoD walk queued).
 
 **Prior chunks (detail in git log):**
+2026-06 anticipated-stub readiness flips + gate-to-preflight
+wave (6 Wave-4 tokio crates flipped to ready / node-substrate
+flipped with trait-crate DoD shape / check-anticipated-stub
+wired into default preflight);
 2026-06 audit batches 8+9 + batch-6+7 drift fixes + anticipated-
 stub xtask gate landing;
 2026-06 audit batches 6+7 + batch-4+5 drift fixes + node-tokio
