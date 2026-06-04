@@ -544,6 +544,7 @@ when the crate actually lands. Scope docs at
 | `erly-pg` + `-blocking`           | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-global` + `-blocking`       | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-net-kernel` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `erly-net-kernel-tokio`         | 5    | 4     | ready (v0.1) |
 | `erly-supervisor` + `-blocking`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
 | `erly-persistent-term` + `-blocking` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair) |
 | `erly-sys` + `-blocking`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |

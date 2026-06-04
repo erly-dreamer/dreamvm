@@ -1,6 +1,7 @@
 # erly-net-kernel-tokio
 
-Status: anticipated (Wave 4 of the concurrency buildout)
+Status: ready (v0.1)
+Release: v0.1
 Layer: 5 (depends on `erly-net-kernel`, `erly-symbols`, `erly-etf`,
 `erly-rpc`, `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`)
 Peer-OTP: 25.0+ for `get_state`; 26.0+ for `allowed` (inherits from `erly-net-kernel`)
@@ -60,3 +61,65 @@ Reference: `lib/kernel/src/net_kernel.erl`.
   `net_kernel:allow/1`, `net_kernel:set_net_ticktime/1`) -- out of domain per
   the `erly-net-kernel` codec scope; this crate is read-only, mirroring the
   blocking sibling.
+
+## Definition of done for v0.1
+
+- All four async methods (`nodename`, `get_state`, `get_net_ticktime`,
+  `allowed`) round-trip end-to-end via `MockAsyncAdapter`.
+- Reply-unwrapping tests cover the happy and malformed paths for each BIF
+  (in `tests/reply_unwrapping.rs`).
+- Live-only error variants are exercised: adapter send error surfaces as
+  `NodeDown` (async tier drains wakers before returning), `BadRpc` envelope
+  is caught and mapped, `DriverGone` variant exists and displays correctly.
+- `From<DriveError<A::Error>>` maps each `DriveError` variant onto the
+  corresponding `NetKernelClientError` variant.
+- `From<NetKernelError>` flattens each codec variant into the matching
+  live variant so `?` propagation works naturally.
+- Real-OTP coverage is via the blocking sibling's `tests/realotp.rs` per
+  ADR 0016 (view-crate oracle inheritance): this crate is a thin async
+  driver layer over the same codec and the same wire format; codec
+  correctness is covered by the codec tests + the blocking sibling's
+  integration test.
+- All five workspace gates green.
+- Scope-doc Status = `ready (v0.1)`, row added to
+  `docs/design/02-roadmap.md`.
+
+## Trust model
+
+Inherits from `erly-erldist-tokio`'s peer model: the peer has presented
+a valid cookie at handshake time. Same posture as the rest of the
+phase-9.5 live family.
+
+## Performance budget
+
+Per-call overhead dominated by the underlying async RPC round trip
+(sub-millisecond on loopback, tens of milliseconds on a typical LAN).
+Crate-local work -- envelope construction (sans-io sibling) + decode
+(sans-io sibling) + tokio oneshot + drive loop (this crate) -- is
+microseconds. Benchmarks not earned (deferred-with-trigger per ADR 0015).
+
+## Test strategy
+
+- **`MockAsyncAdapter` unit tests** (`tests/reply_unwrapping.rs`): drive
+  each async method through `erly_otp_harness::mock_async::MockAsyncAdapter`
+  with canned replies. Pure decoder edge cases live in
+  `erly-net-kernel::tests::decoding`; this crate covers the
+  async-drive-loop surface:
+  - Happy-path "reply through async drive loop" sanity tests per BIF.
+  - Malformed reply paths (non-atom nodename, non-map get_state, bad
+    get_net_ticktime tuple, bad allowed reply).
+  - Live-only failure variants: adapter send error (`build_failing_live`
+    surfaces as `NodeDown` via waker drain), `BadRpc` envelope mapping,
+    display assertions.
+- **Real-OTP coverage** inherited from `erly-net-kernel-blocking`'s
+  `tests/realotp.rs` per ADR 0016. The codec and wire format are shared;
+  the async transport is validated by the `erly-erldist-tokio` family's
+  own tests.
+
+## Runtime stance
+
+`NetKernelClient<A>` is `Send` when `A: Send + 'static` (the generic
+bound on `connect`). All BIF methods take `&self` (not `&mut self`) --
+the async driver task owns the mutable adapter state internally, so
+callers may hold a shared reference and drive multiple concurrent
+queries. Matches the async-client family pattern.
