@@ -148,27 +148,15 @@ this doc becomes a graveyard.
   harness-pending rounds (which both feed into more reliable DoD-walk
   findings on these wire-protocol crates).
 
-- **Weak-deferral tool-builder-test sweep.** The 2026-06 sweep found
-  ~12 scope-doc *Deferred* entries with soft reasoning ("no consumer
-  yet", "earns its place when", "shape uncertain") that violates the
-  scope-and-completeness discipline. Each needs a tool-builder-test
-  run; outcomes are either (a) in-domain -> ship pre-1.0, (b)
-  out-of-domain -> reclassify with principled reason, or (c) a real
-  engineering blocker -> name it. Sites: `erly-node-blocking` Open Q11
-  (spawn_request RPC responder), `erly-rpc` oracle reply-match
-  coverage, `erly-supervisor` typed ChildSpec builder,
-  `erly-supervisor-blocking` `which_children` streaming, `erly-sys`
-  four typed-sub-shape entries (`pdict`/`debug`/`misc`/`DateTime`),
-  `erly-sys-blocking` batched `get_status`, `erly-system-info-blocking`
-  streaming `nodes_with_info`, `erly-tracer-client` connect/read
-  timeouts (likely in-domain -- networked tool builders expect them),
-  `erly-ttb` pid-info enrichment (likely in-domain -- forensic-tool
-  case incomplete without it), `erly-trace-blocking` match-spec
-  helpers, `erly-instrument-blocking` streaming snapshots,
-  `erly-etf` structural-atom substitution in identity-type
-  positions. Pre-1.0 discipline cleanup; per-site the work is XS-S.
-  **Trigger:** maintainer-pulled chunk; mostly per-scope-doc edits
-  with a small number of "yes, ship it" promotions to in-scope.
+- **Weak-deferral tool-builder-test sweep -- closed (doc-only).**
+  14 scope-doc *Deferred* entries triaged across four parallel
+  subagent batches plus a fresh-eyes-review-fix commit. Outcomes:
+  (a) in-domain deferred-with-engineering-reason + concrete Trigger,
+  or (b) out-of-domain with principled OTP-citation reason. Detail
+  in plan.md *Last completed*. Remaining: the "in-domain" sites
+  whose actual code work was named as the Trigger -- those become
+  per-crate code chunks (see plan.md *Up next* "Weak-deferral
+  sweep follow-on").
 
 - **`erly-otp-harness` pending-implementation backlog.** The harness
   scope doc carries a "Pending implementation (foundation buildout)"

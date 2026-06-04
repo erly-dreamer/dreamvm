@@ -42,30 +42,36 @@ See `loop.md` for how to update this file.
 
 **No active *Now* item.** The recent session shipped the tokio
 sibling-tier readiness fleet pass (8 capability-tokio sibling
-crates flipped from `anticipated (Wave 4)` to `ready (v0.1)`,
-matching the host-tier pass shape), the `erly-cover` parser
-scope flipped to `ready (v0.1)` with the BIF-codec relocation
-deferred with a concrete engineering reason, and the 2026-06
-sweep-tail XS scope-doc fixes. Pull the next item into *Now*
-from `backlog.md` when work begins on it.
+crates flipped from `anticipated (Wave 4)` to `ready (v0.1)`),
+the `erly-cover` parser scope flipped to `ready (v0.1)` with the
+BIF-codec relocation deferred with a concrete engineering reason,
+the 2026-06 sweep-tail XS scope-doc fixes, and the weak-deferral
+tool-builder-test sweep across 14 sites (3 in-flight commits +
+1 review-fix). Pull the next item into *Now* from `backlog.md`
+when work begins on it.
 
 ## Up next
 
 Items in `backlog.md`, in priority order:
 
-- **Weak-deferral tool-builder-test sweep.** Pre-1.0 discipline pass
-  across ~12 *Deferred* entries whose reasoning ("no consumer yet",
-  "earns its place when") violates `scope-and-completeness.md`. Per
-  site: run the tool-builder test, then promote / reclassify /
-  document the engineering blocker. Some sites resolve to doc-only
-  edits (`erly-sys` typed sub-shapes); others (`erly-tracer-client`
-  connect/read timeouts, `erly-ttb` pid-info enrichment) likely
-  resolve to "in-domain, ship pre-1.0," meaning real code work.
-  Detail in `backlog.md` Cross-cutting work.
 - **`erly-otp-harness` pending-implementation backlog.** Five
   MockAdapter modes + four OtpFixture extensions + MultiMockAdapter,
-  each blocking specific consumer-tier tests. Detail in `backlog.md`
-  Cross-cutting work.
+  each blocking specific consumer-tier tests. Substantial code
+  work (real Rust + tests), unlike the doc sweeps that closed this
+  session. Per-mode bounded, parallelisable across the 5+4+1 = 10
+  units. Detail in `backlog.md` Cross-cutting work.
+- **Weak-deferral sweep follow-on -- "in-domain" code chunks.**
+  The 2026-06 weak-deferral sweep reclassified several entries
+  as in-domain-deferred-with-engineering-reason but did NOT do
+  the code work. Specific named follow-ons: `erly-sys`
+  `DateTime` decoder; `erly-sys-blocking` `get_status_many`
+  dispatcher; `erly-system-info-blocking` streaming
+  `nodes_with_info`; `erly-supervisor` typed `ChildSpec` builder;
+  `erly-tracer-client` connect/read timeouts;
+  `erly-ttb` pid-info enrichment;
+  `erly-instrument-blocking` streaming snapshots;
+  `erly-trace-blocking` match-spec helpers. Each is XS-S code
+  work bounded by its scope-doc Trigger line.
 - **Wave 2 in-progress DoD walks** (`erly-erldist-tokio`,
   `erly-erldist-tls-tokio`, `erly-rpc-tokio`). The three Wave-2
   crates are at `Status: in progress`; each carries a substantial
@@ -85,61 +91,63 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Tokio sibling-tier readiness fleet pass (2026-06).** Nine
-scope-doc readiness commits across three rounds plus an XS
-sweep-tail batch, all merged to main:
+**Weak-deferral tool-builder-test sweep (2026-06).** 14 scope-doc
+*Deferred* entries triaged across four parallel subagent batches
+plus a fresh-eyes-review-fix commit. Each entry resolved to one
+of: (a) in-domain deferred-with-engineering-reason and concrete
+trigger naming the follow-on code work, or (b) out-of-domain
+with principled reason citing OTP source.
 
-- **Round 1 (capability-tokio short-doc fill-ins).** Five tokio
-  sibling crates flipped from `anticipated (Wave 4)` to
-  `Status: ready (v0.1)`: `erly-code-tokio`,
-  `erly-instrument-tokio`, `erly-msacc-tokio`,
-  `erly-persistent-term-tokio`, `erly-process-info-tokio`. Each
-  scope doc rewritten from a 22-61-line stub to full
-  ADR-0005 template conformance, mirroring its `-blocking` sibling
-  with tokio-specific deltas (async signatures, runtime stance,
-  `NodeDown`/`DriverGone` async-only variants, ADR-0016 oracle
-  carve-out posture). Five sonnet subagents dispatched in
-  parallel; PM-applied review fixes consolidated header format
-  to `Status: ready` + `Release: v0.1` on separate lines and
-  replaced one "no consumer yet" deferral framing.
+Sites resolved per family:
 
-- **Round 2 (capability-tokio mid-doc readiness flips).** Three
-  more tokio sibling crates: `erly-global-tokio`, `erly-pg-tokio`,
-  `erly-supervisor-tokio`. Same pattern; review fixes filled in
-  prose for five supervisor-tokio error variants the code block
-  listed but didn't annotate, and aligned all three crates'
-  realotp deferral framing to the canonical ADR-0016 carve-out
-  reasoning.
+- **`erly-sys` / `erly-sys-blocking` / `erly-system-info-blocking`** --
+  `pdict` / `debug` / `misc` typed sub-shapes reclassified out-of-
+  domain (no OTP-stable schema; `dbg_opt()` is `-opaque` per
+  `sys.erl:178`; `misc` is callback-defined). `DateTime`,
+  `get_status_many`, streaming `nodes_with_info` kept in-domain
+  with concrete engineering work + Triggers.
 
-- **Round 3 (cover split-status).** `erly-cover` restructured
-  from `anticipated (widened scope)` to `Status: ready` (v0.1).
-  The `.coverdata` parser was already complete with a differential
-  oracle against `cover:import/1`; the BIF-codec widening (encoders
-  / parsers / typed reply shapes for `code:set_coverage_mode/1` /
-  `code:get_coverage/2` / `code:reset_coverage/1` /
-  `code:coverage_support/0`) moved into a Deferred entry naming
-  the concrete engineering blocker: the helpers ship in
-  `erly-cover-blocking::native` and relocating them to the
-  sans-io tier requires moving sources, updating imports, and
-  authoring a sibling BIF differential oracle. Trigger: ahead of
-  `erly-cover-tokio`, which cannot depend on `erly-cover-blocking`
-  per layer rule.
+- **`erly-supervisor` / `erly-supervisor-blocking`** -- typed
+  ChildSpec builder kept in-domain (map-form-vs-dual-form scope
+  decision named as concrete blocker, `check_childspec/2` at
+  `supervisor.erl:2136-2154` cited). `which_children` streaming
+  moved out-of-domain (OTP single-reply RPC; no wire-level
+  streaming exists).
 
-- **XS sweep-tail batch.** Five doc-only fixes from the 2026-06
-  sweep: `erly-fprof` Aggregation-oracle Deferred entry removed
-  (oracle shipped); `erly-spec` Nominal-types mislabel deleted;
-  `erly-erpc-host-blocking` deferral framing consolidated;
-  `erly-trace-events` DoD gained streaming-resync-iterator
-  test bullet; `erly-eprof-blocking` Open Q5 rewritten as
-  RESOLVED with mechanism corrected (group-leader inheritance,
-  not -noshell) and `Rpc::set_default_gleader` mitigation cited.
+- **`erly-trace-blocking` / `erly-instrument-blocking`** --
+  match-spec helpers parked under the
+  `scope-and-completeness.md` "Where 'no consumer yet' *is* a
+  valid wait" carve-out (`PatternAction::Raw` is the complete
+  escape valve; helpers are speculative ergonomics).
+  Streaming snapshots kept in-domain with time-skew correctness
+  framing.
 
-Not flipped (correctly): `erly-app-control` stays `anticipated`
-(0 `src/`, DREAM as named future consumer); `erly-fprof` was
-already at `Status: ready`; the three Wave-2 in-progress crates
-(`erly-erldist-tokio`, `erly-erldist-tls-tokio`,
-`erly-rpc-tokio`) are bigger walks queued behind the
-weak-deferral sweep.
+- **`erly-etf` / `erly-tracer-client` / `erly-ttb`** -- structural-
+  atom substitution moved out-of-domain (substitution belongs in
+  a higher tier where caller knows the type expectation).
+  Connect/read timeouts and pid-info enrichment kept in-domain
+  with concrete engineering work + Triggers.
+
+- **`erly-node-blocking` Open Q11 / `erly-rpc` oracle**
+  reply-match -- spawn_request responder reframed with named
+  synthesised-pid lifecycle refactor + recogniser-table design
+  pass as the blocker; oracle reply-match coverage reframed
+  with unidirectional probe harness as the blocker requiring
+  reverse-direction session plumbing.
+
+Fresh-eyes review caught one wrong OTP-source line citation
+(`supervisor.erl 1023-1047` vs actual `2136-2154`); fixed in a
+follow-up commit.
+
+**Prior chunk -- tokio sibling-tier readiness fleet pass
+(2026-06).** 8 capability-tokio sibling crates flipped to
+`Status: ready (v0.1)` across three rounds (`code-tokio`,
+`instrument-tokio`, `msacc-tokio`, `persistent-term-tokio`,
+`process-info-tokio` in round 1; `global-tokio`, `pg-tokio`,
+`supervisor-tokio` in round 2; `cover` split-status in round 3
+with BIF-codec relocation deferred); XS sweep-tail batch
+(`fprof`, `spec`, `erpc-host-blocking`, `trace-events`,
+`eprof-blocking` doc fixes). Detail in git log.
 
 **Prior chunk -- audit-followup wave #2 -- `erly-rpc`
 Cancelled-tombstone leak removal + ADR 0004 pub-type-alias
