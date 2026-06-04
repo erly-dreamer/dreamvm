@@ -16,7 +16,7 @@
 //! sans-io; no `Adapter`, no `SysClient`. Lifecycle, reply-envelope unwrapping,
 //! and real-OTP integration tests live in `erly-sys-blocking`.
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_symbols::{Atom, Pid};
 use erly_sys::{
@@ -744,6 +744,66 @@ fn decode_datetime_minute_60_is_err() {
 fn decode_datetime_second_60_is_err() {
     let term = datetime_term(2024, 1, 1, 0, 0, 60);
     assert!(decode_datetime(&term).is_err());
+}
+
+#[test]
+fn decode_datetime_bigint_year_in_range_round_trips() {
+    // Year 2024 encoded as Term::BigInt (little-endian base-256).
+    // 2024 = 0x07E8; LE bytes = [0xE8, 0x07].
+    let bigint_year = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0xE8, 0x07],
+    });
+    let date = Term::Tuple(vec![
+        bigint_year,
+        Term::SmallInteger(3_u8),
+        Term::SmallInteger(15_u8),
+    ]);
+    let time = Term::Tuple(vec![
+        Term::SmallInteger(14_u8),
+        Term::SmallInteger(30_u8),
+        Term::SmallInteger(59_u8),
+    ]);
+    let term = Term::Tuple(vec![date, time]);
+    let dt = decode_datetime(&term).expect("bigint year in range");
+    assert_eq!(
+        dt,
+        DateTime {
+            year: 2024,
+            month: 3,
+            day: 15,
+            hour: 14,
+            minute: 30,
+            second: 59,
+        }
+    );
+}
+
+#[test]
+fn decode_datetime_bigint_year_overflow_u16_is_err() {
+    // Year 65536 (u16::MAX + 1) encoded as Term::BigInt.
+    // 65536 = 0x010000; LE bytes = [0x00, 0x00, 0x01].
+    let bigint_year = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x01],
+    });
+    let date = Term::Tuple(vec![
+        bigint_year,
+        Term::SmallInteger(1_u8),
+        Term::SmallInteger(1_u8),
+    ]);
+    let time = Term::Tuple(vec![
+        Term::SmallInteger(0_u8),
+        Term::SmallInteger(0_u8),
+        Term::SmallInteger(0_u8),
+    ]);
+    let term = Term::Tuple(vec![date, time]);
+    // Should surface a TermDescription pointing at date[0] per the
+    // diagnostics fix that targets range failures at the failing field.
+    assert!(
+        decode_datetime(&term).is_err(),
+        "year 65536 should be rejected as out of u16 range"
+    );
 }
 
 // ---------------------------------------------------------------------------
