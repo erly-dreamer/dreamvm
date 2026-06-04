@@ -75,15 +75,17 @@ impl<'a, A: erly_erldist::Adapter> FleetSession<'a, A> {
 
     // -- Per-node fan-out primitive --
 
-    pub fn fan_out<F, R>(&mut self, op: F) -> FleetResult<R>
+    pub fn fan_out<F, R>(&mut self, op: F, timeout: Duration) -> FleetResult<R>
     where
-        F: FnMut(&mut erly_cluster::Session<'_, A>)
-            -> Result<R, erly_cluster::SessionError<A::Error>>;
+        F: Fn(&mut erly_cluster::Session<'_, A>)
+            -> Result<R, erly_cluster::SessionError<A::Error>>
+            + Send + Sync + Clone + 'static;
 
     // -- Typed cluster-wide queries built on fan_out --
 
     pub fn process_count(&mut self, timeout: Duration) -> FleetResult<u64>;
     pub fn nodes_view(&mut self, timeout: Duration) -> FleetResult<Vec<NodeName>>;
+    pub fn nodes_connected_view(&mut self, timeout: Duration) -> FleetResult<Vec<NodeName>>;
     pub fn registered_locally(&mut self, timeout: Duration)
         -> FleetResult<Vec<erly_cluster::RegisteredEntry>>;
     pub fn whereis_locally(&mut self, name: Atom, timeout: Duration)
@@ -164,12 +166,11 @@ impl PartitionView {
    the crate; every verb is built on `fan_out` so the same
    guarantee holds across the public surface.
 2. **Sequential execution at v0.1.** `fan_out` iterates peers
-   in `NodeName` order, one call at a time. Each call's timeout
-   is set by the closure's cluster-verb call; `fan_out` itself
-   does not enforce a wall-clock deadline. Total wall time is at
-   most `timeout * healthy_peer_count` when every closure call
-   uses the same budget. Parallel execution is benchmark-earned
-   future work (see Open question 1).
+   in `NodeName` order, one call at a time. The `timeout`
+   argument is passed as the per-peer deadline; `fan_out`
+   enforces it around each closure call. Total wall time is at
+   most `timeout * healthy_peer_count`. Parallel execution is
+   benchmark-earned future work (see Open question 1).
 3. **Skipped vs failed.** Peers not in `PeerState::Up` at the
    moment fan-out starts are reported as `skipped`. Peers
    that fail mid-call (timeout, adapter error, decode failure,
@@ -216,10 +217,18 @@ The primitive every other verb uses. Walks the pool's
 currently-`Up` peers in order; for each one, constructs (or
 reuses) the per-peer `Rpc`, builds a transient
 `erly_cluster::Session` around the pool's adapter for that
-peer, and invokes the closure with that session. The closure
-gets the full `erly-cluster` typed-verb surface; the crate
-adds the multi-peer dispatch, the per-target outcome bucket,
-and the timeout enforcement around each call.
+peer, and invokes the closure with that session. The explicit
+`timeout: Duration` argument is the per-peer deadline enforced
+around each closure call. The closure gets the full
+`erly-cluster` typed-verb surface; the crate adds the
+multi-peer dispatch, the per-target outcome bucket, and the
+timeout enforcement around each call.
+
+The closure bound (`Fn + Send + Sync + Clone + 'static`) allows
+`fan_out` to clone the closure for each peer's call without
+requiring `FnMut` semantics. Closures that capture shared
+read-only state (`Arc`-wrapped configs, name atoms, etc.) satisfy
+this bound naturally.
 
 A peer that returns `Err(SessionError::Adapter(_))` records in
 `failures` with `FleetError::Adapter` (boxed, source chain
@@ -250,6 +259,14 @@ thin wrapper around `fan_out` plus the corresponding
 `erly_cluster` directly -- this crate does not redefine
 `ApplicationEntry`, `SystemInfoValue`, `MemorySnapshot`,
 `RegisteredEntry`, or `EtsTableId`.
+
+`nodes_connected_view` calls `erlang:nodes(connected)` on each
+peer via `erly_cluster::Session::nodes_connected`. Unlike
+`nodes_view` (which calls `erlang:nodes()` / visible-only),
+`nodes_connected_view` includes hidden nodes. It is the
+underlying verb for `cluster_topology` and `partition_view`,
+which need to see all connected peers including hidden-node
+participants like observer instances and deployment tools.
 
 ### Aggregation helpers
 
@@ -312,17 +329,15 @@ named entries on the public surface:
   `PeerUp` / `PeerDown` flow; `partition_view` is the
   point-in-time consensus computation layered on top.
 
-  **Hidden-node caveat.** `erlang:nodes()` returns only
-  *visible* nodes by default; nodes started with `-hidden`
-  (typically observer instances, deployment tools, and other
-  out-of-band consumers) do not appear in the view used here.
-  This is a deliberate v0.1 cut -- production split-brain
-  diagnostics typically want the visible-node view, and
-  callers who specifically need hidden-node membership can
-  reach for `erlang:nodes(hidden)` or `erlang:nodes(known)`
-  via `erly-rpc` directly. A `partition_view_with_hidden`
-  helper is a focused future addition if a consumer surfaces
-  the need.
+  **Hidden-node inclusion.** `partition_view` delegates to
+  `nodes_connected_view`, which calls `erlang:nodes(connected)`
+  on each peer. This includes hidden nodes (observer instances,
+  deployment tools, and other out-of-band consumers) in the
+  per-peer membership view. This is the correct posture for
+  partition diagnostics: a split that isolates a hidden
+  monitoring node is a real split worth surfacing. Callers
+  who need the strictly-visible view can call
+  `nodes_view` and compute `PartitionView::compute` directly.
 
   **Comparison to libcluster / Nervous.** Cluster-membership
   systems tend to use one of three approaches: ETS-table-
