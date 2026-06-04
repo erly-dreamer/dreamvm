@@ -35,3 +35,12 @@ erly-rpc-blocking = { path = "../erly-rpc-blocking" }
 erly-companion-beams = { path = "../erly-companion-beams" }
 tempfile = { workspace = true }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"], optional = true }
+
+[dev-dependencies]
+# Required by the with_tls realotp integration test (tests/with_tls.rs).
+# Dev-deps only: the layer rule applies to non-dev deps; erly-otp-harness
+# is excluded from the layer map, so check-layers does not fire on these.
+erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking" }
+erly-epmd-blocking = { path = "../erly-epmd-blocking" }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-pki-types = { workspace = true }

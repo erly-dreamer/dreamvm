@@ -1872,10 +1872,13 @@ dependencies = [
  "erly-epmd-blocking",
  "erly-erldist",
  "erly-erldist-blocking",
+ "erly-erldist-tls-blocking",
  "erly-etf",
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
+ "rustls",
+ "rustls-pki-types",
  "tempfile",
  "tokio",
 ]
