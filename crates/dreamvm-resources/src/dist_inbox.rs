@@ -1,0 +1,472 @@
+//! Dist-to-scheduler event inbox (task #5).
+//!
+//! # What this is
+//!
+//! A thread-safe, non-blocking channel that the distribution coordinator
+//! pushes [`DistEvent`]s onto and the scheduler drains at slot entry.
+//! This is the substrate for decoupling `DreamNode::poll_all` from
+//! `&mut ProcessTable` so the dist coordinator can live on its own
+//! thread without holding a `Mutex<Scheduler>`.
+//!
+//! # Layer placement
+//!
+//! `dreamvm-resources` (layer 5) is the lowest layer that both the dist
+//! side (layer 8/9) and the scheduler (layer 7) already depend on.
+//! Placing `DistEvent` here lets both sides reach down without creating
+//! an inverted edge. The same placement logic applies as
+//! [`crate::socket_delivery`] and [`crate::async_bif`].
+//!
+//! # Type choices
+//!
+//! - [`DistEvent::Exit`] / [`DistEvent::MonitorPExit`] carry a raw
+//!   [`Term`] for the exit reason rather than `dreamvm-process`'s
+//!   `ExitReason`. That type lives at layer 6; pulling it here would
+//!   create a layer cycle. The scheduler drain site in chunk 3 converts
+//!   `Term` -> `ExitReason` before writing to `ProcessTable`.
+//!
+//! - Pids / refs use the in-VM wrappers [`dreamvm_term::Pid`] /
+//!   [`dreamvm_term::Ref`] -- `erly_symbols` canonical types wrapped per
+//!   ADR 0004. No layer issue: `dreamvm-term` is at layer 4.
+//!
+//! - [`DistInboxNodeDownCause`] is a small local enum that mirrors the
+//!   four variants of `dreamvm_distribution::NodeDownCause` (layer 8).
+//!   Depending on that crate directly would introduce an upward edge
+//!   from layer 5 to layer 8. The variants are stable (each maps to an
+//!   OTP `nodedown_reason` atom); they are reproduced here by value.
+//!
+//! # Multi-scheduler readiness (v0.6)
+//!
+//! [`DistInboxRouter`] presents the stable interface that chunks 2-5
+//! wire up. For v0.5 single-scheduler it routes all events to
+//! `shards[0]`. For v0.6 the `route` body swaps to pid-affinity
+//! routing across multiple shards. `NodeDown` always fans out to every
+//! shard (all schedulers must process nodedown signals).
+//!
+//! # Sans-IO
+//!
+//! This module stays within the layer-5 sans-IO constraint (ADR 0002):
+//! `std::sync::Mutex` and `Arc` only. No tokio, no `.await`.
+
+use std::sync::{Arc, Mutex};
+
+use dreamvm_term::{Pid, Ref, Term};
+
+// Type aliases for readability in signatures. These are the in-VM
+// wrappers (ADR 0004); callers outside this module use them the same way.
+type ErlPid = Pid;
+type ErlRef = Ref;
+
+/// The cause of a remote node going down, at layer-5 resolution.
+///
+/// Mirrors `dreamvm_distribution::NodeDownCause` (layer 8) without
+/// depending on it. Each variant maps to the same OTP
+/// `nodedown_reason` and local exit-reason atom:
+///
+/// - `ConnectionClosed` / `SendNetTickFailed` / `BadFrame` ->
+///   `noconnection`
+/// - `NetTickTimeout` -> `net_tick_timeout`
+///
+/// OTP citation: `lib/kernel/src/net_kernel.erl`
+/// `m:net_kernel#nodedown_reasons`; `erts/emulator/beam/dist.c`
+/// `erts_do_net_exits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistInboxNodeDownCause {
+    /// Peer closed the connection (EOF / reset / undecodable frame).
+    /// Local exit reason: `noconnection`.
+    ConnectionClosed,
+    /// No keepalive traffic within `net_ticktime`. Local exit reason:
+    /// `net_tick_timeout`.
+    NetTickTimeout,
+    /// Sending a keepalive tick failed. Local exit reason:
+    /// `noconnection`.
+    SendNetTickFailed,
+    /// erly surfaced a fatal `BadFrame`. Folds to `noconnection`.
+    BadFrame,
+}
+
+impl DistInboxNodeDownCause {
+    /// The local link/monitor exit-reason atom name for this cause.
+    ///
+    /// Matches OTP `erts_do_net_exits`: `net_tick_timeout` for a tick
+    /// timeout; `noconnection` for every connection-loss cause.
+    pub fn exit_reason_atom(self) -> &'static str {
+        match self {
+            Self::NetTickTimeout => "net_tick_timeout",
+            Self::ConnectionClosed | Self::SendNetTickFailed | Self::BadFrame => "noconnection",
+        }
+    }
+}
+
+/// An inbound event queued by the dist coordinator for the scheduler to apply.
+///
+/// ETF -> DREAM term conversion and `strip_creation` normalization happen
+/// on the dist side before push; the scheduler receives ready-to-apply values.
+///
+/// Exit reasons are carried as raw [`Term`] and converted to the
+/// process-layer's `ExitReason` at the scheduler drain site (chunk 3).
+/// This keeps `DistEvent` at layer 5, free of any layer-6 dependency.
+#[derive(Debug, Clone)]
+pub enum DistEvent {
+    /// A message sent to a local process from a remote peer.
+    Send {
+        /// The local destination pid.
+        to: ErlPid,
+        /// The message term, already converted from ETF.
+        msg: Term,
+    },
+    /// An exit signal arriving from a remote peer, either a direct
+    /// `EXIT` or a link propagation.
+    ///
+    /// `reason` is a raw `Term`; the scheduler converts it to
+    /// `ExitReason` before writing to `ProcessTable`.
+    Exit {
+        /// The local target pid.
+        to: ErlPid,
+        /// The remote sender pid.
+        from: ErlPid,
+        /// Raw exit reason term; scheduler converts to `ExitReason`.
+        reason: Term,
+        /// `true` if propagated over a link (OTP `EXIT2`); `false`
+        /// for a direct `EXIT` (not via link).
+        link_exit: bool,
+    },
+    /// A remote node established a link to a local process.
+    Link {
+        /// The local pid that is the link target.
+        to: ErlPid,
+        /// The remote pid that initiated the link.
+        from: ErlPid,
+    },
+    /// A remote node unlinked from a local process (OTP `UNLINK_ID`).
+    Unlink {
+        /// The local pid that was linked.
+        to: ErlPid,
+        /// The remote pid that is unlinking.
+        from: ErlPid,
+        /// The OTP `UNLINK_ID` correlation id.
+        id: u64,
+    },
+    /// A remote process requested a monitor on a local pid.
+    MonitorP {
+        /// The local pid being monitored.
+        to: ErlPid,
+        /// The monitor reference.
+        ref_: ErlRef,
+        /// The remote pid requesting the monitor.
+        by: ErlPid,
+    },
+    /// A remote process demonitored a local pid.
+    DemonitorP {
+        /// The local pid that was monitored.
+        to: ErlPid,
+        /// The monitor reference to remove.
+        ref_: ErlRef,
+    },
+    /// A `DOWN` signal for a monitor held by a local process.
+    ///
+    /// `reason` is a raw `Term`; the scheduler converts before applying.
+    MonitorPExit {
+        /// The local watcher pid that holds the monitor.
+        to: ErlPid,
+        /// The monitor reference.
+        ref_: ErlRef,
+        /// The remote watched pid that exited.
+        from: ErlPid,
+        /// Raw exit reason term; scheduler converts to `ExitReason`.
+        reason: Term,
+    },
+    /// A previously-down (or new) remote node became reachable.
+    NodeUp {
+        /// The node name that came up.
+        node: String,
+    },
+    /// A remote node went down.
+    ///
+    /// `link_pairs` lists local-remote pid pairs where a link existed,
+    /// so the scheduler can synthesize EXIT signals for each pair.
+    /// `local_monitors` lists `(local_pid, ref, remote_pid)` triples
+    /// for monitors whose watcher is local, so the scheduler can
+    /// synthesize DOWN signals.
+    NodeDown {
+        /// The node name that went down.
+        node: String,
+        /// The disconnect cause; maps to the OTP `nodedown_reason` atom.
+        cause: DistInboxNodeDownCause,
+        /// `(local_pid, remote_pid)` pairs with a live link.
+        link_pairs: Vec<(ErlPid, ErlPid)>,
+        /// `(local_watcher_pid, ref, remote_watched_pid)` triples.
+        local_monitors: Vec<(ErlPid, ErlRef, ErlPid)>,
+    },
+}
+
+/// Shared inner storage for the sender/receiver halves.
+type Inner = Arc<Mutex<Vec<DistEvent>>>;
+
+/// Factory for creating a matched [`DistInboxSender`] / [`DistInboxReceiver`] pair.
+///
+/// Constructing a `DistInbox` and immediately calling [`DistInbox::new`] is the
+/// only API surface; the struct itself holds no state.
+pub struct DistInbox;
+
+impl DistInbox {
+    /// Create a new sender/receiver pair backed by a shared `Arc<Mutex<Vec>>`.
+    ///
+    /// The split follows the same ownership model as
+    /// `std::sync::mpsc::channel`: producer calls
+    /// [`DistInboxSender::push`]; consumer calls
+    /// [`DistInboxReceiver::drain`] / [`DistInboxReceiver::is_empty`].
+    /// Both halves are `Clone + Send`.
+    ///
+    /// Returns `(sender, receiver)` rather than `Self`: this is a
+    /// factory that produces two distinct handle types sharing one
+    /// backing store, analogous to `std::sync::mpsc::channel`. clippy's
+    /// `new_ret_no_self` lint fires here; the channel-factory shape
+    /// intentionally does not return `DistInbox`.
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new() -> (DistInboxSender, DistInboxReceiver) {
+        let inner: Inner = Arc::new(Mutex::new(Vec::new()));
+        (
+            DistInboxSender {
+                inner: Arc::clone(&inner),
+            },
+            DistInboxReceiver { inner },
+        )
+    }
+}
+
+/// The producer half of a [`DistInbox`].
+///
+/// Held by the dist coordinator (or any dist-side task). Multiple
+/// clones may push concurrently; each push holds the lock for one
+/// `Vec::push` call.
+#[derive(Clone)]
+pub struct DistInboxSender {
+    inner: Inner,
+}
+
+impl DistInboxSender {
+    /// Enqueue one event.
+    ///
+    /// Never blocks beyond the time to acquire the lock. Lock contention
+    /// is expected to be negligible: the consumer drains the entire
+    /// buffer at once, so the lock is almost always uncontested.
+    pub fn push(&self, event: DistEvent) {
+        self.inner.lock().expect("dist inbox poisoned").push(event);
+    }
+}
+
+/// The consumer half of a [`DistInbox`].
+///
+/// Held by the scheduler. Called at slot entry, before `pool.dequeue`.
+#[derive(Clone)]
+pub struct DistInboxReceiver {
+    inner: Inner,
+}
+
+impl DistInboxReceiver {
+    /// Drain all queued events in one lock acquisition.
+    ///
+    /// Uses `std::mem::take` so the vec allocation stays in place for
+    /// the next batch. Returns an empty `Vec` if nothing is queued.
+    /// Never blocks.
+    pub fn drain(&self) -> Vec<DistEvent> {
+        std::mem::take(&mut self.inner.lock().expect("dist inbox poisoned"))
+    }
+
+    /// Returns `true` if no events are queued.
+    ///
+    /// Used by the daemon loop to gate the idle-poll sleep: if
+    /// `is_empty()` the loop can sleep; if not, it should drive the
+    /// scheduler immediately. See chunk 5.
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().expect("dist inbox poisoned").is_empty()
+    }
+}
+
+/// Routes dist events to per-scheduler [`DistInboxSender`] shards.
+///
+/// # v0.5 behaviour
+///
+/// Single-scheduler: `shards` has exactly one entry; all events go to
+/// `shards[0]`. [`DistEvent::NodeDown`] fans out to every shard (there
+/// is only one in v0.5, so this is a no-op difference).
+///
+/// # v0.6 upgrade path
+///
+/// Swap the body of `target_shard` to route by target pid (e.g.
+/// `pid.id() % shards.len()`). The public interface is stable now.
+pub struct DistInboxRouter {
+    shards: Vec<DistInboxSender>,
+}
+
+impl DistInboxRouter {
+    /// Create a router over the given sender shards.
+    ///
+    /// Panics if `shards` is empty -- there must be at least one
+    /// scheduler to route to.
+    pub fn new(shards: Vec<DistInboxSender>) -> Self {
+        assert!(
+            !shards.is_empty(),
+            "DistInboxRouter requires at least one shard"
+        );
+        Self { shards }
+    }
+
+    /// Route one event to the appropriate shard.
+    ///
+    /// For v0.5 single-scheduler, all events go to `shards[0]`.
+    /// [`DistEvent::NodeDown`] is an exception: it is cloned and pushed
+    /// to every shard so all schedulers process the nodedown fan-out.
+    pub fn route(&self, event: DistEvent) {
+        if let DistEvent::NodeDown { .. } = &event {
+            // NodeDown must be processed by every scheduler.
+            for (i, shard) in self.shards.iter().enumerate() {
+                if i + 1 < self.shards.len() {
+                    shard.push(event.clone());
+                } else {
+                    shard.push(event);
+                    return;
+                }
+            }
+        } else {
+            self.shards[0].push(event);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pid(n: u32) -> ErlPid {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
+        Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+    }
+
+    fn atom_term(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
+    }
+
+    fn send_event(to_n: u32) -> DistEvent {
+        DistEvent::Send {
+            to: pid(to_n),
+            msg: atom_term("hello"),
+        }
+    }
+
+    /// push -> drain returns the one event that was pushed.
+    #[test]
+    fn push_then_drain_returns_one_event() {
+        let (tx, rx) = DistInbox::new();
+        tx.push(send_event(1));
+        let drained = rx.drain();
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(drained[0], DistEvent::Send { .. }));
+    }
+
+    /// push N events -> drain returns all N in FIFO order.
+    #[test]
+    fn push_n_drain_returns_n_fifo() {
+        let (tx, rx) = DistInbox::new();
+        for i in 1..=5 {
+            tx.push(send_event(i));
+        }
+        let drained = rx.drain();
+        assert_eq!(drained.len(), 5);
+        for (i, event) in drained.iter().enumerate() {
+            let expected_n = (i + 1) as u32;
+            match event {
+                DistEvent::Send { to, .. } => {
+                    assert_eq!(
+                        to.inner().id(),
+                        expected_n,
+                        "FIFO order violated at index {i}"
+                    );
+                }
+                _ => panic!("unexpected event variant"),
+            }
+        }
+    }
+
+    /// drain on an empty inbox returns an empty Vec.
+    #[test]
+    fn drain_on_empty_returns_empty() {
+        let (_tx, rx) = DistInbox::new();
+        let drained = rx.drain();
+        assert!(drained.is_empty());
+    }
+
+    /// is_empty returns true after drain.
+    #[test]
+    fn is_empty_true_after_drain() {
+        let (tx, rx) = DistInbox::new();
+        tx.push(send_event(1));
+        assert!(!rx.is_empty());
+        rx.drain();
+        assert!(rx.is_empty());
+    }
+
+    /// Multi-threaded smoke: spawned thread pushes 100 events; main
+    /// thread drains and asserts all 100 arrive (ordering not guaranteed
+    /// across a thread boundary, but all items must be present).
+    #[test]
+    fn multithreaded_push_drain_smoke() {
+        let (tx, rx) = DistInbox::new();
+        let n = 100u32;
+        let handle = std::thread::spawn(move || {
+            for i in 1..=n {
+                tx.push(send_event(i));
+            }
+        });
+        handle.join().expect("thread panicked");
+        let drained = rx.drain();
+        assert_eq!(drained.len(), n as usize);
+    }
+
+    /// Router with one shard routes all non-NodeDown events to shard 0.
+    #[test]
+    fn router_single_shard_routes_to_shard0() {
+        let (tx, rx) = DistInbox::new();
+        let router = DistInboxRouter::new(vec![tx]);
+        router.route(send_event(42));
+        let drained = rx.drain();
+        assert_eq!(drained.len(), 1);
+    }
+
+    /// Router fans NodeDown out to every shard.
+    #[test]
+    fn router_node_down_fans_out_to_all_shards() {
+        let (tx1, rx1) = DistInbox::new();
+        let (tx2, rx2) = DistInbox::new();
+        let router = DistInboxRouter::new(vec![tx1, tx2]);
+        router.route(DistEvent::NodeDown {
+            node: "other@host".to_string(),
+            cause: DistInboxNodeDownCause::ConnectionClosed,
+            link_pairs: vec![],
+            local_monitors: vec![],
+        });
+        assert_eq!(rx1.drain().len(), 1, "shard 0 must receive NodeDown");
+        assert_eq!(rx2.drain().len(), 1, "shard 1 must receive NodeDown");
+    }
+
+    /// DistInboxNodeDownCause::exit_reason_atom returns the correct OTP atom.
+    #[test]
+    fn node_down_cause_exit_reason_atoms() {
+        assert_eq!(
+            DistInboxNodeDownCause::NetTickTimeout.exit_reason_atom(),
+            "net_tick_timeout"
+        );
+        assert_eq!(
+            DistInboxNodeDownCause::ConnectionClosed.exit_reason_atom(),
+            "noconnection"
+        );
+        assert_eq!(
+            DistInboxNodeDownCause::SendNetTickFailed.exit_reason_atom(),
+            "noconnection"
+        );
+        assert_eq!(
+            DistInboxNodeDownCause::BadFrame.exit_reason_atom(),
+            "noconnection"
+        );
+    }
+}

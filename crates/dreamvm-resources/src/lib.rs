@@ -44,12 +44,17 @@
 //! `docs/crates/dreamvm-resources.md`.
 
 pub mod async_bif;
+pub mod dist_inbox;
 mod erased;
 mod error;
 mod resource;
 mod resource_ref;
 pub mod socket_delivery;
 
+pub use dist_inbox::{
+    DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,
+    DistInboxSender,
+};
 pub use error::ResourceError;
 pub use resource::{Resource, ResourceState};
 // ResourceRef lives in dreamvm-term since v0.4 P1; re-exported here for
