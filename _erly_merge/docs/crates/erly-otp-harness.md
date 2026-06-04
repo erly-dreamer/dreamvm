@@ -896,13 +896,34 @@ completes within one or two iterations (50-100ms).
 
 ## Test strategy
 
-- **No `tests/` directory of its own.** This crate's
-  contract is exercised by every consumer's `tests/` --
-  realotp suites for the live fixture, lifecycle / reply-
-  unwrapping suites for the `mock` feature. A failure of
-  the harness surfaces as a failure across the consumer
-  suites; that signal is louder than a synthetic harness
-  unit test.
+- **Integration tests in `tests/`.** Five self-skipping
+  integration tests (via `OtpFixture::start` returning
+  `None` when the toolchain is absent) exercise
+  harness-specific features that consumer tests cannot
+  cover in isolation:
+  - `tests/with_tls.rs` -- boots an OTP node with
+    `inet_tls_dist` via `OtpNodeSpec::with_tls`, connects
+    via `erly-erldist-tls-blocking`, verifies one
+    `rpc:call` round-trip.
+  - `tests/start_cluster.rs` -- exercises
+    `OtpFixture::start_cluster`; two-node and three-node
+    cluster membership assertions (`erlang:nodes()`).
+  - `tests/with_coverage_support.rs` -- exercises
+    `OtpNodeSpec::with_coverage_support`; verifies the
+    fixture starts and is `Some` on a standard OTP 29
+    build.
+  - `tests/companion_library.rs` -- exercises
+    `OtpNodeSpec::with_companion_library`; verifies the
+    companion `.beam` lands on the peer's code path at
+    boot time.
+  - `tests/compile_and_load.rs` -- exercises
+    `OtpFixture::compile_and_load`; verifies OTP accepts
+    the `.beam` via `code:load_binary/3`.
+- **Consumer tests also cover the harness.** Every
+  consumer's `tests/realotp.rs` exercises the live fixture
+  path; lifecycle / reply-unwrapping suites exercise the
+  `mock` feature. A failure in the harness surfaces across
+  the consumer suites.
 - **No oracle.** Per ADR 0008's adapter-crate carve-out
   (ADR 0016), differential testing belongs to the consumer.
 - **`cargo build` covers compile-time correctness.** The
