@@ -469,7 +469,7 @@ when the crate actually lands. Scope docs at
 | `erly-cluster-strategy`       | 6    | 5     | ready (v0.1) |
 | `erly-dist-pool-blocking`     | 6    | 5     | ready (v0.1) |
 | `erly-anchor`                 | 6    | 5     | ready (v0.1) |
-| `erly_companion` (Erlang lib) | --   | 5     | anticipated |
+| `erly_companion` (Erlang lib) | --   | 5     | ready (v0.1) | (peer-side `.erl` source shipped via `erly-companion-beams`) |
 | `erly-cluster-blocking`       | 7    | 5     | ready (v0.1) |
 | `erly-cluster-fanout`         | 7    | 5     | ready (v0.1) |
 | `erly-node-substrate`         | 6    | 4.7   | ready (v0.1, NodeSubstrate seam, ADR 0034) |
@@ -684,9 +684,12 @@ commitment when the relevant work begins.
    by both ADR 0003 (salsa-free foundations) and hot-path
    performance. See `docs/crates/erly-types.md` and
    `docs/design/04-analysis-substrate.md`.
-3. **Async adapter shape.** Single `AsyncAdapter` re-exported
-   from `erly-erldist` versus a separate async trait family.
-   Decide if and when an async consumer materialises.
+3. ~~**Async adapter shape.**~~ **Resolved (ADR 0028).** Single
+   `AsyncAdapter` / `LocalAsyncAdapter` pair defined in
+   `erly-erldist` via `trait-variant`. Multiple tokio-tier clients
+   consume it. The approach described in the original question
+   (single `AsyncAdapter` re-exported from `erly-erldist`) was
+   adopted.
 4. **Authorization seam.** Where does the capability gate
    live -- on the `Session` method, on the underlying verb,
    on a wrapping `AuthorizedSession`? Needs at least one
@@ -834,8 +837,10 @@ Landed: `erly-supervisor-tokio`, `erly-pg-tokio`, `erly-global-tokio`,
 `erly-msacc-tokio`, `erly-persistent-term-tokio`, `erly-instrument-tokio`,
 `erly-trace-tokio`, `erly-cprof-tokio`, `erly-fprof-tokio`.
 
-Remaining: `erly-statistics-tokio`,
-`erly-cover-tokio`, `erly-eprof-tokio`.
+All Wave 4 tokio capability clients have shipped; the "Remaining"
+list is empty. (`erly-statistics-tokio` was never started -- no
+`erly-statistics` codec crate exists and no scope doc was ever
+filed for it.)
 
 ### Wave 4.7 -- NodeSubstrate seam (Wave-5 prerequisite, ADR 0034)
 
@@ -885,20 +890,20 @@ rewrite.
   on top of `erly-node-blocking`. Restart strategies,
   intensity, child types, shutdown timeouts.
 
-### Wave 6 -- `erly-node-tokio`
+### Wave 6 -- `erly-node-tokio` (complete)
 
 Tokio implementation of the Mode-A / Mode-B / Mode-C Rust-side
-BEAM node. **This is a rewrite, not a port**: `erly-node-blocking`
-uses `Rc<RefCell<NodeCore>>` (it's `!Send`); the tokio variant
-requires either `Arc<Mutex<NodeCore>>` or the actor pattern.
-Choice made against the API surface settled in Wave 5.
+BEAM node. Written as a rewrite (not a port): `erly-node-blocking`
+uses `Rc<RefCell<NodeCore>>` (it's `!Send`); `erly-node-tokio`
+uses `Arc<tokio::sync::Mutex<NodeCore>>`. Choice was made against
+the API surface settled in Wave 5. Status: `ready (v0.1)`.
 
-### Wave 7 -- host tier 1 (tokio)
+### Wave 7 -- host tier 1 (tokio) (complete)
 
 - **`erly-genserver-tokio`** -- same callback model as the
-  blocking sibling against `erly-node-tokio`.
+  blocking sibling against `erly-node-tokio`. Status: `ready (v0.1)`.
 - **`erly-supervisor-host-tokio`** -- same restart machinery
-  against `erly-node-tokio`.
+  against `erly-node-tokio`. Status: `ready (v0.1)`.
 
 ### Wave 8 -- host tier 2 (both runtimes)
 
