@@ -93,6 +93,10 @@ real `erly-node-tokio` node:
 Unit-level dispatch tests (node-agnostic, using `StubSubstrate`) live in
 `erly-code-host-core/tests/dispatch.rs`.
 
+No separate oracle. Per ADR 0036 (host-crate oracle carve-out), this
+bridge inherits `erly-code-host-core`'s deferred oracle posture
+(deferred-until-harness per ADR 0036; see core Open questions).
+
 ## Open questions
 
 None. See `erly-code-host-core` Open questions for the deferred-oracle trigger.
