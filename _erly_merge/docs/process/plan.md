@@ -47,22 +47,28 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Periodic-audit axis-2 / axis-3 / axis-4 sweeps.** Axis 1
-  closed (14 batches across 149 scope docs). Axis 3 batch 1
-  (12 crates) found near-zero drift: discipline is clean.
-  Future batches can continue axis 3 across more crates, or
-  pivot to axis 2 (cross-crate prose / by-design / readme
-  drift) or axis 4 (oracle discipline -- which format/protocol
-  crates lack ADR-0008 differentials).
-- **erly-eprof-blocking + erly-eprof-tokio wire-encoding
-  golden tests for `EprofScope::AllProcesses`.** Axis-3 found
-  the only test-discipline drift: `encode_erlang_processes_call`
-  and `encode_start_profiling_pids_call` lack golden wire
-  tests despite the scope-doc DoD claiming coverage. Likely
-  same gap in the tokio sibling.
+- **Axis-2 follow-on drifts (12 entries).** by-design.md
+  outside-repo-path discipline violations (2 `~/audits/...`
+  citations); 7 stale-anticipated / forward-looking framing
+  for shipped work (erly-node-tokio choice, cover-blocking +
+  cluster-mutate, pg-host, bootstrap.md "Current state"); 2
+  ADR-range drifts (CLAUDE.md "0001-0027", bootstrap.md
+  "0001-0021" -- both miss recent ADRs); 1 stale API
+  reference (CLAUDE.md cites ADR 0023 `SpawnHandler` removed
+  by ADR 0035); 1 cosmetic.
+- **Axis-3 batch 2 follow-on drifts (4 entries).** Scope-doc
+  prose drift, not test gaps: erldist-tls-blocking
+  `#[ignore]` claim vs actual self-skip + missing test file
+  references; otp-harness "no tests/" claim vs 5 actual
+  integration tests; erldist cite for non-existent
+  `erldist_unit.rs`; rpc-tokio bullet claiming an OtpFixture
+  integration that doesn't exist.
+- **Continue periodic-audit waves.** Axis 3 batch 3 (next 12
+  crates), axis 4 batch 2 (next format/protocol slice), and
+  the existing remaining test/oracle gaps from batch 1.
 - **`erly-anchor-tokio` buildout (deferred-with-trigger).**
-  Blocking sibling exists; needed before erly-cover-tokio's
-  form-patch and ClusterCoverSession deferrals can close.
+  Needed before cover-tokio's form-patch + ClusterCoverSession
+  deferrals can close.
 - **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
   uniform N-node clusters (2..=5). Deferred until a consumer
   surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
@@ -86,43 +92,47 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Batch-13+14 drifts + with_adapter sweep + harness-TLS
-fixes + axis-3 audit wave (2026-06).** Four parallel chunks
-landed (14 commits).
+**Axis-3 batch 2 + axis-2 batch 1 + axis-4 batch 1 + eprof
+golden tests wave (2026-06).** Four parallel chunks landed
+(4 commits) -- three audit batches opening axis 2, 3, 4 plus
+one concrete code change.
 
-- **Batch-13+14 drift fixes (8 commits, 7 crates).**
-  erly-system-info 6 variant-payload types added,
-  erly-node-substrate 4 cross-crate exports declared,
-  erly-msacc Public API synced to 4 variants, port-info
-  os_pid claim corrected, process-info TermDescription block
-  uses canonical re-export + 4 missing types added, plus
-  variant-count fixes. The with_adapter findings were
-  explicitly deferred to the sibling sweep.
-- **`with_adapter` workspace sweep (1 commit, 10 crates).**
-  Documented the ADR-0024 multi-family adapter-sharing
-  constructor across the 10 phase-9.5 client crates that
-  shipped it without scope-doc coverage (out of 37 total --
-  27 already documented it). Closes one of the two most
-  recurrent axis-1 patterns.
-- **Harness TLS-inbound footguns (4 commits).** Both bugs
-  surfaced by the realotp_tls_inbound chunk closed:
-  `render_ssl_dist_conf` now gates `fail_if_no_peer_cert`
-  to the server section only (regression test added); new
-  `OtpNodeSpec::skip_application_readiness()` builder auto-
-  chained by `.with_tls(...)` so TLS fixtures skip the
-  plaintext-dist readiness probe. realotp_tls_inbound test
-  simplified to use the OtpFixture path; dropped 198 lines
-  of hand-rolled bootstrap.
-- **Axis-3 (test-discipline) batch 1 (1 commit).** First-ever
-  axis-3 sweep across 12 crates. Found 1 drift only:
-  `erly-eprof-blocking` `EprofScope::AllProcesses` lacks the
-  golden wire-encoding tests the DoD claims. All other
-  crates clean. Self-skip discipline uniformly clean
-  (zero `#[ignore]` instances); MockAdapter consistently
-  used; no fabricated-stub patterns. erly-cluster's 2136-
-  line unit-test file (105 tests) is the high-water mark.
+- **Axis-3 (test-discipline) batch 2 (1 commit).** 12-crate
+  slice (erldist + rpc + harness + supervisor + genserver +
+  cluster-fanout + dist-pool + tls-tokio + anchor + sans-io
+  cores). 4 findings (2 drift, 2 cosmetic, 0 blockers).
+  Cross-cutting pattern: scope-doc text drifting from
+  implementation rather than test-coverage gaps; `#[ignore]`
+  absent across all 12 crates; self-skip discipline uniform.
+- **Axis-2 (cross-crate prose / by-design drift) batch 1
+  (1 commit).** First-ever axis-2 sweep. by-design.md +
+  CLAUDE.md + bootstrap.md + 6 stewardship docs. 12 findings:
+  7 stale-anticipated / forward-looking framing on shipped
+  work; 2 ADR-range drifts (CLAUDE.md "0001-0027",
+  bootstrap.md "0001-0021"); 1 outside-repo-path discipline
+  violation (`~/audits/...` cited in by-design.md); 1 stale
+  ADR 0023 / SpawnHandler reference; 1 cosmetic.
+- **Axis-4 (oracle-discipline) batch 1 (1 commit).**
+  First-ever axis-4 sweep across 12 format/protocol crates
+  (etf, beam-format, crashdump, disk-log, dets, erldist,
+  epmd, erl-ast, erl-term, ets-snapshot, cover, trace-
+  events). 0 blockers. All 12 have committed oracle TOML +
+  xtask generator + oracle test files + scope-doc ADR 0008
+  citations. Six documented coverage gaps; all properly
+  deferred with engineering reasons + named triggers.
+- **erly-eprof-blocking golden wire-encoding tests (1
+  commit).** Closed the axis-3 batch-1 finding. Added 3
+  tests covering `encode_erlang_processes_call` and
+  `encode_start_profiling_pids_call` (the AllProcesses
+  step-1 and step-2 RPCs). Wire encoding tests: 20 -> 23.
+  Scope doc DoD updated to accurately describe twelve
+  envelope encoders (was claiming ten). erly-eprof-tokio
+  re-uses blocking's encoders via `_internals` so no mirror
+  needed.
 
 **Prior chunks (detail in git log):**
+2026-06 batch-13+14 drifts + with_adapter sweep + harness-TLS
+fixes + axis-3 batch 1;
 2026-06 axis-1 closure + batch-12 drift fixes + TLS-inbound
 differential wave;
 2026-06 audit batches 10+11 + batch-8+9 drift fixes +
