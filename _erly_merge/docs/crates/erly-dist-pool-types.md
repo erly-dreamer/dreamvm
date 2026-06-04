@@ -37,9 +37,8 @@ the shared types:
 ```rust
 pub struct PoolConfig {
     pub reconnect: ReconnectPolicy,
-    pub poll_slice: Duration,
+    pub tick_interval: Duration,
     pub max_pending_events: usize,
-    pub connect_timeout: Option<Duration>,
     pub fan_out_wait_connecting: bool,
     pub jitter_seed: Option<u64>,
     // PoolLayout is tokio-only and lives in the tokio pool;
@@ -51,11 +50,17 @@ pub enum PoolEvent { /* ... */ }
 pub enum PeerDownReason { /* ... */ }
 pub struct PeerSnapshot { /* ... */ }
 pub enum PeerState { /* ... */ }
-pub struct FanOutResult<R> { /* ... */ }
+pub struct FanOutResult<R, E> {
+    pub successes: Vec<(NodeName, R)>,
+    pub failures: Vec<(NodeName, E)>,
+    pub skipped: Vec<(NodeName, SkipReason)>,
+}
 pub enum FanOutError { /* ... */ }
 pub enum SkipReason { /* ... */ }
 pub enum PoolError { /* ... */ }
-pub struct ConnectError(pub String);
+pub enum ConnectError {
+    Underlying(String),
+}
 pub struct ShutdownResult { /* ... */ }
 ```
 
