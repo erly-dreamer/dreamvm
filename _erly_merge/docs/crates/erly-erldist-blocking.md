@@ -354,6 +354,33 @@ listener's working memory; reaching the cap surfaces as
 bound is a correctness ceiling (per stewardship resilience), not
 a DoS-hardening knob.
 
+#### Test-only acceptor: `DistListenerNoEpmd` / `bind_without_epmd`
+
+`DistListenerNoEpmd` is the test variant of `DistListener`: it binds
+a TCP listener and accepts inbound connections without registering with
+EPMD. Marked `#[doc(hidden)]` -- not part of the production surface.
+Used by `erly-node-blocking` and integration tests that manage their
+own port discovery.
+
+```text
+pub fn bind_without_epmd(
+    addr: SocketAddr,
+    local: HandshakeIdentity,
+    cookie: String,
+    options: AcceptOptions,
+) -> Result<DistListenerNoEpmd, DistBlockingError>;
+
+pub struct DistListenerNoEpmd { /* opaque */ }
+
+impl DistListenerNoEpmd {
+    pub fn accept(&mut self) -> Result<DistConnection, DistBlockingError>;
+    pub fn accept_with_timeout(&mut self, timeout: Duration) -> Result<DistConnection, DistBlockingError>;
+    pub fn local_addr(&self) -> SocketAddr;
+    pub fn epmd_registered_port(&self) -> u16;
+    pub fn set_accept_predicate(&mut self, predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>);
+}
+```
+
 ### Visible-node cluster coordination (`wait_pending_resolver`)
 
 OTP's dist handshake includes a pause point between
@@ -1132,19 +1159,13 @@ removed rather than kept for history.
 2. **TLS.** Owned by the sibling `erly-erldist-tls-blocking`
    crate; see its scope doc for its open design questions.
    No question lives here.
-3. **`run_handshake_in_memory` for `AllowSimultaneous`.** The
-   `AllowSimultaneous` acceptor path drives the handshake
-   manually (custom status byte) but still needs a
-   `Connection` object, which can only be produced via
-   `Handshake::into_connection` (a `pub(crate)` path in
-   `erly-erldist`). The current implementation spins a
-   loopback TCP pair in-process to run a synthetic
-   initiator+acceptor handshake and extract the `Connection`.
-   This works but is fragile (spawns a thread, uses real
-   sockets). Trigger: expose
-   `Connection::establish(negotiated_flags, local_creation,
-   peer_creation)` as a public constructor in `erly-erldist`,
-   then replace the in-memory pair with a direct call.
+3. **`run_handshake_in_memory` for `AllowSimultaneous`.** --
+   *Resolved.* `Connection::establish(negotiated_flags,
+   local_creation, peer_creation)` is now public in
+   `erly-erldist`. The `AllowSimultaneous` path in
+   `handshake.rs` calls `Connection::establish` directly
+   (`src/handshake.rs:1186`); the in-memory TCP loopback pair
+   was removed.
 4. **`HealthCheckMismatch` reachability.** *Resolved (ref
    matching added).* `health_check` now matches each inbound
    reply against the probe's own alias (canonical `ALIAS_SEND`
