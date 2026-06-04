@@ -72,7 +72,7 @@
 mod client;
 mod error;
 
-pub use client::EprofTokioClient;
+pub use client::{ANALYZE_RPC_TIMEOUT, EprofTokioClient};
 pub use erly_erldist::AsyncAdapter;
 pub use error::EprofTokioClientError;
 

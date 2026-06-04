@@ -55,6 +55,10 @@ points at a dead process."
 ### Crate-wide shape
 
 ```text
+// Fixed timeout used by stop_profiling and analyze regardless of the
+// per-client rpc_timeout setting. Re-exported at the crate root.
+pub const ANALYZE_RPC_TIMEOUT: Duration; // = Duration::from_secs(30)
+
 pub struct EprofTokioClient<A: AsyncAdapter + Send + 'static> { /* private */ }
 
 impl EprofTokioClient<erly_erldist_tokio::DistConnection> {

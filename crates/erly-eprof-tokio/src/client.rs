@@ -555,7 +555,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
 ///
 /// Bounded by `timeout`: the `AsyncClient` driver task does not exist yet.
 /// On elapse an [`EprofTokioClientError::RpcTimeout`] is returned.
-pub async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
+pub(crate) async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
     timeout: Duration,
