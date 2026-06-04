@@ -134,7 +134,7 @@ can propagate async driver errors.
 ## Out of scope
 
 - **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6).
-- **Differential oracle** -- not applicable; this is a view crate per ADR 0016.
+- **Differential oracle** -- not applicable; this is an adapter-crate per ADR 0016 (adapter-crate oracle carve-out).
 - **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
 - **TLS transport** -- out of domain.
 - **Async `Read` adapter for the tracer stream** -- deferred; `spawn_blocking`
@@ -161,8 +161,8 @@ can propagate async driver errors.
   RPCs), `BadRpc` detection, `RemoteRefused`, `UnexpectedReply`,
   and `NodeDown` paths. Test count: 12 (8 inline in `session.rs`,
   4 in `tests/reply_unwrapping.rs`).
-- No oracle file per ADR 0016 (view-crate carve-out; wire-format oracle
-  is `erly-trace-events` / `erly-etf`).
+- No oracle file per ADR 0016 (adapter-crate oracle carve-out; wire-format
+  oracle is `erly-trace-events` / `erly-etf`).
 - All five workspace gates green.
 
 ## Performance budget
@@ -177,8 +177,8 @@ framing; benchmarks deferred per ADR 0015.
 - **Mock-async-adapter tests** (`session.rs` inline, `tests/reply_unwrapping.rs`):
   drive control-plane RPCs through `MockAsyncAdapter`; exercise
   `BadRpc`, `RemoteRefused`, `UnexpectedReply`, `NodeDown` paths.
-- **No oracle file.** Per ADR 0016: view crate; inherits oracle from
-  `erly-trace-events` and `erly-etf`.
+- **No oracle file.** Per ADR 0016 (adapter-crate oracle carve-out);
+  inherits oracle from `erly-trace-events` and `erly-etf`.
 - **No real-OTP integration test at v0.1** for the tokio path; the TCP
   stream runs inside `spawn_blocking` and is covered end-to-end by the
   blocking sibling's integration suite. Deferred until a consumer
