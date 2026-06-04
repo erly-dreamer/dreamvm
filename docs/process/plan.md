@@ -99,8 +99,8 @@ instrumented **boot -> observe next blocker -> implement -> repeat**
 loop. The instrument is the probe at
 `crates/dreamvm/tests/phase3_otp_boot.rs` (`#[ignore]`-d so
 `just preflight` stays green; run with `--ignored --nocapture` plus
-`DREAMVM_TRACE_DISPATCH=1` to see the current surface). Single stream;
-one missing primitive at a time.
+`DREAM_LOG=dreamvm_interp::dispatch=trace` to see the current surface).
+Single stream; one missing primitive at a time.
 
 When Phase 3 closes, the same probe (or a successor) drives Phase 4 by
 calling `application:ensure_all_started(elixir)`; Phase 5 by booting
@@ -118,19 +118,23 @@ landings; this section names only what is *currently in flight* and the
 running session log moved out of *Now* on each completion -- a non-empty
 "this session's landed work" list here means the loop was not followed.
 
-**In flight** (dispatched, not yet on `main`):
-
-- **#97 D2 (BIF-surface round-trip test)** -- multi_peer_remote_
-  monitor coverage gap. First agent attempt stopped on stale base;
-  re-dispatch from current main HEAD queued.
-- **prim_tty undef-cascade under nouser** -- agent investigating
-  whether the fix is OTP's existing nouser gate or a DREAM-side
-  child-spec filter. Backlog entry under *BEAM-compat bugs
-  (substantial substrate)*.
+**In flight:** nothing dispatched.
 
 **Immediately next:**
 
-- Next post-v0.5 substrate cleanup from the queue below.
+- **#5 chunk 3b** -- the full design-doc chunk 3 cutover: route_events
+  pushes to the shared `DistInboxSender`; `DreamNode::poll_all` drops
+  `&mut ProcessTable` (takes `&DistInboxSender` instead); daemon stops
+  calling `process_table_mut()` on the dist path; scheduler synthesises
+  noproc MONITOR_P_EXIT replies onto `pending_dist_sends` (Q1
+  resolution per `event-queue-dist-design.md`). Chunk 3a (commit
+  `826c42a`) just wired the slot-entry drain hook; 3b is the actual
+  cutover.
+- **#84 (#4 chunk 1) BifReturn enum + BifFn signature change** --
+  Two prior agent attempts failed (one on stale base, one on
+  context-exhaustion + escaped worktree). Needs careful inline
+  design work to break into smaller pieces, or a single very
+  precisely scoped agent dispatch.
 
 The v0.5 closure work (Z4 + Z5 + Z6) is summarised in commit
 history before the tag (`0e2828a`) and in
@@ -195,23 +199,23 @@ All are durable infra; they stay on `main` to keep the next iter cheap.
 
 ## Last completed
 
-**#73 chunk 4 (final BIF + signal-path trace migration)**. Migrated
-SEND, DIST_SEND, NODEUP, PG_PAYLOAD, REF_TO_LIST, ETS_PG,
-MONITOR_NODES, and EXCEPTIONS to `tracing::trace!`. Added `tracing`
-dependency to `dreamvm-ets` and `dreamvm-node`. All chunk-4 targets
-now use `DREAM_LOG=<target>=trace`; no DREAMVM_TRACE_* env vars
-remain in crates/ for the chunk-4 set. Zero dead code; no OnceLock
-flags existed at these sites. `just gate` clean.
+**#5 chunk 3a (slot-entry DistInbox drain)** (commit `826c42a`).
+`Scheduler` now holds a persistent `(DistInboxSender, DistInboxReceiver)`
+pair; `Scheduler::run_one` drains the receiver into
+`apply_dist_events` between `resume_completed_traps` and
+`pool.dequeue`. New unit test pushes a `DistEvent::Send` via
+`dist_inbox_sender()` and asserts the message lands in the target's
+mailbox after one `run_one`. `route_events` is unchanged --
+the persistent inbox sits empty in production until chunk 3b
+cuts over. No double-delivery hazard. `just gate` clean;
+`just acceptance` 11/0.
 
-**#73 chunk 3 (trap substrate + EXIT_TO migration)**. DREAMVM_TRACE_
-TRAPS, LISTENER_CLOSE, and EXIT_TO family migrated to tracing.
+The earlier #73 tracing migration (chunks 1-4, all landed) and
+chunk-2 dist-event audit closeouts (S1+S2+T1+T2) are summarised
+in the git log -- the rolling history was pruned per the update
+protocol.
 
-**#73 chunk 2 + chunk-2-audit closeouts**. Tracing migrated
-the interp inline sites (RETURN / TAIL_RETURN / FUNCINFO) with
-`tracing::enabled!` guard on the FUNCINFO Vec<String> build;
-chunk-2 dist-event audit findings S1+S2+T1+T2 closed.
-
-`just preflight` green after each merge.
+`just preflight` green.
 
 ## Scope decisions (v0.5, carried)
 
