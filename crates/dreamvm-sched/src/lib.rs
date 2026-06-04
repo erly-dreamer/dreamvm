@@ -1817,7 +1817,8 @@ impl Scheduler {
                         link_exit,
                         normal_kills: false,
                     };
-                    let key = dreamvm_distribution_strip_creation(to);
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.into_inner();
                     if let Some(proc) = self.table.get_mut(&key) {
                         proc.push_signal(signal);
                         self.table.pending_wakeups.push(key);
@@ -1827,7 +1828,8 @@ impl Scheduler {
                 DistEvent::Link { to, from } => {
                     // `Signal::Link.from` is `dreamvm_term::Pid`.
                     let signal = Signal::Link { from };
-                    let key = dreamvm_distribution_strip_creation(to);
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.into_inner();
                     if let Some(proc) = self.table.get_mut(&key) {
                         proc.push_signal(signal);
                         self.table.pending_wakeups.push(key);
@@ -1841,7 +1843,8 @@ impl Scheduler {
                         ref_id: ref_.clone().into_inner(),
                         by,
                     };
-                    let key = dreamvm_distribution_strip_creation(to.clone());
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.clone().into_inner();
                     if let Some(proc) = self.table.get_mut(&key) {
                         proc.push_signal(signal);
                         self.table.pending_wakeups.push(key);
@@ -1853,7 +1856,8 @@ impl Scheduler {
                 }
 
                 DistEvent::DemonitorP { to, ref_ } => {
-                    let key = dreamvm_distribution_strip_creation(to);
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.into_inner();
                     if let Some(proc) = self.table.get_mut(&key) {
                         // `monitors_in` keyed by `erly_symbols::Ref`.
                         proc.monitors_in.remove(ref_.inner());
@@ -1866,7 +1870,8 @@ impl Scheduler {
                     from,
                     reason,
                 } => {
-                    let key = dreamvm_distribution_strip_creation(to.clone());
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.clone().into_inner();
                     if let Some(proc) = self.table.get_mut(&key) {
                         // `Signal::Down.ref_id` is `erly_symbols::Ref`;
                         // `.pid` is `dreamvm_term::Pid`.
@@ -1883,7 +1888,8 @@ impl Scheduler {
                 DistEvent::Unlink { to, from, id } => {
                     // `Signal::Unlink.from` is `dreamvm_term::Pid`.
                     let signal = Signal::Unlink { from: from.clone() };
-                    let key = dreamvm_distribution_strip_creation(to.clone());
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.clone().into_inner();
                     if let Some(proc) = self.table.get_mut(&key) {
                         proc.push_signal(signal);
                         self.table.pending_wakeups.push(key.clone());
@@ -2697,24 +2703,6 @@ fn term_to_exit_reason_sched(reason: Term) -> ExitReason {
         }
         _ => ExitReason::Abnormal(reason),
     }
-}
-
-/// Normalise an inbound-from-dist pid for local process-table lookup.
-///
-/// Mirrors `dreamvm_distribution::router::strip_creation`: DREAM mints local
-/// pids with `creation = 0`, but peers stamp the EPMD-assigned creation before
-/// sending the pid back. The process-table key uses `creation = 0`, so the
-/// lookup misses without stripping. Inlined here so `Scheduler::apply_dist_events`
-/// does not depend on `dreamvm-distribution` (layer 8).
-///
-/// Takes `dreamvm_term::Pid` (the type used in `DistEvent`) and returns
-/// `erly_symbols::Pid` (the type used in `ProcessTable`).
-///
-/// OTP source: `erts_pid2proc` in `erl_process.c` -- no creation comparison
-/// for local pids.
-fn dreamvm_distribution_strip_creation(pid: dreamvm_term::Pid) -> ErlPid {
-    let inner = pid.into_inner();
-    ErlPid::new(inner.node().clone(), inner.id(), inner.serial(), 0)
 }
 
 // ---------------------------------------------------------------------------
