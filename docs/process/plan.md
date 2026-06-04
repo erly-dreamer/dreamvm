@@ -132,9 +132,14 @@ behind Phase 7.  This session's landed work since the `v0.5.0` tag:
   matchCatch semantics).  Single-test crate covers 123 new arms.
 - **`run_blocking_io` deleted from `dreamvm-bif-inet`** (commit
   `d2a2d83`, chunk 1 of 5 per `block-on-elimination-survey.md`).
-  Listener + socket mutexes switched from `tokio::sync::Mutex` to
-  `std::sync::Mutex`; reader task restructured so the read half
-  is owned by the task rather than locked across `.await`.
+- **`run_blocking_io` deleted from `dreamvm-bif-ssl`** (commit
+  `57a9bd7`, chunks 2+3).  Listener close + peercert switched to
+  std mutexes; socket close routed via `trap_io`; sweep path
+  uses fire-and-forget `handle.spawn`.
+- **`dreamvm-port` three `block_on` sites eliminated** (commit
+  `270051a`, chunk 4).  `Port::spawn` drops the pointless async
+  wrapper; `Port::write` routed via `trap_io`; `Port::close`
+  fire-and-forget kill+wait spawn.
 - **`Repr::Map(_)` raw-construction sweep** (commit `e940b47`).
   Callers across 11 crates migrated to
   `Term::map_from_pairs` / `map_from_sorted`; sorted-key invariant
@@ -152,12 +157,19 @@ behind Phase 7.  This session's landed work since the `v0.5.0` tag:
   at `bif_ref_to_list_proc` entry so the Inspect.Reference
   ArgumentError investigation (#34) can confirm whether the BIF
   is reached for the failing refs.
+- **`#[bif]` macro migration** -- three BIF crates ported per
+  ADR 0003: dreamvm-bif-asn1 (`014c5fa`+`1acc0e1`, 3 BIFs),
+  dreamvm-bif-crypto (`bfaa192`, 10 BIFs), dreamvm-bif-file
+  (`a16a26f`, 8 BIFs).  21 hand-written shims deleted; macro
+  emits `_inner` / `_bif` / `_cost` / `_shim` from each
+  annotation.  Remaining: dreamvm-bif-inet (in flight),
+  dreamvm-bif-ssl (in flight), dreamvm-bif-pg (deferred --
+  struct-dispatch path).
 - **Backlog grooming**: 320 lines pruned from `backlog.md`; stale
   DONE-in-place entries deleted (commit `5cd893d`).
 - **`docs/process/block-on-elimination-survey.md`** (commit
-  `8a98911`): 14-site inventory + 5-chunk landing plan for the
-  `block_on` substrate cleanup; chunk 1 (inet) landed; chunk 2
-  (ssl) in flight; chunks 3-5 queued.
+  `8a98911`): 14-site inventory + 5-chunk landing plan; chunks
+  1-4 LANDED (inet + ssl + port); chunk 5 (pg) queued.
 
 The v0.5 closure work (Z4 + Z5 + Z6) is summarised in commit
 history before the tag (`0e2828a`) and in
