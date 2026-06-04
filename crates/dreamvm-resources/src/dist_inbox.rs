@@ -175,6 +175,23 @@ pub enum DistEvent {
         /// Raw exit reason term; scheduler converts to `ExitReason`.
         reason: Term,
     },
+    /// A message sent to a *registered name* on the local node from a remote
+    /// peer (`DOP_REG_SEND`).
+    ///
+    /// Carries the registered name as a raw string so the scheduler can look
+    /// it up in its `AtomTable` + `ProcessTable` without requiring a
+    /// pre-interned `AtomIndex`. The scheduler resolves the name, finds the
+    /// local pid, and delivers the message -- matching OTP's
+    /// `erts_whereis_process` path in `dist.c case DOP_REG_SEND`.
+    ///
+    /// A name that does not resolve to a live process is silently dropped per
+    /// OTP (the same policy as the existing `route_message::RegSend` arm).
+    RegSend {
+        /// The registered name on the local node (e.g. `"pg"`).
+        to_name: String,
+        /// The message term, already converted from ETF.
+        msg: Term,
+    },
     /// A previously-down (or new) remote node became reachable.
     NodeUp {
         /// The node name that came up.

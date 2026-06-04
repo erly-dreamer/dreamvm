@@ -13,6 +13,7 @@ dreamvm-etf         = { path = "../dreamvm-etf" }
 dreamvm-atom-table  = { path = "../dreamvm-atom-table" }
 dreamvm-mailbox     = { path = "../dreamvm-mailbox" }
 dreamvm-process     = { path = "../dreamvm-process" }
+dreamvm-resources   = { path = "../dreamvm-resources" }
 erly-symbols        = { workspace = true }
 erly-etf            = { workspace = true }
 erly-erldist-tokio  = { workspace = true }

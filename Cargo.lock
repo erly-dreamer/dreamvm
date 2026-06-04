@@ -1061,6 +1061,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-mailbox",
  "dreamvm-process",
+ "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-test-epmd",
  "erly-epmd-tokio",

@@ -393,6 +393,30 @@ pub struct Process {
     /// fix walks this map to clean `monitors_in` entries on local targets;
     /// remote targets are handled by the dist-side
     /// `DistLocalMonitorTable::drain_by_watcher`).
+    ///
+    /// ## Cleanup contract (two-half invariant)
+    ///
+    /// The `monitors_out` table may concurrently hold both local and remote
+    /// refs during the watcher's lifetime; the cleanup pact is split across
+    /// two crates:
+    ///
+    /// 1. **Local-pid refs** -- cleaned by `ProcessTable::exit_process`
+    ///    (this crate). The walk over `monitors_out` performs
+    ///    `monitors_in.remove(ref_id)` on each local target. A `get_mut`
+    ///    on a remote target returns `None`, so this walk silently skips
+    ///    remote refs -- by design.
+    /// 2. **Remote-pid refs** -- cleaned by `DreamNode::exit_local_process`
+    ///    (`dreamvm-node`). On watcher exit, the node coordinator calls
+    ///    `local_monitors.drain_by_watcher(pid)` on every peer connection
+    ///    and emits a `DOP_DEMONITOR_P` per matching ref so the remote
+    ///    target can clear its `monitors_in`.
+    ///
+    /// The two halves are independent: a watcher with monitors on both
+    /// local and remote pids visits both code paths at exit, neither
+    /// duplicating nor losing cleanup. Future maintenance MUST preserve
+    /// this split -- merging the two would either deadlock (the dist-side
+    /// drain awaits transport) or silently leak (local cleanup running
+    /// after dist cleanup loses the symmetry).
     pub monitors_out: HashMap<ErlRef, ErlPid>,
 
     /// Monitors other processes have placed on this process.
