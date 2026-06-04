@@ -641,14 +641,16 @@ for what the harness owes those consumers.
 
 **OtpFixture extensions:**
 
-1. **Companion library auto-load.**
-   `OtpFixture::with_companion_library()` builder method
-   that adds `erly_companion` to the started node's code
-   path. Required for `erly-anchor`,
-   `erly-cluster::ets::first_keys`, and
-   `erly-cover-blocking`'s form-patch path -- each of which
-   depends on a peer-side BEAM module living in the
-   companion library (see `docs/companion/erly_companion.md`).
+1. **Companion library auto-load.** ~~`OtpFixture::with_companion_library()`
+   builder method that adds `erly_companion` to the started node's code
+   path.~~ Shipped: `OtpNodeSpec::with_companion_library()` resolves
+   the OTP-major-matched blob from `erly-companion-beams`, writes it as
+   `erly_companion.beam` into a per-fixture `tempfile::TempDir`, and
+   adds the dir via `-pa` so the peer's code path contains the companion
+   at boot time. Tempdir lives until the fixture drops (declared last
+   in `OtpFixture` for correct Drop order). Unsupported OTP majors
+   skip via `fixture_unavailable`. Covered by
+   `crates/erly-otp-harness/tests/companion_library.rs`.
 2. **TLS dist enablement.**
    `OtpFixture::with_tls(TlsConfig)` builder method that
    starts the OTP node with `inet_tls_dist` enabled via the
