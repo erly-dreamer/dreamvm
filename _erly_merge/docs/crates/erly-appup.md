@@ -404,29 +404,28 @@ parsing their own appups.
 
 ## Test strategy
 
-- **Unit tests.** Hand-construct `Term` values for each
-  instruction tag (and for each form variant of `update` --
-  there are seven arities of the high-level form); assert the
-  produced `Instruction` shape. Hand-construct malformed terms
-  for each `AppupError` variant; assert the specific error
-  fires. ASCII fixtures.
-- **Real-fixture round-trip.** Decode committed `.appup`
-  fixtures (regenerated via `cargo xtask gen-appup-fixtures`)
-  to `Appup`; pretty-print; re-feed through `from_term`; assert
-  structural equality. The oracle file format is the same as
-  `erly-spec`'s -- a TOML index naming the fixture path and the
-  expected structural digest.
-- **Property tests.** A `proptest` generator over `Instruction`
-  shapes; assert `from_term(to_term(instr)) == Ok(original)` --
-  parser is inverse to the typed-to-Term builder. The full
-  print-then-parse round trip is now tractable via
-  `from_source_bytes(print_instruction(...))` and is a
-  small follow-on enhancement; v0.1 covers print correctness
-  via per-variant unit tests. Constraints: no `Term::Map`
-  inside `Apply.args` for v0.1 (deterministic key ordering
-  through ETF round-trip is `erly-etf`'s problem; we just
-  verify our slice is faithful for the shapes appups commonly
-  carry -- atoms, integers, lists, tuples, binaries).
+- **Instruction unit tests** (`tests/unit_term_shapes.rs`, 45
+  tests): per-instruction-tag hand-constructed `Term` values;
+  asserts `Instruction` shape for all tags including the seven
+  `update` arities.
+- **Error unit tests** (`tests/unit_errors.rs`, 26 tests):
+  per-`AppupError`-variant negative paths.
+- **Printer regression tests**
+  (`tests/unit_printer_regressions.rs`, 2 tests): regression
+  coverage for `Map`-arg placeholder and BigInt shift overflow
+  printer edge cases.
+- **Source-bytes end-to-end tests** (`tests/source_bytes.rs`,
+  7 tests): `from_source_bytes` validation composing `from_term`
+  + `erly-erl-term`.
+- **Real-fixture round-trip tests** (`tests/realfixture.rs`, 2
+  tests): decode committed `.appup` fixtures; assert structural
+  equality (regenerated via `cargo xtask gen-appup-fixtures`).
+- **Round-trip property tests**
+  (`tests/proptest_round_trip.rs`, 6 tests including 2
+  `proptest!` blocks): `from_term(to_term(instr)) == Ok(instr)`
+  for arbitrary `Instruction` values; print-then-parse round
+  trips. Constraints: no `Term::Map` inside `Apply.args` for
+  v0.1.
 - **Oracle posture (ADR 0008 + ADR 0010 inherit).** Nothing in
   this crate is wire-format; inputs come from `erly_etf::Term`
   (oracle-backed). Core logic is walking the term shape and
