@@ -47,31 +47,19 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Axis-1 sweep -- CLOSED.** Batches 1-14 collectively cover
-  all 149 scope docs. The two most recurrent patterns: (a)
-  ADR-0024 `with_adapter` constructor absent from scope docs;
-  (b) local `TermDescription` copies in API blocks where code
-  uses the canonical `erly-etf` re-export.
-- **Batches 13 + 14 follow-on drifts (~14 entries).** Recurring
-  patterns: `with_adapter` undocumented in cover-tokio +
-  pg-blocking + others; system-info exhaustive-match types
-  (DynamicTrace etc.) missing from doc; node-substrate cross-
-  crate exports (try_decode_system_message etc.) undeclared;
-  msacc Public API block undercounts (4 variants in code, 2 in
-  doc); port-info `Option<Option<u64>>` internal contradiction.
-- **`erly-otp-harness` TLS-inbound footguns (2 entries
-  surfaced by the realotp_tls_inbound chunk).**
-  - `OtpFixture::start` with `.with_tls()` silently skips:
-    `wait_for_applications` uses plaintext dist; TLS-only OTP
-    rejects it -> timeout -> None. Fix: either make
-    wait_for_applications TLS-aware OR provide a separate
-    `with_tls_strict()` mode that defers the readiness probe
-    to the consumer.
-  - `render_ssl_dist_conf` puts `fail_if_no_peer_cert` in BOTH
-    the `{client,...}` and `{server,...}` sections when
-    `verify_peer=true`, but it's a server-only ssl option.
-    OTP-as-client gets `{error, {option, server_only, ...}}`.
-    Fix: gate the option to the server section only.
+- **Periodic-audit axis-2 / axis-3 / axis-4 sweeps.** Axis 1
+  closed (14 batches across 149 scope docs). Axis 3 batch 1
+  (12 crates) found near-zero drift: discipline is clean.
+  Future batches can continue axis 3 across more crates, or
+  pivot to axis 2 (cross-crate prose / by-design / readme
+  drift) or axis 4 (oracle discipline -- which format/protocol
+  crates lack ADR-0008 differentials).
+- **erly-eprof-blocking + erly-eprof-tokio wire-encoding
+  golden tests for `EprofScope::AllProcesses`.** Axis-3 found
+  the only test-discipline drift: `encode_erlang_processes_call`
+  and `encode_start_profiling_pids_call` lack golden wire
+  tests despite the scope-doc DoD claiming coverage. Likely
+  same gap in the tokio sibling.
 - **`erly-anchor-tokio` buildout (deferred-with-trigger).**
   Blocking sibling exists; needed before erly-cover-tokio's
   form-patch and ClusterCoverSession deferrals can close.
@@ -98,40 +86,45 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-1 closure + batch-12 drift fixes + TLS-inbound
-differential wave (2026-06).** Four parallel chunks landed
-(7 commits) -- this wave closes axis-1.
+**Batch-13+14 drifts + with_adapter sweep + harness-TLS
+fixes + axis-3 audit wave (2026-06).** Four parallel chunks
+landed (14 commits).
 
-- **Axis-1 audit batches 13 + 14 (2 commits).** Batch 14
-  surfaced batches 1-14 collectively cover all 149 scope docs;
-  axis 1 is closed. Batch 13 picked an overlapping slice; both
-  files preserved for completeness. Combined findings: 15
-  drifts (0 blockers). Two recurrent workspace-wide patterns
-  named: ADR-0024 `with_adapter` constructor absent from many
-  scope docs; local `TermDescription` copies vs canonical
-  `erly-etf` re-export.
-- **Batch-12 drift fixes (4 commits).** Both batch-12 blockers
-  closed: `erly-dist-pool-types` `FanOutResult<R, E>` /
-  `PoolConfig` / `ConnectError` signature alignments.
-  `erly-edoc::probe()` ADDED as a thin `extract_docs`-based
-  wrapper (real code change), `erly-eprof-tokio`
-  ANALYZE_RPC_TIMEOUT + bootstrap_gleader_on_rpc exposed in
-  surface, `erly-file-blocking` DEFAULT_MAX_BYTES re-exported
-  at crate root.
-- **`erly-node-blocking` realotp TLS inbound differential
-  (1 commit).** Closed the deferred entry "OTP-`inet_tls`
-  inbound differential test" -- trigger met after the recent
-  `OtpFixture::with_tls` shipped. New test exercises an OTP
-  node booted with `-proto_dist inet_tls` dialing into our
-  Mode-C TLS listener; asserts `PeerConnected { Inbound }`
-  emerges and `Node::peers()` reflects the OTP peer. No bugs
-  in the Mode-C accept path. Two HARNESS footguns surfaced
-  and worked around in the test; both documented in plan.md
-  *Up next*. Bypassed `OtpFixture` for the OTP-side spawn
-  via direct `EpmdGuard` + manual `erl` spawn + port_please
-  polling, since the harness's `wait_for_applications` probe
-  uses plaintext and times out against TLS-only.
+- **Batch-13+14 drift fixes (8 commits, 7 crates).**
+  erly-system-info 6 variant-payload types added,
+  erly-node-substrate 4 cross-crate exports declared,
+  erly-msacc Public API synced to 4 variants, port-info
+  os_pid claim corrected, process-info TermDescription block
+  uses canonical re-export + 4 missing types added, plus
+  variant-count fixes. The with_adapter findings were
+  explicitly deferred to the sibling sweep.
+- **`with_adapter` workspace sweep (1 commit, 10 crates).**
+  Documented the ADR-0024 multi-family adapter-sharing
+  constructor across the 10 phase-9.5 client crates that
+  shipped it without scope-doc coverage (out of 37 total --
+  27 already documented it). Closes one of the two most
+  recurrent axis-1 patterns.
+- **Harness TLS-inbound footguns (4 commits).** Both bugs
+  surfaced by the realotp_tls_inbound chunk closed:
+  `render_ssl_dist_conf` now gates `fail_if_no_peer_cert`
+  to the server section only (regression test added); new
+  `OtpNodeSpec::skip_application_readiness()` builder auto-
+  chained by `.with_tls(...)` so TLS fixtures skip the
+  plaintext-dist readiness probe. realotp_tls_inbound test
+  simplified to use the OtpFixture path; dropped 198 lines
+  of hand-rolled bootstrap.
+- **Axis-3 (test-discipline) batch 1 (1 commit).** First-ever
+  axis-3 sweep across 12 crates. Found 1 drift only:
+  `erly-eprof-blocking` `EprofScope::AllProcesses` lacks the
+  golden wire-encoding tests the DoD claims. All other
+  crates clean. Self-skip discipline uniformly clean
+  (zero `#[ignore]` instances); MockAdapter consistently
+  used; no fabricated-stub patterns. erly-cluster's 2136-
+  line unit-test file (105 tests) is the high-water mark.
 
+**Prior chunks (detail in git log):**
+2026-06 axis-1 closure + batch-12 drift fixes + TLS-inbound
+differential wave;
 2026-06 audit batches 10+11 + batch-8+9 drift fixes +
 eprof-tokio + gate-parser fix wave;
 2026-06 anticipated-stub readiness flips + gate-to-preflight
