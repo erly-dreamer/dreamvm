@@ -24,6 +24,24 @@ this doc becomes a graveyard.
 
 ## Cross-cutting work
 
+- **Round-trip proptest coverage gap -- BIF codec crates.** The
+  2026-06 BIF-codec-oracle fresh-eyes review surfaced that 4
+  phase-9.5 codec crates have NO `tests/proptest_round_trip.rs`
+  and carry no `proptest` dev-dep: `erly-system-info`,
+  `erly-process-info`, `erly-app-runtime`, `erly-code`. Each has
+  encode/decode tests in `tests/encoding.rs` but no generative
+  proptest covering the encode/decode round-trip. Per
+  stewardship test-discipline: round-trip property tests are
+  required for any encode/decode pair. The shipped oracles
+  cover the wire-shape decode pin, but proptest coverage of the
+  encode side is the open gap. Scope docs are silent; not
+  recorded as deferred either. Trigger: before any of these
+  crates is bumped to 1.0, OR opportunistically in a follow-on
+  test-discipline chunk. The other 4 phase-9.5 codecs
+  (persistent-term, supervisor, net-kernel, pg, global) DO have
+  proptest_round_trip files -- the 4-crate gap is the recurring
+  template-copy hole, not a deliberate scope decision.
+
 - **Template-copy ADR-citation drift -- meta-discipline.** Three
   distinct workspace patterns this session show that when a NEW
   scope doc is copied from a SIBLING template, ADR citations get
