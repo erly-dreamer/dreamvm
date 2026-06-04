@@ -133,9 +133,10 @@ for the IR and inference is an analyzer we are not yet wiring).
 
 ## Status and sequencing
 
-`erly-types` (+ `erly-types-stdlib`) is the current substrate work; see
-`docs/process/plan.md` for the immediate item and `docs/design/02-roadmap.md`
-for the tier's place in the roadmap. Items 2-5 are anticipated entries
-with the trigger named above: build when an analyzer (or another concrete
-consumer) is being wired onto the substrate, so the design is validated
-against real use rather than guessed.
+`erly-types` (+ `erly-types-stdlib`) and `erly-spec-lower` (the
+semantic bridge from `erly-spec`'s `TypeExpr` to lattice `Type`s)
+have shipped; all three are `Status: ready (v0.1)`. Tier 1 and
+tier 1b are complete. Items 2-5 remain anticipated entries with
+the trigger named above: build when an analyzer (or another
+concrete consumer) is being wired onto the substrate, so the
+design is validated against real use rather than guessed.
