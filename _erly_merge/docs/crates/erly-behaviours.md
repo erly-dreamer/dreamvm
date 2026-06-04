@@ -347,23 +347,28 @@ Same-access caveat per the project default.
 
 ## Test strategy
 
-- **Unit tests** (`tests/discovery.rs`,
-  `tests/surface_extraction.rs`, `tests/validation.rs`):
-  hand-constructed `Module` values via
-  `erly-erl-ast`'s public API; assert each entry-point
-  output shape per the DoD bullets.
-- **Real fixtures** (`tests/realfixture.rs`): committed
-  `.beam` files under `crates/erly-behaviours/tests/
-  fixtures/`:
+- **Discovery unit tests** (`tests/discovery.rs`, 7 tests):
+  hand-constructed `Module` values via `erly-erl-ast`'s public
+  API; assert behaviour-attribute discovery output shapes.
+- **Surface extraction unit tests**
+  (`tests/surface_extraction.rs`, 13 tests): assert each
+  surface-extraction entry-point output shape per the DoD
+  bullets.
+- **Validation unit tests** (`tests/validation.rs`, 7 tests):
+  assert each validation entry-point output shape.
+- **Real fixtures** (`tests/realfixture.rs`, 9 tests):
+  committed `.beam` files under `crates/erly-behaviours/
+  tests/fixtures/`:
   - `gen_server.beam` (copied from OTP stdlib)
   - `supervisor.beam` (copied from OTP stdlib)
-  - `minimal_gen_server.beam` (hand-written; minimal
-    valid impl; compiled in fixture-gen step)
+  - `minimal_gen_server.beam` (hand-written; minimal valid
+    impl; compiled in fixture-gen step)
   - `incomplete_gen_server.beam` (hand-written; missing
     `init/1`; compiled in fixture-gen step)
-  Test asserts the validation results per the DoD
-  bullets. Fixtures regenerate via
-  `cargo xtask gen-behaviours-fixtures`.
+  Test asserts validation results per the DoD bullets.
+  Fixtures regenerate via `cargo xtask gen-behaviours-fixtures`.
+- **Inline surface tests** (`src/surface.rs`, 3 tests):
+  `BehaviourSurface` extraction utility coverage.
 - **No oracle.** Per ADR 0010 (view-crate inheritance
   criterion), this crate is a typed projection over
   `erly-erl-ast`'s `Module` value; the abstract-format
