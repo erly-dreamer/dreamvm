@@ -140,7 +140,10 @@ pub fn render_ssl_dist_conf(cfg: &OtpTlsConfig) -> String {
         .collect::<Vec<_>>()
         .join(",");
 
-    let (verify_atom, fail_cert_entry) = if cfg.verify_peer {
+    let (verify_atom, server_fail_cert_entry) = if cfg.verify_peer {
+        // `fail_if_no_peer_cert` is a server-only ssl option (OTP ssl docs,
+        // ssl:connect/3 rejects it with `{error, {option, server_only,
+        // fail_if_no_peer_cert}}`). Gate it to the server section only.
         ("verify_peer", "{fail_if_no_peer_cert, true},")
     } else {
         ("verify_none", "")
@@ -154,7 +157,6 @@ pub fn render_ssl_dist_conf(cfg: &OtpTlsConfig) -> String {
             "{{certfile, \"{client_cert}\"}},",
             "{{keyfile, \"{client_key}\"}},",
             "{{verify, {verify}}},",
-            "{fail_cert}",
             "{{versions, [{versions}]}}",
             "]}},",
             "{{server, [",
@@ -162,7 +164,7 @@ pub fn render_ssl_dist_conf(cfg: &OtpTlsConfig) -> String {
             "{{certfile, \"{server_cert}\"}},",
             "{{keyfile, \"{server_key}\"}},",
             "{{verify, {verify}}},",
-            "{fail_cert}",
+            "{server_fail_cert}",
             "{{versions, [{versions}]}}",
             "]}}",
             "]."
@@ -173,7 +175,7 @@ pub fn render_ssl_dist_conf(cfg: &OtpTlsConfig) -> String {
         server_cert = server_cert,
         server_key = server_key,
         verify = verify_atom,
-        fail_cert = fail_cert_entry,
+        server_fail_cert = server_fail_cert_entry,
         versions = versions_list,
     )
 }
@@ -223,11 +225,21 @@ mod tests {
         let peer_count = rendered.matches("{verify, verify_peer}").count();
         assert_eq!(peer_count, 2, "should have verify_peer in both sections");
 
-        // fail_if_no_peer_cert appears in both sections.
+        // fail_if_no_peer_cert is server-only; it must appear exactly once
+        // (in the server section), never in the client section.
         let fail_count = rendered.matches("{fail_if_no_peer_cert, true}").count();
         assert_eq!(
-            fail_count, 2,
-            "should have fail_if_no_peer_cert in both sections"
+            fail_count, 1,
+            "fail_if_no_peer_cert is server-only: should appear exactly once"
+        );
+        // Confirm it is in the server section, not the client section.
+        let server_pos = rendered.find("{server,").expect("server section present");
+        let fail_pos = rendered
+            .find("{fail_if_no_peer_cert, true}")
+            .expect("fail_if_no_peer_cert present");
+        assert!(
+            fail_pos > server_pos,
+            "fail_if_no_peer_cert must be in the server section"
         );
 
         // Both TLS versions present.
@@ -257,6 +269,32 @@ mod tests {
         assert!(
             !rendered.contains("fail_if_no_peer_cert"),
             "verify_none should omit fail_if_no_peer_cert: {rendered}"
+        );
+    }
+
+    #[test]
+    fn render_fail_cert_absent_from_client_section() {
+        // Regression: `fail_if_no_peer_cert` is a server-only ssl option.
+        // OTP's `ssl:connect` returns `{error, {option, server_only,
+        // fail_if_no_peer_cert}}` if the option appears in the client
+        // section; `net_kernel:connect_node` returns `false` without
+        // connecting. The renderer must gate this option to the server
+        // section only.
+        let cfg = test_cfg();
+        let rendered = render_ssl_dist_conf(&cfg);
+
+        // Use the `{server,` marker as the client/server boundary.
+        let server_start = rendered.find("{server,").expect("{server, section present");
+        let client_section = &rendered[..server_start];
+        let server_section = &rendered[server_start..];
+
+        assert!(
+            !client_section.contains("fail_if_no_peer_cert"),
+            "fail_if_no_peer_cert must not appear in the client section: {rendered}"
+        );
+        assert!(
+            server_section.contains("{fail_if_no_peer_cert, true}"),
+            "fail_if_no_peer_cert must appear in the server section: {rendered}"
         );
     }
 
