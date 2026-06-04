@@ -62,12 +62,6 @@ Items in `backlog.md`, in priority order:
   erly-cluster and erly-cluster-mutate: inline reply parsing
   not covered by any oracle; ADR 0015 (benchmark deferral)
   cited as carve-out (category error). Reframe and queue.
-- **Axis-3 batch 5 follow-on (5 entries).** All drift/cosmetic
-  scope-doc text issues: supervisor-host-core test-count drift
-  (4->10), genserver-core callback_dispatch.rs undocumented,
-  beam-format probe.rs + otp29 fixture undeclared, crashdump
-  with-distribution overclaim, elixir-quoted fixture count
-  drift, erl-ast roundtrip filename + missing test files.
 - **Axis-3 batch 4 follow-on (1 entry).** erly-cprof-blocking
   DoD says `#[ignore]` but code uses OtpFixture self-skip.
 - **Periodic-audit continuation.** Axis-3 batch 6, axis-4
@@ -98,42 +92,24 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Axis-4-b3 blockers reframed + axis-2 strategy retrospective +
-axis-3-b5 + axis-4-b4 wave (2026-06).** Four parallel chunks
-landed (15 commits).
+**Axis-3 batch 5 follow-on closed (2026-06, 1 commit, 6 scope
+docs).** All 5 plan-named drift/cosmetic entries resolved:
 
-- **Axis-4 batch 3 blockers reframed (4 commits).** All four
-  blocker crates (erly-process-info, erly-persistent-term,
-  erly-supervisor, erly-system-info) reframed to honest
-  deferred-with-engineering-reason posture (Path B per port-
-  info's model). Misleading ADR 0016 citations removed; each
-  Deferred entry cites ADR 0008 + ADR 0017 with concrete
-  blockers (41 Item variants, write-BIF fixture setup, 8 BIFs
-  + 4 destructive verbs, 50+ SystemInfoKey variants
-  respectively). Oracle implementation queued as 4 follow-on
-  chunks; agent recommended persistent-term as the simplest
-  starting point.
-- **Axis-2 strategy retrospective (5 commits, 19 findings
-  closed).** Concurrency-direction docs (00, 01, 02-roadmap,
-  06, 07) rewritten post-shipped: forward-looking language ->
-  past tense; phantom crate names (`erly-iff`, `erly-elixir-
-  ast`) replaced with shipped equivalents; dead path
-  references fixed; ADRs 0028-0032 Status flipped from
-  Proposed to Accepted; Roadmap Wave-4/6/7 stale Remaining
-  lists cleared; Pattern-G open question marked resolved.
-- **Axis-3 batch 5 (1 commit, 12 crates).** 5 findings (0
-  blockers, 4 drift, 1 cosmetic): supervisor-host-core test
-  count drift, genserver-core callback_dispatch.rs
-  undocumented, beam-format probe.rs + otp29 fixture
-  undeclared, crashdump with-distribution overclaim, elixir-
-  quoted fixture count drift, erl-ast filename + test files.
-- **Axis-4 batch 4 (1 commit, 12 crates).** 6 more blockers
-  (the ADR 0016 miscitation pattern propagated to 4 more
-  BIF codec crates: app-runtime, net-kernel, pg, global)
-  plus 2 blocker-class issues in cluster + cluster-mutate
-  (inline parsing, ADR 0015 mis-cited as carve-out). The
-  miscitation now confirmed in 7 crates total across the
-  two batches.
+- supervisor-host-core: test count updated from 4 to 10;
+  F-0003 and F-0007 regression guards now enumerated.
+- genserver-core: added DoD bullet for
+  tests/callback_dispatch.rs (11 tests).
+- beam-format: added probe tests bullet (12 tests, ADR 0018);
+  added otp29_md5_chunks.beam to real-fixtures bullet.
+- crashdump: with-distribution.dump description corrected to
+  hand-crafted; oracle description now distinguishes
+  OTP-extracted entries from the hand-curated one.
+- elixir-quoted: added short_form_module.ex as third fixture
+  in DoD and test strategy.
+- erl-ast (Finding 6 / plan entry 5): stale roundtrip.rs
+  filename fixed to proptest_round_trip.rs; added bullets for
+  round_trip_realotp.rs (7 tests) and printer_unit.rs (96
+  tests) to test strategy.
 
 **Prior chunks (detail in git log):**
 2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
