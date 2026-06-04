@@ -81,8 +81,10 @@ Type theories applied to BEAM code.
 
 The variety of analyses performed on lifted IR.
 
-- **Started:** none in erly; callgraph / typesig / dataflow
-  are deferred until a concrete analyser consumer wires onto the substrate.
+- **Started:** `erly-spec`, `erly-spec-lower`, `erly-types`,
+  `erly-types-stdlib`, `erly-beam-diff` (all Status: ready).
+  Callgraph / typesig / dataflow remain deferred until a
+  concrete analyser consumer wires onto the substrate.
 - **Anticipated:** callgraph, typesig, dataflow as core. Beyond
   that: liveness, reaching definitions, escape analysis, effect
   analysis, mutation analysis, concurrency / race detection,
@@ -118,9 +120,11 @@ The variety of analyses performed on lifted IR.
 
 What you can do *with* a running BEAM cluster from outside it.
 
-- **Started:** none.
-- **Anticipated:** introspection (process info, supervision
-  trees, ETS, system stats, trace events). Beyond that: code
+- **Started:** `erly-cluster`, `erly-cluster-blocking`,
+  `erly-cluster-tokio`, `erly-cluster-fanout`,
+  `erly-cluster-mutate`, `erly-cluster-strategy`
+  (all Status: ready).
+- **Anticipated:** beyond shipped introspection: code
   distribution (push code to nodes), cluster formation,
   topology management, process migration, leader election,
   CRDT primitives, lock services, distributed pub/sub, split-
@@ -137,10 +141,13 @@ What you can do *with* a running BEAM cluster from outside it.
 Analysing artefacts produced by a BEAM that has died, paused, or
 been profiled.
 
-- **Started:** none.
-- **Anticipated:** crash dumps, heap dumps, trace formats (TTB,
-  dbg), profiling outputs (fprof, cprof, eprof), system_monitor
-  events, IO traces, dist traffic captures, log file formats.
+- **Started:** `erly-crashdump`, `erly-dets`, `erly-disk-log`,
+  `erly-fprof`, `erly-eprof`, `erly-cprof`, `erly-msacc`,
+  `erly-ttb`, and their `-blocking` / `-tokio` siblings
+  (all Status: ready).
+- **Anticipated:** beyond shipped formats: heap dumps,
+  system_monitor events, IO traces, dist traffic captures,
+  log file formats.
 - **Ceiling:** bounded -- finite list of OTP-produced artefacts.
   Each has its own quirks and version drift, but the list itself
   does not grow except at the rate OTP adds new tools.
@@ -153,8 +160,11 @@ been profiled.
 Working with Erlang / Elixir / Gleam source text rather than
 compiled artefacts.
 
-- **Started:** none in erly; prior-art source-analysis crates
-  (tree-sitter per language, rowan trees, incremental parse) inform the shape.
+- **Started:** `erly-source`, `erly-edoc`, `erly-exdoc`,
+  `erly-elixir-quoted`, `erly-elixir-dbgi`, `erly-elixir-spec`,
+  `erly-behaviours`, `erly-project`, `erly-project-lock`,
+  `erly-project-probe`, `erly-erl-ast`, `erly-erl-rewrite`,
+  `erly-core-erlang`, `erly-gleam-cache` (all Status: ready).
 - **Anticipated:** tree-sitter wrappers, rowan trees per language,
   pretty-printers, formatters compatible with existing tools
   (erlfmt, mix format, gleam format), refactoring primitives
