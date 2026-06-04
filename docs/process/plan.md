@@ -186,6 +186,40 @@ behind Phase 7.  This session's landed work since the `v0.5.0` tag:
 - **`docs/process/block-on-elimination-survey.md`** (commit
   `8a98911`): 14-site inventory + 5-chunk landing plan; chunks
   1-4 LANDED (inet + ssl + port); chunk 5 (pg) queued.
+- **#4 chunk 2: `Process.pending_trap` + `TrapFuture` type alias**
+  (commit `f8d4c9d`).  Additive field; readied for chunks 3-4 to
+  install + poll. Resolves Q2 from the design doc -- `ProcessImpl`
+  already has `pending_exception` for async-exception injection.
+- **#73 chunk 1: `DREAMVM_TRACE_DISPATCH` migrated to `tracing`**
+  (commit `da99158`). `dreamvm_interp::dispatch` target with
+  structured `pid` / `module` / `function` / `arity` fields;
+  `OnceLock<bool>` ENABLED deleted; phase{3,4,5,6}_boot.rs doc
+  strings updated to `DREAM_LOG=dreamvm_interp=trace`.
+- **#5 chunk 1: `DistEvent` + `DistInbox` substrate**
+  (commit `ca3441a`). New `crates/dreamvm-resources/src/dist_inbox.rs`
+  module with `DistEvent` enum (9 variants), `DistInbox::new()`
+  factory returning `(Sender, Receiver)`, `DistInboxRouter`
+  multi-scheduler skeleton (single-shard for v0.5). Q5 resolved:
+  raw `Term` carried for exit reasons; `DistInboxNodeDownCause`
+  is a local L5 enum mirroring `dreamvm_distribution::NodeDownCause`.
+- **#81 fresh_ref `nonode@nohost` audit** (commit `082b0fc`).
+  Documented the wire-encode substitution at
+  `dreamvm-distribution::local_identity::resolve` as a load-bearing
+  invariant per OTP's `_unchecked_internal_ref_node`/`erts_this_node`
+  model. New `fresh_ref_carries_nonode_sentinel` +
+  `fresh_ref_is_unique_across_calls` tests pin the BIF behaviour.
+- **#82 dist monitor end-to-end integration test**
+  (commit `94a7853`). New `multi_peer_remote_monitor.rs` covers the
+  three legs: `remote_process_exit_delivers_down` /
+  `demonitor_with_flush_suppresses_down` /
+  `nodedown_delivers_noconnection_down`. Real in-process TLS-dist
+  (same pattern as `tls_mesh.rs`), no mocks.
+- **Match-spec `{const, V}` regression fix** (commit `f0ad2e7`).
+  The 1a360fb wholesale rewrite of `match_spec.rs` lost the
+  `{const, Value}` arm that 340b001 had added. Phoenix.Tracker.State
+  CRDT guards (`{:"/=", :"$1", {:const, local_replica}}`) raised
+  badarg, crashing Tracker.Shard on every cross-node heartbeat.
+  `just acceptance` back to 11/0.
 
 The v0.5 closure work (Z4 + Z5 + Z6) is summarised in commit
 history before the tag (`0e2828a`) and in
@@ -205,10 +239,8 @@ multiple sessions:
   Precondition for cleanly splitting the scheduler onto its own
   thread without `Mutex<Scheduler>` wrap.
 - **`erlang:monitor(process, RemotePid)` dist signal path**
-  (task #38).  DOP_MONITOR_P setup + DOP_MONITOR_P_EXIT inbound /
-  outbound + nodedown synthesis.  Substantial.  A prior agent
-  attempt was killed (escaped its worktree); re-dispatch with
-  strict CWD guards.
+  (task #38).  CLOSED in full this session; covered above + by
+  the new `multi_peer_remote_monitor.rs` acceptance test.
 - **`apply_fun` trap+resume substrate** (task #54).  Unblocks
   telemetry handler dispatch + `ets:foldl/foldr` / `maps:fold`
   with blocking closures.

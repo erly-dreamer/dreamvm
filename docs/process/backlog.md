@@ -736,6 +736,21 @@ Not work items; design lessons that should bias future decisions.
   the LV HTML), not the underlying Phoenix.Socket.Broadcast
   shape.
 
+- **Wholesale-rewrites must port forward existing fixes.** The
+  1a360fb `match_spec.rs` rewrite ("eval_expr -> Option<Term> +
+  full guard_tab[] operator set") swept across the file and
+  silently dropped the `{const, V}` arm that 340b001 had added
+  three commits earlier to close g1b_pubsub_broadcast_crosses_nodes.
+  Preflight stayed green (no unit test pinned `{const, V}` before
+  this session); the regression only surfaced in acceptance,
+  intermittently, because Phoenix.Tracker.Shard crashing on every
+  cross-node heartbeat looked like flake until isolated. **Rule:**
+  any non-trivial rewrite that touches the same surface as a recent
+  load-bearing fix should grep the file for the fix's symbols
+  before submitting -- and the fix's commit should LAND a unit
+  test that pins it (340b001 was a 4-bug fix arc and skipped this
+  step). Cross-ref `f0ad2e7` for the shape of the missing test.
+
 - **Bad-BIF-in-supervised-process cascade is a real diagnostic
   trap.** The Phase 6.3 broadcast wedge surfaced as "n1's WS
   is silent for 60+s" -- because Tracker.Shard restart-
