@@ -24,25 +24,6 @@ removed entirely; git log carries the history.
 
 ## Cross-cutting work
 
-- **`Node::start_X_blocking` sweep (ADR 0025).** The Node-bound
-  constructor surface ships its pilot pair today
-  (`Node::start_rpc` + `Node::start_process_info_blocking`) over
-  the `NodePeerHandle` adapter-borrow primitive in
-  `erly-node-blocking`. The remaining owned-adapter `-blocking`
-  capability families enumerated in ADR 0025's *Scope* section
-  each take one `Node::start_X_blocking` method per the pilot
-  shape: `supervisor`, `sys`, `system-info`, `persistent-term`,
-  `pg`, `global`, `net-kernel`, `code`, `file`, `port-info`,
-  `app-runtime`, `cprof`, `eprof`, `fprof`, `trace`,
-  `instrument`, `msacc`. Each method is ~50-100 lines
-  (`NodeCore::allocate_client_pid`; bind the `NodePeerHandle`;
-  call the family's `with_adapter`; return
-  `(Client, Pid, Mailbox)`). Engineering reason for queueing:
-  the sweep is a coherent ~17-crate chunk with identical shape,
-  not a per-family decision -- ADR 0025 already settled the
-  design. **Trigger:** a focused sweep pass. No per-family
-  forcing function needed.
-
 - **erly-sys oracle.** 11 of 12 BIF codecs that owe an ADR-0008 oracle
   have committed oracles; erly-sys is the remainder. Engineering
   reason: setup-then-read fixture orchestration for write/mutating sys
