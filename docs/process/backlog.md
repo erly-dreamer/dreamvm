@@ -205,8 +205,46 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - ETF Port serialization (V4_PORT_EXT tag 120) encoding +
   decoding.
 - `phash2` for Funs / Resources / Refs (currently placeholder).
-- `erlang:trace/3` + trace primitives.
+- `erlang:trace/3` decomposed: (a) trace-flag field on `Process`
+  PCB, (b) `trace/3` body (`all` / `new` / `existing` selectors),
+  (c) `trace_pattern/3` body with per-MFA match-spec in code
+  table, (d) `trace_info/2` read-back, (e) `trace_delivered/1`
+  barrier, (f) event emission at dispatch points (call, return,
+  send, receive, spawn, exit, gc), (g) IP-tracer port wiring.
+- `erlang:trace_pattern/3 [call_count]` per-MFA counter
+  (`:cprof` substrate).
+- `erlang:trace_pattern/3 [call_time]` per-MFA call-time
+  accumulator (`:eprof` substrate; ERTS-internal state).
 - `erlang:system_profile/2`, `system_monitor/{1,2}`.
+- `erlang:memory/{0,1}` BEAM memory categories (`total`,
+  `processes`, `processes_used`, `system`, `atom`, `atom_used`,
+  `binary`, `code`, `ets`).
+- `erlang:ports/0` (return list of all open ports).
+- `erlang:port_info/{1,2}` full keys (`connected`, `name`,
+  `command`, `links`, `id`, `input`, `output`, `os_pid`,
+  `registered_name`, `monitored_by`).
+- `erlang:halt/{0,1,2}` BIF (currently absent; OTP code
+  calling `halt/1` hits `undef`).
+- `erlang:process_info/1` (arity 1, all-keys form; currently
+  not registered).
+- `process_info/2` keys: `initial_call` (persist `SpawnIntent::
+  Mfa` on `Process`), `monitored_by` (expose `monitors_in`
+  set), `total_heap_size` + `garbage_collection` map (GC
+  substrate dependency), `backtrace` / `last_calls` (stacktrace
+  materialisation).
+- `erlang:system_info` missing keys: `atom_count`, `atom_limit`,
+  `ets_count`, `ets_limit`, `port_count`, `port_limit`,
+  `memory`, `allocated_areas`, `lock_counters`,
+  `microstate_accounting`, `dirty_cpu_schedulers*`,
+  `run_queues`, `fullsweep_after`, `min_heap_size`,
+  `min_bin_vheap_size`.
+- `erts_internal:atomics_*` family (`atomics_new`, `_get`,
+  `_put`, `_add`, `_exchange`, `_compare_exchange`, `_info`)
+  -- the BIF layer under `atomics.erl`.
+- `erts_debug:flat_size/1`, `erts_debug:size/1` -- term word-
+  size calculators for memory analysis tools.
+- `process_flag/2` `error_handler` flag stored + honored in
+  dispatch fallback path (Elixir's `Kernel.ErrorHandler` reads).
 
 ## Stdlib BIFs
 
@@ -239,6 +277,34 @@ Cross-cutting clusters. Per-crate detail in scope docs.
   `put_chars` / `setopts` / `getopts` intercepts that shadow OTP
   `io.beam`.
 - `prim_tty:isatty/1` real check (currently hardcoded `true`).
+- `zlib:*` native NIF surface (`open`, `close`, `deflateInit`,
+  `deflate`, `inflate`, `compress`, `uncompress`, `zip`, `unzip`,
+  `crc32`, `adler32`). Blocks `.ez` archive loading,
+  `term_to_binary [compressed]`, HTTP gzip, `prim_zip.beam`.
+- `atomics` module: `erts_internal:atomics_*` family (under the
+  BIFs cluster above). The pure-Erlang `atomics.beam` wrapper
+  works once the BIFs land.
+- `prim_buffer` NIF surface. Blocks `file:read_line/1` and
+  buffered file I/O (log-file tails, config-file parsers,
+  line-by-line escripts).
+- `erlang:statistics(wall_clock)` + `statistics(runtime)`
+  explicit support. Blocks `eunit` test timing; eunit otherwise
+  auto-loads cleanly.
+- `tprof` (OTP 26+ profiler). Uses `erlang:trace_pattern/3`.
+- `peer` module + `peer:start/1`. Blocks `mix test --distributed`
+  + ct distributed suites. Gate: `open_port({spawn_executable,
+  ...})`.
+- `xmerl` auto-load verification (rebar3 hex.pm manifest
+  parsing). Pure Erlang but uses binary pattern matching.
+- `net_adm:ping/1` + `names/0,1` (gated on `rpc:call` from
+  ERLY-OWNED cluster).
+- `gb_trees`, `gb_sets`, `digraph`, `digraph_utils`, `queue`,
+  `filename`, `base64`, `uri_string`, `xmerl`, `sets` (OTP 24+)
+  auto-load verification sweep. Surface any `bs_match` or
+  unaligned-binary cliffs.
+- `meck`, `proper`, `triq` verification once `apply_fun`
+  trap+resume + `code:load_binary/3` + `function_exported/3`
+  land.
 
 ## Network / TLS
 
@@ -304,6 +370,13 @@ Cross-cutting clusters. Per-crate detail in scope docs.
   currently fail).
 - Cover-compiled module support.
 - Module-table cache + concurrent registry safety.
+- `code:root_dir/0` BIF (widely called by rebar3, mix, dialyzer,
+  `ct_run`; currently absent).
+- `OTP_VERSION` file at install root for release tooling
+  (`mix`, `kerl`, `mise`, `asdf` read it).
+- `erlang:load_nif/2` honest result already covered above; add
+  `erlang:make_fun/3`, `erlang:fun_info/2`, `erlang:fun_to_list/1`
+  full coverage (Phase 8 sweep).
 
 ## ETS
 
@@ -337,6 +410,54 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - **`sys` module surface**: `sys:get_state`, `replace_state`,
   `get_status`, `format_status`. OTP introspection tooling
   depends on this.
+- **`init:stop/{0,1}` intercept** -- OTP supervision trees call
+  `init:stop/1` on max_restarts; currently routes to
+  `init.beam -> init_server:stop` which fails with `noproc`
+  (DREAM does not run `init` as a real gen_server).
+- **`init:reboot/0` intercept** -- restart-equivalent for
+  hot-code-reload recovery patterns.
+- **Non-zero exit code on `NodeTerminated`** -- daemon currently
+  exits 0 even when reason is an application crash. Should
+  propagate non-zero to systemd / Docker / heart.
+- **`-shutdown_time N` flag** -- deadline for clean application
+  shutdown before force-halt. Currently the daemon waits
+  indefinitely on a stuck application.
+- **`mix release` embedded mode** -- the `embedded` load mode
+  flag conflicts with DREAM's lazy-load model; the boot script
+  executor needs `embedded` support so `bin/<app> start`
+  scripts work unmodified.
+- **Multiple `-config` / `--sys-config` stacking** -- OTP allows
+  repeated `-config path` flags; DREAM's `--sys-config` is a
+  single `Option<PathBuf>`. Release scripts stack base + overlay.
+- **`sys.config` `{config, "other.config"}` include chaining**
+  -- documented as deferred; promote to v0.6-IN.
+- **Release-directory auto-discovery** -- when running from a
+  standard OTP release layout, auto-discover
+  `releases/<vsn>/sys.config` + `vm.args` from the release root.
+- **`RELEASE_DISTRIBUTION` env var** -- mix release sets this to
+  `name` / `sname` / `none`; the `erl` shim must parse to decide
+  `-name` vs `-sname` vs no-distribution.
+- **`RELEASE_VSN`, `RELEASE_ROOT`, `RELEASE_TMP`, `RELEASE_PROG`,
+  `RELEASE_COMMAND` env var forwarding** -- production release
+  scripts export all of these; mix-release-guide currently only
+  maps `RELEASE_NODE` + `RELEASE_COOKIE`.
+- **`ERL_CRASH_DUMP` env var** -- read at startup to configure
+  the crashdump path (currently `dream.toml [crashdump] path`
+  is the only knob).
+- **`ERL_EPMD_ADDRESS` / `ERL_EPMD_PORT` env var reading** --
+  standard OTP env vars DREAM currently ignores.
+- **`ERL_DIST_PORT` support** -- bypass EPMD entirely for
+  container deployments (OTP 23+).
+- **Panic hook installation** -- `std::panic::set_hook` in
+  `main` to capture a crashdump snapshot on Rust-level panic
+  before abort. Currently Rust panics kill the process without
+  any dump.
+- **SIGUSR1 handler** -- write a crashdump to
+  `$ERL_CRASH_DUMP` without stopping the VM (standard OTP
+  behaviour for live diagnosis).
+- **SIGUSR2 / `heart` protocol** -- heart binary uses SIGUSR2
+  for VM communication; DREAM ignores. Without it, `heart`-
+  based production restarts do not work.
 
 ## Port
 
@@ -349,6 +470,9 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - `{connect, Pid}` ownership transfer.
 - `{fd, In, Out}` open_port mode.
 - `open_port({spawn, Cmd})` shell-splitting.
+- `open_port({spawn_executable, Path}, [{args, [Arg]}])` --
+  required by `peer:start/1` and any code spawning a child
+  Erlang node.
 
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 
@@ -387,6 +511,47 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
 - FHS layout decision (where DREAM installs so `which erl`
   resolves).
 - asdf / mise / kerl plugin so version-managers work.
+- **`~/.erlang.cookie` auto-read** -- when no cookie is
+  configured via CLI/env/`dream.toml`, fall back to
+  `erly-cookie::read_default()` + `ensure_default()`. Currently
+  DREAM uses `""` as default, silently breaking distribution
+  with any node that auto-generated its cookie.
+- **`-mode` flag value live** -- store actual `interactive` /
+  `embedded` / `minimal` from `vm.args` and return it from
+  `init:get_argument`. Currently hardcoded to `embedded`.
+- **`-eval <Expr>`, `-s M F`, `-run M F [A...]`, `-noshell`** as
+  first-class `erl`-compat invocation modes.
+- **`.erlang` startup file** read at node boot (after
+  `-eval`/`-s`/`-run` mode lands).
+- **Nested `-args_file` inside `vm.args`** -- OTP supports
+  recursive args-file chaining; DREAM's parser does not.
+- **VM flag wiring from `vm.args`**: `+P` (max processes),
+  `+Q` (max ports), `+S` (scheduler count -- currently only
+  `dream.toml` does this), `+t` (atom table size), `+Bd`/`+Bi`/
+  `+Bc` (break mode), `+zdbbl` (dist buffer busy limit), `+A`
+  (async pool size), `+W` (driver warning mode). Today all
+  accepted-and-ignored.
+- **Reject or warn on unrecognised `+` flags** -- operators
+  currently get zero feedback on `vm.args` typos.
+- **DREAM install directory layout** -- ERTS-equivalent paths
+  so `mix release` startup scripts can resolve `$ROOTDIR`,
+  `bin/erl`, `bin/erlc`, `bin/epmd` symlinks. Required for
+  the `bin/<app> start` muscle-memory flow.
+- **`cargo xtask install` recipe** -- produce the install
+  layout + symlinks; ship as a single command.
+- **`mise` plugin** (`bin/install` + `bin/list-all` shell
+  scripts) so `mise install dream@0.6` works alongside
+  `mise install erlang@28.3`.
+- **`asdf-dream` plugin** for the asdf ecosystem (community
+  plugin shape).
+- **`epmd` shim binary** -- pass-through to system epmd so
+  scripts that call `epmd` directly (e.g., `epmd -names`) do
+  not fail.
+- **`rex` gen_server auto-start** on distributed node boot
+  (prerequisite for `erl_call` / `rpc:call` via the legacy
+  `rex` path).
+- **Gleam compose-chain smoke test** -- verify `gleam run`
+  against DREAM `erl` shim surfaces no flag or BIF gaps.
 
 ## Observability / introspection (BEAM-shaped only)
 
@@ -410,7 +575,22 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
 - **`logger_olp`** overload protection + async-mode.
 - **Logger metadata propagation** through `proc_meta/0`
   (currently silently dropped; observable as no correlation ID in
-  Phoenix logs).
+  Phoenix logs). Wire `'$logger_metadata$'` from process
+  dictionary into the BIF path.
+- **`logger_std_h` + `logger_olp` substrate** -- allow OTP's
+  default handler to run (currently suppressed in `ac_tab`
+  seeding). Requires `logger_sup` + `logger_olp` as real
+  supervised kernel processes.
+- **DREAM crashdump section population** -- wire introspection
+  snapshot accessors on `ProcessTable`, `dreamvm-sched`,
+  `dreamvm-ets`, `dreamvm-node` for live capture at fault
+  time. The CBOR dump writer exists; the inputs are stubs.
+- **OTP-compatible text `erl_crash.dump`** (or explicit
+  v0.6-OUT decision) -- `crashdump_viewer` + `:recon` dump
+  tools expect the text format; DREAM emits CBOR only.
+- **Headless `:int` / `:debugger`** -- gated on
+  `erlang:suspend_process/1` + `erlang:load_binary/3`. wx GUI
+  remains v0.6-OUT; headless breakpoint sessions are v0.6-IN.
 
 ## Test discipline / oracles
 
@@ -457,6 +637,42 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
 - `dreamvm-cli` `cluster status` subcommand (control-plane RPC).
 
 ---
+
+# Migration documentation (v0.6 pre-ship)
+
+User-facing documentation gaps surfaced by the Phase 8 brainstorm.
+These do not gate the v0.6 code work but block external evaluators
+and BEAM-user migration.
+
+- **"How to install DREAM" guide.** Nothing exists today. At
+  minimum: `cargo install dreamvm-cli` developer path; the
+  compat-binary tree install path once that ships; the
+  `mise install dream@0.6` flow once the plugin ships.
+- **"Known limitations for BEAM users" page.** Standalone single-
+  page summary of what is not yet supported. The compat matrix is
+  too granular; the backlog is internal. This is the page a
+  developer lands on when evaluating DREAM.
+- **"DREAM crashdump vs OTP crashdump" note** in the diagnostic
+  runbook. CBOR vs text format; `crashdump_viewer` cannot read
+  DREAM dumps; explain the divergence + the `jq` workflow.
+- **"VM tuning guide" standalone doc.** Maps `vm.args` `+P` /
+  `+Q` / `+S` / `+M*` / `+h*` flags to what DREAM honors. An
+  operator coming from a `+P 1000000 +Q 65536` background has
+  no roadmap today.
+- **"Hot upgrade workaround"** section in `mix-release-guide.md`.
+  Until `release_handler` / appup is implemented, document the
+  rolling-restart procedure (drain connections, restart with new
+  code, reconnect via `seed_nodes`) and the blue-green pattern.
+- **`mix test` against DREAM** explicit empirical scenario entry
+  (currently covered only by the broader Mix research thread).
+  Distinct blockers: `apply_fun` for ExUnit, `telemetry` for
+  instrumented tests, `code:load_binary/3` for `meck`.
+- **`mix profile.fprof` / `eprof` / `cprof` / `tprof`** migration
+  guide. Cross-link to backlog entries; document that these need
+  the trace BIF substrate first.
+- **`compat-matrix` stale entries refresh.** `counters` is in
+  the matrix as unimplemented but landed at B4. Sweep the matrix
+  on each chunk so it stays current.
 
 # v0.6-CONTINGENT -- gated on perf bar
 
