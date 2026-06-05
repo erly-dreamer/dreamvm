@@ -69,7 +69,10 @@ mod zlib_mod;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};
 pub use export_registry::ExportRegistry;
-pub use lifecycle::{get_default_cookie, seed_default_cookie, seed_live_node, seed_node_alive};
+pub use lifecycle::{
+    drain_disconnect_requests, get_default_cookie, seed_default_cookie, seed_live_node,
+    seed_node_alive,
+};
 pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,

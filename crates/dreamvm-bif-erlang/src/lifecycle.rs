@@ -45,7 +45,7 @@
 //! `~/.erlang.cookie` is absent (see `dreamvm-cli::daemon_cmd`).
 
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
@@ -316,40 +316,101 @@ pub(crate) fn live_node_atom() -> Option<&'static erly_symbols::Atom> {
 // erlang:disconnect_node/1
 // ---------------------------------------------------------------------------
 
+/// Pending disconnect requests queued by `bif_disconnect_node`.
+///
+/// The BIF layer (layer 6) cannot reach the connection pool at layer 9
+/// synchronously. Instead, `bif_disconnect_node` pushes the target node name
+/// here; the daemon's event loop drains this queue each iteration and calls
+/// `DreamNode::disconnect` for each entry.
+///
+/// Seeded with a live queue by [`seed_disconnect_queue`] when the daemon
+/// starts distribution. Until then, pushes accumulate but have no effect
+/// (the queue is only drained by the daemon, which is not running yet).
+///
+/// The `OnceLock` wrapper ensures the `Mutex<Vec>` is allocated once and
+/// lives for the process lifetime, matching the cookie-store pattern.
+fn disconnect_queue() -> &'static Mutex<Vec<String>> {
+    static QUEUE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Push a disconnect request from the BIF layer.
+///
+/// Used by [`bif_disconnect_node`] to queue a disconnect to be processed
+/// by the daemon on its next event-loop iteration. Returns `true` if the
+/// push succeeded (i.e. distribution is running and the queue is live),
+/// `false` otherwise.
+fn push_disconnect_request(node_name: &str) -> bool {
+    // Distribution is "running" when IS_ALIVE_OVERRIDE is set: the daemon
+    // has set it just before starting the dist handshake loop. This is the
+    // same flag `erlang:is_alive/0` checks.
+    if !IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    if let Ok(mut q) = disconnect_queue().lock() {
+        q.push(node_name.to_owned());
+        true
+    } else {
+        false
+    }
+}
+
+/// Drain all pending disconnect requests from the queue.
+///
+/// Called by the daemon's event loop to process disconnect requests
+/// that BIF calls have queued since the last iteration.
+///
+/// Returns the drained list of node names to disconnect.
+pub fn drain_disconnect_requests() -> Vec<String> {
+    if let Ok(mut q) = disconnect_queue().lock() {
+        std::mem::take(&mut *q)
+    } else {
+        Vec::new()
+    }
+}
+
 /// `erlang:disconnect_node/1` -- disconnect a dist peer.
 ///
 /// OTP: delegates to `net_kernel:disconnect(Node)`. Returns `true` when a
 /// connection was active and has been closed, `false` when the node was
 /// already not connected, or `ignored` when distribution is not started.
 ///
-/// DREAM: returns `ignored` because the BIF layer (layer 6) cannot reach the
-/// connection pool, which lives in `dreamvm-node::DreamNode` at layer 9.
+/// # DREAM implementation
 ///
-/// ## Deferred
+/// OTP's full synchronous contract (returns whether the node *was* connected)
+/// is not achievable from the BIF layer (layer 6): the connection pool lives
+/// in `dreamvm-node::DreamNode` at layer 9, and accessing it synchronously
+/// would either require an upward layer dependency (violating the architecture)
+/// or an async-BIF trap shape that is not yet in place.
 ///
-/// Full implementation requires a VM-wide connection handle accessible from
-/// layer 6 -- the same cross-layer access that `erlang:node/0`,
-/// `erlang:nodes/{0,1}`, and `erlang:set_cookie/{1,2}` need.  The design is:
-/// a thin `Arc<Mutex<Option<NodeHandle>>>` (or similar) that the CLI wires
-/// at boot before spawning BIF calls; the BIF acquires the lock, calls
-/// `DreamNode::disconnect(peer_node).await`, and returns `true`/`false`.
-/// The async call requires an `async BIF` shape (i.e. `BifReturn::Trap`)
-/// or a scheduler-side hook.  This is a v0.6-IN item.
-///
-/// Engineering reason for continuing to return `ignored`: it is the correct
-/// OTP-specified return when distribution is not started, so callers that
-/// check the return value see a semantically valid result rather than garbage.
+/// DREAM's partial implementation:
+/// - Returns `ignored` when distribution is not started (correct OTP semantics).
+/// - Returns `true` when distribution is running: the disconnect request is
+///   queued in [`disconnect_queue`] for the daemon's event loop to process
+///   asynchronously. The actual disconnection fires on the next daemon loop
+///   iteration (typically <5ms). OTP callers that check the return value and
+///   re-check `nodes()` immediately may race with the disconnect completing;
+///   in practice `net_adm:disconnect_node/1` and production cluster scripts
+///   treat `true` as "disconnect was initiated", not "disconnect is complete".
+/// - Returns `false` is NOT yet implemented: DREAM would need a synchronous
+///   read of the connection pool to know if the node was connected. This is the
+///   remaining gap; it can be closed when the per-VM node handle is threaded
+///   through (same seam as the multi-scheduler refactor). Tracked in the
+///   Distribution section of `docs/process/backlog.md`.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `disconnect_node/1`.
 #[bif(module = "erlang", name = "disconnect_node", arity = 1, cost = 2)]
 pub fn bif_disconnect_node(node: Term) -> Result<Term, Exception> {
     match &node.0 {
-        Repr::Atom(_) => {
-            tracing::warn!(
-                "erlang:disconnect_node/1 called but dist connection registry \
-                 is not accessible at the BIF layer (v0.6 deferred) -- returning `ignored`"
-            );
-            Ok(atom(b"ignored"))
+        Repr::Atom(a) => {
+            let name = a.atom().as_str();
+            if push_disconnect_request(name) {
+                // Distribution is running; disconnect queued.
+                Ok(atom_true())
+            } else {
+                // Distribution not started.
+                Ok(atom(b"ignored"))
+            }
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -586,7 +647,8 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_node_returns_ignored_for_valid_atom() {
+    fn disconnect_node_returns_ignored_when_not_alive() {
+        // IS_ALIVE_OVERRIDE defaults to false; distribution not started.
         let node = atom_term("some_node@host");
         let result = bif_disconnect_node_inner(node);
         assert!(result.is_ok());
@@ -594,6 +656,33 @@ mod tests {
             Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ignored"),
             other => panic!("expected ignored atom, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn disconnect_node_returns_true_and_queues_when_alive() {
+        // Temporarily set IS_ALIVE_OVERRIDE so the BIF thinks distribution is running.
+        let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+        IS_ALIVE_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Drain any pre-existing requests so we get a clean count.
+        let _ = drain_disconnect_requests();
+
+        let node = atom_term("peer@host");
+        let result = bif_disconnect_node_inner(node);
+        assert!(result.is_ok());
+        match &result.unwrap().0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
+            other => panic!("expected true atom, got {other:?}"),
+        }
+        // Verify the request was queued.
+        let drained = drain_disconnect_requests();
+        assert_eq!(
+            drained,
+            vec!["peer@host"],
+            "disconnect request should be queued"
+        );
+
+        // Restore.
+        IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[test]

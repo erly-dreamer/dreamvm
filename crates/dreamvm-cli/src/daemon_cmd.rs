@@ -2042,6 +2042,15 @@ async fn run_until_signal(
             }
         }
 
+        // 3b. BIF-initiated disconnects (erlang:disconnect_node/1).
+        //     The BIF layer queues node names to disconnect; we drain and act
+        //     on each iteration. DreamNode::disconnect is a no-op for unknown
+        //     nodes, so this is safe to call unconditionally.
+        for peer_name in dreamvm_bif_erlang::drain_disconnect_requests() {
+            tracing::debug!(peer_name, "daemon: processing BIF disconnect_node request");
+            node.disconnect(&peer_name).await;
+        }
+
         // 4. Periodic seed reconnect (C9): re-dial any seed not in the pool.
         //    Also re-dial any previously-connected non-seed peer that dropped
         //    (auto-reconnect after `net_tick_timeout` or clean disconnect).
