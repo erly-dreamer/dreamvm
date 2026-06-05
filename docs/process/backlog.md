@@ -184,18 +184,26 @@ Closed in v0.6 Chain D batch:
 
 ## Process model + signals
 
-- **`Signal::Down` producer through signal queue.** Currently
-  bypasses the queue; ordering relative to other signals on the
-  same observer is wrong.
-- **Signal priority ordering beyond FIFO.** OTP has `kill` priority
-  over other signals; DREAM is FIFO.
-- **Signal drain at non-LoopRec boundaries.** CPU-bound process
-  ignores `exit/2` until next `receive`. BEAM divergence.
-- **`unlink/1` async semantics with `Signal::Unlink` /
-  `UnlinkAck`.** DREAM is sync; observable difference under
-  exit races.
-- **Exit-propagation iteration order stability.** Currently
-  `HashSet` (hash-randomised); OTP uses AA-tree (deterministic).
+- ~~**`Signal::Down` producer through signal queue.**~~ CLOSED: `exit_process`
+  now enqueues `Signal::Down`; `SignalQueue::flush_down_signal` handles
+  `demonitor(flush)` scrub from the queue. v0.6 signal-queue batch.
+- ~~**Signal priority ordering beyond FIFO.**~~ CLOSED: `SignalQueue` two-queue
+  model -- direct kill in `high_prio`, all others FIFO in `inner`. v0.6
+  signal-queue batch.
+- ~~**Signal drain at non-LoopRec boundaries.**~~ CLOSED: already implemented
+  as A.15 (reduction-boundary signal check in `dispatch_loop`). Confirmed by
+  `signal_drain_at_reduction_boundary_*` tests.
+- **`unlink/1` async semantics with `Signal::Unlink` / `UnlinkAck`.**
+  DREAM is sync; observable difference under exit races. OTP queues
+  `Signal::Unlink { id }` to target; target sends `Signal::UnlinkAck { id }`
+  back; unlinker only removes target from its link set on receipt of ack.
+  Implementation requires: per-process `links_unlinking: HashMap<ErlPid, u64>`
+  tracking, `Signal::UnlinkAck` variant, changed `bif_unlink` to NOT call
+  `table.unlink()` (only remove from target's links), drain handler for
+  `UnlinkAck`. Documented in `dreamvm-process.md` BEAM-compat deviations.
+- ~~**Exit-propagation iteration order stability.**~~ CLOSED: `Process.links`
+  is now `BTreeSet<ErlPid>` (deterministic ascending-pid order). v0.6
+  signal-queue batch.
 - **Cross-node monitor `{alias, demonitor}` semantics.**
 - **`monitor/3` alias delivery** (route message to alias owner).
 - **`erlang:alias/1` + `unalias/1`** standalone BIFs (not
