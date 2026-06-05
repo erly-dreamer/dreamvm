@@ -371,11 +371,12 @@ fn port_stdout_delivered_to_owner_mailbox() {
         binary_mode: true,
         eof: false,
         exit_status: false,
+        packet: dreamvm_port::PacketMode::Raw,
     };
     let handle = tokio::runtime::Handle::current();
     sched
         .port_table_mut()
-        .open_port(&cfg, owner.id() as u64, &handle)
+        .open_port(&cfg, owner.clone(), &handle)
         .expect("open /bin/echo port");
 
     // A spinner keeps run_one slotting while the reader task fills the channel.

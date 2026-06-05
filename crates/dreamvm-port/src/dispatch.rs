@@ -78,16 +78,17 @@ fn stub_badarg(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The v0.3 `erlang:` port BIF registry.
+/// The v0.6-IN `erlang:` port BIF registry.
 ///
-/// 5 BIFs: `open_port/2`, `port_command/2`, `port_close/1`, `port_info/1`,
-/// `port_info/2`.  At v0.3 the `func` pointers are stubs; real dispatch is
-/// out-of-band (see module doc).
+/// 6 BIFs: `open_port/2`, `port_command/2`, `port_close/1`, `port_connect/2`,
+/// `port_info/1`, `port_info/2`.  At v0.3 the `func` pointers are stubs; real
+/// dispatch is out-of-band (see module doc).
 ///
 /// Cost rationale:
 /// - `open_port/2`: `cost = 5` -- OS fork/exec.
-/// - `port_command/2`: `cost = 2` -- synchronous stdin write.
-/// - `port_close/1`: `cost = 2` -- child kill + wait.
+/// - `port_command/2`: `cost = 2` -- async stdin write (trap-resume).
+/// - `port_close/1`: `cost = 2` -- child kill + async reap.
+/// - `port_connect/2`: `cost = 1` -- owner-field update.
 /// - `port_info/1-2`: `cost = 1` -- O(1) table lookup.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
@@ -109,6 +110,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "port_command",
         arity: 2,
         cost: 2,
+        func: stub_badarg,
+    },
+    BifEntry {
+        module: "erlang",
+        function: "port_connect",
+        arity: 2,
+        cost: 1,
         func: stub_badarg,
     },
     BifEntry {
@@ -214,8 +222,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_has_five_entries() {
-        assert_eq!(BIF_REGISTRY.len(), 5);
+    fn registry_has_six_entries() {
+        assert_eq!(BIF_REGISTRY.len(), 6);
     }
 
     #[test]
@@ -237,6 +245,13 @@ mod tests {
         let table = BifTable::new();
         let r = table.lookup("erlang", "port_close", 1);
         assert!(r.is_some(), "port_close/1 must be in the table");
+    }
+
+    #[test]
+    fn port_connect_2_is_registered() {
+        let table = BifTable::new();
+        let r = table.lookup("erlang", "port_connect", 2);
+        assert!(r.is_some(), "port_connect/2 must be in the table");
     }
 
     #[test]

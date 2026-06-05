@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 
 use dreamvm_error::{BifReturn, Exception};
-use erly_symbols::Port as ErlPort;
+use erly_symbols::{Pid as ErlPid, Port as ErlPort};
 
 use crate::port::{Port, PortConfig, PortMessage};
 use crate::port_id::PortIdGenerator;
@@ -72,11 +72,11 @@ impl PortTable {
     pub fn open_port(
         &mut self,
         config: &PortConfig,
-        owner_id: u64,
+        owner_pid: ErlPid,
         handle: &tokio::runtime::Handle,
     ) -> Result<ErlPort, std::io::Error> {
         let id = self.id_gen.next();
-        let port = Port::spawn(config, id.clone(), owner_id, handle)?;
+        let port = Port::spawn(config, id.clone(), owner_pid, handle)?;
         let key = id.id();
         self.ports.insert(key, port);
         Ok(id)
@@ -110,7 +110,7 @@ impl PortTable {
 
     /// Close a specific port by ID.
     ///
-    /// Returns the closed port's `ErlPort` and `owner_id` so the caller can
+    /// Returns the closed port's `ErlPort` and `owner_pid` so the caller can
     /// deliver `{Port, closed}` to the owner mailbox.
     ///
     /// Returns `None` if the port was not found (already closed or unknown ID).
@@ -120,16 +120,16 @@ impl PortTable {
         &mut self,
         port_id: u64,
         handle: &tokio::runtime::Handle,
-    ) -> Option<(ErlPort, u64)> {
+    ) -> Option<(ErlPort, ErlPid)> {
         let mut port = self.ports.remove(&port_id)?;
         port.close(handle);
-        Some((port.id, port.owner_id))
+        Some((port.id, port.owner_pid))
     }
 
     /// Close all ports owned by the given process (called on owner exit).
     ///
-    /// Returns a `Vec<(ErlPort, u64)>` -- one entry per closed port with the
-    /// port's canonical ID and owner ID.  The caller should deliver
+    /// Returns a `Vec<(ErlPort, ErlPid)>` -- one entry per closed port with
+    /// the port's canonical ID and owner Pid.  The caller should deliver
     /// `{Port, closed}` to the owner's mailbox for each entry.
     ///
     /// This is the owner-EOL integration point.  The scheduler (or
@@ -140,13 +140,13 @@ impl PortTable {
     /// OTP: `erts/emulator/beam/io.c` -- port cleanup in `erts_exit_process`.
     pub fn close_ports_for_owner(
         &mut self,
-        owner_id: u64,
+        owner: &ErlPid,
         handle: &tokio::runtime::Handle,
-    ) -> Vec<(ErlPort, u64)> {
+    ) -> Vec<(ErlPort, ErlPid)> {
         let owned: Vec<u64> = self
             .ports
             .iter()
-            .filter(|(_, p)| p.owner_id == owner_id)
+            .filter(|(_, p)| &p.owner_pid == owner)
             .map(|(k, _)| *k)
             .collect();
 
@@ -154,27 +154,41 @@ impl PortTable {
         for key in owned {
             if let Some(mut port) = self.ports.remove(&key) {
                 port.close(handle);
-                closed.push((port.id, port.owner_id));
+                closed.push((port.id, port.owner_pid.clone()));
             }
         }
         closed
     }
 
+    /// Transfer port ownership to a new process (`port_connect/2`).
+    ///
+    /// Returns `true` if the port was found; `false` if not found.
+    ///
+    /// OTP: `erlang:port_connect/2` -- `erl_port.c` `erts_port_connect`.
+    pub fn connect_port(&mut self, port_id: u64, new_owner: ErlPid) -> bool {
+        if let Some(port) = self.ports.get_mut(&port_id) {
+            port.connect(new_owner);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Drain pending messages from all open ports.
     ///
-    /// Returns a `Vec<(ErlPort, u64, PortMessage)>` -- each element carries
-    /// the port identifier, the owner process's numeric ID, and the message.
+    /// Returns a `Vec<(ErlPort, ErlPid, PortMessage)>` -- each element carries
+    /// the port identifier, the owner process's Pid, and the message.
     ///
     /// The caller (scheduler) converts each `PortMessage` to a mailbox `Term`
     /// and delivers it to the owner process.
     ///
     /// Called once per scheduler loop tick to flush buffered stdout data.
-    pub fn drain_port_messages(&mut self) -> Vec<(ErlPort, u64, PortMessage)> {
+    pub fn drain_port_messages(&mut self) -> Vec<(ErlPort, ErlPid, PortMessage)> {
         let mut out = Vec::new();
         for port in self.ports.values_mut() {
             let msgs = port.drain_messages();
             for msg in msgs {
-                out.push((port.id.clone(), port.owner_id, msg));
+                out.push((port.id.clone(), port.owner_pid.clone(), msg));
             }
         }
         out
@@ -204,12 +218,18 @@ impl Default for PortTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::port::PacketMode;
 
     fn local_handle() -> tokio::runtime::Handle {
         use std::sync::OnceLock;
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         let rt = RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test tokio runtime"));
         rt.handle().clone()
+    }
+
+    fn make_pid(n: u32) -> ErlPid {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+        ErlPid::new(node, n, 0, 0)
     }
 
     fn echo_config() -> PortConfig {
@@ -220,6 +240,7 @@ mod tests {
             binary_mode: true,
             eof: false,
             exit_status: false,
+            packet: PacketMode::Raw,
         }
     }
 
@@ -231,6 +252,7 @@ mod tests {
             binary_mode: true,
             eof: false,
             exit_status: false,
+            packet: PacketMode::Raw,
         }
     }
 
@@ -238,18 +260,19 @@ mod tests {
     fn open_and_close_port() {
         let handle = local_handle();
         let mut table = PortTable::new();
+        let owner = make_pid(1);
         assert!(table.is_empty());
 
         let port_id = table
-            .open_port(&cat_config(), 1, &handle)
+            .open_port(&cat_config(), owner.clone(), &handle)
             .expect("open_port");
         assert_eq!(table.len(), 1);
 
         let result = table.close_port(port_id.id(), &handle);
         assert!(result.is_some(), "close_port must return Some");
-        let (returned_id, owner) = result.unwrap();
+        let (returned_id, returned_owner) = result.unwrap();
         assert_eq!(returned_id, port_id);
-        assert_eq!(owner, 1);
+        assert_eq!(returned_owner, owner);
         assert!(table.is_empty());
     }
 
@@ -265,15 +288,23 @@ mod tests {
     fn close_ports_for_owner_removes_owned_ports() {
         let handle = local_handle();
         let mut table = PortTable::new();
-        let _p1 = table.open_port(&cat_config(), 10, &handle).expect("open 1");
-        let _p2 = table.open_port(&cat_config(), 10, &handle).expect("open 2");
-        let _p3 = table.open_port(&cat_config(), 99, &handle).expect("open 3");
+        let owner_a = make_pid(10);
+        let owner_b = make_pid(99);
+        let _p1 = table
+            .open_port(&cat_config(), owner_a.clone(), &handle)
+            .expect("open 1");
+        let _p2 = table
+            .open_port(&cat_config(), owner_a.clone(), &handle)
+            .expect("open 2");
+        let _p3 = table
+            .open_port(&cat_config(), owner_b.clone(), &handle)
+            .expect("open 3");
 
         assert_eq!(table.len(), 3);
 
-        let closed = table.close_ports_for_owner(10, &handle);
-        assert_eq!(closed.len(), 2, "owner 10 has 2 ports");
-        assert_eq!(table.len(), 1, "owner 99 port remains");
+        let closed = table.close_ports_for_owner(&owner_a, &handle);
+        assert_eq!(closed.len(), 2, "owner_a has 2 ports");
+        assert_eq!(table.len(), 1, "owner_b port remains");
     }
 
     #[test]
@@ -281,7 +312,7 @@ mod tests {
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_id = table
-            .open_port(&echo_config(), 1, &handle)
+            .open_port(&echo_config(), make_pid(1), &handle)
             .expect("open_port");
 
         // Give the reader task time to receive output.
@@ -299,5 +330,27 @@ mod tests {
         );
 
         table.close_port(port_id.id(), &handle);
+    }
+
+    #[test]
+    fn connect_port_changes_owner() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let owner_a = make_pid(1);
+        let owner_b = make_pid(2);
+        let port_id = table
+            .open_port(&cat_config(), owner_a.clone(), &handle)
+            .expect("open_port");
+
+        assert!(table.connect_port(port_id.id(), owner_b.clone()));
+        let port = table.get(port_id.id()).expect("port must exist");
+        assert_eq!(
+            port.owner_pid, owner_b,
+            "owner must have changed to owner_b"
+        );
+
+        // Closing for owner_b should now find the port; owner_a should find none.
+        let closed_a = table.close_ports_for_owner(&owner_a, &handle);
+        assert!(closed_a.is_empty(), "owner_a no longer owns any ports");
     }
 }

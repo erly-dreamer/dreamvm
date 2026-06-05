@@ -39,7 +39,7 @@
 
 [provenance]
 otp_version = "29.0.1"
-generated_at = "2026-05-26T00:00:00Z"
+generated_at = "2026-06-05T00:00:00Z"
 xtask_command = "manual -- see header"
 
 # ---------------------------------------------------------------------------
@@ -93,3 +93,43 @@ name = "closed_message_tag_is_closed_atom"
 oracle_tag = "closed_msg_tag"
 description = "Port closed message second element is atom 'closed'"
 expected_value = "closed"
+
+# ---------------------------------------------------------------------------
+# port_info/1 connected key
+#
+# Verified against OTP 29.0.1 (nonode@nohost):
+#   P = open_port({spawn_executable, "/bin/cat"}, []).
+#   Info = erlang:port_info(P).
+#   {connected, Pid} = lists:keyfind(connected, 1, Info).
+#   is_pid(Pid).   %% -> true
+#
+# The proplist includes {connected, Pid} and the value is a pid.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "port_info_1_includes_connected_key"
+oracle_tag = "port_info_connected_key_present"
+description = "port_info/1 proplist includes a {connected, Pid} entry"
+expected_value = "true"
+
+[[entries]]
+name = "port_info_2_connected_returns_pid"
+oracle_tag = "port_info_2_connected_is_pid"
+description = "port_info(Port, connected) second element is a Pid"
+expected_value = "true"
+
+# ---------------------------------------------------------------------------
+# {spawn, Cmd} shell-mode
+#
+# Verified against OTP 29.0.1:
+#   P = open_port({spawn, "echo shelltest"}, []).
+#   receive {P, {data, B}} -> B end.   %% -> <<"shelltest\n">>
+#
+# {spawn, Cmd} runs Cmd through /bin/sh -c, not as a direct exec.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "spawn_mode_delivers_data_via_shell"
+oracle_tag = "spawn_shell_delivers_data"
+description = "{spawn, Cmd} port delivers data (sh -c path)"
+expected_value = "true"

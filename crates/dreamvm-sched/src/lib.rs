@@ -1969,8 +1969,7 @@ impl Scheduler {
     fn close_owned_ports(&mut self, pid: &ErlPid) {
         let term_pid = dreamvm_term::Pid::new(pid.clone());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            self.port_table
-                .close_ports_for_owner(pid.id() as u64, &handle);
+            self.port_table.close_ports_for_owner(pid, &handle);
             // Task #63: release sockets/listeners owned by the dying process.
             dreamvm_bif_inet::close_owned_sockets_for_owner(&term_pid, &handle);
             dreamvm_bif_ssl::close_owned_sockets_for_owner(&term_pid, &handle);
@@ -2546,16 +2545,14 @@ impl Scheduler {
 
         // --- Ports (fix: drain_port_messages was never called) ---
         let port_msgs = self.port_table.drain_port_messages();
-        for (port, owner_id, msg) in port_msgs {
-            // The port owner is stored as the raw numeric pid id; resolve it to
-            // the live ErlPid (skip if the owner has exited).
-            let owner = self.table.iter_pids().find(|p| p.id() as u64 == owner_id);
-            let Some(owner) = owner else {
+        for (port, owner_pid, msg) in port_msgs {
+            // Skip if the owner has already exited.
+            if self.table.get(&owner_pid).is_none() {
                 continue;
-            };
+            }
             let port_term = Term(Repr::Port(dreamvm_term::Port::new(port)));
             let msg_term = self.port_message_term(&port_term, &msg);
-            self.deliver_to_mailbox(&owner, msg_term);
+            self.deliver_to_mailbox(&owner_pid, msg_term);
         }
     }
 

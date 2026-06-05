@@ -11,7 +11,8 @@
 //! defer to v0.4 when a hermetic child-process fixture runner is available.
 //! See the oracle TOML header for the full deferral rationale.
 
-use dreamvm_port::ops::{port_closed_message, port_data_message};
+use dreamvm_port::ops::{port_closed_message, port_data_message, port_info_1, port_info_2};
+use dreamvm_port::{PacketMode, PortConfig, PortTable};
 use dreamvm_term::{Repr, Term};
 
 // ---------------------------------------------------------------------------
@@ -45,6 +46,33 @@ struct OracleProvenance {
 fn make_erl_port(n: u64) -> erly_symbols::Port {
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
     erly_symbols::Port::new(node, n, 0)
+}
+
+fn local_handle() -> tokio::runtime::Handle {
+    use std::sync::OnceLock;
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    let rt = RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test tokio runtime"));
+    rt.handle().clone()
+}
+
+fn make_cat_table() -> (PortTable, erly_symbols::Port, tokio::runtime::Handle) {
+    let handle = local_handle();
+    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+    let owner_pid = erly_symbols::Pid::new(node, 1, 0, 0);
+    let mut table = PortTable::new();
+    let cfg = PortConfig {
+        program: "/bin/cat".to_string(),
+        args: vec![],
+        cd: None,
+        binary_mode: true,
+        eof: false,
+        exit_status: false,
+        packet: PacketMode::Raw,
+    };
+    let port_id = table
+        .open_port(&cfg, owner_pid, &handle)
+        .expect("spawn /bin/cat");
+    (table, port_id, handle)
 }
 
 /// Dispatch an oracle tag to a measurable property string.
@@ -101,6 +129,78 @@ fn dispatch_tag(tag: &str) -> String {
                 Repr::Atom(a) => a.atom().as_str().to_string(),
                 _ => panic!("closed tag must be atom"),
             }
+        }
+
+        // --- port_info connected key ---
+        "port_info_connected_key_present" => {
+            let (mut table, port_id, _handle) = make_cat_table();
+            let port_term = Term::from(dreamvm_term::Port::new(port_id));
+            let list = port_info_1(port_term, &table).expect("port_info/1 must succeed");
+            table.drain_port_messages(); // drain so drop is clean
+            let mut cur = list;
+            let mut found = false;
+            loop {
+                match cur.into_repr() {
+                    Repr::Nil => break,
+                    Repr::Cons(cell) => {
+                        let (head, tail) = *cell;
+                        if let Repr::Tuple(ref elems) = head.0
+                            && elems.len() == 2
+                            && let Repr::Atom(a) = &elems[0].0
+                            && a.atom().as_str() == "connected"
+                        {
+                            found = true;
+                        }
+                        cur = tail;
+                    }
+                    _ => break,
+                }
+            }
+            found.to_string()
+        }
+        "port_info_2_connected_is_pid" => {
+            let (table, port_id, _handle) = make_cat_table();
+            let port_term = Term::from(dreamvm_term::Port::new(port_id));
+            let connected_atom = Term::atom(erly_symbols::Atom::from_utf8(b"connected").unwrap());
+            let result = port_info_2(port_term, connected_atom, &table)
+                .expect("port_info/2 connected must succeed");
+            // result is {connected, Pid}
+            let Repr::Tuple(elems) = result.into_repr() else {
+                return "false".to_string();
+            };
+            matches!(&elems[1].0, Repr::Pid(_)).to_string()
+        }
+
+        // --- spawn mode ---
+        "spawn_shell_delivers_data" => {
+            let handle = local_handle();
+            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+            let owner_pid = erly_symbols::Pid::new(node, 1, 0, 0);
+            let mut table = PortTable::new();
+            let cfg = PortConfig {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo oracle_spawn_test".to_string()],
+                cd: None,
+                binary_mode: true,
+                eof: false,
+                exit_status: false,
+                packet: PacketMode::Raw,
+            };
+            let _port_id = table
+                .open_port(&cfg, owner_pid, &handle)
+                .expect("spawn sh -c echo");
+            handle.block_on(async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await
+            });
+            let msgs = table.drain_port_messages();
+            let has_data = msgs.iter().any(|(_, _, m)| {
+                if let dreamvm_port::PortMessage::Data(b) = m {
+                    b.starts_with(b"oracle_spawn_test")
+                } else {
+                    false
+                }
+            });
+            has_data.to_string()
         }
 
         other => panic!("unknown oracle_tag: {other:?}"),
@@ -188,9 +288,12 @@ fn integration_cat_echo() {
         binary_mode: true,
         eof: false,
         exit_status: false,
+        packet: dreamvm_port::PacketMode::Raw,
     };
+    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+    let owner_pid = erly_symbols::Pid::new(node, 42, 0, 0);
     let erl_port_id = table
-        .open_port(&cat_config, 42, &handle)
+        .open_port(&cat_config, owner_pid, &handle)
         .expect("spawn /bin/cat must succeed");
 
     // port_command(Port, <<"line\n">>).  Enter the runtime context so

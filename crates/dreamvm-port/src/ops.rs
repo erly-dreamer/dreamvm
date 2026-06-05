@@ -22,10 +22,10 @@ use std::sync::OnceLock;
 
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_term::{Port, Repr, Term};
-use erly_symbols::Atom;
 use erly_symbols::Port as ErlPort;
+use erly_symbols::{Atom, Pid as ErlPid};
 
-use crate::port::PortConfig;
+use crate::port::{PacketMode, PortConfig};
 use crate::table::PortTable;
 
 // ---------------------------------------------------------------------------
@@ -110,27 +110,48 @@ pub fn port_exit_status_message(port_id: &ErlPort, status: i32) -> Term {
 pub fn open_port(
     port_name: Term,
     opts: Term,
-    owner_id: u64,
+    owner_pid: erly_symbols::Pid,
     table: &mut PortTable,
     handle: &tokio::runtime::Handle,
 ) -> Result<Term, Exception> {
-    let (program, spawn_args) = parse_port_name(port_name)?;
-    let config = parse_port_opts(program, spawn_args, opts)?;
+    let (program, spawn_args, name_tag) = parse_port_name(port_name)?;
+    let config = parse_port_opts(program, spawn_args, name_tag, opts)?;
     let port_id = table
-        .open_port(&config, owner_id, handle)
+        .open_port(&config, owner_pid, handle)
         .map_err(|_| badarg())?;
     Ok(Term::from(Port::new(port_id)))
 }
 
+/// Whether the port name specifies shell-invocation (`spawn`) or direct exec
+/// (`spawn_executable`).
+///
+/// This is returned by `parse_port_name` so that `parse_port_opts` can
+/// enforce OTP's rule that `{args, [...]}` is only valid for
+/// `spawn_executable` (passing explicit args to a `spawn` port has no OTP
+/// equivalent; OTP ignores them or raises `badarg` depending on the version).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PortNameTag {
+    /// `{spawn, Cmd}` -- run `Cmd` via `/bin/sh -c Cmd`.
+    Spawn,
+    /// `{spawn_executable, Path}` -- exec `Path` directly with explicit args.
+    SpawnExecutable,
+}
+
 /// Parse the `PortName` argument.
 ///
-/// Accepts `{spawn, Cmd}` (Cmd is a binary or atom -- extracts the string as
-/// the executable, no args) and `{spawn_executable, Path}`.
+/// Accepts `{spawn, Cmd}` and `{spawn_executable, Path}`.
 ///
-/// Returns `(program_string, args_from_spawn_name)`.  For `{spawn, Cmd}` the
-/// returned args are empty (the shell-split behaviour is deferred to v0.4);
-/// for `{spawn_executable, Path}` args come from the `{args, [...]}` option.
-fn parse_port_name(t: Term) -> Result<(String, Vec<String>), Exception> {
+/// For `{spawn, Cmd}` (OTP: `erts/preloaded/src/erlang.erl` line 7960,
+/// `spawn` case): the command string is passed to `/bin/sh -c Cmd` so that
+/// shell metacharacters (`|`, `;`, `&&`, `$VAR`, etc.) work identically to
+/// how they do in C BEAM. The returned `(program, args)` is
+/// `("/bin/sh", ["-c", cmd])`.
+///
+/// For `{spawn_executable, Path}`: the path is used as-is and the argument
+/// list comes from the `{args, [...]}` option.
+///
+/// Returns `(program_string, args_from_spawn_name, tag)`.
+fn parse_port_name(t: Term) -> Result<(String, Vec<String>, PortNameTag), Exception> {
     let Repr::Tuple(elems) = t.into_repr() else {
         return Err(badarg());
     };
@@ -145,10 +166,20 @@ fn parse_port_name(t: Term) -> Result<(String, Vec<String>), Exception> {
     let tag_str = tag.atom().as_str();
 
     match tag_str {
-        "spawn" | "spawn_executable" => {
-            // Second element must be a binary (path/cmd string).
+        "spawn" => {
+            // OTP: `{spawn, Command}` runs Command through the shell.
+            // Equivalent to C BEAM's `erts/emulator/beam/io.c` `open_driver`
+            // `spawn` path which invokes `sh -c Command` on POSIX systems.
+            let cmd = term_to_string(&elems[1])?;
+            Ok((
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), cmd],
+                PortNameTag::Spawn,
+            ))
+        }
+        "spawn_executable" => {
             let program = term_to_string(&elems[1])?;
-            Ok((program, vec![]))
+            Ok((program, vec![], PortNameTag::SpawnExecutable))
         }
         _ => Err(badarg()),
     }
@@ -156,18 +187,25 @@ fn parse_port_name(t: Term) -> Result<(String, Vec<String>), Exception> {
 
 /// Parse the `PortSettings` option list.
 ///
-/// Recognises `{args, [String]}`, `{cd, Dir}`, `binary`, `eof`, and
-/// `exit_status`.  Raises `badarg` on any unrecognised option, matching OTP
-/// semantics (`erts/preloaded/src/erlang.erl` line 7960).
+/// Recognises `{args, [String]}`, `{cd, Dir}`, `binary`, `eof`,
+/// `exit_status`, and `{packet, N}`.  Raises `badarg` on any unrecognised
+/// option, matching OTP semantics (`erts/preloaded/src/erlang.erl` line 7960).
+///
+/// `{args, [...]}` is only valid for `spawn_executable`; for `spawn` it
+/// raises `badarg` (OTP raises `badarg` in this case too -- the shell gets
+/// the full command string and explicit `{args, [...]}` has no defined
+/// semantics there).
 fn parse_port_opts(
     program: String,
     mut args: Vec<String>,
+    name_tag: PortNameTag,
     opts: Term,
 ) -> Result<PortConfig, Exception> {
     let mut cd: Option<String> = None;
     let mut binary_mode = false;
     let mut eof = false;
     let mut exit_status = false;
+    let mut packet: Option<PacketMode> = None;
 
     // Walk the proper list.
     let mut cur = opts;
@@ -178,11 +216,13 @@ fn parse_port_opts(
                 let (head, tail) = *cell;
                 parse_one_opt(
                     &head,
+                    name_tag,
                     &mut args,
                     &mut cd,
                     &mut binary_mode,
                     &mut eof,
                     &mut exit_status,
+                    &mut packet,
                 )?;
                 cur = tail;
             }
@@ -197,16 +237,20 @@ fn parse_port_opts(
         binary_mode,
         eof,
         exit_status,
+        packet: packet.unwrap_or(PacketMode::Raw),
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_one_opt(
     opt: &Term,
+    name_tag: PortNameTag,
     args: &mut Vec<String>,
     cd: &mut Option<String>,
     binary_mode: &mut bool,
     eof: &mut bool,
     exit_status: &mut bool,
+    packet: &mut Option<PacketMode>,
 ) -> Result<(), Exception> {
     match &opt.0 {
         // Recognised atom options.
@@ -226,10 +270,18 @@ fn parse_one_opt(
             };
             match key_str.as_str() {
                 "args" => {
+                    // `{args, [...]}` is only valid for `spawn_executable`.
+                    // OTP raises badarg when used with `spawn`.
+                    if name_tag == PortNameTag::Spawn {
+                        return Err(badarg());
+                    }
                     *args = list_to_strings(&elems[1])?;
                 }
                 "cd" => {
                     *cd = Some(term_to_string(&elems[1])?);
+                }
+                "packet" => {
+                    *packet = Some(parse_packet_mode(&elems[1])?);
                 }
                 // Unknown tuple option -- badarg per OTP.
                 _ => return Err(badarg()),
@@ -239,6 +291,31 @@ fn parse_one_opt(
         _ => return Err(badarg()),
     }
     Ok(())
+}
+
+/// Parse the `{packet, N}` option value.
+///
+/// OTP accepts `0` (raw/disabled), `1`, `2`, `4` (length-prefix sizes in
+/// bytes), and `line` (deliver data line by line up to `line_length`).
+/// `raw` and `0` are synonyms.
+///
+/// OTP: `erts/preloaded/src/erlang.erl` port option `{packet, PacketType}`.
+fn parse_packet_mode(t: &Term) -> Result<PacketMode, Exception> {
+    match &t.0 {
+        Repr::Int(n) => match n {
+            0 => Ok(PacketMode::Raw),
+            1 => Ok(PacketMode::N1),
+            2 => Ok(PacketMode::N2),
+            4 => Ok(PacketMode::N4),
+            _ => Err(badarg()),
+        },
+        Repr::Atom(a) => match a.atom().as_str() {
+            "raw" => Ok(PacketMode::Raw),
+            "line" => Ok(PacketMode::Line),
+            _ => Err(badarg()),
+        },
+        _ => Err(badarg()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -297,7 +374,7 @@ pub fn port_command(
 /// Returns `true`.  Raises `error:badarg` if the port is unknown.
 ///
 /// The `{Port, closed}` message is delivered to the owner mailbox by the
-/// caller after this function returns, using the returned `(ErlPort, u64)`
+/// caller after this function returns, using the returned `(ErlPort, ErlPid)`
 /// from `PortTable::close_port`.
 ///
 /// OTP: `erlang:port_close(Port)` -- `erts/preloaded/src/erlang.erl` line 12105.
@@ -305,7 +382,7 @@ pub fn port_close(
     port_term: Term,
     table: &mut PortTable,
     handle: &tokio::runtime::Handle,
-) -> Result<(Term, Option<(ErlPort, u64)>), Exception> {
+) -> Result<(Term, Option<(ErlPort, ErlPid)>), Exception> {
     let port_id = extract_port_id(&port_term)?;
     let closed = table.close_port(port_id, handle);
     static TRUE_ATOM: OnceLock<Atom> = OnceLock::new();
@@ -325,16 +402,15 @@ pub fn port_close(
 
 /// Return a list of `{Item, Value}` pairs for all info items.
 ///
-/// `port_info/1` returns a list of `{id, Id}`, `{name, Name}`,
-/// `{os_pid, OsPid | undefined}`, `{links, []}`.
-/// At v0.3 `connected` is not emitted: the owner is tracked as a raw `u64`
-/// and cannot be reconstructed into a full `Pid` term without the scheduler
-/// context; wiring defers to G1 when the scheduler context is available.
+/// `port_info/1` returns a list of `{connected, Pid}`, `{id, Id}`,
+/// `{name, Name}`, `{os_pid, OsPid | undefined}`, `{links, []}`.
 ///
 /// Returns `undefined` if the port is not found (OTP behaviour: returns
 /// `undefined` for closed ports).
 ///
-/// OTP: `erlang:port_info(Port)` -- `erts/preloaded/src/erlang.erl` line 12248.
+/// OTP: `erlang:port_info(Port)` -- `erts/preloaded/src/erlang.erl` line 12248;
+/// `erts/emulator/beam/erl_bif_port.c` `port_info_1`.  OTP includes
+/// `{connected, Pid}` in the returned proplist.
 pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_id = extract_port_id(&port_term)?;
     let Some(port) = table.get(port_id) else {
@@ -346,6 +422,11 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
     };
 
     let mut pairs = vec![
+        // OTP lists `connected` first in `port_info/1`.
+        info_pair(
+            "connected",
+            Term(Repr::Pid(dreamvm_term::Pid::new(port.owner_pid.clone()))),
+        ),
         info_pair("id", Term::from(port.id.id() as i64)),
         info_pair("name", Term(Repr::Binary(port.name.as_bytes().to_vec()))),
         match port.os_pid {
@@ -364,7 +445,7 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 
 /// Return `{Item, Value}` for a specific info item, or `undefined`.
 ///
-/// Recognised items: `id`, `name`, `os_pid`.
+/// Recognised items: `connected`, `id`, `name`, `os_pid`, `links`.
 ///
 /// Returns `undefined` if the port is not found or if `Item` is unknown.
 ///
@@ -381,6 +462,7 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
     };
 
     let value = match item_str.as_str() {
+        "connected" => Term(Repr::Pid(dreamvm_term::Pid::new(port.owner_pid.clone()))),
         "id" => Term::from(port.id.id() as i64),
         "name" => Term(Repr::Binary(port.name.as_bytes().to_vec())),
         "os_pid" => match port.os_pid {
@@ -392,6 +474,66 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
     };
 
     Ok(info_pair(&item_str, value))
+}
+
+// ---------------------------------------------------------------------------
+// port_connect/2
+// ---------------------------------------------------------------------------
+
+/// Metadata returned by [`port_connect`] describing the ownership transfer.
+///
+/// `(port_id, old_owner, new_owner)` -- the caller (BIF dispatch layer) uses
+/// this to deliver `{Port, connected}` to the old owner.
+pub type PortConnectInfo = (ErlPort, ErlPid, ErlPid);
+
+/// Transfer port ownership to a new process.
+///
+/// Returns `(true_atom, Some(PortConnectInfo))` on success.
+/// Raises `error:badarg` if the port is unknown or if
+/// `new_owner_term` is not a valid Pid term.
+///
+/// OTP: `erlang:port_connect(Port, Pid)` --
+/// `erts/preloaded/src/erlang.erl` line 12069;
+/// `erts/emulator/beam/erl_port.c` `erts_port_connect`.
+///
+/// Note: OTP sends `{Port, connected}` to the *old* owner as acknowledgement.
+/// DREAM defers that delivery to the BIF dispatch layer (which has the
+/// scheduler context needed to deliver a mailbox message); this function
+/// updates the owner in the table.
+pub fn port_connect(
+    port_term: Term,
+    new_owner_term: Term,
+    table: &mut PortTable,
+) -> Result<(Term, Option<PortConnectInfo>), Exception> {
+    let port_id = extract_port_id(&port_term)?;
+    let new_owner = extract_pid(&new_owner_term)?;
+
+    let Some(port) = table.get(port_id) else {
+        return Err(badarg());
+    };
+    let old_owner = port.owner_pid.clone();
+    let erl_port = port.id.clone();
+
+    if !table.connect_port(port_id, new_owner.clone()) {
+        return Err(badarg());
+    }
+
+    static TRUE_ATOM: OnceLock<Atom> = OnceLock::new();
+    let true_atom = TRUE_ATOM
+        .get_or_init(|| Atom::from_utf8(b"true").expect("true atom"))
+        .clone();
+    Ok((
+        Term::atom(true_atom),
+        Some((erl_port, old_owner, new_owner)),
+    ))
+}
+
+/// Extract the `erly_symbols::Pid` from a `Repr::Pid` term.
+fn extract_pid(t: &Term) -> Result<ErlPid, Exception> {
+    match &t.0 {
+        Repr::Pid(p) => Ok(p.inner().clone()),
+        _ => Err(badarg()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -477,12 +619,17 @@ mod tests {
         rt.handle().clone()
     }
 
+    fn test_owner() -> ErlPid {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+        ErlPid::new(node, 1, 0, 0)
+    }
+
     fn make_cat_port(table: &mut PortTable, handle: &tokio::runtime::Handle) -> Term {
         let port_name = Term(Repr::Tuple(vec![
             atom_term("spawn_executable"),
             Term(Repr::Binary(b"/bin/cat".to_vec())),
         ]));
-        open_port(port_name, Term(Repr::Nil), 1, table, handle).expect("open_port")
+        open_port(port_name, Term(Repr::Nil), test_owner(), table, handle).expect("open_port")
     }
 
     fn make_echo_port(table: &mut PortTable, handle: &tokio::runtime::Handle) -> Term {
@@ -497,7 +644,7 @@ mod tests {
             atom_term("spawn_executable"),
             Term(Repr::Binary(b"/bin/echo".to_vec())),
         ]));
-        open_port(port_name, opts, 1, table, handle).expect("open_port echo")
+        open_port(port_name, opts, test_owner(), table, handle).expect("open_port echo")
     }
 
     // ------------------------------------------------------------------
@@ -525,7 +672,13 @@ mod tests {
             atom_term("bad_type"),
             Term(Repr::Binary(b"/bin/cat".to_vec())),
         ]));
-        let result = open_port(port_name, Term(Repr::Nil), 1, &mut table, &handle);
+        let result = open_port(
+            port_name,
+            Term(Repr::Nil),
+            test_owner(),
+            &mut table,
+            &handle,
+        );
         assert!(result.is_err(), "invalid port name must raise badarg");
     }
 
@@ -537,8 +690,84 @@ mod tests {
             atom_term("spawn_executable"),
             Term(Repr::Binary(b"/nonexistent/program".to_vec())),
         ]));
-        let result = open_port(port_name, Term(Repr::Nil), 1, &mut table, &handle);
+        let result = open_port(
+            port_name,
+            Term(Repr::Nil),
+            test_owner(),
+            &mut table,
+            &handle,
+        );
         assert!(result.is_err(), "nonexistent program must raise badarg");
+    }
+
+    #[test]
+    fn open_port_spawn_shell_cmd_runs_via_sh() {
+        // {spawn, "echo hello"} must invoke /bin/sh and produce "hello\n".
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term(Repr::Tuple(vec![
+            atom_term("spawn"),
+            Term(Repr::Binary(b"echo hello".to_vec())),
+        ]));
+        let port_term = open_port(
+            port_name,
+            Term(Repr::Nil),
+            test_owner(),
+            &mut table,
+            &handle,
+        )
+        .expect("open_port spawn must succeed");
+        assert!(matches!(port_term.0, Repr::Port(_)));
+
+        // Give the shell time to run and echo output.
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let port_id = match &port_term.0 {
+            Repr::Port(p) => p.inner().id(),
+            _ => panic!("expected port"),
+        };
+        let msgs = table.drain_port_messages();
+        let data: Vec<Vec<u8>> = msgs
+            .into_iter()
+            .filter(|(id, _, _)| id.id() == port_id)
+            .filter_map(|(_, _, m)| {
+                if let crate::port::PortMessage::Data(b) = m {
+                    Some(b)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let combined: Vec<u8> = data.into_iter().flatten().collect();
+        assert_eq!(
+            combined, b"hello\n",
+            "spawn mode must deliver 'hello\\n' via sh"
+        );
+        table.close_port(port_id, &handle);
+    }
+
+    #[test]
+    fn open_port_spawn_args_raises_badarg() {
+        // {args, [...]} with {spawn, Cmd} must raise badarg.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term(Repr::Tuple(vec![
+            atom_term("spawn"),
+            Term(Repr::Binary(b"echo hello".to_vec())),
+        ]));
+        let args_opt = Term(Repr::Tuple(vec![
+            atom_term("args"),
+            Term(Repr::Cons(Box::new((
+                Term(Repr::Binary(b"ignored".to_vec())),
+                Term(Repr::Nil),
+            )))),
+        ]));
+        let opts = Term(Repr::Cons(Box::new((args_opt, Term(Repr::Nil)))));
+        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        assert!(
+            result.is_err(),
+            "{{args, [...]}} with spawn must raise badarg"
+        );
     }
 
     // ------------------------------------------------------------------
@@ -691,6 +920,94 @@ mod tests {
         assert!(
             matches!(&elems[1].0, Repr::Int(_)),
             "os_pid must be an integer"
+        );
+    }
+
+    #[test]
+    fn port_info_2_returns_connected() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        let result = port_info_2(port_term, atom_term("connected"), &table);
+        assert!(result.is_ok());
+        let t = result.unwrap();
+        // Must be {connected, Pid}.
+        let Repr::Tuple(elems) = t.into_repr() else {
+            panic!("port_info connected must return tuple");
+        };
+        assert_eq!(elems.len(), 2);
+        assert!(
+            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "connected"),
+            "key must be atom 'connected'"
+        );
+        assert!(
+            matches!(&elems[1].0, Repr::Pid(_)),
+            "connected value must be a Pid"
+        );
+    }
+
+    #[test]
+    fn port_info_1_includes_connected() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        let result = port_info_1(port_term, &table);
+        assert!(result.is_ok());
+        let list = result.unwrap();
+        // Walk the proplist looking for a {connected, Pid} tuple.
+        let mut cur = list;
+        let mut found_connected = false;
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    if let Repr::Tuple(ref elems) = head.0
+                        && elems.len() == 2
+                        && let Repr::Atom(a) = &elems[0].0
+                        && a.atom().as_str() == "connected"
+                    {
+                        found_connected = true;
+                    }
+                    cur = tail;
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            found_connected,
+            "port_info/1 must include {{connected, Pid}}"
+        );
+    }
+
+    #[test]
+    fn port_connect_changes_owner() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        let new_owner_pid = {
+            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
+            erly_symbols::Pid::new(node, 42, 0, 0)
+        };
+        let new_owner_term = Term(Repr::Pid(dreamvm_term::Pid::new(new_owner_pid.clone())));
+
+        let (result, info) = port_connect(port_term.clone(), new_owner_term, &mut table)
+            .expect("port_connect must succeed");
+        assert_eq!(result, atom_term("true"));
+        let (_, _old, new) = info.expect("port_connect must return info");
+        assert_eq!(new, new_owner_pid);
+
+        // Verify port_info/2 now shows the new owner.
+        let connected = port_info_2(port_term, atom_term("connected"), &table).unwrap();
+        let Repr::Tuple(elems) = connected.into_repr() else {
+            panic!("must be tuple");
+        };
+        assert!(
+            matches!(&elems[1].0, Repr::Pid(p) if p.inner() == &new_owner_pid),
+            "connected must show new owner"
         );
     }
 

@@ -63,27 +63,52 @@ to its BEAM mailbox term (`{Port, {data, Bytes}}` / `{Port, eof}` /
 > by `port_stdout_delivered_to_owner_mailbox` in
 > `dreamvm-sched/tests/async_io_delivery.rs`.
 
-Stdin writes: synchronous via `Handle::block_on` at v0.3 (single-threaded
-scheduler). This violates the scheduler-thread blocking decline rule (ADR 0011
-amendment / ADR 0012); the full async write path is a v0.6-IN fix. Current
-single-threaded workloads are not affected in practice because port stdin
-writes are short and infrequent, but this is a known decline-rule violation
-that must be addressed before multi-scheduler launch.
+Stdin writes: async via `trap_io` / `BifReturn::Trap(future)` (v0.6-IN block_on
+removal landed). When called from a scheduler slot, the write is driven by a
+tokio task and the caller process is parked until completion. Off-slot (unit
+tests), `trap_io` falls back to synchronous `block_on`. Matches OTP's
+`erts_port_command` which suspends the BEAM process until the port accepts the
+command.
 
-## Scope
+## Implemented (v0.6-IN items closed)
+
+- `open_port/2` for `{spawn, Cmd}` (via `/bin/sh -c Cmd`, matching C BEAM
+  semantics) and `{spawn_executable, Path}` (direct exec with explicit args).
+- Port option parsing: `{args, [String]}` (spawn_executable only), `{cd, Dir}`,
+  `binary`, `eof`, `exit_status`, `{packet, N}` (0/raw/1/2/4/line).
+  Unknown options raise `badarg` per OTP.
+- `port_command/2`: async stdin write via `trap_io` / `BifReturn::Trap`.
+- `port_close/1`: close the port; delivers `{Port, closed}` to owner.
+- `port_connect/2`: transfer port ownership to a new Pid. Registered in BIF
+  registry; delivery of `{Port, connected}` to old owner is caller-driven.
+- `port_info/1`: returns `[{connected,Pid},{id,N},{name,Bin},{os_pid,N},{links,[]}]`.
+- `port_info/2`: returns `{Item, Value}` or `undefined`. Items: `connected`,
+  `id`, `name`, `os_pid`, `links`.
+- Port message shapes: `{Port, {data, Data}}`, `{Port, eof}`, `{Port, closed}`,
+  `{Port, {exit_status, N}}`.
+- `PortTable::close_ports_for_owner`: owner-EOL hook (wired in scheduler).
+- `{packet, N}` framing: `PacketMode` enum in `PortConfig`; applied at read
+  time in the stdout-reader task. Raw, N1, N2, N4, Line modes.
+- Owner stored as `erly_symbols::Pid` (was `u64`); enables `port_info connected`
+  without scheduler context and correct `close_ports_for_owner` matching.
+- Differential oracle: 8 entries verifying message shapes + connected key +
+  spawn shell mode against OTP 29.0.1.
+
+## Scope (legacy section, preserved for reference)
 
 - `open_port/2` for `{spawn, Cmd}` and `{spawn_executable, Path}` port types.
 - Port option parsing: `{args, [String]}`, `{cd, Dir}`, `binary`, `eof`,
-  `exit_status`. Unknown options raise `badarg` per OTP.
+  `exit_status`, `{packet, N}`. Unknown options raise `badarg` per OTP.
 - `port_command/2`: write binary/iolist to stdin.
 - `port_close/1`: close the port; delivers `{Port, closed}` to owner.
-- `port_info/1`: returns `[{id,N},{name,Bin},{os_pid,N},{links,[]}]`.
-- `port_info/2`: returns `{Item, Value}` or `undefined`. Items: `id`, `name`,
-  `os_pid`.
+- `port_connect/2`: transfer port ownership.
+- `port_info/1`: returns `[{connected,Pid},{id,N},{name,Bin},{os_pid,N},{links,[]}]`.
+- `port_info/2`: returns `{Item, Value}` or `undefined`. Items: `connected`,
+  `id`, `name`, `os_pid`, `links`.
 - Port message shapes: `{Port, {data, Data}}`, `{Port, eof}`, `{Port, closed}`,
   `{Port, {exit_status, N}}`.
 - `PortTable::close_ports_for_owner`: owner-EOL hook.
-- Differential oracle: 5 entries verifying message shapes against OTP 29.0.1.
+- Differential oracle: 8 entries verifying message shapes against OTP 29.0.1.
 
 ## Out of scope
 
@@ -102,9 +127,7 @@ that must be addressed before multi-scheduler launch.
   the scheduler. Wiring via `#[bif(wants_context = true)]` is v0.6-IN.
 - **`{packet, N}` framing.** Deferred to v0.4. Engineering reason: not required
   by any v0.3 consumer.
-- **Port ownership transfer (`{connect, Pid}`).** Deferred to v0.4. Engineering
-  reason: not required by any v0.3 consumer.
-- **`{fd, In, Out}` open_port mode.** OTP-internal edge case; not needed at v0.3.
+- **`{fd, In, Out}` open_port mode.** OTP-internal edge case; not needed at v0.6.
 - **Port descriptors / port_set_data / port_get_data.** Niche; no v0.3 consumer.
 - **Criterion benchmark for pipe throughput.** Deferred to C4 (v0.3 benchmark
   chunk). Engineering reason: the benchmark harness lands as a separate chunk to
@@ -117,12 +140,15 @@ that must be addressed before multi-scheduler launch.
 ## Definition of done
 
 - [x] `open_port/2` for `{spawn_executable, Path}` and `{spawn, Cmd}` working
-  end-to-end.
-- [x] stdin write (`port_command/2`), stdout read (tokio reader task).
-- [x] `port_command/2`, `port_close/1`, `port_info/1-2` implemented.
-- [x] Owner-exit API present (`close_ports_for_owner`); scheduler wiring
-  defers to G1 (see BEAM-compat deviations).
-- [x] Oracle entries committed (5 entries; message shapes against OTP 29.0.1).
+  end-to-end. Shell-splitting (`/bin/sh -c`) implemented for `spawn` mode.
+- [x] stdin write (`port_command/2`) async via trap_io / BifReturn::Trap.
+- [x] `port_command/2`, `port_close/1`, `port_connect/2`, `port_info/1-2` implemented.
+- [x] `port_info/1-2` include `connected` key (owner stored as `erly_symbols::Pid`).
+- [x] `{packet, N}` framing: `PacketMode` enum (Raw/N1/N2/N4/Line) in `PortConfig`;
+  applied by stdout reader task.
+- [x] Owner-exit wired in scheduler (`close_ports_for_owner`).
+- [x] Oracle entries committed (8 entries; message shapes + connected key +
+  spawn shell mode against OTP 29.0.1).
 - [x] Scope doc at `Status: ready`.
 - [x] All workspace gates green.
 
@@ -135,14 +161,16 @@ that must be addressed before multi-scheduler launch.
 
 ## Test strategy
 
-- **33 unit tests** (port_id, port, table, ops, dispatch modules): spawn `echo`
-  and `cat`, write/read, close, info query, message shape, iodata flattening,
-  owner-exit cleanup.
-- **3 integration / oracle tests** (tests/oracle.rs): 2 oracle shape tests + 1
+- **45 unit tests** (port_id, port, table, ops, dispatch modules): spawn `echo`
+  and `cat`, write/read, close, connect, info query (including `connected` key),
+  message shape, iodata flattening, owner-exit cleanup, spawn shell-mode,
+  packet mode framing, `{args, [...]}` badarg for spawn mode.
+- **3 integration / oracle tests** (tests/oracle.rs): oracle shape tests +
   `integration_cat_echo` (spawn /bin/cat, write "line\n", read back via
   `drain_port_messages`).
-- **Differential oracle**: 5 entries verifying `{Port, {data, Bin}}` and
-  `{Port, closed}` shapes against OTP 29.0.1.
+- **Differential oracle**: 8 entries verifying `{Port, {data, Bin}}`,
+  `{Port, closed}`, `connected` key shape, and spawn-shell delivery against
+  OTP 29.0.1.
 
 ## Runtime stance
 
@@ -187,25 +215,23 @@ release but need v0.4 attention.
 
 ## BEAM-compat deviations
 
-Known divergences from C BEAM semantics at v0.3. Each entry records the
-deviation, the engineering reason for deferral, and the milestone target.
+Known divergences from C BEAM semantics. Each entry records the deviation,
+the engineering reason for deferral, and the milestone target.
 
-- **Port owner-exit doesn't auto-close ports.** v0.6-IN. OTP closes all ports
-  owned by an exiting process as part of `erts_exit_process`.
-  `close_ports_for_owner` implements the API but the scheduler wiring for
-  non-inet/ssl ports in the process-exit sweep is not yet fully exercised for
-  all lifecycle paths.
+- **`{Port, eof}` only delivered when `eof` option is set; no exit-signal
+  without option.** PARTIAL. Correct per OTP: without the `eof` option, EOF
+  sends a port-exit signal to the owner instead. The `eof` message path is
+  implemented and working. The exit-signal delivery path (scheduler wiring for
+  the `Signal::PortExit` variant) is not yet closed; the reader task emits no
+  message when neither `eof` nor `exit_status` is set. This means the owner is
+  not notified when a port's child exits without either option. The exit-signal
+  path requires adding `Signal::PortExit` to the process signal infrastructure
+  -- v0.6-IN, tracked in backlog.
 
-- **`{Port, eof}` only delivered when `eof` option is set.** v0.6-IN.
-  Correct per OTP: without the `eof` option, EOF sends a port-exit signal to
-  the owner instead. The exit-signal delivery path (scheduler wiring) is not
-  yet fully closed; the reader task emits no message when neither `eof` nor
-  `exit_status` is set.
-
-- **`port_info/1` omits `connected` key.** v0.6-IN. OTP's `port_info/1`
-  includes `{connected, Pid}`. The owner is stored as a raw `u64` and cannot
-  be reconstructed into a full `Pid` term without scheduler context. The key is
-  omitted rather than emitting a malformed value.
+- **`{connect, Pid}` option in `port_command/2`.** Not implemented. OTP supports
+  `port_command(Port, {command, {connect, Pid}})` as a command-form of ownership
+  transfer. The standalone `port_connect/2` BIF is implemented; the command form
+  is deferred as no v0.6 consumer requires it yet.
 
 ## Release-readiness checklist (ADR 0005 7-item walk)
 
@@ -213,8 +239,8 @@ deviation, the engineering reason for deferral, and the milestone target.
 2. Layer declared in `crates/xtask/src/main.rs::layer_map`. [x] (layer 7)
 3. `#![forbid(unsafe_code)]` in `src/lib.rs`. [x]
 4. `#![warn(missing_docs)]` in `src/lib.rs`. [x]
-5. Differential oracle or explicit deferral documented. [x] (5 entries; broader
+5. Differential oracle or explicit deferral documented. [x] (8 entries; broader
    deferral documented above.)
 6. All gates green: `just gate` + `just preflight`. [x]
 7. BEAM-compat deviations documented. [x] (see BEAM-compat deviations section
-   above; `#[bif]` dispatch is out-of-band at v0.3, documented in dispatch.rs.)
+   above; `#[bif]` dispatch is out-of-band, documented in dispatch.rs.)
