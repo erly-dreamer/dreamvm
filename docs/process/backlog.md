@@ -952,17 +952,40 @@ Still open:
 
 ## File I/O
 
-- Write side of `prim_file`: `write_file`, `delete`, `rename`,
-  `make_dir`, open-for-write modes. Erly has the primitives
-  (`erly-file-host-core::fs_ops::write_file`); DREAM wires the
-  BIF wrappers.
-- `file_server_2` registered process.
-- Streaming `file:open` / `read` / `write` / `close`.
-- Async file I/O off scheduler thread (currently blocks).
-- `file:native_name_encoding/0` real value (currently hardcoded
-  `utf8`).
-- `file:read_file_info` / `make_link` / `make_symlink` /
-  `read_link` / `rename`.
+- **CLOSED (v0.6 Chain F).** Write side of `prim_file`: `write_file`,
+  `delete`, `rename`, `make_dir`, open-for-write modes. All BIF wrappers
+  wired and tested (43 tests total across read + write surface). Landed in
+  the Chain F prim_file write-side + file:* intercept commit.
+- **CLOSED (v0.6 Chain F).** Streaming `file:open` / `write` / `close`
+  via `prim_file:open/2`, `prim_file:write/2`, `prim_file:close/1`.
+  Returns `#file_descriptor{module=prim_file}` resource handle. Streaming
+  read (`prim_file:read/{2,3}`) still deferred -- no current consumer.
+- **CLOSED (v0.6 Chain F).** `file:native_name_encoding/0` real OS
+  detection. Probes `LC_ALL`, `LC_CTYPE`, `LANG` for "UTF-8", matching
+  OTP `PRIMITIVE_UTF8_CHECK` in `erl_sys_common_misc.c`. Returns `latin1`
+  on explicitly Latin-1 locales; defaults to `utf8` otherwise (modern
+  Linux/macOS). `OnceLock` -- detected once on first call.
+- **CLOSED (v0.6 Chain F).** `file:read_file_info/{1,2}` proper
+  `#file_info{}` -- all 14 fields populated via `MetadataExt` (size,
+  type, access, atime, mtime, ctime, mode, links, major_device,
+  minor_device, inode, uid, gid). Time format selectable via `{time,
+  posix|local|universal}`. `minor_device` is 0 for non-device files
+  (only meaningful for char/block device nodes per `file.hrl`).
+- **CLOSED (v0.6 Chain F).** `prim_file:make_link/2` -- real hard link
+  via `std::fs::hard_link`. `prim_file:make_symlink/2` -- real symlink
+  via `std::os::unix::fs::symlink` (Unix-only; `{error, enotsup}` on
+  non-Unix). `prim_file:read_link/1` -- real `std::fs::read_link`,
+  `{error, einval}` for non-symlinks. `prim_file:read_link_all/1` --
+  same but returns binary for non-UTF-8 targets.
+- **CLOSED (v0.6 Chain F).** `prim_file:rename/2` -- real
+  `std::fs::rename`. POSIX atomic-on-same-fs semantics.
+- `file_server_2` registered process. Deferred to Chain A (needs OTP AC
+  boot to spawn `file_server.beam` as a registered process).
+- Async file I/O off scheduler thread (currently blocks). Deferred --
+  no scheduler-blocking issue surfaced at current scale; trigger:
+  profiler shows file I/O blocking a scheduler thread.
+- `prim_file:read/{2,3}`, `position/2`, `truncate/1`, `pread/{2,3}`,
+  `pwrite/{2,3}`, `sync/1`, `datasync/1`. Register on demand.
 
 ## Code loading
 
