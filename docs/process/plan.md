@@ -1,373 +1,194 @@
 # DREAM plan
 
-The rolling plan: *Now* plus the immediately-next item, the
-critical-path map to v0.5, and the forward-looking framing around them.
-Past items are pruned; the doc is forward-looking and stays small
-because the loop reads it every session.
+The rolling plan: *Now* plus the immediately-next item. Past items
+are pruned; the doc stays small because the loop reads it every
+session.
 
-The **durable queue** -- decided-but-not-yet-done work behind *Now* --
-lives in `backlog.md`, not here. **Per-crate engineering detail** lives
-in each crate's `docs/crates/<name>.md` *Deferred* / *Out of scope*
-section. This doc carries neither; it names the current work-unit,
-maps the path to the tag, and points at the others.
+The **durable queue** -- decided-but-not-yet-done work behind *Now*
+-- lives in `backlog.md`, not here. **Per-crate engineering detail**
+lives in each crate's `docs/crates/<name>.md`. This doc carries
+neither; it names the current work-unit and points at the others.
 
-Target: <=270 lines. A growing backlog is `backlog.md`'s problem, not a
-reason to bloat this doc.
+Target: <=250 lines. A growing backlog is `backlog.md`'s problem,
+not a reason to bloat this doc.
 
 See `loop.md` for how to update this file.
 
 ## Update protocol
 
-- *Now* is **only** in-progress work plus the immediately-next item.
-  Not a running history of the phase. Once a chunk reaches DoD, its
-  narrative moves to *Last completed*.
-- *Last completed* is **capped at one item** and overwritten on each
-  chunk completion -- not appended to. The git log is the canonical
-  history; this section is the most-recent hand-off for an agent
-  picking up cold.
-- A "chunk" is the DoD-reaching unit, not the commit -- a buildout that
-  ships across buildout + review-fix + status-flip commits is one
-  chunk; replace *Last completed* when the chunk lands, not after each
-  commit within it.
-- *Recent discoveries* gets distilled and emptied at each loop step. A
-  non-empty section after a commit means the loop was not followed.
-- Queued work behind *Now* goes to `backlog.md` (cross-cutting in full;
-  per-crate as a one-line survey pointer whose detail lives in the
-  crate's scope doc). It does NOT accumulate here. *Open questions* is
-  for genuinely-undecided items only -- decided-not-done is backlog.
-- The *Critical path* table is the agent's "you are here" map. Update
-  the status column when a phase closes; leave the DoD column alone
-  unless the milestone scope changes.
+- *Now* is **only** in-progress work plus the immediately-next
+  item. Not a running history of the milestone.
+- *Last completed* is **capped at one item** and overwritten on
+  each chunk completion -- not appended to. The git log is the
+  canonical history.
+- A "chunk" is the DoD-reaching unit, not the commit.
+- *Recent discoveries* gets distilled and emptied at each loop
+  step. A non-empty section after a commit means the loop was not
+  followed.
+- Queued work behind *Now* goes to `backlog.md`. *Open questions*
+  is for genuinely-undecided items only.
 
-## Context: why this plan was rebuilt
+## Where DREAM is
 
-The previous plan modelled v0.5 as a set of feature chunks (A/B/C/D/K/Z
-tiers) bolted onto a working substrate. Running the *real* provisioned
-Phoenix tree (OTP 28.3 / Elixir 1.19.4 / Phoenix 1.8.7) proved otherwise:
-**booting a real Elixir/Phoenix OTP application is "the rest of being a
-real BEAM node" -- a substrate program, not a test flip.** This plan
-supersedes the chunk model with a **prereqs-first boot-substrate
-program** (Phases 0-7), settled against the erly-prep assumptions in
-ADR 0011 and `docs/stewardship/erly-boundary.md`.
+**v0.5 shipped.** Phoenix LiveView clustered (3 nodes, PubSub +
+Presence, TLS, hot reload) passes on `main`. The headline
+acceptance is green.
 
-## Critical path to v0.5 tag
+**v0.6 is the current target.** Production-grade BEAM replacement:
+full OTP parity (no known incompatibilities), comparable-or-better
+performance vs C BEAM on the named workloads, empty BEAM-shaped
+backlog. 1.0 follows v0.6 per ADR 0007. See
+`docs/design/02-roadmap.md` for the full v0.6 scope and
+`docs/process/backlog.md` for the v0.6 work queue.
 
-The "you are here" map. Each phase's DoD is the gate that promotes the
-next; nothing parallel until the headline tags. Doc pointers name the
-canonical reference an agent reads BEFORE starting that phase.
-
-| Phase | Status | Definition of done | Read first |
-| ----- | ------ | ------------------ | ---------- |
-| 0 -- Dispatch foundation | DONE | native BIF wins over auto-loaded `nif_error` stubs at every dispatch site; exhaustive `build_bif_table()`; env-gated dispatch instrumentation (task #71) | `docs/decisions/0003-bif-dispatch.md` |
-| 1 -- File I/O (erly-first) | DONE | `file:consult` of a real `.app` works end-to-end; `prim_file:*` + `file:*` registered; erly-host adopted (task #70) | `docs/stewardship/erly-boundary.md` |
-| 2 -- Dual-impl + BIF gap-fill | DONE | OTP `.boot` executor + dual-AC selector (ADR 0011); survey-driven BIF gap-fill batches 1-5 | `docs/decisions/0011-dual-application-controller.md` |
-| 3 -- OTP kernel/stdlib boot | DONE | `application:ensure_all_started(kernel)` reports kernel `running` on the probe at `crates/dreamvm/tests/phase3_otp_boot.rs` (`#[ignore]` flag dropped in the same commit when it goes green) | `docs/process/loop.md` + `docs/crates/dreamvm-interp.md` for dispatch arms |
-| 4 -- Elixir + `:logger` boot | DONE | `application:ensure_all_started(elixir)` returns `{ok, _}`, the Elixir `:logger` application boots, and `logger:log(info, _)` runs through the handler chain. Probe at `crates/dreamvm/tests/phase4_elixir_boot.rs` runs on the regular gate (`#[ignore]` dropped at iter 53). | iter 53 commit + `docs/crates/dreamvm-bif-erlang.md` *v0.5 Phase 4 BIF expansion* |
-| 5 -- Phoenix + bandit boot | DONE | the acceptance app at `acceptance/phoenix_app/` boots; the (plain HTTP) endpoint listens on the per-node port; PubSub + Presence are registered cross-node. Iter-8 commit drops `#[ignore]` from `phase5_phoenix_boot.rs`. HTTPS deferred to 6.2 pending crypto-BIF surface. | the acceptance app source + `acceptance/phoenix_app/lib/` |
-| 6.1 -- daemon endpoint bind | DONE | each daemon's `--start dream_acceptance` boot binds the Phoenix endpoint on the per-node port; `g1a_endpoint_listens_on_each_node` in `crates/dreamvm-acceptance/tests/cluster.rs` passes against three real daemons | `phase6_endpoint_bind.rs` + harness `start_cluster_with_acceptance_app` |
-| 6.2 -- HTTPS endpoint bind | DONE | each daemon's endpoint binds HTTPS on a per-node port; `g1a_endpoint_listens_on_each_node` drives a TLS handshake via `tls_client::https_connect` and passes against three real daemons | `phase6_endpoint_bind_https.rs` + `dreamvm-bif-crypto::supports` + `dreamvm-bif-ssl::tls::bif_sockname_1_inner` |
-| 6.3 -- G1b assertions | DONE | the 4 G1b tests in `crates/dreamvm-acceptance/tests/cluster.rs` (`g1b_liveview_mounts_over_https`, `g1b_pubsub_broadcast_crosses_nodes`, `g1b_presence_diff_crosses_nodes`, `g1b_rolling_reload_keeps_sessions`) all green under `just acceptance` (11 passed / 0 ignored) | `crates/dreamvm-acceptance/tests/cluster.rs` |
-| 7 -- close-out (tag) | DONE | G2 smoke personas dispatched + folded (`g2-smoke-personas.md`); Z4 cold-start harness landed (~1030ms baseline) + perf bars re-baselined to v0.6 per `performance-bar.md`; Z5 readiness walk records the verdict (`v0.5-readiness-walk.md`); Z6 tag cut commits `v0.5.0` on `main` | `docs/process/v0.5-readiness-walk.md` |
-
-The headline tags only when the real 3-node Phoenix acceptance passes
-on the **real binary**:
-
-```sh
-cargo build --release -p dreamvm-cli && just acceptance
-```
-
-`just acceptance` runs the **G1a + G1b assertions** against three real
-`dreamvm-cli daemon` OS processes over mTLS. No in-process "3 logical
-nodes" shortcut (mock-the-VM anti-pattern).
-
-## What already works (green on `main`)
-
-The BEAM-node half: 3-node TLS distribution cluster, EPMD registration,
-mesh formation, crash / nodedown at the dist-link level, on-demand code
-loading from disk, the unified single-scheduler run-loop (reductions +
-BIF trap/resume + node drive loop), the Rust `application_controller`
-(`dreamvm-application` + the `dreamvm_app_master` boot protocol + the
-`dreamvm_boot_driver` BEAM-side script driver), pg cross-node
-convergence, and the **G1a** cluster acceptance (4 tests, all green:
-formation + TLS handshake into daemon + crash-kill9-survivors-stay-up
-+ plaintext-prober-vs-TLS-daemon).
-
-## The empirical loop (Phases 3-5)
-
-Phases 3 / 4 / 5 are not a fixed checklist; they are a serialized,
-instrumented **boot -> observe next blocker -> implement -> repeat**
-loop. The instrument is the probe at
-`crates/dreamvm/tests/phase3_otp_boot.rs` (`#[ignore]`-d so
-`just preflight` stays green; run with `--ignored --nocapture` plus
-`DREAM_LOG=dreamvm_interp::dispatch=trace` to see the current surface).
-Single stream; one missing primitive at a time.
-
-When Phase 3 closes, the same probe (or a successor) drives Phase 4 by
-calling `application:ensure_all_started(elixir)`; Phase 5 by booting
-the acceptance app. The pattern stays; the entry point shifts.
-
----
+The v0.6 backlog was reshaped from the audit; ~200 cross-cutting +
+per-crate items grouped into clusters (substrate / GC + reduction
+model / term repr / distribution / process model / BIF surface /
+stdlib BIFs / network+TLS / crypto / file I/O / code loading / ETS /
+OTP application / port / compat-binary tree / observability / test
+discipline / reduction-cost model). Some items are CONTINGENT on
+the perf bar (JIT Tier 2, X-reg scale, CATree ETS, etc.); some are
+explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**v0.5 SHIPPED**; **post-v0.5 substrate grind underway.** The current
-focus is closing the substrate cleanups + BEAM-compat bugs queued
-behind Phase 7. The git log is the canonical history of the post-v0.5
-landings; this section names only what is *currently in flight* and the
-*immediately-next* substrate cleanup. Per the update protocol, the
-running session log moved out of *Now* on each completion -- a non-empty
-"this session's landed work" list here means the loop was not followed.
+**In flight:** nothing dispatched. The v0.6 reframe just landed
+(roadmap + ADRs + backlog reshape); the next iteration picks the
+first v0.6 chunk from `backlog.md`.
 
-**In flight:** nothing dispatched.
+**Immediately next:** to be selected from `backlog.md` v0.6-IN
+clusters. The agent picking up should:
 
-**Immediately next:**
-
-All session-actionable backlog items are closed. Remaining backlog
-entries are explicitly v0.6+ scope (`Tier 2 JIT`, `X-register file
-scale + multi-scheduler`, `Multi-tenant hardening`, `strip_creation
-multi-tenant detection`), post-1.0 refactor (`Split Scheduler`),
-or wait-for-trigger (`bs_get_integer2 Unaligned` -- needs bit-level
-binary repr; `Inspect.Reference format divergence` -- waits for a
-non-cosmetic consumer; `Acceptor pool serialises` -- waits for load
-characterisation; `Phoenix.Logger crash-flood` -- waits for a real
-trace; `Deferred crypto surface` -- waits for application-level
-consumer; `Next bif-gap-sweep batch` -- waits for the next
-Phoenix-feature empirical-loop trace). Methodology entries are
-durable knowledge, not work items.
-
-The v0.5 closure work (Z4 + Z5 + Z6) is summarised in commit
-history before the tag (`0e2828a`) and in
-`docs/process/v0.5-readiness-walk.md`.
+1. Read `backlog.md` end-to-end.
+2. Read `docs/process/loop.md` step 8 (anti-coast rule): when
+   regular backlog entries are exhausted, dispatch a research
+   thread BEFORE declaring done.
+3. Pick the v0.6-IN cluster that unblocks the most other work.
+   Strong candidates by leverage:
+   - **OTP `application_controller` proper boot** (un-ignores
+     5 integration tests; unblocks Phase 3/4/5 probes; gates a
+     lot of OTP-behaviour verification work).
+   - **Multi-scheduler / threaded pool execution** (the perf-
+     bar headline; affects substrate + everything downstream).
+   - **Distribution gaps** (`rpc:call/4`, fragmentation, group
+     leader, spawn_request) -- a coherent cluster.
+   - **BIF surface gap-fill batch** (erlang + stdlib BIFs, paced
+     in batches; cheap leverage per chunk).
+4. Open the chunk: name the work, sketch the DoD, identify the
+   scope docs that need updates.
 
 ## Up next
 
-The substrate-cleanup queue ordered by leverage; each is a
-distinct task in the session task list and may run across
-multiple sessions:
-
-- **Substrate refactors all CLOSED.** `Move trap state onto Process`
-  (#4), `Event-queue dist -> scheduler delivery` (#5), `apply_fun
-  trap+resume substrate` (#54), `tracing migration` (#73), `BIF macro
-  migration` (#74), `monitor(process, RemotePid) dist signal path`
-  (#38), `Repr::Map sweep` -- all closed. Git log is the canonical
-  record.
-- **`Inspect.Reference` ArgumentError root cause** (task #34).
-  Cosmetic-acceptable per backlog; deferred until a non-cosmetic
-  trigger surfaces. `DREAM_LOG=dreamvm_bif_erlang::ref_to_list=trace`
-  remains in place as the diagnostic.
-- **`PendingDistMonitor + reconnect race`** (task #83).
-  Latent leak under reconnect-heavy load; deferred until a real
-  consumer's reconnect rate makes it measurable.
-- **Persona-surfaced doc gaps for v0.6+** -- ALL CLOSED this
-  session (12 docs landed across 3 batches: `acceptance/README`,
-  `dream-toml-schema`, `alt-beam-comparison`, `dreamvm-cli-help`,
-  `diagnostic-runbook`, `beam-compat-matrix`, `mix-release-guide`,
-  `deploy-guide`, `operator-observability`, `CONTRIBUTING`,
-  `perf-posture`, `apply-fun-prep`).
-
-The substrate diagnostics (all `DREAM_LOG=<target>=trace`; no env vars
-remain): `dreamvm_resources::trap` for trap arm/drain/retain/future-send;
-`dreamvm_bif_ssl::tls_accept` for TLS handshake;
-`dreamvm_sched::trap_resume` for trap wake/drop;
-`dreamvm_bif_inet::listener_close` + `dreamvm_bif_ssl::listener_close`
-for listener teardown; `dreamvm_bif_erlang::exit_to`,
-`dreamvm_distribution::exit_to`, `dreamvm_process::exit_to`,
-`dreamvm_sched::exit_to` for `exit/2` + dist-inbound + link-to-dead
-+ node-teardown; `dreamvm_process::send` for deliver_send shape/routing;
-`dreamvm_distribution::dist_send` for outbound dist flush;
-`dreamvm_node::nodeup` for nodeup subscriber delivery;
-`dreamvm_distribution::pg_payload` for pg/PubSub protocol payloads;
-`dreamvm_bif_erlang::ref_to_list` for `Inspect.Reference` path;
-`dreamvm_ets::pg_shim` for ETS insert/lookup on pg-related tables;
-`dreamvm_bif_erlang::monitor_nodes` for `process_flag(monitor_nodes,_)`;
-`dreamvm_sched::exceptions` for uncaught-exception class+reason+frame.
-All are durable infra; they stay on `main` to keep the next iter cheap.
+The Phase 8 brainstorm ("what's missing -- unknown unknowns") is
+scheduled after the cleanup phase concludes (this iteration).
+That brainstorm thickens the backlog with the compat-binary tree
+detail, observability surface audit, stdlib-coverage sweep, and
+related categories that the structured audit may have missed.
 
 ## Last completed
 
-**#5 chunk 4a (noproc MONITOR_P_EXIT reply queue)** (commit `266e8a2`).
-Closes design Q1 for #5: scheduler accumulates `NoprocReply` entries
-when `apply_dist_events` sees a `MonitorP` against a dead local pid;
-daemon flushes per-connection via the new `send_monitor_p_exit_noproc`
-wire path. Removes the chunk-3b optimistic-skip TODO. New acceptance
-test `monitor_nonexistent_pid_delivers_noproc_down` (multi_peer_
-remote_monitor now 5/0). `just preflight` + `just acceptance` 11/0.
+**v0.6 reframe sweep** (commits `3243ea1` through `4bfc658`).
+Closes the doc-cleanup arc:
 
-The chunk-3a/3b cutover + #4 trap-state refactor + #54 apply_fun
-substrate + #73 tracing + #84 BifReturn + 12-doc G2 closeouts that
-landed this session are summarised in the git log -- the rolling
-history was pruned per the update protocol.
+- Phase 1: parallel audit (6 readers across docs + code).
+- Phase 2: classification into v0.6-IN / CONTINGENT / OUT /
+  ERLY-OWNED buckets.
+- Phase 3: 13 dead design + process + tombstone docs deleted;
+  60 docs scrubbed for stale framing, `~/projects/dreamvm-docs/`
+  cross-refs, multi-tenant references.
+- Phase 4: `02-roadmap.md` + `00-overview.md` reshaped around
+  v0.6 = production-grade BEAM replacement; ADR 0007 amended;
+  ADR 0011 fully superseded by 0012.
+- Phase 5: `performance-bar.md` rewritten around v0.6 perf gate
+  (four workload classes, named CONTINGENT items, measurement
+  infrastructure).
+- Phase 6: `backlog.md` rewritten as the v0.6 work queue
+  (clustered v0.6-IN items, CONTINGENT items with named triggers,
+  ERLY-OWNED routing, OUT items named explicitly, 12 research
+  threads for the anti-coast pattern).
+- Phase 7: this plan reset.
 
-## Scope decisions (v0.5, carried)
+Phase 8 (the "what's missing" brainstorm) and Phase 9 (final
+integration) follow this iteration; they are the next items the
+loop picks up.
 
-- **OTP-AC is the v0.5 boot driver (ADR 0011).** The Rust
-  `application_controller` (`dreamvm-application`) coexists as the
-  selectable alternative + benchmark substrate;
-  temporary-pending-convergence onto erly's OTP-service hosts.
+## Scope decisions (v0.5 -> v0.6 carry-forward)
+
+- **OTP-AC is the boot driver** (ADR 0012). The Rust-AC was
+  retired from main; preserved on `rust-ac` branch. Revival
+  requires a fresh ADR with a real trigger.
 - **File I/O + io_lib are erly-first**
-  (`docs/stewardship/erly-boundary.md`): consume `erly-file-host` +
-  `erly-io-lib`; DREAM keeps the thin registration / dispatch wrapper.
-- **Acceptance = representative committed LiveView fixture, DB-free,
-  3 real OS processes.** Counter + PubSub + Presence; deps built (not
-  committed) per ADR 0010; `just acceptance` spawns three
-  `dreamvm-cli` processes.
-- OTP stays pinned at 28.3 (bump only if a Phoenix dep forces it);
-  cross-node reload is `code:load_file`-style (`relup` / `appup` /
-  `release` off the critical path).
+  (`docs/stewardship/erly-boundary.md`): consume `erly-file-host`
+  + `erly-io-lib`.
+- **OTP stays pinned at 28.3** in `mise.toml` (bump only if a
+  Phoenix dep or v0.6 work item forces it).
+- **Acceptance harness extends to v0.6**: from "Phoenix boots"
+  to "Phoenix runs production-grade under load" -- concurrent
+  sessions, cross-node Presence churn, rolling reload mid-traffic,
+  partition+heal, BEAM-developer first-day flow.
 
 ## Known landmines
 
-Surface when a phase reaches them. Full detail in `backlog.md`
-*BEAM-compat bugs (substantial substrate)*:
+Surface when a chunk reaches them. Detail in `backlog.md`.
 
-- `apply_fun` cannot park on closure-side receive. All
-  iterator-shaped `lists:*` + `maps:*` HO intercepts have been
-  dropped this round (their `.beam` user-module bodies use the
-  regular CallFun path, no apply_fun barrier). The substrate fix
-  remains needed for `maps:update_with/{3,4}`, `ets:foldl/foldr`,
-  and the telemetry intercept removal.
-- `bs_get_integer2` Unaligned deferral on sub-byte boundaries.
-- `telemetry:*` no-op intercepts -- Phoenix handlers silently never
-  fire. Blocked on `apply_fun` trap+resume.
-
-Phase 7 prep (no blocker, just sequencing): cold-start benchmark
-harness for Z4, perf workload definition.
-
-## Task-list reconciliation (the #1-72 map)
-
-The open tasks map onto the phases as follows; closed tasks built the
-foundation ("what already works" above).
-
-| Phase | Open tasks |
-| ----- | ---------- |
-| 0 -- Dispatch foundation | (done; #71 closed) |
-| 1 -- File I/O | (done; #70 closed via 1A+1B+1C+1E+1F) |
-| 2 -- Dual-impl + gap-fill | (done; setup + batches 1-5) |
-| 3 -- OTP boot | (done; empirical loop, OTP leg) |
-| 4 -- Elixir/:logger boot | (done; empirical loop, Elixir leg) |
-| 5 -- Phoenix/bandit boot | (done; empirical loop, Phoenix leg) |
-| 6.1 -- daemon endpoint bind | (done; g1a_endpoint_listens_on_each_node) |
-| 6.2 -- HTTPS endpoint bind | (done; G1a TLS handshake green) |
-| 6.3 -- G1b assertions | (done; 11 passed / 0 ignored under `just acceptance`) |
-| 7 -- close-out | #26, #31, #32, #33 + quality tail in `backlog.md` |
-
-**#72** ("boot the Elixir + logger + Phoenix OTP application tree") is
-the empirical loop itself; it spans Phases 3-5 and is not a single
-chunk.
+- **Bit-level binary repr** is a substrate prerequisite for
+  `bs_get_integer2` unaligned + several `bs_*` opcode arms +
+  `Inspect.Reference` non-ASCII codepath. Multiple v0.6 items
+  block on it.
+- **`apply_fun` external-fun trap path** still falls back to
+  synchronous in `maps:update_with/{3,4}` and `ets:foldl/foldr`.
+  Required for `telemetry:*` intercept removal.
+- **AC pre-boot cleanup** blocks 5 ignored integration tests;
+  the path stays `gen_server:call`-wedged today until the
+  controller responds.
+- **Multi-scheduler substrate** is the load-bearing v0.6 item:
+  fcalls carry-forward + multi-pool + work-stealing + per-VM
+  isolation of global state + signal queue MPSC + `PortTable`
+  Send+Sync all converge here.
+- **CWD drift silent merge failure** (memory entry): after
+  worktree-agent runs, `git merge --ff-only` from a worktree
+  dir returns "Already up to date" silently. Use `git cherry-
+  pick <sha>` after `cd /home/devuser/projects/dreamvm` and
+  verify with `pwd && git log` before each batch.
 
 ## Recent discoveries
 
-Distilled to the durable points; older arcs pruned (the git log is
-the canonical narrative).
-
-- **3-daemon GET / flakiness was a Tracker.Shard storm symptom,
-  not multi-daemon contention.** Two BIF coverage gaps (process_
-  info `error_handler` key + lookup_element on bag/duplicate_bag)
-  caused Phoenix.Tracker.Shard's heartbeat to storm under
-  supervisor restart; the storm produced sporadic 0-byte HTTP
-  responses on the GET / path and obscured the real state of the
-  WS substrate. With both BIFs fixed, GET / is 5/5 reliable; the
-  remaining test failure is the WS phx_reply leg.
-
-- **`erlang:process_info(self(), :error_handler)` is on Elixir's
-  hot path.** `Code.can_await_module_compilation?/0` reads this
-  field as the trigger downstream of `Inspect.impl_for/1` /
-  `Enumerable.impl_for/1` / `Code.ensure_compiled/2`. Returning
-  badarg on the unknown key cascades through protocol dispatch
-  in every Elixir-aware process. The OTP default `{:error_
-  handler, :error_handler}` makes the predicate return `false`,
-  which is what runtime processes need (do NOT wait for the
-  compiler).
-
-- **`ets:lookup_element/3` shape depends on table type.** OTP
-  returns a single value for set / ordered_set, a LIST for bag /
-  duplicate_bag (one entry per matching object). Elixir's
-  `Registry.dispatch` on `{:duplicate, _}` registries pipes the
-  result straight into `Enum.reduce/3` without `List.wrap()`,
-  so a bare tuple on the duplicate_bag path raised
-  `Protocol.UndefinedError` for Enumerable inside
-  `Phoenix.PubSub.dispatch`.
-
-- **`Inspect.Reference.inspect/2` raises ArgumentError under the
-  Phoenix logger crash translator.** Cosmetic on its own (logger
-  drops the crash report), but blindfolds substrate work -- the
-  WS phx_reply EOF investigation needs a clean daemon log.
-  Either DREAM's `Ref::Display` produces something that the
-  Elixir impl's `[?#, ?R, ?e, ?f] ++ rest` pattern-match
-  doesn't accept, or `IO.iodata_to_binary(rest)` fails on a
-  non-codepoint. Investigation queued.
-
-ADR 0012 (Rust-AC sunset) **LANDED** (2026-06-04). The
-`dreamvm-application` crate is deleted from `main`; its shape is
-preserved on the `rust-ac` branch. The `ApplicationController` and
-dispatch logic moved to `dreamvm-sched/src/application_controller.rs`,
-accessed via the `AcDispatch` trait (defined in `dreamvm-interp` to
-avoid a circular dep). The `otp-interp-boot` Cargo feature gate is
-removed. The `BootController`/`[boot] controller` knob is gone.
-Pre-boot env seeding writes directly to `ac_tab` ETS. The phase3/4/5
-probes + phase6 endpoint-bind + daemon `--start` without `--boot`
-integration test are `#[ignore]`d pending a proper pre-boot
-`kernelProcess(application_controller)` setup. `just preflight` and
-`just acceptance` (11/0) are green.
+(Empty per the update protocol. Discoveries get distilled into
+durable destinations: scope docs, backlog, memory, ADRs.)
 
 ## Open questions
 
-Genuinely-undecided items only. Decided-but-not-done work is in
-`backlog.md`; per-crate questions live in each crate's scope-doc *Open
-questions* section.
+Genuinely-undecided items only. Decided-but-not-done is
+`backlog.md`; per-crate questions live in each crate's scope-doc
+*Open questions* section.
 
-- pg `data_publisher` (OTP-29) vs legacy `sync` (OTP 23-28) wire-form
-  compat.
-- OTP 28.3 -> 29 coordination with erly (DREAM bumps deliberately).
-- Oracle generators as true regenerators vs spot-checkers -- deferred
-  ADR-0008 decision; no forcing function this milestone.
-- `erly-file-host` host-loop shape (driver-supplied waiting) vs DREAM's
-  trap/resume convention -- confirm the seam matches the K1 async-BIF
-  trap model when a Phase 3 iteration drives `file_server_2`.
+- **pg `data_publisher` (OTP-29) vs legacy `sync` (OTP 23-28)
+  wire-form compat.** Forcing function: OTP 28 -> 29 bump (likely
+  Phoenix-dep driven).
+- **OTP 28.3 -> 29 coordination with erly.** DREAM bumps
+  deliberately; erly must follow. Phase 8 research thread #5
+  drives this.
+- **Oracle generators as true regenerators vs spot-checkers** --
+  ADR 0008 deferred decision; no forcing function this milestone.
+- **`erly-file-host` host-loop shape** (driver-supplied waiting)
+  vs DREAM's trap/resume convention -- confirm seam matches the
+  K1 async-BIF trap model when a v0.6 chunk drives `file_server_2`.
 - **OTP `unlink/1` is async; DREAM is sync.** OTP queues a
-  `Signal::Unlink + UnlinkAck` pair; DREAM calls
-  `table.unlink(caller, target)` synchronously, removing the link
-  from both sides before returning. The observable difference:
-  OTP races the unlink against the partner's exit (an exit signal
-  may arrive after the unlink; the receiver rejects it via the
-  unlink ID); DREAM's sync path never generates the race. For v0.5
-  / v0.6 single-tenant this is acceptable -- the link is gone
-  either way and tests that depend on the race window are
-  vanishingly rare. **Decision for v1.0:** align with OTP for
-  BEAM-compat, OR document the divergence as an explicit
-  deviation. Async path requires adding `Signal::Unlink` +
-  `Signal::UnlinkAck` to the signal queue, plus unlink-ID tracking
-  on `Process` (small struct field). OTP source:
-  `erts_proc_sig_send_unlink` (erl_proc_sig_queue.c).
+  `Signal::Unlink + UnlinkAck` pair; DREAM removes the link
+  synchronously. v0.6 decision: align with OTP for BEAM-compat
+  (v0.6-IN per the backlog), or document as an explicit
+  divergence. The v0.6-IN call has been made; the
+  implementation chunk decides the protocol shape.
+- **JIT Tier 2 trigger condition.** "Perf bar measurement says
+  Tier 1 doesn't meet it" is the trigger; the exact bar shape
+  for each workload class is named in
+  `docs/stewardship/performance-bar.md`. The chunk that runs
+  the measurement is itself the trigger evaluator.
 
-## Erly drift watch
+## North star (post-v0.6)
 
-`../erly` changes under us; build breaks on upstream API drift are
-expected -- accommodate minimally on the dreamvm side, do not fix erly,
-route genuine erly concerns to the erly workspace. The erly-prep this
-program assumes (`NodeSubstrate` seam, `erly-file-host`, `erly-io-lib`
-consumption) is coordinated through the erly workspace.
-
-**Verify erly-prep before consuming new erly surface.** Phase 0 (BIF
-dispatch) was DREAM-only -- started regardless of erly. Before pulling
-new erly surface, confirm the erly-prep actually landed on erly `main`
-(check erly's `docs/process/plan.md` *Last completed* / erly `main`;
-do not assume the prep is in place from this plan alone).
-
-## Post-v0.5 (where this leads)
-
-Not v0.5 scope; named here so the fresh agent has the trajectory:
-
-- **North star: pure-Rust DREAM** via the `NodeSubstrate` seam (ADR
-  0011, `docs/stewardship/erly-boundary.md`,
-  `docs/crates/dreamvm-node-substrate.md`). erly's OTP-service hosts
-  become generic over a trait DREAM implements; the Cargo-feature
-  build that excludes the OTP-interp boot path is the single
-  pure-Rust binary.
-- **v0.6+ hardening**: multi-tenant primitives, cluster ops, full
-  observability stack, JIT Tier 2 + ThroughputPolicy (deferred from
-  v0.5; the LiveView workload is IO/latency-bound). See
-  `docs/design/02-roadmap.md` *v0.6+*.
-- **1.0 stability commitment** per ADR 0007: triggers on stable
-  production-shape use + >=1 external consumer + ~3 months API soak.
-  v0.5 is the first 1.0-eligible milestone.
+The `dreamvm-node-substrate` seam converges DREAM onto erly's
+OTP-service hosts (ADR 0011, `docs/stewardship/erly-boundary.md`).
+v0.6 ships on the OTP-faithful path; convergence is a 1.x or 2.0
+program. Erly side (`erly-node-substrate`,
+`erly-node-substrate-conformance`) is already in flight.

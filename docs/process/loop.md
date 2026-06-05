@@ -31,6 +31,18 @@ Target: <=200 lines. Content over budget is a smell, not a victory.
    `backlog.md` that fits the moment -- into *Now*. If the session
    has run long or your understanding has faded, return to step 1
    and re-ground before continuing.
+9. **Anti-coast: when the backlog thins, refill it.** If *Now*,
+   *Up next*, and every regular entry in `backlog.md` are all
+   resolved or explicitly CONTINGENT / OUT, **do not declare
+   done.** Open `backlog.md` *Research threads* and dispatch one.
+   Research threads exist because the structured audit misses
+   unknown-unknowns; the threads (empirical loops, persona
+   smokes, parity sweeps, perf measurement, observability audits)
+   are how the project keeps finding the work that the catalog
+   doesn't show. The thread's output -- new backlog entries +
+   maybe new threads -- becomes the next *Now* candidate. Done
+   fires only when both the regular backlog AND the research
+   threads are empty.
 
 If the plan is stale (the *Now* item's definition of done is
 already met, sections do not match reality, or *Recent discoveries*
