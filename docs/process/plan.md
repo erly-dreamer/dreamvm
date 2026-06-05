@@ -128,12 +128,14 @@ running session log moved out of *Now* on each completion -- a non-empty
   Optional because the cap also serves as a logical-nesting defence;
   delete only if a profile shows the cap fires (it currently never
   fires in acceptance).
-- **Wider HO BIF migration** -- `lists:foldl/foldr/map/foreach/filter`
-  and `maps:fold/map/filter` could now move to `BifReturn::ApplyFunCall`
-  using the same pattern as `ets:foldl/foldr` (snapshot + per-step
-  continuation). Currently they intercept; the closure-park-on-receive
-  hazard the original #54 brief flagged still exists for these. Promote
-  when a real consumer path hits the gap.
+- **Wider HO BIF migration** -- NON-TASK. `lists:foldl/foldr/map/
+  foreach/filter` were dropped from the BIF registry at v0.5; they
+  execute via `lists.beam` -- the real OTP `.beam` file -- through
+  `CallFun` -> regular trap substrate. Closures that park on receive
+  already unwind cleanly. `maps:fold/map/filter` may still be BIF
+  intercepts (verify); if so, migration is the same pattern as the
+  ets/maps:update_with work, but the priority is low because Phoenix's
+  hot path doesn't typically park inside `maps:*` HO BIFs.
 
 The v0.5 closure work (Z4 + Z5 + Z6) is summarised in commit
 history before the tag (`0e2828a`) and in
