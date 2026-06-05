@@ -50,12 +50,27 @@ following items surfaced during the bump and are now v0.6-IN:
   `erlang:is_integer/3`, `stdlib:graph` (full module).
 - **`persistent_term:put_new/2`** (OTP 28.4+) -- DREAM's current
   `dreamvm-persistent-term` does not have it.
-- **`kernel:trace` session API** (OTP 27+) -- now load-bearing;
+- ~~**`kernel:trace` session API** (OTP 27+) -- now load-bearing;
   many consumers (tprof, dbg in OTP 27+ mode, recon) switch to it
-  as the default path. Legacy `erlang:trace/3` becomes secondary.
-- **`stdlib:json`** becomes the recommended JSON path for stdlib
+  as the default path. Legacy `erlang:trace/3` becomes secondary.~~
+  CLOSED. Root cause: `erts_internal:trace/{3,4}` had `wants_process
+  = true` but were not registered in `PROCESS_BIF_REGISTRY` (the
+  `#[bif]` macro suppresses `inventory::submit!` for process-aware
+  BIFs; they must be hand-wired). Added entries to
+  `PROCESS_BIF_REGISTRY` for `erts_internal:trace/{3,4}`,
+  `erts_internal:trace_info/2`, `erlang:trace_info/2`, and
+  `erlang:trace_delivered/1`. Added `kernel_trace_session_smoke` test:
+  `trace:session_create/3` + `trace:process/4` + `trace:function/4` +
+  `trace:session_destroy/1` -- all pass. Session isolation deferred
+  (v0.7: sessions share global trace state; see backlog BIF-surface
+  section). OTP source: `kernel/src/trace.erl`.
+- ~~**`stdlib:json`** becomes the recommended JSON path for stdlib
   code; DREAM's `jiffy` strategy may want a `:json` shim that
-  delegates.
+  delegates.~~ CLOSED. `json.erl` auto-loads cleanly from the OTP
+  stdlib ebin. `json:encode/1`, `json:decode/1` (scalar + map
+  round-trip) pass via `json_smoke` + `json_map_roundtrip` tests --
+  no native BIFs needed. Non-ASCII `bs_match utf8` in `json:decode`
+  deferred (see uri_string gap in this backlog).
 - **`prim_tty` `erlang:load_nif/2` graceful failure path** --
   in OTP 29, prim_tty calls `erlang:load_nif/2` at module load;
   DREAM's load_nif should return `{error, load_failed}` gracefully
@@ -626,15 +641,15 @@ Closed in v0.6 Chain D batch:
 - `erts_internal:atomics_*` family (`atomics_new`, `_get`,
   `_put`, `_add`, `_exchange`, `_compare_exchange`, `_info`)
   -- the BIF layer under `atomics.erl`.
-- **OTP 27+ `kernel:trace` session BIFs** (load-bearing post-29
-  bump): `erts_internal:trace_session_create/3`,
-  `erts_internal:trace_session_destroy/1`,
-  `erts_internal:trace/4` (session-scoped),
-  `erts_internal:trace_pattern/4` (session-scoped),
-  `erts_internal:trace_info/3`. Back the `kernel:trace` module
-  introduced in OTP 27.0. Primary path for `tprof`, `dbg`
-  (OTP 27+ mode), `:cprof`, `:eprof`, `recon`. Legacy
-  `erlang:trace/3` becomes the secondary path.
+- ~~**OTP 27+ `kernel:trace` session BIFs**~~ CLOSED (see
+  knock-on OTP-29.0.1 section above). Session-scoped API works:
+  `trace_session_create/3`, `trace_session_destroy/1`,
+  `trace/{3,4}`, `trace_pattern/{3,4}`, `trace_info/{2,3}`.
+  Remaining deferred item: **session isolation** -- `trace/{3,4}`
+  currently discard the `Session` argument and share the global
+  `TRACE_REGISTRY`. True per-session registries and cleanup-on-destroy
+  are v0.7 work (no forcing function yet; single-session use
+  cases work correctly today).
 - **OTP 28+ `kernel:erl_debugger`** BIFs:
   `erts_internal:breakpoint/4`,
   `erts_internal:notify_breakpoint_hit/3`. Back the
@@ -825,33 +840,25 @@ Closed in v0.6 Chain D batch:
   `dispatch::binary::bs_match`. Blocked modules: `uri_string`,
   possibly `json:decode` on non-ASCII inputs. See test
   `uri_string_smoke #[ignore]` for exact failure evidence.
-- **Map comprehension generator (`Key := Value <- Map`).** OTP
-  25+ list comprehensions over maps using `:=` generator syntax
-  emit `{bc_start_m, 2}` in the generated comprehension lambda.
-  DREAM's list-comprehension machinery receives `false` as the
-  generator initializer (where it expects a list or binary) and
-  raises `{bad_generator, false}`. Fix: detect the map generator
-  initializer (`{bc_start_m, Map}` pattern) in the comprehension
-  dispatch and produce an iterator over `maps:next/1` rather than
-  treating it as a list. Blocked: `json:encode(Map)` (any map
-  arg), any module using `[f(K, V) || K := V <- M]` syntax. See
-  test `json_map_roundtrip #[ignore]` for exact failure evidence.
+- ~~**Map comprehension generator (`Key := Value <- Map`).**~~ CLOSED.
+  `erts_internal:mc_iterator/1` + `mc_refill/1` ported to
+  `dreamvm-bif-maps`; `json_map_roundtrip` now passes.
 - `meck`, `proper`, `triq` verification once `apply_fun`
   trap+resume + `code:load_binary/3` + `function_exported/3`
   land.
 - ~~`stdlib:json` (OTP 27+ pure-Erlang JSON). Should auto-load
-  given UTF8 binary instructions are implemented.~~ PARTIAL (v0.6
-  stdlib sweep): scalar encode/decode passes; map encode blocked
-  by map comprehension generator (see above). `json:decode` works
-  for ASCII JSON; non-ASCII inputs use `bs_match utf8` (see above).
+  given UTF8 binary instructions are implemented.~~ CLOSED. Scalar
+  encode/decode + map round-trip all pass (`json_smoke` +
+  `json_map_roundtrip`). Non-ASCII `json:decode` uses `bs_match utf8`
+  (see uri_string gap above) -- deferred.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl
   in DREAM; would undef on any call.
 - ~~`stdlib:graph` (new OTP 29 module per source walk).~~ DONE (v0.6
   stdlib sweep): `graph:new/0`, `add_vertex/2`, `add_edge/4`,
   `vertices/1` pass. Immutable functional style (no ETS).
-- `kernel:trace` (OTP 27+ session-scoped trace API). Gated on
-  the OTP 27 trace session BIFs above; primary trace path
-  post-OTP-29 bump.
+- ~~`kernel:trace` (OTP 27+ session-scoped trace API).~~ CLOSED. See
+  knock-on OTP-29.0.1 section above. `kernel_trace_session_smoke`
+  passes end-to-end.
 - `kernel:erl_debugger` (OTP 28+ process debugger). Gated on
   `erts_internal:breakpoint/4` BIFs above.
 - `kernel:seq_trace` -- auto-loads but immediately undefs on

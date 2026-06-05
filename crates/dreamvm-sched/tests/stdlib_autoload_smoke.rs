@@ -5,7 +5,7 @@
 //! fixture is compiled at test time, the OTP ebin dir is added to the
 //! scheduler's code path, and the fixture is driven to completion.
 //!
-//! The tests are arranged in two groups:
+//! The tests are arranged in three groups:
 //!
 //! **Part A** -- basic data-structure + utility modules:
 //!   `gb_trees`, `gb_sets`, `digraph`, `digraph_utils`, `queue`,
@@ -13,6 +13,9 @@
 //!
 //! **Part B** -- OTP 27+/29 new modules:
 //!   `stdlib:json` (OTP 27+), `stdlib:graph` (OTP 29+).
+//!
+//! **Part C** -- kernel modules:
+//!   `kernel:trace` (OTP 27+ session-scoped trace API).
 //!
 //! Modules that crash document the failure reason as a Rust comment above
 //! the `#[ignore]` tag so a future agent sees exactly what to fix without
@@ -678,5 +681,53 @@ fn graph_smoke() {
     );
     let outcome = drive_smoke(&dir, "graph_smoke", &[], 3000);
     assert_ok(outcome, "graph");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part C: kernel:trace (OTP 27+ session API)
+// ---------------------------------------------------------------------------
+
+/// `kernel:trace` smoke (OTP 27+): `session_create/3`, `process/4`,
+/// `function/4`, `session_destroy/1`.
+///
+/// The `trace` module lives in the kernel ebin (not stdlib). It auto-loads
+/// and delegates to `erts_internal:trace_session_create/3`,
+/// `erts_internal:trace/4`, `erts_internal:trace_pattern/4`, and
+/// `erts_internal:trace_session_destroy/1`.
+///
+/// This test verifies the OTP 27+ session API round-trip:
+/// 1. `session_create` returns a session handle without crashing.
+/// 2. `process/4` sets call tracing on the calling process (returns 1).
+/// 3. `function/4` sets a call-trace pattern (returns 1).
+/// 4. `session_destroy` tears down the session (returns `true`).
+///
+/// Session isolation (multiple independent sessions) is deferred to a
+/// follow-on v0.7 chunk. This test confirms the API surface works end-to-end.
+///
+/// OTP source: `kernel/src/trace.erl` (OTP 27.0+).
+#[test]
+fn kernel_trace_session_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("kernel-trace-session");
+    compile(
+        &erlc,
+        &dir,
+        "kernel_trace_session_smoke",
+        "-module(kernel_trace_session_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Tracer = self(),\n\
+             Session = trace:session_create(test_session, Tracer, []),\n\
+             1 = trace:process(Session, self(), true, [call]),\n\
+             1 = trace:function(Session, {kernel_trace_session_smoke, run, 0}, true, []),\n\
+             true = trace:session_destroy(Session),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "kernel_trace_session_smoke", &[kernel_ebin()], 3000);
+    assert_ok(outcome, "kernel:trace session API");
     let _ = std::fs::remove_dir_all(&dir);
 }
