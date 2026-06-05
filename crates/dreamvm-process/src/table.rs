@@ -1059,15 +1059,17 @@ impl ProcessTable {
         } else {
             // Dead-target path: observer-side cleanup only. Removes the
             // stale `monitors_out[ref]` entry and, if `flush = true`,
-            // scrubs the already-delivered DOWN that exit_process queued
-            // when the target died. Without this, `gen_server:call`'s
-            // post-reply demonitor leaves the DOWN sitting in the
-            // mailbox for the next `receive` to surface as an unexpected
-            // message.
+            // scrubs any pending DOWN from BOTH the mailbox (a DOWN already
+            // converted to a term by a previous drain) AND the signal queue
+            // (a `Signal::Down` enqueued by `exit_process` but not yet
+            // drained at `LoopRec`). Without scrubbing both, `gen_server:call`'s
+            // post-reply demonitor can leave a stale DOWN that surfaces as an
+            // unexpected message on the observer's next `receive`.
             let monitor_ref = &mref.0;
             observer.monitors_out.remove(monitor_ref);
             if flush {
                 crate::signals::flush_down_message(&mut observer.mailbox, monitor_ref);
+                observer.signal_queue.flush_down_signal(monitor_ref);
             }
         }
         self.processes.insert(obs_pid, observer);
@@ -1246,20 +1248,49 @@ impl ProcessTable {
             }
         }
 
-        // Deliver DOWN messages to monitors-in (observers of this process).
-        // Observers that were Waiting must be re-enqueued; push them into
-        // pending_wakeups so the scheduler can call pool.wake after
-        // this call returns.
+        // Deliver DOWN notifications to monitors-in observers via the signal
+        // queue, NOT directly to the mailbox.
+        //
+        // # Why the signal queue, not the mailbox?
+        //
+        // Enqueuing `Signal::Down` interleaves correctly with other signals
+        // (Exit, Link, Unlink) already queued for the observer: the drain loop
+        // processes them in FIFO order at the observer's next `LoopRec`.
+        // Direct mailbox injection bypasses that ordering -- a DOWN arriving
+        // before a queued Exit was consumed could be seen before the process
+        // died, an observable race in multi-scheduler scenarios.
+        //
+        // OTP `ERTS_SIG_Q_OP_MONITOR_DOWN` (op 2) is itself a signal in the
+        // outer queue, consumed by `handle_monitor_down` inside the signal
+        // drain at `erl_proc_sig_queue.c:1720-1770`. Routing through the
+        // signal queue mirrors this faithfully.
+        //
+        // The observer still has the monitor in `monitors_out` at this point
+        // (exit_process has not yet removed it), so the `still_subscribed`
+        // gate in `drain_signals` passes and the DOWN is delivered. If the
+        // observer called `demonitor(Ref, [flush])` BEFORE this exit, it
+        // already cleared `monitors_out[ref_id]`; the drain's `still_subscribed`
+        // check then discards the in-flight signal, which is correct (the
+        // caller explicitly cancelled the monitor).
+        //
+        // Wake semantics: a `Waiting` observer must be re-enqueued now, just
+        // as it was on the direct-mailbox path, because `Signal::Down` in the
+        // signal queue does not automatically wake it (no wakeup hook on signal
+        // enqueue in the single-scheduler model; `erts_proc_notify_new_sig` is
+        // the OTP analogue). The observer re-drains at `LoopRec` on its next
+        // slot.
         let reason_term = reason.term_clone(&self.atom_table);
         for (monitor_ref, observer_pid) in &monitors_in {
             if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
-                let down = crate::signal_queue::down_message(
-                    monitor_ref,
-                    &exit_pid_term,
-                    reason_term.clone(),
-                    &self.atom_table,
-                );
-                observer_proc.mailbox.push(down);
+                observer_proc.push_signal(Signal::Down {
+                    ref_id: monitor_ref.clone(),
+                    pid: exit_pid_term.clone(),
+                    reason: reason_term.clone(),
+                });
+                // Re-enqueue Waiting observers: they are parked at a receive
+                // and need a slot to drain the newly-queued signal.
+                // (`TrapWaiting` must NOT be woken here -- same rule as for
+                // arriving messages: only the trap-completion path wakes it.)
                 if observer_proc.status == ProcessStatus::Waiting {
                     observer_proc.status = ProcessStatus::Runnable;
                     self.pending_wakeups.push(observer_pid.clone());
@@ -1629,8 +1660,7 @@ impl From<Term> for ExitReason {
 mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_mailbox::RecvResult;
-    use dreamvm_term::{Repr, Term};
+    use dreamvm_term::Term;
     use erly_symbols::Atom;
 
     fn table() -> ProcessTable {
@@ -1918,12 +1948,21 @@ mod tests {
 
         t.exit_process(&target, ExitReason::Normal);
 
-        // Observer must receive exactly two DOWN messages (one per ref).
+        // DOWN is now routed through the signal queue, not the mailbox
+        // directly. Each monitor fires one `Signal::Down` into the signal
+        // queue; the drain loop converts it to a mailbox message at the
+        // observer's next `LoopRec`. Verify the queue depth.
         let obs = t.get(&observer).unwrap();
         assert_eq!(
-            obs.mailbox.len(),
+            obs.signal_queue.len(),
             2,
-            "both monitors must fire a DOWN on target exit"
+            "both monitors must fire a Signal::Down on target exit"
+        );
+        // Mailbox is still empty at this point (conversion happens at drain).
+        assert_eq!(
+            obs.mailbox.len(),
+            0,
+            "DOWN goes via signal queue, not directly to mailbox"
         );
     }
 
@@ -1956,12 +1995,18 @@ mod tests {
         let r = make_ref(3);
         let mref = t.monitor(&observer, &target, r.clone()).unwrap();
 
-        // Target exits abnormally; exit_process delivers a DOWN to observer.
+        // Target exits abnormally; exit_process routes a Signal::Down into
+        // the observer's signal queue (not the mailbox directly).
         t.exit_process(&target, ExitReason::Abnormal(Term::from(99i64)));
         assert_eq!(
-            t.get(&observer).unwrap().mailbox.len(),
+            t.get(&observer).unwrap().signal_queue.len(),
             1,
-            "observer must receive a DOWN when target exits"
+            "observer must have a Signal::Down in its signal queue when target exits"
+        );
+        assert_eq!(
+            t.get(&observer).unwrap().mailbox.len(),
+            0,
+            "DOWN is in the signal queue, not the mailbox yet"
         );
 
         // Now the observer (still alive) calls demonitor with flush.
@@ -1975,9 +2020,14 @@ mod tests {
             "monitors_out must be cleared on the dead-target path"
         );
         assert_eq!(
+            t.get(&observer).unwrap().signal_queue.len(),
+            0,
+            "Signal::Down must be scrubbed from the signal queue by flush"
+        );
+        assert_eq!(
             t.get(&observer).unwrap().mailbox.len(),
             0,
-            "queued DOWN must be scrubbed by flush"
+            "mailbox must also be clean after flush"
         );
     }
 
@@ -2095,23 +2145,30 @@ mod tests {
 
         t.exit_process(&target, ExitReason::Normal);
 
+        // DOWN is now routed via the signal queue; the mailbox conversion
+        // happens at drain time inside the interpreter's `LoopRec` handler.
+        // Verify the signal queue has the DOWN, not the mailbox.
         {
             let obs_proc = t.get(&observer).unwrap();
             assert_eq!(
-                obs_proc.mailbox.len(),
+                obs_proc.signal_queue.len(),
                 1,
-                "observer must receive DOWN message"
+                "observer must have a Signal::Down in its signal queue"
+            );
+            assert_eq!(
+                obs_proc.mailbox.len(),
+                0,
+                "mailbox is empty before the signal is drained"
             );
         }
 
-        // Verify the DOWN message shape by scanning the mailbox directly.
+        // Verify the Signal::Down has the expected shape by peeking at it.
         let obs_proc = t.get_mut(&observer).unwrap();
-        let result = obs_proc
-            .mailbox
-            .try_receive(|term| matches!(&term.0, Repr::Tuple(elems) if elems.len() == 5));
+        let sig = obs_proc.next_signal().expect("one pending signal");
         assert!(
-            matches!(result, RecvResult::Consumed(_)),
-            "DOWN must be a 5-tuple"
+            matches!(sig, Signal::Down { .. }),
+            "pending signal must be Signal::Down; got {:?}",
+            sig
         );
     }
 

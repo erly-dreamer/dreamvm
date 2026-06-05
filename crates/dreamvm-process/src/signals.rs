@@ -298,17 +298,15 @@ impl SignalDispatch {
         }
 
         if flush {
-            // Remove any pending DOWN message for this ref from the observer's
-            // mailbox. The mailbox scan iterates until it finds (and removes)
-            // the first matching DOWN tuple.
+            // Scrub any pending DOWN from both the mailbox (already converted
+            // to a term by a previous drain) and the signal queue (a
+            // `Signal::Down` enqueued by `exit_process` but not yet drained).
             //
-            // OTP: demonitor(Ref, [flush]) scans the message queue and
-            // discards any `{'DOWN', Ref, process, _, _}` messages already
-            // delivered. Since we are synchronous at v0.2, a DOWN can only
-            // be in the mailbox if this demonitor raced with an already-
-            // delivered signal -- which cannot happen at v0.2. The flush
-            // scan is included for API completeness and future v0.3 compat.
+            // OTP: `demonitor(Ref, [flush])` scans both the inner message
+            // queue and the outer signal queue for matching DOWN signals.
+            // DREAM mirrors this by scrubbing both storage locations.
             flush_down_message(&mut observer.mailbox, monitor_ref);
+            observer.signal_queue.flush_down_signal(monitor_ref);
         }
     }
 

@@ -277,6 +277,40 @@ impl SignalQueue {
     pub fn len(&self) -> usize {
         self.inner.len()
     }
+
+    /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`.
+    ///
+    /// Called by `demonitor(Ref, [flush])` to scrub an in-flight
+    /// `Signal::Down` that was enqueued by `exit_process` before the
+    /// observer could drain it.  Without this, a post-demonitor drain
+    /// would still deliver the DOWN to the observer's mailbox, leaving
+    /// a spurious message for the next `receive` -- the
+    /// `gen_server:call` timeout-safety pattern's observed symptom.
+    ///
+    /// Only the FIRST matching signal is removed (a monitor ref is
+    /// unique per active monitor; there is at most one `Signal::Down`
+    /// per ref in a well-formed queue).
+    ///
+    /// OTP analogue: `demonitor(Ref, [flush])` scans both the inner
+    /// message queue (for an already-converted DOWN term) and the outer
+    /// signal queue (for a not-yet-processed `ERTS_SIG_Q_OP_MONITOR_DOWN`
+    /// signal).  DREAM previously only scanned the mailbox; this method
+    /// covers the signal-queue half.
+    pub fn flush_down_signal(&mut self, target_ref: &ErlRef) {
+        let mut found = false;
+        let old = std::mem::take(&mut self.inner);
+        for sig in old {
+            if !found {
+                if let Signal::Down { ref ref_id, .. } = sig {
+                    if ref_id == target_ref {
+                        found = true;
+                        continue; // drop the first matching Down
+                    }
+                }
+            }
+            self.inner.push_back(sig);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -329,8 +329,23 @@ fn unrelated_message_does_not_wake_trap_parked_process() {
 /// REGRESSION (b): a monitor DOWN arriving for a trap-parked process must NOT
 /// wake it either (the DOWN-delivery path also flips Waiting -> Runnable). The
 /// process monitors a victim; the victim is killed mid-trap, delivering a DOWN
-/// into the receiver's mailbox. The receiver must stay parked and resume with
-/// the real `{ok, Data}`, with the DOWN buffered.
+/// into the receiver's signal queue. The receiver must stay parked and resume
+/// with the real `{ok, Data}`, with the DOWN buffered for later drain.
+///
+/// # Why signal queue, not mailbox
+///
+/// DOWN is now routed via `Signal::Down` in the per-process signal queue
+/// rather than directly into the mailbox (`exit_process` change in the
+/// "Signal::Down through signal queue" commit). The drain loop converts
+/// `Signal::Down` to a mailbox message at the receiver's next `LoopRec`.
+/// A trap-parked receiver resumes past its BIF call, so the conversion
+/// happens when it reaches its next receive (or any `LoopRec`) after
+/// resuming from the trap.  The invariant that matters is:
+///
+/// 1. DOWN does NOT wake a `TrapWaiting` process (the no-premature-wake
+///    invariant -- the core regression this test guards).
+/// 2. The DOWN is not lost -- it is queued in the signal queue and will
+///    be delivered to the mailbox at the first `LoopRec` after resume.
 #[test]
 fn monitor_down_does_not_wake_trap_parked_process() {
     let _g = trap_lock();
@@ -352,8 +367,10 @@ fn monitor_down_does_not_wake_trap_parked_process() {
         .monitor(&receiver, &victim, mref)
         .expect("monitor must register");
 
-    // Kill the victim: exit_process delivers a DOWN into the receiver's mailbox
-    // and (pre-fix) would have flipped the trap-parked receiver Runnable.
+    // Kill the victim: exit_process enqueues a Signal::Down into the
+    // receiver's signal queue.  The (pre-fix) direct-mailbox path would have
+    // flipped the trap-parked receiver Runnable; the signal-queue path does
+    // not (no wakeup is generated for TrapWaiting processes on signal arrival).
     sched.process_table_mut().exit_process(
         &victim,
         dreamvm_process::ExitReason::Abnormal(Term::atom(
@@ -378,21 +395,17 @@ fn monitor_down_does_not_wake_trap_parked_process() {
         );
     }
 
-    // The DOWN message must be BUFFERED in the mailbox while parked (a 5-tuple
-    // `{'DOWN', Ref, process, Pid, Reason}`), not lost -- checked before resume.
-    let down_buffered = sched
+    // The DOWN must be BUFFERED in the signal queue while parked (not lost).
+    // After the trap resumes and the process hits its next LoopRec, drain_signals
+    // converts it to a {'DOWN', Ref, process, Pid, Reason} mailbox message.
+    let down_queued = sched
         .process_table()
         .get(&receiver)
-        .map(|p| {
-            p.mailbox.peek_all().iter().any(|m| {
-                matches!(&m.0, Repr::Tuple(t) if t.len() == 5
-                    && matches!(&t[0].0, Repr::Atom(a) if a.atom().as_str() == "DOWN"))
-            })
-        })
+        .map(|p| !p.signal_queue.is_empty())
         .unwrap_or(false);
     assert!(
-        down_buffered,
-        "the monitor DOWN must be buffered in the mailbox while parked, not lost"
+        down_queued,
+        "the monitor DOWN must be buffered in the signal queue while trap-parked, not lost"
     );
 
     // Real data: the receiver resumes with {ok, Data}, never the `trap` atom.
