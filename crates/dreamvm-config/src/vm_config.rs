@@ -221,10 +221,22 @@ pub struct VmFlags {
     /// is accepted without a warning.
     pub async_threads: Option<u32>,
 
+    /// `+e <N>` -- maximum number of ETS tables.
+    ///
+    /// OTP default: 8 192 (`DB_DEF_MAX_TABS` in `erts/emulator/beam/erl_db.h`).
+    /// The flag accepts any non-negative integer; values below the default are
+    /// accepted (OTP allows this; small limits are useful in test setups).
+    /// DREAM exposes 1 400 as the `+e`-less default to match the older
+    /// OTP documentation figure; operators can raise it with `+e`.
+    pub max_tables: Option<u32>,
+
     /// `+zdbbl <N>` -- distribution buffer busy limit (KB).
     ///
-    /// OTP default: 1 024. Governs when the dist sender backs off due to
-    /// buffer pressure. Parsed and stored; not yet wired into the dist layer.
+    /// OTP default: 1 024 KB (1 048 576 bytes). `ERTS_DE_BUSY_LIMIT` in
+    /// `erts/emulator/beam/dist.h`. Governs when the dist sender backs off due
+    /// to buffer pressure. The `+zdbbl` flag value is in KB; DREAM stores it
+    /// in bytes (multiplied by 1 024 at parse time). Not yet wired into the
+    /// dist layer; surfaced via `erlang:system_info(dist_buf_busy_limit)`.
     pub dist_buf_busy_limit: Option<u64>,
 
     /// `+Bd` / `+Bi` / `+Bc` -- Ctrl-C / break-handler mode.

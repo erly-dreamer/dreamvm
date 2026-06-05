@@ -114,16 +114,42 @@ pub struct EtsRegistry {
     named: HashMap<String, TableId>,
     /// Monotonically increasing ID counter.
     next_id: u64,
+    /// Maximum number of simultaneously existing tables (`+e`).
+    ///
+    /// OTP default (DREAM): 1 400, matching the documented OTP `+e` default
+    /// in the `erl` man page. The actual C BEAM default in
+    /// `erts/emulator/beam/erl_db.h` is `DB_DEF_MAX_TABS = 8 192`;
+    /// DREAM uses the older documented figure as a more conservative default.
+    /// When the table count reaches this limit, `new_table` returns
+    /// `Err(EtsError::SystemLimit)`.
+    ///
+    /// OTP source: `erl_db.c::ets_new_2` checks
+    /// `erts_no_of_ets_tables >= db_max_tabs`.
+    max_tables: u32,
 }
 
 impl EtsRegistry {
-    /// Create an empty registry.
+    /// The default `+e` limit. DREAM uses 1 400 (the older documented default).
+    pub const DEFAULT_MAX_TABLES: u32 = 1_400;
+
+    /// Create an empty registry with the default table limit.
     pub fn new() -> Self {
         Self {
             tables: HashMap::new(),
             named: HashMap::new(),
             next_id: 1,
+            max_tables: Self::DEFAULT_MAX_TABLES,
         }
+    }
+
+    /// Set the maximum table count (from `+e` / `configure_vm_flags`).
+    pub fn set_max_tables(&mut self, limit: u32) {
+        self.max_tables = limit;
+    }
+
+    /// The configured table limit.
+    pub fn max_tables(&self) -> u32 {
+        self.max_tables
     }
 
     /// Number of live ETS tables in this registry.
@@ -144,15 +170,24 @@ impl EtsRegistry {
     /// `name` is the atom name of the table (always required by OTP `ets:new/2`;
     /// the name is used as the identifier only if `named_table` is in `opts`).
     ///
-    /// Returns the `TableId` on success.
+    /// Returns the `TableId` on success. Returns `Err(EtsError::SystemLimit)`
+    /// when the VM-wide table count has reached `max_tables`.
     ///
-    /// OTP source: `erts/emulator/beam/erl_db.c::ets_new_2` (lines 1100-1200).
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_new_2` (lines 1100-1200);
+    /// limit check: `erts_no_of_ets_tables >= db_max_tabs`.
     pub fn new_table(
         &mut self,
         name: Term,
         opts: TableOptions,
         owner: ErlPid,
     ) -> Result<TableId, EtsError> {
+        // Check the +e cap before doing anything else.
+        // OTP source: `erl_db.c::ets_new_2` raises EXC_SYSTEM_LIMIT when
+        // `erts_no_of_ets_tables >= db_max_tabs`.
+        if self.tables.len() >= self.max_tables as usize {
+            return Err(EtsError::SystemLimit);
+        }
+
         // Check for named_table conflict.
         if opts.named_table {
             let name_str = atom_name_str(&name).ok_or(EtsError::BadArg)?;
@@ -2995,5 +3030,83 @@ mod tests {
             .unwrap();
         // Ordered_set foldr must visit in descending key order.
         assert_eq!(proc.visited_keys, vec![3, 2, 1]);
+    }
+
+    // -----------------------------------------------------------------------
+    // +e ETS table-limit enforcement (#res-2)
+    // -----------------------------------------------------------------------
+
+    /// `new_table` returns `Err(EtsError::SystemLimit)` once the limit is hit.
+    ///
+    /// OTP source: `erl_db.c::ets_new_2` raises `EXC_SYSTEM_LIMIT` when
+    /// `erts_no_of_ets_tables >= db_max_tabs`.
+    #[test]
+    fn new_table_enforces_max_tables_limit() {
+        let mut reg = EtsRegistry::new();
+        reg.set_max_tables(2);
+        let owner = make_pid(1);
+
+        // Two tables -- at the limit: both should succeed.
+        reg.new_table(atom("t1"), default_opts(), owner.clone())
+            .expect("table 1 ok");
+        reg.new_table(atom("t2"), default_opts(), owner.clone())
+            .expect("table 2 ok");
+
+        // One over the limit must fail with SystemLimit.
+        let err = reg
+            .new_table(atom("t3"), default_opts(), owner)
+            .expect_err("must fail at limit");
+        assert_eq!(err, EtsError::SystemLimit);
+    }
+
+    /// Creating one table below the limit (limit=1, create 1) must succeed.
+    #[test]
+    fn new_table_just_below_limit_succeeds() {
+        let mut reg = EtsRegistry::new();
+        reg.set_max_tables(3);
+        let owner = make_pid(1);
+
+        for i in 0..3u32 {
+            let name = format!("t{i}");
+            reg.new_table(atom(&name), default_opts(), owner.clone())
+                .unwrap_or_else(|e| panic!("table {i} should succeed, got {e:?}"));
+        }
+        // The 4th must fail.
+        let err = reg
+            .new_table(atom("t_over"), default_opts(), owner)
+            .expect_err("must fail beyond limit");
+        assert_eq!(err, EtsError::SystemLimit);
+    }
+
+    /// `SystemLimit` maps to `error:system_limit` (not `error:badarg`).
+    #[test]
+    fn system_limit_error_maps_to_system_limit_exception() {
+        use dreamvm_error::Class;
+        let exc = EtsError::SystemLimit.into_exception();
+        // Must be an `error`-class exception.
+        assert!(
+            matches!(exc.class, Class::Error),
+            "system_limit must be an error-class exception"
+        );
+        // Reason must be the atom `system_limit`.
+        use dreamvm_term::Repr;
+        if let Repr::Atom(idx) = &exc.value.0 {
+            assert_eq!(idx.atom().as_str(), "system_limit");
+        } else {
+            panic!("system_limit exception reason must be an atom");
+        }
+    }
+
+    /// `set_max_tables` / `max_tables` round-trip; default is 1400.
+    #[test]
+    fn max_tables_default_and_setter() {
+        let mut reg = EtsRegistry::new();
+        assert_eq!(
+            reg.max_tables(),
+            EtsRegistry::DEFAULT_MAX_TABLES,
+            "default must be 1400"
+        );
+        reg.set_max_tables(9999);
+        assert_eq!(reg.max_tables(), 9999);
     }
 }

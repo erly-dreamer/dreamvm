@@ -60,15 +60,26 @@ pub enum EtsError {
     /// OTP: `ets:lookup_element/3` raises `error:badarg` when `Pos > tuple_size(Obj)`.
     /// Source: `erl_db.c::ets_lookup_element_3`.
     ElementNotFound,
+
+    /// The VM-wide ETS table limit (`+e`) has been reached.
+    ///
+    /// OTP: `ets:new/2` raises `error:system_limit` when the table count
+    /// exceeds `db_max_tabs`. Source: `erl_db.c::ets_new_2` checks
+    /// `erts_no_of_ets_tables >= db_max_tabs`.
+    SystemLimit,
 }
 
 impl EtsError {
-    /// Convert this error into a BEAM `error:badarg` exception.
+    /// Convert this error into a BEAM exception.
     ///
-    /// All ETS errors surface as `error:badarg` to Erlang code per OTP semantics.
-    /// The internal variant is used only for test assertions and logging.
+    /// Most ETS errors surface as `error:badarg`. `SystemLimit` surfaces as
+    /// `error:system_limit`, matching OTP's `ets:new/2` behaviour when the
+    /// table cap is hit (`erl_db.c::ets_new_2` -> `BIF_ERROR(EXC_SYSTEM_LIMIT)`).
     pub fn into_exception(self) -> Exception {
-        Exception::badarg_no_interner()
+        match self {
+            Self::SystemLimit => Exception::system_limit_no_interner(),
+            _ => Exception::badarg_no_interner(),
+        }
     }
 }
 
@@ -82,6 +93,7 @@ impl std::fmt::Display for EtsError {
             Self::AlreadyExists => write!(f, "named table already exists"),
             Self::NotATuple => write!(f, "ETS object is not a tuple"),
             Self::ElementNotFound => write!(f, "element index not found in object"),
+            Self::SystemLimit => write!(f, "ETS table limit reached"),
         }
     }
 }

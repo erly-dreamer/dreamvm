@@ -554,6 +554,12 @@ pub struct Scheduler {
     pending_halt: Option<i32>,
     /// Per-VM persistent-term store (Chain S Phase 1).
     persistent_term_table: Arc<PtTable>,
+    /// Distribution buffer busy limit in bytes, from `+zdbbl`.
+    ///
+    /// Threaded into `ProcessBifCtx::scheduler_info` each slot so
+    /// `erlang:system_info(dist_buf_busy_limit)` returns the configured value.
+    /// Default: 1 048 576 (OTP's `ERTS_DE_BUSY_LIMIT`, dist.h:213).
+    dist_buf_busy_limit: u64,
 }
 
 impl Scheduler {
@@ -701,7 +707,18 @@ impl Scheduler {
             pending_dist_replies: Vec::new(),
             pending_halt: None,
             persistent_term_table: Arc::new(PtTable::new()),
+            // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 (dist.h:213).
+            dist_buf_busy_limit: 1_048_576,
         }
+    }
+
+    /// Set the distribution buffer busy limit (from `+zdbbl`).
+    ///
+    /// The `configure_vm_flags` path calls this before any BEAM code runs.
+    /// The value (in bytes) is threaded into `ProcessBifCtx::scheduler_info`
+    /// each slot so `erlang:system_info(dist_buf_busy_limit)` returns it.
+    pub fn set_dist_buf_busy_limit(&mut self, limit_bytes: u64) {
+        self.dist_buf_busy_limit = limit_bytes;
     }
 
     /// Install the parsed command-line flags for `init:get_argument/1`.
@@ -1435,6 +1452,7 @@ impl Scheduler {
                     scheduler_count: 1,
                     scheduler_id: 1,
                     smp_support: false,
+                    dist_buf_busy_limit: self.dist_buf_busy_limit,
                 }),
             };
             // K1: publish the running pid so a blocking-I/O BIF can attribute
@@ -3430,6 +3448,14 @@ impl Scheduler {
     /// Mutable borrow of the `ProcessTable`.
     pub fn process_table_mut(&mut self) -> &mut ProcessTable {
         &mut self.table
+    }
+
+    /// Mutable borrow of the `EtsRegistry`.
+    ///
+    /// Used by the daemon's `configure_vm_flags` to apply `+e` before
+    /// any BEAM code runs.
+    pub fn ets_registry_mut(&mut self) -> &mut EtsRegistry {
+        &mut self.ets_registry
     }
 
     /// Drain pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).

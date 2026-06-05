@@ -81,7 +81,8 @@ impl CliOverrides {
 /// | `+S`    | `schedulers`          | `N` or `N:M`             |
 /// | `+t`    | `atom_table_size`     | single integer           |
 /// | `+A`    | `async_threads`       | single integer           |
-/// | `+zdbbl`| `dist_buf_busy_limit` | single integer           |
+/// | `+e`    | `max_tables`          | single integer           |
+/// | `+zdbbl`| `dist_buf_busy_limit` | single integer (KB)      |
 /// | `+Bd`   | `break_mode`          | (none)                   |
 /// | `+Bi`   | `break_mode`          | (none)                   |
 /// | `+Bc`   | `break_mode`          | (none)                   |
@@ -138,9 +139,16 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
                     flags.async_threads = Some(n);
                 }
             }
+            "+e" => {
+                if let Some(n) = parse_u32_arg(&flag.args, &flag.name, &mut unknown) {
+                    flags.max_tables = Some(n);
+                }
+            }
             "+zdbbl" => {
+                // OTP stores the value in bytes: `new_limit * 1024` in erl_init.c.
+                // We follow the same convention: the flag arg is in KB, stored in bytes.
                 if let Some(n) = parse_u64_arg(&flag.args, &flag.name, &mut unknown) {
-                    flags.dist_buf_busy_limit = Some(n);
+                    flags.dist_buf_busy_limit = Some(n * 1024);
                 }
             }
             "+Bd" => flags.break_mode = Some(BreakMode::Default),
@@ -315,10 +323,20 @@ mod tests {
     }
 
     #[test]
-    fn plus_zdbbl_sets_dist_buf_busy_limit() {
+    fn plus_e_sets_max_tables() {
+        let args = parse("+e 2048\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.max_tables, Some(2_048));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_zdbbl_sets_dist_buf_busy_limit_in_bytes() {
+        // +zdbbl arg is in KB; stored value is in bytes (KB * 1024).
+        // OTP source: erl_init.c `erts_dist_buf_busy_limit = new_limit*1024`.
         let args = parse("+zdbbl 8192\n");
         let (flags, unknown) = parse_vm_flags(&args);
-        assert_eq!(flags.dist_buf_busy_limit, Some(8_192));
+        assert_eq!(flags.dist_buf_busy_limit, Some(8_192 * 1024));
         assert!(unknown.is_empty());
     }
 

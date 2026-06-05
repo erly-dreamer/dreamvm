@@ -1186,7 +1186,7 @@ fn run_erl_shim_inner(
 /// | `+zdbbl`   | No. Logged; dist-layer buffer limit not yet exposed.       |
 /// | `+Bd/i/c`  | No. Logged; Ctrl-C handler shape fixed at v0.5.            |
 /// | `+W`       | No. Logged; port warning mode not yet wired.               |
-fn configure_vm_flags(_scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
+fn configure_vm_flags(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
     use dreamvm_config::parse_vm_flags;
     use erly_config::parse_vm_args;
 
@@ -1233,12 +1233,12 @@ fn configure_vm_flags(_scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(
         );
     }
 
-    // Log-only for the subsystems not yet exposed via a runtime API.
+    // +P: wire into the ProcessTable limit.
+    // OTP source: `erl_process.c::create_process` checks `erts_max_processes`.
     if let Some(n) = vm_flags.max_processes {
-        tracing::info!(
-            max_processes = n,
-            "+P flag accepted; process-table capacity is fixed at v0.5 (subsystem not yet exposed)"
-        );
+        let limit = n.min(u32::MAX as u64) as u32;
+        scheduler.process_table_mut().set_max_processes(limit);
+        tracing::info!(max_processes = limit, "+P: process-table limit set");
     }
     if let Some(n) = vm_flags.max_ports {
         tracing::info!(
@@ -1258,10 +1258,19 @@ fn configure_vm_flags(_scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(
             "+A flag accepted; tokio pool sizing is not delegated from vm.args at v0.5"
         );
     }
+    // +e: wire into the ETS registry limit.
+    if let Some(n) = vm_flags.max_tables {
+        scheduler.ets_registry_mut().set_max_tables(n);
+        tracing::info!(max_tables = n, "+e: ETS table limit set");
+    }
+
+    // +zdbbl: stored in bytes in VmFlags (parse_vm_flags multiplied by 1024).
+    // Threaded into the scheduler's SchedulerInfo so system_info returns it.
     if let Some(n) = vm_flags.dist_buf_busy_limit {
+        scheduler.set_dist_buf_busy_limit(n);
         tracing::info!(
-            dist_buf_busy_limit = n,
-            "+zdbbl flag accepted; dist buffer limit is not exposed in the dist layer at v0.5"
+            dist_buf_busy_limit_bytes = n,
+            "+zdbbl: dist buffer busy limit set"
         );
     }
     if let Some(mode) = vm_flags.break_mode {
@@ -1277,14 +1286,11 @@ fn configure_vm_flags(_scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(
         );
     }
 
-    // v0.6 backlog: when multi-scheduler lands and the subsystem APIs are
-    // exposed, wire each VmFlags field into its target:
-    //   +P -> process-table max-capacity constructor arg
+    // v0.6 backlog: remaining VmFlags fields not yet fully wired:
     //   +Q -> port-table max-capacity constructor arg
     //   +S -> scheduler thread count (pool construction)
     //   +t -> atom-table cap (AtomTable constructor arg)
     //   +A -> tokio blocking-pool thread limit
-    //   +zdbbl -> dist layer's buffer-busy limit
     //   +Bd/i/c -> SIGINT handler installation at daemon startup
     //   +W -> port warning mode on PortTable
     Ok(())
