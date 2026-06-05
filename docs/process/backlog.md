@@ -65,6 +65,145 @@ following items surfaced during the bump and are now v0.6-IN:
   `Instruction::Bif3` in dreamvm-ir + dispatch arm in
   dreamvm-interp; one acceptance probe `#[ignore]`'d.
 
+# v0.6-IN -- design observations from the v0.6 sweep session
+
+Issues surfaced during the massive parallel-subagent v0.6 landing.
+Each is a real correctness, performance, or hygiene gap that the
+sweep itself revealed (vs items already on the audit list).
+
+## Substrate
+
+- **Wakeup-on-message-arrival into a Runnable process appears
+  lost.** Three boot-driver tests `#[ignore]`'d
+  (`daemon_start_flag_*`, `telemetry_handler_fires_*`,
+  `phase5_application_ensure_all_started_phoenix`). Process sits at
+  `status=Runnable, mbox=1 msg={Ref,ok}` but the run queue is empty.
+  Likely introduced by the signal-queue rework (commits `15cea61`
+  HashSet→BTreeSet, `21b0352` Down-through-queue, `f64f378` priority
+  queue) or the `Signal::UnlinkAck` wiring (`5107b6a`,
+  `f6466db` -- see `process(unlink)` + `process(flags)` commits).
+  Investigation: grep `enqueue\|wake\|set_runnable\|Mailbox::push`
+  across sched + process crates; trace a single `gen:do_call`
+  end-to-end. **Highest-leverage cheap chunk.**
+
+- **Per-VM isolation Phase 1.5 -- five more globals.** Phase 1
+  migrated `persistent_term::STORE` and threaded `Arc<SchedulerInfo>`.
+  Phase 1.5 must do the same for: `dreamvm-bif-erlang::lifecycle::
+  STORE` (cookie store), `IS_ALIVE_OVERRIDE`, `LIVE_NODE_ATOM`,
+  `dreamvm-bif-erlang::trace::TRACE_REGISTRY`, `dreamvm-resources::
+  socket_delivery::REGISTRY`. Any test that spawns two VMs sees
+  cross-contamination today. (Phase 2 -- documented earlier --
+  covers `async_bif::CURRENT_PID` thread-local.)
+
+## Term repr / maps
+
+- **`as_map` deep-clones SortedMap entries.** Pre-HamtMap signature
+  returned `&Vec<(Term, Term)>`; post-HamtMap returns
+  `Option<Vec<(Term, Term)>>` (owned). Every read-only `maps:*`
+  BIF now allocates + copies on every call. Real perf hit. Fix:
+  return `Cow<'_, [(Term, Term)]>` -- the SortedMap path can
+  `Cow::Borrowed`, HamtMap path returns `Cow::Owned`.
+
+- **HamtMap conversion has no hysteresis.** Threshold is hardcoded
+  at 32 (OTP-faithful). A map oscillating around 32 entries
+  thrashes (`insert -> convert to HAMT, delete -> convert back`).
+  Add a small dead-band (e.g. convert up at 32, down at 24).
+
+- **`im 15.x` is archived upstream.** `imbl` is the maintained
+  fork. Evaluate before 1.0 commits to a frozen dep.
+
+- **DREAM-vs-OTP atom-key ordering divergence in `Term::cmp`.**
+  DREAM uses string order; OTP uses atom-table-index order.
+  Equality is correct; `</>` and `compare/2` ordering diverges.
+  Documented in `dreamvm-term.md`. Promote to v0.6-IN once a real
+  consumer surfaces.
+
+## BIF surface hygiene
+
+- **No compile-time check for duplicate `#[bif]` registrations.**
+  The `crc32` clash (two agents independently landed it in
+  `stdlib.rs` + `checksum.rs`) only surfaced at `BifTable::new()`
+  panic time. Add `cargo xtask check-bif-duplicates` that walks
+  inventory and asserts uniqueness on `(module, name, arity)` --
+  fast-fail at gate, not at test-run time.
+
+- **Trace event emission does HashMap lookup per BIF call.** Even
+  with no tracer set, `maybe_emit_call_trace` does
+  `table.get(current_pid)` to read flags. OTP keeps trace flags on
+  the proc struct so the check is a field load. Move
+  `trace_flags: u32 + tracer: Option<ErlPid>` to a fast-path
+  accessible from the BIF dispatch site without re-borrowing the
+  ProcessTable.
+
+- **`erlang:fun_to_list/1` may diverge for OTP 21+ bytecode.**
+  DREAM emits `#Fun<Mod.Index.OldUniq>`. OTP newer compiler uses
+  `NewUniq` (16-byte MD5 of the fun body). For modules compiled
+  with OTP 21+ the output may not match OTP. Test against OTP +
+  compare; surface as a `fun_to_list` differential oracle.
+
+- **`erlang:phash2/1,2` for Resources returns stable zero.**
+  Hash-collision storm risk in `HashMap` keyed on `phash2` of
+  resources. Switch to `TypeId` or pointer-derived hash; commit to
+  some stable hash even if not BEAM-faithful.
+
+- **`zlib:*` BIFs (9+ entries) landed without differential oracle
+  assertions.** BEAM-divergence bugs latent. Add oracle entries for
+  `compress/uncompress`, `gzip/gunzip`, streaming round-trips.
+
+- **`init:stop/1` non-integer fall-through.** Integer Status is
+  intercepted; non-integer (string/binary) falls through to
+  `init.beam`. The init.beam path may not have its stop pathway
+  wired (depends on AC remainder). Verify or stub the string case.
+
+- **Cookie warn-on-missing path was lost in cherry-pick conflict
+  resolution.** Two agents landed cookie fallback: bif-batch-1
+  (warn-and-continue with empty cookie -- security-loud),
+  cli-cookie-mode (auto-mint via `erly_cookie::ensure_default` --
+  silent). Merge kept auto-mint. Production deploys may want the
+  warn path back as an opt-in mode.
+
+- **`ets:tab2file/2` / `file2tab/1` use a DREAM-native ETF
+  format, not OTP-compatible.** Operator-written DREAM dump cannot
+  load on OTP, and vice versa. Document the divergence loudly or
+  switch to OTP's `disk_log` format.
+
+## Boot path
+
+- **prim_tty `case_clause` on `load_nif` error tuple.** OTP
+  prim_tty's `load/0` only matches `ok | {error, {reload, _}}`;
+  DREAM returns `{error, {load, not_supported}}`. The 3 ignored
+  acceptance tests will continue failing even after the dist-mesh
+  is fixed unless we either (a) widen `load_nif` to return a
+  shape prim_tty matches, (b) intercept prim_tty's load/0
+  directly, or (c) ship a prim_tty Rust shim.
+
+- **The Rust-AC placeholder still active.** ADR 0012 calls for
+  the real OTP `application_controller` gen_server, but the
+  current implementation falls back to a placeholder PID that
+  responds to a small subset of `gen_server:call` shapes. Boot
+  wedge regression above may partly be the placeholder failing
+  to reply to a specific call shape. Chain A remainder task #36.
+
+- **`-shutdown_time N` is parsed and logged but not enforced.**
+  Production deploys with stuck apps hang on shutdown
+  indefinitely. Wire the deadline into the daemon teardown path.
+
+## Tooling / process
+
+- **CARGO_INCREMENTAL=0 workaround for rustc 1.92 ICEs.** Toolchain
+  issue (clippy ICEs on a random crate per build). Pin a stable
+  rustc in `rust-toolchain.toml` or wait for upstream fix.
+
+- **50+ stale agent worktrees consuming disk.** `git worktree list`
+  shows ~50 locked worktrees from prior sessions. A `cargo xtask
+  prune-worktrees` (or just a periodic cleanup) would help. The
+  harness owns the lock state; consult its cleanup contract first.
+
+- **Default `worktree.baseRef = fresh`** (origin/main) bit hard
+  this session when origin was 207 commits behind local.
+  `.claude/settings.json` is now pinned to `head`. Future
+  sessions: confirm before dispatching agents.
+
 # v0.6-IN -- BEAM-compat parity (must fix)
 
 Cross-cutting clusters. Per-crate detail in scope docs.
