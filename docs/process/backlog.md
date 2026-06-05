@@ -140,14 +140,13 @@ revealed (vs items already on the audit list).
   stubs) for similar misclassifications. Cheap: regenerate the OTP
   source reference per docstring and compare bodies.
 
-- **Autoload trace doesn't surface in `cargo test`.** `DREAM_LOG=
-  dreamvm_interp::dispatch=trace cargo test ...` does not surface
-  `trace_autoload_*` events because the trace subscriber requires
-  the daemon's `subscriber::try_init` path, which cargo test
-  bypasses. Diagnosis required adding an eprintln. Wire a
-  `tracing_subscriber::EnvFilter` default in the test harness
-  (gated on DREAM_LOG) so future autoload-failure investigations
-  are a one-flag operation.
+- ~~**Autoload trace doesn't surface in `cargo test`.**~~ CLOSED.
+  `dreamvm_test_harness::init_tracing()` wired into `Harness::new()`
+  via a `OnceLock`-guarded subscriber install: reads `DREAM_LOG`,
+  installs a `fmt::layer()` subscriber when set, silent no-op when
+  unset. `DREAM_LOG=dreamvm_interp::dispatch=trace cargo test -p
+  dreamvm-test-harness` now surfaces dispatch TRACE events; default
+  `just preflight` stays clean.
 
 ## From the v0.6 sweep
 

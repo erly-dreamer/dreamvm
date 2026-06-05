@@ -27,9 +27,53 @@
 //! ```
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub use dreamvm::Term;
 use dreamvm::{Vm, VmError};
+
+// ---------------------------------------------------------------------------
+// Tracing init
+// ---------------------------------------------------------------------------
+
+/// Initialise a `tracing` subscriber for test processes.
+///
+/// Reads `DREAM_LOG` and installs a human-readable `fmt::layer()` subscriber
+/// when the variable is set. When `DREAM_LOG` is unset this is a no-op, so
+/// the default `cargo test` and `just preflight` runs stay clean.
+///
+/// Uses a [`OnceLock`] to make the call idempotent: `cargo test` runs multiple
+/// tests in the same process, but a `tracing` global subscriber can only be
+/// installed once. Subsequent calls after the first successful install are
+/// silent no-ops. If `tracing`'s global was already set by another path (e.g.
+/// the caller installed their own subscriber), the `try_init` inside silently
+/// loses the race and returns without panicking.
+///
+/// [`Harness::new`] calls this automatically, so individual test functions do
+/// not need to call it explicitly.
+pub fn init_tracing() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        // Only wire a subscriber when DREAM_LOG is set; unset = silent.
+        let Ok(dream_log) = std::env::var("DREAM_LOG") else {
+            return;
+        };
+        let filter = match tracing_subscriber::EnvFilter::try_new(&dream_log) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("dreamvm-test-harness: invalid DREAM_LOG directive {dream_log:?}: {e}");
+                return;
+            }
+        };
+        // Ignore the result: if a global subscriber is already set (e.g. another
+        // crate or a parallel test binary beat us here), we just lose the race
+        // gracefully rather than panicking.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .try_init();
+    });
+}
 
 // ---------------------------------------------------------------------------
 // HarnessError
@@ -81,7 +125,12 @@ impl Harness {
     /// module to be loaded. Without these preloads, `lists:foldl/3` and
     /// friends autoload-fail in a code-path-free harness and undef the
     /// test in surprising ways.
+    ///
+    /// Also calls [`init_tracing`] so that `DREAM_LOG=...` surfaces trace
+    /// events in any test that uses a [`Harness`] without requiring explicit
+    /// per-test setup.
     pub fn new() -> Self {
+        init_tracing();
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
             .expect("otp/lists.beam must load (test-harness baseline preload)");
