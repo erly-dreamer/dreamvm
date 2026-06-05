@@ -146,11 +146,14 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
 
 - **`Node::start_pg_blocking` constructor.** Per ADR 0025, the
   Node-bound entry point lives on `erly-node-blocking` rather than
-  `PgClient`. It lands in a sweep across `erly-node-blocking`'s
-  `Node::start_X_blocking` surface once Wave 4 ships the
-  adapter-borrow primitive. The scope doc section above documents
-  the constructor shape; implementation is blocked on
-  `erly-node-blocking`'s buildout.
+  `PgClient`. The adapter-borrow primitive (`NodePeerHandle`,
+  `crates/erly-node-blocking/src/client_host.rs`) is shipped, and
+  `Node::start_rpc` / `Node::start_process_info_blocking` already
+  use it. Engineering reason: no consumer has surfaced for a
+  pg-specific Node-bound shim, so the wiring sits as a
+  consumer-triggered follow-up rather than landing speculatively.
+  The scope doc section above documents the constructor shape;
+  adding the entry point is mechanical when a consumer arrives.
 
 ## Definition of done for v0.1
 

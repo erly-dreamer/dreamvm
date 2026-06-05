@@ -140,11 +140,14 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 ### Deferred (with engineering reason)
 
 - **`Node::start_file_blocking` constructor.** Per ADR 0025, the Node-bound
-  entry point lives on `erly-node-blocking` rather than `FileClient`. It lands in
-  a sweep across `erly-node-blocking`'s `Node::start_X_blocking` surface once Wave 4
-  ships the adapter-borrow primitive. The entry-point shape is
-  documented above; implementation is blocked on `erly-node-blocking`'s
-  buildout.
+  entry point lives on `erly-node-blocking` rather than `FileClient`. The
+  adapter-borrow primitive (`NodePeerHandle`,
+  `crates/erly-node-blocking/src/client_host.rs`) is shipped, and
+  `Node::start_rpc` / `Node::start_process_info_blocking` already use it.
+  Engineering reason: no consumer has surfaced for a file-specific
+  Node-bound shim, so the wiring sits as a consumer-triggered
+  follow-up. The entry-point shape is documented above; adding the
+  constructor is mechanical when a consumer arrives.
 - **`+fnu` binary filename mode for `list_dir`.** Blocked on the codec
   sibling's strategy for detecting the OTP flag; see `erly-file.md`.
 
