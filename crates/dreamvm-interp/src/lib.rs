@@ -1701,11 +1701,11 @@ fn init_get_argument_answer(
         Term(Repr::Tuple(vec![atom("ok"), outer_term]))
     };
 
-    // Synthesised defaults (always answered, regardless of init_args):
-    // OTP-equivalent shapes for flags DREAM owns at the substrate level
-    // rather than at the command-line surface. A real `-root` / `-mode`
-    // / `-nouser` on the command line is ignored in favour of these --
-    // DREAM's embedded boot path requires them.
+    // Synthesised defaults: OTP-equivalent shapes for flags DREAM owns at the
+    // substrate level. `root` and `nouser` are always substrate-driven.
+    // `mode` checks init_args first so that `-mode interactive` (or `-mode
+    // minimal`) from vm.args or the trailing erl_flags is reflected faithfully;
+    // the default remains `embedded` when nothing was passed.
     match flag_name.as_str() {
         // {ok, [[Root]]} -- code:do_start/0:1686 badmatches this exact
         // shape, so the value must be a charlist.
@@ -1715,12 +1715,22 @@ fn init_get_argument_answer(
                 None => Some(atom("error")),
             };
         }
-        // {ok, [["embedded"]]} -- DREAM does not run an interactive shell
-        // and has no `erl_prim_loader:list_dir` for the kernel
-        // code_server's `interactive` arm's LibDir walk. Embedded mode
-        // skips that walk (`code_server.erl:104-114` `IPath = []`),
-        // giving the boot path a hard-fast init.
-        "mode" => return Some(ok_one_value(charlist("embedded"))),
+        // {ok, [["<mode>"]]} -- check init_args first; fall back to
+        // `embedded`. Embedded mode skips the interactive code_server LibDir
+        // walk (`code_server.erl:104-114`), giving the boot path a fast init.
+        // Operators may pass `-mode interactive` (or `-mode minimal`) via
+        // vm.args / trailing erl_flags; their choice should be reflected here
+        // rather than silently overriding to embedded.
+        "mode" => {
+            if let Some(args) = init_args
+                && let Some(occurrences) = args.get("mode")
+                && let Some(first_occ) = occurrences.first()
+                && let Some(value) = first_occ.first()
+            {
+                return Some(ok_one_value(charlist(value)));
+            }
+            return Some(ok_one_value(charlist("embedded")));
+        }
         // {ok, [[]]} -- suppresses user_drv:start/0 in user_sup.
         // DREAM runs headless; user_drv.beam cannot be autoloaded
         // at v0.5 (uses bs_skip_utf8, opcode 139). user_sup:get_user/1
@@ -1885,11 +1895,12 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     };
     let singleton_charlist = |s: &str| Term(Repr::Cons(Box::new((charlist(s), Term(Repr::Nil)))));
 
-    // Match `init:get_argument/1`'s answer: `mode -> ["embedded"]` is the
-    // canonical v0.5 default; `root -> [<otp_root>]` when the OTP root is
-    // derivable. A caller walking `init:get_arguments/0` must see the same
-    // keys as `init:get_argument/1`, or pattern-match shape diverges (and
-    // backlog notes a real consumer at the next Phase 4 surface).
+    // Match `init:get_argument/1`'s answer: `root -> [<otp_root>]` when the
+    // OTP root is derivable. `mode` uses the init_args value when present,
+    // defaulting to `embedded`. `nouser` suppresses user_drv:start/0.
+    //
+    // A caller walking `init:get_arguments/0` must see the same keys as
+    // `init:get_argument/1`, or pattern-match shape diverges.
     //
     // `nouser -> []` -- suppresses `user_drv:start/0` inside user_sup.
     // In OTP's emulator the `-nouser` flag prevents the interactive
@@ -1905,9 +1916,15 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     if let Some(r) = root {
         entries.push(Term(Repr::Tuple(vec![atom("root"), singleton_charlist(r)])));
     }
+    let mode_value = init_args
+        .and_then(|a| a.get("mode"))
+        .and_then(|occs| occs.first())
+        .and_then(|vals| vals.first())
+        .map(String::as_str)
+        .unwrap_or("embedded");
     entries.push(Term(Repr::Tuple(vec![
         atom("mode"),
-        singleton_charlist("embedded"),
+        singleton_charlist(mode_value),
     ])));
     entries.push(Term(Repr::Tuple(vec![atom("nouser"), Term(Repr::Nil)])));
 
@@ -1915,9 +1932,8 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     // `init:get_arguments/0` flattens multi-occurrence flags into the
     // same shape `{Flag, [Value]}` per occurrence -- one tuple per
     // command-line appearance, so a caller walking the list sees each
-    // -pa entry as its own `{pa, [Dir]}`. We skip the synthesised keys
-    // (`root`, `mode`, `nouser`) since the substrate's answer wins for
-    // those; an operator-passed `-mode foo` is silently ignored.
+    // -pa entry as its own `{pa, [Dir]}`. We skip `root`, `mode`, and
+    // `nouser` since those are already in the synthesised entries above.
     if let Some(args) = init_args {
         for (name, occurrences) in &args.flags {
             if matches!(name.as_str(), "root" | "mode" | "nouser") {
@@ -11951,6 +11967,103 @@ mod tests {
         assert!(
             get_arguments_contains_key(answer, "mode"),
             "get_arguments must still include the synthesised mode entry"
+        );
+    }
+
+    #[test]
+    fn init_get_argument_mode_defaults_to_embedded() {
+        // When no -mode is in init_args, `init:get_argument(mode)` answers
+        // `{ok, [["embedded"]]}` -- the canonical DREAM default.
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"mode").unwrap());
+        let answer = init_get_argument_answer(&flag, None, None).expect("Some(...)");
+        let tuple = match answer.into_repr() {
+            Repr::Tuple(elems) => elems,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        assert_eq!(
+            tuple[0],
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
+        );
+        let outer = match &tuple[1].0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected outer Cons, got {other:?}"),
+        };
+        let inner_cons = match &outer.0.0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected inner Cons, got {other:?}"),
+        };
+        let mode = charlist_to_string(inner_cons.0.clone());
+        assert_eq!(mode, "embedded");
+    }
+
+    #[test]
+    fn init_get_argument_mode_reflects_init_args_value() {
+        // When `-mode interactive` appears in init_args (from vm.args or
+        // trailing erl_flags), `init:get_argument(mode)` answers
+        // `{ok, [["interactive"]]}`. Same for `minimal`.
+        for mode_str in &["interactive", "minimal"] {
+            let init_args =
+                InitArgs::from_pairs(vec![("-mode".to_string(), vec![mode_str.to_string()])]);
+            let flag = Term::atom(erly_symbols::Atom::from_utf8(b"mode").unwrap());
+            let answer =
+                init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
+            let tuple = match answer.into_repr() {
+                Repr::Tuple(elems) => elems,
+                other => panic!("expected Tuple, got {other:?}"),
+            };
+            assert_eq!(
+                tuple[0],
+                Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
+            );
+            let outer = match &tuple[1].0 {
+                Repr::Cons(c) => c.as_ref().clone(),
+                other => panic!("expected outer Cons, got {other:?}"),
+            };
+            let inner_cons = match &outer.0.0 {
+                Repr::Cons(c) => c.as_ref().clone(),
+                other => panic!("expected inner Cons, got {other:?}"),
+            };
+            let got = charlist_to_string(inner_cons.0.clone());
+            assert_eq!(got, *mode_str, "-mode {mode_str} must be reflected back");
+        }
+    }
+
+    #[test]
+    fn init_get_arguments_mode_reflects_init_args_value() {
+        // init:get_arguments/0 must return the operator-supplied mode, not
+        // always "embedded". Parity with init:get_argument/1.
+        let init_args =
+            InitArgs::from_pairs(vec![("-mode".to_string(), vec!["interactive".to_string()])]);
+        let list = init_get_arguments_answer(None, Some(&init_args));
+        // Walk the list and find the {mode, ...} entry.
+        let mut found_mode: Option<String> = None;
+        let mut cur = list;
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    if let Repr::Tuple(elems) = &head.0
+                        && elems.len() == 2
+                        && let Repr::Atom(a) = &elems[0].0
+                        && a.atom().as_str() == "mode"
+                    {
+                        // Value is a singleton list containing a charlist.
+                        let val_list = elems[1].clone();
+                        if let Repr::Cons(outer) = val_list.into_repr() {
+                            let charlist = outer.0.clone();
+                            found_mode = Some(charlist_to_string(charlist));
+                        }
+                    }
+                    cur = tail;
+                }
+                other => panic!("get_arguments must be a proper list, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            found_mode.as_deref(),
+            Some("interactive"),
+            "get_arguments must return the operator-supplied -mode value"
         );
     }
 
