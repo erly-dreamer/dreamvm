@@ -1013,10 +1013,22 @@ Still open:
   test fixtures (`on_load_ok`, `on_load_fail`) prove both paths.
   Modules that use `on_load` for state init (`crypto`, `re`,
   `persistent_term`-writers, etc.) will now initialize correctly.
-- `code:purge/1`, `code:soft_purge/1`, `code:is_loaded/1`,
-  `code:load_binary/3`, `code:atomic_load/1` BIFs.
-- Two-version code registry (curr/old generations) for hot reload.
-- `.beam` archive (`.ez`) loading.
+- ~~`code:purge/1`, `code:soft_purge/1`, `code:is_loaded/1`,
+  `code:load_binary/3`, `code:atomic_load/1` BIFs.~~ CLOSED (v0.6
+  sweep + cs-2/cs-3 pass). `purge/1`, `soft_purge/1`, `load_binary/3`,
+  `atomic_load/1` landed in the v0.6 sweep. `is_loaded/1` now returns the
+  OTP-faithful `{file, AbsPath}` shape (was `{file, ModuleNameCharlist}`);
+  `source_path` tracking added to `ModuleEntry`.
+- ~~Two-version code registry (curr/old generations) for hot reload.~~ CLOSED
+  (v0.6 sweep). `ModuleEntry` has `curr` + `old` slots; `load_module` promotes
+  `curr -> old` on reload; `purge/1`/`soft_purge/1` wired to
+  `PurgerState`; `rollback_to_old` for cluster-reload reverse 2PC. 65+ unit
+  tests + oracle green.
+- ~~`.beam` archive (`.ez`) loading.~~ CLOSED (cs-1). `ez_archive` module +
+  `CodePath::read_module_bytes` handle direct `.ez` code-path entries and
+  OTP-style virtual paths (`/path/app-1.0.ez/app-1.0/ebin`). Three integration
+  tests (direct `.ez`, virtual subpath, `ensure_loaded` end-to-end) all green.
+  zip = 0.6 (deflate-only) added to workspace.
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED
   on the `erly-boot-script` side; DREAM consumes.
 - Full `.boot` instruction set coverage (mnesia + others

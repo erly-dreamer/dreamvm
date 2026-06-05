@@ -92,8 +92,8 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   native controller and does not execute the OTP `.boot` apply directives. The
   selector is a boot-time decision (the controller identity is fixed for the life
   of the node), not a per-application toggle.
-- **Runtime code search path** (`code_path.rs`, v0.5 D1, ADR 0010): a real
-  on-disk resolver. `CodePath` holds an ordered list of `ebin` dirs;
+- **Runtime code search path** (`code_path.rs`, v0.5 D1 + v0.6 cs-1, ADR 0010):
+  a real on-disk resolver. `CodePath` holds an ordered list of `ebin` dirs;
   `which(module)` returns the first `<dir>/<module>.beam` that exists
   (`code:which/1` -> `where_is_file/2`); `get_path` / `add_patha` (prepend) /
   `add_pathz` (append) / `add_paths` / `set_path` mirror `code.erl`.
@@ -101,12 +101,23 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `-pa` ++ `ERL_LIBS`(`*/ebin`) ++ `dream.toml [code] paths` ++ `.boot {path}`
   ++ `-pz` (`code_server.erl::add_loader_path/2`). `ERL_LIBS` entries expand to
   their `<app>/ebin` children (`get_user_lib_dirs_1/1`).
+  **`.ez` archive support (v0.6 cs-1):** `code_path` entries that are or contain
+  a `.ez` component are transparently resolved through `ez_archive`. Two forms:
+  (a) direct `.ez` file as a path entry -- scans top-level subdirs for
+  `<dir>/ebin/<module>.beam`; (b) virtual path `<archive>.ez/<app>/ebin` --
+  splits at the `.ez` boundary and reads from the archive. Both match OTP's
+  `code_server.erl::archive_extension/0` + `erl_prim_loader::archive_split/3`
+  semantics. `CodePath::read_module_bytes` is the read primitive (replaces
+  `std::fs::read` for callers that may encounter archive-backed paths).
+  OTP reference: `init:archive_extension/0`, `erl_prim_loader.erl:1509-1553`.
 - **Lazy on-disk loading** (`CodeServer::ensure_loaded`, v0.5 D1): `code:
   ensure_loaded/1`. Short-circuits if already loaded; else resolves via the
-  code path, reads + parses (`dreamvm_loader::parse_beam`), lowers to IR via a
-  caller-supplied closure (the VM threads its atom table + BIF resolver), and
-  registers in the two-version model. A miss is `CodeServerError::NoFile` (OTP
-  `{error, nofile}`).
+  code path (including `.ez` archive entries), reads + parses
+  (`dreamvm_loader::parse_beam`), lowers to IR via a caller-supplied closure
+  (the VM threads its atom table + BIF resolver), and registers in the
+  two-version model. Records the resolved path in `ModuleEntry::source_path`
+  for `code:is_loaded/1` path reporting. A miss is `CodeServerError::NoFile`
+  (OTP `{error, nofile}`).
 - **Release-artifact ingestion** (`artifacts.rs`, v0.5 D1, ADR 0010): `.app` /
   `.app.src` via `erly-app-resource`, `sys.config` / `vm.args` via
   `erly-config`. Re-exported as DREAM-side entry points; `vm_args_code_dirs`
@@ -258,6 +269,16 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `RollbackResult::{RolledBack, NoPriorGeneration}`). 6 unit tests cover the
   unregistered / curr-only / both-slots-occupied probe and the
   re-promote / no-prior-generation / unregistered rollback paths.
+- [x] `.ez` archive loading (v0.6 cs-1): `ez_archive` module handles both direct
+  `.ez` code-path entries and OTP-style virtual paths (`<archive>.ez/<app>/ebin`).
+  `CodePath::read_module_bytes` replaces bare `std::fs::read` for archive-aware
+  resolution. `CodePath::which` detects and confirms archive entries. 3 integration
+  tests (direct `.ez`, virtual subpath, `ensure_loaded` end-to-end) green. zip
+  0.6 (deflate-only) added to workspace.
+- [x] `code:is_loaded/1` OTP-faithful path (v0.6 cs-3): `ModuleEntry::source_path`
+  records the resolved filesystem path at `ensure_loaded` time. BIF dispatch
+  returns `{file, AbsPath}` for disk-loaded modules and `{file, preloaded}` for
+  in-memory modules. Previously returned `{file, ModuleNameCharlist}` (best-effort).
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean (Z3 walk).
 
 ## Performance budget
@@ -363,11 +384,11 @@ applies to foundation layers 4-6, not layer 7).
   `dispatch_erlang_runtime_bif`.
 
   Open sub-gaps:
-  - `code:is_loaded/1` returns `{file, ModuleNameCharlist}` (best-effort; DREAM
-    records no per-module absolute path string). OTP's faithful shape is
-    `{file, Loaded}` where `Loaded` is the absolute `.beam` path, `preloaded`,
-    or `cover_compiled` (`lib/kernel/src/code.erl:744-756`). Recording the
-    resolved path per module is a follow-up when a consumer reads it.
+  - ~~`code:is_loaded/1` returns `{file, ModuleNameCharlist}` (best-effort).~~
+    CLOSED (cs-3): `ModuleEntry` now records `source_path: Option<PathBuf>` set
+    by `ensure_loaded` at load time. `is_loaded` dispatch returns `{file, AbsPath}`
+    for disk-loaded modules and `{file, preloaded}` for in-memory-loaded modules
+    (load_binary, preloaded). OTP: `lib/kernel/src/code.erl:744-756`.
   - `code:root_dir/0` derives the root from `$DREAM_ROOT` env var or from the
     code path. A stable answer requires an installer convention setting
     `$DREAM_ROOT`; without it, callers that compute `code:root_dir() ++ "/lib"`

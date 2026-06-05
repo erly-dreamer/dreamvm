@@ -236,6 +236,142 @@ fn pa_dir_takes_precedence_and_loads_from_there() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Tests for `.ez` archive loading (task cs-1).
+///
+/// We create a synthetic `.ez` archive from the committed `factorial.beam`
+/// fixture and verify that:
+///
+/// 1. `CodePath::which` finds the module when a direct `.ez` file is on the path.
+/// 2. `CodePath::which` finds the module when the path entry is a virtual
+///    `<archive>.ez/<app>/<ebin>` path.
+/// 3. `CodeServer::ensure_loaded` successfully reads, parses, and lowers the
+///    module from the archive.
+///
+/// These tests use `factorial.beam` because it is a committed fixture known to
+/// lower cleanly (the v0.1 success-criterion module). The `.ez` file is
+/// constructed from those bytes using the `zip` crate so no external toolchain
+/// is required; the test is self-contained.
+mod ez_archive_loading {
+    use super::*;
+    use std::io::Write;
+
+    /// Build a `.ez` (ZIP) archive containing a single `.beam` file at
+    /// `<app_dir>/ebin/<module>.beam`.
+    fn make_ez_bytes(app_dir: &str, module: &str, beam_bytes: &[u8]) -> Vec<u8> {
+        use std::io::Cursor;
+        let mut buf = Vec::new();
+        {
+            let cursor = Cursor::new(&mut buf);
+            let mut zip_writer = zip::ZipWriter::new(cursor);
+
+            // Directory entry.
+            zip_writer
+                .add_directory(
+                    format!("{}/ebin/", app_dir),
+                    zip::write::FileOptions::default(),
+                )
+                .expect("add_directory");
+
+            // .beam entry with deflate compression (standard OTP layout).
+            let opts = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let entry_name = format!("{}/ebin/{}.beam", app_dir, module);
+            zip_writer.start_file(entry_name, opts).expect("start_file");
+            zip_writer.write_all(beam_bytes).expect("write_all");
+
+            zip_writer.finish().expect("zip finish");
+        }
+        buf
+    }
+
+    fn write_factorial_ez(dir: &std::path::Path) -> std::path::PathBuf {
+        // Pack the committed factorial fixture into a .ez archive at
+        // `factorial-1.0.ez` with entry `factorial-1.0/ebin/factorial.beam`.
+        let factorial_bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let ez_bytes = make_ez_bytes("factorial-1.0", "factorial", factorial_bytes);
+        let archive_path = dir.join("factorial-1.0.ez");
+        std::fs::write(&archive_path, ez_bytes).expect("write .ez archive");
+        archive_path
+    }
+
+    /// Case 1: code-path entry IS the `.ez` file directly.
+    ///
+    /// `code:add_patha("/lib/myapp-1.0.ez")` -- the archive is the code-path
+    /// entry; DREAM scans its top-level subdirs for `<dir>/ebin/<module>.beam`.
+    #[test]
+    fn which_resolves_module_from_direct_ez_entry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let archive_path = write_factorial_ez(tmp.path());
+
+        // Add the .ez file directly to the code path.
+        let path = CodePath::from_dirs(vec![archive_path.clone()]);
+
+        let factorial = Atom::from_utf8(b"factorial").unwrap();
+        let resolved = path.which(&factorial);
+        assert!(
+            resolved.is_some(),
+            "which must resolve `factorial` from a direct .ez code-path entry"
+        );
+    }
+
+    /// Case 2: code-path entry is a virtual `<archive>.ez/<app>/ebin` path.
+    ///
+    /// OTP's standard layout when a `.ez` bundle is on the path:
+    /// `<root>/lib/myapp-1.0.ez/myapp-1.0/ebin`.  The archive file is real;
+    /// the subdirectory is inside the archive.
+    #[test]
+    fn which_resolves_module_from_virtual_ez_subpath_entry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let archive_path = write_factorial_ez(tmp.path());
+
+        // Construct the OTP-style virtual path:
+        // <archive_path>/factorial-1.0/ebin
+        let virtual_ebin = archive_path.join("factorial-1.0/ebin");
+
+        let path = CodePath::from_dirs(vec![virtual_ebin]);
+
+        let factorial = Atom::from_utf8(b"factorial").unwrap();
+        let resolved = path.which(&factorial);
+        assert!(
+            resolved.is_some(),
+            "which must resolve `factorial` from a virtual .ez/app/ebin code-path entry"
+        );
+    }
+
+    /// End-to-end: `ensure_loaded` loads a real BEAM module from a `.ez` archive.
+    ///
+    /// This is the integration proof: the full pipeline (which -> read -> parse
+    /// -> lower -> register) works for archive-backed modules.
+    #[test]
+    fn ensure_loaded_loads_module_from_ez_archive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let archive_path = write_factorial_ez(tmp.path());
+
+        let path = CodePath::from_dirs(vec![archive_path]);
+
+        let atom_table = AtomTable::default();
+        let bif_table = BifTable::new();
+        let mut cs = CodeServer::new();
+
+        let factorial = Atom::from_utf8(b"factorial").unwrap();
+        let outcome = cs
+            .ensure_loaded(&factorial, &path, |repr| {
+                lower_repr(&atom_table, &bif_table, repr)
+            })
+            .expect("ensure_loaded must succeed for .ez-backed factorial module");
+
+        assert_eq!(
+            outcome,
+            EnsureLoaded::Loaded,
+            "module must be freshly loaded from the .ez archive"
+        );
+        assert!(
+            cs.is_loaded(&factorial),
+            "factorial must be registered after loading from .ez archive"
+        );
+    }
+}
+
 fn unique_tmpdir() -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!(

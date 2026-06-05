@@ -2488,17 +2488,27 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             }
         }
         // code:is_loaded(Module) -> {file, Loaded} | false
-        // OTP: code.erl is_loaded/1. DREAM has no recorded path string per
-        // module, so a loaded module reports `{file, ModuleNameCharlist}` as a
-        // best-effort non-`false` truthy value (the boot path only branches on
-        // loaded-vs-not).
+        // OTP: code.erl is_loaded/1 -> code_server:is_loaded/1.
+        // `Loaded` is:
+        //   - the absolute path string if loaded from disk via ensure_loaded
+        //   - `preloaded` for modules with no filesystem source (load_binary,
+        //     boot preLoaded modules, modules without a recorded path)
+        //   - `false` if not loaded
+        // OTP source: lib/kernel/src/code.erl:745-756, code_server.erl:75-80.
         ("is_loaded", 1) => {
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
             let server = ctx.code_server.as_deref().unwrap();
             if server.is_loaded(&m) {
-                Some(Ok(tuple(vec![atom("file"), charlist_from_str(m.as_str())])))
+                // Return the recorded source path if available; fall back to
+                // `preloaded` for in-memory-only modules (load_binary, boot
+                // preLoaded modules, or modules without a recorded path).
+                let loaded = match server.source_path(&m) {
+                    Some(p) => charlist_from_str(&p.to_string_lossy()),
+                    None => atom("preloaded"),
+                };
+                Some(Ok(tuple(vec![atom("file"), loaded])))
             } else {
                 Some(Ok(atom("false")))
             }

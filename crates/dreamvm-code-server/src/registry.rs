@@ -32,6 +32,7 @@
 //! alongside the scheduler refactor at v0.4.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use dreamvm_ir::DreamModule;
@@ -89,6 +90,16 @@ pub struct ModuleEntry {
     /// load. When `on_load` fails and the old version is restored, `repr` now
     /// correctly reflects the old version's representation.
     pub repr_old: Option<Arc<ModuleRepr>>,
+    /// The filesystem path from which the current generation was loaded.
+    ///
+    /// Used by `code:is_loaded/1` to return the OTP-faithful `{file, Filename}`
+    /// shape (OTP: `lib/kernel/src/code.erl:745-756`). `None` for modules loaded
+    /// from an in-memory binary (`code:load_binary/3`) where no filesystem path
+    /// exists, or for preloaded modules.
+    ///
+    /// OTP: stored in the `?moddb` ETS table as `{Mod, File}` where `File` is
+    /// the absolute path, `preloaded`, or `cover_compiled`.
+    pub source_path: Option<PathBuf>,
 }
 
 impl ModuleEntry {
@@ -99,6 +110,7 @@ impl ModuleEntry {
             old: None,
             repr: None,
             repr_old: None,
+            source_path: None,
         }
     }
 }
@@ -409,14 +421,13 @@ impl CodeServer {
             return Ok(EnsureLoaded::AlreadyLoaded);
         }
 
-        let beam_path = path
-            .which(module)
+        // Resolve the module on the code path. `which` returns the path (real
+        // for regular directories, virtual for .ez archives). We then use
+        // `read_module_bytes` which handles both transparently.
+        let resolved_path = path.which(module);
+        let bytes = path
+            .read_module_bytes(module)
             .ok_or_else(|| CodeServerError::NoFile(module.as_str().to_string()))?;
-
-        let bytes = std::fs::read(&beam_path).map_err(|e| CodeServerError::Io {
-            module: module.as_str().to_string(),
-            detail: e.to_string(),
-        })?;
 
         // Phase 6.3 instrumentation: time each phase of the load.
         // Timings are gated behind a tracing::enabled! check so the
@@ -454,6 +465,12 @@ impl CodeServer {
         }
 
         self.load_module(Arc::new(dream_module), Arc::new(repr));
+        // Record the resolved path so `code:is_loaded/1` can return it.
+        // For .ez archive entries the path is the virtual path (archive + in-archive
+        // sub-path); for regular files it is the absolute on-disk path.
+        if let Some(p) = resolved_path {
+            self.set_source_path(module, p);
+        }
         Ok(EnsureLoaded::Loaded)
     }
 
@@ -488,6 +505,29 @@ impl CodeServer {
             .get(name)
             .map(|e| e.curr.is_some())
             .unwrap_or(false)
+    }
+
+    /// Return the recorded source path for the current generation of `name`, if
+    /// any.
+    ///
+    /// Used by `code:is_loaded/1` to return the OTP-faithful `{file, Filename}`
+    /// response. Returns `None` if the module is not loaded or if no path was
+    /// recorded (e.g. loaded via `code:load_binary/3`).
+    pub fn source_path(&self, name: &Atom) -> Option<&PathBuf> {
+        self.modules
+            .get(name)
+            .filter(|e| e.curr.is_some())
+            .and_then(|e| e.source_path.as_ref())
+    }
+
+    /// Record the source path for the current generation of `name`.
+    ///
+    /// Called by `ensure_loaded` after a successful on-disk load so that
+    /// `code:is_loaded/1` can return the absolute path.
+    pub fn set_source_path(&mut self, name: &Atom, path: PathBuf) {
+        if let Some(entry) = self.modules.get_mut(name) {
+            entry.source_path = Some(path);
+        }
     }
 
     /// Mutable access to a module entry by name.

@@ -59,6 +59,8 @@ use std::path::{Path, PathBuf};
 
 use erly_symbols::Atom;
 
+use crate::ez_archive;
+
 /// The OTP object-file extension (`code:objfile_extension/0` -> `".beam"`).
 ///
 /// OTP source: `init.erl::objfile_extension/0` (returns `".beam"`); surfaced
@@ -195,16 +197,60 @@ impl CodePath {
     /// Resolve a module name to the `.beam` file that would be loaded.
     ///
     /// Walks the path front-to-back; returns the first `<dir>/<module>.beam`
-    /// that exists. Returns `None` (`non_existing`) if no directory holds it.
+    /// that exists. For regular directories this is a real filesystem path. For
+    /// `.ez` archive entries (see `ez_archive`) the path may be a virtual path
+    /// like `/lib/app-1.0.ez/app-1.0/ebin` -- the archive is real, the
+    /// remainder is the in-archive prefix.
+    ///
+    /// To read the bytes of the resolved module, call [`CodePath::read_module_bytes`]
+    /// instead of `std::fs::read`, as the latter will not handle archive entries.
     ///
     /// OTP: `code:which/1` (`code.erl:1782`) -> `where_is_file/2`
     /// (`code.erl:1817`) -- first match in path order wins.
     pub fn which(&self, module: &Atom) -> Option<PathBuf> {
         let filename = format!("{}{}", module.as_str(), OBJFILE_EXTENSION);
         for dir in &self.dirs {
+            // Case 1: regular directory.
             let candidate = dir.join(&filename);
             if candidate.is_file() {
                 return Some(candidate);
+            }
+            // Case 2: .ez archive entry (direct archive file or virtual path
+            // containing an archive component). Check whether the archive exists
+            // and contains the module.
+            if is_or_contains_archive(dir)
+                && ez_archive::try_resolve_from_archive_entry(dir, module.as_str()).is_some()
+            {
+                // Return the "virtual" path: <dir>/<module>.beam.
+                // Callers that need bytes must use read_module_bytes.
+                return Some(dir.join(&filename));
+            }
+        }
+        None
+    }
+
+    /// Read the raw `.beam` bytes for a module resolved via [`CodePath::which`].
+    ///
+    /// Handles both regular file paths and `.ez` archive paths transparently.
+    /// Callers should use this rather than `std::fs::read` on the path returned
+    /// by `which`, because `which` may return a virtual path for archive entries.
+    ///
+    /// Returns `None` if the module cannot be found on any path entry. Returns
+    /// `Some(bytes)` on success.
+    pub fn read_module_bytes(&self, module: &Atom) -> Option<Vec<u8>> {
+        let filename = format!("{}{}", module.as_str(), OBJFILE_EXTENSION);
+        for dir in &self.dirs {
+            // Case 1: regular directory.
+            let candidate = dir.join(&filename);
+            if candidate.is_file() {
+                return std::fs::read(&candidate).ok();
+            }
+            // Case 2: .ez archive entry.
+            if is_or_contains_archive(dir)
+                && let Some(bytes) =
+                    ez_archive::try_resolve_from_archive_entry(dir, module.as_str())
+            {
+                return Some(bytes);
             }
         }
         None
@@ -239,6 +285,18 @@ impl CodePath {
     pub fn is_empty(&self) -> bool {
         self.dirs.is_empty()
     }
+}
+
+/// True if `dir` either is a `.ez` file directly or contains a `.ez` component
+/// in its path (indicating a virtual path into an archive).
+///
+/// Used by [`CodePath::which`] and [`CodePath::read_module_bytes`] to decide
+/// whether to delegate to the `ez_archive` module.
+fn is_or_contains_archive(dir: &Path) -> bool {
+    let s = dir.to_string_lossy();
+    s.ends_with(ez_archive::ARCHIVE_EXTENSION)
+        || s.contains(&format!("{}/", ez_archive::ARCHIVE_EXTENSION))
+        || s.contains(&format!("{}\\", ez_archive::ARCHIVE_EXTENSION))
 }
 
 /// Expand an `ERL_LIBS` value into the `<app>/ebin` directories that exist.

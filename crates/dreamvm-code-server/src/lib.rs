@@ -66,6 +66,7 @@ pub mod artifacts;
 pub mod async_loader;
 pub mod boot;
 pub mod code_path;
+pub mod ez_archive;
 pub mod purger;
 pub mod registry;
 

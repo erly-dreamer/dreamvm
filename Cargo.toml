@@ -240,6 +240,13 @@ flate2 = "1"
 # dreamvm-term for the Repr::HamtMap variant (MAP_SMALL_MAP_LIMIT = 32).
 # OTP reference: erts/emulator/beam/erl_map.h hashmap_head_t.
 im = "15"
+# ZIP archive reader for `.ez` (OTP application bundles). Used by
+# dreamvm-code-server to resolve `.beam` modules from `.ez` archives on the
+# code path. Only deflate support needed; aes-crypto / bzip2 / time / zstd
+# are disabled to minimise the dep footprint.
+# OTP reference: init:archive_extension/0 (".ez");
+# erl_prim_loader.erl::archive_split/3, prim_read_file/2.
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
