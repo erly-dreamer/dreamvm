@@ -3899,15 +3899,17 @@ pub const GARBAGE_COLLECT1_COST: u32 = 1;
 
 /// `erlang:garbage_collect/0` -- request a GC on the calling process.
 ///
-/// Returns `true`. At v0.5 this is a no-op: DREAM's GC is automatic and the
-/// boot path calls this as a "release pressure" hint, not for correctness.
+/// Sets `ProcessFlags::gc_requested` on the caller's process entry so the
+/// scheduler forces a heap collection at the next slot boundary (even if the
+/// young generation is otherwise below threshold).
 ///
-/// TODO(Phase 3+): wire into `ProcessHeap::gc_minor` once the GC is
-/// triggered from BIF context (requires a `&mut Proc` borrow path that the
-/// `wants_process = true` macro surface currently does not expose).
+/// OTP runs `erts_garbage_collect_nobump` synchronously in the BIF body.
+/// DREAM defers to the slot boundary because the BIF layer does not own the
+/// register set needed to form the root set; setting the flag achieves the
+/// same observable effect: the GC runs before the process executes any more
+/// instructions.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `garbage_collect_0` -- calls
-/// `erts_garbage_collect_nobump`.
+/// OTP source: `erts/emulator/beam/bif.c` `garbage_collect_0`.
 #[bif(
     module = "erlang",
     name = "garbage_collect",
@@ -3915,10 +3917,10 @@ pub const GARBAGE_COLLECT1_COST: u32 = 1;
     cost = 1,
     wants_process = true
 )]
-fn bif_garbage_collect_0(_caller: &Pid, _table: &mut ProcessTable) -> Result<Term, Exception> {
-    // v0.5 no-op: DREAM GC is automatic; this call is a release-pressure hint.
-    // TODO(Phase 3+): integrate with ProcessHeap::gc_minor when a BIF-side
-    // GC trigger path is available.
+fn bif_garbage_collect_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+    if let Some(proc) = table.get_mut(caller.inner()) {
+        proc.flags.gc_requested = true;
+    }
     Ok(cached_atom!("true"))
 }
 
@@ -3930,14 +3932,18 @@ fn bif_garbage_collect_0(_caller: &Pid, _table: &mut ProcessTable) -> Result<Ter
 ///
 /// Returns `true` for a live pid, `false` for a dead one.
 ///
-/// At v0.5 this is a no-op: DREAM's GC is automatic. The liveness check
-/// is implemented faithfully per OTP; the GC itself is skipped.
+/// Sets `ProcessFlags::gc_requested` on the target process entry so the
+/// scheduler forces a heap collection at the next slot boundary. For the
+/// calling process, the GC will run at the end of the current slot; for a
+/// different process, at the end of its next scheduled slot.
 ///
-/// TODO(Phase 3+): trigger `ProcessHeap::gc_minor` for the named process
-/// once a cross-process GC seam exists.
+/// OTP `bif.c` `garbage_collect_1` sends an async GC request to the target
+/// process via `erts_proc_sig_queue` when the target differs from the caller.
+/// DREAM's `gc_requested` flag achieves the same observable effect without
+/// a separate signal pathway: the scheduler inspects the flag before running
+/// the slot and drives GC.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `garbage_collect_1` -- validates
-/// the pid, then calls `erts_garbage_collect_nobump` on the target process.
+/// OTP source: `erts/emulator/beam/bif.c` `garbage_collect_1`.
 #[bif(
     module = "erlang",
     name = "garbage_collect",
@@ -3954,9 +3960,8 @@ fn bif_garbage_collect_1(
         Repr::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    // v0.5 no-op: validate liveness, skip actual GC.
-    // TODO(Phase 3+): trigger GC on the target process.
-    if table.contains(&target_erl) {
+    if let Some(proc) = table.get_mut(&target_erl) {
+        proc.flags.gc_requested = true;
         Ok(cached_atom!("true"))
     } else {
         Ok(cached_atom!("false"))

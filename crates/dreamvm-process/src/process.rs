@@ -450,6 +450,28 @@ pub struct ProcessFlags {
     /// OTP source: `erl_process.h` `F_OFF_HEAP_MSGQ` flag;
     /// `bif.c::process_flag_2` `am_message_queue_data` arm.
     pub message_queue_data_off_heap: bool,
+
+    /// `erlang:garbage_collect/0,1` -- explicit GC request.
+    ///
+    /// Set by `bif_garbage_collect_0` (self) or `bif_garbage_collect_1`
+    /// (remote pid) to signal the scheduler that a GC should run at the
+    /// next slot boundary rather than waiting for heap pressure to trigger
+    /// it naturally.
+    ///
+    /// The scheduler checks this flag at the GC trigger point in `run_one`.
+    /// When set, it forces the heap's `gc_minor` to run even when
+    /// `young_len() == 0` (i.e. the young generation has no live data yet),
+    /// which mirrors OTP's `erts_garbage_collect_nobump` being called
+    /// immediately in the BIF body.
+    ///
+    /// Cleared by the scheduler immediately before running GC so a
+    /// subsequent BIF call to `garbage_collect/0` in the same slot can
+    /// re-arm it.
+    ///
+    /// OTP: `bif.c` `garbage_collect_0` calls `erts_garbage_collect_nobump`
+    /// in-place (synchronous). DREAM defers to the slot boundary because the
+    /// BIF layer does not own the register set needed to form the root set.
+    pub gc_requested: bool,
 }
 
 impl Default for ProcessFlags {
@@ -471,6 +493,7 @@ impl Default for ProcessFlags {
             fullsweep_after: None,
             min_bin_vheap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
             message_queue_data_off_heap: false,
+            gc_requested: false,
         }
     }
 }

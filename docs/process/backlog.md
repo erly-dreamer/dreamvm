@@ -420,7 +420,12 @@ Cross-cutting clusters. Per-crate detail in scope docs.
   `dreamvm-distribution.md` Deferred section.
 - **`erlang:disconnect_node/1` real implementation.** Currently
   returns `ignored`. Requires a cross-layer node handle accessible
-  from the BIF layer (layer 6). v0.6-IN; see lifecycle.rs comment.
+  from the BIF layer (layer 6). Investigated in bg-1 sweep: no
+  `NodeHandle` / dist connection registry is threaded into `ProcessBifCtx`
+  or `ProcessTable`. The correct fix is a `Arc<Mutex<Option<NodeHandle>>>`
+  seam wired at daemon boot (same pattern as the cookie store). Deferred
+  until the multi-scheduler refactor provides the right per-VM handle seam.
+  v0.6-IN; see lifecycle.rs comment.
 
 Closed in v0.6 Chain D batch:
 - `DOP_GROUP_LEADER` propagation: wired to `Signal::SetGroupLeader`.
@@ -496,16 +501,22 @@ Closed in v0.6 Chain D batch:
 
 ## BIF surface gap-fill (erlang module)
 
-- `erlang:garbage_collect/{0,1}` no-op -> real GC trigger.
-- `erlang:function_exported/3` for user modules (returns `false`
-  today regardless of load state).
+- **CLOSED.** `erlang:garbage_collect/{0,1}` no-op -> real GC trigger.
+  `ProcessFlags::gc_requested` flag added; scheduler drains it at slot
+  boundary to force `gc_minor` even on an empty young generation.
+  OTP `bif.c` `garbage_collect_0` / `_1` mirror (deferred-to-slot-boundary
+  because BIF layer does not own the register set needed for GC roots).
+- **CLOSED.** `erlang:function_exported/3` for user modules: already
+  implemented via `ExportRegistry` / `ProcessTable::export_lookup` wired by
+  the scheduler at boot. Backlog entry was stale.
 - `erlang:load_nif/2` honest result (real load or honest error).
 - `erlang:error/3` EEP-54 `error_info` map (OTP 24+) -- options accepted
   and discarded; materialising the map in the stacktrace is deferred
   (no real consumer at v0.6; see dreamvm-bif-erlang.md).
 - `erlang:statistics/1` (missing from BIF table).
-- `erlang:universaltime_to_localtime/1` real timezone (currently
-  UTC).
+- **CLOSED.** `erlang:universaltime_to_localtime/1` real timezone: already
+  implemented with `chrono::Local` in the v0.6 calendar BIF sweep. Backlog
+  entry was stale.
 - `erlang:set_cookie/{1,2}` + `get_cookie/{0,1}` BIFs.
 - `erlang:node/0`, `erlang:nodes/{0,1}` BIFs.
 - `erlang:backtrace_depth` flag.

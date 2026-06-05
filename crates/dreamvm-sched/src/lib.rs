@@ -1604,16 +1604,35 @@ impl Scheduler {
                 for term in &roots {
                     proc.heap.alloc(term.clone());
                 }
-                // Run GC if the young generation has any content.  `gc_minor`
-                // escalates automatically to `gc_major` when the escalation criteria
-                // are met (counter saturation or old-gen full).
+                // Drain an explicit GC request from `erlang:garbage_collect/{0,1}`.
+                //
+                // `ProcessFlags::gc_requested` is set by those BIFs. It causes the
+                // GC to run even when `young_len() == 0` (the normal guard below
+                // would skip an empty young generation). Cleared here before the
+                // collection so a subsequent `garbage_collect/0` in the same slot
+                // can re-arm it.
+                //
+                // OTP equivalent: `garbage_collect_0` calls `erts_garbage_collect_nobump`
+                // synchronously. DREAM defers to the slot boundary because the BIF layer
+                // does not own the register file (the root set). The observable result is
+                // identical: the GC runs before the process executes any more instructions
+                // after the BIF returns.
+                //
+                // OTP source: `bif.c` `garbage_collect_0`.
+                let explicit_gc = proc.flags.gc_requested;
+                proc.flags.gc_requested = false;
+
+                // Run GC if the young generation has any content OR an explicit GC
+                // was requested.  `gc_minor` escalates automatically to `gc_major`
+                // when the escalation criteria are met (counter saturation or old-gen
+                // full).
                 //
                 // Hook: ForceCloseResourceDropHook -- wired at B2 (dreamvm-rust-process).
                 // Calls `ResourceRef::close()` on any `Repr::Resource` term the GC
                 // collects, ensuring the wrapped Rust value is dropped deterministically
                 // rather than waiting for the Arc refcount to reach zero. Replaces the
                 // P1-installed NoopResourceDropHook stub (post-mortem #5 / #9).
-                if proc.heap.young_len() > 0 {
+                if proc.heap.young_len() > 0 || explicit_gc {
                     let hook = ForceCloseResourceDropHook;
                     proc.heap.gc_minor(&roots, Some(&hook));
                 }

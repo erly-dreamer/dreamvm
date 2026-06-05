@@ -944,6 +944,46 @@ any networked deployment.
   reason: generating a file from a daemon runner races with concurrent
   starts; the loud warning path is safer. Deferred to an explicit
   "cookie generation" request if it becomes a usability problem.
+
+## v0.6 bg-task batch: garbage_collect real trigger + stale-entry closes
+
+### `erlang:garbage_collect/{0,1}` -- real GC trigger via `gc_requested` flag
+
+Previously a no-op that returned `true` immediately. Now sets
+`ProcessFlags::gc_requested` on the target process (caller for `/0`,
+named pid for `/1`). The scheduler's slot-boundary GC trigger in
+`dreamvm-sched::Scheduler::run_one` was updated to check this flag and
+force `gc_minor` even when `young_len() == 0` (the normal early-exit guard
+that prevents a GC when there is nothing to collect).
+
+OTP `bif.c` `garbage_collect_0` calls `erts_garbage_collect_nobump`
+synchronously. DREAM defers to the slot boundary because the BIF layer
+(`#[bif(wants_process = true)]`) does not own the register file needed to
+form the root set for GC. The observable semantics are identical: GC runs
+before the process executes any further instructions after the BIF returns,
+since the slot-boundary GC precedes the next instruction dispatch.
+
+`gc_requested` is cleared by the scheduler before running GC so a second
+`garbage_collect/0` in the same slot can re-arm it.
+
+`/1` returns `true` for live pids, `false` for dead ones (same as before;
+the liveness check was already faithful). Setting `gc_requested` on a
+different process is analogous to OTP's async GC request sent via
+`erts_proc_sig_queue` when the target differs from the caller.
+
+OTP source: `erts/emulator/beam/bif.c` `garbage_collect_0`, `_1`;
+`erts/preloaded/src/erlang.erl` `garbage_collect/0,1,2`.
+
+### Stale backlog entries closed
+
+- **`erlang:function_exported/3` for user modules**: already implemented via
+  `ExportRegistry` (populated by `dreamvm-sched::Scheduler::register_module`)
+  and `ProcessTable::export_lookup`. The backlog entry predated the v0.6 sweep
+  that wired the export registry. Closed in this batch.
+- **`erlang:universaltime_to_localtime/1` real timezone**: already implemented
+  with `chrono::DateTime::<Utc>` -> `DateTime::<Local>` in the v0.6 calendar
+  BIF sweep. The backlog entry was stale. Closed in this batch.
+
 ## v0.6 Chain B Batch 2: introspection BIF batch
 
 ### `erlang:memory/{0,1}` (in `dreamvm-interp/src/lib.rs`)

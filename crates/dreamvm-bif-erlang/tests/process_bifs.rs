@@ -349,6 +349,75 @@ fn garbage_collect_1_raises_badarg_for_non_pid() {
     assert_eq!(err.class, dreamvm_error::Class::Error);
 }
 
+#[test]
+fn garbage_collect_0_sets_gc_requested_flag() {
+    // Verify the flag is set on the caller after garbage_collect/0 runs.
+    // This is the load-bearing new behaviour added in the bg-3 task: the
+    // no-op stub returned true without touching any process state.
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    // Flag should start clear.
+    assert!(
+        !pt.get(caller.inner()).unwrap().flags.gc_requested,
+        "gc_requested should be false before garbage_collect/0"
+    );
+
+    dispatch(
+        &table,
+        "erlang",
+        "garbage_collect",
+        0,
+        &caller,
+        &[],
+        &mut pt,
+    )
+    .expect("garbage_collect/0 must not raise");
+
+    // Flag should be armed after the BIF returns.
+    assert!(
+        pt.get(caller.inner()).unwrap().flags.gc_requested,
+        "gc_requested should be true after garbage_collect/0"
+    );
+}
+
+#[test]
+fn garbage_collect_1_sets_gc_requested_on_target() {
+    // Verify the flag is set on the target pid, not the caller.
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let target = spawn_in(&mut pt);
+
+    assert!(
+        !pt.get(target.inner()).unwrap().flags.gc_requested,
+        "target gc_requested should be false before gc/1"
+    );
+
+    let pid_term = Term(Repr::Pid(target.clone()));
+    dispatch(
+        &table,
+        "erlang",
+        "garbage_collect",
+        1,
+        &caller,
+        &[pid_term],
+        &mut pt,
+    )
+    .expect("garbage_collect/1 must not raise");
+
+    assert!(
+        pt.get(target.inner()).unwrap().flags.gc_requested,
+        "target gc_requested should be true after gc/1"
+    );
+    // Caller's flag must remain clear (we did not request GC on ourselves).
+    assert!(
+        !pt.get(caller.inner()).unwrap().flags.gc_requested,
+        "caller gc_requested must remain false after gc/1 on target"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // process_info: initial_call
 // ---------------------------------------------------------------------------
