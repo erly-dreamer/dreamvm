@@ -60,21 +60,26 @@ first v0.6 chunk from `backlog.md`.
 clusters. The agent picking up should:
 
 1. Read `backlog.md` end-to-end.
-2. Read `docs/process/loop.md` step 8 (anti-coast rule): when
+2. Read `docs/process/v0.6-sequencing.md` -- the dependency map
+   that names which chunks unblock the most downstream work.
+3. Read `docs/process/loop.md` step 9 (anti-coast rule): when
    regular backlog entries are exhausted, dispatch a research
    thread BEFORE declaring done.
-3. Pick the v0.6-IN cluster that unblocks the most other work.
-   Strong candidates by leverage:
-   - **OTP `application_controller` proper boot** (un-ignores
-     5 integration tests; unblocks Phase 3/4/5 probes; gates a
-     lot of OTP-behaviour verification work).
-   - **Multi-scheduler / threaded pool execution** (the perf-
-     bar headline; affects substrate + everything downstream).
-   - **Distribution gaps** (`rpc:call/4`, fragmentation, group
-     leader, spawn_request) -- a coherent cluster.
-   - **BIF surface gap-fill batch** (erlang + stdlib BIFs, paced
-     in batches; cheap leverage per chunk).
-4. Open the chunk: name the work, sketch the DoD, identify the
+4. Pick a chunk per the sequencing doc's *High-leverage cheap
+   chunks* list:
+   - **AC proper boot** (unblocks 5 ignored tests + downstream
+     OTP-behaviour items; ~1-2 sessions).
+   - **`~/.erlang.cookie` auto-read** (tiny chunk; closes a real
+     distributed-cluster blocker; ~5-8 lines).
+   - **`erlang:halt/{0,1,2}`** (tiny chunk; unblocks escript +
+     -eval + release shutdown).
+   - **`code:root_dir/0` BIF** (tiny chunk; unblocks rebar3 +
+     mix + dialyzer paths).
+   - **`-mode` flag value live** (tiny chunk; removes a silent
+     lie in `init:get_argument`).
+   - Or a substantial chunk per the sequencing doc's substantial
+     work blocks (Chain S, T, B, C, D).
+5. Open the chunk: name the work, sketch the DoD, identify the
    scope docs that need updates.
 
 ## Up next
