@@ -46,55 +46,33 @@
 //! | `Link`         | n/a       | insert `from` into `links`                       | `erts_link_tree_insert`      |
 //! | `Unlink`       | n/a       | remove `from` from `links`                       | `erts_link_tree_delete`      |
 //!
+//! # Signal priority (v0.6-IN)
+//!
+//! `SignalQueue` uses TWO queues to implement kill-signal priority:
+//!
+//! 1. **High-priority** (`high_prio`): direct kill signals
+//!    (`Signal::Exit { reason: Kill, link_exit: false }`).
+//!    Drained before any normal-priority signal.
+//! 2. **Normal FIFO** (`inner`): all other signals.
+//!
+//! OTP reference: the ALTACT signal queue in OTP 27+ is the production
+//! mechanism; DREAM uses the simpler two-queue model which has the same
+//! observable kill-priority semantics without the full ALTACT infrastructure.
+//!
 //! # v0.3 scope
 //!
-//! The queue is `VecDeque<Signal>` (single-threaded at v0.3; concurrent
-//! outer queue is a v0.5+ concern when `dreamvm-sched` gains multiple OS
-//! threads). The dispatcher drains it preemptively before scanning the
-//! inner message queue at each `LoopRec` boundary, matching OTP's
-//! middle-queue drain semantics (`erts_proc_sig_receive_helper`).
-//!
-//! Deferred to v0.4+:
-//! - Cross-node EXIT/DOWN propagation (C2 dist work).
-//! - Signal priority ordering beyond FIFO within the queue.
-//! - Async (multi-scheduler) signal processing (v0.5+).
+//! The queue is single-threaded at v0.3; concurrent outer queue is a v0.5+
+//! concern when `dreamvm-sched` gains multiple OS threads.
 //!
 //! # E.9 audit: signal producer / consumer coverage
-//!
-//! Each signal variant, where it is produced (sender side) and consumed
-//! (receiver side), and the trap_exit-dependence of the consumer. The consumer
-//! for queued signals is the interpreter's `LoopRec` drain
-//! (`dreamvm-interp/src/lib.rs`); `deliver_exit_signal` is the decision function
-//! it calls for `Exit`.
 //!
 //! | Signal    | Producer (sender side)                                   | Consumer (receiver side)                          | trap_exit-sensitive |
 //! |-----------|----------------------------------------------------------|---------------------------------------------------|---------------------|
 //! | `Exit`    | `exit/2` (`do_exit_2`); link death (`ProcessTable::exit_process`); dead-target `noproc` (`bif_link`) | interp drain -> `deliver_exit_signal`: kill / `{'EXIT',From,R}` / ignore | YES (kill bypasses) |
-//! | `Down`    | NOT produced as a queued signal -- `exit_process` delivers the `{'DOWN',...}` 5-tuple straight to the observer's mailbox (see finding below) | interp drain arm exists (consumer-ready) but currently unreached | no (always a message) |
+//! | `Down`    | `ProcessTable::exit_process` (v0.6 signal-queue path)    | interp drain: convert to mailbox message          | no (always a message) |
 //! | `Monitor` | `monitor/2` (`bif_monitor_2`) into the target's queue    | interp drain: record observer in `monitors_in`    | no                  |
 //! | `Link`    | `link/1` (`bif_link`) into the target's queue            | interp drain: insert linker into `links`          | no                  |
 //! | `Unlink`  | `unlink/1` (`bif_unlink`) into the target's queue         | interp drain: remove unlinker from `links`        | no                  |
-//!
-//! There is no `Demonitor` signal variant: `demonitor/1,2` mutates both monitor
-//! tables synchronously (`SignalDispatch::demonitor`) rather than enqueuing a
-//! signal, which is correct for the single-scheduler v0.4 model where there is
-//! no observer/target race.
-//!
-//! ## Finding (latent, v0.4): `Signal::Down` is producer-less
-//!
-//! `ProcessTable::exit_process` delivers DOWN by pushing the `{'DOWN', Ref,
-//! process, Pid, Reason}` 5-tuple directly into the observer's message mailbox
-//! (via `down_message`), NOT by enqueuing `Signal::Down`. This is behaviourally
-//! correct in the single-scheduler model -- DOWN always becomes a mailbox
-//! message regardless of trap_exit, so the observer receives it either way.
-//! The `Signal::Down` consumer arm in the interpreter is therefore currently
-//! unreached. The only observable difference from routing through the queue
-//! would be ordering of a DOWN relative to other queued signals on the SAME
-//! observer, which does not arise at v0.4 (signals to an observer are drained
-//! FIFO at its next `LoopRec`, and DOWN delivery happens during the dying
-//! process's slot when the observer is not running). Converting DOWN to the
-//! queued path is a v0.5 multi-scheduler ordering concern, tracked here so it
-//! is not lost.
 
 use std::collections::VecDeque;
 
@@ -113,11 +91,11 @@ use crate::signals::ExitReason;
 /// the message-queue scan. Each variant corresponds to one OTP
 /// `ERTS_SIG_Q_OP_*` class; see the module doc for conversion rules.
 ///
-/// # Ordering note
+/// # Priority note
 ///
-/// Within the queue signals are FIFO (matching the C BEAM outer-queue
-/// ordering). DREAM v0.3 does not implement priority signals (the C BEAM
-/// `ERTS_ML_FLG_PRIO_*` path); all signals use plain FIFO.
+/// A direct kill (`Signal::Exit { reason: Kill, link_exit: false }`) is
+/// placed in `SignalQueue`'s high-priority queue and is drained before any
+/// normal-priority signal. All other variants use the normal FIFO queue.
 #[derive(Debug, Clone)]
 pub enum Signal {
     /// An exit signal sent directly via `erlang:exit/2` or propagated from
@@ -150,9 +128,7 @@ pub enum Signal {
         /// Whether this signal originated from link propagation (true) or a
         /// direct `exit/2` BIF call (false).
         link_exit: bool,
-        /// The `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag: a normal-reason exit
-        /// terminates a non-trapping target only when this is set (the
-        /// `exit(self(), normal)` quirk).
+        /// The `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag.
         normal_kills: bool,
     },
 
@@ -162,8 +138,6 @@ pub enum Signal {
     /// message mailbox regardless of `trap_exit`.
     ///
     /// OTP: `erl_proc_sig_queue.h:178` -- `ERTS_SIG_Q_OP_MONITOR_DOWN` (2).
-    /// Message shape: `erl_proc_sig_queue.c:1767`:
-    /// `s_message = TUPLE5(hp, am_DOWN, s_ref, from_type, s_from, s_reason)`.
     Down {
         /// The monitor reference originally issued by `monitor/2`.
         ref_id: ErlRef,
@@ -211,15 +185,6 @@ pub enum Signal {
     /// receiver sets `process.group_leader = Some(new_leader)`.
     ///
     /// OTP: `erl_proc_sig_queue.h` `ERTS_SIG_Q_OP_GROUP_LEADER` (11).
-    /// Emitted by `erts_proc_sig_send_group_leader`
-    /// (`erl_proc_sig_queue.c:2970`); applied by `handle_group_leader`
-    /// (`erl_proc_sig_queue.c:5299`) via `erts_set_group_leader`.
-    ///
-    /// # OTP citation
-    ///
-    /// `dist.c:2871-2882` (`DOP_GROUP_LEADER` handler):
-    /// `erts_proc_sig_send_group_leader(NULL, to, from, NIL)` where
-    /// `from = tuple[2]` (leader) and `to = tuple[3]` (member).
     SetGroupLeader {
         /// The new group leader pid.
         new_leader: Pid,
@@ -230,21 +195,27 @@ pub enum Signal {
 // SignalQueue
 // ---------------------------------------------------------------------------
 
-/// Per-process signal queue.
+/// Per-process signal queue with two priority levels.
 ///
-/// Wraps a `VecDeque<Signal>`. At v0.3 this is single-threaded; the outer
-/// queue for multi-scheduler concurrent delivery is a v0.5+ concern.
+/// At v0.3 this is single-threaded; the outer queue for multi-scheduler
+/// concurrent delivery is a v0.5+ concern.
 ///
-/// ## API contract
+/// ## Priority model
 ///
-/// - `push(signal)`: enqueue a signal at the tail.
-/// - `pop() -> Option<Signal>`: dequeue from the head (FIFO).
-/// - `is_empty()`: true if no pending signals.
+/// OTP's kill signal bypasses `trap_exit` and cannot be deferred by other
+/// pending signals. DREAM models this with two queues drained in order:
 ///
-/// The interpreter drains the queue by calling `pop()` in a loop at each
-/// `LoopRec` dispatch boundary. Draining stops when `pop()` returns `None`.
+/// 1. **High-priority queue** (`high_prio`): holds direct kill signals.
+///    Drained completely before any normal-priority signal.
+/// 2. **Normal FIFO queue** (`inner`): all other signals, FIFO.
+///
+/// `pop()` returns from `high_prio` first; only when that queue is empty
+/// does it return from `inner`.
 #[derive(Debug, Default)]
 pub struct SignalQueue {
+    /// High-priority signals: direct kill (`exit(Pid, kill)`).
+    high_prio: VecDeque<Signal>,
+    /// Normal-priority signals: all non-kill signals in FIFO order.
     inner: VecDeque<Signal>,
 }
 
@@ -252,65 +223,87 @@ impl SignalQueue {
     /// Construct an empty signal queue.
     pub fn new() -> Self {
         Self {
+            high_prio: VecDeque::new(),
             inner: VecDeque::new(),
         }
     }
 
-    /// Enqueue a signal at the tail of the queue.
-    pub fn push(&mut self, signal: Signal) {
-        self.inner.push_back(signal);
-    }
-
-    /// Dequeue the next signal from the head of the queue.
+    /// Enqueue a signal, routing it to the appropriate priority queue.
     ///
-    /// Returns `None` if the queue is empty.
+    /// A direct kill signal (`Signal::Exit { reason: Kill, link_exit: false }`)
+    /// enters the high-priority queue so it is drained before any pending
+    /// normal-priority signal.  All other signals go to the FIFO queue.
+    pub fn push(&mut self, signal: Signal) {
+        if is_high_priority(&signal) {
+            self.high_prio.push_back(signal);
+        } else {
+            self.inner.push_back(signal);
+        }
+    }
+
+    /// Dequeue the next signal, honouring priority.
+    ///
+    /// Returns from the high-priority queue first; only when that is empty
+    /// does it return from the normal FIFO queue.  Returns `None` when both
+    /// queues are empty.
     pub fn pop(&mut self) -> Option<Signal> {
-        self.inner.pop_front()
+        self.high_prio
+            .pop_front()
+            .or_else(|| self.inner.pop_front())
     }
 
-    /// Returns `true` if there are no pending signals.
+    /// Returns `true` if there are no pending signals (either queue).
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.high_prio.is_empty() && self.inner.is_empty()
     }
 
-    /// Returns the number of pending signals.
+    /// Returns the total number of pending signals across both queues.
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.high_prio.len() + self.inner.len()
     }
 
     /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`.
     ///
     /// Called by `demonitor(Ref, [flush])` to scrub an in-flight
     /// `Signal::Down` that was enqueued by `exit_process` before the
-    /// observer could drain it.  Without this, a post-demonitor drain
-    /// would still deliver the DOWN to the observer's mailbox, leaving
-    /// a spurious message for the next `receive` -- the
-    /// `gen_server:call` timeout-safety pattern's observed symptom.
+    /// observer could drain it.
     ///
-    /// Only the FIRST matching signal is removed (a monitor ref is
-    /// unique per active monitor; there is at most one `Signal::Down`
-    /// per ref in a well-formed queue).
-    ///
-    /// OTP analogue: `demonitor(Ref, [flush])` scans both the inner
-    /// message queue (for an already-converted DOWN term) and the outer
-    /// signal queue (for a not-yet-processed `ERTS_SIG_Q_OP_MONITOR_DOWN`
-    /// signal).  DREAM previously only scanned the mailbox; this method
-    /// covers the signal-queue half.
+    /// `Signal::Down` always lands in the normal-priority queue, so this
+    /// scan covers `inner` only.
     pub fn flush_down_signal(&mut self, target_ref: &ErlRef) {
         let mut found = false;
         let old = std::mem::take(&mut self.inner);
         for sig in old {
-            if !found {
-                if let Signal::Down { ref ref_id, .. } = sig {
-                    if ref_id == target_ref {
-                        found = true;
-                        continue; // drop the first matching Down
-                    }
-                }
+            if !found
+                && let Signal::Down { ref ref_id, .. } = sig
+                && ref_id == target_ref
+            {
+                found = true;
+                continue; // drop the first matching Down
             }
             self.inner.push_back(sig);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Priority helper
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `signal` should be placed in the high-priority queue.
+///
+/// Only a direct (non-link-propagated) kill warrants high-priority placement.
+/// A link-propagated kill (`link_exit = true`) is a trappable abnormal exit
+/// and follows the normal FIFO path.
+fn is_high_priority(signal: &Signal) -> bool {
+    matches!(
+        signal,
+        Signal::Exit {
+            reason: ExitReason::Kill,
+            link_exit: false,
+            ..
+        }
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +401,100 @@ mod tests {
         assert_eq!(q.len(), 2);
         q.pop();
         assert_eq!(q.len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Kill priority: direct kill jumps ahead of queued normal signals
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn kill_pops_before_queued_normal_signal() {
+        // Normal exit enqueued first, Kill second; Kill must come out first.
+        let mut q = SignalQueue::new();
+        let pid = make_pid();
+
+        q.push(Signal::Exit {
+            from: pid.clone(),
+            reason: ExitReason::Normal,
+            link_exit: false,
+            normal_kills: false,
+        });
+        q.push(Signal::Exit {
+            from: pid.clone(),
+            reason: ExitReason::Kill,
+            link_exit: false,
+            normal_kills: false,
+        });
+
+        let first = q.pop().expect("must have first signal");
+        assert!(
+            matches!(
+                first,
+                Signal::Exit {
+                    reason: ExitReason::Kill,
+                    ..
+                }
+            ),
+            "direct kill must be dequeued before a queued normal exit"
+        );
+        let second = q.pop().expect("must have second signal");
+        assert!(
+            matches!(
+                second,
+                Signal::Exit {
+                    reason: ExitReason::Normal,
+                    ..
+                }
+            ),
+            "normal exit must follow kill"
+        );
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn link_propagated_kill_is_not_high_priority() {
+        // A kill arriving via link propagation is trappable; it must NOT
+        // jump the normal queue.
+        let mut q = SignalQueue::new();
+        let pid = make_pid();
+
+        q.push(Signal::Exit {
+            from: pid.clone(),
+            reason: ExitReason::Normal,
+            link_exit: false,
+            normal_kills: false,
+        });
+        q.push(Signal::Exit {
+            from: pid.clone(),
+            reason: ExitReason::Kill,
+            link_exit: true, // link propagation -- NOT high priority
+            normal_kills: false,
+        });
+
+        let first = q.pop().expect("first signal");
+        assert!(
+            matches!(
+                first,
+                Signal::Exit {
+                    reason: ExitReason::Normal,
+                    ..
+                }
+            ),
+            "link-propagated kill must not jump ahead of a queued normal exit"
+        );
+        let second = q.pop().expect("second signal");
+        assert!(
+            matches!(
+                second,
+                Signal::Exit {
+                    reason: ExitReason::Kill,
+                    link_exit: true,
+                    ..
+                }
+            ),
+            "link-propagated kill must follow in FIFO order"
+        );
+        assert!(q.is_empty());
     }
 
     // -----------------------------------------------------------------------
