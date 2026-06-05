@@ -58,7 +58,7 @@ pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
 }
 
 /// A freshly spawned local pid classifies as local and reads as alive.
-fn fresh_spawn_classifies_local_and_alive<C: ConformanceSubject>(subject: &mut C) {
+pub fn fresh_spawn_classifies_local_and_alive<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn_local");
     assert!(
@@ -74,7 +74,7 @@ fn fresh_spawn_classifies_local_and_alive<C: ConformanceSubject>(subject: &mut C
 /// A pid on a deliberately-different node: not local, but reads as alive -- the
 /// owning node is authoritative for remote liveness, so the substrate does not
 /// claim a remote process is dead (matching `global:where/1`).
-fn remote_pid_classifies_not_local_but_alive<C: ConformanceSubject>(subject: &mut C) {
+pub fn remote_pid_classifies_not_local_but_alive<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let own_creation = own_creation_of(s);
     let remote = Pid::new(Atom::known("remote_peer@elsewhere"), 1, 0, own_creation);
@@ -90,7 +90,7 @@ fn remote_pid_classifies_not_local_but_alive<C: ConformanceSubject>(subject: &mu
 
 /// Same node atom, different incarnation (creation): a stale-incarnation pid is
 /// not local (OTP `node(Pid) =:= node()` plus the creation check).
-fn stale_incarnation_classifies_not_local<C: ConformanceSubject>(subject: &mut C) {
+pub fn stale_incarnation_classifies_not_local<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (probe_pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn probe");
     let own_node = probe_pid.node().clone();
@@ -103,7 +103,7 @@ fn stale_incarnation_classifies_not_local<C: ConformanceSubject>(subject: &mut C
 }
 
 /// `register` / `whereis` / `unregister` round-trip on a live spawned pid.
-fn register_whereis_unregister_round_trip<C: ConformanceSubject>(subject: &mut C) {
+pub fn register_whereis_unregister_round_trip<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn_local");
     let reg = Atom::known("conformance_registered");
@@ -123,7 +123,7 @@ fn register_whereis_unregister_round_trip<C: ConformanceSubject>(subject: &mut C
 
 /// Terminating a spawned pid frees its process slot, so subsequent
 /// `is_process_alive` reads false.
-fn terminate_local_marks_pid_dead<C: ConformanceSubject>(subject: &mut C) {
+pub fn terminate_local_marks_pid_dead<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn_local");
     s.terminate_local(&pid);
@@ -134,7 +134,7 @@ fn terminate_local_marks_pid_dead<C: ConformanceSubject>(subject: &mut C) {
 }
 
 /// An atomic named spawn registers the name, resolvable via whereis.
-fn spawn_local_named_atomically_registers<C: ConformanceSubject>(subject: &mut C) {
+pub fn spawn_local_named_atomically_registers<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let named = Atom::known("conformance_named");
     let (named_pid, _mb) = s
@@ -150,7 +150,7 @@ fn spawn_local_named_atomically_registers<C: ConformanceSubject>(subject: &mut C
 /// `register(undefined, _)` is rejected: OTP `register.c::erts_register_name`
 /// rejects the `undefined` atom specifically -- it is OTP's "no name"
 /// sentinel that `whereis/1` returns to signal absence.
-fn register_undefined_name_fails<C: ConformanceSubject>(subject: &mut C) {
+pub fn register_undefined_name_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn_local");
     assert!(
@@ -161,7 +161,7 @@ fn register_undefined_name_fails<C: ConformanceSubject>(subject: &mut C) {
 
 /// `register(_, dead_pid)` is rejected: OTP `register_2` requires the pid be
 /// alive.
-fn register_dead_pid_fails<C: ConformanceSubject>(subject: &mut C) {
+pub fn register_dead_pid_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (dead, dead_mb) = s
         .spawn_local(SpawnOptions::default())
@@ -176,7 +176,7 @@ fn register_dead_pid_fails<C: ConformanceSubject>(subject: &mut C) {
 
 /// A pid that already holds a name cannot be re-registered under a second name.
 /// The first registration stays in force.
-fn register_pid_with_existing_name_fails<C: ConformanceSubject>(subject: &mut C) {
+pub fn register_pid_with_existing_name_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (one_pid, _one_mb) = s
         .spawn_local(SpawnOptions::default())
@@ -192,7 +192,7 @@ fn register_pid_with_existing_name_fails<C: ConformanceSubject>(subject: &mut C)
 
 /// `register(_, foreign_pid)` is rejected: OTP `register_2` rejects a pid that
 /// does not belong to the local node.
-fn register_non_local_pid_fails<C: ConformanceSubject>(subject: &mut C) {
+pub fn register_non_local_pid_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let own_creation = own_creation_of(s);
     let foreign = Pid::new(Atom::known("foreign@host"), 1, 0, own_creation);
@@ -264,7 +264,7 @@ pub fn run_all<C: ConformanceSubject>(subject: &mut C) {
 /// `terminate_local` fires `DOWN(normal)` to a monitoring process: a process
 /// that returns / completes normally still notifies its monitors
 /// (`erl_proc_sig_queue.c` monitor down on exit).
-fn monitor_down_on_terminate<C: ConformanceSubject>(subject: &mut C) {
+pub fn monitor_down_on_terminate<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, _tb) = s
         .spawn_local(SpawnOptions::default())
@@ -287,7 +287,7 @@ fn monitor_down_on_terminate<C: ConformanceSubject>(subject: &mut C) {
 
 /// A non-`kill` exit to a non-trapping monitored process fires `DOWN(Reason)`
 /// carrying the exit reason.
-fn monitor_down_on_exit<C: ConformanceSubject>(subject: &mut C) {
+pub fn monitor_down_on_exit<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, _tb) = s
         .spawn_local(SpawnOptions::default())
@@ -310,7 +310,7 @@ fn monitor_down_on_exit<C: ConformanceSubject>(subject: &mut C) {
 
 /// A trapping process receives a non-`kill` exit signal as an `{'EXIT', From,
 /// Reason}` message and survives.
-fn trap_exit_delivers_signal<C: ConformanceSubject>(subject: &mut C) {
+pub fn trap_exit_delivers_signal<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, mut tb) = s.spawn_local(trapping()).expect("spawn trapping target");
     s.exit(target.clone(), reason("shutdown"))
@@ -334,7 +334,7 @@ fn trap_exit_delivers_signal<C: ConformanceSubject>(subject: &mut C) {
 /// OTP `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag is never set -- `normal` has no
 /// effect on a non-trapping target (`erlang.erl exit_signal/2` docs 2520-2534;
 /// `erl_proc_sig_queue.c:4758-4762`).
-fn exit_normal_to_non_trapping_is_ignored<C: ConformanceSubject>(subject: &mut C) {
+pub fn exit_normal_to_non_trapping_is_ignored<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, _tb) = s
         .spawn_local(SpawnOptions::default())
@@ -360,7 +360,7 @@ fn exit_normal_to_non_trapping_is_ignored<C: ConformanceSubject>(subject: &mut C
 /// `exit(Pid, kill)` rewrites the reason to `killed` before it reaches the
 /// target's monitors (`erl_proc_sig_queue.c:4767-4768`). A monitoring process
 /// observes `DOWN(killed)`, never `DOWN(kill)`.
-fn exit_kill_rewrites_reason_to_killed<C: ConformanceSubject>(subject: &mut C) {
+pub fn exit_kill_rewrites_reason_to_killed<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, _tb) = s
         .spawn_local(SpawnOptions::default())
@@ -384,7 +384,7 @@ fn exit_kill_rewrites_reason_to_killed<C: ConformanceSubject>(subject: &mut C) {
 /// `kill` is untrappable: it terminates even a trapping process, which is
 /// killed (with the rewritten `killed` reason) rather than receiving an
 /// `{'EXIT', From, kill}` message (`erl_proc_sig_queue.c:4740`).
-fn kill_is_untrappable<C: ConformanceSubject>(subject: &mut C) {
+pub fn kill_is_untrappable<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, mut tb) = s.spawn_local(trapping()).expect("spawn trapping target");
     s.exit(target.clone(), reason("kill"))
@@ -402,7 +402,7 @@ fn kill_is_untrappable<C: ConformanceSubject>(subject: &mut C) {
 /// exits `normal` must **survive** -- `normal` does not propagate through a link
 /// to a non-trapping process (`erl_proc_sig_queue.c`: no `NORMAL_KILLS` flag).
 /// The drift on this exact rule shipped and was caught only by review.
-fn link_normal_does_not_propagate<C: ConformanceSubject>(subject: &mut C) {
+pub fn link_normal_does_not_propagate<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (linked, mut lb) = s
         .spawn_local(SpawnOptions::default())
@@ -424,7 +424,7 @@ fn link_normal_does_not_propagate<C: ConformanceSubject>(subject: &mut C) {
 
 /// A non-trapping process linked to one that exits with a non-`normal` reason is
 /// itself killed with that reason (the exit cascades through the link).
-fn link_nonnormal_kills<C: ConformanceSubject>(subject: &mut C) {
+pub fn link_nonnormal_kills<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (linked, mut lb) = s
         .spawn_local(SpawnOptions::default())
@@ -452,7 +452,7 @@ fn link_nonnormal_kills<C: ConformanceSubject>(subject: &mut C) {
 /// A trapping process linked to one that exits with a non-`normal` reason
 /// receives the cascading exit as an `{'EXIT', From, Reason}` message and
 /// survives.
-fn link_to_trapping_delivers_exit<C: ConformanceSubject>(subject: &mut C) {
+pub fn link_to_trapping_delivers_exit<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (linked, mut lb) = s.spawn_local(trapping()).expect("spawn trapping linked");
     let (dying, _db) = s.spawn_local(SpawnOptions::default()).expect("spawn dying");
@@ -474,7 +474,7 @@ fn link_to_trapping_delivers_exit<C: ConformanceSubject>(subject: &mut C) {
 
 /// `unlink` stops exit propagation: an unlinked process is unaffected by the
 /// other's death.
-fn unlink_stops_propagation<C: ConformanceSubject>(subject: &mut C) {
+pub fn unlink_stops_propagation<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (unlinked, mut ub) = s
         .spawn_local(SpawnOptions::default())
@@ -503,7 +503,7 @@ fn unlink_stops_propagation<C: ConformanceSubject>(subject: &mut C) {
 /// monitor. The DOWN `Object` is `{Name, node()}`; `DownTarget::Name { name }`
 /// preserves the atom (atoms are stable across substrates) so this scenario
 /// pins both "the DOWN fires" and "its shape is name-target, not pid-target."
-fn monitor_by_unregistered_name_fires_noproc<C: ConformanceSubject>(subject: &mut C) {
+pub fn monitor_by_unregistered_name_fires_noproc<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (watcher, mut wb) = s
         .spawn_local(SpawnOptions::default())
@@ -528,7 +528,9 @@ fn monitor_by_unregistered_name_fires_noproc<C: ConformanceSubject>(subject: &mu
 /// stays `{Name, node()}` (not the resolved pid) even if the name later
 /// re-registers -- the monitor is conceptually on the name. `DownTarget::Name`
 /// pins the structural shape (atom-stable across substrates).
-fn monitor_by_registered_name_fires_down_on_target_exit<C: ConformanceSubject>(subject: &mut C) {
+pub fn monitor_by_registered_name_fires_down_on_target_exit<C: ConformanceSubject>(
+    subject: &mut C,
+) {
     let s = subject.substrate();
     let (target, _tb) = s
         .spawn_local(SpawnOptions::default())
@@ -556,7 +558,7 @@ fn monitor_by_registered_name_fires_down_on_target_exit<C: ConformanceSubject>(s
 /// `demonitor` after a name-resolved monitor stops the `DOWN`: the watcher
 /// receives nothing when the target later dies. Same contract as the pid-target
 /// `demonitor_stops_down` scenario, but exercises the name-resolution path.
-fn demonitor_by_name_stops_down<C: ConformanceSubject>(subject: &mut C) {
+pub fn demonitor_by_name_stops_down<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, _tb) = s
         .spawn_local(SpawnOptions::default())
@@ -581,7 +583,7 @@ fn demonitor_by_name_stops_down<C: ConformanceSubject>(subject: &mut C) {
 
 /// `demonitor` stops the `DOWN`: a process that dropped its monitor receives no
 /// `DOWN` when the target dies.
-fn demonitor_stops_down<C: ConformanceSubject>(subject: &mut C) {
+pub fn demonitor_stops_down<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, _tb) = s
         .spawn_local(SpawnOptions::default())
@@ -603,7 +605,7 @@ fn demonitor_stops_down<C: ConformanceSubject>(subject: &mut C) {
 
 /// `send(LocalPid, Msg)` delivers `Msg` to the target's mailbox -- the OTP `Pid
 /// ! Msg` operator's most basic shape (`bif.c` `send_2`).
-fn send_to_local_pid_delivers_message<C: ConformanceSubject>(subject: &mut C) {
+pub fn send_to_local_pid_delivers_message<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, mut tb) = s
         .spawn_local(SpawnOptions::default())
@@ -621,7 +623,7 @@ fn send_to_local_pid_delivers_message<C: ConformanceSubject>(subject: &mut C) {
 /// `send(LocalName, Msg)` resolves the name to a pid and delivers `Msg` to
 /// that pid's mailbox -- the OTP `Name ! Msg` form (`bif.c` `send_2` via
 /// `erts_whereis_name`).
-fn send_to_registered_name_delivers_to_pid<C: ConformanceSubject>(subject: &mut C) {
+pub fn send_to_registered_name_delivers_to_pid<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, mut tb) = s
         .spawn_local(SpawnOptions::default())
@@ -643,7 +645,7 @@ fn send_to_registered_name_delivers_to_pid<C: ConformanceSubject>(subject: &mut 
 /// undefined` (`bif.c` `send_2` resolution). The exact error variant is
 /// substrate-defined; the observable contract pinned here is that the send
 /// FAILS rather than silently dropping the message.
-fn send_to_unregistered_name_fails<C: ConformanceSubject>(subject: &mut C) {
+pub fn send_to_unregistered_name_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let result = s.send(
         SendTarget::LocalName(Atom::known("conformance_no_such_name")),
@@ -669,7 +671,7 @@ fn send_to_unregistered_name_fails<C: ConformanceSubject>(subject: &mut C) {
 /// This scenario pins the bare-Mref (local) path and the Alias (OTP 24+
 /// remote) path. Both must succeed regardless of whether the caller node is
 /// connected.
-fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
+pub fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let caller_node = Atom::known("caller@127.0.0.1");
     let from_pid = Pid::new(caller_node.clone(), 7, 0, 1);
@@ -720,7 +722,7 @@ fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
 /// `SPAWN_REQUEST` that arrives after the requesting peer disconnects
 /// (peer gone, ref stash pruned) must not surface as an error -- it is
 /// simply dropped.
-fn reply_spawn_request_returns_ok<C: ConformanceSubject>(subject: &mut C) {
+pub fn reply_spawn_request_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
 
     // Accepted path: a freshly-spawned pid as the reply payload.

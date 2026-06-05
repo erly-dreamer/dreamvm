@@ -27,7 +27,21 @@ mod observe;
 mod stub;
 mod subject;
 
-pub use battery::{run_all, run_identity, run_signals};
+pub use battery::{
+    demonitor_by_name_stops_down, demonitor_stops_down, exit_kill_rewrites_reason_to_killed,
+    exit_normal_to_non_trapping_is_ignored, fresh_spawn_classifies_local_and_alive,
+    kill_is_untrappable, link_nonnormal_kills, link_normal_does_not_propagate,
+    link_to_trapping_delivers_exit, monitor_by_registered_name_fires_down_on_target_exit,
+    monitor_by_unregistered_name_fires_noproc, monitor_down_on_exit, monitor_down_on_terminate,
+    register_dead_pid_fails, register_non_local_pid_fails, register_pid_with_existing_name_fails,
+    register_undefined_name_fails, register_whereis_unregister_round_trip,
+    remote_pid_classifies_not_local_but_alive, reply_gen_call_returns_ok,
+    reply_spawn_request_returns_ok, run_all, run_identity, run_signals,
+    send_to_local_pid_delivers_message, send_to_registered_name_delivers_to_pid,
+    send_to_unregistered_name_fails, spawn_local_named_atomically_registers,
+    stale_incarnation_classifies_not_local, terminate_local_marks_pid_dead,
+    trap_exit_delivers_signal, unlink_stops_propagation,
+};
 pub use host::EchoHost;
 pub use observe::{DownTarget, Observed};
 pub use stub::{StubError, StubOpLog, StubSubstrate, StubSubstrateOp};
