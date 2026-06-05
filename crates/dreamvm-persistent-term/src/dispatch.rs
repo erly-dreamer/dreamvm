@@ -33,9 +33,7 @@ pub fn dispatch(
     }
     let result = match (function, arity) {
         ("put", 2) => persistent_term_put_inner(args[0].clone(), args[1].clone(), table),
-        ("put_new", 2) => {
-            persistent_term_put_new_2_inner(args[0].clone(), args[1].clone(), table)
-        }
+        ("put_new", 2) => persistent_term_put_new_2_inner(args[0].clone(), args[1].clone(), table),
         ("get", 0) => persistent_term_get_0_inner(table),
         ("get", 1) => persistent_term_get_1_inner(args[0].clone(), table),
         ("get", 2) => persistent_term_get_2_inner(args[0].clone(), args[1].clone(), table),
