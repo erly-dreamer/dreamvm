@@ -16,10 +16,10 @@ use erly_symbols::Atom;
 
 pub use erly_node_substrate::{GenCallEnvelope, GenCallTag};
 
-// Expose the `known_atom` helper we need for building the alias term without
-// allocating a new Atom each time.
+// The `alias` atom for building the alias term without re-constructing
+// it at each call site.
 pub(crate) fn alias_atom() -> Atom {
-    Atom::from_utf8(b"alias").expect("alias is valid UTF-8")
+    Atom::known("alias")
 }
 
 // Tag-decoding tests now live in erly-node-substrate's value_types.rs
