@@ -626,6 +626,9 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // every minted pid as remote relative to the live node atom (or, more
     // commonly under today's shape, as local relative to the sentinel,
     // hiding remote-routing bugs behind a silent same-node default).
+    // Daemon canonical table: the scheduler takes ownership and wraps it in Arc
+    // internally. All subsystems (DreamNode, ProcessTable, etc.) receive a clone
+    // of that Arc via `scheduler.arc_atom_table()` -- they share this one table.
     let mut scheduler = Scheduler::with_node(
         dreamvm_atom_table::AtomTable::default(),
         dreamvm::build_bif_table(),

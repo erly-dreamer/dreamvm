@@ -313,6 +313,8 @@ fn parse_term_arg(s: &str) -> Result<dreamvm::Term, String> {
 /// Uses a temporary `AtomTable` to intern the atom name. The atoms passed to
 /// `Vm::call` are re-interned by the `Vm`'s own atom table internally.
 fn make_atom_term(name: &str) -> Result<dreamvm::Term, String> {
+    // CLI arg parser helper -- atoms are re-interned by the Vm on call; this
+    // table is ephemeral. No need to thread the canonical scheduler table.
     let table = dreamvm_atom_table::AtomTable::default();
     let idx = table
         .intern(name)
@@ -701,9 +703,11 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
         }
     };
 
+    // Inspect helper -- one-shot diagnostic; atoms are scoped to this call and
+    // never shared with any scheduler. No need to thread the canonical table.
     let atom_table = dreamvm_atom_table::AtomTable::default();
-    // Use the full merged table so IR lowering recognises every native BIF,
-    // not just the built-in `erlang:*` set. Identical to the daemon path.
+    // Use the full merged BIF table so IR lowering recognises every native BIF,
+    // not just the built-in `erlang:*` set. Mirrors the daemon-path BIF table.
     let bif_table = dreamvm::build_bif_table();
 
     let dream_module =

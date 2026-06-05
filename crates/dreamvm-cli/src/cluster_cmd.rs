@@ -103,6 +103,8 @@ pub fn run(args: ClusterArgs) -> std::process::ExitCode {
 /// connected `DreamNode` + its `ProcessTable` on success, or an exit code on a
 /// usage / connect failure.
 async fn dial(args: &ProbeArgs) -> Result<(DreamNode, ProcessTable), u8> {
+    // RPC helper -- prober is a transient hidden node; atoms are ephemeral and
+    // never shared with the daemon scheduler. No need to thread the canonical table.
     let atoms = Arc::new(AtomTable::default());
     let proc_table = ProcessTable::new(Arc::clone(&atoms));
     let mut node = match DreamNode::start(&args.name, &args.cookie, atoms) {
