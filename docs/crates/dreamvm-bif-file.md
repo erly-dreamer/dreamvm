@@ -1,11 +1,11 @@
 # dreamvm-bif-file
 
-Status: ready (v0.5 boot-substrate Phase 1)
-Milestone: v0.5 (Phase 1 -- File I/O, erly-first)
+Status: ready (v0.5 Phase 1 + v0.6 Chain F)
+Milestone: v0.6 Chain F (write side + file:* intercept)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`). Pure BIF surface: no
-  scheduler / process-table dependency at v0.5 -- the `file_server_2`
-  registered process and the streaming `file:open`/`file:read` surface are
-  deferred until the empirical Phase 3-5 boot loop surfaces them.
+  scheduler / process-table dependency. The `file_server_2` process as a
+  running gen_server depends on Chain A; the `file:*` module-level intercept
+  in dreamvm-interp provides the same API surface without it.
 
 ## What this crate is
 
@@ -102,6 +102,57 @@ The reply-encoding (atom() error name) lives in `erly_file::PosixError`'s
 `to_atom_str` helper; the reply *term* construction (the `{ok, ...}` /
 `{error, ...}` shape) is this crate's responsibility.
 
+## Scope (v0.6 Chain F -- shipped)
+
+### prim_file write side
+
+- **`prim_file:write_file/2`** -> `ok | {error, Posix}`. Whole-file write.
+- **`prim_file:write_file/3`** -> `ok | {error, Posix}`. Whole-file write
+  with mode list (`append`, `exclusive` honoured; others inert).
+- **`prim_file:delete/1`** -> `ok | {error, Posix}`. Remove file.
+- **`prim_file:rename/2`** -> `ok | {error, Posix}`. Rename / move.
+- **`prim_file:make_dir/1`** -> `ok | {error, Posix}`. Create directory
+  (single level, non-recursive; use `filelib:ensure_dir` for recursive).
+- **`prim_file:del_dir/1`** -> `ok | {error, Posix}`. Remove empty directory.
+- **`prim_file:make_link/2`** -> `ok | {error, Posix}`. Hard link.
+- **`prim_file:make_symlink/2`** -> `ok | {error, Posix}`. Symbolic link
+  (Unix only; `{error, enotsup}` on non-Unix).
+- **`prim_file:read_link/1`** -> `{ok, Charlist} | {error, Posix}`. Read
+  symlink target; `{error, einval}` for non-symlinks.
+- **`prim_file:read_link_all/1`** -> `{ok, Charlist | Binary} | {error, Posix}`.
+  Like `read_link/1` but accepts raw (non-UTF-8) target bytes.
+- **`prim_file:read_link_info/1`** -> `{ok, #file_info{}} | {error, Posix}`.
+  lstat (does not follow symlinks). Default time: `local`.
+- **`prim_file:read_link_info/2`** -> `{ok, #file_info{}} | {error, Posix}`.
+  lstat with `{time, posix | local | universal}` option.
+
+### prim_file streaming handle surface
+
+- **`prim_file:open/2`** -> `{ok, #file_descriptor{}} | {error, Posix}`.
+  Opens a file and returns `{file_descriptor, prim_file, <Resource>}` where
+  `<Resource>` is a `Repr::Resource(PrimFileHandle)` (DREAM-native
+  `Arc<Mutex<File>>` resource). Accepts `write`, `append`, `read`,
+  `read_write`, `binary`, `raw` modes; others are inert per OTP.
+- **`prim_file:write/2`** -> `ok | {error, Posix}`. Write iolist to handle.
+  `{error, ebadf}` on a closed handle.
+- **`prim_file:close/1`** -> `ok`. Close handle; idempotent.
+
+### file:* module-level intercept (dreamvm-interp)
+
+`dispatch_file_bif` in `dreamvm-interp` intercepts `file:*` module calls
+directly, bypassing `gen_server:call(file_server_2, Req)`. The intercept
+delegates to registered `prim_file:*` BIFs and covers the full common
+read + write surface. Unrecognised `file:*` MFAs fall through to autoload
+(which raises loudly if `file_server_2` is not registered -- a clear signal).
+
+### file:native_name_encoding/0 OS detection
+
+`file:native_name_encoding/0` now probes `LC_ALL`, `LC_CTYPE`, `LANG` for
+"UTF-8" on first call (OnceLock) instead of hardcoding `utf8`. Returns
+`latin1` on explicitly-Latin-1 locales; defaults to `utf8` when no locale
+variable is set (modern Linux/macOS). Matches OTP's `PRIMITIVE_UTF8_CHECK`
+branch in `erl_sys_common_misc.c`.
+
 ## Definition of done (Phase 1) -- shipped
 
 - `prim_file:*` + `erl_prim_loader:read_file/1` BIFs registered and
@@ -114,6 +165,15 @@ The reply-encoding (atom() error name) lives in `erly_file::PosixError`'s
 - Differential oracle entries for the reply-shape envelopes (`{ok, Bin}` /
   `{error, enoent}` etc.) per ADR 0008.
 - All workspace gates green (fmt, clippy, build, test, check-layers).
+
+## Definition of done (v0.6 Chain F) -- shipped
+
+- All prim_file write-side BIFs registered, dispatched, tested with real
+  on-disk round-trips (43 tests total across read + write).
+- `file:*` module-level intercept in dreamvm-interp routes common ops to
+  `prim_file:*` BIFs without requiring `file_server_2` to be running.
+- `file:native_name_encoding/0` reads OS locale (not hardcoded).
+- Workspace gate green.
 
 ## Out of scope
 
@@ -130,24 +190,35 @@ The reply-encoding (atom() error name) lives in `erly_file::PosixError`'s
 
 ### Deferred (with engineering reason)
 
-- **`file_server_2` registered process + the streaming `file:open` surface
-  + lazy-loading `file.beam` / `file_server.beam` / `prim_file.beam` /
-  `erl_prim_loader.beam`.** v0.6-IN (BEAM parity). Land when a real
-  consumer surfaces in iterative OTP / Elixir / Phoenix boot.
+- **`file_server_2` as a proper running gen_server.** Chain A dependency:
+  the OTP kernel supervisor must be running (full AC boot) to spawn
+  `file_server.beam` as a registered process. The `file:*` module-level
+  intercept in `dreamvm-interp` provides the common API surface without
+  requiring the gen_server. The `file_io_server` streaming path (OTP's
+  Pid-based IoDevice for `file:open/2` returning a Pid) depends on this.
+  v0.6-IN deferred to Chain A.
+- **`file_io_server` streaming path (Pid-based IoDevice).** OTP's
+  `file_server_2` starts a `file_io_server` process per `file:open/2` call,
+  returning a Pid. Higher-level OTP modules (`io:format(Fd, ...)`,
+  `erl_syntax_lib`, etc.) use Pid-based IoDevices. DREAM's `file:open/2`
+  intercept returns a `#file_descriptor{module=prim_file}` handle which
+  works for `file:write/2` and `file:close/1` but not for general `:io`
+  calls on that device. Depends on Chain A (file_server_2 process).
 - **`FileHost` + `NodeSubstrate` consumption.** The eventual model for
   `file_server_2`'s gen-call routing once DREAM impls `NodeSubstrate` on
   its scheduler/process table (ADR 0034). v0.6 architectural item.
 - **Async file I/O off the scheduler thread.** Blocking `std::fs` on the
   calling slot is acceptable at current scale; the boot-path reads are
-  small (`.app`, `sys.config`, certs). The K1 BIF trap/resume convention
-  can later move long reads off the scheduler the same way socket I/O
-  traps. Engineering reason: no large-file boot read to justify trap
-  wiring yet. v0.6-IN (trigger: performance profile shows scheduler
-  blocking on file I/O).
-- **Full `prim_file` surface (raw file handles, sendfile, advise,
-  datasync, symlinks, write verbs).** v0.6-IN (BEAM parity). Register
-  on demand as each `undef` surfaces; the Phase 1 set is the boot-path
-  must-haves, not the whole module.
+  small. The K1 BIF trap/resume convention can later move large writes off
+  the scheduler the same way socket I/O traps. Engineering reason: no
+  large-file path surfaces a scheduler-blocking issue yet. v0.6-IN (trigger:
+  performance profile shows scheduler blocking on file I/O).
+- **`prim_file:sendfile/5`, `advise/5`, `allocate/4`, `datasync/1`,
+  `sync/1`, `position/2`, `truncate/1`, `pread/{2,3}`, `pwrite/{2,3}`.**
+  Niche operations not on any current boot or acceptance path. Register on
+  demand when a real consumer surfaces.
+- **`prim_file:write_file_info/{2,3}`.** Write stat metadata (mtime, mode,
+  etc.). Not on any current boot path; deferred until a consumer surfaces.
 
 ## Dependencies
 
@@ -166,4 +237,8 @@ The reply-encoding (atom() error name) lives in `erly_file::PosixError`'s
 - The eventual `file_server_2` host-loop shape (driver-supplied waiting via
   `NodeSubstrate`) vs DREAM's K1 trap/resume convention -- confirm the seam
   matches the async-BIF trap model when async file I/O is eventually wired
-  (deferred above).
+  (deferred to Chain A above).
+- The `dispatch_file_bif` intercept lives in `dreamvm-interp`; if the
+  `file:*` BIF surface grows substantially it may warrant moving to a
+  separate intercept module. Currently co-located with the other module
+  intercepts (`code`, `init`, `erl_prim_loader`) -- no reason to split yet.
