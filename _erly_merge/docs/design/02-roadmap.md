@@ -157,10 +157,9 @@ it.
 
 ### Future foundation work
 
-Foundation-tier work deliberately out of scope for the current
-buildout but anticipated as next-wave work. Each entry is listed
-with its trigger; the scope doc (where one exists) carries the
-design contract.
+Foundation-tier work deferred-with-trigger: each entry is bounded
+engineering with a stated forcing function. The scope doc (where one
+exists) carries the design contract.
 
 - **The analysis substrate** (`docs/design/04-analysis-substrate.md`).
   The reusable, generic type-analysis machinery erly hosts, in
