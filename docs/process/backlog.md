@@ -73,18 +73,19 @@ sweep itself revealed (vs items already on the audit list).
 
 ## Substrate
 
-- **Wakeup-on-message-arrival into a Runnable process appears
-  lost.** Three boot-driver tests `#[ignore]`'d
-  (`daemon_start_flag_*`, `telemetry_handler_fires_*`,
-  `phase5_application_ensure_all_started_phoenix`). Process sits at
-  `status=Runnable, mbox=1 msg={Ref,ok}` but the run queue is empty.
-  Likely introduced by the signal-queue rework (commits `15cea61`
-  HashSet→BTreeSet, `21b0352` Down-through-queue, `f64f378` priority
-  queue) or the `Signal::UnlinkAck` wiring (`5107b6a`,
-  `f6466db` -- see `process(unlink)` + `process(flags)` commits).
-  Investigation: grep `enqueue\|wake\|set_runnable\|Mailbox::push`
-  across sched + process crates; trace a single `gen:do_call`
-  end-to-end. **Highest-leverage cheap chunk.**
+- ~~**Wakeup-on-message-arrival into a Runnable process appears
+  lost.**~~ CLOSED in `980f2e7`. Root cause: four producer sites
+  (`drain_signals` Signal::Unlink ack, `bif_link`, `bif_unlink`,
+  `bif_monitor_2_inner`) flipped a parked receiver Waiting -> Runnable
+  without enqueueing it; the per-slot wake drain skipped the
+  pre-flipped status. Fix: producers leave status Waiting and push the
+  receiver onto a wakeup vec; drain flips + enqueues atomically.
+
+- **`inet_db:start_link/0` undef** (NEW, surfaced by the wakeup fix).
+  Two boot tests get past the wakeup wedge and now fail starting
+  `inet_db` from the kernel-app supervisor. The module's BEAM should
+  load via prim_load, but `start_link/0` reports undef -- check
+  on_load hook, code-server registration, exports-table parsing.
 
 - **Per-VM isolation Phase 1.5 -- five more globals.** Phase 1
   migrated `persistent_term::STORE` and threaded `Arc<SchedulerInfo>`.

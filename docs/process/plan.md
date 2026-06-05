@@ -52,13 +52,14 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**In flight:** nothing. A massive parallel-subagent v0.6 sweep landed
-this session: ~75 commits across nearly every v0.6-IN cluster (see
-*Last completed* for the rollup + git log for the full set).
+**In flight:** nothing.
 
-**Immediately next:** a triage pass on the two regressions surfaced
-by the post-sweep preflight (see *Known landmines* below). Both are
-real bugs introduced by the sweep, not pre-existing. After triage,
+**Immediately next:** `inet_db:start_link/0` undef gap exposed by the
+just-landed wakeup-loss fix (`980f2e7`). Two boot tests
+(`phase5_application_ensure_all_started_phoenix`,
+`daemon_start_flag_boots_acceptance_app_and_exits_cleanly`) now reach
+the kernel-app supervisor and fail trying to start `inet_db`; the
+module loads but `inet_db:start_link/0` reports undef. After triage,
 pick the next high-leverage chunk from `backlog.md`.
 
 ## Up next
@@ -76,7 +77,21 @@ pick the next high-leverage chunk from `backlog.md`.
 
 ## Last completed
 
-**v0.6 sweep -- ~75 commits across nearly every v0.6-IN cluster
+**Wakeup loss on signal delivery to parked process (`980f2e7`).**
+Four producer sites (`drain_signals` Signal::Unlink ack, `bif_link`,
+`bif_unlink`, `bif_monitor_2_inner`) were flipping a parked receiver
+Waiting -> Runnable without enqueueing it. The per-slot wake drain
+then skipped (its gate is `== Waiting`), leaving the process Runnable
+but unscheduled. Fix: the producers now keep status Waiting and push
+the receiver onto a wakeup vec; the drain reads `Waiting`, flips, and
+`pool.wake`s atomically. Three previously `#[ignore]`'d tests:
+`telemetry_handler_fires_via_native_dispatch` un-ignored (passes);
+`phase5_application_ensure_all_started_phoenix` +
+`daemon_start_flag_boots_acceptance_app_and_exits_cleanly` get past
+the wedge but surface a separate `inet_db:start_link/0` undef gap
+(now their `#[ignore]` reason). Preflight green (64.1s).
+
+Pre-this: **v0.6 sweep -- ~75 commits across nearly every v0.6-IN cluster
 (massive parallel-subagent session).** OTP 29.0.1 toolchain bump
 (mise + 75 fixture regens + 15 oracle TOML provenance bumps +
 `pg:demonitor/2` always-ok); ~80 new `erlang:`+`os:`+`erts_internal:`+
@@ -151,22 +166,20 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
 
 ### Active regressions from the v0.6 sweep
 
-- **Signal-queue wakeup on message arrival into a Runnable process
-  appears lost.** Surfaces in `daemon_start_flag_boots_acceptance_app_
-  and_exits_cleanly` + `telemetry_handler_fires_via_native_dispatch` +
-  `phase5_application_ensure_all_started_phoenix` -- all
-  `#[ignore]`'d with explanatory messages. Boot driver process
-  sits at `status=Runnable, mbox=1 msg={Ref,ok}` but the run queue
-  is empty so the scheduler reports `run queue drained while boot
-  driver still alive`. Reproducer: any flow that does
-  `gen_server:call` from a process that subsequently sits in
-  `receive` -- the reply arrives but the receiver never wakes. Likely
-  introduced by the signal-queue agent's HashSet->BTreeSet +
-  Down-through-queue + priority-queue commits (`15cea61`, `21b0352`,
-  `f64f378`) or by the `process_flag` agent's `Signal::UnlinkAck`
-  wiring. Investigation should grep `enqueue\|wake\|set_runnable\|
-  Mailbox::push` against the sched + process crates and trace a
-  single `gen:do_call` end-to-end.
+- ~~**Signal-queue wakeup on message arrival into a Runnable process
+  appears lost.**~~ FIXED in `980f2e7`. Root cause was producer sites
+  flipping status without enqueueing; the per-slot drain then skipped
+  on the pre-flipped status. Four sites converted to push-and-let-
+  drain-flip pattern.
+
+- **`inet_db:start_link/0` undef** (NEW, surfaced by the wakeup fix
+  in `980f2e7`). Two boot tests now reach the kernel-app supervisor
+  and fail starting `inet_db`. Likely the module's `start_link/0`
+  export isn't recognised (the BEAM file loads but the function
+  resolves to undef). Could be on_load gap, autoload race, or a code-
+  server lookup miss. Surfaces in
+  `phase5_application_ensure_all_started_phoenix` and
+  `daemon_start_flag_boots_acceptance_app_and_exits_cleanly`.
 
 - **Multiple cross-agent design dust-ups during the sweep.** Three
   pieces of in-flight refactor (SortedMap+HamtMap, persistent_term
