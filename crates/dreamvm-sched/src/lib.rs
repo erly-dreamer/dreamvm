@@ -3022,6 +3022,23 @@ impl Scheduler {
                     if node_termination.is_none() && self.park_until_next_timer() {
                         continue;
                     }
+                    // Port/socket idle-poll gap fix: even with no pending timer,
+                    // alive waiting processes may unblock on async I/O that has
+                    // not yet arrived in the channel. If the pool still has tasks
+                    // (processes exist but none are runnable) and no node
+                    // termination has been decided, sleep briefly so tokio can
+                    // deliver pending I/O, then loop to drain the channel.
+                    //
+                    // OTP: the scheduler blocks in `erts_sys_schedule` until
+                    // either a timer fires or a pollset event wakes it. DREAM's
+                    // single-thread equivalent polls every 1 ms when alive tasks
+                    // remain. The 1 ms cap keeps latency acceptable; the pool-
+                    // empty check ensures we exit cleanly once all processes have
+                    // actually exited.
+                    if node_termination.is_none() && !self.pool.is_empty() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
                     return match node_termination {
                         Some(reason) => RunResult::NodeTerminated(reason),
                         None => RunResult::Drained,
@@ -3084,6 +3101,13 @@ impl Scheduler {
                     // the nearest deadline and loop -- the next `run_one` expires
                     // it and wakes the parked process (A4).
                     if node_termination.is_none() && self.park_until_next_timer() {
+                        continue;
+                    }
+                    // Port/socket idle-poll gap fix: if alive tasks remain but
+                    // no timer is pending, sleep briefly to allow async I/O to
+                    // arrive (matching the same fix in `run()`).
+                    if node_termination.is_none() && !self.pool.is_empty() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                         continue;
                     }
                     // Node went down: surface it as an exit-class exception

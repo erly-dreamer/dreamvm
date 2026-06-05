@@ -2913,6 +2913,52 @@ pub(crate) fn is_builtin_by_idx(
 }
 
 // ---------------------------------------------------------------------------
+// Timer ref normalization (cross-node cancel fix)
+// ---------------------------------------------------------------------------
+
+/// Normalize a timer ref for local wheel lookup.
+///
+/// Timer refs are minted with the `nonode@nohost` boot sentinel as their
+/// node atom. When the ref is sent over the distribution wire,
+/// `local_identity::resolve` rewrites `nonode@nohost` to the live node
+/// name before encoding. If the ref is then received back (e.g. from a
+/// remote process that bounced it), the ref now carries the live node
+/// name instead of the sentinel. The timer wheel stores the original
+/// sentinel form, so a direct lookup would miss.
+///
+/// Fix: if the ref's node matches the local node name, re-mint the ref
+/// with `nonode@nohost` for the lookup. Refs with any other node name are
+/// foreign timers (started on another node) and cannot be found locally --
+/// return `None` immediately.
+///
+/// OTP: `erl_hl_timer.c` `setup_bif_timer` always uses `erts_this_node`
+/// at mint time; `access_sched_local_btm` checks `tmr->btm.pid.node ==
+/// erts_this_node` before accepting the cancel. DREAM matches this
+/// semantics: sentinel pids/refs == local node.
+fn normalize_timer_ref_for_lookup(
+    r: &erly_symbols::Ref,
+    table: &ProcessTable,
+) -> Option<erly_symbols::Ref> {
+    const SENTINEL: &str = "nonode@nohost";
+    let node_str = r.node().as_str();
+    if node_str == SENTINEL {
+        // Already in sentinel form -- use as-is.
+        return Some(r.clone());
+    }
+    if node_str == table.local_node().as_str() {
+        // Live-node form: re-mint with sentinel for lookup.
+        let sentinel: erly_symbols::Atom =
+            SENTINEL.parse().expect("static sentinel is a valid atom");
+        // `ErlRef::new` only errors on invalid id-word count; `r.ids()` is
+        // valid by the ref's own invariant, so this cannot fail.
+        erly_symbols::Ref::new(sentinel, 0, r.ids()).ok()
+    } else {
+        // Foreign node: not a local timer.
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // erlang:cancel_timer/2
 // ---------------------------------------------------------------------------
 
@@ -3057,7 +3103,8 @@ fn bif_cancel_timer(
     };
     let o = parse_timer_info_opts(&opts)?;
     let now = dreamvm_timer::now_ms();
-    let remaining = table.timers_mut().cancel(&r.inner().clone(), now);
+    let lookup_ref = normalize_timer_ref_for_lookup(r.inner(), table);
+    let remaining = lookup_ref.and_then(|lr| table.timers_mut().cancel(&lr, now));
     Ok(timer_access_result(
         caller,
         &timer_ref,
@@ -3088,7 +3135,8 @@ fn bif_cancel_timer_1(
         return Err(Exception::badarg_no_interner());
     };
     let now = dreamvm_timer::now_ms();
-    let remaining = table.timers_mut().cancel(&r.inner().clone(), now);
+    let lookup_ref = normalize_timer_ref_for_lookup(r.inner(), table);
+    let remaining = lookup_ref.and_then(|lr| table.timers_mut().cancel(&lr, now));
     Ok(timer_remaining_term(remaining))
 }
 
@@ -3114,7 +3162,8 @@ fn bif_read_timer(
     };
     let o = parse_timer_info_opts(&opts)?;
     let now = dreamvm_timer::now_ms();
-    let remaining = table.timers_mut().read(&r.inner().clone(), now);
+    let lookup_ref = normalize_timer_ref_for_lookup(r.inner(), table);
+    let remaining = lookup_ref.and_then(|lr| table.timers_mut().read(&lr, now));
     Ok(timer_access_result(
         caller,
         &timer_ref,
@@ -3145,7 +3194,8 @@ fn bif_read_timer_1(
         return Err(Exception::badarg_no_interner());
     };
     let now = dreamvm_timer::now_ms();
-    let remaining = table.timers_mut().read(&r.inner().clone(), now);
+    let lookup_ref = normalize_timer_ref_for_lookup(r.inner(), table);
+    let remaining = lookup_ref.and_then(|lr| table.timers_mut().read(&lr, now));
     Ok(timer_remaining_term(remaining))
 }
 
