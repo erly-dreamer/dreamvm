@@ -52,34 +52,50 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**In flight:** nothing.
+**In flight:** 3 sonnet sub-agents working in parallel worktrees on
+`#43 trace flags PCB fast-path`, `#56 stale BIF docstrings audit`, and
+the remaining inet items (`prim_inet:open`, mTLS server, etc.).
 
-**Immediately next:** pick the next high-leverage chunk from
-`backlog.md`. Recent rollup: the wakeup-loss + bif3 + mc_iterator
-chain closed three previously-`#[ignore]`'d boot tests
-(`telemetry_handler_fire`, `phase5_phoenix_boot`,
-`daemon_start_flag`). Phoenix LiveView + Phoenix PubSub now boot
-through the full kernel/sasl/dream_acceptance chain.
+**Immediately next:** after this fan-out completes, the biggest
+remaining chunks are `#36` (real OTP `application_controller` boot
+gen_server) and `#39` (per-VM isolation Phase 1.5 -- five remaining
+globals). `#47` (-shutdown_time enforcement) is blocked on `#36`.
 
 ## Up next
 
-1. **Run-loop regression triage** (both items in *Known landmines*).
-   The boot-driver wedge in particular blocks every full-OTP-boot
-   acceptance test; the daemon hangs because a runnable process is
-   not in the run queue. Likely root cause: the signal-queue rework
-   (`a28f913195...` worktree -> commits `15cea61` HashSet->BTreeSet,
-   `21b0352` Down-through-queue, `f64f378` priority queue) lost a
-   wakeup path on message arrival into a Runnable process.
-2. **Fresh-eyes review on the v0.6 sweep.** The session landed many
+1. **`#36` Real OTP `application_controller`.** Chain A keystone.
+   Fixture infra landed; gen_server boot wiring is the remainder.
+   Unblocks `#47` and removes the placeholder PID intercept.
+2. **`#39` Per-VM isolation Phase 1.5.** Five remaining globals
+   (`lifecycle::STORE`, `IS_ALIVE_OVERRIDE`, `LIVE_NODE_ATOM`,
+   `trace::TRACE_REGISTRY`, `socket_delivery::REGISTRY`). Cross-VM
+   contamination today on any two-VM test.
+3. **Fresh-eyes review on the v0.6 sweep.** The session landed many
    patches with limited cross-validation; a review pass on the
    sched / signal / trace surfaces is overdue.
 
 ## Last completed
 
-**Phoenix-boot unblock chain (~10 commits this session).** A chained
-set of substrate fixes that took Phoenix LiveView + PubSub from
-"three `#[ignore]`'d wedges" to "boots through dream_acceptance and
-serves requests on HTTP/HTTPS":
+**Parallel-agent fan-out closing 13 backlog items in one session.**
+3 sonnet agents in worktrees + main-driven debug closed: `#40 as_map
+Cow`, `#41 HamtMap hysteresis` (declined per OTP), `#42 cargo xtask
+check-bif-duplicates`, `#45 zlib differential oracle`, `#49 closure-
+spawn unlink_ack` (root cause: run_fixture didn't drive
+receive-after timers), `#50 erlang:apply/2 spawn entry` (declined --
+closure decomposition IS the design), `#51 logger_formatter cascade`
++ `#52 io_lib:scan_format` + `#53 fun_info_1 badarg` (root cause:
+opcode 186 `is_any_native_record` lowering gap + missing
+`FunClosure::new_uniq` MD5 field), `#54 defensive wedge sentinel`,
+`#55 drain semantics unification` (caught a real latent bug: dist
+events targeting `Waiting` processes were silently dropped), `#57
+autoload trace in cargo test`, plus inet improvements
+(`getservbyname(3)` via `/etc/services`, dead-owner socket-delivery
+drop). All preflight-green.
+
+Pre-this: **Phoenix-boot unblock chain (~10 commits the prior
+session).** A chained set of substrate fixes that took Phoenix
+LiveView + PubSub from "three `#[ignore]`'d wedges" to "boots
+through dream_acceptance and serves requests on HTTP/HTTPS":
 
 1. **`980f2e7`** -- signal-queue wakeup-loss fix. Four producer sites
    (`drain_signals` Signal::Unlink ack, `bif_link`, `bif_unlink`,
