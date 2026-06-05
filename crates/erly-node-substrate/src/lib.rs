@@ -29,6 +29,7 @@
 #![warn(missing_docs)]
 
 mod event;
+mod events;
 mod options;
 mod spawn;
 mod substrate;
@@ -36,6 +37,7 @@ mod system;
 mod value_types;
 
 pub use event::SubstrateEvent;
+pub use events::{NodeDownCause, PeerDirection, node_down_reason_term};
 pub use options::SpawnOptions;
 pub use spawn::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
 pub use substrate::NodeSubstrate;

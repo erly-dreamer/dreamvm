@@ -1,81 +1,11 @@
-use std::sync::Arc;
-
-use erly_etf::Term;
-use erly_symbols::{Atom, NodeName, Pid};
+use erly_symbols::{NodeName, Pid};
 
 use crate::global::GlobalPhase;
 use crate::global::GlobalPhaseKind;
 use crate::spawn::SpawnRequest;
 use crate::system::SystemMessageKind;
 
-/// Direction of a dist connection.
-pub enum PeerDirection {
-    /// Peer dialled us.
-    Inbound,
-    /// We dialled the peer.
-    Outbound,
-}
-
-/// Why a peer node disconnected.
-///
-/// Consumer-facing node-level disconnect reason. Byte-identical sibling lives
-/// in `erly_node_tokio`; if you change one, change the other.
-///
-/// Distinct from `erly_erldist::NodeDownReason` (the wire-level enum whose
-/// variant names mirror OTP's `nodedown_reason` atom vocabulary). The wire
-/// type maps onto this type at the node boundary via `From`.
-#[derive(Debug, Clone)]
-pub enum NodeDownCause {
-    /// Clean TCP close.
-    Closed,
-    /// Peer stopped responding to ticks.
-    PeerNotResponding,
-    /// Tick timeout expired.
-    TickTimeout,
-    /// I/O or protocol error. The typed source is preserved so callers can
-    /// downcast via [`std::error::Error::source`] rather than reading a
-    /// stringified summary. `Arc` is used for `Clone` compatibility.
-    Error(Arc<dyn std::error::Error + Send + Sync + 'static>),
-}
-
-impl From<erly_erldist::NodeDownReason> for NodeDownCause {
-    /// Map the wire-level (`erly-erldist`) disconnect reason onto the
-    /// consumer-facing event reason, preserving OTP's `nodedown_reason`
-    /// fidelity (ADR 0026) at the `erly-node-blocking` boundary rather than
-    /// coarsening every disconnect to `Closed`.
-    fn from(reason: erly_erldist::NodeDownReason) -> Self {
-        use erly_erldist::NodeDownReason as Wire;
-        match reason {
-            Wire::ConnectionClosed => NodeDownCause::Closed,
-            Wire::NetTickTimeout => NodeDownCause::TickTimeout,
-            // The typed transport error rides on the variant payload; thread
-            // it through directly rather than fabricating a stub.
-            Wire::SendNetTickFailed { source } => NodeDownCause::Error(source),
-        }
-    }
-}
-
-/// Lower a typed [`NodeDownCause`] to its OTP `nodedown_reason` atom term.
-///
-/// The mapping mirrors OTP's `net_kernel:nodedown_reason/0`:
-/// - [`NodeDownCause::Closed`] -> `connection_closed`
-/// - [`NodeDownCause::TickTimeout`] / [`NodeDownCause::PeerNotResponding`]
-///   -> `net_tick_timeout`
-/// - [`NodeDownCause::Error`] -> `send_net_tick_failed`
-///
-/// Host crates that re-surface a [`NodeDownCause`] inside a
-/// [`SubstrateEvent::NodeDown`](erly_node_substrate::SubstrateEvent::NodeDown)
-/// (whose `reason` field is a `Term`) call this to produce the canonical OTP
-/// atom. The function is the single canonical home for the lowering -- prior
-/// to consolidation, every host crate had its own copy.
-pub fn node_down_reason_term(reason: &NodeDownCause) -> Term {
-    let name = match reason {
-        NodeDownCause::Closed => "connection_closed",
-        NodeDownCause::TickTimeout | NodeDownCause::PeerNotResponding => "net_tick_timeout",
-        NodeDownCause::Error(_) => "send_net_tick_failed",
-    };
-    Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static nodedown_reason atom"))
-}
+pub use erly_node_substrate::{NodeDownCause, PeerDirection, node_down_reason_term};
 
 /// Which consumer-supplied handler callback panicked.
 pub enum HandlerKind {
@@ -223,30 +153,4 @@ pub enum NodeEvent {
         /// `tuple[3]` at `dist.c:2878`).
         to: Pid,
     },
-}
-
-#[cfg(test)]
-mod node_down_reason_tests {
-    use super::NodeDownCause;
-
-    #[test]
-    fn maps_wire_reason_faithfully() {
-        use erly_erldist::NodeDownReason as Wire;
-        assert!(matches!(
-            NodeDownCause::from(Wire::ConnectionClosed),
-            NodeDownCause::Closed
-        ));
-        assert!(matches!(
-            NodeDownCause::from(Wire::NetTickTimeout),
-            NodeDownCause::TickTimeout
-        ));
-        // SendNetTickFailed threads the typed source through; verify that the
-        // variant maps to NodeDownCause::Error and the source string is preserved.
-        let r = NodeDownCause::from(Wire::send_net_tick_failed_for_test("tick write failure"));
-        if let NodeDownCause::Error(arc) = r {
-            assert_eq!(arc.to_string(), "tick write failure");
-        } else {
-            panic!("expected NodeDownCause::Error for SendNetTickFailed");
-        }
-    }
 }
