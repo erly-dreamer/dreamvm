@@ -147,15 +147,11 @@ mod tests {
     use erly_etf::Term;
     use erly_symbols::Atom;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn unexpected_reply_displays_call_name() {
         let err = CprofTokioClientError::UnexpectedReply {
             call: "cprof:start/0",
-            term: Box::new(Term::Atom(known_atom("nope"))),
+            term: Box::new(Term::Atom(Atom::known("nope"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("cprof:start/0"), "{msg}");

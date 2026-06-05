@@ -123,15 +123,11 @@ impl From<SpawnNotNegotiated> for MsaccClientError {
 mod tests {
     use super::*;
 
-    fn known_atom(s: &str) -> erly_symbols::Atom {
-        erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn unexpected_reply_displays_call_name() {
         let err = MsaccClientError::UnexpectedReply {
             call: "msacc:available",
-            term: Box::new(Term::Atom(known_atom("nope"))),
+            term: Box::new(Term::Atom(erly_symbols::Atom::known("nope"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("msacc:available"), "{msg}");

@@ -164,10 +164,6 @@ mod tests {
     use erly_rpc_tokio::ClosedReason;
     use erly_symbols::Atom;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn unexpected_reply_displays_context() {
         let err = CoverTokioClientError::UnexpectedReply {
@@ -208,7 +204,7 @@ mod tests {
     #[test]
     fn not_covered_displays_module() {
         let err = CoverTokioClientError::NotCovered {
-            module: known_atom("my_mod"),
+            module: Atom::known("my_mod"),
         };
         assert!(err.to_string().contains("my_mod"));
     }

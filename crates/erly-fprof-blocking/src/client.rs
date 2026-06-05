@@ -514,12 +514,8 @@ mod tests {
 
     use super::*;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     fn test_pid() -> Pid {
-        Pid::new(known_atom("testnode@localhost"), 42, 0, 1)
+        Pid::new(Atom::known("testnode@localhost"), 42, 0, 1)
     }
 
     /// `{'EXIT', Pid, noproc}` -- the plain return value from
@@ -530,9 +526,9 @@ mod tests {
     fn exit_tuple_surfaces_as_server_down_not_unexpected_reply() {
         let pid = test_pid();
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("EXIT")),
+            Term::Atom(Atom::known("EXIT")),
             Term::Pid(pid.clone()),
-            Term::Atom(known_atom("noproc")),
+            Term::Atom(Atom::known("noproc")),
         ]);
         let err =
             expect_ok(reply, "fprof:trace/1 start").expect_err("expected Err from EXIT tuple");
@@ -557,9 +553,9 @@ mod tests {
     fn exit_tuple_killed_surfaces_as_server_down() {
         let pid = test_pid();
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("EXIT")),
+            Term::Atom(Atom::known("EXIT")),
             Term::Pid(pid.clone()),
-            Term::Atom(known_atom("killed")),
+            Term::Atom(Atom::known("killed")),
         ]);
         let err =
             expect_ok(reply, "fprof:profile/1").expect_err("expected Err from EXIT killed tuple");
@@ -572,7 +568,7 @@ mod tests {
     /// `ok` atom still succeeds.
     #[test]
     fn ok_atom_succeeds() {
-        let reply = Term::Atom(known_atom("ok"));
+        let reply = Term::Atom(Atom::known("ok"));
         assert!(expect_ok(reply, "fprof:trace/1 stop").is_ok());
     }
 
@@ -580,8 +576,8 @@ mod tests {
     #[test]
     fn error_tuple_surfaces_as_operation_failed() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("error")),
-            Term::Atom(known_atom("already_tracing")),
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("already_tracing")),
         ]);
         let err =
             expect_ok(reply, "fprof:trace/1 start").expect_err("expected Err from error tuple");

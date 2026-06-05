@@ -86,15 +86,11 @@ mod tests {
     use super::*;
     use erly_symbols::Atom;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn unexpected_reply_displays_call_name() {
         let err = PgError::UnexpectedReply {
             call: "pg:which_groups",
-            term: Box::new(Term::Atom(known_atom("badrpc"))),
+            term: Box::new(Term::Atom(Atom::known("badrpc"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("pg:which_groups"), "{msg}");
@@ -113,7 +109,7 @@ mod tests {
 
     #[test]
     fn describe_term_atom() {
-        let t = Term::Atom(known_atom("hello"));
+        let t = Term::Atom(Atom::known("hello"));
         assert_eq!(describe_term(&t), TermDescription::Atom("hello".to_owned()));
     }
 
@@ -154,7 +150,7 @@ mod tests {
 
     #[test]
     fn describe_term_pid() {
-        let node = known_atom("nonode@nohost");
+        let node = Atom::known("nonode@nohost");
         use erly_symbols::Pid;
         let t = Term::Pid(Pid::new(node, 0, 0, 1));
         assert_eq!(describe_term(&t), TermDescription::Pid);

@@ -171,10 +171,6 @@ mod tests {
     use super::*;
     use erly_symbols::Atom;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     // ---------------------------------------------------------------------------
     // check_not_enabled_or_unexpected unit tests
     // ---------------------------------------------------------------------------
@@ -182,8 +178,8 @@ mod tests {
     #[test]
     fn check_surfaces_not_enabled() {
         let term = Term::Tuple(vec![
-            Term::Atom(known_atom("error")),
-            Term::Atom(known_atom("not_enabled")),
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("not_enabled")),
         ]);
         let err = check_not_enabled_or_unexpected(&term, "instrument:allocations").unwrap_err();
         assert!(
@@ -199,7 +195,7 @@ mod tests {
 
     #[test]
     fn check_bare_atom_is_unexpected() {
-        let term = Term::Atom(known_atom("yolo"));
+        let term = Term::Atom(Atom::known("yolo"));
         let err = check_not_enabled_or_unexpected(&term, "instrument:allocations").unwrap_err();
         assert!(
             matches!(
@@ -216,8 +212,8 @@ mod tests {
     #[test]
     fn check_unexpected_error_reason() {
         let term = Term::Tuple(vec![
-            Term::Atom(known_atom("error")),
-            Term::Atom(known_atom("badarg")),
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("badarg")),
         ]);
         let err = check_not_enabled_or_unexpected(&term, "instrument:allocations").unwrap_err();
         assert!(
@@ -235,8 +231,8 @@ mod tests {
     #[test]
     fn check_unknown_tag_is_unexpected() {
         let term = Term::Tuple(vec![
-            Term::Atom(known_atom("wat")),
-            Term::Atom(known_atom("something")),
+            Term::Atom(Atom::known("wat")),
+            Term::Atom(Atom::known("something")),
         ]);
         let err = check_not_enabled_or_unexpected(&term, "instrument:allocations").unwrap_err();
         assert!(matches!(err, InstrumentClientError::UnexpectedReply { .. }));
@@ -244,8 +240,8 @@ mod tests {
 
     #[test]
     fn check_ok_tag_passes() {
-        let inner = Term::Atom(known_atom("payload"));
-        let term = Term::Tuple(vec![Term::Atom(known_atom("ok")), inner]);
+        let inner = Term::Atom(Atom::known("payload"));
+        let term = Term::Tuple(vec![Term::Atom(Atom::known("ok")), inner]);
         check_not_enabled_or_unexpected(&term, "instrument:allocations").unwrap();
     }
 }

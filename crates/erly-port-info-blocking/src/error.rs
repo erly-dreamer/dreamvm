@@ -123,12 +123,8 @@ mod tests {
     use super::*;
     use erly_symbols::Atom;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     fn make_port() -> Port {
-        Port::new(known_atom("nonode@nohost"), 1, 1)
+        Port::new(Atom::known("nonode@nohost"), 1, 1)
     }
 
     #[test]

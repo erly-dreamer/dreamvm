@@ -99,15 +99,11 @@ mod tests {
     use super::*;
     use erly_symbols::Atom;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn unexpected_reply_displays_call_name() {
         let err = AppRuntimeError::UnexpectedReply {
             call: "application:which_applications",
-            term: Box::new(Term::Atom(known_atom("nope"))),
+            term: Box::new(Term::Atom(Atom::known("nope"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("application:which_applications"), "{msg}");
@@ -174,7 +170,7 @@ mod tests {
     fn app_runtime_error_clone_and_eq() {
         let a = AppRuntimeError::UnexpectedReply {
             call: "application:which_applications",
-            term: Box::new(Term::Atom(known_atom("nope"))),
+            term: Box::new(Term::Atom(Atom::known("nope"))),
         };
         let b = a.clone();
         assert_eq!(a, b);

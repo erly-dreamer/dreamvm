@@ -227,15 +227,11 @@ mod tests {
     use erly_rpc_tokio::ClosedReason;
     use erly_symbols::Atom;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn unexpected_reply_displays_context() {
         let err = AnchorTokioClientError::UnexpectedReply {
             context: "erly_companion:ping_anchor",
-            term: erly_etf::describe_term(&Term::Atom(known_atom("nope"))),
+            term: erly_etf::describe_term(&Term::Atom(Atom::known("nope"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("erly_companion:ping_anchor"), "{msg}");
@@ -245,7 +241,7 @@ mod tests {
     fn badrpc_displays_call_and_reason() {
         let err = AnchorTokioClientError::BadRpc {
             call: "erly_companion:install_anchor",
-            reason: Box::new(Term::Atom(known_atom("undef"))),
+            reason: Box::new(Term::Atom(Atom::known("undef"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("erly_companion:install_anchor"), "{msg}");

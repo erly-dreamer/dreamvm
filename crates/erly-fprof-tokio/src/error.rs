@@ -160,15 +160,11 @@ mod tests {
     use erly_otp_harness::mock_async::MockAsyncError;
     use erly_rpc_tokio::ClosedReason;
 
-    fn known_atom(s: &str) -> erly_symbols::Atom {
-        erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn bad_rpc_displays_call_name_and_badrpc() {
         let err = FprofTokioClientError::BadRpc {
             call: "fprof:trace/1 start",
-            reason: Box::new(Term::Atom(known_atom("nodedown"))),
+            reason: Box::new(Term::Atom(erly_symbols::Atom::known("nodedown"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("fprof:trace/1 start"), "{msg}");
@@ -179,7 +175,7 @@ mod tests {
     fn unexpected_reply_displays_call_name() {
         let err = FprofTokioClientError::UnexpectedReply {
             call: "fprof:trace/1",
-            term: Box::new(Term::Atom(known_atom("nope"))),
+            term: Box::new(Term::Atom(erly_symbols::Atom::known("nope"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("fprof:trace/1"), "{msg}");
@@ -189,7 +185,7 @@ mod tests {
     fn operation_failed_displays_call_and_reason() {
         let err = FprofTokioClientError::OperationFailed {
             call: "fprof:trace/1 start",
-            reason: Box::new(Term::Atom(known_atom("already_tracing"))),
+            reason: Box::new(Term::Atom(erly_symbols::Atom::known("already_tracing"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("fprof:trace/1 start"), "{msg}");

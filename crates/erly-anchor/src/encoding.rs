@@ -182,13 +182,9 @@ fn charlist(s: &str) -> Term {
 mod tests {
     use super::*;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn encode_uncover_module() {
-        let action = CleanupAction::UncoverModule(known_atom("my_module"));
+        let action = CleanupAction::UncoverModule(Atom::known("my_module"));
         let term = encode_action(action);
         match term {
             Term::Tuple(elems) if elems.len() == 2 => {
@@ -208,7 +204,7 @@ mod tests {
 
     #[test]
     fn encode_unregister_name() {
-        let action = CleanupAction::UnregisterName(known_atom("my_server"));
+        let action = CleanupAction::UnregisterName(Atom::known("my_server"));
         let term = encode_action(action);
         match term {
             Term::Tuple(elems) if elems.len() == 2 => {
@@ -221,7 +217,7 @@ mod tests {
 
     #[test]
     fn encode_delete_ets_table() {
-        let action = CleanupAction::DeleteEtsTable(known_atom("my_table"));
+        let action = CleanupAction::DeleteEtsTable(Atom::known("my_table"));
         let term = encode_action(action);
         match term {
             Term::Tuple(elems) if elems.len() == 2 => {
@@ -235,8 +231,8 @@ mod tests {
     #[test]
     fn encode_apply() {
         let action = CleanupAction::Apply {
-            module: known_atom("mymod"),
-            function: known_atom("myfun"),
+            module: Atom::known("mymod"),
+            function: Atom::known("myfun"),
             args: vec![Term::SmallInteger(42)],
         };
         let term = encode_action(action);

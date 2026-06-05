@@ -583,29 +583,25 @@ mod tests {
     use crate::types::CoverPath;
     use erly_etf::Term;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn coverage_support_true() {
-        let reply = Term::Atom(known_atom("true"));
+        let reply = Term::Atom(Atom::known("true"));
         assert!(parse_coverage_support(reply).unwrap());
     }
 
     #[test]
     fn coverage_support_false() {
-        let reply = Term::Atom(known_atom("false"));
+        let reply = Term::Atom(Atom::known("false"));
         assert!(!parse_coverage_support(reply).unwrap());
     }
 
     #[test]
     fn coverage_support_undef_means_no_native_coverage() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("badrpc")),
+            Term::Atom(Atom::known("badrpc")),
             Term::Tuple(vec![
-                Term::Atom(known_atom("EXIT")),
-                Term::Tuple(vec![Term::Atom(known_atom("undef")), Term::Nil]),
+                Term::Atom(Atom::known("EXIT")),
+                Term::Tuple(vec![Term::Atom(Atom::known("undef")), Term::Nil]),
             ]),
         ]);
         assert!(!parse_coverage_support(reply).unwrap());
@@ -614,10 +610,10 @@ mod tests {
     #[test]
     fn coverage_support_other_badrpc_is_unexpected() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("badrpc")),
+            Term::Atom(Atom::known("badrpc")),
             Term::Tuple(vec![
-                Term::Atom(known_atom("EXIT")),
-                Term::Atom(known_atom("badarg")),
+                Term::Atom(Atom::known("EXIT")),
+                Term::Atom(Atom::known("badarg")),
             ]),
         ]);
         assert!(matches!(
@@ -628,7 +624,7 @@ mod tests {
 
     #[test]
     fn coverage_support_unexpected() {
-        let reply = Term::Atom(known_atom("maybe"));
+        let reply = Term::Atom(Atom::known("maybe"));
         assert!(matches!(
             parse_coverage_support(reply),
             Err(CoverClientError::UnexpectedReply { .. })
@@ -637,7 +633,7 @@ mod tests {
 
     #[test]
     fn set_coverage_mode_ok() {
-        let reply = Term::Atom(known_atom("function"));
+        let reply = Term::Atom(Atom::known("function"));
         assert!(parse_set_coverage_mode(reply).is_ok());
     }
 
@@ -652,15 +648,15 @@ mod tests {
 
     #[test]
     fn reset_coverage_ok() {
-        let reply = Term::Atom(known_atom("ok"));
+        let reply = Term::Atom(Atom::known("ok"));
         assert!(parse_reset_coverage(reply).is_ok());
     }
 
     #[test]
     fn reset_coverage_error() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("error")),
-            Term::Atom(known_atom("not_supported")),
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("not_supported")),
         ]);
         assert!(matches!(
             parse_reset_coverage(reply),
@@ -674,10 +670,10 @@ mod tests {
         // This is the real shape we see from ClusterCoverSession::survey when
         // a peer module was loaded before set_coverage_mode.
         let exit_badarg = Term::Tuple(vec![
-            Term::Atom(known_atom("EXIT")),
-            Term::Tuple(vec![Term::Atom(known_atom("badarg")), Term::Nil]),
+            Term::Atom(Atom::known("EXIT")),
+            Term::Tuple(vec![Term::Atom(Atom::known("badarg")), Term::Nil]),
         ]);
-        let reply = Term::Tuple(vec![Term::Atom(known_atom("badrpc")), exit_badarg]);
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("badrpc")), exit_badarg]);
         let mut snap = CoverageSnapshot {
             modules: Vec::new(),
             mode: CoverageMode::Function,
@@ -687,7 +683,7 @@ mod tests {
         assert!(matches!(
             parse_get_coverage(
                 CoverageMode::Function,
-                known_atom("mymod"),
+                Atom::known("mymod"),
                 reply,
                 &mut snap
             ),
@@ -699,8 +695,8 @@ mod tests {
     fn get_coverage_badrpc_other_is_unexpected_reply() {
         // {badrpc, nodedown} -- NOT a not-covered signal; should stay UnexpectedReply.
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("badrpc")),
-            Term::Atom(known_atom("nodedown")),
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
         ]);
         let mut snap = CoverageSnapshot {
             modules: Vec::new(),
@@ -711,7 +707,7 @@ mod tests {
         assert!(matches!(
             parse_get_coverage(
                 CoverageMode::Function,
-                known_atom("mymod"),
+                Atom::known("mymod"),
                 reply,
                 &mut snap
             ),
@@ -724,8 +720,8 @@ mod tests {
         // {'EXIT', {badarg, _}} -- module loaded before set_coverage_mode.
         // This shape also appears on direct-call paths (not via rpc:call).
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("EXIT")),
-            Term::Tuple(vec![Term::Atom(known_atom("badarg")), Term::Nil]),
+            Term::Atom(Atom::known("EXIT")),
+            Term::Tuple(vec![Term::Atom(Atom::known("badarg")), Term::Nil]),
         ]);
         let mut snap = CoverageSnapshot {
             modules: Vec::new(),
@@ -736,7 +732,7 @@ mod tests {
         assert!(matches!(
             parse_get_coverage(
                 CoverageMode::Function,
-                known_atom("mymod"),
+                Atom::known("mymod"),
                 reply,
                 &mut snap
             ),
@@ -748,8 +744,8 @@ mod tests {
     fn get_coverage_error_tuple_reply_is_not_covered() {
         // {error, _} -- module not supported / not instrumented.
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("error")),
-            Term::Atom(known_atom("not_supported")),
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("not_supported")),
         ]);
         let mut snap = CoverageSnapshot {
             modules: Vec::new(),
@@ -760,7 +756,7 @@ mod tests {
         assert!(matches!(
             parse_get_coverage(
                 CoverageMode::Function,
-                known_atom("mymod"),
+                Atom::known("mymod"),
                 reply,
                 &mut snap
             ),
@@ -771,8 +767,8 @@ mod tests {
     #[test]
     fn get_coverage_function_mode_bare_list() {
         // OTP returns: [{{my_fun, 0}, true}]   (Function mode = booleans)
-        let key = Term::Tuple(vec![Term::Atom(known_atom("my_fun")), Term::Integer(0)]);
-        let item = Term::Tuple(vec![key, Term::Atom(known_atom("true"))]);
+        let key = Term::Tuple(vec![Term::Atom(Atom::known("my_fun")), Term::Integer(0)]);
+        let item = Term::Tuple(vec![key, Term::Atom(Atom::known("true"))]);
         let list = Term::List {
             elements: vec![item],
             tail: Box::new(Term::Nil),
@@ -783,7 +779,13 @@ mod tests {
             path_used: CoverPath::Native,
             at: std::time::Instant::now(),
         };
-        parse_get_coverage(CoverageMode::Function, known_atom("mymod"), list, &mut snap).unwrap();
+        parse_get_coverage(
+            CoverageMode::Function,
+            Atom::known("mymod"),
+            list,
+            &mut snap,
+        )
+        .unwrap();
         assert_eq!(snap.modules.len(), 1);
         assert_eq!(snap.modules[0].functions.len(), 1);
         let f = &snap.modules[0].functions[0];
@@ -800,7 +802,7 @@ mod tests {
     #[test]
     fn get_coverage_function_counters_mode_bare_list() {
         // OTP returns: [{{my_fun, 0}, 3}]   (FunctionCounters mode = integers)
-        let key = Term::Tuple(vec![Term::Atom(known_atom("my_fun")), Term::Integer(0)]);
+        let key = Term::Tuple(vec![Term::Atom(Atom::known("my_fun")), Term::Integer(0)]);
         let item = Term::Tuple(vec![key, Term::Integer(3)]);
         let list = Term::List {
             elements: vec![item],
@@ -814,7 +816,7 @@ mod tests {
         };
         parse_get_coverage(
             CoverageMode::FunctionCounters,
-            known_atom("mymod"),
+            Atom::known("mymod"),
             list,
             &mut snap,
         )
@@ -829,8 +831,8 @@ mod tests {
     #[test]
     fn get_coverage_line_mode_bare_list() {
         // OTP returns: [{3, true}, {4, false}]   (Line mode = booleans)
-        let item1 = Term::Tuple(vec![Term::Integer(3), Term::Atom(known_atom("true"))]);
-        let item2 = Term::Tuple(vec![Term::Integer(4), Term::Atom(known_atom("false"))]);
+        let item1 = Term::Tuple(vec![Term::Integer(3), Term::Atom(Atom::known("true"))]);
+        let item2 = Term::Tuple(vec![Term::Integer(4), Term::Atom(Atom::known("false"))]);
         let list = Term::List {
             elements: vec![item1, item2],
             tail: Box::new(Term::Nil),
@@ -841,7 +843,7 @@ mod tests {
             path_used: CoverPath::Native,
             at: std::time::Instant::now(),
         };
-        parse_get_coverage(CoverageMode::Line, known_atom("mymod"), list, &mut snap).unwrap();
+        parse_get_coverage(CoverageMode::Line, Atom::known("mymod"), list, &mut snap).unwrap();
         assert_eq!(snap.modules.len(), 1);
         // All lines under a single placeholder function.
         assert_eq!(snap.modules[0].functions.len(), 1);
@@ -855,16 +857,16 @@ mod tests {
 
     #[test]
     fn is_stdlib_module_kernel() {
-        assert!(is_stdlib_module(&known_atom("kernel")));
+        assert!(is_stdlib_module(&Atom::known("kernel")));
     }
 
     #[test]
     fn is_stdlib_module_cover_prefixed() {
-        assert!(is_stdlib_module(&known_atom("cover_server")));
+        assert!(is_stdlib_module(&Atom::known("cover_server")));
     }
 
     #[test]
     fn is_stdlib_module_user_module() {
-        assert!(!is_stdlib_module(&known_atom("my_worker")));
+        assert!(!is_stdlib_module(&Atom::known("my_worker")));
     }
 }

@@ -24,10 +24,6 @@ use erly_eprof_blocking::{EprofClient, EprofClientError, EprofMode, EprofPattern
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use erly_symbols::Atom;
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom fits OTP cap")
-}
-
 fn connect_to_fixture(fixture: &OtpFixture) -> EprofClient {
     fixture
         .connect_live_with_retry(
@@ -96,10 +92,10 @@ fn sample_lifecycle_against_real_otp() {
 
     let mut live = connect_to_fixture(&fixture);
 
-    let app_ctrl = known_atom("application_controller");
+    let app_ctrl = Atom::known("application_controller");
     let result = live.sample(
         &EprofScope::Named(vec![app_ctrl.clone()]),
-        &EprofPattern::mfa(app_ctrl, known_atom("loop"), 1),
+        &EprofPattern::mfa(app_ctrl, Atom::known("loop"), 1),
         Duration::from_millis(100),
     );
     match result {
@@ -143,8 +139,8 @@ fn manual_named_profiling_observes_workload() {
         "eprof_workload never registered -- boot eval did not start the workload loop"
     );
 
-    let app_ctrl = known_atom("application_controller");
-    let pattern = EprofPattern::mfa(app_ctrl.clone(), known_atom("handle_call"), 3);
+    let app_ctrl = Atom::known("application_controller");
+    let pattern = EprofPattern::mfa(app_ctrl.clone(), Atom::known("handle_call"), 3);
 
     live.start().expect("eprof:start/0");
     live.log().expect("eprof:log/1");
@@ -201,8 +197,8 @@ fn analyze_procs_yields_procs_mode_and_non_empty_processes() {
         "eprof_workload never registered -- boot eval did not start the workload loop"
     );
 
-    let app_ctrl = known_atom("application_controller");
-    let pattern = EprofPattern::mfa(app_ctrl.clone(), known_atom("handle_call"), 3);
+    let app_ctrl = Atom::known("application_controller");
+    let pattern = EprofPattern::mfa(app_ctrl.clone(), Atom::known("handle_call"), 3);
 
     live.start().expect("eprof:start/0");
     live.log().expect("eprof:log/1");
@@ -261,7 +257,7 @@ fn named_scope_profiles_code_server() {
 
     let mut live = connect_to_fixture(&fixture);
 
-    let code_server = known_atom("code_server");
+    let code_server = Atom::known("code_server");
     let result = live.sample(
         &EprofScope::Named(vec![code_server.clone()]),
         &EprofPattern::module(code_server),

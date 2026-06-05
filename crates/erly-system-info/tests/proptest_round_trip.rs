@@ -32,10 +32,6 @@ use erly_system_info::{
     encode_statistics_call, encode_system_flag_call, encode_system_info_call,
 };
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
-
 // ---------------------------------------------------------------------------
 // Generators
 // ---------------------------------------------------------------------------
@@ -112,13 +108,13 @@ fn arb_leaf_node_filter() -> impl Strategy<Value = NodeFilter> {
 fn assert_mf(env: &erly_system_info::RpcEnvelope, module: &str, function: &str) {
     assert_eq!(
         env.module,
-        known_atom(module),
+        Atom::known(module),
         "module mismatch: expected {module:?}, got {:?}",
         env.module
     );
     assert_eq!(
         env.function,
-        known_atom(function),
+        Atom::known(function),
         "function mismatch: expected {function:?}, got {:?}",
         env.function
     );
@@ -134,7 +130,7 @@ fn assert_single_atom_arg(env: &erly_system_info::RpcEnvelope, expected: &str) {
             );
             assert_eq!(
                 elements[0],
-                Term::Atom(known_atom(expected)),
+                Term::Atom(Atom::known(expected)),
                 "arg atom mismatch: expected {expected:?}, got {:?}",
                 elements[0]
             );
@@ -217,13 +213,13 @@ proptest! {
         let expected_filter_atom = filter.atom_name().expect("leaf filter");
         assert_eq!(
             *filter_term,
-            Term::Atom(known_atom(expected_filter_atom)),
+            Term::Atom(Atom::known(expected_filter_atom)),
             "filter atom mismatch"
         );
         // opts map: only keys that are `true` appear
         match map_term {
             Term::Map(pairs) => {
-                let has = |k: &str| pairs.iter().any(|(key, _)| *key == Term::Atom(known_atom(k)));
+                let has = |k: &str| pairs.iter().any(|(key, _)| *key == Term::Atom(Atom::known(k)));
                 prop_assert_eq!(has("connection_id"), connection_id);
                 prop_assert_eq!(has("node_type"), node_type);
             }
@@ -247,7 +243,7 @@ proptest! {
             }
             other => panic!("expected two-element args, got {other:?}"),
         };
-        assert_eq!(elements[0], Term::Atom(known_atom("backtrace_depth")));
+        assert_eq!(elements[0], Term::Atom(Atom::known("backtrace_depth")));
         // value must encode as Integer (fits i32) or BigInt (> i32::MAX)
         match &elements[1] {
             Term::Integer(i) => {
@@ -280,7 +276,7 @@ proptest! {
             }
             other => panic!("expected two-element args, got {other:?}"),
         };
-        assert_eq!(elements[0], Term::Atom(known_atom("fullsweep_after")));
+        assert_eq!(elements[0], Term::Atom(Atom::known("fullsweep_after")));
         match &elements[1] {
             Term::Integer(i) => {
                 prop_assert_eq!(*i as u32, n);

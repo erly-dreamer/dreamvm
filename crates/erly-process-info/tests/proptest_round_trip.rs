@@ -24,10 +24,6 @@ use proptest::prelude::*;
 
 use erly_process_info::{Item, encode_process_info_call, encode_process_info_items_call};
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
-
 // ---------------------------------------------------------------------------
 // Generators
 // ---------------------------------------------------------------------------
@@ -77,13 +73,13 @@ fn arb_leaf_term() -> impl Strategy<Value = Term> {
 fn assert_mf(env: &erly_process_info::RpcEnvelope, module: &str, function: &str) {
     assert_eq!(
         env.module,
-        known_atom(module),
+        Atom::known(module),
         "module mismatch: expected {module:?}, got {:?}",
         env.module
     );
     assert_eq!(
         env.function,
-        known_atom(function),
+        Atom::known(function),
         "function mismatch: expected {function:?}, got {:?}",
         env.function
     );
@@ -151,7 +147,7 @@ proptest! {
         };
         prop_assert_eq!(item_terms.len(), items.len());
         for (term, item) in item_terms.iter().zip(items.iter()) {
-            let expected_atom = Term::Atom(known_atom(item.atom_name()));
+            let expected_atom = Term::Atom(Atom::known(item.atom_name()));
             prop_assert_eq!(term, &expected_atom);
         }
     }
@@ -186,7 +182,7 @@ proptest! {
         for (term, key) in item_terms.iter().zip(keys.iter()) {
             // Each DictionaryKey encodes as {dictionary, Key}.
             let expected = Term::Tuple(vec![
-                Term::Atom(known_atom("dictionary")),
+                Term::Atom(Atom::known("dictionary")),
                 key.clone(),
             ]);
             prop_assert_eq!(term, &expected);

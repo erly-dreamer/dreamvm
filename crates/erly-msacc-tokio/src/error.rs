@@ -138,15 +138,11 @@ mod tests {
     use erly_otp_harness::mock_async::MockAsyncError;
     use erly_rpc_tokio::ClosedReason;
 
-    fn known_atom(s: &str) -> erly_symbols::Atom {
-        erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn unexpected_reply_displays_call_name() {
         let err = MsaccTokioClientError::UnexpectedReply {
             call: "msacc:available",
-            term: Box::new(Term::Atom(known_atom("nope"))),
+            term: Box::new(Term::Atom(erly_symbols::Atom::known("nope"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("msacc:available"), "{msg}");

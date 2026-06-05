@@ -57,15 +57,11 @@ mod tests {
     use super::*;
     use erly_symbols::Atom;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn unexpected_reply_displays_call_name() {
         let err = GlobalError::UnexpectedReply {
             call: "global:registered_names",
-            term: Box::new(Term::Atom(known_atom("badrpc"))),
+            term: Box::new(Term::Atom(Atom::known("badrpc"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("global:registered_names"), "{msg}");
@@ -75,7 +71,7 @@ mod tests {
     fn global_error_clone_and_eq() {
         let a = GlobalError::UnexpectedReply {
             call: "global:registered_names",
-            term: Box::new(Term::Atom(known_atom("badrpc"))),
+            term: Box::new(Term::Atom(Atom::known("badrpc"))),
         };
         let b = a.clone();
         assert_eq!(a, b);

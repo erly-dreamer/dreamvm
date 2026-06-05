@@ -127,15 +127,11 @@ impl From<SpawnNotNegotiated> for InstrumentClientError {
 mod tests {
     use super::*;
 
-    fn known_atom(s: &str) -> erly_symbols::Atom {
-        erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn unexpected_reply_displays_call_name() {
         let err = InstrumentClientError::UnexpectedReply {
             call: "instrument:allocations",
-            term: Box::new(Term::Atom(known_atom("nope"))),
+            term: Box::new(Term::Atom(erly_symbols::Atom::known("nope"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("instrument:allocations"), "{msg}");
@@ -165,7 +161,7 @@ mod tests {
     fn badrpc_displays_call_name_and_reason() {
         let err = InstrumentClientError::BadRpc {
             call: "instrument:allocations",
-            reason: Box::new(Term::Atom(known_atom("nodedown"))),
+            reason: Box::new(Term::Atom(erly_symbols::Atom::known("nodedown"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("instrument:allocations"), "{msg}");

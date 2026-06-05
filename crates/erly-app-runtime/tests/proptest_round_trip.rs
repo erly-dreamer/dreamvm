@@ -31,12 +31,8 @@ use erly_app_runtime::{
     parse_get_all_env_reply, parse_get_application_reply, parse_which_applications_reply,
 };
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(known_atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 // ---------------------------------------------------------------------------
@@ -134,13 +130,13 @@ fn build_get_application_term(app: &Option<Atom>) -> Term {
 fn assert_mf(env: &erly_app_runtime::RpcEnvelope, module: &str, function: &str) {
     assert_eq!(
         env.module,
-        known_atom(module),
+        Atom::known(module),
         "module mismatch: expected {module:?}, got {:?}",
         env.module
     );
     assert_eq!(
         env.function,
-        known_atom(function),
+        Atom::known(function),
         "function mismatch: expected {function:?}, got {:?}",
         env.function
     );
@@ -150,7 +146,7 @@ fn assert_single_atom_arg(env: &erly_app_runtime::RpcEnvelope, expected: &str) {
     match &env.args {
         Term::List { elements, tail } if elements.len() == 1 => {
             assert!(matches!(tail.as_ref(), Term::Nil));
-            assert_eq!(elements[0], Term::Atom(known_atom(expected)));
+            assert_eq!(elements[0], Term::Atom(Atom::known(expected)));
         }
         other => panic!("expected single-element args list, got {other:?}"),
     }
@@ -244,7 +240,7 @@ proptest! {
                 assert_eq!(elements[0], Term::Atom(app.clone()), "app atom mismatch");
                 assert_eq!(
                     elements[1],
-                    Term::Atom(known_atom(expected_key_atom)),
+                    Term::Atom(Atom::known(expected_key_atom)),
                     "key atom mismatch: expected {expected_key_atom:?}"
                 );
             }

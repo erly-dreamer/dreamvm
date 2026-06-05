@@ -465,15 +465,11 @@ fn is_pid(t: &Term) -> bool {
 mod tests {
     use super::*;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-    }
-
     #[test]
     fn check_trace_pattern_reply_detects_badrpc() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("badrpc")),
-            Term::Atom(known_atom("nodedown")),
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
         ]);
         let err = check_trace_pattern_reply(&reply).unwrap_err();
         assert!(
@@ -491,8 +487,8 @@ mod tests {
     #[test]
     fn check_setup_reply_detects_badrpc() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("badrpc")),
-            Term::Atom(known_atom("nodedown")),
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
         ]);
         let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
         assert!(
@@ -504,8 +500,8 @@ mod tests {
     #[test]
     fn parse_listen_port_reply_detects_badrpc() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("badrpc")),
-            Term::Atom(known_atom("nodedown")),
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
         ]);
         let err = parse_listen_port_reply(&reply).unwrap_err();
         assert!(
@@ -527,24 +523,24 @@ mod tests {
 
     #[test]
     fn parse_listen_port_reply_ok() {
-        let reply = Term::Tuple(vec![Term::Atom(known_atom("ok")), Term::Integer(54321)]);
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::Integer(54321)]);
         assert_eq!(parse_listen_port_reply(&reply).unwrap(), 54321);
     }
 
     #[test]
     fn parse_listen_port_reply_small_integer() {
-        let reply = Term::Tuple(vec![Term::Atom(known_atom("ok")), Term::SmallInteger(42)]);
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::SmallInteger(42)]);
         assert_eq!(parse_listen_port_reply(&reply).unwrap(), 42);
     }
 
     #[test]
     fn check_setup_reply_accepts_ok_match_list() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("ok")),
+            Term::Atom(Atom::known("ok")),
             Term::List {
                 elements: vec![Term::Tuple(vec![
-                    Term::Atom(known_atom("matched")),
-                    Term::Atom(known_atom("node@host")),
+                    Term::Atom(Atom::known("matched")),
+                    Term::Atom(Atom::known("node@host")),
                     Term::SmallInteger(3),
                 ])],
                 tail: Box::new(Term::Nil),
@@ -556,15 +552,15 @@ mod tests {
     #[test]
     fn check_setup_reply_detects_four_tuple_failure() {
         let rpc_error = Term::Tuple(vec![
-            Term::Atom(known_atom("error")),
-            Term::Atom(known_atom("some_reason")),
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("some_reason")),
         ]);
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("ok")),
+            Term::Atom(Atom::known("ok")),
             Term::List {
                 elements: vec![Term::Tuple(vec![
-                    Term::Atom(known_atom("matched")),
-                    Term::Atom(known_atom("node@host")),
+                    Term::Atom(Atom::known("matched")),
+                    Term::Atom(Atom::known("node@host")),
                     Term::SmallInteger(0),
                     rpc_error.clone(),
                 ])],

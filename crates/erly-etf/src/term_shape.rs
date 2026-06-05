@@ -415,15 +415,11 @@ mod tests {
     use crate::term::{BigInt, Sign, Term};
     use erly_symbols::{Atom, Pid};
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     // ---- describe_term ----
 
     #[test]
     fn describe_atom() {
-        let t = Term::Atom(known_atom("hello"));
+        let t = Term::Atom(Atom::known("hello"));
         assert_eq!(describe_term(&t), TermDescription::Atom("hello".to_owned()));
     }
 
@@ -475,7 +471,7 @@ mod tests {
 
     #[test]
     fn describe_pid() {
-        let node = known_atom("nonode@nohost");
+        let node = Atom::known("nonode@nohost");
         let t = Term::Pid(Pid::new(node, 0, 0, 1));
         assert_eq!(describe_term(&t), TermDescription::Pid);
     }
@@ -483,7 +479,7 @@ mod tests {
     #[test]
     fn describe_port() {
         use erly_symbols::Port;
-        let node = known_atom("nonode@nohost");
+        let node = Atom::known("nonode@nohost");
         let t = Term::Port(Port::new(node, 1, 1));
         assert_eq!(describe_term(&t), TermDescription::Port);
     }
@@ -567,12 +563,12 @@ mod tests {
     fn map_get_atom_strict_key_absent_other_keys_present_is_ok_none() {
         let pairs = vec![
             (
-                Term::Atom(known_atom("name")),
-                Term::Atom(known_atom("peer@host")),
+                Term::Atom(Atom::known("name")),
+                Term::Atom(Atom::known("peer@host")),
             ),
             (
-                Term::Atom(known_atom("name_type")),
-                Term::Atom(known_atom("static")),
+                Term::Atom(Atom::known("name_type")),
+                Term::Atom(Atom::known("static")),
             ),
         ];
         let result = etf_map_get_atom_strict(&pairs, "started");
@@ -582,25 +578,25 @@ mod tests {
     #[test]
     fn map_get_atom_strict_key_present_value_atom_is_ok_some() {
         let pairs = vec![(
-            Term::Atom(known_atom("started")),
-            Term::Atom(known_atom("static")),
+            Term::Atom(Atom::known("started")),
+            Term::Atom(Atom::known("static")),
         )];
         let result = etf_map_get_atom_strict(&pairs, "started");
-        assert_eq!(result, Ok(Some(known_atom("static"))));
+        assert_eq!(result, Ok(Some(Atom::known("static"))));
     }
 
     #[test]
     fn map_get_atom_strict_key_present_value_integer_is_err() {
-        let pairs = vec![(Term::Atom(known_atom("started")), Term::SmallInteger(42))];
+        let pairs = vec![(Term::Atom(Atom::known("started")), Term::SmallInteger(42))];
         let result = etf_map_get_atom_strict(&pairs, "started");
         assert_eq!(result, Err(TermDescription::Integer(42)));
     }
 
     #[test]
     fn map_get_atom_strict_key_present_value_pid_is_err() {
-        let node = known_atom("nonode@nohost");
+        let node = Atom::known("nonode@nohost");
         let pid = Pid::new(node, 0, 0, 1);
-        let pairs = vec![(Term::Atom(known_atom("started")), Term::Pid(pid))];
+        let pairs = vec![(Term::Atom(Atom::known("started")), Term::Pid(pid))];
         let result = etf_map_get_atom_strict(&pairs, "started");
         assert_eq!(result, Err(TermDescription::Pid));
     }
@@ -609,7 +605,7 @@ mod tests {
     fn map_get_atom_strict_non_atom_key_in_pairs_is_skipped() {
         // Integer key that happens to have a matching-looking value must not
         // be returned; only Term::Atom keys are considered.
-        let pairs = vec![(Term::SmallInteger(99), Term::Atom(known_atom("static")))];
+        let pairs = vec![(Term::SmallInteger(99), Term::Atom(Atom::known("static")))];
         let result = etf_map_get_atom_strict(&pairs, "99");
         assert_eq!(result, Ok(None));
     }
@@ -676,7 +672,7 @@ mod tests {
     #[test]
     fn term_to_u64_non_integer_is_none() {
         assert_eq!(term_to_u64(&Term::Nil), None);
-        assert_eq!(term_to_u64(&Term::Atom(known_atom("foo"))), None);
+        assert_eq!(term_to_u64(&Term::Atom(Atom::known("foo"))), None);
     }
 
     // ---- term_to_i64 ----
@@ -778,15 +774,15 @@ mod tests {
     #[test]
     fn term_to_i64_non_integer_is_none() {
         assert_eq!(term_to_i64(&Term::Nil), None);
-        assert_eq!(term_to_i64(&Term::Atom(known_atom("foo"))), None);
+        assert_eq!(term_to_i64(&Term::Atom(Atom::known("foo"))), None);
     }
 
     // ---- expect_atom ----
 
     #[test]
     fn expect_atom_ok() {
-        let t = Term::Atom(known_atom("hello"));
-        assert_eq!(expect_atom(&t).unwrap(), known_atom("hello"));
+        let t = Term::Atom(Atom::known("hello"));
+        assert_eq!(expect_atom(&t).unwrap(), Atom::known("hello"));
     }
 
     #[test]
@@ -799,19 +795,19 @@ mod tests {
 
     #[test]
     fn expect_bool_true() {
-        let t = Term::Atom(known_atom("true"));
+        let t = Term::Atom(Atom::known("true"));
         assert_eq!(expect_bool(&t), Ok(true));
     }
 
     #[test]
     fn expect_bool_false() {
-        let t = Term::Atom(known_atom("false"));
+        let t = Term::Atom(Atom::known("false"));
         assert_eq!(expect_bool(&t), Ok(false));
     }
 
     #[test]
     fn expect_bool_other_atom_is_err() {
-        let t = Term::Atom(known_atom("maybe"));
+        let t = Term::Atom(Atom::known("maybe"));
         assert_eq!(
             expect_bool(&t),
             Err(TermDescription::Atom("maybe".to_owned()))
@@ -865,7 +861,7 @@ mod tests {
 
     #[test]
     fn expect_nonneg_integer_atom_is_err() {
-        let t = Term::Atom(known_atom("nope"));
+        let t = Term::Atom(Atom::known("nope"));
         assert_eq!(
             expect_nonneg_integer(&t),
             Err(TermDescription::Atom("nope".to_owned()))
@@ -934,7 +930,7 @@ mod tests {
 
     #[test]
     fn expect_pid_ok() {
-        let node = known_atom("nonode@nohost");
+        let node = Atom::known("nonode@nohost");
         let pid = Pid::new(node, 0, 0, 1);
         let t = Term::Pid(pid.clone());
         assert_eq!(expect_pid(&t).unwrap(), pid);
@@ -942,7 +938,7 @@ mod tests {
 
     #[test]
     fn expect_pid_atom_is_err() {
-        let t = Term::Atom(known_atom("self"));
+        let t = Term::Atom(Atom::known("self"));
         assert_eq!(
             expect_pid(&t),
             Err(TermDescription::Atom("self".to_owned()))
@@ -974,7 +970,7 @@ mod tests {
         // malformed string data: fail loud, do not decode the "h" prefix.
         let t = Term::List {
             elements: vec![Term::SmallInteger(104)],
-            tail: Box::new(Term::Atom(known_atom("bad"))),
+            tail: Box::new(Term::Atom(Atom::known("bad"))),
         };
         assert!(decode_string(&t).is_err());
     }
@@ -1007,7 +1003,7 @@ mod tests {
     #[test]
     fn decode_string_charlist_non_integer_element_is_err() {
         let t = Term::List {
-            elements: vec![Term::Atom(known_atom("bad"))],
+            elements: vec![Term::Atom(Atom::known("bad"))],
             tail: Box::new(Term::Nil),
         };
         assert_eq!(

@@ -35,12 +35,8 @@ use erly_code::{
     parse_module_status_list_reply,
 };
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(known_atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 // ---------------------------------------------------------------------------
@@ -132,13 +128,13 @@ fn string_to_charlist(s: &str) -> Term {
 fn assert_mf(env: &erly_code::RpcEnvelope, module: &str, function: &str) {
     assert_eq!(
         env.module,
-        known_atom(module),
+        Atom::known(module),
         "module mismatch: expected {module:?}, got {:?}",
         env.module
     );
     assert_eq!(
         env.function,
-        known_atom(function),
+        Atom::known(function),
         "function mismatch: expected {function:?}, got {:?}",
         env.function
     );

@@ -35,12 +35,8 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn make_pid() -> Pid {
-    Pid::new(known_atom("target@127.0.0.1"), 1, 0, 1)
+    Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1)
 }
 
 /// `{badrpc, {'EXIT', {undef, [...]}}}` -- companion not loaded.

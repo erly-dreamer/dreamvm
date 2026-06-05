@@ -54,10 +54,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> CodeClient {
         .expect("warmed CodeClient within 10s")
 }
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 /// End-to-end test: all read verbs against a real OTP node.
 #[test]
 fn code_live_read_verbs_against_real_otp() {
@@ -80,7 +76,7 @@ fn code_live_read_verbs_against_real_otp() {
     assert!(has_kernel, "kernel module should always be loaded");
 
     // -- which(kernel) -> Some(_) --
-    let kernel = known_atom("kernel");
+    let kernel = Atom::known("kernel");
     let which_result = live.which(&kernel).expect("which kernel");
     eprintln!("which(kernel): {which_result:?}");
     assert!(
@@ -89,7 +85,7 @@ fn code_live_read_verbs_against_real_otp() {
     );
 
     // -- which(nonexistent_xyzzy) -> None --
-    let nonexistent = known_atom("nonexistent_xyzzy");
+    let nonexistent = Atom::known("nonexistent_xyzzy");
     let which_none = live.which(&nonexistent).expect("which nonexistent");
     eprintln!("which(nonexistent_xyzzy): {which_none:?}");
     assert!(

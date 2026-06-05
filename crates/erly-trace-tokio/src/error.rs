@@ -154,10 +154,6 @@ mod tests {
     use erly_otp_harness::mock_async::MockAsyncError;
     use erly_rpc_tokio::ClosedReason;
 
-    fn known_atom(s: &str) -> erly_symbols::Atom {
-        erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     /// A `HandshakeIdentity` with `creation == 0` must produce
     /// `TraceTokioClientError::ZeroCreation` via the same `.map_err` path
     /// used in `TraceTokioClient::connect`.
@@ -184,7 +180,7 @@ mod tests {
     fn unexpected_reply_displays_call_name() {
         let err = TraceTokioClientError::UnexpectedReply {
             call: "dbg:tracer",
-            term: Box::new(Term::Atom(known_atom("nope"))),
+            term: Box::new(Term::Atom(erly_symbols::Atom::known("nope"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("dbg:tracer"), "{msg}");
@@ -194,7 +190,7 @@ mod tests {
     fn badrpc_displays_call_name() {
         let err = TraceTokioClientError::BadRpc {
             call: "dbg:tracer",
-            reason: Box::new(Term::Atom(known_atom("nodedown"))),
+            reason: Box::new(Term::Atom(erly_symbols::Atom::known("nodedown"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("dbg:tracer"), "{msg}");
@@ -205,7 +201,7 @@ mod tests {
     fn remote_refused_displays_call_name() {
         let err = TraceTokioClientError::RemoteRefused {
             call: "dbg:tracer",
-            reason: Box::new(Term::Atom(known_atom("already_started"))),
+            reason: Box::new(Term::Atom(erly_symbols::Atom::known("already_started"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("dbg:tracer"), "{msg}");

@@ -20,12 +20,8 @@ use erly_symbols::{Atom, NodeName, Pid};
 const TIMEOUT: Duration = Duration::from_millis(500);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn make_pid() -> Pid {
-    Pid::new(known_atom("target@127.0.0.1"), 1, 0, 1)
+    Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1)
 }
 
 fn error_tuple(reason: Term) -> Term {

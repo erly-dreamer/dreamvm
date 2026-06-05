@@ -261,10 +261,6 @@ mod tests {
     use erly_etf::TermDescription;
     use erly_symbols::Atom;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn decode_proplist_accepts_nil() {
         let v = decode_proplist(Term::Nil, "Attr").unwrap();
@@ -275,7 +271,7 @@ mod tests {
     fn decode_proplist_accepts_well_formed_list() {
         let term = Term::List {
             elements: vec![Term::Tuple(vec![
-                Term::Atom(known_atom("vsn")),
+                Term::Atom(Atom::known("vsn")),
                 Term::SmallInteger(1),
             ])],
             tail: Box::new(Term::Nil),
@@ -290,7 +286,7 @@ mod tests {
         // Previously a bare tuple was treated as a one-element proplist.
         // That coerced a non-list container into a proplist view; now we
         // fail loud with a typed error carrying the term shape.
-        let term = Term::Tuple(vec![Term::Atom(known_atom("vsn")), Term::SmallInteger(1)]);
+        let term = Term::Tuple(vec![Term::Atom(Atom::known("vsn")), Term::SmallInteger(1)]);
         let err = decode_proplist(term, "Attr").unwrap_err();
         assert!(matches!(
             err,
@@ -306,10 +302,10 @@ mod tests {
         // The dangling tail used to be silently dropped.
         let term = Term::List {
             elements: vec![Term::Tuple(vec![
-                Term::Atom(known_atom("vsn")),
+                Term::Atom(Atom::known("vsn")),
                 Term::SmallInteger(1),
             ])],
-            tail: Box::new(Term::Atom(known_atom("oops"))),
+            tail: Box::new(Term::Atom(Atom::known("oops"))),
         };
         let err = decode_proplist(term, "CInf").unwrap_err();
         assert!(matches!(
@@ -343,45 +339,48 @@ mod tests {
     #[test]
     fn extract_behaviours_accepts_single_atom() {
         let attrs = vec![(
-            known_atom("behaviour"),
-            Term::Atom(known_atom("gen_server")),
+            Atom::known("behaviour"),
+            Term::Atom(Atom::known("gen_server")),
         )];
         let set = extract_behaviours(&attrs).unwrap();
-        assert!(set.contains(&known_atom("gen_server")));
+        assert!(set.contains(&Atom::known("gen_server")));
     }
 
     #[test]
     fn extract_behaviours_accepts_atom_list() {
         let attrs = vec![(
-            known_atom("behaviour"),
+            Atom::known("behaviour"),
             Term::List {
-                elements: vec![Term::Atom(known_atom("gen_server"))],
+                elements: vec![Term::Atom(Atom::known("gen_server"))],
                 tail: Box::new(Term::Nil),
             },
         )];
         let set = extract_behaviours(&attrs).unwrap();
-        assert!(set.contains(&known_atom("gen_server")));
+        assert!(set.contains(&Atom::known("gen_server")));
     }
 
     #[test]
     fn extract_behaviours_collapses_alternative_spelling() {
         let attrs = vec![
             (
-                known_atom("behaviour"),
-                Term::Atom(known_atom("supervisor")),
+                Atom::known("behaviour"),
+                Term::Atom(Atom::known("supervisor")),
             ),
-            (known_atom("behavior"), Term::Atom(known_atom("supervisor"))),
+            (
+                Atom::known("behavior"),
+                Term::Atom(Atom::known("supervisor")),
+            ),
         ];
         let set = extract_behaviours(&attrs).unwrap();
         assert_eq!(set.len(), 1);
-        assert!(set.contains(&known_atom("supervisor")));
+        assert!(set.contains(&Atom::known("supervisor")));
     }
 
     #[test]
     fn extract_behaviours_rejects_non_atom_non_list_value() {
         // Previously: silently dropped at diff time via `_ => {}` arm
         // in behaviours_from_attributes. Now typed at build time.
-        let attrs = vec![(known_atom("behaviour"), Term::SmallInteger(42))];
+        let attrs = vec![(Atom::known("behaviour"), Term::SmallInteger(42))];
         let err = extract_behaviours(&attrs).unwrap_err();
         assert!(matches!(
             err,
@@ -397,9 +396,12 @@ mod tests {
         // filtered to "only the atoms"; the non-atom was lost. Now the
         // whole entry fails loud.
         let attrs = vec![(
-            known_atom("behaviour"),
+            Atom::known("behaviour"),
             Term::List {
-                elements: vec![Term::Atom(known_atom("gen_server")), Term::SmallInteger(99)],
+                elements: vec![
+                    Term::Atom(Atom::known("gen_server")),
+                    Term::SmallInteger(99),
+                ],
                 tail: Box::new(Term::Nil),
             },
         )];
@@ -415,10 +417,10 @@ mod tests {
     #[test]
     fn extract_behaviours_rejects_improper_list() {
         let attrs = vec![(
-            known_atom("behaviour"),
+            Atom::known("behaviour"),
             Term::List {
-                elements: vec![Term::Atom(known_atom("gen_server"))],
-                tail: Box::new(Term::Atom(known_atom("oops"))),
+                elements: vec![Term::Atom(Atom::known("gen_server"))],
+                tail: Box::new(Term::Atom(Atom::known("oops"))),
             },
         )];
         let err = extract_behaviours(&attrs).unwrap_err();
@@ -435,7 +437,7 @@ mod tests {
 
     #[test]
     fn extract_behaviours_skips_unrelated_keys() {
-        let attrs = vec![(known_atom("vsn"), Term::SmallInteger(1))];
+        let attrs = vec![(Atom::known("vsn"), Term::SmallInteger(1))];
         let set = extract_behaviours(&attrs).unwrap();
         assert!(set.is_empty());
     }
@@ -459,21 +461,21 @@ mod tests {
 
     #[test]
     fn extract_compile_info_string_absent_key_is_none() {
-        let info = vec![(known_atom("source"), Term::SmallInteger(1))];
+        let info = vec![(Atom::known("source"), Term::SmallInteger(1))];
         let v = extract_compile_info_string(&info, "version").unwrap();
         assert_eq!(v, None);
     }
 
     #[test]
     fn extract_compile_info_string_decodes_charlist() {
-        let info = vec![(known_atom("version"), charlist_term("8.5"))];
+        let info = vec![(Atom::known("version"), charlist_term("8.5"))];
         let v = extract_compile_info_string(&info, "version").unwrap();
         assert_eq!(v.as_deref(), Some("8.5"));
     }
 
     #[test]
     fn extract_compile_info_string_decodes_nil_as_empty() {
-        let info = vec![(known_atom("source"), Term::Nil)];
+        let info = vec![(Atom::known("source"), Term::Nil)];
         let v = extract_compile_info_string(&info, "source").unwrap();
         assert_eq!(v.as_deref(), Some(""));
     }
@@ -485,7 +487,7 @@ mod tests {
         // from any other key whose values just happen to differ. Now
         // a malformed value at a present key is a typed build-time
         // error.
-        let info = vec![(known_atom("version"), Term::SmallInteger(8))];
+        let info = vec![(Atom::known("version"), Term::SmallInteger(8))];
         let err = extract_compile_info_string(&info, "version").unwrap_err();
         assert!(matches!(
             err,
@@ -499,9 +501,9 @@ mod tests {
     #[test]
     fn extract_compile_info_string_rejects_charlist_with_non_int_element() {
         let info = vec![(
-            known_atom("source"),
+            Atom::known("source"),
             Term::List {
-                elements: vec![Term::Atom(known_atom("x"))],
+                elements: vec![Term::Atom(Atom::known("x"))],
                 tail: Box::new(Term::Nil),
             },
         )];
@@ -515,8 +517,8 @@ mod tests {
     #[test]
     fn extract_compile_info_string_returns_first_occurrence() {
         let info = vec![
-            (known_atom("version"), charlist_term("8.4")),
-            (known_atom("version"), charlist_term("8.5")),
+            (Atom::known("version"), charlist_term("8.4")),
+            (Atom::known("version"), charlist_term("8.5")),
         ];
         let v = extract_compile_info_string(&info, "version").unwrap();
         assert_eq!(v.as_deref(), Some("8.4"));
@@ -527,8 +529,8 @@ mod tests {
         // Duplicate entry where the second is malformed -- still fails
         // loud rather than passing because the first decoded.
         let info = vec![
-            (known_atom("version"), charlist_term("8.5")),
-            (known_atom("version"), Term::SmallInteger(99)),
+            (Atom::known("version"), charlist_term("8.5")),
+            (Atom::known("version"), Term::SmallInteger(99)),
         ];
         let err = extract_compile_info_string(&info, "version").unwrap_err();
         assert!(matches!(
@@ -546,7 +548,7 @@ mod tests {
         let term = Term::List {
             elements: vec![Term::Tuple(vec![
                 Term::SmallInteger(99),
-                Term::Atom(known_atom("value")),
+                Term::Atom(Atom::known("value")),
             ])],
             tail: Box::new(Term::Nil),
         };

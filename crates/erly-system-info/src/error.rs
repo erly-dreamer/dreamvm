@@ -127,15 +127,11 @@ mod tests {
     use super::*;
     use erly_symbols::Atom;
 
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn unexpected_reply_displays_call_name() {
         let err = SystemInfoError::UnexpectedReply {
             call: "erlang:system_info",
-            term: Box::new(Term::Atom(known_atom("nope"))),
+            term: Box::new(Term::Atom(Atom::known("nope"))),
         };
         let msg = err.to_string();
         assert!(msg.contains("erlang:system_info"), "{msg}");
