@@ -336,21 +336,19 @@ a cold pickup sees them.
 
 
 
-- **`Inspect.Reference.inspect/2` raises ArgumentError under
-  the Phoenix logger crash translator -- COSMETIC, ACCEPTABLE
-  FOR v0.5+.** After the f0ad2e7 `{const, V}` fix landed and
-  Phoenix.Tracker.Shard stopped restart-storming, the
-  ArgumentError still surfaces during daemon startup (when
-  `:standard_error_sup` terminates due to the prim_tty undef
-  cascade -- which is itself non-load-bearing under `nouser`
-  mode). OTP's logger formatter falls back when Inspect crashes,
-  so the log event is still consumed: acceptance is fully green
-  (11/0) with the noise present. **Status**: cosmetic; acceptable
-  as long as no real consumer path triggers it. The
-  `DREAMVM_TRACE_REF_TO_LIST` diagnostic from commit `4408960`
-  remains in place for the day a non-cosmetic trigger surfaces.
-  Promote when a logger-translator failure interacts with
-  load-bearing telemetry.
+- **`Inspect.Reference.inspect/2` format divergence (latent).**
+  Production trigger CLOSED by `07cae2d` (prim_tty intercept
+  eliminates the cascade that invoked the logger crash translator
+  that called `Inspect.Reference`). Investigation findings recorded
+  at `docs/process/inspect-reference-investigation.md`. Root cause:
+  DREAM's `bif_ref_to_list_proc` emits literal node names as
+  codepoint chars (vs OTP's numeric channel format), so any
+  non-ASCII node name produces codepoints >255 that
+  `IO.iodata_to_binary` rejects with ArgumentError. ASCII node
+  names in acceptance happen to work despite the format divergence.
+  Promote to a real chunk when a consumer path (Observer pretty-
+  print, IEx, user `inspect/1` call on a ref) reappears, or when
+  BEAM-compat `ref_to_list` coverage becomes a real audit item.
 
 - **Scheduler ghost-pid: skip-instead-of-panic.** When
   `remove_task` runs ahead of a pending wake (multi-daemon
