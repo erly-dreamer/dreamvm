@@ -49,6 +49,11 @@ cmac = { workspace = true }
 rsa = { workspace = true }
 p256 = { workspace = true }
 p384 = { workspace = true }
+num-bigint = { workspace = true }
+num-traits = { workspace = true }
+# rand is needed for RSA encrypt/decrypt randomized operations.
+rand = { workspace = true }
+sha1 = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

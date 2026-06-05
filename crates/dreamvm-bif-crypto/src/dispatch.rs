@@ -21,6 +21,10 @@ use crate::cipher::{
 use crate::hash::{bif_hash_2_shim, bif_hash_xof_3_shim};
 use crate::mac::bif_mac_4_shim;
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
+use crate::pubkey::{
+    bif_mod_pow_3_shim, bif_private_decrypt_4_shim, bif_public_encrypt_4_shim, bif_sign_4_shim,
+    bif_verify_5_shim,
+};
 use crate::rand::bif_strong_rand_bytes_1_shim;
 use crate::streaming::{
     bif_hash_final_1_shim, bif_hash_final_xof_2_shim, bif_hash_init_1_shim, bif_hash_update_2_shim,
@@ -85,6 +89,18 @@ const CRYPTO_ONE_TIME_COST: u32 = 20;
 
 /// Baseline cost for `crypto_one_time_aead/{6,7}` (GCM / ChaCha20-Poly1305 AEAD).
 const CRYPTO_ONE_TIME_AEAD_COST: u32 = 30;
+
+/// Baseline cost for `mod_pow/3` (bignum exponentiation; cost scales with bit size).
+const CRYPTO_MOD_POW_COST: u32 = 50;
+
+/// Baseline cost for RSA encrypt/decrypt (public-key operation; expensive).
+const CRYPTO_RSA_CRYPT_COST: u32 = 100;
+
+/// Baseline cost for RSA/ECDSA sign (private-key operation; expensive).
+const CRYPTO_SIGN_COST: u32 = 100;
+
+/// Baseline cost for RSA/ECDSA verify (public-key operation).
+const CRYPTO_VERIFY_COST: u32 = 80;
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -257,6 +273,44 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 7,
         cost: CRYPTO_ONE_TIME_AEAD_COST,
         func: bif_crypto_one_time_aead_7_shim,
+    },
+    // ---------------------------------------------------------------------------
+    // v0.6 public-key BIFs
+    // ---------------------------------------------------------------------------
+    BifEntry {
+        module: "crypto",
+        function: "mod_pow",
+        arity: 3,
+        cost: CRYPTO_MOD_POW_COST,
+        func: bif_mod_pow_3_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "public_encrypt",
+        arity: 4,
+        cost: CRYPTO_RSA_CRYPT_COST,
+        func: bif_public_encrypt_4_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "private_decrypt",
+        arity: 4,
+        cost: CRYPTO_RSA_CRYPT_COST,
+        func: bif_private_decrypt_4_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "sign",
+        arity: 4,
+        cost: CRYPTO_SIGN_COST,
+        func: bif_sign_4_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "verify",
+        arity: 5,
+        cost: CRYPTO_VERIFY_COST,
+        func: bif_verify_5_shim,
     },
 ];
 
