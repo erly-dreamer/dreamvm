@@ -54,6 +54,7 @@ num-traits = { workspace = true }
 # rand is needed for RSA encrypt/decrypt randomized operations.
 rand = { workspace = true }
 sha1 = { workspace = true }
+md4 = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

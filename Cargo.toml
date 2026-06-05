@@ -205,6 +205,10 @@ adler = "1"
 rand = "0.8"
 # sha1 for RSA-SHA1 signing (rsa crate doesn't re-export it).
 sha1 = { version = "0.10", features = ["oid"] }
+# md4 0.10: RustCrypto digest-0.10-compatible MD4 implementation.
+# OTP: lib/crypto/c_src/hash.c EVP_md4 path (deprecated OTP 24+; still in lib).
+# RFC 1320 reference implementation. Added for crypto:hash(md4, Bin) compat.
+md4 = "0.10"
 # v0.4 C2 TLS crates (dreamvm-bif-ssl).
 # rustls 0.23 + tokio-rustls 0.26 are the current stable pair.
 # rustls-pemfile 2.x is the companion PEM parser; API-stable with rustls 0.23.

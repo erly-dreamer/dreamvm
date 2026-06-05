@@ -38,7 +38,7 @@
 //! | Category       | Atoms                                                                      |
 //! |----------------|----------------------------------------------------------------------------|
 //! | `hashs`        | sha, sha224, sha256, sha384, sha512, sha512_224, sha512_256,               |
-//! |                | sha3_224, sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5                |
+//! |                | sha3_224, sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5, md4           |
 //! | `ciphers`      | aes_gcm, aes_128_gcm, aes_256_gcm, chacha20_poly1305                       |
 //! | `macs`         | hmac                                                                       |
 //! | `public_keys`  | ecdh, ecdsa, rsa                                                           |
@@ -82,8 +82,9 @@ fn t_pair(key: Term, value: Term) -> Term {
 
 fn hash_atoms() -> Vec<Term> {
     // Mirrors the algorithms wired in `hash::bif_hash_2_inner` + streaming.
-    // v0.6: blake2b and blake2s added.
-    static SLOTS: [OnceLock<Atom>; 16] = [
+    // v0.6: blake2b, blake2s, and md4 added.
+    static SLOTS: [OnceLock<Atom>; 17] = [
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -116,6 +117,7 @@ fn hash_atoms() -> Vec<Term> {
         "ripemd160",
         "sm3",
         "md5",
+        "md4",
         "blake2b",
         "blake2s",
     ];

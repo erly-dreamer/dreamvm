@@ -37,6 +37,7 @@
 //! | `ripemd160`    | `ripemd`     | OTP: lib/crypto/c_src/hash.c EVP_ripemd160 |
 //! | `sm3`          | `sm3`        | GM/T 0004-2012; OTP 25+                    |
 //! | `md5`          | `md-5`       | OTP: EVP_md5 (legacy; still TLS-required)  |
+//! | `md4`          | `md4`        | OTP: EVP_md4 (deprecated OTP 24+; RFC 1320)|
 //! | `shake128`     | `sha3`       | XOF; hash_xof/3 only                       |
 //! | `shake256`     | `sha3`       | XOF; hash_xof/3 only                       |
 //!
@@ -57,6 +58,7 @@ use digest::Digest;
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Atom;
+use md4::Md4;
 use md5::Md5;
 use ring::digest as ring_digest;
 use ripemd::Ripemd160;
@@ -231,6 +233,10 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
                 use digest::Digest as _;
                 Md5::digest(bytes).to_vec()
             }
+            // md4 crate: RustCrypto digest-0.10-compatible MD4 (RFC 1320).
+            // OTP: lib/crypto/c_src/hash.c, EVP_md4 path.
+            // Deprecated in OTP 24+ but still present in the OTP crypto library.
+            "md4" => Md4::digest(bytes).to_vec(),
             // BLAKE2b-512 and BLAKE2s-256.
             // OTP: lib/crypto/src/crypto.erl, -type blake2() :: blake2b | blake2s.
             // OTP 22+: lib/crypto/c_src/hash.c EVP_blake2b512 / EVP_blake2s256.
@@ -325,4 +331,75 @@ pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Ter
     };
 
     Ok(Term(Repr::Binary(digest_bytes)))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_symbols::Atom;
+
+    fn atom_term(s: &str) -> Term {
+        Term::atom(Atom::from_utf8(s.as_bytes()).expect("ascii atom"))
+    }
+
+    fn binary_term(b: &[u8]) -> Term {
+        Term(Repr::Binary(b.to_vec()))
+    }
+
+    fn result_bytes(result: Result<Term, Exception>) -> Vec<u8> {
+        let t = result.expect("hash must succeed");
+        match &t.0 {
+            Repr::Binary(v) => v.clone(),
+            other => panic!("expected Binary, got {other:?}"),
+        }
+    }
+
+    /// MD4 test vectors from RFC 1320 section A.5.
+    ///
+    /// MD4 ("") = 31d6cfe0d16ae931b73c59d7e0c089c0
+    /// MD4 ("abc") = a448017aaf21d8525fc10ae87aa6729d
+    #[test]
+    fn md4_empty_string_rfc1320() {
+        let result = bif_hash_2_inner(atom_term("md4"), binary_term(b""));
+        let bytes = result_bytes(result);
+        assert_eq!(bytes.len(), 16, "MD4 output is 16 bytes");
+        // RFC 1320 Section A.5: MD4("") = 31d6cfe0d16ae931b73c59d7e0c089c0
+        let expected: &[u8] = &[
+            0x31, 0xd6, 0xcf, 0xe0, 0xd1, 0x6a, 0xe9, 0x31, 0xb7, 0x3c, 0x59, 0xd7, 0xe0, 0xc0,
+            0x89, 0xc0,
+        ];
+        assert_eq!(bytes, expected, "MD4(\"\") must match RFC 1320 test vector");
+    }
+
+    #[test]
+    fn md4_abc_rfc1320() {
+        let result = bif_hash_2_inner(atom_term("md4"), binary_term(b"abc"));
+        let bytes = result_bytes(result);
+        // RFC 1320 Section A.5: MD4 ("abc") = a448017aaf21d8525fc10ae87aa6729d
+        let expected: &[u8] = &[
+            0xa4, 0x48, 0x01, 0x7a, 0xaf, 0x21, 0xd8, 0x52, 0x5f, 0xc1, 0x0a, 0xe8, 0x7a, 0xa6,
+            0x72, 0x9d,
+        ];
+        assert_eq!(
+            bytes, expected,
+            "MD4(\"abc\") must match RFC 1320 test vector"
+        );
+    }
+
+    #[test]
+    fn md4_output_length_is_16_bytes() {
+        let result = bif_hash_2_inner(atom_term("md4"), binary_term(b"hello world"));
+        let bytes = result_bytes(result);
+        assert_eq!(bytes.len(), 16, "MD4 always produces 16-byte output");
+    }
+
+    #[test]
+    fn md4_unknown_algo_raises_notsup() {
+        let result = bif_hash_2_inner(atom_term("no_such_hash"), binary_term(b"test"));
+        assert!(result.is_err(), "unknown hash algo must raise error");
+    }
 }
