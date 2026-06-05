@@ -79,7 +79,7 @@ pub mod mock_async;
 pub mod cluster;
 pub mod otp_tls;
 
-pub use cluster::{OtpClusterFixture, OtpClusterSpec};
+pub use cluster::{MAX_CLUSTER_SIZE, OtpClusterFixture, OtpClusterSpec};
 
 /// Environment variable used by release-matrix tests to select the
 /// Erlang toolchain for `epmd`, `erl`, and `erlc` subprocesses.

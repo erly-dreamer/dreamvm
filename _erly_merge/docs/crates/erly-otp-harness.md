@@ -715,16 +715,21 @@ for what the harness owes those consumers.
    `erly-cluster-fanout`, `erly-dist-pool-blocking`, and
    `erly-node-blocking`'s multi-peer tests rather than waiting on
    `erly-net-kernel`.~~ Shipped: `OtpClusterSpec::new(n)` (uniform
-   N-node builder, size 2..=5, cookie/timeout/net_ticktime/otp_version
-   builder methods) + `OtpFixture::start_cluster(&spec) ->
-   Option<OtpClusterFixture>`. Boot sequence: shared EPMD,
-   N `erl` spawns, EPMD + kernel/stdlib readiness per node,
-   hub-and-spoke connect from nodes[0] then full-mesh cross-connect
-   for N >= 3, mesh verification via `erlang:nodes()` on every node.
+   N-node builder, cookie/timeout/net_ticktime/otp_version
+   builder methods) and v2 `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
+   (heterogeneous clusters with explicit per-node specs --
+   distinct cookies, eval scripts, OTP versions, TLS configs,
+   etc.) + `OtpFixture::start_cluster(&spec) ->
+   Option<OtpClusterFixture>`. Supported size: 1..=`MAX_CLUSTER_SIZE`
+   (currently 10). A 1-node cluster is degenerate but valid;
+   the upper bound guards against accidental resource exhaustion
+   and lifts with CI data. Boot sequence: shared EPMD, N `erl`
+   spawns, EPMD + kernel/stdlib readiness per node, hub-and-spoke
+   connect from nodes[0] then full-mesh cross-connect for N >= 3,
+   mesh verification via `erlang:nodes()` on every node.
    `OtpClusterFixture` owns the shared `EpmdGuard` (drops last) and
    `Vec<OtpFixture>` (each with `_epmd: None`). Self-skips on
-   toolchain absence; panics in matrix mode. v2 deferred: per-node
-   spec form (`OtpClusterSpec::from_specs`), N > 5. Covered by
+   toolchain absence; panics in matrix mode. Covered by
    `crates/erly-otp-harness/tests/start_cluster.rs`.
 4. ~~**Coverage mode pre-arming.**
    `OtpFixture::with_coverage_support()` ensuring the
@@ -826,14 +831,13 @@ each, with `cite` pointing at the implementation.
   string. *Engineering reason:* only `erly-trace-blocking`
   needs a custom workload today; canned helpers earn their
   place at the third consumer.
-- **`OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`** per-node
-  spec form for heterogeneous eval / cookie configurations.
-  *Engineering reason:* no consumer needs distinct per-node
-  eval today; v1 uniform spec covers all named consumers.
-  Deferred to v2 when a real consumer anchors the design.
-- **Cluster size > 5.** Upper bound set conservatively pending
-  CI data on resource behaviour under parallel test load.
-  Lifts when measurements confirm safety at higher N.
+- **Cluster size > `MAX_CLUSTER_SIZE` (10).** Upper bound set
+  conservatively as a guard against accidental resource
+  exhaustion in tests (each node spawns an `erl` child, opens
+  a TCP listener, and registers with EPMD; lots of cluster
+  fixtures times lots of nodes per cluster can exhaust file
+  descriptors). Lifts when measurements confirm safety at
+  higher N.
 
 ## Definition of done
 
@@ -915,8 +919,11 @@ completes within one or two iterations (50-100ms).
     via `erly-erldist-tls-blocking`, verifies one
     `rpc:call` round-trip.
   - `tests/start_cluster.rs` -- exercises
-    `OtpFixture::start_cluster`; two-node and three-node
-    cluster membership assertions (`erlang:nodes()`).
+    `OtpFixture::start_cluster`: uniform two-node and three-node
+    cluster membership assertions via `OtpClusterSpec::new`,
+    plus three v2 scenarios via `OtpClusterSpec::from_specs`
+    (heterogeneous three-node, degenerate one-node, seven-node
+    above the v1 cap).
   - `tests/with_coverage_support.rs` -- exercises
     `OtpNodeSpec::with_coverage_support`; verifies the
     fixture starts and is `Some` on a standard OTP 29

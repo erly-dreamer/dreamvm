@@ -24,73 +24,147 @@ use crate::{
 
 /// Cluster-wide boot specification for `OtpFixture::start_cluster`.
 ///
-/// `OtpClusterSpec::new(n)` is the convenience path for a uniform
-/// N-node cluster (same cookie, same OTP version, default eval).
-/// Builder methods mirror `OtpNodeSpec`'s shape.
+/// Two constructors:
 ///
-/// Supported size range: 2..=5. Panics on 0 or 1 (invariant violation:
-/// a single-node "cluster" is a plain `OtpFixture`; a zero-node cluster
-/// is meaningless). The upper bound of 5 prevents accidental resource
-/// exhaustion in tests; it lifts once we have CI data at higher N.
+/// - [`OtpClusterSpec::new(n)`](Self::new) -- uniform N-node cluster
+///   (same cookie, same OTP version, default eval). Builder methods
+///   then customise the shared settings.
+/// - [`OtpClusterSpec::from_specs`](Self::from_specs) -- heterogeneous
+///   cluster from explicit per-node `OtpNodeSpec`s, for tests that
+///   need distinct per-node cookies / eval scripts / OTP versions
+///   / extra `-pa` paths / TLS configs / etc. Each node uses its
+///   own spec verbatim; the cluster-level driver only handles
+///   meshing.
+///
+/// Supported size range: 1..=`MAX_CLUSTER_SIZE`. A 1-node cluster
+/// is valid (degenerate but useful for some test shapes -- e.g.
+/// "spin up a cluster of one then add nodes"); a 0-node cluster
+/// is rejected. The upper bound is a guard against accidental
+/// resource exhaustion; tests can pass arbitrary N below it.
 #[derive(Debug, Clone)]
 pub struct OtpClusterSpec {
-    /// Number of nodes (2..=5).
-    pub size: usize,
-    /// Prefix for generated short names. Node i gets name
-    /// `{prefix}{i}`, e.g. `cluster_n0`, `cluster_n1`, ...
-    pub short_name_prefix: String,
-    /// Cookie shared by all nodes.
+    /// Per-node specs. Length defines the cluster size.
+    pub node_specs: Vec<OtpNodeSpec>,
+    /// Cluster-wide cookie. Used as the dist-connection cookie for
+    /// driving `net_kernel:connect_node/1` RPCs. In a uniform
+    /// cluster every node spec shares this cookie; in a
+    /// heterogeneous cluster, [`from_specs`](Self::from_specs)
+    /// surfaces the per-node cookie via `node_specs[i].cookie`.
+    /// The hub-and-spoke connect path uses each `node[0]`'s cookie,
+    /// which must match the joiner's cookie for the connect to
+    /// succeed.
     pub cookie: String,
-    /// Readiness timeout applied to each node (EPMD poll +
-    /// application readiness + mesh-connect poll).
+    /// Readiness timeout for cluster-level orchestration steps
+    /// (EPMD poll + application readiness + mesh-connect poll).
+    /// Per-node specs may carry their own readiness budget for
+    /// the node's startup; this one bounds the cluster-wide
+    /// readiness loops.
     pub readiness_timeout: Duration,
-    /// Optional `-kernel net_ticktime <secs>` for every node.
-    pub net_ticktime: Option<u32>,
-    /// Optional explicit OTP version for every node.
-    pub otp_version: Option<String>,
 }
+
+/// Hard upper bound on cluster size. Each node spawns an `erl` child,
+/// a TCP listener for dist, and EPMD registration; lots of cluster
+/// fixtures multiplied by lots of nodes per fixture can exhaust file
+/// descriptors and OS-level resources. Raise with CI data.
+pub const MAX_CLUSTER_SIZE: usize = 10;
 
 impl OtpClusterSpec {
     /// Uniform N-node cluster with default cookie, name prefix
     /// `cluster_n`, and all other settings at their defaults.
     ///
-    /// Panics when `n` is 0 or 1 -- use `OtpFixture::start` for
-    /// single nodes. Panics when `n > 5` -- upper bound to prevent
-    /// accidental resource exhaustion; lifts with CI data.
+    /// Panics when `n` is 0 -- a zero-node cluster is meaningless.
+    /// Panics when `n > MAX_CLUSTER_SIZE` -- upper bound to prevent
+    /// accidental resource exhaustion.
     pub fn new(n: usize) -> Self {
-        assert!(n >= 2, "OtpClusterSpec::new: size must be >= 2 (got {n})");
+        assert!(n >= 1, "OtpClusterSpec::new: size must be >= 1 (got {n})");
         assert!(
-            n <= 5,
-            "OtpClusterSpec::new: size {n} exceeds max (5); raise the \
-             bound once CI data confirms resource safety"
+            n <= MAX_CLUSTER_SIZE,
+            "OtpClusterSpec::new: size {n} exceeds MAX_CLUSTER_SIZE ({MAX_CLUSTER_SIZE})"
         );
+        let prefix = "cluster_n";
+        let cookie = DEFAULT_COOKIE.to_string();
+        let readiness_timeout = DEFAULT_READINESS_TIMEOUT;
+        let otp_version = crate::selected_otp_version();
+        let node_specs: Vec<OtpNodeSpec> = (0..n)
+            .map(|i| {
+                let mut ns = OtpNodeSpec::new(format!("{prefix}{i}"));
+                ns.cookie = cookie.clone();
+                ns.eval = DEFAULT_EVAL.to_string();
+                ns.readiness_timeout = readiness_timeout;
+                ns.otp_version = otp_version.clone();
+                ns
+            })
+            .collect();
         Self {
-            size: n,
-            short_name_prefix: "cluster_n".to_string(),
-            cookie: DEFAULT_COOKIE.to_string(),
-            readiness_timeout: DEFAULT_READINESS_TIMEOUT,
-            net_ticktime: None,
-            otp_version: crate::selected_otp_version(),
+            node_specs,
+            cookie,
+            readiness_timeout,
         }
     }
 
-    /// Override the node-name prefix. Node i gets short name
-    /// `{prefix}{i}`.
-    pub fn short_name_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.short_name_prefix = prefix.into();
-        self
+    /// Build a heterogeneous cluster from explicit per-node specs.
+    ///
+    /// Each node uses its `OtpNodeSpec` verbatim -- per-node cookie,
+    /// eval script, extra `-pa` paths, OTP version, and TLS config
+    /// flow through unchanged. The cluster's `cookie` field defaults
+    /// to the first spec's cookie; the connect path uses each
+    /// originating node's own cookie, so heterogeneous-cookie tests
+    /// still work (subject to the dist-protocol invariant that
+    /// connecting peers must share a cookie).
+    ///
+    /// Panics on an empty `specs` vector and when `specs.len()`
+    /// exceeds [`MAX_CLUSTER_SIZE`].
+    pub fn from_specs(specs: Vec<OtpNodeSpec>) -> Self {
+        assert!(
+            !specs.is_empty(),
+            "OtpClusterSpec::from_specs: at least one node required"
+        );
+        assert!(
+            specs.len() <= MAX_CLUSTER_SIZE,
+            "OtpClusterSpec::from_specs: size {} exceeds MAX_CLUSTER_SIZE ({MAX_CLUSTER_SIZE})",
+            specs.len()
+        );
+        let cookie = specs[0].cookie.clone();
+        // Use the longest per-node readiness budget as the cluster's,
+        // so the mesh-connect loop never deadlines before a still-
+        // booting node.
+        let readiness_timeout = specs
+            .iter()
+            .map(|s| s.readiness_timeout)
+            .max()
+            .unwrap_or(DEFAULT_READINESS_TIMEOUT);
+        Self {
+            node_specs: specs,
+            cookie,
+            readiness_timeout,
+        }
     }
 
-    /// Override the shared cookie.
+    /// The number of nodes in the cluster (= `node_specs.len()`).
+    pub fn size(&self) -> usize {
+        self.node_specs.len()
+    }
+
+    /// Override the cookie shared by all nodes. Rewrites every node
+    /// spec's cookie to match -- the uniform-spec invariant. For
+    /// heterogeneous-cookie clusters, edit the specs before calling
+    /// [`from_specs`](Self::from_specs) instead.
     pub fn cookie(mut self, c: impl Into<String>) -> Self {
-        self.cookie = c.into();
+        let cookie = c.into();
+        for ns in &mut self.node_specs {
+            ns.cookie = cookie.clone();
+        }
+        self.cookie = cookie;
         self
     }
 
-    /// Override the per-node readiness timeout (EPMD + app + mesh
-    /// connect polls all use this budget).
+    /// Override the cluster's readiness timeout, and propagate to
+    /// every node's per-node readiness budget.
     pub fn readiness_timeout(mut self, d: Duration) -> Self {
         self.readiness_timeout = d;
+        for ns in &mut self.node_specs {
+            ns.readiness_timeout = d;
+        }
         self
     }
 
@@ -98,13 +172,34 @@ impl OtpClusterSpec {
     /// value (e.g. 300) to absorb scheduler starvation under heavy
     /// workspace parallel-test load.
     pub fn net_ticktime(mut self, secs: u32) -> Self {
-        self.net_ticktime = Some(secs);
+        for ns in &mut self.node_specs {
+            ns.net_ticktime = Some(secs);
+        }
         self
     }
 
     /// Override the OTP version used for all nodes.
     pub fn otp_version(mut self, version: impl Into<String>) -> Self {
-        self.otp_version = Some(version.into());
+        let v = version.into();
+        for ns in &mut self.node_specs {
+            ns.otp_version = Some(v.clone());
+        }
+        self
+    }
+
+    /// Override the node-name prefix on a uniform cluster: node i gets
+    /// short name `{prefix}{i}`.
+    ///
+    /// For heterogeneous clusters built with
+    /// [`from_specs`](Self::from_specs), per-node names come from each
+    /// spec's `short_name`; this method overwrites them all to the
+    /// `{prefix}{i}` pattern. Call before [`from_specs`](Self::from_specs)
+    /// (by editing the specs directly) if you need bespoke names.
+    pub fn short_name_prefix(mut self, prefix: impl Into<String>) -> Self {
+        let prefix = prefix.into();
+        for (i, ns) in self.node_specs.iter_mut().enumerate() {
+            ns.short_name = format!("{prefix}{i}");
+        }
         self
     }
 }
@@ -201,30 +296,23 @@ impl OtpFixture {
     /// boot sequence and design rationale.
     pub fn start_cluster(spec: &OtpClusterSpec) -> Option<OtpClusterFixture> {
         assert!(
-            spec.size >= 2,
-            "start_cluster: size must be >= 2 (got {})",
-            spec.size
+            !spec.node_specs.is_empty(),
+            "start_cluster: cluster must have at least one node"
         );
 
-        let otp_version = spec.otp_version.as_deref();
+        // Pick the OTP version off the first spec: every node in a uniform
+        // cluster shares it; in a heterogeneous from_specs cluster the
+        // toolchain availability is still a per-node concern that each
+        // OtpFixture's own start() pathway enforces, but the cluster-level
+        // toolchain check needs one representative version to probe.
+        let otp_version = spec.node_specs[0].otp_version.as_deref();
 
         // Toolchain availability check before taking the lock.
         if !epmd_available_for(otp_version) || !erl_available_for(otp_version) {
             return None;
         }
 
-        // Generate per-node specs from the uniform OtpClusterSpec.
-        let node_specs: Vec<OtpNodeSpec> = (0..spec.size)
-            .map(|i| {
-                let mut ns = OtpNodeSpec::new(format!("{}{}", spec.short_name_prefix, i));
-                ns.cookie = spec.cookie.clone();
-                ns.eval = DEFAULT_EVAL.to_string();
-                ns.readiness_timeout = spec.readiness_timeout;
-                ns.net_ticktime = spec.net_ticktime;
-                ns.otp_version = spec.otp_version.clone();
-                ns
-            })
-            .collect();
+        let node_specs = &spec.node_specs;
 
         // Phase 1 + 2 + 3 (under FIXTURE_START_LOCK): allocate ports,
         // spawn EPMD, spawn all erl children. Hold the lock through all
@@ -243,8 +331,8 @@ impl OtpFixture {
                 }
             };
 
-            let mut nodes: Vec<OtpFixture> = Vec::with_capacity(spec.size);
-            for ns in &node_specs {
+            let mut nodes: Vec<OtpFixture> = Vec::with_capacity(spec.size());
+            for ns in node_specs {
                 let dist_port = free_port();
                 let node_name = format!("{}@127.0.0.1", ns.short_name);
 

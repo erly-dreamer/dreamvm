@@ -14,7 +14,7 @@
 use std::time::{Duration, Instant};
 
 use erly_etf::Term;
-use erly_otp_harness::{OtpClusterSpec, OtpFixture};
+use erly_otp_harness::{OtpClusterSpec, OtpFixture, OtpNodeSpec};
 use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
 
@@ -148,5 +148,109 @@ fn three_node_cluster_full_mesh() {
                 seen,
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// from_specs (v2): heterogeneous per-node specs
+// ---------------------------------------------------------------------------
+
+/// `from_specs` with three explicit `OtpNodeSpec`s -- bespoke node names,
+/// shared cookie (so they can mesh), default eval. Asserts the cluster
+/// boots and the supplied per-node names land on the booted nodes.
+#[test]
+fn from_specs_heterogeneous_three_node_cluster() {
+    let s0 = OtpNodeSpec::new("hetero_alpha");
+    let s1 = OtpNodeSpec::new("hetero_beta");
+    let s2 = OtpNodeSpec::new("hetero_gamma");
+    let spec = OtpClusterSpec::from_specs(vec![s0, s1, s2]);
+    assert_eq!(spec.size(), 3);
+
+    let cluster = match OtpFixture::start_cluster(&spec) {
+        Some(c) => c,
+        None => return,
+    };
+
+    let nodes = cluster.nodes();
+    assert_eq!(nodes.len(), 3);
+
+    // Names from each spec land on the booted nodes.
+    assert_eq!(nodes[0].node_name(), "hetero_alpha@127.0.0.1");
+    assert_eq!(nodes[1].node_name(), "hetero_beta@127.0.0.1");
+    assert_eq!(nodes[2].node_name(), "hetero_gamma@127.0.0.1");
+
+    // Full mesh: each node sees the other two via erlang:nodes().
+    for i in 0..3 {
+        let seen = erlang_nodes(&nodes[i]);
+        for j in 0..3 {
+            if i == j {
+                continue;
+            }
+            let expected = nodes[j].node_name().to_string();
+            assert!(
+                seen.contains(&expected),
+                "nodes[{i}] ({}) should see nodes[{j}] ({}); got: {:?}",
+                nodes[i].node_name(),
+                expected,
+                seen,
+            );
+        }
+    }
+}
+
+/// Boundary: a 1-node cluster is degenerate but valid -- spin up one
+/// node, no mesh to verify (erlang:nodes() returns empty), drop cleanly.
+#[test]
+fn from_specs_one_node_cluster() {
+    let spec = OtpClusterSpec::from_specs(vec![OtpNodeSpec::new("solo")]);
+    assert_eq!(spec.size(), 1);
+
+    let cluster = match OtpFixture::start_cluster(&spec) {
+        Some(c) => c,
+        None => return,
+    };
+
+    let nodes = cluster.nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].node_name(), "solo@127.0.0.1");
+
+    // A single-node cluster has no peers; erlang:nodes() returns [].
+    let seen = erlang_nodes(&nodes[0]);
+    assert!(
+        seen.is_empty(),
+        "single-node cluster: erlang:nodes() must be empty; got: {seen:?}"
+    );
+}
+
+/// Boundary: a cluster size above the pre-v2 cap (5) -- exercises the
+/// MAX_CLUSTER_SIZE=10 lift. The full mesh has 7*6=42 connect calls
+/// (hub-and-spoke + cross-connect), so verify the framework holds up
+/// then check mesh visibility on a sample of nodes.
+#[test]
+fn from_specs_seven_node_cluster_above_v1_cap() {
+    let specs: Vec<OtpNodeSpec> = (0..7)
+        .map(|i| OtpNodeSpec::new(format!("seven_n{i}")))
+        .collect();
+    let spec = OtpClusterSpec::from_specs(specs);
+    assert_eq!(spec.size(), 7);
+
+    let cluster = match OtpFixture::start_cluster(&spec) {
+        Some(c) => c,
+        None => return,
+    };
+
+    let nodes = cluster.nodes();
+    assert_eq!(nodes.len(), 7);
+
+    // Sanity: node[0] sees the other six in erlang:nodes(). The cluster's
+    // own mesh-verification phase already polled this on every node; this
+    // assertion is an end-to-end sanity check after the fixture returns.
+    let seen = erlang_nodes(&nodes[0]);
+    for (j, node) in nodes.iter().enumerate().skip(1) {
+        let expected = node.node_name().to_string();
+        assert!(
+            seen.contains(&expected),
+            "node[0] should see node[{j}] ({expected}); got: {seen:?}"
+        );
     }
 }
