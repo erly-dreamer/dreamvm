@@ -6048,6 +6048,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::Bif1 { fail, bif, a, dst } => self.op_bif1(fail, bif, a, dst, module),
 
+            Instruction::Bif3 {
+                fail,
+                bif,
+                a,
+                b,
+                c,
+                dst,
+            } => self.op_bif3(fail, bif, a, b, c, dst, module),
+
             Instruction::Fconv { src, dst } => self.op_fconv(src, dst, module),
 
             Instruction::FmoveToFReg { src, dst } => self.op_fmove_to_f_reg(src, dst, module),
@@ -9640,6 +9649,53 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(DispatchStep::Continue);
         }
         match self.bif_table.dispatch(*bif, &[av]) {
+            Ok(BifReturn::Term(result)) => {
+                store_register(*dst, result, self.process)?;
+                self.process.ip += 1;
+            }
+            Ok(BifReturn::Trap(future)) => {
+                return Err(InterpError::Trapped {
+                    resume_ip: self.process.ip + 1,
+                    future: DebugFuture(future),
+                });
+            }
+            Ok(BifReturn::ApplyFunCall { cont }) => {
+                return Err(InterpError::ApplyFunRequested {
+                    closure_entry_ip: self.process.ip,
+                    resume_ip: self.process.ip + 1,
+                    cont: Box::new(cont),
+                });
+            }
+            Err(_) if *fail != Label::NO_FAIL => {
+                self.process.ip = resolve_label(&self.cur_module, *fail)?;
+            }
+            Err(exc) => {
+                return Err(InterpError::Exception(exc));
+            }
+        }
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bif3 {fail, bif, a, b, c, dst} -- non-GC 3-arg form.
+    /// Opcode helper for [`Instruction::Bif3`]. Symmetric with `op_bif1`
+    /// / `op_bif2`; no pdict short-circuit because no pdict BIF is 3-arg
+    /// (`get/erase/put/get_keys` are 0/1/2-arg).
+    #[allow(clippy::too_many_arguments)]
+    fn op_bif3(
+        &mut self,
+        fail: &Label,
+        bif: &BifRef,
+        a: &Operand,
+        b: &Operand,
+        c: &Operand,
+        dst: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let av = eval_operand(a, self.process)?;
+        let bv = eval_operand(b, self.process)?;
+        let cv = eval_operand(c, self.process)?;
+        match self.bif_table.dispatch(*bif, &[av, bv, cv]) {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;

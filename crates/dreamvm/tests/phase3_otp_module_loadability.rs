@@ -92,14 +92,10 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     // lowers cleanly through the kernel autoload sweep. Pinned green here so
     // a future opcode regression on any of the three surfaces fires loudly.
     ("unicode", Expect::Ok),
-    // OTP 29.0.1: `rand.beam` now uses opcode `bif3` (num 185) which DREAM
-    // does not yet lower. Was `Expect::Ok` under OTP 28.3 (all opcodes
-    // rand emitted were supported). This is an OTP 29 compat gap tracked
-    // in backlog.md; re-enable `Expect::Ok` once `bif3` lowering lands.
-    (
-        "rand",
-        Expect::KnownGap("unsupported opcode in v0.1: Opcode { num: 185, name: \"bif3\""),
-    ),
+    // OTP 29.0.1: `rand.beam` uses opcode `bif3` (num 185); lowering landed
+    // (see Instruction::Bif3 + op_bif3 in dreamvm-interp). Pinned green
+    // here so a future opcode regression fires loudly.
+    ("rand", Expect::Ok),
     // `xmerl.beam` -- rebar3 hex.pm manifest parsing. Pure Erlang module
     // using binary pattern matching. Backlog item: "xmerl auto-load
     // verification (rebar3 hex.pm manifest parsing). Pure Erlang but uses

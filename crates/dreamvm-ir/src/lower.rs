@@ -161,6 +161,7 @@ fn check_label_refs(
             | Instruction::GcBif1 { fail, .. }
             | Instruction::Bif2 { fail, .. }
             | Instruction::Bif1 { fail, .. }
+            | Instruction::Bif3 { fail, .. }
             | Instruction::LoopRec { fail, .. }
             | Instruction::Wait { start: fail }
             | Instruction::WaitTimeout { start: fail, .. }
@@ -527,6 +528,27 @@ fn lower_instruction_into(
             let a = lower_operand(op, args, 2, "a", atom_table)?;
             let dst = require_dst_reg(op, args, 3, "dst")?;
             out.push(Instruction::Bif1 { fail, bif, a, dst });
+        }
+
+        // ------------------------------------------------------------------
+        // bif3/6 (non-GC 3-arg BIF; OTP opcode 185, seen in inet_db / rand)
+        // ------------------------------------------------------------------
+        "bif3" => {
+            expect_arg_count(op, args, 6)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let bif = require_bif(op, args, 1, "bif", atom_table, bif_resolver)?;
+            let a = lower_operand(op, args, 2, "a", atom_table)?;
+            let b = lower_operand(op, args, 3, "b", atom_table)?;
+            let c = lower_operand(op, args, 4, "c", atom_table)?;
+            let dst = require_dst_reg(op, args, 5, "dst")?;
+            out.push(Instruction::Bif3 {
+                fail,
+                bif,
+                a,
+                b,
+                c,
+                dst,
+            });
         }
 
         // ------------------------------------------------------------------

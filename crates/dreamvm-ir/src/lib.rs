@@ -406,6 +406,29 @@ pub enum Instruction {
         dst: Register,
     },
 
+    /// `bif3 {fail, bif, a, b, c, dst}` -- non-GC 3-argument BIF call.
+    ///
+    /// OTP opcode 185 (`bif3`, arity 6). Symmetric with `bif1`/`bif2`; the
+    /// third operand is the additional argument. Used by modern OTP modules
+    /// (`inet_db`, `rand`) for 3-arg ets / persistent_term / atomic calls
+    /// that don't need the GC-safe variant.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab i_bif3`.
+    Bif3 {
+        /// Branch target on BIF failure.
+        fail: Label,
+        /// The BIF to invoke.
+        bif: BifRef,
+        /// First argument.
+        a: Operand,
+        /// Second argument.
+        b: Operand,
+        /// Third argument.
+        c: Operand,
+        /// Destination register for the result.
+        dst: Register,
+    },
+
     /// `bif0 {bif, dst}` -- 0-argument BIF call (no fail label; always succeeds).
     ///
     /// Used for 0-arity BIFs like `erlang:self/0` that never raise. The BEAM
