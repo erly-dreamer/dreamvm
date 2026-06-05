@@ -104,14 +104,6 @@ Result is BEAM-faithful; cost differs from OTP. Per
 `performance-bar.md` + simplicity's premature-optimization guard.
 Each names the trigger that promotes it.
 
-- **`bs_init_writable` size hint dropped -> O(N^2) append.** Visible
-  BEAM semantics still match -- result is the same binary. Trigger:
-  Z4 perf-budget miss on `<<Acc/binary, X>>` workloads (Phoenix
-  chunked encoder, ETF encode of large iolists, anything
-  hot-looping writable optimisation). Fix needs a mutable binary
-  repr in `dreamvm-term` (scope-doc Open Question) or a buffer-
-  coalescing fast path in `BinaryBuilder`.
-
 - **Iter-30's refresh does `Arc::clone(ctx.module_table)` on every
   dispatch entry.** O(1) atomic increment but per-slot. If slot
   count dominates over a long daemon (~10^9 slots), the atomic ops

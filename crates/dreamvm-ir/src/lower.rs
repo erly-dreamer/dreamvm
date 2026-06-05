@@ -2599,7 +2599,14 @@ fn lower_bs_create_bin_segments(
                 };
                 BsConstructSegment::String { bytes }
             }
-            "append" | "private_append" => BsConstructSegment::Append { value },
+            "private_append" => BsConstructSegment::Append {
+                value,
+                private: true,
+            },
+            "append" => BsConstructSegment::Append {
+                value,
+                private: false,
+            },
             other => {
                 return Err(mismatch(
                     op,

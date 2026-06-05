@@ -1528,3 +1528,52 @@ fixture = "bin_construct"
 function = "utf32_char"
 args = ["8364"]
 expected_value = "<<0,0,32,172>>"
+
+# ---------------------------------------------------------------------------
+# writable_binary fixture: bs_init_writable + private_append fast path.
+#
+# Exercises the buffer-coalescing optimization: bs_init_writable pre-allocates
+# a Vec<u8> using the size hint, and each bs_create_bin with private_append
+# TAKES the Vec (O(1) move) instead of cloning it (O(N) copy), giving
+# O(total_size) for a hot <<Acc/binary, X>> loop.
+#
+# Verified against OTP 28.3 (erl -noshell, writable_binary.beam):
+#   1> writable_binary:build(5).
+#   <<0,1,2,3,4>>
+#   2> writable_binary:build(0).
+#   <<>>
+#   3> writable_binary:build(1).
+#   <<0>>
+#   4> writable_binary:greet(<<"world">>).
+#   <<104,101,108,108,111,44,32,119,111,114,108,100>>
+#
+# OTP source: erts/emulator/beam/emu/bs_instrs.tab:285
+# (erts_bs_init_writable), beam_ssa_codegen.erl (private_append SSA proof).
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "writable_binary_build_5"
+fixture = "writable_binary"
+function = "build"
+args = ["5"]
+expected_value = "<<0,1,2,3,4>>"
+
+[[entries]]
+name = "writable_binary_build_empty"
+fixture = "writable_binary"
+function = "build"
+args = ["0"]
+expected_value = "<<>>"
+
+[[entries]]
+name = "writable_binary_build_one"
+fixture = "writable_binary"
+function = "build"
+args = ["1"]
+expected_value = "<<0>>"
+
+[[entries]]
+name = "writable_binary_greet"
+fixture = "writable_binary"
+function = "greet"
+args = ["<<\"world\">>"]
+expected_value = "<<104,101,108,108,111,44,32,119,111,114,108,100>>"

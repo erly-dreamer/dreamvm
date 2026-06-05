@@ -36,7 +36,8 @@ use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, Label, Operand, Register,
 };
 use dreamvm_term::{
-    BinaryBuilder, BinaryMatchContext, BitExtractError, BuildError, BuildFlags, FieldFlags, Term,
+    BinaryBuilder, BinaryMatchContext, BitExtractError, BuildError, BuildFlags, FieldFlags, Repr,
+    Term,
 };
 
 use crate::{
@@ -882,22 +883,86 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
     }
 }
 
-/// `bs_init_writable` -- replace X(0) with a fresh empty binary.
+/// `bs_init_writable` -- replace X(0) with a fresh, capacity-hinted binary.
 ///
 /// In C BEAM this allocates a refc binary marked `BIN_FLAG_WRITABLE` whose
 /// `orig_size` is rounded up from the size hint in X(0); the buffer is then
 /// destructively appended into by later `bs_create_bin` segments tagged
-/// `append_string_to_writable` (`erl_bits.c:2007`). DREAM's `Repr::Binary`
-/// is immutable, so the writable optimisation collapses into copy-on-append.
-/// The observable BEAM semantics still match: X(0) becomes an empty binary,
-/// and the bs_create_bin path that consumes it builds the appended result
-/// from `Append { value }` segments by copying.
+/// `private_append` (`erl_bits.c:2007`, `bs_instrs.tab:285`). DREAM's
+/// `Repr::Binary` is immutable, so the in-place mutation cannot be replicated
+/// at the `Repr` level.
+///
+/// However, DREAM preserves the performance benefit differently: the size
+/// hint is used to pre-allocate the `Vec<u8>` capacity up front, and the
+/// companion `private_append` path in [`apply_segment`] TAKES the Vec from
+/// the source register (zero-copy, [`BinaryBuilder::from_vec`]) rather than
+/// cloning it. Together these give O(total_size) for a hot `<<Acc/binary,
+/// X>>` loop instead of the O(N * total_size) clones the naive path incurs.
+///
+/// Observable BEAM semantics are unchanged: X(0) becomes an empty binary on
+/// return (apparent size 0, same as C BEAM's `erts_bs_init_writable`).
+///
+/// OTP source: `erts/emulator/beam/emu/ops.tab:1321` (`bs_init_writable`),
+/// `bs_instrs.tab:285` (emulator body, `erts_bs_init_writable`).
 pub(crate) fn init_writable<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
 ) -> Result<(), InterpError> {
-    store_register(Register::X(0), Term::binary(Vec::new()), process)?;
+    // Read the capacity hint from X(0) before overwriting it. The hint is a
+    // non-negative integer; treat any non-integer or negative value as 0 (no
+    // pre-allocation), matching OTP's `erts_bs_init_writable` which saturates
+    // to 0 on a bad size (`bs_instrs.tab:294-296`).
+    let hint: usize = process
+        .x_regs
+        .first()
+        .and_then(|t| i64::try_from(t.clone()).ok())
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0);
+    store_register(
+        Register::X(0),
+        Term::binary(Vec::with_capacity(hint)),
+        process,
+    )?;
     process.ip += 1;
     Ok(())
+}
+
+/// Move the current value out of `reg`, leaving an empty binary in its place.
+///
+/// Used by the `private_append` fast path: the OTP compiler has proven that
+/// `reg` holds the only live reference to the binary at the append site, so
+/// it is safe to destructively consume the value. The placeholder (`<<>>`) is
+/// transient -- the dispatch loop overwrites the register with the finished
+/// result before the instruction completes.
+///
+/// The key invariant: between the `take` here and the `store_register` at the
+/// end of `create_bin`, the register holds `Term::binary(vec![])`. No other
+/// instruction runs in between (the segment loop is synchronous), so the
+/// placeholder is never observable by Erlang code.
+fn take_register<P: SchedulingPolicy>(
+    reg: Register,
+    process: &mut ProcessImpl<P>,
+) -> Result<Term, InterpError> {
+    let placeholder = Term::binary(Vec::new());
+    match reg {
+        Register::X(idx) => {
+            let idx = idx as usize;
+            if idx >= process.x_regs.len() {
+                return Err(InterpError::RegisterOutOfBounds { reg });
+            }
+            Ok(std::mem::replace(&mut process.x_regs[idx], placeholder))
+        }
+        Register::Y(idx) => {
+            let idx = idx as usize;
+            let y_top = process.y_top;
+            if idx >= y_top {
+                return Err(InterpError::RegisterOutOfBounds { reg });
+            }
+            Ok(std::mem::replace(
+                &mut process.y_stack[y_top - 1 - idx],
+                placeholder,
+            ))
+        }
+    }
 }
 
 /// Append one construction segment to `builder`.
@@ -961,12 +1026,32 @@ fn apply_segment<P: SchedulingPolicy>(
             builder.push_float(&value, num_bits, build_flags(*flags))
         }
         BsConstructSegment::String { bytes } => builder.push_string(bytes),
-        BsConstructSegment::Append { value } => {
+        BsConstructSegment::Append { value, private } => {
+            // `append` is always the first segment in OTP output, so the
+            // builder is empty here; reseed it from the source binary.
+            //
+            // Fast path (`private_append` + register operand): the compiler
+            // proved no other binding aliases this register, so TAKE the Vec
+            // out of the register (O(1) move) and give it to
+            // BinaryBuilder::from_vec -- zero copy. The register is a
+            // placeholder (`<<>>`) until create_bin writes the result back.
+            //
+            // Slow path (`append`, or `private_append` on a literal): clone
+            // the bytes with from_prefix. Literals are always non-binary, so
+            // the clone path will return Badarg in that edge case.
+            if *private && let Operand::Register(reg) = value {
+                let taken = take_register(*reg, process)?;
+                match taken.into_repr() {
+                    Repr::Binary(bytes) => {
+                        *builder = BinaryBuilder::from_vec(bytes);
+                        return Ok(None);
+                    }
+                    _ => return Ok(Some(BuildError::Badarg)),
+                }
+            }
             let value = eval_operand(value, process)?;
             match value.as_binary() {
                 Some(bytes) => {
-                    // `append` is always the first segment in OTP output, so
-                    // the builder is empty here; reseed with the prefix bytes.
                     *builder = BinaryBuilder::from_prefix(bytes);
                     Ok(())
                 }

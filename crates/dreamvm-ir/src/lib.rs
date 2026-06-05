@@ -1580,20 +1580,22 @@ pub enum Instruction {
     /// `bs_init_writable` -- initialise a writable binary in X(0).
     ///
     /// Zero-operand opcode. On entry X(0) holds the desired initial capacity
-    /// (a small integer); on return X(0) holds a fresh, empty binary. The
-    /// surrounding code is shaped as `move Size, X(0); bs_init_writable;
-    /// move X(0), Dst` -- the size is consumed and the result lands in X(0)
-    /// so the next `move` can place it in the real destination register
+    /// (a small integer hint); on return X(0) holds a fresh, empty binary.
+    /// The surrounding code is shaped as `move Size, X(0); bs_init_writable;
+    /// move X(0), Dst` -- the size hint is consumed and the result lands in
+    /// X(0) so the next `move` can place it in the real destination register
     /// (`beam_ssa_codegen.erl:2368` `cg_instr(bs_init_writable, Args, Dst)`).
     ///
-    /// In C BEAM this allocates a refc binary with an `apparent_size` of 0
-    /// and `orig_size` rounded up from `Size`, marked `BIN_FLAG_WRITABLE` so
-    /// subsequent `bs_create_bin` segments with `append_string_to_writable`
-    /// can mutate the same buffer (`erl_bits.c:2007` `erts_bs_init_writable`).
-    /// DREAM's binary representation is immutable (`Repr::Binary(Vec<u8>)`),
-    /// so the size hint cannot accelerate later appends; the writable-binary
-    /// optimisation collapses into a copy-on-append. The visible BEAM
-    /// semantics still match: X(0) becomes an empty binary on return.
+    /// In C BEAM this allocates a refc binary with `apparent_size=0` and
+    /// `orig_size` rounded up from `Size`, marked `BIN_FLAG_WRITABLE` so
+    /// subsequent `bs_create_bin` segments with `private_append` can mutate
+    /// the same buffer in-place (`bs_instrs.tab:285` `erts_bs_init_writable`).
+    ///
+    /// DREAM uses the size hint to pre-allocate the `Vec<u8>` capacity so
+    /// that the companion `private_append` fast path (which TAKES the Vec
+    /// from the register rather than cloning it) stays within that allocation
+    /// across the loop. The visible BEAM semantics are unchanged: X(0) holds
+    /// an empty binary (`apparent_size=0`) on return.
     ///
     /// OTP source: `erts/emulator/beam/emu/ops.tab:1321` (`bs_init_writable`)
     /// and `erts/emulator/beam/emu/bs_instrs.tab:285` (the emulator body).
@@ -2148,11 +2150,26 @@ pub enum BsConstructSegment {
         bytes: Vec<u8>,
     },
     /// `{append, ...}` / `{private_append, ...}` -- seed the buffer from an
-    /// existing binary (`<<Acc/binary, ...>>`). DREAM treats both the same:
-    /// the source binary's bytes become the construction prefix.
+    /// existing binary (`<<Acc/binary, ...>>`).
+    ///
+    /// `private` is `true` for `private_append`: the OTP compiler has proven
+    /// that no other binding holds a reference to this binary at the append
+    /// site (SSA uniqueness). The dispatch layer uses this to TAKE the value
+    /// from the source register rather than cloning it, eliminating the
+    /// O(current_size) copy and enabling the buffer-coalescing fast path for
+    /// hot `<<Acc/binary, X>>` loops.
+    ///
+    /// For `append` (non-private) the value is cloned as usual: another
+    /// binding may alias the same binary, so destructive reuse is unsafe.
+    ///
+    /// OTP source: `beam_ssa_codegen.erl` `cg_bs_put`: the `private_append`
+    /// case is emitted when the SSA variable is used exactly once after the
+    /// `bs_create_bin` that owns it.
     Append {
         /// The source binary to prepend.
         value: Operand,
+        /// `true` when the OTP compiler proved single-owner (`private_append`).
+        private: bool,
     },
 }
 

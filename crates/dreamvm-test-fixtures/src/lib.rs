@@ -235,6 +235,17 @@ static BIN_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bin_match.beam");
 static BIN_CONSTRUCT_BEAM: &[u8] = include_bytes!("../fixtures/bin_construct.beam");
 
 // ---------------------------------------------------------------------------
+// bs_init_writable + private_append performance fixture.
+// Exercises the buffer-coalescing fast path: bs_init_writable pre-allocates
+// a Vec<u8>, and each bs_create_bin with private_append TAKES the Vec from
+// the register (O(1)) rather than cloning it (O(N)), giving O(total_size)
+// for the hot <<Acc/binary, X>> loop.
+// OTP: bs_instrs.tab:285 (erts_bs_init_writable), beam_ssa_codegen.erl
+// (private_append SSA uniqueness proof).
+// ---------------------------------------------------------------------------
+static WRITABLE_BINARY_BEAM: &[u8] = include_bytes!("../fixtures/writable_binary.beam");
+
+// ---------------------------------------------------------------------------
 // v0.4 G3: hot reload polish fixture.
 // Exercises code_change/3 callback via sys:suspend + sys:change_code +
 // sys:resume; validates the full gen_server system_code_change/4 chain.
@@ -370,6 +381,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bin_match" => BIN_MATCH_BEAM,
         // v0.5 A2 binary construction.
         "bin_construct" => BIN_CONSTRUCT_BEAM,
+        // bs_init_writable + private_append fast path.
+        "writable_binary" => WRITABLE_BINARY_BEAM,
         "bignum_literal" => BIGNUM_LITERAL_BEAM,
         "bignum_inline" => BIGNUM_INLINE_BEAM,
         // Arithmetic coverage: bignum promotion + bignum-to-bignum, floats.
@@ -520,6 +533,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "try_catch_test",
         "update_record_test",
         "wait_timeout_test",
+        "writable_binary",
     ]
 }
 
