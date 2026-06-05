@@ -51,22 +51,12 @@ appears in practice but is correct by construction.
 - **Full `lists` module surface beyond the OTP-behaviour requirement.** v0.3
   ships the load-bearing subset; remaining `lists` BIFs land when they are
   exercised.
-- **`sort/2`, `usort/2`** (Fun-comparator forms). v0.6-IN (BEAM parity).
-  The sort Fun comparator takes 2 args and integrates with Rust's sort
-  comparator, which requires a separate adaptor. Engineering reason: the
-  `HoBifFn` model handles 1-arg funs; the 2-arg sort comparator needs
-  dedicated scaffolding.
-- **`merge/3` and `umerge/3`** (Fun-comparator forms). v0.6-IN (BEAM parity).
-  The Fun comparator must be called at every comparison point inside the merge
-  loop; the current `HoBifFn` model makes this awkward. NOT registered;
-  the interpreter returns `undef` on attempted call.
-- **`filtermap/2`, `zipwith/3`, `zipwith3/4`** -- v0.6-IN (BEAM parity).
-  `filtermap` requires a fun returning `false | {true, Val}`; `zipwith`
-  variants not yet in the load-bearing set.
-- **Higher-order oracle entries** -- the 11 HO BIFs ship with unit tests using
-  a `StubProcess`; differential oracle entries (`lists_oracle.toml`) for HO
-  BIFs require `.beam` fixtures with real funs. v0.6-IN (BEAM parity;
-  `.beam`-level fun construction is exercised as of v0.4+).
+- **Higher-order oracle entries** -- `sort/2`, `usort/2`, `merge/3`, `umerge/3`,
+  `filtermap/2`, `zipwith/3`, `zipwith3/4` plus the 11 existing HO BIFs all
+  ship with unit tests using a `StubProcess`; differential oracle entries
+  (`lists_oracle.toml`) for HO BIFs require `.beam` fixtures with real funs.
+  v0.6-IN (BEAM parity; the oracle test driver needs HoBifTable dispatch
+  support to route HO BIF entries).
 
 ## Definition of done
 
@@ -77,7 +67,7 @@ appears in practice but is correct by construction.
       functions, `function_clause` for the single-head-clause pure-Erlang
       accessors (`last/1`, `nth/2`, `droplast/1`, `min/1`, `max/1`).
 - [x] Per-BIF oracle entries committed (94 entries in
-      `tests/oracles/lists_oracle.toml`; verified against OTP 29.0.1, including
+      `tests/oracles/lists_oracle.toml`; verified against OTP 28.3, including
       exception class+reason and cross-type numeric coverage).
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 - [x] No regressions in existing test suite.
@@ -90,7 +80,11 @@ appears in practice but is correct by construction.
       `==`; `subtract/2` matches under `=:=`.
 - [x] v0.4 A4: interpreter dispatch wired (interp checks HO BIF tables as
       third fallback in `CallExt` / `CallExtOnly`).
-- [ ] HO BIF oracle entries (v0.6-IN; `.beam` fixture fun construction is now available).
+- [x] v0.6: `sort/2`, `usort/2`, `merge/3`, `umerge/3`, `filtermap/2`,
+      `zipwith/3`, `zipwith3/4` implemented in `HO_BIF_REGISTRY` /
+      `HoBifTable`; all 20 unit tests pass.
+- [ ] HO BIF oracle entries for all HO BIFs (v0.6-IN; requires HoBifTable
+      dispatch support in the oracle test driver + .beam fixture with real funs).
 
 ## Performance budget
 
@@ -104,7 +98,7 @@ appears in practice but is correct by construction.
 ## Test strategy
 
 - **Differential oracle**: 94 entries in `tests/oracles/lists_oracle.toml`
-  against OTP 29.0.1, verified green by `cargo xtask gen-lists-oracle`, which
+  against OTP 28.3, verified green by `cargo xtask gen-lists-oracle`, which
   spot-checks representative values, the `function_clause` error class+reason
   (`last([])`, `nth(5, ...)`), and cross-type `==`/`=:=` (`usort`, `umerge`,
   `member`) against live `erl`. Coverage: 38 BIFs shipped; every BIF has at
@@ -112,11 +106,12 @@ appears in practice but is correct by construction.
   common cases. Cross-type numeric `==`/`=:=` is additionally pinned by the
   `cross_type_numeric` integration test, since the oracle TOML parser does not
   yet accept float literals.
-- **Oracle gap (HO BIFs)**: higher-order BIFs (`foldl/3`, `foldr/3`,
-  `map/2`, `filter/2`, `filtermap/2`, `foreach/2`, `all/2`, `any/2`, `partition/2`,
-  `zipwith*/3-4`), `merge/3`, and `umerge/3` have no oracle entries; they are
-  shipped with unit tests but `.beam`-fixture-backed oracle entries are v0.6-IN
-  (BEAM parity). Oracle entries land alongside the fun-comparator implementations.
+- **Oracle gap (HO BIFs)**: all higher-order BIFs (`foldl/3`, `foldr/3`,
+  `map/2`, `filter/2`, `foreach/2`, `all/2`, `any/2`, `partition/2`,
+  `flatmap/2`, `filtermap/2`, `sort/2`, `usort/2`, `merge/3`, `umerge/3`,
+  `zipwith/3`, `zipwith3/4`) have no oracle entries; they ship with unit
+  tests via `StubProcess` but `.beam`-fixture-backed oracle entries require
+  HoBifTable dispatch support in the oracle test driver. v0.6-IN (BEAM parity).
 - **Constructed-input tests**: type-error paths (`badarg`) for each BIF.
 - **Real fixtures**: integration via `ring.beam` and OTP-behaviour `.beam` files
   (these exercise `lists` indirectly).
@@ -148,14 +143,14 @@ explicit is_function guards in their Erlang wrappers.
 ### `lists:reverse/1` error class
 
 `reverse/1` on a non-list argument raises `error:function_clause` (was
-`error:badarg`). Verified against live OTP 29.0.1.
+`error:badarg`). Verified against live OTP 28.3.
 
 ### `lists:sum/1` element error
 
 `sum/1` with a non-number element raises `error:badarith` (was `error:badarg`).
-Verified against live OTP 29.0.1.
+Verified against live OTP 28.3.
 
 ## Open questions
 
-- **gen_server BIF subset** -- resolved; gen_server has been running under
-  DREAM since v0.3. The shipped BIF set covers the full observed requirement.
+- Which exact BIF subset does gen_server require? Enumerate at B-chunk start
+  from OTP source (`lib/stdlib/src/gen_server.erl`).
