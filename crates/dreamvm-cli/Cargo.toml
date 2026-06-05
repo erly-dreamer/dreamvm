@@ -61,6 +61,12 @@ tracing = { workspace = true }
 # the workspace set (additive; does not affect other crates).
 tokio = { workspace = true, features = ["signal"] }
 
+[features]
+# Enable the OTP-interpreter boot path (loads application_controller.beam
+# instead of the Rust-AC stub). Off by default during the Chain A transition;
+# flip once the OTP AC gen_server boot is wired end-to-end.
+otp-interp-boot = []
+
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 assert_cmd = { workspace = true }

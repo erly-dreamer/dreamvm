@@ -52,7 +52,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use dreamvm_bif_erlang;
+use dreamvm_bif_erlang as _;
 use dreamvm_config::{
     CliOverrides, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, VmConfig, resolve,
     seed_app_env, seed_sys_config,
