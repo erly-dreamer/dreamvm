@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -15,6 +16,10 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{Repr, Term};
+
+// Serialise tests that mutate `SpawnDefaults` so concurrent test threads
+// do not observe each other's interim state.
+static SPAWN_DEFAULTS_LOCK: Mutex<()> = Mutex::new(());
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -715,6 +720,319 @@ fn system_info_dist_buf_busy_limit_default_is_otp_default() {
         ),
         other => panic!("dist_buf_busy_limit must return an integer, got {other:?}"),
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// #sys-1 / #sys-2: erlang:system_flag/2 VM-wide spawn defaults
+// ---------------------------------------------------------------------------
+
+/// `erlang:system_flag(fullsweep_after, N)` returns the previous value and
+/// the subsequent `erlang:system_info(fullsweep_after)` reflects the new one.
+///
+/// The Erlang fixture resets the flag to the original before returning so
+/// the global state is clean for other tests.
+///
+/// OTP source: `bif.c::system_flag_2` `am_fullsweep_after` arm.
+#[test]
+fn system_flag_fullsweep_after_round_trips_and_system_info_reflects_it() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let _guard = SPAWN_DEFAULTS_LOCK
+        .lock()
+        .expect("SPAWN_DEFAULTS_LOCK poisoned");
+    let dir = unique_tmpdir("sys-flag-fsa");
+
+    compile(
+        &erlc,
+        &dir,
+        "sys_flag_fullsweep",
+        "-module(sys_flag_fullsweep).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             OldFsa = erlang:system_flag(fullsweep_after, 99),\n\
+             NewFsa = erlang:system_info(fullsweep_after),\n\
+             erlang:system_flag(fullsweep_after, OldFsa),\n\
+             {OldFsa, NewFsa}.\n",
+    );
+
+    let value = drive_caller(&dir, "sys_flag_fullsweep");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2);
+    let Repr::Int(old_fsa) = &elems[0].0 else {
+        panic!("old fullsweep_after must be int, got {:?}", elems[0]);
+    };
+    assert!(*old_fsa >= 0, "old fullsweep_after must be non-negative");
+    let Repr::Int(new_fsa) = &elems[1].0 else {
+        panic!("new fullsweep_after must be int, got {:?}", elems[1]);
+    };
+    assert_eq!(
+        *new_fsa, 99,
+        "system_info(fullsweep_after) must reflect 99, got {new_fsa}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:system_flag(min_heap_size, N)` returns the previous value and
+/// `system_info(min_heap_size)` reflects the new value.
+///
+/// OTP source: `bif.c::system_flag_2` `am_min_heap_size` arm.
+#[test]
+fn system_flag_min_heap_size_round_trips_and_system_info_reflects_it() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let _guard = SPAWN_DEFAULTS_LOCK
+        .lock()
+        .expect("SPAWN_DEFAULTS_LOCK poisoned");
+    let dir = unique_tmpdir("sys-flag-mhs");
+
+    compile(
+        &erlc,
+        &dir,
+        "sys_flag_min_heap",
+        "-module(sys_flag_min_heap).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             OldMhs = erlang:system_flag(min_heap_size, 512),\n\
+             NewMhs = erlang:system_info(min_heap_size),\n\
+             erlang:system_flag(min_heap_size, OldMhs),\n\
+             {OldMhs, NewMhs}.\n",
+    );
+
+    let value = drive_caller(&dir, "sys_flag_min_heap");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2);
+    let Repr::Int(old_mhs) = &elems[0].0 else {
+        panic!("old min_heap_size must be int, got {:?}", elems[0]);
+    };
+    assert!(*old_mhs >= 0, "old min_heap_size must be non-negative");
+    let Repr::Int(new_mhs) = &elems[1].0 else {
+        panic!("new min_heap_size must be int, got {:?}", elems[1]);
+    };
+    assert_eq!(
+        *new_mhs, 512,
+        "system_info(min_heap_size) must reflect 512, got {new_mhs}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:system_flag(backtrace_depth, N)` returns the previous value and
+/// `system_info(backtrace_depth)` reflects the new one.
+///
+/// OTP source: `bif.c::system_flag_2` `am_backtrace_depth` arm.
+#[test]
+fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let _guard = SPAWN_DEFAULTS_LOCK
+        .lock()
+        .expect("SPAWN_DEFAULTS_LOCK poisoned");
+    let dir = unique_tmpdir("sys-flag-btd");
+
+    compile(
+        &erlc,
+        &dir,
+        "sys_flag_backtrace",
+        "-module(sys_flag_backtrace).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             OldBtd = erlang:system_flag(backtrace_depth, 16),\n\
+             NewBtd = erlang:system_info(backtrace_depth),\n\
+             erlang:system_flag(backtrace_depth, OldBtd),\n\
+             {OldBtd, NewBtd}.\n",
+    );
+
+    let value = drive_caller(&dir, "sys_flag_backtrace");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2);
+    let Repr::Int(old_btd) = &elems[0].0 else {
+        panic!("old backtrace_depth must be int, got {:?}", elems[0]);
+    };
+    assert!(*old_btd >= 0, "old backtrace_depth must be non-negative");
+    let Repr::Int(new_btd) = &elems[1].0 else {
+        panic!("new backtrace_depth must be int, got {:?}", elems[1]);
+    };
+    assert_eq!(
+        *new_btd, 16,
+        "system_info(backtrace_depth) must reflect 16, got {new_btd}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:system_flag(multi_scheduling, block)` returns `blocked` on a
+/// single-scheduler node. Other values return the correct OTP atoms.
+///
+/// OTP source: `bif.c::system_flag_2` `am_multi_scheduling` arm.
+#[test]
+fn system_flag_multi_scheduling_stub_returns_correct_atoms() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sys-flag-ms");
+
+    compile(
+        &erlc,
+        &dir,
+        "sys_flag_multi_sched",
+        "-module(sys_flag_multi_sched).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Blocked = erlang:system_flag(multi_scheduling, block),\n\
+             Enabled = erlang:system_flag(multi_scheduling, unblock),\n\
+             BlockedNorm = erlang:system_flag(multi_scheduling, block_normal),\n\
+             EnabledNorm = erlang:system_flag(multi_scheduling, unblock_normal),\n\
+             {Blocked, Enabled, BlockedNorm, EnabledNorm}.\n",
+    );
+
+    let value = drive_caller(&dir, "sys_flag_multi_sched");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 4-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 4);
+    let atom_str = |t: &Term| match &t.0 {
+        Repr::Atom(a) => a.atom().as_str().to_owned(),
+        other => panic!("expected atom, got {other:?}"),
+    };
+    assert_eq!(atom_str(&elems[0]), "blocked");
+    assert_eq!(atom_str(&elems[1]), "enabled");
+    assert_eq!(atom_str(&elems[2]), "blocked_normal");
+    assert_eq!(atom_str(&elems[3]), "enabled");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:system_flag(dirty_cpu_schedulers_online, N)` accepts any
+/// non-negative integer and returns 0 (DREAM has no dirty schedulers).
+///
+/// OTP source: `bif.c::system_flag_2` `am_dirty_cpu_schedulers_online` arm.
+#[test]
+fn system_flag_dirty_cpu_schedulers_online_stub_returns_zero() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sys-flag-dcso");
+
+    compile(
+        &erlc,
+        &dir,
+        "sys_flag_dirty_cpu",
+        "-module(sys_flag_dirty_cpu).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             erlang:system_flag(dirty_cpu_schedulers_online, 4).\n",
+    );
+
+    let value = drive_caller(&dir, "sys_flag_dirty_cpu");
+    let Repr::Int(n) = &value.0 else {
+        panic!("expected integer, got {value:?}");
+    };
+    assert_eq!(*n, 0, "dirty_cpu_schedulers_online must return 0, got {n}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:system_flag(error_logger, silent)` accepts atoms and returns the
+/// previously-stored value.
+///
+/// OTP source: `bif.c::system_flag_2` `am_error_logger` arm.
+#[test]
+fn system_flag_error_logger_round_trips() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sys-flag-el");
+
+    compile(
+        &erlc,
+        &dir,
+        "sys_flag_error_logger",
+        "-module(sys_flag_error_logger).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Old = erlang:system_flag(error_logger, silent),\n\
+             New = erlang:system_flag(error_logger, tty),\n\
+             erlang:system_flag(error_logger, Old),\n\
+             {Old, New}.\n",
+    );
+
+    let value = drive_caller(&dir, "sys_flag_error_logger");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2);
+    let Repr::Atom(old_a) = &elems[0].0 else {
+        panic!("old error_logger must be atom, got {:?}", elems[0]);
+    };
+    assert_eq!(
+        old_a.atom().as_str(),
+        "false",
+        "initial error_logger must be 'false'"
+    );
+    let Repr::Atom(new_a) = &elems[1].0 else {
+        panic!("new error_logger must be atom, got {:?}", elems[1]);
+    };
+    assert_eq!(
+        new_a.atom().as_str(),
+        "silent",
+        "after set to silent, must return 'silent'"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:system_flag(fullsweep_after, -1)` raises `badarg`.
+///
+/// OTP source: `bif.c::system_flag_2` validates non-negative integer.
+#[test]
+fn system_flag_negative_value_raises_badarg() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sys-flag-badarg");
+
+    compile(
+        &erlc,
+        &dir,
+        "sys_flag_badarg",
+        "-module(sys_flag_badarg).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             try erlang:system_flag(fullsweep_after, -1) of\n\
+                 _ -> bad\n\
+             catch\n\
+                 error:badarg -> ok\n\
+             end.\n",
+    );
+
+    let value = drive_caller(&dir, "sys_flag_badarg");
+    let Repr::Atom(a) = &value.0 else {
+        panic!("expected atom ok, got {value:?}");
+    };
+    assert_eq!(
+        a.atom().as_str(),
+        "ok",
+        "system_flag(fullsweep_after, -1) must raise badarg"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

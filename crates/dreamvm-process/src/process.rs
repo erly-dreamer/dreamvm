@@ -23,6 +23,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use dreamvm_error::Exception;
 use dreamvm_gc::ProcessHeap;
@@ -569,6 +570,96 @@ pub struct SpawnOpts {
     pub priority: Option<ProcessPriority>,
 }
 
+// ---------------------------------------------------------------------------
+// SpawnDefaults -- VM-wide spawn defaults written by erlang:system_flag/2
+// ---------------------------------------------------------------------------
+
+/// VM-wide defaults applied to every newly-spawned process.
+///
+/// `erlang:system_flag(Flag, Value)` writes to this store; `Process::new`
+/// reads from it to initialise the per-process `ProcessFlags` fields.
+///
+/// The store is a global `OnceLock<Mutex<SpawnDefaults>>`.  All writes go
+/// through `SpawnDefaults::with_mut`; all reads through `SpawnDefaults::get`.
+///
+/// When per-VM isolation lands (#39 Phase 2) this global will migrate to a
+/// per-`Vm` field.  Until then, a single OnceLock is consistent with the
+/// pattern already used for `persistent_term::STORE` and the other two
+/// `system_flag` globals in the interpreter.
+///
+/// OTP source: `erts/emulator/beam/bif.c::system_flag_2` stores into
+/// `erts_max_gen_gcs`, `H_MIN_SIZE`, `BIN_VH_MIN_SIZE`,
+/// `erts_backtrace_depth`, and the multi-scheduling suspend machinery.
+#[derive(Debug, Clone)]
+pub struct SpawnDefaults {
+    /// Default `fullsweep_after` (major-GC trigger after N minor GCs).
+    ///
+    /// Corresponds to `erts_max_gen_gcs` (OTP `erl_gc.h`).
+    /// Default: `u16::MAX` (BEAM default, effectively "never force a full sweep").
+    pub fullsweep_after: u32,
+
+    /// Default minimum heap size for newly spawned processes, in term slots.
+    ///
+    /// Corresponds to `H_MIN_SIZE` (OTP `erl_vm.h` / `erl_init.c`).
+    /// Default: 233 (`dreamvm_gc::INITIAL_HEAP_SIZE`, matching OTP's
+    /// `H_DEFAULT_SIZE`).
+    pub min_heap_size: usize,
+
+    /// Default minimum binary virtual heap size for newly spawned processes.
+    ///
+    /// Corresponds to `BIN_VH_MIN_SIZE` (OTP `erl_vm.h` / `erl_init.c`).
+    /// Default: 46 422 (`H_DEFAULT_MIN_BIN_VHEAP_SIZE`).
+    pub min_bin_vheap_size: usize,
+
+    /// Stacktrace depth cap: maximum frames in a stacktrace.
+    ///
+    /// Corresponds to `erts_backtrace_depth` (OTP `error.h::DEFAULT_BACKTRACE_SIZE`).
+    /// Default: 8.
+    pub backtrace_depth: usize,
+}
+
+impl Default for SpawnDefaults {
+    fn default() -> Self {
+        Self {
+            fullsweep_after: u16::MAX as u32,
+            min_heap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
+            min_bin_vheap_size: 46_422,
+            backtrace_depth: 8,
+        }
+    }
+}
+
+/// The process-global spawn-defaults store.
+///
+/// Initialised to `SpawnDefaults::default()` on first access.  All mutations
+/// go via `SpawnDefaults::with_mut`.
+static SPAWN_DEFAULTS: OnceLock<Mutex<SpawnDefaults>> = OnceLock::new();
+
+fn spawn_defaults_lock() -> &'static Mutex<SpawnDefaults> {
+    SPAWN_DEFAULTS.get_or_init(|| Mutex::new(SpawnDefaults::default()))
+}
+
+impl SpawnDefaults {
+    /// Read a snapshot of the current spawn defaults.
+    pub fn get() -> SpawnDefaults {
+        spawn_defaults_lock()
+            .lock()
+            .expect("SPAWN_DEFAULTS lock poisoned")
+            .clone()
+    }
+
+    /// Mutate the spawn defaults under the global lock.
+    ///
+    /// The closure receives `&mut SpawnDefaults` and returns a value of type
+    /// `T`.  Typical usage: swap one field and return its old value.
+    pub fn with_mut<T, F: FnOnce(&mut SpawnDefaults) -> T>(f: F) -> T {
+        let mut guard = spawn_defaults_lock()
+            .lock()
+            .expect("SPAWN_DEFAULTS lock poisoned");
+        f(&mut guard)
+    }
+}
+
 /// The entry intent recorded on a freshly-spawned process.
 ///
 /// Set by `bif_spawn_3` (in `dreamvm-bif-erlang`) immediately after calling
@@ -1043,7 +1134,11 @@ impl Process {
     /// 2. Adding a link entry if spawned via `spawn_link`.
     /// 3. Transitioning status to `Runnable` and enqueuing on the scheduler.
     pub fn new(pid: Pid, opts: SpawnOpts) -> Self {
-        let initial_heap = opts.min_heap_size.unwrap_or(dreamvm_gc::INITIAL_HEAP_SIZE);
+        // Read the VM-wide spawn defaults so that a prior
+        // `erlang:system_flag(min_heap_size, N)` is honoured by all
+        // subsequent spawns, matching OTP's `H_MIN_SIZE` behaviour.
+        let defaults = SpawnDefaults::get();
+        let initial_heap = opts.min_heap_size.unwrap_or(defaults.min_heap_size);
         Self {
             pid,
             parent: None,
@@ -1056,6 +1151,14 @@ impl Process {
             monitors_in: HashMap::new(),
             flags: ProcessFlags {
                 min_heap_size: initial_heap,
+                min_bin_vheap_size: defaults.min_bin_vheap_size,
+                fullsweep_after: if defaults.fullsweep_after == u16::MAX as u32 {
+                    // u16::MAX is the "no override" sentinel -- leave as None
+                    // so the GC heap's own default applies.
+                    None
+                } else {
+                    Some(defaults.fullsweep_after)
+                },
                 priority: opts.priority.unwrap_or(ProcessPriority::Normal),
                 ..Default::default()
             },
@@ -1220,5 +1323,93 @@ mod tests {
         };
         let p = Process::new(make_pid(), opts);
         assert_eq!(p.flags.priority, ProcessPriority::High);
+    }
+
+    // -----------------------------------------------------------------------
+    // SpawnDefaults: VM-wide spawn default inheritance
+    // -----------------------------------------------------------------------
+
+    /// `SpawnDefaults::default()` starts at the OTP-compatible values.
+    #[test]
+    fn spawn_defaults_start_at_otp_compatible_values() {
+        let d = SpawnDefaults::default();
+        assert_eq!(
+            d.fullsweep_after,
+            u16::MAX as u32,
+            "default fullsweep_after must be u16::MAX (OTP MAX_GEN_GCS)"
+        );
+        assert_eq!(
+            d.min_heap_size,
+            dreamvm_gc::INITIAL_HEAP_SIZE,
+            "default min_heap_size must be INITIAL_HEAP_SIZE (233)"
+        );
+        assert_eq!(
+            d.min_bin_vheap_size, 46_422,
+            "default min_bin_vheap_size must be 46 422 (OTP H_DEFAULT_MIN_BIN_VHEAP_SIZE)"
+        );
+        assert_eq!(
+            d.backtrace_depth, 8,
+            "default backtrace_depth must be 8 (OTP DEFAULT_BACKTRACE_SIZE)"
+        );
+    }
+
+    /// `SpawnDefaults::with_mut` changes the global and `get` reads it back.
+    #[test]
+    fn spawn_defaults_with_mut_and_get_round_trip() {
+        let orig = SpawnDefaults::get();
+
+        let returned = SpawnDefaults::with_mut(|d| {
+            let old = d.min_heap_size;
+            d.min_heap_size = 1024;
+            old
+        });
+        assert_eq!(
+            returned, orig.min_heap_size,
+            "with_mut must return the old value"
+        );
+        let after = SpawnDefaults::get();
+        assert_eq!(
+            after.min_heap_size, 1024,
+            "get must reflect the mutated value"
+        );
+
+        // Restore.
+        SpawnDefaults::with_mut(|d| d.min_heap_size = orig.min_heap_size);
+    }
+
+    /// A `Process::new` call picks up the active `SpawnDefaults` when
+    /// `SpawnOpts::min_heap_size` is `None`.
+    #[test]
+    fn process_new_inherits_spawn_defaults_min_heap_size() {
+        let orig_min = SpawnDefaults::get().min_heap_size;
+
+        SpawnDefaults::with_mut(|d| d.min_heap_size = 777);
+
+        let p = Process::new(make_pid(), SpawnOpts::default());
+        assert_eq!(
+            p.flags.min_heap_size, 777,
+            "Process::new must use the active SpawnDefaults min_heap_size"
+        );
+
+        SpawnDefaults::with_mut(|d| d.min_heap_size = orig_min);
+    }
+
+    /// `SpawnOpts::min_heap_size` overrides the VM-wide default when `Some`.
+    #[test]
+    fn spawn_opts_min_heap_size_overrides_spawn_defaults() {
+        let orig_min = SpawnDefaults::get().min_heap_size;
+        SpawnDefaults::with_mut(|d| d.min_heap_size = 777);
+
+        let opts = SpawnOpts {
+            min_heap_size: Some(512),
+            ..Default::default()
+        };
+        let p = Process::new(make_pid(), opts);
+        assert_eq!(
+            p.flags.min_heap_size, 512,
+            "SpawnOpts::min_heap_size must override the global spawn default"
+        );
+
+        SpawnDefaults::with_mut(|d| d.min_heap_size = orig_min);
     }
 }

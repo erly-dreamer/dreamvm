@@ -4184,17 +4184,31 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
         // OTP source: `erl_bif_info.c::system_info_1` `am_run_queues`.
         "run_queues" => Some(Term::from(1_i64)),
 
-        // GC tuning defaults. DREAM honours `min_heap_size` via
-        // `process_flag(min_heap_size, N)`; return the BEAM-compatible default.
+        // GC tuning defaults -- read from the VM-wide SpawnDefaults store so
+        // that `erlang:system_flag(Flag, Val)` mutations are reflected here.
+        //
         // OTP: `erl_init.c`: `H_DEFAULT_SIZE = 233`, `MAX_FULLSWEEP_AFTER =
         // u16::MAX`, `H_DEFAULT_MIN_BIN_VHEAP_SIZE = 46422`.
         // OTP source: `erl_bif_info.c::system_info_1` GC-tuning keys.
-        // BEAM default: `H_DEFAULT_SIZE = 233` from `erts/emulator/beam/erl_vm.h:66`.
-        // Matches `dreamvm_gc::INITIAL_HEAP_SIZE` (not imported here to avoid a
-        // layer-downward dep from L7 interp to L5 gc; duplicate the constant).
-        "min_heap_size" => Some(Term::from(233_i64)),
-        "fullsweep_after" => Some(Term::from(u16::MAX as i64)),
-        "min_bin_vheap_size" => Some(Term::from(46_422_i64)),
+        "min_heap_size" => {
+            let d = dreamvm_process::SpawnDefaults::get();
+            Some(Term::from(d.min_heap_size as i64))
+        }
+        "fullsweep_after" => {
+            let d = dreamvm_process::SpawnDefaults::get();
+            Some(Term::from(d.fullsweep_after as i64))
+        }
+        "min_bin_vheap_size" => {
+            let d = dreamvm_process::SpawnDefaults::get();
+            Some(Term::from(d.min_bin_vheap_size as i64))
+        }
+        // `backtrace_depth` -- VM-wide stacktrace frame cap.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_backtrace_depth`
+        // returns `erts_backtrace_depth`.
+        "backtrace_depth" => {
+            let d = dreamvm_process::SpawnDefaults::get();
+            Some(Term::from(d.backtrace_depth as i64))
+        }
         // `max_heap_size` flag default: 0 = no limit.
         // OTP source: `erl_bif_info.c::system_info_1` `am_max_heap_size`.
         "max_heap_size" => Some(Term::from(0_i64)),
@@ -13450,7 +13464,10 @@ fn build_stacktrace_term(
     synthetic_top_frame: Option<&(Term, Term, Term)>,
     with_ip_diagnostic: bool,
 ) -> Term {
-    let cap = dreamvm_error::DEFAULT_BACKTRACE_SIZE;
+    // Read the backtrace depth cap from the VM-wide SpawnDefaults so that
+    // `erlang:system_flag(backtrace_depth, N)` takes effect on subsequent
+    // exceptions.
+    let cap = dreamvm_process::SpawnDefaults::get().backtrace_depth;
     let mut frames: Vec<Term> = Vec::with_capacity(cap);
 
     // Helper: emit one {M, F, A, []} tuple for the given module + ip, if the

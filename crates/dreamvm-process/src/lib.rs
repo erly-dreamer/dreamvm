@@ -63,7 +63,7 @@ pub mod trace_flags;
 pub use pid_gen::PidGenerator;
 pub use process::{
     CodePin, DebugFuture, ExitStatusReason, PendingApplyFun, Process, ProcessFlags,
-    ProcessPriority, ProcessStatus, SpawnIntent, SpawnOpts, TrapFuture, WaitSignal,
+    ProcessPriority, ProcessStatus, SpawnDefaults, SpawnIntent, SpawnOpts, TrapFuture, WaitSignal,
 };
 pub use signal_queue::{Signal, SignalQueue};
 pub use signals::{ExitReason, MonitorRef, SignalDispatch};

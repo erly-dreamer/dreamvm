@@ -834,35 +834,184 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 
 /// `erlang:system_flag/2` -- set a VM-wide system flag.
 ///
-/// Full OTP BIF (`bif.c` `system_flag_2`). Supported flags at v0.5:
+/// Full OTP BIF (`bif.c` `system_flag_2`). Flags implemented:
 ///
-/// - `system_logger` -- set the process that receives system-level log
-///   messages. `logger_proxy:init/1` sets this to `self()` and the
-///   terminate callbacks set it back to `undefined` or `whereis(logger)`.
-///   DREAM has no kernel-level system-message routing at v0.5; the flag
-///   has no functional effect, but iter 57 tracks it in a process-static
-///   `Mutex<Term>` so the round-trip is honest -- a consumer that sets
-///   the flag and reads it back sees the value just stored, not a
-///   hardcoded `undefined`.
+/// - `fullsweep_after` -- VM-wide default major-GC trigger (after N minor
+///   GCs). Stored in `SpawnDefaults`; applied to processes spawned after
+///   the change. Returns the previous integer value.
+///   OTP: clamps to `u16::MAX` internally (`Uint16 nval`).
+///
+/// - `min_heap_size` -- VM-wide default minimum heap size in term slots.
+///   Stored in `SpawnDefaults`; affects subsequently spawned processes.
+///   Returns the previous integer value.
+///
+/// - `min_bin_vheap_size` -- VM-wide default binary virtual heap minimum.
+///   Stored in `SpawnDefaults`; affects subsequently spawned processes.
+///   Returns the previous integer value.
+///
+/// - `backtrace_depth` -- maximum stacktrace frames in exception stacktraces.
+///   Stored in `SpawnDefaults`. Capped at 128 (OTP's `MAX_BACKTRACE_SIZE`).
+///   Returns the previous integer value.
+///
+/// - `multi_scheduling` -- block / unblock multi-scheduler operation.
+///   DREAM is single-scheduler; `block` and `block_normal` return `blocked`;
+///   `unblock` and `unblock_normal` return `enabled`. This is OTP-faithful
+///   for single-scheduler nodes: `erts_block_multi_scheduling` with
+///   `num_schedulers == 1` returns `ERTS_SCHDLR_SSPND_DONE_MSCHED_BLOCKED`
+///   immediately. Callers (`cover`, `hipe`, `erts_debug`) treat `blocked` as
+///   "safe to proceed" and unblock when done.
+///
+/// - `dirty_cpu_schedulers_online` -- set the number of dirty-CPU schedulers
+///   that are online. DREAM has no dirty-CPU schedulers; any non-negative
+///   integer value is accepted and `0` is returned (the current count).
+///
+/// - `error_logger` -- set or clear the legacy error_logger process/atom.
+///   OTP 21+ uses `logger`; this flag is the backward-compat surface.
+///   Accepts `silent`, `tty`, `false`, or a PID/port; tracks the value
+///   in a static cell and returns the prior value.
+///
+/// - `system_logger` -- see prior art (system-level log sink, iter 57).
 ///
 /// All other flags raise `badarg`, matching OTP's runtime behaviour for
 /// unknown flags.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `system_flag_2`.
+/// OTP source: `erts/emulator/beam/bif.c::system_flag_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_flag", arity = 2, cost = 2)]
 pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
     use std::sync::{Mutex, OnceLock};
+
     static SYSTEM_LOGGER: OnceLock<Mutex<Term>> = OnceLock::new();
+    static ERROR_LOGGER: OnceLock<Mutex<Term>> = OnceLock::new();
+
     match &flag.0 {
         Repr::Atom(a) => {
             let name = a.atom().as_str();
             match name {
+                // ----------------------------------------------------------
+                // Spawn-defaults flags: stored in SpawnDefaults, affecting
+                // all processes spawned after the change.
+                // ----------------------------------------------------------
+                "fullsweep_after" => {
+                    // Value must be a non-negative integer.
+                    // OTP clamps to u16::MAX: `Uint16 nval = (n > (Sint)((Uint16)-1))
+                    //   ? ((Uint16)-1) : ((Uint16)n)`.
+                    let n = term_to_non_neg_integer(&value)?;
+                    let clamped = n.min(u16::MAX as i64) as u32;
+                    let prev = dreamvm_process::SpawnDefaults::with_mut(|d| {
+                        let old = d.fullsweep_after;
+                        d.fullsweep_after = clamped;
+                        old
+                    });
+                    Ok(Term::from(prev as i64))
+                }
+
+                "min_heap_size" => {
+                    let n = term_to_non_neg_integer(&value)?;
+                    let prev = dreamvm_process::SpawnDefaults::with_mut(|d| {
+                        let old = d.min_heap_size;
+                        d.min_heap_size = n as usize;
+                        old
+                    });
+                    Ok(Term::from(prev as i64))
+                }
+
+                "min_bin_vheap_size" => {
+                    let n = term_to_non_neg_integer(&value)?;
+                    let prev = dreamvm_process::SpawnDefaults::with_mut(|d| {
+                        let old = d.min_bin_vheap_size;
+                        d.min_bin_vheap_size = n as usize;
+                        old
+                    });
+                    Ok(Term::from(prev as i64))
+                }
+
+                "backtrace_depth" => {
+                    // OTP: `MAX_BACKTRACE_SIZE` is 128 (`error.h`).
+                    const MAX_BACKTRACE_SIZE: usize = 128;
+                    let n = term_to_non_neg_integer(&value)?;
+                    let capped = (n as usize).min(MAX_BACKTRACE_SIZE);
+                    let prev = dreamvm_process::SpawnDefaults::with_mut(|d| {
+                        let old = d.backtrace_depth;
+                        d.backtrace_depth = capped;
+                        old
+                    });
+                    Ok(Term::from(prev as i64))
+                }
+
+                // ----------------------------------------------------------
+                // Scheduler-topology stubs: DREAM is single-scheduler.
+                // ----------------------------------------------------------
+                "multi_scheduling" => {
+                    // Accepted values: block | unblock | block_normal | unblock_normal.
+                    // OTP semantics on a single-scheduler node: block* returns
+                    // `blocked` / `blocked_normal`; unblock* returns `enabled`.
+                    // Invalid value -> badarg.
+                    match &value.0 {
+                        Repr::Atom(a) => match a.atom().as_str() {
+                            "block" => Ok(atom_named("blocked")),
+                            "block_normal" => Ok(atom_named("blocked_normal")),
+                            "unblock" | "unblock_normal" => Ok(atom_named("enabled")),
+                            _ => Err(Exception::badarg_no_interner()),
+                        },
+                        _ => Err(Exception::badarg_no_interner()),
+                    }
+                }
+
+                "dirty_cpu_schedulers_online" => {
+                    // DREAM has no dirty-CPU schedulers. Accept any non-negative
+                    // integer and return 0 (the current online count).
+                    let _ = term_to_non_neg_integer(&value)?;
+                    Ok(Term::from(0_i64))
+                }
+
+                // ----------------------------------------------------------
+                // Legacy error_logger sink.
+                // ----------------------------------------------------------
+                "error_logger" => {
+                    // Accepted: `silent`, `tty`, `false`, `{file, Filename}`, PID,
+                    // or port.  DREAM has no kernel-level error_logger routing;
+                    // track the value for honest read-back only.
+                    // Validate: must be an atom or pid/port or 2-tuple.
+                    match &value.0 {
+                        Repr::Atom(_) | Repr::Pid(_) | Repr::Port(_) => {}
+                        // `{file, Filename}` tuple form.
+                        Repr::Tuple(v) if v.len() == 2 => {}
+                        _ => return Err(Exception::badarg_no_interner()),
+                    }
+                    let cell = ERROR_LOGGER.get_or_init(|| Mutex::new(atom_false()));
+                    let mut guard = cell.lock().expect("error_logger lock poisoned");
+                    let prev = std::mem::replace(&mut *guard, value);
+                    Ok(prev)
+                }
+
+                // ----------------------------------------------------------
+                // system_logger -- system-level log sink (iter 57).
+                // ----------------------------------------------------------
                 "system_logger" => {
                     let cell = SYSTEM_LOGGER.get_or_init(|| Mutex::new(atom_undefined()));
                     let mut guard = cell.lock().expect("system_logger lock poisoned");
                     let prev = std::mem::replace(&mut *guard, value);
                     Ok(prev)
                 }
+
+                _ => Err(Exception::badarg_no_interner()),
+            }
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Extract a non-negative integer from a `Term`.
+///
+/// Returns the value as `i64` on success, or `badarg` if the term is not a
+/// non-negative integer.
+fn term_to_non_neg_integer(t: &Term) -> Result<i64, Exception> {
+    match &t.0 {
+        Repr::Int(n) if *n >= 0 => Ok(*n),
+        Repr::BigInt(b) => {
+            use num_traits::ToPrimitive;
+            match b.to_i64() {
+                Some(n) if n >= 0 => Ok(n),
                 _ => Err(Exception::badarg_no_interner()),
             }
         }
