@@ -1437,6 +1437,21 @@ impl ProcessTable {
             self.name_to_id.remove(&name);
         }
 
+        // Drain alias_table entries owned by the dying process.
+        //
+        // `alias_table` maps ErlRef -> ErlPid (the process that created the
+        // alias). Entries are normally removed by `erlang:unalias/1` or by
+        // demonitoring with flush. Without this sweep, entries for dead pids
+        // accumulate forever and `send_to` (the Repr::Ref arm) will hit them
+        // on every subsequent alias send, find that `self.send(&owner_pid, ..)
+        // returns false, and silently drop the message -- but the entry stays
+        // in the map, leaking memory and causing repeated false lookups.
+        //
+        // OTP: `erts_continue_exit_process` (erl_process.c) calls
+        // `erts_cleanup_offheap` which releases alias monitor nodes; the alias
+        // ref itself is removed from the alias hash table at that point.
+        self.alias_table.retain(|_ref, owner| owner != pid);
+
         // Remove the process from the table.
         if let Some(proc) = self.processes.get_mut(pid) {
             proc.status = ProcessStatus::Exited;
@@ -2387,6 +2402,51 @@ mod tests {
             in_after.is_empty(),
             "target's monitors_in must be cleared after observer exits; \
              got {in_after:?}"
+        );
+    }
+
+    #[test]
+    fn exit_drains_alias_table_entries_for_dead_pid() {
+        // Aliases owned by a dying process must be removed from alias_table on
+        // exit. Without the retain sweep, stale entries accumulate and
+        // send_to(Ref) silently drops messages while burning a map lookup per
+        // send attempt.
+        let mut t = table();
+        let owner = t.spawn(SpawnOpts::default());
+        let other = t.spawn(SpawnOpts::default());
+
+        let r1 = make_ref(50);
+        let r2 = make_ref(51);
+        let r3 = make_ref(52); // owned by `other`, must survive
+
+        // Manually insert alias entries -- bypasses any higher-level alias
+        // creation logic and tests the table invariant directly.
+        t.alias_table.insert(r1.clone(), owner.clone());
+        t.alias_table.insert(r2.clone(), owner.clone());
+        t.alias_table.insert(r3.clone(), other.clone());
+
+        assert_eq!(t.alias_table.len(), 3, "pre-condition: three aliases");
+
+        // Exit the owner process.
+        t.exit_process(&owner, ExitReason::Normal);
+
+        // r1 and r2 must be gone; r3 (owned by `other`) must survive.
+        assert!(
+            !t.alias_table.contains_key(&r1),
+            "r1 (owned by exited pid) must be removed from alias_table"
+        );
+        assert!(
+            !t.alias_table.contains_key(&r2),
+            "r2 (owned by exited pid) must be removed from alias_table"
+        );
+        assert!(
+            t.alias_table.contains_key(&r3),
+            "r3 (owned by live pid) must remain in alias_table"
+        );
+        assert_eq!(
+            t.alias_table.len(),
+            1,
+            "alias_table must have exactly one entry left"
         );
     }
 
