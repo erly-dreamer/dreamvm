@@ -120,20 +120,28 @@ Each is a real architecture chunk -- not blocked, just substantial.
 Scope each before opening as a chunk; they need real per-crate
 scope-doc updates.
 
-- **`apply_fun` cannot park on closure-side receive.** HO BIFs
-  (`lists:foldl/foldr/map/foreach/...`, `maps:fold/map/filter/...`,
-  `ets:foldl/foldr`) invoke the user fun via `BifProcess::apply_
-  fun`, which runs a recursive `dispatch_loop` on the Rust stack.
-  When the closure parks on a receive, the inner loop returns
-  `Wait*` and `apply_fun_inner` converts it to
-  `apply_fun_interp_fault`. **Fix:** trap-and-resume around
-  `apply_fun`. When the inner loop returns `Wait*`, the HO BIF
-  body saves its iteration state (current acc + remaining list/
-  iter), returns a typed `Trap` up through `dispatch_loop`, the
-  scheduler parks the process; on wake, `dispatch_loop` re-invokes
-  the HO BIF with the saved state. Substantial: needs a new
-  iteration-state shape per HO BIF, a Trap variant carrying the
-  state, and `apply_fun` lifecycle integration with the scheduler.
+- **`apply_fun` follow-on: nested HO BIF reentrant clobbering +
+  receive-park test gap.** The #54 substrate landed (chunks 1-5)
+  -- `maps:update_with/{3,4}` and `ets:foldl/foldr` migrated to
+  `BifReturn::ApplyFunCall`. Two follow-ons noted by the chunk-4-5
+  review (commit `b09a86b`):
+  - **Reentrant clobbering**: `Process.pending_apply_fun` is a
+    single `Option`, not a stack. A nested HO BIF call (e.g.
+    `maps:fold(F1, ets:foldl(F2, ..., T), M)` where F1's body
+    parks via `ApplyFunCall`) would overwrite the outer fold's
+    continuation. Documented inline at
+    `dreamvm-interp/src/lib.rs::handle_sentinel_with_pending_apply_fun`.
+    Rare in real code (closures inside folds rarely fold-again);
+    promote to `Vec<PendingApplyFun>` when a real consumer hits it.
+  - **Receive-park test gap**: the integration tests cover the
+    synchronous closure path. The "closure does `receive after 0
+    -> X end` inside fold" path is implicit-pass (acceptance is
+    11/0 + multi_peer 4/0) but no explicit test pins it. Add a
+    targeted test: insert N items, fold with a closure that does
+    `receive after 0 -> Item end`, assert the accumulator carries
+    all items.
+  - **Telemetry intercepts** (#54 chunk 6): still no-op. Drop now
+    that closures can park.
 
 - **`apply_fun_inner` runs with `preemptible = false`.** Closure
   bodies cannot honour `should_yield` at the reduction boundary

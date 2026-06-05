@@ -5053,6 +5053,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///   `Continue` (next closure entry in `self.process.ip`).
     ///
     /// On exception from the resume hook, returns `Err(InterpError::Exception)`.
+    ///
+    /// # Single-level assumption
+    ///
+    /// `pending_apply_fun` is currently a SINGLE slot on `Process`, not a
+    /// stack. A nested HO BIF call (e.g. `maps:fold(F1, ets:foldl(F2, ...,
+    /// T), M)` where F1's body parks via `ApplyFunCall`) would clobber the
+    /// outer fold's continuation when the inner fold installs its own.
+    /// Rare in real Erlang/Elixir code -- closures inside folds typically
+    /// don't fold-again -- but a real hazard for the general case. Promote
+    /// to `Vec<PendingApplyFun>` when nested HO BIFs become a real consumer
+    /// path; the depth cap (apply_fun_depth <= 256) bounds the stack growth.
     fn handle_sentinel_with_pending_apply_fun(
         &mut self,
         closure_result: dreamvm_term::Term,
