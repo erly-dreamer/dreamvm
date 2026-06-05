@@ -167,6 +167,48 @@ pub fn run(args: DaemonArgs) -> std::process::ExitCode {
     }
 }
 
+/// OTP-compat entry point: invoked when the binary is called as `erl`, `iex`,
+/// `elixir`, or `mix` (via a symlink from `bin/erl` -> `dreamvm-cli`).
+///
+/// The entire argv (everything after `argv[0]`) is treated as OTP-style flags
+/// -- no clap subcommand prefix required. This is exactly the `daemon` path
+/// but with all flags fed into `erl_flags` so the existing `erl_flags_to_vm_args_text`
+/// + `run_erl_shim_flags` machinery processes them faithfully.
+///
+/// Gleam uses two forms:
+///   (a) `erl +B -noshell -boot start_clean -run escript start -extra ...`
+///   (b) `erl -pa <ebin...> -eval testapp@@main:run(...) -noshell -extra`
+///
+/// Both are legal `erl_flags` vectors; the existing parser handles them.
+/// The `-extra ...` convention (everything after `-extra` goes to
+/// `init:get_plain_arguments/0`) is preserved because the flags parser
+/// recognises `-extra` as a terminator and stops consuming flags.
+pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
+    let args = DaemonArgs {
+        config: None,
+        name: None,
+        cookie: None,
+        log_level: None,
+        vm_args: None,
+        sys_config: None,
+        boot_app: Vec::new(),
+        boot: None,
+        start: Vec::new(),
+        listen_port: None,
+        epmd_address: None,
+        shutdown_time: None,
+        check: false,
+        erl_flags,
+    };
+    match run_inner(args) {
+        Ok(code) => std::process::ExitCode::from(code),
+        Err(DaemonError { code, message }) => {
+            eprintln!("error: {message}");
+            std::process::ExitCode::from(code)
+        }
+    }
+}
+
 /// A daemon-startup failure: an exit code + a human-readable diagnostic.
 struct DaemonError {
     code: u8,

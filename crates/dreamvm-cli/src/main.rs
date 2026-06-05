@@ -11,6 +11,43 @@ use dreamvm_term::Repr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+// ---------------------------------------------------------------------------
+// argv[0]-aware OTP-compat dispatch
+// ---------------------------------------------------------------------------
+
+/// The set of binary names that trigger OTP-compat argument parsing.
+///
+/// When `bin/erl` (or `bin/iex`) is a symlink to `dreamvm-cli`, `argv[0]`
+/// contains `"erl"` or `"iex"` as the basename. These names bypass clap
+/// subcommand parsing and route to `daemon_cmd::run_as_erl`, which feeds the
+/// entire argv into the existing OTP-flag parser the `daemon` subcommand uses
+/// for its `-- ERL_FLAGS...` trailing tokens.
+///
+/// `iex`, `elixir`, and `mix` also use `erl` under the hood (Elixir's boot
+/// scripts invoke `erl` directly), so they share the same dispatch path.
+const OTP_SHIM_NAMES: &[&str] = &["erl", "iex", "elixir", "mix"];
+
+/// Extract the basename (no path, no extension) from an argv[0] string.
+fn argv0_basename(argv0: &str) -> &str {
+    // Strip any directory prefix.
+    let name = argv0
+        .rsplit_once(['/', '\\'])
+        .map(|(_, base)| base)
+        .unwrap_or(argv0);
+    // Strip any extension (e.g. ".exe" on Windows).
+    name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
+}
+
+/// Return `true` when the binary was invoked under an OTP-shim name.
+fn is_otp_shim_invocation() -> bool {
+    let argv0 = match std::env::args().next() {
+        Some(a) => a,
+        None => return false,
+    };
+    let base = argv0_basename(&argv0);
+    OTP_SHIM_NAMES.contains(&base)
+}
+
 // The `crashdump` subcommand (v0.5 Z2). Self-contained so the Z1 CLI-growth
 // chunk can absorb it; see `crashdump_cmd` for the one-line wiring seam.
 mod crashdump_cmd;
@@ -140,6 +177,23 @@ enum InspectWhat {
 // ---------------------------------------------------------------------------
 
 fn main() -> ExitCode {
+    // argv[0]-aware OTP-compat dispatch: when the binary is invoked as `erl`,
+    // `iex`, `elixir`, or `mix` (via a symlink), bypass clap subcommands and
+    // feed the entire argv into the OTP-style flag parser that the `daemon`
+    // subcommand already uses for its `-- ERL_FLAGS...` trailing tokens.
+    //
+    // Decision tree:
+    //   - argv[0] basename in OTP_SHIM_NAMES -> OTP-compat parser, no clap
+    //   - otherwise                          -> clap subcommand parser
+    //
+    // This is the minimal-surgery path: the OTP-flag machinery already exists
+    // in `daemon_cmd`; we just expose it at the top level when `erl`-invoked.
+    if is_otp_shim_invocation() {
+        // Skip argv[0]; everything else is OTP-style flags.
+        let erl_flags: Vec<String> = std::env::args().skip(1).collect();
+        return daemon_cmd::run_as_erl(erl_flags);
+    }
+
     let cli = Cli::parse();
     match cli.command {
         Command::Run {
@@ -709,14 +763,75 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
 }
 
 // ---------------------------------------------------------------------------
-// Unit tests for the arg parser
+// Unit tests for the arg parser and argv[0] dispatch helpers
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    // -- argv[0] basename extraction --
+
+    #[test]
+    fn argv0_basename_plain_name() {
+        assert_eq!(argv0_basename("erl"), "erl");
+    }
+
+    #[test]
+    fn argv0_basename_absolute_path() {
+        assert_eq!(argv0_basename("/usr/local/bin/erl"), "erl");
+    }
+
+    #[test]
+    fn argv0_basename_relative_path() {
+        assert_eq!(argv0_basename("../bin/erl"), "erl");
+    }
+
+    #[test]
+    fn argv0_basename_with_extension() {
+        assert_eq!(argv0_basename("erl.exe"), "erl");
+    }
+
+    #[test]
+    fn argv0_basename_dreamvm_cli() {
+        assert_eq!(argv0_basename("dreamvm-cli"), "dreamvm-cli");
+    }
+
+    // -- OTP-shim name recognition --
+
+    #[test]
+    fn is_otp_shim_name_erl() {
+        assert!(OTP_SHIM_NAMES.contains(&"erl"));
+    }
+
+    #[test]
+    fn is_otp_shim_name_iex() {
+        assert!(OTP_SHIM_NAMES.contains(&"iex"));
+    }
+
+    #[test]
+    fn is_otp_shim_name_elixir() {
+        assert!(OTP_SHIM_NAMES.contains(&"elixir"));
+    }
+
+    #[test]
+    fn is_otp_shim_name_mix() {
+        assert!(OTP_SHIM_NAMES.contains(&"mix"));
+    }
+
+    #[test]
+    fn is_not_otp_shim_name_dreamvm_cli() {
+        assert!(!OTP_SHIM_NAMES.contains(&"dreamvm-cli"));
+    }
+
+    #[test]
+    fn is_not_otp_shim_name_dreamvm() {
+        assert!(!OTP_SHIM_NAMES.contains(&"dreamvm"));
+    }
+
+    // -- arg parser (pre-existing tests) --
+
     use dreamvm::Term;
-    use dreamvm_term::Repr;
 
     #[test]
     fn parse_integer_positive() {
