@@ -63,8 +63,8 @@
 //! | `erts_internal:system_monitor/3` | WIRED | Writes to `crate::trace::SYSTEM_MONITOR` |
 //! | `erts_internal:breakpoint/4` | STUB | Returns `ok` |
 //! | `erts_internal:notify_breakpoint_hit/3` | STUB | Returns `ok` |
-//! | `erts_internal:mc_iterator/1` | STUB | Match-context iterator; returns [] |
-//! | `erts_internal:mc_refill/1` | STUB | Returns `{[], none}` |
+//! | `erts_internal:mc_iterator/1` | WIRED (elsewhere) | MAP-comprehension iterator; lives in `dreamvm-bif-maps` |
+//! | `erts_internal:mc_refill/1` | WIRED (elsewhere) | MAP-comprehension refill; lives in `dreamvm-bif-maps` |
 //!
 //! ### MISSING -- not yet implemented (deferred with engineering reason)
 //!
@@ -517,30 +517,47 @@ pub fn bif_erts_internal_perf_counter_unit() -> Result<Term, Exception> {
 // erts_internal:term_to_string/1,2
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:term_to_string(Term) -> binary()`.
+/// `erts_internal:term_to_string(Term) -> string()`.
 ///
-/// Internal pretty-print: renders a term as a UTF-8 binary using the same
-/// `Display` implementation that backs `io:format("~p", ...)`.  Used by
-/// OTP debug / crash-report paths.
+/// Internal pretty-print: renders a term as a charlist (list of Unicode
+/// codepoints). Used by OTP's `init:things_to_string/1` and crash-dump
+/// paths, both of which use `++` (list concatenation) on the result.
 ///
-/// OTP source: NIF stub; `erts/emulator/beam/bif.c` (or erl_bif_info.c).
+/// OTP C implementation uses `buf_to_intlist` which converts bytes to a list
+/// of integers -- i.e. returns a charlist, NOT a binary.
+///
+/// OTP source: `erts/emulator/beam/bif.c:4146` (`erts_internal_term_to_string_2`);
+/// called by `erts/preloaded/src/init.erl:666` as `" (" ++ term_to_string(X,
+/// 32768) ++ ")"`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "term_to_string", arity = 1, cost = 2)]
 pub fn bif_erts_internal_term_to_string_1(term: Term) -> Result<Term, Exception> {
     let s = format!("{term}");
-    Ok(Term(Repr::Binary(s.into_bytes())))
+    Ok(str_to_charlist(&s))
 }
 
-/// `erts_internal:term_to_string(Term, Options) -> binary()`.
+/// `erts_internal:term_to_string(Term, Limit) -> string()`.
 ///
-/// Two-argument form; `Options` is a list of `{column_width, N}` etc. that
-/// control line wrapping. DREAM ignores the options and delegates to the /1
-/// form; the binary representation is correct, just not reflowed.
+/// Two-argument form; `Limit` is a positive integer capping the output length,
+/// or `undefined` for no limit. DREAM ignores the limit but returns the correct
+/// type: a charlist, not a binary.
 ///
-/// OTP source: NIF stub; same underlying C as /1.
+/// OTP source: `erts/emulator/beam/bif.c:4146` (`erts_internal_term_to_string_2`).
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "term_to_string", arity = 2, cost = 2)]
-pub fn bif_erts_internal_term_to_string_2(term: Term, _opts: Term) -> Result<Term, Exception> {
+pub fn bif_erts_internal_term_to_string_2(term: Term, _limit: Term) -> Result<Term, Exception> {
     let s = format!("{term}");
-    Ok(Term(Repr::Binary(s.into_bytes())))
+    Ok(str_to_charlist(&s))
+}
+
+/// Convert a Rust `&str` to an Erlang charlist (proper list of integer codepoints).
+///
+/// This matches OTP's `buf_to_intlist` in `bif.c`, which is what all the
+/// `*_to_string` C BIFs ultimately call to produce their return value.
+fn str_to_charlist(s: &str) -> Term {
+    let mut list = Term(Repr::Nil);
+    for cp in s.chars().rev() {
+        list = Term(Repr::Cons(Box::new((Term(Repr::Int(cp as i64)), list))));
+    }
+    list
 }
 
 // ---------------------------------------------------------------------------
@@ -746,29 +763,33 @@ pub fn bif_erts_internal_erase_persistent_terms() -> Result<Term, Exception> {
 // erts_internal:processes_next/1
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:processes_next(IterRef) -> {[Pid,...], NewRef} | {end_of_table, _}`.
+/// `erts_internal:processes_next(IterRef) -> {NewIterRef, [Pid,...]} | none`.
 ///
 /// Underlying iterator for `erlang:processes_next/1`. Iterates over the
 /// process table in chunks.
 ///
-/// DREAM stub: returns `{end_of_table, none}`. The full implementation
-/// requires exposing a process-table iterator via a per-VM handle.
-/// Callers (`erlang:processes/0`) use `erlang:processes/0` directly which
-/// is wired via process.rs; this entry point is only needed when code
-/// calls `erlang:processes_next/1` explicitly.
+/// OTP contract (from `erts_internal.erl` spec):
+///   `processes_next(integer()) -> {integer(), [pid()]} | 'none'`
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl:5658`;
+/// The public `erlang:processes_next/1` wrapper checks for the atom `none` to
+/// detect end-of-table. Returning a tuple here would crash the caller.
+///
+/// DREAM stub: returns `none` (table always empty from this entry point).
+/// The full implementation requires exposing a process-table iterator via a
+/// per-VM handle. Callers (`erlang:processes/0`) use `erlang:processes/0`
+/// directly which is wired via process.rs; this entry point is only needed
+/// when code calls `erlang:processes_next/1` explicitly.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1176` (NIF stub spec);
+/// `erts/preloaded/src/erlang.erl:5651` (`erlang:processes_next/1` wrapper);
 /// `erts/emulator/beam/erl_bif_info.c` `processes_next_1`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "processes_next", arity = 1, cost = 1)]
 pub fn bif_erts_internal_processes_next(_iter_ref: Term) -> Result<Term, Exception> {
-    // Honest stub: signal end-of-table so callers don't loop forever.
+    // Honest stub: return none so erlang:processes_next/1 wrapper terminates.
     // Engineering reason for full deferral: process-table iteration requires
     // a snapshot-stable cursor, which the current single-linked ProcessTable
     // does not expose. v0.6 deferred.
-    Ok(Term(Repr::Tuple(vec![
-        atom_named("end_of_table"),
-        atom_named("none"),
-    ])))
+    Ok(atom_named("none"))
 }
 
 // ---------------------------------------------------------------------------
@@ -781,8 +802,9 @@ pub fn bif_erts_internal_processes_next(_iter_ref: Term) -> Result<Term, Excepti
 /// or `-sname` on the command line). DREAM always starts with a static node
 /// name; return `false`.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl:3725`.
-/// `erlang:is_alive/0` calls this when `node() =:= nonode@nohost`.
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1131`.
+/// Note: `erlang.erl:3725` (`is_alive/0`) calls this when
+/// `node() =:= nonode@nohost`.
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "dynamic_node_name",
@@ -798,7 +820,7 @@ pub fn bif_erts_internal_dynamic_node_name_0() -> Result<Term, Exception> {
 /// Enable/disable dynamic node naming. No-op in DREAM (node name is set at
 /// startup). Called by `net_kernel` when transitioning the node name.
 ///
-/// OTP source: `erts/preloaded/src/net_kernel.erl`.
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1142`.
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "dynamic_node_name",
@@ -1060,30 +1082,37 @@ pub fn bif_erts_internal_system_monitor_3(
 // erl_debugger stubs (OTP 28+)
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:breakpoint(Module, Function, Arity, Enable) -> ok`.
+/// `erts_internal:breakpoint(Module, Function, Arity, Line) -> ok`.
 ///
-/// Set/clear a breakpoint in a function. Used by `erl_debugger` (OTP 28+).
+/// Called by the compiled bytecode when execution reaches a breakpoint on the
+/// given `Line`. In OTP this is pure Erlang: it sends a `{MFA, Line, ResumeAction}`
+/// notification to the debugger via `notify_breakpoint_hit/3` and then blocks
+/// until the debugger sends the resume signal. Used by `erl_debugger` (OTP 28+).
 ///
-/// DREAM stub: returns `ok`. Full debugger is its own chunk.
+/// DREAM stub: returns `ok` immediately (no debug suspension). Full debugger
+/// substrate is its own chunk.
 ///
-/// OTP source: `erts/preloaded/src/erts_internal.erl` (NIF stub).
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1193` (pure Erlang, not a NIF).
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "breakpoint", arity = 4, cost = 1)]
 pub fn bif_erts_internal_breakpoint(
     _module: Term,
     _function: Term,
     _arity: Term,
-    _enable: Term,
+    _line: Term,
 ) -> Result<Term, Exception> {
     Ok(ok())
 }
 
-/// `erts_internal:notify_breakpoint_hit(Pid, Meta, Info) -> ok`.
+/// `erts_internal:notify_breakpoint_hit(MFA, Line, ResumeAction) -> ok | term()`.
 ///
-/// Notify the debugger that a breakpoint was hit. Used by `erl_debugger`.
+/// NIF called by `breakpoint/4` to send a breakpoint-hit event to the active
+/// debugger. Returns `ok` when a debugger is listening; the caller then blocks
+/// on a `ResumeRef` message. DREAM has no debugger substrate; returns `ok`
+/// (caller's receive in `breakpoint/4` will never fire, but DREAM never calls
+/// the Erlang `breakpoint/4` body -- it intercepts the call at the BIF layer).
 ///
-/// DREAM stub: returns `ok`.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl` (NIF stub).
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1202` (NIF stub);
+/// `erl_debugger.c` (native implementation).
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "notify_breakpoint_hit",
@@ -1246,26 +1275,46 @@ mod tests {
     }
 
     // ---- term_to_string ----
+    //
+    // term_to_string must return a charlist (list of integer codepoints), not a
+    // binary. OTP's C implementation calls buf_to_intlist; callers like
+    // init:things_to_string/1 use ++ (list concat) on the result.
 
-    #[test]
-    fn term_to_string_integer() {
-        let r = bif_erts_internal_term_to_string_1_inner(int(42)).unwrap();
-        assert_eq!(r, Term(Repr::Binary(b"42".to_vec())));
+    /// Build a charlist from a &str for test assertions.
+    fn charlist(s: &str) -> Term {
+        super::str_to_charlist(s)
     }
 
     #[test]
-    fn term_to_string_atom() {
+    fn term_to_string_integer_returns_charlist() {
+        let r = bif_erts_internal_term_to_string_1_inner(int(42)).unwrap();
+        assert_eq!(r, charlist("42"));
+    }
+
+    #[test]
+    fn term_to_string_atom_returns_charlist() {
         let t = atom_named("hello");
         let r = bif_erts_internal_term_to_string_1_inner(t).unwrap();
-        assert_eq!(r, Term(Repr::Binary(b"hello".to_vec())));
+        assert_eq!(r, charlist("hello"));
     }
 
     #[test]
-    fn term_to_string_2_ignores_opts() {
+    fn term_to_string_2_returns_same_as_1() {
         let t = int(7);
         let r1 = bif_erts_internal_term_to_string_1_inner(t.clone()).unwrap();
         let r2 = bif_erts_internal_term_to_string_2_inner(t, nil()).unwrap();
         assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn term_to_string_is_list_not_binary() {
+        // Regression: previously returned Repr::Binary; must be a list so that
+        // `++ ` (list concat) in init:things_to_string/1 does not crash.
+        let r = bif_erts_internal_term_to_string_1_inner(int(1)).unwrap();
+        assert!(
+            matches!(r.0, Repr::Cons(_) | Repr::Nil),
+            "term_to_string must return a charlist, not a binary"
+        );
     }
 
     // ---- cmp_term ----
@@ -1404,15 +1453,17 @@ mod tests {
     }
 
     // ---- processes_next (stub) ----
+    //
+    // The OTP spec: `processes_next(integer()) -> {integer(), [pid()]} | 'none'`.
+    // The erlang:processes_next/1 wrapper checks for the atom `none`; returning
+    // a tuple like `{end_of_table, none}` would crash the wrapper.
 
     #[test]
-    fn processes_next_returns_end_of_table() {
+    fn processes_next_returns_none_atom() {
         let r = bif_erts_internal_processes_next_inner(nil()).unwrap();
-        if let Repr::Tuple(elems) = &r.0 {
-            assert_eq!(elems[0], atom_named("end_of_table"));
-        } else {
-            panic!("expected tuple");
-        }
+        // Must return the atom `none`, not a tuple, so erlang:processes_next/1
+        // wrapper terminates cleanly.
+        assert_eq!(r, atom_named("none"));
     }
 
     // mc_iterator / mc_refill moved to dreamvm-bif-maps -- see the note
