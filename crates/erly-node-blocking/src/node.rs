@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use erly_app_runtime_blocking::AppRuntimeClient;
 use erly_code_blocking::CodeClient;
 use erly_erldist::{Adapter, PeerInfo};
 use erly_erldist::{AltactTarget, MonitorTarget, SpawnReplyFlags, SpawnResult};
@@ -1976,6 +1977,26 @@ impl Node {
         let (rpc, handle, pid, mailbox, _peer_info) =
             self.start_client_parts(peer, spawn_negotiated)?;
         Ok((rpc, handle, pid, mailbox))
+    }
+
+    /// Start a Node-bound `erly-app-runtime-blocking` client targeting `peer`
+    /// (ADR 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`AppRuntimeClient`]
+    /// via its `with_adapter` entry point. `application` BIFs use the rex
+    /// `gen_server:call` path (no spawn negotiation), matching
+    /// `AppRuntimeClient::connect`.
+    ///
+    /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
+    /// connection.
+    pub fn start_app_runtime_blocking(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<(AppRuntimeClient<NodePeerHandle>, Pid, Mailbox), NodeError> {
+        let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
+        Ok((
+            AppRuntimeClient::with_adapter(handle, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
     }
 
     /// Start a Node-bound `erly-code-blocking` client targeting `peer` (ADR
