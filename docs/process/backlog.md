@@ -1271,20 +1271,26 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
   accepted-and-ignored.
 - **Reject or warn on unrecognised `+` flags** -- operators
   currently get zero feedback on `vm.args` typos.
-- **DREAM install directory layout** -- ERTS-equivalent paths
-  so `mix release` startup scripts can resolve `$ROOTDIR`,
-  `bin/erl`, `bin/erlc`, `bin/epmd` symlinks. Required for
-  the `bin/<app> start` muscle-memory flow.
-- **`cargo xtask install` recipe** -- produce the install
-  layout + symlinks; ship as a single command.
+- ~~**DREAM install directory layout**~~ CLOSED (#il-3). Decision:
+  `~/.local/share/dream/<vsn>/` (per-user XDG, mise-compatible).
+  Layout: `bin/erl` (dreamvm-cli binary), `bin/erlc` (symlink to
+  system erlc), `bin/epmd` (epmd_shim.sh copy), `erts-<vsn>/bin/`
+  (symlinks), `releases/<vsn>/OTP_VERSION`, `lib/` placeholder.
+  Rationale + full tree documented in `docs/crates/dreamvm-cli.md`
+  "FHS layout decision".
+- ~~**`cargo xtask install` recipe**~~ CLOSED (#il-1). Implemented
+  in `crates/xtask/src/install.rs`; `just install` is the
+  one-step entry point. Produces the FHS tree above; idempotent.
+  Requires prior `cargo build --release -p dreamvm-cli`.
 - **`mise` plugin** (`bin/install` + `bin/list-all` shell
   scripts) so `mise install dream@0.6` works alongside
   `mise install erlang@28.3`.
 - **`asdf-dream` plugin** for the asdf ecosystem (community
   plugin shape).
-- **`epmd` shim binary** -- pass-through to system epmd so
-  scripts that call `epmd` directly (e.g., `epmd -names`) do
-  not fail.
+- ~~**`epmd` shim binary**~~ CLOSED (#il-2). Implemented as
+  `scripts/epmd_shim.sh`: `#!/bin/sh` pass-through that resolves
+  system epmd from `$ERL_EPMD_PATH`, then `PATH`, then the
+  mise install tree. Copied to `bin/epmd` by `cargo xtask install`.
 - **`rex` gen_server auto-start** on distributed node boot
   (prerequisite for `erl_call` / `rpc:call` via the legacy
   `rex` path).

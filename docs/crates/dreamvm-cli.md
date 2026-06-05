@@ -586,6 +586,96 @@ async choice lives here at the binary (L9), the correct place for it.
   `inspect` subcommands + the daemon's scheduler/node construction.
 - `assert_cmd` (dev-dep) -- integration test harness.
 
+## FHS layout decision (#il-3)
+
+**Decision: per-user versioned install at `~/.local/share/dream/<vsn>/`.**
+
+Rationale:
+
+1. **Aligns with `mise` install conventions.** The forthcoming
+   `mise install dream@<vsn>` plugin will point at exactly this tree.
+   Mise installs tools into `~/.local/share/mise/installs/<tool>/<vsn>/`;
+   using the structurally equivalent `~/.local/share/dream/<vsn>/` for
+   DREAM's own `cargo xtask install` path means the layouts are
+   interchangeable without a migration step.
+
+2. **No root privileges required.** Per-user `~/.local/share/` requires
+   no `sudo` and follows the XDG base-directory convention (`$XDG_DATA_HOME`,
+   defaulting to `~/.local/share`). System-wide `/usr/local/dream` was
+   considered but rejected: it requires root on most distros and is
+   unnecessary for a developer tool.
+
+3. **Multiple DREAM versions coexist.** `~/.local/share/dream/0.4.0/` and
+   `~/.local/share/dream/0.6.0/` are distinct trees; `PATH` picks the active
+   one. A `~/.local/share/dream/current` symlink (not yet in the install
+   recipe but reserved) would let operators set a default without `PATH`
+   surgery.
+
+**OTP-compatible FHS layout under `<root> = ~/.local/share/dream/<vsn>/`:**
+
+```text
+<root>/
+  bin/
+    erl          -- the dreamvm-cli release binary (hard copy)
+    erlc         -- symlink to system erlc from the OTP toolchain
+    epmd         -- copy of scripts/epmd_shim.sh (pass-through to system epmd)
+    escript      -- symlink to system escript (best-effort)
+    run_erl      -- symlink to system run_erl (best-effort)
+    to_erl       -- symlink to system to_erl (best-effort)
+    erl_call     -- symlink to system erl_call (best-effort)
+    dialyzer     -- symlink to system dialyzer (best-effort)
+  erts-<vsn>/
+    bin/
+      erl        -- symlink to ../../bin/erl
+      erlc       -- symlink to ../../bin/erlc
+      epmd       -- symlink to ../../bin/epmd
+  releases/
+    <vsn>/
+      OTP_VERSION  -- "dream-<vsn>" (for release tooling that reads this file)
+  lib/             -- placeholder for future .ez / app libraries
+```
+
+`mix release` boot scripts resolve `$ROOTDIR` by walking up from the
+`erl` binary location. With `erl` at `<root>/bin/erl`, OTP's `erl.src`
+`$ROOTDIR` computation (`dirname $(dirname $0)`) resolves to `<root>`.
+Scripts that also need `$ROOTDIR/erts-<vsn>/bin/erlexec` find it via
+the `erts-<vsn>/bin/erl` symlink, which re-enters the same `bin/erl`.
+
+**`erlc` and `epmd` stance:**
+
+- `erlc` is shimmed as a symlink to the system `erlc` from the
+  mise-pinned OTP. DREAM does not compile Erlang source; pointing at the
+  canonical `erlc` is the ecosystem-citizenship position (see
+  `docs/stewardship/ecosystem-citizenship.md`). Self-contained embed of
+  the OTP compiler would require vendoring several MB of OTP and is
+  deferred.
+- `epmd` is shimmed via `scripts/epmd_shim.sh`, a `#!/bin/sh` script
+  that `exec`s the system `epmd`. DREAM's erly-epmd-tokio is the client;
+  the epmd daemon itself remains the OTP-standard one. The shim resolves
+  `epmd` from `$ERL_EPMD_PATH`, then `PATH`, then the mise install tree.
+  Running our own epmd daemon vs piggybacking is deferred until a concrete
+  use case requires it.
+
+**`cargo xtask install` / `just install`:**
+
+```sh
+# Build and install in one step:
+just install
+
+# Or explicitly:
+cargo build --release -p dreamvm-cli
+cargo xtask install [--prefix <DIR>] [--vsn <VERSION>]
+
+# After install, add to PATH:
+export PATH="$HOME/.local/share/dream/0.4.0/bin:$PATH"
+which erl   # -> ~/.local/share/dream/0.4.0/bin/erl
+```
+
+The `install` subcommand in `crates/xtask/src/install.rs` is
+idempotent (re-installs overwrite existing files/symlinks) and
+requires a prior `cargo build --release -p dreamvm-cli`. It fails
+loudly if the release binary or `scripts/epmd_shim.sh` are absent.
+
 ## Open questions
 
 - **Should `Vm` expose `ModuleRepr`/`DreamModule` introspection methods

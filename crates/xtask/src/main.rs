@@ -66,6 +66,13 @@
 //!   appears exactly once. Duplicate `#[bif]` annotations (the `crc32` clash
 //!   pattern) are reported with the MFA. Wired into `just gate` for fast-fail
 //!   before commits land.
+//! - `install`              -- produce the OTP-compatible DREAM install tree
+//!   under `~/.local/share/dream/<vsn>/` (bin/erl, bin/erlc symlink, bin/epmd
+//!   shim, erts-<vsn>/bin/ symlinks, releases/<vsn>/OTP_VERSION). Requires a
+//!   prior `cargo build --release -p dreamvm-cli`. Options: `--prefix <DIR>`
+//!   (default `~/.local/share/dream`) and `--vsn <VERSION>` (default from
+//!   workspace `Cargo.toml`). See `scripts/epmd_shim.sh` and
+//!   `docs/crates/dreamvm-cli.md` for the FHS layout decision.
 
 use std::collections::{HashMap, HashSet};
 use std::process::{self, Command};
@@ -76,6 +83,7 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 mod bif_gap_sweep;
 mod check_bif_duplicates;
 mod fixtures;
+mod install;
 mod oracle;
 
 fn main() {
@@ -108,6 +116,10 @@ fn main() {
         Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
         Some("check-bif-duplicates") => {
             exit_on_err(check_bif_duplicates::cmd_check_bif_duplicates())
+        }
+        Some("install") => {
+            let remaining: Vec<String> = args.collect();
+            exit_on_err(install::cmd_install(&remaining))
         }
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
@@ -173,6 +185,11 @@ fn usage() {
     eprintln!("  verify-fixtures    verify .erl sha256 matches provenance (read-only; CI-safe)");
     eprintln!(
         "  verify-otp-fixtures  verify committed otp/*.beam match the pinned OTP install (drift check)"
+    );
+    eprintln!(
+        "  install              produce the OTP-compatible DREAM install tree under \
+         ~/.local/share/dream/<vsn>/ (see scripts/epmd_shim.sh; requires a prior \
+         `cargo build --release -p dreamvm-cli`)"
     );
 }
 

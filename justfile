@@ -74,6 +74,17 @@ acceptance-fixtures:
     cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix compile
     @echo "Built acceptance app ebin under acceptance/phoenix_app/_build/"
 
+# Build and install DREAM into ~/.local/share/dream/<vsn>/ (OTP-compatible FHS
+# layout: bin/erl, bin/erlc symlink, bin/epmd shim, erts-<vsn>/bin/ symlinks).
+# Requires a prior release build; builds it first if not present.
+#
+# After install, add ~/.local/share/dream/<vsn>/bin to PATH to use `erl` as
+# the DREAM binary.  Mix release boot scripts resolve $ROOTDIR from the
+# installed tree.  See `docs/crates/dreamvm-cli.md` "FHS layout decision".
+install:
+    cargo build --release -p dreamvm-cli
+    cargo xtask install
+
 # v0.5 G1 acceptance harness: spawn a 3-node DREAM cluster (real OS processes)
 # over TLS dist and assert cluster-formation + crash-handling.
 #
