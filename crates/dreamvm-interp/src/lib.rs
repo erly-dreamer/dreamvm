@@ -719,11 +719,10 @@ pub enum InterpError {
     Trapped {
         /// Instruction pointer to resume at when the async operation completes.
         resume_ip: usize,
-        /// In-flight trap future produced by a `BifReturn::Trap` BIF (chunk 3+
-        /// new path). `None` on the legacy `async_bif::arm` path (chunk 3 bridge
-        /// state): the future is stored in the global registry there and will be
-        /// migrated to this field in chunk 4.
-        future: Option<DebugFuture>,
+        /// In-flight trap future. Produced by a `BifReturn::Trap` BIF; always
+        /// present (the global-registry bridge state was removed in task #4
+        /// chunk 6).
+        future: DebugFuture,
     },
 
     /// The process called `erlang:hibernate/3` (`Module:Function(Args)`): it
@@ -803,8 +802,10 @@ pub enum InterpError {
 /// Most opcode arms return `Continue` (implicit fall-through to the next
 /// instruction). The remaining variants carry the data the trampoline needs
 /// to either finalize the slot (Halt) or save state and return a
-/// pause-variant to the scheduler (Yield/Wait/WaitTimeout/Trap/Hibernate/
-/// ModuleNotLoaded).
+/// pause-variant to the scheduler (Yield/Wait/WaitTimeout/Hibernate/
+/// ModuleNotLoaded). Async-BIF traps surface directly as
+/// `Err(InterpError::Trapped { future })` without going through a
+/// `DispatchStep` variant.
 #[derive(Debug)]
 pub enum DispatchStep {
     /// Advance to the next iteration of the dispatch trampoline.
@@ -830,11 +831,6 @@ pub enum DispatchStep {
         timeout_ip: usize,
         /// Relative timeout in monotonic milliseconds.
         timeout_ms: u64,
-    },
-    /// The process trapped on an async BIF.
-    Trap {
-        /// IP to resume at when the async operation completes.
-        resume_ip: usize,
     },
     /// The process called `erlang:hibernate/3`.
     Hibernate {
@@ -4143,15 +4139,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     timeout_ms,
                 })
             }
-            DispatchStep::Trap { resume_ip } => {
-                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
-                // Old async_bif::arm path: future is None; the scheduler
-                // drains the global registry in chunk 3 bridge state.
-                Err(InterpError::Trapped {
-                    resume_ip,
-                    future: None,
-                })
-            }
             DispatchStep::Hibernate {
                 resume_ip,
                 resume_args,
@@ -5331,27 +5318,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             match self.bif_table.dispatch(bif_ref, &expanded_args) {
                 Ok(BifReturn::Term(result)) => {
                     self.process.x_regs[0] = result;
-                    let trap = dreamvm_resources::async_bif::take_pending_trap();
                     if !is_tail {
                         self.process.ip += 1;
-                        if trap {
-                            return Some(Ok(DispatchStep::Trap {
-                                resume_ip: self.process.ip,
-                            }));
-                        }
                         return Some(Ok(DispatchStep::Continue));
                     }
                     // Tail path: pop the frame manually (need to reject a
-                    // top-level-tail-BIF trap, which `tail_return_step`
+                    // top-level-tail-BIF return, which `tail_return_step`
                     // can't express).
                     match self.process.call_stack.pop() {
                         Some(frame) => {
                             if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                                if trap {
-                                    return Some(Err(InterpError::UnsupportedInstruction {
-                                        name: "trap_from_top_level_tail_call",
-                                    }));
-                                }
                                 return Some(Ok(DispatchStep::Halt(
                                     self.process.x_regs[0].clone(),
                                 )));
@@ -5360,32 +5336,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             if let Some(cm) = frame.return_module {
                                 self.cur_module = cm;
                             }
-                            if trap {
-                                return Some(Ok(DispatchStep::Trap {
-                                    resume_ip: self.process.ip,
-                                }));
-                            }
                             Some(Ok(DispatchStep::Continue))
                         }
-                        None => {
-                            if trap {
-                                Some(Err(InterpError::UnsupportedInstruction {
-                                    name: "trap_from_top_level_tail_call",
-                                }))
-                            } else {
-                                Some(Ok(DispatchStep::Halt(self.process.x_regs[0].clone())))
-                            }
-                        }
+                        None => Some(Ok(DispatchStep::Halt(self.process.x_regs[0].clone()))),
                     }
                 }
                 Ok(BifReturn::Trap(future)) => {
-                    // New path (chunk 3): apply_fun BIF returned a future.
-                    // Mirror the old trap logic: non-tail = ip+1; tail = pop frame.
+                    // BIF returned a future: non-tail = ip+1; tail = pop frame.
                     if !is_tail {
                         self.process.ip += 1;
                         return Some(Err(InterpError::Trapped {
                             resume_ip: self.process.ip,
-                            future: Some(DebugFuture(future)),
+                            future: DebugFuture(future),
                         }));
                     }
                     match self.process.call_stack.pop() {
@@ -5401,7 +5363,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             }
                             Some(Err(InterpError::Trapped {
                                 resume_ip: self.process.ip,
-                                future: Some(DebugFuture(future)),
+                                future: DebugFuture(future),
                             }))
                         }
                         None => Some(Err(InterpError::UnsupportedInstruction {
@@ -5436,7 +5398,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Ok(BifReturn::Trap(future)) => {
                     // Process BIFs don't currently trap; route anyway for
-                    // consistency with the new BifReturn shape (chunk 3+).
+                    // consistency with the BifReturn shape.
                     if is_tail {
                         Some(Err(InterpError::UnsupportedInstruction {
                             name: "trap_from_process_bif_tail",
@@ -5445,7 +5407,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.process.ip += 1;
                         Some(Err(InterpError::Trapped {
                             resume_ip: self.process.ip,
-                            future: Some(DebugFuture(future)),
+                            future: DebugFuture(future),
                         }))
                     }
                 }
@@ -5625,7 +5587,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             self.process.ip += 1;
                             Some(Err(InterpError::Trapped {
                                 resume_ip: self.process.ip,
-                                future: Some(DebugFuture(future)),
+                                future: DebugFuture(future),
                             }))
                         }
                     }
@@ -5885,21 +5847,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // pushed, so advance past the call_ext like any
                             // other expression-yielding opcode.
                             self.process.ip += 1;
-                            // K1 trap check: a blocking I/O BIF (gen_tcp /
-                            // ssl accept/recv/send) does NOT block the
-                            // scheduler thread. It spawns a driver task,
-                            // registers the result channel, and sets the
-                            // trap-intent flag. If set, the `result` above
-                            // is a placeholder; park the self.process here and
-                            // resume at the post-call IP when the async op
-                            // completes (the scheduler writes the real
-                            // result into X[0] on resume). OTP analogue:
-                            // `ERTS_BIF_YIELD` / trap (`bif.h`).
-                            if dreamvm_resources::async_bif::take_pending_trap() {
-                                return Ok(DispatchStep::Trap {
-                                    resume_ip: self.process.ip,
-                                });
-                            }
                             // A.3 yield/0 hookup: `erlang:yield/0` is a pure
                             // BIF that returns `true`; its scheduler effect
                             // (force a reschedule) cannot be expressed inside
@@ -5912,11 +5859,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             }
                         }
                         Ok(BifReturn::Trap(future)) => {
-                            // New path (chunk 3): BIF returned a future.
-                            // ip+1 is the post-call_ext instruction.
+                            // BIF returned a future: ip+1 is the post-call_ext instruction.
                             return Err(InterpError::Trapped {
                                 resume_ip: self.process.ip + 1,
-                                future: Some(DebugFuture(future)),
+                                future: DebugFuture(future),
                             });
                         }
                         Err(exc) => {
@@ -5947,7 +5893,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 Ok(BifReturn::Trap(future)) => {
                                     return Err(InterpError::Trapped {
                                         resume_ip: self.process.ip + 1,
-                                        future: Some(DebugFuture(future)),
+                                        future: DebugFuture(future),
                                     });
                                 }
                                 Err(exc) => {
@@ -6458,32 +6404,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             if module_name == "erlang" && func_name == "yield" && dest.arity == 0 {
                                 self.process.fcalls = 0;
                             }
-                            // K1 trap check (tail-call form). A trapping
-                            // blocking BIF set the trap-intent flag; the
-                            // `result` above is a placeholder. A tail call
-                            // has no follow-on instruction in this frame --
-                            // on resume it returns to the *caller*. So pop
-                            // the return frame (as a normal tail-call would),
-                            // then surface `Trapped` with the caller's resume
-                            // IP. The scheduler writes the real BIF result
-                            // into X[0] before resuming, so the caller
-                            // observes the value the tail call produced.
-                            let trap = dreamvm_resources::async_bif::take_pending_trap();
+                            // Tail call: pop the return frame (same as Return opcode).
                             match self.process.call_stack.pop() {
                                 Some(frame) => {
                                     // apply_fun barrier: a closure body whose
                                     // final action is a tail BIF call pops the
                                     // sentinel here -> return the result to
-                                    // apply_fun, never load the sentinel IP. A
-                                    // trap under the sentinel has no caller
-                                    // frame to resume into (same shape as the
-                                    // top-level-tail-call trap below).
+                                    // apply_fun, never load the sentinel IP.
                                     if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                                        if trap {
-                                            return Err(InterpError::UnsupportedInstruction {
-                                                name: "trap_from_top_level_tail_call",
-                                            });
-                                        }
                                         return Ok(DispatchStep::Halt(
                                             self.process.x_regs[0].clone(),
                                         ));
@@ -6506,39 +6434,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     if let Some(cm) = frame.return_module {
                                         self.cur_module = cm;
                                     }
-                                    if trap {
-                                        return Ok(DispatchStep::Trap {
-                                            resume_ip: self.process.ip,
-                                        });
-                                    }
                                 }
                                 None => {
-                                    // Empty call stack: the trapping BIF is
-                                    // the self.process's entire body (a top-level
-                                    // `gen_tcp:accept(L)` with nothing after
-                                    // it). There is no caller frame to resume
-                                    // into. This shape does not occur on the
-                                    // acceptance path -- real acceptor loops
-                                    // call the blocking BIF from inside a
-                                    // function body (the CallExt arm), not as
-                                    // a bare top-level tail call -- so rather
-                                    // than fabricate a synthetic continuation,
-                                    // fail fast per resilience.md. A future
-                                    // need can add a top-level resume frame.
-                                    if trap {
-                                        return Err(InterpError::UnsupportedInstruction {
-                                            name: "trap_from_top_level_tail_call",
-                                        });
-                                    }
                                     return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
                                 }
                             }
                         }
                         Ok(BifReturn::Trap(future)) => {
-                            // Tail BIF trap (new path, chunk 3). Mirror the old
-                            // take_pending_trap() tail path: pop the caller's
-                            // frame and resume there. Same sentinel / empty-stack
-                            // edge cases as the Term arm above.
+                            // Tail BIF trap: pop the caller's frame and resume there.
+                            // Same sentinel / empty-stack edge cases as the Term arm above.
                             match self.process.call_stack.pop() {
                                 Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
                                     return Err(InterpError::UnsupportedInstruction {
@@ -6552,7 +6456,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     }
                                     return Err(InterpError::Trapped {
                                         resume_ip: self.process.ip,
-                                        future: Some(DebugFuture(future)),
+                                        future: DebugFuture(future),
                                     });
                                 }
                                 None => {
@@ -6639,7 +6543,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             }
                                             return Err(InterpError::Trapped {
                                                 resume_ip: self.process.ip,
-                                                future: Some(DebugFuture(future)),
+                                                future: DebugFuture(future),
                                             });
                                         }
                                         None => {
@@ -7127,7 +7031,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // resume_ip is ip+1 (past this gc_bif2 instruction).
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
-                    future: Some(DebugFuture(future)),
+                    future: DebugFuture(future),
                 });
             }
             Err(_) if *fail != Label::NO_FAIL => {
@@ -7172,7 +7076,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(BifReturn::Trap(future)) => {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
-                    future: Some(DebugFuture(future)),
+                    future: DebugFuture(future),
                 });
             }
             Err(_) if *fail != Label::NO_FAIL => {
@@ -7219,7 +7123,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(BifReturn::Trap(future)) => {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
-                    future: Some(DebugFuture(future)),
+                    future: DebugFuture(future),
                 });
             }
             Err(_) if *fail != Label::NO_FAIL => {
@@ -7269,7 +7173,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(BifReturn::Trap(future)) => {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
-                    future: Some(DebugFuture(future)),
+                    future: DebugFuture(future),
                 });
             }
             Err(_) if *fail != Label::NO_FAIL => {
@@ -7310,7 +7214,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(BifReturn::Trap(future)) => {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
-                    future: Some(DebugFuture(future)),
+                    future: DebugFuture(future),
                 });
             }
             Err(_) if *fail != Label::NO_FAIL => {
@@ -7583,7 +7487,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 BifReturn::Trap(future) => {
                     return Err(InterpError::Trapped {
                         resume_ip: self.process.ip + 1,
-                        future: Some(DebugFuture(future)),
+                        future: DebugFuture(future),
                     });
                 }
             }
@@ -7602,7 +7506,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     BifReturn::Trap(future) => {
                         return Err(InterpError::Trapped {
                             resume_ip: self.process.ip + 1,
-                            future: Some(DebugFuture(future)),
+                            future: DebugFuture(future),
                         });
                     }
                 }
@@ -8855,16 +8759,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(BifReturn::Term(result)) => {
                         self.process.x_regs[0] = result;
                         self.process.ip += 1;
-                        if dreamvm_resources::async_bif::take_pending_trap() {
-                            return Ok(DispatchStep::Trap {
-                                resume_ip: self.process.ip,
-                            });
-                        }
                     }
                     Ok(BifReturn::Trap(future)) => {
                         return Err(InterpError::Trapped {
                             resume_ip: self.process.ip + 1,
-                            future: Some(DebugFuture(future)),
+                            future: DebugFuture(future),
                         });
                     }
                     Err(exc) => return Err(InterpError::Exception(exc)),
@@ -8898,7 +8797,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(BifReturn::Trap(future)) => {
                         return Err(InterpError::Trapped {
                             resume_ip: self.process.ip + 1,
-                            future: Some(DebugFuture(future)),
+                            future: DebugFuture(future),
                         });
                     }
                     Err(exc) => return Err(InterpError::Exception(exc)),
@@ -9103,20 +9002,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(BifReturn::Term(result)) => {
                     self.process.x_regs[0] = result;
                     self.process.ip += 1;
-                    // K1 trap check: `apply/3` into a blocking I/O BIF
-                    // (e.g. a gen_server proxying gen_tcp:recv) parks
-                    // and resumes at the post-apply IP. See the CallExt
-                    // arm for the convention.
-                    if dreamvm_resources::async_bif::take_pending_trap() {
-                        return Ok(DispatchStep::Trap {
-                            resume_ip: self.process.ip,
-                        });
-                    }
                 }
                 Ok(BifReturn::Trap(future)) => {
                     return Err(InterpError::Trapped {
                         resume_ip: self.process.ip + 1,
-                        future: Some(DebugFuture(future)),
+                        future: DebugFuture(future),
                     });
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
@@ -9144,7 +9034,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(BifReturn::Trap(future)) => {
                     return Err(InterpError::Trapped {
                         resume_ip: self.process.ip + 1,
-                        future: Some(DebugFuture(future)),
+                        future: DebugFuture(future),
                     });
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
@@ -9375,19 +9265,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(BifReturn::Term(result)) => {
                     self.process.x_regs[0] = result;
                     self.process.ip += 1;
-                    // K1 trap check (apply_last form). BIFs return
-                    // inline (no frame popped here), so resume at the
-                    // post-apply IP exactly like the Apply arm.
-                    if dreamvm_resources::async_bif::take_pending_trap() {
-                        return Ok(DispatchStep::Trap {
-                            resume_ip: self.process.ip,
-                        });
-                    }
                 }
                 Ok(BifReturn::Trap(future)) => {
                     return Err(InterpError::Trapped {
                         resume_ip: self.process.ip + 1,
-                        future: Some(DebugFuture(future)),
+                        future: DebugFuture(future),
                     });
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
@@ -9415,7 +9297,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(BifReturn::Trap(future)) => {
                     return Err(InterpError::Trapped {
                         resume_ip: self.process.ip + 1,
-                        future: Some(DebugFuture(future)),
+                        future: DebugFuture(future),
                     });
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),

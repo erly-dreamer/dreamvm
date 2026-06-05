@@ -105,7 +105,7 @@ use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{Dispatcher, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_port::{PortMessage, PortTable};
-use dreamvm_process::{DebugFuture, ExitReason, ProcessStatus, ProcessTable};
+use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
 use dreamvm_resources::{
     DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, socket_delivery,
 };
@@ -398,8 +398,7 @@ pub struct Scheduler {
     /// onto it without touching the `ProcessTable`. The scheduler drains
     /// the receiver at slot entry in [`Self::run_one`] via
     /// [`Self::drain_dist_inbox`]. This is the same pattern as
-    /// [`dreamvm_resources::socket_delivery`] and
-    /// [`dreamvm_resources::async_bif`].
+    /// [`dreamvm_resources::socket_delivery`].
     ///
     /// The sender is exposed via [`Self::dist_inbox_sender`]; callers
     /// (the daemon, future per-connection routing) clone it to fan out
@@ -1051,8 +1050,8 @@ impl Scheduler {
                     &mut self.application_controller as &mut dyn dreamvm_interp::AcDispatch,
                 ),
             };
-            // K1: publish the running pid so a blocking-I/O BIF that traps can
-            // recover its own pid to arm its trap under the correct owner. Set
+            // K1: publish the running pid so a blocking-I/O BIF can attribute
+            // newly created socket/TLS resources to their owner process. Set
             // before the dispatch, cleared after, so a BIF reads exactly the pid
             // of the process executing it.
             async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
@@ -1314,16 +1313,9 @@ impl Scheduler {
             Err(InterpError::Trapped { resume_ip, future }) => {
                 // K1: the process called a blocking I/O BIF that trapped.
                 //
-                // Two paths coexist in chunk 3 bridge state:
-                //
-                // OLD path (future == None): the BIF used `async_bif::arm()`
-                // and set `PENDING_TRAP`. The result channel lives in the
-                // global `async_bif::Registry`; `resume_completed_traps` drains
-                // it as before. No change here -- the old path is untouched.
-                //
-                // NEW path (future == Some(f)): the BIF returned
-                // `BifReturn::Trap(f)` directly. Install `f` on the process's
-                // `pending_trap` slot; `resume_completed_traps` polls it.
+                // The BIF returned `BifReturn::Trap(future)` directly. Install
+                // the future on the process's `pending_trap` slot;
+                // `resume_completed_traps` polls it.
                 //
                 // Park the process in the DISTINCT `TrapWaiting` state (NOT
                 // `Waiting`): its IP is already advanced past the call and X[0]
@@ -1332,9 +1324,7 @@ impl Scheduler {
                 // exit from trap-park is `resume_completed_traps`.
                 if let Some(proc) = self.table.get_mut(&erl_pid) {
                     proc.status = ProcessStatus::TrapWaiting;
-                    if let Some(DebugFuture(fut)) = future {
-                        proc.pending_trap = Some(fut);
-                    }
+                    proc.pending_trap = Some(future.0);
                 }
                 if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                     task.interp.ip = resume_ip;
@@ -1602,8 +1592,6 @@ impl Scheduler {
             dreamvm_bif_ssl::close_owned_sockets_for_owner(&term_pid, &handle);
         }
         // No tokio runtime: no ports/sockets can have been opened; nothing to do.
-
-        async_bif::cancel(&term_pid);
     }
 
     /// Drop every ETS table owned by `pid`, or transfer to the configured heir.
@@ -2096,101 +2084,23 @@ impl Scheduler {
 
     /// Resume processes whose blocking-I/O BIF trap (K1) has completed.
     ///
-    /// This is the scheduler-side resume half of the BIF trapping convention
-    /// (see `dreamvm_resources::async_bif`). When a process calls a blocking I/O
-    /// BIF (`gen_tcp:accept/recv/send`, `ssl:*`), the BIF spawns a tokio driver
-    /// task and parks its caller instead of `block_on`-ing the scheduler thread.
-    /// `async_bif::drain` returns every trap whose driver task has finished; for
-    /// each, we write the result term into the parked process's `X[0]` (the value
-    /// the BIF "returned") and unpark it: Waiting -> Runnable + re-enqueue, the
-    /// A4 park/unpark contract. A process that has since exited is skipped (its
-    /// trap was already cancelled on exit; the drained result is discarded).
+    /// When a process calls a blocking I/O BIF (`gen_tcp:accept/recv/send`,
+    /// `ssl:*`, `pg:*`), the BIF returns `BifReturn::Trap(future)` and the
+    /// interpreter installs the future on `Process.pending_trap`, then parks
+    /// the caller in `TrapWaiting`. This function polls every such future once
+    /// per scheduler slot with a noop waker: the futures are `JoinHandle`
+    /// wrappers (tokio spawns the actual I/O work) and are already-ready by
+    /// the time the scheduler polls them (Q1 resolution in the trap design doc).
+    ///
+    /// For each ready future:
+    /// - `Poll::Ready(Ok(result))` -- write `result` into `X[0]` and re-enqueue.
+    /// - `Poll::Ready(Err(exc))` -- write `exc` into `task.interp.exception` and
+    ///   re-enqueue (the dispatch loop consumes `pending_exception` at slot entry).
     ///
     /// OTP analogue: a trapped BIF's continuation is scheduled when its async
     /// dependency is ready (`erts_resume` / the I/O readiness path), placing the
     /// result in the process's argument registers before it runs again.
     fn resume_completed_traps(&mut self) {
-        // Reap traps whose owner is no longer trap-parked -- it exited via some
-        // path (signal kill, direct table exit, node sweep) and its driver task
-        // may never complete (a recv with no data + no close blocks forever).
-        // This is the robust single site for trap cleanup: it does not depend on
-        // every exit path calling `cancel`, and it stops `has_pending` lingering
-        // true (which would keep the node loop active-yielding indefinitely).
-        {
-            let table = &self.table;
-            async_bif::retain(|owner| {
-                table
-                    .get(owner.inner())
-                    .map(|p| p.status == ProcessStatus::TrapWaiting)
-                    .unwrap_or(false)
-            });
-        }
-        for completed in async_bif::drain() {
-            let pid: ErlPid = completed.owner.into_inner();
-
-            // The process must still be live and parked in `TrapWaiting` -- the
-            // distinct trap-park state. It was parked by the `Trapped` arm with
-            // its IP already advanced past the call, so writing X[0] and
-            // re-enqueueing resumes it exactly where a synchronous BIF return
-            // would have left it. Because no other path can transition a
-            // `TrapWaiting` process (message/signal/DOWN wakes all skip it), this
-            // is the SOLE exit from trap-park: if it is no longer `TrapWaiting`
-            // it can only be because it exited (an abnormal kill set `Exiting`
-            // and exit cleanup cancelled the trap), so the result is dropped.
-            let observed_status = self.table.get(&pid).map(|p| p.status.clone());
-            let is_trap_parked = matches!(observed_status, Some(ProcessStatus::TrapWaiting));
-            if !is_trap_parked {
-                if tracing::enabled!(target: "dreamvm_sched::trap_resume", tracing::Level::TRACE) {
-                    let label = self.fmt_pid(&pid);
-                    tracing::trace!(
-                        target: "dreamvm_sched::trap_resume",
-                        pid = %label,
-                        status = ?observed_status,
-                        "trap_resume_drop_status",
-                    );
-                }
-                // Exited / killed mid-trap: drop the result (matches OTP -- a
-                // completed trap for a dead process produces nothing).
-                continue;
-            }
-
-            if self.pool.get_task_mut(&pid).is_none() {
-                if tracing::enabled!(target: "dreamvm_sched::trap_resume", tracing::Level::TRACE) {
-                    let label = self.fmt_pid(&pid);
-                    tracing::trace!(
-                        target: "dreamvm_sched::trap_resume",
-                        pid = %label,
-                        "trap_resume_drop_no_task",
-                    );
-                }
-                // No task: the process exited between parking and resume.
-                continue;
-            }
-            self.pool.get_task_mut(&pid).unwrap().interp.x_regs[0] = completed.result;
-
-            if let Some(proc) = self.table.get_mut(&pid) {
-                proc.status = ProcessStatus::Runnable;
-            }
-            self.sync_task_priority(&pid);
-            if tracing::enabled!(target: "dreamvm_sched::trap_resume", tracing::Level::TRACE) {
-                let label = self.fmt_pid(&pid);
-                tracing::trace!(
-                    target: "dreamvm_sched::trap_resume",
-                    pid = %label,
-                    "trap_resume_wake",
-                );
-            }
-            self.pool.wake(pid.clone());
-        }
-
-        // NEW path (chunk 3): poll per-process `pending_trap` futures.
-        //
-        // No BIF emits `BifReturn::Trap` yet (chunk 5 wires trap_io); this
-        // loop is dead code in chunk 3 production. The noop waker is sound
-        // here because the futures in question (once chunk 5 lands) will be
-        // oneshot::Receiver wrappers whose readiness is signalled by the
-        // sender side -- the waker is never needed to drive re-polling.
-        // A real waker replaces this once a BIF needs it (chunk 5+ task).
         let noop_waker = futures_util::task::noop_waker_ref();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
 
@@ -2655,22 +2565,10 @@ impl Scheduler {
     /// one merely awaiting async I/O (a trap in flight -> keep interleaving
     /// reductions with the tokio reactor so the trap result is drained promptly).
     ///
-    /// Checks both paths:
-    /// - **Old path** (`async_bif::has_pending`): processes whose trap channel
-    ///   is held in the global registry (inet/ssl/port BIFs using the existing
-    ///   `arm`/`drain` convention). This path is removed in chunk 5.
-    /// - **New path** (per-process `pending_trap`): processes whose `pending_trap`
-    ///   future was installed by the `Trapped` arm (chunk 3+). Identified by
-    ///   `TrapWaiting` status AND a non-`None` `pending_trap` field.
-    ///
-    /// O(n_processes) for the new path, but called once per idle drive loop
-    /// iteration, not per process slot.
+    /// Identified by `TrapWaiting` status AND a non-`None` `pending_trap` field.
+    /// O(n_processes) but called once per idle drive loop iteration, not per
+    /// process slot.
     pub fn has_pending_traps(&self) -> bool {
-        // Old path: global registry (inet/ssl/port BIFs).
-        if async_bif::has_pending() {
-            return true;
-        }
-        // New path: per-process pending_trap futures (pg BIFs after chunk 5.5).
         self.table.iter_pids().any(|pid| {
             self.table
                 .get(&pid)
