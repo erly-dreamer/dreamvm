@@ -250,6 +250,14 @@ pub struct Node {
     /// All `connect` / `connect_at_addr` calls share the same config via the
     /// `Arc`. See `NodeConfig::tls_connect` and `docs/crates/erly-node-blocking-blocking.md`.
     tls_connect: Option<Arc<erly_erldist_tls_blocking::TlsConnectOptions>>,
+    /// Auto-refuse timeout from `NodeConfig::spawn_defer_timeout`. `None`
+    /// preserves the historic "hang the peer" behaviour (no auto-refuse).
+    spawn_defer_timeout: Option<Duration>,
+    /// Wall-clock deadline for the next spawn-defer sweep. Only present when
+    /// `spawn_defer_timeout` is `Some`. The sweep iterates
+    /// `pending_spawn_requests` at most once per `timeout/4` to avoid
+    /// burning CPU on every tight-loop poll cycle.
+    next_spawn_defer_sweep: Option<Instant>,
     /// Shared routing + registry state. Held behind `Rc<RefCell<>>` so a
     /// Node-hosted client adapter can drive the same routing target as
     /// [`Node::poll`] without a `&mut Node` borrow spanning the client's
@@ -432,6 +440,8 @@ impl Node {
             net_ticktime: config.net_ticktime,
             pending_outbounds,
             tls_connect: config.tls_connect.map(Arc::new),
+            spawn_defer_timeout: config.spawn_defer_timeout,
+            next_spawn_defer_sweep: None,
             core: Rc::new(RefCell::new(core)),
         })
     }
@@ -1716,6 +1726,26 @@ impl Node {
             self.core.borrow_mut().poll_peer(&name);
         }
 
+        // Sweep stale spawn requests if a timeout is configured and the cached
+        // sweep deadline has elapsed. The sweep deadline is set to timeout/4
+        // so a tight poll loop (~1 ms slices) does not iterate the stash on
+        // every call. The `max(1 ms)` floor prevents a zero or very short
+        // timeout from firing on every poll invocation.
+        if let Some(defer_timeout) = self.spawn_defer_timeout {
+            let now = Instant::now();
+            let sweep_due = match self.next_spawn_defer_sweep {
+                None => true,
+                Some(next) => now >= next,
+            };
+            if sweep_due {
+                self.core
+                    .borrow_mut()
+                    .sweep_stale_spawn_requests(defer_timeout);
+                let sweep_interval = (defer_timeout / 4).max(Duration::from_millis(1));
+                self.next_spawn_defer_sweep = Some(now + sweep_interval);
+            }
+        }
+
         self.core.borrow_mut().take_pending_events()
     }
 
@@ -2517,6 +2547,7 @@ impl NodeCore {
                 to: from,
                 link,
                 monitor,
+                stashed_at: Instant::now(),
             },
         );
         self.pending_events.push_back(NodeEvent::SpawnRequest {
@@ -2596,6 +2627,40 @@ impl NodeCore {
                 trace_token: None,
             };
             let _ = entry.connection.send(msg);
+        }
+    }
+
+    /// Sweep `pending_spawn_requests` and auto-refuse any entry older than
+    /// `timeout`.
+    ///
+    /// Called from `Node::poll` when `spawn_defer_timeout` is `Some` and the
+    /// cached `next_spawn_defer_sweep` deadline has elapsed.  The sweep uses
+    /// `Instant::now()` as the reference so multiple stale entries are all
+    /// handled in the same pass.
+    ///
+    /// Each stale entry is refused via the same `send_spawn_reply` path that
+    /// `reply_spawn_request(Refused)` uses, so the wire shape is identical:
+    /// `SPAWN_REPLY` with `SpawnResult::Error(system_limit)` and flags=0.
+    pub(crate) fn sweep_stale_spawn_requests(&mut self, timeout: Duration) {
+        let now = Instant::now();
+        let stale_refs: Vec<Ref> = self
+            .pending_spawn_requests
+            .iter()
+            .filter(|(_, h)| now.duration_since(h.stashed_at) >= timeout)
+            .map(|(r, _)| r.clone())
+            .collect();
+
+        for ref_ in stale_refs {
+            if let Some(handle) = self.pending_spawn_requests.remove(&ref_) {
+                self.send_spawn_reply(
+                    &handle.peer,
+                    &handle.to,
+                    handle.request_id,
+                    SpawnResponse::default_refused(),
+                    handle.link,
+                    handle.monitor,
+                );
+            }
         }
     }
 

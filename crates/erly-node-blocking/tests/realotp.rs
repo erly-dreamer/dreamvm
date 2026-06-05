@@ -88,6 +88,7 @@ fn node_config_for_fixture(short_name: &str, fixture: &OtpFixture, mode: NodeMod
         net_ticktime: Duration::from_secs(60),
         tls: None,
         tls_connect: None,
+        spawn_defer_timeout: None,
     }
 }
 

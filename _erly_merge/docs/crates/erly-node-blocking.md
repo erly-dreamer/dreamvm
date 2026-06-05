@@ -407,6 +407,15 @@ pub struct NodeConfig {
     /// Default policy used by `subscribe`. Defaults to
     /// `Unbounded` (OTP-faithful).
     pub mailbox_overflow_default: MailboxOverflowPolicy,
+    /// Auto-refuse stale stashed `SPAWN_REQUEST`s after this
+    /// duration. `None` (default): historic "hang the peer"
+    /// behaviour; the requesting peer's timeout handles cleanup.
+    /// `Some(d)`: each `poll` sweeps the stash and refuses any
+    /// entry older than `d` via `SpawnResult::Error(system_limit)`.
+    /// The sweep runs at most once per `d/4`. Set `d` shorter
+    /// than the peer's own `?DIST_SPAWN_REQUEST_TIMEOUT` (~5 s
+    /// in OTP) for a clean Refused reply before the peer gives up.
+    pub spawn_defer_timeout: Option<Duration>,
 }
 
 pub enum MailboxOverflowPolicy {
@@ -1304,14 +1313,10 @@ single-commit buildout. The seven subsystems are:
    consumer never replies the requesting peer's `spawn_request` /
    `erpc:call` hangs until its own timeout or the peer disconnects
    (at which point `on_peer_disconnect` prunes the stash entry).
-   This is exactly OTP's behaviour for an unanswered `spawn_request`,
-   so no auto-refuse safety net is owed. A consumer that hosts erpc
-   (etc.) always replies, so this only bites a Node that receives an
-   unexpected spawn request with no consumer to answer it. The
-   `NodeConfig::spawn_defer_timeout: Option<Duration>` named by
-   ADR 0023 as the deferred follow-up (auto-refuse stale stashed
-   requests) is not yet implemented; see *Deferred (with
-   engineering reason)*.
+   This is exactly OTP's behaviour for an unanswered `spawn_request`.
+   Consumers that want stale stash entries auto-refused can set
+   `NodeConfig::spawn_defer_timeout: Option<Duration>` (default
+   `None`); see the `NodeConfig` block and the field doc.
 
 7. **Acceptor loop.** Each `poll` call drains any pending TCP
    accepts from the listener, drives the inbound handshake (per
@@ -2094,23 +2099,6 @@ deferred for concrete engineering reasons.
   same misbehaviour shape (peer floods one pid). Trigger:
   a consumer surfaces a workload where a few large
   messages should trip the limit ahead of many small ones.
-- **`NodeConfig::spawn_defer_timeout` auto-refuse for stale
-  stashed `SPAWN_REQUEST`s.** In the event model (ADR 0035) the
-  node auto-defers every inbound `SPAWN_REQUEST`, stashing a
-  reply slot keyed by `request.ref_`; a Node with no
-  spawn-handling consumer never replies, so the requesting peer's
-  `spawn_request` / `erpc:call` hangs until its own timeout or the
-  peer disconnects (the stash entry is then pruned in
-  `on_peer_disconnect`). This is OTP-faithful for an unanswered
-  `spawn_request`, so no auto-refuse safety net is owed today.
-  *Tool-builder test:* a consumer that wants stale stashed
-  requests auto-refused after a bound rather than left pending.
-  *Engineering reason:* ADR 0023 already named
-  `NodeConfig::spawn_defer_timeout: Option<Duration>` as the
-  follow-up; it needs a per-slot deadline tracked alongside
-  `pending_spawn_requests` and swept on `poll`. *Trigger:* a
-  consumer surfaces a real hang (a Node receiving unexpected spawn
-  requests with no consumer to answer them).
 
 ## Definition of done for v0.1
 
@@ -2685,9 +2673,8 @@ are tempting:
   with no spawn-handling consumer no longer auto-refuses -- it
   stashes and surfaces the event, and an unanswered request leaves
   the peer's `spawn_request` pending (OTP-faithful) until the peer
-  disconnects, when the stash entry is pruned. See *Deferred
-  (with engineering reason)* for the `spawn_defer_timeout`
-  follow-up.
+  disconnects, when the stash entry is pruned. Consumers wanting
+  bounded waiting can set `NodeConfig::spawn_defer_timeout`.
 - **`GlobalStrategy::HonestStub` default.** Claims zero names,
   the peer's `global_name_server` does not log errors over
   the connection lifetime, but we do not pretend to

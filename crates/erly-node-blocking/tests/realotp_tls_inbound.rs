@@ -229,6 +229,7 @@ fn otp_tls_node_dials_erly_tls_listener() {
         net_ticktime: Duration::from_secs(60),
         tls: Some(accept_opts),
         tls_connect: None,
+        spawn_defer_timeout: None,
     };
 
     let mut node = Node::start(config).expect("Node::start with TLS failed");

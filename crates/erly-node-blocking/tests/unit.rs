@@ -68,6 +68,12 @@
 //!   with an OTP-24+ alias tag delivers to a mailbox as
 //!   `MailboxEvent::GenCall`; `reply_gen_call` routes the reply as
 //!   `DistMessage::AliasSend` back to the peer.
+//! - `spawn_defer_timeout` unset: inbound SPAWN_REQUEST stays pending after
+//!   repeated polls (historic "hang the peer" behaviour preserved).
+//! - `spawn_defer_timeout` set: inbound SPAWN_REQUEST auto-refused after the
+//!   deadline; peer receives `SPAWN_REPLY` with `SpawnResult::Error`.
+//! - `spawn_defer_timeout` fresh stash not swept: a stash entry claimed by the
+//!   consumer before the deadline is NOT auto-refused by the sweep.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -124,6 +130,7 @@ fn make_config(creation: u32) -> NodeConfig {
         net_ticktime: Duration::from_secs(60),
         tls: None,
         tls_connect: None,
+        spawn_defer_timeout: None,
     }
 }
 
@@ -142,6 +149,7 @@ fn make_config_named(name: &str, creation: u32, cookie: &str) -> NodeConfig {
         net_ticktime: Duration::from_secs(60),
         tls: None,
         tls_connect: None,
+        spawn_defer_timeout: None,
     }
 }
 
@@ -1632,6 +1640,7 @@ fn tls_inbound_peer_connected_event() {
         net_ticktime: Duration::from_secs(60),
         tls: Some(accept_opts),
         tls_connect: None,
+        spawn_defer_timeout: None,
     };
 
     let mut node = Node::start_no_epmd(config).expect("Node::start_no_epmd with TLS");
@@ -1736,6 +1745,7 @@ fn tls_simultaneous_connect_tiebreak_refuses_when_my_name_greater() {
         net_ticktime: Duration::from_secs(60),
         tls: Some(accept_opts),
         tls_connect: None,
+        spawn_defer_timeout: None,
     };
 
     let mut node = Node::start_no_epmd(config).expect("Node::start_no_epmd with TLS");
@@ -1865,6 +1875,7 @@ fn tls_outbound_connect_at_addr_uses_tls_path() {
         net_ticktime: Duration::from_secs(60),
         tls: None,
         tls_connect: Some(client_tls_connect_opts(&certs)),
+        spawn_defer_timeout: None,
     };
     let mut client = Node::start_no_epmd(client_config).expect("client TLS node");
 
@@ -4471,6 +4482,7 @@ fn make_config_participate(node_name_str: &str, cookie: &str) -> NodeConfig {
         net_ticktime: Duration::from_secs(60),
         tls: None,
         tls_connect: None,
+        spawn_defer_timeout: None,
     }
 }
 
@@ -5219,6 +5231,280 @@ fn reply_gen_call_emits_aliassend_for_inbound_call() {
         parts[1], reply_term,
         "AliasSend message payload must be the reply term; got {:?}",
         parts[1]
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// spawn_defer_timeout: auto-refuse stale stashed SPAWN_REQUESTs
+// ---------------------------------------------------------------------------
+
+/// `NodeConfig::spawn_defer_timeout = None`: inbound SPAWN_REQUEST stays
+/// pending after repeated polls; historic "hang the peer" behaviour preserved.
+#[test]
+fn spawn_defer_timeout_unset_preserves_stash() {
+    use erly_erldist::SpawnOption;
+
+    let cookie = "defer_none_cookie";
+    let node_name_str = "defernone@127.0.0.1";
+    let peer_name_str = "defernpeer@127.0.0.1";
+
+    // make_config_named defaults spawn_defer_timeout to None.
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    peer_conn
+        .send(DistMessage::SpawnRequest {
+            request_id: make_ref_for_peer(peer_name_str),
+            from: make_pid_for_peer(peer_name_str, 1),
+            group_leader: make_pid_for_peer(peer_name_str, 2),
+            module: atom("some_module"),
+            function: atom("some_fun"),
+            arity: 0,
+            options: vec![SpawnOption::Monitor],
+            arg_list: erly_etf::Term::Nil,
+            trace_token: None,
+        })
+        .expect("send spawn request");
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::SpawnRequest { .. }),
+        500,
+    );
+    assert_eq!(
+        node._test_pending_spawn_count(),
+        1,
+        "stash entry must be present after surfacing"
+    );
+
+    // Poll repeatedly well past any reasonable sweep interval; with no
+    // configured timeout the entry must remain.
+    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    while std::time::Instant::now() < deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+    }
+
+    assert_eq!(
+        node._test_pending_spawn_count(),
+        1,
+        "stash entry must still be pending: spawn_defer_timeout is None"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// `NodeConfig::spawn_defer_timeout = Some(50ms)`: stale stash entry is
+/// auto-refused after the deadline; peer receives `SpawnResult::Error`.
+#[test]
+fn spawn_defer_timeout_expires_stale_stash() {
+    use erly_erldist::{DistEvent, SpawnOption};
+
+    let cookie = "defer_exp_cookie";
+    let node_name_str = "deferexp@127.0.0.1";
+    let peer_name_str = "deferexpp@127.0.0.1";
+
+    let config = NodeConfig {
+        name: node_name(node_name_str),
+        cookie: cookie.to_string(),
+        mode: NodeMode::Hidden,
+        bind: bind_addr(),
+        creation: 1,
+        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        global_strategy: GlobalStrategy::HonestStub,
+        net_kernel_strategy: NetKernelStrategy::Minimal,
+        system_message_handler: None,
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
+        tls: None,
+        tls_connect: None,
+        spawn_defer_timeout: Some(Duration::from_millis(50)),
+    };
+    let mut node = Node::start_no_epmd(config).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let req_ref = make_ref_for_peer(peer_name_str);
+    peer_conn
+        .send(DistMessage::SpawnRequest {
+            request_id: req_ref.clone(),
+            from: make_pid_for_peer(peer_name_str, 1),
+            group_leader: make_pid_for_peer(peer_name_str, 2),
+            module: atom("some_module"),
+            function: atom("some_fun"),
+            arity: 0,
+            options: vec![SpawnOption::Monitor],
+            arg_list: erly_etf::Term::Nil,
+            trace_token: None,
+        })
+        .expect("send spawn request");
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::SpawnRequest { .. }),
+        500,
+    );
+    assert_eq!(
+        node._test_pending_spawn_count(),
+        1,
+        "stash entry must be present before timeout fires"
+    );
+
+    // Drive both sides long enough for the 50ms timeout and its sweep
+    // interval (50ms/4 = 12.5ms) to elapse and the auto-refuse to be sent.
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    let mut spawn_reply_received = false;
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in peer_events {
+            if let DistEvent::Message(boxed) = ev
+                && let DistMessage::SpawnReply {
+                    request_id, result, ..
+                } = *boxed
+                && request_id == req_ref
+            {
+                assert!(
+                    matches!(result, SpawnResult::Error(_)),
+                    "auto-refuse must produce SpawnResult::Error; got {result:?}"
+                );
+                spawn_reply_received = true;
+            }
+        }
+        if spawn_reply_received {
+            break;
+        }
+    }
+
+    assert!(
+        spawn_reply_received,
+        "peer must receive SpawnResult::Error reply after spawn_defer_timeout fires"
+    );
+    assert_eq!(
+        node._test_pending_spawn_count(),
+        0,
+        "stash entry must be consumed by the auto-refuse sweep"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// `NodeConfig::spawn_defer_timeout = Some(500ms)`: a stash entry claimed by
+/// the consumer before the deadline is not swept; exactly one SPAWN_REPLY
+/// (the consumer's Accepted reply) must reach the peer.
+#[test]
+fn spawn_defer_timeout_fresh_stash_not_swept() {
+    use erly_erldist::{DistEvent, SpawnOption};
+
+    let cookie = "defer_fresh_cookie";
+    let node_name_str = "deferfresh@127.0.0.1";
+    let peer_name_str = "deferfreshp@127.0.0.1";
+
+    let config = NodeConfig {
+        name: node_name(node_name_str),
+        cookie: cookie.to_string(),
+        mode: NodeMode::Hidden,
+        bind: bind_addr(),
+        creation: 1,
+        epmd: erly_epmd_blocking::ConnectOptions::default(),
+        global_strategy: GlobalStrategy::HonestStub,
+        net_kernel_strategy: NetKernelStrategy::Minimal,
+        system_message_handler: None,
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
+        tls: None,
+        tls_connect: None,
+        spawn_defer_timeout: Some(Duration::from_millis(500)),
+    };
+    let mut node = Node::start_no_epmd(config).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let req_ref = make_ref_for_peer(peer_name_str);
+    peer_conn
+        .send(DistMessage::SpawnRequest {
+            request_id: req_ref.clone(),
+            from: make_pid_for_peer(peer_name_str, 1),
+            group_leader: make_pid_for_peer(peer_name_str, 2),
+            module: atom("some_module"),
+            function: atom("some_fun"),
+            arity: 0,
+            options: vec![SpawnOption::Monitor],
+            arg_list: erly_etf::Term::Nil,
+            trace_token: None,
+        })
+        .expect("send spawn request");
+
+    let events = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::SpawnRequest { .. }),
+        500,
+    );
+    let surfaced_ref = events
+        .iter()
+        .find_map(|e| match e {
+            NodeEvent::SpawnRequest { request } => Some(request.ref_.clone()),
+            _ => None,
+        })
+        .expect("expected SpawnRequest event");
+
+    // Consumer replies within 100ms -- well within the 500ms timeout.
+    let spawned_pid = node.local_pid();
+    let _ = node
+        .subscribe(spawned_pid.clone())
+        .expect("subscribe fresh pid");
+    node.reply_spawn_request(&surfaced_ref, SpawnResponse::Accepted { pid: spawned_pid })
+        .expect("reply_spawn_request");
+
+    assert_eq!(
+        node._test_pending_spawn_count(),
+        0,
+        "consumer reply must consume the stash entry before the sweep runs"
+    );
+
+    // Drive both sides for 200ms (shorter than the 500ms timeout). Count
+    // SPAWN_REPLY messages carrying the original req_ref.
+    let mut reply_count = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_millis(200);
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in peer_events {
+            if let DistEvent::Message(boxed) = ev
+                && let DistMessage::SpawnReply { request_id, .. } = *boxed
+                && request_id == req_ref
+            {
+                reply_count += 1;
+            }
+        }
+    }
+    assert_eq!(
+        reply_count, 1,
+        "exactly one SPAWN_REPLY must be sent (the consumer's Accepted); sweep must not add a second"
     );
 
     node.shutdown().unwrap();

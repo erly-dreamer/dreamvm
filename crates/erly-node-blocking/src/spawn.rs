@@ -17,6 +17,8 @@
 //! computes a reply hands it back to the owning thread rather than replying
 //! through a node handle).
 
+use std::time::Instant;
+
 use erly_symbols::{NodeName, Pid, Ref};
 
 pub use erly_node_substrate::{SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
@@ -39,4 +41,8 @@ pub(crate) struct SpawnRequestHandle {
     /// Whether the original SPAWN_REQUEST requested a monitor from the
     /// requester on the spawned process (erl_process.c:13099-13103).
     pub(crate) monitor: bool,
+    /// Wall-clock instant at which this request was stashed. Used by the
+    /// `spawn_defer_timeout` sweep to refuse entries that have aged past the
+    /// configured deadline without a consumer reply.
+    pub(crate) stashed_at: Instant,
 }

@@ -45,6 +45,7 @@ fn test_node_config() -> NodeConfig {
         net_ticktime: Duration::from_secs(60),
         tls: None,
         tls_connect: None,
+        spawn_defer_timeout: None,
     }
 }
 
@@ -668,6 +669,7 @@ fn test_node_for_node_events() -> (Node, SupervisorHost<Node>) {
         net_ticktime: std::time::Duration::from_secs(60),
         tls: None,
         tls_connect: None,
+        spawn_defer_timeout: None,
     };
     let mut node = Node::start_no_epmd(config).expect("node starts");
     let sup = SupervisorHost::with_substrate(&mut node, RestartStrategy::OneForOne, 5, 60)

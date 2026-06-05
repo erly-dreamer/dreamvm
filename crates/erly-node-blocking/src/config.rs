@@ -76,6 +76,28 @@ pub struct NodeConfig {
     /// configured net_ticktime. The `tick` in `TlsConnectOptions` is used as-is
     /// by `Node::connect` and `Node::connect_at_addr`.
     pub tls_connect: Option<erly_erldist_tls_blocking::TlsConnectOptions>,
+
+    /// Auto-refuse stale stashed `SPAWN_REQUEST`s after this duration.
+    ///
+    /// When `None` (the default), inbound `SPAWN_REQUEST`s that the consumer
+    /// never replies to accumulate in the stash indefinitely. The requesting
+    /// peer's `spawn_request` / `erpc:call` will hang until its own timeout
+    /// fires or the peer disconnects (which prunes the stash entry via
+    /// `on_peer_disconnect`). This is OTP-faithful for an unanswered
+    /// `spawn_request`.
+    ///
+    /// When `Some(d)`, each poll sweeps the stash and auto-refuses any entry
+    /// older than `d` with `SpawnResponse::default_refused()` (reason atom
+    /// `system_limit`). The sweep runs at most once per `d/4` to avoid
+    /// iterating the stash on every tight-loop poll cycle. Set `d` to a value
+    /// shorter than the peer's own `?DIST_SPAWN_REQUEST_TIMEOUT` (~5 s default
+    /// in OTP) to ensure a clean Refused reply reaches the peer before it
+    /// times out on its own.
+    ///
+    /// This is a Rust-side ergonomic, not an OTP fidelity requirement: OTP
+    /// nodes that receive an unanswered spawn request rely on the initiator's
+    /// own timeout, not a responder-side refuse.
+    pub spawn_defer_timeout: Option<Duration>,
 }
 
 impl NodeConfig {

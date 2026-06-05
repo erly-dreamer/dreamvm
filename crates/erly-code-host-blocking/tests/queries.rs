@@ -58,6 +58,7 @@ fn test_node_config() -> NodeConfig {
         net_ticktime: Duration::from_secs(60),
         tls: None,
         tls_connect: None,
+        spawn_defer_timeout: None,
     }
 }
 

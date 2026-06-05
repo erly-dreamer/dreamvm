@@ -52,6 +52,7 @@ fn make_config(name: &str, cookie: &str) -> NodeConfig {
         net_ticktime: Duration::from_secs(60),
         tls: None,
         tls_connect: None,
+        spawn_defer_timeout: None,
     }
 }
 

@@ -95,6 +95,7 @@ fn node() -> Node {
         net_ticktime: Duration::from_secs(60),
         tls: None,
         tls_connect: None,
+        spawn_defer_timeout: None,
     };
     Node::start_no_epmd(config).expect("node starts")
 }
