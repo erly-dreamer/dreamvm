@@ -521,6 +521,10 @@ Closed in v0.6 Chain D batch:
   otherwise. The `reply` auto-deactivation on receive and `priority`
   alias semantics are deferred (see dreamvm-bif-erlang.md Deferrals).
   16 new unit tests in `dreamvm-bif-erlang::process::tests`.
+  Known gap: `alias_table` entries for dead processes are not removed
+  on process exit (sends to them are silently dropped via the `send`
+  dead-pid path -- correct semantics; just a minor memory leak until
+  `exit_process` gains alias cleanup). Low priority.
 - ~~**Priority-flag honored in scheduler order.**~~ CLOSED:
   `set_process_priority` + `sync_task_priority` landed in sched. The scheduler
   reads `Process.flags.priority` at every reenqueue. `process_flag(priority, P)`
