@@ -7,29 +7,25 @@ points at them rather than restating them. `docs/process/plan.md`
 holds the immediate *Now* item; the roadmap is the longer arc
 the plan operates inside.
 
-## Foundation buildout (current)
+## Foundation buildout (complete)
 
-A directed wave that brings forward foundation-tier work which
-was previously implicit phase-5+ scope, and widens four existing
+A directed wave that brought foundation-tier work forward (work
+that had been implicit phase-5+ scope) and widened four existing
 foundation crates beyond their original narrow declared scope.
-The buildout crosses layers 3 through 7; it is tracked as a
+The buildout crossed layers 3 through 7; it is tracked as a
 cross-phase effort rather than renumbered, since the existing
 phase scaffolding still describes where each crate sits in the
 dependency graph.
 
-Nine new crates land as part of the buildout, plus the peer-side
-Erlang library `erly_companion`. Four existing crates widen
-their declared scope (the already-shipped narrower surface
-remains in tree; the at-a-glance Status flips to
-`anticipated (widened scope)` until the new work catches up).
-Per project discipline this is not framed as a version bump:
-pre-1.0, scope is declared by the live scope doc and shipped
-against; the previously declared narrow domain stops being a
-release contract the moment the wider scope doc lands.
+Nine new crates landed as part of the buildout, plus the peer-side
+Erlang library `erly_companion`. Four existing crates widened
+their declared scope; per project discipline this was not framed
+as a version bump (pre-1.0, scope is declared by the live scope
+doc and shipped against).
 
-The buildout proceeds in five waves, sequenced by dependency
-order rather than priority. Nothing downstream moves until its
-predecessor wave is solid.
+The buildout proceeded in five waves, sequenced by dependency
+order. The at-a-glance table below shows every crate now at
+`ready (v0.1)`.
 
 - **Wave 1 -- protocol-stack widening.** Fill out `erly-erldist`,
   `erly-erldist-blocking`, and `erly-rpc` against their widened
