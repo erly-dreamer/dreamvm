@@ -137,7 +137,7 @@ impl EprofClient<DistConnection> {
     ) -> Result<Self, EprofClientError>;
 
     // Node-bound construction lives on the host crate per ADR 0025:
-    // see `Node::start_eprof_live` in `erly-node-blocking`. It borrows a
+    // see `Node::start_eprof_blocking` in `erly-node-blocking`. It borrows a
     // real local pid from the Node's ProcessRegistry, wires this
     // client to the Node-owned adapter, and returns
     // `(EprofClient, Pid)`. The entry point cannot live on
@@ -205,7 +205,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   Mode-A initiator-only consumers with no `erly-node-blocking` use this
   path. This is the only constructor shipping today.
 
-- **Node-bound** (`Node::start_eprof_live`, anticipated; hosted
+- **Node-bound** (`Node::start_eprof_blocking`, anticipated; hosted
   on `erly-node-blocking` per ADR 0025). When a
   consumer is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
@@ -407,7 +407,7 @@ out-of-scope per the stewardship trust model.
 - Workload: one profiling pass per diagnostic run or test iteration.
   Not a high-frequency polling crate.
 - Budget: per-call wrapper overhead under 200 microseconds at typical
-  reply sizes. eprof-live issues more RPCs per sample than cprof-live
+  reply sizes. eprof-blocking issues more RPCs per sample than cprof-blocking
   (nine vs four), so the budget is wider.
 - Memory: O(analysis file size). The text is retrieved as a single
   binary and parsed; v0.1 does not stream.
@@ -479,10 +479,10 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
 
 ## Notes on design choices
 
-- **File-handling asymmetry with fprof-live.** eprof retrieves its log
+- **File-handling asymmetry with fprof-blocking.** eprof retrieves its log
   file inline because eprof's output is bounded text and
   `file:read_file/1` over RPC is reasonable for the sizes involved.
-  fprof-live leaves its trace file on the remote because fprof traces
+  fprof-blocking leaves its trace file on the remote because fprof traces
   are unbounded binary streams; transferring them inline would couple
   the live wrapper to OS/network assumptions incompatible with the
   single-responsibility principle. The governing rule: when a standard
@@ -495,7 +495,7 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
   The cleanest way to hold the remote for a measurement window
   without requiring the consumer to orchestrate a second connection
   is a single `timer:sleep/1` RPC between start_profiling and
-  stop_profiling. This is the same pattern as cprof-live.
+  stop_profiling. This is the same pattern as cprof-blocking.
 - **`analyze()` uses total mode; `analyze_procs()` uses procs mode.**
   Total mode produces a single aggregate block -- the most useful
   default for tool builders that want a single summary per node.

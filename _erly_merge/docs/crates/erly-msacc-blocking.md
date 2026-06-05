@@ -38,9 +38,9 @@ This is the next phase-9.5 trigger-and-collect adapter after
 `MsaccError`, and no separate oracle file (ADR 0016 carve-
 out -- the format-decode oracle lives in `erly-msacc`).
 
-The crate is slightly larger than instrument-live because
+The crate is slightly larger than instrument-blocking because
 `msacc:start/1`'s remote-window blocking shape forces an
-adjustable RPC timeout, but it stays smaller than trace-live
+adjustable RPC timeout, but it stays smaller than trace-blocking
 because msacc has no per-call lifecycle to multiplex (each
 `sample` is self-contained -- `msacc:start/1` always ends in
 `stop()` on the BEAM side).
@@ -280,7 +280,7 @@ pub enum MsaccClientError {
    `Decode` error ends the call but leaves `MsaccClient`
    usable. Errors at the dist layer (`Adapter`, `Connect`,
    `NodeDown`) *do* invalidate the connection.
-6. **Two-step envelope handling** (matches instrument-live):
+6. **Two-step envelope handling** (matches instrument-blocking):
    the wrapper pre-checks for the operationally-typed
    shapes (`available()` returns a bare `true` / `false`
    atom; `sample` and `stats` return a list directly with
@@ -375,7 +375,7 @@ pub enum MsaccClientError {
 - `MsaccClient::connect`, `MsaccClient::available`,
   `MsaccClient::sample`, `MsaccClient::stats`, `MsaccClient::peer`,
   `MsaccClient::close` implemented as documented.
-- `Adapter` trait copied from instrument-live (production
+- `Adapter` trait copied from instrument-blocking (production
   `DistConnection` impl, test mock recorded under `tests/`).
 - `MsaccClientError` defined with all listed variants.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`
@@ -412,7 +412,7 @@ pub enum MsaccClientError {
   returned `MsaccData::threads()` is non-empty (every
   modern BEAM has scheduler threads accounted for); call
   `stats()` and assert the same. Real-OTP test mirrors
-  trace-live / instrument-live's structure.
+  trace-blocking / instrument-blocking's structure.
 - No separate oracle file. Per ADR 0016 (adapter-crate
   oracle carve-out), the wire-format oracle is owned by
   `erly-msacc` and `erly-etf`. This crate's added value
@@ -492,7 +492,7 @@ tokio, no async-std, no salsa, no logging. `Send`; not
    surfaces as `Decode` / `UnexpectedReply`, which is the
    honest signal that the consumer skipped the composition.
 2. **Per-call configurable timeout knob.** Like
-   instrument-live, v0.1 uses a fixed envelope-timeout
+   instrument-blocking, v0.1 uses a fixed envelope-timeout
    constant (plus the window adjustment for `sample`). The
    trigger to expose this is the same: a consumer surfaces a
    workload that pressures the default.
@@ -528,11 +528,11 @@ tokio, no async-std, no salsa, no logging. `Send`; not
   shape. Standalone primitives are deferred until a
   consumer surfaces a workload that needs them.
 - **No `Drop` cleanup RPC.** Same reasoning as
-  instrument-live: both `available` and `stats` are
+  instrument-blocking: both `available` and `stats` are
   read-only, and `sample` self-cleans on the BEAM side.
   Drop just closes the dist socket.
 - **Connection-owning, not borrowing.** Same as
-  instrument-live -- consistent phase-9.5 shape; a
+  instrument-blocking -- consistent phase-9.5 shape; a
   shared-connection abstraction earns its place when a
   consumer surfaces multi-wrapper composition.
 - **Window-timeout arithmetic baked into `sample`.** The
@@ -546,8 +546,8 @@ tokio, no async-std, no salsa, no logging. `Send`; not
   client-side rejection saves a round-trip and produces a
   clearer error than the "your data is just current
   counters" surprise the BIF would produce.
-- **Layer 5 vs layer 6.** Same reasoning as instrument-live
-  / trace-live: this crate owns a `DistConnection` directly
+- **Layer 5 vs layer 6.** Same reasoning as instrument-blocking
+  / trace-blocking: this crate owns a `DistConnection` directly
   and is adapter-flavoured.
 
 ## Cross-references
@@ -560,7 +560,7 @@ Foundation primitives this live crate composes with:
   `erly-erldist-tls-blocking::TlsDistConnection` (TLS). The
   `A: Adapter` generic on `MsaccClient` accepts either transport
   without code change at the call site. (Earlier framing in this
-  doc that referenced "Adapter trait copied from instrument-live"
+  doc that referenced "Adapter trait copied from instrument-blocking"
   pre-dates the trait moving to `erly-erldist`; the canonical
   type lives upstream now -- production wrappers re-export it
   via `pub use erly_erldist::Adapter;`.)

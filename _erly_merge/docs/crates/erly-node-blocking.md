@@ -1160,7 +1160,9 @@ The adapter-borrow shape ADR 0025 deferred is resolved (amendment):
 internal to `erly-node-blocking`. Node-hosted clients are `!Send`
 (single-threaded by design; cross-thread use is the actor pattern,
 not shared locking). New owned-adapter client families adopt the
-same `Node::start_X[_live]` pattern from day one.
+same `Node::start_X` (where `X` is the capability name, optionally
+suffixed `_blocking` for clarity when the capability ships both
+runtimes) pattern from day one.
 
 **Out of scope for `start_X`:** borrow-based, `Session`-style
 crates that take `&mut Adapter` rather than owning one (no
@@ -1186,7 +1188,7 @@ single-commit buildout. The seven subsystems are:
    `erly_symbols::Ref::new(node, creation, &[u32; 3])`. Both
    live under the `Node` mutably; allocations are O(1). The
    registry exposes `allocate_client_pid()` so the Node-bound
-   constructor methods (`Node::start_rpc`, `Node::start_X_live`;
+   constructor methods (`Node::start_rpc`, `Node::start_X_blocking`;
    see *Canonical Node-bound construction surface* above) can
    borrow a real local pid with a fresh `Mailbox` -- the
    Node-bound half of the ADR 0022 two-constructor pattern,

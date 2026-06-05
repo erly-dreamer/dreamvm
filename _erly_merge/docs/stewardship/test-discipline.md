@@ -427,7 +427,7 @@ evidence, not the prior gate-reason re-asserting itself**. Read it
 as if you'd never seen the test before; do not assume the surface
 explanation. Three such cases surfaced during the un-`#[ignore]`
 sweep: epmd-blocking's `poll_alive_detects_daemon_close` (KILL_REQ
-refused while a node was registered), sys-live's `log(_, Get)`
+refused while a node was registered), sys-blocking's `log(_, Get)`
 assertion (asserted `Events(_)` but OTP 28 returns `Ok` against
 code_server's hand-rolled receive loop), and several `EprofScope::All`
 tests (the variant literally encodes empty rootset, traces zero

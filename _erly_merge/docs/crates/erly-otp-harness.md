@@ -142,7 +142,7 @@ pub struct OtpNodeSpec {
     pub cookie: String,
     /// Erlang expression passed via `-eval`. Default:
     /// `"timer:sleep(infinity)."`. Override when a test needs
-    /// the spawned node to drive workload (e.g. trace-live's
+    /// the spawned node to drive workload (e.g. trace-blocking's
     /// `lists:seq/2` loop).
     pub eval: String,
     /// Maximum wall-clock budget for the post-spawn EPMD

@@ -104,7 +104,7 @@ impl CprofClient<DistConnection> {
     ) -> Result<Self, CprofClientError>;
 
     // Node-bound construction lives on the host crate per ADR 0025:
-    // see `Node::start_cprof_live` in `erly-node-blocking`. It borrows a
+    // see `Node::start_cprof_blocking` in `erly-node-blocking`. It borrows a
     // real local pid from the Node's ProcessRegistry, wires this
     // client to the Node-owned adapter, and returns
     // `(CprofClient, Pid)`. The entry point cannot live on
@@ -162,7 +162,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   Mode-A initiator-only consumers with no `erly-node-blocking` use this
   path. This is the only constructor shipping today.
 
-- **Node-bound** (`Node::start_cprof_live`, anticipated; hosted
+- **Node-bound** (`Node::start_cprof_blocking`, anticipated; hosted
   on `erly-node-blocking` per ADR 0025). When a
   consumer is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
@@ -254,7 +254,7 @@ pub enum CprofClientError {
    `NodeDown`) do invalidate the connection.
 6. **No Drop cleanup RPC.** `cprof:stop/0` is only called explicitly
    (by the consumer or by `sample`'s cleanup step). Drop closes the
-   dist socket. This matches msacc-live's and instrument-live's
+   dist socket. This matches msacc-blocking's and instrument-blocking's
    pattern: lifecycle responsibility stays with the caller for the
    fine-grained API; `sample` handles its own teardown.
 
@@ -380,8 +380,8 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
    uses `DEFAULT_RPC_TIMEOUT` (5s) plus `duration` for the sleep
    step and `DEFAULT_RPC_TIMEOUT` for the other steps. A consumer
    with very large modules (slow `analyse`) or very tight latency
-   budgets may want to tune this. Same trigger as msacc-live and
-   instrument-live: surfaces when a consumer hits the default.
+   budgets may want to tune this. Same trigger as msacc-blocking and
+   instrument-blocking: surfaces when a consumer hits the default.
 2. **Scoped `stop/restart`.** `cprof:stop/1,2,3` and `restart/1,2,3`
    are deferred. If a consumer builds a multi-scope profiling harness,
    scoped teardown becomes necessary. The `CprofScope` enum is already
@@ -413,7 +413,7 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
   Discarding it would require a separate probe call.
 - **No Drop cleanup RPC.** Fine-grained lifecycle is the consumer's
   responsibility. `sample` handles its own stop cleanup. This
-  mirrors instrument-live and msacc-live and avoids surprising
+  mirrors instrument-blocking and msacc-blocking and avoids surprising
   network calls during Drop.
 - **Layer 5 lifecycle carve-out (ADR 0017).** The codec lives in
   `erly-cprof` (layer 3). The live wrapper is single-crate because
