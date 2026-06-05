@@ -54,13 +54,12 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 **In flight:** nothing.
 
-**Immediately next:** `inet_db:start_link/0` undef gap exposed by the
-just-landed wakeup-loss fix (`980f2e7`). Two boot tests
-(`phase5_application_ensure_all_started_phoenix`,
-`daemon_start_flag_boots_acceptance_app_and_exits_cleanly`) now reach
-the kernel-app supervisor and fail trying to start `inet_db`; the
-module loads but `inet_db:start_link/0` reports undef. After triage,
-pick the next high-leverage chunk from `backlog.md`.
+**Immediately next:** pick the next high-leverage chunk from
+`backlog.md`. Recent rollup: the wakeup-loss + bif3 + mc_iterator
+chain closed three previously-`#[ignore]`'d boot tests
+(`telemetry_handler_fire`, `phase5_phoenix_boot`,
+`daemon_start_flag`). Phoenix LiveView + Phoenix PubSub now boot
+through the full kernel/sasl/dream_acceptance chain.
 
 ## Up next
 
@@ -77,7 +76,36 @@ pick the next high-leverage chunk from `backlog.md`.
 
 ## Last completed
 
-**Wakeup loss on signal delivery to parked process (`980f2e7`).**
+**Map-comprehension generator + bif3 opcode + wakeup-loss fix
+(`67afba9` + `c98036d` + `980f2e7`).** Three-step chain that unblocked
+three boot tests in one session:
+
+1. **`980f2e7`** -- fixed signal-queue wakeup-loss in four producer
+   sites (`drain_signals` Signal::Unlink ack, `bif_link`, `bif_unlink`,
+   `bif_monitor_2_inner`). Producers were flipping a parked receiver
+   Waiting -> Runnable without enqueueing it; the per-slot wake drain
+   skipped the pre-flipped status. Fix: producers leave status Waiting
+   and push the receiver onto a wakeup vec; drain flips + enqueues.
+   `telemetry_handler_fires_via_native_dispatch` un-ignored.
+2. **`c98036d`** -- added `bif3` opcode (185) in `dreamvm-ir` +
+   `op_bif3` in `dreamvm-interp`. OTP 29's `inet_db` and `rand`
+   modules use the non-GC 3-arg BIF form which DREAM did not lower.
+   With `inet_db` autoloading cleanly, the kernel-app supervisor's
+   `inet_db:start_link/0` no longer reports undef. Probed by
+   `phase3_otp_boot_modules_lower_cleanly` (rand pinned `Expect::Ok`).
+3. **`67afba9`** -- ported real `erts_internal:mc_iterator/1` +
+   `mc_refill/1` from OTP source into `dreamvm-bif-maps`. The
+   stubs in `dreamvm-bif-erlang` were misclassified as binary
+   match-context BIFs returning `false` / `{[], none}`; that surfaced
+   as `{bad_generator, false}` the first time Phoenix PubSub hit a
+   `:=` map-comprehension generator. The real BIFs delegate to
+   `map_next/3` (which already worked).
+   `phase5_application_ensure_all_started_phoenix` and
+   `daemon_start_flag_boots_acceptance_app_and_exits_cleanly` both
+   un-ignored. Phoenix LiveView + Phoenix PubSub + dream_acceptance
+   now boot under DREAM.
+
+Pre-this: **wakeup-loss fix details collapsed into item 1 above.**
 Four producer sites (`drain_signals` Signal::Unlink ack, `bif_link`,
 `bif_unlink`, `bif_monitor_2_inner`) were flipping a parked receiver
 Waiting -> Runnable without enqueueing it. The per-slot wake drain
@@ -91,7 +119,8 @@ the receiver onto a wakeup vec; the drain reads `Waiting`, flips, and
 the wedge but surface a separate `inet_db:start_link/0` undef gap
 (now their `#[ignore]` reason). Preflight green (64.1s).
 
-Pre-this: **v0.6 sweep -- ~75 commits across nearly every v0.6-IN cluster
+Pre-this: **wakeup-loss fix details collapsed into item 1 above.**
+**v0.6 sweep -- ~75 commits across nearly every v0.6-IN cluster
 (massive parallel-subagent session).** OTP 29.0.1 toolchain bump
 (mise + 75 fixture regens + 15 oracle TOML provenance bumps +
 `pg:demonitor/2` always-ok); ~80 new `erlang:`+`os:`+`erts_internal:`+
@@ -167,19 +196,12 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
 ### Active regressions from the v0.6 sweep
 
 - ~~**Signal-queue wakeup on message arrival into a Runnable process
-  appears lost.**~~ FIXED in `980f2e7`. Root cause was producer sites
-  flipping status without enqueueing; the per-slot drain then skipped
-  on the pre-flipped status. Four sites converted to push-and-let-
-  drain-flip pattern.
-
-- **`inet_db:start_link/0` undef** (NEW, surfaced by the wakeup fix
-  in `980f2e7`). Two boot tests now reach the kernel-app supervisor
-  and fail starting `inet_db`. Likely the module's `start_link/0`
-  export isn't recognised (the BEAM file loads but the function
-  resolves to undef). Could be on_load gap, autoload race, or a code-
-  server lookup miss. Surfaces in
-  `phase5_application_ensure_all_started_phoenix` and
-  `daemon_start_flag_boots_acceptance_app_and_exits_cleanly`.
+  appears lost.**~~ FIXED in `980f2e7`.
+- ~~**`inet_db:start_link/0` undef.**~~ FIXED in `c98036d` (bif3
+  opcode 185 lowering).
+- ~~**`pg:notify/4` `{bad_generator, false}` -- map-comprehension
+  generator.**~~ FIXED in `67afba9` (real
+  `erts_internal:mc_iterator/1` + `mc_refill/1`).
 
 - **Multiple cross-agent design dust-ups during the sweep.** Three
   pieces of in-flight refactor (SortedMap+HamtMap, persistent_term
@@ -198,10 +220,11 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   `Inspect.Reference` non-ASCII codepath. Multiple v0.6 items
   block on it. New consumers surfaced this session: `uri_string`
   (utf8 selector in `bs_match`), `json:decode` non-ASCII.
-- **Map comprehension generator (`Key := Value <- Map`)** raises
-  `{bad_generator, false}`. Blocks `json:encode(Map)` and any
-  module that uses the `:=` generator syntax. Surfaced by the
-  stdlib auto-load sweep.
+- ~~**Map comprehension generator (`Key := Value <- Map`)**~~ FIXED
+  in `67afba9` -- `mc_iterator/1` + `mc_refill/1` ported from OTP
+  source into `dreamvm-bif-maps`. Phoenix PubSub + `json:encode(Map)`
+  + any `:=` user lands directly without the stub `{bad_generator,
+  false}` failure.
 - **`apply_fun` external-fun trap path** still falls back to
   synchronous in the multi-item `ets:foldl/foldr` case. Single-item
   works via the `BifReturn::ApplyFunCall` substrate; multi-item
