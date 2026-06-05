@@ -19,7 +19,7 @@
 //! - `flags`: process flags (`trap_exit`, `min_heap_size`, `priority`).
 //! - `status`: current lifecycle state.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -500,7 +500,15 @@ pub struct Process {
     ///
     /// BEAM invariant: links are always bidirectional; the partner holds a
     /// symmetric entry. Self-link is a no-op (not inserted).
-    pub links: HashSet<ErlPid>,
+    ///
+    /// ## Iteration order
+    ///
+    /// `BTreeSet` gives deterministic iteration order (ascending by pid),
+    /// matching C BEAM's `erts_link_tree` (an AA-tree keyed by pid).  Using a
+    /// `HashSet` produced hash-randomised propagation order, which is a
+    /// v0.6-IN BEAM-compat divergence (`docs/process/backlog.md`,
+    /// "Exit-propagation iteration order stability").
+    pub links: BTreeSet<ErlPid>,
 
     /// Monitors this process has placed on other processes.
     ///
@@ -797,7 +805,7 @@ impl Process {
             parent: None,
             heap: ProcessHeap::with_capacity(initial_heap),
             mailbox: Mailbox::new(),
-            links: HashSet::new(),
+            links: BTreeSet::new(),
             monitors_out: HashMap::new(),
             monitors_in: HashMap::new(),
             flags: ProcessFlags {
