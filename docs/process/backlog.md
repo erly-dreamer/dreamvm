@@ -168,7 +168,15 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - **`process_flag` real semantics**: `error_handler`,
   `async_dist`, `fullsweep_after`, `min_bin_vheap_size`,
   `max_heap_size`, `message_queue_data` -- accepted today, no
-  effect.
+  effect. This is the "read-back works, behavior doesn't"
+  pattern across multiple flags. Each is a real BEAM-observable
+  contract: `error_handler` is on Elixir's hot path (see
+  `process_info(self(), error_handler)` discovery in v0.5);
+  `max_heap_size` is required to bound runaway processes
+  (production OOM prevention); `message_queue_data` affects
+  whether mailbox storage is on-heap or off-heap (affects GC
+  pressure on large mailboxes). Tackle as a coherent batch
+  rather than per-flag chunks.
 - **Multi-ref-per-observer monitor tracking.**
 - **Unbounded signal queue / unbounded mailbox.** Production OOM
   risk. `max_heap_size` is BEAM-standard.
@@ -241,6 +249,17 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - `erts_internal:atomics_*` family (`atomics_new`, `_get`,
   `_put`, `_add`, `_exchange`, `_compare_exchange`, `_info`)
   -- the BIF layer under `atomics.erl`.
+- **`erts_internal:*` surface audit.** This module is "OTP
+  internal" but real OTP `.beam` code calls many of its BIFs
+  (`open_port/2`, `port_command/2`, `port_control/3`,
+  `port_close/1`, `binary_to_integer/1,2`, `time_warp_mode/0`,
+  `map_next/3` (wired), `garbage_collect/0`, `process_flag/2`
+  variants, `is_process_alive/1` cross-node, the `dist_*`
+  family). Currently DREAM stubs many and silently returns
+  plausible defaults. Worth a sweep + classification pass: how
+  many `erts_internal:*` BIFs does OTP 28.3 export, and which are
+  reachable from auto-loaded modules DREAM runs. Likely surfaces
+  many stubs that lie on read-back.
 - `erts_debug:flat_size/1`, `erts_debug:size/1` -- term word-
   size calculators for memory analysis tools.
 - `process_flag/2` `error_handler` flag stored + honored in
@@ -292,8 +311,12 @@ Cross-cutting clusters. Per-crate detail in scope docs.
   auto-loads cleanly.
 - `tprof` (OTP 26+ profiler). Uses `erlang:trace_pattern/3`.
 - `peer` module + `peer:start/1`. Blocks `mix test --distributed`
-  + ct distributed suites. Gate: `open_port({spawn_executable,
-  ...})`.
+  + ct distributed suites + ANY test suite exercising
+  distribution (spawning a child node is the standard test
+  fixture). Gate: `open_port({spawn_executable, ...})`. The
+  earlier deferral ("not on Phoenix critical path") understated
+  this: every OTP test suite using distribution reaches for
+  peer. Promote to early v0.6 chunk.
 - `xmerl` auto-load verification (rebar3 hex.pm manifest
   parsing). Pure Erlang but uses binary pattern matching.
 - `net_adm:ping/1` + `names/0,1` (gated on `rpc:call` from
@@ -321,7 +344,12 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - `inet:controlling_process/2` BEAM-faithful semantics.
 - `prim_inet:open/{3,4}` real implementation (currently returns
   `{error, eafnosupport}` stub).
-- `gen_udp:*` (missing entirely).
+- `gen_udp:*` (missing entirely). Real consumer list: DNS
+  resolution (`inet:gethostbyname` falls back to gen_udp resolver),
+  service discovery libraries, multicast cluster discovery,
+  Sentry / OpenTelemetry UDP exporters, syslog forwarders. The
+  "not on Phoenix critical path" deferral was too narrow; many
+  production deployments rely on these indirectly.
 - `resolve_port` via `getservbyname(3)` (currently static table).
 - Active mode owner-check (currently silent on no-owner).
 - TLS session resumption (correctness-acceptable today, perf
@@ -339,6 +367,14 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - `crypto:supports/*` advertised = backed (currently lies about
   several algorithms).
 - Proportional reduction cost (large hash inputs).
+- **`:public_key` module surface** (currently mentioned only via
+  crypto cluster but it's a much broader module): X.509 cert
+  parsing, PKCS#7 / PKCS#8, OCSP, CRL handling, cert chain
+  validation. Consumers: ANY HTTPS client doing peer-cert
+  verification against a custom CA (Finch with custom CA, Mint
+  peer verification, hex.pm package downloads with cert pinning),
+  any code parsing JWT signatures, code signing verification. Not
+  "no consumer"; every TLS client outside rustls.
 
 ## File I/O
 
@@ -356,9 +392,18 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 
 ## Code loading
 
-- `on_load` hook actual execution (currently detected, not
-  executed; silently breaks `ets`, `persistent_term`, many OTP
-  modules).
+- **`on_load` hook actual execution.** Currently `on_load`
+  attribute is detected at load time, but the on_load function is
+  not spawned + called per OTP semantics. Silently breaks any
+  module whose `on_load` sets up state: `ets` (ETS table
+  registry), `persistent_term`, `crypto` (algorithm registry
+  init), `prim_tty` (terminal state), `Logger` (handler registry
+  in some versions), `atomics` (counter pool). This is the
+  single most-undersold correctness gap in the backlog: the
+  symptom is not `undef` (which would be loud), it's "module
+  loaded but its state was never initialized," which surfaces as
+  cryptic downstream errors that look like real BIF bugs.
+  Promote priority within Code loading cluster.
 - `finish_after_on_load/2` real implementation (currently stub).
 - `code:purge/1`, `code:soft_purge/1`, `code:is_loaded/1`,
   `code:load_binary/3`, `code:atomic_load/1` BIFs.
@@ -400,6 +445,18 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - **OTP `application_controller` proper boot.** Un-ignore
   phase3/4/5 probes; AC placeholder responds to `gen_server:call`.
   Tracking: 5 ignored integration tests.
+- **`erlang:disconnect_node/1`** -- operator basics; used by
+  `net_adm:disconnect_node/1` + production cluster scripts.
+  Currently absent.
+- **`erlang:set_node_flag/2`** + cluster-ops node flags
+  (`{hidden, true}`, `{listen, false}`). Used by build tools that
+  attach as hidden nodes (rebar3 ct, ExUnit distributed).
+- **`global` module BIFs**: `global:register_name/{2,3}`,
+  `unregister_name/1`, `re_register_name/{2,3}`, `whereis_name/1`,
+  `send/2`, `sync/0`, `notify_all_name/3`. Erly has `erly-global*`
+  scaffolding. Currently partial coverage; verify full surface.
+- **`global_group` module BIFs**: cluster partitioning. Same
+  status as `global`.
 - **`release_handler` / `relup` / `appup` / rolling upgrade.**
   ERLY-OWNED scaffolding (`erly-release`).
 - **Distributed applications** (failover / takeover).
@@ -637,6 +694,98 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
 - `dreamvm-cli` `cluster status` subcommand (control-plane RPC).
 
 ---
+
+# Crate organization (new + split + branched)
+
+The v0.6 scope surfaces several real workspace shape changes. Each
+needs a scope doc first per ADR 0005, then the skeleton + code.
+
+## New crates
+
+- **`dreamvm-trace`** (layer 6/7). Owns trace flag types, trace-
+  event emission helpers used at dispatch sites, IP-tracer port
+  resource type, per-MFA match-spec entry storage, `call_time` +
+  `call_count` accumulators. `dreamvm-bif-erlang` exposes the
+  BIF surface that delegates. Substrate prerequisite for Chain B
+  (`:dbg`, `:recon`, `:fprof`, `:eprof`, `:cprof`, `:redbug`,
+  `observer_cli`). Land the scope doc + skeleton before
+  `erlang:trace/3` work begins.
+- **`dreamvm-bif-runtime-tools`** (layer 6). Wraps `erly-fprof`,
+  `erly-eprof`, `erly-msacc`, `erly-cprof`, `erly-cover` exposing
+  them as BIF surfaces matching the OTP `runtime_tools`
+  application boundary. Isolates the erly profiling deps from
+  the rest of the BIF tree.
+- **`dreamvm-compat-bins`** (layer 8). Umbrella crate for the
+  compat-binary tree: `erl`, `erlc`, `iex`, `elixir`, `mix`,
+  `gleam`, `epmd`, `heart`, `run_erl`, `to_erl`, `erl_call`,
+  `escript`. Each as a `[[bin]]` target. Shared code: vm.args
+  parsing, `~/.erlang.cookie` lookup, `$ROOTDIR` resolution,
+  env var forwarding. Can split into per-binary crates if any
+  individual binary grows substantially.
+- **`dreamvm-bif-zlib`** (layer 10). NIF surface for `zlib.beam`
+  (open/close/deflate/inflate/compress/uncompress/zip/unzip/crc32/
+  adler32). Mirrors `dreamvm-bif-crypto`/`-jiffy`/`-asn1`
+  pattern. Unblocks `.ez` archive loading, `term_to_binary
+  [compressed]`, HTTP gzip middleware.
+- **`dreamvm-bif-prim-buffer`** (layer 10). NIF surface for the
+  `prim_buffer` module. Unblocks `file:read_line` and buffered
+  file I/O via `prim_file.erl`.
+
+## Crate splits
+
+- **`dreamvm-sched` god-object decomposition** (already v0.6-IN
+  under Substrate / scheduler readiness; this entry names the
+  shape). Split into:
+  - `dreamvm-sched` -- run loop, scheduler pool, reductions,
+    timers, BIF dispatch surface.
+  - `dreamvm-env` (new, layer 7) -- code server, atom table,
+    module table, ETS registry (everything the dispatcher reads
+    but the scheduler doesn't drive).
+  - `dreamvm-controllers` (new, layer 7) -- ApplicationController,
+    AcDispatch, BootExecutor. Could collapse into `dreamvm-sched`
+    if the boundary feels artificial; better to split first and
+    merge later.
+  - Land **before** multi-scheduler (Chain S) because multi-
+    scheduler will lock more state than it should without the
+    decomposition. Promotes this from "post-1.0 refactor" to
+    "v0.6 substrate prerequisite."
+
+## Crates to branch (mirror ADR 0012 pattern)
+
+- **`dreamvm-types`** (84-line scope doc, v0.6-CONTINGENT). Built
+  for JIT Tier 2 which only lands if the perf bar demands it.
+  Same posture as `dreamvm-application` pre-ADR-0012: built for
+  a path we're not currently walking. Recommendation: move to a
+  `tier2-prep` branch, remove from `main`, re-pull if/when the
+  perf measurement triggers Tier 2 work. Needs an ADR (mirror
+  ADR 0012's shape; "Sunset `dreamvm-types` until Tier 2
+  measurement").
+
+## Crates to audit
+
+- **`dreamvm-etf` vs `erly-etf` overlap.** DREAM ships
+  `dreamvm-etf` alongside the `erly-etf` it consumes. Why both?
+  Extensions may belong upstream in erly; or the DREAM-side
+  extensions wrap DREAM's `Repr` types and stay here. Research
+  thread: walk `dreamvm-etf` exports and decide per-symbol:
+  upstream / DREAM-side / merge into `dreamvm-distribution`. Not
+  blocking v0.6 but worth a clean-up pass when other distribution
+  work touches it.
+
+## Crates NOT to split (preempting future questions)
+
+- **`dreamvm-bif-erlang` (765-line scope doc).** The inventory-
+  based `#[bif]` dispatch (ADR 0003) makes implementation-crate
+  location invisible to callers. Splitting `erlang:*` BIFs
+  across `-process`/`-system`/`-term`/`-time` doesn't change
+  behaviour; it just fragments discovery. Per `simplicity.md`
+  ("single-user abstraction = costume"), this is a costume.
+  Defer.
+- **`dreamvm-interp` (935-line scope doc).** A crate split is
+  larger than the `dispatch_loop` modularization already
+  classified as OUT (simplicity work, not BEAM-compat). Defer.
+- **`dreamvm-distribution` (632-line scope doc).** No accreted
+  pain yet. Defer.
 
 # Concrete v0.6-IN items with known fix locations
 
@@ -878,10 +1027,42 @@ permanently out of v0.6.
 - **Reimplementing every OTP module from scratch.** DREAM
   consumes the OTP `.beam` files where possible; native fast
   paths only where measured.
-- **`gen_sctp:*`** unless a consumer appears.
-- **mnesia** (debatable; out unless a real-consumer triggers).
+- **`gen_sctp:*`** unless a consumer appears. SCTP is rare on
+  Linux production; the real consumer is almost never present.
 - **wxErlang GUI bindings.** Headless only.
 - **`mFn:M:F/A`** for proprietary VM extension hooks.
+
+Reclassified from OUT to CONTINGENT (the "no consumer" deferral
+didn't hold up to scrutiny -- the consumers are real, just not
+on the v0.5 acceptance path):
+
+- **`:mnesia`** -- previously OUT. Reclassify CONTINGENT (trigger:
+  any application using mnesia for state). Some OTP applications
+  (`:ssh`, legacy `gen_server` patterns, distributed-Erlang
+  examples) depend on it indirectly via `disk_log` -> `dets` ->
+  mnesia. The deferral is fine but should not be hard OUT.
+- **`:ssh` + `:ssh_sftp`** -- previously OUT. Reclassify
+  CONTINGENT (trigger: any operator who wants SSH-based
+  introspection or any application using SSH for ops access).
+  Many production OTP deployments use `:ssh` for remote shell;
+  RabbitMQ's management plugin uses it; build tools use it.
+- **Atom GC** -- previously OUT under multi-tenant scope.
+  Reclassify CONTINGENT (trigger: production node with
+  long-running adversarial input). Any long-running BEAM node
+  accumulates atoms via `binary_to_term`, dynamic compilation,
+  distributed term reception. Default `+t 1048576` limit is real
+  and breachable; the single-tenant-trust justification only
+  holds if you reject untrusted ETF input. Real risk for v0.6
+  production deployments.
+- **Adversarial bytecode hardening (single-tenant resilience).**
+  Previously OUT, framed as multi-tenant. Reclassify
+  CONTINGENT (trigger: any production deployment loading
+  bytecode from non-trusted sources -- a Phoenix dep, a hot
+  upgrade, a downloaded plugin). Multi-tenant isolation is out;
+  basic resilience against a misbehaving `.beam` (malformed
+  opcodes, corrupted chunks, infinite-loop in load) is not.
+  Per `resilience.md`: "DREAM is user-facing infrastructure; a
+  crashing VM is worse than a typed error."
 
 ---
 
@@ -974,6 +1155,130 @@ them. New threads added here as the project encounters new
 question categories.
 
 ---
+
+# Design smells -- worth a review pass
+
+Patterns surfaced across the v0.6 reframe + audits. Each may
+indicate something structural worth revisiting; not all need
+immediate action but each warrants a deliberate look during the
+next substrate touch.
+
+## Stub-returns-wrong-value class (~12 instances)
+
+Already named in the cross-cutting observations above. The deeper
+fix is a discipline: when adding or auditing a BIF, the decision
+tree is real-semantics / honest-error (`badarg` / `not_implemented`)
+/ documented-stub-with-trigger -- never silently lie. Adding a
+new audit pass to grep every BIF body for hardcoded literal
+returns + silent-accept patterns; classify each.
+
+## `debug_assert!` masking release-build silent corruption
+
+Surfaced when the `gc_bif2` arity check (`debug_assert!`) compiled
+out in release and would have silently dispatched a wrong-arity
+BIF. **Rule:** a `debug_assert!` that is the only guard against a
+silent-corruption path should be promoted to hard `assert!`
+(acceptable runtime cost) or to a typed-system invariant. Audit
+pass: grep all `debug_assert!` in interp / sched / bif-erlang /
+jit; classify each as guard-against-programmer-error (keep) or
+guard-against-silent-corruption (promote).
+
+## Process flags stored-but-ignored
+
+`process_flag/2` accepts ~6 flags that DREAM stores on the Process
+struct but does not act on (`priority`, `error_handler`,
+`async_dist`, `fullsweep_after`, `min_bin_vheap_size`,
+`max_heap_size`, `message_queue_data`). Read-back via
+`process_info/2` returns the stored value; behaviour does not
+change. Each is a separate BEAM-observable contract that real OTP
+code relies on. The pattern is a single design choice ("accept the
+flag, defer the wiring") repeated in many places; the cumulative
+effect is that several `process_flag/2` semantics are silently
+wrong. Fix as a coherent batch under the Process model cluster.
+
+## `on_load` execution is the single biggest undersold gap
+
+Detected but not executed (see Code loading cluster). The symptom
+is not `undef` (which would be loud) -- it's "module loaded but
+state never initialized," surfacing as cryptic downstream errors
+that look like BIF bugs. Many OTP modules use `on_load` to set up
+state: `ets`, `persistent_term`, `crypto`, `prim_tty`, `atomics`,
+some `Logger` variants. Every silent breakage here cascades into
+hours of debugging downstream symptoms.
+
+## `apply_fun` substrate complexity smell
+
+The trap+resume substrate landed across a long arc (#4, #5, #54,
+#84, #135) and there's residual complexity. The shape where
+DREAM tries to fit BEAM's process-yield semantics into Rust async
+is fundamentally lossy: trap futures wrapped in `tokio::spawn`,
+noop wakers polled at slot entry, the `ApplyFunCall` continuation
+sub-enum, the `pending_apply_fun: Vec<PendingApplyFun>` LIFO
+stack for nested HO BIF reentrancy. Each piece was added for a
+real reason; the aggregate is fragile (see the JIT shims.rs
+ApplyFunCall fix needed during the post-reframe sweep). **Worth a
+design review** when the next substantial substrate touch comes
+through: is there a cleaner shape that doesn't try to mirror BEAM
+semantics through Rust async? Or should the trap protocol grow a
+clearer state machine? Not urgent but worth flagging.
+
+## `BifReturn` / `Result` pattern-match fragility
+
+The unsafe-jit shims missed wrapping `BifReturn::ApplyFunCall` in
+`Ok(...)` because the scrutinee type was nested
+(`Result<BifReturn, Exception>` not `BifReturn`). The compiler
+caught it behind a feature flag but only at compile time; the
+safe path was correct and the feature-gated path drifted. **Smell:**
+the `BifReturn` enum has 3 variants (`Term`, `Trap`, `ApplyFunCall`)
+all wrapped in `Result`, giving 4 effective shapes to match. Real
+maintenance burden every time a new BIF dispatch site is added.
+Consider: is `BifReturn` the right type, or should the trap +
+apply-fun paths surface differently (e.g., via separate dispatch
+methods on `BifTable`)?
+
+## `erts_internal:*` undocumented surface
+
+The audit hit a wall here. `erts_internal` is OTP-internal by name
+but real OTP `.beam` code calls it heavily. DREAM stubs many of
+its BIFs and silently returns plausible defaults. The truth-source
+is `lib/kernel/src/erts_internal.erl` + the C BIF table in
+`erts/emulator/beam/bif.tab`. Worth a one-time enumeration: every
+exported function in `erts_internal`, classified as DREAM-
+implemented / DREAM-stubbed / DREAM-not-implemented. Outcome
+feeds the BIF gap-fill cluster.
+
+## "Single-tenant correct" assumption masking real bugs
+
+Phase 3 scrubbed multi-tenant timeline framing throughout the
+docs. But several `// single-tenant is fine` comments in the code
+mark spots where the assumption may not actually hold. Examples:
+`persistent_term::STORE` is single-process-wide (breaks multi-VM
+tests); `async_bif::CURRENT_PID` thread-local (breaks if two
+schedulers run on the same thread); `socket_delivery::REGISTRY`
+process-wide static (same hazard). Each was "single-tenant
+acceptable" in isolation; together they're a class of multi-VM
+test-isolation hazards that arrive long before any actual
+multi-tenancy. Sweep + reclassify as per-VM isolation work
+(already in the Substrate cluster).
+
+## Daemon argv-parsing pipeline has too many entry points
+
+`dreamvm-cli daemon` ingests state via at least four paths:
+`erly-config::parse_vm_args` (vm.args file), explicit
+`--name`/`--cookie`/`--log-level` CLI flags, the trailing `-- -X`
+passthrough re-shaped through the same vm.args parser, `--sys-
+config` + `--boot-app` for ETS seeding, `dream.toml [...]` keys,
+env vars (`DREAM_COOKIE`, `ERL_COOKIE`, etc.). Each was added for
+a real reason; the aggregate is many paths to the same state with
+different precedence rules. Consider a documented unified config
+pipeline (or at minimum a precedence table) before adding the
+next set of v0.6 knobs (`+P`, `+Q`, `-shutdown_time`, etc.).
+
+## ETF dual-crate (`dreamvm-etf` + `erly-etf`)
+
+Already in the *Crate organization* cluster as an audit item.
+Surface here because it's a structural concern -- why does DREAM
+ship an ETF crate alongside an erly ETF crate it consumes?
 
 # Methodology / cross-session observations
 
