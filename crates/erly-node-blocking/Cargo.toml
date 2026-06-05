@@ -31,6 +31,7 @@ erly-rpc = { path = "../erly-rpc" }
 erly-process-info-blocking = { path = "../erly-process-info-blocking" }
 erly-supervisor-blocking = { path = "../erly-supervisor-blocking" }
 erly-sys-blocking = { path = "../erly-sys-blocking" }
+erly-system-info-blocking = { path = "../erly-system-info-blocking" }
 thiserror.workspace = true
 
 [dev-dependencies]

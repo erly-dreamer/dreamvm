@@ -1096,8 +1096,9 @@ applies.
 **Shipped:** `Node::start_rpc` (the bare RPC client),
 `Node::start_process_info_blocking` (the representative owned-adapter
 `-blocking` family), and the first batch of the cross-family sweep --
-`Node::start_supervisor_blocking`, `Node::start_sys_blocking`. All are
-part of the current Public surface.
+`Node::start_supervisor_blocking`, `Node::start_sys_blocking`,
+`Node::start_system_info_blocking`. All are part of the current Public
+surface.
 
 **Forward-declared (ship per-family on demand):** the remaining
 `-live` families listed below. Per ADR 0025's sequencing they land
@@ -1156,7 +1157,8 @@ return the allocated `Mailbox` alongside the `Pid`:
   `(&mut self, peer: &NodeName) -> Result<(SupervisorClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_sys_blocking` -- **shipped**;
   `(&mut self, peer: &NodeName) -> Result<(SysClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
-- `Node::start_system_info_blocking(&self) -> (SystemInfoClient, Pid)`
+- `Node::start_system_info_blocking` -- **shipped**;
+  `(&mut self, peer: &NodeName) -> Result<(SystemInfoClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_trace_blocking(&self) -> (TraceClient, Pid)`
 
 The adapter-borrow shape ADR 0025 deferred is resolved (amendment):
