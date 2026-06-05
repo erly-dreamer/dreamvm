@@ -1070,6 +1070,7 @@ dependencies = [
  "num-traits",
  "p256",
  "p384",
+ "pkcs8",
  "poly1305 0.9.0",
  "rand 0.8.6",
  "rcgen",

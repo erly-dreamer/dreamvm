@@ -261,6 +261,13 @@ zip = { version = "0.6", default-features = false, features = ["deflate"] }
 # OTP reference: lib/public_key/src/public_key.erl:der_decode/2,
 #                get_asn1_module/1 (Certificate -> 'OTP-PKIX').
 x509-parser = "0.18"
+# pkcs8 0.10.x: PKCS#8 PrivateKeyInfo / OneAsymmetricKey DER parser.
+# Used by dreamvm-bif-crypto for `public_key:der_decode('PrivateKeyInfo', Der)`.
+# Already a transitive dep via rsa 0.9; made explicit here to pin the version
+# and gain direct access to PrivateKeyInfo<'_> + AlgorithmIdentifierRef.
+# OTP reference: lib/public_key/src/public_key.erl:der_decode/2 (PrivateKeyInfo arm),
+#                PKCS-FRAME ASN.1 module (AsymmetricKeyPackageModuleV1.asn1).
+pkcs8 = "0.10"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

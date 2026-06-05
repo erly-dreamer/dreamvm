@@ -58,8 +58,10 @@ md4 = { workspace = true }
 # #pk-1/#pk-2: public_key:pem_decode + pem_entry_decode + der_decode BIFs.
 # rustls-pemfile 2.x: PEM section parsing; maps headers to OTP pki_asn1_type atoms.
 # x509-parser 0.18.x: X.509 DER certificate parser for der_decode('Certificate', Der).
+# pkcs8 0.10.x: PKCS#8 PrivateKeyInfo DER parser for der_decode('PrivateKeyInfo', Der).
 rustls-pemfile = { workspace = true }
 x509-parser = { workspace = true }
+pkcs8 = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

@@ -13,11 +13,14 @@
 //!   Decode a single PEM entry `{Tag, DerBin, not_encrypted}` to an OTP record tuple.
 //!   OTP reference: `lib/public_key/src/public_key.erl:pem_entry_decode/1,2`.
 //!
-//! - `public_key:der_decode/2` (#pk-2)
+//! - `public_key:der_decode/2` (#pk-2 / #pk-4)
 //!   Decode DER bytes given an ASN.1 type atom.
 //!   Supported: `'Certificate'`/`'OTPCertificate'`, `'RSAPublicKey'`, `'RSAPrivateKey'`,
-//!   `'SubjectPublicKeyInfo'`, `'ECPrivateKey'`.
-//!   OTP reference: `lib/public_key/src/public_key.erl:der_decode/2`.
+//!   `'SubjectPublicKeyInfo'`, `'ECPrivateKey'`, `'PrivateKeyInfo'`.
+//!   `'PrivateKeyInfo'` unwraps a PKCS#8 envelope and recurses: RSA -> `'RSAPrivateKey'`,
+//!   EC -> `'ECPrivateKey'` with curve params from the outer wrapper.
+//!   OTP reference: `lib/public_key/src/public_key.erl:der_decode/2` and
+//!   `der_priv_key_decode/1`.
 //!
 //! - `public_key:verify/4` (#pk-3)
 //!   Verify a digital signature using OTP key record shapes.
@@ -40,6 +43,7 @@
 //! - `x509-parser` 0.18.x provides DER parsing for X.509 types.
 //! - `rustls-pemfile` 2.x provides PEM section iteration via `read_one_from_slice`.
 //! - `rsa` 0.9.x provides PKCS#1 RSA key DER decoding.
+//! - `pkcs8` 0.10.x provides PKCS#8 PrivateKeyInfo / OneAsymmetricKey wrapper parsing.
 //! - EC private key DER (SEC1) is decoded with a hand-coded minimal parser because
 //!   neither `x509-parser` nor `rsa` exposes SEC1 private key parsing directly.
 
@@ -50,6 +54,7 @@ use dreamvm_error::{BifReturn, Exception};
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Atom;
 use num_bigint::BigUint;
+use pkcs8::der::{Decode, Encode};
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rustls_pemfile::{Item, read_one_from_slice};
 use x509_parser::prelude::*;
@@ -329,6 +334,71 @@ fn decode_ec_priv_key(der: &[u8]) -> Result<Term, Exception> {
             pub_key_term,
         ],
     ))
+}
+
+/// `der_decode('PrivateKeyInfo', Der)` -> inner private key record.
+///
+/// Parses a PKCS#8 PrivateKeyInfo / OneAsymmetricKey wrapper and returns the
+/// inner private key in OTP record shape, matching what OTP returns:
+///
+/// - rsaEncryption (1.2.840.113549.1.1.1):
+///   inner PKCS#1 bytes decoded as `{'RSAPrivateKey', ...}`
+/// - id-ecPublicKey (1.2.840.10045.2.1):
+///   inner SEC1 bytes decoded as `{'ECPrivateKey', ...}` with `parameters`
+///   replaced by the curve OID from the outer wrapper (matches OTP's
+///   `der_priv_key_decode/1` behaviour; see
+///   `lib/public_key/src/public_key.erl:795-801`).
+///
+/// OTP reference: `lib/public_key/src/public_key.erl:621-632`,
+///                `der_priv_key_decode/1` clauses.
+fn decode_private_key_info(der: &[u8]) -> Result<Term, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+
+    let pki = pkcs8::PrivateKeyInfo::from_der(der).map_err(|_| bad())?;
+    let alg_oid = pki.algorithm.oid;
+
+    // rsaEncryption: 1.2.840.113549.1.1.1
+    // OID bytes (BER-encoded sub-identifiers, no tag/length):
+    //   first byte = 1*40+2 = 42 = 0x2a; then 86 48 = 840; 86 f7 0d = 113549; 01 01 01.
+    if alg_oid.as_bytes() == [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01] {
+        // Inner bytes are PKCS#1 RSAPrivateKey DER.
+        return decode_rsa_priv_key(pki.private_key);
+    }
+
+    // id-ecPublicKey: 1.2.840.10045.2.1
+    // OID bytes: 0x2a 0x86 0x48 0xce 0x3d 0x02 0x01
+    if alg_oid.as_bytes() == [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01] {
+        // Inner bytes are SEC1 ECPrivateKey DER; may or may not have parameters.
+        // OTP always overwrites the parameters field with the curve OID from the
+        // outer wrapper (PKCS#8 algorithm.parameters).  Reproduce that here.
+        let mut ec_key = decode_ec_priv_key(pki.private_key)?;
+
+        // Extract curve OID from outer algorithm params if present.
+        if let Some(params_any) = pki.algorithm.parameters {
+            // params_any is AnyRef<'_> whose encoded bytes are the full TLV of
+            // the OID (tag 0x06 + length + content).
+            let params_der = params_any.to_der().map_err(|_| bad())?;
+            if let Ok(oid_content) = der_oid_bytes(&params_der) {
+                let curve_term = Term(Repr::Tuple(vec![
+                    Term::atom(atom_named_curve().clone()),
+                    oid_bytes_to_term(oid_content),
+                ]));
+                // Patch field index 3 (parameters) in the ECPrivateKey tuple.
+                // Shape: {'ECPrivateKey', version, privkey, parameters, pubkey}
+                //         [0]            [1]       [2]      [3]          [4]
+                if let Repr::Tuple(ref mut fields) = ec_key.0
+                    && fields.len() >= 4
+                {
+                    fields[3] = curve_term;
+                }
+            }
+        }
+
+        return Ok(ec_key);
+    }
+
+    // Unknown / unsupported algorithm: return badarg matching OTP's behaviour.
+    Err(bad())
 }
 
 /// `der_decode('Certificate', Der)` -> `{'OTPCertificate', TBS, SigAlg, Sig}`
@@ -616,6 +686,7 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
         "RSAPrivateKey" => decode_rsa_priv_key(&der),
         "SubjectPublicKeyInfo" => decode_spki(&der),
         "ECPrivateKey" => decode_ec_priv_key(&der),
+        "PrivateKeyInfo" => decode_private_key_info(&der),
         _ => Err(Exception::error(Term(Repr::Tuple(vec![
             Term::atom(atom_badarg().clone()),
             Term(Repr::Tuple(vec![
@@ -673,6 +744,7 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, _password: Term) -> Result<Term, 
         "RSAPrivateKey" => decode_rsa_priv_key(&der),
         "SubjectPublicKeyInfo" => decode_spki(&der),
         "ECPrivateKey" => decode_ec_priv_key(&der),
+        "PrivateKeyInfo" => decode_private_key_info(&der),
         _ => bif_der_decode_2_inner(fields[0].clone(), fields[1].clone()),
     }
 }
@@ -937,6 +1009,129 @@ mod tests {
             matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "true"),
             "valid RSA signature must verify as true"
         );
+    }
+
+    // --- PrivateKeyInfo (PKCS#8) tests ---
+
+    /// Generate a PKCS#8-wrapped RSA private key in DER form using the `rsa` crate.
+    fn rsa_pkcs8_der() -> Vec<u8> {
+        use rand::rngs::OsRng;
+        use rsa::pkcs8::EncodePrivateKey;
+        let priv_key = rsa::RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+        priv_key.to_pkcs8_der().unwrap().as_bytes().to_vec()
+    }
+
+    /// Generate a PKCS#8-wrapped ECDSA P-256 private key in DER form using `rcgen`.
+    fn ecdsa_p256_pkcs8_der() -> Vec<u8> {
+        use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
+        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .serialize_der()
+    }
+
+    #[test]
+    fn der_decode_private_key_info_rsa_returns_rsa_private_key_record() {
+        let pkcs8_der = rsa_pkcs8_der();
+        let result = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"PrivateKeyInfo").unwrap()),
+            Term(Repr::Binary(pkcs8_der)),
+        )
+        .unwrap();
+        // Must decode to the inner RSAPrivateKey:
+        // {'RSAPrivateKey', 0, N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}
+        let Repr::Tuple(ref f) = result.0 else {
+            panic!("expected tuple, got {:?}", result)
+        };
+        assert_eq!(f.len(), 11, "RSAPrivateKey has tag + 10 fields");
+        assert!(
+            matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "RSAPrivateKey"),
+            "tag must be RSAPrivateKey"
+        );
+        assert_eq!(f[1], Term(Repr::Int(0)), "version must be 0");
+        assert!(
+            matches!(&f[2].0, Repr::Int(_) | Repr::BigInt(_)),
+            "N must be integer"
+        );
+        assert!(
+            matches!(&f[3].0, Repr::Int(_) | Repr::BigInt(_)),
+            "E must be integer"
+        );
+    }
+
+    #[test]
+    fn der_decode_private_key_info_ecdsa_returns_ec_private_key_record() {
+        let pkcs8_der = ecdsa_p256_pkcs8_der();
+        let result = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"PrivateKeyInfo").unwrap()),
+            Term(Repr::Binary(pkcs8_der)),
+        )
+        .unwrap();
+        // Must decode to {'ECPrivateKey', 1, PrivKeyBytes, {'namedCurve', OidTuple}, PubKey|asn1_NOVALUE}
+        let Repr::Tuple(ref f) = result.0 else {
+            panic!("expected tuple, got {:?}", result)
+        };
+        assert_eq!(f.len(), 5, "ECPrivateKey has tag + 4 fields");
+        assert!(
+            matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "ECPrivateKey"),
+            "tag must be ECPrivateKey"
+        );
+        assert_eq!(f[1], Term(Repr::Int(1)), "version must be 1");
+        assert!(
+            matches!(&f[2].0, Repr::Binary(_)),
+            "private key must be binary"
+        );
+        // parameters must be {'namedCurve', {1,2,840,10045,3,1,7}} for P-256
+        let Repr::Tuple(ref params) = f[3].0 else {
+            panic!("parameters must be a tuple, got {:?}", f[3])
+        };
+        assert_eq!(params.len(), 2, "namedCurve tuple has 2 elements");
+        assert!(
+            matches!(&params[0].0, Repr::Atom(a) if a.atom().as_str() == "namedCurve"),
+            "parameters tag must be namedCurve"
+        );
+        // P-256 OID: 1.2.840.10045.3.1.7
+        let Repr::Tuple(ref arcs) = params[1].0 else {
+            panic!("OID must be a tuple")
+        };
+        let arc_vals: Vec<i64> = arcs
+            .iter()
+            .map(|t| match &t.0 {
+                Repr::Int(n) => *n,
+                _ => -1,
+            })
+            .collect();
+        assert_eq!(
+            arc_vals,
+            vec![1, 2, 840, 10045, 3, 1, 7],
+            "P-256 OID arcs must match 1.2.840.10045.3.1.7"
+        );
+    }
+
+    #[test]
+    fn pem_entry_decode_private_key_info_rsa_round_trips() {
+        let pkcs8_der = rsa_pkcs8_der();
+        let entry = Term(Repr::Tuple(vec![
+            Term::atom(Atom::from_utf8(b"PrivateKeyInfo").unwrap()),
+            Term(Repr::Binary(pkcs8_der)),
+            Term::atom(Atom::from_utf8(b"not_encrypted").unwrap()),
+        ]));
+        let result = bif_pem_entry_decode_1_inner(entry).unwrap();
+        let Repr::Tuple(ref f) = result.0 else {
+            panic!("expected tuple")
+        };
+        assert!(
+            matches!(&f[0].0, Repr::Atom(a) if a.atom().as_str() == "RSAPrivateKey"),
+            "pem_entry_decode of PrivateKeyInfo RSA must yield RSAPrivateKey record"
+        );
+    }
+
+    #[test]
+    fn der_decode_private_key_info_malformed_is_badarg() {
+        bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"PrivateKeyInfo").unwrap()),
+            Term(Repr::Binary(vec![0x30, 0x03, 0x02, 0x01, 0x00])),
+        )
+        .expect_err("malformed PKCS#8 must return badarg");
     }
 
     // --- Test helpers ---
