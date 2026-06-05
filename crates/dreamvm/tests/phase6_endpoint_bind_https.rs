@@ -323,6 +323,15 @@ fn phase6_endpoint_binds_on_https_port() {
     }
     let script = make_script(instructions);
 
+    // Tokio-runtime contract: any thread that drives the scheduler (whether
+    // via BootExecutor::run or sched.run_one()) must be inside an enter()'d
+    // tokio runtime. Async-BIF traps call `trap_io`, which calls
+    // `Handle::try_current()` to spawn driver tasks onto the shared runtime.
+    // Without `enter()`, `try_current()` returns Err, the BIF returns badarg,
+    // and async operations (ssl:listen/2, gen_tcp:listen/2, etc.) silently fail.
+    // `dreamvm::Vm::run` enters the runtime in production; for this direct
+    // `BootExecutor::run` probe we enter one explicitly with `handle().enter()`.
+    //
     // The 32 MiB scoped-thread workaround that was here is gone. Same fix
     // as `phase6_endpoint_bind.rs`: the Inspect.Algebra/Macro.inspect_atom
     // overflow was caused by the lists:* HO BIF intercepts calling each

@@ -315,12 +315,14 @@ fn phase6_endpoint_binds_on_per_node_port() {
     }
     let script = make_script(instructions);
 
-    // `gen_tcp:listen/2` resolves the current tokio runtime handle via
-    // `Handle::try_current()` (see `dreamvm-bif-inet::tcp::tokio_handle`).
-    // The boot script drives that path when Bandit/ThousandIsland's
-    // listener supervisor binds, so the scheduler thread must be inside a
-    // runtime. `dreamvm::Vm::run` enters one in production; for this
-    // direct `BootExecutor::run` probe we enter one explicitly.
+    // Tokio-runtime contract: any thread that drives the scheduler (whether
+    // via BootExecutor::run or sched.run_one()) must be inside an enter()'d
+    // tokio runtime. Async-BIF traps call `trap_io`, which calls
+    // `Handle::try_current()` to spawn driver tasks onto the shared runtime.
+    // Without `enter()`, `try_current()` returns Err, the BIF returns badarg,
+    // and async operations (gen_tcp:listen/2, etc.) silently fail.
+    // `dreamvm::Vm::run` enters the runtime in production; for this direct
+    // `BootExecutor::run` probe we enter one explicitly with `handle().enter()`.
     //
     // The 32 MiB scoped-thread workaround that was here is gone. The
     // original overflow was Inspect.Algebra/Macro.inspect_atom recursion

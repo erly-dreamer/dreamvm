@@ -192,14 +192,6 @@ specific consumer or measurement forces the question.
   too eagerly (a real BEAM-faithful characterisation), (b)
   `error_logger`-side filtering that OTP applies under handler-
   failure that DREAM may not yet honour.
-- **Tokio runtime context for off-thread scheduler drive.** The
-  in-process probes that drive `sched.run_one()` from a non-tokio
-  thread must call `runtime.handle().enter()` first; otherwise
-  every async-BIF trap hits `Handle::try_current() == Err` inside
-  `trap_io` and returns badarg. Daemon side gets this for free
-  via `runtime.block_on(run_node)`. Document the contract on the
-  test helpers; lift into a shared helper if a third probe pulls
-  the pattern.
 - **Deferred crypto surface (post-6.2 low priority).** The full
   crypto BIF lift the original 6.2 brief sketched
   (`crypto_one_time_aead/{6,7}`, `crypto:generate_key/{2,3}` +
