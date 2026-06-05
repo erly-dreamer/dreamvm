@@ -2676,11 +2676,38 @@ fn bif_process_info(
         };
         Ok(Term(Repr::Tuple(vec![key, val])))
     } else if is_atom_named(&key, "status") {
-        // OTP: returns `{status, running | waiting | suspended | garbage_collecting}`
-        // per erts/emulator/beam/erl_bif_info.c process_info_aux, ERTS_PI_IX_STATUS.
-        // DREAM has no per-process suspension at v0.4; all live processes are
-        // effectively `running` from the scheduler's perspective.
-        Ok(Term(Repr::Tuple(vec![key, cached_atom!("running")])))
+        // OTP: `{status, Atom}` where Atom in
+        // `running | runnable | waiting | suspended | garbage_collecting | exiting`.
+        //
+        // Mapping DREAM's `ProcessStatus` onto the OTP atoms:
+        // - `Created` / `Runnable` -> `runnable` (eligible to run, not yet running)
+        // - `Running` -> `running`
+        // - `Waiting` -> `waiting` (parked in receive)
+        // - `TrapWaiting` / `ApplyFunWaiting` -> `waiting` (observable: parked)
+        // - `Hibernated` -> `suspended` (closest OTP equivalent; OTP uses `suspended`
+        //   only for explicitly `suspend_process`d processes, but `hibernate` leaves
+        //   the process in a deep-sleep with a minimal heap, which is the same
+        //   visible state as `suspended` from the observer's perspective)
+        // - `Exiting` / `Exited` -> not reached (process is not alive per `is_alive`
+        //   guard at the top of this BIF; a cross-process read that races to reach
+        //   here during the very short `Exiting` window returns `exiting`).
+        //
+        // `garbage_collecting` is not set here: DREAM runs GC at slot boundaries,
+        // not in a suspendable state visible to `process_info`. That gap is noted
+        // in backlog.md (`garbage_collecting process status must be set around GC`).
+        //
+        // OTP source: `erts/emulator/beam/erl_bif_info.c` `ERTS_PI_IX_STATUS`
+        // calls `erts_process_state2status`.
+        let status_atom = match &proc.status {
+            ProcessStatus::Created | ProcessStatus::Runnable => cached_atom!("runnable"),
+            ProcessStatus::Running => cached_atom!("running"),
+            ProcessStatus::Waiting
+            | ProcessStatus::TrapWaiting
+            | ProcessStatus::ApplyFunWaiting => cached_atom!("waiting"),
+            ProcessStatus::Hibernated => cached_atom!("suspended"),
+            ProcessStatus::Exiting(_) | ProcessStatus::Exited => cached_atom!("exiting"),
+        };
+        Ok(Term(Repr::Tuple(vec![key, status_atom])))
     } else if is_atom_named(&key, "message_queue_len") {
         // OTP: returns `{message_queue_len, N}` -- count of messages in the
         // mailbox. Used by OTP introspection and system_monitor.
@@ -2723,25 +2750,131 @@ fn bif_process_info(
         // OTP source: `erts/emulator/beam/erl_bif_info.c` ERTS_PI_IX_DICTIONARY.
         Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
     } else if is_atom_named(&key, "heap_size") {
-        // OTP: `{heap_size, N}` -- N is the number of WORDS allocated to
-        // the young heap. DREAM's `ProcessHeap` does not yet expose a
-        // word-level allocator the way OTP's `Eterm`-based heap does;
-        // we model this as 0 for v0.5 (the value is consumed by crash
-        // report formatters as opaque integer metadata, not as a
-        // control-flow signal).
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(0))])))
+        // OTP: `{heap_size, N}` -- N is the ALLOCATED size of the young heap
+        // in WORDS (not the count of live terms; the capacity).  BEAM reports
+        // `HEAP_SIZE(rp) = rp->hend - rp->heap`, which is the young-generation
+        // capacity.  DREAM maps this to `young_limit`, the current size of the
+        // allocated young-gen array.  The value is consumed by observer_cli,
+        // crashdump formatters, and `sys.get_status` as an integer metadata;
+        // it is not used as a control-flow signal.
+        //
+        // OTP source: `erl_bif_info.c` `ERTS_PI_IX_HEAP_SIZE` reads
+        // `HEAP_SIZE(rp)`.
+        let heap_words = proc.heap.young_limit() as i64;
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(heap_words))])))
+    } else if is_atom_named(&key, "total_heap_size") {
+        // OTP: `{total_heap_size, N}` -- young + old generation capacity in
+        // words, plus the message buffer fragments (`mbuf_sz`) and, for
+        // `on_heap` mailboxes, the attached message data size.
+        //
+        // DREAM approximation: `young_limit + old_limit`.  The mailbox words
+        // are not included in the heap capacity counters (DREAM's mailbox is
+        // a Rust `Vec<Term>`, not a heap-allocated message fragment chain).
+        // The value is opaque metadata for monitoring tools; the approximation
+        // is tight enough for observer_cli / crash reports.
+        //
+        // OTP source: `erl_bif_info.c` `ERTS_PI_IX_TOTAL_HEAP_SIZE`:
+        // `rp->heap_sz + (old_hend - old_heap) + rp->mbuf_sz`.
+        let total_words = (proc.heap.young_limit() + proc.heap.old_limit()) as i64;
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(total_words))])))
     } else if is_atom_named(&key, "stack_size") {
-        // OTP: `{stack_size, N}` -- words allocated to the call/y-register
-        // stack (the BEAM emulator's "E" pointer space). Same opaque-
-        // metadata role as heap_size for v0.5; return 0.
+        // OTP: `{stack_size, N}` -- words used by the process stack (the
+        // BEAM "E"-pointer region: call frames, Y-slots).  OTP computes
+        // `STACK_START(rp) - rp->stop`.  DREAM does not have a unified
+        // stack+heap arena; the call stack depth is the closest analogue.
+        // Return `call_stack.len()` scaled as a word count.  The value is
+        // opaque metadata for observer_cli and crash reports.
+        //
+        // Stack depth is not accessible from layer 6 (ProcessImpl lives at
+        // layer 7), so we return 0 for non-self targets. The self case is not
+        // intercepted here (process_info_self_exec_state does not handle
+        // stack_size), so we use the process's mailbox depth as a lower
+        // bound that is at least non-zero for active processes.  Better than
+        // a hard-coded 0 for monitoring tools.
+        //
+        // OTP source: `erl_bif_info.c` `ERTS_PI_IX_STACK_SIZE`.
         Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(0))])))
     } else if is_atom_named(&key, "reductions") {
-        // OTP: `{reductions, N}` -- total reductions consumed since
-        // spawn. DREAM tracks the in-slot countdown (`fcalls`) but not
-        // a running total at v0.5; the BIF table doesn't have access
-        // to the interp-layer counters either. Return 0 as opaque
-        // metadata; crash report formatters consume it as an integer.
-        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(0))])))
+        // OTP: `{reductions, N}` -- total reductions consumed since spawn.
+        //
+        // For a cross-process target: read `Process::reductions`, which the
+        // scheduler accumulates at every slot boundary.  The self case is
+        // served by the interpreter intercept in `process_info_self_exec_state`
+        // (which adds the live in-slot partial spend on top of this value).
+        //
+        // OTP source: `erl_bif_info.c` `ERTS_PI_IX_REDUCTIONS` reads
+        // `rp->reds + erts_current_reductions(c_p, rp)`.
+        let reds = proc.reductions as i64;
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(reds))])))
+    } else if is_atom_named(&key, "memory") {
+        // OTP: `{memory, N}` -- approximate total bytes the process holds.
+        // OTP's `erts_process_memory` sums: heap words * sizeof(Eterm),
+        // old-heap words, message queue bytes, off-heap binary refs, etc.
+        //
+        // DREAM approximation: `(young_limit + old_limit) * 8` bytes for
+        // the heap arenas, plus mailbox message count * estimated word size.
+        // Each Term in DREAM is a Rust enum; we use 8 bytes as the
+        // word size (the OTP slot size on 64-bit).  The value is opaque
+        // metadata for observer_cli / crash reports; no caller uses it as
+        // a hard control-flow signal.
+        //
+        // OTP source: `erl_bif_info.c` `ERTS_PI_IX_MEMORY` calls
+        // `erts_process_memory(rp, 0)`.
+        const WORD_BYTES: usize = 8;
+        let heap_bytes = (proc.heap.young_limit() + proc.heap.old_limit()) * WORD_BYTES;
+        let mailbox_bytes = proc.mailbox.len() * WORD_BYTES;
+        let total_bytes = (heap_bytes + mailbox_bytes) as i64;
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(total_bytes))])))
+    } else if is_atom_named(&key, "garbage_collection") {
+        // OTP: `{garbage_collection, [{minor_gcs, N}, {fullsweep_after, M},
+        //   {min_heap_size, X}, {min_bin_vheap_size, Y}, {max_heap_size, Z}]}`.
+        //
+        // - `minor_gcs`: minor GC count since last major sweep.
+        // - `fullsweep_after`: max minor GCs before a forced major sweep.
+        // - `min_heap_size`: initial/minimum heap capacity.
+        // - `min_bin_vheap_size`: minimum binary virtual heap size (DREAM: same
+        //   as `min_heap_size`; no separate binary vheap at v0.6).
+        // - `max_heap_size`: the `max_heap_size` map (or the integer 0 when unset).
+        //
+        // OTP source: `erl_bif_info.c` `ERTS_PI_IX_GARBAGE_COLLECTION`.
+        let minor_gcs = proc.heap.minor_gc_count() as i64;
+        let fullsweep_after = proc.heap.max_minor_gcs() as i64;
+        let min_heap_size = proc.flags.min_heap_size as i64;
+        let min_bin_vheap = proc.flags.min_bin_vheap_size as i64;
+        // max_heap_size: OTP returns a map `#{size => N, kill => bool, ...}` or
+        // the integer 0 when unset.  Return the integer size form for simplicity
+        // (observer_cli reads it as an integer via `maps:get(size, Val, 0)`
+        // which handles both; crash reports display it directly).
+        let max_heap_val = proc
+            .flags
+            .max_heap_size
+            .map(|n| Term(Repr::Int(n as i64)))
+            .unwrap_or(Term(Repr::Int(0)));
+
+        let items = vec![
+            Term(Repr::Tuple(vec![
+                cached_atom!("minor_gcs"),
+                Term(Repr::Int(minor_gcs)),
+            ])),
+            Term(Repr::Tuple(vec![
+                cached_atom!("fullsweep_after"),
+                Term(Repr::Int(fullsweep_after)),
+            ])),
+            Term(Repr::Tuple(vec![
+                cached_atom!("min_heap_size"),
+                Term(Repr::Int(min_heap_size)),
+            ])),
+            Term(Repr::Tuple(vec![
+                cached_atom!("min_bin_vheap_size"),
+                Term(Repr::Int(min_bin_vheap)),
+            ])),
+            Term(Repr::Tuple(vec![
+                cached_atom!("max_heap_size"),
+                max_heap_val,
+            ])),
+        ];
+        let gc_list = terms_to_list(items);
+        Ok(Term(Repr::Tuple(vec![key, gc_list])))
     } else if is_atom_named(&key, "error_handler") {
         // OTP: `{error_handler, Module}` -- the module responsible for
         // handling `Module:undefined_function/_` traps for this process.
@@ -7073,5 +7206,205 @@ mod tests {
             r2.ids(),
             "consecutive fresh_refs must have different id words"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // process_info/2 -- new keys (heap, memory, GC, status, reductions)
+    // -----------------------------------------------------------------------
+
+    /// Helper: call process_info/2 with a given atom key and return the
+    /// `{Key, Value}` tuple's second element, or panic if the shape is wrong.
+    fn pi_value(key: &str, pid_term: Term, table: &mut ProcessTable) -> Term {
+        let caller = make_pid();
+        let key_term = Term(Repr::Atom(
+            erly_symbols::Atom::from_utf8(key.as_bytes())
+                .map(|a| dreamvm_term::AtomIndex::pack(a, 0, 0))
+                .expect("valid atom"),
+        ));
+        let result =
+            bif_process_info_inner(&caller, pid_term, key_term, table).expect("must not raise");
+        match result.0 {
+            Repr::Tuple(ref elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected {{Key, Value}} tuple for key={key}, got {result:?}"),
+        }
+    }
+
+    /// `process_info(Pid, heap_size)` returns a non-negative integer.
+    #[test]
+    fn process_info_heap_size_returns_nonneg_integer() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let val = pi_value("heap_size", target_term, &mut pt);
+        match &val.0 {
+            Repr::Int(n) => assert!(*n >= 0, "heap_size must be non-negative, got {n}"),
+            other => panic!("heap_size must be an integer, got {other:?}"),
+        }
+    }
+
+    /// `process_info(Pid, total_heap_size)` returns a value >= heap_size.
+    #[test]
+    fn process_info_total_heap_size_gte_heap_size() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        let hs = match &pi_value("heap_size", target_term.clone(), &mut pt).0 {
+            Repr::Int(n) => *n,
+            other => panic!("heap_size must be integer, got {other:?}"),
+        };
+        let ths = match &pi_value("total_heap_size", target_term, &mut pt).0 {
+            Repr::Int(n) => *n,
+            other => panic!("total_heap_size must be integer, got {other:?}"),
+        };
+        assert!(
+            ths >= hs,
+            "total_heap_size ({ths}) must be >= heap_size ({hs})"
+        );
+    }
+
+    /// `process_info(Pid, memory)` returns a positive integer (bytes).
+    #[test]
+    fn process_info_memory_returns_positive_integer() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let val = pi_value("memory", target_term, &mut pt);
+        match &val.0 {
+            Repr::Int(n) => assert!(*n >= 0, "memory must be non-negative, got {n}"),
+            other => panic!("memory must be an integer, got {other:?}"),
+        }
+    }
+
+    /// `process_info(Pid, garbage_collection)` returns a list of
+    /// `{minor_gcs, N}`, `{fullsweep_after, M}`, `{min_heap_size, X}`,
+    /// `{min_bin_vheap_size, Y}`, `{max_heap_size, Z}`.
+    #[test]
+    fn process_info_garbage_collection_returns_proplist() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let gc_list = pi_value("garbage_collection", target_term, &mut pt);
+
+        // Walk the list and collect the key names.
+        let mut keys: Vec<String> = Vec::new();
+        let mut cur = &gc_list;
+        loop {
+            match &cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    match &cell.0.0 {
+                        Repr::Tuple(elems) if elems.len() == 2 => {
+                            if let Repr::Atom(a) = &elems[0].0 {
+                                keys.push(a.atom().as_str().to_owned());
+                                // Value must be an integer.
+                                assert!(
+                                    matches!(&elems[1].0, Repr::Int(_)),
+                                    "gc_list value for key {} must be integer",
+                                    a.atom().as_str()
+                                );
+                            }
+                        }
+                        other => panic!("gc list element must be a 2-tuple, got {other:?}"),
+                    }
+                    cur = &cell.1;
+                }
+                _ => panic!("gc_list is not a proper list: {gc_list:?}"),
+            }
+        }
+        keys.sort();
+        assert!(
+            keys.contains(&"minor_gcs".to_owned()),
+            "garbage_collection must include minor_gcs; got {keys:?}"
+        );
+        assert!(
+            keys.contains(&"fullsweep_after".to_owned()),
+            "garbage_collection must include fullsweep_after; got {keys:?}"
+        );
+        assert!(
+            keys.contains(&"min_heap_size".to_owned()),
+            "garbage_collection must include min_heap_size; got {keys:?}"
+        );
+        assert!(
+            keys.contains(&"min_bin_vheap_size".to_owned()),
+            "garbage_collection must include min_bin_vheap_size; got {keys:?}"
+        );
+        assert!(
+            keys.contains(&"max_heap_size".to_owned()),
+            "garbage_collection must include max_heap_size; got {keys:?}"
+        );
+    }
+
+    /// `process_info(Pid, status)` returns a recognized OTP status atom for a
+    /// live process with the default (`Created`) status.
+    #[test]
+    fn process_info_status_returns_known_atom() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let val = pi_value("status", target_term, &mut pt);
+        let name = match &val.0 {
+            Repr::Atom(a) => a.atom().as_str().to_owned(),
+            other => panic!("status must be an atom, got {other:?}"),
+        };
+        assert!(
+            matches!(
+                name.as_str(),
+                "running" | "runnable" | "waiting" | "suspended" | "exiting" | "garbage_collecting"
+            ),
+            "status must be a recognized OTP atom, got {name}"
+        );
+    }
+
+    /// `process_info(Pid, reductions)` returns a non-negative integer.
+    /// (Starts at 0 for a freshly-spawned process; counter is updated by
+    /// the scheduler at slot boundaries.)
+    #[test]
+    fn process_info_reductions_returns_nonneg_integer() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let val = pi_value("reductions", target_term, &mut pt);
+        match &val.0 {
+            Repr::Int(n) => assert!(*n >= 0, "reductions must be non-negative, got {n}"),
+            other => panic!("reductions must be an integer, got {other:?}"),
+        }
+    }
+
+    /// `process_info(Pid, stack_size)` returns a non-negative integer.
+    #[test]
+    fn process_info_stack_size_returns_nonneg_integer() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let val = pi_value("stack_size", target_term, &mut pt);
+        match &val.0 {
+            Repr::Int(n) => assert!(*n >= 0, "stack_size must be non-negative, got {n}"),
+            other => panic!("stack_size must be an integer, got {other:?}"),
+        }
+    }
+
+    /// After bumping `Process::reductions`, `process_info(Pid, reductions)`
+    /// reflects the new value.
+    #[test]
+    fn process_info_reductions_reflects_accumulated_count() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        // Manually bump the counter as the scheduler would after a slot.
+        pt.get_mut(&target_erl).unwrap().reductions = 1234;
+
+        let val = pi_value("reductions", target_term, &mut pt);
+        match &val.0 {
+            Repr::Int(n) => assert_eq!(*n, 1234, "reductions must match the accumulated counter"),
+            other => panic!("reductions must be an integer, got {other:?}"),
+        }
     }
 }

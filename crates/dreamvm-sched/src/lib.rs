@@ -1469,6 +1469,24 @@ impl Scheduler {
             self.register_module(dm);
         }
 
+        // Accumulate per-process reduction counter.
+        //
+        // `fcalls` starts at `SLOT_BUDGET` (4000) and counts down as instructions
+        // execute.  Reductions consumed this slot = SLOT_BUDGET - max(0, fcalls).
+        // We add this to `Process::reductions` so `process_info(Pid, reductions)`
+        // can report a real value without accessing the interpreter's `ProcessImpl`.
+        //
+        // OTP: `rp->reds` is updated at context-switch time in
+        // `erts_context_switch` (`erl_process.c`).  DREAM mirrors this by
+        // accumulating at slot-boundary time (equivalent point in the DREAM
+        // schedule cycle).
+        if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+            let spent = (LatencyPolicy::SLOT_BUDGET - task.interp.fcalls.max(0)) as u64;
+            if let Some(proc) = self.table.get_mut(&erl_pid) {
+                proc.reductions = proc.reductions.saturating_add(spent);
+            }
+        }
+
         // init:stop/{0,1} / init:reboot/0 intercept: if the slot set a halt
         // request, surface it immediately. The application teardown sweep in
         // `apply_app_master_exit_policy` / `deliver_node_teardown` is not

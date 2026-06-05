@@ -240,6 +240,41 @@ impl ProcessHeap {
         self.old.len()
     }
 
+    /// Number of minor GCs performed since the last major GC.
+    ///
+    /// Exposed for `process_info(Pid, garbage_collection)` which returns
+    /// `[{minor_gcs, N}, ...]`. Resets to zero after every major (full-sweep)
+    /// collection, matching OTP's `GEN_GCS(rp)` macro (`erl_gc.h`).
+    pub fn minor_gc_count(&self) -> u16 {
+        self.minor_gc_count
+    }
+
+    /// The maximum number of minor GCs before a forced major sweep.
+    ///
+    /// Exposed for `process_info(Pid, garbage_collection)` `fullsweep_after`
+    /// key. Matches the value written by `set_max_minor_gcs` / the
+    /// `fullsweep_after` process flag. Default is `u16::MAX`.
+    pub fn max_minor_gcs(&self) -> u16 {
+        self.max_minor_gcs
+    }
+
+    /// The current young-generation capacity limit in term slots.
+    ///
+    /// Closest analogue to OTP's `HEAP_SIZE(rp)` = `rp->hend - rp->heap`:
+    /// the allocated capacity of the young heap. Exposed for
+    /// `process_info(Pid, heap_size)`.
+    pub fn young_limit(&self) -> usize {
+        self.young_limit
+    }
+
+    /// The current old-generation capacity limit in term slots.
+    ///
+    /// Together with `young_limit`, gives `total_heap_size` for
+    /// `process_info(Pid, total_heap_size)`.
+    pub fn old_limit(&self) -> usize {
+        self.old_limit
+    }
+
     /// Run a minor GC: promote surviving young terms to the old generation.
     ///
     /// ## Algorithm

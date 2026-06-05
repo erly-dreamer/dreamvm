@@ -948,6 +948,26 @@ pub struct Process {
     /// OTP source: `erts/emulator/beam/erl_bif_info.c`
     /// `process_info_aux` `ERTS_PI_IX_INITIAL_CALL`.
     pub initial_call: Option<(AtomIndex, AtomIndex, u32)>,
+
+    /// Cumulative reductions consumed by this process.
+    ///
+    /// Incremented by the scheduler at every slot boundary by
+    /// `SLOT_BUDGET - max(0, fcalls)` (the amount of the reduction budget
+    /// that was spent this slot).  `fcalls` counts DOWN from `SLOT_BUDGET`
+    /// as instructions execute; reductions consumed = budget spent = how far
+    /// `fcalls` fell.
+    ///
+    /// Exposed via `process_info(Pid, reductions)` at the layer-6 BIF level.
+    /// The `self()` case uses the live `fcalls` value from `ProcessImpl` (via
+    /// the interpreter intercept) so it reflects the current slot's partial
+    /// spend; cross-process reads use the last-slot snapshot here.
+    ///
+    /// OTP source: `erl_bif_info.c` `ERTS_PI_IX_REDUCTIONS` reads
+    /// `rp->reds + erts_current_reductions(c_p, rp)`. `rp->reds` is the
+    /// cumulative counter; `erts_current_reductions` adds the in-flight slot
+    /// delta.  DREAM's split mirrors this: `Process::reductions` is `rp->reds`;
+    /// the slot delta is added by the interp intercept for the self case.
+    pub reductions: u64,
 }
 
 /// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
@@ -1001,6 +1021,7 @@ impl Process {
             pending_apply_fun: Vec::new(),
             rand_state: None,
             initial_call: None,
+            reductions: 0,
         }
     }
 

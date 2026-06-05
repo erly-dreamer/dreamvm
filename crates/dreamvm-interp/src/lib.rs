@@ -7755,6 +7755,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &self.cur_module,
             self.process.ip,
             &self.process.call_stack,
+            &self.process.pdict,
         )
     }
 
@@ -13413,6 +13414,7 @@ fn process_info_self_exec_state(
     cur_module: &DreamModule,
     cur_ip: usize,
     call_stack: &[ReturnFrame],
+    pdict: &[(Term, Term)],
 ) -> Option<Term> {
     let key_name = match &key.0 {
         Repr::Atom(idx) => idx.atom(),
@@ -13464,6 +13466,25 @@ fn process_info_self_exec_state(
                 }
             };
             Some(Term(Repr::Tuple(vec![key.clone(), value])))
+        }
+        "dictionary" => {
+            // `process_info(self(), dictionary)` reads the LIVE process dictionary
+            // from `ProcessImpl::pdict`.  The pdict lives at layer 7 (interp) and
+            // is not mirrored on `dreamvm-process::Process` (layer 6), so this
+            // intercept is the only path that returns a real answer for the self case.
+            //
+            // Cross-process targets fall through to the layer-6 BIF, which returns
+            // `[]` (the safe default; cross-process pdict reads are deferred to a
+            // future v0.6 chunk once a safe snapshot mechanism is in place).
+            //
+            // OTP source: `erl_bif_info.c` `ERTS_PI_IX_DICTIONARY` reads
+            // `rp->dictionary` and returns the elements as a list of `{K, V}` tuples.
+            let mut list = Term(Repr::Nil);
+            for (k, v) in pdict.iter().rev() {
+                let pair = Term(Repr::Tuple(vec![k.clone(), v.clone()]));
+                list = Term(Repr::Cons(Box::new((pair, list))));
+            }
+            Some(Term(Repr::Tuple(vec![key.clone(), list])))
         }
         _ => None,
     }
