@@ -66,6 +66,13 @@ tokio = { workspace = true, features = ["signal"] }
 # instead of the Rust-AC stub). Off by default during the Chain A transition;
 # flip once the OTP AC gen_server boot is wired end-to-end.
 otp-interp-boot = []
+# Enable the OOM crashdump hook via `std::alloc::set_alloc_error_hook`.
+# Requires the `alloc_error_hook` Rust nightly feature (tracking issue #51245);
+# the feature is OFF by default so the binary compiles on stable Rust.
+# Enable once the feature stabilises or on a nightly build:
+#   cargo build -p dreamvm-cli --features oom-hook
+# OTP reference: erts/emulator/beam/erl_alloc.c::erts_alloc_error.
+oom-hook = []
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }

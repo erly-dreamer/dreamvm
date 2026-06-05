@@ -183,6 +183,18 @@ later `run-release` / `migrate` surface is still future work.
   and writes a CBOR crashdump (ring buffer only) before the default handler
   aborts the process.
 
+  **OOM hook (v0.6, partial).** `install_oom_hook` in `daemon_cmd.rs` stores
+  the crashdump path in a process-global `OnceLock` so the hook body can access
+  it without closure captures. When the `oom-hook` Cargo feature is enabled,
+  `std::alloc::set_alloc_error_hook` is called to register `oom_hook_fn`; on
+  OOM the hook emits an emergency stderr line
+  (`"VM aborted: out of memory; layout=size:N align:M"`) and writes a ring-only
+  CBOR crashdump before panicking (which triggers the panic hook and then
+  `abort()`). On stable Rust (the default), the hook is a no-op because
+  `set_alloc_error_hook` is still unstable (`alloc_error_hook` feature, tracking
+  issue #51245). Enable the `oom-hook` feature on nightly or once the feature
+  stabilises. OTP reference: `erts/emulator/beam/erl_alloc.c::erts_alloc_error`.
+
   **sd_notify READY=1 (v0.6).** After OTP boot completes (all start_apps
   started), `READY=1` is emitted on `$NOTIFY_SOCKET` (the `sd_notify(3)`
   protocol). No-op when `NOTIFY_SOCKET` is unset. Required for `Type=notify`
@@ -426,6 +438,12 @@ later `run-release` / `migrate` surface is still future work.
   The SIGUSR1 handler and panic hook use the ring-buffer-only path (not full
   process snapshot) because the scheduler drive thread may be mutating tables
   concurrently; see the SIGUSR1 handler comment in `daemon_cmd.rs`.
+- **OOM hook full activation.** `install_oom_hook` and `oom_hook_fn` are
+  implemented; the hook fires on stable Rust via the no-op path (logs a trace
+  message). Full activation requires the `oom-hook` feature and a nightly
+  toolchain (or stable once `alloc_error_hook` tracking issue #51245 lands).
+  Engineering reason: `std::alloc::set_alloc_error_hook` is unstable. Deferred
+  until stabilisation.
 - **SIGHUP log-file reopen (v0.6).** SIGHUP is now caught (no longer ignored).
   The handler flushes stderr and logs an explanatory message. Full fd reopen
   is not implemented: reopening fd 2 from safe Rust requires `libc`/`nix`
