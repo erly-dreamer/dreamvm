@@ -52,14 +52,13 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**In flight:** 3 sonnet sub-agents working in parallel worktrees on
-`#43 trace flags PCB fast-path`, `#56 stale BIF docstrings audit`, and
-the remaining inet items (`prim_inet:open`, mTLS server, etc.).
+**Next:** `#36` (real OTP `application_controller` boot gen_server)
+is the Chain A keystone. `#47` (-shutdown_time enforcement) is
+blocked on it. `#39` (per-VM isolation Phase 1.5 -- five remaining
+globals) unblocks two-VM test correctness.
 
-**Immediately next:** after this fan-out completes, the biggest
-remaining chunks are `#36` (real OTP `application_controller` boot
-gen_server) and `#39` (per-VM isolation Phase 1.5 -- five remaining
-globals). `#47` (-shutdown_time enforcement) is blocked on `#36`.
+**Immediately next:** Pick up `#36` (Chain A) or `#39` (isolation)
+based on which surfaces the next failing acceptance probe first.
 
 ## Up next
 
@@ -76,124 +75,31 @@ globals). `#47` (-shutdown_time enforcement) is blocked on `#36`.
 
 ## Last completed
 
-**Parallel-agent fan-out closing 13 backlog items in one session.**
-3 sonnet agents in worktrees + main-driven debug closed: `#40 as_map
-Cow`, `#41 HamtMap hysteresis` (declined per OTP), `#42 cargo xtask
-check-bif-duplicates`, `#45 zlib differential oracle`, `#49 closure-
-spawn unlink_ack` (root cause: run_fixture didn't drive
-receive-after timers), `#50 erlang:apply/2 spawn entry` (declined --
-closure decomposition IS the design), `#51 logger_formatter cascade`
-+ `#52 io_lib:scan_format` + `#53 fun_info_1 badarg` (root cause:
-opcode 186 `is_any_native_record` lowering gap + missing
-`FunClosure::new_uniq` MD5 field), `#54 defensive wedge sentinel`,
-`#55 drain semantics unification` (caught a real latent bug: dist
-events targeting `Waiting` processes were silently dropped), `#57
-autoload trace in cargo test`, plus inet improvements
-(`getservbyname(3)` via `/etc/services`, dead-owner socket-delivery
-drop). All preflight-green.
-
-Pre-this: **Phoenix-boot unblock chain (~10 commits the prior
-session).** A chained set of substrate fixes that took Phoenix
-LiveView + PubSub from "three `#[ignore]`'d wedges" to "boots
-through dream_acceptance and serves requests on HTTP/HTTPS":
-
-1. **`980f2e7`** -- signal-queue wakeup-loss fix. Four producer sites
-   (`drain_signals` Signal::Unlink ack, `bif_link`, `bif_unlink`,
-   `bif_monitor_2_inner`) were flipping a parked receiver
-   Waiting -> Runnable without enqueueing it; the per-slot wake drain
-   gates on `== Waiting`, so the pre-flipped status was silently
-   skipped. Fix: producers keep status Waiting and push the receiver
-   onto a wakeup vec; the drain flips + `pool.wake`s atomically.
-2. **`c98036d`** -- `bif3` opcode (185) in `dreamvm-ir` + `op_bif3` in
-   `dreamvm-interp`. OTP 29's `inet_db` and `rand` modules use the
-   non-GC 3-arg BIF form. `phase3_otp_boot_modules_lower_cleanly`
-   (rand pinned `Expect::Ok`).
-3. **`67afba9`** -- real `erts_internal:mc_iterator/1` + `mc_refill/1`
-   in `dreamvm-bif-maps`. The stubs in `dreamvm-bif-erlang` were
-   misclassified as binary match-context BIFs returning `false`;
-   that surfaced as `{bad_generator, false}` the first time Phoenix
-   PubSub hit a `:=` map-comprehension generator.
-4. **`22aadf9`** -- `phash2` Resources now hashes the `Arc` pointer
-   instead of stable zero (no more collision storm).
-5. **`8b8d399`** -- native `erlang:spawn/1` BIF (Fun | {M,F}).
-   Closure-decomposition mirrors `bif_spawn_opt_2`; no dependency on
-   `erlang.beam` `apply/2`.
-
-Un-ignored across the chain (12 tests):
-`telemetry_handler_fires_via_native_dispatch`,
-`phase5_application_ensure_all_started_phoenix`,
-`daemon_start_flag_boots_acceptance_app_and_exits_cleanly`,
-`phase3_otp_boot` + `phase4_elixir_boot` + `phase4_user_handler_fires`
-(prim_tty cascade rationale was stale),
-`phase6_endpoint_bind` + `phase6_endpoint_bind_https`,
-`json_map_roundtrip`,
-`map_large_iteration_sorted_order` +
-`map_compare_equality_across_representations`,
-`max_heap_size_kill_terminates_process`. Preflight green (~75s).
-
-Documented gaps still open (and queued in backlog/tasks):
-
-- `unlink_ack_protocol_passes` -- spawn/1 now resolves but the
-  spawned closure does not appear to be scheduled before the
-  parent's receive times the scheduler-drain test out. Needs a deeper
-  look at the closure-entry / captured-env initial-register
-  convention. Ignored with the new boundary in its reason.
-- ~~`phase6_3_liveview_mount`~~ -- CLOSED. In-process GET / returns
-  200 with LiveView markup; `#[ignore]` dropped. The 3-daemon cluster
-  path (G1b) still has a Tracker.Shard noproc race on first request;
-  tracked in `cluster.rs` comment and backlog.
-
-Pre-this: **wakeup-loss fix details collapsed into item 1 above.**
-**v0.6 sweep -- ~75 commits across nearly every v0.6-IN cluster
-(massive parallel-subagent session).** OTP 29.0.1 toolchain bump
-(mise + 75 fixture regens + 15 oracle TOML provenance bumps +
-`pg:demonitor/2` always-ok); ~80 new `erlang:`+`os:`+`erts_internal:`+
-`code:`+`init:`+`zlib:` BIFs (halt, node, cookie, calendar, memory,
-statistics, system_info-24-keys, process_info-keys, stacktrace,
-iolist_to_iovec, list_to_port/ref, term_to_binary node atom + real
-zlib, binary_to_term [safe], phash2 for Funs, md5/crc32/adler32,
-exit_signal/is_record/is_integer/3 OTP-29, atomics + 26 erts_internal
-sweep, put_new/2, set_node_flag/longnames, etc.); Chain A AC-gated
-test infrastructure (5 tests un-ignored, sched/fixtures committed);
-Chain B trace substrate keystone (PCB flags, trace/3, trace_pattern/3,
-trace_info/2, trace_delivered/1, partial event emission at call
-points); Chain C erl-shim flags (`-noshell`/`-s`/`-run`/`-eval` +
-args_file chaining + `+`-flag warn-and-continue); Chain D dist
-gap-fill (group-leader, exit-reason validation, name-monitor);
-Chain F file I/O write side (prim_file + file:* intercept, 16 new
-arities + native_name_encoding); Chain H apply_fun trap path
-(maps:update_with + ets:foldl single-item); Chain S Phase 1 per-VM
-isolation (persistent_term + system_info scheduler keys); Chain T
-SortedMap newtype + Repr::HamtMap + atom-index UNTABLED_GEN
-sentinel; on_load hook actual execution + finish_after_on_load;
-signal queue HashSet->BTreeSet stable order + Down-through-queue +
-kill priority; process_flag real semantics (error_handler,
-max_heap_size, fullsweep_after, min_bin_vheap_size,
-message_queue_data, unlink async with Signal::UnlinkAck); port
-surface (spawn shell-split, packet framing, port_connect,
-port_info connected key); SSL/TLS extended (ssl:connect client-side,
-ssl/inet:setopts/getopts real kernel options, cipher_suites,
-connection_information); gen_udp + multicast options +
-inet:gethostbyname; crypto extended (streaming cipher API + AEAD +
-public-key RSA/ECDSA + mod_pow + blake2b/s + cmac + poly1305); ETS
-gap-fill (8 BIFs incl. select_count, rename, take, setopts,
-match_spec_compile/run, tab2file/file2tab); code:* BIFs
-(root_dir, lib_dir, purge, soft_purge, delete, load_binary,
-atomic_load, check_old_code); init:stop/{0,1} + reboot/0 + non-zero
-exit + env-var batch (ERL_CRASH_DUMP, ERL_EPMD_*, ERL_DIST_PORT,
-RELEASE_*); crashdump section population + panic hook + SIGUSR1
-+ SIGUSR2 + SIGHUP + sd_notify READY=1 + ERL_CRASH_DUMP_SECONDS
-+ DREAM_LOG_FORMAT=json; peer substrate (port BIF wiring +
-init:notify_when_started + crc32 framing); stdlib auto-load sweep
-(10 modules verified, 3 `#[ignore]`d with documented gaps); match-spec
-is_function/2 + is_map_key/2 (audit confirmed orelse/andalso, +
-arithmetic, element/2 in guards, eval_expr/eval_guard error model
-already implemented).
-
-Preflight green after the two regression triages below
-(`run_ring_*` fixed by gating port-idle-poll on entry_result; two
-boot-driver tests `#[ignore]`d pending the signal-queue wakeup
-investigation).
+**Phase 8b parallel-agent fan-out -- ~30 backlog items closed in one
+session.** Agents in worktrees closed: Chain B trace hooks beyond
+`call` (return_to / send / recv / spawn / exit / gc -- #obs-1); `+P`
+process-cap + `+e` ETS-table-cap + `dist_buf_busy_limit` enforcement
+(#res-1/#res-2/#res-3); `public_key` PEM/DER/verify native BIFs
+(#pk-1/#pk-2/#pk-3); `erlang:alias/{0,1}` + `unalias/1` (#al-1–3);
+ETF Port V4_PORT_EXT round-trip (#et-1); `erlang:split_binary/2` +
+`BsMatchCommand::Utf8/16/32` IR + dispatch (#bs-1); `erlang:
+system_flag/2` VM-wide spawn defaults + `system_info` read-back
+(#sys-1/#sys-2); `erlang:disconnect_node/1` queue-dispatch (#df-2);
+distribution FragmentFrame non-fatal (#df-1); `erlang:set_node_flag/2`
++ `nodes/1` all types (#nf-1/#nf-2); `trace/{3,4}` process-BIF
+registry wiring; config cluster-ops (#co-1–3) + env-var substitute
+fix; `crypto:suspend_process/1` + `resume_process/1` (#sf-2);
+`trace_pattern/3 [call_count]` cprof substrate (#sf-3); `crypto:hash
+md4` + `supports` advertisement (#sf-1/#sf-4); `process_info` stubs
+(heap/memory/gc/status/reductions/dictionary); `process_flag` real
+semantics (#ep-3/#ep-4/#ep-5: min_bin_vheap_size doc, backtrace,
+save_calls/last_calls); ETS `read/write_concurrency` + `decentralized_
+counters` (#ep-1/#ep-2); SSL getstat + controlling_process flush + SNI
+sni_hosts (#ssl-1–3); inet UDP dispatch gaps + DNS cache + multicast_if
++ owner-EOL (#if-1–4); system_monitor large_heap/long_gc/long_schedule;
+OTP-29 knock-on tests (#ot-1–4); compat-binary FHS + epmd shim + erlc
+shim; cgroup-aware defaults (#cg-1–2); .ez archive loading + is_loaded
+path tracking (#cs-1/#cs-3). Preflight green.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
@@ -219,14 +125,6 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
 
 ### Active regressions from the v0.6 sweep
 
-- ~~**Signal-queue wakeup on message arrival into a Runnable process
-  appears lost.**~~ FIXED in `980f2e7`.
-- ~~**`inet_db:start_link/0` undef.**~~ FIXED in `c98036d` (bif3
-  opcode 185 lowering).
-- ~~**`pg:notify/4` `{bad_generator, false}` -- map-comprehension
-  generator.**~~ FIXED in `67afba9` (real
-  `erts_internal:mc_iterator/1` + `mc_refill/1`).
-
 - **Multiple cross-agent design dust-ups during the sweep.** Three
   pieces of in-flight refactor (SortedMap+HamtMap, persistent_term
   per-VM table, port_table on `ProcessBifCtx`) landed via different
@@ -236,6 +134,8 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   constructs `Repr::Map`/`HamtMap`, (b) every `ProcessBifCtx`
   initialiser, (c) the persistent_term shim panic surface, would be
   high-value before more sweep work.
+  Closed regressions (signal-queue wakeup, inet_db bif3, pg
+  map-comprehension) are in the git log; removed from here.
 
 ### Standing landmines (pre-session)
 
@@ -246,11 +146,6 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   standalone `bs_get_utf8` (not `bs_match` utf commands), and the
   actual blocker was `erlang:split_binary/2` (now implemented).
   `json:decode` non-ASCII may still block on bit-level repr.
-- ~~**Map comprehension generator (`Key := Value <- Map`)**~~ FIXED
-  in `67afba9` -- `mc_iterator/1` + `mc_refill/1` ported from OTP
-  source into `dreamvm-bif-maps`. Phoenix PubSub + `json:encode(Map)`
-  + any `:=` user lands directly without the stub `{bad_generator,
-  false}` failure.
 - **`apply_fun` external-fun trap path** still falls back to
   synchronous in the multi-item `ets:foldl/foldr` case. Single-item
   works via the `BifReturn::ApplyFunCall` substrate; multi-item
@@ -259,9 +154,7 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
 - **Chain A remainder** (full OTP `application_controller.beam`
   gen_server as canonical AC, removing Rust-AC intercept): the
   fixture infrastructure landed; the gen_server boot wiring
-  remains. (Note: the boot-driver wedge regression above may be
-  masking other Chain A issues that we cannot see until the wakeup
-  bug is fixed.)
+  remains.
 - **Multi-scheduler substrate** is the load-bearing v0.6 item:
   fcalls carry-forward + multi-pool + work-stealing + per-VM
   isolation of global state + signal queue MPSC + `PortTable`
@@ -275,10 +168,6 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   `:io.format(Fd, ...)`, `:dets`, `:disk_log`, and anything that
   treats the file device as a gen_server. Gated on real
   `file_server_2` running, which is gated on Chain A AC boot.
-- **Trace event hooks beyond `call`** (return_to, send, recv, spawn,
-  exit, gc). Chain B substrate landed but only `call` events are
-  emitted. Blocks `:dbg` full coverage, `:fprof`, `:eprof`, `:cprof`,
-  `:tprof`, observer_cli activity pane.
 - **DREAM-vs-OTP atom ordering divergence.** `Term::cmp` on atom
   keys uses string order (DREAM) vs atom-table-index order (OTP).
   Equality is correct; `</>` and `compare/2` ordering diverges for
@@ -314,24 +203,11 @@ Genuinely-undecided items only. Decided-but-not-done is
 `backlog.md`; per-crate questions live in each crate's scope-doc
 *Open questions* section.
 
-- ~~**pg `data_publisher` (OTP-29) vs legacy `sync` (OTP 23-28)
-  wire-form compat.**~~ RESOLVED: erly-pg-host-core already implements
-  both V0 (OTP 23-28 sync/join/leave) and V1 (OTP 29 data_publisher
-  discover/local_data/update) with per-peer version negotiation. DREAM's
-  pg.beam uses the OTP-29 data_publisher path; erly speaks both. No
-  DREAM-side work needed. Verified against OTP source
-  (kernel/src/data_publisher.erl, kernel/src/pg.erl).
-- **OTP 28.3 -> 29.0.1 coordination with erly.** RESOLVED: bump
-  landed (see *Last completed*); erly + DREAM both on OTP 29.0.1 +
-  Elixir 1.20.0-rc.6-otp-29.
 - **Oracle generators as true regenerators vs spot-checkers** --
   ADR 0008 deferred decision; no forcing function this milestone.
 - **`erly-file-host` host-loop shape** (driver-supplied waiting)
   vs DREAM's trap/resume convention -- confirm seam matches the
   K1 async-BIF trap model when a v0.6 chunk drives `file_server_2`.
-- ~~**OTP `unlink/1` is async; DREAM is sync.**~~ RESOLVED: async unlink
-  protocol implemented. `Signal::UnlinkAck`, `links_unlinking`, `next_unlink_id`
-  all landed. v0.6 process-model batch.
 - **JIT Tier 2 trigger condition.** "Perf bar measurement says
   Tier 1 doesn't meet it" is the trigger; the exact bar shape
   for each workload class is named in

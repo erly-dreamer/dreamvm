@@ -247,10 +247,9 @@ etc.) need to reach the `ProcessTable`. The threading path:
    depends on how `dreamvm-interp` exposes a context slot; B3 resolves
    this at B3 time without modifying B2.
 
-Open question: whether `dreamvm-interp` will grow a context field on
-`ProcessImpl<P>` or a parameter to `dispatch_loop` for the B3 BIFs.
-This is a B3 concern; B2 exposes the table and leaves the threading
-to B3.
+Resolved at v0.3 B3: `ProcessBifCtx` is the per-slot context
+passed through the BIF dispatch path, carrying `&mut ProcessTable`
+and other scheduler state.
 
 ## Dependencies
 
@@ -346,15 +345,12 @@ process correctness fixture with C BEAM differential).
 
 ## Open questions
 
-1. **ProcessImpl<P> context slot for B3 BIFs.** B3 needs to pass the
-   `ProcessTable` into BIF call sites so process BIFs (`spawn/3`,
-   `send/2,3`, etc.) can mutate the table. The threading mechanism --
-   whether a parameter to `dispatch_loop`, a field on `ProcessImpl<P>`,
-   or an out-of-band context passed through the `BifTable::dispatch`
-   call -- is a B3 design decision. B2 does not expose the mechanism;
-   it exposes the table via `Scheduler::process_table_mut()` and leaves
-   the wiring to B3. For shared `AtomTable` access, B3 can call
-   `Scheduler::arc_atom_table()` to obtain an `Arc<AtomTable>` clone.
+1. **ProcessImpl<P> context slot for B3 BIFs -- RESOLVED at v0.3.**
+   `ProcessBifCtx` is a per-slot context struct passed through
+   `BifTable::dispatch` carrying `&mut ProcessTable`, signal wakeups,
+   and scheduler info. B3 BIFs mutate the table through the ctx.
+   `Scheduler::arc_atom_table()` is still available for shared
+   ownership use cases.
 
 2. **GC trigger -- RESOLVED at v0.3 D2.** `Scheduler::run_one`
    calls `process.heap.gc_minor(roots, None)` at every slot boundary

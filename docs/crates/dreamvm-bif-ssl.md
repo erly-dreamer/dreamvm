@@ -56,21 +56,21 @@ built from these with the ring crypto backend and `with_no_client_auth`
 
 ## Deferred from v0.4 scope
 
-- **`ssl:connect/3,4`** (client-side TLS). v0.6-IN (BEAM parity). Not
-  required for the v0.5 Phoenix acceptance path (server-side TLS only);
-  lands when a reverse-proxy or upstream TLS consumer surfaces.
-- **Mutual TLS (client certificate verification)**. `with_no_client_auth`
-  is the server stance at v0.5. v0.6-IN (BEAM parity) for full server-side
-  mTLS enforcement.
-- **Full `ssl:setopts/2` enforcement**. Actual kernel socket options
-  (`SO_NODELAY`, etc.) v0.6-IN (BEAM parity); same reasoning as
-  `dreamvm-bif-inet`.
-- **`ssl:controlling_process/2` owner-check + mailbox flush**. The owner
-  re-target and `{ssl, Socket, _}` active-mode delivery now work (A7, below).
-  The OTP owner-check (`{error, not_owner}`) and the flush of already-queued
-  messages to the new owner still need the caller pid, which the merged
-  `fn(&[Term])` BIF surface does not thread down -- same deferral as
-  `dreamvm-bif-inet`.
+- ~~**`ssl:connect/3,4`** (client-side TLS).~~ LANDED (v0.6). See
+  *v0.6 Network/TLS surface* section below.
+- **Mutual TLS (client certificate verification on the server side)**.
+  `with_no_client_auth` is still the server stance. v0.6-IN (BEAM
+  parity); see *v0.6 Network/TLS surface -- still deferred* below.
+- ~~**Full `ssl:setopts/2` enforcement**.~~ LANDED (v0.6): `SO_NODELAY`,
+  `keepalive`, `recbuf`, `sndbuf` applied via `socket2::SockRef`. See
+  *v0.6 Network/TLS surface* section below.
+- **`ssl:controlling_process/2` owner-check + mailbox flush (partial).**
+  Owner re-target, mailbox flush via `PROCESS_BIF_REGISTRY`, and
+  active-mode delivery re-target all landed (v0.6 #ssl-2). The
+  remaining gap: the interpreter does not yet dispatch through
+  `ssl::PROCESS_BIF_REGISTRY` (wiring step deferred). OTP
+  `{error, not_owner}` check deferred (needs caller-pid in BIF
+  surface). See *v0.6 Network/TLS surface -- landed* below.
 - **TLS session resumption**. Correctness-irrelevant at v0.4
   single-tenant; deferred to v0.5 as a performance concern.
 - **Trap-resume for blocking BIFs** -- **landed at v0.5 K1.**

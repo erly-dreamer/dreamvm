@@ -1405,10 +1405,14 @@ using the `trace_events.beam` fixture.
 
 ### Remaining deferred (Chain B remainder)
 
-- **`call_count` / `call_time` per-MFA counters** (`:cprof` / `:eprof` substrate):
-  substantial counter+timer state; land after call-tracing skeleton works.
-  Engineering reason: requires a separate accumulation map per MFA, only
-  meaningful when `trace_pattern(MFA, _, [call_count])` is active.
+- ~~**`call_count` per-MFA counter** (`:cprof` substrate).~~ CLOSED (#sf-3):
+  `TraceRegistry` gains `call_count_enabled: HashSet<MfaKey>` and
+  `call_counts: HashMap<MfaKey, u64>`; `emit_call_event` increments on match;
+  `trace_info({M,F,A}, call_count)` returns `{call_count, N}` or
+  `{call_count, false}`.
+- **`call_time` per-MFA accumulator** (`:eprof` substrate): same shape as
+  `call_count`; deferred. Engineering reason: no v0.6 acceptance path requires
+  `:eprof` today.
 - **IP-tracer port** (`{ip, Port}` tracer): requires the port substrate.
   Engineering reason: the port layer's `PortTable` is not in `ProcessBifCtx`
   at the BIF layer.
