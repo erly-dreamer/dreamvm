@@ -80,42 +80,32 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Doc-tree review + cleanup session (2026-06).** Drove the
-forward-looking-not-dumping-ground bar across the full
-`docs/` tree.
+**Doc-tree review + cleanup session (2026-06).** Workspace-wide
+sweep enforcing the forward-looking-not-dumping-ground bar:
 
-- *Phase A -- graveyard purge.* 47 self-labeled-graveyard
-  docs removed: 43 post-saturation audit-findings reports,
-  `docs/companion/erly_companion.md` (superseded), three
-  process/design snapshots (wishlist-session-bootstrap,
-  concurrency-buildout-plan, otp-fixture-start-cluster).
-  11 dangling cross-refs redirected.
-- *Phase B -- scope-doc sweep.* 10 haiku agents read all 150
-  `docs/crates/*.md` end-to-end. 5 concrete drift bugs fixed
-  + 2 retrospective-prose blocks tightened.
-- *Phase C -- top-level + design + stewardship + upstream +
-  ADR sweep.* 6 haiku agents covered by-design.md, design/,
-  process+stewardship, upstream-*+indexes, all 36 ADRs, and
-  the CLAUDE.md/AGENTS.md inline catalog. Result: clean
-  overall, modulo workspace `-live` drift.
-- *Phase D -- post-haiku cleanup.* Workspace-wide `-live`
-  -> `-blocking` rename drift sweep (21 stale instances
-  across 6 docs). ADR amendments threaded (0024<->0025
-  amendment markers, 0029/0032 broken `sweep/...` refs
-  removed, 0029 rename tense fixed). ADR 0021 file renamed
-  `0021-rizer-dialect-crate.md` -> `0021-erly-dialect-crate.md`
-  to match the README link target. CLAUDE.md/AGENTS.md ADR
-  0036 description corrected from "extends ADR 0016" to
-  "amends ADR 0008 (parallel to ADR 0010 and 0016)".
+- 47 self-labeled-graveyard docs removed (post-saturation audit-
+  findings, superseded design snapshots).
+- 10 haiku agents read all 150 `docs/crates/*.md`; 6 haiku agents
+  covered by-design.md, design/, process+stewardship, upstream-*,
+  indexes, all 36 ADRs, and the CLAUDE.md/AGENTS.md inline
+  catalog. Concrete drift bugs fixed; retrospective-prose blocks
+  tightened.
+- Workspace `-live` -> `-blocking` rename drift swept.
+- ADR amendments threaded (0024<->0025 amendment markers; ADR
+  0021 file rename; CLAUDE.md/AGENTS.md ADR 0036 description
+  corrected; dead `sweep/...` refs removed).
+- backlog.md purged from 500 to ~190 lines (closed entries
+  removed; forward-looking only); plan.md `Last completed`
+  reframed to current session.
+- erly-dist-pool-tokio walked through ADR-0005 readiness checklist
+  and flipped to `Status: ready (v0.1)`; roadmap row added.
+- xtask `check-test-counts` widened to count `#[tokio::test]`;
+  badrpc-discipline exemption pattern applied to anchor-tokio
+  cross-crate-delegation wrappers.
 
-Backlog absorbed the session's findings. loop.md Q2 now
-mandates a write-time ADR-cite-check at scope-doc creation.
-Remaining flagged items are stylistic-only and ride the
+loop.md Q2 now mandates a write-time ADR-cite-check at scope-doc
+creation. Remaining flagged items are stylistic-only and ride the
 standing periodic-audit cadence.
-
-Prior wave detail lives in git log; older "Last completed"
-entries removed under the same forward-looking-not-dumping-
-ground bar this session enforced workspace-wide.
 
 ## Recent discoveries
 
