@@ -87,7 +87,21 @@ related categories that the structured audit may have missed.
 
 ## Last completed
 
-**v0.6 reframe sweep** (commits `3243ea1` through `4bfc658`).
+**post-reframe preflight green** (two JIT bugs fixed). Surfaced by
+running `just preflight` during the post-reframe reflection: the JIT
+test `consecutive_gcbif2_with_y_dst_scratch_isolation` had been red
+since the `#[bif]` inventory migration deleted the static
+`BIF_REGISTRY` it hardcoded `BifRef::new(0)` against -- fixed by
+semantic lookup via `bif_table.lookup("erlang", "+", 2)`. The
+`unsafe-jit` feature variant of `shim_bif1` + `shim_bif2` had
+unwrapped `BifReturn::ApplyFunCall { .. }` match arms that did not
+compile against `bif_table.dispatch`'s `Result<BifReturn,
+Exception>` return -- fixed by `Ok(...)` wrapping. Both bugs were
+introduced earlier in v0.5 by the apply_fun + inventory landings;
+the JIT-test red was masked by the project's release-build focus,
+and the unsafe-jit error was only visible behind the feature gate.
+
+**v0.6 reframe sweep** (commits `3243ea1` through `f34ceae`).
 Closes the doc-cleanup arc:
 
 - Phase 1: parallel audit (6 readers across docs + code).
@@ -130,6 +144,10 @@ loop picks up.
 ## Known landmines
 
 Surface when a chunk reaches them. Detail in `backlog.md`.
+
+- **No active landmines at this moment** -- preflight is green
+  after closing two pre-existing JIT regressions surfaced by the
+  post-reframe reflection (see *Last completed*).
 
 - **Bit-level binary repr** is a substrate prerequisite for
   `bs_get_integer2` unaligned + several `bs_*` opcode arms +

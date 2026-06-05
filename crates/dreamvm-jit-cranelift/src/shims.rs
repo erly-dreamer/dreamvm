@@ -350,7 +350,7 @@ mod shims_impl {
                     "shim_bif2: BIF returned Trap -- JIT trap path not wired (no BIF uses it yet)"
                 )
             }
-            BifReturn::ApplyFunCall { .. } => {
+            Ok(BifReturn::ApplyFunCall { .. }) => {
                 unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
             }
             Err(exc) => {
@@ -408,7 +408,7 @@ mod shims_impl {
                     "shim_bif1: BIF returned Trap -- JIT trap path not wired (no BIF uses it yet)"
                 )
             }
-            BifReturn::ApplyFunCall { .. } => {
+            Ok(BifReturn::ApplyFunCall { .. }) => {
                 unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
             }
             Err(exc) => {

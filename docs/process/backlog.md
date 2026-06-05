@@ -671,6 +671,25 @@ the diff location is named.
   `BifReturn::Trap`; off-slot block_on for tests / HO-BIF re-
   entry). NO action needed; documented here so future audits do
   not re-raise.
+- **Hardcoded `BifRef::new(<int>)` sweep.** The `#[bif]` inventory
+  migration broke the JIT test that hardcoded `BifRef::new(0)` for
+  `erlang:+/2`; the same pattern may exist in production code or
+  other tests. Grep `BifRef::new\(` workspace-wide and reclassify
+  each. Likely small but worth doing as a cohesive audit so a
+  silent wrong-BIF dispatch in some other path is not waiting to
+  fire.
+- **`debug_assert!` masking release-build silent corruption.** The
+  `gc_bif2` arity check at `dreamvm-interp::lib.rs:7606` is a
+  `debug_assert!`. In release builds it compiles out and the
+  mis-dispatched BIF runs with wrong arity, producing garbage
+  silently. Whole class: any `debug_assert!` that is the only
+  guard against a silent-corruption path should be promoted to
+  hard `assert!` (acceptable runtime cost) or to a typed-system
+  invariant. Audit pass: grep all `debug_assert!` in
+  `dreamvm-interp`, `dreamvm-sched`, `dreamvm-bif-erlang`,
+  `dreamvm-jit-cranelift`; classify each as guard-against-
+  programmer-error (keep) or guard-against-silent-corruption
+  (promote).
 
 # Cross-cutting design observations
 

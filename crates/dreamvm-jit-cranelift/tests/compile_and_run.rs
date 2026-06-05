@@ -41,7 +41,7 @@ use dreamvm_ir::{
 };
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, JitError, run_or_interpret};
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, BifRef, Repr, Term};
+use dreamvm_term::{AtomIndex, Repr, Term};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -724,8 +724,13 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
     let module_atom = atom_table.intern("scratch_test").expect("intern module");
     let func_atom = atom_table.intern("two_adds").expect("intern func");
 
-    // BifRef(0) is erlang:+/2 (index 0 in BIF_REGISTRY).
-    let plus_bif = BifRef::new(0);
+    // The `#[bif]` inventory migration deleted the static `BIF_REGISTRY`;
+    // resolve `erlang:+/2` semantically against the live `BifTable`. The
+    // arity-2 assertion in the `gc_bif2` dispatcher made the old hardcoded
+    // `BifRef::new(0)` red after inventory link-order ceased to be `+/2`.
+    let plus_bif = bif_table
+        .lookup("erlang", "+", 2)
+        .expect("erlang:+/2 must be present in BifTable");
 
     // Function IR:
     //   Label(1) FuncInfo Label(2)
