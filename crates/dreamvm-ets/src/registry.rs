@@ -1027,6 +1027,435 @@ impl EtsRegistry {
     // Owner-exit hook construction
     // -----------------------------------------------------------------------
 
+    // -----------------------------------------------------------------------
+    // ets:select_count/2 -- count objects matching a match-spec
+    // -----------------------------------------------------------------------
+
+    /// Count the number of objects in a table that satisfy a match-spec.
+    ///
+    /// The match-spec body must evaluate to the atom `true` for each object
+    /// to be counted, matching OTP's `select_count` contract.
+    ///
+    /// Returns an integer `Term`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_select_count_2`
+    /// (line 4096); per-backend `db_select_count` in `erl_db_hash.c` and
+    /// `erl_db_tree.c`.  The body-must-be-`true` rule mirrors
+    /// `select_delete` (`erl_db_hash.c::select_count_on_match_res`,
+    /// line 2700: `if (match_res != am_true) return 0;`).
+    pub fn select_count(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        spec_term: &Term,
+    ) -> Result<Term, EtsError> {
+        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        let all = t.tab2list();
+        let count = all
+            .iter()
+            .filter(|obj| {
+                ms.run(obj)
+                    .map(|r| atom_name_str(&r).as_deref() == Some("true"))
+                    .unwrap_or(false)
+            })
+            .count();
+        Ok(Term(Repr::Int(count as i64)))
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:rename/2 -- rename a named ETS table
+    // -----------------------------------------------------------------------
+
+    /// Rename a table's atom name.
+    ///
+    /// `new_name` must be an atom.  For named tables the old name is removed
+    /// from the name index and the new name is inserted; the return value is
+    /// the new name atom.  For anonymous (non-named) tables the internal name
+    /// field is updated but the name index is unaffected; the return value is
+    /// the original table identifier (the tid integer).
+    ///
+    /// Returns `error:badarg` if `new_name` is not an atom, if the new name is
+    /// already in use by another named table, or if the table does not exist.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_rename_2` (line 2444).
+    /// Key rules (from the source):
+    /// - Non-atom `NewName` -> badarg.
+    /// - Named table: removes the old name from `meta_name_tab`, inserts the
+    ///   new one; returns `NewName`.
+    /// - Non-named table: only updates `the_name`; returns the tid (BIF_ARG_1).
+    pub fn rename(
+        &mut self,
+        tid: &Term,
+        caller: &ErlPid,
+        new_name: Term,
+    ) -> Result<Term, EtsError> {
+        // OTP: non-atom NewName -> badarg regardless of table validity.
+        let new_name_str = atom_name_str(&new_name).ok_or(EtsError::BadArg)?;
+
+        let arc = self.resolve(tid)?;
+
+        {
+            let t = arc.read().unwrap();
+            // Only the owner may rename (write access required).
+            if &t.owner != caller {
+                return Err(EtsError::AccessDenied);
+            }
+        }
+
+        let (is_named, old_name_str) = {
+            let t = arc.read().unwrap();
+            let named = t.name.is_some();
+            let old = t.name.as_ref().and_then(atom_name_str);
+            (named, old)
+        };
+
+        if is_named {
+            // New name must not already be claimed by a different table.
+            if let Some(existing_id) = self.named.get(&new_name_str).copied() {
+                // Allow rename to the same name (idempotent).
+                let self_id = {
+                    let t = arc.read().unwrap();
+                    TableId(t.id)
+                };
+                if existing_id != self_id {
+                    return Err(EtsError::AlreadyExists);
+                }
+            }
+
+            // Remove old name entry.
+            if let Some(old) = &old_name_str {
+                self.named.remove(old);
+            }
+            // Insert new name entry.
+            let self_id = {
+                let t = arc.read().unwrap();
+                TableId(t.id)
+            };
+            self.named.insert(new_name_str, self_id);
+
+            // Update the stored name term in the table.
+            {
+                let mut t = arc.write().unwrap();
+                t.name = Some(new_name.clone());
+            }
+
+            Ok(new_name)
+        } else {
+            // Non-named table: just update internal name field; return tid.
+            {
+                let mut t = arc.write().unwrap();
+                t.name = Some(new_name);
+            }
+            Ok(tid.clone())
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:take/2 -- atomically remove and return objects matching a key
+    // -----------------------------------------------------------------------
+
+    /// Remove all objects matching `key` and return them as a BEAM list.
+    ///
+    /// Equivalent to `ets:lookup(Tab, Key)` followed by `ets:delete(Tab, Key)`,
+    /// but atomic.  Returns an empty list when the key is not present.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_take_2` (line 1355);
+    /// per-backend `db_take` in `erl_db_hash.c` / `erl_db_tree.c`.
+    pub fn take(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_write(caller)?;
+        let objects = t.lookup(&key);
+        let result = vec_to_list(objects);
+        t.delete_key(&key);
+        Ok(result)
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:safe_fixtable/2 -- fix/unfix a table for traversal
+    // -----------------------------------------------------------------------
+
+    /// Fix or unfix a table for safe traversal.
+    ///
+    /// In DREAM's single-scheduler model the traversal is already safe without
+    /// fixation (the snapshot-based iteration in `select/3` and `foldl/3` is
+    /// internally atomic).  This BIF is therefore a no-op that accepts and
+    /// ignores the `Fix` boolean, returning the atom `true` on success and
+    /// raising `error:badarg` on invalid input.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_safe_fixtable_2`
+    /// (line 1136).  DREAM's no-op matches the single-tenant trust model
+    /// (docs/stewardship/trust-model.md): the fixation mechanism is only
+    /// meaningful in the presence of concurrent mutation, which requires a
+    /// multi-scheduler substrate (v0.6 Chain S).  When that substrate lands,
+    /// this stub will need a real implementation.
+    ///
+    /// `Fix` must be the atom `true` or `false`; any other value raises
+    /// `error:badarg` matching OTP (`ets_safe_fixtable_2` line 1162:
+    /// `BIF_ERROR(BIF_P, BADARG)` on the non-boolean branch).
+    pub fn safe_fixtable(&self, tid: &Term, caller: &ErlPid, fix: &Term) -> Result<Term, EtsError> {
+        // Validate: table must exist and be accessible.
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_read(caller)?;
+        drop(t);
+
+        // Validate: Fix must be true or false.
+        match atom_name_str(fix).as_deref() {
+            Some("true") | Some("false") => {}
+            _ => return Err(EtsError::BadArg),
+        }
+
+        // No-op: DREAM's snapshot-based traversal is fixation-free.
+        Ok(atom_term("true"))
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:setopts/2 -- mutate table options post-creation
+    // -----------------------------------------------------------------------
+
+    /// Mutate table options after creation.
+    ///
+    /// Supported options:
+    /// - `{heir, none}` -- clear the heir.
+    /// - `{heir, Pid}` -- set heir (OTP 2-tuple form; `heir_data = undefined`).
+    /// - `{heir, Pid, HeirData}` -- set heir with data.
+    /// - `{protection, public | protected | private}` -- change access mode.
+    ///
+    /// `{read_concurrency, bool}` and `{write_concurrency, bool}` are accepted
+    /// and stored (matching what `ets:info/2` would return) but have no
+    /// structural effect in DREAM's single-scheduler model.
+    ///
+    /// `Opts` may be a single option tuple or a list of option tuples.
+    /// Returns atom `true` on success.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_setopts_2` (line 3146).
+    /// Only the table owner may call `setopts/2` (OTP line 3202:
+    /// `if (tb->common.owner != BIF_P->common.id) goto badarg`).
+    pub fn setopts(
+        &mut self,
+        tid: &Term,
+        caller: &ErlPid,
+        opts_term: &Term,
+    ) -> Result<Term, EtsError> {
+        let arc = self.resolve(tid)?;
+        {
+            let t = arc.read().unwrap();
+            // Only the owner may call setopts.
+            if &t.owner != caller {
+                return Err(EtsError::AccessDenied);
+            }
+        }
+
+        // Normalise: single tuple -> one-element list.
+        let opts_list = if matches!(opts_term.0, Repr::Tuple(_)) {
+            vec![opts_term.clone()]
+        } else {
+            term_to_list(opts_term).ok_or(EtsError::BadArg)?
+        };
+
+        // Parse each option; fail fast on bad input (OTP validates before
+        // applying any change -- `setopts` validates all opts first, then
+        // applies).
+        #[derive(Clone)]
+        enum SetOpt {
+            HeirNone,
+            HeirPid { pid: ErlPid, data: Term },
+            Protection(AccessMode),
+            ReadConcurrency(bool),
+            WriteConcurrency(bool),
+        }
+
+        let mut changes: Vec<SetOpt> = Vec::with_capacity(opts_list.len());
+        for opt in &opts_list {
+            match &opt.0 {
+                Repr::Tuple(elems) if elems.len() == 2 => {
+                    let key = atom_name_str(&elems[0]).ok_or(EtsError::BadArg)?;
+                    match key.as_str() {
+                        "heir" => {
+                            // {heir, none} or {heir, Pid}
+                            match &elems[1].0 {
+                                Repr::Atom(a) if a.atom().as_str() == "none" => {
+                                    changes.push(SetOpt::HeirNone);
+                                }
+                                Repr::Pid(_) => {
+                                    // {heir, Pid} form: heir_data defaults to
+                                    // `undefined` per OTP (erl_db.c line 3178:
+                                    // `heir_data = THE_NON_VALUE` => set_heir uses
+                                    // undefined when heir_data is THE_NON_VALUE).
+                                    if let Repr::Pid(p) = &elems[1].0 {
+                                        changes.push(SetOpt::HeirPid {
+                                            pid: p.inner().clone(),
+                                            data: atom_term("undefined"),
+                                        });
+                                    }
+                                }
+                                _ => return Err(EtsError::BadArg),
+                            }
+                        }
+                        "protection" => {
+                            let mode = match atom_name_str(&elems[1]).as_deref() {
+                                Some("public") => AccessMode::Public,
+                                Some("protected") => AccessMode::Protected,
+                                Some("private") => AccessMode::Private,
+                                _ => return Err(EtsError::BadArg),
+                            };
+                            changes.push(SetOpt::Protection(mode));
+                        }
+                        "read_concurrency" => {
+                            changes.push(SetOpt::ReadConcurrency(is_true_atom(&elems[1])));
+                        }
+                        "write_concurrency" => {
+                            changes.push(SetOpt::WriteConcurrency(is_true_atom(&elems[1])));
+                        }
+                        _ => return Err(EtsError::BadArg),
+                    }
+                }
+                Repr::Tuple(elems) if elems.len() == 3 => {
+                    let key = atom_name_str(&elems[0]).ok_or(EtsError::BadArg)?;
+                    if key == "heir" {
+                        if let Repr::Pid(p) = &elems[1].0 {
+                            changes.push(SetOpt::HeirPid {
+                                pid: p.inner().clone(),
+                                data: elems[2].clone(),
+                            });
+                        } else {
+                            return Err(EtsError::BadArg);
+                        }
+                    } else {
+                        return Err(EtsError::BadArg);
+                    }
+                }
+                _ => return Err(EtsError::BadArg),
+            }
+        }
+
+        // Apply validated changes.
+        let mut t = arc.write().unwrap();
+        for change in changes {
+            match change {
+                SetOpt::HeirNone => {
+                    t.options.heir = HeirConfig::None;
+                }
+                SetOpt::HeirPid { pid, data } => {
+                    t.options.heir = HeirConfig::Pid { pid, data };
+                }
+                SetOpt::Protection(mode) => {
+                    t.options.access = mode;
+                }
+                SetOpt::ReadConcurrency(v) => {
+                    t.options.read_concurrency = v;
+                }
+                SetOpt::WriteConcurrency(v) => {
+                    t.options.write_concurrency = v;
+                }
+            }
+        }
+        Ok(atom_term("true"))
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:match_spec_compile/1 -- compile a match-spec into an opaque form
+    // -----------------------------------------------------------------------
+
+    /// Compile a match specification into a compiled form that can be passed
+    /// to `match_spec_run/2`.
+    ///
+    /// Returns an opaque term (`{'$dream_ms', <source_spec>}`) that encodes
+    /// the original match-spec source.  `match_spec_run/2` decodes this and
+    /// recompiles for each call.  This is correct because `MatchSpec` is not
+    /// `Term`-encodable (it's a Rust IR), so DREAM re-compiles on demand.
+    ///
+    /// OTP source: `lib/stdlib/src/ets.erl::match_spec_compile/1` (line 1185);
+    /// the actual compilation is in `erts/emulator/beam/erl_db_util.c::db_match_compile`.
+    /// DREAM's round-trip-via-source approach is valid because
+    /// `match_spec_compile` is only a performance optimisation -- the spec is
+    /// intended to be compiled once and reused across many calls.  OTP itself
+    /// states "the compiled form is only valid in the current session" (docs).
+    pub fn match_spec_compile(&self, spec_term: &Term) -> Result<Term, EtsError> {
+        // Validate: attempt to compile; reject malformed specs with badarg.
+        compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        // Return an opaque wrapper: {'$dream_ms', OriginalSpec}.
+        let tag = atom_term(COMPILED_MS_TAG);
+        Ok(Term(Repr::Tuple(vec![tag, spec_term.clone()])))
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:match_spec_run/2 -- run a compiled match-spec against a list
+    // -----------------------------------------------------------------------
+
+    /// Apply a compiled match-spec to each element of `list`, collecting the
+    /// results for elements whose spec body evaluates to a non-`false` value.
+    ///
+    /// `compiled_ms` must be the result of a previous `match_spec_compile/1`
+    /// call.  Raises `error:badarg` if `compiled_ms` is not a valid compiled
+    /// form or if `list` is not a proper list.
+    ///
+    /// OTP source: `lib/stdlib/src/ets.erl::match_spec_run/2` (line 2296):
+    /// `match_spec_run(List, CompiledMS) -> lists:reverse(match_spec_run_r(List, CompiledMS, []))`.
+    /// `match_spec_run_r/3` is a BIF (`erts/emulator/beam/erl_db_util.c`);
+    /// DREAM re-uses the existing `MatchSpec::run` engine.
+    pub fn match_spec_run(&self, list_term: &Term, compiled_ms: &Term) -> Result<Term, EtsError> {
+        let spec_source = decode_compiled_ms(compiled_ms).ok_or(EtsError::BadArg)?;
+        let ms = compile_match_spec(spec_source).map_err(|_| EtsError::BadArg)?;
+        let items = term_to_list(list_term).ok_or(EtsError::BadArg)?;
+        let results: Vec<Term> = items.iter().filter_map(|item| ms.run(item)).collect();
+        Ok(vec_to_list(results))
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:repair_continuation/2 -- restore a select continuation
+    // -----------------------------------------------------------------------
+
+    /// Restore an opaque `select/3` continuation after it has been serialised
+    /// through external term format (sent between nodes or stored on disk).
+    ///
+    /// DREAM's continuations are pure Erlang terms (a 3-tuple with a tag atom,
+    /// remaining-results list, and limit integer) and survive serialisation
+    /// intact.  There is no compiled match-spec reference embedded in them
+    /// (unlike OTP's continuations, which do embed an `MSRef`).  This BIF is
+    /// therefore a near-no-op: it validates the inputs and returns the
+    /// continuation unchanged (logging the call at `trace` level for
+    /// diagnostics during integration testing).
+    ///
+    /// Returns `'$end_of_table'` unchanged when the continuation is exhausted.
+    ///
+    /// Raises `error:badarg` if:
+    /// - `ms` is not a valid compilable match-spec.
+    /// - `cont` is neither a valid DREAM continuation nor `'$end_of_table'`.
+    ///
+    /// OTP source: `lib/stdlib/src/ets.erl::repair_continuation/2` (line 2348).
+    pub fn repair_continuation(&self, cont: &Term, ms: &Term) -> Result<Term, EtsError> {
+        // Validate the match-spec (badarg on malformed spec).
+        compile_match_spec(ms).map_err(|_| EtsError::BadArg)?;
+
+        // '$end_of_table' is a valid exhausted continuation; pass through.
+        if atom_name_str(cont).as_deref() == Some("$end_of_table") {
+            return Ok(cont.clone());
+        }
+
+        // Validate that `cont` is a well-formed DREAM continuation.
+        // decode_continuation returns None on malformed input.
+        if decode_continuation(cont).is_none() {
+            return Err(EtsError::BadArg);
+        }
+
+        // DREAM continuations are pure terms -- no embedded match-spec
+        // reference to re-establish.  Return cont unchanged.
+        tracing::trace!(
+            target: "dreamvm_ets::repair_continuation",
+            "repair_continuation called; DREAM continuations are term-safe, returning unchanged"
+        );
+        Ok(cont.clone())
+    }
+
+    // -----------------------------------------------------------------------
+    // Owner-exit hook construction
+    // -----------------------------------------------------------------------
+
     /// Build an `EtsOwnerExitHook` for the given owner.
     ///
     /// The hook is passed to the process scheduler and called when `owner`
@@ -1192,6 +1621,30 @@ fn ets_transfer_msg(id: TableId, from: ErlPid, data: Term) -> Term {
     let tid_term = id.to_term();
     let from_term = pid_term(from);
     Term(Repr::Tuple(vec![tag, tid_term, from_term, data]))
+}
+
+/// Internal tag atom for the compiled match-spec opaque wrapper returned by
+/// `ets:match_spec_compile/1`.
+///
+/// The `$` prefix keeps it out of any user namespace.  The full form is
+/// `{'$dream_ms', OriginalSpec}`.
+const COMPILED_MS_TAG: &str = "$dream_ms";
+
+/// Decode a compiled match-spec produced by [`EtsRegistry::match_spec_compile`].
+///
+/// Returns a reference to the embedded source-spec term, or `None` if `t` is
+/// not a well-formed DREAM compiled-MS term.
+fn decode_compiled_ms(t: &Term) -> Option<&Term> {
+    let Repr::Tuple(elems) = &t.0 else {
+        return None;
+    };
+    if elems.len() != 2 {
+        return None;
+    }
+    if atom_name_str(&elems[0]).as_deref() != Some(COMPILED_MS_TAG) {
+        return None;
+    }
+    Some(&elems[1])
 }
 
 /// Internal tag atom for a `select/3` continuation.

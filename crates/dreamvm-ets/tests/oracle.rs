@@ -1636,3 +1636,478 @@ fn oracle_select3_empty_table_returns_end_of_table() {
     let r = reg.select3(&tid, &owner, &ms, 10).unwrap();
     assert_eq!(r, atom_term("$end_of_table"));
 }
+
+// ---------------------------------------------------------------------------
+// ets:select_count/2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_select_count_returns_matching_count() {
+    // OTP: T = ets:new(t,[]), ets:insert(T,{1,a}), ets:insert(T,{2,b}),
+    //       ets:insert(T,{3,a}),
+    //       2 = ets:select_count(T, [{{'_',a},[],[true]}]).
+    // Verified against OTP 29.0.1.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap()
+        .to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    reg.insert(&tid, &owner, tuple(vec![int(2), atom_term("b")]))
+        .unwrap();
+    reg.insert(&tid, &owner, tuple(vec![int(3), atom_term("a")]))
+        .unwrap();
+    // Match spec: [{{ '_', a }, [], [true]}] -- count tuples with second element = a.
+    let head = tuple(vec![atom_term("_"), atom_term("a")]);
+    let ms = list(vec![tuple(vec![
+        head,
+        nil(),
+        list(vec![atom_term("true")]),
+    ])]);
+    let r = reg.select_count(&tid, &owner, &ms).unwrap();
+    assert_eq!(r, int(2), "select_count returns 2 for two matching rows");
+}
+
+#[test]
+fn oracle_select_count_empty_table_returns_zero() {
+    // OTP: 0 = ets:select_count(EmptyTab, [{_, [], [true]}]).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap()
+        .to_term();
+    let ms = list(vec![tuple(vec![
+        atom_term("_"),
+        nil(),
+        list(vec![atom_term("true")]),
+    ])]);
+    let r = reg.select_count(&tid, &owner, &ms).unwrap();
+    assert_eq!(r, int(0));
+}
+
+#[test]
+fn oracle_select_count_false_body_counts_nothing() {
+    // OTP: body must evaluate to `true` to be counted; [false] body -> 0.
+    // OTP source: erl_db_hash.c::select_count_on_match_res line 2700.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap()
+        .to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), int(2)]))
+        .unwrap();
+    let ms = list(vec![tuple(vec![
+        atom_term("_"),
+        nil(),
+        list(vec![atom_term("false")]),
+    ])]);
+    let r = reg.select_count(&tid, &owner, &ms).unwrap();
+    assert_eq!(r, int(0), "false body counts nothing");
+}
+
+// ---------------------------------------------------------------------------
+// ets:rename/2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_rename_named_table_changes_lookup() {
+    // OTP: T = ets:new(old, [named_table]), new = ets:rename(old, new),
+    //       undefined = ets:whereis(old), new = ets:info(new, name).
+    // Verified against OTP 29.0.1.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        named_table: true,
+        ..TableOptions::default()
+    };
+    let _id = reg
+        .new_table(atom_term("old"), opts, owner.clone())
+        .unwrap();
+    let old_tid = atom_term("old");
+    let result = reg.rename(&old_tid, &owner, atom_term("new")).unwrap();
+    assert_eq!(result, atom_term("new"), "rename returns the new name");
+    // Old name must be gone.
+    assert!(
+        reg.get_by_name("old").is_none(),
+        "old name removed from index"
+    );
+    // New name must resolve.
+    assert!(
+        reg.get_by_name("new").is_some(),
+        "new name present in index"
+    );
+}
+
+#[test]
+fn oracle_rename_non_atom_new_name_raises_badarg() {
+    // OTP: ets:rename(T, 42) -> error:badarg (non-atom new name).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    assert!(reg.rename(&tid, &owner, int(42)).is_err());
+}
+
+#[test]
+fn oracle_rename_to_duplicate_name_raises_error() {
+    // OTP: ets:rename(T1, T2name) raises when T2name is already a named table.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        named_table: true,
+        ..TableOptions::default()
+    };
+    reg.new_table(atom_term("t1"), opts.clone(), owner.clone())
+        .unwrap();
+    reg.new_table(atom_term("t2"), opts, owner.clone()).unwrap();
+    let t1_tid = atom_term("t1");
+    // Renaming t1 to t2 (already exists as another table) should fail.
+    assert!(reg.rename(&t1_tid, &owner, atom_term("t2")).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// ets:take/2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_take_removes_and_returns_objects() {
+    // OTP: T = ets:new(t,[]), ets:insert(T,{k,1}),
+    //       [{k,1}] = ets:take(T,k), [] = ets:lookup(T,k).
+    // Verified against OTP 29.0.1.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap()
+        .to_term();
+    let obj = tuple(vec![atom_term("k"), int(1)]);
+    reg.insert(&tid, &owner, obj.clone()).unwrap();
+    let taken = reg.take(&tid, &owner, atom_term("k")).unwrap();
+    assert_eq!(
+        term_to_list_vec(&taken),
+        vec![obj],
+        "take returns the removed objects"
+    );
+    let after = reg.lookup(&tid, &owner, atom_term("k")).unwrap();
+    assert_eq!(after, nil(), "key is gone after take");
+}
+
+#[test]
+fn oracle_take_missing_key_returns_empty_list() {
+    // OTP: [] = ets:take(T, missing_key).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap()
+        .to_term();
+    let result = reg.take(&tid, &owner, atom_term("no_such_key")).unwrap();
+    assert_eq!(result, nil());
+}
+
+#[test]
+fn oracle_take_bag_removes_all_objects_for_key() {
+    // OTP: T = ets:new(b,[bag,public]),
+    //       ets:insert(T,{1,a}), ets:insert(T,{1,b}),
+    //       [{1,a},{1,b}] = lists:sort(ets:take(T,1)), [] = ets:lookup(T,1).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        table_type: dreamvm_ets::TableType::Bag,
+        ..TableOptions::default()
+    };
+    let tid = reg
+        .new_table(atom_term("b"), opts, owner.clone())
+        .unwrap()
+        .to_term();
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("b")]))
+        .unwrap();
+    let taken = reg.take(&tid, &owner, int(1)).unwrap();
+    let mut taken_vec = term_to_list_vec(&taken);
+    taken_vec.sort();
+    let mut expected = vec![
+        tuple(vec![int(1), atom_term("a")]),
+        tuple(vec![int(1), atom_term("b")]),
+    ];
+    expected.sort();
+    assert_eq!(taken_vec, expected, "take returns both bag objects");
+    assert_eq!(reg.lookup(&tid, &owner, int(1)).unwrap(), nil(), "key gone");
+}
+
+// ---------------------------------------------------------------------------
+// ets:safe_fixtable/2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_safe_fixtable_true_returns_true() {
+    // OTP: true = ets:safe_fixtable(T, true).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap()
+        .to_term();
+    let r = reg.safe_fixtable(&tid, &owner, &atom_term("true")).unwrap();
+    assert_eq!(r, atom_term("true"));
+}
+
+#[test]
+fn oracle_safe_fixtable_false_returns_true() {
+    // OTP: true = ets:safe_fixtable(T, false).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap()
+        .to_term();
+    let r = reg
+        .safe_fixtable(&tid, &owner, &atom_term("false"))
+        .unwrap();
+    assert_eq!(r, atom_term("true"));
+}
+
+#[test]
+fn oracle_safe_fixtable_non_boolean_raises_badarg() {
+    // OTP: ets:safe_fixtable(T, maybe) -> error:badarg.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap()
+        .to_term();
+    assert!(
+        reg.safe_fixtable(&tid, &owner, &atom_term("maybe"))
+            .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ets:setopts/2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_setopts_heir_none_clears_heir() {
+    // OTP: true = ets:setopts(T, {heir, none}).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    let opt = tuple(vec![atom_term("heir"), atom_term("none")]);
+    let r = reg.setopts(&tid, &owner, &opt).unwrap();
+    assert_eq!(r, atom_term("true"));
+}
+
+#[test]
+fn oracle_setopts_protection_public_changes_access() {
+    // OTP: true = ets:setopts(T, {protection, public}).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        access: dreamvm_ets::AccessMode::Private,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    let opt = tuple(vec![atom_term("protection"), atom_term("public")]);
+    let r = reg.setopts(&tid, &owner, &opt).unwrap();
+    assert_eq!(r, atom_term("true"));
+    // Verify: another process can now read.
+    let other = make_pid(2);
+    assert!(
+        reg.lookup(&tid, &other, int(1)).is_ok(),
+        "public table readable by non-owner after setopts"
+    );
+}
+
+#[test]
+fn oracle_setopts_bad_option_raises_badarg() {
+    // OTP: ets:setopts(T, {unknown_option, foo}) -> error:badarg.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+    let opt = tuple(vec![atom_term("unknown_option"), atom_term("foo")]);
+    assert!(reg.setopts(&tid, &owner, &opt).is_err());
+}
+
+#[test]
+fn oracle_setopts_by_non_owner_raises_error() {
+    // OTP: only the table owner may call setopts/2.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let other = make_pid(2);
+    let opts = TableOptions {
+        access: dreamvm_ets::AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    let opt = tuple(vec![atom_term("heir"), atom_term("none")]);
+    assert!(reg.setopts(&tid, &other, &opt).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// ets:match_spec_compile/1 + ets:match_spec_run/2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_match_spec_compile_returns_opaque_form() {
+    // OTP: CMS = ets:match_spec_compile([{{'_','$1'},[],[foo]}]), is_reference(CMS).
+    // DREAM wraps in {'$dream_ms', Spec}.
+    let reg = EtsRegistry::new();
+    let spec = list(vec![tuple(vec![
+        tuple(vec![atom_term("_"), atom_term("$1")]),
+        nil(),
+        list(vec![atom_term("foo")]),
+    ])]);
+    let cms = reg.match_spec_compile(&spec).unwrap();
+    // Must be a tuple whose first element is the internal tag.
+    let Repr::Tuple(elems) = &cms.0 else {
+        panic!("compiled MS must be a tuple, got {:?}", cms);
+    };
+    assert_eq!(elems.len(), 2);
+    match &elems[0].0 {
+        Repr::Atom(a) => assert!(
+            a.atom().as_str().starts_with('$'),
+            "compiled MS tag must start with '$'"
+        ),
+        other => panic!("expected atom tag, got {:?}", other),
+    }
+}
+
+#[test]
+fn oracle_match_spec_compile_bad_spec_raises_badarg() {
+    // OTP: ets:match_spec_compile(not_a_list) -> error:badarg.
+    let reg = EtsRegistry::new();
+    assert!(reg.match_spec_compile(&atom_term("not_a_list")).is_err());
+}
+
+#[test]
+fn oracle_match_spec_run_applies_compiled_ms() {
+    // OTP: CMS = ets:match_spec_compile([{{'$1','_'},[],[{{'$1',found}}]}]),
+    //       [{foo,found}] = ets:match_spec_run([{foo,bar}], CMS).
+    // Verified against OTP 29.0.1:
+    //   CMS = ets:match_spec_compile([{{'$1','_'},[],[{{'$1',found}}]}]),
+    //   [{foo,found}] = ets:match_spec_run([{foo,bar}], CMS).
+    let reg = EtsRegistry::new();
+    // Build spec: [{{'$1','_'},[],[{{'$1',found}}]}]
+    // Body {{...}} ctor: arity-1 tuple wrapping the inner tuple.
+    let head = tuple(vec![atom_term("$1"), atom_term("_")]);
+    let body_inner = tuple(vec![atom_term("$1"), atom_term("found")]);
+    let body_ctor = tuple(vec![body_inner]); // {{$1, found}}
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_ctor])])]);
+    let cms = reg.match_spec_compile(&spec).unwrap();
+
+    let input_list = list(vec![tuple(vec![atom_term("foo"), atom_term("bar")])]);
+    let result = reg.match_spec_run(&input_list, &cms).unwrap();
+    let results = term_to_list_vec(&result);
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0],
+        tuple(vec![atom_term("foo"), atom_term("found")]),
+        "match_spec_run applies the compiled spec"
+    );
+}
+
+#[test]
+fn oracle_match_spec_run_filters_non_matching() {
+    // OTP: items that don't match are excluded.
+    // CMS = ets:match_spec_compile([{{a,'_'},[],[matched]}]),
+    // [matched] = ets:match_spec_run([{a,1},{b,2}], CMS).
+    let reg = EtsRegistry::new();
+    let head = tuple(vec![atom_term("a"), atom_term("_")]);
+    let spec = list(vec![tuple(vec![
+        head,
+        nil(),
+        list(vec![atom_term("matched")]),
+    ])]);
+    let cms = reg.match_spec_compile(&spec).unwrap();
+
+    let items = list(vec![
+        tuple(vec![atom_term("a"), int(1)]),
+        tuple(vec![atom_term("b"), int(2)]),
+    ]);
+    let result = reg.match_spec_run(&items, &cms).unwrap();
+    assert_eq!(term_to_list_vec(&result), vec![atom_term("matched")]);
+}
+
+#[test]
+fn oracle_match_spec_run_invalid_cms_raises_badarg() {
+    // ets:match_spec_run([], not_a_compiled_ms) -> error:badarg.
+    let reg = EtsRegistry::new();
+    assert!(reg.match_spec_run(&nil(), &atom_term("not_a_cms")).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// ets:repair_continuation/2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_repair_continuation_returns_cont_unchanged() {
+    // OTP: ets:repair_continuation(Cont, MS) = Cont (when Cont is already valid).
+    // DREAM continuations are pure terms; repair is a no-op.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap()
+        .to_term();
+    for i in 1i64..=5 {
+        reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+            .unwrap();
+    }
+    let ms = list(vec![tuple(vec![
+        atom_term("_"),
+        nil(),
+        list(vec![atom_term("$_")]),
+    ])]);
+    // Get a real continuation from select/3.
+    let b1 = reg.select3(&tid, &owner, &ms, 2).unwrap();
+    let Repr::Tuple(b1e) = &b1.0 else { panic!() };
+    let cont = b1e[1].clone();
+
+    // repair_continuation with the same MS returns the continuation unchanged.
+    let repaired = reg.repair_continuation(&cont, &ms).unwrap();
+    assert_eq!(repaired, cont, "repair_continuation returns cont unchanged");
+}
+
+#[test]
+fn oracle_repair_continuation_end_of_table_passes_through() {
+    // OTP: repair_continuation('$end_of_table', MS) = '$end_of_table'.
+    let reg = EtsRegistry::new();
+    let ms = list(vec![tuple(vec![
+        atom_term("_"),
+        nil(),
+        list(vec![atom_term("$_")]),
+    ])]);
+    let eot = atom_term("$end_of_table");
+    let r = reg.repair_continuation(&eot, &ms).unwrap();
+    assert_eq!(r, eot);
+}
+
+#[test]
+fn oracle_repair_continuation_bad_cont_raises_badarg() {
+    // ets:repair_continuation(bad_term, MS) -> error:badarg.
+    let reg = EtsRegistry::new();
+    let ms = list(vec![tuple(vec![
+        atom_term("_"),
+        nil(),
+        list(vec![atom_term("$_")]),
+    ])]);
+    assert!(
+        reg.repair_continuation(&atom_term("bad_cont"), &ms)
+            .is_err()
+    );
+}

@@ -490,6 +490,78 @@ fn shim_update_counter_3(
         .map_err(|e| e.into_exception())
 }
 
+fn shim_select_count_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.select_count(&args[0], caller, &args[1])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_rename_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.rename(&args[0], caller, args[1].clone())
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_take_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.take(&args[0], caller, args[1].clone())
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_safe_fixtable_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.safe_fixtable(&args[0], caller, &args[1])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_setopts_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.setopts(&args[0], caller, &args[1])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_match_spec_compile_1(
+    _caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    ets.match_spec_compile(&args[0])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_match_spec_run_2(
+    _caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.match_spec_run(&args[0], &args[1])
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_repair_continuation_2(
+    _caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    ets.repair_continuation(&args[0], &args[1])
+        .map_err(|e| e.into_exception())
+}
+
 // ---------------------------------------------------------------------------
 // ETS_BIF_REGISTRY
 // ---------------------------------------------------------------------------
@@ -709,6 +781,62 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
         arity: 1,
         cost: 5,
         func: shim_whereis_1,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "select_count",
+        arity: 2,
+        cost: 20,
+        func: shim_select_count_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "rename",
+        arity: 2,
+        cost: 10,
+        func: shim_rename_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "take",
+        arity: 2,
+        cost: 5,
+        func: shim_take_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "safe_fixtable",
+        arity: 2,
+        cost: 5,
+        func: shim_safe_fixtable_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "setopts",
+        arity: 2,
+        cost: 5,
+        func: shim_setopts_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "match_spec_compile",
+        arity: 1,
+        cost: 10,
+        func: shim_match_spec_compile_1,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "match_spec_run",
+        arity: 2,
+        cost: 20,
+        func: shim_match_spec_run_2,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "repair_continuation",
+        arity: 2,
+        cost: 5,
+        func: shim_repair_continuation_2,
     },
 ];
 
@@ -975,20 +1103,19 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn registry_has_exactly_29_entries() {
-        // 29 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
+    fn registry_has_exactly_37_entries() {
+        // 37 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
         // delete/1, delete/2, delete_object/2, member/2, tab2list/1,
         // first/1, next/2, last/1, prev/2, info/1, info/2, select/2,
         // select/3, select/1, select_delete/2, match_delete/2,
         // match_object/2, match/2, lookup_element/3, lookup_element/4,
-        // give_away/3, update_element/3, update_counter/3, whereis/1.
-        // (whereis/1 landed in v0.5 Phase 3 iteration 6 -- logger_config:new/1
-        // tail-calls it after every `ets:new` to obtain the tid for the
-        // table it just created as a named table.)
+        // give_away/3, update_element/3, update_counter/3, whereis/1,
+        // select_count/2, rename/2, take/2, safe_fixtable/2, setopts/2,
+        // match_spec_compile/1, match_spec_run/2, repair_continuation/2.
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
-            29,
-            "ETS_BIF_REGISTRY must contain exactly 29 entries"
+            37,
+            "ETS_BIF_REGISTRY must contain exactly 37 entries"
         );
     }
 

@@ -1051,3 +1051,228 @@ ets:insert(T, {2, 15}),
 20 = ets:foldr(fun({_,V}, Acc) -> Acc + V end, 0, T).
 """
 expected_value = "20"
+
+# ---------------------------------------------------------------------------
+# ets:select_count/2 -- count objects matching a match-spec (OTP 29.0.1)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "select_count_matching_rows"
+bif = "select_count"
+description = "select_count/2: returns count of objects whose spec body is true"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+ets:insert(T, {2, b}),
+ets:insert(T, {3, a}),
+2 = ets:select_count(T, [{{'_', a}, [], [true]}]).
+"""
+expected_value = "2"
+
+[[entries]]
+name = "select_count_empty_table"
+bif = "select_count"
+description = "select_count/2 on an empty table returns 0"
+otp_verification = """
+T = ets:new(t, [set, public]),
+0 = ets:select_count(T, [{'_', [], [true]}]).
+"""
+expected_value = "0"
+
+[[entries]]
+name = "select_count_false_body_counts_nothing"
+bif = "select_count"
+description = "select_count body must be true to count; false body -> 0"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {1, a}),
+0 = ets:select_count(T, [{'_', [], [false]}]).
+"""
+expected_value = "0"
+
+# ---------------------------------------------------------------------------
+# ets:rename/2 -- rename a named ETS table (OTP 29.0.1)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "rename_named_table_returns_new_name"
+bif = "rename"
+description = "rename/2: returns the new atom name; old name is gone, new resolves"
+otp_verification = """
+ets_rename_old = ets:new(ets_rename_old, [named_table]),
+ets_rename_new = ets:rename(ets_rename_old, ets_rename_new),
+undefined = ets:whereis(ets_rename_old),
+ets_rename_new = ets:info(ets_rename_new, name).
+"""
+expected_value = "ets_rename_new"
+
+[[entries]]
+name = "rename_non_atom_raises_badarg"
+bif = "rename"
+description = "rename/2: non-atom NewName raises error:badarg"
+otp_verification = """
+T = ets:new(t, [named_table]),
+catch ets:rename(T, 42).
+"""
+expected_exception = "badarg"
+
+# ---------------------------------------------------------------------------
+# ets:take/2 -- remove and return objects for a key (OTP 18.0+, 29.0.1)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "take_removes_and_returns_object"
+bif = "take"
+description = "take/2: returns the removed object list; key is absent afterwards"
+otp_verification = """
+T = ets:new(t, [set, public]),
+ets:insert(T, {k, 1}),
+[{k, 1}] = ets:take(T, k),
+[] = ets:lookup(T, k).
+"""
+expected_value = "[{k,1}]"
+
+[[entries]]
+name = "take_missing_key_returns_empty_list"
+bif = "take"
+description = "take/2 on a missing key returns []"
+otp_verification = """
+T = ets:new(t, [set, public]),
+[] = ets:take(T, missing).
+"""
+expected_value = "[]"
+
+# ---------------------------------------------------------------------------
+# ets:safe_fixtable/2 -- fix/unfix a table (OTP 29.0.1)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "safe_fixtable_true_returns_true"
+bif = "safe_fixtable"
+description = "safe_fixtable(T, true) returns true"
+otp_verification = """
+T = ets:new(t, [set, public]),
+true = ets:safe_fixtable(T, true).
+"""
+expected_value = "true"
+
+[[entries]]
+name = "safe_fixtable_false_returns_true"
+bif = "safe_fixtable"
+description = "safe_fixtable(T, false) returns true"
+otp_verification = """
+T = ets:new(t, [set, public]),
+true = ets:safe_fixtable(T, false).
+"""
+expected_value = "true"
+
+[[entries]]
+name = "safe_fixtable_non_boolean_raises_badarg"
+bif = "safe_fixtable"
+description = "safe_fixtable(T, maybe) raises error:badarg"
+otp_verification = """
+T = ets:new(t, [set, public]),
+catch ets:safe_fixtable(T, maybe).
+"""
+expected_exception = "badarg"
+
+# ---------------------------------------------------------------------------
+# ets:setopts/2 -- mutate table options post-creation (OTP 29.0.1)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "setopts_heir_none_returns_true"
+bif = "setopts"
+description = "setopts(T, {heir, none}) returns true"
+otp_verification = """
+T = ets:new(t, [set, public]),
+true = ets:setopts(T, {heir, none}).
+"""
+expected_value = "true"
+
+[[entries]]
+name = "setopts_protection_public_returns_true"
+bif = "setopts"
+description = "setopts(T, {protection, public}) returns true and changes access"
+otp_verification = """
+T = ets:new(t, [set, private]),
+true = ets:setopts(T, {protection, public}),
+public = ets:info(T, protection).
+"""
+expected_value = "true"
+
+[[entries]]
+name = "setopts_bad_option_raises_badarg"
+bif = "setopts"
+description = "setopts(T, {unknown, foo}) raises error:badarg"
+otp_verification = """
+T = ets:new(t, [set, public]),
+catch ets:setopts(T, {unknown_opt, foo}).
+"""
+expected_exception = "badarg"
+
+# ---------------------------------------------------------------------------
+# ets:match_spec_compile/1 + ets:match_spec_run/2 (OTP 29.0.1)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "match_spec_compile_and_run_basic"
+bif = "match_spec_compile"
+description = "match_spec_compile/1 + match_spec_run/2: compile once, run against list"
+otp_verification = """
+MS = [{{a, '$1'}, [], ['$1']}],
+CMS = ets:match_spec_compile(MS),
+[1] = ets:match_spec_run([{a, 1}, {b, 2}], CMS).
+"""
+expected_value = "[1]"
+
+[[entries]]
+name = "match_spec_run_no_match_returns_empty"
+bif = "match_spec_run"
+description = "match_spec_run/2: non-matching items excluded"
+otp_verification = """
+MS = [{{z, '_'}, [], [matched]}],
+CMS = ets:match_spec_compile(MS),
+[] = ets:match_spec_run([{a, 1}], CMS).
+"""
+expected_value = "[]"
+
+[[entries]]
+name = "match_spec_compile_bad_spec_raises_badarg"
+bif = "match_spec_compile"
+description = "match_spec_compile/1 on a non-list spec raises error:badarg"
+otp_verification = """
+catch ets:match_spec_compile(not_a_list).
+"""
+expected_exception = "badarg"
+
+# ---------------------------------------------------------------------------
+# ets:repair_continuation/2 (OTP 29.0.1)
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "repair_continuation_end_of_table_passthrough"
+bif = "repair_continuation"
+description = "repair_continuation('$end_of_table', MS) = '$end_of_table'"
+otp_verification = """
+MS = [{'_', [], ['$_']}],
+'$end_of_table' = ets:repair_continuation('$end_of_table', MS).
+"""
+expected_value = "'$end_of_table'"
+
+[[entries]]
+name = "repair_continuation_valid_cont_returns_cont"
+bif = "repair_continuation"
+description = "repair_continuation(Cont, MS): DREAM continuations are term-safe; returns Cont unchanged"
+otp_verification = """
+T = ets:new(t, [ordered_set, public]),
+ets:insert(T, {1, a}),
+ets:insert(T, {2, b}),
+ets:insert(T, {3, c}),
+MS = [{'_', [], ['$_']}],
+{_Batch, Cont} = ets:select(T, MS, 2),
+Cont2 = ets:repair_continuation(Cont, MS),
+{_, '$end_of_table'} = ets:select(Cont2),
+true.
+"""
+expected_value = "true"
