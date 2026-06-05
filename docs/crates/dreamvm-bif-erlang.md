@@ -753,3 +753,115 @@ lives there; one-liners here for crate-local discoverability.
 
 The Phase 4 *Now* item (`Logger.Formatter:compile/1` divergence) is
 named in `plan.md`; not duplicated here.
+
+## v0.6 calendar + predicate BIF sweep (`src/time_calendar.rs`)
+
+Added 10 BIFs from the v0.6-IN backlog. All live in
+`src/time_calendar.rs`; all registered in `dispatch.rs`
+`BIF_REGISTRY`.
+
+### `erlang:now/0`
+
+Deprecated since OTP 18; legacy code calls it. Returns
+`{MegaSecs, Secs, MicroSecs}` -- same shape as `erlang:timestamp/0`.
+Guarantees strictly increasing output: a process-global `AtomicI64`
+(`LAST_NOW_US`) tracks the last emitted microsecond value and bumps
+forward by 1 on collision, exactly as OTP's `bif.c: now_0` does.
+
+OTP source: `erts/emulator/beam/bif.c` `now_0`.
+
+### `erlang:timestamp/0`
+
+Preferred wall-clock 3-tuple: `{MegaSecs, Secs, MicroSecs}`. Same
+return shape as `os:timestamp/0`. Does NOT guarantee strict
+monotonicity -- that is the only semantic difference from `now/0`.
+
+OTP source: `erts/preloaded/src/erlang.erl` (NIF stub);
+emulator: `bif.c` `now_0` body without the monotonic patch.
+
+### `erlang:date/0`, `erlang:time/0`, `erlang:localtime/0`
+
+`date/0` -- `{Y,M,D}` in the host's local timezone.
+`time/0` -- `{H,M,S}` in the host's local timezone.
+`localtime/0` -- `{{Y,M,D},{H,M,S}}` in the host's local timezone.
+
+All three use `chrono::Local` (same crate as `dreamvm-bif-file`) to
+read the host timezone. A missing `TZ` env var falls back to UTC --
+chrono's documented behaviour.
+
+OTP sources: `bif.c` `date_0`, `time_0`, `localtime_0`.
+
+### `erlang:universaltime/0`
+
+`{{Y,M,D},{H,M,S}}` in UTC. Backed by `chrono::Utc::now()`.
+
+OTP source: `bif.c` `universaltime_0`.
+
+### `erlang:localtime_to_universaltime/1,2`
+
+Convert a local `{{Y,M,D},{H,M,S}}` to UTC. The /1 form treats DST
+as `unknown` (takes the earliest interpretation on ambiguous times).
+The /2 form accepts `true` / `false` / `unknown` as the DST hint.
+Uses `chrono::Local::with_ymd_and_hms` for the conversion.
+
+For times that fall in a DST gap (non-existent local time), falls back
+to treating the wall-clock tuple as UTC and returning it unchanged --
+the closest well-defined behaviour.
+
+OTP source: `bif.c` `localtime_to_universaltime_1` / `_2`.
+
+### `erlang:universaltime_to_posixtime/1`
+
+Convert a UTC `{{Y,M,D},{H,M,S}}` to POSIX seconds (Unix epoch
+seconds). Pure arithmetic using Howard Hinnant's `days_from_civil`
+algorithm -- the inverse of `posixtime_to_universaltime/1`'s
+`days_to_civil`. Two verified reference values:
+- `{{1970,1,1},{0,0,0}} = 0`
+- `{{2023,11,14},{22,13,20}} = 1700000000`
+
+Raises `badarg` on a structurally invalid datetime or out-of-range
+fields (month 1-12, day 1-31, hour 0-23, minute/second 0-59).
+
+OTP source: `bif.c` `universaltime_to_posixtime_1`.
+
+### `erlang:is_builtin/3`
+
+`erlang:is_builtin(M, F, A) -> true | false`. Returns `true` for any
+MFA registered in `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY`. Used by
+`erl_eval`, `dialyzer`, and OTP's own test suite. Not on any hot path.
+
+Implementation: reuses `is_builtin_by_idx` (now `pub(crate)`) from
+`process.rs` -- the same function that backs `function_exported/3`.
+
+OTP source: `bif.c` `is_builtin_3`.
+
+### `erlang:universaltime_to_localtime/1` (fixed from v0.5 UTC stub)
+
+The v0.5 stub passed the UTC tuple through unchanged (`local == UTC`).
+Now that `chrono` is a dependency of this crate, the BIF is fixed to
+actually convert UTC to the host's local timezone via
+`chrono::DateTime::<Utc>::with_timezone(&Local)`. Same backend as
+`dreamvm-bif-file` and the new `localtime_to_universaltime` BIFs.
+Implementation moved to `stdlib.rs` (where the stub lived) with a
+`extract_datetime_pub` helper from `time_calendar.rs` for validation.
+
+### Dependency added
+
+`chrono = { workspace = true }` added to `Cargo.toml` (workspace dep,
+already used by `dreamvm-bif-file`). Feature: `clock` (already the
+workspace default). No new unsafe code; `iana-time-zone` reads the
+host TZ.
+
+### Test coverage
+
+Inline `#[cfg(test)]` module in `time_calendar.rs` with 22 unit tests:
+
+- `now/0`: shape + strict monotonicity.
+- `timestamp/0`: shape + MegaSecs >= 1 sanity.
+- `date/0`, `time/0`: shape + value range (year >= 2024, month 1-12, etc.).
+- `localtime/0`, `universaltime/0`: shape assertions.
+- `universaltime_to_posixtime/1`: two OTP-verified exact values + badarg.
+- `localtime_to_universaltime/1,2`: shape + badarg paths.
+- `civil_to_days` round-trip: epoch, 4 spot-check dates.
+- `is_builtin/3`: true for `erlang:+/2`, true for `erlang:self/0`
+  (PROCESS_BIF_REGISTRY), false for unknown module, badarg on non-atom.
