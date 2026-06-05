@@ -2547,6 +2547,36 @@ fn bif_process_flag(
         };
         proc.flags.message_queue_data_off_heap = off_heap;
         Ok(prev)
+    } else if is_atom_named(&flag, "save_calls") {
+        // `process_flag(save_calls, N)` -- enable / resize the per-process
+        // recent-calls ring buffer.
+        //
+        // N=0 disables the buffer (and clears it).  N>0 sets the capacity and
+        // enables recording.  OTP caps at 10000 (`MAX_SAVED_CALLS_BUF` in
+        // `erl_process.h`); DREAM enforces the same cap for safety.
+        //
+        // Returns the previous depth as an integer (0 when disabled).
+        //
+        // OTP source: `bif.c::process_flag_2` `am_save_calls` arm;
+        // `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`.
+        const MAX_SAVE_CALLS: usize = 10_000;
+        let n = match &value.0 {
+            Repr::Int(n) if *n >= 0 => *n as usize,
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        let prev_depth = proc.flags.save_calls_depth.unwrap_or(0);
+        let new_depth = n.min(MAX_SAVE_CALLS);
+        if new_depth == 0 {
+            proc.flags.save_calls_depth = None;
+            proc.last_calls.clear();
+        } else {
+            proc.flags.save_calls_depth = Some(new_depth);
+            // Truncate the buffer if the new depth is smaller.
+            while proc.last_calls.len() > new_depth {
+                proc.last_calls.pop_front();
+            }
+        }
+        Ok(Term::from(prev_depth as i64))
     } else if let Repr::Tuple(elems) = &flag.0 {
         // Tuple-form process_flag, e.g. `{monitor_nodes, MapOpts}`.
         //
@@ -3068,19 +3098,34 @@ fn bif_process_info(
         let empty_bin = Term(Repr::Binary(Vec::new()));
         Ok(Term(Repr::Tuple(vec![key, empty_bin])))
     } else if is_atom_named(&key, "last_calls") {
-        // OTP: `{last_calls, false | Calls}` -- the last N call frames,
-        // available only when call-history recording is enabled via
-        // `process_flag(save_calls, N)`.  DREAM does not implement
-        // per-process call-history recording.  Return `false` (disabled),
-        // matching OTP's default when the flag has not been set.
+        // OTP: `{last_calls, false | [{M, F, A}, ...]}`.
         //
-        // Engineering reason: call-history tracking requires per-instruction
-        // hooks in the interpreter and a ring buffer on `Process` (layer 6).
-        // Deferred until a consumer requires it.
+        // Returns `false` when `process_flag(save_calls, N)` has not been set
+        // (i.e., `flags.save_calls_depth.is_none()`).  When recording is
+        // enabled, returns the ring buffer contents as a list of `{M, F, A}`
+        // tuples, most-recent call last (matching OTP's `ERTS_PI_IX_LAST_CALLS`
+        // ordering: the buffer is walked from oldest to newest).
         //
         // OTP source: `erts/emulator/beam/erl_bif_info.c`
         // `process_info_aux` `ERTS_PI_IX_LAST_CALLS`.
-        Ok(Term(Repr::Tuple(vec![key, cached_atom!("false")])))
+        let last_calls_val = if proc.flags.save_calls_depth.is_none() {
+            cached_atom!("false")
+        } else {
+            // Build a proper Erlang list of `{M, F, A}` tuples.
+            // The ring buffer is ordered oldest-first (VecDeque front = oldest).
+            // OTP returns oldest-first as well.
+            let mut list = Term(Repr::Nil);
+            for (m, f, a) in proc.last_calls.iter().rev() {
+                let mfa = Term(Repr::Tuple(vec![
+                    Term(Repr::Atom(m.clone())),
+                    Term(Repr::Atom(f.clone())),
+                    Term(Repr::Int(*a as i64)),
+                ]));
+                list = Term(Repr::Cons(Box::new((mfa, list))));
+            }
+            list
+        };
+        Ok(Term(Repr::Tuple(vec![key, last_calls_val])))
     } else if let Repr::Cons(_) | Repr::Nil = &key.0 {
         // List-of-keys form: `process_info(Pid, [K1, K2, ...])` returns
         // `[{K1, V1}, {K2, V2}, ...]`. Iterate over the proper list,

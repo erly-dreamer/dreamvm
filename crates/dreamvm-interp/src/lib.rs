@@ -1425,6 +1425,18 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// process control block (`Process.flags`).
     pub trace_flags: u32,
 
+    /// Fast-path cache of `Process.flags.save_calls_depth`, synced at slot entry.
+    ///
+    /// `Some(N)` when call recording is enabled; `None` when disabled.
+    /// The `CallExt` / `CallExtOnly` dispatch sites check this field first to
+    /// decide whether to push onto the `last_calls` ring buffer.  A `None`
+    /// here costs a single `Option::is_none()` check -- zero pointer dereferences
+    /// into the process table.
+    ///
+    /// Updated by the scheduler at slot entry alongside `trace_flags`.  A change
+    /// to `process_flag(save_calls, N)` takes effect on the next slot.
+    pub save_calls_depth: Option<usize>,
+
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -4478,6 +4490,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pending_apply_fun: Vec::new(),
             caught_stacktrace: Term(Repr::Nil),
             trace_flags: 0,
+            save_calls_depth: None,
             _policy: std::marker::PhantomData,
         }
     }
@@ -8453,6 +8466,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                         dest_arity,
                                                         &call_args,
                                                     );
+                                                }
+                                                // ep-5: push onto last_calls ring buffer when
+                                                // save_calls is enabled.  Fast path: `None` is the
+                                                // 99% production case (same gate as trace_flags).
+                                                if self.process.save_calls_depth.is_some() {
+                                                    let cur_pid = self.process.pid.inner().clone();
+                                                    if let Some(proc) = ctx.table.get_mut(&cur_pid)
+                                                    {
+                                                        proc.push_last_call(
+                                                            dest.module.clone(),
+                                                            dest.function.clone(),
+                                                            dest.arity,
+                                                        );
+                                                    }
                                                 }
                                                 // Push cross-module return frame.
                                                 self.process.call_stack.push(ReturnFrame {
@@ -13622,6 +13649,65 @@ fn process_info_self_exec_state(
                 list = Term(Repr::Cons(Box::new((pair, list))));
             }
             Some(Term(Repr::Tuple(vec![key.clone(), list])))
+        }
+        "backtrace" => {
+            // `{backtrace, BinaryText}` -- human-readable text backtrace as a
+            // binary.  OTP produces a crash-dump-style block (newline-delimited
+            // `M:F/A` lines) via `erts_print_stack`.  DREAM formats the same
+            // shape from the live call stack: one `M:F/A\n` line per frame,
+            // most-recent first.  No source locations (DREAM has none); each
+            // line is `Mod:Fun/Arity\n`.
+            //
+            // This is the self-process intercept only.  Cross-process targets
+            // return an empty binary (the layer-6 BIF path) because their call
+            // stack lives at layer 7 and is not accessible from there.
+            //
+            // OTP source: `erts/emulator/beam/erl_bif_info.c`
+            // `process_info_aux` `ERTS_PI_IX_BACKTRACE` calls
+            // `erts_print_stack` which iterates `rp->stop` upward.
+            let cap = dreamvm_error::DEFAULT_BACKTRACE_SIZE;
+            let mut buf = String::new();
+            let mut frames_written = 0usize;
+            // Top frame: cur_module at cur_ip.
+            if let Some(func) = cur_module.function_at_ip(cur_ip)
+                && frames_written < cap
+            {
+                buf.push_str(cur_module.name.atom().as_str());
+                buf.push(':');
+                buf.push_str(func.name.atom().as_str());
+                buf.push('/');
+                buf.push_str(&func.arity.to_string());
+                buf.push('\n');
+                frames_written += 1;
+            }
+            // Call stack: most-recent (top) first, so iterate in reverse.
+            let mut active_module: Option<Arc<DreamModule>> = None;
+            for ret_frame in call_stack.iter().rev() {
+                if frames_written >= cap {
+                    break;
+                }
+                let m: &DreamModule = match &ret_frame.return_module {
+                    Some(arc) => {
+                        active_module = Some(Arc::clone(arc));
+                        arc
+                    }
+                    None => match &active_module {
+                        Some(arc) => arc,
+                        None => cur_module,
+                    },
+                };
+                if let Some(func) = m.function_at_ip(ret_frame.return_ip) {
+                    buf.push_str(m.name.atom().as_str());
+                    buf.push(':');
+                    buf.push_str(func.name.atom().as_str());
+                    buf.push('/');
+                    buf.push_str(&func.arity.to_string());
+                    buf.push('\n');
+                    frames_written += 1;
+                }
+            }
+            let bin = Term(Repr::Binary(buf.into_bytes()));
+            Some(Term(Repr::Tuple(vec![key.clone(), bin])))
         }
         _ => None,
     }

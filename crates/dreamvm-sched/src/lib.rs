@@ -1428,6 +1428,11 @@ impl Scheduler {
             .get(&erl_pid)
             .map(|p| p.flags.trace_flags)
             .unwrap_or(0);
+        // Sync the save_calls_depth cache alongside trace_flags.
+        task.interp.save_calls_depth = self
+            .table
+            .get(&erl_pid)
+            .and_then(|p| p.flags.save_calls_depth);
 
         // Reset reduction budget for this slot.
         task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;

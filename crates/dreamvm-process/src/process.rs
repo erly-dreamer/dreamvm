@@ -489,6 +489,20 @@ pub struct ProcessFlags {
     /// in-place (synchronous). DREAM defers to the slot boundary because the
     /// BIF layer does not own the register set needed to form the root set.
     pub gc_requested: bool,
+
+    /// `process_flag(save_calls, N)` -- enable recent-call ring buffer.
+    ///
+    /// When `Some(N)`, the most recent N external calls are recorded in
+    /// `Process::last_calls`.  When `None` (the default), call recording is
+    /// disabled and `process_info(Pid, last_calls)` returns `false`.
+    ///
+    /// Setting N=0 disables recording (equivalent to `None` for read-back
+    /// purposes: OTP returns `false` when the depth is 0).
+    ///
+    /// OTP source: `bif.c::process_flag_2` `am_save_calls` arm; the value is
+    /// stored in `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`.  OTP clears the
+    /// buffer on disable.  DREAM clears on `None` and resizes on change.
+    pub save_calls_depth: Option<usize>,
 }
 
 impl Default for ProcessFlags {
@@ -511,6 +525,7 @@ impl Default for ProcessFlags {
             min_bin_vheap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
             message_queue_data_off_heap: false,
             gc_requested: false,
+            save_calls_depth: None,
         }
     }
 }
@@ -985,6 +1000,25 @@ pub struct Process {
     /// delta.  DREAM's split mirrors this: `Process::reductions` is `rp->reds`;
     /// the slot delta is added by the interp intercept for the self case.
     pub reductions: u64,
+
+    /// Ring buffer of the most recent external calls.
+    ///
+    /// Non-empty only when `flags.save_calls_depth.is_some()`.  The buffer is
+    /// bounded to `save_calls_depth` entries; older entries are evicted from the
+    /// front when the buffer is full.
+    ///
+    /// Each entry is `(module, function, arity)` stored as `(AtomIndex,
+    /// AtomIndex, u32)` -- the same type as `initial_call`.  The interpreter
+    /// pushes here at every `CallExt` / `CallExtOnly` dispatch when
+    /// `save_calls_depth` is `Some`.
+    ///
+    /// `process_info(Pid, last_calls)` reads this buffer (via the layer-6 BIF)
+    /// and returns `{last_calls, false}` when empty / disabled, or
+    /// `{last_calls, [{M, F, A}, ...]}` when enabled.
+    ///
+    /// OTP source: `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`;
+    /// `erl_bif_info.c::process_info_aux` `ERTS_PI_IX_LAST_CALLS`.
+    pub last_calls: std::collections::VecDeque<(AtomIndex, AtomIndex, u32)>,
 }
 
 /// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
@@ -1039,6 +1073,7 @@ impl Process {
             rand_state: None,
             initial_call: None,
             reductions: 0,
+            last_calls: std::collections::VecDeque::new(),
         }
     }
 
@@ -1091,6 +1126,29 @@ impl Process {
     /// empty check.
     pub fn has_pending_signals(&self) -> bool {
         !self.signal_queue.is_empty()
+    }
+
+    /// Push an external call entry onto the `last_calls` ring buffer.
+    ///
+    /// Called at every `CallExt` / `CallExtOnly` dispatch site in the interpreter
+    /// when `flags.save_calls_depth.is_some()`.  Evicts the oldest entry when the
+    /// buffer is at capacity so the buffer never exceeds `save_calls_depth` entries.
+    ///
+    /// No-op (zero cost) when `save_calls_depth` is `None`.
+    ///
+    /// OTP: the C equivalent pushes onto `c_p->u.call_trace.ct` (a circular
+    /// buffer in `erts_psd.h`) at `CallExt` sites in `erl_process_lock.h`.
+    pub fn push_last_call(&mut self, module: AtomIndex, function: AtomIndex, arity: u32) {
+        let Some(depth) = self.flags.save_calls_depth else {
+            return;
+        };
+        if depth == 0 {
+            return;
+        }
+        if self.last_calls.len() >= depth {
+            self.last_calls.pop_front();
+        }
+        self.last_calls.push_back((module, function, arity));
     }
 }
 

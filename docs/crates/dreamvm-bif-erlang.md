@@ -1142,17 +1142,28 @@ formatters, not behaviour-changing.
   `monitors_in` map as a list of observer pids. OTP source:
   `erl_bif_info.c` `ERTS_PI_IX_MONITORED_BY`.
 
-- **`backtrace`** -- `{backtrace, <<>>}`. Returns an empty binary.
-  Full implementation requires cross-process access to the target's
-  `ProcessImpl` call stack (layer 7), not accessible from this layer.
-  Empty binary is valid; crash-report formatters treat it as opaque text.
-  Deferred until a scheduler callback or per-process state snapshot exposes
-  the call stack at layer 6.
+- **`backtrace`** -- `{backtrace, Binary}` (#ep-4 chunk).
+  For `process_info(self(), backtrace)`: the self-case intercept in
+  `dreamvm-interp::process_info_self_exec_state` formats the live call stack
+  as a newline-delimited `Module:Function/Arity\n` text binary (most-recent
+  frame first, capped at `DEFAULT_BACKTRACE_SIZE` = 8).
+  For cross-process targets: returns an empty binary (the layer-6 BIF path) --
+  the target's call stack lives at layer 7 and is not accessible from there.
+  OTP source: `erl_bif_info.c::process_info_aux` `ERTS_PI_IX_BACKTRACE`.
 
-- **`last_calls`** -- `{last_calls, false}`. Returns `false` (call-history
-  recording not enabled). OTP returns `false` when `process_flag(save_calls, N)`
-  has not been set. Deferred; requires per-instruction hooks and a ring buffer
-  on `Process`.
+- **`last_calls`** -- `{last_calls, false | [{M,F,A},...]}` (#ep-5 chunk).
+  `process_flag(save_calls, N)` is now wired: sets `ProcessFlags::save_calls_depth`
+  and sizes `Process::last_calls` (`VecDeque<(AtomIndex, AtomIndex, u32)>`).
+  The interpreter pushes onto the ring buffer at every `CallExt` user-module
+  dispatch when `save_calls_depth` is `Some`.  `process_info(Pid, last_calls)`
+  returns the buffer contents as `[{M, F, A}, ...]` when enabled, or `false`
+  when `save_calls` has not been set.  BIF dispatches and intercepts are NOT
+  currently recorded (only user-module CallExt dispatches); this matches OTP's
+  design intent (the buffer is for user-code call history, not BIF trampoline
+  noise) though OTP technically records exports including BIFs.
+  OTP source: `bif.c::process_flag_2` `am_save_calls` arm;
+  `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`;
+  `erl_bif_info.c::process_info_aux` `ERTS_PI_IX_LAST_CALLS`.
 
 ### Deferred (stacktrace batch)
 
@@ -1162,12 +1173,16 @@ formatters, not behaviour-changing.
   table, which raises undef (consistent with OTP 29 where the BIF is removed
   from the export set). No real consumer uses the dynamic path.
 
-- **`backtrace` full implementation**: requires cross-process `ProcessImpl`
-  call-stack access from layer 6. Promote when a scheduler snapshot API or
-  a callback seam makes it tractable.
+- **`backtrace` for cross-process targets**: currently returns empty binary.
+  Full implementation requires a scheduler snapshot API or per-process state
+  export that makes the target's `ProcessImpl` call stack accessible from
+  layer 6. Promote when a real consumer fails on the empty binary.
 
-- **`last_calls` implementation**: requires per-instruction hooks + ring
-  buffer on `Process`. Promote when a consumer requires it.
+- **`last_calls` recording at BIF dispatch sites**: the current implementation
+  records only user-module `CallExt` dispatches. BIF calls (native BIFs,
+  intercepts) are not recorded. The gap is low-impact because the typical
+  consumer (the ETS debugger, `proc_lib:my_info_1`) uses the call history
+  for user-code attribution. Promote when a consumer needs BIF entries.
 
 ## v0.6 `erts_internal:*` sweep (`src/erts_internal.rs`)
 

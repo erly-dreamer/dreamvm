@@ -167,10 +167,12 @@ Exit signal semantics cited from OTP source:
   `error_handler` (stored + dispatch hook in interp undef path),
   `max_heap_size` (enforced in sched GC trigger: kill on exceed),
   `fullsweep_after` (wired to `ProcessHeap::set_max_minor_gcs`),
-  `min_bin_vheap_size` (stored for honest read-back),
+  `min_bin_vheap_size` (stored for honest read-back; no separate binary vheap at v0.6),
   `message_queue_data` (on_heap/off_heap: mailbox counted toward max_heap_size when on_heap),
   `async_dist` (stored; no dist-level async path yet),
-  `sensitive` (stored; no tracer to suppress at v0.6).
+  `sensitive` (stored; no tracer to suppress at v0.6),
+  `save_calls` (N sets `ProcessFlags::save_calls_depth` and enables the
+  `Process::last_calls` ring buffer; N=0 disables and clears; #ep-5 chunk).
 
 ## Out of scope
 
