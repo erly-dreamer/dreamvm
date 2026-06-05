@@ -306,11 +306,10 @@ for integer columns (`calls`, `time_us`).
 
 - **Profile control.** `eprof:start/0`, `eprof:profile/1..6`,
   `eprof:start_profiling/1..3`, `eprof:stop/0`. This crate is
-  read-only; control belongs to a sibling `erly-eprof-blocking`
-  crate at layer 5 (phase 9.5 of the roadmap, status:
-  candidate). The live crate composes `erly-rpc` for the
-  wire layer, drives `eprof:start_profiling`/`analyze`,
-  and feeds the captured text back through this parser.
+  read-only; control lives in the sibling `erly-eprof-blocking`
+  crate (Status: ready), which composes `erly-rpc` for the
+  wire layer, drives `eprof:start_profiling`/`analyze`, and
+  feeds the captured text back through this parser.
 - **The `bpd` record.** eprof's accumulated state lives in the
   gen_server. `eprof:dump_data/0` returns it as an Erlang
   term, but reading text after the fact is the public surface
@@ -320,13 +319,12 @@ for integer columns (`calls`, `time_us`).
 
 ### Deferred (with engineering reason)
 
-- **Re-running eprof to capture analysis.** Lands as
-  `erly-eprof-blocking` (phase 9.5, candidate -- not deferred).
-  *Engineering reason for being a separate crate, not part
-  of v0.1 here:* requires driving an Erlang node lifecycle
-  via RPC, choosing process roots, and propagating eprof's
-  gen_server errors. The crate split keeps this v0.1 reader
-  layer-3 and sans-io.
+- **Re-running eprof to capture analysis.** Lives in
+  `erly-eprof-blocking` (Status: ready), which drives the
+  Erlang node lifecycle via `erly-rpc`, chooses process
+  roots, and propagates eprof's gen_server errors. The
+  crate split keeps this v0.1 reader layer-3 and sans-io;
+  no further work needed here.
 - **Stdout / `analyze/0` console capture.** `eprof:analyze/0`
   prints to stdout when no log file is set. v0.1 reads files
   only. *Engineering reason:* stdout capture is a runner

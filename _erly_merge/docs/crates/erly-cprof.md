@@ -224,10 +224,9 @@ cprof never produces fun-form MFAs.
 
 - **Profile control.** `cprof:start/0..3`, `cprof:stop/0..3`,
   `cprof:pause/0..3`, `cprof:restart/0..3`. This crate is
-  read-only; control belongs to a sibling `erly-cprof-blocking`
-  crate at layer 5 (phase 9.5 of the roadmap, status:
-  candidate). The live crate composes `erly-rpc` for the
-  wire layer and feeds results back through this parser.
+  read-only; control lives in the sibling `erly-cprof-blocking`
+  crate (Status: ready), which composes `erly-rpc` for the wire
+  layer and feeds results back through this parser.
 - **Salsa, async.** ADR 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not log.
 
@@ -235,10 +234,10 @@ cprof never produces fun-form MFAs.
 
 - **Re-running cprof to capture analysis.** A consumer may
   want to invoke cprof, capture its analyse result, then
-  parse. That is a layer-4 adapter named
-  `erly-cprof-runner`. *Engineering reason:* requires
-  driving an Erlang node lifecycle. Lands when a consumer
-  surfaces.
+  parse. That responsibility lives in
+  `erly-cprof-blocking` (Status: ready), which drives the
+  Erlang node lifecycle via `erly-rpc` and feeds the result
+  back through this parser. No further work needed here.
 - **Streaming iterator.** v0.1 returns the parsed analysis as
   a `CprofAnalysis` containing `Vec<CprofModule>`.
   *Engineering reason:* a typical cprof analysis is bounded
