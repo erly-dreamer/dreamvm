@@ -784,12 +784,19 @@ pub fn bif_trace_delivered(
 
     let counter = next_ref_counter();
     let (lo, hi) = ref_counter_words(counter);
-    static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let node = NONODE
-        .get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is valid atom")
-        })
-        .clone();
+    // Use the live node atom when distribution is up, else the nonode@nohost
+    // boot sentinel -- same convention as `make_ref/0` and `fresh_ref`.
+    let node = crate::lifecycle::live_node_atom()
+        .cloned()
+        .unwrap_or_else(|| {
+            static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+            NONODE
+                .get_or_init(|| {
+                    erly_symbols::Atom::from_utf8(b"nonode@nohost")
+                        .expect("nonode@nohost is valid atom")
+                })
+                .clone()
+        });
     let ids = [lo, hi, 0u32];
     let er = ErlRef::new(node, 0, &ids).expect("valid ref");
     let ref_term = Term(Repr::Ref(Ref::new(er)));

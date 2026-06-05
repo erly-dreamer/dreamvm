@@ -141,7 +141,18 @@ impl PartialOrd for HeapSlot {
 /// entry until [`TimerWheel::expire`] pops it -- at which point the missing map
 /// entry marks it dead and it is skipped (lazy deletion). This avoids an O(n)
 /// heap rebuild on every cancel.
-#[derive(Debug, Default)]
+///
+/// The `node_atom` field carries the node atom that is baked into every
+/// freshly-minted timer ref. On a non-distributed node this is `nonode@nohost`
+/// (the boot sentinel, preserved verbatim per OTP). On a distributed node the
+/// caller supplies the live node atom at construction time (or via
+/// [`TimerWheel::set_node`]) so that refs minted by `start_timer` /
+/// `send_after` carry the live name and compare correctly inside the VM
+/// (e.g. `ref_to_list` renders `0` for a local ref, not the node name string).
+/// The `dreamvm-distribution::local_identity::resolve` encode-time rewrite
+/// still fires for any ref that reaches the wire, so both the sentinel and the
+/// live-node shape are handled correctly on the outbound path.
+#[derive(Debug)]
 pub struct TimerWheel {
     /// Min-heap of `(deadline, seq, ref)`, soonest deadline on top.
     heap: BinaryHeap<Reverse<HeapSlot>>,
@@ -149,6 +160,22 @@ pub struct TimerWheel {
     entries: HashMap<ErlRef, TimerEntry>,
     /// Monotone insertion counter; FIFO tiebreak among equal deadlines.
     seq: u64,
+    /// Node atom baked into every freshly-minted timer ref.
+    ///
+    /// `nonode@nohost` on a non-distributed VM (the boot sentinel).
+    /// Set to the live node atom by the caller when distribution is up.
+    node_atom: Atom,
+}
+
+impl Default for TimerWheel {
+    fn default() -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            entries: HashMap::new(),
+            seq: 0,
+            node_atom: nonode_atom().clone(),
+        }
+    }
 }
 
 /// Boot-sentinel node atom embedded in every locally-minted timer ref.
@@ -170,9 +197,36 @@ fn nonode_atom() -> &'static Atom {
 }
 
 impl TimerWheel {
-    /// Create an empty wheel.
+    /// Create an empty wheel with the `nonode@nohost` boot sentinel.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create an empty wheel that stamps `node` onto every minted timer ref.
+    ///
+    /// Use this when the VM already knows its live node name (distributed
+    /// daemon started with a node name). Timer refs will carry the live atom
+    /// so that `erlang:ref_to_list/1` renders `0` for the node slot (local)
+    /// rather than the atom string.
+    pub fn with_node(node: Atom) -> Self {
+        Self {
+            node_atom: node,
+            ..Self::default()
+        }
+    }
+
+    /// Replace the node atom stamped onto future timer refs.
+    ///
+    /// Already-minted refs are unaffected. Called by `ProcessTable` when the
+    /// live node identity is known after construction (e.g. the daemon seeded
+    /// the node name post-boot).
+    pub fn set_node(&mut self, node: Atom) {
+        self.node_atom = node;
+    }
+
+    /// The node atom currently used for newly-minted timer refs.
+    pub fn node_atom(&self) -> &Atom {
+        &self.node_atom
     }
 
     /// Number of live (not-yet-fired, not-cancelled) timers.
@@ -218,7 +272,7 @@ impl TimerWheel {
         msg: Term,
         kind: DeliveryKind,
     ) -> ErlRef {
-        let r = fresh_timer_ref();
+        let r = self.fresh_timer_ref();
         self.entries.insert(
             r.clone(),
             TimerEntry {
@@ -302,6 +356,34 @@ impl TimerWheel {
         }
         None
     }
+
+    /// Mint a fresh timer ref using the wheel's configured node atom.
+    ///
+    /// Draws from the single node-wide ref counter in `dreamvm-term`
+    /// ([`dreamvm_term::next_ref_counter`]) shared with `make_ref/0` and process
+    /// monitor refs. Previously this crate ran its own counter starting at 1, so
+    /// a timer ref could be byte-identical to a monitor ref minted in
+    /// `dreamvm-bif-erlang`; the unified counter (anticipated by this crate's
+    /// own "unify at v0.5" note, now pulled forward) guarantees every minted ref
+    /// is globally unique. The 64-bit counter is split into low/high id words
+    /// matching `make_ref/0`'s wire shape.
+    ///
+    /// The node atom is `self.node_atom`: `nonode@nohost` for a non-distributed VM
+    /// (the boot sentinel, identical to OTP's `erts_this_node = am_Noname /
+    /// creation 0`), or the live node atom set at wheel construction / via
+    /// [`TimerWheel::set_node`] for a distributed node.
+    ///
+    /// The encode-time rewrite in `dreamvm-distribution::local_identity::resolve`
+    /// still fires for any ref that reaches the wire: `nonode@nohost`-sentinel
+    /// refs are rewritten via `is_local_node`, and live-node refs with creation=0
+    /// are rewritten via the `creation == 0 && node == self.node` guard. Both
+    /// shapes are handled correctly on the outbound path.
+    fn fresh_timer_ref(&self) -> ErlRef {
+        let counter = dreamvm_term::next_ref_counter();
+        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        ErlRef::new(self.node_atom.clone(), 0, &[lo, hi, 0])
+            .expect("fresh_timer_ref: ErlRef::new must succeed with valid inputs")
+    }
 }
 
 /// Node-wide monotonic clock in milliseconds.
@@ -320,27 +402,6 @@ pub fn now_ms() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
     let epoch = EPOCH.get_or_init(std::time::Instant::now);
     epoch.elapsed().as_millis() as u64
-}
-
-/// Mint a fresh timer ref (`nonode@nohost`, creation 0, `[lo, hi, 0]`).
-///
-/// Draws from the single node-wide ref counter in `dreamvm-term`
-/// ([`dreamvm_term::next_ref_counter`]) shared with `make_ref/0` and process
-/// monitor refs. Previously this crate ran its own counter starting at 1, so
-/// a timer ref could be byte-identical to a monitor ref minted in
-/// `dreamvm-bif-erlang`; the unified counter (anticipated by this crate's
-/// own "unify at v0.5" note, now pulled forward) guarantees every minted ref
-/// is globally unique. The 64-bit counter is split into low/high id words
-/// matching `make_ref/0`'s wire shape.
-///
-/// The returned ref carries `nonode@nohost` as the node atom -- the boot
-/// sentinel resolved to the live node name at wire-encode time by
-/// `dreamvm-distribution::local_identity`. See [`nonode_atom`].
-fn fresh_timer_ref() -> ErlRef {
-    let counter = dreamvm_term::next_ref_counter();
-    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-    ErlRef::new(nonode_atom().clone(), 0, &[lo, hi, 0])
-        .expect("fresh_timer_ref: ErlRef::new must succeed with valid inputs")
 }
 
 #[cfg(test)]
@@ -454,7 +515,10 @@ mod tests {
     #[test]
     fn read_or_cancel_unknown_ref_returns_none() {
         let mut w = TimerWheel::new();
-        let r = fresh_timer_ref();
+        // Mint a ref that was never registered with this wheel, simulating an
+        // unknown ref. Use a separate wheel to get a ref without registering.
+        let mut other = TimerWheel::new();
+        let r = other.start(0, 0, pid(99), int_msg(0), DeliveryKind::Bare);
         assert_eq!(w.read(&r, 0), None);
         assert_eq!(w.cancel(&r, 0), None);
     }

@@ -1062,8 +1062,9 @@ pub fn bif_yield_0() -> Result<Term, Exception> {
 
 /// `erlang:make_ref/0` -- create a globally unique reference.
 ///
-/// Returns a `Ref` with node=`nonode@nohost`, creation=0, and a monotonically
-/// increasing 64-bit counter split across two 32-bit ID words.
+/// Returns a `Ref` with the node atom (live name or `nonode@nohost`),
+/// creation=0, and a monotonically increasing 64-bit counter split across
+/// two 32-bit ID words.
 ///
 /// The counter is the single node-wide ref source in `dreamvm-term`
 /// ([`dreamvm_term::next_ref_counter`]) shared with process monitor refs and
@@ -1072,9 +1073,12 @@ pub fn bif_yield_0() -> Result<Term, Exception> {
 /// is required by OTP's `NEWER_REFERENCE_EXT` wire format (REF_MAX_IDS = 5
 /// since OTP 24; we use 3 words and zero-pad).
 ///
-/// The `nonode@nohost` node atom is the boot sentinel. On a distributed node,
-/// `dreamvm-distribution::local_identity::resolve` rewrites it to the live
-/// EPMD-registered node name + creation at wire-encode time, mirroring OTP's
+/// The node atom is `LIVE_NODE_ATOM` when distribution is up (seeded by
+/// `dreamvm-cli::daemon_cmd` via `seed_live_node`), otherwise the
+/// `nonode@nohost` boot sentinel. On a distributed node,
+/// `dreamvm-distribution::local_identity::resolve` also rewrites the node +
+/// creation at wire-encode time (the `nonode@nohost` sentinel path and the
+/// `creation == 0 && node == live` path both handled), mirroring OTP's
 /// `erts_this_node` substitution in `enc_term` (`external.c` `REF_DEF` arm).
 /// On a non-distributed node the sentinel is preserved -- matching OTP
 /// (`erts_this_node` = `am_Noname` / creation 0 before `setnode`).
@@ -1088,12 +1092,19 @@ pub fn bif_make_ref_0() -> Result<Term, Exception> {
     let counter = dreamvm_term::next_ref_counter();
     let (lo, hi) = dreamvm_term::ref_counter_words(counter);
 
-    static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let node = NONODE
-        .get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is valid atom")
-        })
-        .clone();
+    // Use the live node atom when distribution is up; fall back to the
+    // nonode@nohost boot sentinel for a non-distributed node.
+    let node = crate::lifecycle::live_node_atom()
+        .cloned()
+        .unwrap_or_else(|| {
+            static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+            NONODE
+                .get_or_init(|| {
+                    erly_symbols::Atom::from_utf8(b"nonode@nohost")
+                        .expect("nonode@nohost is valid atom")
+                })
+                .clone()
+        });
 
     // 3-word ref: [lo, hi, 0]. OTP's `NEWER_REFERENCE_EXT` uses 3 words
     // for regular refs since OTP 24 (5 words are for alias-pid-refs only).

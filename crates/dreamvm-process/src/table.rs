@@ -547,7 +547,14 @@ impl ProcessTable {
     }
 
     /// Create a table with a custom `PidGenerator` (e.g., for a named node).
+    ///
+    /// The timer wheel is initialised with the same node atom as the pid
+    /// generator, so timer refs carry the live node name from mint time --
+    /// matching the node atom that `erlang:node/0` and `ref_to_list/1`
+    /// consult. This closes the gap where refs always carried `nonode@nohost`
+    /// even after `Scheduler::with_node` was used to stamp live-identity pids.
     pub fn with_pid_gen(pid_gen: PidGenerator, atom_table: Arc<AtomTable>) -> Self {
+        let timers = TimerWheel::with_node(pid_gen.node().clone());
         Self {
             processes: HashMap::new(),
             pid_gen,
@@ -559,7 +566,7 @@ impl ProcessTable {
             alias_table: HashMap::new(),
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
-            timers: TimerWheel::new(),
+            timers,
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             max_processes: Self::DEFAULT_MAX_PROCESSES,
         }

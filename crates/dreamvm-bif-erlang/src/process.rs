@@ -184,15 +184,27 @@ fn nonode_atom() -> &'static Atom {
 ///
 /// OTP uses a per-scheduler counter (`erl_process.h` `make_ref_` macro);
 /// DREAM uses one global atomic since the node-drive loop is single-threaded.
-/// creation=0 matches the `nonode@nohost` convention.
+/// creation=0 matches the `nonode@nohost` / live-node convention.
 ///
-/// The returned ref always carries `nonode@nohost` as the node atom. This is
-/// intentional -- see [`nonode_atom`] and the "Node-atom substitution
-/// contract" block comment above.
+/// The node atom is `LIVE_NODE_ATOM` when distribution is up (seeded by
+/// `dreamvm-cli::daemon_cmd` via `seed_live_node`), otherwise the
+/// `nonode@nohost` boot sentinel. This mirrors how PIDs are stamped:
+/// `Scheduler::with_node` bakes the live name into `PidGenerator`; refs follow
+/// the same convention so that `ref_to_list/1` renders `0` for the node slot
+/// (local) rather than the node-name string.
+///
+/// The encode-time rewrite in `dreamvm-distribution::local_identity::resolve`
+/// still fires: `nonode@nohost` refs are rewritten via `is_local_node`, and
+/// live-node refs with creation=0 are rewritten via the
+/// `creation == 0 && node == self.node` guard. Both shapes round-trip
+/// correctly on the wire.
 fn fresh_ref() -> ErlRef {
     let counter = dreamvm_term::next_ref_counter();
     let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-    ErlRef::new(nonode_atom().clone(), 0, &[lo, hi, 0])
+    let node = crate::lifecycle::live_node_atom()
+        .cloned()
+        .unwrap_or_else(|| nonode_atom().clone());
+    ErlRef::new(node, 0, &[lo, hi, 0])
         .expect("fresh_ref: ErlRef::new must succeed with valid inputs")
 }
 
