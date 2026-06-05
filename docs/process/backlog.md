@@ -680,18 +680,27 @@ Closed in v0.6 Chain D batch:
 
 ## Port
 
-- **Port stdin `block_on` removal** -- scheduler-freezing decline
-  rule violation; currently blocks entire scheduler thread.
-- Port owner-exit auto-close.
-- `{Port, eof}` exit-signal delivery.
-- `port_info/1` `connected` key.
-- `{packet, N}` framing.
-- `{connect, Pid}` ownership transfer.
-- `{fd, In, Out}` open_port mode.
-- `open_port({spawn, Cmd})` shell-splitting.
-- `open_port({spawn_executable, Path}, [{args, [Arg]}])` --
-  required by `peer:start/1` and any code spawning a child
-  Erlang node.
+- **CLOSED: Port stdin `block_on` removal** -- trap_io / BifReturn::Trap
+  already in place; no block_on in hot path.
+- **CLOSED: Port owner-exit auto-close** -- close_owned_ports wired in
+  scheduler since v0.4.
+- **CLOSED: `port_info/1` `connected` key** -- owner stored as ErlPid;
+  {connected, Pid} now in port_info/1 and port_info/2.
+- **CLOSED: `{packet, N}` framing** -- PacketMode (Raw/N1/N2/N4/Line)
+  in PortConfig; applied by stdout reader task.
+- **CLOSED: `{connect, Pid}` ownership transfer** -- port_connect/2
+  implemented; BIF registry updated.
+- **CLOSED: `open_port({spawn, Cmd})` shell-splitting** -- {spawn, Cmd}
+  uses /bin/sh -c; {args, [...]} with spawn raises badarg.
+- **CLOSED: `open_port({spawn_executable, Path}, [{args, [Arg]}])`** --
+  already worked since v0.3; confirmed in test coverage.
+- **OPEN: `{Port, eof}` exit-signal delivery** -- without the eof option,
+  EOF should send a port-exit signal to the owner. Requires
+  Signal::PortExit in the process signal infrastructure. Substrate gap;
+  deferred until signal model lands.
+- **DEFERRED: `{fd, In, Out}` open_port mode** -- OTP-internal; no v0.6
+  consumer. Engineering reason: would require the host process to pass raw
+  FDs across the Rust/OS boundary; no forcing function yet.
 
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 
