@@ -61,6 +61,7 @@ use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::DreamNode;
 use dreamvm_sched::Scheduler;
 
+use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
 use crate::{EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 
 /// Arguments for `dreamvm-cli daemon`.
@@ -682,6 +683,31 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
         );
     }
 
+    // Health probe (#77): spawn the probe listener task before the boot script
+    // so /healthz returns 200 as soon as the listener is bound (independent of
+    // application startup). /readyz stays 503 until `ready.set_ready()` is
+    // called below, after all start_apps have been started.
+    //
+    // The task is fire-and-forget on the tokio runtime; it runs until the
+    // runtime shuts down. A bind failure is logged and tolerated (the probe is
+    // a management aid, not a correctness constraint).
+    let health_ready = ReadyFlag::new();
+    if config.health.enabled
+        && let Some(bind_addr) = config.health.bind
+    {
+        let ready_clone = health_ready.clone();
+        tokio::spawn(async move {
+            if let Err(e) = serve_health_probe(bind_addr, ready_clone).await {
+                tracing::warn!(
+                    bind = %bind_addr,
+                    err = %e,
+                    "health probe failed to bind; continuing without health endpoints"
+                );
+            }
+        });
+        println!("dreamvm daemon: health probe binding on {bind_addr}");
+    }
+
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
     let boot_script_ran = args.boot.is_some();
@@ -700,6 +726,11 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // logger before `ensure_all_started(kernel)` can succeed -- the same preamble
     // that `crates/dreamvm/tests/phase5_phoenix_boot.rs` uses.
     run_start_apps(&mut scheduler, &args, &config, boot_script_ran)?;
+
+    // Mark the VM ready for traffic: /readyz now returns 200. Called after
+    // all start_apps have been started (or immediately if there are none).
+    // This mirrors sd_notify_ready's semantics: "all apps running".
+    health_ready.set_ready();
 
     // OTP erl-shim flags: `-s M F [Args...]`, `-run M F [Args...]`, `-eval Expr`.
     // These are executed in source order after boot, before the node enters its

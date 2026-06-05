@@ -96,8 +96,8 @@ pub use vm_args::{parse_vm_flags, vm_arg_value};
 pub use vm_config::{
     BootConfig, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CrashdumpConfig,
     CrashdumpTable, DistConfig, DistTable, DistTlsParams, DistTlsVerify, DreamToml, DriverWarning,
-    EnvOverrides, LoggingConfig, LoggingTable, SchedulerConfig, SchedulerTable, SyncNodesConfig,
-    VmConfig, VmFlags, resolve, substitute_env_vars,
+    EnvOverrides, HealthConfig, HealthTable, LoggingConfig, LoggingTable, SchedulerConfig,
+    SchedulerTable, SyncNodesConfig, VmConfig, VmFlags, resolve, substitute_env_vars,
 };
 
 #[cfg(test)]

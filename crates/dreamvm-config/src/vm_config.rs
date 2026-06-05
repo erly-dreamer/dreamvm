@@ -149,6 +149,20 @@ pub struct VmConfig {
     /// can dial the listed nodes with the appropriate wait semantics, without
     /// duplicating the OTP `sync_nodes_wait` logic in Erlang.
     pub sync_nodes: SyncNodesConfig,
+
+    /// HTTP health probe configuration (`[health]` table + `DREAM_HEALTH_BIND`
+    /// env var). When `enabled = true`, the daemon binds a minimal HTTP listener
+    /// that serves:
+    ///
+    /// - `GET /healthz` -> 200 OK (liveness: the listener is bound, the daemon
+    ///   is up). Sufficient for a k8s liveness probe.
+    /// - `GET /readyz`  -> 200 OK when all OTP applications in `start_apps`
+    ///   have reached the `running` state; 503 Service Unavailable otherwise.
+    ///   Sufficient for a k8s readiness probe.
+    ///
+    /// Disabled by default (`enabled = false`) to avoid binding an unexpected
+    /// port in non-k8s deployments.
+    pub health: HealthConfig,
 }
 
 /// Logging knobs. Seeds `dreamvm-logging::configure(capacity, level)` at boot.
@@ -310,6 +324,27 @@ pub struct SyncNodesConfig {
     ///
     /// Corresponds to `{kernel, [{sync_nodes_timeout, Ms}]}` in `sys.config`.
     pub timeout_ms: Option<u64>,
+}
+
+/// HTTP health probe configuration.
+///
+/// The daemon binds a minimal HTTP listener when `enabled = true`. The
+/// listener serves `/healthz` (liveness) and `/readyz` (readiness) for k8s
+/// probes. Disabled by default to avoid surprising users who are not running
+/// under k8s.
+///
+/// Configured via `dream.toml [health]` or the `DREAM_HEALTH_BIND`
+/// environment variable. `DREAM_HEALTH_BIND` implies `enabled = true`; it
+/// is the preferred k8s deployment knob (set via a pod `env:` field).
+///
+/// Default bind address when enabled: `127.0.0.1:9090`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HealthConfig {
+    /// Whether to start the health probe listener. Default `false`.
+    pub enabled: bool,
+    /// The address to bind the health probe listener on. Default
+    /// `127.0.0.1:9090` when enabled.
+    pub bind: Option<SocketAddr>,
 }
 
 // ---------------------------------------------------------------------------
@@ -502,6 +537,28 @@ pub struct DreamToml {
     pub cluster: ClusterTable,
     /// `[boot]` table.
     pub boot: BootTable,
+    /// `[health]` table.
+    pub health: HealthTable,
+}
+
+/// `[health]` table: HTTP health probe for k8s deployments.
+///
+/// ```toml
+/// [health]
+/// enabled = true
+/// bind = "127.0.0.1:9090"
+/// ```
+///
+/// Alternatively set `DREAM_HEALTH_BIND=127.0.0.1:9090` at the env rung (no
+/// file entry required; the env var implies enabled).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HealthTable {
+    /// `enabled = true` -- start the health probe listener. Default `false`.
+    pub enabled: Option<bool>,
+    /// `bind = "127.0.0.1:9090"` -- address to bind the listener.
+    /// Default `127.0.0.1:9090` when the probe is enabled.
+    pub bind: Option<String>,
 }
 
 /// `[boot]` table: `start_apps = ["app"]`.
@@ -760,6 +817,20 @@ pub struct EnvOverrides {
     ///
     /// Reference: `erts/etc/common/heart.c::HEART_COMMAND_ENV`.
     pub heart_command: Option<String>,
+
+    /// `DREAM_HEALTH_BIND` -> health probe bind address.
+    ///
+    /// A `host:port` string. When set, the health probe listener is enabled
+    /// on the specified address (implies `enabled = true`). Takes precedence
+    /// over `dream.toml [health] bind` at the environment rung.
+    ///
+    /// Kubernetes pattern: set via pod `env:` field so each pod binds the
+    /// probe on a known address without needing a per-pod `dream.toml`.
+    ///
+    /// ```sh
+    /// DREAM_HEALTH_BIND=0.0.0.0:9090
+    /// ```
+    pub health_bind: Option<String>,
 }
 
 impl EnvOverrides {
@@ -840,6 +911,9 @@ impl EnvOverrides {
             release_distribution,
             log_format,
             heart_command,
+            health_bind: std::env::var("DREAM_HEALTH_BIND")
+                .ok()
+                .filter(|s| !s.is_empty()),
         }
     }
 }
@@ -1027,6 +1101,32 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         start_apps: file.boot.start_apps.clone(),
     };
 
+    // Health probe: env rung (`DREAM_HEALTH_BIND`) > file rung
+    // (`[health] enabled` + `[health] bind`). The env var implies enabled.
+    //
+    // Bind-address precedence (highest first):
+    //   env (DREAM_HEALTH_BIND) > file ([health] bind) > default (127.0.0.1:9090)
+    //
+    // A malformed bind address in the env var is silently dropped (matching
+    // the EPMD env-rung posture: a typo must not crash the daemon). The file
+    // rung is already validated by `DreamToml::parse`. The probe is still
+    // enabled if the env value was malformed but `[health] enabled = true` is
+    // set in the file; the file bind (or the default) is used in that case.
+    let health = {
+        let default_bind: SocketAddr = "127.0.0.1:9090".parse().expect("static default");
+        let env_bind: Option<SocketAddr> = env.health_bind.as_deref().and_then(|s| s.parse().ok());
+        let file_bind: Option<SocketAddr> =
+            file.health.bind.as_deref().and_then(|s| s.parse().ok());
+        // Enabled when any of: DREAM_HEALTH_BIND set, [health] enabled = true.
+        let enabled = env.health_bind.is_some() || file.health.enabled.unwrap_or(false);
+        let bind = if enabled {
+            Some(env_bind.or(file_bind).unwrap_or(default_bind))
+        } else {
+            None
+        };
+        HealthConfig { enabled, bind }
+    };
+
     // ~/.hosts.erlang is cached at boot from the OTP search path so Rust-level
     // tooling has the host list without needing a running interpreter (#co-2).
     // Errors are silently dropped (a missing or unreadable file is not fatal;
@@ -1050,6 +1150,7 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         heart_command: env.heart_command.clone(),
         erlang_hosts,
         sync_nodes: SyncNodesConfig::default(), // populated from kernel app env by seed_sys_config
+        health,
     }
 }
 
@@ -1169,6 +1270,9 @@ mod tests {
         assert!(cfg.sync_nodes.optional.is_empty());
         assert!(cfg.sync_nodes.mandatory.is_empty());
         assert_eq!(cfg.sync_nodes.timeout_ms, None);
+        // Health probe is disabled by default.
+        assert!(!cfg.health.enabled);
+        assert_eq!(cfg.health.bind, None);
     }
 
     // -- HEART_COMMAND env var (#h-2) ----------------------------------------
@@ -1592,5 +1696,91 @@ mod tests {
         };
         let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
         assert_eq!(cfg.node.as_deref(), Some("mynode@host"));
+    }
+
+    // -- health probe config (#h-77) ------------------------------------------
+
+    #[test]
+    fn health_disabled_by_default() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+        );
+        assert!(!cfg.health.enabled, "health probe must be off by default");
+        assert_eq!(cfg.health.bind, None);
+    }
+
+    #[test]
+    fn health_enabled_from_file() {
+        let file = DreamToml::parse("[health]\nenabled = true\n").expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        assert!(cfg.health.enabled);
+        // Default bind address when enabled and no explicit bind.
+        assert_eq!(
+            cfg.health.bind,
+            Some("127.0.0.1:9090".parse::<SocketAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn health_bind_from_file_overrides_default() {
+        let file = DreamToml::parse("[health]\nenabled = true\nbind = \"0.0.0.0:8080\"\n")
+            .expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        assert!(cfg.health.enabled);
+        assert_eq!(
+            cfg.health.bind,
+            Some("0.0.0.0:8080".parse::<SocketAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn health_bind_env_implies_enabled() {
+        let env = EnvOverrides {
+            health_bind: Some("127.0.0.1:9091".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        assert!(cfg.health.enabled, "DREAM_HEALTH_BIND implies enabled");
+        assert_eq!(
+            cfg.health.bind,
+            Some("127.0.0.1:9091".parse::<SocketAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn health_bind_env_beats_file_bind() {
+        let file = DreamToml::parse("[health]\nenabled = true\nbind = \"127.0.0.1:9090\"\n")
+            .expect("parses");
+        let env = EnvOverrides {
+            health_bind: Some("0.0.0.0:9091".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&CliOverrides::default(), &env, &file);
+        assert_eq!(
+            cfg.health.bind,
+            Some("0.0.0.0:9091".parse::<SocketAddr>().unwrap()),
+            "env DREAM_HEALTH_BIND must beat the file bind"
+        );
+    }
+
+    #[test]
+    fn health_malformed_env_bind_falls_back_to_file_bind() {
+        // A malformed DREAM_HEALTH_BIND must not crash the daemon; it is
+        // silently dropped and the file bind (or default) is used instead.
+        let file = DreamToml::parse("[health]\nenabled = true\nbind = \"127.0.0.1:9090\"\n")
+            .expect("parses");
+        let env = EnvOverrides {
+            health_bind: Some("not-an-address".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&CliOverrides::default(), &env, &file);
+        // Still enabled (file says so), and the file bind is used.
+        assert!(cfg.health.enabled);
+        assert_eq!(
+            cfg.health.bind,
+            Some("127.0.0.1:9090".parse::<SocketAddr>().unwrap())
+        );
     }
 }

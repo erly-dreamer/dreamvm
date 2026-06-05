@@ -59,6 +59,9 @@ mod cluster_cmd;
 mod daemon_cmd;
 // The `doctor` health-check subcommand (v0.6).
 mod doctor_cmd;
+// HTTP health probe server for k8s deployments (#77).
+// Shared with `daemon_cmd` via the module path `crate::health_probe`.
+pub(crate) mod health_probe;
 
 // ---------------------------------------------------------------------------
 // Exit codes
