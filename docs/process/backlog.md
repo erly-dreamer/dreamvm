@@ -638,6 +638,94 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
 
 ---
 
+# Concrete v0.6-IN items with known fix locations
+
+Surfaced by the Phase 8 audits + reframe session; small enough that
+the diff location is named.
+
+- **`~/.erlang.cookie` auto-read.** `crates/dreamvm-cli/src/
+  daemon_cmd.rs:448` reads
+  `config.cookie.clone().unwrap_or_default()`, falling back to
+  `""` when no cookie is configured. This silently breaks dist
+  with any node that auto-generated its cookie. Fix: when the
+  config cookie is `None`, call `erly_cookie::ensure_default()`
+  (which OTP's `erl` does) or `erly_cookie::read_default()` (read-
+  only). Adds `erly-cookie` dep to `dreamvm-cli` Cargo.toml. Real
+  design call: do we auto-create like OTP does, or read-only?
+  Recommend `ensure_default` to match BEAM muscle memory.
+- **Stale `counters` entry in compat-matrix.** `docs/beam-compat-
+  matrix.md` lists `counters` as unimplemented; B4 implemented
+  the full native surface (`counters:new`, `get`, `add`, `sub`,
+  `put`, `info`). Sweep the matrix on each chunk so it stays
+  current. Add a `cargo xtask check-compat-matrix` lint that
+  cross-checks the matrix against the BIF table.
+- **Commit SHA references in durable scope docs.** Per CLAUDE.md
+  policy, SHAs in scope docs / ADRs / plan.md / stewardship docs
+  rot on rebase. Sweep: `dreamvm-bif-erlang.md` (iter 47-52
+  headers reference SHAs), `dreamvm-interp.md` (A1a/A1b/A1c
+  chunk references). Replace with semantic references (chunk
+  name + behaviour, not SHA).
+- **`dreamvm-bif-pg` `block_on` (false positive).** The Phase 8
+  audit flagged this as a substrate smell; on re-verification it
+  is the K1-correct off-slot fallback (in-slot returns
+  `BifReturn::Trap`; off-slot block_on for tests / HO-BIF re-
+  entry). NO action needed; documented here so future audits do
+  not re-raise.
+
+# Cross-cutting design observations
+
+Surfaced during the v0.6 reframe; not work items per se but bias
+future chunk selection.
+
+- **The "stub returns wrong value silently" class of bug** is the
+  recurring trap. Across the audits, ~12 instances surfaced:
+  `~/.erlang.cookie` empty-string default, `-mode` hardcoded
+  `embedded`, `prim_tty:isatty/1` hardcoded `true`, `ssl:setopts`
+  silent-ignore, `inet:setopts` silent-ignore, `process_info(P,
+  status)` always `running`, `process_info(P, dictionary)` always
+  `[]`, `process_info(P, reductions)` always `0`,
+  `process_info(P, heap_size)` always `0`, `process_flag(monitor_
+  nodes)` returns `0` (not real count), `ssl:getstat` returns all
+  zeros, `crypto:supports` advertises unbacked algorithms. Each
+  is "accept and return plausible value" rather than "fail
+  honestly." The pattern is invisible without testing because no
+  exception fires. **Discipline:** when adding or auditing a BIF,
+  the decision tree is (a) implement real semantics, (b) return
+  honest error (`badarg`, `not_implemented`), or (c) document the
+  stub and add a sweep entry -- never silently lie. Add a v0.6
+  audit pass: grep every BIF body for hardcoded literal returns +
+  silent-accept patterns; classify each as real / honest-error /
+  documented-stub.
+- **v0.6 backlog clusters are not dependency-sequenced.** Many
+  v0.6-IN items are gated on other v0.6-IN items: multi-scheduler
+  substrate is a prerequisite for K3 reduction model, GC root-set
+  narrowing, signal queue MPSC, per-VM isolation; term repr
+  (bit-level binaries) blocks several `bs_*` opcodes; `apply_fun`
+  external-fun trap path unblocks telemetry intercept removal;
+  trace BIF substrate unblocks `:dbg` / `:fprof` / `:eprof` /
+  `:cprof` / `recon` / `redbug`. The flat-cluster shape of the
+  backlog does not make these chains explicit. **Recommendation:**
+  before the first serious v0.6 chunk, build a dependency DAG
+  (could be a separate doc, `docs/process/v0.6-sequencing.md`,
+  or annotations within `backlog.md`). The right first chunk is
+  the one with the most downstream blocked items, not the one
+  closest to ready.
+- **Pre-1.0 worktree dirs accumulate.** From the prior session-
+  context summary: 24+ locked worktrees at `.claude/worktrees/
+  agent-*`. Housekeeping; should be cleaned periodically. Add a
+  `cargo xtask clean-worktrees` recipe (or a `just` target) that
+  prunes worktree directories whose underlying branches have
+  merged.
+- **Memory entries for v0.5 / closed phases accumulate.** Memory
+  at `~/.claude/projects/-home-devuser-projects-dreamvm/memory/`
+  has substantial v0.5-era project entries (`v0_5_phase6_3_*`,
+  `v0_5_replan`, etc.) that are now archaeology under v0.6 framing.
+  They are not actively wrong but they are noise. Consider a memory
+  groomng pass: archive (or delete) v0.5 phase-3 / phase-4 / phase-
+  6.3 entries; keep `v0_4_phase2_audit_triage` (durable methodology),
+  `v0_4_post_ship_cleanup` (durable methodology), and `v0_6_reframe`
+  (current state).
+
 # Migration documentation (v0.6 pre-ship)
 
 User-facing documentation gaps surfaced by the Phase 8 brainstorm.
