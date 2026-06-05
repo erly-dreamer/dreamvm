@@ -611,22 +611,12 @@ fn json_smoke() {
 
 /// `json` smoke -- map encode + decode round-trip (exercising the map path).
 ///
-/// `json:do_encode_map/2` uses a map comprehension:
-/// `[...|Key := Value <- Map]` which emits a `{bc_start_m, 2}` generator
-/// instruction. DREAM's interpreter does not yet support map comprehension
-/// generators (the `{bad_generator, false}` error fires in the list-
-/// comprehension machinery when it encounters a non-list generator).
-///
-/// Root cause: map comprehension generators (`Key := Value <- Map` syntax)
-/// compile to a new opcode family not yet handled in DREAM's interpreter.
-/// Backlog: map comprehension generator support.
-///
-/// The basic scalar `json:encode(42)` and `json:decode/1` paths (tested by
-/// `json_smoke`) work correctly; only the map encode path is gated.
-///
-/// Unignore when map comprehension generators are implemented.
+/// `json:do_encode_map/2` uses a map comprehension (`Key := Value <- Map`),
+/// which the OTP 26+ compiler lowers to `erts_internal:mc_iterator/1` +
+/// `mc_refill/1`. The real BIFs landed in `dreamvm-bif-maps`
+/// (commit `67afba9`); this test pins map encode + decode round-trip
+/// behaviour against that path.
 #[test]
-#[ignore = "json:do_encode_map uses map comprehension generator (bc_start_m) not yet supported"]
 fn json_map_roundtrip() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
