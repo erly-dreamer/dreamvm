@@ -865,3 +865,82 @@ Inline `#[cfg(test)]` module in `time_calendar.rs` with 22 unit tests:
 - `civil_to_days` round-trip: epoch, 4 spot-check dates.
 - `is_builtin/3`: true for `erlang:+/2`, true for `erlang:self/0`
   (PROCESS_BIF_REGISTRY), false for unknown module, badarg on non-atom.
+## v0.6 lifecycle + cookie BIFs (src/lifecycle.rs)
+
+Added as part of the v0.6 BIF surface gap-fill pass.
+
+### Implemented
+
+- `erlang:halt/0` -- terminate VM with exit code 0. Calls
+  `std::process::exit(0)` directly, bypassing all catch frames (OTP
+  contract: halt bypasses `try`/`catch`). Closes
+  `backlog.md` `erlang:halt/{0,1,2}` entry.
+- `erlang:halt/1` -- terminate VM with status, `abort` atom (core
+  dump via `std::process::abort()`), or charlist crash dump slogan
+  (logged + exit 1; DREAM has no crash dump writer). Integer range
+  0..=255; raises `badarg` outside that range or for non-integer /
+  non-atom / non-charlist input.
+- `erlang:halt/2` -- `halt/1` semantics + options list accepting
+  `[{flush, bool}, {flush_timeout, _}]`. `flush` is accepted and
+  silently treated as a no-op (DREAM has no port flush machinery).
+  Unknown keys raise `badarg`.
+- `erlang:is_alive/0` -- returns `true` when the node was started
+  with `-name` / `-sname` (i.e. the per-VM `IS_ALIVE_OVERRIDE` flag
+  was set at daemon boot via `seed_node_alive(true)`). Returns `false`
+  for non-distributed nodes.
+- `erlang:disconnect_node/1` -- returns `ignored` for any atom
+  argument (OTP's return value when distribution is not running).
+  Logs a warning. See *Deferred* below.
+- `erlang:set_cookie/1` -- set the default cookie in the per-VM
+  cookie store. Raises `badarg` for non-atoms. Logs a warning on
+  empty-string cookies.
+- `erlang:set_cookie/2` -- set a per-node cookie override. Raises
+  `badarg` for non-atom arguments or when `Node = nonode@nohost`.
+- `erlang:get_cookie/0` -- return the default cookie atom, or
+  `nocookie` when the store is empty.
+- `erlang:get_cookie/1` -- return the per-node cookie, falling back
+  to the default. Returns `nocookie` when neither is set.
+
+### Cookie store design
+
+OTP's `auth` gen_server tracks a default cookie + per-node overrides.
+DREAM replicates this with a `RwLock<CookieStore>` in a `OnceLock` at
+the BIF layer. The daemon seeds it via `seed_default_cookie(&str)` at
+boot, reading the resolved `-setcookie` value or `~/.erlang.cookie`.
+
+### Zero-length cookie warning
+
+`dreamvm-cli::daemon_cmd` now emits a loud `tracing::warn!` when no
+cookie is configured and `~/.erlang.cookie` is absent or empty. OTP
+would generate a random cookie in this case; DREAM starts with an
+empty cookie and warns. An empty cookie is a security hazard for
+any networked deployment.
+
+### Deferred (with engineering reasons)
+
+- **`disconnect_node/1` real implementation.** Full disconnect
+  requires a VM-wide connection registry accessible from the BIF
+  layer (layer 6). The connection registry lives in `dreamvm-node::
+  DreamNode` at layer 9. Engineering reason: a direct downward
+  dependency from layer 6 to layer 9 violates the layer DAG. The
+  correct fix is to expose a disconnect callback via a per-VM
+  handle (similar to `DistInboxRouter`); deferred until the multi-
+  scheduler refactor provides the right seam for per-VM state.
+  v0.6-IN backlog: add "disconnect_node real implementation" entry.
+- **`is_alive/0` process-aware upgrade.** The current implementation
+  reads a global `AtomicBool` flag. The BEAM-canonical check is
+  `node() =/= nonode@nohost`, which requires `ProcessTable::local_node()`.
+  When `erlang:node/0` is promoted to a process-aware BIF (as in the
+  v0.5 substrate), `is_alive/0` should be promoted too. Low priority;
+  the flag-based approach is correct for the non-distributed case
+  and the common distributed case.
+- **`set_cookie/1` `function_clause` on non-alive.** OTP raises
+  `function_clause` when the local node is not alive. DREAM accepts
+  the call regardless. Engineering reason: DREAM's cookie store is
+  process-independent; enforcing liveness here would require process
+  context. v0.6-IN: promote when process-aware path exists.
+- **Cookie file generation.** OTP generates `~/.erlang.cookie` when
+  it is absent. DREAM reads but does not generate it. Engineering
+  reason: generating a file from a daemon runner races with concurrent
+  starts; the loud warning path is safer. Deferred to an explicit
+  "cookie generation" request if it becomes a usability problem.

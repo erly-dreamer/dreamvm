@@ -52,6 +52,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
+use dreamvm_bif_erlang;
 use dreamvm_config::{
     CliOverrides, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, VmConfig, resolve,
     seed_app_env, seed_sys_config,
@@ -470,6 +471,12 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
             }
         },
     };
+    // Seed the per-VM cookie store so `erlang:get_cookie/0` returns the right
+    // value even from inside BEAM code.
+    dreamvm_bif_erlang::seed_default_cookie(&cookie);
+    // Signal `erlang:is_alive/0` that distribution is about to start.
+    dreamvm_bif_erlang::seed_node_alive(true);
+
     // The EPMD daemon address: the resolved `[dist] epmd` / `--epmd-address`,
     // else the standard 127.0.0.1:4369. A private EPMD on an ephemeral port lets
     // the acceptance harness + parallel dist tests stop contending for the
