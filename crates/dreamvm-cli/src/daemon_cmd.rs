@@ -2051,6 +2051,41 @@ async fn run_until_signal(
             node.disconnect(&peer_name).await;
         }
 
+        // 3c. Update the BIF-layer node pool snapshot so erlang:nodes/0,1,2
+        //     can enumerate connected peers without reaching into dreamvm-node.
+        //     This is eventually-consistent (one poll cycle ~50ms); exact
+        //     consistency requires a per-VM handle seam (multi-scheduler work).
+        dreamvm_bif_erlang::update_node_pool(node.nodes(), node.nodes_hidden());
+
+        // 3d. BIF-initiated node-flag changes (erlang:set_node_flag/2).
+        //     - Hidden(true/false): re-establish visibility on the dialer.
+        //     - Listen(false): stop accepting new inbound connections.
+        //     listen=false implies hidden=true (OTP net_kernel.erl:984);
+        //     the BIF layer already pushes both changes in that case.
+        for change in dreamvm_bif_erlang::drain_node_flag_changes() {
+            use dreamvm_bif_erlang::NodeFlagChange;
+            match change {
+                NodeFlagChange::Hidden(hidden) => {
+                    // Update the dialer's visibility flag: `published = !hidden`.
+                    // Changes take effect on the next outbound connection.
+                    node.with_visibility_mut(!hidden);
+                    tracing::debug!(hidden, "daemon: set_node_flag(hidden, {}) applied", hidden);
+                }
+                NodeFlagChange::Listen(listen) => {
+                    if !listen {
+                        node.stop_listening();
+                        tracing::debug!(
+                            "daemon: set_node_flag(listen, false) -- stopped accepting"
+                        );
+                    }
+                    // listen=true: not implemented (would require re-binding the
+                    // listener, which needs a listen address). The BIF accepts it
+                    // silently (matching OTP's best-effort pattern for runtime
+                    // flag changes); a future enhancement can re-enable listening.
+                }
+            }
+        }
+
         // 4. Periodic seed reconnect (C9): re-dial any seed not in the pool.
         //    Also re-dial any previously-connected non-seed peer that dropped
         //    (auto-reconnect after `net_tick_timeout` or clean disconnect).

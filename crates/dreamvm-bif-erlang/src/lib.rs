@@ -70,8 +70,8 @@ mod zlib_mod;
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};
 pub use export_registry::ExportRegistry;
 pub use lifecycle::{
-    drain_disconnect_requests, get_default_cookie, seed_default_cookie, seed_live_node,
-    seed_node_alive,
+    NodeFlagChange, drain_disconnect_requests, drain_node_flag_changes, get_default_cookie,
+    seed_default_cookie, seed_live_node, seed_node_alive, update_node_pool,
 };
 pub use process::{
     CANCEL_TIMER_COST,

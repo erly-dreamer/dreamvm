@@ -512,6 +512,31 @@ impl DreamNode {
         self
     }
 
+    /// Update the node's visibility flag at runtime (mutable setter).
+    ///
+    /// Same semantics as [`with_visibility`](Self::with_visibility) but mutates
+    /// in place rather than consuming the builder. Used by the daemon's event
+    /// loop when `erlang:set_node_flag(hidden, _)` queues a flag change at
+    /// runtime.
+    ///
+    /// The change affects the DIALER immediately (new outbound connections will
+    /// negotiate the new published state). The ACCEPTOR handshake uses the
+    /// `published` field from the `DistServer` that was built at [`listen`] time;
+    /// to fully re-negotiate visibility on the inbound side the listener must be
+    /// restarted (stop_listening + listen), which is outside the scope of a
+    /// runtime flag change at v0.6.
+    ///
+    /// # OTP citation
+    ///
+    /// OTP's equivalent is `net_kernel:start/2` with `hidden => true` changing
+    /// the node type before any distribution is established. Runtime visibility
+    /// changes after connections exist are not supported by OTP either; DREAM
+    /// matches that limitation.
+    pub fn with_visibility_mut(&mut self, published: bool) {
+        self.published = published;
+        self.dialer.set_visibility(published);
+    }
+
     /// Attach a supervised pg host so the coordinator drives its cross-node
     /// peer lifecycle and outbound protocol re-emission (v0.5 C7 / ERLY-4).
     ///
@@ -1341,6 +1366,32 @@ impl DreamNode {
             .iter()
             .filter(|(_, p)| {
                 p.conn
+                    .negotiated_flags
+                    .contains(erly_erldist_tokio::DFlag::Published)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Connected peer node names for hidden nodes only
+    /// (`nodes(hidden)` semantics): peers that did NOT negotiate `DFLAG_PUBLISHED`.
+    ///
+    /// A hidden peer is one that negotiated without the `Published` capability --
+    /// it will not appear in `nodes/0` (= `nodes(visible)`) on other nodes, but
+    /// is still reachable. Build tools like `rebar3 ct` and `ExUnit distributed`
+    /// attach as hidden nodes to avoid polluting `nodes/0` on the cluster.
+    ///
+    /// # OTP citation
+    ///
+    /// `dist_util.erl:915` (`publish_type/1`): a peer that did NOT negotiate
+    /// `?DFLAG_PUBLISHED` is typed `hidden`; `nodes(hidden)` enumerates them.
+    /// `lib/kernel/src/net_kernel.erl`: `nodes(hidden)` is the conn_type=hidden
+    /// filter on the `connections` ETS table.
+    pub fn nodes_hidden(&self) -> Vec<String> {
+        self.pool
+            .iter()
+            .filter(|(_, p)| {
+                !p.conn
                     .negotiated_flags
                     .contains(erly_erldist_tokio::DFlag::Published)
             })

@@ -1160,9 +1160,21 @@ Still open:
 - **`erlang:disconnect_node/1`** -- operator basics; used by
   `net_adm:disconnect_node/1` + production cluster scripts.
   Currently absent.
-- **`erlang:set_node_flag/2`** + cluster-ops node flags
-  (`{hidden, true}`, `{listen, false}`). Used by build tools that
-  attach as hidden nodes (rebar3 ct, ExUnit distributed).
+- ~~**`erlang:set_node_flag/2`** + cluster-ops node flags~~
+  ~~(`{hidden, true}`, `{listen, false}`). Used by build tools that~~
+  ~~attach as hidden nodes (rebar3 ct, ExUnit distributed).~~
+  CLOSED (#nf-1): `erlang:set_node_flag/2` + `erlang:get_node_flag/1`
+  implemented as DREAM extensions (`hidden`, `listen` flags). Flag changes
+  queue to daemon via `drain_node_flag_changes`; daemon applies
+  `DreamNode::with_visibility_mut` / `stop_listening`. Note: these BIFs
+  are NOT present in OTP 29 -- the OTP-canonical path is `net_kernel:start/2`
+  options. DREAM provides them as tooling-compat extensions with documented
+  deviation.
+  `erlang:nodes/{0,1,2}` CLOSED (#nf-2): `visible`, `hidden`, `connected`,
+  `this`, `known` all implemented via a BIF-layer node pool snapshot pushed
+  by the daemon after each `poll_all` cycle (~50ms eventual consistency).
+  `DreamNode::nodes_hidden()` added. `nodes/2` extended to enumerate peers
+  with `node_type => visible | hidden` and placeholder `connection_id => 0`.
 - **`global` module BIFs**: `global:register_name/{2,3}`,
   `unregister_name/1`, `re_register_name/{2,3}`, `whereis_name/1`,
   `send/2`, `sync/0`, `notify_all_name/3`. Verified: these are NOT
@@ -1641,10 +1653,15 @@ person reach for daily that DREAM may not yet provide?
   `file:consult`-style format (quoted/bare atoms, one per dot-terminated line)
   via `erly-erl-term`. `read_hosts_erlang` searches `[cwd, $HOME]` matching
   OTP's path. Result cached in `VmConfig::erlang_hosts` at resolve time.
-  `net_adm:host_file/0` is pure Erlang and uses `file:path_consult` -- it
-  just works once the file BIF surface is functional. Unit-tested with
-  `HostsErlangError` error type. Exported as `dreamvm_config::{parse_hosts_erlang,
-  read_hosts_erlang}`.
+  `net_adm:host_file/0` is pure Erlang using `file:path_consult/2`.
+  **Verified (#nf-3)**: `file:path_consult` calls `file:open/2` (non-raw mode)
+  which goes through `file_server_2`. This is the `file_io_server` gap in
+  plan.md (known landmine: gated on Chain A real OTP AC boot). Until Chain A
+  lands, `net_adm:host_file/0` will error at `file:open/2`. The Rust-side
+  `read_hosts_erlang` / `parse_hosts_erlang` in `dreamvm-config` are for
+  daemon-side boot caching only and do NOT fix the BEAM-level path.
+  Unit-tested with `HostsErlangError` error type. Exported as
+  `dreamvm_config::{parse_hosts_erlang, read_hosts_erlang}`.
 - **`inet:setopts` multicast options** -- **LANDED (v0.6)** alongside
   `gen_udp`. `add_membership`, `drop_membership`, `multicast_ttl`,
   `multicast_loop` apply via `setsockopt`. `multicast_if` is

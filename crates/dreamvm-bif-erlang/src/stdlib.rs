@@ -35,17 +35,6 @@ use dreamvm_term::{Repr, Term};
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn atom_nonode() -> Term {
-    static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let a = NONODE
-        .get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is valid atom")
-        })
-        .clone();
-    Term::atom(a)
-}
-
-#[inline]
 fn atom_undefined() -> Term {
     static UNDEF: OnceLock<erly_symbols::Atom> = OnceLock::new();
     let a = UNDEF
@@ -512,103 +501,59 @@ pub fn bif_node_1(term: Term) -> Result<Term, Exception> {
 
 /// `erlang:nodes/0` -- visible connected nodes.
 ///
-/// Equivalent to `nodes(visible)`. DREAM at v0.5 is a single-node VM;
+/// Equivalent to `nodes(visible)`. Returns the currently-connected peers
+/// that negotiated `DFLAG_PUBLISHED`. When no distribution is active,
 /// returns `[]`.
 ///
-/// OTP source: `bif.c` `nodes_0`.
+/// OTP source: `erts/emulator/beam/dist.c` `nodes_0` -> `nodes(am_visible)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 0, cost = 1)]
 pub fn bif_nodes_0() -> Result<Term, Exception> {
-    Ok(Term::nil())
+    collect_nodes_list(&NodeSelection {
+        visible: true,
+        hidden: false,
+        this: false,
+        known: false,
+    })
 }
 
 /// `erlang:nodes/1` -- connected nodes of the given type(s).
 ///
 /// Accepts `visible | connected | hidden | this | known` or a list of
-/// those atoms. DREAM at v0.5 is a single-node VM:
+/// those atoms.
 ///
-/// - `visible | connected | hidden` -- no connected peers; returns `[]`.
-/// - `this | known` -- includes the local node; returns `[node()]`
-///   (i.e. `[nonode@nohost]` in non-distributed mode). BEAM-compat:
-///   OTP's `bif.c::nodes_1` always includes `erts_this_node` in the
-///   `this` and `known` results; iter-46 returning `[]` for these was
-///   a real divergence (`global_group`, `net_kernel`, `auth`, and
-///   several Phoenix release-mode paths walk `nodes(this)` to discover
-///   self -- empty result misleads them).
+/// - `visible` -- non-hidden connected peers (negotiated `DFLAG_PUBLISHED`).
+/// - `hidden` -- hidden connected peers (did NOT negotiate `DFLAG_PUBLISHED`).
+/// - `connected` -- all connected peers: union of `visible` and `hidden`.
+/// - `this` -- the local node itself.
+/// - `known` -- all connected peers plus the local node (connected + this).
 ///
-/// List form: union of the per-atom results (each variant contributes
-/// its set, deduped). Raises `badarg` for any non-recognised atom in
-/// the list or for non-atom / non-list inputs.
+/// OTP semantics per `dist.c::nodes`:
+/// `nodes(connected) = nodes([visible, hidden])`,
+/// `nodes() = nodes(visible)`,
+/// `nodes(known) = nodes([visible, hidden, this]) ++ formerly-connected`.
+/// Note: DREAM does not track formerly-connected nodes (not-connected dist
+/// entries); `nodes(known)` returns `connected + this`.
 ///
-/// OTP source: `bif.c` `nodes_1`.
+/// List form: union of the per-atom results (deduplicated). Raises `badarg`
+/// for any non-recognised atom in the list or for non-atom / non-list inputs.
+///
+/// OTP source: `erts/emulator/beam/dist.c` `nodes_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 1, cost = 1)]
 pub fn bif_nodes_1(arg: Term) -> Result<Term, Exception> {
+    let sel = parse_node_type_arg(&arg)?;
+    collect_nodes_list(&sel)
+}
+
+/// Parse a `nodes/1` or `nodes/2` `Type` argument into a `NodeSelection`.
+///
+/// Accepts a single atom or a list of atoms. Raises `badarg` for any
+/// unrecognised atom or for non-atom / non-proper-list inputs.
+fn parse_node_type_arg(arg: &Term) -> Result<NodeSelection, Exception> {
+    let mut sel = NodeSelection::default();
     match &arg.0 {
-        Repr::Atom(a) => {
-            let include_self = classify_node_type(a.atom().as_str())?;
-            Ok(if include_self {
-                cons_self()
-            } else {
-                Term::nil()
-            })
-        }
-        Repr::Nil => Ok(Term::nil()),
+        Repr::Atom(a) => apply_node_type_atom(a.atom().as_str(), &mut sel)?,
+        Repr::Nil => {}
         Repr::Cons(_) => {
-            // Walk the list, classifying each atom; any non-recognised
-            // entry (or non-atom) is badarg.
-            let mut include_self = false;
-            let mut cur = &arg;
-            loop {
-                match &cur.0 {
-                    Repr::Nil => break,
-                    Repr::Cons(pair) => {
-                        let head_atom = match &pair.0.0 {
-                            Repr::Atom(a) => a.atom().as_str(),
-                            _ => return Err(Exception::badarg_no_interner()),
-                        };
-                        if classify_node_type(head_atom)? {
-                            include_self = true;
-                        }
-                        cur = &pair.1;
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-            }
-            Ok(if include_self {
-                cons_self()
-            } else {
-                Term::nil()
-            })
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
-/// Returns `true` if the node-type atom includes the local node in its
-/// result set (`this` and `known` do; `visible | connected | hidden`
-/// don't). Errors on unrecognised atoms.
-fn classify_node_type(name: &str) -> Result<bool, Exception> {
-    match name {
-        "visible" | "connected" | "hidden" => Ok(false),
-        "this" | "known" => Ok(true),
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
-/// `[node()]` -- a one-element list containing the local node atom.
-/// Used by the `this` / `known` arms of `nodes/{1,2}`.
-fn cons_self() -> Term {
-    Term(Repr::Cons(Box::new((atom_nonode(), Term::nil()))))
-}
-
-/// True iff the requested `Type` argument selects the local node (so it
-/// should appear in the nodes/2 result). Mirrors the OTP per-atom flags
-/// (`dist.c::nodes` -- `am_this | am_known` flip the `this` flag).
-fn nodes_type_includes_self(arg: &Term) -> Result<bool, Exception> {
-    match &arg.0 {
-        Repr::Atom(a) => classify_node_type(a.atom().as_str()),
-        Repr::Nil => Ok(false),
-        Repr::Cons(_) => {
-            let mut include_self = false;
             let mut cur = arg;
             loop {
                 match &cur.0 {
@@ -618,18 +563,115 @@ fn nodes_type_includes_self(arg: &Term) -> Result<bool, Exception> {
                             Repr::Atom(a) => a.atom().as_str(),
                             _ => return Err(Exception::badarg_no_interner()),
                         };
-                        if classify_node_type(head_atom)? {
-                            include_self = true;
-                        }
+                        apply_node_type_atom(head_atom, &mut sel)?;
                         cur = &pair.1;
                     }
                     _ => return Err(Exception::badarg_no_interner()),
                 }
             }
-            Ok(include_self)
         }
-        _ => Err(Exception::badarg_no_interner()),
+        _ => return Err(Exception::badarg_no_interner()),
     }
+    Ok(sel)
+}
+
+/// Which categories of nodes to include in the result.
+///
+/// OTP `dist.c::nodes` uses a set of `int` flags: `visible`, `hidden`,
+/// `this`, `not_connected` (for `known`). DREAM mirrors that with a struct.
+#[derive(Default)]
+struct NodeSelection {
+    visible: bool,
+    hidden: bool,
+    this: bool,
+    /// `known` = all categories (OTP: visible + hidden + this + not_connected).
+    /// DREAM approximates: visible + hidden + this (no not-connected tracking).
+    known: bool,
+}
+
+/// Merge a single atom into a `NodeSelection`. Raises `badarg` for unknowns.
+///
+/// OTP `dist.c::nodes` (lines 6285-6292):
+/// - `am_visible`   -> `visible = 1`
+/// - `am_hidden`    -> `hidden = 1`
+/// - `am_known`     -> `visible = hidden = not_connected = this = 1`
+/// - `am_this`      -> `this = 1`
+/// - `am_connected` -> `visible = hidden = 1`
+fn apply_node_type_atom(name: &str, sel: &mut NodeSelection) -> Result<(), Exception> {
+    match name {
+        "visible" => sel.visible = true,
+        "hidden" => sel.hidden = true,
+        "connected" => {
+            sel.visible = true;
+            sel.hidden = true;
+        }
+        "this" => sel.this = true,
+        "known" => sel.known = true,
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    Ok(())
+}
+
+/// Build the `nodes/1` result list for the given selection.
+///
+/// Uses the node pool snapshot from `dreamvm_bif_erlang::lifecycle` which the
+/// daemon pushes after each `DreamNode::poll_all`. For `this` / `known`,
+/// appends the local node atom (read from `IS_ALIVE_OVERRIDE` + the live node
+/// atom seed; falls back to `nonode@nohost`).
+///
+/// Deduplication is not performed (matching OTP, which deduplicates only within
+/// each category by the dist-entry uniqueness invariant, not across categories).
+fn collect_nodes_list(sel: &NodeSelection) -> Result<Term, Exception> {
+    use crate::lifecycle;
+
+    let mut names: Vec<String> = Vec::new();
+
+    // `known` expands to all categories: visible + hidden + this.
+    let effective_visible = sel.visible || sel.known;
+    let effective_hidden = sel.hidden || sel.known;
+    let effective_this = sel.this || sel.known;
+
+    if effective_visible {
+        names.extend(lifecycle::read_visible_peers_bif());
+    }
+    if effective_hidden {
+        names.extend(lifecycle::read_hidden_peers_bif());
+    }
+    if effective_this {
+        // Use the live node atom when one has been seeded (distributed node);
+        // fall back to `nonode@nohost` (non-distributed).
+        // OTP `dist.c::nodes` always adds `erts_this_dist_entry->sysname` for
+        // `this`/`known`.
+        let local_atom = lifecycle::local_node_term();
+        // Avoid adding a duplicate if `local_atom` somehow already appears in
+        // the peer list (should never happen -- a node is not its own peer, but
+        // `known` in OTP can surface `nonode@nohost` from the not-connected
+        // dist-entry table on a non-distributed node). OTP returns it; we do
+        // too.
+        let local_name = match &local_atom.0 {
+            Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
+            _ => None,
+        };
+        if let Some(n) = local_name {
+            names.push(n);
+        }
+    }
+
+    // Build a proper Erlang list from the collected names (in the order OTP
+    // would enumerate: visible first, then hidden, then this -- matching
+    // dist.c's loop order: `this`, `visible`, `hidden`, `not_connected`).
+    // We prepend in reverse to produce the right order with a single pass.
+    let result = names.iter().rev().fold(Term::nil(), |acc, name| {
+        let atom_term = match erly_symbols::Atom::from_utf8(name.as_bytes()) {
+            Ok(a) => Term::atom(a),
+            // Node names are always valid atom bytes (they came from DREAM's
+            // own atom table); any failure would be a bug. Substitute a
+            // placeholder rather than panic.
+            Err(_) => return acc,
+        };
+        Term(Repr::Cons(Box::new((atom_term, acc))))
+    });
+    Ok(result)
 }
 
 /// `erlang:nodes/2` -- connected nodes with per-node info.
@@ -637,16 +679,19 @@ fn nodes_type_includes_self(arg: &Term) -> Result<bool, Exception> {
 /// `nodes(Type, InfoOpts)` returns `[{Node, InfoMap}]` where `InfoOpts` is a
 /// map with optional boolean keys `connection_id` and `node_type`. Each
 /// requested key contributes one entry to the per-node info map (omitted
-/// keys are not present). DREAM at v0.5 has no connected peers, so the
-/// only node that can appear is the local node, included when `Type`
-/// selects `this | known`.
+/// keys are not present).
 ///
-/// For the local node:
-/// - `connection_id => undefined` -- the self-entry has no connection
-///   (OTP encodes this as `~((Uint32) 0)` and translates to `undefined`
-///   in the BIF output; `dist.c::nodes_2` lines 6357-6361, 6434-6435).
-/// - `node_type => this` -- per OTP, the self-entry's type is always
-///   `this`, even when reached via `known`.
+/// For peer nodes:
+/// - `connection_id => 0` -- DREAM does not yet track per-connection IDs;
+///   OTP returns a `Uint32` counter from the dist entry. Returns `0` as a
+///   placeholder (not `undefined`, which is reserved for the self-entry).
+/// - `node_type => visible | hidden` -- per OTP, the type matches how the
+///   peer is enumerated.
+///
+/// For the local node (when `this` or `known` selects it):
+/// - `connection_id => undefined` -- OTP encodes self's cid as `~((Uint32) 0)`
+///   and translates to `undefined` (`dist.c::nodes_2` lines 6357-6361).
+/// - `node_type => this` -- OTP always assigns `this` to the self-entry.
 ///
 /// `InfoOpts` validity is enforced per OTP: must be a map; keys must be
 /// `connection_id` / `node_type` (any other key is badarg); values must
@@ -710,29 +755,77 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
         return Err(Exception::badarg_no_interner());
     }
 
-    // Validate `Type` and decide whether to include self. DREAM has no
-    // connected peers, so the only contributor is the local node when
-    // `this` or `known` is requested.
-    let include_self = nodes_type_includes_self(&arg)?;
-    if !include_self {
-        return Ok(Term::nil());
+    // Parse type argument.
+    let sel = parse_node_type_arg(&arg)?;
+
+    // Build the result list. OTP iterates: this first, then visible, then
+    // hidden, then not-connected (for known). Each entry is `{Node, InfoMap}`.
+    use crate::lifecycle;
+    let mut entries: Vec<Term> = Vec::new();
+
+    let effective_visible = sel.visible || sel.known;
+    let effective_hidden = sel.hidden || sel.known;
+    let effective_this = sel.this || sel.known;
+
+    // `this` entry first (matches OTP dist.c loop order).
+    if effective_this {
+        let local_term = lifecycle::local_node_term();
+        let mut info_pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
+        if want_connection_id {
+            // OTP: self entry's cid is ~((Uint32) 0) -> `undefined`.
+            info_pairs.push((atom_named("connection_id"), atom_undefined()));
+        }
+        if want_node_type {
+            info_pairs.push((atom_named("node_type"), atom_named("this")));
+        }
+        let info_map = Term::map_from_sorted(info_pairs);
+        entries.push(Term(Repr::Tuple(vec![local_term, info_map])));
     }
 
-    // Build the info map for the self-entry. OTP encodes self's
-    // connection_id as `undefined` and node_type as `this`.
-    let mut info_pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
-    if want_connection_id {
-        info_pairs.push((atom_named("connection_id"), atom_undefined()));
+    // Visible peers.
+    if effective_visible {
+        for name in lifecycle::read_visible_peers_bif() {
+            let node_term = match erly_symbols::Atom::from_utf8(name.as_bytes()) {
+                Ok(a) => Term::atom(a),
+                Err(_) => continue,
+            };
+            let mut info_pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
+            if want_connection_id {
+                // DREAM does not track per-connection IDs; return 0 as placeholder.
+                info_pairs.push((atom_named("connection_id"), Term(Repr::Int(0))));
+            }
+            if want_node_type {
+                info_pairs.push((atom_named("node_type"), atom_named("visible")));
+            }
+            let info_map = Term::map_from_sorted(info_pairs);
+            entries.push(Term(Repr::Tuple(vec![node_term, info_map])));
+        }
     }
-    if want_node_type {
-        info_pairs.push((atom_named("node_type"), atom_named("this")));
+
+    // Hidden peers.
+    if effective_hidden {
+        for name in lifecycle::read_hidden_peers_bif() {
+            let node_term = match erly_symbols::Atom::from_utf8(name.as_bytes()) {
+                Ok(a) => Term::atom(a),
+                Err(_) => continue,
+            };
+            let mut info_pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
+            if want_connection_id {
+                info_pairs.push((atom_named("connection_id"), Term(Repr::Int(0))));
+            }
+            if want_node_type {
+                info_pairs.push((atom_named("node_type"), atom_named("hidden")));
+            }
+            let info_map = Term::map_from_sorted(info_pairs);
+            entries.push(Term(Repr::Tuple(vec![node_term, info_map])));
+        }
     }
-    // `connection_id` < `node_type` in BEAM atom order; pushed in that
-    // order regardless of which flags are set, so the vec is sorted by
-    // construction.
-    let info_map = Term::map_from_sorted(info_pairs);
-    let entry = Term(Repr::Tuple(vec![atom_nonode(), info_map]));
-    Ok(Term(Repr::Cons(Box::new((entry, Term::nil())))))
+
+    // Build the proper list from the entries vec.
+    let result = entries.into_iter().rev().fold(Term::nil(), |acc, entry| {
+        Term(Repr::Cons(Box::new((entry, acc))))
+    });
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -3781,9 +3874,13 @@ mod phase4_iter_tests {
 
     #[test]
     fn nodes_2_visible_with_keys_returns_empty_list() {
-        let opts = map_of(&[(atom("connection_id"), atom("true"))]);
-        let r = bif_nodes_2_inner(atom("visible"), opts).unwrap();
-        assert!(matches!(r.0, Repr::Nil));
+        // Requires the pool lock because the test asserts that the visible list
+        // is empty -- a concurrent test seeding the pool would cause a false failure.
+        with_pool(vec![], vec![], || {
+            let opts = map_of(&[(atom("connection_id"), atom("true"))]);
+            let r = bif_nodes_2_inner(atom("visible"), opts).unwrap();
+            assert!(matches!(r.0, Repr::Nil));
+        });
     }
 
     #[test]
@@ -3878,6 +3975,171 @@ mod phase4_iter_tests {
     fn nodes_2_rejects_non_map_opts() {
         let r = bif_nodes_2_inner(atom("this"), Term::nil());
         assert!(r.is_err());
+    }
+
+    // ---- nodes/0 and nodes/1 with pool store ----
+    //
+    // These tests modify the global node pool snapshot. To prevent inter-test
+    // races (the pool is a single OnceLock<RwLock<...>> shared across threads),
+    // each test holds a module-level Mutex for the duration of its pool access.
+
+    fn with_pool<F: FnOnce()>(visible: Vec<String>, hidden: Vec<String>, f: F) {
+        // Use the shared test lock from lifecycle so stdlib + lifecycle tests
+        // don't race on the same global node pool.
+        let _guard = crate::lifecycle::test_global_lock().lock().unwrap();
+        crate::lifecycle::update_node_pool(visible, hidden);
+        f();
+        crate::lifecycle::update_node_pool(vec![], vec![]);
+    }
+
+    #[test]
+    fn nodes_0_returns_visible_peers_from_pool() {
+        with_pool(vec!["visnode@host".to_owned()], vec![], || {
+            let r = bif_nodes_0_inner().unwrap();
+            let names = collect_atom_list(&r);
+            assert!(names.contains(&"visnode@host".to_string()));
+        });
+    }
+
+    #[test]
+    fn nodes_1_hidden_returns_hidden_peers_from_pool() {
+        with_pool(vec![], vec!["hidnode@host".to_owned()], || {
+            let r = bif_nodes_1_inner(atom("hidden")).unwrap();
+            let names = collect_atom_list(&r);
+            assert!(names.contains(&"hidnode@host".to_string()));
+        });
+    }
+
+    #[test]
+    fn nodes_1_connected_returns_both_visible_and_hidden() {
+        with_pool(
+            vec!["cv_connected@h".to_owned()],
+            vec!["ch_connected@h".to_owned()],
+            || {
+                let r = bif_nodes_1_inner(atom("connected")).unwrap();
+                let names = collect_atom_list(&r);
+                assert!(names.contains(&"cv_connected@h".to_string()));
+                assert!(names.contains(&"ch_connected@h".to_string()));
+            },
+        );
+    }
+
+    #[test]
+    fn nodes_1_visible_excludes_hidden_peers() {
+        with_pool(
+            vec!["vis_excl@h".to_owned()],
+            vec!["hid_excl@h".to_owned()],
+            || {
+                let r = bif_nodes_1_inner(atom("visible")).unwrap();
+                let names = collect_atom_list(&r);
+                assert!(names.contains(&"vis_excl@h".to_string()));
+                assert!(!names.contains(&"hid_excl@h".to_string()));
+            },
+        );
+    }
+
+    #[test]
+    fn nodes_1_this_returns_local_node() {
+        // No pool modification needed: `this` only touches the live-node atom.
+        let r = bif_nodes_1_inner(atom("this")).unwrap();
+        let names = collect_atom_list(&r);
+        // In tests LIVE_NODE_ATOM is not set; local node is nonode@nohost.
+        assert!(names.contains(&"nonode@nohost".to_string()));
+    }
+
+    #[test]
+    fn nodes_1_known_includes_peers_and_local_node() {
+        with_pool(
+            vec!["kvis_known@h".to_owned()],
+            vec!["khid_known@h".to_owned()],
+            || {
+                let r = bif_nodes_1_inner(atom("known")).unwrap();
+                let names = collect_atom_list(&r);
+                assert!(names.contains(&"kvis_known@h".to_string()));
+                assert!(names.contains(&"khid_known@h".to_string()));
+                assert!(names.contains(&"nonode@nohost".to_string()));
+            },
+        );
+    }
+
+    #[test]
+    fn nodes_1_rejects_all_atom() {
+        // OTP does NOT support `all` as a nodes/1 argument.
+        let r = bif_nodes_1_inner(atom("all"));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn nodes_1_list_form_union_of_types() {
+        with_pool(vec!["lv_list@h".to_owned()], vec![], || {
+            // [visible, this] should return the peer + local node.
+            let type_list = Term(Repr::Cons(Box::new((
+                atom("visible"),
+                Term(Repr::Cons(Box::new((atom("this"), Term::nil())))),
+            ))));
+            let r = bif_nodes_1_inner(type_list).unwrap();
+            let names = collect_atom_list(&r);
+            assert!(names.contains(&"lv_list@h".to_string()));
+            assert!(names.contains(&"nonode@nohost".to_string()));
+        });
+    }
+
+    #[test]
+    fn nodes_2_connected_with_node_type_shows_visible_and_hidden() {
+        with_pool(
+            vec!["cv_n2@h".to_owned()],
+            vec!["ch_n2@h".to_owned()],
+            || {
+                let opts = map_of(&[(atom("node_type"), atom("true"))]);
+                let r = bif_nodes_2_inner(atom("connected"), opts).unwrap();
+                // Collect node_type values: should include visible and hidden.
+                let mut node_types: Vec<String> = Vec::new();
+                let mut cur = r;
+                loop {
+                    match cur.into_repr() {
+                        Repr::Nil => break,
+                        Repr::Cons(cell) => {
+                            let (head, tail) = *cell;
+                            if let Repr::Tuple(t) = head.into_repr()
+                                && let Repr::Map(m) = &t[1].0
+                            {
+                                for (k, v) in m {
+                                    if let (Repr::Atom(ka), Repr::Atom(va)) = (&k.0, &v.0)
+                                        && ka.atom().as_str() == "node_type"
+                                    {
+                                        node_types.push(va.atom().as_str().to_owned());
+                                    }
+                                }
+                            }
+                            cur = tail;
+                        }
+                        _ => break,
+                    }
+                }
+                assert!(node_types.contains(&"visible".to_string()));
+                assert!(node_types.contains(&"hidden".to_string()));
+            },
+        );
+    }
+
+    /// Collect an Erlang proper list of atoms into a Vec<String>.
+    fn collect_atom_list(list: &Term) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut cur = list.clone();
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    if let Repr::Atom(a) = &head.0 {
+                        names.push(a.atom().as_str().to_owned());
+                    }
+                    cur = tail;
+                }
+                _ => break,
+            }
+        }
+        names
     }
 
     // ---- float_to_binary/{1,2} + float_to_list/{1,2} ----

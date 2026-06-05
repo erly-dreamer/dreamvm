@@ -43,6 +43,36 @@
 //! `set_cookie/1` with an empty-string atom logs a warning.  The
 //! daemon's boot path also warns when no cookie is configured and
 //! `~/.erlang.cookie` is absent (see `dreamvm-cli::daemon_cmd`).
+//!
+//! ## Node pool store
+//!
+//! `erlang:nodes/{0,1,2}` need to enumerate connected peers by visibility
+//! category (`visible`, `hidden`, `connected`, `this`, `known`).  The BIF
+//! layer (layer 6) has no direct access to the distribution pool which lives
+//! in `dreamvm-node` (layer 9).  Instead, the daemon pushes a snapshot after
+//! each `poll_all` cycle via [`update_node_pool`].  The BIFs read from the
+//! snapshot.  This mirrors the OTP `net_kernel` `connections` ETS table
+//! that `nodes/1` is implemented against; DREAM's approximation is eventually-
+//! consistent within one poll cycle (50ms window) rather than strictly
+//! synchronous.
+//!
+//! ## Node flags store
+//!
+//! `erlang:set_node_flag/2` and `erlang:get_node_flag/1` let callers control
+//! two node-level distribution flags:
+//!
+//! - `hidden`: when `true`, this node does not advertise `DFLAG_PUBLISHED`;
+//!   peers do not list it in their `nodes/0` output.  Build tools (rebar3 ct,
+//!   ExUnit distributed) set this to avoid polluting the visible-node list.
+//!   Note: `erlang:set_node_flag/2` is not present in OTP 29; DREAM provides
+//!   it as an extension for tooling compatibility.
+//! - `listen`: when `false`, stop accepting new inbound distribution
+//!   connections (existing connections persist).  The daemon drains the flag
+//!   change queue via [`drain_node_flag_changes`] and calls
+//!   `DreamNode::stop_listening`.
+//!
+//! The flag changes are queued (via the same pattern as `disconnect_node/1`)
+//! for the daemon's event loop to process.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -87,6 +117,150 @@ pub fn get_default_cookie() -> String {
         .read()
         .map(|s| s.default_cookie.clone())
         .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Node pool store (for erlang:nodes/{0,1,2})
+// ---------------------------------------------------------------------------
+
+/// Snapshot of connected peers, split by visibility category.
+///
+/// The daemon pushes an updated snapshot after each `DreamNode::poll_all`
+/// cycle via [`update_node_pool`]. The `nodes/{0,1,2}` BIFs read from here.
+#[derive(Default, Clone)]
+struct NodePoolView {
+    /// Peers that negotiated `DFLAG_PUBLISHED` (visible in `nodes/0`).
+    visible: Vec<String>,
+    /// Peers that did NOT negotiate `DFLAG_PUBLISHED` (hidden nodes).
+    hidden: Vec<String>,
+}
+
+fn node_pool_store() -> &'static RwLock<NodePoolView> {
+    static STORE: OnceLock<RwLock<NodePoolView>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(NodePoolView::default()))
+}
+
+/// Push a new connected-peer snapshot from the daemon.
+///
+/// Called by `dreamvm-cli::daemon_cmd` after each `DreamNode::poll_all` to
+/// keep the BIF layer's view of connected peers up to date. The snapshot is a
+/// split of the pool into visible (`DFLAG_PUBLISHED` negotiated) and hidden
+/// (not negotiated).
+///
+/// OTP analogue: the `connections` ETS table in `net_kernel` is kept up-to-date
+/// in real time; DREAM approximates this with a ~50ms poll-cycle push.
+pub fn update_node_pool(visible: Vec<String>, hidden: Vec<String>) {
+    if let Ok(mut view) = node_pool_store().write() {
+        view.visible = visible;
+        view.hidden = hidden;
+    }
+}
+
+/// Read the current visible-peer snapshot (for use by BIF implementations).
+pub(crate) fn read_visible_peers_bif() -> Vec<String> {
+    node_pool_store()
+        .read()
+        .map(|v| v.visible.clone())
+        .unwrap_or_default()
+}
+
+/// Read the current hidden-peer snapshot (for use by BIF implementations).
+pub(crate) fn read_hidden_peers_bif() -> Vec<String> {
+    node_pool_store()
+        .read()
+        .map(|v| v.hidden.clone())
+        .unwrap_or_default()
+}
+
+/// Return the local node as a `Term::atom`.
+///
+/// Returns the live node atom when one has been seeded (distributed node);
+/// falls back to `nonode@nohost` for non-distributed nodes. Used by
+/// `nodes(this)` and `nodes(known)` in the BIF layer.
+pub(crate) fn local_node_term() -> dreamvm_term::Term {
+    use dreamvm_term::Term;
+    if let Some(a) = LIVE_NODE_ATOM.get() {
+        Term::atom(a.clone())
+    } else {
+        static NONODE: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+        let a = NONODE
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"nonode@nohost")
+                    .expect("nonode@nohost is valid atom")
+            })
+            .clone();
+        Term::atom(a)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node flags store (for erlang:set_node_flag/2, erlang:get_node_flag/1)
+// ---------------------------------------------------------------------------
+
+/// A pending node-flag change queued by `set_node_flag/2`.
+///
+/// The daemon's event loop drains these via [`drain_node_flag_changes`] and
+/// applies each to the live `DreamNode`.
+#[derive(Debug, Clone)]
+pub enum NodeFlagChange {
+    /// Set the `hidden` flag: when `true`, this node does not advertise
+    /// `DFLAG_PUBLISHED` to new peers.
+    Hidden(bool),
+    /// Set the `listen` flag: when `false`, the daemon stops accepting new
+    /// inbound distribution connections.
+    Listen(bool),
+}
+
+/// Current node flag values (mirror of what was last set).
+#[derive(Clone)]
+struct NodeFlags {
+    hidden: bool,
+    listen: bool,
+}
+
+impl Default for NodeFlags {
+    fn default() -> Self {
+        // Defaults: not hidden, listening (the normal published-node posture).
+        NodeFlags {
+            hidden: false,
+            listen: true,
+        }
+    }
+}
+
+fn node_flags_store() -> &'static RwLock<NodeFlags> {
+    static STORE: OnceLock<RwLock<NodeFlags>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(NodeFlags::default()))
+}
+
+fn node_flag_queue() -> &'static Mutex<Vec<NodeFlagChange>> {
+    static QUEUE: OnceLock<Mutex<Vec<NodeFlagChange>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Drain all pending node-flag changes.
+///
+/// Called by the daemon's event loop to apply flag changes that BIF calls
+/// have queued since the last iteration.
+pub fn drain_node_flag_changes() -> Vec<NodeFlagChange> {
+    if let Ok(mut q) = node_flag_queue().lock() {
+        std::mem::take(&mut *q)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Serialization lock for tests that touch the global node pool / flag stores.
+///
+/// Exposed as `pub(crate)` so BIF-module tests (`lifecycle`, `stdlib`) can
+/// use the same lock to prevent inter-test races on the shared global state
+/// (`NodePoolView`, `NodeFlags`, `IS_ALIVE_OVERRIDE`, disconnect queue).
+/// All tests that read or write these globals must hold this lock for their
+/// entire execution.
+#[cfg(test)]
+pub(crate) fn test_global_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(Default::default)
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +591,126 @@ pub fn bif_disconnect_node(node: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:set_node_flag/2 + erlang:get_node_flag/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:set_node_flag(Flag, Value)` -- set a distribution node flag.
+///
+/// Stores the flag change and queues it for the daemon's event loop to apply
+/// to the live `DreamNode`. Returns the previous value of the flag.
+///
+/// # Supported flags
+///
+/// - `hidden`: `boolean()`. When `true`, this node does not advertise
+///   `DFLAG_PUBLISHED` to new peers; peers do not list it in their
+///   `nodes/0` output. Build tools (rebar3 ct, ExUnit distributed) set this
+///   to avoid polluting the visible-node list.
+/// - `listen`: `boolean()`. When `false`, the daemon stops accepting new
+///   inbound distribution connections. Existing connections persist.
+///   Note: `dist_listen = false` implies `hidden = true` in OTP
+///   (`net_kernel.erl:984`); DREAM applies that implication here too.
+///
+/// # Note on OTP compatibility
+///
+/// `erlang:set_node_flag/2` is NOT present in OTP 29.  The hidden/listen
+/// semantics in OTP are controlled through `net_kernel:start/2` options.
+/// DREAM provides this as a DREAM extension for tooling compatibility
+/// (rebar3 ct, ExUnit distributed, `peer` module support).
+///
+/// # Errors
+///
+/// Raises `badarg` for an unrecognised flag or a non-boolean value.
+#[bif(module = "erlang", name = "set_node_flag", arity = 2, cost = 2)]
+pub fn bif_set_node_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
+    let flag_name = match &flag.0 {
+        Repr::Atom(a) => a.atom().as_str(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let bool_val = match &value.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "true" => true,
+            "false" => false,
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    let prev = match flag_name {
+        "hidden" => {
+            let prev = node_flags_store().read().map(|f| f.hidden).unwrap_or(false);
+            if let Ok(mut flags) = node_flags_store().write() {
+                flags.hidden = bool_val;
+            }
+            if let Ok(mut q) = node_flag_queue().lock() {
+                q.push(NodeFlagChange::Hidden(bool_val));
+            }
+            prev
+        }
+        "listen" => {
+            let prev = node_flags_store().read().map(|f| f.listen).unwrap_or(true);
+            if let Ok(mut flags) = node_flags_store().write() {
+                flags.listen = bool_val;
+                // OTP net_kernel.erl:984: dist_listen=false implies hidden=true.
+                if !bool_val {
+                    flags.hidden = true;
+                }
+            }
+            if let Ok(mut q) = node_flag_queue().lock() {
+                q.push(NodeFlagChange::Listen(bool_val));
+                if !bool_val {
+                    q.push(NodeFlagChange::Hidden(true));
+                }
+            }
+            prev
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    if prev {
+        Ok(atom_true())
+    } else {
+        Ok(atom(b"false"))
+    }
+}
+
+/// `erlang:get_node_flag(Flag)` -- read a distribution node flag.
+///
+/// Returns the current value of the named flag as a boolean atom.
+///
+/// # Supported flags
+///
+/// - `hidden`: `boolean()`. `true` when this node is in hidden mode.
+/// - `listen`: `boolean()`. `true` when this node is accepting inbound
+///   distribution connections.
+///
+/// # Note on OTP compatibility
+///
+/// `erlang:get_node_flag/1` is NOT present in OTP 29. DREAM provides it as
+/// the read-back counterpart of `set_node_flag/2` for tooling compatibility.
+///
+/// # Errors
+///
+/// Raises `badarg` for an unrecognised flag.
+#[bif(module = "erlang", name = "get_node_flag", arity = 1, cost = 1)]
+pub fn bif_get_node_flag_1(flag: Term) -> Result<Term, Exception> {
+    let flag_name = match &flag.0 {
+        Repr::Atom(a) => a.atom().as_str(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    match flag_name {
+        "hidden" => {
+            let v = node_flags_store().read().map(|f| f.hidden).unwrap_or(false);
+            Ok(if v { atom_true() } else { atom(b"false") })
+        }
+        "listen" => {
+            let v = node_flags_store().read().map(|f| f.listen).unwrap_or(true);
+            Ok(if v { atom_true() } else { atom(b"false") })
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // erlang:set_cookie/1
 // ---------------------------------------------------------------------------
 
@@ -590,6 +884,16 @@ mod tests {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
     }
 
+    /// Serialize all tests that touch shared global state.
+    ///
+    /// Uses the `test_global_lock()` shared across all BIF test modules so
+    /// `stdlib` and `lifecycle` tests that modify the node pool, flags store,
+    /// IS_ALIVE_OVERRIDE, or disconnect queue don't race each other.
+    fn with_lifecycle_lock<F: FnOnce()>(f: F) {
+        let _guard = test_global_lock().lock().unwrap();
+        f();
+    }
+
     #[test]
     fn set_cookie_1_stores_and_get_cookie_0_reads_back() {
         let cookie = atom_term("test_secret_abc");
@@ -648,41 +952,46 @@ mod tests {
 
     #[test]
     fn disconnect_node_returns_ignored_when_not_alive() {
-        // IS_ALIVE_OVERRIDE defaults to false; distribution not started.
-        let node = atom_term("some_node@host");
-        let result = bif_disconnect_node_inner(node);
-        assert!(result.is_ok());
-        match &result.unwrap().0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ignored"),
-            other => panic!("expected ignored atom, got {other:?}"),
-        }
+        with_lifecycle_lock(|| {
+            // Ensure distribution is not active.
+            IS_ALIVE_OVERRIDE.store(false, std::sync::atomic::Ordering::Relaxed);
+            let node = atom_term("some_node@host");
+            let result = bif_disconnect_node_inner(node);
+            assert!(result.is_ok());
+            match &result.unwrap().0 {
+                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ignored"),
+                other => panic!("expected ignored atom, got {other:?}"),
+            }
+        });
     }
 
     #[test]
     fn disconnect_node_returns_true_and_queues_when_alive() {
-        // Temporarily set IS_ALIVE_OVERRIDE so the BIF thinks distribution is running.
-        let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-        IS_ALIVE_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
-        // Drain any pre-existing requests so we get a clean count.
-        let _ = drain_disconnect_requests();
+        with_lifecycle_lock(|| {
+            // Temporarily set IS_ALIVE_OVERRIDE so the BIF thinks distribution is running.
+            let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+            IS_ALIVE_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+            // Drain any pre-existing requests so we get a clean count.
+            let _ = drain_disconnect_requests();
 
-        let node = atom_term("peer@host");
-        let result = bif_disconnect_node_inner(node);
-        assert!(result.is_ok());
-        match &result.unwrap().0 {
-            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
-            other => panic!("expected true atom, got {other:?}"),
-        }
-        // Verify the request was queued.
-        let drained = drain_disconnect_requests();
-        assert_eq!(
-            drained,
-            vec!["peer@host"],
-            "disconnect request should be queued"
-        );
+            let node = atom_term("peer@host");
+            let result = bif_disconnect_node_inner(node);
+            assert!(result.is_ok());
+            match &result.unwrap().0 {
+                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
+                other => panic!("expected true atom, got {other:?}"),
+            }
+            // Verify the request was queued.
+            let drained = drain_disconnect_requests();
+            assert_eq!(
+                drained,
+                vec!["peer@host"],
+                "disconnect request should be queued"
+            );
 
-        // Restore.
-        IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
+            // Restore.
+            IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 
     #[test]
@@ -734,5 +1043,114 @@ mod tests {
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
         let result = bif_halt_2_inner(status, opts);
         assert!(result.is_err());
+    }
+
+    // ---- set_node_flag/2 + get_node_flag/1 ----
+
+    #[test]
+    fn set_node_flag_hidden_returns_prev_and_stores() {
+        with_lifecycle_lock(|| {
+            // Reset flag to known state (false) before the test.
+            let _ = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("false"));
+            let _ = drain_node_flag_changes();
+
+            // Set hidden = true; previous value should be false.
+            let prev = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("true")).unwrap();
+            match &prev.0 {
+                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "false"),
+                other => panic!("expected false atom, got {other:?}"),
+            }
+
+            // Read back via get_node_flag.
+            let got = bif_get_node_flag_1_inner(atom_term("hidden")).unwrap();
+            match &got.0 {
+                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
+                other => panic!("expected true atom, got {other:?}"),
+            }
+
+            // Change should be queued.
+            let changes = drain_node_flag_changes();
+            assert!(
+                changes
+                    .iter()
+                    .any(|c| matches!(c, NodeFlagChange::Hidden(true))),
+                "hidden=true change should be queued"
+            );
+
+            // Restore.
+            let _ = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("false"));
+            let _ = drain_node_flag_changes();
+        });
+    }
+
+    #[test]
+    fn set_node_flag_listen_false_implies_hidden_true() {
+        with_lifecycle_lock(|| {
+            // Reset flags.
+            let _ = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("false"));
+            let _ = bif_set_node_flag_2_inner(atom_term("listen"), atom_term("true"));
+            let _ = drain_node_flag_changes();
+
+            // Set listen=false; should also set hidden=true (OTP net_kernel.erl:984).
+            let _ = bif_set_node_flag_2_inner(atom_term("listen"), atom_term("false")).unwrap();
+
+            // hidden should now be true.
+            let hidden = bif_get_node_flag_1_inner(atom_term("hidden")).unwrap();
+            match &hidden.0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "true",
+                    "listen=false should imply hidden=true"
+                ),
+                other => panic!("expected true, got {other:?}"),
+            }
+
+            // Restore.
+            let _ = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("false"));
+            let _ = bif_set_node_flag_2_inner(atom_term("listen"), atom_term("true"));
+            let _ = drain_node_flag_changes();
+        });
+    }
+
+    #[test]
+    fn set_node_flag_rejects_unknown_flag() {
+        let result = bif_set_node_flag_2_inner(atom_term("unknown_flag"), atom_term("true"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn set_node_flag_rejects_non_atom_flag() {
+        let result = bif_set_node_flag_2_inner(Term::from(42i64), atom_term("true"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn set_node_flag_rejects_non_boolean_value() {
+        let result = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("yes"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn get_node_flag_rejects_unknown_flag() {
+        let result = bif_get_node_flag_1_inner(atom_term("not_a_flag"));
+        assert!(result.is_err());
+    }
+
+    // ---- update_node_pool + nodes BIFs ----
+
+    #[test]
+    fn update_node_pool_is_reflected_in_reads() {
+        with_lifecycle_lock(|| {
+            update_node_pool(
+                vec!["visible_peer@host".to_owned()],
+                vec!["hidden_peer@host".to_owned()],
+            );
+            let visible = read_visible_peers_bif();
+            let hidden = read_hidden_peers_bif();
+            assert!(visible.contains(&"visible_peer@host".to_owned()));
+            assert!(hidden.contains(&"hidden_peer@host".to_owned()));
+            // Clean up.
+            update_node_pool(vec![], vec![]);
+        });
     }
 }
