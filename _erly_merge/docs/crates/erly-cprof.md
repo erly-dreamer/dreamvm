@@ -232,12 +232,6 @@ cprof never produces fun-form MFAs.
 
 ### Deferred (with engineering reason)
 
-- **Re-running cprof to capture analysis.** A consumer may
-  want to invoke cprof, capture its analyse result, then
-  parse. That responsibility lives in
-  `erly-cprof-blocking` (Status: ready), which drives the
-  Erlang node lifecycle via `erly-rpc` and feeds the result
-  back through this parser. No further work needed here.
 - **Streaming iterator.** v0.1 returns the parsed analysis as
   a `CprofAnalysis` containing `Vec<CprofModule>`.
   *Engineering reason:* a typical cprof analysis is bounded

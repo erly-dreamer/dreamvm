@@ -319,12 +319,6 @@ for integer columns (`calls`, `time_us`).
 
 ### Deferred (with engineering reason)
 
-- **Re-running eprof to capture analysis.** Lives in
-  `erly-eprof-blocking` (Status: ready), which drives the
-  Erlang node lifecycle via `erly-rpc`, chooses process
-  roots, and propagates eprof's gen_server errors. The
-  crate split keeps this v0.1 reader layer-3 and sans-io;
-  no further work needed here.
 - **Stdout / `analyze/0` console capture.** `eprof:analyze/0`
   prints to stdout when no log file is set. v0.1 reads files
   only. *Engineering reason:* stdout capture is a runner
