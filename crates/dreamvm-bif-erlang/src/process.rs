@@ -5335,6 +5335,20 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         cost: UNALIAS_COST,
         func: shim_unalias_1,
     },
+    // --- erlang:processes/0 ---
+    //
+    // Returns a list of every alive pid in the local node. Needs the
+    // ProcessTable to iterate the live process set. OTP's init:kill_all_pids/0
+    // and debug tooling call this BIF.
+    //
+    // OTP source: `erts/emulator/beam/bif.c::processes_0`.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "processes",
+        arity: 0,
+        cost: 4,
+        func: bif_processes_shim,
+    },
 ];
 
 /// Runtime dispatch table for process-aware BIFs.
