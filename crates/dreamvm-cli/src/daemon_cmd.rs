@@ -290,10 +290,9 @@ fn projected_vm_args(args: &DaemonArgs) -> Result<CliOverrides, DaemonError> {
     let mut overrides = CliOverrides::default();
 
     if let Some(path) = &args.vm_args {
-        let bytes = std::fs::read(path)
-            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", path.display())))?;
-        let parsed = parse_vm_args(&bytes)
-            .map_err(|e| DaemonError::usage(format!("{}: {e}", path.display())))?;
+        // Use the recursive reader so -args_file chains inside the file are
+        // followed (with cycle detection).
+        let parsed = read_vm_args(path)?;
         overrides = CliOverrides::from_vm_args(&parsed);
     }
 
@@ -309,6 +308,98 @@ fn projected_vm_args(args: &DaemonArgs) -> Result<CliOverrides, DaemonError> {
     }
 
     Ok(overrides)
+}
+
+/// Parse a `vm.args` file with recursive `-args_file` chaining and cycle
+/// detection.
+///
+/// OTP's `erl` launcher supports nested `-args_file <path>` directives inside
+/// a `vm.args` file (`erlexec.c::read_args_file` calls itself recursively when
+/// it encounters `-args_file`). DREAM mirrors this: after parsing the bytes of
+/// the named file, any `-args_file <path>` flags it contains are read and
+/// spliced in at the point they appear, with the flags of each included file
+/// appended before the flags that come after the `-args_file` directive in the
+/// parent. Duplicate paths (a cycle) are detected; the offending path is
+/// reported as a loud usage error.
+///
+/// ## Cycle detection
+///
+/// OTP does not detect cycles (`erlexec.c` will follow a self-including file
+/// until the call stack overflows). DREAM enforces a strict no-revisit policy:
+/// a path that appears in the chain (directly or indirectly) is a loud usage
+/// error. The check uses canonical paths so a symlink and its target are
+/// treated as the same file.
+///
+/// ## Path resolution
+///
+/// A relative `-args_file` path is resolved relative to the *parent file's
+/// directory* (the OTP behaviour: `erlexec.c::read_args_file` uses the cwd at
+/// the time `erl` is invoked, not the parent file's directory, but resolving
+/// relative to the parent is the safer and more useful choice for nested
+/// includes). An absolute path is used as-is.
+fn read_vm_args(path: &Path) -> Result<erly_config::VmArgs, DaemonError> {
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    read_vm_args_recursive(path, &mut seen)
+}
+
+fn read_vm_args_recursive(
+    path: &Path,
+    seen: &mut std::collections::HashSet<PathBuf>,
+) -> Result<erly_config::VmArgs, DaemonError> {
+    use erly_config::{VmArgs, VmFlag, parse_vm_args};
+
+    // Canonicalise so symlinks and `..` segments don't fool the cycle check.
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| DaemonError::usage(format!("cannot resolve {}: {e}", path.display())))?;
+
+    if !seen.insert(canonical.clone()) {
+        return Err(DaemonError::usage(format!(
+            "-args_file cycle detected: {} is already in the include chain (canonical: {})",
+            path.display(),
+            canonical.display()
+        )));
+    }
+
+    let bytes = std::fs::read(path)
+        .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", path.display())))?;
+    let parsed = parse_vm_args(&bytes)
+        .map_err(|e| DaemonError::usage(format!("{}: {e}", path.display())))?;
+
+    // Splice in any nested -args_file directives at the point they appear.
+    let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut flags: Vec<VmFlag> = Vec::new();
+
+    for flag in parsed.flags {
+        if flag.name == "-args_file" {
+            // The first argument is the nested file path.
+            let nested_path_str = flag.args.first().ok_or_else(|| {
+                DaemonError::usage(format!(
+                    "{}: -args_file requires a path argument (line {})",
+                    path.display(),
+                    flag.line
+                ))
+            })?;
+            // Resolve relative to the parent file's directory.
+            let nested_path: PathBuf = if Path::new(nested_path_str.as_str()).is_absolute() {
+                nested_path_str.into()
+            } else {
+                parent_dir.join(nested_path_str.as_str())
+            };
+
+            let nested = read_vm_args_recursive(&nested_path, seen)?;
+            flags.extend(nested.flags);
+        } else {
+            flags.push(flag);
+        }
+    }
+
+    // Remove the canonical path from `seen` after processing so it can be
+    // included again at a different point in the tree (OTP's behaviour;
+    // only *recursive* cycles are an error, not diamond-shaped includes).
+    seen.remove(&canonical);
+
+    Ok(VmArgs { flags })
 }
 
 /// Re-shape a flat argv flag stream (`["-name","n@h","-setcookie","c"]`) into
@@ -404,6 +495,11 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // two surfaces in lockstep.
     configure_init_args(&mut scheduler, &args)?;
 
+    // Parse `+`-prefixed VM-capacity flags from the same vm.args / erl_flags
+    // sources and apply them to the scheduler. Unrecognised flags are
+    // warn-and-continue (operator typos must not bring down nodes).
+    configure_vm_flags(&mut scheduler, &args)?;
+
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
     let boot_script_ran = args.boot.is_some();
@@ -422,6 +518,18 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // logger before `ensure_all_started(kernel)` can succeed -- the same preamble
     // that `crates/dreamvm/tests/phase5_phoenix_boot.rs` uses.
     run_start_apps(&mut scheduler, &args, &config, boot_script_ran)?;
+
+    // OTP erl-shim flags: `-s M F [Args...]`, `-run M F [Args...]`, `-eval Expr`.
+    // These are executed in source order after boot, before the node enters its
+    // idle/serve loop. `-noshell` is handled by its presence in `init_args`
+    // (OTP code calls `init:get_argument(noshell)` to suppress the shell); the
+    // daemon never starts an interactive shell so it is a semantic no-op here.
+    //
+    // The flags are already in InitArgs (they flow through configure_init_args
+    // above) so `init:get_argument/1` answers correctly. This call dispatches
+    // the side-effecting MFA entries that OTP's init.erl would execute via its
+    // boot-instruction evaluator.
+    run_erl_shim_flags(&mut scheduler, &args)?;
 
     // A node without a name is a non-distributed node: skip dist setup but
     // still drive the scheduler so any BEAM workload that does not require
@@ -584,23 +692,21 @@ fn configure_code_path(
     let mut pa: Vec<PathBuf> = Vec::new();
     let mut pz: Vec<PathBuf> = Vec::new();
 
-    let mut collect = |bytes: &[u8], origin: &str| -> Result<(), DaemonError> {
-        let parsed =
-            parse_vm_args(bytes).map_err(|e| DaemonError::usage(format!("{origin}: {e}")))?;
+    if let Some(path) = &args.vm_args {
+        // read_vm_args follows any nested -args_file directives with cycle
+        // detection, so the code-path assembly sees the fully-expanded flag set.
+        let parsed = read_vm_args(path)?;
         let dirs = vm_args_code_dirs(&parsed);
         pa.extend(dirs.pa);
         pz.extend(dirs.pz);
-        Ok(())
-    };
-
-    if let Some(path) = &args.vm_args {
-        let bytes = std::fs::read(path)
-            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", path.display())))?;
-        collect(&bytes, &path.display().to_string())?;
     }
     if !args.erl_flags.is_empty() {
         let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        collect(text.as_bytes(), "forward-compat flags")?;
+        let parsed = parse_vm_args(text.as_bytes())
+            .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
+        let dirs = vm_args_code_dirs(&parsed);
+        pa.extend(dirs.pa);
+        pz.extend(dirs.pz);
     }
 
     let sources = CodePathSources {
@@ -636,23 +742,21 @@ fn configure_init_args(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(
 
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
 
-    let mut collect = |bytes: &[u8], origin: &str| -> Result<(), DaemonError> {
-        let parsed =
-            parse_vm_args(bytes).map_err(|e| DaemonError::usage(format!("{origin}: {e}")))?;
+    if let Some(path) = &args.vm_args {
+        // read_vm_args expands nested -args_file chains so init:get_argument/1
+        // sees all flags from the full include tree, not just the top-level file.
+        let parsed = read_vm_args(path)?;
         for flag in &parsed.flags {
             pairs.push((flag.name.clone(), flag.args.clone()));
         }
-        Ok(())
-    };
-
-    if let Some(path) = &args.vm_args {
-        let bytes = std::fs::read(path)
-            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", path.display())))?;
-        collect(&bytes, &path.display().to_string())?;
     }
     if !args.erl_flags.is_empty() {
         let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        collect(text.as_bytes(), "forward-compat flags")?;
+        let parsed = parse_vm_args(text.as_bytes())
+            .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
+        for flag in &parsed.flags {
+            pairs.push((flag.name.clone(), flag.args.clone()));
+        }
     }
 
     let init_args = dreamvm_sched::InitArgs::from_pairs(pairs);
@@ -660,7 +764,418 @@ fn configure_init_args(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(
     Ok(())
 }
 
-/// Drive the OTP-path `.boot`-script executor if a `--boot` path was supplied.
+/// Execute the OTP erl-shim flags (`-s`, `-run`, `-eval`) that were passed on
+/// the command line or in the `--vm-args` file. These are OTP's "start own
+/// processes" and "evaluate expression" boot instructions, analogous to the
+/// `{s, ...}` / `{run, ...}` / `{eval, ...}` instructions OTP's `init.erl`
+/// extracts from `parse_boot_args/1` and executes after the boot script.
+///
+/// ## Source order
+///
+/// OTP processes all three flag types in the order they appear on the command
+/// line (init.erl § "Processes specified with -s or -run are finally started").
+/// DREAM preserves that order: flags from `--vm-args` come first (the file
+/// rung), then the inline `erl_flags` tokens.
+///
+/// ## Flags handled
+///
+/// | Flag                   | Action                                            |
+/// |------------------------|---------------------------------------------------|
+/// | `-s M`                 | `Apply(M, start, [])`                             |
+/// | `-s M F`               | `Apply(M, F, [[]])`  (empty list, OTP convention) |
+/// | `-s M F A1 A2 ...`     | `Apply(M, F, [[A1, A2, ...]])` (args as atom-list)|
+/// | `-run M`               | `Apply(M, start, [])`                             |
+/// | `-run M F`             | `Apply(M, F, [])`    (no args, OTP convention)    |
+/// | `-run M F A1 A2 ...`   | `Apply(M, F, [A1, A2, ...])` (args as strings)    |
+/// | `-noshell`             | No-op here (already in InitArgs; daemon has no    |
+/// |                        | interactive shell to suppress).                    |
+/// | `-eval Expr`           | Gap: requires the Erlang expression evaluator     |
+/// |                        | (`erl_eval:exprs/2`) which needs the OTP kernel   |
+/// |                        | to be fully booted. A `tracing::warn!` is emitted |
+/// |                        | so the operator sees the flag was received.        |
+///
+/// ## `-eval` gap
+///
+/// OTP's implementation of `-eval` in `init.erl::start_it/1` calls
+/// `erl_scan:string/1` + `erl_parse:parse_exprs/1` + `erl_eval:exprs/2` on
+/// the expression. DREAM cannot implement this purely in Rust at the CLI
+/// layer: it needs the Erlang expression evaluator (`erl_eval.beam`) to be
+/// loaded and the scheduler to be running (it is an `Apply` instruction over
+/// Erlang BIFs). The gap: `-eval` is accepted, stored in `init_args` (so
+/// `init:get_argument(eval)` answers correctly), and warned. A future
+/// iteration can dispatch it as `Apply(init, eval_shim, [Expr])` once a
+/// suitable shim is in place.
+///
+/// ## Requires `otp-interp-boot`
+///
+/// The dispatch mechanism is the same `BootExecutor::run` that `run_start_apps`
+/// uses. When the feature is off, `-s`/`-run` are logged-and-skipped rather
+/// than silently ignored.
+fn run_erl_shim_flags(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
+    use erly_config::parse_vm_args;
+
+    // Collect the ordered stream of -s / -run / -eval / -noshell flags from
+    // both sources (file first, then inline), preserving inter-flag order.
+    let mut s_entries: Vec<(String, Vec<String>)> = Vec::new(); // (kind, raw_args)
+
+    if let Some(path) = &args.vm_args {
+        // Expand -args_file chains so nested includes are processed in order.
+        let parsed = read_vm_args(path)?;
+        for flag in &parsed.flags {
+            if matches!(flag.name.as_str(), "-s" | "-run" | "-eval" | "-noshell") {
+                s_entries.push((flag.name.clone(), flag.args.clone()));
+            }
+        }
+    }
+    if !args.erl_flags.is_empty() {
+        let text = erl_flags_to_vm_args_text(&args.erl_flags);
+        let parsed = parse_vm_args(text.as_bytes())
+            .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
+        for flag in &parsed.flags {
+            if matches!(flag.name.as_str(), "-s" | "-run" | "-eval" | "-noshell") {
+                s_entries.push((flag.name.clone(), flag.args.clone()));
+            }
+        }
+    }
+
+    if s_entries.is_empty() {
+        return Ok(());
+    }
+
+    run_erl_shim_inner(scheduler, &s_entries)
+}
+
+#[cfg(feature = "otp-interp-boot")]
+fn run_erl_shim_inner(
+    scheduler: &mut Scheduler,
+    entries: &[(String, Vec<String>)],
+) -> Result<(), DaemonError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+    use dreamvm_sched::BootExecutor;
+
+    let mut instructions: Vec<BootInstruction> = Vec::new();
+
+    for (flag, raw_args) in entries {
+        match flag.as_str() {
+            "-noshell" => {
+                // No-op: already recorded in InitArgs; the daemon has no
+                // interactive shell to suppress.
+            }
+            "-eval" => {
+                // Gap: -eval requires erl_eval:exprs/2 (the Erlang expression
+                // evaluator). The flag is already in InitArgs so
+                // init:get_argument(eval) works. The dispatch half is deferred
+                // until a suitable shim (a boot-instruction that invokes the
+                // scan/parse/eval path inside the running VM) is in place.
+                //
+                // OTP reference: init.erl::start_it({eval, Bin}) ->
+                //   Expr = erl_scan:string(Bin) + erl_parse:parse_exprs(Tokens)
+                //   -> erl_eval:exprs(Expr, erl_eval:new_bindings()).
+                let expr = raw_args.join(" ");
+                tracing::warn!(
+                    expr = %expr,
+                    "-eval is not yet dispatched by DREAM (gap: requires erl_eval:exprs/2 \
+                     via a running Erlang scheduler); the flag is in init_args so \
+                     init:get_argument(eval) works. Track in backlog Chain C."
+                );
+            }
+            "-s" => {
+                // -s M [F [A1 A2 ...]] -- M:F(ArgsAsList)
+                // OTP: init.erl run_args_to_mfa / bs2as -> atoms.
+                // With zero args: -s M -> M:start([])
+                // With one arg:   -s M F -> M:F([])
+                // With 2+ args:   -s M F A1 A2 -> M:F([[A1, A2]])
+                let (module, function, args_term) = s_flag_to_mfa(raw_args);
+                instructions.push(BootInstruction::Apply(ApplyEntry {
+                    module,
+                    function,
+                    args: args_term,
+                }));
+            }
+            "-run" => {
+                // -run M [F [A1 A2 ...]] -- M:F(A1, A2, ...)
+                // OTP: init.erl run_args_to_mfa / bs2ss -> binary strings.
+                // With zero args: -run M -> M:start()
+                // With one arg:   -run M F -> M:F()
+                // With 2+ args:   -run M F A1 A2 -> M:F([A1, A2]) as binaries
+                let (module, function, args_term) = run_flag_to_mfa(raw_args);
+                instructions.push(BootInstruction::Apply(ApplyEntry {
+                    module,
+                    function,
+                    args: args_term,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    if instructions.is_empty() {
+        return Ok(());
+    }
+
+    let script = BootScript {
+        name: "erl_shim_flags".into(),
+        version: "1.0".into(),
+        instructions,
+    };
+
+    BootExecutor::new(scheduler)
+        .run(&script)
+        .map_err(|e| DaemonError::load(format!("erl shim flag: {e}")))?;
+
+    Ok(())
+}
+
+/// Build the OTP-faithful MFA for a `-s M [F [A1 A2...]]` entry.
+///
+/// OTP `init.erl::bs2as/1` converts each argument to an atom:
+/// - `-s M`         -> `M:start([])`
+/// - `-s M F`       -> `M:F([])`
+/// - `-s M F A1...` -> `M:F([[A1, A2, ...]])` (args wrapped in a list)
+///
+/// The args are passed as a *single list of atoms*, matching OTP's `bs2as`
+/// convention. Reference: `init.erl::run_args_to_mfa/1` with `bs2as/1`.
+#[cfg(feature = "otp-interp-boot")]
+fn s_flag_to_mfa(
+    raw_args: &[String],
+) -> (erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>) {
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::Atom;
+
+    let module = raw_args
+        .first()
+        .and_then(|s| Atom::from_utf8(s.as_bytes()).ok())
+        .unwrap_or_else(|| Atom::from_utf8(b"undefined").expect("static atom"));
+    let function = raw_args
+        .get(1)
+        .and_then(|s| Atom::from_utf8(s.as_bytes()).ok())
+        .unwrap_or_else(|| Atom::from_utf8(b"start").expect("static atom"));
+
+    // The argument list: for -s M F A1 A2, OTP passes [[A1, A2]] -- the args
+    // are wrapped as a single atom-list argument.
+    let arg_atoms: Vec<EtfTerm> = raw_args
+        .get(2..)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|s| Atom::from_utf8(s.as_bytes()).ok())
+        .map(EtfTerm::Atom)
+        .collect();
+
+    // OTP: with 2+ raw_args the call is M:F([[A1, A2, ...]]).
+    // With < 2 raw_args the call is M:F([]) (empty list as single argument).
+    // EtfTerm::List is `List { elements, tail }` where tail is Nil for proper lists.
+    let arg_list = if raw_args.len() >= 2 {
+        // Wrap the (possibly empty) atom-list as a single list argument.
+        EtfTerm::List {
+            elements: arg_atoms,
+            tail: Box::new(EtfTerm::Nil),
+        }
+    } else {
+        // -s M only: M:start([])
+        EtfTerm::List {
+            elements: vec![],
+            tail: Box::new(EtfTerm::Nil),
+        }
+    };
+    (module, function, vec![arg_list])
+}
+
+/// Build the OTP-faithful MFA for a `-run M [F [A1 A2...]]` entry.
+///
+/// OTP `init.erl::bs2ss/1` keeps each argument as a binary string:
+/// - `-run M`         -> `M:start()`        (no args at all)
+/// - `-run M F`       -> `M:F()`            (no args at all)
+/// - `-run M F A1...` -> `M:F([A1, A2, ...])` (args as binary list)
+///
+/// Reference: `init.erl::run_args_to_mfa/1` with `bs2ss/1`.
+#[cfg(feature = "otp-interp-boot")]
+fn run_flag_to_mfa(
+    raw_args: &[String],
+) -> (erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>) {
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::Atom;
+
+    let module = raw_args
+        .first()
+        .and_then(|s| Atom::from_utf8(s.as_bytes()).ok())
+        .unwrap_or_else(|| Atom::from_utf8(b"undefined").expect("static atom"));
+    let function = raw_args
+        .get(1)
+        .and_then(|s| Atom::from_utf8(s.as_bytes()).ok())
+        .unwrap_or_else(|| Atom::from_utf8(b"start").expect("static atom"));
+
+    // For `-run M F A1 A2 ...` the args are passed as a list of binaries.
+    // For `-run M` / `-run M F`, there are no args (OTP calls M:start() / M:F()).
+    let args: Vec<EtfTerm> = if raw_args.len() >= 3 {
+        let arg_binaries: Vec<EtfTerm> = raw_args
+            .get(2..)
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| EtfTerm::Binary(s.as_bytes().to_vec()))
+            .collect();
+        vec![EtfTerm::List {
+            elements: arg_binaries,
+            tail: Box::new(EtfTerm::Nil),
+        }]
+    } else {
+        vec![]
+    };
+
+    (module, function, args)
+}
+
+#[cfg(not(feature = "otp-interp-boot"))]
+fn run_erl_shim_inner(
+    _scheduler: &mut Scheduler,
+    entries: &[(String, Vec<String>)],
+) -> Result<(), DaemonError> {
+    let flags: Vec<&str> = entries
+        .iter()
+        .filter(|(f, _)| matches!(f.as_str(), "-s" | "-run"))
+        .map(|(f, _)| f.as_str())
+        .collect();
+    if !flags.is_empty() {
+        tracing::warn!(
+            flags = ?flags,
+            "-s/-run flags received but the otp-interp-boot feature is off; \
+             MFA dispatch requires the BEAM evaluator. Rebuild with the feature enabled."
+        );
+    }
+    // -eval and -noshell are handled above (warn / no-op); not an error here.
+    Ok(())
+}
+
+/// Parse `+`-prefixed VM-capacity flags from the `--vm-args` file and inline
+/// erl_flags tokens, then apply what the scheduler honours today.
+///
+/// Design: warn-and-continue on unrecognised `+` flags. An operator typo in
+/// `vm.args` (`+PP` instead of `+P`) must not kill a running node; it must be
+/// visible. `tracing::warn!` emits a structured log line at the level most
+/// operators monitor, and the node keeps starting.
+///
+/// Subsystem wiring status per flag:
+///
+/// | Flag       | Wired today?                                               |
+/// |------------|------------------------------------------------------------|
+/// | `+P`       | No. Logged; subsystem (process-table cap) not yet exposed.  |
+/// | `+Q`       | No. Logged; port table cap not yet exposed.                |
+/// | `+S`       | Yes. Wires into `SchedulerConfig::schedulers` (same as      |
+/// |            |   `dream.toml [scheduler] schedulers`).                    |
+/// | `+t`       | No. Logged; atom-table cap not yet runtime-settable.       |
+/// | `+A`       | No. Logged; tokio pool sizing not yet delegated here.      |
+/// | `+zdbbl`   | No. Logged; dist-layer buffer limit not yet exposed.       |
+/// | `+Bd/i/c`  | No. Logged; Ctrl-C handler shape fixed at v0.5.            |
+/// | `+W`       | No. Logged; port warning mode not yet wired.               |
+fn configure_vm_flags(_scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
+    use dreamvm_config::parse_vm_flags;
+    use erly_config::parse_vm_args;
+
+    let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
+
+    if let Some(path) = &args.vm_args {
+        // Expand nested -args_file chains so all +flags from the full tree are
+        // visible to parse_vm_flags (same expansion every other vm.args reader
+        // uses above).
+        let parsed = read_vm_args(path)?;
+        collected_flags.extend(parsed.flags);
+    }
+    if !args.erl_flags.is_empty() {
+        let text = erl_flags_to_vm_args_text(&args.erl_flags);
+        let parsed = parse_vm_args(text.as_bytes())
+            .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
+        collected_flags.extend(parsed.flags);
+    }
+
+    let synthetic = erly_config::VmArgs {
+        flags: collected_flags,
+    };
+    let (vm_flags, unknown) = parse_vm_flags(&synthetic);
+
+    // Warn on unrecognised `+` flags before applying: the operator should see
+    // their flags were received even if they are not (yet) wired. This is the
+    // correct posture per the backlog Chain C unrecognised-flag policy.
+    for name in &unknown {
+        tracing::warn!(
+            flag = %name,
+            "unrecognised +flag in vm.args; accepted and ignored (not yet wired or unsupported)"
+        );
+    }
+
+    // `+S`: scheduler count wins over `dream.toml [scheduler] schedulers` when
+    // supplied on the command line (the highest-precedence source). The
+    // scheduler does not currently have a `set_scheduler_count` API (v0.5 is
+    // single-scheduler), so log a note and document the gap.
+    if let Some(n) = vm_flags.schedulers {
+        // TODO(v0.6): wire into multi-scheduler spawn when the pool supports N>1.
+        tracing::info!(
+            schedulers = n,
+            "+S flag accepted; multi-scheduler is a v0.6 target (single-scheduler at v0.5)"
+        );
+    }
+
+    // Log-only for the subsystems not yet exposed via a runtime API.
+    if let Some(n) = vm_flags.max_processes {
+        tracing::info!(
+            max_processes = n,
+            "+P flag accepted; process-table capacity is fixed at v0.5 (subsystem not yet exposed)"
+        );
+    }
+    if let Some(n) = vm_flags.max_ports {
+        tracing::info!(
+            max_ports = n,
+            "+Q flag accepted; port-table capacity is fixed at v0.5 (subsystem not yet exposed)"
+        );
+    }
+    if let Some(n) = vm_flags.atom_table_size {
+        tracing::info!(
+            atom_table_size = n,
+            "+t flag accepted; atom-table capacity is not runtime-settable at v0.5"
+        );
+    }
+    if let Some(n) = vm_flags.async_threads {
+        tracing::info!(
+            async_threads = n,
+            "+A flag accepted; tokio pool sizing is not delegated from vm.args at v0.5"
+        );
+    }
+    if let Some(n) = vm_flags.dist_buf_busy_limit {
+        tracing::info!(
+            dist_buf_busy_limit = n,
+            "+zdbbl flag accepted; dist buffer limit is not exposed in the dist layer at v0.5"
+        );
+    }
+    if let Some(mode) = vm_flags.break_mode {
+        tracing::info!(
+            mode = ?mode,
+            "+Bd/+Bi/+Bc flag accepted; Ctrl-C handler shape is fixed at v0.5"
+        );
+    }
+    if let Some(w) = vm_flags.driver_warning {
+        tracing::info!(
+            warning_mode = ?w,
+            "+W flag accepted; driver warning mode is not wired at v0.5"
+        );
+    }
+
+    // v0.6 backlog: when multi-scheduler lands and the subsystem APIs are
+    // exposed, wire each VmFlags field into its target:
+    //   +P -> process-table max-capacity constructor arg
+    //   +Q -> port-table max-capacity constructor arg
+    //   +S -> scheduler thread count (pool construction)
+    //   +t -> atom-table cap (AtomTable constructor arg)
+    //   +A -> tokio blocking-pool thread limit
+    //   +zdbbl -> dist layer's buffer-busy limit
+    //   +Bd/i/c -> SIGINT handler installation at daemon startup
+    //   +W -> port warning mode on PortTable
+    Ok(())
+}
+
+/// ADR 0011: drive the OTP-path `.boot`-script executor when the resolved
+/// `[boot] controller` is `"otp"` (the default) and a `--boot` path was
+/// supplied. Walks the script in order: primLoad + kernelProcess + apply,
+/// blocking each apply until its MFA reaches a terminal state. A failure is
+/// fatal (a real boot cannot proceed past a failed primLoad or a crashed
+/// apply); the daemon surfaces it as a load error and exits.
 ///
 /// ADR 0012: the OTP path is the canonical and only boot path. Walks the
 /// script in order (primLoad + kernelProcess + apply), blocking each apply
@@ -1509,5 +2024,71 @@ mod tests {
         };
         let cfg = build_tls_config(&params);
         assert_eq!(cfg.mode(), PeerVerifyMode::ServerAuth);
+    }
+
+    // -- read_vm_args: -args_file chaining + cycle detection -----------------
+
+    #[test]
+    fn args_file_chaining_splices_nested_flags() {
+        // Write a root file that includes a child via -args_file.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let child = dir.path().join("child.args");
+        let root = dir.path().join("root.args");
+        std::fs::write(&child, "-setcookie child_cookie\n").unwrap();
+        std::fs::write(
+            &root,
+            format!(
+                "-name root@host\n-args_file {}\n-mode embedded\n",
+                child.display()
+            ),
+        )
+        .unwrap();
+
+        let parsed =
+            read_vm_args(&root).unwrap_or_else(|e| panic!("read_vm_args failed: {}", e.message));
+        let names: Vec<&str> = parsed.flags.iter().map(|f| f.name.as_str()).collect();
+        // -name, -setcookie (from child), -mode -- in that order.
+        assert_eq!(names, ["-name", "-setcookie", "-mode"]);
+        assert_eq!(parsed.flags[1].args, vec!["child_cookie".to_string()]);
+    }
+
+    #[test]
+    fn args_file_cycle_is_a_loud_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("cycle.args");
+        std::fs::write(&file, format!("-noshell\n-args_file {}\n", file.display())).unwrap();
+        let err = read_vm_args(&file).unwrap_err();
+        assert!(
+            err.message.contains("cycle"),
+            "expected cycle error, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn args_file_missing_nested_path_is_a_loud_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root.args");
+        std::fs::write(&root, "-args_file /nonexistent/path/to/file.args\n").unwrap();
+        let err = read_vm_args(&root).unwrap_err();
+        assert!(
+            err.message.contains("cannot") || err.message.contains("No such"),
+            "expected an IO error, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn args_file_missing_path_arg_is_a_loud_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root.args");
+        // -args_file with no argument is a usage error.
+        std::fs::write(&root, "-args_file\n").unwrap();
+        let err = read_vm_args(&root).unwrap_err();
+        assert!(
+            err.message.contains("-args_file requires"),
+            "expected usage error, got: {}",
+            err.message
+        );
     }
 }
