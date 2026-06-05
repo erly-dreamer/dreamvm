@@ -1517,18 +1517,20 @@ ships that DREAM is missing.
 
 ## Network back-pressure + correctness
 
-- **EMFILE -> `{error, emfile}` mapping.** Current catch-all in
-  `io_error_term` returns `{error, closed}`. Ranch + Cowboy
-  acceptor pools detect `emfile` to pause acceptors; mapping to
-  `closed` breaks the pause logic.
-- **`send_timeout` socket option enforcement.** Currently
-  silently accepted, never enforced. `gen_tcp:send` hangs
-  indefinitely on slow consumer. Phoenix WebSocket write path is
-  exposed; under adversarial clients the acceptor pool drains.
-- **`{active, N}` negative delta semantics.** OTP accumulates
-  negative N onto existing count (capped at 32767); DREAM rejects
-  with einval. Cowboy + Bandit use negative N for backlog
-  pressure reduction. BEAM-compat divergence.
+- ~~**EMFILE -> `{error, emfile}` mapping.**~~ CLOSED (commit 20fc64a).
+  `io_error_term` in tcp.rs, udp.rs, and resource.rs now checks raw OS errno
+  24 and maps to `emfile`. Also fixes `enotconn`, `eacces`, `etimedout`
+  mappings. Tests: `io_error_term_emfile_maps_to_emfile_atom` + 3 siblings.
+- ~~**`send_timeout` socket option enforcement.**~~ CLOSED (commit 20fc64a).
+  `SocketState` gains `send_timeout_ms` + `send_timeout_close` fields.
+  `bif_send_2` races the write against a tokio timeout on expiry returns
+  `{error, timeout}`; closes socket if `send_timeout_close=true`. `setopts` +
+  `getopts` wired. Test: `setopts_send_timeout_is_enforced_on_send`.
+- ~~**`{active, N}` negative delta semantics.**~~ CLOSED (commit 20fc64a).
+  `setopts` now accumulates signed-integer N onto `SocketState::active_count`
+  (mirrors `inet_drv.c:6962`); result < 0 clamps to 0 (passive), not einval.
+  Tests: `setopts_active_negative_delta_{reduces_count,to_zero_goes_passive,
+  on_passive_stays_passive_and_returns_ok}`.
 - **`{exit_on_close, false}` option** -- TCP half-close semantics
   for HTTP/1.1 pipelines. Currently accepted, ignored.
 
