@@ -34,7 +34,7 @@ is deferred.
 - Backends: `HashMap<Term, Vec<Term>>` for set/bag/duplicate_bag; `BTreeMap`
   for `ordered_set`.
 - Table-level `RwLock` for concurrent read access.
-- Core BIFs shipped (26):
+- Core BIFs shipped (34):
   - `ets:new/2` -- table creation with full option parsing
     (`parse_table_options` is a public export for BIF dispatch callers).
   - `ets:insert/2` -- single tuple or list of tuples.
@@ -58,6 +58,9 @@ is deferred.
     objects deleted. The match-spec body must evaluate to the atom `true` for
     the object to be deleted (OTP rule, `erl_db_hash.c::select_delete_on_match_res`
     line 2622: `if (match_res != am_true) return 0;`). `EtsRegistry::select_delete`.
+  - `ets:select_count/2` -- count objects whose match-spec body evaluates to
+    `true`; same body-must-be-true rule as `select_delete`.
+    `EtsRegistry::select_count`. OTP: `erl_db.c::ets_select_count_2`.
   - `ets:match_delete/2` -- delete all objects matching a pattern; returns
     `true`. Equivalent to `select_delete(Tab, [{Pattern, [], [true]}])`.
     `EtsRegistry::match_delete`.
@@ -77,6 +80,32 @@ is deferred.
     when the key is absent.
   - `ets:foldl/3` -- left fold over table via `BifProcess::apply_fun`.
   - `ets:foldr/3` -- right fold over table via `BifProcess::apply_fun`.
+  - `ets:rename/2` -- rename a named table; removes the old name from the
+    registry index, inserts the new name; returns the new atom. Non-atom new
+    name -> badarg. OTP: `erl_db.c::ets_rename_2`.
+  - `ets:take/2` -- atomic remove + return for a key; equivalent to
+    `lookup/2` + `delete/2` in one step. Empty list on missing key.
+    OTP: `erl_db.c::ets_take_2` (OTP 18.0+).
+  - `ets:safe_fixtable/2` -- no-op in DREAM's single-scheduler model;
+    validates inputs (Fix must be `true`/`false`; table must be accessible)
+    and returns `true`. Real fixation deferred to multi-scheduler (Chain S).
+    OTP: `erl_db.c::ets_safe_fixtable_2`.
+  - `ets:setopts/2` -- mutate table options post-creation: `{heir, none}`,
+    `{heir, Pid}`, `{heir, Pid, Data}`, `{protection, public|protected|private}`,
+    `{read_concurrency, bool}`, `{write_concurrency, bool}`. Owner-only.
+    OTP: `erl_db.c::ets_setopts_2`.
+  - `ets:match_spec_compile/1` -- compile a match-spec into an opaque form
+    `{'$dream_ms', SourceSpec}`. Validates by compiling; the source is stored
+    for re-compilation by `match_spec_run/2`. Term-round-trip safe (no embedded
+    native pointers). OTP: `ets.erl::match_spec_compile/1`.
+  - `ets:match_spec_run/2` -- apply a compiled match-spec to each element of a
+    list; returns the results of matching elements. Decodes the compiled form
+    and recompiles for each call. OTP: `ets.erl::match_spec_run/2` +
+    `match_spec_run_r/3` BIF.
+  - `ets:repair_continuation/2` -- restore a select continuation after
+    serialisation. DREAM continuations are pure term tuples (no embedded
+    MSRef), so they survive serialisation intact; this BIF validates inputs
+    and returns the continuation unchanged. OTP: `ets.erl::repair_continuation/2`.
 - Match-spec compiler and evaluator for the `ets:select*`/`match*` family
   (wired; not a stub). Supported guard set: `==`, `/=`, `=:=`, `=/=`, `<`,
   `>`, `=<`, `>=`, `is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`,
@@ -100,15 +129,20 @@ is deferred.
   scheduler drives the call site.
 - Heir/give_away protocol: `give_away/3` returns the ETS-TRANSFER 4-tuple for
   the scheduler to deliver; `{heir, Pid, Data}` option handled on owner exit.
-- **BIF dispatch note**: `EtsBifTable` and `EtsHoBifTable` wire the 26 regular
+- **BIF dispatch note**: `EtsBifTable` and `EtsHoBifTable` wire the 35 regular
   `ets:*/N` MFAs and the 2 higher-order MFAs (`foldl/3`, `foldr/3`) into the
   interpreter's `ProcessBifCtx` fallback chain. Both tables are constructed at
   `Scheduler::new` and live for the scheduler's lifetime. Interpreted Erlang
-  bytecode can call all 28 wired ETS BIFs via the `call_ext` / `call_ext_only`
+  bytecode can call all 37 wired ETS BIFs via the `call_ext` / `call_ext_only`
   dispatch path (A5 fix-pass; wired in `dreamvm-sched`). The B5 chunk added
-  `select/3`, `select/1`, `select_delete/2`, `match_delete/2`.
+  `select/3`, `select/1`, `select_delete/2`, `match_delete/2`. The v0.6 ETS
+  BIF surface chunk added `select_count/2`, `rename/2`, `take/2`,
+  `safe_fixtable/2`, `setopts/2`, `match_spec_compile/1`, `match_spec_run/2`,
+  `repair_continuation/2`.
 - Differential oracle entries in `tests/oracles/ets_oracle.toml` and
-  `tests/oracle.rs` (all green). The B5 chunk added Tracker-shaped vectors:
+  `tests/oracle.rs` (all green). The v0.6 ETS BIF surface chunk added 22
+  oracle entries (total 83) and 24 new oracle tests (total 88) covering the
+  8 new BIFs, all verified against OTP 29.0.1 source. The B5 chunk added Tracker-shaped vectors:
   `select/3` batching + `select/1` continuation, `select_delete/2` count +
   actual deletion (including the body-must-be-`true` rule), `match_delete/2`,
   and the `{rep}` constant-tuple-constructor guard, on ordered_set and
@@ -192,7 +226,7 @@ is deferred.
 ## Definition of done
 
 - [x] Four table types functional with correct OTP access semantics.
-- [x] Core BIF set implemented and passing the differential oracle (26 regular
+- [x] Core BIF set implemented and passing the differential oracle (34 regular
       + 2 HO BIFs; all oracle tests green).
 - [x] Match-spec compiler and evaluator for `ets:select/2` (wired, not a stub).
 - [x] `ets:select/3` + `ets:select/1` -- batched query with a deterministic
@@ -225,6 +259,20 @@ is deferred.
 - [x] `ets:lookup_element/4` -- shipped at v0.4 (see A3 chunk).
 - [x] `ets:foldl/3`, `ets:foldr/3` -- shipped at v0.4 via `BifProcess::apply_fun`
       (see A3 chunk; higher-order surface now available via `dreamvm-bif-traits`).
+- [x] `ets:select_count/2` -- count matching objects (v0.6 BIF surface chunk).
+- [x] `ets:rename/2` -- rename a named table (v0.6 BIF surface chunk).
+- [x] `ets:take/2` -- atomic remove + return for key (v0.6 BIF surface chunk).
+- [x] `ets:safe_fixtable/2` -- no-op stub with correct OTP input validation;
+      real fixation deferred to multi-scheduler (v0.6 BIF surface chunk).
+- [x] `ets:setopts/2` -- post-creation option mutation: heir, protection,
+      read/write_concurrency (v0.6 BIF surface chunk).
+- [x] `ets:match_spec_compile/1` -- compile a match-spec into an opaque form
+      (v0.6 BIF surface chunk).
+- [x] `ets:match_spec_run/2` -- run a compiled match-spec against a list
+      (v0.6 BIF surface chunk).
+- [x] `ets:repair_continuation/2` -- restore a select continuation; DREAM
+      continuations are term-safe so this is a validated pass-through
+      (v0.6 BIF surface chunk).
 
 ## Performance budget
 
@@ -237,14 +285,14 @@ is deferred.
 
 ## Test strategy
 
-- **Differential oracle**: 61 entries in `tests/oracles/ets_oracle.toml` against
+- **Differential oracle**: 83 entries in `tests/oracles/ets_oracle.toml` against
   OTP 29.0.1 (v0.3 core + v0.4 BIF surface + A3 bigint-counter arithmetic + B5
   Tracker `select`/`match` family + a match-spec correctness pass covering
   guard `==`/`=:=` arithmetic-vs-exact, cross-type term order, and strict
-  expr position). The new correctness vectors are also live-verified by
-  `gen-ets-oracle` spot-checks 10-12.
-  Coverage: all 26 shipped BIF operations have at least one oracle entry; bag,
-  ordered_set, set table types covered; error shapes for `badarg` covered.
+  expr position + v0.6 BIF surface chunk). The B5 correctness vectors are
+  also live-verified by `gen-ets-oracle` spot-checks 10-12.
+  Coverage: all 34 shipped regular BIF operations have at least one oracle entry;
+  bag, ordered_set, set table types covered; error shapes for `badarg` covered.
   v0.4 entries spot-check `lookup_element/4` default semantics,
   `update_element/3` both true/false/badarg cases, `update_counter/3-4`
   plain/tuple/warp/list/missing/default forms, `foldl/3` sum and empty-table,
