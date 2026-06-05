@@ -135,15 +135,15 @@ Status key:
 
 ### BIFs not covered above (selected gaps)
 
-| Module | Status |
-| ------ | ------ |
-| `asn1rt_nif` | partial (`decode_ber_tlv`, `encode_ber_tlv`, `encode_per_complete` implemented natively; used by Phoenix HTTPS certificate path) |
-| `jiffy` | partial (`jiffy:decode/1,2`, `jiffy:encode/1,2` implemented natively; used by JSON paths) |
-| `counters` | unimplemented |
-| `atomics` | unimplemented |
-| `inet_db` | unimplemented (auto-load attempted; not on acceptance path) |
-| `peer` | unimplemented |
-| `ssh` | unimplemented |
+| Module | Status | Notes |
+| ------ | ------ | ----- |
+| `asn1rt_nif` | partial | `decode_ber_tlv`, `encode_ber_tlv`, `encode_per_complete` implemented natively; used by Phoenix HTTPS certificate path |
+| `jiffy` | partial | `jiffy:decode/1,2`, `jiffy:encode/1,2` implemented natively; used by JSON paths |
+| `counters` | faithful | `counters:new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, `info/1` implemented natively in `dreamvm-bif-erlang::counters`. Both `atomics` and `write_concurrency` backends backed by `Arc<Vec<AtomicI64>>`. |
+| `atomics` | faithful | `atomics:new/2` (via `erts_internal:atomics_new/2`), `get/2`, `put/3`, `add/3`, `add_get/3`, `exchange/3`, `compare_exchange/4`, `info/1` all implemented natively in `dreamvm-bif-erlang::erts_internal`. The `atomics.erl` wrapper auto-loads and routes to DREAM's native BIFs. |
+| `inet_db` | unimplemented | auto-load attempted; not on acceptance path |
+| `peer` | unimplemented | |
+| `ssh` | unimplemented | |
 
 ---
 
@@ -183,9 +183,9 @@ Gaps that would block a real Phoenix deployment:
    Fix requires `apply_fun` trap+resume (backlog, substantial).
 2. `io` interactive path (IEx, `mix release` CLI tooling) is
    unimplemented (`nouser` mode only for v0.5).
-3. `telemetry`, `counters`, `atomics`, and `public_key` are the
+3. `public_key` and the incomplete `telemetry` apply_fun substrate are the
    highest-likelihood gaps for application code that goes beyond the
-   acceptance test surface.
+   acceptance test surface. `counters` and `atomics` are now faithful.
 
 For a complete picture of what is deferred and why, see
 `docs/process/backlog.md` *BEAM-compat bugs* sections.

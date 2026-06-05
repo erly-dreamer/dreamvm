@@ -793,9 +793,11 @@ Closed in v0.6 Chain D batch:
   `microstate_accounting`, `dirty_cpu_schedulers*`,
   `run_queues`, `fullsweep_after`, `min_heap_size`,
   `min_bin_vheap_size`.
-- `erts_internal:atomics_*` family (`atomics_new`, `_get`,
+- ~~`erts_internal:atomics_*` family (`atomics_new`, `_get`,
   `_put`, `_add`, `_exchange`, `_compare_exchange`, `_info`)
-  -- the BIF layer under `atomics.erl`.
+  -- the BIF layer under `atomics.erl`.~~ CLOSED. All implemented
+  natively in `dreamvm-bif-erlang::erts_internal`; `atomics.erl`
+  auto-loads and delegates to DREAM BIFs.
 - ~~**OTP 27+ `kernel:trace` session BIFs**~~ CLOSED (see
   knock-on OTP-29.0.1 section above). Session-scoped API works:
   `trace_session_create/3`, `trace_session_destroy/1`,
@@ -929,9 +931,10 @@ Closed in v0.6 Chain D batch:
   `crc32`, `adler32`). Blocks `.ez` archive loading, HTTP gzip,
   `prim_zip.beam`. Note: `term_to_binary [compressed]` no longer
   blocks on this -- DREAM uses flate2 directly for ETF compression.
-- `atomics` module: `erts_internal:atomics_*` family (under the
+- ~~`atomics` module: `erts_internal:atomics_*` family (under the
   BIFs cluster above). The pure-Erlang `atomics.beam` wrapper
-  works once the BIFs land.
+  works once the BIFs land.~~ CLOSED. BIFs landed; `atomics.erl`
+  routes to DREAM native BIFs.
 - `prim_buffer` NIF surface. Blocks `file:read_line/1` and
   buffered file I/O (log-file tails, config-file parsers,
   line-by-line escripts).
@@ -2397,12 +2400,10 @@ the diff location is named.
   only). Adds `erly-cookie` dep to `dreamvm-cli` Cargo.toml. Real
   design call: do we auto-create like OTP does, or read-only?
   Recommend `ensure_default` to match BEAM muscle memory.
-- **Stale `counters` entry in compat-matrix.** `docs/beam-compat-
-  matrix.md` lists `counters` as unimplemented; B4 implemented
-  the full native surface (`counters:new`, `get`, `add`, `sub`,
-  `put`, `info`). Sweep the matrix on each chunk so it stays
-  current. Add a `cargo xtask check-compat-matrix` lint that
-  cross-checks the matrix against the BIF table.
+- ~~**Stale `counters` entry in compat-matrix.**~~ CLOSED. Matrix
+  updated: `counters` and `atomics` both marked faithful with full
+  BIF surface listed. Residual: `cargo xtask check-compat-matrix`
+  lint (cross-checks matrix against BIF table) is still open.
 - **Commit SHA references in durable scope docs.** Per CLAUDE.md
   policy, SHAs in scope docs / ADRs / plan.md / stewardship docs
   rot on rebase. Sweep: `dreamvm-bif-erlang.md` (iter 47-52
@@ -2521,9 +2522,8 @@ and BEAM-user migration.
 - **`mix profile.fprof` / `eprof` / `cprof` / `tprof`** migration
   guide. Cross-link to backlog entries; document that these need
   the trace BIF substrate first.
-- **`compat-matrix` stale entries refresh.** `counters` is in
-  the matrix as unimplemented but landed at B4. Sweep the matrix
-  on each chunk so it stays current.
+- ~~**`compat-matrix` stale entries refresh.**~~ CLOSED. `counters`
+  and `atomics` rows updated to faithful with full BIF surface.
 
 # v0.6-CONTINGENT -- gated on perf bar
 
