@@ -558,6 +558,18 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // warn-and-continue (operator typos must not bring down nodes).
     configure_vm_flags(&mut scheduler, &args)?;
 
+    // Log the HEART_COMMAND value so operators can verify it is set correctly.
+    // The heart protocol is not yet implemented; this is read-and-store only
+    // so a future implementation can consume it without another env scan.
+    // OTP reference: heart.c HEART_COMMAND_ENV.
+    if let Some(ref cmd) = config.heart_command {
+        tracing::info!(
+            heart_command = %cmd,
+            "HEART_COMMAND read at startup; heart protocol not yet implemented (v0.7 target) -- \
+             restart command will be used by the heart watchdog when the protocol is wired"
+        );
+    }
+
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
     let boot_script_ran = args.boot.is_some();
@@ -834,9 +846,24 @@ fn configure_code_path(
 ///
 /// The flag name is stored with its leading `-`/`+` stripped so the lookup
 /// key matches OTP's `init:get_argument(progname)` shape.
+///
+/// ## `-heart` stub handling
+///
+/// `-heart` is intentionally **not** forwarded to `init_args`. OTP's
+/// `heart.erl::check_start_heart/0` calls `init:get_argument(heart)` at
+/// startup: if the result is `{ok, [[]]}` (flag present), it tries to
+/// `open_port({spawn, 'heart'}, ...)` to start the external heart binary,
+/// which does not exist in a DREAM deployment. By withholding the flag from
+/// `init_args`, `check_start_heart` gets `error` instead, throws `no_heart`,
+/// and heart.erl silently does not start -- the OTP-idiomatic "heart not
+/// configured" path. The daemon emits a single warning at startup so the
+/// operator knows auto-restart is disabled for this session.
+///
+/// Reference: `lib/kernel/src/heart.erl::check_start_heart/0`.
 fn configure_init_args(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
     use erly_config::parse_vm_args;
 
+    let mut heart_seen = false;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
 
     if let Some(path) = &args.vm_args {
@@ -844,7 +871,11 @@ fn configure_init_args(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(
         // sees all flags from the full include tree, not just the top-level file.
         let parsed = read_vm_args(path)?;
         for flag in &parsed.flags {
-            pairs.push((flag.name.clone(), flag.args.clone()));
+            if flag.name == "-heart" {
+                heart_seen = true;
+            } else {
+                pairs.push((flag.name.clone(), flag.args.clone()));
+            }
         }
     }
     if !args.erl_flags.is_empty() {
@@ -852,8 +883,23 @@ fn configure_init_args(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(
         let parsed = parse_vm_args(text.as_bytes())
             .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
         for flag in &parsed.flags {
-            pairs.push((flag.name.clone(), flag.args.clone()));
+            if flag.name == "-heart" {
+                heart_seen = true;
+            } else {
+                pairs.push((flag.name.clone(), flag.args.clone()));
+            }
         }
+    }
+
+    // Warn once if -heart was present. The flag is not forwarded to init_args
+    // (see the function-level doc for the full rationale). One warning per
+    // boot is enough; a production release script passes -heart every time.
+    if heart_seen {
+        tracing::warn!(
+            "-heart flag received; heart not yet implemented -- auto-restart disabled. \
+             DREAM will run without a watchdog; use systemd/Docker restart policies instead. \
+             (v0.7 target: real heart process)"
+        );
     }
 
     // Forward `RELEASE_*` env vars as init_args flags so OTP and user code can

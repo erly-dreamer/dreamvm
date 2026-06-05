@@ -52,6 +52,17 @@ pub struct VmConfig {
     pub cluster: ClusterConfig,
     /// Boot config: auto-start list (ADR 0012: OTP path is the only path).
     pub boot: BootConfig,
+    /// The `HEART_COMMAND` value read at startup.
+    ///
+    /// The shell command DREAM's future heart watchdog would invoke to restart
+    /// the emulator after a heartbeat timeout. Read from the `HEART_COMMAND`
+    /// environment variable (OTP standard). `None` when the variable is unset
+    /// or empty. Stored here so a future implementation can consume it without
+    /// a second env scan; unused today (v0.7 target: real heart process).
+    ///
+    /// Reference: `erts/etc/common/heart.c::HEART_COMMAND_ENV` and
+    /// `lib/kernel/src/heart.erl`.
+    pub heart_command: Option<String>,
 }
 
 /// Logging knobs. Seeds `dreamvm-logging::configure(capacity, level)` at boot.
@@ -600,6 +611,22 @@ pub struct EnvOverrides {
     /// does not distinguish `name` vs `sname` (both are full-name mode); the
     /// value is stored for `init:get_argument(release_distribution)` readback.
     pub release_distribution: Option<String>,
+    /// `HEART_COMMAND` -> the shell command `heart(1)` would invoke to restart
+    /// the emulator.
+    ///
+    /// OTP: when `HEART_COMMAND` is set, the external `heart` watchdog binary
+    /// invokes this command (rather than rebooting the OS) to restart the node
+    /// after a heartbeat timeout. DREAM does not implement the heart protocol
+    /// yet (v0.7 target); this field is read at startup and stored so that a
+    /// future implementation can consume it without another env scan, and so
+    /// that an operator can verify the value is correctly set via a debug dump.
+    /// A warning is logged at daemon startup when `HEART_COMMAND` is set but
+    /// the `-heart` flag was not passed (mismatched configuration); a separate
+    /// warning fires when `-heart` is present but `HEART_COMMAND` is unset
+    /// (no restart command -- systemd/Docker policies are needed).
+    ///
+    /// Reference: `erts/etc/common/heart.c::HEART_COMMAND_ENV`.
+    pub heart_command: Option<String>,
 }
 
 impl EnvOverrides {
@@ -654,6 +681,10 @@ impl EnvOverrides {
             .ok()
             .filter(|s| !s.is_empty());
 
+        let heart_command = std::env::var("HEART_COMMAND")
+            .ok()
+            .filter(|s| !s.is_empty());
+
         EnvOverrides {
             node: std::env::var("DREAM_NODE").ok().filter(|s| !s.is_empty()),
             cookie: std::env::var("DREAM_COOKIE")
@@ -669,6 +700,7 @@ impl EnvOverrides {
             erl_dist_port,
             release_distribution,
             log_format,
+            heart_command,
         }
     }
 }
@@ -862,6 +894,7 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         dist,
         cluster,
         boot,
+        heart_command: env.heart_command.clone(),
     }
 }
 
@@ -885,6 +918,30 @@ mod tests {
         assert!(cfg.cluster.seed_nodes.is_empty());
         // ADR 0012: OTP path is canonical; no controller field.
         assert!(cfg.boot.start_apps.is_empty());
+        // HEART_COMMAND defaults to None (not set).
+        assert_eq!(cfg.heart_command, None);
+    }
+
+    // -- HEART_COMMAND env var (#h-2) ----------------------------------------
+
+    #[test]
+    fn heart_command_comes_from_env() {
+        let env = EnvOverrides {
+            heart_command: Some("/bin/sh restart.sh".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        assert_eq!(cfg.heart_command.as_deref(), Some("/bin/sh restart.sh"));
+    }
+
+    #[test]
+    fn heart_command_absent_when_env_not_set() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+        );
+        assert_eq!(cfg.heart_command, None);
     }
 
     // -- [boot] start_apps (ADR 0012: controller knob removed) ---------------

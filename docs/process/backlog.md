@@ -1671,13 +1671,19 @@ ships that DREAM is missing.
   `dreamvm_timer` wheel has no documented thread-safety contract;
   latent bug for multi-scheduler chunk. CONTINGENT on multi-
   scheduler landing.
-- **`HEART_COMMAND` env var read.** Heart binary restarts VM via
-  this env var; DREAM never propagates it.
-- **`-heart` flag handling.** Production `mix release` defaults
-  to `-heart`. DREAM crashes on boot when flag is present (not
-  silent degradation). Hard failure for any standard production
-  release. Promote heart from v0.6-OUT to at least "stub-handle
-  the flag gracefully."
+- **`HEART_COMMAND` env var read -- CLOSED.** `EnvOverrides::heart_command`
+  reads `HEART_COMMAND` at daemon startup; `VmConfig::heart_command` stores
+  it; `run_node` logs it at `info` level. Heart protocol not yet
+  implemented (v0.7 target); field is read-and-store only.
+  See `docs/crates/dreamvm-cli.md` "HEART_COMMAND env var (v0.6)".
+- **`-heart` flag handling -- CLOSED.** `-heart` is now accepted without
+  crashing: the flag is filtered from `init_args` in `configure_init_args`
+  so OTP's `heart.erl::check_start_heart/0` sees `error` (the "heart not
+  configured" OTP path) and the external heart binary is never spawned.
+  A single `tracing::warn!` at startup notifies the operator that
+  auto-restart is disabled. Use systemd/Docker restart policies until the
+  real heart protocol lands (v0.7 target).
+  See `docs/crates/dreamvm-cli.md` "`-heart` flag stub (v0.6)".
 
 # Hot upgrade lifecycle (Phase 8b expansion)
 

@@ -148,6 +148,24 @@ later `run-release` / `migrate` surface is still future work.
   | `RELEASE_DISTRIBUTION` | `none` -> non-distributed even if DREAM_NODE set; `name`/`sname` -> preserve node name |
   | `RELEASE_VSN/ROOT/TMP/PROG/COMMAND/NODE` | Forwarded as init_args flags for `init:get_argument/1` readback |
 
+  **`-heart` flag stub (v0.6).** Production `mix release` scripts pass
+  `-heart` on every boot. DREAM accepts the flag without crashing: the flag
+  is filtered out of `init_args` before being stored, so OTP's
+  `heart.erl::check_start_heart/0` sees `error` from `init:get_argument(heart)`
+  and throws `no_heart` -- the OTP-idiomatic "heart not configured" path
+  (`lib/kernel/src/heart.erl`). The external `heart(1)` binary is never spawned.
+  A single `tracing::warn!` at startup notifies the operator that auto-restart
+  is disabled. Use systemd/Docker restart policies instead until the real
+  heart protocol lands (v0.7 target). Reference: `docs/process/backlog.md`
+  "Other resilience".
+
+  **`HEART_COMMAND` env var (v0.6).** `HEART_COMMAND` is read at daemon
+  startup and stored in `VmConfig::heart_command`. The value is logged at
+  `info` level so operators can verify it is set correctly. The heart restart
+  protocol is not yet implemented; the field is read-and-store only so a
+  future implementation can consume it without another env scan. Reference:
+  `erts/etc/common/heart.c::HEART_COMMAND_ENV`.
+
   **Signal handling (v0.6).** Signal handlers are installed after OTP boot
   completes:
 
@@ -195,12 +213,14 @@ later `run-release` / `migrate` surface is still future work.
   net-tick on its idle timer throughout, so a fully-idle cluster stays connected.
   - Trailing `-- ERL_FLAGS...` -- OTP `erl`-style forward-compat flags a
     release boot script may pass (`-name`, `-sname`, `-setcookie`, `-config`,
-    `-pa`, `-pz`, `-proto_dist`, `-boot`, `-mode`, `-noshell`, `-s`, `-run`,
-    `-eval`, `+P`, `+Q`, `+S`, `+A`, `+t`, `+zdbbl`, `+Bd`, `+Bi`, `+Bc`,
-    `+W`, ...). Recognised knobs feed the precedence chain via B2's `vm.args`
-    projection; the rest are accepted-and-ignored so a stock boot script does
-    not choke. An explicit `--name`/`--cookie` flag wins over a
-    `-name`/`-setcookie` in the trailing flags (`CliOverrides::merge_over`).
+    `-pa`, `-pz`, `-proto_dist`, `-boot`, `-mode`, `-noshell`, `-heart`,
+    `-s`, `-run`, `-eval`, `+P`, `+Q`, `+S`, `+A`, `+t`, `+zdbbl`, `+Bd`,
+    `+Bi`, `+Bc`, `+W`, ...). Recognised knobs feed the precedence chain via
+    B2's `vm.args` projection; the rest are accepted-and-ignored so a stock
+    boot script does not choke. An explicit `--name`/`--cookie` flag wins over
+    a `-name`/`-setcookie` in the trailing flags (`CliOverrides::merge_over`).
+    `-heart` is specifically stub-handled (see above): accepted without crash,
+    auto-restart disabled, single warning emitted.
 
   **erl-shim flags (Chain C, v0.6).** The following OTP-compat flags are
   now wired:
