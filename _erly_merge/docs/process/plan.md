@@ -119,49 +119,9 @@ ground bar this session enforced workspace-wide.
 
 ## Recent discoveries
 
-Routed from the four-axis saturation-sweep wave (2026-06):
-
-- **All four periodic-audit axes reached coverage saturation.**
-  Axis-1 (scope-doc-vs-code, 14 batches) closed first; axis-3
-  (test discipline, 12 batches) reached saturation 2026-06;
-  axis-4 (oracle discipline, 11 batches) reached saturation
-  2026-06. Axis-2 (cross-crate prose) covered 5 batches across
-  major docs + ADRs; remaining content is small and stable.
-  See `docs/process/periodic-audit.md` for next-round cadence.
-
-- **Recurring patterns identified across axes:** ADR 0010
-  ("view crate") vs ADR 0016 ("adapter-crate carve-out")
-  template-copy mislabel (16+ instances across batches 6-11);
-  bare `Per ADR 0016` citations missing the "(adapter-crate
-  oracle carve-out)" label (5+); stale `#[ignore]` claims
-  where code uses OtpFixture self-skip (4+); missing
-  oracle-discipline statements on blocking-sibling adapter
-  crates (3+); missing ADR-0036 bridge-inheritance citations
-  (4+ bridge pairs). Workspace-wide ADR-citation sweep + tokio
-  re-export sweep dispatched 2026-06 to close all remaining
-  instances proactively rather than per-batch.
-
-- **One residual latent bug worth flagging.** The EPMD-race
-  fix (2026-06) reduces the cross-binary realotp flake to
-  statistical noise via probe + retry, but does NOT eliminate
-  the rare false-positive case where a process's `port_please`
-  probe hits a WINNING peer's epmd (returning `NotFound`) and
-  proceeds against the wrong daemon. Per-binary FIXTURE_START_LOCK
-  + 5-attempt retry makes 5 consecutive collisions vanishingly
-  rare; a single-shared-epmd architecture is the only fix that
-  eliminates the residual. Trigger: a flake recurs that survives
-  the retry loop, or a workspace-level single-epmd consumer
-  surfaces. See `docs/process/backlog.md` Known bugs (Closed
-  2026-06) for the resolved-but-residual note.
-
-- **Pattern for future oracle authors with stateful BIFs:**
-  cluster-mutate's verb probe (2026-06) compiles a helper Erlang
-  module (`oracle_target`, `oracle_app`) on the peer via
-  `code:load_binary/3` to host stable processes and apps across
-  scenarios. ETS oracles use the same pattern (a "guardian"
-  process owns long-lived ETS tables). Document this as a
-  reference pattern when the next stateful-BIF codec oracle
-  lands (likely erly-sys; queued in backlog).
+(empty -- discoveries get distilled and routed to backlog /
+scope docs / stewardship at each loop step; a non-empty section
+after a commit means the loop was not followed)
 
 ## Eventually
 

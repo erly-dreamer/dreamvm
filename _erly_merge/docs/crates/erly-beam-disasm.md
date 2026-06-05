@@ -348,7 +348,11 @@ disassembles a whole release tree in a latency-sensitive loop.
   `bs_get_utf16`, `bs_skip_utf16`, `bs_get_utf32`, `bs_skip_utf32`,
   `bs_utf8_size`, `bs_utf16_size`, `bs_put_utf8`, `bs_put_utf16`,
   `bs_put_utf32`) do appear in the oracle corpus and are pinned by
-  real fixtures.
+  real fixtures. *Trigger:* the multi-OTP-toolchain matrix
+  (`otp-matrix.toml` + `just preflight-matrix`) gains a pre-OTP-25
+  row whose compiled `.beam` corpus exercises the older opcodes,
+  at which point the oracle gains the missing differential coverage
+  with no code change to `erly-beam-disasm`.
 
 ## Runtime stance
 
