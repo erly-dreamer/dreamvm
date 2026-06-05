@@ -143,10 +143,3 @@ questions* section.
   its place when the boundary is settled; add to the roadmap once the scope is
   named. Genuinely-undecided shape (which formats in one crate vs split
   per source); not yet routable to a scope doc because no scope doc exists.
-
-Routed out this session (decided-where-they-belong, not undecided):
-`LowLevelInstruction` consolidation lives in `erly-relup.md` (the "eventual
-1.0 sweep" note); post-handshake `DistBlockingError` variant consolidation is
-`erly-erldist-blocking.md` Open Q5; the dist-pool fan-out benchmark workload
-is `erly-dist-pool-blocking.md` Open Q5; erldist oracle residual variance is
-`erly-erldist.md` Open Q8 (already there; plan pointer dropped).
