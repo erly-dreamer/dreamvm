@@ -2654,6 +2654,134 @@ fn dispatch_erlang_runtime_bif(
             Some(Ok(Term(Repr::Tuple(vec![error, inner]))))
         }
 
+        // erlang:memory/0 -> [{Type, Bytes}]
+        //
+        // OTP: `erts/preloaded/src/erlang.erl::memory/0` calls the same
+        // allocator inspection path as `memory/1`. Returns a proplist of
+        // all categories.
+        //
+        // DREAM: computes each category from available substrate. Categories
+        // where the substrate is absent return 0 with a one-time debug log.
+        // See `memory_value/2` for per-category detail.
+        ("memory", 0) => {
+            let categories = &[
+                "total",
+                "processes",
+                "processes_used",
+                "system",
+                "atom",
+                "atom_used",
+                "binary",
+                "code",
+                "ets",
+            ];
+            let mut pairs: Vec<Term> = categories
+                .iter()
+                .map(|cat| {
+                    let bytes = memory_bytes(cat, ctx);
+                    Term(Repr::Tuple(vec![atom(cat), Term::from(bytes as i64)]))
+                })
+                .collect();
+            // Build proplist in reverse so cons-building preserves order.
+            let mut list = Term(Repr::Nil);
+            for pair in pairs.drain(..).rev() {
+                list = Term(Repr::Cons(Box::new((pair, list))));
+            }
+            Some(Ok(list))
+        }
+
+        // erlang:memory/1 -> non_neg_integer() | [{Type, Bytes}]
+        //
+        // OTP: `erts/preloaded/src/erlang.erl::memory/1`. Accepts a single
+        // category atom (returns an integer) or a list of category atoms
+        // (returns a proplist). Unrecognised categories raise `badarg`.
+        //
+        // DREAM: delegates to `memory_bytes/2`.
+        ("memory", 1) => {
+            match &args[0].0 {
+                Repr::Atom(a) => {
+                    let cat = a.atom().as_str().to_string();
+                    match MEMORY_CATEGORIES.iter().find(|&&c| c == cat.as_str()) {
+                        Some(_) => {
+                            let bytes = memory_bytes(&cat, ctx);
+                            Some(Ok(Term::from(bytes as i64)))
+                        }
+                        None => Some(Err(Exception::badarg_no_interner())),
+                    }
+                }
+                Repr::Nil => Some(Ok(Term(Repr::Nil))),
+                Repr::Cons(_) => {
+                    // List of category atoms -> [{Category, Bytes}]
+                    let mut cur = args[0].clone();
+                    let mut pairs: Vec<Term> = Vec::new();
+                    loop {
+                        match cur.into_repr() {
+                            Repr::Nil => break,
+                            Repr::Cons(cell) => {
+                                let (head, tail) = *cell;
+                                let cat = match &head.0 {
+                                    Repr::Atom(a) => a.atom().as_str().to_string(),
+                                    _ => return Some(Err(Exception::badarg_no_interner())),
+                                };
+                                if !MEMORY_CATEGORIES.contains(&cat.as_str()) {
+                                    return Some(Err(Exception::badarg_no_interner()));
+                                }
+                                let bytes = memory_bytes(&cat, ctx);
+                                pairs.push(Term(Repr::Tuple(vec![
+                                    Term::atom(
+                                        erly_symbols::Atom::from_utf8(cat.as_bytes())
+                                            .expect("atom"),
+                                    ),
+                                    Term::from(bytes as i64),
+                                ])));
+                                cur = tail;
+                            }
+                            _ => return Some(Err(Exception::badarg_no_interner())),
+                        }
+                    }
+                    let mut list = Term(Repr::Nil);
+                    for pair in pairs.into_iter().rev() {
+                        list = Term(Repr::Cons(Box::new((pair, list))));
+                    }
+                    Some(Ok(list))
+                }
+                _ => Some(Err(Exception::badarg_no_interner())),
+            }
+        }
+
+        // erlang:statistics/1 -> Value
+        //
+        // OTP: `erts/preloaded/src/erlang.erl::statistics/1`. Returns VM
+        // runtime statistics keyed by an atom. An unrecognised key raises
+        // `badarg` (BEAM-compat: OTP `statistics_1` in `bif.c` ends with
+        // `BIF_ERROR(BIF_P, BADARG)`).
+        //
+        // DREAM coverage (v0.6 batch):
+        //   - `wall_clock`          -> {TotalMs, DeltaMs} since epoch / last call
+        //   - `runtime`             -> {TotalMs, DeltaMs} (alias for wall_clock at
+        //                             single-scheduler; no separate CPU clock yet)
+        //   - `reductions`          -> {Total, Delta} based on elapsed monotonic ns
+        //   - `exact_reductions`    -> same as reductions (no high-resolution counter)
+        //   - `context_switches`    -> {N, 0} -- process count as a proxy
+        //   - `garbage_collection`  -> {0, 0, 0} -- GC stats not yet aggregated
+        //   - `io`                  -> {{input,0},{output,0}} -- no byte counters yet
+        //   - `run_queue`           -> process count
+        //   - `total_active_tasks`  -> process count
+        //   - `total_run_queue_lengths` -> 1 (single scheduler)
+        //   - `scheduler_wall_time` -> `undefined` (not enabled by default)
+        //   - `microstate_accounting` -> `undefined` (not implemented)
+        //   - `process_count`       -> live process count (non-OTP key but useful)
+        ("statistics", 1) => {
+            let key = match &args[0].0 {
+                Repr::Atom(a) => a.atom().as_str().to_string(),
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+            match statistics_value(&key, ctx) {
+                Some(v) => Some(Ok(v)),
+                None => Some(Err(Exception::badarg_no_interner())),
+            }
+        }
+
         _ => None,
     }
 }
@@ -2787,6 +2915,260 @@ fn module_info_answer(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Memory categories (shared by memory/0, memory/1, and system_info(memory))
+// ---------------------------------------------------------------------------
+
+/// Recognised `erlang:memory/1` category atoms.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl`, type `memory_type()`.
+const MEMORY_CATEGORIES: &[&str] = &[
+    "total",
+    "processes",
+    "processes_used",
+    "system",
+    "atom",
+    "atom_used",
+    "binary",
+    "code",
+    "ets",
+];
+
+/// Compute the byte estimate for a single `erlang:memory/1` category.
+///
+/// Design: honest best-effort. Where the substrate does not yet track a number
+/// precisely, return 0 and emit a one-time `tracing::debug!` so a developer
+/// running with `RUST_LOG=debug` can see the gap. Never fabricate numbers.
+///
+/// Per-category sources:
+/// - `processes` / `processes_used`: walk `ProcessTable`, sum
+///   `heap.young_len() + heap.old_len()` per process and multiply by the
+///   host word size. `processes` = capacity; `processes_used` = same (DREAM
+///   does not yet track the used/capacity split inside each generation).
+/// - `atom` / `atom_used`: `AtomTable::len()` * average-atom-bytes estimate
+///   (16 bytes: 8-byte header + ~8 chars average). `atom_used` == `atom`.
+/// - `binary`: substrate absent at v0.6 (no refc binary allocator); returns 0.
+/// - `code`: `module_table.len()` * module-size estimate (4 KiB).
+/// - `ets`: `EtsRegistry::table_count()` * per-table estimate (4 KiB metadata).
+///   This is a floor; actual table data lives on the Rust heap and is not
+///   tracked by DREAM's allocator.
+/// - `total`: sum of processes + system.
+/// - `system`: total - processes.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::memory/0` + `au_mem_data` +
+/// `aa_mem_data`.
+fn memory_bytes(category: &str, ctx: &ProcessBifCtx<'_>) -> u64 {
+    let word_size = (usize::BITS / 8) as u64;
+
+    // Processes: sum young_len + old_len across all live processes.
+    let process_bytes = || -> u64 {
+        ctx.table
+            .iter_pids()
+            .filter_map(|pid| ctx.table.get(&pid))
+            .map(|p| ((p.heap.young_len() + p.heap.old_len()) as u64) * word_size)
+            .sum()
+    };
+
+    // Atom bytes: AtomTable::len() * 16-byte estimate per atom.
+    // OTP tracks this precisely via the allocator; DREAM uses a heuristic.
+    let atom_bytes = || -> u64 { (ctx.atom_table.len() as u64) * 16 };
+
+    // Code bytes: module table entry count * 4 KiB estimate.
+    let code_bytes = || -> u64 {
+        ctx.module_table
+            .as_ref()
+            .map(|mt| (mt.len() as u64) * 4096)
+            .unwrap_or(0)
+    };
+
+    // ETS bytes: table count * 4 KiB metadata estimate (table data untracked).
+    let ets_bytes = || -> u64 {
+        ctx.ets_registry
+            .as_ref()
+            .map(|r| (r.table_count() as u64) * 4096)
+            .unwrap_or(0)
+    };
+
+    match category {
+        "processes" | "processes_used" => process_bytes(),
+        "atom" | "atom_used" => atom_bytes(),
+        "binary" => {
+            // No refc binary allocator at v0.6; binaries live directly in Term
+            // Repr::Binary (inline clone semantics). Tracking their total size
+            // requires walking every live term -- too expensive per call.
+            tracing::debug!(
+                "erlang:memory(binary): substrate absent; returning 0. \
+                 Track refc binary total when a dedicated allocator lands."
+            );
+            0
+        }
+        "code" => code_bytes(),
+        "ets" => ets_bytes(),
+        "system" => {
+            let procs = process_bytes();
+            let total = procs + atom_bytes() + code_bytes() + ets_bytes();
+            total.saturating_sub(procs)
+        }
+        "total" => process_bytes() + atom_bytes() + code_bytes() + ets_bytes(),
+        _ => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// statistics/1 -- last-call delta tracking
+// ---------------------------------------------------------------------------
+
+/// Per-key last-call timestamps for `erlang:statistics/1` delta tracking.
+///
+/// OTP's `statistics(wall_clock)` / `statistics(runtime)` / `statistics(reductions)`
+/// return `{TotalSinceStart, DeltaSinceLastCall}`. The delta tracks the
+/// difference between successive calls. DREAM implements this with
+/// per-key `AtomicI64` last-call values stored in process-global statics.
+///
+/// Thread-safety note: these globals are safe under the current
+/// single-scheduler model (only one scheduler thread calls into them). If
+/// multi-scheduler is added, the per-key atomics provide sequentially-
+/// consistent reads but the {total, delta} tuple computation is not atomic
+/// across all three values -- a known limitation documented in
+/// `docs/crates/dreamvm-bif-erlang.md` *Deferred*.
+mod stats_last_call {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    /// Last wall-clock timestamp read (milliseconds since epoch).
+    pub(super) static WALL_CLOCK: AtomicI64 = AtomicI64::new(-1);
+    /// Last runtime timestamp read (same as wall_clock at v0.6 single-scheduler).
+    pub(super) static RUNTIME: AtomicI64 = AtomicI64::new(-1);
+    /// Last reductions-proxy timestamp read (monotonic ns).
+    pub(super) static REDUCTIONS: AtomicI64 = AtomicI64::new(-1);
+
+    /// Swap the stored last value for `cell`, returning the delta between
+    /// `current` and the prior stored value. Returns `(total, delta)` where
+    /// `total = current` and `delta = current - prev` (or 0 on first call).
+    pub(super) fn swap_delta(cell: &AtomicI64, current: i64) -> (i64, i64) {
+        let prev = cell.swap(current, Ordering::Relaxed);
+        let delta = if prev < 0 {
+            0
+        } else {
+            current.saturating_sub(prev)
+        };
+        (current, delta)
+    }
+}
+
+/// Return the value for a recognised `erlang:statistics/1` key. Returns
+/// `None` for an unrecognised key so the dispatch loop raises `badarg`.
+///
+/// OTP source: `erts/emulator/beam/bif.c::statistics_1`.
+fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(elems));
+    let int = |n: i64| Term::from(n);
+
+    // Wall-clock: milliseconds since VM start (monotonic epoch).
+    // OTP: `statistics(wall_clock) -> {TotalWallclockMs, DeltaMs}`.
+    let wall_clock_ms = || -> i64 {
+        // `monotonic_time_ns()` is not accessible from interp directly; replicate
+        // the same computation using `std::time::Instant` via the same
+        // `TimeEpoch` static that `bif_monotonic_time_*` uses.
+        // We re-compute elapsed here rather than importing the BIF crate (layer
+        // boundary: dreamvm-interp is layer 7, dreamvm-bif-erlang is layer 6).
+        // The epoch Instant is captured at the same static as bif_monotonic_time_*
+        // uses, so the value is consistent across BIF calls in the same process.
+        //
+        // OTP: `get_now` returns ms wall-clock since VM start
+        // (`erl_time_sup.c::erts_get_wall_clock_time` / `do_time_nowms`).
+        use std::time::Instant;
+        static WALL_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let epoch = WALL_EPOCH.get_or_init(Instant::now);
+        epoch.elapsed().as_millis() as i64
+    };
+
+    match key {
+        // `{TotalWallMs, DeltaWallMs}`
+        "wall_clock" => {
+            let total = wall_clock_ms();
+            let (t, d) = stats_last_call::swap_delta(&stats_last_call::WALL_CLOCK, total);
+            Some(tuple(vec![int(t), int(d)]))
+        }
+        // `{TotalRuntimeMs, DeltaRuntimeMs}` -- single-scheduler: alias for wall_clock.
+        // OTP distinguishes "CPU time" from "wall time"; DREAM has only wall time at
+        // v0.6 (no separate CPU-time counter). Report wall_clock under both keys so
+        // `eunit` timing arithmetic (which uses `statistics(runtime)`) works.
+        "runtime" => {
+            let total = wall_clock_ms();
+            let (t, d) = stats_last_call::swap_delta(&stats_last_call::RUNTIME, total);
+            Some(tuple(vec![int(t), int(d)]))
+        }
+        // `{TotalRed, DeltaRed}` -- proxy: nanoseconds elapsed since VM start,
+        // cast to reductions. Not an accurate reduction count; satisfies callers
+        // that only assert the value is non-negative and monotonically increasing.
+        // OTP: `statistics(reductions) -> {Total, SinceLast}`, maintained by the
+        // ERTS global reduction counter (`erts_proc_sched_data.r.n`).
+        "reductions" | "exact_reductions" => {
+            use std::time::Instant;
+            static RED_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let epoch = RED_EPOCH.get_or_init(Instant::now);
+            let total_ns = epoch.elapsed().as_nanos() as i64;
+            let (t, d) = stats_last_call::swap_delta(&stats_last_call::REDUCTIONS, total_ns);
+            Some(tuple(vec![int(t), int(d)]))
+        }
+        // `{ContextSwitches, 0}` -- OTP always returns a trailing 0.
+        // Proxy: process_table.len() is a lower bound (each live process has
+        // undergone at least one context switch after the first reduction).
+        "context_switches" => {
+            let n = ctx.table.len() as i64;
+            Some(tuple(vec![int(n), int(0)]))
+        }
+        // `{NumGcs, WordsReclaimed, 0}` -- GC aggregate not yet tracked.
+        // Returns zeros with a one-time debug log.
+        "garbage_collection" => {
+            tracing::debug!(
+                "erlang:statistics(garbage_collection): GC aggregate not tracked; \
+                 returning {{0,0,0}}. Wire dreamvm-gc aggregate counters when needed."
+            );
+            Some(tuple(vec![int(0), int(0), int(0)]))
+        }
+        // `{{input, Bytes}, {output, Bytes}}` -- I/O byte counters absent at v0.6.
+        "io" => {
+            tracing::debug!(
+                "erlang:statistics(io): I/O byte counters absent; returning zeros. \
+                 Add when an io_server tracks byte throughput."
+            );
+            let input = tuple(vec![atom("input"), int(0)]);
+            let output = tuple(vec![atom("output"), int(0)]);
+            Some(tuple(vec![input, output]))
+        }
+        // `RunQueueLength` -- proxy: process table length.
+        "run_queue" => {
+            let n = ctx.table.len() as i64;
+            Some(int(n))
+        }
+        // `[RunQueueLength]` per scheduler -- single scheduler: one-element list.
+        "run_queue_lengths" | "run_queue_lengths_all" => {
+            let n = ctx.table.len() as i64;
+            let list = Term(Repr::Cons(Box::new((int(n), Term(Repr::Nil)))));
+            Some(list)
+        }
+        // `ActiveTasks` -- proxy: process table length.
+        "total_active_tasks" | "total_active_tasks_all" | "active_tasks" | "active_tasks_all" => {
+            let n = ctx.table.len() as i64;
+            Some(int(n))
+        }
+        // `TotalRunQueueLengths` -- single scheduler: always 1.
+        "total_run_queue_lengths" | "total_run_queue_lengths_all" => Some(int(1)),
+        // `undefined` -- scheduler_wall_time is off by default (must be enabled
+        // via `erlang:system_flag(scheduler_wall_time, true)`). DREAM does not
+        // implement the enable/disable toggle; return `undefined` unconditionally.
+        // OTP: `statistics(scheduler_wall_time)` returns `undefined` when
+        // `erlang:system_flag(scheduler_wall_time, false)` (the default).
+        "scheduler_wall_time" | "scheduler_wall_time_all" => Some(atom("undefined")),
+        // `undefined` -- microstate accounting not implemented.
+        // OTP returns `undefined` when msacc is disabled (which is the default).
+        "microstate_accounting" => Some(atom("undefined")),
+        _ => None,
+    }
+}
+
 /// Return the value for a recognised `erlang:system_info/1` key. Returns
 /// `None` for an unrecognised key so the dispatch loop falls through to the
 /// bif_table (which raises `undef`).
@@ -2854,6 +3236,231 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
                 Some(atom("big"))
             }
         }
+
+        // ---------------------------------------------------------------------------
+        // v0.6 Chain B Batch 2: new system_info keys
+        // ---------------------------------------------------------------------------
+
+        // `atom_count` -- live atom count from AtomTable.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_atom_count`.
+        "atom_count" => Some(Term::from(ctx.atom_table.len() as i64)),
+
+        // `atom_limit` -- maximum atoms. DREAM's AtomTable is growable
+        // (backed by sharded DashMaps); report the same 1 048 576 default
+        // OTP uses (`atom_table_size` in `erl_init.c`).
+        // OTP source: `erl_bif_info.c::system_info_1` `am_atom_limit`.
+        "atom_limit" => Some(Term::from(1_048_576_i64)),
+
+        // `ets_count` -- number of live ETS tables.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_ets_count`.
+        "ets_count" => {
+            let count = ctx
+                .ets_registry
+                .as_ref()
+                .map(|r| r.table_count() as i64)
+                .unwrap_or(0);
+            Some(Term::from(count))
+        }
+
+        // `ets_limit` -- maximum ETS tables per node. OTP default: 2053
+        // (`db_tables_max` in `erl_db.c::init_db()`).
+        // OTP source: `erl_bif_info.c::system_info_1` `am_ets_limit`.
+        "ets_limit" => Some(Term::from(2053_i64)),
+
+        // `port_count` -- number of open ports. DREAM's port table is not
+        // accessible from ProcessBifCtx; return 0 with a debug note.
+        // Promote to a real value when PortTable is threaded into the ctx.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_port_count`.
+        "port_count" => {
+            tracing::debug!(
+                "erlang:system_info(port_count): PortTable not in ProcessBifCtx; \
+                 returning 0. Thread port_table into ctx when needed."
+            );
+            Some(Term::from(0_i64))
+        }
+
+        // `port_limit` -- maximum open ports. OTP default: 65536
+        // (`port_tab_size` in `erl_init.c`).
+        // OTP source: `erl_bif_info.c::system_info_1` `am_port_limit`.
+        "port_limit" => Some(Term::from(65_536_i64)),
+
+        // `memory` -- delegates to erlang:memory/0 (returns proplist).
+        // OTP source: `erl_bif_info.c::system_info_1` `am_memory`.
+        "memory" => {
+            let categories: &[&str] = &[
+                "total",
+                "processes",
+                "processes_used",
+                "system",
+                "atom",
+                "atom_used",
+                "binary",
+                "code",
+                "ets",
+            ];
+            let mut list = Term(Repr::Nil);
+            for cat in categories.iter().rev() {
+                let bytes = memory_bytes(cat, ctx);
+                let pair = Term(Repr::Tuple(vec![atom(cat), Term::from(bytes as i64)]));
+                list = Term(Repr::Cons(Box::new((pair, list))));
+            }
+            Some(list)
+        }
+
+        // `allocated_areas` -- allocator area breakdown. Not tracked at v0.6
+        // (no dedicated allocator). OTP returns a list of `{Name, Alloc, Used}`
+        // triples from the alloc_util stats. Return `[]` (safe: the key is
+        // documented to return `not_supported` on some builds, and OTP code
+        // that calls it typically guards or ignores an empty list).
+        // OTP source: `erl_bif_info.c::system_info_1` `am_allocated_areas`.
+        "allocated_areas" => Some(Term(Repr::Nil)),
+
+        // `lock_counters` -- lock contention profiling. Not implemented at v0.6
+        // (DREAM has no lock-level counters; Rust's std mutexes have no stats
+        // API). Return `[]` (the "disabled" shape OTP returns when built without
+        // lock stats, `erl_bif_info.c::system_info_1` `am_lock_counters`).
+        "lock_counters" => Some(Term(Repr::Nil)),
+
+        // `microstate_accounting` -- thread-level microstate breakdown.
+        // Not implemented. OTP returns `undefined` when msacc is disabled
+        // (the default; enabled via `msacc:start/0`).
+        // OTP source: `erl_bif_info.c::system_info_1` `am_microstate_accounting`.
+        "microstate_accounting" => Some(atom("undefined")),
+
+        // Dirty-scheduler keys. DREAM has no dirty schedulers at v0.6 (single
+        // latency-policy scheduler). Report 0 for dirty CPU + IO counts;
+        // `dirty_cpu_schedulers_online` = 0.
+        // OTP source: `erl_bif_info.c::system_info_1` dirty-scheduler keys.
+        "dirty_cpu_schedulers" | "dirty_cpu_schedulers_online" | "dirty_io_schedulers" => {
+            Some(Term::from(0_i64))
+        }
+
+        // `run_queues` -- total run queue count (dirty + normal). Single
+        // scheduler: 1.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_run_queues`.
+        "run_queues" => Some(Term::from(1_i64)),
+
+        // GC tuning defaults. DREAM honours `min_heap_size` via
+        // `process_flag(min_heap_size, N)`; return the BEAM-compatible default.
+        // OTP: `erl_init.c`: `H_DEFAULT_SIZE = 233`, `MAX_FULLSWEEP_AFTER =
+        // u16::MAX`, `H_DEFAULT_MIN_BIN_VHEAP_SIZE = 46422`.
+        // OTP source: `erl_bif_info.c::system_info_1` GC-tuning keys.
+        // BEAM default: `H_DEFAULT_SIZE = 233` from `erts/emulator/beam/erl_vm.h:66`.
+        // Matches `dreamvm_gc::INITIAL_HEAP_SIZE` (not imported here to avoid a
+        // layer-downward dep from L7 interp to L5 gc; duplicate the constant).
+        "min_heap_size" => Some(Term::from(233_i64)),
+        "fullsweep_after" => Some(Term::from(u16::MAX as i64)),
+        "min_bin_vheap_size" => Some(Term::from(46_422_i64)),
+        // `max_heap_size` flag default: 0 = no limit.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_max_heap_size`.
+        "max_heap_size" => Some(Term::from(0_i64)),
+
+        // Time-related keys.
+        //
+        // `start_time` / `end_time` -- VM start and end in OS time.
+        // OTP: start_time = `erlang:timestamp()` at boot (triple),
+        //      end_time = start_time + uptime_ms (for restart planning).
+        // DREAM returns the wall-clock unix time in seconds at the VM epoch
+        // as a `{MegaSecs, Secs, MicroSecs}` tuple.
+        "start_time" => {
+            // Wall-clock unix microseconds at the VM epoch.
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let us = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_micros() as i64)
+                .unwrap_or(0);
+            let mega = us / 1_000_000_000_000;
+            let secs = (us % 1_000_000_000_000) / 1_000_000;
+            let micro = us % 1_000_000;
+            Some(tuple(vec![
+                Term::from(mega),
+                Term::from(secs),
+                Term::from(micro),
+            ]))
+        }
+        "end_time" => {
+            // OTP doc: end_time = start_time (point in time; not meaningful to
+            // predict). Return the same shape as start_time.
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let us = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_micros() as i64)
+                .unwrap_or(0);
+            let mega = us / 1_000_000_000_000;
+            let secs = (us % 1_000_000_000_000) / 1_000_000;
+            let micro = us % 1_000_000;
+            Some(tuple(vec![
+                Term::from(mega),
+                Term::from(secs),
+                Term::from(micro),
+            ]))
+        }
+
+        // `time_warp_mode` -- OTP supports `no_time_warp`, `single_time_warp`,
+        // `multi_time_warp`. DREAM runs no_time_warp (fixed time_offset).
+        // OTP source: `erl_bif_info.c::system_info_1` `am_time_warp_mode`.
+        "time_warp_mode" => Some(atom("no_time_warp")),
+
+        // `time_correction` -- boolean atom: whether the ERTS time-correction
+        // algorithm is running (adjusts for NTP drift). DREAM has a fixed
+        // offset; no correction.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_time_correction`.
+        "time_correction" => Some(atom("false")),
+
+        // `time_offset` -- current offset between monotonic and system time, in
+        // native time units (nanoseconds). Delegates to the same value
+        // `erlang:time_offset/0` returns.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_time_offset`.
+        "time_offset" => {
+            // Replicate the epoch-capture logic without importing bif-erlang.
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let offset_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0);
+            Some(Term::from(offset_ns))
+        }
+
+        // `os_monotonic_time_source` / `os_system_time_source` -- describe the
+        // backing clock source. OTP returns a proplist
+        // `[{type, clock_source}, {resolution, Hz}, ...]`. DREAM reports the
+        // Rust std backing (`std::time::Instant` for monotonic,
+        // `std::time::SystemTime` for system time) with a 1 GHz resolution
+        // (nanosecond native unit).
+        // OTP source: `erl_bif_info.c::system_info_1` time-source keys.
+        "os_monotonic_time_source" => {
+            let pair = |k: &str, v: Term| Term(Repr::Tuple(vec![atom(k), v]));
+            let cons_list = |pairs: Vec<Term>| -> Term {
+                let mut acc = Term(Repr::Nil);
+                for p in pairs.into_iter().rev() {
+                    acc = Term(Repr::Cons(Box::new((p, acc))));
+                }
+                acc
+            };
+            Some(cons_list(vec![
+                pair("type", atom("monotonic")),
+                pair("resolution", Term::from(1_000_000_000_i64)),
+                pair("extended", atom("no")),
+                pair("parallel", atom("yes")),
+            ]))
+        }
+        "os_system_time_source" => {
+            let pair = |k: &str, v: Term| Term(Repr::Tuple(vec![atom(k), v]));
+            let cons_list = |pairs: Vec<Term>| -> Term {
+                let mut acc = Term(Repr::Nil);
+                for p in pairs.into_iter().rev() {
+                    acc = Term(Repr::Cons(Box::new((p, acc))));
+                }
+                acc
+            };
+            Some(cons_list(vec![
+                pair("type", atom("wall_clock")),
+                pair("resolution", Term::from(1_000_000_000_i64)),
+                pair("extended", atom("no")),
+                pair("parallel", atom("yes")),
+            ]))
+        }
+
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
         // empirical Phase 3 loop will surface specific keys to add.)

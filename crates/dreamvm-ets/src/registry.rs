@@ -102,6 +102,15 @@ impl EtsRegistry {
         }
     }
 
+    /// Number of live ETS tables in this registry.
+    ///
+    /// Used by `erlang:system_info(ets_count)` and `erlang:memory(ets)`.
+    /// OTP source: `erl_bif_info.c::system_info_1` `am_ets_count` reads
+    /// the ERTS-internal table counter `erts_no_of_ets_tables`.
+    pub fn table_count(&self) -> usize {
+        self.tables.len()
+    }
+
     // -----------------------------------------------------------------------
     // ets:new/2 -- table creation
     // -----------------------------------------------------------------------

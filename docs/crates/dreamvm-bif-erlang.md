@@ -944,3 +944,118 @@ any networked deployment.
   reason: generating a file from a daemon runner races with concurrent
   starts; the loud warning path is safer. Deferred to an explicit
   "cookie generation" request if it becomes a usability problem.
+## v0.6 Chain B Batch 2: introspection BIF batch
+
+### `erlang:memory/{0,1}` (in `dreamvm-interp/src/lib.rs`)
+
+Implemented as a dispatch case in `dispatch_erlang_runtime_bif`.
+
+`memory/0` returns a 9-entry proplist `[{Category, Bytes}]` covering all
+OTP-defined categories. `memory/1` accepts a single atom (returns an integer)
+or a list of atoms (returns a proplist). Unrecognised categories raise `badarg`.
+
+Per-category sources:
+- `processes` / `processes_used`: walk `ProcessTable`, sum
+  `heap.young_len() + heap.old_len()` per process * word-size.
+- `atom` / `atom_used`: `AtomTable::len() * 16` (heuristic; OTP uses the
+  allocator; DREAM has no slab allocator tracking).
+- `code`: `module_table.len() * 4096` (estimate).
+- `ets`: `EtsRegistry::table_count() * 4096` (metadata estimate only; table
+  data lives on the Rust heap and is untracked).
+- `binary`: 0 with a `tracing::debug!` note; no refc binary allocator at v0.6.
+- `total`: sum of all.
+- `system`: total - processes.
+
+Test coverage: `erlang_memory_0_returns_proplist_with_finite_values`,
+`erlang_memory_1_single_and_list_forms` in
+`crates/dreamvm-sched/tests/erlang_runtime_bifs.rs`.
+
+### `erlang:statistics/1` (in `dreamvm-interp/src/lib.rs`)
+
+Keys implemented:
+- `wall_clock` -> `{TotalMs, DeltaMs}` backed by a `std::time::Instant` epoch.
+- `runtime` -> alias for `wall_clock` (no separate CPU clock at v0.6
+  single-scheduler; satisfies eunit timing assertions).
+- `reductions` / `exact_reductions` -> `{TotalNs, DeltaNs}` proxy (monotonic
+  nanoseconds; not a real reduction count -- satisfies callers that assert
+  non-negative + monotonic).
+- `context_switches` -> `{N, 0}` (process table length proxy).
+- `garbage_collection` -> `{0, 0, 0}` (GC aggregate not yet collected).
+- `io` -> `{{input, 0}, {output, 0}}` (no byte counters yet).
+- `run_queue` -> process table length.
+- `run_queue_lengths` / `run_queue_lengths_all` -> `[N]` (single-scheduler).
+- `active_tasks` / `active_tasks_all` / `total_active_tasks` /
+  `total_active_tasks_all` -> process table length.
+- `total_run_queue_lengths` / `total_run_queue_lengths_all` -> 1.
+- `scheduler_wall_time` / `scheduler_wall_time_all` -> `undefined` (not
+  enabled; OTP returns `undefined` by default too).
+- `microstate_accounting` -> `undefined` (not implemented).
+
+Delta tracking uses per-key `AtomicI64` process-globals in the
+`stats_last_call` module; thread-safe under single-scheduler model.
+
+Unrecognised keys raise `badarg` (BEAM-compat: OTP `statistics_1` in
+`bif.c` ends with `BIF_ERROR(BIF_P, BADARG)`).
+
+Test coverage: `erlang_statistics_wall_clock_runtime_reductions_shapes`,
+`erlang_statistics_other_keys_return_without_raising`.
+
+### `erlang:system_info/1` new keys (v0.6)
+
+Implemented in `system_info_value` in `dreamvm-interp/src/lib.rs`:
+
+| Key | Value | Source |
+| --- | ----- | ------ |
+| `atom_count` | `AtomTable::len()` | `erl_bif_info.c` `am_atom_count` |
+| `atom_limit` | `1_048_576` (OTP default) | `erl_init.c` `atom_table_size` |
+| `ets_count` | `EtsRegistry::table_count()` | `erl_bif_info.c` `am_ets_count` |
+| `ets_limit` | `2053` (OTP default) | `erl_db.c` `init_db()` |
+| `port_count` | `0` (PortTable not in ProcessBifCtx) | `erl_bif_info.c` `am_port_count` |
+| `port_limit` | `65_536` (OTP default) | `erl_init.c` `port_tab_size` |
+| `memory` | delegates to `memory/0` proplist | `erl_bif_info.c` `am_memory` |
+| `allocated_areas` | `[]` (no allocator tracking) | OTP `not_supported` shape |
+| `lock_counters` | `[]` ("disabled" shape) | OTP disabled shape |
+| `microstate_accounting` | `undefined` (not implemented) | OTP disabled default |
+| `dirty_cpu_schedulers` | `0` (no dirty schedulers) | `erl_bif_info.c` |
+| `dirty_cpu_schedulers_online` | `0` | `erl_bif_info.c` |
+| `dirty_io_schedulers` | `0` | `erl_bif_info.c` |
+| `run_queues` | `1` (single scheduler) | `erl_bif_info.c` `am_run_queues` |
+| `min_heap_size` | `233` (OTP `H_DEFAULT_SIZE`) | `erl_bif_info.c` GC defaults |
+| `fullsweep_after` | `65535` (`u16::MAX`) | `erl_bif_info.c` `MAX_FULLSWEEP_AFTER` |
+| `min_bin_vheap_size` | `46422` (OTP default) | `erl_bif_info.c` |
+| `max_heap_size` | `0` (no limit) | `erl_bif_info.c` |
+| `start_time` | `{MegaSecs, Secs, MicroSecs}` wall-clock | `erl_bif_info.c` |
+| `end_time` | same as `start_time` | `erl_bif_info.c` |
+| `time_warp_mode` | `no_time_warp` | `erl_bif_info.c` `am_time_warp_mode` |
+| `time_correction` | `false` (no NTP correction) | `erl_bif_info.c` `am_time_correction` |
+| `time_offset` | current wall-clock ns | `erl_bif_info.c` `am_time_offset` |
+| `os_monotonic_time_source` | proplist (type/resolution/extended/parallel) | `erl_bif_info.c` |
+| `os_system_time_source` | proplist (type/resolution/extended/parallel) | `erl_bif_info.c` |
+
+Test coverage: `erlang_system_info_v06_keys_have_correct_shapes`.
+
+### New infrastructure
+
+- `EtsRegistry::table_count() -> usize` added in `crates/dreamvm-ets/src/registry.rs`.
+- `tracing` added as a dependency of `dreamvm-interp` (was missing; needed for
+  `tracing::debug!` gap-logging in `memory_bytes`).
+
+### Deferred (v0.6 introspection batch)
+
+- **`erlang:memory(binary)` returns 0**: no refc binary allocator at v0.6.
+  Binaries live in `Repr::Binary` with clone semantics. Tracking total binary
+  bytes requires a global allocator hook or a per-process binary ref-count
+  table. Promote when a consumer asserts on the binary memory value.
+- **`erlang:statistics(garbage_collection)` returns {0,0,0}**: GC aggregate
+  counters are not wired through the scheduler. `GcStats` exists per collection
+  but is not accumulated into a VM-lifetime total. Promote when a consumer
+  uses the GC counter for more than a sign check.
+- **`erlang:statistics(reductions)` is a nanosecond proxy**: not a real
+  reduction counter. Satisfies eunit timing assertions (`runtime` and
+  `wall_clock` are good enough for timing); a real counter needs the scheduler
+  to expose a reduction accumulator via `ProcessBifCtx`. Low priority.
+- **`erlang:system_info(port_count)` returns 0**: `PortTable` is not in
+  `ProcessBifCtx`. Thread it in when a consumer observes the gap.
+- **`erlang:statistics` delta tracking is not atomic across all three values**:
+  under multi-scheduler, the `{total, delta}` pair read is not a snapshot.
+  Single-scheduler safe; revisit at multi-scheduler.

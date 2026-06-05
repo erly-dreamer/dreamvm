@@ -237,3 +237,410 @@ fn erlang_system_info_unknown_key_raises_badarg() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `erlang:system_info/1` new v0.6 keys: `atom_count`, `atom_limit`,
+/// `ets_count`, `ets_limit`, `port_count`, `port_limit`, `run_queues`,
+/// `min_heap_size`, `fullsweep_after`, `time_warp_mode`, `time_correction`.
+/// Each must return a value of the correct shape without raising.
+#[test]
+fn erlang_system_info_v06_keys_have_correct_shapes() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("system-info-v06");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_runtime_sysinfo_v06",
+        "-module(erlang_runtime_sysinfo_v06).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             AC = erlang:system_info(atom_count),\n\
+             AL = erlang:system_info(atom_limit),\n\
+             EC = erlang:system_info(ets_count),\n\
+             EL = erlang:system_info(ets_limit),\n\
+             PC = erlang:system_info(port_count),\n\
+             PL = erlang:system_info(port_limit),\n\
+             RQ = erlang:system_info(run_queues),\n\
+             MH = erlang:system_info(min_heap_size),\n\
+             FS = erlang:system_info(fullsweep_after),\n\
+             TW = erlang:system_info(time_warp_mode),\n\
+             TC = erlang:system_info(time_correction),\n\
+             {AC, AL, EC, EL, PC, PL, RQ, MH, FS, TW, TC}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_runtime_sysinfo_v06");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 11-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 11, "expected 11-tuple, got {value:?}");
+
+    // atom_count: non-negative integer
+    match &elems[0].0 {
+        Repr::Int(n) => assert!(*n >= 0, "atom_count must be >= 0, got {n}"),
+        other => panic!("atom_count must be int, got {other:?}"),
+    }
+    // atom_limit: positive integer (>= atom_count)
+    match (&elems[0].0, &elems[1].0) {
+        (Repr::Int(count), Repr::Int(limit)) => {
+            assert!(*limit > 0, "atom_limit must be > 0");
+            assert!(*limit >= *count, "atom_limit must be >= atom_count");
+        }
+        _ => panic!("atom_count/atom_limit must be integers"),
+    }
+    // ets_count: non-negative integer
+    match &elems[2].0 {
+        Repr::Int(n) => assert!(*n >= 0, "ets_count must be >= 0, got {n}"),
+        other => panic!("ets_count must be int, got {other:?}"),
+    }
+    // ets_limit: positive integer
+    match &elems[3].0 {
+        Repr::Int(n) => assert!(*n > 0, "ets_limit must be > 0, got {n}"),
+        other => panic!("ets_limit must be int, got {other:?}"),
+    }
+    // port_count: non-negative integer
+    match &elems[4].0 {
+        Repr::Int(n) => assert!(*n >= 0, "port_count must be >= 0, got {n}"),
+        other => panic!("port_count must be int, got {other:?}"),
+    }
+    // port_limit: positive integer
+    match &elems[5].0 {
+        Repr::Int(n) => assert!(*n > 0, "port_limit must be > 0, got {n}"),
+        other => panic!("port_limit must be int, got {other:?}"),
+    }
+    // run_queues: >= 1
+    match &elems[6].0 {
+        Repr::Int(n) => assert!(*n >= 1, "run_queues must be >= 1, got {n}"),
+        other => panic!("run_queues must be int, got {other:?}"),
+    }
+    // min_heap_size: 233 (BEAM default H_DEFAULT_SIZE)
+    match &elems[7].0 {
+        Repr::Int(n) => assert_eq!(*n, 233, "min_heap_size must be 233 (BEAM default), got {n}"),
+        other => panic!("min_heap_size must be int, got {other:?}"),
+    }
+    // fullsweep_after: positive integer
+    match &elems[8].0 {
+        Repr::Int(n) => assert!(*n > 0, "fullsweep_after must be > 0, got {n}"),
+        other => panic!("fullsweep_after must be int, got {other:?}"),
+    }
+    // time_warp_mode: no_time_warp
+    match &elems[9].0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "no_time_warp",
+            "time_warp_mode must be no_time_warp"
+        ),
+        other => panic!("time_warp_mode must be atom, got {other:?}"),
+    }
+    // time_correction: false atom
+    match &elems[10].0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "false", "time_correction must be false"),
+        other => panic!("time_correction must be atom, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:memory/0` returns a proplist of 9 categories, each with a
+/// non-negative integer value. The `total` value must be >= `processes`.
+#[test]
+fn erlang_memory_0_returns_proplist_with_finite_values() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("memory-0");
+
+    // Return `{Mem, length(Mem)}` so we can check both the list shape and its
+    // length without depending on `proplists` (not loaded in the bare scheduler).
+    compile(
+        &erlc,
+        &dir,
+        "erlang_runtime_memory0",
+        "-module(erlang_runtime_memory0).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Mem = erlang:memory(),\n\
+             {Mem, length(Mem)}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_runtime_memory0");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2, "expected {{Mem, Len}}");
+
+    // length: 9 entries
+    match &elems[1].0 {
+        Repr::Int(n) => assert_eq!(*n, 9, "memory/0 must return 9-entry proplist, got {n}"),
+        other => panic!("length must be int, got {other:?}"),
+    }
+
+    // Walk the proplist; collect {Key, Value} pairs and check shapes.
+    // Validate that all values are non-negative integers and that
+    // total >= processes.
+    let mut cur = elems[0].clone();
+    let mut mem_map: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match &head.0 {
+                    Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
+                        (Repr::Atom(k), Repr::Int(v)) => {
+                            assert!(*v >= 0, "memory({}) must be >= 0, got {v}", k.atom());
+                            mem_map.insert(k.atom().as_str().to_string(), *v);
+                        }
+                        _ => panic!("memory/0 proplist entry must be {{atom, int}}"),
+                    },
+                    _ => panic!("memory/0 proplist entry must be a 2-tuple"),
+                }
+                cur = tail;
+            }
+            _ => panic!("memory/0 must return a proper list"),
+        }
+    }
+
+    // total >= processes
+    let total = mem_map.get("total").copied().unwrap_or(0);
+    let procs = mem_map.get("processes").copied().unwrap_or(0);
+    assert!(
+        total >= procs,
+        "total ({total}) must be >= processes ({procs})"
+    );
+
+    // All nine expected keys must be present.
+    for key in &[
+        "total",
+        "processes",
+        "processes_used",
+        "system",
+        "atom",
+        "atom_used",
+        "binary",
+        "code",
+        "ets",
+    ] {
+        assert!(
+            mem_map.contains_key(*key),
+            "memory/0 must include key '{key}'"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:memory/1` with a single atom key returns a non-negative integer.
+/// With a list of keys returns a proplist of `{Key, Value}` pairs.
+#[test]
+fn erlang_memory_1_single_and_list_forms() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("memory-1");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_runtime_memory1",
+        "-module(erlang_runtime_memory1).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Total = erlang:memory(total),\n\
+             Pairs = erlang:memory([atom, code]),\n\
+             BadKey = (catch erlang:memory(not_a_valid_key)),\n\
+             {Total, length(Pairs), BadKey}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_runtime_memory1");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 3-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 3);
+
+    // Total: non-negative integer
+    match &elems[0].0 {
+        Repr::Int(n) => assert!(*n >= 0, "memory(total) must be >= 0, got {n}"),
+        other => panic!("memory(total) must be int, got {other:?}"),
+    }
+    // Pairs: list of 2 elements for [atom, code]
+    match &elems[1].0 {
+        Repr::Int(n) => assert_eq!(*n, 2, "memory([atom,code]) must have 2 pairs"),
+        other => panic!("pairs length must be int, got {other:?}"),
+    }
+    // BadKey: {'EXIT', {badarg, _}} -- catch of badarg raises {error,badarg}
+    // which catch wraps as {'EXIT',{badarg,[...]}}
+    match &elems[2].0 {
+        Repr::Tuple(t) if t.len() == 2 => match &t[0].0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "EXIT",
+                "invalid key must raise badarg (wrapped as EXIT)"
+            ),
+            other => panic!("expected EXIT tuple, got {other:?}"),
+        },
+        other => panic!("invalid key must produce EXIT tuple, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:statistics/1` -- the three keys that unblock eunit timing:
+/// `wall_clock`, `runtime`, `reductions`. Each returns `{Total, Delta}` with
+/// non-negative integers. A second call shows Total >= first call Total.
+#[test]
+fn erlang_statistics_wall_clock_runtime_reductions_shapes() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("statistics");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_runtime_stats",
+        "-module(erlang_runtime_stats).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             WC1 = erlang:statistics(wall_clock),\n\
+             RT1 = erlang:statistics(runtime),\n\
+             Red1 = erlang:statistics(reductions),\n\
+             ExRed1 = erlang:statistics(exact_reductions),\n\
+             {WC1, RT1, Red1, ExRed1}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_runtime_stats");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 4-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 4, "expected {{WC, RT, Red, ExRed}}");
+
+    // Helper: assert each is a {non_neg, non_neg} tuple.
+    let assert_stats_tuple = |label: &str, t: &Term| match &t.0 {
+        Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
+            (Repr::Int(total), Repr::Int(delta)) => {
+                assert!(*total >= 0, "{label} total must be >= 0, got {total}");
+                assert!(*delta >= 0, "{label} delta must be >= 0, got {delta}");
+            }
+            _ => panic!("{label} must be {{int, int}}, got {t:?}"),
+        },
+        _ => panic!("{label} must be a 2-tuple, got {t:?}"),
+    };
+
+    assert_stats_tuple("wall_clock", &elems[0]);
+    assert_stats_tuple("runtime", &elems[1]);
+    assert_stats_tuple("reductions", &elems[2]);
+    assert_stats_tuple("exact_reductions", &elems[3]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:statistics/1` other keys: `context_switches`, `garbage_collection`,
+/// `io`, `run_queue`, `total_run_queue_lengths`, `scheduler_wall_time`,
+/// `microstate_accounting`. Each must return without raising.
+#[test]
+fn erlang_statistics_other_keys_return_without_raising() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("statistics-other");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_runtime_stats_other",
+        "-module(erlang_runtime_stats_other).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             CS = erlang:statistics(context_switches),\n\
+             GC = erlang:statistics(garbage_collection),\n\
+             IO = erlang:statistics(io),\n\
+             RQ = erlang:statistics(run_queue),\n\
+             TRQ = erlang:statistics(total_run_queue_lengths),\n\
+             SWT = erlang:statistics(scheduler_wall_time),\n\
+             MSA = erlang:statistics(microstate_accounting),\n\
+             BadKey = (catch erlang:statistics(not_a_valid_statistics_key)),\n\
+             {CS, GC, IO, RQ, TRQ, SWT, MSA, BadKey}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_runtime_stats_other");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 8-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 8, "expected 8-tuple");
+
+    // context_switches: {N, 0}
+    match &elems[0].0 {
+        Repr::Tuple(t) if t.len() == 2 => match (&t[0].0, &t[1].0) {
+            (Repr::Int(n), Repr::Int(zero)) => {
+                assert!(*n >= 0, "context_switches N must be >= 0");
+                assert_eq!(*zero, 0, "context_switches trailing must be 0");
+            }
+            _ => panic!("context_switches must be {{int, 0}}"),
+        },
+        _ => panic!("context_switches must be 2-tuple, got {:?}", elems[0]),
+    }
+    // garbage_collection: {N, W, 0}
+    match &elems[1].0 {
+        Repr::Tuple(t) if t.len() == 3 => match (&t[0].0, &t[1].0, &t[2].0) {
+            (Repr::Int(_), Repr::Int(_), Repr::Int(zero)) => {
+                assert_eq!(*zero, 0, "garbage_collection trailing must be 0");
+            }
+            _ => panic!("garbage_collection must be {{int, int, 0}}"),
+        },
+        _ => panic!("garbage_collection must be 3-tuple, got {:?}", elems[1]),
+    }
+    // io: {{input, N}, {output, N}}
+    match &elems[2].0 {
+        Repr::Tuple(t) if t.len() == 2 => {}
+        _ => panic!("io must be 2-tuple, got {:?}", elems[2]),
+    }
+    // run_queue: non-negative integer
+    match &elems[3].0 {
+        Repr::Int(n) => assert!(*n >= 0, "run_queue must be >= 0"),
+        other => panic!("run_queue must be int, got {other:?}"),
+    }
+    // total_run_queue_lengths: non-negative integer
+    match &elems[4].0 {
+        Repr::Int(n) => assert!(*n >= 0, "total_run_queue_lengths must be >= 0"),
+        other => panic!("total_run_queue_lengths must be int, got {other:?}"),
+    }
+    // scheduler_wall_time: undefined (disabled by default)
+    match &elems[5].0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "undefined",
+            "scheduler_wall_time must be undefined when not enabled"
+        ),
+        other => panic!("scheduler_wall_time must be undefined atom, got {other:?}"),
+    }
+    // microstate_accounting: undefined (not implemented)
+    match &elems[6].0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "undefined",
+            "microstate_accounting must be undefined"
+        ),
+        other => panic!("microstate_accounting must be undefined atom, got {other:?}"),
+    }
+    // BadKey: EXIT tuple (badarg)
+    match &elems[7].0 {
+        Repr::Tuple(t) if t.len() == 2 => match &t[0].0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "EXIT",
+                "unknown statistics key must raise badarg"
+            ),
+            other => panic!("expected EXIT, got {other:?}"),
+        },
+        other => panic!("unknown key must produce EXIT tuple, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
