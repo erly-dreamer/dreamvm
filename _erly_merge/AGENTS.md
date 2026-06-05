@@ -673,6 +673,63 @@ expensive mistakes.
   (axis 7) catches *file-name* fabrication but not line-number drift;
   this is a per-brief-instruction safeguard, not a sweep target.
 
+- **`git worktree remove --force` deletes the branch ref before
+  you can `ff-merge`.** Routine cleanup pattern: agent ships work
+  in a worktree, PM runs `git merge --ff-only wt/X`. If the main
+  worktree has any uncommitted change (`Cargo.lock` is the recurring
+  one, from running `cargo build` during inspection), the merge
+  aborts -- but the immediately-following
+  `git worktree remove --force` deletes both the directory AND the
+  branch ref, taking the unmerged commits with it. The commits are
+  recoverable via `git fsck --lost-found` + `git branch <name>
+  <sha>` then ff-merge, but the recovery window is short. **Stage
+  / stash / commit the main-worktree dirty change FIRST, then
+  ff-merge, then `git worktree remove --force`.** A guard pattern:
+  `git status --short` immediately before `git merge --ff-only`,
+  refuse to proceed if non-empty. Surfaced in the 2026-06 variant-
+  named-atom sweep.
+
+- **Subagent worktree-isolation branches from session-start HEAD,
+  not live main.** When a subagent runs in a worktree created
+  before another chunk merged, its branch base is stale. Routine
+  `git rebase main` inside the worktree before ff-merge resolves
+  it; the operation is fast (rebase finds the latest base) and
+  works for the long-lived merge cadence this project uses. The
+  symptom otherwise is `fatal: Not possible to fast-forward,
+  aborting.` Surfaced repeatedly in the 2026-06 sweep when several
+  worktrees were dispatched in sequence; each later worktree's base
+  was already stale by the time it landed.
+
+- **Regex-based code sweeps over `\bX(` corrupt builder methods
+  and string literals.** A sweep replacing `atom(s)` -> `Atom::known(s)`
+  via `\batom\(` also hits `gleam().atom(s)` (builder method call)
+  and `"atom()"` in doc-comment Erlang source examples / spec
+  renderer output. The subagent surfaced this on the 2026-06
+  variant-name sweep and reverted manually, but the cost was real
+  (~12 files needed re-edit). **For mechanical regex sweeps over
+  identifier-shaped tokens, brief subagents to grep first for the
+  pattern's collision modes (`\.<identifier>\(`, `"<identifier>(`,
+  `\b<identifier>` inside `///` doc-comment Erlang blocks) and
+  enumerate every false-positive site before running the sweep.**
+  AST-based rewrite would dodge the class entirely but is rarely
+  worth the setup cost for a one-off sweep.
+
+- **Environment cgroup `pids.max` ceiling masquerades as preflight
+  flakiness.** When the test environment's per-user / per-cgroup pid
+  ceiling is tight (we saw 4096 in this environment), parallel BEAM
+  spawns during `just preflight` hit `EAGAIN` on
+  fork/exec and the workspace nextest stage logs `execfail` /
+  `Resource temporarily unavailable (os error 11)`. `cargo doc`'s
+  rustdoc threadpool panics with the same root cause (`threadpool::
+  spawn_in_pool`'s internal `unwrap`). Mitigations during a session:
+  `pkill -9 epmd; pkill -9 beam` between preflights, plus
+  `CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4 just preflight`. The
+  permanent fix is the `erly-test-epmd` workspace-coordinator
+  backlog item, which collapses the per-binary EPMD spawn count
+  from `O(M binaries)` to `O(1)`. Note the symptom is *not* a
+  regression in your code; check `cat /sys/fs/cgroup/pids.current`
+  before assuming so.
+
 ## Surfacing new ecosystem footguns
 
 When OTP or ecosystem behaviour genuinely surprises you -- the
