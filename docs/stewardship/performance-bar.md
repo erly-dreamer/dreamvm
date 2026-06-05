@@ -6,35 +6,78 @@ performance claims get measured rather than asserted.
 ## The bar is BEAM-relative
 
 DREAM is positioned as a Rust BEAM-compatible VM. Performance
-comparisons are against the C BEAM running the same `.beam` files,
-not against an absolute number.
+comparisons are against the C BEAM running the same `.beam` files
+on the same hardware, not against an absolute number. The pinned
+OTP version (per `mise.toml`, currently OTP 28.3) is the oracle.
 
-The bar at each milestone:
+## v0.6 is the production-grade gate
 
-- **v0.1 (interpreter)**: "don't be embarrassing." A factorial
-  benchmark should run within ~10x of C BEAM; basic Erlang
-  programs should not be 100x slower. The interpreter is the
-  interpreter; competitive numbers come at v0.4 with JIT.
-- **v0.2-v0.3 (scheduler + GC + behaviours)**: still within ~5x
-  of C BEAM on the headline benchmarks (factorial, prime sieve,
-  gen_server ping-pong). Tightening as the substrate matures.
-- **v0.4 (Cranelift JIT)**: competitive with C BEAM on hot loops
-  (1-2x). JIT first landed at v0.4 via Cranelift; type-specialized
-  dispatch is the headline lever.
-- **v0.5 (Phoenix LiveView)**: G1a + G1b cluster acceptance green
-  end-to-end against three real OS processes over mTLS (shipped).
-  The throughput target ("within 1.5x of C BEAM") and cold-start
-  target ("<100ms") are **v0.6 bars**. Trajectory measurement at
-  v0.5 recorded the baseline (`docs/process/v0.5-readiness-walk.md`)
-  so v0.6 has a starting number. See also the *Re-baseline rationale*
-  section below.
-- **v0.6 (production-grade perf gate)**: the perf bars land here --
-  within 1.5x of C BEAM on the Phoenix throughput workload, <100ms
-  cold start, Tier 2 JIT. v0.6 is the production-grade gate; 1.0
-  follows v0.6 per ADR 0007.
+v0.1-v0.5 shipped. They cleared the milestone bars they declared
+for themselves (factorial within ~10x, Phoenix cluster acceptance
+end-to-end). v0.5 measured a baseline (~1030ms cold start; no
+throughput measurement yet) and explicitly re-baselined the
+production-grade perf bars to v0.6.
 
-These are bars, not targets. A crate that ships within the bar is
-fine; one that beats it doesn't get extra credit.
+**v0.6 is the production-grade perf gate.** Three workload classes,
+each measured against C BEAM on the pinned OTP. No workload more
+than 1.5x slower than C BEAM. Ideally all comparable or better.
+
+### Workload class 1 -- Phoenix LiveView under load
+
+The headline application workload. Drives the acceptance app
+(`acceptance/phoenix_app/`) under sustained traffic:
+
+- Concurrent HTTP/WS sessions (target: matches C BEAM's session
+  count per node within 1.5x at saturation).
+- Cross-node Presence churn (joins / leaves / heartbeats; target:
+  matches OTP within 1.5x latency).
+- Cross-node PubSub broadcast throughput (target: matches OTP
+  within 1.5x messages per second).
+- Rolling reload mid-traffic with no dropped sessions (correctness
+  + latency variance; target: matches OTP).
+
+### Workload class 2 -- compute-bound microbenchmarks
+
+The reproducible synthetic benchmarks:
+
+- `ring` (process spawn + send + exit; ring of N processes
+  forwarding a token).
+- `fibonacci` / `factorial` (function-call hot path).
+- `prime sieve` (arithmetic + list ops).
+- `gen_server` ping-pong (behaviour-call hot path).
+- `ets` lookup / insert at depth.
+
+Bar: within 1.5x of C BEAM on each. JIT Tier 2 is the lever if
+Tier 1 + LatencyPolicy + multi-scheduler does not meet it.
+
+### Workload class 3 -- distribution throughput
+
+The inter-node hot path:
+
+- Raw dist message throughput (small messages; large messages
+  with fragmentation; bursts).
+- `:erpc` round-trip latency.
+- Cluster formation time (N nodes joining cold).
+
+Bar: within 1.5x of C BEAM on each. Fragmentation correctness is
+a hard prerequisite (v0.6-IN backlog item).
+
+### Workload class 4 -- cold-start latency
+
+The operator-facing latency:
+
+- `dreamvm-cli daemon` boot to ready state (no app start).
+- Phoenix acceptance app cold start (full OTP boot + Phoenix
+  endpoint listening).
+
+Bar: <100ms cold-start for the daemon without an app; under 1.5x
+of equivalent `erl -boot` cold start for the Phoenix app.
+
+v0.5 measured ~1030ms for the Phoenix-app cold start. Closing the
+gap to <100ms (10x reduction) needs one of: AOT prebake of the
+OTP boot script, Tier 2 JIT lifting the boot path, or aggressive
+code-server caching. The contingent JIT Tier 2 work is gated on
+this measurement.
 
 ## Per-crate performance budget
 
@@ -56,14 +99,14 @@ honest; one that omits the bar is not.
 
 The baseline is "don't do unnecessary work in the first place,"
 not "optimize later." A reasonable implementation that avoids
-gratuitous allocation, gratuitous cloning, and gratuitous indirection
-clears the v0.1-v0.3 bars without any optimization pass. The point
-of measurement is to catch the cases where reasonable code happens
-to be wrong, not to chase a number.
+gratuitous allocation, gratuitous cloning, and gratuitous
+indirection clears most bars without an optimization pass. The
+point of measurement is to catch the cases where reasonable code
+happens to be wrong, not to chase a number.
 
-Cost compounds: a 10ns extra step on a per-instruction hot path is
-visible on a million-instruction benchmark. Per-instruction work
-gets the closest reading.
+Cost compounds: a 10ns extra step on a per-instruction hot path
+is visible on a million-instruction benchmark. Per-instruction
+work gets the closest reading.
 
 ## Worth doing without a benchmark
 
@@ -88,81 +131,95 @@ When readability cost is real:
 - Big-O improvements without a realistic N.
 - Optimization on a cold path.
 - Branch hints, `#[inline(always)]`, manual loop unrolling.
+- `unsafe` per ADR 0009 (>=20% measured improvement on a
+  realistic workload, behind a per-crate Cargo feature gate).
 
-These need a microbenchmark showing the improvement is real before
-they land. "I think this is faster" is not a reason; "this is 3x
-faster on the hot-path benchmark" is.
+These need a microbenchmark showing the improvement is real
+before they land. "I think this is faster" is not a reason;
+"this is 3x faster on the hot-path benchmark" is.
 
-## Re-baseline rationale (v0.5 readiness walk decision)
+## The CONTINGENT items
 
-The v0.5-original commitment named two perf numbers --
-`<=1.5x C BEAM throughput` and `<100ms cold start` -- alongside the
-G1a + G1b cluster-acceptance gate.  The Z5 readiness walk
-(`docs/process/v0.5-readiness-walk.md`) reads the workspace and
-finds:
+Several v0.6 items are CONTINGENT on the perf bar -- they land
+only if the measurement says they need to:
 
-- **Cluster acceptance:** READY.  `just acceptance` is 11/0 across
-  three real OS processes over mTLS, the v0.5 substrate program
-  (Phases 0-7) cleared the BEAM-node half and the Phoenix headline.
-- **Cold start:** measured ~1030ms at v0.5 readiness (the
-  single-daemon dist-less variant, release binary, no-distribution
-  acceptance app).  ~10x over the 100ms target.  Closing the gap
-  needs either AOT prebake of the OTP boot script or the Tier 2 JIT
-  lifting the boot path -- both are v0.6 substrate work, not v0.5
-  Phase 7 scope.
-- **Throughput:** not yet measured.  The companion harness
-  (`scripts/perf-throughput.sh`, sibling to the Rust perf test) is
-  v0.6 scope: the C BEAM oracle needs `mix phx.server` running
-  side-by-side with `dreamvm-cli`.
+- **JIT Tier 2** (type-specialized dispatch). Tier 1 + LatencyPolicy
+  + multi-scheduler is the v0.6 baseline. If that meets the bar on
+  all four workload classes, Tier 2 is not v0.6. If it does not,
+  Tier 2 lands and the `dreamvm-types` lattice consumer wires in.
+- **X-register file scale** (NaN-boxing / tagged pointer rep).
+  Current per-process memory floor is ~32KB (1024 x_regs * 32B).
+  At 10k processes that's 320MB just for register files. If the
+  perf bar measures spawn / memory footprint as a gating factor,
+  this lands; otherwise the floor stays.
+- **CATree ETS backend.** Current `read_concurrency` /
+  `write_concurrency` flags are accepted but inert (no per-key
+  sharding). If concurrent ETS reads under multi-scheduler show
+  contention beyond the bar, the CATree backend lands; otherwise
+  the sorted-Vec / HAMT shape stays.
+- **Lock-free atom-table read path.** Current `RwLock<HashMap>`
+  is contended only at module load. If atom-intern throughput
+  appears in profiles under multi-scheduler workload, the
+  hazard-pointer rewrite lands; otherwise it doesn't.
+- **Per-pool GC variation, `unsafe-gc` arena, `unsafe-threaded-
+  dispatch`, `unsafe-mailbox-linked-list`.** All per ADR 0009 --
+  evidence gate is >=20% improvement on a realistic v0.6
+  workload, behind a feature gate (default off). If the safe
+  path meets the bar, the unsafe paths stay deferred.
 
-v0.5 was the cluster-acceptance milestone, not the production-ready
-milestone. Per ADR 0007, the 1.0 trigger names "external consumer +
-~3 months API soak" as the gate -- v0.6 closes the perf bars and the
-external-adopter UX gaps first, then 1.0 follows the soak.
-
-This re-baseline does (a) + (b) + (c).  The v0.5 tag commits to:
-"the Phoenix headline runs on a 3-node DREAM cluster with TLS,
-PubSub, Presence, and hot reload."  v0.6 commits to closing the
-perf bars and the external-adopter UX (the persona-surfaced gaps
-in `backlog.md` *Post-v0.5 doc gaps from G2 personas*).
+Each of these is a real v0.6 candidate that ships only when the
+measurement makes it necessary. "We might need this someday" is
+not a v0.6 trigger.
 
 ## What DREAM does not promise
 
-- **"Faster than C BEAM out of the box."** v0.1-v0.3 interpreter
-  is not going to beat C BEAM at general workloads. The headline
-  is BEAM-compat first, performance second; JIT brings the
-  competitive numbers.
-- **Sub-millisecond GC pauses at v0.1.** The v0.1 heap shape is
-  the BEAM-default per-process heap; GC pauses are bounded but
-  not engineered for hard-realtime. Realtime per-pool GC is v0.2+
-  work.
-- **Startup latency under 1ms.** Sub-millisecond is post-v0.5
-  work. v0.1 targets <50ms cold; v0.5 targets <100ms cold for the
-  Phoenix application shape.
+- **"Faster than C BEAM out of the box."** Beating C BEAM is not
+  the design goal; matching it (within 1.5x worst case, comparable
+  or better on average) is.
+- **Sub-millisecond GC pauses.** The DREAM GC is generational
+  copying with bounded pause; not hard-realtime engineered. No
+  hard-realtime claim.
 - **Zero-allocation hot paths.** DREAM allocates where the design
   calls for it. Allocation is not the enemy; gratuitous
   allocation is.
 
 ## Regression discipline
 
-Per-PR microbenchmarks are not a v0.1-v0.3 commitment. The
-per-milestone benchmark suite runs at release-readiness time, not
-per-PR. Regression detection matters when the absolute numbers
-matter; for v0.1-v0.3, the absolute numbers are bounded by "don't
-be embarrassing" and the correctness bar does the heavy lifting.
+The per-release benchmark sweep is a gate. Each release-readiness
+walk includes a run of the criterion suite + a comparison against
+the previous baseline. v0.6 is the first release where production
+perf gating is a hard requirement; v0.7+ inherits the same
+discipline.
 
-From v0.4 onward, the per-release benchmark sweep is a gate. Each
-release-readiness walk includes a run of the criterion suite and a
-comparison against the previous baseline.
+A regression beyond the named bar blocks the release. A regression
+within the bar is logged in the release notes with the trade-off
+that justified it.
 
 ## Honesty
 
 Performance claims have workload + budget + measurement. "DREAM
 is 2x faster than C BEAM" is meaningless without naming the
-workload; "DREAM runs the factorial benchmark in 1.2x of C BEAM
-on $hardware, measured by $tool" is the shape we accept.
+workload; "DREAM runs the `ring` benchmark in 1.2x of C BEAM on
+$hardware, measured by criterion against OTP 28.3" is the shape
+we accept.
 
 Gaming a benchmark (special-case-ing the input, hand-tuning for
-a single corpus, picking the workload that flatters DREAM) is the
-explicit anti-pattern. The benchmarks live in the workspace and
-the methodology is documented; reviewers can re-run the numbers.
+a single corpus, picking the workload that flatters DREAM) is
+the explicit anti-pattern. The benchmarks live in the workspace,
+the methodology is documented, the OTP version is pinned;
+reviewers can re-run the numbers.
+
+## Measurement infrastructure
+
+The throughput comparison harness lives at `scripts/perf-
+throughput.sh` (sibling to the per-crate `criterion` benches).
+It drives the same `.beam` modules through both `dreamvm-cli`
+and `erl -noshell` against the pinned OTP, with one wall-clock
+oracle per workload class.
+
+Cold-start measurement lives at `scripts/perf-cold-start.sh`;
+the v0.5 baseline (~1030ms for the Phoenix app on the release
+binary) is the starting point.
+
+Both scripts run in the release-readiness walk; on a regression
+they block the readiness gate.
