@@ -8,9 +8,9 @@ sharing across services in one process, and resource-limit guidance.
 
 Per-crate scope docs cover individual concerns. This doc shows the
 compositions a real production service ends up assembling. The node-
-shape spectrum (`01-architecture.md`) and the `erly-` / `erly-` split
-framing (`00-overview.md`) name the audience; this doc names the
-patterns that audience reaches for.
+shape spectrum (`01-architecture.md`) and the generic-vs-analysis
+split framing (`00-overview.md`) name the audience; this doc names
+the patterns that audience reaches for.
 
 See also:
 - `06-concurrency-direction.md` -- master concurrency strategy:

@@ -37,7 +37,7 @@ The boundary that matters is **fact-computing vs judgment**:
   and the CLI / LSP surface are the analyzer's product. They stay in the
   application; erly does not host them.
 
-This maps onto the `erly-` / `erly-` direction in
+This maps onto the generic-vs-analysis direction in
 `docs/design/00-overview.md`: the substrate is the generic-building-block
 side; policy is the analysis-specific side.
 

@@ -96,7 +96,7 @@ Required:
 Design context:
 
 - `docs/design/00-overview.md` -- ecosystem vision, tier sketch,
-  the `erly-` / `erly-` split direction.
+  the generic-vs-analysis split direction.
 - `docs/design/01-architecture.md` -- crate map, layer rules,
   node-shape spectrum (Mode A / B / C).
 - `docs/design/02-roadmap.md` -- sequencing, foundation buildout

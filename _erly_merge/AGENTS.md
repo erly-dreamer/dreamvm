@@ -388,7 +388,7 @@ For deeper orientation (when designing or evaluating proposals):
    adapter crates): a `-host-{blocking,tokio}` pair that is a thin
    bridge over a tested `-core` crate does not need its own differential oracle.
 8. `docs/design/00-overview.md` -> ecosystem vision, planned
-   tiers; includes the future `erly-` / `erly-` split
+   tiers; includes the future generic-vs-analysis split
    direction (generic BEAM building blocks vs analysis-
    specific machinery).
 9. `docs/design/01-architecture.md` -> crate map and dataflow;

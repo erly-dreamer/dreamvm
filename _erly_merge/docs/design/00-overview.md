@@ -45,10 +45,10 @@ real fixtures, scope honesty). The architectural choices diverge:
 salsa is opt-in, the runtime is consumer-chosen, and the foundation
 is runtime-neutral.
 
-## Future direction: `erly-` / `erly-` split
+## Future direction: generic-vs-analysis split
 
-The foundation crates currently ship under the `erly-` prefix,
-but their audience spans two roles:
+The foundation crates currently all ship under the `erly-`
+prefix, but their audience spans two roles:
 
 - **Generic BEAM building blocks.** Usable by anyone building a
   Rust-side OTP-connected system: distributed caches,
@@ -57,28 +57,26 @@ but their audience spans two roles:
   primitives, node participation, connection pool, discovery,
   anchor lifecycle primitive, cluster introspection toolkit,
   fan-out -- all domain-agnostic.
-- **erly / analysis-specific.** Static analysers, coverage
-  live-control, language-server backends, deployment systems,
-  forensic tools. These compose the generic building blocks with
-  analysis-specific machinery.
+- **Analysis-specific.** Static analysers, coverage live-control,
+  language-server backends, deployment systems, forensic tools.
+  These compose the generic building blocks with analysis-
+  specific machinery.
 
-The eventual direction is to split these into two crate
-families: generic building blocks become `erly-` prefixed
-crates; erly / analysis-specific machinery stays `erly-`. The
-exact split (which crates go which way) and the work to rename
-and restructure are out of scope for the current foundation
-buildout. The decision is named here because it influences
+The eventual direction is to make the split explicit in the
+crate-namespace layout (the specific naming convention is TBD;
+the exact split of which crates go which way is part of that
+work). For now the decision is named here because it influences
 design choices today.
 
 **When in doubt, lean generic.** A design that could go either
 generic-building-block-shaped or analysis-specific-shaped should
 prefer the generic shape. The future split is cheaper if the
 generic-side crates already have a shape that doesn't depend on
-analysis use cases. Recent foundation-buildout work
+analysis use cases. Foundation-buildout work
 (`erly-anchor`, `erly-dist-pool-blocking`, `erly-cluster-strategy`,
 `erly-erldist*`, `erly-rpc`, `erly-node-blocking`,
-`erly-cluster-fanout`, and others) was scoped this way -- these
-crates are positioned to become `erly-*` when the time comes,
+`erly-cluster-fanout`, and others) was scoped this way and is
+positioned to move to the generic side when the split lands,
 without rework.
 
 Forward-looking framing, not a commitment to timing. Pre-1.0,
