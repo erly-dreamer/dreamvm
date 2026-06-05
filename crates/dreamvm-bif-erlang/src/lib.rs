@@ -48,6 +48,7 @@ mod cmp;
 mod counters;
 mod decode_packet;
 mod dispatch;
+mod erts_internal;
 mod exc;
 pub mod export_registry;
 pub(crate) mod io_format;

@@ -254,6 +254,10 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     // Xoshiro256++ natives replace the lying iter-46 stubs.
                     // See `crate::rand_mod`.
                     | "rand"
+                    // v0.6 erts_internal sweep: `atomics:*` NIFs are
+                    // implemented natively here (atomics.erl uses nif_error;
+                    // DREAM owns the surface). See `crate::erts_internal`.
+                    | "atomics"
             ),
             "unexpected module on entry {}:{}/{}",
             entry.module,

@@ -1060,30 +1060,209 @@ Test coverage: `erlang_system_info_v06_keys_have_correct_shapes`.
   under multi-scheduler, the `{total, delta}` pair read is not a snapshot.
   Single-scheduler safe; revisit at multi-scheduler.
 
-## v0.6 crypto / checksum BIFs
+## v0.6 stacktrace materialisation batch
 
-### Implemented (v0.6 chunk 4/5/6)
+### `erlang:get_stacktrace/0` (via interp intercept)
 
-- **`erlang:md5/1`** -- MD5 digest of iodata. Returns 16-byte binary.
-  Backend: native Rust MD5 (RFC 1321). Verified against RFC 1321 test vectors.
-- **`erlang:md5_init/0`** -- Start streaming MD5. Returns 96-byte opaque binary
-  (DREAM-internal encoding; not binary-compatible with OTP's raw C struct).
-- **`erlang:md5_update/2`** -- Feed iodata into streaming context.
-- **`erlang:md5_final/1`** -- Finalize streaming MD5; return 16-byte digest.
-- **`erlang:crc32/1`** -- CRC32(zlib/ISO 3309). Backend: `crc32fast` crate.
-  Verified: `crc32(<<"abc">>) = 891568578` matching OTP.
-- **`erlang:crc32/2`** -- Continue CRC32 from previous value.
-- **`erlang:crc32_combine/3`** -- Combine two CRC32 values.
-- **`erlang:adler32/1`** -- Adler-32 (zlib-compatible; initial value 1).
-  Verified: `adler32(<<"abc">>) = 38600999` matching OTP.
-- **`erlang:adler32/2`** -- Continue Adler-32 from previous value.
-- **`erlang:adler32_combine/3`** -- Combine two Adler-32 values.
+Deprecated in OTP 18; removed from `erlang.beam` exports in OTP 24
+(`-removed`). DREAM intercepts it in `op_call_ext` and `op_call_ext_only`
+so legacy OTP preloaded code that still calls it inside a catch handler
+gets the materialised list. Returns `ProcessImpl::caught_stacktrace` -- the
+same value X[2] held at catch time, saved before the catch handler could
+overwrite X[2] with BIF argument setup. Returns `[]` before any exception
+has been caught in the calling process.
 
-### Deferred checksum BIFs
+Implementation lives in `dreamvm-interp::try_intercept_get_stacktrace`.
+No BIF registration needed; the intercept fires before the BIF table lookup.
 
-- **MD5 state binary-compatible with OTP**: DREAM stores the MD5 streaming
-  state in a DREAM-internal 96-byte format (magic + count + state + buf).
-  OTP stores the raw C struct `erts_md5_state`. Code that calls `md5_init/0`
-  on one VM and `md5_final/1` on another will fail. This is an extreme edge
-  case (nobody serializes MD5 context across nodes); document if a consumer
-  appears.
+### `erlang:nif_error/2` -- Args wired for stacktrace
+
+Previously ignored `_args`. Now calls `Exception::error_2(reason, args)`,
+setting `top_frame_args` on the exception (the `EXF_ARGLIST` path). The
+caught reason is still `reason`; the top stacktrace frame shows
+`{M, F, Args, Loc}` instead of `{M, F, Arity, Loc}`. Matches OTP's
+`nif_error_2` in `bif.c:1515`.
+
+### `erlang:error/3` -- EEP-54 options accepted
+
+Already landed at v0.5 Phase 4 (iter 47). The `Options` argument
+(`[{error_info, #{...}}]`) is accepted and discarded. The exception is
+identical to `error/2`. OTP source: `bif.c` `error_3`. No further work
+needed for BEAM compat at v0.6; the `error_info` map is metadata for
+formatters, not behaviour-changing.
+
+### `process_info/2` new keys
+
+- **`initial_call`** -- `{initial_call, {M, F, A}}` or
+  `{initial_call, undefined}`. Reads `Process::initial_call` populated by
+  `drain_spawn_intents` in dreamvm-sched at spawn time.  OTP source:
+  `erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL`.
+
+- **`monitored_by`** -- `{monitored_by, [Pid, ...]}`. Exposes the
+  `monitors_in` map as a list of observer pids. OTP source:
+  `erl_bif_info.c` `ERTS_PI_IX_MONITORED_BY`.
+
+- **`backtrace`** -- `{backtrace, <<>>}`. Returns an empty binary.
+  Full implementation requires cross-process access to the target's
+  `ProcessImpl` call stack (layer 7), not accessible from this layer.
+  Empty binary is valid; crash-report formatters treat it as opaque text.
+  Deferred until a scheduler callback or per-process state snapshot exposes
+  the call stack at layer 6.
+
+- **`last_calls`** -- `{last_calls, false}`. Returns `false` (call-history
+  recording not enabled). OTP returns `false` when `process_flag(save_calls, N)`
+  has not been set. Deferred; requires per-instruction hooks and a ring buffer
+  on `Process`.
+
+### Deferred (stacktrace batch)
+
+- **`erlang:get_stacktrace/0` in `op_apply` path**: the intercept fires
+  in `op_call_ext`/`op_call_ext_only` (all static callsites). Dynamic
+  `apply(erlang, get_stacktrace, [])` calls fall through to the module
+  table, which raises undef (consistent with OTP 29 where the BIF is removed
+  from the export set). No real consumer uses the dynamic path.
+
+- **`backtrace` full implementation**: requires cross-process `ProcessImpl`
+  call-stack access from layer 6. Promote when a scheduler snapshot API or
+  a callback seam makes it tractable.
+
+- **`last_calls` implementation**: requires per-instruction hooks + ring
+  buffer on `Process`. Promote when a consumer requires it.
+
+## v0.6 `erts_internal:*` sweep (`src/erts_internal.rs`)
+
+Full audit of all OTP 29.0.1 `erts_internal` exports; classification and
+implementation pass. See the module-level comment block in
+`src/erts_internal.rs` for the complete WIRED / BYPASS / MISSING table (~85
+entries). The sweep comment is the authoritative audit record.
+
+### Sweep summary (counts)
+
+| Category | Count |
+|----------|-------|
+| WIRED (pre-existing, elsewhere) | 4 |
+| BYPASS (native path supersedes preloaded) | 5 |
+| LANDED HERE (this commit) | 27 |
+| MISSING (deferred with engineering reason) | ~49 |
+
+### Landed: `erts_internal:atomics_new/2` + `atomics:*` NIF surface
+
+`erts_internal:atomics_new(Arity, EncodedOpts) -> atomics_ref()` backs
+`atomics:new/2`. The NIF operations (`get/2`, `put/3`, `add/3`, `add_get/3`,
+`sub/3`, `sub_get/3`, `exchange/3`, `compare_exchange/4`, `info/1`) are
+implemented as native BIFs under the `atomics:` module (mirroring the NIF
+stubs in `atomics.erl`). Backing representation is `AtomicsResource` wrapping
+`Vec<AtomicI64>` with signed/unsigned mode. `sub/3` and `sub_get/3` are pure
+wrappers in `atomics.erl` (negate + add) so no native BIFs needed for those.
+
+OTP source: `erts/preloaded/src/atomics.erl`; `erl_bif_atomics.c`.
+
+### Landed: `erts_internal:binary_to_integer/2`
+
+Alias to `erlang:binary_to_integer/2` logic. Called from `erlang.erl` on the
+`binary_to_integer` path. Delegates to the shared `binary_to_integer_chars`
+helper (now `pub(crate)`).
+
+### Landed: time introspection
+
+- `erts_internal:time_unit/0` -- returns 1_000_000_000 (native Hz).
+- `erts_internal:perf_counter_unit/0` -- same value on this host.
+
+Both are called from `erlang.erl` when resolving the `native` / `perf_counter`
+time unit in `convert_time_unit/3` and related BIFs.
+
+### Landed: `erts_internal:term_to_string/1,2`
+
+Returns the OTP `Display` rendering of a term as a UTF-8 binary. Options
+argument (/2 form) is accepted and silently ignored (formatting opts like
+`{column_width, N}` require a dedicated pretty-printer; deferred).
+
+### Landed: map introspection BIFs
+
+- `erts_internal:cmp_term/2` -- total-order comparison returning a negative /
+  zero / positive integer. Used by `maps:sort/{2,3}` and `erts_debug:cmp_term/2`.
+- `erts_internal:term_type/1` -- returns `flatmap` for all DREAM maps (DREAM
+  has no hashmap trie variant; `erts_debug` callers degrade gracefully).
+- `erts_internal:map_to_tuple_keys/1` -- sorted key tuple.
+- `erts_internal:map_hashmap_children/1` -- returns `[]` (no hashmap nodes).
+
+### Landed: code introspection BIFs
+
+- `erts_internal:beamfile_chunk/2` -- extract a named 4-byte-id chunk from a
+  .beam binary. Delegates to `erly_beam_format::ParsedBeam::chunk`. Used by
+  `code:chunk/2`, `code:get_doc/1`.
+- `erts_internal:beamfile_module_md5/1` -- computes the OTP-canonical module
+  MD5 via `ParsedBeam::module_md5`. Used by `code:module_md5/1`.
+
+Added `erly-beam-format = { workspace = true }` to Cargo.toml.
+
+### Landed: process / node introspection
+
+- `erts_internal:processes_next/1` -- honest stub returning `{end_of_table, none}`.
+  Full iteration requires a process-table cursor; deferred.
+- `erts_internal:dynamic_node_name/0` -- returns `false` (DREAM uses static
+  node names). Used by `erlang:is_alive/0` and `net_kernel.erl`.
+- `erts_internal:dynamic_node_name/1` -- accepts and returns `ok` (no-op).
+- `erts_internal:no_aux_work_threads/0` -- returns 1.
+- `erts_internal:is_system_process/1` -- returns `false`.
+- `erts_internal:erase_persistent_terms/0` -- no-op at BIF layer (called very
+  early in boot before any persistent terms are set).
+
+### Landed: distribution info BIFs
+
+- `erts_internal:get_dflags/0` -- returns `{erts_dflags, 0, 0, 0, 0, 0}`.
+  Zeros mean "no advertised capabilities from this side"; the real flags live
+  in the dist layer and are negotiated at connection time. Engineering note:
+  wire up to the dist-flags struct when the multi-scheduler refactor supplies
+  the per-VM handle seam.
+- `erts_internal:get_creation/0` -- returns 1 (static creation counter).
+
+### Landed: trace session stubs (OTP 27+, `kernel:trace`)
+
+`trace_session_create/3`, `trace_session_destroy/1`, `trace/4`,
+`trace_pattern/4`, `trace_info/3`, `system_monitor/1`, `system_monitor/3`.
+All are honest stubs that keep the modules from raising `undef`. Full trace
+semantics is Chain B substrate (separate large chunk).
+
+`trace_session_create/3` allocates an opaque `TraceSessionHandle` resource so
+callers can store and destroy it without failing. All other calls accept their
+arguments and return safe defaults (0 for counts, `{Item, undefined}` for
+queries, `{undefined, []}` for system_monitor state).
+
+### Landed: `erl_debugger` stubs (OTP 28+)
+
+`erts_internal:breakpoint/4` and `erts_internal:notify_breakpoint_hit/3`
+return `ok`. Full debugger is its own chunk.
+
+### Landed: match-context iterator stubs
+
+`erts_internal:mc_iterator/1` returns `false` (no match context). 
+`erts_internal:mc_refill/1` returns `{[], none}`.
+
+### New dependency
+
+`erly-beam-format = { workspace = true }` added to `[dependencies]` in
+`Cargo.toml`. The beamfile_chunk and beamfile_module_md5 BIFs delegate to
+`erly_beam_format::ParsedBeam` rather than building a full `ModuleRepr`.
+
+### Deferred (v0.6 erts_internal sweep)
+
+See the MISSING table at the top of `src/erts_internal.rs` for the complete
+list with per-entry engineering reasons. Notable deferred groups:
+
+- **Port BIFs** (`open_port/2`, `port_command/3`, `port_control/3`,
+  `port_close/1`, `port_connect/2`, `port_call/3`, `port_info/1,2`,
+  `await_port_send_result/3`): port machinery is in `dreamvm-port`; a routing
+  seam from the BIF layer to the port layer is needed.
+- **Process-table BIFs** (`garbage_collect/1`, `check_process_code/1,3`,
+  `request_system_task/3,4`, `process_flag/3`, `suspend_process/2`,
+  `process_display/2`, `group_leader/2,3`, `flush_monitor_messages/3`):
+  all require process-table access, which means they belong in the interp
+  layer like `erlang:erlang:garbage_collect/0`.
+- **Dist BIFs** (`new_connection/1`, `abort_pending_connection/2`,
+  `create_dist_channel/3`, `dist_ctrl_put_data/2`): distribution layer.
+- **Dirty schedulers** (`check_dirty_process_code/2`,
+  `is_process_executing_dirty/1`, `dirty_process_handle_signals/1`):
+  out of v0.6 scope (dirty schedulers not planned).
+- **`erts_internal:processes_next/1` full implementation**: requires a
+  snapshot-stable process-table cursor.

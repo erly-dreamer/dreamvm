@@ -2382,7 +2382,7 @@ pub fn bif_binary_to_integer_2(binary: Term, base: Term) -> Result<Term, Excepti
 ///
 /// Any non-digit byte, empty input, or non-binary input maps to `badarg`,
 /// matching OTP's `chars_to_integer` plus `c2int_is_invalid_char`.
-fn binary_to_integer_chars(binary: &Term, base: u32) -> Result<Term, Exception> {
+pub(crate) fn binary_to_integer_chars(binary: &Term, base: u32) -> Result<Term, Exception> {
     use num_bigint::BigInt;
 
     let bytes = match &binary.0 {

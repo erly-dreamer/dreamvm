@@ -1027,6 +1027,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "dreamvm-timer",
+ "erly-beam-format",
  "erly-etf",
  "erly-io-lib",
  "erly-symbols",

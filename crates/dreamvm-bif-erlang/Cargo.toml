@@ -8,6 +8,7 @@ description = "BIFs from the erlang: module -- v0.1 covers the subset needed for
 
 [dependencies]
 chrono = { workspace = true }
+erly-beam-format = { workspace = true }
 flate2 = { workspace = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
