@@ -99,6 +99,18 @@ removed entirely; git log carries the history.
   fork/exec mid-preflight (~3600 leaked epmd processes accumulated
   across sessions ate the cgroup pid budget).
 
+  **Mechanism (verified 2026-06 by reading EpmdGuard's Drop):** the
+  `Drop` impl for `EpmdGuard` calls `epmd -port X -kill` + `child.kill()`
+  + `child.wait()` (graceful + SIGKILL fallback + reap), which is
+  correct shape. But `SHARED_EPMD` is `OnceLock<EpmdGuard>` -- a
+  `static`. **Rust does not call `Drop` on statics at process exit**;
+  the destructor is dead code. The doc comment on `SHARED_EPMD`
+  acknowledges "the static is never dropped until the OS reclaims
+  the process," but `epmd -daemon` daemonizes (forks + detaches), so
+  when the test binary exits, the daemonized epmd is reparented to
+  init and survives. No cleanup pass runs unless an external process
+  issues `epmd -kill` or `kill <pid>`. This is the leak source.
+
   **Decided direction (workspace-coordinator):** a small
   `erly-test-epmd` xtask subcommand launched by `xtask preflight`
   owns one EPMD on a port written to `target/erly-test-epmd.port`;
@@ -107,9 +119,20 @@ removed entirely; git log carries the history.
   `cargo test` outside preflight). The system-EPMD-on-4369 alternative
   was declined: depending on a daemon outside the test process is
   hostile to CI sandboxing and to environments where 4369 is already
-  bound. Chunk shape: new `xtask test-epmd start/stop`, port-file
-  handshake in `crates/erly-otp-harness/src/lib.rs`'s
-  `SHARED_EPMD` init, Drop-cleanup wiring in `xtask preflight`.
+  bound. The Drop-on-static problem is avoided by having `xtask
+  preflight` own the EPMD lifecycle explicitly (start on entry, kill
+  on exit), rather than relying on Rust-level RAII through a static.
+  Chunk shape: new `xtask test-epmd start/stop`, port-file handshake
+  in `crates/erly-otp-harness/src/lib.rs`'s `SHARED_EPMD` init,
+  explicit `xtask preflight` start/stop bracket.
+
+  **Audit follow-up (low-priority):** the EpmdGuard's Drop impl is
+  dead code at present -- a static lifetime defeats it. Either
+  delete the Drop (acknowledge the leak by design until the
+  coordinator ships) or extract the Guard to a non-static slot used
+  by the cluster-path EpmdGuard (which IS short-lived and DOES
+  benefit from Drop). The cluster-path's existing `EpmdGuard` use
+  is the canonical short-lived shape.
   **Trigger:** the retry budget is exhausted in a preflight run, or
   cross-binary residual surfaces in CI in a way the current
   mitigation cannot absorb.
