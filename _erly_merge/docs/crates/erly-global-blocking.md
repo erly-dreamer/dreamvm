@@ -175,8 +175,9 @@ trigger per ADR 0015).
 
 ## Test strategy
 
-- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`
-  (7 tests), `tests/reply_unwrapping.rs` (12 tests)): drive each
+- **Mock-adapter unit / lifecycle tests**
+  (`tests/lifecycle.rs` (7 tests),
+  `tests/reply_unwrapping.rs` (12 tests)): drive each
   blocking method through `erly_otp_harness::mock::MockAdapter`
   with canned replies; assert lifecycle invariants and reply-shape
   envelopes. Pure decoder edge-cases live next to the codec in

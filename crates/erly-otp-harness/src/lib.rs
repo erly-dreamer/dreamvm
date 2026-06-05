@@ -861,7 +861,7 @@ impl OtpNodeSpec {
 ///
 /// `_epmd` is `None` in both the single-node path and the cluster
 /// member path. In the single-node path, the EPMD daemon is owned by
-/// the per-binary [`SHARED_EPMD`] static for the process lifetime;
+/// the per-binary `SHARED_EPMD` static for the process lifetime;
 /// individual fixtures do not own it and do not kill it on `Drop`.
 /// In the cluster path, `OtpClusterFixture` owns the shared
 /// `EpmdGuard` and kills it after all nodes drop.
@@ -869,7 +869,7 @@ impl OtpNodeSpec {
 pub struct OtpFixture {
     pub(crate) _node: OtpNodeGuard,
     /// Always `None` for single-node fixtures (EPMD is owned by
-    /// [`SHARED_EPMD`]). `None` for cluster members too (owned by
+    /// `SHARED_EPMD`). `None` for cluster members too (owned by
     /// `OtpClusterFixture`). Field kept for symmetry with the cluster
     /// construction path in `cluster.rs`.
     pub(crate) _epmd: Option<EpmdGuard>,
@@ -926,7 +926,7 @@ impl OtpFixture {
     /// so `preflight-matrix` cannot silently pass a broken row.
     ///
     /// Within a single test binary, all `OtpFixture::start` calls share
-    /// one `epmd` daemon (see [`SHARED_EPMD`]). The daemon is spawned on
+    /// one `epmd` daemon (see `SHARED_EPMD`). The daemon is spawned on
     /// the first call and reused for every subsequent call in the same
     /// binary; the `Drop` of individual fixtures no longer kills `epmd`.
     /// The cluster path ([`OtpFixture::start_cluster`]) is excluded: it

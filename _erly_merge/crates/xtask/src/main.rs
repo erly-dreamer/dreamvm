@@ -2106,14 +2106,15 @@ fn check_test_counts(
         let Ok(test_content) = std::fs::read_to_string(&test_file) else {
             continue;
         };
-        // Count `#[test]` occurrences, ignoring `//`-comment lines so doc
-        // comments that mention the literal `#[test]` (in prose) don't
-        // inflate the count. Block-comment occurrences are not stripped --
-        // none appear in practice; revisit if that changes.
+        // Count `#[test]` and `#[tokio::test]` occurrences, ignoring
+        // `//`-comment lines so doc comments that mention the literal
+        // attribute (in prose) don't inflate the count. Block-comment
+        // occurrences are not stripped -- none appear in practice;
+        // revisit if that changes.
         let actual = test_content
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
-            .filter(|line| line.contains("#[test]"))
+            .filter(|line| line.contains("#[test]") || line.contains("#[tokio::test]"))
             .count();
 
         if actual != claimed {
