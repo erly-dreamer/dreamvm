@@ -350,20 +350,23 @@ fn dispatch_by_tag(
                 let mut cur = r;
                 loop {
                     let Repr::Tuple(parts) = &cur.0 else { break };
-                    if parts.len() != 3 { break }
+                    if parts.len() != 3 {
+                        break;
+                    }
                     // Step the iterator further.
                     let next_iter = parts[2].clone();
                     let next_result = bif_table
                         .dispatch(
-                            bif_table
-                                .lookup("maps", "next", 1)
-                                .expect("maps:next/1"),
+                            bif_table.lookup("maps", "next", 1).expect("maps:next/1"),
                             &[next_iter],
                         )
                         .expect("next step");
                     match &next_result.0 {
                         Repr::Atom(a) if a.atom().as_str() == "none" => break,
-                        _ => { count += 1; cur = next_result; }
+                        _ => {
+                            count += 1;
+                            cur = next_result;
+                        }
                     }
                 }
                 Term::from(count)
