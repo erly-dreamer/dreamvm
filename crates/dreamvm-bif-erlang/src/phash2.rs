@@ -62,6 +62,17 @@
 //! - **Binary**: Jenkins `block_hash` over the bytes seeded with
 //!   `HCONST_13 + hash`; trailing partial bits use `HCONST_15`. DREAM
 //!   binaries are always byte-aligned with no tail bits at v0.4.
+//! - **Fun (local)**: `UINT32_HASH_2(num_free, atom_hash(module), HCONST)`;
+//!   `UINT32_HASH_2(index, old_uniq, HCONST)`; then each env element
+//!   in the common traversal. OTP source: `make_hash2_helper` `FUN_SUBTAG`
+//!   local-fun path.
+//! - **Fun (external)**: `UINT32_HASH_2(arity, atom_hash(module), HCONST)`;
+//!   `UINT32_HASH(atom_hash(function), HCONST_14)`. OTP source: same,
+//!   external-fun path.
+//! - **Resource**: DREAM additive extension. OTP has no equivalent type in
+//!   `make_hash2`; a stable zero hash is emitted to avoid collisions in the
+//!   data-structure sense while keeping the value consistent across DREAM
+//!   releases.
 //!
 //! ## Verification
 //!
@@ -70,6 +81,8 @@
 //! `erlang:phash2(T, 1 bsl 32)` (full 32-bit hash) and asserted in
 //! `tests/phash2_oracle.rs`. The constants and traversal were transcribed
 //! from `erl_term_hashing.c` at OTP-28.
+//! Fun hashing was added at v0.6 and follows the `make_hash2_helper`
+//! `FUN_SUBTAG` arms (line ~1222 in OTP 29's `erl_term_hashing.c`).
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -94,6 +107,10 @@ const HCONST_10: u32 = 0x2e2a_c13a;
 const HCONST_11: u32 = 0xcc62_3af3;
 const HCONST_12: u32 = 0x6a99_b4ac;
 const HCONST_13: u32 = 0x08d1_2e65;
+/// `HCONST_14 = (HCONST * 14) mod 2^32`. Used in the external-fun hash
+/// (`UINT32_HASH(atom_hash(function), HCONST_14)` in `make_hash2_helper`,
+/// `FUN_SUBTAG` external-fun path).
+const HCONST_14: u32 = 0xa708_a81e;
 const HCONST_15: u32 = 0x4540_21d7;
 const HCONST_16: u32 = 0xe377_9b90;
 const HCONST_19: u32 = 0xbe1e_08bb;
@@ -561,12 +578,43 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 let _ = HCONST_15;
             }
         }
-        Repr::Fun(_) | Repr::Resource(_) => {
-            // Funs and resources are not part of the verified phash2 surface
-            // at v0.4. OTP does hash funs (module/index/old_uniq/env), but
-            // DREAM has not yet captured golden values for them, so rather
-            // than ship an unverified guess we seed a stable distinct value.
-            // See the module docs and the ignored oracle entries.
+        Repr::Fun(closure) => {
+            use dreamvm_term::FunKind;
+            match closure.kind {
+                FunKind::Local => {
+                    // OTP `make_hash2_helper` FUN_SUBTAG, local-fun path:
+                    //   UINT32_HASH_2(num_free, atom_hash(module), HCONST)
+                    //   UINT32_HASH_2(index, old_uniq, HCONST)
+                    //   ... then env elements (pushed in reverse, last first)
+                    let num_free = closure.env.len() as u32;
+                    let mod_ah = atom_hash(closure.module.atom().as_bytes());
+                    h.uint32_hash_2(num_free, mod_ah, HCONST);
+                    h.uint32_hash_2(closure.index, closure.old_uniq, HCONST);
+                    // Push env elements so they are hashed last..first (env[0] last).
+                    // OTP pushes env[0..num_free-2] onto the estack then recurses
+                    // into env[num_free-1]. We mirror by pushing in reverse order.
+                    for e in closure.env.iter().rev() {
+                        stack.push(Work::Term(e.clone()));
+                    }
+                }
+                FunKind::External => {
+                    // OTP `make_hash2_helper` FUN_SUBTAG, external-fun path:
+                    //   UINT32_HASH_2(arity, atom_hash(module), HCONST)
+                    //   UINT32_HASH(atom_hash(function), HCONST_14)
+                    let mod_ah = atom_hash(closure.module.atom().as_bytes());
+                    h.uint32_hash_2(closure.arity, mod_ah, HCONST);
+                    let fun_ah = atom_hash(closure.function.atom().as_bytes());
+                    h.uint32_hash(fun_ah, HCONST_14);
+                }
+            }
+        }
+        Repr::Resource(_) => {
+            // Resources are a DREAM additive extension (OTP has no equivalent
+            // value-hashable resource type in make_hash2). We hash a stable
+            // zero word -- the same as the old placeholder -- keeping the value
+            // consistent for any code that already stored or compared a resource
+            // phash2. A proper content hash would require hashing the resource's
+            // unique ID; deferred until a consumer observes a collision gap.
             h.uint32_hash(0, HCONST);
         }
         Repr::NonValue | Repr::MatchContext(_) => {
