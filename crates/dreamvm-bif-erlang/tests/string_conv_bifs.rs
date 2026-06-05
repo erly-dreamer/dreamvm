@@ -383,13 +383,38 @@ fn nif_error_1_raises_error_with_tuple_reason() {
 }
 
 #[test]
-fn nif_error_2_raises_error_with_reason_ignoring_args() {
-    // OTP nif_error/2: raises error:Reason (Args is for stacktrace, not the reason).
+fn nif_error_2_raises_error_with_reason_args_carried_for_stacktrace() {
+    // OTP nif_error/2: raises error:Reason with Args shaping the top stacktrace
+    // frame (EXF_ARGLIST, same as error/2). The caught reason is still Reason --
+    // Args is for the stacktrace, not for the exception value.
     let reason = atom_term("undef");
     let args = nil();
     let err = call("nif_error", 2, &[reason.clone(), args]).unwrap_err();
     assert_eq!(err.class, Class::Error);
     assert_eq!(err.value, reason);
+    // Args is wired through (EXF_ARGLIST path, same as error/2).
+    assert!(
+        err.top_frame_args.is_some(),
+        "nif_error/2 must set top_frame_args for stacktrace materialisation"
+    );
+}
+
+#[test]
+fn nif_error_2_args_list_becomes_top_frame_args() {
+    // When Args is a non-empty list, it surfaces as the top frame's arg list
+    // in the caught stacktrace, not as the reason.
+    let reason = atom_term("badarg");
+    let args = Term(Repr::Cons(Box::new((atom_term("foo"), nil()))));
+    let err = call("nif_error", 2, &[reason.clone(), args.clone()]).unwrap_err();
+    assert_eq!(
+        err.value, reason,
+        "reason must be Reason, not {{Args, Reason}}"
+    );
+    let top = err
+        .top_frame_args
+        .as_deref()
+        .expect("top_frame_args must be set");
+    assert_eq!(*top, args, "top_frame_args must hold the Args list");
 }
 
 #[test]

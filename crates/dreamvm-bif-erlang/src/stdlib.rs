@@ -2800,20 +2800,19 @@ pub fn bif_nif_error_1(reason: Term) -> Result<Term, Exception> {
     Err(Exception::error(reason))
 }
 
-/// `erlang:nif_error/2` -- raise `error:Reason` (Args is for stacktrace, ignored).
-///
-/// The two-argument form carries `Args` for OTP's stacktrace enrichment.
-/// DREAM ignores `_args` at v0.5 (stacktrace materialisation lands with G2)
-/// and raises `error:Reason` identically to the `/1` form.
+/// `erlang:nif_error/2` -- raise `error:Reason` with `Args` shaping the
+/// top stacktrace frame.
 ///
 /// OTP source: `erts/emulator/beam/bif.c:1515` (`nif_error_2`):
 /// `BIF_P->fvalue = TUPLE2(hp, BIF_ARG_1, BIF_ARG_2); BIF_ERROR(BIF_P, EXC_ERROR_2);`
-/// OTP raises with a `{Reason, Args}` tuple as the internal fvalue for
-/// stacktrace construction. DREAM raises `error:Reason` directly; the Args
-/// path is a no-op stub until stacktrace materialisation lands.
+/// OTP raises with the `EXF_ARGLIST` flag set (same as `error/2`) so
+/// `build_stacktrace` substitutes `Args` for the arity in the innermost frame.
+/// DREAM uses `Exception::error_2` which records `Args` as `top_frame_args`,
+/// matching OTP's behaviour: the caught reason is `Reason`, and the top
+/// stacktrace frame shows `{M, F, Args, Loc}`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nif_error", arity = 2, cost = 1)]
-pub fn bif_nif_error_2(reason: Term, _args: Term) -> Result<Term, Exception> {
-    Err(Exception::error(reason))
+pub fn bif_nif_error_2(reason: Term, args: Term) -> Result<Term, Exception> {
+    Err(Exception::error_2(reason, args))
 }
 
 // ---------------------------------------------------------------------------
