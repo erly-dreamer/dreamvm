@@ -13,6 +13,11 @@ use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
+use crate::cipher::{
+    bif_crypto_final_1_shim, bif_crypto_init_3_shim, bif_crypto_init_4_shim,
+    bif_crypto_one_time_4_shim, bif_crypto_one_time_5_shim, bif_crypto_one_time_aead_6_shim,
+    bif_crypto_one_time_aead_7_shim, bif_crypto_update_2_shim,
+};
 use crate::hash::{bif_hash_2_shim, bif_hash_xof_3_shim};
 use crate::mac::bif_mac_4_shim;
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
@@ -65,6 +70,21 @@ const CRYPTO_SUPPORTS_COST: u32 = 3;
 /// overhead dwarfs the loop body for typical key sizes (Phoenix.Token
 /// uses 1000 iter / 32-byte key).
 const CRYPTO_PBKDF2_HMAC_COST: u32 = 100;
+
+/// Baseline cost for `crypto_init/{3,4}` (state allocation + key schedule).
+const CRYPTO_CIPHER_INIT_COST: u32 = 10;
+
+/// Baseline cost for `crypto_update/2` (block cipher operation per chunk).
+const CRYPTO_CIPHER_UPDATE_COST: u32 = 15;
+
+/// Baseline cost for `crypto_final/1` (flush; cheap on no-padding path).
+const CRYPTO_CIPHER_FINAL_COST: u32 = 8;
+
+/// Baseline cost for `crypto_one_time/{4,5}` (init + encrypt/decrypt in one call).
+const CRYPTO_ONE_TIME_COST: u32 = 20;
+
+/// Baseline cost for `crypto_one_time_aead/{6,7}` (GCM / ChaCha20-Poly1305 AEAD).
+const CRYPTO_ONE_TIME_AEAD_COST: u32 = 30;
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -178,6 +198,65 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 5,
         cost: CRYPTO_PBKDF2_HMAC_COST,
         func: bif_pbkdf2_hmac_5_shim,
+    },
+    // ---------------------------------------------------------------------------
+    // v0.6 streaming cipher API (OTP 22+; replaces deprecated block_encrypt/decrypt)
+    // ---------------------------------------------------------------------------
+    BifEntry {
+        module: "crypto",
+        function: "crypto_init",
+        arity: 3,
+        cost: CRYPTO_CIPHER_INIT_COST,
+        func: bif_crypto_init_3_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "crypto_init",
+        arity: 4,
+        cost: CRYPTO_CIPHER_INIT_COST,
+        func: bif_crypto_init_4_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "crypto_update",
+        arity: 2,
+        cost: CRYPTO_CIPHER_UPDATE_COST,
+        func: bif_crypto_update_2_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "crypto_final",
+        arity: 1,
+        cost: CRYPTO_CIPHER_FINAL_COST,
+        func: bif_crypto_final_1_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "crypto_one_time",
+        arity: 4,
+        cost: CRYPTO_ONE_TIME_COST,
+        func: bif_crypto_one_time_4_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "crypto_one_time",
+        arity: 5,
+        cost: CRYPTO_ONE_TIME_COST,
+        func: bif_crypto_one_time_5_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "crypto_one_time_aead",
+        arity: 6,
+        cost: CRYPTO_ONE_TIME_AEAD_COST,
+        func: bif_crypto_one_time_aead_6_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "crypto_one_time_aead",
+        arity: 7,
+        cost: CRYPTO_ONE_TIME_AEAD_COST,
+        func: bif_crypto_one_time_aead_7_shim,
     },
 ];
 

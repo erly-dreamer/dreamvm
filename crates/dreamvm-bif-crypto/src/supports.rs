@@ -127,19 +127,50 @@ fn hash_atoms() -> Vec<Term> {
 }
 
 fn cipher_atoms() -> Vec<Term> {
-    // TLS-1.3 minimum (`aes_gcm` is the gate; `aes_128_gcm`, `aes_256_gcm`,
-    // `chacha20_poly1305` are the actual cipher suite names). All four are
-    // honoured by the rustls backend in `dreamvm-bif-ssl`.
-    static A: OnceLock<Atom> = OnceLock::new();
-    static B: OnceLock<Atom> = OnceLock::new();
-    static C: OnceLock<Atom> = OnceLock::new();
-    static D: OnceLock<Atom> = OnceLock::new();
-    vec![
-        Term::atom(cached_atom(&A, "aes_gcm")),
-        Term::atom(cached_atom(&B, "aes_128_gcm")),
-        Term::atom(cached_atom(&C, "aes_256_gcm")),
-        Term::atom(cached_atom(&D, "chacha20_poly1305")),
-    ]
+    // Backed by dreamvm-bif-crypto cipher.rs (v0.6 streaming cipher):
+    //   aes_128_cbc / aes_192_cbc / aes_256_cbc: CBC mode
+    //   aes_128_ctr / aes_192_ctr / aes_256_ctr: CTR mode
+    // AEAD ciphers backed by aes-gcm + chacha20poly1305 crates:
+    //   aes_128_gcm / aes_192_gcm / aes_256_gcm / aes_gcm / chacha20_poly1305
+    // The generic aliases (aes_cbc, aes_ctr, aes_gcm) are also accepted
+    // by cipher.rs and thus advertised here.
+    // TLS-1.3 gate atom: `aes_gcm` (required by tls_record:sufficient_crypto_support).
+    // 13 wired ciphers (no CCM -- not implemented in cipher.rs).
+    static SLOTS: [OnceLock<Atom>; 13] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    let names = [
+        "aes_128_cbc",
+        "aes_192_cbc",
+        "aes_256_cbc",
+        "aes_128_ctr",
+        "aes_192_ctr",
+        "aes_256_ctr",
+        "aes_128_gcm",
+        "aes_192_gcm",
+        "aes_256_gcm",
+        "aes_gcm",
+        "chacha20_poly1305",
+        "aes_cbc",
+        "aes_ctr",
+    ];
+    names
+        .iter()
+        .zip(SLOTS.iter())
+        .map(|(n, slot)| Term::atom(cached_atom(slot, n)))
+        .collect()
 }
 
 fn mac_atoms() -> Vec<Term> {
