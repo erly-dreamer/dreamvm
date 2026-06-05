@@ -447,6 +447,153 @@ fn bif_port_to_list_proc(
 }
 
 // ---------------------------------------------------------------------------
+// erlang:list_to_port/1 and erlang:list_to_ref/1
+// ---------------------------------------------------------------------------
+//
+// Inverses of `port_to_list/1` and `ref_to_list/1`. Parse the string
+// representation produced by their counterparts and reconstruct the term.
+// Both are process-BIFs because they need the local node atom to
+// correctly stamp the identity of the reconstructed term.
+
+/// Parse a charlist (or string) from a term into an owned String.
+/// Returns None on non-string (non-charlist, non-binary) input or invalid UTF-8.
+fn charlist_to_string(term: &Term) -> Option<String> {
+    match &term.0 {
+        Repr::Binary(b) => String::from_utf8(b.clone()).ok(),
+        Repr::Nil => Some(String::new()),
+        Repr::Cons(_) => {
+            let mut s = String::new();
+            let mut cur = term;
+            loop {
+                match &cur.0 {
+                    Repr::Nil => break,
+                    Repr::Cons(cell) => {
+                        match &cell.0.0 {
+                            Repr::Int(n) if *n >= 0 && *n <= 0x10FFFF => {
+                                s.push(char::from_u32(*n as u32)?);
+                            }
+                            _ => return None,
+                        }
+                        cur = &cell.1;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(s)
+        }
+        _ => None,
+    }
+}
+
+/// `erlang:list_to_port/1` -- parse "#Port<Node.Num>" into a Port term.
+///
+/// Inverse of `port_to_list/1`. Accepts the canonical OTP shell format
+/// `"#Port<N.Num>"` where `N` is `0` (local node) or a node name string.
+/// DREAM maps `0` to the local node atom (matching how `port_to_list` emits
+/// it); any other node prefix reconstructs a port with that node atom.
+///
+/// Raises `error:badarg` on any malformed or invalid input.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `list_to_port_1`.
+#[bif(
+    module = "erlang",
+    name = "list_to_port",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_list_to_port_proc(
+    _caller: &Pid,
+    arg: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let s = charlist_to_string(&arg).ok_or_else(Exception::badarg_no_interner)?;
+    // Expected: "#Port<N.Num>" where N is "0" (local) or a node name.
+    let s = s
+        .strip_prefix("#Port<")
+        .ok_or_else(Exception::badarg_no_interner)?;
+    let s = s
+        .strip_suffix('>')
+        .ok_or_else(Exception::badarg_no_interner)?;
+    let (node_str, num_str) = s
+        .rsplit_once('.')
+        .ok_or_else(Exception::badarg_no_interner)?;
+    let num: u64 = num_str
+        .parse()
+        .map_err(|_| Exception::badarg_no_interner())?;
+    // Resolve node: "0" means the local node.
+    let node_atom = if node_str == "0" {
+        table.local_node().clone()
+    } else {
+        erly_symbols::Atom::from_utf8(node_str.as_bytes())
+            .map_err(|_| Exception::badarg_no_interner())?
+    };
+    let erl_port = erly_symbols::Port::new(node_atom, num, 0);
+    Ok(Term(Repr::Port(dreamvm_term::Port::new(erl_port))))
+}
+
+/// `erlang:list_to_ref/1` -- parse "#Ref<N.X.Y.Z>" into a Ref term.
+///
+/// Inverse of `ref_to_list/1`. Accepts `"#Ref<N.id0.id1...>"` where `N` is
+/// `0` (local node) or a node name string. OTP DREAM uses up to 5 id words
+/// (ERTS_MAX_REF_NUMBERS = 5); 3-word refs are the common case.
+///
+/// Raises `error:badarg` on any malformed input.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `list_to_ref_1`.
+#[bif(
+    module = "erlang",
+    name = "list_to_ref",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_list_to_ref_proc(
+    _caller: &Pid,
+    arg: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let s = charlist_to_string(&arg).ok_or_else(Exception::badarg_no_interner)?;
+    // Expected: "#Ref<N.id0.id1...>" -- at least 2 components after the node.
+    let s = s
+        .strip_prefix("#Ref<")
+        .ok_or_else(Exception::badarg_no_interner)?;
+    let s = s
+        .strip_suffix('>')
+        .ok_or_else(Exception::badarg_no_interner)?;
+    let mut parts = s.splitn(2, '.');
+    let node_str = parts.next().ok_or_else(Exception::badarg_no_interner)?;
+    let rest = parts.next().ok_or_else(Exception::badarg_no_interner)?;
+
+    let node_atom = if node_str == "0" {
+        table.local_node().clone()
+    } else {
+        erly_symbols::Atom::from_utf8(node_str.as_bytes())
+            .map_err(|_| Exception::badarg_no_interner())?
+    };
+
+    // Parse the id words: could be 1..=5 u32 values.
+    let mut ids: Vec<u32> = Vec::new();
+    for part in rest.split('.') {
+        let v: u64 = part.parse().map_err(|_| Exception::badarg_no_interner())?;
+        if v > u32::MAX as u64 {
+            return Err(Exception::badarg_no_interner());
+        }
+        ids.push(v as u32);
+        if ids.len() > 5 {
+            return Err(Exception::badarg_no_interner());
+        }
+    }
+    if ids.is_empty() {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    let erl_ref =
+        erly_symbols::Ref::new(node_atom, 0, &ids).map_err(|_| Exception::badarg_no_interner())?;
+    Ok(Term(Repr::Ref(dreamvm_term::Ref::new(erl_ref))))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:send/2
 // ---------------------------------------------------------------------------
 
@@ -3613,6 +3760,22 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: 1,
         func: bif_port_to_list_proc_shim,
+    },
+    // list_to_port / list_to_ref are inverses of port_to_list / ref_to_list.
+    // They need the local node atom to stamp correctly, hence process-BIFs.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "list_to_port",
+        arity: 1,
+        cost: 1,
+        func: bif_list_to_port_proc_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "list_to_ref",
+        arity: 1,
+        cost: 1,
+        func: bif_list_to_ref_proc_shim,
     },
     ProcessBifEntry {
         module: "erlang",
