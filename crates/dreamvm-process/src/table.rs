@@ -62,6 +62,25 @@ use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
 // ---------------------------------------------------------------------------
+// SpawnError -- error from try_spawn / try_spawn_link
+// ---------------------------------------------------------------------------
+
+/// The `+P` process-limit was reached.
+///
+/// `try_spawn` / `try_spawn_link` return this when `ProcessTable::len() >=
+/// max_processes`. The BIF layer maps it to `error:system_limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpawnLimitError;
+
+impl std::fmt::Display for SpawnLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "process-table limit reached (system_limit)")
+    }
+}
+
+impl std::error::Error for SpawnLimitError {}
+
+// ---------------------------------------------------------------------------
 // ProcessSnapshot -- plain-data crashdump snapshot of one process
 // ---------------------------------------------------------------------------
 
@@ -474,6 +493,20 @@ pub struct ProcessTable {
     /// `Scheduler` instances in the same OS process; production has one
     /// Scheduler per process so this only mattered in multi-Vm test runs.
     export_lookup: Option<Arc<dyn ExportLookup>>,
+
+    /// Maximum number of simultaneously existing processes (`+P`).
+    ///
+    /// OTP default: 1 048 576 (2^20, `ERTS_DEFAULT_MAX_PROCESSES` in
+    /// `erts/emulator/beam/erl_process.h`). When the table reaches this count,
+    /// `try_spawn` / `try_spawn_link` return `Err(())`, and the BIF layer maps
+    /// that to `error:system_limit` (OTP source: `bif.c::spawn_3`,
+    /// `create_process` return value check).
+    ///
+    /// The un-guarded `spawn` method is kept for internal VM paths (setup,
+    /// tests) that never hit the limit; it panics on overflow with an
+    /// explanatory message. BEAM code paths must use `try_spawn` /
+    /// `try_spawn_link`.
+    max_processes: u32,
 }
 
 impl ProcessTable {
@@ -489,6 +522,12 @@ impl ProcessTable {
     /// the same observable behaviour as the previous `None` sentinel).
     /// `Scheduler::new` overwrites the default with the live registry before
     /// any BEAM code runs.
+    /// The OTP default for `+P` (`ERTS_DEFAULT_MAX_PROCESSES` in
+    /// `erts/emulator/beam/erl_process.h`).
+    pub const DEFAULT_MAX_PROCESSES: u32 = 1_048_576;
+
+    /// Create an empty process table with a local PID generator (same as
+    /// [`Self::with_pid_gen`] with `PidGenerator::local()`).
     pub fn new(atom_table: Arc<AtomTable>) -> Self {
         Self {
             processes: HashMap::new(),
@@ -503,6 +542,7 @@ impl ProcessTable {
             id_to_name: HashMap::new(),
             timers: TimerWheel::new(),
             export_lookup: Some(Arc::new(EmptyExportLookup)),
+            max_processes: Self::DEFAULT_MAX_PROCESSES,
         }
     }
 
@@ -521,7 +561,21 @@ impl ProcessTable {
             id_to_name: HashMap::new(),
             timers: TimerWheel::new(),
             export_lookup: Some(Arc::new(EmptyExportLookup)),
+            max_processes: Self::DEFAULT_MAX_PROCESSES,
         }
+    }
+
+    /// Set the maximum process count (from `+P` / `configure_vm_flags`).
+    ///
+    /// Must be called before the first `try_spawn`; changing it after processes
+    /// exist is safe but the limit takes effect on the next spawn attempt.
+    pub fn set_max_processes(&mut self, limit: u32) {
+        self.max_processes = limit;
+    }
+
+    /// The configured process limit.
+    pub fn max_processes(&self) -> u32 {
+        self.max_processes
     }
 
     /// Install the per-Scheduler export-lookup hook. Called by
@@ -730,6 +784,10 @@ impl ProcessTable {
     /// Returns the new process's canonical PID. The process starts in
     /// `Runnable` state (ready for the scheduler to pick up).
     ///
+    /// **Internal-use only.** This variant does not check the `max_processes`
+    /// limit; it panics if the limit is hit. BEAM code paths must use
+    /// [`Self::try_spawn`] so they can propagate `error:system_limit`.
+    ///
     /// # Spawn steps (BEAM-faithful)
     ///
     /// 1. Issue a new PID from the generator.
@@ -743,12 +801,28 @@ impl ProcessTable {
     /// the run queue.
     pub fn spawn(&mut self, opts: SpawnOpts) -> ErlPid {
         self.spawn_impl(None, opts, false)
+            .expect("ProcessTable::spawn: process limit hit on an internal-only spawn path; use try_spawn from BEAM code")
+    }
+
+    /// Spawn a new process, enforcing the `+P` limit.
+    ///
+    /// Returns `Ok(pid)` on success or `Err(SpawnLimitError)` when the table
+    /// has reached `max_processes`. The BIF layer maps the error to
+    /// `error:system_limit`.
+    ///
+    /// OTP: `bif.c::spawn_3` checks the return value of `create_process`
+    /// (`erl_process.c`) and raises `EXC_SYSTEM_LIMIT` on failure.
+    pub fn try_spawn(&mut self, opts: SpawnOpts) -> Result<ErlPid, SpawnLimitError> {
+        self.spawn_impl(None, opts, false)
     }
 
     /// Spawn a new process and atomically link it to `parent`.
     ///
     /// The link is established before either process runs, closing the
     /// spawn-link race that bare `spawn` + `link` has.
+    ///
+    /// **Internal-use only.** Does not check the `max_processes` limit.
+    /// Use [`Self::try_spawn_link`] from BEAM code paths.
     ///
     /// OTP citation: `erlang:spawn_link/1,3` -- internally calls
     /// `erts_internal:create_process` with the `link` flag set so the link
@@ -757,17 +831,46 @@ impl ProcessTable {
         if !self.processes.contains_key(parent_pid) {
             return None;
         }
-        let child_pid = self.spawn_impl(Some(parent_pid.clone()), opts, true);
+        let child_pid = self
+            .spawn_impl(Some(parent_pid.clone()), opts, true)
+            .expect("ProcessTable::spawn_link: process limit hit on an internal-only spawn path; use try_spawn_link from BEAM code");
         Some(child_pid)
     }
 
+    /// Spawn a new process and link it to `parent`, enforcing the `+P` limit.
+    ///
+    /// Returns `Ok(Some(pid))` on success, `Ok(None)` when the parent is not
+    /// in the table (programmer error), and `Err(SpawnLimitError)` when the
+    /// `max_processes` limit is hit.
+    pub fn try_spawn_link(
+        &mut self,
+        parent_pid: &ErlPid,
+        opts: SpawnOpts,
+    ) -> Result<Option<ErlPid>, SpawnLimitError> {
+        if !self.processes.contains_key(parent_pid) {
+            return Ok(None);
+        }
+        let child_pid = self.spawn_impl(Some(parent_pid.clone()), opts, true)?;
+        Ok(Some(child_pid))
+    }
+
     /// Internal spawn: issues PID, creates process, optionally links to parent.
+    ///
+    /// Returns `Err(SpawnLimitError)` when the `max_processes` limit is reached.
     fn spawn_impl(
         &mut self,
         parent: Option<ErlPid>,
         opts: SpawnOpts,
         link_to_parent: bool,
-    ) -> ErlPid {
+    ) -> Result<ErlPid, SpawnLimitError> {
+        // Check the +P cap before allocating a PID.
+        // OTP source: `bif.c::spawn_3` checks `create_process` return value;
+        // `erl_process.c::create_process` returns NULL when `erts_max_processes`
+        // is hit.
+        if self.processes.len() >= self.max_processes as usize {
+            return Err(SpawnLimitError);
+        }
+
         let erl_pid = self.pid_gen.next();
         let pid = Pid::new(erl_pid.clone());
         let mut process = Process::new(pid, opts);
@@ -813,8 +916,12 @@ impl ProcessTable {
             parent_proc.links.insert(erl_pid.clone());
         }
 
-        erl_pid
+        Ok(erl_pid)
     }
+
+    // NOTE: spawn_impl's return type is intentionally Result<ErlPid, SpawnLimitError>
+    // (not Option) because `spawn` and `spawn_link` need to distinguish the
+    // "limit hit" case from the "parent not found" case.
 
     // -----------------------------------------------------------------------
     // Process table access
@@ -2736,5 +2843,91 @@ mod tests {
             !lookup.is_exported(&m, &f, 1),
             "empty registry must return false for any non-builtin MFA"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // +P process-limit enforcement (#res-1)
+    // -----------------------------------------------------------------------
+
+    /// `try_spawn` returns `Err(SpawnLimitError)` once the limit is hit, matching
+    /// OTP's `error:system_limit` shape from `create_process`.
+    ///
+    /// OTP source: `bif.c::spawn_3` checks the return value of `create_process`
+    /// and raises `EXC_SYSTEM_LIMIT` on NULL.
+    #[test]
+    fn try_spawn_enforces_max_processes_limit() {
+        let mut t = table();
+        t.set_max_processes(3);
+
+        // Spawn up to the limit: each should succeed.
+        let p1 = t.try_spawn(SpawnOpts::default()).expect("spawn 1 ok");
+        let p2 = t.try_spawn(SpawnOpts::default()).expect("spawn 2 ok");
+        let p3 = t.try_spawn(SpawnOpts::default()).expect("spawn 3 ok");
+
+        assert!(t.contains(&p1));
+        assert!(t.contains(&p2));
+        assert!(t.contains(&p3));
+
+        // One over the limit must fail.
+        let result = t.try_spawn(SpawnOpts::default());
+        assert!(result.is_err(), "try_spawn must return Err at limit");
+    }
+
+    /// `try_spawn_link` also enforces the limit.
+    #[test]
+    fn try_spawn_link_enforces_max_processes_limit() {
+        let mut t = table();
+        t.set_max_processes(2);
+
+        // Spawn one process to act as the parent.
+        let parent = t.try_spawn(SpawnOpts::default()).expect("parent spawn ok");
+
+        // One more spawn to fill the table.
+        t.try_spawn(SpawnOpts::default()).expect("second spawn ok");
+
+        // Now the table is at capacity; try_spawn_link must return Err(SpawnLimitError).
+        let result = t.try_spawn_link(&parent, SpawnOpts::default());
+        assert_eq!(
+            result,
+            Err(SpawnLimitError),
+            "try_spawn_link must return Err at limit"
+        );
+    }
+
+    /// Spawning just below the limit must succeed.
+    #[test]
+    fn spawn_just_below_limit_succeeds() {
+        let mut t = table();
+        t.set_max_processes(5);
+
+        // Spawn 4 -- all should succeed (4 < 5).
+        for _ in 0..4 {
+            t.try_spawn(SpawnOpts::default())
+                .expect("spawn below limit ok");
+        }
+        // The 5th spawn lands exactly at the limit (len becomes 5 == max).
+        // Note: at the check we have len=4 which is < 5, so this succeeds.
+        t.try_spawn(SpawnOpts::default())
+            .expect("spawn at limit ok");
+
+        // The 6th should fail.
+        assert!(
+            t.try_spawn(SpawnOpts::default()).is_err(),
+            "spawn beyond limit must fail"
+        );
+    }
+
+    /// `set_max_processes` / `max_processes` round-trip.
+    #[test]
+    fn max_processes_default_and_setter() {
+        let mut t = table();
+        assert_eq!(
+            t.max_processes(),
+            ProcessTable::DEFAULT_MAX_PROCESSES,
+            "default must match OTP ERTS_DEFAULT_MAX_PROCESSES"
+        );
+
+        t.set_max_processes(1024);
+        assert_eq!(t.max_processes(), 1024);
     }
 }

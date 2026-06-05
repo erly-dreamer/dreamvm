@@ -106,7 +106,7 @@ use crate::rand_mod::{
 };
 use dreamvm_process::{
     ExitReason, MonitorRef, NameRegError, ProcessPriority, ProcessStatus, ProcessTable, RegName,
-    Signal, SignalDispatch, SpawnIntent, SpawnOpts,
+    Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
 use dreamvm_term::{Pid, Port, Ref, Repr, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
@@ -807,7 +807,10 @@ fn bif_spawn_1(
     };
 
     // Spawn the child process (no link, no monitor for the 1-arg form).
-    let child_erl = table.spawn(SpawnOpts::default());
+    let child_erl = match table.try_spawn(SpawnOpts::default()) {
+        Ok(pid) => pid,
+        Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+    };
     let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
 
     // Arity-0 fun: dispatch directly into the closure's defining function
@@ -932,15 +935,18 @@ fn spawn_mfa(
     let spawn_args = collect_list(&args_term);
 
     let erl_pid = if link {
-        // `spawn_link` returns `None` only when the parent is not in the table.
-        // At v0.3 the caller is always in the table; the None case is a
-        // programmer error (should not occur in practice).
-        match parent_pid.and_then(|p| table.spawn_link(p, SpawnOpts::default())) {
-            Some(pid) => pid,
-            None => return Err(Exception::badarg_no_interner()),
+        // `try_spawn_link` returns Err(SpawnLimitError) on system_limit, Ok(None)
+        // when the parent is not in the table (programmer error -- should not occur).
+        match parent_pid.map(|p| table.try_spawn_link(p, SpawnOpts::default())) {
+            Some(Ok(Some(pid))) => pid,
+            Some(Err(SpawnLimitError)) => return Err(Exception::system_limit_no_interner()),
+            _ => return Err(Exception::badarg_no_interner()),
         }
     } else {
-        table.spawn(SpawnOpts::default())
+        match table.try_spawn(SpawnOpts::default()) {
+            Ok(pid) => pid,
+            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+        }
     };
 
     // Record the spawn intent.
@@ -1036,12 +1042,16 @@ fn bif_spawn_opt_4(
     // Spawn the child.
     let caller_erl = caller.inner().clone();
     let child_erl = if do_link {
-        match table.spawn_link(&caller_erl, SpawnOpts::default()) {
-            Some(pid) => pid,
-            None => return Err(Exception::badarg_no_interner()),
+        match table.try_spawn_link(&caller_erl, SpawnOpts::default()) {
+            Ok(Some(pid)) => pid,
+            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+            Ok(None) => return Err(Exception::badarg_no_interner()),
         }
     } else {
-        table.spawn(SpawnOpts::default())
+        match table.try_spawn(SpawnOpts::default()) {
+            Ok(pid) => pid,
+            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+        }
     };
 
     // Record the spawn intent (MFA to execute).
@@ -1213,12 +1223,16 @@ fn bif_spawn_opt_2(
 
     let caller_erl = caller.inner().clone();
     let child_erl = if do_link {
-        match table.spawn_link(&caller_erl, SpawnOpts::default()) {
-            Some(pid) => pid,
-            None => return Err(Exception::badarg_no_interner()),
+        match table.try_spawn_link(&caller_erl, SpawnOpts::default()) {
+            Ok(Some(pid)) => pid,
+            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+            Ok(None) => return Err(Exception::badarg_no_interner()),
         }
     } else {
-        table.spawn(SpawnOpts::default())
+        match table.try_spawn(SpawnOpts::default()) {
+            Ok(pid) => pid,
+            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+        }
     };
 
     let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
