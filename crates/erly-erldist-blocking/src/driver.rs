@@ -1247,6 +1247,9 @@ pub fn health_check<T: BlockingTransport>(
                     // Connection is dead; non_probe_buf dropped.
                     return Err(DriverError::Closed);
                 }
+                // Fragment frames: DFLAG_FRAGMENTS not negotiated by erly v0.1.
+                // Skipped non-fatally; no probe reply to extract.
+                DistEvent::FragmentFrame { .. } => {}
             }
         }
     }

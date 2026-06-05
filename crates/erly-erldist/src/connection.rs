@@ -177,6 +177,40 @@ pub enum DistEvent {
         /// Why the channel went down. See [`NodeDownReason`].
         reason: NodeDownReason,
     },
+
+    /// A distribution fragmentation frame (`'E'` DIST_FRAG_HEADER or `'F'`
+    /// DIST_FRAG_CONT) arrived but `DFLAG_FRAGMENTS` was not negotiated, or the
+    /// consumer has not yet implemented fragment reassembly.
+    ///
+    /// OTP only sends fragmented messages when `DFLAG_FRAGMENTS` was negotiated
+    /// during the handshake (`erts/emulator/beam/dist.h:DFLAG_FRAGMENTS = 0x800000`).
+    /// Since erly v0.1 excludes `DFLAG_FRAGMENTS` from the default advertised
+    /// flags, a well-behaved OTP peer never sends fragment frames. This variant
+    /// exists as a safety valve: if a non-standard peer sends a fragment frame
+    /// anyway, we skip it gracefully (log + continue) rather than failing the
+    /// connection with a protocol error.
+    ///
+    /// OTP wire format reference:
+    /// - `DIST_FRAG_HEADER` (`'E'`, 69): `VERSION_MAGIC + 'E' + seq_id(8) + frag_id(8) + atom_cache_header + terms`
+    /// - `DIST_FRAG_CONT` (`'F'`, 70): `VERSION_MAGIC + 'F' + seq_id(8) + frag_id(8) + terms`
+    ///
+    /// `seq_id` identifies the message being fragmented; `frag_id` counts down
+    /// from N (total fragment count) to 1 (last fragment). Reassembly: buffer
+    /// per-`seq_id`; reassemble the atom-cache header from the `FRAG_HEADER`
+    /// and concatenate payload bytes in descending `frag_id` order; decode when
+    /// `frag_id == 1` (last fragment).
+    ///
+    /// `erts/emulator/beam/external.h`: `DIST_FRAG_HEADER = 'E'`, `DIST_FRAG_CONT = 'F'`.
+    /// `erts/emulator/beam/dist.h`: `ERTS_DIST_FRAGMENT_SIZE = 64 * 1024` (production).
+    /// `erts/emulator/beam/external.c`: `erts_encode_ext_dist_header_fragment` builds the `'F'` frame.
+    FragmentFrame {
+        /// The sequence identifier for this fragmented message.
+        seq_id: u64,
+        /// The fragment counter (N..=1, counting down; 1 = last fragment).
+        frag_id: u64,
+        /// `true` for `DIST_FRAG_HEADER` (`'E'`), `false` for `DIST_FRAG_CONT` (`'F'`).
+        is_header: bool,
+    },
 }
 
 /// The post-handshake distribution connection state machine.
@@ -288,7 +322,9 @@ impl Connection {
     /// Parses one or more 4-byte-prefixed distribution frames per call
     /// per `erl_dist_protocol.md`. Emits a [`DistEvent::Message`] per
     /// parsed control message, [`DistEvent::Tick`] for keepalive frames,
-    /// and [`DistEvent::BadFrame`] for decode errors (fatal). Unknown or
+    /// [`DistEvent::FragmentFrame`] for `DIST_FRAG_HEADER`/`DIST_FRAG_CONT` frames
+    /// (non-fatal: the frame is skipped; the connection stays alive), and
+    /// [`DistEvent::BadFrame`] for decode errors (fatal). Unknown or
     /// obsolete opcodes (including the pre-OTP-26 `DOP_UNLINK`) surface as
     /// a fatal `BadFrame { source: DistError::BadOp }`, matching OTP's
     /// `goto invalid_message` -> `erts_kill_dist_connection`.
@@ -573,6 +609,22 @@ fn parse_dist_header_body<'a>(
     Ok((rest, attab_atoms))
 }
 
+/// Extract `(seq_id, frag_id)` from the bytes immediately following the tag byte
+/// in a fragment frame.
+///
+/// Both fields are 64-bit big-endian values per OTP
+/// `erts/emulator/beam/external.c:erts_encode_ext_dist_header_fragment`.
+/// Returns `(0, 0)` for a truncated frame (fewer than 16 bytes available).
+fn frag_ids_from_body(after_tag: &[u8]) -> (u64, u64) {
+    if after_tag.len() >= 16 {
+        let seq = u64::from_be_bytes(after_tag[0..8].try_into().unwrap_or([0u8; 8]));
+        let frag = u64::from_be_bytes(after_tag[8..16].try_into().unwrap_or([0u8; 8]));
+        (seq, frag)
+    } else {
+        (0, 0)
+    }
+}
+
 /// Parse one distribution frame body into a [`DistEvent`].
 ///
 /// `body` is the bytes after the 4-byte length prefix; the tick case
@@ -655,13 +707,52 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
                 }
             }
             TAG_FRAG_HEADER | TAG_FRAG_CONT => {
-                return Err(DistError::UnknownTag { tag: body[0] });
+                // A bare fragment tag (no preceding VERSION_MAGIC). Non-OTP
+                // wire shape; treat as a fragment frame with truncated ids.
+                // See the ETF_VERSION + FRAG arm below for the canonical OTP shape.
+                let is_header = body[0] == TAG_FRAG_HEADER;
+                // body[0] = tag; body[1..9] = seq_id; body[9..17] = frag_id
+                let (seq_id, frag_id) = frag_ids_from_body(&body[1..]);
+                return Ok(DistEvent::FragmentFrame {
+                    seq_id,
+                    frag_id,
+                    is_header,
+                });
+            }
+            ETF_VERSION
+                if body.len() >= 2 && (body[1] == TAG_FRAG_HEADER || body[1] == TAG_FRAG_CONT) =>
+            {
+                // OTP's canonical fragment frame shape:
+                //   [VERSION_MAGIC(131), tag('E'/'F'), seq_id(8BE), frag_id(8BE), ...]
+                //
+                // Since erly v0.1 does not advertise DFLAG_FRAGMENTS, a
+                // well-behaved OTP peer will never send these.  If they arrive
+                // anyway (non-standard peer, or future erly that enables the
+                // flag), skip gracefully: emit FragmentFrame rather than
+                // failing the connection with UnknownTag.
+                //
+                // OTP wire format: erts/emulator/beam/external.c:465-479
+                //   erts_encode_ext_dist_header_fragment: *ep++ = VERSION_MAGIC;
+                //   *ep++ = DIST_FRAG_CONT; put_int64(from, ep) [seq_id];
+                //   put_int64(fragment, ep) [frag_id].
+                // erts/emulator/beam/dist.h:211: ERTS_DIST_FRAGMENT_HEADER_SIZE
+                //   = 1 + 1 + 8 + 8 (magic, header, seq id, frag id).
+                let is_header = body[1] == TAG_FRAG_HEADER;
+                // body[0] = VERSION_MAGIC, body[1] = tag,
+                // body[2..10] = seq_id, body[10..18] = frag_id
+                let (seq_id, frag_id) = frag_ids_from_body(&body[2..]);
+                return Ok(DistEvent::FragmentFrame {
+                    seq_id,
+                    frag_id,
+                    is_header,
+                });
             }
             ETF_VERSION => {
-                // 131 at byte 0 without 'D' at byte 1 is not a valid OTP
-                // distribution frame.  The authoritative shapes are 'p' (PASS_THROUGH)
-                // and [131, 'D', ...] (OTP native atom-cache path); bare ETF without
-                // a distribution header has no OTP authority.
+                // 131 at byte 0 without 'D' at byte 1 (and not a fragment tag)
+                // is not a valid OTP distribution frame.  The authoritative
+                // shapes are 'p' (PASS_THROUGH) and [131, 'D', ...] (OTP
+                // native atom-cache path); bare ETF without a distribution
+                // header has no OTP authority.
                 // Reference: erts/emulator/beam/dist.c, erl_dist_protocol.md.
                 return Err(DistError::UnknownTag { tag: body[0] });
             }

@@ -1570,42 +1570,58 @@ fn wrong_arity_errors() {
 }
 
 #[test]
-fn fragment_tag_rejected() {
-    // Build a frame starting with 'E' (fragment header tag).
+fn fragment_header_tag_emits_fragment_frame() {
+    // A bare 'E' (DIST_FRAG_HEADER) fragment frame (no VERSION_MAGIC prefix).
+    // Previously this was rejected with UnknownTag; now it emits FragmentFrame
+    // so the connection is not killed if a non-standard peer sends a fragment.
     let body = vec![b'E', 0, 0, 0];
     let frame = dist_frame(&body);
 
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::BadFrame {
-            source: erly_erldist::DistError::UnknownTag { tag },
-        } => {
-            assert_eq!(*tag, b'E');
-        }
-        other => panic!("expected UnknownTag('E'), got {other:?}"),
-    }
-    assert!(conn.is_failed());
+    assert!(
+        matches!(
+            events[0],
+            DistEvent::FragmentFrame {
+                is_header: true,
+                ..
+            }
+        ),
+        "expected FragmentFrame(is_header=true), got {:?}",
+        events[0]
+    );
+    // Non-fatal: connection must stay alive.
+    assert!(
+        !conn.is_failed(),
+        "connection must not fail on a fragment frame"
+    );
 }
 
 #[test]
-fn fragment_cont_tag_rejected() {
-    // 'F' tag.
+fn fragment_cont_tag_emits_fragment_frame() {
+    // A bare 'F' (DIST_FRAG_CONT) fragment frame (no VERSION_MAGIC prefix).
     let body = vec![b'F', 0, 0, 0];
     let frame = dist_frame(&body);
 
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::BadFrame {
-            source: erly_erldist::DistError::UnknownTag { tag },
-        } => {
-            assert_eq!(*tag, b'F');
-        }
-        other => panic!("expected UnknownTag('F'), got {other:?}"),
-    }
+    assert!(
+        matches!(
+            events[0],
+            DistEvent::FragmentFrame {
+                is_header: false,
+                ..
+            }
+        ),
+        "expected FragmentFrame(is_header=false), got {:?}",
+        events[0]
+    );
+    assert!(
+        !conn.is_failed(),
+        "connection must not fail on a fragment frame"
+    );
 }
 
 #[test]
@@ -4277,4 +4293,129 @@ mod traffic_observer {
             "only the pre-clear send is observed"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fragment frame tests (DFLAG_FRAGMENTS)
+// ---------------------------------------------------------------------------
+//
+// OTP wire format (erts/emulator/beam/external.h):
+//   DIST_FRAG_HEADER ('E', 69): VERSION_MAGIC + 'E' + seq_id(8BE) + frag_id(8BE) + ...
+//   DIST_FRAG_CONT   ('F', 70): VERSION_MAGIC + 'F' + seq_id(8BE) + frag_id(8BE) + ...
+//
+// Since erly v0.1 does not advertise DFLAG_FRAGMENTS, a well-behaved OTP peer
+// will never send these.  The tests verify that if a fragment frame arrives
+// anyway, the connection emits FragmentFrame (non-fatal) rather than failing.
+
+#[test]
+fn frag_header_with_version_magic_emits_fragment_frame() {
+    // OTP's canonical DIST_FRAG_HEADER frame shape:
+    // body = [VERSION_MAGIC(131), 'E'(69), seq_id(8 bytes BE), frag_id(8 bytes BE), ...]
+    // erts/emulator/beam/external.c:465-479 (erts_encode_ext_dist_header_fragment)
+    let mut body = Vec::new();
+    body.push(131u8); // VERSION_MAGIC
+    body.push(b'E'); // DIST_FRAG_HEADER tag
+    body.extend_from_slice(&42u64.to_be_bytes()); // seq_id = 42
+    body.extend_from_slice(&3u64.to_be_bytes()); // frag_id = 3 (3 fragments total)
+    // Stub payload bytes (not parsed -- we just skip the frame).
+    body.extend_from_slice(&[0u8; 4]);
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+
+    // Must emit exactly one FragmentFrame event and NOT fail the connection.
+    assert_eq!(events.len(), 1, "expected exactly one event");
+    match &events[0] {
+        DistEvent::FragmentFrame {
+            seq_id,
+            frag_id,
+            is_header,
+        } => {
+            assert_eq!(*seq_id, 42, "seq_id");
+            assert_eq!(*frag_id, 3, "frag_id");
+            assert!(*is_header, "DIST_FRAG_HEADER should set is_header=true");
+        }
+        other => panic!("expected FragmentFrame, got {other:?}"),
+    }
+    assert!(
+        !conn.is_failed(),
+        "connection must stay alive after a fragment frame"
+    );
+}
+
+#[test]
+fn frag_cont_with_version_magic_emits_fragment_frame() {
+    // OTP's canonical DIST_FRAG_CONT frame shape:
+    // body = [VERSION_MAGIC(131), 'F'(70), seq_id(8 bytes BE), frag_id(8 bytes BE), ...]
+    let mut body = Vec::new();
+    body.push(131u8); // VERSION_MAGIC
+    body.push(b'F'); // DIST_FRAG_CONT tag
+    body.extend_from_slice(&42u64.to_be_bytes()); // seq_id = 42
+    body.extend_from_slice(&2u64.to_be_bytes()); // frag_id = 2 (middle fragment)
+    body.extend_from_slice(&[0u8; 4]); // stub remainder
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::FragmentFrame {
+            seq_id,
+            frag_id,
+            is_header,
+        } => {
+            assert_eq!(*seq_id, 42);
+            assert_eq!(*frag_id, 2);
+            assert!(!is_header, "DIST_FRAG_CONT should set is_header=false");
+        }
+        other => panic!("expected FragmentFrame, got {other:?}"),
+    }
+    assert!(!conn.is_failed(), "connection must stay alive");
+}
+
+#[test]
+fn frag_frame_followed_by_normal_frame_both_decoded() {
+    // A fragment frame followed by a normal LINK message: both must be decoded;
+    // the connection must not fail between them.
+    // OTP canonical shape: [VERSION_MAGIC(131), 'E', seq_id(8), frag_id(8), ...]
+    let mut frag_body = Vec::new();
+    frag_body.push(131u8); // VERSION_MAGIC
+    frag_body.push(b'E'); // DIST_FRAG_HEADER
+    frag_body.extend_from_slice(&99u64.to_be_bytes()); // seq_id
+    frag_body.extend_from_slice(&1u64.to_be_bytes()); // frag_id (last frag)
+    frag_body.extend_from_slice(&[0u8; 4]); // stub remainder
+    let frag_frame = dist_frame(&frag_body);
+
+    // A valid LINK message as a pass-through frame.
+    let pid_a = make_pid("a@host", 1, 0, 1);
+    let pid_b = make_pid("b@host", 2, 0, 1);
+    let link_ctrl = Term::Tuple(vec![
+        Term::SmallInteger(1), // DOP_LINK = 1
+        Term::Pid(pid_a),
+        Term::Pid(pid_b),
+    ]);
+    let mut link_body = Vec::new();
+    link_body.push(b'p');
+    link_body.extend_from_slice(&encode_with_prefix(&link_ctrl));
+    let link_frame = dist_frame(&link_body);
+
+    let mut combined = frag_frame;
+    combined.extend_from_slice(&link_frame);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&combined);
+
+    // Expect [FragmentFrame, Message(Link)].
+    assert_eq!(events.len(), 2, "expected two events");
+    assert!(
+        matches!(events[0], DistEvent::FragmentFrame { .. }),
+        "first event should be FragmentFrame"
+    );
+    assert!(
+        matches!(events[1], DistEvent::Message(_)),
+        "second event should be Message"
+    );
+    assert!(!conn.is_failed(), "connection must stay alive");
 }

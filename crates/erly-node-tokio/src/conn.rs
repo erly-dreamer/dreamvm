@@ -169,6 +169,9 @@ fn route_events(peer_name: &NodeName, events: Vec<DistEvent>, core: &mut NodeCor
             DistEvent::BadFrame { .. } => {}
             // Closed handled above via should_stop / deregister_peer.
             DistEvent::Closed { .. } => {}
+            // Fragment frames: DFLAG_FRAGMENTS not negotiated by erly v0.1,
+            // so a well-behaved OTP peer never sends these. Skipped non-fatally.
+            DistEvent::FragmentFrame { .. } => {}
         }
     }
 }
