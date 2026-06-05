@@ -29,7 +29,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,20 @@ use erly_rpc::{LocalCaller, Rpc};
 // race at the cost of serialising fixture creation (startup is ~100ms; the
 // overhead is negligible compared to the test run time).
 pub(crate) static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
+
+// Per-binary shared EPMD instance.
+//
+// Every `OtpFixture::start` call in this test binary reuses this single
+// EPMD daemon. With N fixtures per binary and M test binaries running in
+// parallel, the old per-fixture model spawned O(N*M) EPMD daemons each
+// competing for a free port; with this static the per-binary EPMD-spawn
+// count drops to O(M).
+//
+// Initialisation is serialised by `FIXTURE_START_LOCK`. The `EpmdGuard`
+// lives for the process lifetime (the static is never dropped until the
+// OS reclaims the process). The cluster path is deliberately excluded: it
+// owns its own short-lived `EpmdGuard` for cluster-scoped isolation.
+pub(crate) static SHARED_EPMD: OnceLock<EpmdGuard> = OnceLock::new();
 
 use erly_app_runtime_blocking::{AppRuntimeClient, AppRuntimeClientError};
 use erly_epmd_blocking::PortResponse;
@@ -834,7 +848,7 @@ impl OtpNodeSpec {
 /// A booted-and-ready epmd + erl pair.
 ///
 /// Field order is load-bearing: Rust drops fields top-to-bottom.
-/// `_node` is first so the `erl` child is killed before the `epmd`
+/// `_node` is first so the `erl` child is killed before any EPMD
 /// daemon; that matches the historical per-crate guard ordering and
 /// keeps the dist port alive while the node shuts down.
 /// `_companion_tempdir` and `_tls_conf_tempdir` are declared last so
@@ -845,15 +859,19 @@ impl OtpNodeSpec {
 /// `ssl_dist.conf` for its lifetime (so the file must stay on disk
 /// until after the node process exits).
 ///
-/// In the cluster path, `_epmd` is `None`: the shared `EpmdGuard` is
-/// owned by `OtpClusterFixture` and lives until after all nodes drop.
-/// In the single-node path (from `OtpFixture::start`), `_epmd` is
-/// `Some`.
+/// `_epmd` is `None` in both the single-node path and the cluster
+/// member path. In the single-node path, the EPMD daemon is owned by
+/// the per-binary [`SHARED_EPMD`] static for the process lifetime;
+/// individual fixtures do not own it and do not kill it on `Drop`.
+/// In the cluster path, `OtpClusterFixture` owns the shared
+/// `EpmdGuard` and kills it after all nodes drop.
 #[derive(Debug)]
 pub struct OtpFixture {
     pub(crate) _node: OtpNodeGuard,
-    /// `Some` in the single-node path; `None` for cluster members
-    /// (the cluster fixture owns the shared `EpmdGuard`).
+    /// Always `None` for single-node fixtures (EPMD is owned by
+    /// [`SHARED_EPMD`]). `None` for cluster members too (owned by
+    /// `OtpClusterFixture`). Field kept for symmetry with the cluster
+    /// construction path in `cluster.rs`.
     pub(crate) _epmd: Option<EpmdGuard>,
     pub(crate) epmd_port: u16,
     pub(crate) node_name: String,
@@ -864,6 +882,34 @@ pub struct OtpFixture {
     /// Tempdir holding the per-fixture `ssl_dist.conf`. `None` when
     /// TLS is not enabled. Declared last so it outlives `_node`.
     pub(crate) _tls_conf_tempdir: Option<tempfile::TempDir>,
+}
+
+/// Spawn a fresh `epmd` daemon with retries.
+///
+/// Tries up to `EPMD_START_RETRIES` times, each time allocating a fresh
+/// free port via `free_port()`. Returns `Some(guard)` on the first
+/// successful bind-and-probe; returns `None` after all attempts fail.
+///
+/// Must be called while `FIXTURE_START_LOCK` is held. `otp_version`
+/// selects the toolchain (`None` = PATH lookup).
+pub(crate) const EPMD_START_RETRIES: u32 = 5;
+
+pub(crate) fn spawn_epmd_with_retries(otp_version: Option<&str>) -> Option<EpmdGuard> {
+    for attempt in 0..EPMD_START_RETRIES {
+        let ep = free_port();
+        match EpmdGuard::start_with_version(ep, otp_version) {
+            Some(guard) => return Some(guard),
+            None => {
+                eprintln!(
+                    "erly-otp-harness: epmd did not bind on port {ep} \
+                     (attempt {}/{EPMD_START_RETRIES}); retrying with \
+                     a fresh port",
+                    attempt + 1,
+                );
+            }
+        }
+    }
+    None
 }
 
 impl OtpFixture {
@@ -878,6 +924,13 @@ impl OtpFixture {
     /// (the historic realotp behaviour). Row-selected matrix runs fail closed
     /// instead: when `spec.otp_version` is set, fixture startup failures panic
     /// so `preflight-matrix` cannot silently pass a broken row.
+    ///
+    /// Within a single test binary, all `OtpFixture::start` calls share
+    /// one `epmd` daemon (see [`SHARED_EPMD`]). The daemon is spawned on
+    /// the first call and reused for every subsequent call in the same
+    /// binary; the `Drop` of individual fixtures no longer kills `epmd`.
+    /// The cluster path ([`OtpFixture::start_cluster`]) is excluded: it
+    /// owns its own `EpmdGuard` for cluster-scoped isolation.
     pub fn start(spec: &OtpNodeSpec) -> Option<Self> {
         if !epmd_available_for(spec.otp_version.as_deref())
             || !erl_available_for(spec.otp_version.as_deref())
@@ -905,36 +958,29 @@ impl OtpFixture {
         let _guard = FIXTURE_START_LOCK
             .lock()
             .expect("FIXTURE_START_LOCK poisoned");
-        // Retry port allocation + epmd spawn up to 5 times to recover from
-        // cross-binary EPMD port contention. `free_port()` has a TOCTOU
-        // window: a different test binary can bind the same port between
-        // our `TcpListener` probe and the `epmd -daemon` bind. The probe
-        // inside `EpmdGuard::start_with_version` detects the failure (epmd
-        // silently exits on `EADDRINUSE` due to double-forking), at which
-        // point we discard the port and try again with a fresh one.
-        const EPMD_START_RETRIES: u32 = 5;
-        let (epmd_port, dist_port, epmd) = {
-            let mut result = None;
-            for attempt in 0..EPMD_START_RETRIES {
-                let ep = free_port();
-                let dp = free_port();
-                match EpmdGuard::start_with_version(ep, spec.otp_version.as_deref()) {
-                    Some(guard) => {
-                        result = Some((ep, dp, guard));
-                        break;
-                    }
-                    None => {
-                        eprintln!(
-                            "erly-otp-harness: epmd did not bind on port {ep} \
-                             (attempt {}/{EPMD_START_RETRIES}); retrying with \
-                             a fresh port",
-                            attempt + 1,
-                        );
-                    }
+        // Obtain (or initialise) the per-binary shared EPMD instance.
+        //
+        // First call: `SHARED_EPMD` is empty. Spawn a fresh daemon with the
+        // retry logic and install it in the OnceLock. `FIXTURE_START_LOCK`
+        // prevents a concurrent thread from racing here -- by the time the
+        // lock is released, either the OnceLock is set or we return `None`.
+        //
+        // Subsequent calls: `SHARED_EPMD` is already set; read the port and
+        // proceed without spawning.
+        //
+        // The cluster path bypasses this static entirely; it spawns its own
+        // `EpmdGuard` inside `start_cluster` for cluster-scoped isolation.
+        let epmd_port = if let Some(guard) = SHARED_EPMD.get() {
+            guard.port()
+        } else {
+            match spawn_epmd_with_retries(spec.otp_version.as_deref()) {
+                Some(guard) => {
+                    let port = guard.port();
+                    // `set` is infallible here: we hold `FIXTURE_START_LOCK`
+                    // and verified `get()` returned `None` just above.
+                    let _ = SHARED_EPMD.set(guard);
+                    port
                 }
-            }
-            match result {
-                Some(tuple) => tuple,
                 None => {
                     return fixture_unavailable(
                         spec,
@@ -946,6 +992,8 @@ impl OtpFixture {
                 }
             }
         };
+        let dist_port = free_port();
+        let (epmd_port, dist_port) = (epmd_port, dist_port);
         let node_name = format!("{}@127.0.0.1", spec.short_name);
 
         // Companion library: if requested, write the OTP-major-matched
@@ -1096,7 +1144,9 @@ impl OtpFixture {
         };
         let fixture = Self {
             _node: node_guard,
-            _epmd: Some(epmd),
+            // The EPMD daemon is owned by the per-binary `SHARED_EPMD` static
+            // for the process lifetime; individual fixtures do not own it.
+            _epmd: None,
             epmd_port,
             node_name,
             cookie: spec.cookie.clone(),

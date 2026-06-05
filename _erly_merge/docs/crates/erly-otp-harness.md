@@ -198,14 +198,23 @@ impl OtpNodeSpec {
 }
 
 /// A booted-and-ready epmd + erl pair.
-pub struct OtpFixture { /* private; holds EpmdGuard + OtpNodeGuard */ }
+///
+/// Within a single test binary, every `OtpFixture::start` call shares
+/// one `epmd` daemon via a per-binary `SHARED_EPMD: OnceLock<EpmdGuard>`.
+/// The first call spawns the daemon (under `FIXTURE_START_LOCK`) and
+/// installs it in the OnceLock; subsequent calls reuse it. The daemon
+/// lives for the test binary's process lifetime. Individual fixtures
+/// do NOT own an `EpmdGuard`. The cluster path
+/// (`OtpFixture::start_cluster`) is excluded: `OtpClusterFixture` owns
+/// its own per-cluster `EpmdGuard` for cluster-scoped isolation.
+pub struct OtpFixture { /* private; holds OtpNodeGuard, no EpmdGuard */ }
 
 impl OtpFixture {
-    /// Boot epmd + erl per `spec`. Returns `None` when the
-    /// toolchain is not available (CI without OTP installed)
-    /// or the readiness probe times out. Both shapes are
-    /// pre-existing realotp behaviour: skip the test instead
-    /// of failing.
+    /// Boot erl per `spec`, registering it at the per-binary shared
+    /// `epmd` daemon. Returns `None` when the toolchain is not
+    /// available (CI without OTP installed) or the readiness probe
+    /// times out. Both shapes are pre-existing realotp behaviour: skip
+    /// the test instead of failing.
     pub fn start(spec: &OtpNodeSpec) -> Option<Self>;
 
     pub fn epmd_port(&self) -> u16;

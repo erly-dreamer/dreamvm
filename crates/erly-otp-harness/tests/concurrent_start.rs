@@ -4,19 +4,15 @@
 //! `epmd` / `erl` are absent. Run directly:
 //!   cargo test -p erly-otp-harness --test concurrent_start
 //!
-//! Spawns N fixtures concurrently on separate threads. Each fixture
-//! must start successfully and report a distinct EPMD port (no two
-//! fixtures sharing a port). This exercises the cross-binary EPMD
-//! port-contention fix in `EpmdGuard::start_with_version`: the probe
-//! that detects a silent bind failure plus the retry loop in
-//! `OtpFixture::start`.
+//! Spawns N fixtures concurrently on separate threads. Every fixture in
+//! the same test binary must report the SAME EPMD port: the per-binary
+//! `SHARED_EPMD` OnceLock collapses what used to be a per-fixture
+//! `epmd -daemon` spawn into a single shared daemon. This is the
+//! ergonomic that reduces cross-binary EPMD port-allocation contention
+//! from O(N*M) to O(M) without changing in-binary correctness.
 //!
-//! This is not a perfect race-condition reproducer -- intra-process
-//! port reuse is unlikely under parallel threads with the
-//! `FIXTURE_START_LOCK` held. It validates the happy path: N
-//! fixtures start without collision and each owns its own EPMD port.
-//! The real cross-binary race validation is `just preflight` clean
-//! five times in a row.
+//! Cluster fixtures own their own `EpmdGuard` for cluster-scoped
+//! isolation; they are tested separately and not exercised here.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -30,7 +26,7 @@ use erly_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
 const N: usize = 4;
 
 #[test]
-fn concurrent_fixtures_start_without_port_collision() {
+fn concurrent_fixtures_share_one_epmd_port() {
     // Self-skip when OTP toolchain is absent.
     if !epmd_available() || !erl_available() {
         eprintln!(
@@ -78,17 +74,6 @@ fn concurrent_fixtures_start_without_port_collision() {
         "expected {N} total outcomes (success or skip), got {total}"
     );
 
-    // Verify no two successful fixtures shared the same EPMD port.
-    let unique: HashSet<u16> = ports.iter().copied().collect();
-    assert_eq!(
-        unique.len(),
-        ports.len(),
-        "two or more fixtures shared an EPMD port: {:?}",
-        ports,
-    );
-
-    // At least one fixture must have succeeded (if the toolchain is
-    // present -- we already checked above).
     if skip_count == N {
         // All skipped; that's fine (toolchain became unavailable between
         // the guard check and the thread spawns).
@@ -98,4 +83,51 @@ fn concurrent_fixtures_start_without_port_collision() {
         !ports.is_empty(),
         "expected at least one successful fixture start"
     );
+
+    // The per-binary `SHARED_EPMD` OnceLock means every fixture in this
+    // binary must observe the same EPMD port. Validate by collapsing the
+    // observed ports into a HashSet and asserting cardinality is 1.
+    let unique: HashSet<u16> = ports.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        1,
+        "expected all fixtures to share one EPMD port (SHARED_EPMD); got {:?}",
+        ports,
+    );
+}
+
+/// Sequential regression: a second `OtpFixture::start` in the same
+/// binary must reuse the first call's EPMD daemon rather than spawning
+/// a new one. Asserts the OnceLock is populated by the first call and
+/// read by the second.
+#[test]
+fn second_fixture_reuses_shared_epmd_port() {
+    if !epmd_available() || !erl_available() {
+        eprintln!(
+            "erly-otp-harness::concurrent_start: \
+             epmd/erl unavailable; skipping"
+        );
+        return;
+    }
+
+    let spec_a = OtpNodeSpec::new("shared_epmd_a");
+    let Some(fixture_a) = OtpFixture::start(&spec_a) else {
+        eprintln!("erly-otp-harness::concurrent_start: first fixture skipped");
+        return;
+    };
+    let port_a = fixture_a.epmd_port();
+
+    let spec_b = OtpNodeSpec::new("shared_epmd_b");
+    let Some(fixture_b) = OtpFixture::start(&spec_b) else {
+        panic!("second fixture unexpectedly skipped after first succeeded");
+    };
+    let port_b = fixture_b.epmd_port();
+
+    assert_eq!(
+        port_a, port_b,
+        "second OtpFixture::start in the same binary must reuse SHARED_EPMD's port"
+    );
+
+    drop(fixture_b);
+    drop(fixture_a);
 }
