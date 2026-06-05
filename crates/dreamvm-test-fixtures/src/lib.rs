@@ -171,6 +171,15 @@ static ETS_FOLDL_RECEIVE_PARK_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/ets_foldl_receive_park_test.beam");
 
 // ---------------------------------------------------------------------------
+// #135: nested HO BIF stack regression pin.
+// An outer ets:foldl whose closure calls an inner ets:foldl -- exercises the
+// Vec<PendingApplyFun> stack introduced in #135. Pre-#135 the inner fold's
+// ApplyFunCall would overwrite the outer continuation (single-slot clobber).
+// ---------------------------------------------------------------------------
+
+static NESTED_HO_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/nested_ho_bif_test.beam");
+
+// ---------------------------------------------------------------------------
 // BigInt literal coverage fixture.
 // `pair/0` returns a tuple of two bignums, which the OTP compiler emits into
 // the LitT chunk as an ETF term carrying SMALL_BIG_EXT / LARGE_BIG_EXT
@@ -355,6 +364,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
         // #54 chunk 7: receive-park inside ets:foldl.
         "ets_foldl_receive_park_test" => ETS_FOLDL_RECEIVE_PARK_TEST_BEAM,
+        // #135: nested HO BIF stack (outer ets:foldl + inner ets:foldl per closure).
+        "nested_ho_bif_test" => NESTED_HO_BIF_TEST_BEAM,
         // BigInt ETF-literal loader coverage.
         "bin_match" => BIN_MATCH_BEAM,
         // v0.5 A2 binary construction.
@@ -483,6 +494,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "logger_calls",
         "map_ops_test",
         "maps_fold_throw_probe",
+        "nested_ho_bif_test",
         "otp/application",
         "otp/code",
         "otp/error_logger",

@@ -1197,21 +1197,23 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// never leaks into an unrelated later call.
     pub failed_autoload: Option<AtomIndex>,
 
-    /// Pending higher-order BIF continuation (#54 chunks 4-5).
+    /// Pending higher-order BIF continuation stack (#54 chunks 4-5, #135).
     ///
-    /// Installed by the interp BIF dispatch site when a HO BIF emits
+    /// Entries are pushed by the interp BIF dispatch site when a HO BIF emits
     /// `BifReturn::ApplyFunCall { cont }` (after `setup_closure_entry` sets up
-    /// the closure entry). Consumed by `handle_sentinel_with_pending_apply_fun`
-    /// when the APPLY_FUN_RETURN_SENTINEL is popped.
+    /// the closure entry). The TOP (last) entry is popped by
+    /// `handle_sentinel_with_pending_apply_fun` when the APPLY_FUN_RETURN_SENTINEL
+    /// is hit. Outer continuations wait below the top entry, supporting nested
+    /// HO BIF calls (e.g. ets:foldl inside a maps:fold closure).
     ///
     /// Mirrored on `dreamvm_process::Process.pending_apply_fun` (the scheduler
     /// installs it there for inter-slot park/wake). The interp-side copy is what
     /// `handle_sentinel_with_pending_apply_fun` reads; the scheduler-side copy is
     /// what the wake paths consult.
     ///
-    /// Invariant: both copies are consistent. The interp sets/clears its copy;
-    /// the scheduler sets/clears the process-table copy at park/wake time.
-    pub pending_apply_fun: Option<dreamvm_process::PendingApplyFun>,
+    /// Invariant: both copies are consistent. The interp pushes/pops its copy;
+    /// the scheduler pushes/pops the process-table copy at park/wake time.
+    pub pending_apply_fun: Vec<dreamvm_process::PendingApplyFun>,
 
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
@@ -3005,7 +3007,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             apply_fun_depth: 0,
             fr_regs: Vec::new(),
             failed_autoload: None,
-            pending_apply_fun: None,
+            pending_apply_fun: Vec::new(),
             _policy: std::marker::PhantomData,
         }
     }
@@ -4433,13 +4435,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Pop the call stack for a tail exit (tail call whose result is in X[0]).
     ///
     /// Returns `Err(InterpError::ApplyFunSentinelHit)` when the sentinel frame
-    /// is popped with `pending_apply_fun.is_some()` -- the closure body finished
+    /// is popped with `!pending_apply_fun.is_empty()` -- the closure body finished
     /// inside an HO BIF iteration. The scheduler calls the HO BIF resume hook.
     fn tail_return_step(&mut self) -> Result<DispatchStep, InterpError> {
         match self.process.call_stack.pop() {
             Some(frame) => {
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                    if self.process.pending_apply_fun.is_some() {
+                    if !self.process.pending_apply_fun.is_empty() {
                         let closure_result = self.process.x_regs[0].clone();
                         return self.handle_sentinel_with_pending_apply_fun(closure_result);
                     }
@@ -5035,7 +5037,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Some(frame) => {
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
                     // `apply_fun` barrier: closure body finished.
-                    if self.process.pending_apply_fun.is_some() {
+                    if !self.process.pending_apply_fun.is_empty() {
                         // (#54 chunk 4+5) A HO BIF parked the process with a
                         // continuation. Resume the HO BIF with the closure result.
                         let closure_result = self.process.x_regs[0].clone();
@@ -5076,7 +5078,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     // ---------------------------------------------------------------------------
 
     /// Called when the `APPLY_FUN_RETURN_SENTINEL` is popped with
-    /// `pending_apply_fun.is_some()`. The closure body finished normally;
+    /// `!pending_apply_fun.is_empty()`. The closure body finished normally;
     /// `closure_result` is the value in X[0] at pop time.
     ///
     /// Dispatches to the appropriate resume hook based on the continuation
@@ -5088,27 +5090,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// On exception from the resume hook, returns `Err(InterpError::Exception)`.
     ///
-    /// # Single-level assumption
+    /// # Continuation stack (#135)
     ///
-    /// `pending_apply_fun` is currently a SINGLE slot on `Process`, not a
-    /// stack. A nested HO BIF call (e.g. `maps:fold(F1, ets:foldl(F2, ...,
-    /// T), M)` where F1's body parks via `ApplyFunCall`) would clobber the
-    /// outer fold's continuation when the inner fold installs its own.
-    /// Rare in real Erlang/Elixir code -- closures inside folds typically
-    /// don't fold-again -- but a real hazard for the general case. Promote
-    /// to `Vec<PendingApplyFun>` when nested HO BIFs become a real consumer
-    /// path; the depth cap (apply_fun_depth <= 256) bounds the stack growth.
+    /// `pending_apply_fun` is a `Vec<PendingApplyFun>` (LIFO stack). This
+    /// function pops the TOP entry (the innermost active HO BIF). If the BIF
+    /// produces another `ApplyFunCall`, the new continuation is pushed back on
+    /// top; outer continuations waiting below are untouched. This supports
+    /// nested HO BIF calls (e.g. `ets:foldl(F1, ..., Outer)` where F1's body
+    /// calls `ets:foldl(F2, ..., Inner)`) without clobbering the outer
+    /// continuation. The depth cap (`apply_fun_depth <= 256`) bounds growth.
     fn handle_sentinel_with_pending_apply_fun(
         &mut self,
         closure_result: dreamvm_term::Term,
     ) -> Result<DispatchStep, InterpError> {
         use dreamvm_process::PendingApplyFun;
 
-        let pending = self
-            .process
-            .pending_apply_fun
-            .take()
-            .expect("handle_sentinel_with_pending_apply_fun: pending_apply_fun was None");
+        let pending =
+            self.process.pending_apply_fun.pop().expect(
+                "handle_sentinel_with_pending_apply_fun: pending_apply_fun stack was empty",
+            );
 
         let resume_ip = pending.resume_ip;
 
@@ -5154,7 +5154,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Next iteration: closure entry is already set up in self.process.ip
                 // (done by setup_closure_entry inside the resume hook).
                 let closure_entry_ip = self.process.ip;
-                self.process.pending_apply_fun = Some(PendingApplyFun {
+                self.process.pending_apply_fun.push(PendingApplyFun {
                     continuation: cont,
                     wait_signal: None,
                     closure_entry_ip,
@@ -5716,7 +5716,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     match self.process.call_stack.pop() {
                         Some(frame) => {
                             if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                                if self.process.pending_apply_fun.is_some() {
+                                if !self.process.pending_apply_fun.is_empty() {
                                     let closure_result = self.process.x_regs[0].clone();
                                     return Some(
                                         self.handle_sentinel_with_pending_apply_fun(closure_result),
@@ -6894,7 +6894,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     // sentinel here -> return the result to
                                     // apply_fun, never load the sentinel IP.
                                     if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                                        if self.process.pending_apply_fun.is_some() {
+                                        if !self.process.pending_apply_fun.is_empty() {
                                             let closure_result = self.process.x_regs[0].clone();
                                             return self.handle_sentinel_with_pending_apply_fun(
                                                 closure_result,
@@ -7018,7 +7018,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         {
                                             ctx.signal_wakeups
                                                 .extend(ctx.table.take_pending_wakeups());
-                                            if self.process.pending_apply_fun.is_some() {
+                                            if !self.process.pending_apply_fun.is_empty() {
                                                 let closure_result = self.process.x_regs[0].clone();
                                                 return self
                                                     .handle_sentinel_with_pending_apply_fun(

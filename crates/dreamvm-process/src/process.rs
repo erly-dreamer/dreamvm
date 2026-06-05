@@ -75,12 +75,12 @@ impl std::fmt::Debug for DebugFuture {
 /// loop and the closure resumes.
 ///
 /// Invariant (from the #54 design doc, section 3d, audit note Q5): when both
-/// `Process.pending_trap` and `Process.pending_apply_fun` are `Some`, the
-/// trap field represents the INNER, closure-side I/O park (closer to running
-/// code), while `pending_apply_fun` represents the OUTER HO BIF iteration.
-/// The scheduler MUST poll `pending_trap` before consulting the `apply_fun`
-/// continuation. This ordering is enforced by a `debug_assert!` in the wake
-/// path (see `Scheduler::resume_completed_traps`).
+/// `Process.pending_trap` and the top of `Process.pending_apply_fun` are
+/// active, the trap field represents the INNER, closure-side I/O park (closer
+/// to running code), while the top `pending_apply_fun` entry is the OUTER HO
+/// BIF iteration. The scheduler MUST poll `pending_trap` before consulting the
+/// `apply_fun` continuation. This ordering is enforced by a `debug_assert!` in
+/// the wake path (see `Scheduler::resume_completed_traps`).
 #[derive(Debug)]
 pub enum WaitSignal {
     /// The closure called `receive` with no timeout (empty mailbox).
@@ -197,9 +197,10 @@ pub enum ProcessStatus {
     TrapWaiting,
     /// Parked inside a higher-order BIF continuation (#54): the closure body
     /// called `receive`, yielded its reduction budget, or trapped on an async
-    /// I/O BIF. The HO BIF's iteration state is in `Process.pending_apply_fun`.
+    /// I/O BIF. The HO BIF's iteration state is in the top of
+    /// `Process.pending_apply_fun`.
     ///
-    /// Wake semantics depend on `pending_apply_fun.wait_signal`:
+    /// Wake semantics depend on the top entry's `wait_signal`:
     /// - `Receive` / `ReceiveTimeout`: same as `Waiting` (any message wakes).
     /// - `Yielded`: re-enqueue immediately (no park; same as reduction yield).
     /// - `AsyncTrap`: same as `TrapWaiting` (only the trap future wakes it).
@@ -208,7 +209,7 @@ pub enum ProcessStatus {
     /// which sub-state the process is in. The scheduler distinguishes via the
     /// `wait_signal` field rather than by introducing four sub-statuses.
     ///
-    /// Invariant: `pending_apply_fun.is_some()` whenever status is this
+    /// Invariant: `!pending_apply_fun.is_empty()` whenever status is this
     /// variant. The scheduler sets this status after installing the continuation.
     ApplyFunWaiting,
     /// Suspended via `erlang:hibernate/3`. Heap is at minimum footprint;
@@ -708,21 +709,27 @@ pub struct Process {
     /// resume (the old `TrapResult = Term` channel could only return a value).
     pub pending_trap: Option<TrapFuture>,
 
-    /// In-flight higher-order BIF continuation (#54).
+    /// In-flight higher-order BIF continuation stack (#54, #135).
     ///
-    /// `Some` iff `status == ProcessStatus::ApplyFunWaiting`. Installed by the
-    /// dispatcher when a BIF returns `BifReturn::ApplyFunCall { cont }`; the
-    /// closure body is about to run (or has parked) and `cont` carries the HO
-    /// BIF's iteration state so the resume hook can continue after the closure
-    /// returns.
+    /// Non-empty iff `status == ProcessStatus::ApplyFunWaiting`. The ACTIVE
+    /// (innermost) continuation is at the TOP of the stack (last element);
+    /// outer continuations wait below it. Each entry is pushed when a BIF
+    /// returns `BifReturn::ApplyFunCall { cont }` and popped when the closure
+    /// returns via `APPLY_FUN_RETURN_SENTINEL`.
     ///
-    /// Invariant: at most one of `pending_trap` and `pending_apply_fun` drives
-    /// the scheduler's park state at any time. When both are `Some`
-    /// (a closure called an async I/O BIF, so its `WaitSignal::AsyncTrap`
-    /// field mirrors `pending_trap`), `pending_trap` represents the INNER,
-    /// closer-to-running layer; it is polled first. See `WaitSignal` and the
-    /// Q5 audit note in `docs/process/apply-fun-trap-substrate-design.md`.
-    pub pending_apply_fun: Option<PendingApplyFun>,
+    /// Using a stack rather than a single `Option` supports nested HO BIF
+    /// calls: e.g. `ets:foldl(F1, ets:foldl(F2, Acc0, Inner), Outer)` where
+    /// F1's body itself calls `ets:foldl` -- each call pushes a new entry and
+    /// pops it when its closure returns.
+    ///
+    /// Invariant: at most one of `pending_trap` and the TOP of
+    /// `pending_apply_fun` drives the scheduler's park state at any time. When
+    /// both are active (a closure called an async I/O BIF, so its
+    /// `WaitSignal::AsyncTrap` field mirrors `pending_trap`), `pending_trap`
+    /// represents the INNER, closer-to-running layer; it is polled first. See
+    /// `WaitSignal` and the Q5 audit note in
+    /// `docs/process/apply-fun-trap-substrate-design.md`.
+    pub pending_apply_fun: Vec<PendingApplyFun>,
 
     /// Per-process PRNG state for `rand:*` BIFs.
     ///
@@ -791,7 +798,7 @@ impl Process {
             group_leader: None,
             io_opts: HashMap::new(),
             pending_trap: None,
-            pending_apply_fun: None,
+            pending_apply_fun: Vec::new(),
             rand_state: None,
         }
     }

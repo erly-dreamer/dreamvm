@@ -72,15 +72,6 @@ Each is a real architecture chunk -- not blocked, just substantial.
 Scope each before opening as a chunk; they need real per-crate
 scope-doc updates.
 
-- **`apply_fun` nested-HO-BIF reentrant clobbering (latent).**
-  `Process.pending_apply_fun` is a single `Option`, not a stack.
-  A nested HO BIF call (e.g. `maps:fold(F1, ets:foldl(F2, ..., T), M)`
-  where F1's body parks via `ApplyFunCall`) would overwrite the outer
-  fold's continuation. Documented inline at
-  `dreamvm-interp/src/lib.rs::handle_sentinel_with_pending_apply_fun`.
-  Rare in real code (closures inside folds rarely fold-again);
-  promote to `Vec<PendingApplyFun>` when a real consumer hits it.
-
 - **`bs_get_integer2` Unaligned deferral.** Non-byte-aligned
   binary inputs raise `UnsupportedInstruction` rather than
   failing the match. Real Erlang code using bit-syntax on

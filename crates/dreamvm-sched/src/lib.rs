@@ -1558,12 +1558,14 @@ impl Scheduler {
                 resume_ip,
                 cont,
             }) => {
-                // #54 chunks 4-5: a higher-order BIF returned `BifReturn::ApplyFunCall { cont }`.
+                // #54 chunks 4-5, #135: a higher-order BIF returned `BifReturn::ApplyFunCall { cont }`.
                 //
                 // `setup_closure_entry` already set up the closure entry on the interpreter
-                // (sentinel on call_stack, ip = closure_entry_ip). Install the continuation
-                // on `Process.pending_apply_fun` and park in `ApplyFunWaiting` so the next
-                // slot runs the closure body through the normal preemptible dispatch loop.
+                // (sentinel on call_stack, ip = closure_entry_ip). Push the continuation
+                // onto `Process.pending_apply_fun` (a LIFO stack) and keep in `ApplyFunWaiting`
+                // so the next slot runs the closure body through the normal preemptible dispatch
+                // loop. Nested HO BIF calls push additional entries; each sentinel pop removes
+                // the innermost one.
                 //
                 // `resume_ip` is the instruction following the HO BIF call site (outer);
                 // `closure_entry_ip` is where the closure runs. Set `task.interp.ip =
@@ -1571,11 +1573,11 @@ impl Scheduler {
                 // `resume_ip` is stored on `PendingApplyFun.resume_ip` so the sentinel
                 // handler can return there after the HO BIF finishes.
                 //
-                // Invariant (Q5 in apply-fun design doc): `pending_apply_fun` is `Some`
-                // whenever `status == ApplyFunWaiting`. When both `pending_trap` and
-                // `pending_apply_fun` are `Some`, the trap represents the INNER (closer-
-                // to-running) closure I/O; `pending_apply_fun` is the OUTER HO BIF
-                // iteration. The scheduler MUST poll the trap before the apply_fun cont.
+                // Invariant (Q5 in apply-fun design doc): `!pending_apply_fun.is_empty()`
+                // whenever `status == ApplyFunWaiting`. When both `pending_trap` and the
+                // top of `pending_apply_fun` are active, the trap represents the INNER
+                // (closer-to-running) closure I/O; the top `pending_apply_fun` entry is
+                // the OUTER HO BIF iteration. The scheduler MUST poll the trap first.
                 debug_assert!(
                     self.table
                         .get(&erl_pid)
@@ -1586,7 +1588,7 @@ impl Scheduler {
                 if let Some(proc) = self.table.get_mut(&erl_pid) {
                     // The closure hasn't run yet -- it will run on the next slot.
                     proc.status = ProcessStatus::Runnable;
-                    proc.pending_apply_fun = Some(PendingApplyFun {
+                    proc.pending_apply_fun.push(PendingApplyFun {
                         continuation: (*cont).clone(),
                         wait_signal: None,
                         closure_entry_ip,
@@ -1599,7 +1601,7 @@ impl Scheduler {
                 // next slot.
                 if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                     task.interp.ip = closure_entry_ip;
-                    task.interp.pending_apply_fun = Some(PendingApplyFun {
+                    task.interp.pending_apply_fun.push(PendingApplyFun {
                         continuation: *cont,
                         wait_signal: None,
                         closure_entry_ip,
