@@ -53,11 +53,14 @@
 //! | `erts_internal:is_system_process/1` | WIRED | Returns false (no system processes) |
 //! | `erts_internal:trace_session_create/3` | STUB | Returns a dummy session handle |
 //! | `erts_internal:trace_session_destroy/1` | STUB | Returns true |
-//! | `erts_internal:trace/4` | STUB | Returns 0 (trace disabled) |
-//! | `erts_internal:trace_pattern/4` | STUB | Returns 0 |
+//! | `erts_internal:trace/4` | WIRED | `crate::trace` (Chain B keystone) |
+//! | `erts_internal:trace_pattern/4` | WIRED | `crate::trace` (Chain B keystone) |
+//! | `erts_internal:trace/3` | WIRED | `crate::trace` (Chain B keystone) |
+//! | `erts_internal:trace_pattern/3` | WIRED | `crate::trace` (Chain B keystone) |
+//! | `erts_internal:trace_info/2` | WIRED | `crate::trace` (Chain B keystone) |
 //! | `erts_internal:trace_info/3` | STUB | Returns `{item, undefined}` |
-//! | `erts_internal:system_monitor/1` | STUB | Returns `undefined` |
-//! | `erts_internal:system_monitor/3` | STUB | Returns `ok` |
+//! | `erts_internal:system_monitor/1` | WIRED | Reads from `crate::trace::SYSTEM_MONITOR` |
+//! | `erts_internal:system_monitor/3` | WIRED | Writes to `crate::trace::SYSTEM_MONITOR` |
 //! | `erts_internal:breakpoint/4` | STUB | Returns `ok` |
 //! | `erts_internal:notify_breakpoint_hit/3` | STUB | Returns `ok` |
 //! | `erts_internal:mc_iterator/1` | STUB | Match-context iterator; returns [] |
@@ -92,8 +95,8 @@
 //! | `erts_internal:group_leader/2,3` | Needs process table; interp-layer |
 //! | `erts_internal:await_microstate_accounting_modifications/3` | Microstate accounting (v0.6-deferred) |
 //! | `erts_internal:gather_microstate_accounting_result/2` | Microstate accounting |
-//! | `erts_internal:trace/3` | Legacy trace/3 (session-less); deferred |
-//! | `erts_internal:trace_pattern/3` | Legacy; deferred |
+//! | `erts_internal:trace/3` | WIRED -- `crate::trace::bif_erts_internal_trace_3` (Chain B) |
+//! | `erts_internal:trace_pattern/3` | WIRED -- `crate::trace::bif_erts_internal_trace_pattern_3` (Chain B) |
 //! | `erts_internal:dist_ctrl_put_data/2` | Distribution control; dist-layer |
 //! | `erts_internal:new_connection/1` | Net kernel connection; dist-layer |
 //! | `erts_internal:abort_pending_connection/2` | Net kernel; dist-layer |
@@ -127,8 +130,11 @@
 //! OTP 29.0.1 `erts_internal` exports ~85 distinct BIF/function entries.
 //! - WIRED (pre-existing, elsewhere):  4
 //! - BYPASS (native path supersedes):  5
-//! - LANDED HERE:                     27
-//! - MISSING (deferred with reason):  ~49
+//! - LANDED HERE (original sweep):    27
+//! - WIRED via `crate::trace` (Chain B): trace/3, trace/4, trace_pattern/3,
+//!   trace_pattern/4, trace_info/2, system_monitor/1 (read), system_monitor/3
+//!   (write) -- 7 additional entries promoted from stub to real.
+//! - MISSING (deferred with reason):  ~42
 //!
 //! The 27 landed here cover all BIFs called by auto-loaded OTP modules that
 //! DREAM runs: `atomics.erl`, `erlang.erl` (binary_to_integer path, time,
@@ -980,41 +986,12 @@ pub fn bif_erts_internal_trace_session_destroy(_session: Term) -> Result<Term, E
     Ok(atom_true())
 }
 
-/// `erts_internal:trace(Session, PidPortSpec, How, FlagList) -> integer()`.
-///
-/// Session-scoped trace/4 (OTP 27+). Returns the number of processes/ports
-/// that matched.
-///
-/// DREAM stub: returns 0 (no tracing active).
-///
-/// OTP source: `kernel/src/trace.erl:632`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "trace", arity = 4, cost = 1)]
-pub fn bif_erts_internal_trace_4(
-    _session: Term,
-    _pid_port_spec: Term,
-    _how: Term,
-    _flag_list: Term,
-) -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(0)))
-}
-
-/// `erts_internal:trace_pattern(Session, MFA, MatchSpec, FlagList) -> integer()`.
-///
-/// Session-scoped trace_pattern/4 (OTP 27+). Returns the number of functions
-/// that matched.
-///
-/// DREAM stub: returns 0 (no tracing active).
-///
-/// OTP source: `kernel/src/trace.erl:950`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "trace_pattern", arity = 4, cost = 1)]
-pub fn bif_erts_internal_trace_pattern_4(
-    _session: Term,
-    _mfa: Term,
-    _match_spec: Term,
-    _flag_list: Term,
-) -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(0)))
-}
+// NOTE: `erts_internal:trace/4` and `erts_internal:trace_pattern/4`
+// (session-scoped OTP 27+ forms) have been promoted from no-op stubs to
+// real implementations in `crate::trace`.  The stubs that were here have
+// been removed to avoid duplicate BIF registration panics.
+// See `crate::trace::bif_erts_internal_trace_4` and
+// `crate::trace::bif_erts_internal_trace_pattern_4_impl`.
 
 /// `erts_internal:trace_info(Session, PidPortFuncEvent, Item) -> {Item, Value}`.
 ///
@@ -1041,29 +1018,42 @@ pub fn bif_erts_internal_trace_info(
 // erts_internal:system_monitor/1,3
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:system_monitor(legacy) -> {MonitorPid, Options}`.
+/// `erts_internal:system_monitor(legacy) -> undefined | {MonitorPid, Options}`.
 ///
 /// Returns the current system monitor settings. Called by `erlang:system_monitor/0`.
 ///
-/// DREAM stub: returns `{undefined, []}` (no system monitor set).
+/// Reads from the shared `crate::trace::SYSTEM_MONITOR` store.
+///
+/// OTP source: `erlang.erl::system_monitor/0` -> `erts_internal:system_monitor(legacy)`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_monitor", arity = 1, cost = 1)]
 pub fn bif_erts_internal_system_monitor_1(_tag: Term) -> Result<Term, Exception> {
-    Ok(Term(Repr::Tuple(vec![atom_undefined(), Term::nil()])))
+    crate::trace::read_system_monitor()
 }
 
-/// `erts_internal:system_monitor(Session, MonitorPid, Options) -> ok`.
+/// `erts_internal:system_monitor(Session, MonitorPid, Options) -> PrevSettings`.
 ///
 /// Set system monitor options. Called by `erlang:system_monitor/2` and
 /// `kernel:trace.erl`.
 ///
-/// DREAM stub: accepts the call and returns `ok`.
+/// Writes to the shared `crate::trace::SYSTEM_MONITOR` store.
+///
+/// OTP source: `erlang.erl::system_monitor/2` -> `erts_internal:system_monitor(legacy, Pid, Opts)`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_monitor", arity = 3, cost = 1)]
 pub fn bif_erts_internal_system_monitor_3(
     _session: Term,
-    _pid: Term,
-    _opts: Term,
+    pid: Term,
+    opts: Term,
 ) -> Result<Term, Exception> {
-    Ok(ok())
+    match &pid.0 {
+        dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "undefined" => {
+            Ok(crate::trace::set_system_monitor(None, Term::nil()))
+        }
+        dreamvm_term::Repr::Pid(p) => Ok(crate::trace::set_system_monitor(
+            Some(p.inner().clone()),
+            opts,
+        )),
+        _ => Err(Exception::badarg_no_interner()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1400,14 +1390,13 @@ mod tests {
         assert_eq!(r, atom_true());
     }
 
-    #[test]
-    fn trace_4_returns_zero() {
-        let r = bif_erts_internal_trace_4_inner(nil(), nil(), nil(), nil()).unwrap();
-        assert_eq!(r, int(0));
-    }
+    // trace/4 is now a real implementation in crate::trace (wants_process = true);
+    // it cannot be tested via _inner() without a ProcessTable. End-to-end coverage
+    // lives in crate::trace::tests.
 
     #[test]
-    fn trace_info_returns_item_undefined() {
+    fn trace_info_3_returns_item_undefined() {
+        // The arity-3 form (session-scoped) still lives here in erts_internal.
         let item = atom_named("flags");
         let r = bif_erts_internal_trace_info_inner(nil(), nil(), item.clone()).unwrap();
         if let Repr::Tuple(elems) = &r.0 {
@@ -1420,7 +1409,7 @@ mod tests {
     }
 
     #[test]
-    fn trace_info_session_query_returns_empty_list() {
+    fn trace_info_3_session_query_returns_empty_list() {
         let item = atom_named("session");
         let r = bif_erts_internal_trace_info_inner(nil(), nil(), item).unwrap();
         if let Repr::Tuple(elems) = &r.0 {

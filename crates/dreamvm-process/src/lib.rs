@@ -58,6 +58,7 @@ mod process;
 pub mod signal_queue;
 mod signals;
 mod table;
+pub mod trace_flags;
 
 pub use pid_gen::PidGenerator;
 pub use process::{

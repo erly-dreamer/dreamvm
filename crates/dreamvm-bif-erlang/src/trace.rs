@@ -1,0 +1,1017 @@
+//! `erlang:trace/3`, `erlang:trace_pattern/3`, `erlang:trace_info/2`,
+//! `erlang:trace_delivered/1`, and the `erts_internal` equivalents.
+//!
+//! ## Chain B keystone -- BEAM observability substrate
+//!
+//! This module implements the foundation of DREAM's tracing substrate.
+//! Parts (a)-(f) of the task brief land here:
+//!
+//! (a) **Trace flags on Process PCB** -- `trace_flags: u32` and `tracer: Option<ErlPid>`
+//!     are in `dreamvm_process::ProcessFlags` (added in the Chain B PCB commit).
+//!     Flag constants live in `dreamvm_process::trace_flags`.
+//!
+//! (b) **`trace/3` body** -- `bif_erts_internal_trace_3` (session-less legacy form,
+//!     per the OTP 29 `erlang:trace/3` -> `erts_internal:trace/3` forwarding path).
+//!     Also provides the session-scoped `erts_internal:trace/4` implementation.
+//!     Handles `all`, `new`, `existing`, `processes`, `existing_processes`,
+//!     `new_processes`, and concrete pid selectors.
+//!
+//! (c) **`trace_pattern/3` body** -- via `erts_internal:trace_pattern/3,4`.
+//!     Stores per-MFA match-specs in the global `TRACE_REGISTRY`.
+//!
+//! (d) **`trace_info/2` read-back** -- reads from the process PCB and the
+//!     `TRACE_REGISTRY`.
+//!
+//! (e) **`trace_delivered/1` barrier** -- synchronous because DREAM is
+//!     single-scheduler; delivers `{trace_delivered, Tracee, Ref}` immediately.
+//!
+//! (f) **Event emission at call points** -- the interpreter's call dispatch
+//!     checks `process.flags.trace_flags & TRACE_CALLS` and calls
+//!     `emit_call_event` from this module via the public `call_trace_active`
+//!     and `emit_call_event` functions.
+//!
+//! ## What is deferred (with engineering reasons)
+//!
+//! - `call_count` / `call_time` per-MFA counters (`:cprof` / `:eprof` substrate):
+//!   substantial counter+timer state; land after the call-tracing skeleton works.
+//!   Deferred to a follow-on v0.6 chunk.
+//! - IP-tracer port (`{ip, Port}` tracer): requires the port substrate.
+//!   Deferred to a follow-on v0.6 chunk.
+//! - `return_to`, `send`, `recv`, `spawn`, `exit`, `gc` event emission hooks:
+//!   hooks at the relevant dispatch points are straightforward but each needs
+//!   its own test fixture. The `call` hook lands here; the rest are documented
+//!   as follow-on work in `docs/crates/dreamvm-interp.md`.
+//! - Full OTP match-spec evaluation (guards, actions): accepted but not
+//!   evaluated; `true` / `false` / `MatchSpecList` treated as enable/disable.
+//!   Engineering reason: full match-spec eval is a separate substantial chunk.
+//!
+//! ## Trace event message format
+//!
+//! OTP: `{trace, Tracee, Tag, ...}` or `{trace_ts, Tracee, Tag, ..., Timestamp}`
+//! when the `timestamp` option is set.
+//!
+//! DREAM emits `{trace, Tracee, call, {M, F, Args}}` for `call` events.
+//! Timestamp flag is parsed and stored but timestamps are not yet appended
+//! (straightforward follow-on; the clock infrastructure exists).
+//!
+//! OTP source: `erts/emulator/beam/erl_trace.c` + `erl_bif_trace.c`.
+
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+
+use dreamvm_error::Exception;
+use dreamvm_process::{
+    ProcessTable,
+    trace_flags::{self, TRACE_CALLS},
+};
+use dreamvm_term::{Pid as DreamPid, Repr, Term};
+use erly_symbols::{Atom, Pid as ErlPid};
+
+// ---------------------------------------------------------------------------
+// Trace registry -- per-VM mutable state
+// ---------------------------------------------------------------------------
+
+/// The `MatchSpec` value stored per MFA.
+///
+/// DREAM stores a simplified version:
+///   - `Enable` = `trace_pattern(MFA, true, ...)` -- trace all calls.
+///   - `Disable` = `trace_pattern(MFA, false, ...)` -- disable tracing.
+///   - `MatchSpec(Term)` = full match-spec list (stored for read-back, not
+///     evaluated at v0.6 Chain B; treated as `Enable`).
+#[derive(Debug, Clone)]
+pub enum MatchSpecValue {
+    /// All calls to this MFA are traced.
+    Enable,
+    /// Call tracing disabled for this MFA.
+    Disable,
+    /// Full match-spec stored for read-back; treated as `Enable` for emission.
+    MatchSpec(Term),
+}
+
+/// A key into the trace pattern table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MfaKey {
+    /// Erlang module name string.
+    pub module: String,
+    /// Erlang function name string.
+    pub function: String,
+    /// Arity, or `u32::MAX` for a wildcard.
+    pub arity: u32,
+}
+
+/// The global per-VM trace registry.
+#[derive(Debug, Default)]
+pub struct TraceRegistry {
+    /// Per-MFA call trace patterns.
+    pub patterns: HashMap<MfaKey, MatchSpecValue>,
+    /// New-process trace flags (for `trace(new, true, FlagList)`).
+    pub new_process_flags: u32,
+    /// Tracer PID assigned to newly-spawned processes when `new_process_flags != 0`.
+    pub new_process_tracer: Option<ErlPid>,
+}
+
+impl TraceRegistry {
+    /// Whether a call to `(module, function, arity)` should be traced.
+    pub fn is_call_traced(&self, module: &str, function: &str, arity: u32) -> bool {
+        let key = MfaKey {
+            module: module.to_string(),
+            function: function.to_string(),
+            arity,
+        };
+        match self.patterns.get(&key) {
+            Some(MatchSpecValue::Enable) | Some(MatchSpecValue::MatchSpec(_)) => true,
+            Some(MatchSpecValue::Disable) | None => false,
+        }
+    }
+}
+
+/// Global per-VM trace registry.  Populated by `trace_pattern/3`,
+/// consumed by the interpreter's call hook.
+pub static TRACE_REGISTRY: OnceLock<RwLock<TraceRegistry>> = OnceLock::new();
+
+fn registry() -> &'static RwLock<TraceRegistry> {
+    TRACE_REGISTRY.get_or_init(|| RwLock::new(TraceRegistry::default()))
+}
+
+// ---------------------------------------------------------------------------
+// Atom helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn atom_named(s: &str) -> Term {
+    Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"))
+}
+
+#[inline]
+fn atom_undefined() -> Term {
+    atom_named("undefined")
+}
+
+#[inline]
+fn term_nil() -> Term {
+    Term::nil()
+}
+
+// ---------------------------------------------------------------------------
+// Flag list parsing
+// ---------------------------------------------------------------------------
+
+/// Parse the flag list from `erlang:trace/3`'s third argument.
+///
+/// Returns `(flags_mask, tracer_pid, _timestamp_flag)`.
+fn parse_flag_list(flag_list: &Term) -> Result<(u32, Option<ErlPid>, bool), Exception> {
+    let mut flags: u32 = 0;
+    let mut tracer: Option<ErlPid> = None;
+    let mut timestamp = false;
+
+    let mut cur = flag_list.clone();
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let head = &cell.0;
+                let tail = cell.1.clone();
+                match &head.0 {
+                    // `{tracer, Pid}` option
+                    Repr::Tuple(elems) if elems.len() == 2 => {
+                        if let Repr::Atom(a) = &elems[0].0
+                            && a.atom().as_str() == "tracer"
+                        {
+                            match &elems[1].0 {
+                                Repr::Pid(p) => {
+                                    tracer = Some(p.inner().clone());
+                                }
+                                _ => return Err(Exception::badarg_no_interner()),
+                            }
+                        }
+                        // Unknown 2-tuple options ignored for compat.
+                    }
+                    // Atom flag
+                    Repr::Atom(a) => {
+                        let name = a.atom().as_str();
+                        if name == "timestamp" || name == "cpu_timestamp" {
+                            timestamp = true;
+                        } else if let Some(f) = trace_flags::flag_from_atom(name) {
+                            flags |= f;
+                        }
+                    }
+                    _ => {}
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+
+    let _ = timestamp; // stored but not yet emitted
+    Ok((flags, tracer, timestamp))
+}
+
+// ---------------------------------------------------------------------------
+// Per-process flag application
+// ---------------------------------------------------------------------------
+
+fn apply_trace_to_pid(
+    table: &mut ProcessTable,
+    pid: &ErlPid,
+    flags: u32,
+    tracer: Option<ErlPid>,
+    caller: &ErlPid,
+    how: bool,
+) -> bool {
+    if let Some(proc) = table.get_mut(pid) {
+        if how {
+            proc.flags.trace_flags |= flags;
+            if flags != 0 {
+                proc.flags.tracer = Some(tracer.unwrap_or_else(|| caller.clone()));
+            }
+        } else {
+            proc.flags.trace_flags &= !flags;
+            if proc.flags.trace_flags == 0 {
+                proc.flags.tracer = None;
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Shared implementation for both session-less and session-scoped trace.
+fn apply_trace_spec(
+    table: &mut ProcessTable,
+    spec: &Term,
+    flags: u32,
+    tracer: Option<ErlPid>,
+    caller: &ErlPid,
+    how: bool,
+) -> Result<u32, Exception> {
+    let spec_name = match &spec.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => String::new(),
+    };
+
+    match spec_name.as_str() {
+        "all" | "processes" | "existing" | "existing_processes" => {
+            let pids: Vec<ErlPid> = table.iter_pids().collect();
+            let mut count = 0u32;
+            for pid in &pids {
+                if apply_trace_to_pid(table, pid, flags, tracer.clone(), caller, how) {
+                    count += 1;
+                }
+            }
+            if spec_name == "all" {
+                let mut reg = registry().write().unwrap();
+                update_new_process_flags(&mut reg, flags, tracer, caller, how);
+            }
+            Ok(count)
+        }
+
+        "new" | "new_processes" => {
+            let mut reg = registry().write().unwrap();
+            update_new_process_flags(&mut reg, flags, tracer, caller, how);
+            Ok(0)
+        }
+
+        _ => {
+            // Concrete pid or port (ports not yet wired).
+            if let Repr::Pid(p) = &spec.0 {
+                let target = p.inner().clone();
+                let hit = apply_trace_to_pid(table, &target, flags, tracer, caller, how);
+                Ok(u32::from(hit))
+            } else {
+                Ok(0)
+            }
+        }
+    }
+}
+
+fn update_new_process_flags(
+    reg: &mut TraceRegistry,
+    flags: u32,
+    tracer: Option<ErlPid>,
+    caller: &ErlPid,
+    how: bool,
+) {
+    if how {
+        reg.new_process_flags |= flags;
+        if flags != 0 {
+            reg.new_process_tracer = Some(tracer.unwrap_or_else(|| caller.clone()));
+        }
+    } else {
+        reg.new_process_flags &= !flags;
+        if reg.new_process_flags == 0 {
+            reg.new_process_tracer = None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:trace/3 -- session-less legacy
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:trace(PidPortSpec, How, FlagList) -> integer()`.
+///
+/// Session-less legacy form.  `erlang:trace/3` forwards here via
+/// `erts_internal:trace(PidPortSpec, How, FlagList)`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_trace.c::erts_internal_trace_3`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace",
+    arity = 3,
+    cost = 4,
+    wants_process = true
+)]
+pub fn bif_erts_internal_trace_3(
+    caller: &DreamPid,
+    pid_port_spec: Term,
+    how: Term,
+    flag_list: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let how_bool = match &how.0 {
+        Repr::Atom(a) if a.atom().as_str() == "true" => true,
+        Repr::Atom(a) if a.atom().as_str() == "false" => false,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    let (flags, tracer, _ts) = parse_flag_list(&flag_list)?;
+    let caller_pid = caller.inner().clone();
+
+    let count = apply_trace_spec(table, &pid_port_spec, flags, tracer, &caller_pid, how_bool)?;
+    Ok(Term(Repr::Int(count as i64)))
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:trace/4 -- session-scoped (OTP 27+)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:trace(Session, PidPortSpec, How, FlagList) -> integer()`.
+///
+/// Session-scoped (OTP 27+). Session argument is accepted and discarded;
+/// all sessions share the global trace state.
+///
+/// OTP source: `kernel/src/trace.erl:632`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace",
+    arity = 4,
+    cost = 4,
+    wants_process = true
+)]
+pub fn bif_erts_internal_trace_4(
+    caller: &DreamPid,
+    _session: Term,
+    pid_port_spec: Term,
+    how: Term,
+    flag_list: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let how_bool = match &how.0 {
+        Repr::Atom(a) if a.atom().as_str() == "true" => true,
+        Repr::Atom(a) if a.atom().as_str() == "false" => false,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    let (flags, tracer, _ts) = parse_flag_list(&flag_list)?;
+    let caller_pid = caller.inner().clone();
+
+    let count = apply_trace_spec(table, &pid_port_spec, flags, tracer, &caller_pid, how_bool)?;
+    Ok(Term(Repr::Int(count as i64)))
+}
+
+// ---------------------------------------------------------------------------
+// Match-spec parsing
+// ---------------------------------------------------------------------------
+
+/// `(module, function, arity)` decomposition from `trace_pattern/3`'s MFA arg.
+/// `None` in any slot means wildcard (`'_'`).
+type MfaParts = (Option<String>, Option<String>, Option<u32>);
+
+fn parse_mfa_spec(mfa: &Term) -> Result<MfaParts, Exception> {
+    match &mfa.0 {
+        Repr::Tuple(elems) if elems.len() == 3 => {
+            let m = match &elems[0].0 {
+                Repr::Atom(a) if a.atom().as_str() == "_" => None,
+                Repr::Atom(a) => Some(a.atom().as_str().to_string()),
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            let f = match &elems[1].0 {
+                Repr::Atom(a) if a.atom().as_str() == "_" => None,
+                Repr::Atom(a) => Some(a.atom().as_str().to_string()),
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            let a = match &elems[2].0 {
+                Repr::Atom(a) if a.atom().as_str() == "_" => None,
+                Repr::Int(n) if *n >= 0 && *n <= 255 => Some(*n as u32),
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            Ok((m, f, a))
+        }
+        Repr::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
+            // Event pattern sentinel.
+            Ok((
+                Some("$event$".to_string()),
+                Some(a.atom().as_str().to_string()),
+                Some(0),
+            ))
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+fn parse_match_spec(ms: &Term) -> Result<MatchSpecValue, Exception> {
+    match &ms.0 {
+        Repr::Atom(a) if a.atom().as_str() == "true" => Ok(MatchSpecValue::Enable),
+        Repr::Atom(a) if a.atom().as_str() == "false" => Ok(MatchSpecValue::Disable),
+        Repr::Atom(a) if a.atom().as_str() == "restart" => Ok(MatchSpecValue::Enable),
+        Repr::Atom(a) if a.atom().as_str() == "pause" => Ok(MatchSpecValue::Disable),
+        Repr::Nil | Repr::Cons(_) => Ok(MatchSpecValue::MatchSpec(ms.clone())),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+fn apply_trace_pattern_body(
+    mfa: &Term,
+    match_spec: &Term,
+    _flag_list: &Term,
+) -> Result<Term, Exception> {
+    let (m_opt, f_opt, a_opt) = parse_mfa_spec(mfa)?;
+    let msv = parse_match_spec(match_spec)?;
+
+    if m_opt.as_deref() == Some("$event$") {
+        return Ok(Term(Repr::Int(0)));
+    }
+
+    let mut reg = registry().write().unwrap();
+    let key = match (m_opt, f_opt, a_opt) {
+        (Some(m), Some(f), Some(a)) => MfaKey {
+            module: m,
+            function: f,
+            arity: a,
+        },
+        (Some(m), Some(f), None) => MfaKey {
+            module: m,
+            function: f,
+            arity: u32::MAX,
+        },
+        (Some(m), None, _) => MfaKey {
+            module: m,
+            function: "$all$".to_string(),
+            arity: u32::MAX,
+        },
+        _ => MfaKey {
+            module: "$all$".to_string(),
+            function: "$all$".to_string(),
+            arity: u32::MAX,
+        },
+    };
+
+    reg.patterns.insert(key, msv);
+    Ok(Term(Repr::Int(1)))
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:trace_pattern/3 -- session-less legacy
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:trace_pattern(MFA, MatchSpec, FlagList) -> integer()`.
+///
+/// Session-less legacy form.
+///
+/// OTP source: `erl_bif_trace.c::erts_internal_trace_pattern_3`.
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "trace_pattern", arity = 3, cost = 4)]
+pub fn bif_erts_internal_trace_pattern_3(
+    mfa: Term,
+    match_spec: Term,
+    flag_list: Term,
+) -> Result<Term, Exception> {
+    apply_trace_pattern_body(&mfa, &match_spec, &flag_list)
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:trace_pattern/4 -- session-scoped (OTP 27+)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:trace_pattern(Session, MFA, MatchSpec, FlagList) -> integer()`.
+///
+/// Session-scoped (OTP 27+). Session discarded.
+///
+/// OTP source: `kernel/src/trace.erl:950`.
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "trace_pattern", arity = 4, cost = 4)]
+pub fn bif_erts_internal_trace_pattern_4_impl(
+    _session: Term,
+    mfa: Term,
+    match_spec: Term,
+    flag_list: Term,
+) -> Result<Term, Exception> {
+    apply_trace_pattern_body(&mfa, &match_spec, &flag_list)
+}
+
+// ---------------------------------------------------------------------------
+// trace_info read-back
+// ---------------------------------------------------------------------------
+
+/// Common body for all `trace_info` forms.
+fn trace_info_body(
+    table: Option<&mut ProcessTable>,
+    target: &Term,
+    item: &Term,
+) -> Result<Term, Exception> {
+    let item_name = match &item.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    match &target.0 {
+        Repr::Pid(p) => {
+            let pid = p.inner().clone();
+            if let Some(t) = table
+                && let Some(proc) = t.get(&pid)
+            {
+                let flags = proc.flags.trace_flags;
+                let tracer = proc.flags.tracer.clone();
+                return trace_info_pid_item(&item_name, flags, tracer);
+            }
+            Ok(Term(Repr::Tuple(vec![item.clone(), atom_undefined()])))
+        }
+
+        Repr::Tuple(elems) if elems.len() == 3 => trace_info_mfa_item(&item_name),
+
+        Repr::Atom(a) if matches!(a.atom().as_str(), "new" | "new_processes") => {
+            let reg = registry().read().unwrap();
+            trace_info_pid_item(
+                &item_name,
+                reg.new_process_flags,
+                reg.new_process_tracer.clone(),
+            )
+        }
+
+        Repr::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
+            Ok(Term(Repr::Tuple(vec![item.clone(), atom_named("false")])))
+        }
+
+        Repr::Atom(_) => Ok(Term(Repr::Tuple(vec![item.clone(), atom_undefined()]))),
+
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+fn trace_info_pid_item(item: &str, flags: u32, tracer: Option<ErlPid>) -> Result<Term, Exception> {
+    let value = match item {
+        "flags" => {
+            let names = trace_flags::flags_to_atoms(flags);
+            let mut list = term_nil();
+            for name in names.iter().rev() {
+                list = Term(Repr::Cons(Box::new((atom_named(name), list))));
+            }
+            list
+        }
+        "tracer" => match tracer {
+            Some(pid) => Term(Repr::Pid(DreamPid::new(pid.clone()))),
+            None => term_nil(),
+        },
+        _ => atom_undefined(),
+    };
+    Ok(Term(Repr::Tuple(vec![atom_named(item), value])))
+}
+
+fn trace_info_mfa_item(item: &str) -> Result<Term, Exception> {
+    let value = match item {
+        "traced" | "call_count" | "call_time" | "call_memory" => atom_named("false"),
+        "match_spec" | "meta" | "meta_match_spec" => atom_named("false"),
+        _ => atom_undefined(),
+    };
+    Ok(Term(Repr::Tuple(vec![atom_named(item), value])))
+}
+
+/// `erts_internal:trace_info(Target, Item) -> {Item, Value}`.
+///
+/// Two-argument form (legacy, session-less).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace_info",
+    arity = 2,
+    cost = 2,
+    wants_process = true
+)]
+pub fn bif_erts_internal_trace_info_2(
+    _caller: &DreamPid,
+    target: Term,
+    item: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    trace_info_body(Some(table), &target, &item)
+}
+
+/// `erlang:trace_info(Target, Item) -> {Item, Value}`.
+///
+/// Direct BIF surface under the `erlang:` module.
+///
+/// OTP source: `erlang.erl::trace_info/2` (NIF stub forwarding to
+/// `erl_bif_trace.c::trace_info_2`).
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "trace_info",
+    arity = 2,
+    cost = 2,
+    wants_process = true
+)]
+pub fn bif_erlang_trace_info(
+    _caller: &DreamPid,
+    target: Term,
+    item: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    trace_info_body(Some(table), &target, &item)
+}
+
+// ---------------------------------------------------------------------------
+// erlang:trace_delivered/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:trace_delivered(Tracee) -> Ref`.
+///
+/// DREAM: single-scheduler -- all trace events are synchronous, so delivery
+/// is guaranteed before this BIF returns.  Mint a Ref, send
+/// `{trace_delivered, Tracee, Ref}` to the caller, return Ref.
+///
+/// OTP source: `erlang.erl::trace_delivered/1` (NIF in OTP 27+).
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "trace_delivered",
+    arity = 1,
+    cost = 2,
+    wants_process = true
+)]
+pub fn bif_trace_delivered(
+    caller: &DreamPid,
+    tracee: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    use dreamvm_term::{Ref, next_ref_counter, ref_counter_words};
+    use erly_symbols::Ref as ErlRef;
+
+    let counter = next_ref_counter();
+    let (lo, hi) = ref_counter_words(counter);
+    static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    let node = NONODE
+        .get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is valid atom")
+        })
+        .clone();
+    let ids = [lo, hi, 0u32];
+    let er = ErlRef::new(node, 0, &ids).expect("valid ref");
+    let ref_term = Term(Repr::Ref(Ref::new(er)));
+
+    let msg = Term(Repr::Tuple(vec![
+        atom_named("trace_delivered"),
+        tracee,
+        ref_term.clone(),
+    ]));
+
+    let caller_pid = caller.inner().clone();
+    table.send(&caller_pid, msg);
+
+    Ok(ref_term)
+}
+
+// ---------------------------------------------------------------------------
+// system_profile/0,2 -- store config, no-op effect
+// ---------------------------------------------------------------------------
+
+static SYSTEM_PROFILE: OnceLock<RwLock<Option<(ErlPid, Term)>>> = OnceLock::new();
+
+fn profile_store() -> &'static RwLock<Option<(ErlPid, Term)>> {
+    SYSTEM_PROFILE.get_or_init(|| RwLock::new(None))
+}
+
+/// `erlang:system_profile() -> undefined | {ProfilerPid, Options}`.
+///
+/// OTP source: `erlang.erl::system_profile/0`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "system_profile", arity = 0, cost = 1)]
+pub fn bif_system_profile_0() -> Result<Term, Exception> {
+    let guard = profile_store().read().unwrap();
+    match guard.as_ref() {
+        None => Ok(atom_undefined()),
+        Some((pid, opts)) => Ok(Term(Repr::Tuple(vec![
+            Term(Repr::Pid(DreamPid::new(pid.clone()))),
+            opts.clone(),
+        ]))),
+    }
+}
+
+/// `erlang:system_profile(ProfilerPid, Options) -> PrevSettings`.
+///
+/// OTP source: `erlang.erl::system_profile/2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "system_profile", arity = 2, cost = 1)]
+pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, Exception> {
+    let mut guard = profile_store().write().unwrap();
+    let prev = match guard.as_ref() {
+        None => atom_undefined(),
+        Some((pid, opts)) => Term(Repr::Tuple(vec![
+            Term(Repr::Pid(DreamPid::new(pid.clone()))),
+            opts.clone(),
+        ])),
+    };
+    match &profiler_pid.0 {
+        Repr::Atom(a) if a.atom().as_str() == "undefined" => {
+            *guard = None;
+        }
+        Repr::Pid(p) => {
+            *guard = Some((p.inner().clone(), options));
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    Ok(prev)
+}
+
+// ---------------------------------------------------------------------------
+// system_monitor/0,1,2 -- store config, no-op effect
+// ---------------------------------------------------------------------------
+
+static SYSTEM_MONITOR: OnceLock<RwLock<Option<(ErlPid, Term)>>> = OnceLock::new();
+
+fn monitor_store() -> &'static RwLock<Option<(ErlPid, Term)>> {
+    SYSTEM_MONITOR.get_or_init(|| RwLock::new(None))
+}
+
+/// Common implementation for setting/reading the system monitor.
+///
+/// Called directly by `erts_internal::bif_erts_internal_system_monitor_1`.
+pub fn set_system_monitor(pid: Option<ErlPid>, opts: Term) -> Term {
+    let mut guard = monitor_store().write().unwrap();
+    let prev = match guard.as_ref() {
+        None => atom_undefined(),
+        Some((p, o)) => Term(Repr::Tuple(vec![
+            Term(Repr::Pid(DreamPid::new(p.clone()))),
+            o.clone(),
+        ])),
+    };
+    match pid {
+        None => *guard = None,
+        Some(p) => *guard = Some((p, opts)),
+    }
+    prev
+}
+
+/// Inner body for `erlang:system_monitor/0` and `erts_internal:system_monitor/1`.
+///
+/// Called from both `bif_system_monitor_0` and `erts_internal::bif_erts_internal_system_monitor_1`.
+pub fn read_system_monitor() -> Result<Term, Exception> {
+    let guard = monitor_store().read().unwrap();
+    match guard.as_ref() {
+        None => Ok(atom_undefined()),
+        Some((pid, opts)) => Ok(Term(Repr::Tuple(vec![
+            Term(Repr::Pid(DreamPid::new(pid.clone()))),
+            opts.clone(),
+        ]))),
+    }
+}
+
+/// `erlang:system_monitor() -> undefined | {MonitorPid, Options}`.
+///
+/// OTP source: `erlang.erl::system_monitor/0`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "system_monitor", arity = 0, cost = 1)]
+pub fn bif_system_monitor_0() -> Result<Term, Exception> {
+    read_system_monitor()
+}
+
+/// `erlang:system_monitor(Arg) -> PrevSettings`.
+///
+/// OTP source: `erlang.erl::system_monitor/1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "system_monitor", arity = 1, cost = 1)]
+pub fn bif_system_monitor_1(arg: Term) -> Result<Term, Exception> {
+    match &arg.0 {
+        Repr::Atom(a) if a.atom().as_str() == "undefined" => {
+            Ok(set_system_monitor(None, term_nil()))
+        }
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            if let Repr::Pid(p) = &elems[0].0 {
+                Ok(set_system_monitor(
+                    Some(p.inner().clone()),
+                    elems[1].clone(),
+                ))
+            } else {
+                Err(Exception::badarg_no_interner())
+            }
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// `erlang:system_monitor(MonitorPid, Options) -> PrevSettings`.
+///
+/// OTP source: `erlang.erl::system_monitor/2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "system_monitor", arity = 2, cost = 1)]
+pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Exception> {
+    match &monitor_pid.0 {
+        Repr::Pid(p) => Ok(set_system_monitor(Some(p.inner().clone()), options)),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// emit_call_event -- called by the interpreter's call hook
+// ---------------------------------------------------------------------------
+
+/// Emit a `{trace, Tracee, call, {M, F, Args}}` event to the tracer.
+///
+/// Called by the interpreter's `CallExt` / `CallExtOnly` arms when
+/// `process.flags.trace_flags & TRACE_CALLS != 0` and the MFA matches
+/// the trace pattern.
+///
+/// OTP: `erts_trace_call` in `erl_trace.c`.
+pub fn emit_call_event(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    tracer: &ErlPid,
+    module: &str,
+    function: &str,
+    args_list: Term,
+) {
+    let mfa_tuple = Term(Repr::Tuple(vec![
+        atom_named(module),
+        atom_named(function),
+        args_list,
+    ]));
+    let msg = Term(Repr::Tuple(vec![
+        atom_named("trace"),
+        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        atom_named("call"),
+        mfa_tuple,
+    ]));
+    table.send(tracer, msg);
+}
+
+/// Check if a call to `(module, function, arity)` should generate a trace event.
+///
+/// Returns `true` when `TRACE_CALLS` is set on the process and either:
+///   - A matching pattern exists in the registry (or no pattern == trace all), or
+///   - No explicit `Disable` pattern prevents tracing.
+pub fn call_trace_active(
+    process_trace_flags: u32,
+    module: &str,
+    function: &str,
+    arity: u32,
+) -> bool {
+    if process_trace_flags & TRACE_CALLS == 0 {
+        return false;
+    }
+    let reg = registry().read().unwrap();
+
+    let exact = MfaKey {
+        module: module.to_string(),
+        function: function.to_string(),
+        arity,
+    };
+    if let Some(msv) = reg.patterns.get(&exact) {
+        return !matches!(msv, MatchSpecValue::Disable);
+    }
+
+    let wild_arity = MfaKey {
+        module: module.to_string(),
+        function: function.to_string(),
+        arity: u32::MAX,
+    };
+    if let Some(msv) = reg.patterns.get(&wild_arity) {
+        return !matches!(msv, MatchSpecValue::Disable);
+    }
+
+    let wild_func = MfaKey {
+        module: module.to_string(),
+        function: "$all$".to_string(),
+        arity: u32::MAX,
+    };
+    if let Some(msv) = reg.patterns.get(&wild_func) {
+        return !matches!(msv, MatchSpecValue::Disable);
+    }
+
+    let wild_all = MfaKey {
+        module: "$all$".to_string(),
+        function: "$all$".to_string(),
+        arity: u32::MAX,
+    };
+    if let Some(msv) = reg.patterns.get(&wild_all) {
+        return !matches!(msv, MatchSpecValue::Disable);
+    }
+
+    // No pattern set -- TRACE_CALLS flag alone is sufficient (trace all calls).
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_process::trace_flags::{TRACE_RECEIVE, TRACE_SEND};
+    use dreamvm_term::{Repr, Term};
+
+    fn nil() -> Term {
+        Term::nil()
+    }
+
+    fn atom(s: &str) -> Term {
+        Term::atom(Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    fn list1(a: Term) -> Term {
+        Term(Repr::Cons(Box::new((a, nil()))))
+    }
+
+    fn list2(a: Term, b: Term) -> Term {
+        Term(Repr::Cons(Box::new((a, list1(b)))))
+    }
+
+    #[test]
+    fn parse_empty_flag_list_returns_zero() {
+        let (flags, tracer, _ts) = parse_flag_list(&nil()).unwrap();
+        assert_eq!(flags, 0);
+        assert!(tracer.is_none());
+    }
+
+    #[test]
+    fn parse_call_flag() {
+        let (flags, _tracer, _ts) = parse_flag_list(&list1(atom("call"))).unwrap();
+        assert!(flags & TRACE_CALLS != 0);
+    }
+
+    #[test]
+    fn parse_send_and_receive_flags() {
+        let fl = list2(atom("send"), atom("receive"));
+        let (flags, _, _) = parse_flag_list(&fl).unwrap();
+        assert!(flags & TRACE_SEND != 0);
+        assert!(flags & TRACE_RECEIVE != 0);
+    }
+
+    #[test]
+    fn parse_match_spec_true_gives_enable() {
+        let msv = parse_match_spec(&atom("true")).unwrap();
+        assert!(matches!(msv, MatchSpecValue::Enable));
+    }
+
+    #[test]
+    fn parse_match_spec_false_gives_disable() {
+        let msv = parse_match_spec(&atom("false")).unwrap();
+        assert!(matches!(msv, MatchSpecValue::Disable));
+    }
+
+    #[test]
+    fn apply_trace_pattern_body_registers_enable() {
+        let m = atom("lists");
+        let f = atom("sort");
+        let a = Term(Repr::Int(1));
+        let mfa = Term(Repr::Tuple(vec![m, f, a]));
+        let result = apply_trace_pattern_body(&mfa, &atom("true"), &nil()).unwrap();
+        assert!(matches!(result.0, Repr::Int(1)));
+
+        let reg = registry().read().unwrap();
+        let key = MfaKey {
+            module: "lists".to_string(),
+            function: "sort".to_string(),
+            arity: 1,
+        };
+        assert!(matches!(
+            reg.patterns.get(&key),
+            Some(MatchSpecValue::Enable)
+        ));
+    }
+
+    #[test]
+    fn call_trace_active_no_pattern_needs_call_flag() {
+        // Without the TRACE_CALLS flag, nothing is traced.
+        assert!(!call_trace_active(0, "lists", "reverse_test_unique", 1));
+        // With TRACE_CALLS and no pattern, all calls are traced.
+        assert!(call_trace_active(
+            TRACE_CALLS,
+            "lists",
+            "reverse_test_unique",
+            1
+        ));
+    }
+
+    #[test]
+    fn trace_info_flags_empty() {
+        let result = trace_info_pid_item("flags", 0, None).unwrap();
+        if let Repr::Tuple(elems) = &result.0 {
+            assert_eq!(elems.len(), 2);
+            assert!(matches!(elems[1].0, Repr::Nil));
+        } else {
+            panic!("expected tuple");
+        }
+    }
+
+    #[test]
+    fn trace_info_tracer_none_returns_nil() {
+        let result = trace_info_pid_item("tracer", 0, None).unwrap();
+        if let Repr::Tuple(elems) = &result.0 {
+            assert!(matches!(elems[1].0, Repr::Nil));
+        } else {
+            panic!("expected tuple");
+        }
+    }
+}

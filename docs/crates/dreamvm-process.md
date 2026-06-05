@@ -1,7 +1,7 @@
 # dreamvm-process
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key; signal queue fixes: HashSet->BTreeSet for links, Signal::Down through queue, kill priority two-queue, SignalQueue::flush_down_signal)
+Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key; signal queue fixes: HashSet->BTreeSet for links, Signal::Down through queue, kill priority two-queue, SignalQueue::flush_down_signal; Chain B trace flags: ProcessFlags::trace_flags + tracer + trace_flags module)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -40,7 +40,8 @@ redefine it.
 - **links** (`HashSet<erly_symbols::Pid>`): bidirectional link set (local PIDs only at v0.2).
 - **monitors_out** (`HashMap<ErlRef, ErlPid>`): monitors this process placed on others. Keyed by the ref issued at `monitor` time; lookup is by ref. Holds both local-pid and remote-pid targets (dist monitor/2 adds remote refs). **Cleanup contract (two-half invariant):** on watcher exit, local-pid refs are cleaned up by `ProcessTable::exit_process`; remote-pid refs are cleaned up by `DreamNode::exit_local_process`. The two halves are SEPARATE by design -- do NOT merge them. A `table.get_mut(remote_pid)` silently returns `None` (the remote process is not in the local table); this is correct, not a bug. See `docs/crates/dreamvm-node.md` for the `DreamNode::exit_local_process` hook.
 - **monitors_in** (`HashMap<ErlRef, ErlPid>`): monitors others placed on this process. Keyed by monitor ref; supports multiple monitors from the same observer (each with a distinct ref).
-- **flags** (`ProcessFlags`): `trap_exit`, `min_heap_size`, `priority`.
+- **flags** (`ProcessFlags`): `trap_exit`, `min_heap_size`, `priority`,
+  `trace_flags: u32`, `tracer: Option<ErlPid>` (Chain B trace substrate).
 - **status** (`ProcessStatus`): `Created | Runnable | Running | Waiting | TrapWaiting | Hibernated | Exiting(reason) | Exited`. `TrapWaiting` (v0.5 K1) is a blocking-I/O BIF trap park: distinct from `Waiting` because it has the opposite wakeup semantics -- a message/signal/monitor-DOWN must NOT wake it (only the scheduler's trap-completion path does). Every Waiting -> Runnable wake gates on `== Waiting`, so `TrapWaiting` is skipped structurally; the arriving message is still delivered to the mailbox, only the premature wake is suppressed. An abnormal kill still sets `Exiting` unconditionally. See `docs/design/03-concurrency-run-loop.md`.
 - **pending_trap** (`Option<TrapFuture>`): the per-process async-BIF completion
   slot for the trap-state-on-process refactor (#4 chunk 2). When a blocking I/O
@@ -117,7 +118,14 @@ Exit signal semantics cited from OTP source:
 - `Process` struct: PID, heap (`dreamvm-gc::ProcessHeap`), mailbox
   (`dreamvm-mailbox::Mailbox`), link set, monitor table, process
   flags, status, signal queue (`signal_queue::SignalQueue`),
-  `initial_call: Option<(AtomIndex, AtomIndex, u32)>` (v0.6).
+  `initial_call: Option<(AtomIndex, AtomIndex, u32)>` (v0.6),
+  `trace_flags: u32` + `tracer: Option<ErlPid>` (Chain B v0.6).
+- `trace_flags` public module: `TRACE_CALLS`, `TRACE_SEND`, `TRACE_RECEIVE`,
+  `TRACE_PROCS`, `TRACE_GC`, `TRACE_SCHED`, `TRACE_ARITY_ONLY`, `TRACE_SOS`,
+  `TRACE_SOS1`, `TRACE_SOL`, `TRACE_SOL1`, `TRACEE_FLAGS` constants.
+  `flag_from_atom(name) -> Option<u32>` for decoding `FlagList`.
+  `flags_to_atoms(u32) -> Vec<&str>` for `trace_info` read-back.
+  OTP source: `erl_process.h::F_TRACE_*`.
 - `ProcessTable`: in-VM process registry. Coordinates spawn, exit
   propagation, link/monitor dispatch at v0.2 (single-scheduler).
 - `PidGenerator`: monotonically-increasing local PID counter. Issues

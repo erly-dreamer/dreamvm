@@ -1,7 +1,7 @@
 # dreamvm-interp
 
 Status: ready
-Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx); v0.5 (A1 real binary pattern matching: bs_match command interpreter, bs_start_match3/4, bs_get_tail, bs_get/set_position; A3 float-arithmetic opcode family: fconv/fmove/fadd/fsub/fmul/fdiv/fnegate + per-op finite-check badarith); v0.5 K1 (InterpError::Trapped blocking-BIF trap signal + per-BIF/ETS-scan reduction charging); v0.6 (caught_stacktrace field + get_stacktrace/0 intercept)
+Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx); v0.5 (A1 real binary pattern matching: bs_match command interpreter, bs_start_match3/4, bs_get_tail, bs_get/set_position; A3 float-arithmetic opcode family: fconv/fmove/fadd/fsub/fmul/fdiv/fnegate + per-op finite-check badarith); v0.5 K1 (InterpError::Trapped blocking-BIF trap signal + per-BIF/ETS-scan reduction charging); v0.6 (caught_stacktrace field + get_stacktrace/0 intercept; Chain B call event hook: maybe_emit_call_trace at CallExt + user-module dispatch)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## v0.5 K1 -- blocking-I/O BIF trapping + reduction charging
@@ -49,6 +49,34 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
   legacy OTP preloaded code that still calls it in a catch handler gets the
   materialised list. Returns `[]` before any exception has been caught, per
   OTP's documented contract.
+
+## v0.6 Chain B -- call event hook
+
+**`maybe_emit_call_trace` free function** -- inserted at the `CallExt` /
+`CallExtOnly` BIF-dispatch site AND at the user-module cross-call path in
+`op_call_ext`. Checks `Process::flags.trace_flags & TRACE_CALLS`; if set,
+calls `dreamvm_bif_erlang::trace::call_trace_active` to test the MFA against
+the `TRACE_REGISTRY`, then calls `emit_call_event` to send
+`{trace, Tracee, call, {M, F, Args}}` to the tracer's mailbox.
+
+Free function shape (not a method on `Dispatcher`) to satisfy Rust's borrow
+checker: the `CallExt` dispatch path borrows `self.proc_ctx` before calling
+the hook, so the hook receives `ctx.table` and `current_pid` as separate
+arguments.
+
+**Deferred call-event sites (with engineering reasons):**
+
+- **`return_to` events**: hook at `Return` opcode; deferred (no forcing
+  function -- the call hook alone unblocks `:dbg` call tracing).
+- **`send` events**: hook at the `Send` opcode + `erlang:send/2` BIF;
+  deferred (mailbox ordering constraints; needs careful placement).
+- **`recv` events**: hook at `RemoveMessage`; deferred.
+- **`spawn` events**: hook at `ProcessTable::spawn`; deferred (process-level,
+  not interpreter-level; belongs in dreamvm-sched).
+- **`exit` events**: hook at `exit_process`; deferred (process-level).
+- **`gc` events**: hook around GC sweep; deferred (GC-layer concern).
+
+OTP source: `erts/emulator/beam/erl_trace.c::erts_trace_call`.
 
 ## What this crate is
 

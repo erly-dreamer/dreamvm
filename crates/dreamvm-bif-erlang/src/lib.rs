@@ -62,6 +62,7 @@ mod re;
 pub(crate) mod stdlib;
 mod term_to_binary;
 pub(crate) mod time_calendar;
+pub mod trace;
 mod type_tests;
 mod unicode;
 

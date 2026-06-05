@@ -37,6 +37,59 @@ use dispatch_trace::{DispatchOutcome, TracePidGuard, trace as trace_dispatch};
 pub use dispatch_trace::{trace_autoload_entry, trace_autoload_error, trace_autoload_exit};
 
 // ---------------------------------------------------------------------------
+// Chain B -- call trace emission helper (part f)
+// ---------------------------------------------------------------------------
+
+/// Emit a `{trace, Tracee, call, {M, F, Args}}` event if the process has
+/// `TRACE_CALLS` set and a matching trace_pattern exists.
+///
+/// This is a free function (not a method) so it can be called from inside
+/// borrow-checker-constrained contexts where `self` is already borrowed.
+///
+/// OTP: `erts_trace_call` in `erl_trace.c`.
+/// DREAM: Chain B part (f) -- call event emission.
+fn maybe_emit_call_trace(
+    table: &mut ProcessTable,
+    current_pid: &erly_symbols::Pid,
+    module: &str,
+    function: &str,
+    arity: u32,
+    args: &[Term],
+) {
+    use dreamvm_bif_erlang::trace::{call_trace_active, emit_call_event};
+    use dreamvm_process::trace_flags::{TRACE_ARITY_ONLY, TRACE_CALLS};
+
+    let (trace_flags, tracer) = {
+        let Some(proc) = table.get(current_pid) else {
+            return;
+        };
+        (proc.flags.trace_flags, proc.flags.tracer.clone())
+    };
+
+    if trace_flags & TRACE_CALLS == 0 {
+        return;
+    }
+    if !call_trace_active(trace_flags, module, function, arity) {
+        return;
+    }
+    let Some(tracer_pid) = tracer else {
+        return;
+    };
+
+    let args_term = if trace_flags & TRACE_ARITY_ONLY != 0 {
+        Term(Repr::Int(arity as i64))
+    } else {
+        let mut list = Term::nil();
+        for arg in args.iter().rev() {
+            list = Term(Repr::Cons(Box::new((arg.clone(), list))));
+        }
+        list
+    };
+
+    emit_call_event(table, current_pid, &tracer_pid, module, function, args_term);
+}
+
+// ---------------------------------------------------------------------------
 // InitArgs -- the parsed command-line flags `init:get_argument/1` reads back.
 // ---------------------------------------------------------------------------
 
@@ -7575,6 +7628,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let args: Vec<Term> = (0..arg_count)
                         .map(|i| self.process.x_regs[i].clone())
                         .collect();
+                    // Chain B (f): emit call trace event if the process has TRACE_CALLS.
+                    if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                        let cur_pid = self.process.pid.inner().clone();
+                        maybe_emit_call_trace(
+                            ctx.table,
+                            &cur_pid,
+                            module_name,
+                            func_name,
+                            dest_arity,
+                            &args,
+                        );
+                    }
                     // K3: charge the BIF's declared reduction cost,
                     // scaled per policy (the same formula the `#[bif]`
                     // macro applies). OTP's `BUMP_REDS` charges a BIF's
@@ -7932,6 +7997,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                     dest_arity,
                                                     DispatchOutcome::UserModule,
                                                 );
+                                                // Chain B (f): emit call trace for user-module calls.
+                                                // NOTE: ctx is already borrowed in the outer arm;
+                                                // call maybe_emit_call_trace directly on its table.
+                                                {
+                                                    let call_args: Vec<Term> = (0..dest.arity
+                                                        as usize)
+                                                        .map(|i| self.process.x_regs[i].clone())
+                                                        .collect();
+                                                    let cur_pid = self.process.pid.inner().clone();
+                                                    maybe_emit_call_trace(
+                                                        ctx.table,
+                                                        &cur_pid,
+                                                        module_name,
+                                                        func_name,
+                                                        dest_arity,
+                                                        &call_args,
+                                                    );
+                                                }
                                                 // Push cross-module return frame.
                                                 self.process.call_stack.push(ReturnFrame {
                                                     return_ip: self.process.ip + 1,

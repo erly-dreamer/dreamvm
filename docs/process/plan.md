@@ -52,7 +52,9 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**In flight:** nothing dispatched.
+**In flight:** Chain B keystone -- `erlang:trace/3` substrate. Landing in this
+session; see `docs/crates/dreamvm-bif-erlang.md` Chain B section for what
+landed and what remains deferred.
 
 **Immediately next:** to be selected from `backlog.md` v0.6-IN
 clusters. The agent picking up should:

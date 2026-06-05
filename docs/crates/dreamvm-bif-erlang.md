@@ -1266,3 +1266,85 @@ list with per-entry engineering reasons. Notable deferred groups:
   out of v0.6 scope (dirty schedulers not planned).
 - **`erts_internal:processes_next/1` full implementation**: requires a
   snapshot-stable process-table cursor.
+
+## v0.6 Chain B keystone: `erlang:trace/3` substrate (trace.rs)
+
+The BEAM observability keystone. Landed in `src/trace.rs`.
+
+### What landed
+
+**(a) Trace flags on Process PCB.** `ProcessFlags::trace_flags: u32` and
+`ProcessFlags::tracer: Option<ErlPid>` added to `dreamvm-process`. Flag constants
+in `dreamvm_process::trace_flags` module, mirroring `erl_process.h::F_TRACE_*`.
+
+**(b) `trace/3` body.** `erts_internal:trace/3` (session-less) and the
+upgraded `erts_internal:trace/4` (session-scoped OTP 27+, session arg discarded).
+Selectors: `all`, `existing`, `existing_processes`, `processes`, `new`,
+`new_processes`, and concrete `pid()`. Sets `trace_flags` + `tracer` on matching
+processes. Updates the global `new_process_flags` for the `all` / `new` selectors.
+Returns count of affected processes.
+
+**(c) `trace_pattern/3` body.** `erts_internal:trace_pattern/3` (session-less) and
+`trace_pattern/4` (session-scoped). Stores per-MFA `MatchSpecValue` (Enable /
+Disable / MatchSpec) in `TRACE_REGISTRY`. MFA wildcards: exact, arity wildcard
+(M:F/_), module wildcard (M:_/_), global wildcard (_:_/_). The `send`/`receive`
+event patterns are accepted and return 0 (no emission yet -- deferred).
+
+**(d) `trace_info/2` read-back.** Both `erts_internal:trace_info/2` (session-less)
+and `erlang:trace_info/2` (direct BIF). Reads `trace_flags` + `tracer` from the
+process PCB for pid targets; reads the `TRACE_REGISTRY` for MFA targets. Returns
+`{Item, Value}` tuples matching OTP's contract.
+
+**(e) `trace_delivered/1` barrier.** `erlang:trace_delivered/1`. Single-scheduler
+DREAM: all trace events are synchronous, so delivery is guaranteed before the BIF
+returns. Mints a Ref, sends `{trace_delivered, Tracee, Ref}` to the caller's
+mailbox, returns Ref.
+
+**(f) Event emission at call points.** `call_trace_active/4` and
+`emit_call_event/6` are public functions called from the interpreter's
+`CallExt` / `CallExtOnly` arms and the user-module cross-call path. Emits
+`{trace, Tracee, call, {M, F, Args}}` to the tracer. The `TRACE_ARITY_ONLY`
+flag substitutes `Arity` for `[Args]` in the tuple.
+
+**`system_profile/0,2`.** Store and read config in `SYSTEM_PROFILE` global.
+No events emitted yet (deferred).
+
+**`system_monitor/0,1,2`.** Store and read config in `SYSTEM_MONITOR` global.
+`erts_internal:system_monitor/1` (called by `erlang:system_monitor/0`) now
+reads from the real store. `erts_internal:system_monitor/3` writes it. No
+events emitted yet (deferred).
+
+### Deferred (Chain B remainder)
+
+- **`call_count` / `call_time` per-MFA counters** (`:cprof` / `:eprof` substrate):
+  substantial counter+timer state; land after call-tracing skeleton works.
+  Engineering reason: requires a separate accumulation map per MFA, only
+  meaningful when `trace_pattern(MFA, _, [call_count])` is active.
+- **IP-tracer port** (`{ip, Port}` tracer): requires the port substrate.
+  Engineering reason: the port layer's `PortTable` is not in `ProcessBifCtx`
+  at the BIF layer.
+- **`return_to` events**: hook needed at `Return` opcode; deferred.
+- **`send` events**: hook needed at `Send` opcode; deferred.
+- **`recv` events**: hook needed at `LoopRec` / `RemoveMessage`; deferred.
+- **`spawn` events**: hook needed at `ProcessTable::spawn`; deferred.
+- **`exit` events**: hook needed at `exit_process`; deferred.
+- **`gc` events**: hook needed around GC sweep; deferred.
+- **Timestamp emission** (`timestamp` / `cpu_timestamp` flag): parsed and
+  stored but not yet appended to trace messages. Straightforward follow-on.
+- **Full match-spec evaluation** (guards, actions): accepted, stored, treated
+  as `Enable`. Full eval is a separate substantial chunk.
+- **`system_profile` event emission**: hooks at process schedule-in/out and
+  message-queue crossing threshold.
+- **`system_monitor` event emission**: hooks at long GC, long schedule, large
+  heap, long msgq.
+- **`erts_internal:trace/3` (legacy session-less form without process context)**:
+  the legacy `erlang.erl` path in OTP 24 and earlier used `erts_internal:trace/3`
+  (no session arg). DREAM maps the 3-arg form to the real implementation.
+  The 4-arg session-scoped form is now also real.
+- **`kernel:trace` session isolation**: OTP 27+ supports named trace sessions
+  with independent state. DREAM currently uses a single global registry
+  regardless of session. True session isolation is a follow-on chunk.
+- **OTP 27+ `kernel:trace` session BIFs** (`erts_internal:trace_session_create/3`,
+  `trace_session_destroy/1`): the `TraceSessionHandle` resource is already
+  allocated; the actual per-session trace state is the shared global (session
+  isolation deferred as above).

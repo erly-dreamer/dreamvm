@@ -331,6 +331,25 @@ pub struct ProcessFlags {
     /// `erts/emulator/beam/bif.c::process_flag_2` (the tuple-form arm).
     pub monitor_nodes_with_info_count: u32,
 
+    /// Per-process trace flags set by `erlang:trace/3`.
+    ///
+    /// Tracks which trace event classes are active for this process.
+    /// When non-zero, the tracer field below holds the tracer PID.
+    ///
+    /// OTP source: `erl_process.h::F_TRACE_*` flag constants.
+    /// DREAM uses a plain u32 bitmask mirroring OTP's layout.
+    pub trace_flags: u32,
+
+    /// The tracer PID receiving trace events for this process.
+    ///
+    /// `None` when `trace_flags == 0` or when no tracer was supplied.
+    /// When `None` and trace_flags is non-zero, the calling process
+    /// (the one that issued `erlang:trace/3`) acts as the tracer
+    /// (OTP's "no tracer specified -> caller" rule).
+    ///
+    /// OTP source: `erl_process.h::ErtsTracer` on the process PCB.
+    pub tracer: Option<ErlPid>,
+
     /// Subset of `monitor_nodes_with_info_count` that asked for
     /// `nodedown_reason` in the InfoList. Each such subscription gets
     /// `{nodedown_reason, Reason}` included in the `{nodedown, Node, Info}`
@@ -359,6 +378,8 @@ impl Default for ProcessFlags {
             monitor_nodes_count: 0,
             monitor_nodes_with_info_count: 0,
             monitor_nodes_with_reason_count: 0,
+            trace_flags: 0,
+            tracer: None,
         }
     }
 }

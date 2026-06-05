@@ -258,17 +258,26 @@ Closed in v0.6 Chain D batch:
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
-- `erlang:trace/3` decomposed: (a) trace-flag field on `Process`
-  PCB, (b) `trace/3` body (`all` / `new` / `existing` selectors),
-  (c) `trace_pattern/3` body with per-MFA match-spec in code
-  table, (d) `trace_info/2` read-back, (e) `trace_delivered/1`
-  barrier, (f) event emission at dispatch points (call, return,
-  send, receive, spawn, exit, gc), (g) IP-tracer port wiring.
+- **CLOSED (Chain B keystone).** `erlang:trace/3` + substrate:
+  (a) `ProcessFlags::trace_flags/tracer` on PCB -- LANDED.
+  (b) `trace/3` body -- LANDED (`erts_internal:trace/3,4`).
+  (c) `trace_pattern/3` -- LANDED (`erts_internal:trace_pattern/3,4`).
+  (d) `trace_info/2` read-back -- LANDED.
+  (e) `trace_delivered/1` barrier -- LANDED.
+  (f) call event emission at `CallExt`/user-module dispatch -- LANDED.
+  Remaining deferred items (engineering reasons in `dreamvm-bif-erlang.md`
+  Chain B section):
+  (f-remaining) `return_to`, `send`, `recv`, `spawn`, `exit`, `gc` hooks.
+  (g) IP-tracer port wiring.
+  `system_profile/0,2` config store -- LANDED.
+  `system_monitor/0,1,2` config store -- LANDED.
 - `erlang:trace_pattern/3 [call_count]` per-MFA counter
-  (`:cprof` substrate).
+  (`:cprof` substrate). DEFERRED: counter state after call-tracing skeleton.
 - `erlang:trace_pattern/3 [call_time]` per-MFA call-time
-  accumulator (`:eprof` substrate; ERTS-internal state).
-- `erlang:system_profile/2`, `system_monitor/{1,2}`.
+  accumulator (`:eprof` substrate). DEFERRED: same.
+- **`erlang:trace/3` remaining event hooks** (return_to, send, recv, spawn,
+  exit, gc): hook at each dispatch point. DEFERRED with engineering reasons
+  in `dreamvm-bif-erlang.md` Chain B deferred section.
 - `erlang:memory/{0,1}` BEAM memory categories (`total`,
   `processes`, `processes_used`, `system`, `atom`, `atom_used`,
   `binary`, `code`, `ets`).
