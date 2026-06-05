@@ -1373,14 +1373,21 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
     // Push Signal::Link into the target's signal queue so the drain loop
     // records the link on the target's side during its next LoopRec.
     // OTP: `erts_proc_sig_send_link` -- `erl_proc_sig_queue.c`.
-    if let Some(target_proc) = table.get_mut(&target_erl) {
+    let needs_wake = if let Some(target_proc) = table.get_mut(&target_erl) {
         target_proc.push_signal(Signal::Link {
             from: caller.clone(),
         });
-        // Wake the target if it was Waiting.
-        if target_proc.status == ProcessStatus::Waiting {
-            target_proc.status = ProcessStatus::Runnable;
-        }
+        target_proc.status == ProcessStatus::Waiting
+    } else {
+        false
+    };
+    // Wake the target if it was parked. Push to `pending_wakeups` so the
+    // dispatch wrapper drains it into `ctx.signal_wakeups`; the scheduler
+    // then performs the Waiting -> Runnable flip + `pool.wake` atomically.
+    // Flipping status here without enqueueing would leave the target
+    // Runnable but unenqueued (the wake drain gates on `== Waiting`).
+    if needs_wake {
+        table.pending_wakeups.push(target_erl);
     }
 
     Ok(cached_atom!("true"))
@@ -1492,11 +1499,20 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
     // The target is alive (checked above) so the signal reaches it; no stale
     // enqueue on a dead process. OTP: `erts_proc_sig_send_unlink` queues the
     // signal into the target's outer signal queue.
-    if let Some(target_proc) = table.get_mut(&target_erl) {
+    let needs_wake = if let Some(target_proc) = table.get_mut(&target_erl) {
         target_proc.push_signal(Signal::Unlink {
             from: caller.clone(),
             id,
         });
+        target_proc.status == ProcessStatus::Waiting
+    } else {
+        false
+    };
+    // Wake a parked target so it drains the Unlink signal. The dispatch
+    // wrapper drains `pending_wakeups` into `ctx.signal_wakeups`; the
+    // scheduler then flips Waiting -> Runnable + `pool.wake` atomically.
+    if needs_wake {
+        table.pending_wakeups.push(target_erl);
     }
 
     Ok(cached_atom!("true"))
@@ -1789,11 +1805,18 @@ fn bif_monitor_2(
                 deliver_immediate_down(caller, &mref, &target_erl, "noproc", table);
             } else {
                 // Push Signal::Monitor into the target's signal queue.
-                if let Some(target_proc) = table.get_mut(&target_erl) {
+                let needs_wake = if let Some(target_proc) = table.get_mut(&target_erl) {
                     target_proc.push_signal(Signal::Monitor {
                         ref_id: mref,
                         by: caller.clone(),
                     });
+                    target_proc.status == ProcessStatus::Waiting
+                } else {
+                    false
+                };
+                // Wake a parked target so it drains the Monitor signal.
+                if needs_wake {
+                    table.pending_wakeups.push(target_erl.clone());
                 }
             }
         }

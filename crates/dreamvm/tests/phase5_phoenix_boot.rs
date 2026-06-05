@@ -85,7 +85,7 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// probe runs on the regular gate now that `dreamvm-sched/fixtures/` is
 /// wired up (Chain A, v0.6). Skips cleanly when acceptance fixtures absent.
 #[test]
-#[ignore = "v0.6 sweep regression: boot driver wedges with `run queue drained while boot driver still alive` after Chain B/S/T cross-landings; needs fresh-session investigation (see plan.md known landmines)"]
+#[ignore = "v0.6: kernel app's inet_db:start_link/0 reports undef -- inet_db module load gap (was previously masked by the now-fixed signal-queue wakeup wedge)"]
 fn phase5_application_ensure_all_started_phoenix() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase5 probe: mise OTP 29.0.1 not installed");

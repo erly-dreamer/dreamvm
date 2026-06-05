@@ -12829,12 +12829,24 @@ fn drain_signals(
                 // Skip if `from` is no longer alive (no stale enqueue on a corpse).
                 if let Some(self_pid) = self_pid_for_ack
                     && ctx.table.is_alive(&from_erl_pid)
-                    && let Some(from_proc) = ctx.table.get_mut(&from_erl_pid)
                 {
-                    from_proc.push_signal(Signal::UnlinkAck { from: self_pid, id });
-                    // Wake the ack receiver if it is parked on a receive.
-                    if from_proc.status == dreamvm_process::ProcessStatus::Waiting {
-                        from_proc.status = dreamvm_process::ProcessStatus::Runnable;
+                    let needs_wake = if let Some(from_proc) = ctx.table.get_mut(&from_erl_pid) {
+                        from_proc.push_signal(Signal::UnlinkAck { from: self_pid, id });
+                        from_proc.status == dreamvm_process::ProcessStatus::Waiting
+                    } else {
+                        false
+                    };
+                    // Wake the ack receiver if parked on a receive. The
+                    // status flip + enqueue pair is what makes the wakeup
+                    // observable to the scheduler -- flipping status
+                    // alone leaves the process Runnable but unenqueued
+                    // (the per-slot signal_wakeups drain gates on
+                    // `status == Waiting`, so a pre-flipped status is
+                    // silently skipped). Push to ctx.signal_wakeups
+                    // instead so the drain sees a Waiting receiver and
+                    // performs the flip + pool.wake atomically.
+                    if needs_wake {
+                        ctx.signal_wakeups.push(from_erl_pid);
                     }
                 }
             }

@@ -736,7 +736,7 @@ fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> std::path::PathBuf {
 /// or the Phoenix `_build/` tree) are not present. Unix-only.
 #[cfg(unix)]
 #[test]
-#[ignore = "v0.6 sweep regression: boot driver wedges (status=Runnable, mbox=1 {Ref,ok}, but not in run queue). Likely the signal-queue rework lost a wakeup on message arrival into a Runnable process. See plan.md known landmines."]
+#[ignore = "v0.6: kernel app's inet_db:start_link/0 reports undef -- inet_db module load gap (was previously masked by the now-fixed signal-queue wakeup wedge)"]
 fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
     use std::io::Read;
     use std::process::{Command, Stdio};
