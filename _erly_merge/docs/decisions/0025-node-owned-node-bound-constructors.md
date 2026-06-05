@@ -1,6 +1,7 @@
 # 0025: Node-owned constructors for Node-bound client-state machines
 
-Status: Accepted
+Status: Accepted (amends ADR 0024's `with_node(&Node)` placement; the
+Node-bound entry point lives on `erly-node-blocking::Node` as `start_X`)
 Date: 2026-05-19
 
 ## Context

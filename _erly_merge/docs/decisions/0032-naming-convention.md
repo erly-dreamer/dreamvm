@@ -237,5 +237,3 @@ coordinating commits.
 - ADR 0031 (host crates) -- uses the `-host` and `-server`
   suffixes.
 - `docs/design/06-concurrency-direction.md` -- master strategy.
-- `sweep/rename-and-async-buildout.md` -- execution
-  plan including the rename pass.

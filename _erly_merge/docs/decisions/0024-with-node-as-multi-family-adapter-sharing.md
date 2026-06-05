@@ -1,6 +1,7 @@
 # 0024: `with_node` as the multi-family adapter-sharing entry point
 
-Status: Accepted
+Status: Accepted (constructor placement amended by ADR 0025: the Node-bound
+entry point moved to `Node::start_X` on `erly-node-blocking`)
 Date: 2026-05-19
 
 ## Context

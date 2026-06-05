@@ -383,10 +383,10 @@ For deeper orientation (when designing or evaluating proposals):
    concrete runtimes (blocking / tokio / DREAM); 0035 establishes
    the inbound spawn-request seam -- `SPAWN_REQUEST` becomes a
    driver-fed `SubstrateEvent`; `SpawnHandler` / `SpawnDecision`
-   removed; 0036 extends the oracle carve-out (ADR 0016) to host
-   crates: a `-host-{blocking,tokio}` pair that is a thin bridge
-   over a tested `-core` crate does not need its own differential
-   oracle.
+   removed; 0036 amends ADR 0008 for host
+   crates (parallel to ADR 0010 for view crates and ADR 0016 for
+   adapter crates): a `-host-{blocking,tokio}` pair that is a thin
+   bridge over a tested `-core` crate does not need its own differential oracle.
 8. `docs/design/00-overview.md` -> ecosystem vision, planned
    tiers; includes the future `erly-` / `erly-` split
    direction (generic BEAM building blocks vs analysis-
@@ -601,7 +601,7 @@ expensive mistakes.
   scope entries have all shipped together in the past. Every
   release is held to the same ready bar -- complete and fit
   for production use within its declared domain.
-- **Adding a format or protocol crate without an oracle.**
+- **Adding a format or protocol crate without an bridge over a tested `-core` crate does not need its own differential oracle.**
   Property tests against our own model cannot catch
   implementation bias. Oracle-backed differential tests are the
   discipline. ADR 0008 is the pattern; not optional.

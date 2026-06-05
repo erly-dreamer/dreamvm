@@ -131,14 +131,10 @@ workspace-wide, not just to phase-9.5 crates). The sweep for
 this ADR is therefore a `-live` -> `-blocking` rename across
 all capability clients; no codec extraction is required.
 
-### Crates needing rename
+### Rename history
 
-Every `-live` crate gets renamed to `-blocking` per ADR 0032:
-
-The full rename list lives in ADR 0032 (the naming-convention
-ADR). The sweep doc (`sweep/rename-and-async-buildout.md`) is
-the execution plan; verify against `crates/` at sweep time to
-catch any crate not listed.
+Every `-live` crate was renamed to `-blocking` per ADR 0032 (sweep
+landed 2026-06). The full rename list lives in ADR 0032 itself.
 
 ### Naming for non-paired crates (lifecycle wrappers)
 
@@ -199,5 +195,3 @@ wins on every axis.
 - ADR 0032 (naming convention) -- the `-blocking` / `-tokio`
   suffix is the canonical form.
 - `docs/design/06-concurrency-direction.md` -- master strategy.
-- `sweep/rename-and-async-buildout.md` -- execution
-  plan.
