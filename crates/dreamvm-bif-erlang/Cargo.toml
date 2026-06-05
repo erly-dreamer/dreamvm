@@ -7,6 +7,7 @@ license.workspace = true
 description = "BIFs from the erlang: module -- v0.1 covers the subset needed for factorial; rewritten with the #[bif] macro at v0.2"
 
 [dependencies]
+chrono = { workspace = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 inventory = { workspace = true }

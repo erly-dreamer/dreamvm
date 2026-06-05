@@ -1,0 +1,826 @@
+//! Calendar and time BIFs: `erlang:now/0`, `erlang:timestamp/0`,
+//! `erlang:date/0`, `erlang:time/0`, `erlang:localtime/0`,
+//! `erlang:universaltime/0`, `erlang:localtime_to_universaltime/1,2`,
+//! `erlang:universaltime_to_posixtime/1`, and `erlang:is_builtin/3`.
+//!
+//! ## OTP sources
+//!
+//! - `erts/preloaded/src/erlang.erl` -- NIF stubs for `now/0`, `date/0`,
+//!   `time/0`, `localtime/0`, `universaltime/0`, etc.
+//! - `erts/emulator/beam/bif.c` -- `now_0`, `time_0`, `date_0`,
+//!   `localtime_0`, `universaltime_0`, `localtime_to_universaltime_1`,
+//!   `localtime_to_universaltime_2`, `universaltime_to_posixtime_1`,
+//!   `is_builtin_3`.
+//! - Howard Hinnant's days-from-civil and civil-from-days algorithms
+//!   (<http://howardhinnant.github.io/date_algorithms.html>) for the
+//!   POSIX <-> calendar conversions.
+//!
+//! ## `erlang:now/0` monotonicity
+//!
+//! OTP's `now/0` guarantees strictly increasing values: if two calls happen
+//! within the same microsecond the result is bumped by one. DREAM keeps a
+//! process-global `AtomicI64` `LAST_NOW_US` tracking the last emitted value
+//! and bumps if needed -- the same technique OTP uses (`bif.c: now_0`). The
+//! bump is bounded to a few microseconds of correction; it does not attempt
+//! to guarantee monotonicity past a wall-clock jump of more than 1 second.
+//!
+//! ## Timezone for local-time BIFs
+//!
+//! `erlang:date/0`, `erlang:time/0`, `erlang:localtime/0`, and
+//! `erlang:localtime_to_universaltime/{1,2}` use `chrono::Local` to read the
+//! host's timezone (via `iana-time-zone`, chrono's `clock` feature). A missing
+//! or unparseable `TZ` env var falls back to UTC -- chrono's documented
+//! behaviour, and acceptable for the headless single-tenant daemon. A full
+//! libc `localtime_r` integration with proper DST offsets is not different at
+//! v0.6 for a headless server; chrono delivers the same semantics.
+//!
+//! ## `erlang:is_builtin/3`
+//!
+//! OTP `bif.c` `is_builtin_3`: returns `true` iff `erlang:is_builtin(M, F,
+//! A)` names a BIF registered in the emulator. DREAM consults `BIF_REGISTRY`
+//! and `PROCESS_BIF_REGISTRY` via [`is_builtin_by_idx`][super::process::
+//! is_builtin_by_idx]. Used by `erl_eval`, `dialyzer`, and OTP's test
+//! framework; not on the hot path.
+
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use chrono::{Datelike, Local, TimeZone, Timelike, Utc};
+use dreamvm_error::Exception;
+use dreamvm_term::{Repr, Term};
+
+use crate::process::is_builtin_by_idx;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Build a `{Year, Month, Day}` tuple.
+fn date_tuple(y: i64, m: i64, d: i64) -> Term {
+    Term(Repr::Tuple(vec![
+        Term(Repr::Int(y)),
+        Term(Repr::Int(m)),
+        Term(Repr::Int(d)),
+    ]))
+}
+
+/// Build a `{Hour, Minute, Second}` tuple.
+fn time_tuple(h: i64, mi: i64, s: i64) -> Term {
+    Term(Repr::Tuple(vec![
+        Term(Repr::Int(h)),
+        Term(Repr::Int(mi)),
+        Term(Repr::Int(s)),
+    ]))
+}
+
+/// Build a `{{Y,M,D},{H,Mi,S}}` nested tuple.
+fn datetime_tuple(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Term {
+    Term(Repr::Tuple(vec![
+        date_tuple(y, mo, d),
+        time_tuple(h, mi, s),
+    ]))
+}
+
+/// Extract the six integer fields from a `{{Y,M,D},{H,Mi,S}}` term, returning
+/// `None` on any structural mismatch. Used by the localtime_to_universaltime
+/// BIFs to validate their datetime argument, and by `stdlib.rs`
+/// `universaltime_to_localtime_1` (now fixed to use real timezone data).
+pub(crate) fn extract_datetime_pub(dt: &Term) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    extract_datetime(dt)
+}
+
+fn extract_datetime(dt: &Term) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    let Repr::Tuple(top) = &dt.0 else { return None };
+    if top.len() != 2 {
+        return None;
+    }
+    let Repr::Tuple(date) = &top[0].0 else {
+        return None;
+    };
+    let Repr::Tuple(time) = &top[1].0 else {
+        return None;
+    };
+    if date.len() != 3 || time.len() != 3 {
+        return None;
+    }
+    let yi = match &date[0].0 {
+        Repr::Int(n) => *n,
+        _ => return None,
+    };
+    let mo = match &date[1].0 {
+        Repr::Int(n) if *n >= 1 && *n <= 12 => *n as u32,
+        _ => return None,
+    };
+    let dy = match &date[2].0 {
+        Repr::Int(n) if *n >= 1 && *n <= 31 => *n as u32,
+        _ => return None,
+    };
+    let h = match &time[0].0 {
+        Repr::Int(n) if *n >= 0 && *n <= 23 => *n as u32,
+        _ => return None,
+    };
+    let mi = match &time[1].0 {
+        Repr::Int(n) if *n >= 0 && *n <= 59 => *n as u32,
+        _ => return None,
+    };
+    let s = match &time[2].0 {
+        Repr::Int(n) if *n >= 0 && *n <= 59 => *n as u32,
+        _ => return None,
+    };
+    Some((yi, mo, dy, h, mi, s))
+}
+
+// ---------------------------------------------------------------------------
+// Howard Hinnant civil <-> days round-trip
+// ---------------------------------------------------------------------------
+
+/// Convert a proleptic Gregorian `(year, month, day)` to days-since-1970-01-01.
+///
+/// Howard Hinnant's civil-to-days algorithm, the inverse of `days_to_civil` in
+/// `stdlib.rs`. Defined for all `(y, m, d)` in the proleptic Gregorian calendar.
+/// Reference: <http://howardhinnant.github.io/date_algorithms.html>
+/// `days_from_civil`.
+fn civil_to_days(y: i64, m: u32, d: u32) -> i64 {
+    // Shift March 1 to be the start of the year so leap-year logic is trivial.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 };
+    let yoe = (y - era * 400) as u64; // [0, 399]
+    let m = m as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as u64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Convert a UTC `{{Y,M,D},{H,Mi,S}}` calendar tuple to POSIX seconds
+/// (seconds since 1970-01-01T00:00:00Z).
+///
+/// Pure arithmetic; does not consult the OS clock. Negative for pre-epoch dates.
+pub fn calendar_to_posix(y: i64, m: u32, d: u32, h: u32, mi: u32, s: u32) -> i64 {
+    let days = civil_to_days(y, m, d);
+    days * 86_400 + h as i64 * 3_600 + mi as i64 * 60 + s as i64
+}
+
+// ---------------------------------------------------------------------------
+// POSIX seconds <-> Erlang microsecond tuple
+// ---------------------------------------------------------------------------
+
+/// Current OS wall-clock time in microseconds since Unix epoch.
+fn os_system_time_us() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+/// Split POSIX microseconds into `{MegaSecs, Secs, MicroSecs}` -- the shape
+/// that both `erlang:now/0` and `erlang:timestamp/0` return.
+///
+/// OTP `bif.c` `time_to_timeval`: `tv.tv_sec = Time / 1000000`,
+/// `tv.tv_usec = Time % 1000000`. Same for `now/0` and `timestamp/0`.
+fn us_to_triple(us: i64) -> (i64, i64, i64) {
+    let mega = us / 1_000_000_000_000;
+    let rest = us % 1_000_000_000_000;
+    let secs = rest / 1_000_000;
+    let micros = rest % 1_000_000;
+    (mega, secs, micros)
+}
+
+// ---------------------------------------------------------------------------
+// erlang:now/0
+// ---------------------------------------------------------------------------
+
+/// Last value (in microseconds) emitted by `erlang:now/0`. Used to guarantee
+/// strictly increasing output -- OTP `bif.c` `now_0` does the same.
+static LAST_NOW_US: AtomicI64 = AtomicI64::new(0);
+
+/// `erlang:now/0` -- deprecated legacy wall-clock as `{MegaSecs, Secs, MicroSecs}`.
+///
+/// Deprecated since OTP 18. Returns the current wall-clock time as a 3-tuple
+/// of non-negative integers: `{MegaSecs, Secs, MicroSecs}` where the tuple
+/// value equals `MegaSecs * 1_000_000_000_000 + Secs * 1_000_000 + MicroSecs`
+/// microseconds since the Unix epoch.
+///
+/// Strictly increasing: if two calls land in the same microsecond the second is
+/// bumped forward by 1 us, exactly as OTP does (`bif.c: now_0`). This guarantee
+/// is bounded to a few microseconds of correction.
+///
+/// Use `erlang:timestamp/0` for new code.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl:5082` (NIF stub);
+/// real body in `erts/emulator/beam/bif.c` `now_0`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "now", arity = 0, cost = 2)]
+pub fn bif_erlang_now_0() -> Result<Term, Exception> {
+    let mut us = os_system_time_us();
+    // Spin-CAS: ensure the emitted value is strictly greater than the last.
+    // Bounded: at most a few microseconds of drift on a loaded system.
+    loop {
+        let last = LAST_NOW_US.load(Ordering::SeqCst);
+        if us <= last {
+            us = last + 1;
+        }
+        match LAST_NOW_US.compare_exchange(last, us, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(new_last) => {
+                // Another thread beat us; retry with the updated last.
+                if us <= new_last {
+                    us = new_last + 1;
+                }
+            }
+        }
+    }
+    let (mega, secs, micros) = us_to_triple(us);
+    Ok(Term(Repr::Tuple(vec![
+        Term(Repr::Int(mega)),
+        Term(Repr::Int(secs)),
+        Term(Repr::Int(micros)),
+    ])))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:timestamp/0
+// ---------------------------------------------------------------------------
+
+/// `erlang:timestamp/0` -- preferred `{MegaSecs, Secs, MicroSecs}` wall-clock.
+///
+/// Same shape as `os:timestamp/0`. Does NOT guarantee strictly increasing
+/// values (OTP: "is equivalent to `os:timestamp/0`; use `erlang:timestamp/0`
+/// or `erlang:monotonic_time/1` where monotonicity is needed").
+///
+/// OTP source: `erlang:timestamp/0` is defined in `erlang.erl` as
+/// `erlang:now()` conceptually but without the strictly-increasing patch;
+/// the BEAM emulator exposes it via a separate NIF stub.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "timestamp", arity = 0, cost = 2)]
+pub fn bif_erlang_timestamp_0() -> Result<Term, Exception> {
+    let us = os_system_time_us();
+    let (mega, secs, micros) = us_to_triple(us);
+    Ok(Term(Repr::Tuple(vec![
+        Term(Repr::Int(mega)),
+        Term(Repr::Int(secs)),
+        Term(Repr::Int(micros)),
+    ])))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:date/0, erlang:time/0, erlang:localtime/0
+// ---------------------------------------------------------------------------
+
+/// `erlang:date/0` -- `{Year, Month, Day}` of the current local date.
+///
+/// OTP source: `bif.c` `date_0` (NIF stub in `erlang.erl:5093`). Uses the
+/// host's timezone via `chrono::Local`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "date", arity = 0, cost = 1)]
+pub fn bif_erlang_date_0() -> Result<Term, Exception> {
+    let dt = Local::now();
+    Ok(date_tuple(
+        dt.year() as i64,
+        dt.month() as i64,
+        dt.day() as i64,
+    ))
+}
+
+/// `erlang:time/0` -- `{Hour, Minute, Second}` of the current local time.
+///
+/// OTP source: `bif.c` `time_0` (NIF stub in `erlang.erl:5095`). Uses the
+/// host's timezone via `chrono::Local`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "time", arity = 0, cost = 1)]
+pub fn bif_erlang_time_0() -> Result<Term, Exception> {
+    let dt = Local::now();
+    Ok(time_tuple(
+        dt.hour() as i64,
+        dt.minute() as i64,
+        dt.second() as i64,
+    ))
+}
+
+/// `erlang:localtime/0` -- `{{Year,Month,Day},{Hour,Minute,Second}}` of local time.
+///
+/// OTP source: `bif.c` `localtime_0` (NIF stub in `erlang.erl:5097`). Uses
+/// `chrono::Local` for the host timezone.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "localtime", arity = 0, cost = 1)]
+pub fn bif_erlang_localtime_0() -> Result<Term, Exception> {
+    let dt = Local::now();
+    Ok(datetime_tuple(
+        dt.year() as i64,
+        dt.month() as i64,
+        dt.day() as i64,
+        dt.hour() as i64,
+        dt.minute() as i64,
+        dt.second() as i64,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:universaltime/0
+// ---------------------------------------------------------------------------
+
+/// `erlang:universaltime/0` -- `{{Year,Month,Day},{Hour,Minute,Second}}` in UTC.
+///
+/// OTP source: `bif.c` `universaltime_0` (NIF stub in `erlang.erl:5099`).
+/// Returns the current wall-clock time as a nested tuple in UTC.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "universaltime", arity = 0, cost = 1)]
+pub fn bif_erlang_universaltime_0() -> Result<Term, Exception> {
+    let dt = Utc::now();
+    Ok(datetime_tuple(
+        dt.year() as i64,
+        dt.month() as i64,
+        dt.day() as i64,
+        dt.hour() as i64,
+        dt.minute() as i64,
+        dt.second() as i64,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:localtime_to_universaltime/1,2
+// ---------------------------------------------------------------------------
+
+/// `erlang:localtime_to_universaltime/1` -- convert a local calendar tuple
+/// `{{Y,M,D},{H,Mi,S}}` to UTC.
+///
+/// OTP source: `bif.c` `localtime_to_universaltime_1` (NIF stub
+/// `erlang.erl:5101`). The /1 form is equivalent to the /2 form with
+/// the second argument `unknown` (no DST disambiguation hint).
+///
+/// DREAM uses `chrono::Local` to convert the local datetime to UTC. For a
+/// datetime that is ambiguous due to DST transitions the `earliest`
+/// interpretation is taken -- the same default OTP uses (`bif.c` comment:
+/// "fall back to is_dst = false on ambiguity"). Raises `badarg` on a
+/// structurally invalid datetime tuple.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "localtime_to_universaltime",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erlang_localtime_to_universaltime_1(local_dt: Term) -> Result<Term, Exception> {
+    local_to_utc_tuple(&local_dt, DstHint::Unknown)
+}
+
+/// `erlang:localtime_to_universaltime/2` -- convert with an explicit DST hint.
+///
+/// OTP source: `bif.c` `localtime_to_universaltime_2` (NIF stub
+/// `erlang.erl:5103`). The second argument is `true` (DST active), `false`
+/// (DST not active), or `unknown`. Raises `badarg` on a structurally invalid
+/// datetime or an unrecognised DST hint.
+///
+/// DREAM uses the hint to select `earliest` vs `latest` in the ambiguous-time
+/// window, which matches OTP's `bif.c` `ERTS_WALL_CLOCK_IS_DST_ON/OFF` check.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "localtime_to_universaltime",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_erlang_localtime_to_universaltime_2(
+    local_dt: Term,
+    dst: Term,
+) -> Result<Term, Exception> {
+    let hint = match &dst.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "true" => DstHint::On,
+            "false" => DstHint::Off,
+            "unknown" => DstHint::Unknown,
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    local_to_utc_tuple(&local_dt, hint)
+}
+
+/// DST disambiguation hint for the `localtime_to_universaltime/2` BIF.
+enum DstHint {
+    On,
+    Off,
+    Unknown,
+}
+
+/// Convert a local `{{Y,M,D},{H,Mi,S}}` term to a UTC `{{Y,M,D},{H,Mi,S}}` term.
+fn local_to_utc_tuple(local_dt: &Term, hint: DstHint) -> Result<Term, Exception> {
+    let (y, mo, d, h, mi, s) =
+        extract_datetime(local_dt).ok_or_else(Exception::badarg_no_interner)?;
+
+    // chrono::Local::with_ymd_and_hms returns a `LocalResult` which may be
+    // Ambiguous, Single, or None. Disambiguate per the DST hint.
+    use chrono::LocalResult;
+    let local_result = Local.with_ymd_and_hms(y as i32, mo, d, h, mi, s);
+    let local_dt_chr = match local_result {
+        LocalResult::Single(dt) => dt,
+        LocalResult::Ambiguous(early, late) => match hint {
+            DstHint::On => late,       // DST is on -> the later (non-DST) is the real one
+            DstHint::Off => early,     // DST is off -> the earlier (DST) interpretation
+            DstHint::Unknown => early, // default: take earliest
+        },
+        LocalResult::None => {
+            // Non-existent local time (in a DST gap). Fall back to UTC round-trip.
+            let approx_posix = calendar_to_posix(y, mo, d, h, mi, s);
+            return Ok(posix_to_utc_tuple(approx_posix));
+        }
+    };
+
+    let utc = local_dt_chr.with_timezone(&Utc);
+    Ok(datetime_tuple(
+        utc.year() as i64,
+        utc.month() as i64,
+        utc.day() as i64,
+        utc.hour() as i64,
+        utc.minute() as i64,
+        utc.second() as i64,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:universaltime_to_posixtime/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:universaltime_to_posixtime/1` -- convert UTC calendar tuple to
+/// POSIX seconds (Unix epoch seconds).
+///
+/// OTP source: `bif.c` `universaltime_to_posixtime_1` (NIF stub
+/// `erlang.erl:5107`). The inverse of `erlang:posixtime_to_universaltime/1`.
+///
+/// Raises `badarg` on a structurally invalid `{{Y,M,D},{H,Mi,S}}` tuple or
+/// on integers outside the valid calendar range (month 1-12, day 1-31,
+/// hour 0-23, minute/second 0-59).
+///
+/// Algorithm: Howard Hinnant's `days_from_civil`
+/// (<http://howardhinnant.github.io/date_algorithms.html>), inverted here
+/// as [`civil_to_days`]. Verified against OTP:
+/// `erlang:universaltime_to_posixtime({{1970,1,1},{0,0,0}}) = 0`,
+/// `erlang:universaltime_to_posixtime({{2023,11,14},{22,13,20}}) = 1700000000`.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "universaltime_to_posixtime",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erlang_universaltime_to_posixtime_1(utc_dt: Term) -> Result<Term, Exception> {
+    let (y, mo, d, h, mi, s) =
+        extract_datetime(&utc_dt).ok_or_else(Exception::badarg_no_interner)?;
+    Ok(Term(Repr::Int(calendar_to_posix(y, mo, d, h, mi, s))))
+}
+
+/// Convert POSIX seconds to a `{{Y,M,D},{H,Mi,S}}` UTC tuple.
+///
+/// Shared helper -- inverse of `universaltime_to_posixtime`.
+fn posix_to_utc_tuple(secs: i64) -> Term {
+    use crate::stdlib::days_to_civil_pub as dtc;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (y, m, d) = dtc(days);
+    let h = sod / 3_600;
+    let mi = (sod % 3_600) / 60;
+    let s = sod % 60;
+    datetime_tuple(y, m as i64, d as i64, h, mi, s)
+}
+
+// ---------------------------------------------------------------------------
+// erlang:is_builtin/3
+// ---------------------------------------------------------------------------
+
+/// `erlang:is_builtin/3` -- true iff `Module:Function/Arity` is a BEAM
+/// built-in function.
+///
+/// Used by `erl_eval`, `dialyzer`, and OTP's own test suite to distinguish
+/// BIFs from user-module functions. Returns `true` for any MFA that DREAM
+/// registers in `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY`.
+///
+/// Raises `badarg` if `Module` or `Function` is not an atom, or `Arity` is
+/// not a non-negative integer. Raises `badarg` on any other input shape.
+///
+/// OTP source: `bif.c` `is_builtin_3`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_builtin", arity = 3, cost = 1)]
+pub fn bif_erlang_is_builtin_3(
+    module: Term,
+    function: Term,
+    arity: Term,
+) -> Result<Term, Exception> {
+    let mod_idx = match &module.0 {
+        Repr::Atom(a) => a.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let fun_idx = match &function.0 {
+        Repr::Atom(a) => a.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let ar: u32 = match &arity.0 {
+        Repr::Int(n) if *n >= 0 => *n as u32,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    let found = is_builtin_by_idx(&mod_idx, &fun_idx, ar);
+    let atom = if found {
+        erly_symbols::Atom::from_utf8(b"true").expect("true")
+    } else {
+        erly_symbols::Atom::from_utf8(b"false").expect("false")
+    };
+    Ok(Term(Repr::Atom(
+        dreamvm_atom_table::AtomTable::default()
+            .intern(atom.as_str())
+            .expect("intern"),
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::{Repr, Term};
+    use erly_symbols::Atom;
+
+    fn int(n: i64) -> Term {
+        Term(Repr::Int(n))
+    }
+
+    fn atom_term(name: &str) -> Term {
+        let a = Atom::from_utf8(name.as_bytes()).expect("valid atom");
+        Term(Repr::Atom(
+            dreamvm_atom_table::AtomTable::default()
+                .intern(a.as_str())
+                .expect("intern"),
+        ))
+    }
+
+    /// Extract the atom name from a Term, panicking if it is not an atom.
+    fn atom_name(t: &Term) -> String {
+        match &t.0 {
+            Repr::Atom(a) => a.atom().as_str().to_owned(),
+            _ => panic!("expected Atom, got {:?}", t),
+        }
+    }
+
+    // -- now/0 --
+
+    #[test]
+    fn now_returns_three_tuple() {
+        let t = bif_erlang_now_0_inner().expect("now ok");
+        let Repr::Tuple(elems) = &t.0 else {
+            panic!("expected tuple")
+        };
+        assert_eq!(elems.len(), 3, "now/0 must return a 3-tuple");
+        for e in elems {
+            assert!(matches!(e.0, Repr::Int(_)), "each element must be Int");
+        }
+    }
+
+    #[test]
+    fn now_strictly_increasing() {
+        let t1 = bif_erlang_now_0_inner().expect("now ok");
+        let t2 = bif_erlang_now_0_inner().expect("now ok");
+        // Convert both to microseconds.
+        fn to_us(t: &Term) -> i64 {
+            let Repr::Tuple(elems) = &t.0 else { panic!() };
+            let Repr::Int(mega) = &elems[0].0 else {
+                panic!()
+            };
+            let Repr::Int(secs) = &elems[1].0 else {
+                panic!()
+            };
+            let Repr::Int(us) = &elems[2].0 else { panic!() };
+            mega * 1_000_000_000_000 + secs * 1_000_000 + us
+        }
+        assert!(to_us(&t2) > to_us(&t1), "now/0 must be strictly increasing");
+    }
+
+    // -- timestamp/0 --
+
+    #[test]
+    fn timestamp_returns_three_tuple() {
+        let t = bif_erlang_timestamp_0_inner().expect("timestamp ok");
+        let Repr::Tuple(elems) = &t.0 else {
+            panic!("expected tuple")
+        };
+        assert_eq!(elems.len(), 3, "timestamp/0 must return a 3-tuple");
+        for e in elems {
+            assert!(matches!(e.0, Repr::Int(_)), "each element must be Int");
+        }
+    }
+
+    #[test]
+    fn timestamp_megasecs_positive() {
+        let t = bif_erlang_timestamp_0_inner().expect("timestamp ok");
+        let Repr::Tuple(elems) = &t.0 else { panic!() };
+        let Repr::Int(mega) = &elems[0].0 else {
+            panic!()
+        };
+        // We are well past year 2000; MegaSecs >= 1
+        assert!(*mega >= 1, "megasecs should be >= 1 post-2000");
+    }
+
+    // -- date/0 --
+
+    #[test]
+    fn date_returns_date_triple() {
+        let t = bif_erlang_date_0_inner().expect("date ok");
+        let Repr::Tuple(elems) = &t.0 else {
+            panic!("expected tuple")
+        };
+        assert_eq!(elems.len(), 3, "date/0 must return a 3-tuple");
+        let Repr::Int(y) = &elems[0].0 else {
+            panic!("year")
+        };
+        let Repr::Int(m) = &elems[1].0 else {
+            panic!("month")
+        };
+        let Repr::Int(d) = &elems[2].0 else {
+            panic!("day")
+        };
+        assert!(*y >= 2024, "year >= 2024");
+        assert!(*m >= 1 && *m <= 12, "month in 1-12");
+        assert!(*d >= 1 && *d <= 31, "day in 1-31");
+    }
+
+    // -- time/0 --
+
+    #[test]
+    fn time_returns_time_triple() {
+        let t = bif_erlang_time_0_inner().expect("time ok");
+        let Repr::Tuple(elems) = &t.0 else {
+            panic!("expected tuple")
+        };
+        assert_eq!(elems.len(), 3, "time/0 must return a 3-tuple");
+        let Repr::Int(h) = &elems[0].0 else {
+            panic!("hour")
+        };
+        let Repr::Int(mi) = &elems[1].0 else {
+            panic!("minute")
+        };
+        let Repr::Int(s) = &elems[2].0 else {
+            panic!("second")
+        };
+        assert!(*h >= 0 && *h <= 23, "hour in 0-23");
+        assert!(*mi >= 0 && *mi <= 59, "minute in 0-59");
+        assert!(*s >= 0 && *s <= 59, "second in 0-59");
+    }
+
+    // -- localtime/0 --
+
+    #[test]
+    fn localtime_returns_nested_tuple() {
+        let t = bif_erlang_localtime_0_inner().expect("localtime ok");
+        let Repr::Tuple(top) = &t.0 else {
+            panic!("expected tuple")
+        };
+        assert_eq!(top.len(), 2, "localtime/0 must be {{Date,Time}}");
+        let Repr::Tuple(date) = &top[0].0 else {
+            panic!("expected date tuple")
+        };
+        let Repr::Tuple(time) = &top[1].0 else {
+            panic!("expected time tuple")
+        };
+        assert_eq!(date.len(), 3, "date must be 3-tuple");
+        assert_eq!(time.len(), 3, "time must be 3-tuple");
+    }
+
+    // -- universaltime/0 --
+
+    #[test]
+    fn universaltime_returns_nested_tuple() {
+        let t = bif_erlang_universaltime_0_inner().expect("universaltime ok");
+        let Repr::Tuple(top) = &t.0 else {
+            panic!("expected tuple")
+        };
+        assert_eq!(top.len(), 2, "universaltime/0 must be {{Date,Time}}");
+        let Repr::Tuple(date) = &top[0].0 else {
+            panic!("expected date tuple")
+        };
+        let Repr::Tuple(time) = &top[1].0 else {
+            panic!("expected time tuple")
+        };
+        assert_eq!(date.len(), 3, "date 3-tuple");
+        assert_eq!(time.len(), 3, "time 3-tuple");
+        let Repr::Int(y) = &date[0].0 else {
+            panic!("year")
+        };
+        assert!(*y >= 2024, "universaltime year >= 2024");
+    }
+
+    // -- universaltime_to_posixtime/1 --
+
+    /// Reference: `erlang:universaltime_to_posixtime({{1970,1,1},{0,0,0}}) = 0`
+    #[test]
+    fn universaltime_to_posixtime_unix_epoch() {
+        // Build {{1970,1,1},{0,0,0}}
+        let dt = datetime_tuple(1970, 1, 1, 0, 0, 0);
+        let result = bif_erlang_universaltime_to_posixtime_1_inner(dt).expect("ok");
+        assert_eq!(result, Term(Repr::Int(0)), "epoch -> 0");
+    }
+
+    /// Reference: `erlang:universaltime_to_posixtime({{2023,11,14},{22,13,20}}) = 1700000000`
+    #[test]
+    fn universaltime_to_posixtime_known_value() {
+        let dt = datetime_tuple(2023, 11, 14, 22, 13, 20);
+        let result = bif_erlang_universaltime_to_posixtime_1_inner(dt).expect("ok");
+        assert_eq!(result, Term(Repr::Int(1700000000)), "known posix value");
+    }
+
+    #[test]
+    fn universaltime_to_posixtime_badarg_on_invalid() {
+        // Bad month (13)
+        let dt = datetime_tuple(2020, 13, 1, 0, 0, 0);
+        assert!(bif_erlang_universaltime_to_posixtime_1_inner(dt).is_err());
+    }
+
+    // -- localtime_to_universaltime/1 --
+
+    #[test]
+    fn localtime_to_universaltime_1_returns_nested_tuple() {
+        // Use the epoch in UTC as input (UTC == local on most CI environments,
+        // but we only check the shape, not the exact value, since TZ varies).
+        let dt = datetime_tuple(2024, 1, 1, 12, 0, 0);
+        let result = bif_erlang_localtime_to_universaltime_1_inner(dt).expect("ok");
+        let Repr::Tuple(top) = &result.0 else {
+            panic!("expected tuple")
+        };
+        assert_eq!(top.len(), 2, "{{Date,Time}}");
+        let Repr::Tuple(date) = &top[0].0 else {
+            panic!()
+        };
+        assert_eq!(date.len(), 3);
+    }
+
+    #[test]
+    fn localtime_to_universaltime_1_badarg_on_invalid() {
+        let bad = Term(Repr::Int(42));
+        assert!(bif_erlang_localtime_to_universaltime_1_inner(bad).is_err());
+    }
+
+    // -- localtime_to_universaltime/2 --
+
+    #[test]
+    fn localtime_to_universaltime_2_returns_nested_tuple() {
+        let dt = datetime_tuple(2024, 6, 15, 10, 30, 0);
+        let dst = atom_term("unknown");
+        let result = bif_erlang_localtime_to_universaltime_2_inner(dt, dst).expect("ok");
+        let Repr::Tuple(top) = &result.0 else {
+            panic!()
+        };
+        assert_eq!(top.len(), 2);
+    }
+
+    #[test]
+    fn localtime_to_universaltime_2_badarg_on_bad_dst_hint() {
+        let dt = datetime_tuple(2024, 6, 15, 10, 30, 0);
+        let bad_dst = atom_term("maybe");
+        assert!(bif_erlang_localtime_to_universaltime_2_inner(dt, bad_dst).is_err());
+    }
+
+    // -- civil_to_days round-trip --
+
+    #[test]
+    fn civil_to_days_epoch() {
+        assert_eq!(civil_to_days(1970, 1, 1), 0);
+    }
+
+    #[test]
+    fn civil_to_days_round_trip() {
+        use crate::stdlib::days_to_civil_pub;
+        // Spot-check a handful of known dates.
+        for &(y, m, d) in &[
+            (1970i64, 1u32, 1u32),
+            (2023, 11, 14),
+            (2000, 2, 29),  // leap year
+            (1969, 12, 31), // day -1
+        ] {
+            let days = civil_to_days(y, m, d);
+            let (ry, rm, rd) = days_to_civil_pub(days);
+            assert_eq!((ry, rm, rd), (y, m, d), "round-trip for {y}-{m:02}-{d:02}");
+        }
+    }
+
+    // -- is_builtin/3 --
+
+    #[test]
+    fn is_builtin_true_for_erlang_plus() {
+        let m = atom_term("erlang");
+        let f = atom_term("+");
+        let a = int(2);
+        let result = bif_erlang_is_builtin_3_inner(m, f, a).expect("ok");
+        assert_eq!(atom_name(&result).as_str(), "true");
+    }
+
+    #[test]
+    fn is_builtin_false_for_user_module() {
+        let m = atom_term("my_module");
+        let f = atom_term("foo");
+        let a = int(1);
+        let result = bif_erlang_is_builtin_3_inner(m, f, a).expect("ok");
+        assert_eq!(atom_name(&result).as_str(), "false");
+    }
+
+    #[test]
+    fn is_builtin_badarg_on_non_atom_module() {
+        let m = int(42);
+        let f = atom_term("foo");
+        let a = int(1);
+        assert!(bif_erlang_is_builtin_3_inner(m, f, a).is_err());
+    }
+
+    #[test]
+    fn is_builtin_true_for_erlang_self() {
+        // erlang:self/0 is in PROCESS_BIF_REGISTRY
+        let m = atom_term("erlang");
+        let f = atom_term("self");
+        let a = int(0);
+        let result = bif_erlang_is_builtin_3_inner(m, f, a).expect("ok");
+        assert_eq!(atom_name(&result).as_str(), "true");
+    }
+}

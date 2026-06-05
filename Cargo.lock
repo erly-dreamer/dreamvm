@@ -809,6 +809,7 @@ dependencies = [
 name = "dreamvm-bif-erlang"
 version = "0.4.0"
 dependencies = [
+ "chrono",
  "criterion",
  "dreamvm-atom-table",
  "dreamvm-bif-macro",
