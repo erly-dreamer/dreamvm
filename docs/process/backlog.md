@@ -72,34 +72,14 @@ Each is a real architecture chunk -- not blocked, just substantial.
 Scope each before opening as a chunk; they need real per-crate
 scope-doc updates.
 
-- **`apply_fun` follow-on: nested HO BIF reentrant clobbering +
-  receive-park test gap.** The #54 substrate landed (chunks 1-6)
-  -- `maps:update_with/{3,4}`, `ets:foldl/foldr` migrated to
-  `BifReturn::ApplyFunCall`; telemetry intercepts dropped (chunk 6
-  commit `59232f6`). Two follow-ons noted by the chunk-4-5 review
-  (commit `b09a86b`):
-  - **Reentrant clobbering**: `Process.pending_apply_fun` is a
-    single `Option`, not a stack. A nested HO BIF call (e.g.
-    `maps:fold(F1, ets:foldl(F2, ..., T), M)` where F1's body
-    parks via `ApplyFunCall`) would overwrite the outer fold's
-    continuation. Documented inline at
-    `dreamvm-interp/src/lib.rs::handle_sentinel_with_pending_apply_fun`.
-    Rare in real code (closures inside folds rarely fold-again);
-    promote to `Vec<PendingApplyFun>` when a real consumer hits it.
-  - **Receive-park test gap**: the integration tests cover the
-    synchronous closure path. The "closure does `receive after 0
-    -> X end` inside fold" path is implicit-pass (acceptance is
-    11/0 + multi_peer 6/0 post-#83) but no explicit test pins it.
-    Add a targeted test: insert N items, fold with a closure that
-    does `receive after 0 -> Item end`, assert the accumulator
-    carries all items.
-
-- **`apply_fun_depth` cap retirement (#54 chunk 7, optional).**
-  The cap defended native Rust-stack growth during recursive
-  `dispatch_loop` calls; chunks 4-5 removed the recursion for the
-  migrated HO BIFs. Optional retirement -- the cap also serves as
-  a logical-nesting defence. Delete only if a profile shows it
-  fires (currently never fires in acceptance).
+- **`apply_fun` nested-HO-BIF reentrant clobbering (latent).**
+  `Process.pending_apply_fun` is a single `Option`, not a stack.
+  A nested HO BIF call (e.g. `maps:fold(F1, ets:foldl(F2, ..., T), M)`
+  where F1's body parks via `ApplyFunCall`) would overwrite the outer
+  fold's continuation. Documented inline at
+  `dreamvm-interp/src/lib.rs::handle_sentinel_with_pending_apply_fun`.
+  Rare in real code (closures inside folds rarely fold-again);
+  promote to `Vec<PendingApplyFun>` when a real consumer hits it.
 
 - **`bs_get_integer2` Unaligned deferral.** Non-byte-aligned
   binary inputs raise `UnsupportedInstruction` rather than
