@@ -993,6 +993,7 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
         flush_pending_dist_sends(node, scheduler).await;
         flush_pending_dist_monitors(node, scheduler).await;
         flush_pending_dist_demonitors(node, scheduler).await;
+        flush_pending_dist_noproc_replies(node, scheduler).await;
 
         // 3. Poll every peer once, pushing inbound dist events onto the
         //    scheduler's inbox (task #5 chunk 3b). NodeUp deliveries
@@ -1358,6 +1359,57 @@ async fn flush_pending_dist_demonitors(node: &mut DreamNode, scheduler: &mut Sch
                     target_node = %entry.target_node,
                     error = %e,
                     "send_demonitor_p transport error; remote monitors_in may be dirty"
+                );
+            }
+        }
+    }
+}
+
+/// Drain `pending_dist_replies` (noproc `DOP_MONITOR_P_EXIT`) accumulated
+/// by `apply_dist_events` when a `DistEvent::MonitorP` targets a non-existent
+/// local pid (Q1, chunk 4a).
+///
+/// OTP replies immediately with `DOP_MONITOR_P_EXIT reason=noproc` when the
+/// watched pid is absent (`dist.c:2379-2412`). The scheduler cannot reach the
+/// wire directly (no socket handle at layer 7); it parks each reply as a
+/// [`NoprocReply`] for this helper to flush.
+///
+/// Per-reply:
+/// - Calls `DreamNode::send_monitor_p_exit_noproc(peer_node, to, watcher, ref)`
+///   which sends the wire frame AND removes the connection's `dist_monitors`
+///   entry (inserted optimistically by `route_events_to_inbox` Q2).
+/// - If the peer is gone (`Ok(false)`) or errors, the reply is silently
+///   dropped -- the remote node will synthesise a `noconnection` DOWN on
+///   disconnect, which is the next-best resolution.
+///
+/// # OTP citation
+///
+/// `dist.c:2379-2412`: `erts_dsig_send_m_exit(ctx, watcher, watched, ref,
+/// am_noproc)` -- the watched-dead branch of the inbound `DOP_MONITOR_P` handler.
+async fn flush_pending_dist_noproc_replies(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.take_pending_dist_replies();
+    if pending.is_empty() {
+        return;
+    }
+    for reply in pending {
+        let res = node
+            .send_monitor_p_exit_noproc(&reply.peer_node, &reply.to, &reply.watcher, &reply.ref_)
+            .await;
+        match res {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::trace!(
+                    target: "dreamvm_cli::dist_noproc_reply",
+                    peer_node = %reply.peer_node,
+                    "noproc MONITOR_P_EXIT: peer not connected, reply dropped"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_cli::dist_noproc_reply",
+                    peer_node = %reply.peer_node,
+                    error = %e,
+                    "noproc MONITOR_P_EXIT: transport error, reply dropped"
                 );
             }
         }

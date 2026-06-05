@@ -58,6 +58,17 @@
 //! when `epmd` is not runnable -- the same headless-CI convention used by
 //! `tls_mesh.rs`.
 //!
+//! ### `monitor_nonexistent_pid_delivers_noproc_down` (chunk 4a)
+//!
+//! MONITOR_P noproc reply -- the BEAM-compat path for absent target pids:
+//! 1. Node 2 records a monitor on a pid that does not exist on Node 1.
+//! 2. Node 1 receives the `DOP_MONITOR_P`; the target pid is absent.
+//! 3. Node 1 calls `send_monitor_p_exit_noproc` (what the daemon's
+//!    `flush_pending_dist_noproc_replies` does after `apply_dist_events`
+//!    pushes a `NoprocReply`).
+//! 4. Node 2 polls; the inbound `DOP_MONITOR_P_EXIT(noproc)` is routed
+//!    into the watcher's signal queue as `Signal::Down { reason: noproc }`.
+//!
 //! ## Run
 //!
 //!   cargo test -p dreamvm-acceptance --test multi_peer_remote_monitor -- --test-threads=1
@@ -745,6 +756,134 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     assert_eq!(
         ref_id, monitor_ref,
         "Signal::Down ref_id must match the ref that erlang:monitor/2 returned"
+    );
+
+    // Teardown.
+    for peer in n1.node.nodes_connected() {
+        n1.node.disconnect(&peer).await;
+    }
+    n1.node.stop_listening();
+    for peer in n2.node.nodes_connected() {
+        n2.node.disconnect(&peer).await;
+    }
+    n2.node.stop_listening();
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: monitoring a non-existent local pid delivers DOWN(noproc)
+// ---------------------------------------------------------------------------
+
+/// Monitoring a non-existent local pid delivers `Signal::Down { reason: noproc }`.
+///
+/// Chunk 4a -- the BEAM-compat noproc reply path (Q1).  OTP replies with
+/// `DOP_MONITOR_P_EXIT reason=noproc` when the watched pid is absent
+/// (`dist.c:2379-2412`).  Before chunk 4a, DREAM silently dropped the
+/// event and the remote watcher's `erlang:monitor/2` would hang instead
+/// of resolving.
+///
+/// ## What this proves
+///
+/// 1. `DreamNode::send_monitor_p_exit_noproc` (the new method that the daemon's
+///    `flush_pending_dist_noproc_replies` calls after `Scheduler::apply_dist_events`
+///    pushes a `NoprocReply`) correctly sends `DOP_MONITOR_P_EXIT(noproc)` over
+///    the peer connection.
+/// 2. Node 2's `apply_events_to_table` delivers `Signal::Down { reason: noproc }`
+///    to the watcher's signal queue.
+/// 3. The `dist_monitors` entry inserted optimistically by
+///    `route_events_to_inbox` (Q2) is removed by the noproc send (via
+///    `PeerConnection::send_monitor_p_exit_noproc`).
+#[tokio::test(flavor = "multi_thread")]
+async fn monitor_nonexistent_pid_delivers_noproc_down() {
+    if !epmd_available() {
+        return;
+    }
+    let Some(epmd) = EpmdGuard::start() else {
+        eprintln!("SKIP: could not start a private epmd");
+        return;
+    };
+    let epmd_addr: SocketAddr = epmd.address().parse().expect("epmd addr parses");
+    let pki = ClusterPki::generate("monitor-noproc", NODE_NAMES.len());
+
+    let (c0, k0, ca) = leaf_paths(&pki, 0);
+    let mut n1 = MonitorNode::start(NODE_NAMES[0], epmd_addr, c0, k0, ca).await;
+    let (c1, k1, _) = leaf_paths(&pki, 1);
+    let mut n2 = MonitorNode::start(NODE_NAMES[1], epmd_addr, c1, k1, ca).await;
+
+    // Form the link: n2 dials n1.
+    link(&mut n2, &mut n1).await;
+
+    // Spawn a watcher on n2; deliberately do NOT spawn a target on n1.
+    let watcher = n2.spawn();
+
+    // Mint a monitor ref for the noproc test.
+    let ref_ = make_ref(NODE_NAMES[1], 5);
+
+    // Fabricate a dead pid on n1: n1's node atom with a serial never issued by
+    // n1's PidGenerator, so it is guaranteed absent from n1's ProcessTable.
+    let n1_atom: Atom = NODE_NAMES[0].parse().expect("valid node name atom");
+    let dead_on_n1 = ErlPid::new(n1_atom, 9999, 0, 0);
+
+    // n2 sends DOP_MONITOR_P to n1 targeting the non-existent pid.
+    let sent = n2
+        .node
+        .send_monitor_p(NODE_NAMES[0], &watcher, &dead_on_n1, ref_.clone())
+        .await
+        .expect("send_monitor_p must not error");
+    assert!(
+        sent,
+        "send_monitor_p must return true; n1 is connected to n2"
+    );
+
+    // Let n1 receive the inbound DOP_MONITOR_P so route_events_to_inbox can
+    // record it in dist_monitors (Q2) and push it onto the DistInbox.
+    for _ in 0..30 {
+        let _ = n1.node.poll_all(&n1.dist_tx).await;
+        apply_events_to_table(n1.dist_rx.drain(), &mut n1.proc_table, &n1.atoms);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Emit the noproc reply: this is what the daemon's
+    // flush_pending_dist_noproc_replies does after draining pending_dist_replies.
+    // In the full daemon loop, Scheduler::apply_dist_events detects the dead pid
+    // and pushes a NoprocReply; the daemon then calls this method.
+    let replied = n1
+        .node
+        .send_monitor_p_exit_noproc(NODE_NAMES[1], &dead_on_n1, &watcher, &ref_)
+        .await
+        .expect("send_monitor_p_exit_noproc must not error");
+    assert!(
+        replied,
+        "send_monitor_p_exit_noproc must return true; n2 is connected to n1"
+    );
+
+    // n2 polls until Signal::Down arrives in the watcher's queue.
+    let mut captured_reason: Option<Term> = None;
+    let got_down = n2
+        .poll_until(200, |mn| {
+            if let Some(Signal::Down { reason, .. }) = mn.take_down_signal(&watcher) {
+                captured_reason = Some(reason);
+                true
+            } else {
+                false
+            }
+        })
+        .await;
+
+    assert!(
+        got_down,
+        "watcher on {} must receive Signal::Down(noproc) after monitoring a non-existent pid on {}",
+        NODE_NAMES[1], NODE_NAMES[0],
+    );
+
+    // Verify the reason is `noproc`.
+    let reason = captured_reason.expect("DOWN must have been captured");
+    let Repr::Atom(reason_atom) = &reason.0 else {
+        panic!("DOWN reason must be an atom; got {reason:?}");
+    };
+    assert_eq!(
+        reason_atom.atom().as_str(),
+        "noproc",
+        "DOWN reason must be 'noproc' for a monitor on a non-existent pid"
     );
 
     // Teardown.

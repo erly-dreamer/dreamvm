@@ -494,12 +494,13 @@ impl PeerConnection {
     /// - **`MONITOR_P_EXIT noproc`**: when a remote process monitors a local
     ///   pid that is absent, OTP replies immediately with `noproc`. In the
     ///   inbox path we cannot check pid liveness without `ProcessTable`.
-    ///   **Chunk-3b decision**: optimistically skip the noproc reply --
-    ///   the scheduler's `MonitorP` arm will push `Signal::Monitor` to a
-    ///   non-existent pid (silent drop) and the remote watcher will hang.
-    ///   The proper fix (design Q1: scheduler-side `pending_dist_sends` reply
-    ///   queue) is chunk-4 material.
-    ///   TODO(Q1): wire scheduler-side noproc reply in chunk 4.
+    ///   Chunk-4a solution (Q1): the `DistEvent::MonitorP` is pushed to the
+    ///   scheduler as normal; `apply_dist_events` checks pid liveness and, when
+    ///   the target is absent, parks a [`dreamvm_sched::NoprocReply`] on
+    ///   `pending_dist_replies`.  The daemon drains this queue via
+    ///   `flush_pending_dist_noproc_replies` -> `DreamNode::send_monitor_p_exit_noproc`
+    ///   -> `PeerConnection::send_monitor_p_exit_noproc` (which sends the wire
+    ///   frame AND removes the optimistic `dist_monitors` entry).
     ///
     /// # Connection-level recording (Q2)
     ///
@@ -561,7 +562,7 @@ impl PeerConnection {
 
                         // --- Wire replies: emit without touching ProcessTable. ---
                         // Only UNLINK_ID_ACK is emitted optimistically here.
-                        // MONITOR_P noproc reply is skipped (see doc above).
+                        // MONITOR_P noproc reply is handled scheduler-side (Q1).
                         if let DistMessage::UnlinkId { id, from, to } = msg.as_ref()
                             && *id != 0
                         {
@@ -702,6 +703,49 @@ impl PeerConnection {
             .await?;
         // Remove the connection-level record after a successful send.
         self.local_monitors.remove(ref_);
+        Ok(())
+    }
+
+    /// Reply to an inbound `DOP_MONITOR_P` whose target pid is absent.
+    ///
+    /// Sends `DOP_MONITOR_P_EXIT reason=noproc` back to the remote watcher and
+    /// removes the connection-level `dist_monitors` entry that
+    /// `route_events_to_inbox` inserted optimistically (Q2: connection-level
+    /// recording happens before the scheduler checks pid liveness).
+    ///
+    /// # Wire shape
+    ///
+    /// `{DOP_MONITOR_P_EXIT, to_local_pid, watcher, ref, noproc}`:
+    /// `from = to_local_pid` (the non-existent watched process),
+    /// `to = watcher` (the remote pid that sent the original `MONITOR_P`).
+    ///
+    /// OTP citation: `dist.c:2379-2412` -- when the target is dead/missing,
+    /// `erts_dsig_send_m_exit(ctx, watcher, watched, ref, am_noproc)` fires.
+    /// `local_id` resolves `to_local_pid` (a `nonode@nohost` sentinel) to
+    /// the registered node + creation before the frame goes out.
+    pub async fn send_monitor_p_exit_noproc(
+        &mut self,
+        to_local_pid: &ErlPid,
+        watcher: &ErlPid,
+        ref_: &ErlRef,
+        local_id: Option<&LocalNodeIdentity>,
+    ) -> Result<(), DistError> {
+        let noproc = erly_etf::Term::Atom(
+            erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
+        );
+        let msg = resolve_local_from(
+            DistMessage::MonitorPExit {
+                from: MonitorTarget::Pid(to_local_pid.clone()),
+                to: watcher.clone(),
+                ref_: ref_.clone(),
+                reason: noproc,
+            },
+            local_id,
+        );
+        self.conn.send(msg).await?;
+        // Remove the dist_monitors entry the inbox path inserted optimistically;
+        // the monitor can never fire now that noproc was replied.
+        self.dist_monitors.remove(ref_);
         Ok(())
     }
 

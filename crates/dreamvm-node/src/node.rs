@@ -1257,6 +1257,39 @@ impl DreamNode {
         }
     }
 
+    /// Reply to a `DOP_MONITOR_P` for a non-existent local pid.
+    ///
+    /// Sends `DOP_MONITOR_P_EXIT reason=noproc` to the peer that owns
+    /// `watcher` and removes the connection-level `dist_monitors` entry that
+    /// `route_events_to_inbox` inserted optimistically (Q1, chunk 4a).
+    ///
+    /// Returns `false` if there is no open connection to the peer (the reply
+    /// is silently dropped -- the peer will time out the monitor via its own
+    /// `noconnection` synthesis on disconnect, which is safe).
+    ///
+    /// # OTP citation
+    ///
+    /// `dist.c:2379-2412`: dead/missing target -> `erts_dsig_send_m_exit(ctx,
+    /// watcher, watched, ref, am_noproc)`.
+    pub async fn send_monitor_p_exit_noproc(
+        &mut self,
+        peer_node: &str,
+        to_local_pid: &ErlPid,
+        watcher: &ErlPid,
+        ref_: &erly_symbols::Ref,
+    ) -> Result<bool, NodeCoordError> {
+        let local_id = self.local_identity();
+        if let Some(peer) = self.pool.get_mut(peer_node) {
+            peer.conn
+                .send_monitor_p_exit_noproc(to_local_pid, watcher, ref_, local_id.as_ref())
+                .await
+                .map_err(NodeCoordError::Transport)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Number of peers in the pool (inbound + outbound).
     pub fn connection_count(&self) -> usize {
         self.pool.len()

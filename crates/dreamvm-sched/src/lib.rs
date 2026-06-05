@@ -110,7 +110,7 @@ use dreamvm_resources::{
     DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, socket_delivery,
 };
 use dreamvm_term::{AtomIndex, Repr, Term};
-use erly_symbols::Pid as ErlPid;
+use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 // ---------------------------------------------------------------------------
 // SchedAtomLowerer: AtomTable -> dreamvm_ir::AtomLowerer adapter (D1b)
@@ -287,6 +287,38 @@ pub enum RunResult {
 }
 
 // ---------------------------------------------------------------------------
+// NoprocReply -- pending DOP_MONITOR_P_EXIT(noproc) wire replies (Q1)
+// ---------------------------------------------------------------------------
+
+/// A pending `DOP_MONITOR_P_EXIT` reply with reason `noproc`.
+///
+/// Produced by [`Scheduler::apply_dist_events`] when a `DistEvent::MonitorP`
+/// arrives targeting a local pid that is absent.  OTP replies immediately with
+/// `DOP_MONITOR_P_EXIT reason=noproc` (`dist.c:2379-2412`).  The scheduler
+/// cannot reach the wire directly (no socket handle at layer 7); instead it
+/// parks the reply here and the daemon drains it via
+/// [`Scheduler::take_pending_dist_replies`] once per loop iteration.
+///
+/// # OTP citation
+///
+/// `dist.c:2379-2412` (`erts_process_alive_or_exiting` check):
+/// if the target is dead/missing, `erts_dsig_send_m_exit(ctx, from_watcher,
+/// to_watched, ref, am_noproc)` fires immediately.
+/// The control tuple is `{DOP_MONITOR_P_EXIT, watched, watcher, ref, noproc}`:
+/// `from = watched` (the non-existent local pid), `to = watcher` (the remote).
+#[derive(Debug, Clone)]
+pub struct NoprocReply {
+    /// The node name to route the reply to (extracted from `watcher.node()`).
+    pub peer_node: String,
+    /// The remote watcher pid (the `to` in `DOP_MONITOR_P_EXIT`).
+    pub watcher: ErlPid,
+    /// The non-existent local target pid (the `from` in `DOP_MONITOR_P_EXIT`).
+    pub to: ErlPid,
+    /// The monitor reference.
+    pub ref_: ErlRef,
+}
+
+// ---------------------------------------------------------------------------
 // Scheduler
 // ---------------------------------------------------------------------------
 
@@ -392,6 +424,18 @@ pub struct Scheduler {
     /// `init:get_argument(progname) -> {ok, [["foo"]]}` when the operator
     /// passed `-progname foo`.
     init_args: dreamvm_interp::InitArgs,
+    /// Pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).
+    ///
+    /// Accumulated by [`Self::apply_dist_events`] when a `DistEvent::MonitorP`
+    /// arrives for a non-existent local pid.  OTP requires an immediate noproc
+    /// reply so the remote `erlang:monitor/2` resolves to
+    /// `{'DOWN', Ref, process, Pid, noproc}` instead of hanging.
+    ///
+    /// The scheduler cannot write to the wire (no socket handle at layer 7);
+    /// the daemon drains this queue once per loop iteration via
+    /// [`Self::take_pending_dist_replies`] and routes each entry through
+    /// `DreamNode::send_monitor_p_exit_noproc`.
+    pending_dist_replies: Vec<NoprocReply>,
     /// Dist-to-scheduler event inbox -- producer half (task #5 chunk 3).
     ///
     /// The dist coordinator clones this sender and pushes [`DistEvent`]s
@@ -565,6 +609,7 @@ impl Scheduler {
             dist_inbox_tx,
             dist_inbox_rx,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
+            pending_dist_replies: Vec::new(),
         }
     }
 
@@ -1971,22 +2016,33 @@ impl Scheduler {
                 }
 
                 DistEvent::MonitorP { to, ref_, by } => {
-                    // `Signal::Monitor.ref_id` is `erly_symbols::Ref`;
-                    // `Signal::Monitor.by` is `dreamvm_term::Pid`.
-                    let signal = Signal::Monitor {
-                        ref_id: ref_.clone().into_inner(),
-                        by,
-                    };
                     // Already stripped at collect time; unwrap wrapper only.
-                    let key = to.clone().into_inner();
+                    let key = to.into_inner();
                     if let Some(proc) = self.table.get_mut(&key) {
+                        // Live target: deliver Signal::Monitor.
+                        // `Signal::Monitor.ref_id` is `erly_symbols::Ref`;
+                        // `Signal::Monitor.by` is `dreamvm_term::Pid`.
+                        let signal = Signal::Monitor {
+                            ref_id: ref_.into_inner(),
+                            by,
+                        };
                         proc.push_signal(signal);
                         self.table.pending_wakeups.push(key);
+                    } else {
+                        // Noproc: target is absent.  OTP replies immediately with
+                        // `DOP_MONITOR_P_EXIT reason=noproc` (`dist.c:2379-2412`)
+                        // so the remote `monitor/2` resolves instead of hanging.
+                        // Park the reply; the daemon drains it via
+                        // `take_pending_dist_replies` and routes it through
+                        // `DreamNode::send_monitor_p_exit_noproc` (Q1, chunk 4a).
+                        let peer_node = by.inner().node().as_str().to_owned();
+                        self.pending_dist_replies.push(NoprocReply {
+                            peer_node,
+                            watcher: by.into_inner(),
+                            to: key,
+                            ref_: ref_.into_inner(),
+                        });
                     }
-                    // Noproc case: the DOP_MONITOR_P_EXIT reply is generated by
-                    // `apply_events_to_table` in the layer-8 `route_events` path
-                    // at chunk 2. The scheduler-only path (chunk 3+) will queue
-                    // the reply via a dedicated pending queue (Q1).
                 }
 
                 DistEvent::DemonitorP { to, ref_ } => {
@@ -2645,6 +2701,19 @@ impl Scheduler {
     /// Mutable borrow of the `ProcessTable`.
     pub fn process_table_mut(&mut self) -> &mut ProcessTable {
         &mut self.table
+    }
+
+    /// Drain pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).
+    ///
+    /// The daemon calls this once per loop iteration after the BEAM batch and
+    /// before the inbound poll, then routes each [`NoprocReply`] through
+    /// `DreamNode::send_monitor_p_exit_noproc` to send the wire-level reply
+    /// back to the peer.
+    ///
+    /// Returns an empty `Vec` between iterations (the scheduler accumulates
+    /// replies during [`Self::apply_dist_events`]; the daemon drains them all).
+    pub fn take_pending_dist_replies(&mut self) -> Vec<NoprocReply> {
+        std::mem::take(&mut self.pending_dist_replies)
     }
 
     /// Clone the dist-inbox sender half (task #5 chunk 3).
@@ -4484,12 +4553,14 @@ mod tests {
         );
     }
 
-    /// `apply_dist_events` with `DistEvent::MonitorP` to a dead pid is a
-    /// no-op in the scheduler path (the noproc reply is generated by the
-    /// layer-8 `apply_events_to_table` at chunk 2; the scheduler-only path
-    /// defers it to chunk 4+).
+    /// `apply_dist_events` with `DistEvent::MonitorP` to a dead pid pushes a
+    /// `NoprocReply` onto `pending_dist_replies` (Q1, chunk 4a).
+    ///
+    /// OTP replies immediately with `DOP_MONITOR_P_EXIT reason=noproc` when the
+    /// target pid is absent (`dist.c:2379-2412`).  The scheduler cannot reach
+    /// the wire directly; it parks the reply for the daemon to flush.
     #[test]
-    fn apply_monitor_p_dead_target_is_noop() {
+    fn apply_monitor_p_dead_target_pushes_noproc_reply() {
         use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
         let atom_table = AtomTable::default();
@@ -4503,14 +4574,41 @@ mod tests {
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::MonitorP {
-            to: DreamPid::new(dead),
-            ref_: DreamRef::new(ref_),
-            by: DreamPid::new(watcher),
+            to: DreamPid::new(dead.clone()),
+            ref_: DreamRef::new(ref_.clone()),
+            by: DreamPid::new(watcher.clone()),
         }]);
 
+        // No wakeup (the dead pid has no process entry).
         assert!(
             sched.process_table_mut().take_pending_wakeups().is_empty(),
-            "MonitorP to dead pid must not produce a wakeup (noproc reply deferred)"
+            "MonitorP to dead pid must not produce a wakeup"
+        );
+
+        // A NoprocReply must be parked for the daemon to flush.
+        let replies = sched.take_pending_dist_replies();
+        assert_eq!(
+            replies.len(),
+            1,
+            "MonitorP to dead pid must push exactly one NoprocReply"
+        );
+        let reply = &replies[0];
+        assert_eq!(
+            reply.peer_node,
+            watcher.node().as_str(),
+            "NoprocReply::peer_node must be extracted from the watcher pid's node"
+        );
+        assert_eq!(
+            reply.watcher, watcher,
+            "NoprocReply::watcher must be the remote monitoring pid"
+        );
+        assert_eq!(
+            reply.to, dead,
+            "NoprocReply::to must be the non-existent local target pid"
+        );
+        assert_eq!(
+            reply.ref_, ref_,
+            "NoprocReply::ref_ must match the monitor reference"
         );
     }
 
