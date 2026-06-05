@@ -118,23 +118,22 @@ landings; this section names only what is *currently in flight* and the
 running session log moved out of *Now* on each completion -- a non-empty
 "this session's landed work" list here means the loop was not followed.
 
-**In flight:** nothing dispatched.
+**In flight:** #54 chunk 6 -- drop the telemetry no-op intercepts.
 
 **Immediately next:**
 
-- **#5 chunk 3b** -- the full design-doc chunk 3 cutover: route_events
-  pushes to the shared `DistInboxSender`; `DreamNode::poll_all` drops
-  `&mut ProcessTable` (takes `&DistInboxSender` instead); daemon stops
-  calling `process_table_mut()` on the dist path; scheduler synthesises
-  noproc MONITOR_P_EXIT replies onto `pending_dist_sends` (Q1
-  resolution per `event-queue-dist-design.md`). Chunk 3a (commit
-  `826c42a`) just wired the slot-entry drain hook; 3b is the actual
-  cutover.
-- **#84 (#4 chunk 1) BifReturn enum + BifFn signature change** --
-  Two prior agent attempts failed (one on stale base, one on
-  context-exhaustion + escaped worktree). Needs careful inline
-  design work to break into smaller pieces, or a single very
-  precisely scoped agent dispatch.
+- **#54 chunk 7 (optional)** -- retire `apply_fun_depth` cap. The cap
+  defended native Rust-stack growth during recursive `dispatch_loop`
+  calls; chunks 4-5 removed the recursion for the migrated HO BIFs.
+  Optional because the cap also serves as a logical-nesting defence;
+  delete only if a profile shows the cap fires (it currently never
+  fires in acceptance).
+- **Wider HO BIF migration** -- `lists:foldl/foldr/map/foreach/filter`
+  and `maps:fold/map/filter` could now move to `BifReturn::ApplyFunCall`
+  using the same pattern as `ets:foldl/foldr` (snapshot + per-step
+  continuation). Currently they intercept; the closure-park-on-receive
+  hazard the original #54 brief flagged still exists for these. Promote
+  when a real consumer path hits the gap.
 
 The v0.5 closure work (Z4 + Z5 + Z6) is summarised in commit
 history before the tag (`0e2828a`) and in
@@ -146,38 +145,25 @@ The substrate-cleanup queue ordered by leverage; each is a
 distinct task in the session task list and may run across
 multiple sessions:
 
-- **Move trap state onto `Process`** (task #4).  Kills the global
-  `async_bif::registry`; trap Future + result slot live on the
-  `Process` directly.  Best landed *after* the `block_on` chunks
-  so the trap shape is stable.
-- **Event-queue dist -> scheduler delivery** (task #5).
-  Precondition for cleanly splitting the scheduler onto its own
-  thread without `Mutex<Scheduler>` wrap.
-- **`erlang:monitor(process, RemotePid)` dist signal path**
-  (task #38).  CLOSED in full this session; covered above + by
-  the new `multi_peer_remote_monitor.rs` acceptance test.
-- **`apply_fun` trap+resume substrate** (task #54).  Unblocks
-  telemetry handler dispatch + `ets:foldl/foldr` / `maps:fold`
-  with blocking closures.
+- **Substrate refactors all CLOSED.** `Move trap state onto Process`
+  (#4), `Event-queue dist -> scheduler delivery` (#5), `apply_fun
+  trap+resume substrate` (#54), `tracing migration` (#73), `BIF macro
+  migration` (#74), `monitor(process, RemotePid) dist signal path`
+  (#38), `Repr::Map sweep` -- all closed. Git log is the canonical
+  record.
 - **`Inspect.Reference` ArgumentError root cause** (task #34).
-  Investigative; `DREAM_LOG=dreamvm_bif_erlang::ref_to_list=trace`
-  (migrated from DREAMVM_TRACE_REF_TO_LIST in chunk 4) -- next
-  failing-acceptance run confirms whether the BIF is reached at all.
-- **`#[bif]` macro migration** (task #74).  5 of 6 landed this
-  session.  Remaining: dreamvm-bif-pg (struct-dispatch path; the
-  pg block_on chunk converted dispatch to `trap_io`; macro
-  migration is now bounded but still a follow-up chunk).
-- **Adopt `tracing` crate for substrate instrumentation**
-  (task #73).  CLOSED (chunks 1-4 landed; all eprintln! sites
-  migrated; no DREAMVM_TRACE_* env vars remain except chunk-2
-  sites on their worktree branch).
-- **Sweep raw `Repr::Map(_)` callers**.  CLOSED (commit `e940b47`).
-- **Persona-surfaced doc gaps for v0.6+** -- `mix release` story,
-  `dream.toml` schema reference, deploy guide, operator
-  observability surface, diagnostic runbook, BEAM-compat coverage
-  matrix, alt-BEAM comparison table, CONTRIBUTING,
-  `dreamvm-cli --help` reference doc.  Source: `backlog.md`
-  *Post-v0.5 doc gaps from G2 personas*.
+  Cosmetic-acceptable per backlog; deferred until a non-cosmetic
+  trigger surfaces. `DREAM_LOG=dreamvm_bif_erlang::ref_to_list=trace`
+  remains in place as the diagnostic.
+- **`PendingDistMonitor + reconnect race`** (task #83).
+  Latent leak under reconnect-heavy load; deferred until a real
+  consumer's reconnect rate makes it measurable.
+- **Persona-surfaced doc gaps for v0.6+** -- ALL CLOSED this
+  session (12 docs landed across 3 batches: `acceptance/README`,
+  `dream-toml-schema`, `alt-beam-comparison`, `dreamvm-cli-help`,
+  `diagnostic-runbook`, `beam-compat-matrix`, `mix-release-guide`,
+  `deploy-guide`, `operator-observability`, `CONTRIBUTING`,
+  `perf-posture`, `apply-fun-prep`).
 
 The substrate diagnostics (all `DREAM_LOG=<target>=trace`; no env vars
 remain): `dreamvm_resources::trap` for trap arm/drain/retain/future-send;
@@ -199,23 +185,18 @@ All are durable infra; they stay on `main` to keep the next iter cheap.
 
 ## Last completed
 
-**#5 chunk 3a (slot-entry DistInbox drain)** (commit `826c42a`).
-`Scheduler` now holds a persistent `(DistInboxSender, DistInboxReceiver)`
-pair; `Scheduler::run_one` drains the receiver into
-`apply_dist_events` between `resume_completed_traps` and
-`pool.dequeue`. New unit test pushes a `DistEvent::Send` via
-`dist_inbox_sender()` and asserts the message lands in the target's
-mailbox after one `run_one`. `route_events` is unchanged --
-the persistent inbox sits empty in production until chunk 3b
-cuts over. No double-delivery hazard. `just gate` clean;
-`just acceptance` 11/0.
+**#5 chunk 4a (noproc MONITOR_P_EXIT reply queue)** (commit `266e8a2`).
+Closes design Q1 for #5: scheduler accumulates `NoprocReply` entries
+when `apply_dist_events` sees a `MonitorP` against a dead local pid;
+daemon flushes per-connection via the new `send_monitor_p_exit_noproc`
+wire path. Removes the chunk-3b optimistic-skip TODO. New acceptance
+test `monitor_nonexistent_pid_delivers_noproc_down` (multi_peer_
+remote_monitor now 5/0). `just preflight` + `just acceptance` 11/0.
 
-The earlier #73 tracing migration (chunks 1-4, all landed) and
-chunk-2 dist-event audit closeouts (S1+S2+T1+T2) are summarised
-in the git log -- the rolling history was pruned per the update
-protocol.
-
-`just preflight` green.
+The chunk-3a/3b cutover + #4 trap-state refactor + #54 apply_fun
+substrate + #73 tracing + #84 BifReturn + 12-doc G2 closeouts that
+landed this session are summarised in the git log -- the rolling
+history was pruned per the update protocol.
 
 ## Scope decisions (v0.5, carried)
 
