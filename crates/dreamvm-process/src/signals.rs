@@ -380,6 +380,13 @@ impl SignalDispatch {
         // to the abnormal arm below.
         if reason.is_kill() && !link_exit {
             target.status = ProcessStatus::Exiting(ExitStatusReason { is_normal: false });
+            // A kill while parked on a trap (status was TrapWaiting) must drop
+            // the pending future so the spawned tokio task's JoinHandle gets
+            // dropped immediately (which cancels the task). Otherwise the
+            // future stays installed until the process record is removed from
+            // the table -- a small but real window where the I/O work keeps
+            // running on a process the rest of the system thinks is dying.
+            target.pending_trap = None;
             return true;
         }
 
@@ -401,6 +408,9 @@ impl SignalDispatch {
                 // with reason `normal` (OTP `erl_proc_sig_queue.c:4758-4763`;
                 // flag set in `bif.c` `send_exit_signal_bif`'s `exit2_suicide`).
                 target.status = ProcessStatus::Exiting(ExitStatusReason { is_normal: true });
+                // Same trap-drop discipline as the kill arm above: dying
+                // process should not retain a pending trap future.
+                target.pending_trap = None;
                 return true;
             }
             // trap_exit = false and no normal_kills: silently consumed.
@@ -435,6 +445,10 @@ impl SignalDispatch {
                 reason.as_exit_status()
             };
             target.status = ProcessStatus::Exiting(status);
+            // Same trap-drop discipline as the kill / normal-kills arms:
+            // any pending trap future on a dying process drops now so its
+            // tokio JoinHandle cancels the spawned task immediately.
+            target.pending_trap = None;
             true
         }
     }
