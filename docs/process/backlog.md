@@ -1952,10 +1952,31 @@ these are single-tenant production primitives.
   `crypto:verify/5`.** Silently returns wrong results rather than
   raising undef. Document the call chain in the crypto cluster
   explicitly.
-- **PKCS#12 parsing** -- `.p12` / `.pfx` cert bundle loading.
-  Common in enterprise PKI provisioning. asn1rt TLV doesn't cover
-  PKCS#12 outer framing. v0.6-CONTINGENT (trigger: operator with
-  PKCS#12 provisioning).
+- **PKCS#12 parsing** (#75) -- `.p12` / `.pfx` cert bundle loading for
+  `public_key:pkcs12_to_pem/{1,2}` (or equivalent). Common in enterprise
+  PKI provisioning. v0.6-CONTINGENT (trigger: operator with PKCS#12
+  provisioning). **Backend crate evaluation (2026-06-05):**
+  - `public_key:pkcs12_to_pem` does NOT exist in OTP 29.0 (verified
+    against `refs/tags/OTP-29.0`). The API must be designed from scratch
+    to match OTP's `pem_decode/1` output shape (list of
+    `{TypeAtom, DerBin, not_encrypted | CipherInfo}` tuples).
+  - `pkcs12 0.2.0-pre.0` (RustCrypto): pre-release; depends on
+    `der =0.8.0-rc.10`, `cms =0.3.0-pre.1`, `x509-cert =0.3.0-rc.3`,
+    and `pkcs8 =0.11.0-rc.8` -- all incompatible with the workspace's
+    stable `pkcs8 0.10` (`der 0.7`). Decryption is a TODO in the crate
+    itself (`// todo: add decryption support`). Not usable.
+  - `p12 0.6.3`: stable, uses `yasna` (no RustCrypto der conflict), can
+    create and decode PKCS#12 bundles. Supports decryption for legacy
+    algorithms only: `pbeWithSHAAnd3KeyTripleDESCBC` and
+    `pbeWithSHA1And40BitRC2CBC`. Modern OpenSSL (`openssl pkcs12 -export`)
+    and Java KeyStore default to PBES2 (AES-256-CBC + PBKDF2-SHA256),
+    which `p12` cannot decrypt. Using `p12` would silently fail on the
+    most common real-world `.p12` files.
+  - **Unblock path**: wait for `pkcs12` crate to reach a stable release
+    with compatible `der`/`pkcs8` versions (likely alongside `pkcs8 0.11`
+    stable and `der 0.8` stable), or hand-roll PBES2 decryption over
+    `p12`'s structure parser using the existing `pkcs5`/`aes`/`pbkdf2`
+    crates in the workspace. Neither option is clean today.
 
 ### Distribution + cookie security
 
