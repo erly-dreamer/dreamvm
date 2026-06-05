@@ -22,6 +22,7 @@ use erly_erldist_tls_blocking::{
 };
 use erly_etf::Term;
 use erly_file_blocking::FileClient;
+use erly_fprof_blocking::FprofClient;
 use erly_global_blocking::GlobalClient;
 use erly_net_kernel_blocking::NetKernelClient;
 use erly_pg_blocking::PgClient;
@@ -2072,6 +2073,25 @@ impl Node {
         let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
         Ok((
             FileClient::with_adapter(handle, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound `erly-fprof-blocking` client targeting `peer` (ADR
+    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`FprofClient`] via its
+    /// `with_adapter` entry point. `fprof` BIFs use the rex `gen_server:call`
+    /// path (no spawn negotiation), matching `FprofClient::connect`.
+    ///
+    /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
+    /// connection.
+    pub fn start_fprof_blocking(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<(FprofClient<NodePeerHandle>, Pid, Mailbox), NodeError> {
+        let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
+        Ok((
+            FprofClient::with_adapter(handle, rpc, peer_info),
             pid,
             mailbox,
         ))
