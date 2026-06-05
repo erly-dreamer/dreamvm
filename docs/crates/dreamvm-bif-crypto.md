@@ -74,110 +74,169 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
   hash/2, hash_xof/3, mac/4 all have deterministic oracle entries verified
   against OTP 29.0.1.
 
+## v0.6 extended surface (landed)
+
+### Hash additions
+
+- **`crypto:hash/2`** now supports `blake2b` (Blake2b-512, 64-byte output) and
+  `blake2s` (Blake2s-256, 32-byte output). OTP 22+; `-type blake2() :: blake2b | blake2s`.
+  Backend: `blake2` 0.10 crate. Oracle entries added and verified against OTP 29.0.1.
+
+### Streaming XOF (hash_final_xof/2)
+
+- **`crypto:hash_final_xof/2`** -- finalize a SHAKE128/SHAKE256 streaming state
+  initialized via `hash_init(shake128|shake256)`. Length is in bits (OTP semantics;
+  `len>>3` bytes produced). Calling on a fixed-length state raises `error:badarg`.
+  `hash_init/1` now accepts `shake128`/`shake256` (creates XOF state). `hash_final/1`
+  raises `error:badarg` on XOF states. OTP source: `lib/crypto/src/crypto.erl:hash_final_xof/2`.
+
+### MAC additions
+
+- **`crypto:mac/4` with `cmac`**: AES-CMAC per RFC 4493. SubType: `aes_128_cbc`,
+  `aes_192_cbc`, `aes_256_cbc`, `aes_cbc` (key-length-dispatch). Backend: `cmac` 0.7.
+- **`crypto:mac/4` with `poly1305`**: Poly1305 MAC (RFC 8439). SubType: `undefined`.
+  Key: 32 bytes. Backend: `poly1305` 0.9.
+
+### Streaming cipher API (OTP 22+)
+
+- **`crypto:crypto_init/3`** -- initialize cipher state, no IV.
+- **`crypto:crypto_init/4`** -- initialize cipher state with IV and FlagOrOptions.
+  `FlagOrOptions`: `true`/`false` atom or `[{encrypt, bool} | ...]` proplist.
+- **`crypto:crypto_update/2`** -- feed data; mutates state in-place (OTP semantics).
+- **`crypto:crypto_final/1`** -- flush final bytes (no-padding path: returns `<<>>`).
+- **`crypto:crypto_one_time/4`** -- one-shot cipher without IV.
+- **`crypto:crypto_one_time/5`** -- one-shot cipher with IV.
+
+  Supported ciphers: `aes_128_cbc`, `aes_192_cbc`, `aes_256_cbc` (and alias `aes_cbc`);
+  `aes_128_ctr`, `aes_192_ctr`, `aes_256_ctr` (and alias `aes_ctr`).
+
+### AEAD one-shot
+
+- **`crypto:crypto_one_time_aead/6`** -- `(Cipher, Key, IV, InText, AAD, EncFlag)`.
+  EncFlag=true returns `{CipherText, Tag}`. EncFlag=false decrypts with default
+  tag length. Raises `error:decrypt_error` on AEAD auth failure.
+- **`crypto:crypto_one_time_aead/7`** -- `(Cipher, Key, IV, InText, AAD, TagOrLen, EncFlag)`.
+
+  Supported AEAD ciphers: `aes_128_gcm`, `aes_192_gcm`, `aes_256_gcm` (and `aes_gcm`),
+  `chacha20_poly1305`. Backend: `aes-gcm` 0.10, `chacha20poly1305` 0.10.
+
+### Public-key BIFs
+
+- **`crypto:mod_pow/3`** -- bignum modular exponentiation. Args and result are
+  `key_integer()` (integer or big-endian binary). Returns `error` atom for zero
+  modulus. Backend: `num-bigint::BigUint::modpow`.
+- **`crypto:public_encrypt/4`** -- RSA PKCS1v1.5 (default) or OAEP-SHA256 encryption.
+  Key = `[E, N]` (big-endian key_integer list). Backend: `rsa` 0.9.
+- **`crypto:private_decrypt/4`** -- RSA PKCS1v1.5 or OAEP-SHA256 decryption.
+  Key = `[E, N, D]` or CRT form. Backend: `rsa` 0.9.
+- **`crypto:sign/4`** -- RSA PKCS1v1.5 sign (sha/sha256/sha384/sha512) and ECDSA
+  sign (secp256r1+sha256, secp384r1+sha384). Returns DER-encoded signature.
+  ECDSA keys: `[D, Curve]`. Backend: `rsa` 0.9, `p256` 0.13, `p384` 0.13.
+- **`crypto:verify/5`** -- RSA PKCS1v1.5 and ECDSA verify. Returns `true`/`false`.
+  ECDSA public keys: `[Point, Curve]`.
+
+### Supports audit
+
+`supports/0` and `supports/1` now advertise only backed algorithms:
+- `hashs`: added `blake2b`, `blake2s`.
+- `macs`: added `cmac`, `poly1305`.
+- `ciphers`: replaced stub with full list of wired ciphers (AES-CBC/CTR/GCM + ChaCha20-Poly1305).
+
 ## Out of scope
 
 ### Out of domain
 
-- **TLS (`ssl`) termination.** DREAM's TLS support lands in `dreamvm-bif-ssl` (v0.4+).
-- **Public-key cryptography (RSA, ECDSA key generation).** Deferred to
-  `dreamvm-bif-ssl` when TLS is the consumer.
+- **TLS (`ssl`) termination.** Lives in `dreamvm-bif-ssl`.
+- **RSA / ECDSA key generation.** No consumer; deferred with engineering reason.
 
 ### Deferred (with engineering reasons)
 
-- **`blake2b` / `blake2s` algorithms.** Engineering reason: the `blake2`
-  RustCrypto crate is not yet in the workspace dependency set. No Phoenix-path
-  consumer requires it at v0.4. Lands in a future algorithm sweep alongside the
-  `dreamvm-bif-ssl` crate when a concrete consumer exists.
-- **`crypto:mod_pow/3` (bignum modular exponentiation).** Engineering reason:
-  no current acceptance test requires it. `num-bigint` is already a workspace
-  dep. Lands in the v0.4+ sweep when a Phoenix-path consumer exists.
-- **`cmac` and `poly1305` MAC types.** Engineering reason: no current
-  acceptance test exercises these. Only `hmac` is needed for Phoenix.Token.
-- **`crypto:hash_init/update/final_xof` (streaming XOF).** Engineering reason:
-  no current consumer. Adds complexity without a concrete driver. Deferred to
-  v0.4+.
-- **Full `crypto` module surface.** AES-GCM encryption, PBKDF2, curve
-  arithmetic, etc. Defers to v0.4+ with `dreamvm-bif-ssl`.
-- **OpenSSL backend.** `ring` + RustCrypto covers the v0.4 target.
+- **CBC PKCS7 padding** in `crypto_init/crypto_update/crypto_final`. Data must be
+  block-aligned on the no-padding path. `{padding, pkcs_padding}` option accepted but
+  ignored. Engineering reason: no consumer that requires padding; block-aligned data
+  covers the current test coverage. Promote when a consumer relies on padding.
+- **AES-CCM AEAD mode.** Advertised in old `supports` stub; removed from v0.6
+  `cipher_atoms()`. Engineering reason: OTP consumers that need CCM are niche
+  (IoT/DTLS); no acceptance test requires it. Add when a consumer appears.
+- **ECDSA with curves beyond secp256r1/secp384r1** (secp521r1, brainpool, etc.).
+  Engineering reason: no consumer; these require additional `p521`/`k256` etc. crates.
+- **RSA key generation / ECDH** -- `crypto:generate_key/2`. Engineering reason:
+  no direct BEAM-compat consumer; key generation is typically done once at setup.
+- **DSS (DSA) signing/verification.** Engineering reason: deprecated in OTP 27+;
+  no v0.6 acceptance path exercises it.
+- **`crypto:hash_init/update/final` for XOF -- copy-on-update semantics.** The
+  fixed-length streaming hash uses copy-on-update (functional). XOF hash_init states
+  are also copy-on-update (cloned on each `hash_update`). This matches functional
+  BEAM term semantics. OTP's NIF implementation is destructive; the copy-on-update
+  vs destructive distinction is only observable under aliasing, which pure BEAM code
+  cannot produce for NIF resources. Documented as a known deviation.
+- **OpenSSL backend.** `ring` + RustCrypto covers the v0.6 target.
 
-## Definition of done (v0.4 A2 scope)
+## Definition of done (v0.6 extended surface)
 
-- [x] `crypto:hash/2` expanded to 14 algorithms (sha/sha1/sha224/sha256/sha384/sha512/sha512_224/sha512_256/sha3_224/sha3_256/sha3_384/sha3_512/ripemd160/sm3/md5).
-- [x] `crypto:hash_xof/3` implemented (shake128, shake256; length in bits).
-- [x] `crypto:mac/4` implemented (hmac type; all fixed-length hash algorithms).
-- [x] `crypto:hash_init/1`, `hash_update/2`, `hash_final/1` implemented via `Repr::Resource`.
-- [x] `ErasedResource::as_any` added to `dreamvm-term` to enable typed downcast.
-- [x] Oracle entries expanded to 50 (up from 14 at v0.3); all verified against OTP 29.0.1.
-- [x] Streaming hash oracle: copy-on-update test (branching) and equals-oneshot test.
+- [x] `crypto:hash/2` now supports blake2b (64 bytes) and blake2s (32 bytes).
+- [x] `crypto:hash_final_xof/2` implemented; `hash_init/1` accepts shake128/shake256.
+- [x] `crypto:mac/4` extended to cmac (AES-CMAC) and poly1305.
+- [x] `crypto:crypto_init/{3,4}`, `crypto_update/2`, `crypto_final/1` for AES-CBC/CTR.
+- [x] `crypto:crypto_one_time/{4,5}` one-shot cipher.
+- [x] `crypto:crypto_one_time_aead/{6,7}` AEAD for AES-GCM and ChaCha20-Poly1305.
+- [x] `crypto:mod_pow/3` implemented via `num-bigint::BigUint::modpow`.
+- [x] `crypto:public_encrypt/4`, `crypto:private_decrypt/4` (RSA PKCS1v1.5 + OAEP).
+- [x] `crypto:sign/4` (RSA + ECDSA secp256r1/secp384r1).
+- [x] `crypto:verify/5` (RSA + ECDSA).
+- [x] `supports/*` audited; advertises only wired algorithms.
+- [x] Oracle entries for blake2b/blake2s added; old "deferred-notsup" entries replaced.
+- [x] All tests green (39 oracle test entries + constructed-input tests).
 - [x] Scope doc updated; deferred items documented with engineering reasons.
-- [x] All workspace gates green (fmt / clippy / check-layers / cargo test).
-
-## Performance budget
-
-- **`crypto:hash/2` (SHA-256, 4KB input)**: within 1.5x of C BEAM on the same
-  input; dominated by `ring` internals.
-- **Benchmarks**: criterion harness lands at the B-chunk benchmark sweep.
-
-## Test strategy
-
-- **Differential oracle**: 50 entries in `tests/oracles/crypto_oracle.toml`
-  against OTP 29.0.1, verified green. Coverage:
-  - `crypto:hash/2`: 2 vectors (input + empty) for each of sha/sha1/sha256/sha512/
-    sha3_256/sha3_512/md5 (v0.3) + sha224/sha384/sha512_224/sha512_256/sha3_224/
-    sha3_384/ripemd160/sm3 (v0.4 new). Error entries: blake2b, blake3 (notsup).
-  - `crypto:hash_xof/3`: shake128 and shake256, 2 vectors each.
-  - `crypto:mac/4`: hmac over every fixed-length hash sub-type DREAM ships
-    (sha/sha256/sha512/md5 + sha224/sha384/sha512_224/sha512_256/sha3_224/
-    sha3_256/sha3_384/sha3_512/ripemd160/sm3), 1 vector each.
-- **Constructed-input tests**: SHAKE via hash/2 raises notsup; non-XOF via
-  hash_xof/3 raises notsup; cmac raises notsup; hmac with SHAKE raises notsup;
-  hash_init with unknown algo; hash_update with non-resource; non-binary data;
-  strong_rand_bytes error cases.
-- **Streaming hash**: init->update->update->final equals one-shot; copy-on-update
-  (branching from same state produces independent digests).
-- **Exception class/reason verification**: the oracle test asserts both the
-  exception class and the reason atom for every error entry (e.g. an entry
-  marked `error:notsup` fails if DREAM raises `error:badarg`). The constructed-
-  input error-path tests assert the reason atom directly.
 
 ## Known deviations from OTP
 
 - **Reduction costs are fixed baselines, not proportional to input size.**
-  Each crypto BIF charges a fixed reduction cost (e.g. `CRYPTO_HASH_COST = 10`,
-  `CRYPTO_MAC_COST = 20` in `dispatch.rs`). OTP charges reductions proportional
-  to the input data size: the C NIF calls `CONSUME_REDS(env, data)` with
-  `reds = data.size / 10` (`lib/crypto/c_src/hash.c:162,234`), and the Erlang
-  wrapper switches to a streaming path for inputs over `MAX_BYTES_TO_NIF = 20000`
-  bytes (`lib/crypto/src/crypto.erl:349`). DREAM's fixed-cost model means a 4KB
-  hash and a 1MB hash consume the same reduction budget.
-
-  This does not change cryptographic output -- only when a process yields,
-  which affects interleaving with other processes in multi-process scenarios.
-  It is not observable from a single-process `.beam` file with deterministic
-  output. A proportional reduction model is scheduler-fairness infrastructure
-  and belongs with the scheduler crate, not here; it is deferred to the
-  scheduler-fairness milestone rather than bolted onto BIF dispatch.
+  (See v0.4 A2 section above.)
+- **`crypto_update/2` is mutating, not functional.** OTP's NIF destructively updates
+  the cipher state resource. DREAM mirrors this. Fixed-length `hash_update/2` is
+  copy-on-update for functional BEAM semantics; cipher `crypto_update/2` is not.
+- **AES-CBC requires block-aligned input.** OTP pads via `crypto_final/1` with
+  PKCS7 if `{padding, pkcs_padding}` is set. DREAM's `crypto_final/1` returns `<<>>`
+  on the no-padding path; unaligned input raises `error:badarg`.
+- **ChaCha20-Poly1305 nonce is 12 bytes.** OTP maps it the same way; any non-12-byte
+  IV raises `error:badarg`.
+- **ECDSA signatures are DER-encoded.** OTP's `pkey_sign_nif` returns DER (the same
+  format used by `public_key:sign/3` and OpenSSL's EVP_DigestSign). DREAM does the same.
 
 ## Runtime stance
 
 Sans-io. Pure computation over binary data. No async, no I/O beyond
-`ring::rand::SystemRandom`. Layer-6 crate per ADR 0002.
+`ring::rand::SystemRandom` and `rand::OsRng` (for RSA randomized operations).
+Layer-6 crate per ADR 0002.
 
-## Dependencies (v0.4 A2 actual)
+## Dependencies (v0.6 extended)
 
 - `dreamvm-term` (path dep) -- `Term`, `Repr`, `ResourceRef`, `ErasedResource`.
 - `dreamvm-error` (path dep) -- `Exception`.
 - `dreamvm-bif-traits` (path dep) -- `BifRef`, `BifResolver`.
-- `dreamvm-resources` (path dep) -- `Resource<T>` (used as pattern reference;
-  streaming hash implements `ErasedResource` directly for typed downcast).
+- `dreamvm-resources` (path dep) -- `Resource<T>`.
 - `erly-symbols` (workspace dep) -- `Atom`.
 - `ring` (workspace dep, `"0.17"`) -- SHA-1/256/512, CSPRNG, HMAC-SHA1.
-- `sha2` (workspace dep, `"0.10"`) -- SHA-224, SHA-384, SHA-512/224, SHA-512/256.
-- `sha3` (workspace dep, `"0.10"`) -- SHA3-224/256/384/512, SHAKE128/256.
+- `sha2` (workspace dep, `"0.10"`, `features = ["oid"]`) -- SHA-2 family + RSA binding.
+- `sha3` (workspace dep, `"0.10"`) -- SHA3 family, SHAKE128/256.
+- `sha1` (workspace dep, `"0.10"`, `features = ["oid"]`) -- SHA-1 for RSA PKCS1v1.5.
 - `ripemd` (workspace dep, `"0.1"`) -- RIPEMD-160.
 - `sm3` (workspace dep, `"0.4"`) -- SM3 (GM/T 0004-2012).
 - `hmac` (workspace dep, `"0.12"`) -- HMAC over any digest 0.10 hash.
 - `digest` (workspace dep, `"0.10"`) -- `Digest` trait for uniform API.
-- `tiny-keccak` (workspace dep, `"2.0"`, feature `sha3`) -- kept for
-  backwards compat; sha3 crate now handles all SHA-3 variants.
-- `md-5` (workspace dep, `"0.10"`) -- MD5.
+- `blake2` (workspace dep, `"0.10"`) -- BLAKE2b-512, BLAKE2s-256.
+- `aes-gcm` (workspace dep, `"0.10"`) -- AES-128/192/256-GCM AEAD.
+- `chacha20poly1305` (workspace dep, `"0.10"`) -- ChaCha20-Poly1305 AEAD.
+- `aes` (workspace dep, `"0.8"`) -- AES block cipher (cipher 0.4 compatible).
+- `ctr` (workspace dep, `"0.9"`) -- AES-CTR stream cipher mode.
+- `poly1305` (workspace dep, `"0.9"`) -- Poly1305 MAC.
+- `cmac` (workspace dep, `"0.7"`) -- AES-CMAC.
+- `rsa` (workspace dep, `"0.9"`) -- RSA PKCS1v1.5 + OAEP sign/verify/encrypt/decrypt.
+- `p256` (workspace dep, `"0.13"`, `features = ["ecdsa"]`) -- ECDSA P-256 sign/verify.
+- `p384` (workspace dep, `"0.13"`, `features = ["ecdsa"]`) -- ECDSA P-384 sign/verify.
+- `num-bigint` (workspace dep, `"0.4"`) -- `BigUint` for mod_pow and key parsing.
+- `num-traits` (workspace dep, `"0.2"`) -- `Zero` trait for mod_pow guard.
+- `rand` (workspace dep, `"0.8"`) -- `OsRng` for RSA randomized encrypt/decrypt.
+- `md-5` (workspace dep, `"0.10"`) -- MD5 (kept for v0.4 compat; `bif_hash_2` uses it).
+- `tiny-keccak` (workspace dep, `"2.0"`, feature `sha3`) -- legacy; sha3 crate primary.

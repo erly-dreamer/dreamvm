@@ -1060,71 +1060,30 @@ Test coverage: `erlang_system_info_v06_keys_have_correct_shapes`.
   under multi-scheduler, the `{total, delta}` pair read is not a snapshot.
   Single-scheduler safe; revisit at multi-scheduler.
 
-## v0.6 stacktrace materialisation batch
+## v0.6 crypto / checksum BIFs
 
-### `erlang:get_stacktrace/0` (via interp intercept)
+### Implemented (v0.6 chunk 4/5/6)
 
-Deprecated in OTP 18; removed from `erlang.beam` exports in OTP 24
-(`-removed`). DREAM intercepts it in `op_call_ext` and `op_call_ext_only`
-so legacy OTP preloaded code that still calls it inside a catch handler
-gets the materialised list. Returns `ProcessImpl::caught_stacktrace` -- the
-same value X[2] held at catch time, saved before the catch handler could
-overwrite X[2] with BIF argument setup. Returns `[]` before any exception
-has been caught in the calling process.
+- **`erlang:md5/1`** -- MD5 digest of iodata. Returns 16-byte binary.
+  Backend: native Rust MD5 (RFC 1321). Verified against RFC 1321 test vectors.
+- **`erlang:md5_init/0`** -- Start streaming MD5. Returns 96-byte opaque binary
+  (DREAM-internal encoding; not binary-compatible with OTP's raw C struct).
+- **`erlang:md5_update/2`** -- Feed iodata into streaming context.
+- **`erlang:md5_final/1`** -- Finalize streaming MD5; return 16-byte digest.
+- **`erlang:crc32/1`** -- CRC32(zlib/ISO 3309). Backend: `crc32fast` crate.
+  Verified: `crc32(<<"abc">>) = 891568578` matching OTP.
+- **`erlang:crc32/2`** -- Continue CRC32 from previous value.
+- **`erlang:crc32_combine/3`** -- Combine two CRC32 values.
+- **`erlang:adler32/1`** -- Adler-32 (zlib-compatible; initial value 1).
+  Verified: `adler32(<<"abc">>) = 38600999` matching OTP.
+- **`erlang:adler32/2`** -- Continue Adler-32 from previous value.
+- **`erlang:adler32_combine/3`** -- Combine two Adler-32 values.
 
-Implementation lives in `dreamvm-interp::try_intercept_get_stacktrace`.
-No BIF registration needed; the intercept fires before the BIF table lookup.
+### Deferred checksum BIFs
 
-### `erlang:nif_error/2` -- Args wired for stacktrace
-
-Previously ignored `_args`. Now calls `Exception::error_2(reason, args)`,
-setting `top_frame_args` on the exception (the `EXF_ARGLIST` path). The
-caught reason is still `reason`; the top stacktrace frame shows
-`{M, F, Args, Loc}` instead of `{M, F, Arity, Loc}`. Matches OTP's
-`nif_error_2` in `bif.c:1515`.
-
-### `erlang:error/3` -- EEP-54 options accepted
-
-Already landed at v0.5 Phase 4 (iter 47). The `Options` argument
-(`[{error_info, #{...}}]`) is accepted and discarded. The exception is
-identical to `error/2`. OTP source: `bif.c` `error_3`. No further work
-needed for BEAM compat at v0.6; the `error_info` map is metadata for
-formatters, not behaviour-changing.
-
-### `process_info/2` new keys
-
-- **`initial_call`** -- `{initial_call, {M, F, A}}` or
-  `{initial_call, undefined}`. Reads `Process::initial_call` populated by
-  `drain_spawn_intents` in dreamvm-sched at spawn time.  OTP source:
-  `erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL`.
-
-- **`monitored_by`** -- `{monitored_by, [Pid, ...]}`. Exposes the
-  `monitors_in` map as a list of observer pids. OTP source:
-  `erl_bif_info.c` `ERTS_PI_IX_MONITORED_BY`.
-
-- **`backtrace`** -- `{backtrace, <<>>}`. Returns an empty binary.
-  Full implementation requires cross-process access to the target's
-  `ProcessImpl` call stack (layer 7), not accessible from this layer.
-  Empty binary is valid; crash-report formatters treat it as opaque text.
-  Deferred until a scheduler callback or per-process state snapshot exposes
-  the call stack at layer 6.
-
-- **`last_calls`** -- `{last_calls, false}`. Returns `false` (call-history
-  recording not enabled). OTP returns `false` when `process_flag(save_calls, N)`
-  has not been set. Deferred; requires per-instruction hooks and a ring buffer
-  on `Process`.
-
-### Deferred (stacktrace batch)
-
-- **`erlang:get_stacktrace/0` in `op_apply` path**: the intercept fires
-  in `op_call_ext`/`op_call_ext_only` (all static callsites). Dynamic
-  `apply(erlang, get_stacktrace, [])` calls fall through to the module
-  table, which raises undef (consistent with OTP 29 where the BIF is removed
-  from the export set). No real consumer uses the dynamic path.
-
-- **`backtrace` full implementation**: requires cross-process `ProcessImpl`
-  call-stack access from layer 6. Promote when a scheduler snapshot API or
-  a callback seam makes it tractable.
-
-- **`last_calls` implementation**: requires per-instruction hooks + ring
-  buffer on `Process`. Promote when a consumer requires it.
+- **MD5 state binary-compatible with OTP**: DREAM stores the MD5 streaming
+  state in a DREAM-internal 96-byte format (magic + count + state + buf).
+  OTP stores the raw C struct `erts_md5_state`. Code that calls `md5_init/0`
+  on one VM and `md5_final/1` on another will fail. This is an extreme edge
+  case (nobody serializes MD5 context across nodes); document if a consumer
+  appears.
