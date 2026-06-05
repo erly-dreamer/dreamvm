@@ -466,18 +466,64 @@ pub struct HoBifEntry {
 // HO_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Higher-order `lists:*` BIF registry (v0.4 A4, emptied at v0.5).
+/// Higher-order `lists:*` BIF registry (v0.6 gap-fill).
 ///
-/// Every list-iteration HO BIF (`map/2`, `filter/2`, `foldl/3`,
-/// `foldr/3`, `foreach/2`, `any/2`, `all/2`, `takewhile/2`,
-/// `dropwhile/2`, `partition/2`, `flatmap/2`) was dropped: each one's
-/// user-module body in `lists.beam` is the obvious cons-cell recursion
-/// (`fn(F, [H|T]) -> F(H), fn(F, T)`) that calls `F(H[, Acc])` via the
-/// regular `CallFun` dispatch path (not BIF-internal `apply_fun`).
-/// Funs that park on a receive inside the iteration unwind cleanly.
-/// `lists.beam` is preloaded by the gen_server test fixtures and
-/// autoloaded in production from the code path.
-pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[];
+/// The 11 list-iteration HO intercepts (`map/2`, `filter/2`, etc.) are
+/// empty: those run via `lists.beam`'s user-module body. The entries here
+/// are the v0.6-IN BIFs that have no pure-Erlang fallback path:
+///
+/// - `sort/2`, `usort/2`: fun-comparator sort (the no-comparator `sort/1`,
+///   `usort/1` are pure BIFs in `BIF_REGISTRY` -- arity-1 vs arity-2).
+/// - `merge/3`, `umerge/3`: fun-comparator merge.
+/// - `filtermap/2`: combined filter+map (arity-1 fun returning bool or {true,V}).
+/// - `zipwith/3`, `zipwith3/4`: element-wise mapping across 2 or 3 lists.
+///
+/// All use the sync `apply_fun` path; trap-conversion is deferred to the
+/// `apply_fun -> BifReturn::Trap` sweep.
+pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
+    HoBifEntry {
+        module: "lists",
+        function: "sort",
+        arity: 2,
+        cost: 5,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "usort",
+        arity: 2,
+        cost: 5,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "merge",
+        arity: 3,
+        cost: 5,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "umerge",
+        arity: 3,
+        cost: 5,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "filtermap",
+        arity: 2,
+        cost: 3,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "zipwith",
+        arity: 3,
+        cost: 3,
+    },
+    HoBifEntry {
+        module: "lists",
+        function: "zipwith3",
+        arity: 4,
+        cost: 3,
+    },
+];
 
 // ---------------------------------------------------------------------------
 // HoBifTable
@@ -536,19 +582,31 @@ impl HoBifTable {
     pub fn dispatch<P: BifProcess + ?Sized>(
         &self,
         idx: usize,
-        _process: &mut P,
-        _ctx: Option<&mut P::Ctx<'_>>,
-        _args: &[Term],
+        process: &mut P,
+        ctx: Option<&mut P::Ctx<'_>>,
+        args: &[Term],
     ) -> Result<Term, Exception> {
-        // HO_BIF_REGISTRY is empty at v0.5 (all 11 entries dropped); see
-        // the registry doc + the lib.rs "Higher-order functions" section.
-        // The seam is preserved so a future HO BIF that genuinely needs the
-        // apply_fun-from-BIF path can register here; today an idx lookup
-        // is an out-of-range bug.
-        panic!(
-            "HoBifTable index {idx} out of range (HO_BIF_REGISTRY is empty; \
-             a stale registration somewhere?)"
-        );
+        use crate::higher_order::{
+            lists_filtermap_2_ho, lists_merge_3_ho, lists_sort_2_ho, lists_umerge_3_ho,
+            lists_usort_2_ho, lists_zipwith_3_ho, lists_zipwith3_4_ho,
+        };
+        let entry = HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
+            panic!(
+                "HoBifTable index {} out of range (HO_BIF_REGISTRY len {})",
+                idx,
+                HO_BIF_REGISTRY.len()
+            )
+        });
+        match (entry.function, entry.arity) {
+            ("sort", 2) => lists_sort_2_ho(process, ctx, args),
+            ("usort", 2) => lists_usort_2_ho(process, ctx, args),
+            ("merge", 3) => lists_merge_3_ho(process, ctx, args),
+            ("umerge", 3) => lists_umerge_3_ho(process, ctx, args),
+            ("filtermap", 2) => lists_filtermap_2_ho(process, ctx, args),
+            ("zipwith", 3) => lists_zipwith_3_ho(process, ctx, args),
+            ("zipwith3", 4) => lists_zipwith3_4_ho(process, ctx, args),
+            (f, a) => panic!("unregistered lists HO BIF dispatch: {f}/{a}"),
+        }
     }
 }
 

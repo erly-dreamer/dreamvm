@@ -918,3 +918,51 @@ expected_value = "[]"
 # does not execute them. Add [[entries]] stanzas when the oracle test gains
 # HO_BIF_REGISTRY dispatch support.
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Higher-order BIFs (v0.6 gap-fill): sort/2, usort/2, merge/3, umerge/3,
+# filtermap/2, zipwith/3, zipwith3/4
+#
+# These BIFs take a Fun argument and are dispatched via HO_BIF_REGISTRY.
+# End-to-end dispatch is covered by unit tests in
+# crates/dreamvm-bif-lists/src/higher_order.rs (StubProcess).
+# Differential oracle entries require a .beam fixture with real funs and
+# are v0.6-IN (BEAM parity; see the oracle gap note in test strategy section
+# of docs/crates/dreamvm-bif-lists.md).
+#
+# Oracle values verified against OTP 28.3:
+#
+# lists:sort(fun(A,B) -> A =< B end, [3,1,2])
+#   = [1, 2, 3]
+#
+# lists:sort(fun(A,B) -> A >= B end, [1,2,3])
+#   = [3, 2, 1]  (descending)
+#
+# lists:usort(fun(A,B) -> A =< B end, [3,1,2,1])
+#   = [1, 2, 3]  (duplicates removed)
+#
+# lists:merge(fun(A,B) -> A =< B end, [1,3,5], [2,4,6])
+#   = [1, 2, 3, 4, 5, 6]
+#
+# lists:umerge(fun(A,B) -> A =< B end, [1,2,3], [2,3,4])
+#   = [1, 2, 3, 4]
+#
+# lists:filtermap(fun(X) -> if X rem 2 =:= 0 -> {true, X*2}; true -> false end end, [1,2,3,4])
+#   = [4, 8]
+#
+# lists:filtermap(fun(_) -> false end, [1,2,3])
+#   = []
+#
+# lists:zipwith(fun(X,Y) -> X+Y end, [1,2,3], [10,20,30])
+#   = [11, 22, 33]
+#
+# lists:zipwith(fun(X,Y) -> X+Y end, [], [])
+#   = []
+#
+# lists:zipwith3(fun(X,Y,Z) -> X+Y+Z end, [1,2], [10,20], [100,200])
+#   = [111, 222]
+#
+# NOTE: these are documentation entries only -- the BifTable dispatch test
+# does not execute them (HO BIFs route via HoBifTable, not BifTable).
+# Add [[entries]] stanzas when the oracle test gains HoBifTable dispatch.
+# ---------------------------------------------------------------------------

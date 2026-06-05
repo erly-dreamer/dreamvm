@@ -42,6 +42,7 @@
 
 mod construction;
 mod dispatch;
+mod higher_order;
 mod key;
 mod search;
 mod sequence;
