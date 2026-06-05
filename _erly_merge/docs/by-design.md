@@ -655,7 +655,7 @@ runtime AND error type was the wrong abstraction at v0.1;
 rolling out two parallel client bases captures most of the
 reuse without paying the function-color barrier cost.
 
-## Why do `-live` `sample()` wrappers silently discard cleanup errors?
+## Why do `-blocking` `sample()` wrappers silently discard cleanup errors?
 
 Every `sample()`-wrapping `-blocking` crate (cprof-blocking, msacc-blocking,
 instrument-blocking where applicable, fprof-blocking, eprof-blocking,

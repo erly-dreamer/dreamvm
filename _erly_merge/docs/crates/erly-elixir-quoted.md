@@ -63,7 +63,7 @@ source `file`/`line`/arm-index) needs *neither* this crate nor
 `erly-elixir-dbgi`. Elixir embeds `.ex` source lines in its
 debug info and they survive the
 `elixir_erl:debug_info(erlang_v1, ...)` conversion, so
-cover-live's form-patch path already has the source lines it
+erly-cover-blocking's form-patch path already has the source lines it
 needs (verified via probe + realotp). This crate is justified on
 toolbox-completeness grounds, not a single named consumer:
 structural anchors for formatters, refactoring tools, macro

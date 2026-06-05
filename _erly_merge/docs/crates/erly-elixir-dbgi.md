@@ -75,7 +75,7 @@ reverse-mapping (tier-A) needs *neither* this crate nor
 `erly-elixir-quoted`. Elixir's `elixir_erl:debug_info(erlang_v1,
 ...)` conversion preserves `.ex` source lines on branch nodes (and
 `erl_anno:generated` flags the synthesized `if`/`cond` arms), so
-cover-live's form-patch path already has what it needs (verified
+erly-cover-blocking's form-patch path already has what it needs (verified
 via probe + realotp). Elixir *line* coverage likewise ships
 without this crate via the same conversion. So this crate's
 trigger is its real consumer above (`erly-elixir-spec`), not

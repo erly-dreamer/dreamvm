@@ -203,7 +203,7 @@ The naive shape would be to change `on_event` from
 `-> (Option<PendingId>, Option<DistMessage>)` (or
 `Vec<DistMessage>`). That breaks every existing driver loop
 across `erly-anchor`, `erly-cluster`, `erly-otp-harness`,
-and 17 `-live` wrappers -- 20+ call sites for one new
+and 17 `-blocking` wrappers -- 20+ call sites for one new
 auto-emit case.
 
 The pattern that lives in the codebase instead:

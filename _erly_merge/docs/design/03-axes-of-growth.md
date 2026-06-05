@@ -110,7 +110,7 @@ The variety of analyses performed on lifted IR.
   mutation operator in place of a counter bump and a test-runner
   in place of a counter survey. The cost dropped sharply; what is
   still missing is the mutation-operator set and the test-runner
-  integration (itself out of scope for cover-live). Recorded as an
+  integration (itself out of scope for `erly-cover-blocking`). Recorded as an
   axis observation, NOT a roadmap promotion -- there is no consumer
   yet, and "the substrate is cheap now" is not the tool-builder
   test. Promote if a consumer profile (a mutation-testing tool
