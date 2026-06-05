@@ -2372,9 +2372,11 @@ impl Scheduler {
         let term_pid = dreamvm_term::Pid::new(pid.clone());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             self.port_table.close_ports_for_owner(pid, &handle);
-            // Task #63: release sockets/listeners owned by the dying process.
+            // Task #63: release TCP sockets/listeners owned by the dying process.
             dreamvm_bif_inet::close_owned_sockets_for_owner(&term_pid, &handle);
             dreamvm_bif_ssl::close_owned_sockets_for_owner(&term_pid, &handle);
+            // #if-4: release UDP sockets owned by the dying process.
+            dreamvm_bif_inet::close_owned_udp_for_owner(&term_pid, &handle);
         }
         // No tokio runtime: no ports/sockets can have been opened; nothing to do.
     }

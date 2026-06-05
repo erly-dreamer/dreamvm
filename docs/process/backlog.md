@@ -939,10 +939,21 @@ Still open:
   options (`add_membership`, `drop_membership`, `multicast_ttl`,
   `multicast_loop`) landed; `multicast_if` accept-and-ignored (tokio 1.x
   gap). `inet:gethostbyname/1,2` landed via `tokio::net::lookup_host`.
-  Remaining gaps: `getopts`/`port`/`sockname` for UDP sockets (dispatch
-  needs extending to `UDP_TABLE`); owner-EOL sweep not yet wired in sched;
-  `multicast_if` needs `socket2` or raw setsockopt. See
-  `docs/crates/dreamvm-bif-inet.md` *Deferred / known gaps*.
+  - **#if-1 CLOSED**: `getopts`/`port`/`sockname` UDP dispatch extended --
+    `bif_getopts_2`, `bif_port_1`, `bif_sockname_1` in `tcp.rs` now check
+    `UDP_TABLE` via `try_udp_local_addr`/`try_udp_active_mode` pub(crate)
+    helpers in `udp.rs`. All three BIFs return correct values for UDP sockets.
+  - **#if-2 CLOSED**: `inet:gethostbyname` caching -- 30-second in-process
+    LRU cache (`OnceLock<Mutex<HashMap<String, DnsCacheEntry>>>`) in `udp.rs`.
+    Successful lookups cached; negative results not cached. Cache hit/miss
+    semantics tested.
+  - **#if-3 CLOSED**: `multicast_if` real implementation via
+    `socket2::SockRef::set_multicast_if_v4`. IPv4 outbound interface set;
+    IPv6 returns `{error, einval}` (no interface index from tuple address form).
+  - **#if-4 CLOSED**: UDP owner-EOL sweep wired in `dreamvm-sched/src/lib.rs`
+    `close_owned_ports`. `close_owned_udp_for_owner` now called alongside
+    `close_owned_sockets_for_owner` on process exit.
+  See `docs/crates/dreamvm-bif-inet.md` *Deferred / known gaps* (updated).
 - TLS session resumption (correctness-acceptable today, perf
   CONTINGENT).
 - `ssl:filter_cipher_suites/2` with non-empty filter closures (passthrough

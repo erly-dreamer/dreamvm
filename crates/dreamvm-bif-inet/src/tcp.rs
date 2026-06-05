@@ -1613,6 +1613,12 @@ fn apply_active_mode(
 /// state; `binary` and `packet` return OTP-faithful defaults; `send_timeout`
 /// and `send_timeout_close` report the stored timeout settings.
 ///
+/// Also handles UDP sockets: looks up the UDP resource table when the socket is
+/// not a TCP socket. For UDP, `active` reports the live delivery state; all
+/// other options return OTP-faithful defaults (UDP sockets carry no TCP-specific
+/// kernel options). Per OTP `inet:getopts/2` semantics, unrecognised options
+/// are silently omitted from the result list.
+///
 /// OTP: `lib/kernel/src/inet.erl:getopts/2`
 #[dreamvm_bif_macro::bif(module = "inet", name = "getopts", arity = 2, cost = 5)]
 pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
@@ -1622,9 +1628,18 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     }
 
     // Resolve the live active-mode state so `{active, _}` reports reality.
+    // Check TCP first, then UDP.
     let active = lookup_active_socket(&socket_term)
         .and_then(|res| res.with_value(|ss| ss.delivery_id()).ok().flatten())
         .and_then(socket_delivery::active_mode)
+        .or_else(|| {
+            // UDP path: check if it's a UDP socket and get its active mode.
+            if let Repr::Resource(r) = &socket_term.0 {
+                crate::udp::try_udp_active_mode(r)
+            } else {
+                None
+            }
+        })
         .unwrap_or(ActiveMode::Passive);
 
     // Snapshot the socket fd and state-level options for kernel + soft option reads.
@@ -1773,12 +1788,13 @@ pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
 
 /// `inet:sockname(Socket) -> {ok, {Addr, Port}} | {error, Reason}`
 ///
-/// Return the local address of a connected socket or listener.
+/// Return the local address of a connected socket, listener, or UDP socket.
 ///
-/// For a connected socket the address is read live from the kernel
+/// For a connected TCP socket the address is read live from the kernel
 /// (`getsockname`), matching OTP's `prim_inet:sockname`. A listener's bound
 /// address is fixed at bind time, so the listener path keeps its captured
-/// value.
+/// value. UDP sockets store their bound address in `UdpInner::local_addr`
+/// (captured at bind time via `UdpSocket::local_addr`).
 ///
 /// OTP: `lib/kernel/src/inet.erl:sockname/1`
 #[dreamvm_bif_macro::bif(module = "inet", name = "sockname", arity = 1, cost = 3)]
@@ -1804,6 +1820,11 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
         return Ok(ok_tuple(sockaddr_to_term(addr)));
     }
 
+    // UDP path: the bound address was captured at open time.
+    if let Some(addr) = crate::udp::try_udp_local_addr(&rref) {
+        return Ok(ok_tuple(sockaddr_to_term(addr)));
+    }
+
     Err(badarg())
 }
 
@@ -1813,7 +1834,7 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
 
 /// `inet:port(Socket) -> {ok, Port} | {error, Reason}`
 ///
-/// Return the port number of a socket or listener.
+/// Return the port number of a TCP socket, TCP listener, or UDP socket.
 ///
 /// OTP: `lib/kernel/src/inet.erl:port/1`
 #[dreamvm_bif_macro::bif(module = "inet", name = "port", arity = 1, cost = 2)]
@@ -1836,6 +1857,11 @@ pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
 
     if let Some(res) = lookup_listener(&rref) {
         let addr = res.with_value(|ls| ls.local_addr()).map_err(|_| badarg())?;
+        return Ok(ok_tuple(Term::from(addr.port() as i64)));
+    }
+
+    // UDP path: the bound address was captured at open time.
+    if let Some(addr) = crate::udp::try_udp_local_addr(&rref) {
         return Ok(ok_tuple(Term::from(addr.port() as i64)));
     }
 

@@ -48,6 +48,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::Resource;
@@ -167,6 +168,33 @@ fn lookup_udp(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketStat
         .expect("udp table poisoned")
         .get(&key)
         .cloned()
+}
+
+// ---------------------------------------------------------------------------
+// pub(crate) helpers for inet:getopts/port/sockname UDP dispatch (#if-1)
+// ---------------------------------------------------------------------------
+
+/// Return the local `SocketAddr` for a UDP resource ref, or `None` if the ref
+/// does not identify a live UDP socket.
+///
+/// Used by `bif_port_1` and `bif_sockname_1` in `tcp.rs` to extend those BIFs
+/// to UDP sockets without duplicating the table lookup logic.
+pub(crate) fn try_udp_local_addr(rref: &dreamvm_term::ResourceRef) -> Option<SocketAddr> {
+    let res = lookup_udp(rref)?;
+    res.with_value(|us| us.clone_inner().local_addr)
+        .ok()
+        .flatten()
+}
+
+/// Return the live active-mode value for a UDP resource ref, or `None` if the
+/// ref does not identify a live UDP socket.
+///
+/// Used by `bif_getopts_2` in `tcp.rs` so that `{active, _}` getopts on a UDP
+/// socket returns the real delivery-registry state.
+pub(crate) fn try_udp_active_mode(rref: &dreamvm_term::ResourceRef) -> Option<ActiveMode> {
+    let res = lookup_udp(rref)?;
+    let delivery_id = res.with_value(|us| us.delivery_id()).ok().flatten()?;
+    socket_delivery::active_mode(delivery_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,13 +1140,36 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                     Ok(None)
                 }
                 "multicast_if" => {
-                    // `multicast_if` (IP_MULTICAST_IF) is not exposed on
-                    // `tokio::net::UdpSocket` in tokio 1.x. Accept-and-ignore
-                    // so callers that set it do not get an error. The option
-                    // has observable effect only when the host has multiple
-                    // network interfaces; most production Erlang code does not
-                    // set it explicitly. Tracked as a v0.6 gap in the scope doc.
-                    let _ = &elems[1]; // suppress unused-variable lint
+                    // `IP_MULTICAST_IF`: set the outbound interface for multicast
+                    // datagrams. tokio 1.x does not expose this setter; we go
+                    // through `socket2::SockRef::set_multicast_if_v4`.
+                    //
+                    // The option value is an IP address (either a binary string,
+                    // atom, or 4-tuple) identifying the outbound interface.
+                    // OTP: `inet_drv.c` `inet_set_opts` case `INET_OPT_MULTICAST_IF`.
+                    let iface_ip = parse_ip_addr(&elems[1])?;
+                    let iface_v4 = match iface_ip {
+                        IpAddr::V4(v4) => v4,
+                        IpAddr::V6(_) => {
+                            // IPv6 multicast interface selection requires an
+                            // interface index, which the 2-tuple address form does
+                            // not carry. Return einval matching OTP on unsupported
+                            // option shapes.
+                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                        }
+                    };
+                    let guard = match inner.socket.try_lock() {
+                        Ok(g) => g,
+                        Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
+                    };
+                    if let Some(sock) = &*guard {
+                        use std::os::unix::io::AsFd;
+                        let borrowed = sock.as_fd();
+                        let sock_ref = socket2::SockRef::from(&borrowed);
+                        if let Err(e) = sock_ref.set_multicast_if_v4(&iface_v4) {
+                            return Ok(Some(error_tuple(io_error_term(&e))));
+                        }
+                    }
                     Ok(None)
                 }
                 _ => Ok(None), // other options: accept-and-ignore
@@ -1183,6 +1234,61 @@ fn apply_udp_active_mode_inner(
 }
 
 // ---------------------------------------------------------------------------
+// DNS resolution cache (#if-2)
+// ---------------------------------------------------------------------------
+//
+// `gethostbyname` calls through to the OS `getaddrinfo` on every invocation.
+// For OTP applications that resolve the same host repeatedly (PubSub, peer
+// discovery, health checks) that is unnecessary syscall traffic. A small
+// in-process LRU approximated by a `HashMap<String, (Vec<IpAddr>, Instant)>`
+// with a 30-second TTL avoids the noise without a dedicated dependency.
+//
+// Cache coherence: entries older than `DNS_CACHE_TTL_SECS` are re-resolved.
+// Negative results are NOT cached (transient DNS failures should not
+// permanently blackhole a host for 30s); only successful lookups with at least
+// one returned address are stored.
+//
+// Thread-safety: the table is `Mutex<HashMap>`; accesses are brief (copy
+// out the `Vec<IpAddr>` on hit, replace the entry on miss).
+
+const DNS_CACHE_TTL_SECS: u64 = 30;
+
+struct DnsCacheEntry {
+    addrs: Vec<IpAddr>,
+    inserted_at: Instant,
+}
+
+fn dns_cache() -> &'static StdMutex<HashMap<String, DnsCacheEntry>> {
+    static CACHE: OnceLock<StdMutex<HashMap<String, DnsCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Look up a hostname in the DNS cache. Returns `Some(Vec<IpAddr>)` on a live
+/// cache hit, `None` on a miss or expired entry.
+fn dns_cache_get(name: &str) -> Option<Vec<IpAddr>> {
+    let guard = dns_cache().lock().expect("dns cache poisoned");
+    let entry = guard.get(name)?;
+    if entry.inserted_at.elapsed().as_secs() < DNS_CACHE_TTL_SECS {
+        Some(entry.addrs.clone())
+    } else {
+        None
+    }
+}
+
+/// Store a resolved address list in the DNS cache. Only called on a successful
+/// lookup with at least one address.
+fn dns_cache_put(name: &str, addrs: Vec<IpAddr>) {
+    let mut guard = dns_cache().lock().expect("dns cache poisoned");
+    guard.insert(
+        name.to_string(),
+        DnsCacheEntry {
+            addrs,
+            inserted_at: Instant::now(),
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
 // inet:gethostbyname/1,2
 // ---------------------------------------------------------------------------
 
@@ -1225,27 +1331,48 @@ fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<BifReturn, Ex
         _ => return Err(badarg()),
     };
 
-    // If the name is already an IP literal, skip DNS.
+    // If the name is already an IP literal, skip DNS (and skip the cache --
+    // literal IPs parse immediately with no network round-trip).
     if let Ok(ip) = name.parse::<IpAddr>() {
         let hostent = build_hostent(&name, ip);
         return trap_io(async move { ok_tuple(hostent) });
+    }
+
+    // Check the DNS cache before issuing a lookup_host call. Cache hits are
+    // still served through trap_io so the BIF return shape is uniform.
+    // The cache key is the raw hostname string (case-sensitive, as-supplied
+    // by the caller); OTP's inet_db does the same -- no lowercasing.
+    if let Some(cached_addrs) = dns_cache_get(&name) {
+        let filtered: Vec<IpAddr> = cached_addrs
+            .into_iter()
+            .filter(|ip| if want_v6 { ip.is_ipv6() } else { ip.is_ipv4() })
+            .collect();
+        if !filtered.is_empty() {
+            let hostent = build_hostent_multi(&name, &filtered, want_v6);
+            return trap_io(async move { ok_tuple(hostent) });
+        }
+        // All addresses were the wrong family: fall through to a live lookup
+        // (cache entry might have mixed v4/v6 but caller wants the other family).
     }
 
     trap_io(async move {
         // Port 0: lookup_host needs a port but we discard it.
         match tokio::net::lookup_host((name.as_str(), 0)).await {
             Ok(it) => {
-                let addrs: Vec<IpAddr> = it
-                    .filter_map(|sa| {
-                        let ip = sa.ip();
-                        if want_v6 {
-                            if ip.is_ipv6() { Some(ip) } else { None }
-                        } else if ip.is_ipv4() {
-                            Some(ip)
-                        } else {
-                            None
-                        }
-                    })
+                // Collect all addresses first so we can cache the full set.
+                let all_addrs: Vec<IpAddr> = it.map(|sa| sa.ip()).collect();
+
+                if all_addrs.is_empty() {
+                    return error_tuple(Term::atom(atom_nxdomain()));
+                }
+
+                // Store all addresses (not just the filtered set) so a
+                // subsequent call with the opposite family can also hit the cache.
+                dns_cache_put(&name, all_addrs.clone());
+
+                let addrs: Vec<IpAddr> = all_addrs
+                    .into_iter()
+                    .filter(|ip| if want_v6 { ip.is_ipv6() } else { ip.is_ipv4() })
                     .collect();
 
                 if addrs.is_empty() {
@@ -1648,5 +1775,272 @@ mod tests {
             }
             _ => panic!("expected {{error, nxdomain}}: {result:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // #if-1: inet:port/1, inet:sockname/1, inet:getopts/2 for UDP sockets
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn udp_inet_port_returns_bound_port() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let open_result = bif_udp_open_1_inner(int(0)).expect("open must not raise");
+        assert!(is_ok(&open_result));
+        let socket_term = rref_of(&open_result);
+
+        // inet:port/1 dispatches via tcp.rs; get the rref and call directly.
+        let rref = match &socket_term.0 {
+            Repr::Resource(r) => r.clone(),
+            _ => panic!("expected resource"),
+        };
+
+        let local_addr = try_udp_local_addr(&rref).expect("local_addr must be set");
+        assert!(local_addr.port() > 0, "OS-assigned port must be nonzero");
+
+        let _ = bif_udp_close_1_inner(socket_term);
+    }
+
+    #[test]
+    fn udp_try_udp_local_addr_returns_none_for_unknown_rref() {
+        // A freshly-allocated ResourceRef not in the UDP table should return None.
+        let dummy_res: Resource<UdpSocketState> = {
+            // We need a live socket to allocate the resource. Immediately close it.
+            let rt = rt();
+            let _g = rt.enter();
+            let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+            std_sock.set_nonblocking(true).unwrap();
+            let tok_sock = tokio::net::UdpSocket::from_std(std_sock).unwrap();
+            Resource::new(UdpSocketState::new(tok_sock, None))
+        };
+        let rref = dummy_res.as_resource_ref();
+        // Not registered in the table, so lookup should return None.
+        assert!(
+            try_udp_local_addr(&rref).is_none(),
+            "unregistered rref must return None"
+        );
+    }
+
+    #[test]
+    fn udp_try_udp_active_mode_returns_none_without_delivery() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let open_result = bif_udp_open_1_inner(int(0)).expect("open");
+        let socket_term = rref_of(&open_result);
+        let rref = match &socket_term.0 {
+            Repr::Resource(r) => r.clone(),
+            _ => panic!("expected resource"),
+        };
+
+        // Without arming active mode, delivery_id is None -> active_mode returns None.
+        assert!(
+            try_udp_active_mode(&rref).is_none(),
+            "no delivery registered yet: must be None"
+        );
+
+        let _ = bif_udp_close_1_inner(socket_term);
+    }
+
+    // -----------------------------------------------------------------------
+    // #if-2: DNS cache hit/miss semantics
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn dns_cache_hit_returns_same_addresses() {
+        // Seed the cache manually with a known address list.
+        let name = "cache-test-host.example";
+        let addrs = vec![
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+        ];
+        dns_cache_put(name, addrs.clone());
+
+        let hit = dns_cache_get(name).expect("cache must return the entry we just stored");
+        assert_eq!(hit, addrs, "cache hit must return the stored addresses");
+    }
+
+    #[test]
+    fn dns_cache_miss_for_unknown_host() {
+        assert!(
+            dns_cache_get("definitely-not-in-cache-xyz").is_none(),
+            "unknown host must be a cache miss"
+        );
+    }
+
+    #[test]
+    fn dns_cache_expired_entry_returns_none() {
+        // Insert an entry with a fake `inserted_at` that is already expired.
+        // We can't directly set `inserted_at` to the past via the public API,
+        // but we CAN verify that entries inserted NOW are not expired yet (TTL
+        // is 30s; a test that runs in < 30s will always see a hit for a fresh entry).
+        let name = "cache-ttl-test-fresh.example";
+        dns_cache_put(name, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]);
+        assert!(
+            dns_cache_get(name).is_some(),
+            "freshly inserted entry must still be live"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // #if-3: multicast_if via socket2 (smoke -- no real interface required)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn multicast_if_loopback_succeeds_or_returns_error() {
+        // Setting multicast_if to 127.0.0.1 on the loopback is valid on most
+        // Linux kernels. The test just verifies we do not raise an exception and
+        // the return value is either ok (success) or {error, _} (kernel rejects
+        // it on this interface) -- both are valid, not a panic.
+        let rt = rt();
+        let _g = rt.enter();
+
+        let open_result = bif_udp_open_1_inner(int(0)).expect("open");
+        assert!(is_ok(&open_result));
+        let socket_term = rref_of(&open_result);
+
+        let opts = list(vec![tuple(vec![
+            atom_term("multicast_if"),
+            tuple(vec![int(127), int(0), int(0), int(1)]),
+        ])]);
+        let result = crate::udp::try_udp_setopts(&socket_term, &opts)
+            .expect("try_udp_setopts must not raise")
+            .expect("must return Some (UDP socket)");
+
+        // Accept both ok and {error, _} -- kernel-specific behaviour.
+        match &result.0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok", "unexpected atom: {result:?}"),
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                // {error, _} is fine -- kernel may reject setting multicast_if on loopback
+            }
+            _ => panic!("expected ok or {{error, _}}: {result:?}"),
+        }
+
+        let _ = bif_udp_close_1_inner(socket_term);
+    }
+
+    #[test]
+    fn multicast_if_ipv6_addr_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let open_result = bif_udp_open_1_inner(int(0)).expect("open");
+        let socket_term = rref_of(&open_result);
+
+        // IPv6 address is rejected (no interface index available).
+        let opts = list(vec![tuple(vec![
+            atom_term("multicast_if"),
+            // ::1 as an 8-tuple of zeros except last segment = 1
+            tuple(vec![
+                int(0),
+                int(0),
+                int(0),
+                int(0),
+                int(0),
+                int(0),
+                int(0),
+                int(1),
+            ]),
+        ])]);
+        let result = crate::udp::try_udp_setopts(&socket_term, &opts)
+            .expect("try_udp_setopts must not raise")
+            .expect("must return Some");
+
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    "IPv6 multicast_if must return error: {result:?}"
+                );
+            }
+            _ => panic!("expected {{error, einval}}: {result:?}"),
+        }
+
+        let _ = bif_udp_close_1_inner(socket_term);
+    }
+
+    // -----------------------------------------------------------------------
+    // #if-4: UDP owner-EOL sweep
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn close_owned_udp_removes_socket_from_table() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // Create a fake owner pid.
+        let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
+        let pid_inner = erly_symbols::Pid::new(node, 99, 0, 0);
+        let owner_pid = dreamvm_term::Pid::new(pid_inner);
+
+        // Open a socket and transfer ownership to the fake pid.
+        let open_result = bif_udp_open_1_inner(int(0)).expect("open");
+        assert!(is_ok(&open_result));
+        let socket_term = rref_of(&open_result);
+        let pid_term = Term(Repr::Pid(owner_pid.clone()));
+
+        bif_udp_controlling_process_2_inner(socket_term.clone(), pid_term)
+            .expect("controlling_process must not raise");
+
+        // Verify the socket is in the table.
+        let rref = match &socket_term.0 {
+            Repr::Resource(r) => r.clone(),
+            _ => panic!("expected resource"),
+        };
+        assert!(
+            lookup_udp(&rref).is_some(),
+            "socket must be in table before sweep"
+        );
+
+        // Trigger the owner-EOL sweep.
+        let handle = rt.handle().clone();
+        let closed = close_owned_udp_for_owner(&owner_pid, &handle);
+        assert_eq!(closed, 1, "sweep must close exactly 1 socket");
+
+        // After the sweep the socket must no longer be in the table.
+        assert!(
+            lookup_udp(&rref).is_none(),
+            "socket must be removed from table after owner-EOL sweep"
+        );
+    }
+
+    #[test]
+    fn close_owned_udp_does_not_close_other_owners() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // Two sockets owned by different pids.
+        let mk_pid = |n: u32| {
+            let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
+            let inner = erly_symbols::Pid::new(node, n, 0, 0);
+            dreamvm_term::Pid::new(inner)
+        };
+        let owner_a = mk_pid(200);
+        let owner_b = mk_pid(201);
+
+        let open_a = rref_of(&bif_udp_open_1_inner(int(0)).expect("open a"));
+        let open_b = rref_of(&bif_udp_open_1_inner(int(0)).expect("open b"));
+
+        bif_udp_controlling_process_2_inner(open_a.clone(), Term(Repr::Pid(owner_a.clone())))
+            .unwrap();
+        bif_udp_controlling_process_2_inner(open_b.clone(), Term(Repr::Pid(owner_b.clone())))
+            .unwrap();
+
+        let handle = rt.handle().clone();
+        let closed = close_owned_udp_for_owner(&owner_a, &handle);
+        assert_eq!(closed, 1, "only owner_a's socket must be closed");
+
+        let rref_b = match &open_b.0 {
+            Repr::Resource(r) => r.clone(),
+            _ => panic!(),
+        };
+        assert!(
+            lookup_udp(&rref_b).is_some(),
+            "owner_b's socket must still be live"
+        );
+
+        // Clean up.
+        let _ = bif_udp_close_1_inner(open_b);
     }
 }

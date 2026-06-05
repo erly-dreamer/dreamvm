@@ -98,21 +98,26 @@ Resolves via `tokio::net::lookup_host` (OS `getaddrinfo`). Returns
 
 ### Deferred / known gaps
 
-- **`multicast_if` (`IP_MULTICAST_IF`)**: tokio 1.x exposes no setter. The
-  option is accepted-and-ignored. Fix requires either `socket2` crate or a
-  raw `setsockopt` wrapper; tracked as a v0.6 follow-up.
 - **IPv6 multicast**: `join_multicast_v6` / `leave_multicast_v6` require
   an interface index (not available from the 2-tuple address form OTP uses).
   Returns `{error, einval}` on IPv6 membership attempts.
-- **UDP `inet:getopts/2`**: the UDP socket is not in `SOCKET_TABLE` so the
-  existing `getopts` BIF returns `badarg`. A follow-up should teach `getopts`
-  to also look in `UDP_TABLE`.
-- **`inet:port/1` / `inet:sockname/1` for UDP**: same gap -- UDP sockets are
-  not in `SOCKET_TABLE`. `local_addr` is stored on `UdpSocketState`; the
-  dispatch just needs extending.
-- **Owner-EOL UDP sweep**: `close_owned_udp_for_owner` is implemented but
-  not yet called from the scheduler's process-exit path. Needs wiring in
-  `dreamvm-sched` alongside the TCP counterpart.
+
+### Resolved gaps (v0.6 agent session)
+
+- **`multicast_if` (`IP_MULTICAST_IF`)** -- CLOSED. Implemented via
+  `socket2::SockRef::set_multicast_if_v4` in `apply_udp_setopts_opt`. IPv4
+  outbound interface is set via the kernel `setsockopt`; IPv6 still returns
+  `{error, einval}` (no interface index from the 2-tuple form).
+- **UDP `inet:getopts/2`** -- CLOSED. `bif_getopts_2` in `tcp.rs` now falls
+  through to `udp::try_udp_active_mode` when the socket is not in `SOCKET_TABLE`,
+  returning the live `{active, _}` state for UDP sockets.
+- **`inet:port/1` / `inet:sockname/1` for UDP** -- CLOSED. Both BIFs now check
+  `udp::try_udp_local_addr` as a final fallback after the TCP/listener paths,
+  returning the bound address captured at `gen_udp:open` time.
+- **Owner-EOL UDP sweep** -- CLOSED. `close_owned_udp_for_owner` is now called
+  from `close_owned_ports` in `dreamvm-sched/src/lib.rs` alongside the TCP
+  counterpart. A process that exits without calling `gen_udp:close/1` now
+  releases its UDP sockets on exit.
 - **`inet:controlling_process/2` -- caller-pid check + mailbox flush
   (partial)**: ownership transfer (`SocketState::set_owner`) and active-mode
   re-target (`socket_delivery::set_owner`) are done. Missing: (1) OTP's
