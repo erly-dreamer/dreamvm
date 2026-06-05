@@ -62,6 +62,12 @@ fn run_fixture(fixture_name: &str) -> Term {
         SpawnOpts::default(),
     );
 
+    // Drive up to 5_000 slots. On `Drained`, sleep 5ms so wall-clock advances
+    // for any pending receive-after timer; if 50 consecutive drains see no
+    // forward progress, give up. Mirrors the `async_bif_trap` test pattern --
+    // the alternative (panic on first Drained) would race against timers like
+    // `receive ... after 50` that the fixtures rely on.
+    let mut consecutive_drains = 0;
     for _ in 0..5_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry_pid => return value,
@@ -69,10 +75,18 @@ fn run_fixture(fixture_name: &str) -> Term {
                 panic!("fixture {fixture_name}: entry pid raised: {err:?}")
             }
             RunResult::Drained => {
-                panic!("fixture {fixture_name}: scheduler drained before entry pid exited")
+                consecutive_drains += 1;
+                if consecutive_drains >= 50 {
+                    panic!(
+                        "fixture {fixture_name}: scheduler drained 50 times consecutively without forward progress"
+                    )
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             RunResult::NodeTerminated(r) => panic!("node terminated: {r:?}"),
-            _ => {}
+            _ => {
+                consecutive_drains = 0;
+            }
         }
     }
     panic!("fixture {fixture_name}: entry pid did not exit within 5_000 slots")
@@ -90,14 +104,7 @@ fn assert_pass(result: &Term, fixture_name: &str) {
 // Unlink async protocol
 // ---------------------------------------------------------------------------
 
-/// Note: `BifTable::new()` uses `inventory` which panics on duplicate
-/// registration when the test binary calls it multiple times in parallel.
-/// The dreamvm-sched test suite has 38 pre-existing failures from this issue.
-/// These integration tests hit the same infrastructure limitation and must
-/// run with `--test-threads=1`. Mark `#[ignore]` so `cargo test` doesn't count
-/// them as new failures; run explicitly with `-- --ignored` + `--test-threads=1`.
 #[test]
-#[ignore = "unlink_ack_protocol fixture now resolves spawn/1 (commit 8b8d399) but the child process running the closure does not appear to be scheduled before the parent's `receive {b_exiting, B}` times the scheduler drain test out. Needs a deeper look at SpawnIntent::Mfa closure entry vs. the captured-env initial-register convention."]
 fn unlink_ack_protocol_passes() {
     // Exercises the OTP async unlink protocol end-to-end:
     //   1. link(B) -> unlink(B) -> B runs -> no exit arrives after unlink.
