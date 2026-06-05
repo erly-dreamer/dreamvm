@@ -501,11 +501,20 @@ Closed in v0.6 Chain D batch:
   - **`fullsweep_after`**: stored and wired to `ProcessHeap::set_max_minor_gcs`.
     Setting N forces a full sweep after N minor collections.
   - **`min_bin_vheap_size`**: stored for honest read-back; no functional GC
-    effect at v0.6 (no separate binary vheap).
+    effect at v0.6 (no separate binary vheap -- all terms including binaries
+    live on the process heap as `Repr::Binary`).  #ep-3: confirmed no
+    consumer fails on the stub; real binary vheap requires a GC repr rework
+    (v0.7-CONTINGENT).  See dreamvm-process.md Deferred.
   - **`message_queue_data`**: stored (`ProcessFlags.message_queue_data_off_heap`);
     the `on_heap` vs `off_heap` distinction is used by `max_heap_size`
     enforcement (off_heap mailboxes don't count toward the limit).
   - **`async_dist`**: already stored (no dist-level async path yet; stub correct).
+  - ~~**`save_calls`**: stored and wired.~~ CLOSED (#ep-5): `process_flag(save_calls,
+    N)` sets `ProcessFlags::save_calls_depth` and sizes the ring buffer;
+    the interpreter pushes at user-module `CallExt` dispatch;
+    `process_info(Pid, last_calls)` returns `{last_calls, [{M,F,A},...]}` or
+    `{last_calls, false}` when disabled.  BIF dispatches not recorded (see
+    dreamvm-bif-erlang.md deferred).
 - ~~**Multi-ref-per-observer monitor tracking.**~~ CLOSED (pre-existing):
   `monitors_in` is keyed by `ErlRef`, supporting multiple monitors from the
   same observer (each with a distinct ref). Confirmed in scope-doc.
@@ -520,9 +529,14 @@ Closed in v0.6 Chain D batch:
   `current_location`, `current_stacktrace` for `self()` already served
   by interp intercept; cross-process targets return stub values (require
   layer-7 execution state). `stack_size` returns 0 (cross-process stack
-  depth requires layer-7 ProcessImpl; deferred). (`initial_call` and
-  `monitored_by` landed earlier; `backtrace` / `last_calls` are stubbed
-  -- see dreamvm-bif-erlang.md deferred section.)
+  depth requires layer-7 ProcessImpl; deferred). `initial_call` and
+  `monitored_by` landed earlier.
+  ~~`backtrace`~~ CLOSED (#ep-4): self-case now formats a `Mod:Fun/Arity\n`
+  text binary from the live call stack (interp intercept); cross-process
+  returns empty binary (layer 7 not reachable from layer 6).
+  ~~`last_calls`~~ CLOSED (#ep-5): `process_flag(save_calls, N)` wired;
+  ring buffer on `Process`; interp pushes at user-module CallExt;
+  `process_info` returns `{last_calls, [{M,F,A},...]}` or `false`.
   Remaining deferred: cross-process `dictionary` real snapshot,
   `stack_size` real value, `garbage_collecting` status during GC sweep.
 - **CLOSED (#sf-2).** `erlang:suspend_process/1` + `erlang:resume_process/1` +
@@ -1118,12 +1132,17 @@ Still open:
 - **`Expr::Var(n)` still returns `Nil` for unbound `$N`** (OTP would fail the
   guard clause). Low-priority; no known match-spec emits unbound `$N` in
   guard position. v0.6-IN when a consumer triggers it.
-- `read_concurrency` / `write_concurrency` real sharding (flags
-  accepted today, no structural effect).
+- ~~`read_concurrency` / `write_concurrency` flags accepted, stored, and read
+  back via `ets:info/2`.~~ CLOSED (#ep-1): 8 unit tests; `auto` normalised;
+  `setopts` round-trip verified.  Real CATree sharding is v0.6-CONTINGENT
+  (see dreamvm-ets.md Deferred).
 - `ets:select_count/2`, `rename/2`, `setopts/2`, `safe_fixtable/2`,
   `take/2`, `match_spec_run/2`, `match_spec_compile/1`,
   `repair_continuation/2` (missing BIFs).
-- `decentralized_counters`.
+- ~~`decentralized_counters` accepted and stored.~~ CLOSED (#ep-2): flag
+  parsed, stored in `TableOptions`, returned by `ets:info/2`; 3 unit tests.
+  Structural sharded counters deferred to v0.7 (multi-scheduler substrate).
+  See dreamvm-ets.md Deferred.
 
 ## Application / OTP
 

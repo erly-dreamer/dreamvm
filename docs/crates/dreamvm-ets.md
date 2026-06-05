@@ -200,15 +200,29 @@ is deferred.
 - **`eval_guard` ordering comparators (Lt/Gt/Le/Ge) clone per side per row.**
   O(rows) allocations per comparator per row. Profile when select is benchmarked;
   optimise if hot. v0.6-CONTINGENT (perf trigger).
+- **`read_concurrency` / `write_concurrency` real sharding**: flags are
+  accepted, stored, and read back honestly via `ets:info/2` (#ep-1 chunk:
+  8 unit tests, `{write_concurrency, auto}` normalised to `true`, `setopts/2`
+  round-trip verified).  The underlying lock is `std::sync::RwLock` which
+  already permits concurrent reads; the flags have no additional structural
+  effect at v0.6.  The real CATree shard split (per-key sharding + lock-free
+  reads) is v0.6-CONTINGENT (trigger: concurrent scheduler benchmarks show
+  contention; `parking_lot` / `crossbeam` not yet in workspace deps).
+  OTP source: `erl_db.c::ets_new_2` `am_read_concurrency` / `am_write_concurrency`
+  arms; `erl_db.c::ets_info_2` read-back.
+- **`decentralized_counters` flag accepted and stored**: `{decentralized_counters,
+  boolean()}` is parsed at `ets:new/2` and `ets:setopts/2`, stored in
+  `TableOptions`, and returned by `ets:info/2` (#ep-2 chunk: 3 unit tests).
+  No structural effect at v0.6 (DREAM uses implicit size counts over the backing
+  map; no per-scheduler atomic counters).  Real sharded counters require the
+  multi-scheduler substrate: v0.7-CONTINGENT (trigger: multi-scheduler benchmark
+  shows contention on `update_counter`).  OTP source: `erl_db.c::ets_new_2`
+  `am_decentralized_counters` arm; `erl_db.c::ets_info_2` line 5512.
 - **CATree backend**: requires per-key sharding + lock-free reads. v0.6-CONTINGENT
   (perf trigger; concurrent scheduler benchmarks must show contention to justify).
   The existing `std::sync::RwLock` over `BTreeMap` is correct and sufficient.
-  `read_concurrency`/`write_concurrency` flags are accepted and stored but have
-  no structural shard effect.
 - **Match-spec compiled-to-native**: v0.6-CONTINGENT (trigger: Cranelift JIT
   landing + perf benchmarks showing interpreter match-spec cost is a bottleneck).
-- **`decentralized_counters`**: counters scoped to multi-scheduler concurrency;
-  v0.6-CONTINGENT (trigger: multi-scheduler benchmark shows contention).
 - **ETS-to-dets sync.** Not required until Mnesia support is targeted.
 - **Full `#[bif]` macro decoration for `ets:*/N`**: the A5 fix-pass wired the
   regular + 2 HO ETS BIFs via `EtsBifTable` / `EtsHoBifTable` in the

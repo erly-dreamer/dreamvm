@@ -296,6 +296,26 @@ pub struct TableOptions {
     /// Accepted and stored but not structurally effective at v0.3.
     /// OTP: `compressed` option.
     pub compressed: bool,
+
+    /// Whether to use decentralised per-scheduler counters for `size` and
+    /// `memory` (`{decentralized_counters, boolean()}`).
+    ///
+    /// In OTP this switches the internal `size` / `memory` counters from a
+    /// single shared counter to per-scheduler atomics that are summed on read.
+    /// It reduces write contention on insert-heavy workloads at the cost of
+    /// slower `ets:info(T, size)` reads.
+    ///
+    /// DREAM has a single-scheduler model at v0.6: all counters are implicit
+    /// over the backing map (`HashMap::values().map(|v| v.len()).sum()`), so
+    /// this option has no structural effect.  Stored for honest read-back via
+    /// `ets:info/2`.
+    ///
+    /// v0.7-CONTINGENT: real sharded counters require the multi-scheduler
+    /// substrate.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_new_2` around
+    /// `am_decentralized_counters`; `erl_db.c::ets_info_2` at line 5512.
+    pub decentralized_counters: bool,
 }
 
 impl Default for TableOptions {
@@ -309,6 +329,7 @@ impl Default for TableOptions {
             write_concurrency: false,
             heir: HeirConfig::None,
             compressed: false,
+            decentralized_counters: false,
         }
     }
 }
@@ -1167,6 +1188,14 @@ impl Table {
             (
                 "compressed",
                 atom_term(if self.options.compressed {
+                    "true"
+                } else {
+                    "false"
+                }),
+            ),
+            (
+                "decentralized_counters",
+                atom_term(if self.options.decentralized_counters {
                     "true"
                 } else {
                     "false"

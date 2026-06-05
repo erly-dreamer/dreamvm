@@ -1366,6 +1366,7 @@ impl EtsRegistry {
             Protection(AccessMode),
             ReadConcurrency(bool),
             WriteConcurrency(bool),
+            DecentralizedCounters(bool),
         }
 
         let mut changes: Vec<SetOpt> = Vec::with_capacity(opts_list.len());
@@ -1408,7 +1409,14 @@ impl EtsRegistry {
                             changes.push(SetOpt::ReadConcurrency(is_true_atom(&elems[1])));
                         }
                         "write_concurrency" => {
-                            changes.push(SetOpt::WriteConcurrency(is_true_atom(&elems[1])));
+                            // OTP accepts `auto` as equivalent to `true`.
+                            let v = is_true_atom(&elems[1])
+                                || matches!(&elems[1].0,
+                                    Repr::Atom(a) if a.atom().as_str() == "auto");
+                            changes.push(SetOpt::WriteConcurrency(v));
+                        }
+                        "decentralized_counters" => {
+                            changes.push(SetOpt::DecentralizedCounters(is_true_atom(&elems[1])));
                         }
                         _ => return Err(EtsError::BadArg),
                     }
@@ -1450,6 +1458,9 @@ impl EtsRegistry {
                 }
                 SetOpt::WriteConcurrency(v) => {
                     t.options.write_concurrency = v;
+                }
+                SetOpt::DecentralizedCounters(v) => {
+                    t.options.decentralized_counters = v;
                 }
             }
         }
@@ -2012,7 +2023,18 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                         opts.read_concurrency = is_true_atom(&elems[1]);
                     }
                     "write_concurrency" => {
-                        opts.write_concurrency = is_true_atom(&elems[1]);
+                        // OTP also accepts `auto` (same as true) for adaptive
+                        // write-concurrency.  DREAM stores a boolean; `auto`
+                        // is treated as `true` for read-back purposes.
+                        opts.write_concurrency = is_true_atom(&elems[1])
+                            || matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "auto");
+                    }
+                    "decentralized_counters" => {
+                        // OTP: `{decentralized_counters, boolean()}` -- per-scheduler
+                        // size/memory counters.  DREAM has no multi-scheduler at v0.6;
+                        // stored for honest read-back only (no structural effect).
+                        // OTP source: `erl_db.c::ets_new_2` `am_decentralized_counters`.
+                        opts.decentralized_counters = is_true_atom(&elems[1]);
                     }
                     "heir" => {
                         // {heir, none} handled when elems.len() == 2.
@@ -3108,5 +3130,174 @@ mod tests {
         );
         reg.set_max_tables(9999);
         assert_eq!(reg.max_tables(), 9999);
+    }
+
+    // -----------------------------------------------------------------------
+    // ep-1: read_concurrency / write_concurrency flags stored and read back
+    // -----------------------------------------------------------------------
+
+    /// `{read_concurrency, true}` is stored and reflected by `ets:info/2`.
+    ///
+    /// OTP: `ets:info(T, read_concurrency)` returns `true` when the table
+    /// was created with `{read_concurrency, true}`.
+    /// OTP source: `erl_db.c::ets_info_2` case for `am_read_concurrency`.
+    #[test]
+    fn read_concurrency_flag_stored_and_read_back() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let opts_term = list_term(vec![
+            atom("set"),
+            tuple(vec![atom("read_concurrency"), atom("true")]),
+        ]);
+        let opts = parse_table_options(&opts_term).unwrap();
+        assert!(opts.read_concurrency, "flag must be set");
+        let id = reg.new_table(atom("rc_tab"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        let info_val = reg.info_item(&tid, &owner, "read_concurrency").unwrap();
+        assert!(
+            matches!(&info_val.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "ets:info(T, read_concurrency) must return true, got {info_val:?}"
+        );
+    }
+
+    /// `{write_concurrency, true}` is stored and reflected by `ets:info/2`.
+    #[test]
+    fn write_concurrency_flag_stored_and_read_back() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let opts_term = list_term(vec![
+            atom("set"),
+            tuple(vec![atom("write_concurrency"), atom("true")]),
+        ]);
+        let opts = parse_table_options(&opts_term).unwrap();
+        assert!(opts.write_concurrency, "flag must be set");
+        let id = reg.new_table(atom("wc_tab"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        let info_val = reg.info_item(&tid, &owner, "write_concurrency").unwrap();
+        assert!(
+            matches!(&info_val.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "ets:info(T, write_concurrency) must return true, got {info_val:?}"
+        );
+    }
+
+    /// `{write_concurrency, auto}` is accepted and treated as true.
+    ///
+    /// OTP: `write_concurrency` accepts `boolean() | auto`; `auto` enables
+    /// adaptive write-concurrency.  DREAM maps it to `true` for read-back.
+    /// OTP source: `erl_db.c::ets_new_2` option parser.
+    #[test]
+    fn write_concurrency_auto_is_accepted() {
+        let opts_term = list_term(vec![
+            atom("set"),
+            tuple(vec![atom("write_concurrency"), atom("auto")]),
+        ]);
+        let opts = parse_table_options(&opts_term).unwrap();
+        // `auto` must be stored as `true` for honest read-back.
+        assert!(
+            opts.write_concurrency,
+            "`auto` must be normalised to true for read-back"
+        );
+    }
+
+    /// `{read_concurrency, false}` stores false (default already, but explicit).
+    #[test]
+    fn read_concurrency_false_is_stored() {
+        let opts_term = list_term(vec![tuple(vec![atom("read_concurrency"), atom("false")])]);
+        let opts = parse_table_options(&opts_term).unwrap();
+        assert!(!opts.read_concurrency);
+    }
+
+    /// `setopts/2` can flip `read_concurrency` after creation.
+    #[test]
+    fn setopts_read_concurrency_round_trip() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("rc2"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        // Flip on.
+        let opt = tuple(vec![atom("read_concurrency"), atom("true")]);
+        reg.setopts(&tid, &owner, &opt).unwrap();
+        let info_on = reg.info_item(&tid, &owner, "read_concurrency").unwrap();
+        assert!(
+            matches!(&info_on.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "after setopts read_concurrency=true, info must return true"
+        );
+        // Flip off.
+        let opt_off = tuple(vec![atom("read_concurrency"), atom("false")]);
+        reg.setopts(&tid, &owner, &opt_off).unwrap();
+        let info_off = reg.info_item(&tid, &owner, "read_concurrency").unwrap();
+        assert!(
+            matches!(&info_off.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            "after setopts read_concurrency=false, info must return false"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // ep-2: decentralized_counters flag stored and read back
+    // -----------------------------------------------------------------------
+
+    /// `{decentralized_counters, true}` is stored and reflected by `ets:info/2`.
+    ///
+    /// OTP: `ets:info(T, decentralized_counters)` returns the flag value.
+    /// OTP source: `erl_db.c::ets_info_2` case for `am_decentralized_counters`.
+    #[test]
+    fn decentralized_counters_stored_and_read_back() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let opts_term = list_term(vec![
+            atom("set"),
+            tuple(vec![atom("decentralized_counters"), atom("true")]),
+        ]);
+        let opts = parse_table_options(&opts_term).unwrap();
+        assert!(opts.decentralized_counters, "flag must be set");
+        let id = reg.new_table(atom("dc_tab"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        let info_val = reg
+            .info_item(&tid, &owner, "decentralized_counters")
+            .unwrap();
+        assert!(
+            matches!(&info_val.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "ets:info(T, decentralized_counters) must return true, got {info_val:?}"
+        );
+    }
+
+    /// `{decentralized_counters, false}` is the default; `ets:info` returns false.
+    #[test]
+    fn decentralized_counters_default_is_false() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("dc_def"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let info_val = reg
+            .info_item(&tid, &owner, "decentralized_counters")
+            .unwrap();
+        assert!(
+            matches!(&info_val.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            "default decentralized_counters must be false"
+        );
+    }
+
+    /// `setopts/2` can flip `decentralized_counters` after creation.
+    #[test]
+    fn setopts_decentralized_counters_round_trip() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("dc_so"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let opt = tuple(vec![atom("decentralized_counters"), atom("true")]);
+        reg.setopts(&tid, &owner, &opt).unwrap();
+        let info_val = reg
+            .info_item(&tid, &owner, "decentralized_counters")
+            .unwrap();
+        assert!(
+            matches!(&info_val.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "after setopts decentralized_counters=true, info must return true"
+        );
     }
 }
