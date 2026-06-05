@@ -1,7 +1,7 @@
 # dreamvm-process
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented)
+Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -116,7 +116,8 @@ Exit signal semantics cited from OTP source:
 
 - `Process` struct: PID, heap (`dreamvm-gc::ProcessHeap`), mailbox
   (`dreamvm-mailbox::Mailbox`), link set, monitor table, process
-  flags, status, signal queue (`signal_queue::SignalQueue`).
+  flags, status, signal queue (`signal_queue::SignalQueue`),
+  `initial_call: Option<(AtomIndex, AtomIndex, u32)>` (v0.6).
 - `ProcessTable`: in-VM process registry. Coordinates spawn, exit
   propagation, link/monitor dispatch at v0.2 (single-scheduler).
 - `PidGenerator`: monotonically-increasing local PID counter. Issues

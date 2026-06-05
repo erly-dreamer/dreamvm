@@ -2800,6 +2800,9 @@ impl Scheduler {
                     interp.set_args(&intent_args);
                     interp.ip = entry_ip;
 
+                    // Clone the MFA atoms for initial_call BEFORE moving into Task.
+                    let initial_call_mfa = (intent_module.clone(), intent_function.clone(), arity);
+
                     // Build the Task and enqueue at Normal priority.
                     let task = Task::new(
                         pid_term,
@@ -2811,6 +2814,12 @@ impl Scheduler {
 
                     if let Some(proc) = self.table.get_mut(&pid) {
                         proc.status = ProcessStatus::Runnable;
+                        // Persist the spawn MFA as `initial_call` for
+                        // `process_info(Pid, initial_call)`. OTP records
+                        // this in `rp->u.initial` at spawn time
+                        // (`erts/emulator/beam/erl_bif_info.c`
+                        // `ERTS_PI_IX_INITIAL_CALL`).
+                        proc.initial_call = Some(initial_call_mfa);
                     }
                     self.pool.enqueue(pid, task, Priority::Normal);
                 }

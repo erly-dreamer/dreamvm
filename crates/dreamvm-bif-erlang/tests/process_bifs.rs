@@ -14,6 +14,8 @@ use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_term::{Pid, Repr, Term};
 
+// `erly_symbols` needed for atom_term helper below.
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -345,4 +347,195 @@ fn garbage_collect_1_raises_badarg_for_non_pid() {
     .expect_err("garbage_collect/1 must raise badarg for non-pid");
 
     assert_eq!(err.class, dreamvm_error::Class::Error);
+}
+
+// ---------------------------------------------------------------------------
+// process_info: initial_call
+// ---------------------------------------------------------------------------
+
+fn atom_term(name: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
+}
+
+#[test]
+fn process_info_initial_call_returns_undefined_when_not_set() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let pid_term = Term(Repr::Pid(caller.clone()));
+    let key = atom_term("initial_call");
+    let result = dispatch(
+        &table,
+        "erlang",
+        "process_info",
+        2,
+        &caller,
+        &[pid_term, key],
+        &mut pt,
+    )
+    .expect("process_info/2 initial_call must not raise");
+
+    // {initial_call, undefined} when not set (root process).
+    match &result.0 {
+        Repr::Tuple(parts) if parts.len() == 2 => match &parts[1].0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "undefined",
+                "initial_call must be undefined when not set"
+            ),
+            other => panic!("expected atom 'undefined', got {other:?}"),
+        },
+        other => panic!("expected 2-tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn process_info_initial_call_returns_mfa_when_set() {
+    let atom_table = Arc::new(dreamvm_atom_table::AtomTable::default());
+    let table = ProcessBifTable::new();
+    let mut pt = ProcessTable::new(Arc::clone(&atom_table));
+    let caller = Pid::new(pt.spawn(SpawnOpts::default()));
+
+    // Manually set initial_call on the process (as drain_spawn_intents would).
+    let m = atom_table.intern("my_module").expect("intern");
+    let f = atom_table.intern("my_fun").expect("intern");
+    if let Some(proc) = pt.get_mut(caller.inner()) {
+        proc.initial_call = Some((m.clone(), f.clone(), 3u32));
+    }
+
+    let pid_term = Term(Repr::Pid(caller.clone()));
+    let key = atom_term("initial_call");
+    let result = dispatch(
+        &table,
+        "erlang",
+        "process_info",
+        2,
+        &caller,
+        &[pid_term, key],
+        &mut pt,
+    )
+    .expect("process_info/2 initial_call must not raise");
+
+    // {initial_call, {my_module, my_fun, 3}}
+    match &result.0 {
+        Repr::Tuple(parts) if parts.len() == 2 => match &parts[1].0 {
+            Repr::Tuple(mfa) if mfa.len() == 3 => {
+                match &mfa[0].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "my_module"),
+                    other => panic!("expected atom mod, got {other:?}"),
+                }
+                match &mfa[1].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "my_fun"),
+                    other => panic!("expected atom fun, got {other:?}"),
+                }
+                match &mfa[2].0 {
+                    Repr::Int(n) => assert_eq!(*n, 3),
+                    other => panic!("expected int arity, got {other:?}"),
+                }
+            }
+            other => panic!("expected 3-tuple MFA, got {other:?}"),
+        },
+        other => panic!("expected 2-tuple, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// process_info: monitored_by
+// ---------------------------------------------------------------------------
+
+#[test]
+fn process_info_monitored_by_returns_empty_list_when_none() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let pid_term = Term(Repr::Pid(caller.clone()));
+    let key = atom_term("monitored_by");
+    let result = dispatch(
+        &table,
+        "erlang",
+        "process_info",
+        2,
+        &caller,
+        &[pid_term, key],
+        &mut pt,
+    )
+    .expect("process_info/2 monitored_by must not raise");
+
+    match &result.0 {
+        Repr::Tuple(parts) if parts.len() == 2 => {
+            assert!(
+                matches!(parts[1].0, Repr::Nil),
+                "monitored_by must be [] when no monitors are set"
+            );
+        }
+        other => panic!("expected 2-tuple, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// process_info: backtrace + last_calls stubs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn process_info_backtrace_returns_tuple_with_binary() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let pid_term = Term(Repr::Pid(caller.clone()));
+    let key = atom_term("backtrace");
+    let result = dispatch(
+        &table,
+        "erlang",
+        "process_info",
+        2,
+        &caller,
+        &[pid_term, key],
+        &mut pt,
+    )
+    .expect("process_info/2 backtrace must not raise");
+
+    match &result.0 {
+        Repr::Tuple(parts) if parts.len() == 2 => {
+            assert!(
+                matches!(parts[1].0, Repr::Binary(_)),
+                "backtrace value must be a binary"
+            );
+        }
+        other => panic!("expected 2-tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn process_info_last_calls_returns_false_stub() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let pid_term = Term(Repr::Pid(caller.clone()));
+    let key = atom_term("last_calls");
+    let result = dispatch(
+        &table,
+        "erlang",
+        "process_info",
+        2,
+        &caller,
+        &[pid_term, key],
+        &mut pt,
+    )
+    .expect("process_info/2 last_calls must not raise");
+
+    match &result.0 {
+        Repr::Tuple(parts) if parts.len() == 2 => match &parts[1].0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "false",
+                "last_calls must return false when call history not enabled"
+            ),
+            other => panic!("expected atom 'false', got {other:?}"),
+        },
+        other => panic!("expected 2-tuple, got {other:?}"),
+    }
 }

@@ -750,6 +750,23 @@ pub struct Process {
     /// in DREAM, but the actual random stream is per-process and
     /// migration-safe.
     pub rand_state: Option<[u64; 4]>,
+
+    /// The MFA this process was spawned with, for `process_info(Pid, initial_call)`.
+    ///
+    /// OTP: `erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL` reads `rp->u.initial`
+    /// which is set by `erts_proc_set_init_call_info` at spawn time. DREAM
+    /// records the `SpawnIntent::Mfa` fields here so the layer-6 BIF can
+    /// return `{initial_call, {M, F, A}}` without accessing the layer-7
+    /// `ProcessImpl`.
+    ///
+    /// `None` for the root/init process (spawned directly by the scheduler,
+    /// not via `erlang:spawn/3`). `process_info` returns `undefined` in that
+    /// case, which is OTP-faithful: the root process has no recorded initial
+    /// call in the same sense.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_info.c`
+    /// `process_info_aux` `ERTS_PI_IX_INITIAL_CALL`.
+    pub initial_call: Option<(AtomIndex, AtomIndex, u32)>,
 }
 
 /// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
@@ -800,6 +817,7 @@ impl Process {
             pending_trap: None,
             pending_apply_fun: Vec::new(),
             rand_state: None,
+            initial_call: None,
         }
     }
 

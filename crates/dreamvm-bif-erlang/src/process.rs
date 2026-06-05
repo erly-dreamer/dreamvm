@@ -2474,6 +2474,71 @@ fn bif_process_info(
         // server). When that need arises post-v0.5, plumb the value
         // through `dreamvm-process::Process::flags`.
         Ok(Term(Repr::Tuple(vec![key, cached_atom!("error_handler")])))
+    } else if is_atom_named(&key, "initial_call") {
+        // OTP: `{initial_call, {M, F, A}}` -- the MFA the process was spawned
+        // with.  Persisted as `Process::initial_call` at spawn time by
+        // `drain_spawn_intents` (dreamvm-sched).  Returns `undefined` for the
+        // root process (no recorded spawn MFA).
+        //
+        // OTP source: `erts/emulator/beam/erl_bif_info.c`
+        // `process_info_aux` `ERTS_PI_IX_INITIAL_CALL`.
+        match proc.initial_call.as_ref() {
+            Some((m, f, a)) => {
+                let mfa = Term(Repr::Tuple(vec![
+                    Term(Repr::Atom(m.clone())),
+                    Term(Repr::Atom(f.clone())),
+                    Term(Repr::Int(*a as i64)),
+                ]));
+                Ok(Term(Repr::Tuple(vec![key, mfa])))
+            }
+            None => Ok(Term(Repr::Tuple(vec![key, cached_atom!("undefined")]))),
+        }
+    } else if is_atom_named(&key, "monitored_by") {
+        // OTP: `{monitored_by, [Pid]}` -- list of pids that are monitoring this
+        // process (i.e. observers in `monitors_in`).
+        //
+        // OTP source: `erts/emulator/beam/erl_bif_info.c`
+        // `process_info_aux` `ERTS_PI_IX_MONITORED_BY`.
+        let pids: Vec<Term> = proc
+            .monitors_in
+            .values()
+            .map(|p| Term(Repr::Pid(Pid::new(p.clone()))))
+            .collect();
+        let list = terms_to_list(pids);
+        Ok(Term(Repr::Tuple(vec![key, list])))
+    } else if is_atom_named(&key, "backtrace") {
+        // OTP: `{backtrace, BinaryText}` -- a human-readable text backtrace
+        // as a binary.  This is the proc_lib / crash-report path for the
+        // full pretty-printed stack; it is NOT the same as
+        // `current_stacktrace` (which is a term list).
+        //
+        // Serving the full text backtrace requires the target's `ProcessImpl`
+        // (layer 7) call stack, which is not accessible from this layer.
+        // Return an empty binary: callers that consume `backtrace` for display
+        // treat it as opaque text; an empty binary is valid and does not crash
+        // the crash-report formatter.
+        //
+        // Engineering reason: full impl deferred until cross-process execution
+        // state is accessible at layer 6 or via a scheduler callback.
+        //
+        // OTP source: `erts/emulator/beam/erl_bif_info.c`
+        // `process_info_aux` `ERTS_PI_IX_BACKTRACE`.
+        let empty_bin = Term(Repr::Binary(Vec::new()));
+        Ok(Term(Repr::Tuple(vec![key, empty_bin])))
+    } else if is_atom_named(&key, "last_calls") {
+        // OTP: `{last_calls, false | Calls}` -- the last N call frames,
+        // available only when call-history recording is enabled via
+        // `process_flag(save_calls, N)`.  DREAM does not implement
+        // per-process call-history recording.  Return `false` (disabled),
+        // matching OTP's default when the flag has not been set.
+        //
+        // Engineering reason: call-history tracking requires per-instruction
+        // hooks in the interpreter and a ring buffer on `Process` (layer 6).
+        // Deferred until a consumer requires it.
+        //
+        // OTP source: `erts/emulator/beam/erl_bif_info.c`
+        // `process_info_aux` `ERTS_PI_IX_LAST_CALLS`.
+        Ok(Term(Repr::Tuple(vec![key, cached_atom!("false")])))
     } else if let Repr::Cons(_) | Repr::Nil = &key.0 {
         // List-of-keys form: `process_info(Pid, [K1, K2, ...])` returns
         // `[{K1, V1}, {K2, V2}, ...]`. Iterate over the proper list,
