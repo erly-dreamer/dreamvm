@@ -3297,6 +3297,66 @@ impl Scheduler {
         self.pool.task_count()
     }
 
+    // -----------------------------------------------------------------------
+    // Crashdump / introspection snapshot
+    // -----------------------------------------------------------------------
+
+    /// Populate the process and ETS sections of a [`dreamvm_logging::CrashDump`].
+    ///
+    /// Converts the `ProcessSnapshot` and `EtsTableSnapshot` plain-data
+    /// snapshots from the owned subsystems into the schema types the crashdump
+    /// model understands. The `node` and `schedulers` sections (which need
+    /// `DreamNode` and pool introspection beyond what the scheduler exposes)
+    /// are left to the L9 capture site.
+    ///
+    /// Called at fault time by the daemon (SIGUSR1, panic hook). Safe to call
+    /// from any thread: `process_snapshot` / `ets_snapshot` are read-only
+    /// passes over the in-memory tables.
+    pub fn fill_crashdump(&self, dump: &mut dreamvm_logging::CrashDump) {
+        use dreamvm_logging::crashdump::{EtsTableInfo, ProcessInfo};
+
+        // Atom count: the atom table carries a len() via Arc.
+        dump.atom_count = Some(self.atom_table.len() as u64);
+
+        // Scheduler info: one synthetic entry for the single scheduler.
+        dump.schedulers = vec![dreamvm_logging::crashdump::SchedulerInfo {
+            id: 1,
+            current_process: None,
+            run_queue_len: Some(self.pool.task_count() as u64),
+        }];
+
+        // Per-process snapshot.
+        dump.processes = self
+            .table
+            .process_snapshot()
+            .into_iter()
+            .map(|s| ProcessInfo {
+                pid: s.pid,
+                registered_name: s.registered_name,
+                state: s.state,
+                spawned_as: None,
+                current_function: None,
+                reductions: None,
+                stack_heap_words: None,
+                message_queue_len: Some(s.message_queue_len),
+            })
+            .collect();
+
+        // ETS table snapshot.
+        dump.ets_tables = self
+            .ets_registry
+            .ets_snapshot()
+            .into_iter()
+            .map(|s| EtsTableInfo {
+                owner: s.owner,
+                name: s.name,
+                table_type: s.table_type,
+                object_count: Some(s.object_count),
+                words: None,
+            })
+            .collect();
+    }
+
     /// Sync a task's scheduler-side priority from the process's current
     /// `flags.priority`.
     ///

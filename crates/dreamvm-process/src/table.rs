@@ -62,6 +62,27 @@ use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
 // ---------------------------------------------------------------------------
+// ProcessSnapshot -- plain-data crashdump snapshot of one process
+// ---------------------------------------------------------------------------
+
+/// A plain-data snapshot of a single BEAM process for crashdump capture.
+///
+/// Produced by [`ProcessTable::process_snapshot`] and converted to
+/// `dreamvm_logging::crashdump::ProcessInfo` at the L9 capture site.
+/// Kept here at L6 to avoid a dep on `dreamvm-logging` (L7).
+#[derive(Debug, Clone)]
+pub struct ProcessSnapshot {
+    /// The PID formatted as `<N.N.N>`.
+    pub pid: String,
+    /// The registered name atom string, if any.
+    pub registered_name: Option<String>,
+    /// Current lifecycle state, e.g. `"Runnable"` / `"Waiting"` / `"Running"`.
+    pub state: String,
+    /// Message-queue depth.
+    pub message_queue_len: u64,
+}
+
+// ---------------------------------------------------------------------------
 // Default export registry
 // ---------------------------------------------------------------------------
 
@@ -1438,6 +1459,45 @@ impl ProcessTable {
     /// and builds a list of all registered atom names.
     pub fn registered_names(&self) -> Vec<AtomIndex> {
         self.name_to_id.keys().cloned().collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Crashdump / introspection snapshot
+    // -----------------------------------------------------------------------
+
+    /// Snapshot every live process for crashdump capture.
+    ///
+    /// Returns one [`ProcessSnapshot`] per process in an unspecified order.
+    /// The snapshot is taken in a single pass over the process table; no locks
+    /// are held after return. Called at fault time by the L9 daemon/capture
+    /// site, which converts each entry to `dreamvm_logging::crashdump::
+    /// ProcessInfo`.
+    pub fn process_snapshot(&self) -> Vec<ProcessSnapshot> {
+        let mut out = Vec::with_capacity(self.processes.len());
+        for (pid, proc) in &self.processes {
+            let registered_name = self
+                .id_to_name
+                .get(&RegName::Pid(pid.clone()))
+                .map(|idx| idx.atom().as_str().to_owned());
+            let state = match &proc.status {
+                ProcessStatus::Created => "Created",
+                ProcessStatus::Runnable => "Runnable",
+                ProcessStatus::Running => "Running",
+                ProcessStatus::Waiting => "Waiting",
+                ProcessStatus::TrapWaiting => "TrapWaiting",
+                ProcessStatus::ApplyFunWaiting => "ApplyFunWaiting",
+                ProcessStatus::Hibernated => "Hibernated",
+                ProcessStatus::Exiting(_) => "Exiting",
+                ProcessStatus::Exited => "Exited",
+            };
+            out.push(ProcessSnapshot {
+                pid: format!("{}", proc.pid.inner()),
+                registered_name,
+                state: state.to_string(),
+                message_queue_len: proc.mailbox.len() as u64,
+            });
+        }
+        out
     }
 
     // -----------------------------------------------------------------------

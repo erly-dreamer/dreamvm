@@ -58,5 +58,5 @@ pub use ets_bif_table::{
 };
 pub use match_spec::{MatchSpec, MatchSpecClause, compile_match_spec, term_to_list, vec_to_list};
 pub use owner_exit::EtsOwnerExitHook;
-pub use registry::{EtsRegistry, TableId, parse_table_options, resume_ets_fold};
+pub use registry::{EtsRegistry, EtsTableSnapshot, TableId, parse_table_options, resume_ets_fold};
 pub use table::{AccessMode, Table, TableOptions, TableType};

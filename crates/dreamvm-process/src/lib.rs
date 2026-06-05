@@ -68,5 +68,5 @@ pub use signal_queue::{Signal, SignalQueue};
 pub use signals::{ExitReason, MonitorRef, SignalDispatch};
 pub use table::{
     DistSendTarget, NameRegError, PendingDistDemonitor, PendingDistMonitor, PendingDistSend,
-    ProcessTable, RegName, SendError,
+    ProcessSnapshot, ProcessTable, RegName, SendError,
 };

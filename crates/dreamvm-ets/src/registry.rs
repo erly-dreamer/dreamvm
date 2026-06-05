@@ -34,6 +34,30 @@ use crate::table::{
 };
 
 // ---------------------------------------------------------------------------
+// EtsTableSnapshot -- a plain-data crashdump snapshot of one ETS table
+// ---------------------------------------------------------------------------
+
+/// A plain-data snapshot of one ETS table, suitable for inclusion in a
+/// crashdump.
+///
+/// Produced by [`EtsRegistry::ets_snapshot`] and converted to
+/// `dreamvm_logging::crashdump::EtsTableInfo` at the L9 capture site
+/// (`daemon_cmd.rs`). Kept here at L7 to avoid a dep-upward violation
+/// (dreamvm-ets -> dreamvm-logging would be a same-layer DAG edge, which ADR
+/// 0001 allows but is unnecessary; the conversion is one-liner at L9).
+#[derive(Debug, Clone)]
+pub struct EtsTableSnapshot {
+    /// The owning PID formatted as `<N.N.N>`.
+    pub owner: String,
+    /// The table name (atom name for named tables; numeric id otherwise).
+    pub name: String,
+    /// `"set"`, `"bag"`, `"duplicate_bag"`, or `"ordered_set"`.
+    pub table_type: String,
+    /// Number of objects in the table at snapshot time.
+    pub object_count: u64,
+}
+
+// ---------------------------------------------------------------------------
 // TableId
 // ---------------------------------------------------------------------------
 
@@ -366,6 +390,46 @@ impl EtsRegistry {
                 Some(name_term) => out.push(name_term.clone()),
                 None => out.push(id.to_term()),
             }
+        }
+        out
+    }
+
+    // -----------------------------------------------------------------------
+    // Crashdump / introspection snapshot
+    // -----------------------------------------------------------------------
+
+    /// Snapshot every live ETS table for crashdump capture.
+    ///
+    /// Returns one [`EtsTableSnapshot`] per table in an unspecified order.
+    /// The snapshot is taken under each table's read-lock; ownership transfers
+    /// to the caller (no live references into the registry are retained).
+    ///
+    /// Called at fault time (SIGUSR1, panic hook) by the L9 daemon/capture
+    /// site, which converts each entry to `dreamvm_logging::crashdump::
+    /// EtsTableInfo`. Layering: the raw snapshot lives here at L7 (no dep on
+    /// dreamvm-logging); the conversion to the schema type happens at L9.
+    pub fn ets_snapshot(&self) -> Vec<EtsTableSnapshot> {
+        let mut out = Vec::with_capacity(self.tables.len());
+        for arc in self.tables.values() {
+            let t = arc.read().unwrap();
+            let name = match &t.name {
+                Some(n) => format!("{n}"),
+                None => format!("{}", t.id),
+            };
+            let owner = format!("{}", t.owner);
+            let table_type = match t.options.table_type {
+                TableType::Set => "set",
+                TableType::Bag => "bag",
+                TableType::DuplicateBag => "duplicate_bag",
+                TableType::OrderedSet => "ordered_set",
+            };
+            let object_count = t.item_count();
+            out.push(EtsTableSnapshot {
+                owner,
+                name,
+                table_type: table_type.to_string(),
+                object_count,
+            });
         }
         out
     }

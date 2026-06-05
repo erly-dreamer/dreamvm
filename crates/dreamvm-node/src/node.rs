@@ -1346,6 +1346,41 @@ impl DreamNode {
     }
 
     // -----------------------------------------------------------------------
+    // Crashdump / introspection snapshot
+    // -----------------------------------------------------------------------
+
+    /// Plain-data node info for crashdump capture.
+    ///
+    /// Returns `(node_name, creation, peers)` where each peer is
+    /// `(peer_name, visibility_str, peer_creation_option)`. The caller
+    /// (daemon_cmd.rs, L9) converts this to a
+    /// `dreamvm_logging::crashdump::NodeInfo`. A separate plain-data accessor
+    /// avoids adding `dreamvm-logging` as a dep on `dreamvm-node` (which would
+    /// be an upward violation: node is L9, logging is L7, and the layer map
+    /// does not allow a downward dep from a lower layer to a higher one).
+    pub fn node_crashdump_info(&self) -> (String, Option<u32>, Vec<(String, String, Option<u32>)>) {
+        let name = self.local_name.as_str().to_owned();
+        let creation = Some(self.node_creation());
+        let peers = self
+            .pool
+            .iter()
+            .map(|(peer_name, peer)| {
+                let visibility = if peer
+                    .conn
+                    .negotiated_flags
+                    .contains(erly_erldist_tokio::DFlag::Published)
+                {
+                    "visible"
+                } else {
+                    "hidden"
+                };
+                (peer_name.clone(), visibility.to_string(), None)
+            })
+            .collect();
+        (name, creation, peers)
+    }
+
+    // -----------------------------------------------------------------------
     // Outbound
     // -----------------------------------------------------------------------
 
