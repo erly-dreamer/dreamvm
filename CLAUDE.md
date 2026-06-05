@@ -6,17 +6,18 @@ DREAM (**D**aniel's **R**usty **E**rlang **A**bstract **M**achine) is
 a Rust BEAM-compatible VM built on top of erly primitives. Not a port
 of the C BEAM; a ground-up Rust implementation that loads `.beam`
 files, speaks Erlang distribution, and participates as a real BEAM
-node in clusters. The v0.5 headline acceptance is a 3-node DREAM
-cluster running Phoenix LiveView with Phoenix.PubSub +
-Phoenix.Presence, TLS, hot code reload, and the major BEAM strengths
-intact.
+node in clusters.
 
-This workspace is the implementation home. The design exploration
-lives at `~/projects/dreamvm-docs/` (~33 topic dirs, ~90 files,
-Phase 1-8 complete, smoke-tested across 5 personas). That directory
-remains the authoritative design reference; new design questions that
-surface during implementation get added back there. The two
-directories co-evolve.
+v0.1-v0.5 shipped. **v0.6 is the current target: a production-grade
+drop-in BEAM replacement** -- full OTP parity (no known
+incompatibilities), comparable-or-better performance vs C BEAM on the
+named workloads, and an empty BEAM-shaped backlog. 1.0 follows v0.6
+after the API soak per ADR 0007. See `docs/design/02-roadmap.md` for
+the full v0.6 scope.
+
+This workspace is the implementation home and the authoritative
+source for all design + scope decisions. Workspace docs are self-
+contained; no external doc-repo cross-references.
 
 ## To make progress on DREAM right now
 
@@ -27,19 +28,18 @@ Then `docs/process/loop.md` for the working loop (question-driven
 reflection, routing to durable destinations) and `docs/process/plan.md`
 for the current *Now* item.
 
-The v0.1 crate set (per `~/projects/dreamvm-docs/crate-map/`):
-
-- Foundation: `dreamvm-term`, `dreamvm-atom-table`, `dreamvm-error`.
-- Loader / IR / interpreter: `dreamvm-loader`, `dreamvm-ir`,
-  `dreamvm-interp`.
-- BIFs: `dreamvm-bif-erlang` (hand-written at v0.1; rewritten with
-  the `#[bif]` macro at v0.2).
-- Top-level library: `dreamvm`.
-- Binary: `dreamvm-cli`.
-- Test infra: `dreamvm-test-harness`, `dreamvm-test-fixtures`.
-
-v0.1 success criterion: `dreamvm-cli run factorial.beam fact 20` prints
-`2432902008176640000`, matching C BEAM exactly.
+The crate map (per-crate scope docs at `docs/crates/`) covers the
+shipped tree across v0.1-v0.5: foundation (`dreamvm-term`,
+`dreamvm-atom-table`, `dreamvm-error`), loader / IR / interp,
+process / sched / GC / resources, distribution / node / port / code-
+server / ets / persistent-term, the BIF surface (`dreamvm-bif-erlang`,
+`-lists`, `-maps`, `-ssl`, `-inet`, `-crypto`, `-pg`, `-file`,
+`-jiffy`, `-asn1`, `-macro`, `-traits`), JIT (`dreamvm-jit-cranelift`,
+`-types`), the v0.5 boot-substrate set (`-config`, `-logging`,
+`-host-runtime`, `-acceptance`, `-bench`, `-timer`), and the top-level
+crates (`dreamvm`, `dreamvm-cli`). The post-v0.5 north-star seam is
+`dreamvm-node-substrate`. `dreamvm-application` was retired by ADR
+0012 (rust-ac branch preserves the shape).
 
 ## Stewardship
 
@@ -50,8 +50,8 @@ routine work; pull the relevant doc when an axis is in play.
 
 Pre-1.0: no backcompat, right design wins, dead variants get deleted.
 Post-1.0: stability obligations begin; ADR 0007 specifies the contract
-and trigger. BEAM-compat is non-negotiable (Principle 4 from
-`~/projects/dreamvm-docs/principles/`): `.beam` files DREAM loads must
+and trigger (v0.6 production-grade ships, then ~3 months API soak, then
+1.0). BEAM-compat is non-negotiable: `.beam` files DREAM loads must
 produce behaviourally-equivalent results to C BEAM on the same inputs.
 Differential testing against the pinned OTP version (per ADR 0008) is
 the discipline.
@@ -76,10 +76,10 @@ OTP source.
 
 Per-crate-tier. Format crates trust user-supplied bytes from the
 user's own toolchain. Runtime crates (term, interp, sched, gc) trust
-loaded bytecode that passed the loader's validation. Multi-tenant
-hardening lands v0.5+ per
-`~/projects/dreamvm-docs/multi-tenant-security/`; v0.1-v0.4 trust the
-single-tenant deployment. See `docs/stewardship/trust-model.md`.
+loaded bytecode that passed the loader's validation. DREAM is single-
+tenant; multi-tenant primitives are out of v0.6 scope (re-pulled from
+external sources if a multi-tenant deployment ever becomes a target).
+See `docs/stewardship/trust-model.md`.
 
 ### Resilience
 
@@ -151,8 +151,9 @@ No silent OTP-version drift -- the supported OTP is named in
   BEAM-compat is non-negotiable. Extensions are additive.
 - "Add `#[non_exhaustive]` / API hardening pre-1.0" -> decline;
   1.0 sweep (ADR 0007).
-- "Harden against malicious bytecode" -> v0.5+ per multi-tenant
-  roadmap; not a v0.1-v0.4 concern.
+- "Harden against malicious bytecode" -> v0.6-OUT; multi-tenant is
+  not a v0.6 scope item. Bytecode hardening for single-tenant
+  resilience stays in resilience.md.
 - "Add `unsafe` for a perf win" -> decline unless behind a per-crate
   Cargo feature gate (default off) with criterion benchmark evidence
   showing >=20% on a realistic workload (ADR 0009).
@@ -185,25 +186,20 @@ For execution (most sessions):
 For deeper orientation:
 
 5. `docs/stewardship/README.md` -- index, then the relevant axis.
-6. `docs/decisions/` -- ADRs. 0001-0008 are the current set.
+6. `docs/decisions/` -- ADRs (0001-0012 are the current set; 0011 is
+   superseded by 0012).
 7. `docs/design/00-overview.md` -- what DREAM is.
 8. `docs/design/01-architecture.md` -- crate map, layer tiers.
 9. `docs/design/02-roadmap.md` -- milestone arc.
-10. `~/projects/dreamvm-docs/` -- original design braindumps; topic-
-    by-topic deep dives when implementing the corresponding area.
-11. `~/projects/dreamvm-docs/CLAUDE.md` -- the docs-side agent
-    bootstrap with the topic inventory and Tier 1-4 reading order.
-12. `git log --oneline -50` -- recent activity.
+10. `git log --oneline -50` -- recent activity.
 
 ## Re-grounding
 
 Context fades during long sessions or after compaction. When you catch
 yourself unsure about a type signature, a convention, or why a
-decision was made, re-read the relevant doc rather than guessing. A
-few seconds of re-reading prevents expensive mistakes. The original
-braindumps at `~/projects/dreamvm-docs/` are the deepest reference
-when a stewardship doc or ADR points at an axis but doesn't have the
-full reasoning.
+decision was made, re-read the relevant scope doc, ADR, or design
+doc rather than guessing. A few seconds of re-reading prevents
+expensive mistakes.
 
 ## Common pitfalls
 
@@ -211,15 +207,11 @@ full reasoning.
   live in `erly-symbols`. DREAM's `dreamvm-term::AtomIndex` *wraps*
   the canonical `erly_symbols::AtomId` with in-VM packing; it does
   not redefine identity (ADR 0004).
-- **Treating `~/projects/dreamvm-docs/` as authoritative for current
-  implementation state.** The braindumps record the exploration. The
-  workspace (`docs/crates/`, ADRs, scope docs) is authoritative for
-  what is *shipping*. When the two conflict, the workspace wins; the
-  braindumps get amended.
-- **Treating `first-90-days/discussion.md` as the canonical v0.1
-  crate list.** It is stale; the canonical list is
-  `crate-map/discussion.md`'s post-revisit shape (11 crates: 8 lib +
-  2 test infra + 1 binary). See `docs/design/01-architecture.md`.
+- **Treating the design braindumps (`~/projects/dreamvm-docs/`) as
+  authoritative for current implementation state.** The workspace
+  (`docs/crates/`, ADRs, stewardship docs, plan/backlog) is the only
+  authoritative source. Braindumps may exist on disk but are
+  archaeology; do not cross-reference them from workspace files.
 - **Mocking the VM in tests.** A test that mocks the interpreter to
   assert on its output is asserting on the mock, not the VM. Use a
   real `.beam` fixture compiled from `.erl` source against the

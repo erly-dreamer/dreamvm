@@ -85,7 +85,7 @@ changes are 1.x.
 - Pre-1.0 consumers know what they are signing up for. The version
   number is honest.
 - The 1.0 sweep is a real chunk of work, not a version-bump-and-
-  call-it-done. It is sized accordingly in the post-v0.5 roadmap.
+  call-it-done. It is sized accordingly in the v0.6 / 1.0 roadmap.
 - Post-1.0, DREAM gets harder to evolve. That is the cost of
   committing to stability; we pay it deliberately, not by accident.
 
