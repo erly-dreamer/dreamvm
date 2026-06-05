@@ -5,7 +5,9 @@ Milestone: v0.2 (routes through Vm::run_scheduled at C1);
   v0.5 Z1 (daemon node-runner + cluster prober subcommands);
   v0.5 C8/C9 + #53 (daemon cluster mesh: `[cluster] seed_nodes` dial-on-boot +
   periodic reconnect, off-tick inbound TLS handshake, `--epmd-address` /
-  `[dist] epmd` knob)
+  `[dist] epmd` knob);
+  v0.6 #erl-1 (argv[0]-aware OTP-compat dispatch: `erl`/`iex`/`elixir`/`mix`
+  symlinks bypass clap, route to daemon OTP-flag parser)
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
@@ -304,6 +306,35 @@ later `run-release` / `migrate` surface is still future work.
   path, TLS-dist wiring, and the cluster pool. OTP application startup
   (`.boot` execution, supervisor trees, `application:start`) runs via the
   G1 acceptance harness over this substrate; see "Deferred" below.
+
+- **argv[0]-aware OTP-compat dispatch (#erl-1, v0.6).** When the binary
+  is invoked under an OTP-shim name (`erl`, `iex`, `elixir`, `mix`) via a
+  filesystem symlink, `main.rs::is_otp_shim_invocation()` detects the
+  invocation and routes the entire argv to `daemon_cmd::run_as_erl`
+  instead of the clap subcommand parser.  All OTP-style flags (`+B`,
+  `-noshell`, `-pa`, `-run`, `-eval`, `-name`, etc.) are accepted without
+  a subcommand prefix.
+
+  The routing decision is purely based on argv[0] basename: if it matches
+  one of the OTP-shim names, skip clap; otherwise run clap as normal.
+  This keeps the `dreamvm-cli daemon ...` / `dreamvm-cli run ...` operator
+  surface completely unchanged.
+
+  **`bin/erl` and `bin/iex` symlinks** live at the workspace root
+  `bin/` directory (pointing at `../target/debug/dreamvm-cli`) for
+  development use.  The `cargo xtask install` path copies them into the
+  FHS layout under `~/.local/share/dream/<vsn>/bin/`.
+
+  **Gleam invocation forms handled:**
+  - `erl +B -noshell -boot start_clean -run escript start -extra ...`
+    (compile phase)
+  - `erl -pa <ebin...> -eval testapp@@main:run(...) -noshell -extra`
+    (run phase)
+
+  Both forms now route through the OTP-compat path.  The remaining
+  blockers for a full `gleam run` (escript module loading, `-eval`
+  dispatch, `-boot` script with OTP lib paths) are the pre-existing
+  deferred items listed below.
 
 - **`dreamvm-cli cluster <SUBCOMMAND>` (v0.5 Z1).** Operator probe surface.
   DREAM has no node-local control-plane socket yet, so `cluster` cannot
