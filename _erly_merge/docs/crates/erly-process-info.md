@@ -8,7 +8,8 @@ Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md`
 default; items `parent` (OTP 25+), `async_dist` (OTP 25.3+),
 `DictionaryKey` (OTP 26.2+), `label` (OTP 27.2+), and
 `priority_messages` (OTP 28+) raise `badarg` on older peers
-and surface as `UnexpectedReply`)
+and surface as `BadRpc { call, reason }` via the codec's
+`is_badrpc` short-circuit)
 
 ## What this crate is
 
@@ -321,20 +322,23 @@ process_info codec.
 
 1. **Streaming `processes_iterator`.** See *Deferred*.
 2. **Typed `garbage_collection_info`.** See *Deferred*.
-3. **OTP-version-gated item error shape is a prediction.**
+3. **OTP-version-gated item `BadRpc` payload is not pinned.**
    Items `label` (OTP 27.2+) and `priority_messages` (OTP 28+)
    are absent on some supported peers (our floor is 26+);
    querying either against an older peer raises `badarg`
-   server-side and the RPC wrapper returns `{badrpc, _}`,
-   which we document as surfacing as `UnexpectedReply`.
-   Nobody has run that scenario against a 26.x or 27.0/27.1
-   peer; the actual wire shape is not pinned by a test. When
-   multi-OTP fixture CI graduates (see
-   `docs/stewardship/multi-otp-fixtures.md`), pin the actual
-   shape per item. Same pattern as `erly-supervisor.md`'s
-   `which_child/2` open question. (`parent` (OTP 25+) and
-   `async_dist` (OTP 25.3+) are present on every supported
-   peer, so no prediction concern there.)
+   server-side and OTP's `rpc:call/4` wraps that into
+   `{badrpc, {'EXIT', {badarg, _}}}`. The codec catches the
+   envelope via `erly_rpc::is_badrpc` in
+   `crates/erly-process-info/src/decoding.rs` (called from
+   `parse_process_info_reply` and `parse_processes_reply`) and
+   surfaces it as `ProcessInfoError::BadRpc { call, reason }`.
+   The reason-payload shape itself is not pinned by a test
+   against a 26.x or 27.0/27.1 peer. When multi-OTP fixture
+   CI graduates (see `docs/stewardship/multi-otp-fixtures.md`),
+   pin the actual reason shape per item. Same pattern as
+   `erly-supervisor.md`'s `which_child/2` open question.
+   (`parent` (OTP 25+) and `async_dist` (OTP 25.3+) are present
+   on every supported peer, so no prediction concern there.)
 
 ## Notes on design choices
 

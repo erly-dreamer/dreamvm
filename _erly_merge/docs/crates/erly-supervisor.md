@@ -342,11 +342,15 @@ pid-not-sup_ref calling convention was correct, so the argument is typed
   `which_child/2` does not exist on OTP-26 or OTP-27 peers; our
   supported peer range starts at OTP-26 (`docs/stewardship/
   peer-otp-range.md`). *Engineering reason:* calling a BIF absent on
-  the peer will surface as an `UnexpectedReply` ({badrpc, ...}) at
-  best and as an undecodeable term at worst; shipping it without the
-  multi-OTP CI lane to verify the failure mode is wrong. Earns its
-  place when our peer-OTP floor moves to OTP-28 OR when the
-  multi-OTP fixture CI lane graduates to mandatory for this pair.
+  the peer raises a server-side error that OTP's `rpc:call/4` wraps
+  into `{badrpc, _}`; the codec already catches that via
+  `erly_rpc::is_badrpc` in `crates/erly-supervisor/src/decoding.rs`
+  and surfaces it as `SupervisorError::BadRpc { call, reason }`,
+  but the exact reason-payload shape is not pinned by a test against
+  an OTP-26 peer. Shipping the verb without the multi-OTP CI lane to
+  pin that shape is wrong (see the matching Open Q). Earns its place
+  when our peer-OTP floor moves to OTP-28 OR when the multi-OTP
+  fixture CI lane graduates to mandatory for this pair.
 - **Legacy 6-tuple ChildSpec encoding via `ChildSpec::legacy(...)`.** The
   v0.1 typed builder emits map-form only (canonical since OTP-18; the
   same form `get_childspec/2` returns; `supervisor.erl` lines 2136-2154).
@@ -463,14 +467,18 @@ the `supervisor` codec.
    supervisor verbs; the codec ships ready for that delegation when
    cluster's surface widens. Trigger is a `Session::which_children()` /
    `Session::count_children()` consumer profile.
-2. **`which_child/2` error-shape prediction is untested.** The Deferred
-   section says calling a BIF absent on the peer surfaces as
-   `UnexpectedReply` ({badrpc, ...}) at best or undecodeable at worst.
-   Nobody has actually run `which_child/2` against an OTP-26 peer to
-   confirm. When multi-OTP fixture CI graduates to mandatory (per
-   `docs/stewardship/multi-otp-fixtures.md`), the first regression test
-   in the matrix should call `which_child/2` against an OTP-26 peer and
-   pin the actual error shape.
+2. **`which_child/2` `BadRpc` payload is not pinned.** Calling a BIF
+   absent on the peer raises `undef` server-side; OTP's `rpc:call/4`
+   wraps that into `{badrpc, {'EXIT', {undef, _}}}`. The codec catches
+   the envelope via `erly_rpc::is_badrpc` in
+   `crates/erly-supervisor/src/decoding.rs` (each `parse_*_reply`
+   short-circuits before pattern-matching the success shape) and
+   surfaces it as `SupervisorError::BadRpc { call, reason }`. Nobody
+   has actually run `which_child/2` against an OTP-26 peer to pin the
+   reason-payload shape. When multi-OTP fixture CI graduates to
+   mandatory (per `docs/stewardship/multi-otp-fixtures.md`), the first
+   regression test in the matrix should call `which_child/2` against
+   an OTP-26 peer and pin the actual reason shape.
 
 ## Notes on design choices
 
