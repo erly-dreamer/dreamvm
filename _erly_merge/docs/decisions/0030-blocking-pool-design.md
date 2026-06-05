@@ -30,19 +30,15 @@ client-host teardown path, and both legitimately implement
 TLS-blocking, mock harness" line was incomplete; the actual
 count is five.
 
-**Phase 2 (pool rebuild + consumer migration, DEFERRED).** The
-`erly-dist-pool-blocking::Pool` still ships the tick-loop API
-(`tick`, `get`, `get_or_connect`, single-threaded `fan_out`).
-The thread-per-peer worker, `with_peer`, the API rebuild
-(remove `tick`, add `with_peer` / `fan_out` / `poll_events` /
-`shutdown`), the `PeerDownReason::WorkerPanicked` variant
-addition, and the downstream consumer migration
-(`erly-cluster-fanout`, `erly-cover-blocking`, `erly-anchor`,
-possibly `erly-node-blocking`) all remain. The dist-pool scope
-doc continues to gate this on its trigger ("before promoting
-the blocking pool to `Status: ready`"). `nix` is in the
-workspace from the Phase-1 waker work; `crossbeam-channel`
-is not yet a dist-pool dep.
+**Phase 2 (pool rebuild + consumer migration, LANDED).** The
+`erly-dist-pool-blocking::Pool` ships the thread-per-peer API
+(`with_peer`, `fan_out`, `poll_events`, `shutdown`); the old
+tick-loop methods (`tick`, `get`, `get_or_connect`) are gone.
+`PeerDownReason::WorkerPanicked` is in the public enum. The
+downstream consumer migrations (`erly-cluster-fanout`,
+`erly-cover-blocking`, `erly-anchor`, `erly-node-blocking`)
+landed alongside the rebuild. `crossbeam-channel` is now a
+dist-pool dep. The blocking pool sits at `Status: ready (v0.1)`.
 
 ## Context
 
