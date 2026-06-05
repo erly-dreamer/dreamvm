@@ -61,15 +61,11 @@ Per ADR 0024, three constructors serve three distinct consumer profiles:
    trait at the sans-io tier is the seam.
 
 3. **Node-bound construction** lives on the host crate as
-   [`Node::start_file_blocking`](erly-node-blocking.md), per ADR 0025. Multiple
-   `-blocking` clients from different BIF families share one dist
-   connection through the Node; identity is real. The entry point
-   cannot live on `FileClient` itself without violating the layer rule
-   (`erly-node-blocking` is layer 7, this crate is layer 5). The
-   `NodePeerHandle` adapter-borrow primitive is shipped and driving the
-   pilot pair (`Node::start_rpc` / `Node::start_process_info_blocking`);
-   the per-family methods land via the `Node::start_X_blocking sweep`
-   entry in `docs/process/backlog.md`.
+   [`Node::start_file_blocking`](erly-node-blocking.md), **shipped** per
+   ADR 0025. Multiple `-blocking` clients from different BIF families
+   share one dist connection through the Node; identity is real. The
+   entry point cannot live on `FileClient` itself without violating the
+   layer rule (`erly-node-blocking` is layer 7, this crate is layer 5).
 
 ## Scope
 
@@ -143,16 +139,6 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 
 ### Deferred (with engineering reason)
 
-- **`Node::start_file_blocking` constructor.** Per ADR 0025, the
-  Node-bound entry point lives on `erly-node-blocking` rather than
-  `FileClient`. The adapter-borrow primitive (`NodePeerHandle`,
-  `crates/erly-node-blocking/src/client_host.rs`) is shipped and
-  `Node::start_rpc` / `Node::start_process_info_blocking` already
-  ride it as the pilot pair. Engineering reason: the remaining ~17
-  families land as one coherent sweep, not per-family -- queued as
-  the `Node::start_X_blocking sweep (ADR 0025)` entry in
-  `docs/process/backlog.md`. **Trigger:** the focused sweep pass
-  scheduled on that backlog entry.
 - **`+fnu` binary filename mode for `list_dir`.** Blocked on the codec
   sibling's strategy for detecting the OTP flag; see `erly-file.md`.
 

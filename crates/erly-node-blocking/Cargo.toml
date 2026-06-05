@@ -29,6 +29,7 @@ erly-rpc = { path = "../erly-rpc" }
 # Node-hosted `-blocking` families (`Node::start_X_blocking`, ADR 0025).
 # Layer 5, downward. Each `start_X_blocking` adds its family's dep here.
 erly-code-blocking = { path = "../erly-code-blocking" }
+erly-file-blocking = { path = "../erly-file-blocking" }
 erly-global-blocking = { path = "../erly-global-blocking" }
 erly-net-kernel-blocking = { path = "../erly-net-kernel-blocking" }
 erly-pg-blocking = { path = "../erly-pg-blocking" }
