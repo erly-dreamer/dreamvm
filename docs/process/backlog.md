@@ -172,17 +172,23 @@ revealed (vs items already on the audit list).
 
 ## Term repr / maps
 
-- **`as_map` deep-clones SortedMap entries.** Pre-HamtMap signature
-  returned `&Vec<(Term, Term)>`; post-HamtMap returns
-  `Option<Vec<(Term, Term)>>` (owned). Every read-only `maps:*`
-  BIF now allocates + copies on every call. Real perf hit. Fix:
-  return `Cow<'_, [(Term, Term)]>` -- the SortedMap path can
-  `Cow::Borrowed`, HamtMap path returns `Cow::Owned`.
+- ~~**`as_map` deep-clones SortedMap entries.**~~ FIXED. Changed
+  return type to `Option<Cow<'_, [(Term,Term)]>>`. `Repr::Map(SortedMap)`
+  path now returns `Cow::Borrowed` (zero allocation); `Repr::HamtMap`
+  path returns `Cow::Owned` (unavoidable -- HAMT has no contiguous
+  sorted slice). Read-only BIFs (keys, values, get, find, size,
+  is_key, to_list, iterator) pay no allocation on the common
+  small-map path. Mutating BIFs call `.into_owned()` only when they
+  need to mutate the vec.
 
-- **HamtMap conversion has no hysteresis.** Threshold is hardcoded
-  at 32 (OTP-faithful). A map oscillating around 32 entries
-  thrashes (`insert -> convert to HAMT, delete -> convert back`).
-  Add a small dead-band (e.g. convert up at 32, down at 24).
+- **HamtMap conversion has no hysteresis. DECLINED: OTP also
+  thrashes.** OTP inserts convert flatmap -> hashmap when
+  `n >= MAP_SMALL_MAP_LIMIT` (erl_map.c line 2165); deletes
+  convert hashmap -> flatmap when `n <= MAP_SMALL_MAP_LIMIT` (line
+  2989, where n is the post-delete size). A map oscillating between
+  32 and 33 entries thrashes in OTP too. BEAM-compat says we match
+  OTP; adding hysteresis would diverge from OTP behaviour
+  (observable via maps:size/1 on the intermediate state). DECLINED.
 
 - **`im 15.x` is archived upstream.** `imbl` is the maintained
   fork. Evaluate before 1.0 commits to a frozen dep.
