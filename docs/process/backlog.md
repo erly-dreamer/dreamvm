@@ -198,24 +198,6 @@ In-DREAM cleanup blocked on concrete dependencies.
 Test infra glitches and design characteristics worth recording so
 a cold pickup sees them.
 
-- **`ProcessTable::new()` uses `nonode@nohost` pid_gen by
-  default.** Surfaced by the dist-monitor end-to-end test
-  (`multi_peer_remote_monitor.rs`): when test paths construct a
-  `ProcessTable` via `::new()` rather than `::with_pid_gen(...)`,
-  local pids embed `nonode@nohost`. Inbound dist signals carry the
-  EPMD-registered node atom in their `to` field. `strip_creation`
-  strips the creation tag but not the node atom, so the lookup
-  fails: the inbound DOP_MONITOR_P_EXIT or DOP_SEND silently
-  drops. In production daemons the `Scheduler::with_node`
-  plumbing already installs a live pid_gen on ProcessTable, so
-  acceptance is unaffected; the gap is test-only. **Fix**:
-  the dist test helpers should call `ProcessTable::with_pid_gen(
-  PidGenerator::new(node_atom), ...)` consistently. The
-  `multi_peer_remote_monitor.rs` test does this in its
-  `MonitorNode::start` setup. Promote to a real fix if a third
-  dist-integration test pulls the pattern.
-
-
 - **`Inspect.Reference.inspect/2` format divergence (latent).**
   Production trigger CLOSED by `07cae2d` (prim_tty intercept
   eliminates the cascade that invoked the logger crash translator
@@ -272,24 +254,6 @@ a cold pickup sees them.
   unwinding from JIT-compiled code back into JIT-compiled code,
   so the same data-loss class doesn't apply -- but if the JIT ever
   grows that path, the watermark contract needs porting.
-
-- **In-process dist tests must use `ProcessTable::with_pid_gen` (not
-  `::new`) when pairing with a named `DreamNode`.** `ProcessTable::new`
-  uses `PidGenerator::local()` which stamps every pid with
-  `nonode@nohost`. The dist substrate's `resolve_local_pid`
-  (in `local_identity.rs`) rewrites outbound pids' node atom to the
-  registered EPMD name + creation; so a wire-level DOP_MONITOR_P_EXIT
-  (or DOP_SEND_SENDER, etc.) arrives back at the local node with the
-  real node name in the `to` field. `push_signal_to`'s
-  `strip_creation(to)` lookup then fails because the table key is
-  `nonode@nohost` but the wire pid has the real name. Fix: construct
-  the ProcessTable with `PidGenerator::new(node_atom)` matching the
-  DreamNode's name. Surfaced when writing the dist-monitor round-trip
-  integration test (`multi_peer_remote_monitor.rs`); the pattern
-  is documented there in `MonitorNode::start`. Existing in-process
-  tests (tls_mesh.rs) avoid this because their assertions go through
-  mailbox delivery or registered-name lookup, not pid-keyed signal
-  routing from the wire.
 
 ## Post-v0.5 substrate / Phoenix-stack observations (queued)
 
