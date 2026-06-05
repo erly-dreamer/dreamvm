@@ -101,4 +101,22 @@ mod tests {
         let bytes = term_to_binary(&term).unwrap();
         assert_eq!(binary_to_term(&bytes).unwrap(), term);
     }
+
+    /// Port terms round-trip through `term_to_binary` / `binary_to_term`.
+    /// Emits V4_PORT_EXT (tag 120) via erly-etf.
+    /// OTP source: `erts/emulator/beam/external.c` enc/dec_term port path.
+    #[test]
+    fn round_trip_port() {
+        use dreamvm_term::Port as DreamPort;
+        use erly_symbols::{Atom as ErlAtom, Port as ErlPort};
+        let node = ErlAtom::from_utf8(b"nonode@nohost").unwrap();
+        let erl_port = ErlPort::new(node, 99u64, 1u32);
+        let term = Term(Repr::Port(DreamPort::new(erl_port)));
+        let bytes = term_to_binary(&term).unwrap();
+        // Version prefix (131) + V4_PORT_EXT tag (120)
+        assert_eq!(bytes[0], 131, "missing ETF version prefix");
+        assert_eq!(bytes[1], 120, "expected V4_PORT_EXT tag 120");
+        let decoded = binary_to_term(&bytes).unwrap();
+        assert_eq!(decoded, term, "Port round-trip via term_to_binary");
+    }
 }

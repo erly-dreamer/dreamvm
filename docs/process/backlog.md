@@ -46,8 +46,13 @@ The OTP-29.0.1 bump landed (see plan.md *Last completed*). The
 following items surfaced during the bump and are now v0.6-IN:
 
 - **New BIFs in OTP 29 that the source walker reports:**
-  `erlang:exit_signal/{2,3}`, `erlang:is_record/1`,
-  `erlang:is_integer/3`, `stdlib:graph` (full module).
+  `erlang:exit_signal/{2,3}`, `erlang:is_integer/3` -- still open.
+  ~~`erlang:is_record/1`~~ CLOSED (v0.6 sweep): BIF returns `false` for all
+  terms; OTP 29 native records are not yet representable in DREAM's runtime,
+  so `false` is BEAM-faithful for all current `.beam` inputs. Implemented in
+  `dreamvm-bif-erlang` `type_tests.rs`.
+  ~~`stdlib:graph` (full module)~~ CLOSED (v0.6 stdlib sweep): see stdlib
+  section below.
 - **`persistent_term:put_new/2`** (OTP 28.4+) -- DREAM's current
   `dreamvm-persistent-term` does not have it.
 - ~~**`kernel:trace` session API** (OTP 27+) -- now load-bearing;
@@ -583,8 +588,12 @@ Closed in v0.6 Chain D batch:
 - `erlang:backtrace_depth` flag.
 - `erlang:get/1` + `put/2` BifFn dispatch safety (current stubs
   return wrong values silently if dispatched outside Bif1 override).
-- ETF Port serialization (V4_PORT_EXT tag 120) encoding +
-  decoding.
+- ~~ETF Port serialization (V4_PORT_EXT tag 120) encoding +
+  decoding.~~ CLOSED (#et-1): `etf_to_dream_with` + `dream_to_etf_inner`
+  in `dreamvm-etf` `conv.rs` now convert `EtfTerm::Port` <-> `Repr::Port`
+  via `DreamPort::new`/`inner().clone()`. erly-etf encodes V4_PORT_EXT (tag
+  120) always; legacy NEW_PORT_EXT (tag 89) is widened to V4 on decode.
+  `round_trip_port` tests added to both `conv.rs` and `codec.rs`.
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).

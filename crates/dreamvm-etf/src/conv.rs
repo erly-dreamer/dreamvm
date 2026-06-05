@@ -12,7 +12,8 @@
 //!
 //! Every shape `erly_etf::Term` can represent that has a `dreamvm_term::Term`
 //! analogue round-trips here: nil, integers (small / sint32 / bignum), floats,
-//! atoms, pids, refs, tuples, lists (proper and improper), binaries, and maps.
+//! atoms, pids, ports, refs, tuples, lists (proper and improper), binaries,
+//! and maps.
 //!
 //! Maps were rejected by the old distribution copy at v0.3 because no
 //! control-message payload carried them. `term_to_binary/1` is the opposite
@@ -22,14 +23,14 @@
 //! free, which is strictly more capable than the old reject-Map behaviour and
 //! matches OTP (maps are distributable).
 //!
-//! Shapes with no DREAM analogue (`BitBinary`, `Port` inbound is supported via
-//! `Repr::Port`, `Export`, `NewFun`, `AtomCacheRef`, `NativeRecord`) surface as
-//! [`EtfError::UnsupportedTermShape`].
+//! Shapes with no DREAM analogue (`BitBinary`, `Export`, `NewFun`,
+//! `AtomCacheRef`, `NativeRecord`) surface as
+//! [`EtfError::UnsupportedTermShape`]. `Port` round-trips via `Repr::Port`.
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, Repr, Term};
 use erly_etf::{BigInt as EtfBigInt, EtfFloat, Sign as EtfSign, Term as EtfTerm};
-use erly_symbols::{Atom as ErlAtom, Ref as ErlRef};
+use erly_symbols::{Atom as ErlAtom, Port as ErlPort, Ref as ErlRef};
 use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
 
 use crate::error::EtfError;
@@ -170,9 +171,14 @@ fn etf_to_dream_with(
             reason: "BitBinary (partial-byte) has no byte-aligned DREAM analogue",
         }),
 
-        EtfTerm::Port(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "Port decode not supported; deferred with dreamvm-port wire integration",
-        }),
+        // V4_PORT_EXT (tag 120) / NEW_PORT_EXT (tag 89) -- both arrive as
+        // EtfTerm::Port after erly-etf decoding (the decoder widens legacy
+        // tags to the canonical V4 shape).
+        // OTP source: `erts/emulator/beam/external.c` `dec_term` tag 120/89.
+        EtfTerm::Port(p) => {
+            let dream_port = DreamPort::new(p.clone());
+            Ok(Term(Repr::Port(dream_port)))
+        }
 
         EtfTerm::Export(_) => Err(EtfError::UnsupportedTermShape {
             reason: "Export (fun M:F/A) decode not supported",
@@ -308,9 +314,13 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
         // OTP source: `external.c` `enc_term` bignum path (enc_big / tag 110/111).
         Repr::BigInt(n) => Ok(bigint_to_etf(n)),
 
-        Repr::Port(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "Port encoding not supported",
-        }),
+        // Encode as V4_PORT_EXT (tag 120). erly-etf's encoder emits
+        // TAG_V4_PORT_EXT with node atom + u64 id + u32 creation.
+        // OTP source: `erts/emulator/beam/external.c` `enc_term` port path.
+        Repr::Port(p) => {
+            let erl_port: ErlPort = p.inner().clone();
+            Ok(EtfTerm::Port(erl_port))
+        }
 
         // OTP encodes local funs as NEW_FUN_EXT and external funs as EXPORT_EXT.
         // DREAM now carries the creator pid (`FunClosure.creator`, stamped at
@@ -546,5 +556,34 @@ mod tests {
             etf_to_dream(&rec, &at),
             Err(EtfError::UnsupportedTermShape { .. })
         ));
+    }
+
+    /// ETF Port round-trip: `Repr::Port` <-> `EtfTerm::Port` via V4_PORT_EXT
+    /// (tag 120). erly-etf's encoder always emits V4_PORT_EXT regardless of
+    /// the legacy tag that was decoded (NEW_PORT_EXT tag 89 is widened to the
+    /// V4 shape on the way in).
+    ///
+    /// OTP source: `erts/emulator/beam/external.c` `enc_term` port path
+    /// (emits V4_PORT_EXT) + `dec_term` tags 120/89.
+    #[test]
+    fn round_trip_port() {
+        let at = atom_table();
+        let node = ErlAtom::from_utf8(b"nonode@nohost").unwrap();
+        let erl_port = ErlPort::new(node, 42u64, 0u32);
+        let etf_in = EtfTerm::Port(erl_port.clone());
+
+        // ETF -> DREAM
+        let dream = etf_to_dream(&etf_in, &at).unwrap();
+        let Repr::Port(ref dp) = dream.0 else {
+            panic!("expected Repr::Port, got {:?}", dream);
+        };
+        assert_eq!(dp.inner(), &erl_port);
+
+        // DREAM -> ETF
+        let etf_out = dream_to_etf(&dream, &at).unwrap();
+        let EtfTerm::Port(ref out_port) = etf_out else {
+            panic!("expected EtfTerm::Port, got {etf_out:?}");
+        };
+        assert_eq!(out_port, &erl_port, "round-trip preserves Port identity");
     }
 }
