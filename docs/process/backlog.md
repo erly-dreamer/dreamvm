@@ -74,18 +74,13 @@ sweep itself revealed (vs items already on the audit list).
 ## Substrate
 
 - ~~**Wakeup-on-message-arrival into a Runnable process appears
-  lost.**~~ CLOSED in `980f2e7`. Root cause: four producer sites
-  (`drain_signals` Signal::Unlink ack, `bif_link`, `bif_unlink`,
-  `bif_monitor_2_inner`) flipped a parked receiver Waiting -> Runnable
-  without enqueueing it; the per-slot wake drain skipped the
-  pre-flipped status. Fix: producers leave status Waiting and push the
-  receiver onto a wakeup vec; drain flips + enqueues atomically.
-
-- **`inet_db:start_link/0` undef** (NEW, surfaced by the wakeup fix).
-  Two boot tests get past the wakeup wedge and now fail starting
-  `inet_db` from the kernel-app supervisor. The module's BEAM should
-  load via prim_load, but `start_link/0` reports undef -- check
-  on_load hook, code-server registration, exports-table parsing.
+  lost.**~~ CLOSED in `980f2e7`.
+- ~~**`inet_db:start_link/0` undef.**~~ CLOSED in `c98036d` (bif3
+  opcode 185 lowering -- `inet_db.beam` autoload now succeeds).
+- ~~**`pg:notify/4` `{bad_generator, false}` -- map-comprehension
+  generator.**~~ CLOSED in `67afba9` (real `erts_internal:mc_iterator/1`
+  + `mc_refill/1` ported from OTP source into dreamvm-bif-maps).
+- ~~**phash2 Resources stable zero.**~~ CLOSED in `22aadf9`.
 
 - **Per-VM isolation Phase 1.5 -- five more globals.** Phase 1
   migrated `persistent_term::STORE` and threaded `Arc<SchedulerInfo>`.
@@ -142,10 +137,8 @@ sweep itself revealed (vs items already on the audit list).
   with OTP 21+ the output may not match OTP. Test against OTP +
   compare; surface as a `fun_to_list` differential oracle.
 
-- **`erlang:phash2/1,2` for Resources returns stable zero.**
-  Hash-collision storm risk in `HashMap` keyed on `phash2` of
-  resources. Switch to `TypeId` or pointer-derived hash; commit to
-  some stable hash even if not BEAM-faithful.
+- ~~**`erlang:phash2/1,2` for Resources returns stable zero.**~~
+  CLOSED in `22aadf9` -- now hashes the `Arc` pointer.
 
 - **`zlib:*` BIFs (9+ entries) landed without differential oracle
   assertions.** BEAM-divergence bugs latent. Add oracle entries for
@@ -170,13 +163,12 @@ sweep itself revealed (vs items already on the audit list).
 
 ## Boot path
 
-- **prim_tty `case_clause` on `load_nif` error tuple.** OTP
-  prim_tty's `load/0` only matches `ok | {error, {reload, _}}`;
-  DREAM returns `{error, {load, not_supported}}`. The 3 ignored
-  acceptance tests will continue failing even after the dist-mesh
-  is fixed unless we either (a) widen `load_nif` to return a
-  shape prim_tty matches, (b) intercept prim_tty's load/0
-  directly, or (c) ship a prim_tty Rust shim.
+- ~~**prim_tty `case_clause` on `load_nif` error tuple.**~~ Was a
+  stale framing. `load_nif/2` returns `ok` (verified in code);
+  the three `#[ignore]`'d acceptance probes (phase3_otp_boot,
+  phase4_elixir_boot, phase4_user_handler_fires) actually depended
+  on the now-fixed signal-queue wakeup wedge + the bif3 + mc_iterator
+  chain. All three un-ignored in `f583dd4`.
 
 - **The Rust-AC placeholder still active.** ADR 0012 calls for
   the real OTP `application_controller` gen_server, but the
