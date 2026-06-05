@@ -80,6 +80,44 @@ sequenced later in the wave plan.
 
 ## Last completed
 
+**Doc-tree review session (2026-06).** Driven by the "forward-
+looking, not a dumping ground" bar.
+
+- *Phase A -- graveyard purge.* Two commits removed 47 self-
+  labeled-graveyard docs: 43 historical audit-findings reports
+  (all four axes reached saturation; conclusions absorbed into
+  plan/backlog); `docs/companion/erly_companion.md` (explicitly
+  superseded by `erly-companion-beams`);
+  `docs/process/wishlist-session-bootstrap.md` (self-labeled
+  snapshot); `docs/process/concurrency-buildout-plan.md` (pre-
+  execution plan, all phases done); `docs/design/otp-fixture-
+  start-cluster.md` (design for shipped feature). 11 dangling
+  cross-references in 8 surviving docs redirected to live
+  destinations.
+- *Phase B -- scope-doc sweep.* 10 haiku agents read all 150
+  `docs/crates/*.md` end-to-end. Five concrete drift bugs fixed
+  (typo `erly-node-blocking-blocking.md`, stale `eprof-research.md`
+  reference, contradictory `Anticipated/shipped` framing on
+  `Node::start_rpc`, stale Wave-6 framing on `erly-net-kernel-
+  tokio`, three "shipped 2026-06" entries pruned from
+  `erly-node-tokio` Deferred section, stale ADR-0030 trigger on
+  `erly-dist-pool-tokio` sibling-equivalence test). Two
+  retrospective-prose blocks tightened (`erly-app-resource`
+  api_funs history, `erly-node-substrate` de-risking spike
+  narrative).
+- *Phase C -- top-level + design + stewardship + upstream sweep.*
+  4 haiku agents covered `by-design.md`, `docs/design/*`,
+  `docs/process/*` survivors, `docs/stewardship/*`,
+  `docs/upstream-*`, READMEs, and 9 key ADRs. Result: clean
+  overall. Only minor prose drift surfaced (a `-live` reference
+  in by-design and a "deferred" vs "anticipated" terminology
+  inconsistency in 02-roadmap); not load-bearing.
+
+The full doc tree (271 files going in; 224 surviving) is now
+forward-looking. Backlog updated; loop.md gained an ADR-cite-
+check at Q2. Remaining flagged items are stylistic and can ride
+the standing periodic-audit cadence.
+
 **Realotp-citation workspace sweep (2026-06).**
 
 Two drift patterns surfaced at axis-4 audit saturation (batches
