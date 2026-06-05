@@ -1096,10 +1096,11 @@ applies.
 **Shipped:** `Node::start_rpc` (the bare RPC client),
 `Node::start_process_info_blocking` (the representative owned-adapter
 `-blocking` family), and the first batch of the cross-family sweep --
-`Node::start_global_blocking`, `Node::start_net_kernel_blocking`,
-`Node::start_pg_blocking`, `Node::start_supervisor_blocking`,
-`Node::start_sys_blocking`, `Node::start_system_info_blocking`. All
-are part of the current Public surface.
+`Node::start_code_blocking`, `Node::start_global_blocking`,
+`Node::start_net_kernel_blocking`, `Node::start_pg_blocking`,
+`Node::start_supervisor_blocking`, `Node::start_sys_blocking`,
+`Node::start_system_info_blocking`. All are part of the current Public
+surface.
 
 **Forward-declared (ship per-family on demand):** the remaining
 `-live` families listed below. Per ADR 0025's sequencing they land
@@ -1140,7 +1141,8 @@ return the allocated `Mailbox` alongside the `Pid`:
   full signature:
 - `Node::start_app_runtime_blocking(&self) -> (AppRuntimeClient, Pid)`
 - `Node::start_cluster_blocking(&self) -> (ClusterClient, Pid)`
-- `Node::start_code_blocking(&self) -> (CodeClient, Pid)`
+- `Node::start_code_blocking` -- **shipped**;
+  `(&mut self, peer: &NodeName) -> Result<(CodeClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_cprof_blocking(&self) -> (CprofClient, Pid)`
 - `Node::start_eprof_blocking(&self) -> (EprofClient, Pid)`
 - `Node::start_file_blocking(&self) -> (FileClient, Pid)`

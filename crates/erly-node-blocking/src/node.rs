@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use erly_code_blocking::CodeClient;
 use erly_erldist::{Adapter, PeerInfo};
 use erly_erldist::{AltactTarget, MonitorTarget, SpawnReplyFlags, SpawnResult};
 use erly_erldist::{DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole};
@@ -1973,6 +1974,25 @@ impl Node {
         let (rpc, handle, pid, mailbox, _peer_info) =
             self.start_client_parts(peer, spawn_negotiated)?;
         Ok((rpc, handle, pid, mailbox))
+    }
+
+    /// Start a Node-bound `erly-code-blocking` client targeting `peer` (ADR
+    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`CodeClient`] via its
+    /// `with_adapter` entry point. `code` BIFs use the rex `gen_server:call`
+    /// path (no spawn negotiation), matching `CodeClient::connect`.
+    ///
+    /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
+    /// connection.
+    pub fn start_code_blocking(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<(CodeClient<NodePeerHandle>, Pid, Mailbox), NodeError> {
+        let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
+        Ok((
+            CodeClient::with_adapter(handle, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
     }
 
     /// Start a Node-bound `erly-global-blocking` client targeting `peer` (ADR

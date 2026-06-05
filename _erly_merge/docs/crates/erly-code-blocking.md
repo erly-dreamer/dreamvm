@@ -66,13 +66,12 @@ the codec's public surface.
 - **`rpc_timeout() -> Duration` / `set_rpc_timeout(Duration)`** -- per-client
   RPC timeout (default 5 s). Applies to every BIF method.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_code_blocking`](erly-node-blocking.md), per ADR 0025. Multiple
-  `-blocking` clients from different BIF families share one dist connection
-  through the Node; identity is real (peer-side `process_info` sees a
-  live pid, IO routing is honest). The entry point cannot live on
-  `CodeClient` itself without violating the layer rule (`erly-node-blocking` is
-  layer 7, this crate is layer 5). Lands when the first Node-hosted
-  consumer materialises.
+  [`Node::start_code_blocking`](erly-node-blocking.md), **shipped** per
+  ADR 0025. Multiple `-blocking` clients from different BIF families share
+  one dist connection through the Node; identity is real (peer-side
+  `process_info` sees a live pid, IO routing is honest). The entry point
+  cannot live on `CodeClient` itself without violating the layer rule
+  (`erly-node-blocking` is layer 7, this crate is layer 5).
 
 ### Destructive verbs
 
