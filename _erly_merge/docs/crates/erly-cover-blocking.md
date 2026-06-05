@@ -808,11 +808,10 @@ crate does.
   with `+debug_info`; Elixir line coverage via the form-patch
   `elixir_erl` backend conversion. The three-fixture cluster survey
   (`tests/cluster_realotp.rs`) runs by default (self-skips without
-  `epmd`/`erl`), serialised intra-binary by `TEST_SERIAL_LOCK`. It was
-  formerly `#[ignore]`-gated for a 60-120s form-patch stall now fixed
-  (dead-on-arrival pool connections; the connector `health_check`s before
-  returning -- see *Open question 0* below). Per-test scenarios mirror
-  `erly-anchor`'s ephemeral-node pattern via
+  `epmd`/`erl`), serialised intra-binary by `TEST_SERIAL_LOCK`. The
+  connector `health_check`s before returning so dead-on-arrival pool
+  connections cannot stall the suite (see *Open question 0* below).
+  Per-test scenarios mirror `erly-anchor`'s ephemeral-node pattern via
   `erly_otp_harness::OtpFixture`.
 - `pub use erly_etf::TermDescription;` in `error.rs`; no
   local redefinition. `pub use erly_erl_rewrite::BranchLabel;`

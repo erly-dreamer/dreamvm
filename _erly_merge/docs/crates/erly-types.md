@@ -199,8 +199,8 @@ and `pub fn term(&self) -> Type` accessors; its constructor is
 `pub(crate)`. External consumers pattern-match on the variant and read
 fields via the accessors; they cannot fabricate an `ImproperListAtom`
 without going through `TypeCtx::improper_list_tail` or the higher-level
-constructors. This is the structural-invariant enforcement that was
-previously deferred.
+constructors. The newtype enforces a structural invariant the raw atom
+shape cannot.
 
 ### Widening
 
