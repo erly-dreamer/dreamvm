@@ -17,6 +17,7 @@ use erly_erldist_tls_blocking::{
     connect_at as tls_connect_at,
 };
 use erly_etf::Term;
+use erly_pg_blocking::PgClient;
 use erly_process_info_blocking::ProcessInfoClient;
 use erly_rpc::{LocalCaller, Rpc};
 use erly_supervisor_blocking::SupervisorClient;
@@ -1970,6 +1971,21 @@ impl Node {
         let (rpc, handle, pid, mailbox, _peer_info) =
             self.start_client_parts(peer, spawn_negotiated)?;
         Ok((rpc, handle, pid, mailbox))
+    }
+
+    /// Start a Node-bound `erly-pg-blocking` client targeting `peer` (ADR
+    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`PgClient`] via its
+    /// `with_adapter` entry point. `pg` BIFs use the rex `gen_server:call`
+    /// path (no spawn negotiation), matching `PgClient::connect`.
+    ///
+    /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
+    /// connection.
+    pub fn start_pg_blocking(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<(PgClient<NodePeerHandle>, Pid, Mailbox), NodeError> {
+        let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
+        Ok((PgClient::with_adapter(handle, rpc, peer_info), pid, mailbox))
     }
 
     /// Start a Node-bound `erly-process-info-blocking` client targeting `peer`

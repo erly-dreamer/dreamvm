@@ -79,7 +79,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   with no `erly-node-blocking` use this path. This is the only
   constructor shipping today.
 
-- **Node-bound** (`Node::start_pg_blocking`, queued; hosted on
+- **Node-bound** (`Node::start_pg_blocking`, **shipped**; hosted on
   `erly-node-blocking` per ADR 0025). When a consumer is running
   a `erly_node_blocking::Node`, the Node-bound constructor
   borrows a real local pid from the Node's `ProcessRegistry`,
@@ -87,12 +87,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   so they can `recv` on the mailbox. Reply routing lands in a
   real mailbox; `group_leader: self_pid` becomes meaningful (IO
   arrives as messages, not silent drops); peer-side
-  `process_info(Pid, ...)` sees a real live pid. The
-  `NodePeerHandle` adapter-borrow primitive is shipped and
-  driving the pilot pair (`Node::start_rpc` /
-  `Node::start_process_info_blocking`); the per-family methods
-  land via the `Node::start_X_blocking sweep` entry in
-  `docs/process/backlog.md`.
+  `process_info(Pid, ...)` sees a real live pid.
 
 The two constructors share the rest of the public surface; the
 typed BIF methods and the error type are identical on either
@@ -143,20 +138,6 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
   ADR 0028 / ADR 0029. The blocking `Adapter` trait covers
   this crate; the `AsyncAdapter` sibling (ADR 0030) backs the
   tokio variant.
-
-### Deferred (with engineering reason)
-
-- **`Node::start_pg_blocking` constructor.** Per ADR 0025, the
-  Node-bound entry point lives on `erly-node-blocking` rather
-  than `PgClient`. The adapter-borrow primitive
-  (`NodePeerHandle`, `crates/erly-node-blocking/src/client_host.rs`)
-  is shipped and `Node::start_rpc` /
-  `Node::start_process_info_blocking` already ride it as the
-  pilot pair. Engineering reason: the remaining ~17 families
-  land as one coherent sweep, not per-family -- queued as the
-  `Node::start_X_blocking sweep (ADR 0025)` entry in
-  `docs/process/backlog.md`. **Trigger:** the focused sweep
-  pass scheduled on that backlog entry.
 
 ## Definition of done for v0.1
 
