@@ -80,201 +80,42 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Doc-tree review session (2026-06).** Driven by the "forward-
-looking, not a dumping ground" bar.
+**Doc-tree review + cleanup session (2026-06).** Drove the
+forward-looking-not-dumping-ground bar across the full
+`docs/` tree.
 
-- *Phase A -- graveyard purge.* Two commits removed 47 self-
-  labeled-graveyard docs: 43 historical audit-findings reports
-  (all four axes reached saturation; conclusions absorbed into
-  plan/backlog); `docs/companion/erly_companion.md` (explicitly
-  superseded by `erly-companion-beams`);
-  `docs/process/wishlist-session-bootstrap.md` (self-labeled
-  snapshot); `docs/process/concurrency-buildout-plan.md` (pre-
-  execution plan, all phases done); `docs/design/otp-fixture-
-  start-cluster.md` (design for shipped feature). 11 dangling
-  cross-references in 8 surviving docs redirected to live
-  destinations.
+- *Phase A -- graveyard purge.* 47 self-labeled-graveyard
+  docs removed: 43 post-saturation audit-findings reports,
+  `docs/companion/erly_companion.md` (superseded), three
+  process/design snapshots (wishlist-session-bootstrap,
+  concurrency-buildout-plan, otp-fixture-start-cluster).
+  11 dangling cross-refs redirected.
 - *Phase B -- scope-doc sweep.* 10 haiku agents read all 150
-  `docs/crates/*.md` end-to-end. Five concrete drift bugs fixed
-  (typo `erly-node-blocking-blocking.md`, stale `eprof-research.md`
-  reference, contradictory `Anticipated/shipped` framing on
-  `Node::start_rpc`, stale Wave-6 framing on `erly-net-kernel-
-  tokio`, three "shipped 2026-06" entries pruned from
-  `erly-node-tokio` Deferred section, stale ADR-0030 trigger on
-  `erly-dist-pool-tokio` sibling-equivalence test). Two
-  retrospective-prose blocks tightened (`erly-app-resource`
-  api_funs history, `erly-node-substrate` de-risking spike
-  narrative).
-- *Phase C -- top-level + design + stewardship + upstream sweep.*
-  4 haiku agents covered `by-design.md`, `docs/design/*`,
-  `docs/process/*` survivors, `docs/stewardship/*`,
-  `docs/upstream-*`, READMEs, and 9 key ADRs. Result: clean
-  overall. Only minor prose drift surfaced (a `-live` reference
-  in by-design and a "deferred" vs "anticipated" terminology
-  inconsistency in 02-roadmap); not load-bearing.
+  `docs/crates/*.md` end-to-end. 5 concrete drift bugs fixed
+  + 2 retrospective-prose blocks tightened.
+- *Phase C -- top-level + design + stewardship + upstream +
+  ADR sweep.* 6 haiku agents covered by-design.md, design/,
+  process+stewardship, upstream-*+indexes, all 36 ADRs, and
+  the CLAUDE.md/AGENTS.md inline catalog. Result: clean
+  overall, modulo workspace `-live` drift.
+- *Phase D -- post-haiku cleanup.* Workspace-wide `-live`
+  -> `-blocking` rename drift sweep (21 stale instances
+  across 6 docs). ADR amendments threaded (0024<->0025
+  amendment markers, 0029/0032 broken `sweep/...` refs
+  removed, 0029 rename tense fixed). ADR 0021 file renamed
+  `0021-rizer-dialect-crate.md` -> `0021-erly-dialect-crate.md`
+  to match the README link target. CLAUDE.md/AGENTS.md ADR
+  0036 description corrected from "extends ADR 0016" to
+  "amends ADR 0008 (parallel to ADR 0010 and 0016)".
 
-The full doc tree (271 files going in; 224 surviving) is now
-forward-looking. Backlog updated; loop.md gained an ADR-cite-
-check at Q2. Remaining flagged items are stylistic and can ride
-the standing periodic-audit cadence.
+Backlog absorbed the session's findings. loop.md Q2 now
+mandates a write-time ADR-cite-check at scope-doc creation.
+Remaining flagged items are stylistic-only and ride the
+standing periodic-audit cadence.
 
-**Realotp-citation workspace sweep (2026-06).**
-
-Two drift patterns surfaced at axis-4 audit saturation (batches
-7-11) swept workspace-wide.
-
-- **Pattern A -- stale `#[ignore]` claims in scope docs
-  (1 fix, 1 crate):**
-  `erly-erldist-blocking.md` claimed its realotp tests were
-  `#[ignore]`-gated in four places (two test-description bullets,
-  an intro paragraph, and a deferred-item entry). The actual tests
-  use inline `epmd_available()` / `erl_available()` self-skip
-  guards. All four sites updated to self-skip language; the
-  acceptor-half deferred items clarified as "not yet scripted,
-  will self-skip when written." 1 commit.
-  Already clean: all other crates with realotp tests already use
-  OtpFixture self-skip language or explicit "no `#[ignore]`"
-  phrasing.
-
-- **Pattern B -- missing ADR 0036 bridge-inheritance citations
-  (0 fixes):**
-  Bridges with a core oracle: only `erly-pg-host-{blocking,tokio}`
-  (oracle at `erly-pg-host-core/tests/fixtures/pg_host_oracle.toml`).
-  Both already carry the ADR 0036 inheritance citation.
-  All other bridge pairs (`erly-code-host-*`, `erly-erpc-host-*`,
-  `erly-file-host-*`, `erly-global-host-*`, `erly-io-host-*`,
-  `erly-supervisor-host-*`) have no core oracle; no citation to add.
-
-**Prior: Two proactive workspace sweeps (2026-06).**
-
-After axis-3 + axis-4 audits reached saturation, two sweeps
-closed the recurring drift patterns workspace-wide rather than
-per-batch.
-
-- **ADR-citation sweep (1 commit, 12 files):**
-  - Pattern 1 (1 instance): "view crate per ADR 0016" mislabel
-    -- ADR 0016 is adapter-crate; ADR 0010 is view-crate. Fixed
-    in erly-eprof-tokio.
-  - Pattern 2 (1 instance): Wrong ADR number -- "ADR 0010
-    adapter-crate" in erly-pg-host-core; corrected to ADR 0016.
-  - Pattern 3 (11 instances): Bare "Per ADR 0016" citations
-    expanded to include "(adapter-crate oracle carve-out)" label
-    across erly-tracer-client, erly-trace-blocking,
-    erly-pg-blocking, erly-app-runtime-{blocking,tokio},
-    erly-instrument-{blocking,tokio},
-    erly-process-info-{blocking,tokio}, erly-supervisor-blocking.
-  - Pattern 4 (1 instance): "view over" prose adjacent to ADR
-    0016 in erly-process-info-tokio; clarified to "adapter wrapper
-    over" to avoid ADR 0010 ambiguity.
-
-- **TermDescription re-export sweep (2 commits, 13 crates):**
-  Pattern caught by erly-anchor-tokio fresh-eyes review --
-  `TermDescription` appears in a public error variant but no
-  `pub use erly_etf::TermDescription;` in error.rs, forcing
-  consumers to add erly-etf as a direct dep to name the type.
-  - Tokio wave: erly-app-runtime-tokio, erly-net-kernel-tokio,
-    erly-pg-tokio, erly-process-info-tokio, erly-supervisor-tokio,
-    erly-system-info-tokio.
-  - Blocking wave: erly-app-runtime-blocking,
-    erly-net-kernel-blocking, erly-pg-blocking,
-    erly-process-info-blocking, erly-supervisor-blocking,
-    erly-sys-blocking, erly-system-info-blocking.
-  - Already clean: erly-anchor-tokio, erly-cover-tokio,
-    erly-cover-blocking.
-  - Transparent-Codec pattern (not fix targets):
-    erly-code-{blocking,tokio}, erly-file-blocking,
-    erly-port-info-blocking.
-
-**Axis-4 batch 10 fix wave (2026-06).**
-
-- **BLOCKER closed (erly-sys):** Reframed oracle absence from incorrect
-  ADR 0016 mis-citation to honest deferred-with-engineering-reason
-  posture under ADR 0008 + ADR 0017. Engineering reason: sys operations
-  (log, statistics) are write/mutating; xtask oracle framework does not
-  yet support setup-then-read fixture orchestration. Updated Deferred
-  section, DoD oracle bullet, and Test strategy realotp note. oracle
-  queued for when the xtask framework gains write-BIF fixture setup.
-- **8 DRIFT closed:** erly-erldist-tls-tokio + erly-net-kernel-tokio
-  "view-crate carve-out" mislabel on ADR 0016 replaced with
-  "adapter-crate oracle carve-out" (3 instances across 2 files);
-  erly-system-info-tokio ADR 0010 mislabel replaced with ADR 0016, plus
-  Test strategy oracle-posture bullet added; erly-net-kernel-blocking +
-  erly-persistent-term-blocking + erly-sys-blocking +
-  erly-system-info-blocking bare ADR 0016 citations expanded with
-  "adapter-crate oracle carve-out" label and oracle-home pointer;
-  erly-persistent-term-tokio Notes prose "view crate" corrected to
-  "adapter crate". 3 commits (1 BLOCKER + 2 DRIFT bundles).
-
-**Prior: Axis-3 saturation + axis-4 batch 9 fix waves (2026-06).**
-
-- **Axis-3 batch 12 (saturation; 11 DRIFT + 2 COSMETIC closed
-  across 14 crates):** Final batch reaching axis-3 full workspace
-  coverage (149/149). Slice: erly-global-tokio, erly-io-lib,
-  erly-pg-host-{blocking,tokio}, erly-pg-tokio, erly-port-info,
-  erly-project, erly-project-lock, erly-project-probe, erly-release,
-  erly-relup, erly-system-info, erly-tracer-client, erly-ttb.
-  Predominant pattern: test-strategy sections drifting from
-  category-bullet to file-with-count form; recurring inline
-  src/error.rs test coverage absent.
-
-- **Axis-4 batch 9 (7 DRIFT closed across 7 scope docs):**
-  erly-trace-tokio "view crate per ADR 0016" mislabel fixed (3
-  locations; carve-out is adapter, not view); erly-app-runtime-blocking
-  stale `#[ignore]` claim replaced with OtpFixture self-skip;
-  erly-app-runtime-tokio ADR 0010 citation corrected to ADR 0016;
-  erly-code-blocking + erly-file-blocking gained missing
-  oracle-discipline statements; erly-code-host-{blocking,tokio}
-  gained ADR 0036 oracle-inheritance statements matching the
-  file-host bridges.
-
-
-**Prior chunks (detail in git log):**
-axis-3 batch 11 + axis-2 batch 5 drift-fix waves;
-2026-06 axis-3-b3+b4 fixes + axis-3-b4 + axis-4-b3 + axis-2-b2
-wave;
-2026-06 axis-2 fixes + axis-3-b2 fixes + axis-3-b3 +
-axis-4-b2 wave;
-2026-06 axis-2 batch 1 + axis-3 batch 2 + axis-4 batch 1 +
-eprof-golden-tests wave;
-2026-06 batch-13+14 drifts + with_adapter sweep + harness-TLS
-fixes + axis-3 batch 1;
-2026-06 axis-1 closure + batch-12 drift fixes + TLS-inbound
-differential wave;
-2026-06 audit batches 10+11 + batch-8+9 drift fixes +
-eprof-tokio + gate-parser fix wave;
-2026-06 anticipated-stub readiness flips + gate-to-preflight
-wave (6 Wave-4 tokio crates flipped to ready / node-substrate
-flipped with trait-crate DoD shape / check-anticipated-stub
-wired into default preflight);
-2026-06 audit batches 8+9 + batch-6+7 drift fixes + anticipated-
-stub xtask gate landing;
-2026-06 audit batches 6+7 + batch-4+5 drift fixes + node-tokio
-outbound wire-send wave;
-2026-06 audit batches 4+5 + batch-3 drift fixes + workspace-wide
-rpc_timeout sweep + DistConnection select(2) refactor;
-2026-06 audit-fix + cluster-mutate v1 + node-tokio ready wave
-(erly-cluster-mutate v0.1 with six submodules / batch-2 audit
-fixes / axis-1 batch 3 sweep / erly-node-tokio DoD + ready
-flip);
-2026-06 pool-rebuild + audit + types-soundness wave (erly-dist-
-pool-blocking ADR 0030 Phase 2 thread-per-peer rebuild and
-consumer migration / 24-crate axis-1 audit batches 1+2 / six
-audit-blocker scope-doc fixes / erly-types ImproperListAtom
-newtype encapsulation / erly-cluster-mutate design resolution /
-Node::reply_gen_call integration test); 2026-06 Consumer-
-migration + start_cluster v1 + Link-noproc
-wave (start_cluster v1 / cover + tls realotp migrations / inbound
-Link-to-dead-pid noproc fix on both nodes); OtpFixture extensions
-wave (`with_companion_library` / `with_tls` / `with_coverage_support`
-shipped, `start_cluster` design landed); Wave A+B+C+D 2026-06
-(harness pilot follow-ups, weak-deferral code follow-on across
-6 crates, MockAdapter mode 6 / mode 7 deferral, Wave-2 tokio
-DoD walks for erldist-tokio / erldist-tls-tokio / rpc-tokio);
-tokio sibling-tier readiness fleet (8 capability-tokio
-flips); audit-followup waves #1 + #2 (typed-source widening,
-Cancelled-tombstone leak removal, ADR 0004 amendment);
-external-auditor round 2026-05-29..2026-06-03 (34 findings
-across ~26 fix commits).
+Prior wave detail lives in git log; older "Last completed"
+entries removed under the same forward-looking-not-dumping-
+ground bar this session enforced workspace-wide.
 
 ## Recent discoveries
 
