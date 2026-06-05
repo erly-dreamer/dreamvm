@@ -54,8 +54,8 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use dreamvm_bif_erlang as _;
 use dreamvm_config::{
-    CliOverrides, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, VmConfig, resolve,
-    seed_app_env, seed_sys_config,
+    CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, VmConfig,
+    resolve, seed_app_env, seed_sys_config,
 };
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::DreamNode;
@@ -601,6 +601,43 @@ fn build_tls_config(params: &DistTlsParams) -> DistTlsConfig {
     }
 }
 
+/// Resolve the cookie when `~/.erlang.cookie` is missing, according to the
+/// configured [`CookieMode`].
+///
+/// Called only from the `NotFound` arm of the cookie-read match in
+/// [`run_node`]; the happy path (cookie present or explicit) is handled
+/// inline.
+fn resolve_missing_cookie(mode: CookieMode) -> Result<String, DaemonError> {
+    match mode {
+        CookieMode::AutoMint => {
+            let c = erly_cookie::ensure_default().map_err(|e| {
+                DaemonError::usage(format!("cannot read or create ~/.erlang.cookie: {e}"))
+            })?;
+            println!("dreamvm daemon: minted new ~/.erlang.cookie");
+            Ok(c.as_atom().as_str().to_owned())
+        }
+        CookieMode::WarnIfMissing => {
+            tracing::warn!(
+                "no ~/.erlang.cookie found; proceeding with empty cookie -- \
+                 distribution will reject all connections from peers with a real cookie set \
+                 (set [security] cookie_mode = \"auto_mint\" or supply --cookie to suppress this)"
+            );
+            Ok(String::new())
+        }
+        CookieMode::FailIfMissing => {
+            tracing::error!(
+                "no ~/.erlang.cookie found and cookie_mode = \"fail_if_missing\"; \
+                 refusing to start -- create ~/.erlang.cookie or set \
+                 [security] cookie_mode = \"auto_mint\""
+            );
+            Err(DaemonError::usage(
+                "no ~/.erlang.cookie found and cookie_mode = \"fail_if_missing\"; \
+                 refusing to start",
+            ))
+        }
+    }
+}
+
 /// Print the startup banner: node name, version, OTP-compat line.
 fn print_banner(config: &VmConfig) {
     let node = config.node.as_deref().unwrap_or("nonode@nohost");
@@ -789,9 +826,16 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     };
 
     // Cookie: explicit config wins; absent -> read ~/.erlang.cookie (OTP
-    // auth.erl semantics); absent and unreadable -> mint one via ensure_default.
-    // Using an empty string silently breaks distribution with any node that
-    // auto-generated its cookie, so we always resolve to a real value.
+    // auth.erl semantics); absent and unreadable -> behaviour controlled by
+    // `[security] cookie_mode` / `DREAM_COOKIE_MODE`.
+    //
+    // `auto_mint` (default): silently mint via ensure_default (historical
+    //   behaviour -- zero friction for first-boot and development).
+    // `warn_if_missing`: log WARN and continue with an empty-string cookie
+    //   sentinel; distribution will reject all connections from peers that
+    //   have a real cookie set.
+    // `fail_if_missing`: log ERROR and refuse to start; suitable for
+    //   production deployments where a missing cookie is an operator error.
     let cookie: String = match config.cookie.clone() {
         Some(explicit) => explicit,
         None => match erly_cookie::read_default() {
@@ -800,11 +844,7 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
                 c.as_atom().as_str().to_owned()
             }
             Err(erly_cookie::CookieError::NotFound) => {
-                let c = erly_cookie::ensure_default().map_err(|e| {
-                    DaemonError::usage(format!("cannot read or create ~/.erlang.cookie: {e}"))
-                })?;
-                println!("dreamvm daemon: minted new ~/.erlang.cookie");
-                c.as_atom().as_str().to_owned()
+                resolve_missing_cookie(config.security.cookie_mode)?
             }
             Err(e) => {
                 return Err(DaemonError::usage(format!(
@@ -3174,5 +3214,56 @@ mod tests {
             OOM_CRASHDUMP_PATH.get().is_some(),
             "OOM_CRASHDUMP_PATH must be set after install_oom_hook with a path"
         );
+    }
+
+    // -- resolve_missing_cookie: each mode produces the expected outcome ------
+
+    /// `auto_mint`: writes (or reuses) `~/.erlang.cookie` and returns a
+    /// non-empty string. `erly_cookie::ensure_default` is idempotent -- it
+    /// reuses an existing cookie if one is present, so calling this in the
+    /// test suite is safe even in CI. The only observable side-effect is that
+    /// `~/.erlang.cookie` may be created (which OTP itself would create on
+    /// first `erl` invocation in the same environment).
+    #[test]
+    fn resolve_missing_cookie_auto_mint_returns_non_empty_cookie() {
+        let result = resolve_missing_cookie(CookieMode::AutoMint);
+        let cookie = result.unwrap_or_else(|e| {
+            panic!(
+                "auto_mint must succeed on a system with a writable HOME: {}",
+                e.message
+            )
+        });
+        assert!(
+            !cookie.is_empty(),
+            "auto_mint must return a non-empty cookie, got empty"
+        );
+    }
+
+    /// `warn_if_missing`: returns an empty string without minting or writing
+    /// anything.
+    #[test]
+    fn resolve_missing_cookie_warn_if_missing_returns_empty_string() {
+        let result = resolve_missing_cookie(CookieMode::WarnIfMissing);
+        let cookie =
+            result.unwrap_or_else(|e| panic!("warn_if_missing must not fail: {}", e.message));
+        assert_eq!(
+            cookie, "",
+            "warn_if_missing must return the empty-string sentinel"
+        );
+    }
+
+    /// `fail_if_missing`: returns a [`DaemonError`] with a meaningful message.
+    #[test]
+    fn resolve_missing_cookie_fail_if_missing_returns_error() {
+        let result = resolve_missing_cookie(CookieMode::FailIfMissing);
+        assert!(result.is_err(), "fail_if_missing must return an error");
+        let err = result.unwrap_err();
+        assert!(
+            err.message.contains("fail_if_missing"),
+            "error message must mention the mode, got: {:?}",
+            err.message
+        );
+        // The error is a usage-class exit (EXIT_USAGE = 2).
+        assert_eq!(err.code, crate::EXIT_USAGE);
     }
 }

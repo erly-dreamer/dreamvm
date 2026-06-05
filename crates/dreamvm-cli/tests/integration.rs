@@ -1112,3 +1112,54 @@ fn iex_symlink_otp_compat_dispatch_accepts_noshell() {
         "iex -noshell must exit 0 on SIGTERM, got {status:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `daemon --check` with [security] cookie_mode (#69)
+//
+// These are --check (dry-run, no socket bound) tests: they resolve config and
+// exit 0 without needing a cookie file. The cookie-mode is wired only at the
+// distributed-node startup path (past the --check gate), so these tests prove
+// config resolution + parse-error surfacing only.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn daemon_check_accepts_security_cookie_mode_auto_mint() {
+    let toml = dream_toml_file("[security]\ncookie_mode = \"auto_mint\"\n");
+    dreamvm_cli()
+        .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
+        .assert()
+        .success();
+    let _ = std::fs::remove_file(&toml);
+}
+
+#[test]
+fn daemon_check_accepts_security_cookie_mode_warn_if_missing() {
+    let toml = dream_toml_file("[security]\ncookie_mode = \"warn_if_missing\"\n");
+    dreamvm_cli()
+        .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
+        .assert()
+        .success();
+    let _ = std::fs::remove_file(&toml);
+}
+
+#[test]
+fn daemon_check_accepts_security_cookie_mode_fail_if_missing() {
+    let toml = dream_toml_file("[security]\ncookie_mode = \"fail_if_missing\"\n");
+    dreamvm_cli()
+        .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
+        .assert()
+        .success();
+    let _ = std::fs::remove_file(&toml);
+}
+
+#[test]
+fn daemon_check_rejects_unknown_cookie_mode() {
+    // An unrecognised cookie_mode is a loud parse-time error (exit 2 / usage).
+    let toml = dream_toml_file("[security]\ncookie_mode = \"launch_missiles\"\n");
+    dreamvm_cli()
+        .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cookie_mode"));
+    let _ = std::fs::remove_file(&toml);
+}

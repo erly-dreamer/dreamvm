@@ -94,10 +94,11 @@ pub use hosts_erlang::{HostsErlangError, parse_hosts_erlang, read_hosts_erlang};
 pub use seed::{LoadAppError, SeedError, extract_kernel_sync_nodes, seed_app_env, seed_sys_config};
 pub use vm_args::{parse_vm_flags, vm_arg_value};
 pub use vm_config::{
-    BootConfig, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CrashdumpConfig,
-    CrashdumpTable, DistConfig, DistTable, DistTlsParams, DistTlsVerify, DreamToml, DriverWarning,
-    EnvOverrides, HealthConfig, HealthTable, LoggingConfig, LoggingTable, SchedulerConfig,
-    SchedulerTable, SyncNodesConfig, VmConfig, VmFlags, resolve, substitute_env_vars,
+    BootConfig, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CookieMode,
+    CrashdumpConfig, CrashdumpTable, DistConfig, DistTable, DistTlsParams, DistTlsVerify,
+    DreamToml, DriverWarning, EnvOverrides, HealthConfig, HealthTable, LoggingConfig, LoggingTable,
+    SchedulerConfig, SchedulerTable, SecurityConfig, SecurityTable, SyncNodesConfig, VmConfig,
+    VmFlags, resolve, substitute_env_vars,
 };
 
 #[cfg(test)]

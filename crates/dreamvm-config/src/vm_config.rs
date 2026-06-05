@@ -22,6 +22,71 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 // ---------------------------------------------------------------------------
+// CookieMode: how the daemon handles a missing ~/.erlang.cookie
+// ---------------------------------------------------------------------------
+
+/// How the daemon handles a missing `~/.erlang.cookie` when no cookie is
+/// configured via `--cookie` / `DREAM_COOKIE` / `dream.toml cookie`.
+///
+/// Controlled by `dream.toml [security] cookie_mode` (file rung) and the
+/// `DREAM_COOKIE_MODE` environment variable (env rung, beats the file).
+///
+/// | Mode              | Missing-cookie behaviour                           |
+/// |-------------------|----------------------------------------------------|
+/// | `auto_mint`       | Call `erly_cookie::ensure_default` -- silently     |
+/// |                   | mint (or reuse) `~/.erlang.cookie`. The historical |
+/// |                   | default; zero operator friction.                   |
+/// | `warn_if_missing` | Log WARN and proceed with the empty-string cookie  |
+/// |                   | sentinel. Distribution will reject all connections |
+/// |                   | from peers that have a real cookie set.            |
+/// | `fail_if_missing` | Log ERROR and refuse to start. Suitable for        |
+/// |                   | production deployments where a missing cookie is   |
+/// |                   | an operator error, not a first-boot scenario.      |
+///
+/// The default is `auto_mint` so existing deployments see no change in
+/// behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CookieMode {
+    /// Silently call `ensure_default` (mint or reuse the cookie file).
+    #[default]
+    AutoMint,
+    /// Warn and continue with an empty cookie (distribution will fail).
+    WarnIfMissing,
+    /// Error and refuse to start.
+    FailIfMissing,
+}
+
+impl CookieMode {
+    /// Parse a `cookie_mode` string as it appears in `dream.toml` or
+    /// `DREAM_COOKIE_MODE`. Returns `None` for an unrecognised value.
+    pub fn parse_mode(s: &str) -> Option<Self> {
+        match s {
+            "auto_mint" => Some(Self::AutoMint),
+            "warn_if_missing" => Some(Self::WarnIfMissing),
+            "fail_if_missing" => Some(Self::FailIfMissing),
+            _ => None,
+        }
+    }
+
+    /// Serialise back to the canonical TOML/env-var string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoMint => "auto_mint",
+            Self::WarnIfMissing => "warn_if_missing",
+            Self::FailIfMissing => "fail_if_missing",
+        }
+    }
+}
+
+/// Security-related configuration resolved from `dream.toml [security]` and
+/// the `DREAM_COOKIE_MODE` environment variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SecurityConfig {
+    /// How to handle a missing `~/.erlang.cookie`. Default: `AutoMint`.
+    pub cookie_mode: CookieMode,
+}
+
+// ---------------------------------------------------------------------------
 // Environment-variable substitution (#co-1)
 // ---------------------------------------------------------------------------
 
@@ -163,6 +228,10 @@ pub struct VmConfig {
     /// Disabled by default (`enabled = false`) to avoid binding an unexpected
     /// port in non-k8s deployments.
     pub health: HealthConfig,
+
+    /// Security knobs: how to handle a missing `~/.erlang.cookie` (and future
+    /// security-related options). See [`CookieMode`].
+    pub security: SecurityConfig,
 }
 
 /// Logging knobs. Seeds `dreamvm-logging::configure(capacity, level)` at boot.
@@ -539,6 +608,8 @@ pub struct DreamToml {
     pub boot: BootTable,
     /// `[health]` table.
     pub health: HealthTable,
+    /// `[security]` table.
+    pub security: SecurityTable,
 }
 
 /// `[health]` table: HTTP health probe for k8s deployments.
@@ -572,6 +643,22 @@ pub struct BootTable {
     /// An absent / empty list is a no-op (apps started over the wire or by the
     /// `.boot` script itself).
     pub start_apps: Vec<String>,
+}
+
+/// `[security]` table: cookie and future security-related knobs.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SecurityTable {
+    /// `cookie_mode = "auto_mint" | "warn_if_missing" | "fail_if_missing"`.
+    ///
+    /// Controls what happens when the daemon needs a cookie and
+    /// `~/.erlang.cookie` is absent (no explicit cookie from `--cookie`,
+    /// `DREAM_COOKIE`, or the top-level `cookie` key).
+    ///
+    /// `None` means the key was not present in `dream.toml`; the resolver
+    /// falls back to the env rung (`DREAM_COOKIE_MODE`), then the built-in
+    /// default (`auto_mint`).
+    pub cookie_mode: Option<String>,
 }
 
 /// `[cluster]` table: `seed_nodes = ["n1@h", "n2@h"]`.
@@ -668,6 +755,12 @@ pub enum ConfigError {
     /// `[dist] epmd` did not parse as a `host:port` socket address.
     #[error("dream.toml [dist]: epmd must be a \"host:port\" address, got {0:?}")]
     BadEpmdAddress(String),
+    /// `[security] cookie_mode` was not one of the recognised variants.
+    #[error(
+        "dream.toml [security]: cookie_mode must be \
+         \"auto_mint\", \"warn_if_missing\", or \"fail_if_missing\", got {0:?}"
+    )]
+    BadCookieMode(String),
 }
 
 impl DreamToml {
@@ -717,6 +810,14 @@ impl DreamToml {
             && parse_epmd_address(epmd).is_none()
         {
             return Err(ConfigError::BadEpmdAddress(epmd.clone()));
+        }
+        // Validate [security] cookie_mode eagerly: an unrecognised value is a
+        // loud error, never a silent fall-back (operator typo must not silently
+        // select the wrong security posture).
+        if let Some(mode) = &parsed.security.cookie_mode
+            && CookieMode::parse_mode(mode).is_none()
+        {
+            return Err(ConfigError::BadCookieMode(mode.clone()));
         }
         Ok(parsed)
     }
@@ -831,6 +932,15 @@ pub struct EnvOverrides {
     /// DREAM_HEALTH_BIND=0.0.0.0:9090
     /// ```
     pub health_bind: Option<String>,
+
+    /// `DREAM_COOKIE_MODE` -> cookie-missing behaviour override.
+    ///
+    /// Accepted values: `"auto_mint"` (default), `"warn_if_missing"`,
+    /// `"fail_if_missing"`. Sits at the env rung (above `dream.toml
+    /// [security] cookie_mode`, below any future CLI flag). An unrecognised
+    /// value is silently ignored so a typo does not prevent startup (the
+    /// file-level or default value takes over).
+    pub cookie_mode: Option<CookieMode>,
 }
 
 impl EnvOverrides {
@@ -889,6 +999,14 @@ impl EnvOverrides {
             .ok()
             .filter(|s| !s.is_empty());
 
+        // DREAM_COOKIE_MODE: env-rung override for the cookie-missing policy.
+        // Unrecognised values are silently dropped (a typo must not prevent
+        // startup; the file-level or default value takes over).
+        let cookie_mode = std::env::var("DREAM_COOKIE_MODE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| CookieMode::parse_mode(&s));
+
         EnvOverrides {
             // DREAM_NODE supports ${VAR} substitution for the k8s downward-API
             // pattern (e.g. `DREAM_NODE=myapp-${POD_IP}@cluster.local`).
@@ -914,6 +1032,7 @@ impl EnvOverrides {
             health_bind: std::env::var("DREAM_HEALTH_BIND")
                 .ok()
                 .filter(|s| !s.is_empty()),
+            cookie_mode,
         }
     }
 }
@@ -1133,6 +1252,21 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
     // the BEAM-side net_adm:host_file/0 path is authoritative at runtime).
     let erlang_hosts = crate::read_hosts_erlang().unwrap_or_default();
 
+    // Security: cookie_mode. Env rung beats file rung beats default (auto_mint).
+    // The file value is validated at parse time (DreamToml::parse rejects
+    // unrecognised strings); absent keys produce None and fall through to the
+    // next rung. The env rung silently ignores unrecognised values at read time
+    // (EnvOverrides::from_env) so startup is not blocked by a typo.
+    let cookie_mode = env
+        .cookie_mode
+        .or_else(|| {
+            file.security
+                .cookie_mode
+                .as_deref()
+                .and_then(CookieMode::parse_mode)
+        })
+        .unwrap_or_default();
+
     VmConfig {
         node,
         cookie,
@@ -1151,6 +1285,7 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         erlang_hosts,
         sync_nodes: SyncNodesConfig::default(), // populated from kernel app env by seed_sys_config
         health,
+        security: SecurityConfig { cookie_mode },
     }
 }
 
@@ -1765,6 +1900,93 @@ mod tests {
         );
     }
 
+    // -- [security] cookie_mode (#69) ----------------------------------------
+
+    #[test]
+    fn cookie_mode_default_is_auto_mint() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+        );
+        assert_eq!(cfg.security.cookie_mode, CookieMode::AutoMint);
+    }
+
+    #[test]
+    fn cookie_mode_parses_all_variants() {
+        assert_eq!(
+            CookieMode::parse_mode("auto_mint"),
+            Some(CookieMode::AutoMint)
+        );
+        assert_eq!(
+            CookieMode::parse_mode("warn_if_missing"),
+            Some(CookieMode::WarnIfMissing)
+        );
+        assert_eq!(
+            CookieMode::parse_mode("fail_if_missing"),
+            Some(CookieMode::FailIfMissing)
+        );
+        assert_eq!(CookieMode::parse_mode("unknown"), None);
+        assert_eq!(CookieMode::parse_mode(""), None);
+    }
+
+    #[test]
+    fn cookie_mode_as_str_round_trips() {
+        for mode in [
+            CookieMode::AutoMint,
+            CookieMode::WarnIfMissing,
+            CookieMode::FailIfMissing,
+        ] {
+            assert_eq!(CookieMode::parse_mode(mode.as_str()), Some(mode));
+        }
+    }
+
+    #[test]
+    fn cookie_mode_from_file_rung() {
+        let file =
+            DreamToml::parse("[security]\ncookie_mode = \"warn_if_missing\"\n").expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        assert_eq!(cfg.security.cookie_mode, CookieMode::WarnIfMissing);
+    }
+
+    #[test]
+    fn cookie_mode_fail_if_missing_from_file() {
+        let file =
+            DreamToml::parse("[security]\ncookie_mode = \"fail_if_missing\"\n").expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        assert_eq!(cfg.security.cookie_mode, CookieMode::FailIfMissing);
+    }
+
+    #[test]
+    fn cookie_mode_from_env_rung_beats_file() {
+        let file =
+            DreamToml::parse("[security]\ncookie_mode = \"fail_if_missing\"\n").expect("parses");
+        let env = EnvOverrides {
+            cookie_mode: Some(CookieMode::WarnIfMissing),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&CliOverrides::default(), &env, &file);
+        // env wins over file
+        assert_eq!(cfg.security.cookie_mode, CookieMode::WarnIfMissing);
+    }
+
+    #[test]
+    fn cookie_mode_env_absent_falls_back_to_file() {
+        let file =
+            DreamToml::parse("[security]\ncookie_mode = \"fail_if_missing\"\n").expect("parses");
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        assert_eq!(cfg.security.cookie_mode, CookieMode::FailIfMissing);
+    }
+
+    #[test]
+    fn cookie_mode_unknown_in_file_is_a_loud_error() {
+        let err = DreamToml::parse("[security]\ncookie_mode = \"launch_missiles\"\n").unwrap_err();
+        assert!(
+            matches!(err, ConfigError::BadCookieMode(ref v) if v == "launch_missiles"),
+            "expected BadCookieMode, got {err:?}"
+        );
+    }
+
     #[test]
     fn health_malformed_env_bind_falls_back_to_file_bind() {
         // A malformed DREAM_HEALTH_BIND must not crash the daemon; it is
@@ -1782,5 +2004,15 @@ mod tests {
             cfg.health.bind,
             Some("127.0.0.1:9090".parse::<SocketAddr>().unwrap())
         );
+    }
+
+    #[test]
+    fn security_section_absent_is_default() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::parse("").unwrap(),
+        );
+        assert_eq!(cfg.security.cookie_mode, CookieMode::AutoMint);
     }
 }
