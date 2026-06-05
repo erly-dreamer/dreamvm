@@ -1,7 +1,7 @@
 # dreamvm-interp
 
 Status: ready
-Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx); v0.5 (A1 real binary pattern matching: bs_match command interpreter, bs_start_match3/4, bs_get_tail, bs_get/set_position; A3 float-arithmetic opcode family: fconv/fmove/fadd/fsub/fmul/fdiv/fnegate + per-op finite-check badarith); v0.5 K1 (InterpError::Trapped blocking-BIF trap signal + per-BIF/ETS-scan reduction charging)
+Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain); v0.4 (A1a-d 31 opcodes, A1c apply_fun real impl, G1c-f BIFs/fixes, G2-main stacktrace, A4-fixup BifCtx); v0.5 (A1 real binary pattern matching: bs_match command interpreter, bs_start_match3/4, bs_get_tail, bs_get/set_position; A3 float-arithmetic opcode family: fconv/fmove/fadd/fsub/fmul/fdiv/fnegate + per-op finite-check badarith); v0.5 K1 (InterpError::Trapped blocking-BIF trap signal + per-BIF/ETS-scan reduction charging); v0.6 (caught_stacktrace field + get_stacktrace/0 intercept)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## v0.5 K1 -- blocking-I/O BIF trapping + reduction charging
@@ -33,6 +33,22 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
   direct-dispatch BIF cost only its `CallExt` opcode's 1 reduction. The ETS
   fallback arm charges the `select`/`match` scan family proportional to the
   table's object count (`EtsRegistry::item_count_of`, B5).
+
+## v0.6 stacktrace materialisation + `get_stacktrace/0`
+
+- **`ProcessImpl::caught_stacktrace: Term`** -- new field. Holds the
+  stacktrace of the most recently caught exception, set by `raise_exception`
+  at the same time the trace is written to X[2]. Initialised to `Nil` (empty
+  list). Persists across catch boundaries so `erlang:get_stacktrace/0` can
+  read it without needing X[2] (which is overwritten by BIF argument setup).
+
+- **`erlang:get_stacktrace/0` intercept** -- `try_intercept_get_stacktrace`
+  in `op_call_ext` and `op_call_ext_only`. Returns
+  `process.caught_stacktrace`. The BIF was deprecated in OTP 18 and removed
+  from the export surface in OTP 24 (`-removed`). DREAM intercepts it so
+  legacy OTP preloaded code that still calls it in a catch handler gets the
+  materialised list. Returns `[]` before any exception has been caught, per
+  OTP's documented contract.
 
 ## What this crate is
 
