@@ -1,0 +1,146 @@
+%% DREAM-shipped boot-script driver, in BEAM.
+%%
+%% Mirrors the role OTP `init.erl::do_boot/2` plays: walk a parsed
+%% boot-script as Erlang code, applying `primLoad`/`kernelProcess`/`apply`
+%% directives in order, with `trap_exit = true` so a linked-process exit
+%% during boot becomes an EXIT message rather than killing the driver.
+%%
+%% The DREAM `BootExecutor` (in `dreamvm-sched`) used to walk the script
+%% in Rust and spawn a fresh process per `apply` directive. That
+%% diverged from OTP's "apply inline on do_boot" semantics in two
+%% observable ways: `self()` was different per apply, and `trap_exit`
+%% was `false` in the apply'd MFA. The empirical Phase 3 loop was on
+%% track to surface both as real failures (the moment an apply linked
+%% to anything during boot). The driver here closes both: every
+%% directive runs in *this* process, `self()` is stable across the
+%% whole script, and `trap_exit = true` is set up front.
+%%
+%% Protocol:
+%%   run(Script) where
+%%     Script = [Instr]
+%%     Instr  = {prim_load, [Module :: atom()]}
+%%            | {kernel_process, Server :: atom(), {Mod, Fun, Args}}
+%%            | {apply, {Mod, Fun, Args}}
+%%
+%% Successful boot: the driver returns `ok` (its caller observes a
+%% normal exit). Failure: the driver `exit({boot_failed, Reason})` so
+%% the Rust executor can extract a typed [`BootExecError`].
+%%
+%% `Reason` shape mirrors `BootExecError` in
+%% `dreamvm-sched/src/boot_executor.rs`:
+%%   {prim_load, Module, Reason}
+%%      -- code:ensure_loaded(Module) returned {error, Reason}.
+%%   {kernel_process, Server, Mod, Fun, Arity, FailReason}
+%%      -- the start MFA returned a non-pid/{ok,Pid} value or the start
+%%         MFA raised; FailReason is {bad_return, Term} |
+%%         {Class, Reason, Stack}.
+%%   {apply, Mod, Fun, Arity, {Class, Reason, Stack}}
+%%      -- the apply MFA raised; class is error|exit|throw, reason is
+%%         the raised term, Stack is the OTP-shaped stacktrace list
+%%         (`[{M, F, A, Loc}, ...]`).
+%%
+%% The three-element catch form (`Class:Reason:Stack`) preserves the
+%% stack across the exit envelope so a typed `BootExecError::ApplyFailed`
+%% (or `KernelProcess`) carries the originating frame chain back to the
+%% caller. Without it, every Phase 3+ iteration that hits a missing BIF
+%% inside `gen_server`/`proc_lib`'s start path would surface only the
+%% innermost reason atom; the stack names *where* (which OTP module + line)
+%% the gap actually lives.
+%%
+%% Note: `process_flag(trap_exit, true)` is intentional. A linked
+%% process exiting *normally* is ignored by BEAM regardless of
+%% trap_exit; it matters for abnormal exits propagating during boot
+%% (the OTP do_boot equivalent). With trap_exit on, those become
+%% messages and the driver keeps walking the script -- matching OTP's
+%% behaviour.
+-module(dreamvm_boot_driver).
+
+-export([run/1]).
+
+run(Script) ->
+    process_flag(trap_exit, true),
+    eval_script(Script).
+
+eval_script([]) ->
+    ok;
+eval_script([{prim_load, Modules} | Rest]) ->
+    load_modules(Modules),
+    eval_script(Rest);
+eval_script([{kernel_process, Server, {Mod, Fun, Args}} | Rest]) ->
+    handle_kernel_process(Server, Mod, Fun, Args),
+    eval_script(Rest);
+eval_script([{apply, {Mod, Fun, Args}} | Rest]) ->
+    handle_apply(Mod, Fun, Args),
+    eval_script(Rest).
+
+load_modules([]) ->
+    ok;
+load_modules([M | Rest]) ->
+    case code:ensure_loaded(M) of
+        {module, M} ->
+            load_modules(Rest);
+        {error, Reason} ->
+            exit({boot_failed, {prim_load, M, Reason}})
+    end.
+
+handle_kernel_process(Server, Mod, Fun, Args) ->
+    Arity = length(Args),
+    Res =
+        try
+            apply(Mod, Fun, Args)
+        catch
+            Class:Reason:Stack ->
+                exit({boot_failed,
+                      {kernel_process, Server, Mod, Fun, Arity,
+                       {Class, Reason, Stack}}})
+        end,
+    %% Sanity-check the apply returned a runnable pid; OTP's
+    %% `init.erl::start_in_kernel/5` does the same shape match (it expects
+    %% the started kernel process to either be a pid or `{ok, Pid}`-shaped).
+    %% Registration is the started MFA's own responsibility (gen_server's
+    %% `{local, Name}` start arg, etc.) -- OTP's `start_in_kernel` does NOT
+    %% double-register, and an explicit `register/2` here would race with
+    %% gen_server's internal registration and raise `badarg` (already
+    %% registered) every time a kernelProcess is a gen_server with
+    %% `{local, Name}`.
+    %%
+    %% `unlink(Pid)` mirrors `init.erl::start_in_kernel/5`:
+    %%     Init ! {self(),started,...},
+    %%     receive {Init,ok,Pid} -> unlink(Pid), ok end.
+    %% Without it, the gen_server we just `start_link`'d (e.g. logger_server)
+    %% remains linked to this driver. When the driver finishes the script
+    %% and exits NORMALLY, the link propagates `{'EXIT', Driver, normal}`
+    %% into the gen_server's mailbox -- and gen_server's decode_msg
+    %% explicitly matches `{'EXIT', Parent, Reason}` and calls terminate.
+    %% Result: logger_server stops mid-boot and tears down its named ETS
+    %% table, cascading every later `logger_config:get/2` call into badarg.
+    case Res of
+        {ok, P} when is_pid(P) -> unlink(P), ok;
+        {ok, P, _Info} when is_pid(P) -> unlink(P), ok;
+        P when is_pid(P) -> unlink(P), ok;
+        Other ->
+            exit({boot_failed,
+                  {kernel_process, Server, Mod, Fun, Arity,
+                   {bad_return, Other}}})
+    end.
+
+handle_apply(Mod, Fun, Args) ->
+    Arity = length(Args),
+    try apply(Mod, Fun, Args) of
+        %% `application:ensure_all_started/_` and friends report startup
+        %% failure as `{error, Reason}` rather than raising. Surfacing those
+        %% as boot_failed is what the empirical Phase 3 loop needs: a silent
+        %% swallow here would let the probe report "kernel not running"
+        %% with no reason, blocking diagnosis. Any genuine boot apply that
+        %% legitimately returns `{error, _}` should be re-shaped or
+        %% scripted around -- there are no known such callers in DREAM's
+        %% real boot scripts.
+        {error, Reason} ->
+            exit({boot_failed, {apply, Mod, Fun, Arity, {returned_error, Reason}}});
+        _Other ->
+            ok
+    catch
+        Class:Reason:Stack ->
+            exit({boot_failed,
+                  {apply, Mod, Fun, Arity, {Class, Reason, Stack}}})
+    end.

@@ -67,10 +67,20 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
         },
         // ADR 0012: dreamvm-application removed from main; its production
         // fixtures (dreamvm_app_master + dreamvm_boot_driver) moved to
-        // dreamvm-sched. The sources are preserved on the rust-ac branch.
-        // TODO: add a FixtureLocation for dreamvm-sched/fixtures once the
-        // .erl sources are copied there (currently the .beam files are
-        // the source of truth via the rust-ac branch copy).
+        // dreamvm-sched. The .erl sources are now in dreamvm-sched/sources/
+        // (copied from the rust-ac branch); the .beam artefacts are generated
+        // by `cargo xtask gen-fixtures` into dreamvm-sched/fixtures/.
+        FixtureLocation {
+            label: "dreamvm-sched",
+            sources_dir: workspace_root
+                .join("crates")
+                .join("dreamvm-sched")
+                .join("sources"),
+            fixtures_dir: workspace_root
+                .join("crates")
+                .join("dreamvm-sched")
+                .join("fixtures"),
+        },
         FixtureLocation {
             label: "dreamvm-logging",
             sources_dir: workspace_root

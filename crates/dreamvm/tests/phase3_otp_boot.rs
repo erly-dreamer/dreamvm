@@ -108,13 +108,12 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// When `is_running("kernel")` flips green, drop the `#[ignore]` attribute
 /// in the same commit and Phase 3 joins the regular gate.
 ///
-/// ADR 0012 note: the Rust-AC placeholder pre-registration was removed. The
-/// probe now needs a proper `kernelProcess(application_controller)` directive
-/// before `ensure_all_started(kernel)`, which requires `normal.app` on the
-/// code path. This is a follow-on cleanup after the Rust-AC sunset; the test
-/// is `#[ignore]`d while the probe is updated.
+/// ADR 0012 note: the Rust-AC intercept (`ctx.ac_query`) is still active for
+/// the boot path; `ensure_all_started(kernel)` routes through the Rust-side
+/// `ApplicationController` state machine via `try_intercept_application_controller`.
+/// The probe runs on the regular gate now that the missing
+/// `dreamvm-sched/fixtures/` BEAM files have been wired up (Chain A, v0.6).
 #[test]
-#[ignore = "probe needs updating post-ADR-0012 (application_controller kernel-process boot)"]
 fn phase3_application_ensure_all_started_kernel() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase3 probe: mise OTP 28.3 not installed");
@@ -139,7 +138,8 @@ fn phase3_application_ensure_all_started_kernel() {
     // boot starts heart + logger + application_controller before any apply;
     // ADR 0012: `application_controller` is no longer pre-registered by
     // Scheduler::new (the real OTP gen_server registers at kernel boot).
-    // The probe needs a proper pre-boot setup -- see the #[ignore] note.
+    // The Rust-AC intercept (`ctx.ac_query`) handles `application_controller:*`
+    // calls via the `try_intercept_application_controller` dispatch arm.
     // `heart` is a fault-watchdog the probe does not need, but `logger_server`
     // MUST be registered before `kernel:start/2` runs.
     let script = make_script(vec![
@@ -166,10 +166,9 @@ fn phase3_application_ensure_all_started_kernel() {
 
     // The apply returning normally is necessary but not sufficient: the body
     // might have returned an error term like `{error, {kernel, ...}}` without
-    // crashing. ADR 0012: the Rust ApplicationController::is_running is no
-    // longer populated by the OTP path; a follow-on cleanup is needed to
-    // assert kernel is running via the OTP path (checking the real AC's state
-    // via BEAM calls). The #[ignore] is removed when the probe is updated.
+    // crashing. The Rust-AC intercept routes `ensure_all_started` through the
+    // `ApplicationController` state machine, so `is_running("kernel")` reports
+    // the controller's tracked state. When the probe passes, kernel is running.
     let (ctrl, _ets) = sched.application_env_mut();
     assert!(
         ctrl.is_running("kernel"),

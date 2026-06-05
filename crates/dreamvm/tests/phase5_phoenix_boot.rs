@@ -80,10 +80,11 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// tests in `crates/dreamvm-acceptance/tests/cluster.rs` then drive
 /// the live endpoint / PubSub / Presence assertions.
 ///
-/// ADR 0012 note: like phase3/4, this probe needs the OTP AC gen_server
-/// started as a kernel process. Ignored pending that cleanup.
+/// ADR 0012 note: `application_controller:*` calls route through the Rust-AC
+/// intercept (`ctx.ac_query` / `try_intercept_application_controller`). The
+/// probe runs on the regular gate now that `dreamvm-sched/fixtures/` is
+/// wired up (Chain A, v0.6). Skips cleanly when acceptance fixtures absent.
 #[test]
-#[ignore = "probe needs updating post-ADR-0012 (application_controller kernel-process boot)"]
 fn phase5_application_ensure_all_started_phoenix() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase5 probe: mise OTP 28.3 not installed");

@@ -99,11 +99,11 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 ///
 /// The authoritative current surface lives in `docs/process/plan.md` *Now*.
 ///
-/// ADR 0012 note: like phase3, this probe calls `application_controller:set_env`
-/// before the OTP AC gen_server is running (noproc). Needs the same
-/// pre-boot AC startup fix as phase3. Ignored pending that cleanup.
+/// ADR 0012 note: `application_controller:*` calls route through the Rust-AC
+/// intercept (`ctx.ac_query` / `try_intercept_application_controller`). The
+/// probe runs on the regular gate now that `dreamvm-sched/fixtures/` is
+/// wired up (Chain A, v0.6).
 #[test]
-#[ignore = "probe needs updating post-ADR-0012 (application_controller kernel-process boot)"]
 fn phase4_application_ensure_all_started_elixir() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase4 probe: mise OTP 28.3 not installed");

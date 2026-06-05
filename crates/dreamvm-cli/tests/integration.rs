@@ -725,18 +725,16 @@ fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> std::path::PathBuf {
 /// Phase 6.0: daemon with `--start dream_acceptance` boots the Phoenix app tree
 /// via `application:ensure_all_started/1` and exits cleanly on SIGTERM.
 ///
-/// ADR 0012: the `--start` without `--boot` path relied on the Rust-AC
-/// intercept for `application_controller:is_running/1`. With the Rust-AC
-/// removed, `ensure_all_started(kernel)` wedges waiting for the placeholder
-/// to respond. Proper OTP boot requires `--boot <release.boot>` which starts
-/// `application_controller` as a kernel process. This test is `#[ignore]`d
-/// pending a refactor to use `--boot` or a minimal OTP AC pre-boot.
+/// The `--start` path uses the Rust-AC intercept (`ctx.ac_query`) which routes
+/// `application_controller:*` calls through `try_intercept_application_controller`
+/// in `dreamvm-interp`. The Rust-AC intercept is still active post-ADR-0012.
+/// Now on the regular gate: `dreamvm-sched/fixtures/` BEAM files are wired up
+/// (Chain A, v0.6). Skips cleanly when acceptance fixtures are absent.
 ///
 /// Skipped when the acceptance fixtures (mise OTP 28.3, Elixir 1.19.4-otp-28,
 /// or the Phoenix `_build/` tree) are not present. Unix-only.
 #[cfg(unix)]
 #[test]
-#[ignore = "test needs updating post-ADR-0012: --start without --boot requires OTP AC pre-boot"]
 fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
     use std::io::Read;
     use std::process::{Command, Stdio};

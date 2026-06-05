@@ -33,21 +33,14 @@
 //! - OTP 28.3 must be installed via `mise`. `gen_server.beam`, `lists.beam`,
 //!   and friends are loaded from `~/.local/share/mise/installs/erlang/28.3`.
 //!
-//! ## Why #[ignore]
+//! ## Why previously #[ignore]
 //!
-//! The probe calls `telemetry_handler_table:start_link/0`, which calls
-//! `gen_server:start_link({local, telemetry_handler_table}, ...)`. The
-//! `gen_server:start_link/3` chain uses `proc_lib:start_link/3`, which
-//! itself does a synchronous receive waiting for the init ack. That
-//! synchronous receive runs in the BootExecutor's drive loop, which requires
-//! the OTP application controller (AC) to be booted first (ADR 0012 --
-//! the AC is the kernel process that anchors OTP's process supervision tree).
-//! All probes that need the full kernel boot are marked `#[ignore]` pending
-//! the AC pre-boot cleanup. See `phase3_otp_boot.rs`, `phase4_elixir_boot.rs`,
-//! and `phase4_user_handler_fires.rs` for the same pattern.
-//!
-//! Drop the `#[ignore]` once the ADR-0012 AC boot cleanup lands and this
-//! probe runs green.
+//! The probe was blocked on the ADR-0012 AC pre-boot cleanup: the missing
+//! `dreamvm-sched/fixtures/` BEAM files (`dreamvm_boot_driver.beam`,
+//! `dreamvm_app_master.beam`) caused `Scheduler::new` to fail at compile time.
+//! Those files are now in place (Chain A, v0.6) and the probe is on the
+//! regular gate. It skips cleanly when OTP 28.3 or the acceptance fixtures
+//! are absent.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -116,11 +109,9 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 /// #54 chunk 6 regression probe: attach a telemetry handler inside a closure,
 /// fire execute, and assert the handler fires via a mailbox receive.
 ///
-/// Marked `#[ignore]` pending the ADR-0012 application-controller pre-boot
-/// cleanup (same reason as phase3/phase4 probes). Drop the `#[ignore]` when
-/// the AC boot lands and this probe runs green.
+/// Now on the regular gate: `dreamvm-sched/fixtures/` BEAM files are wired up
+/// (Chain A, v0.6). Skips cleanly when OTP 28.3 or acceptance fixtures absent.
 #[test]
-#[ignore = "probe needs ADR-0012 application_controller pre-boot (same as phase3/phase4 probes)"]
 fn telemetry_handler_fires_via_native_dispatch() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
