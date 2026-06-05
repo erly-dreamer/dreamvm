@@ -4309,7 +4309,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(ctx) = proc_ctx.as_ref()
             && let Some(mt) = ctx.module_table.as_ref()
         {
-            process.module_table = Some(Arc::clone(mt));
+            // Only bump the refcount when the process's cached pointer differs
+            // from the scheduler's current snapshot. On steady-state slots the
+            // Arc pointer is stable (modules load rarely), so this turns the
+            // unconditional per-slot atomic increment into a pointer compare.
+            if !process
+                .module_table
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, mt))
+            {
+                process.module_table = Some(Arc::clone(mt));
+            }
         }
 
         let trace_pid_guard = TracePidGuard::install(process.pid.0.id() as u64);

@@ -104,12 +104,6 @@ Result is BEAM-faithful; cost differs from OTP. Per
 `performance-bar.md` + simplicity's premature-optimization guard.
 Each names the trigger that promotes it.
 
-- **Iter-30's refresh does `Arc::clone(ctx.module_table)` on every
-  dispatch entry.** O(1) atomic increment but per-slot. If slot
-  count dominates over a long daemon (~10^9 slots), the atomic ops
-  could be measurable. Defer until a profile points at it.
-
-
 ## Internal cleanup (engineering blockers)
 
 In-DREAM cleanup blocked on concrete dependencies.
