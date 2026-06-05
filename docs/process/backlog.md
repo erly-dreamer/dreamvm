@@ -947,16 +947,30 @@ Still open:
 
 ## Crypto
 
-- `crypto:public_encrypt/4`, `crypto:private_decrypt/4`.
-- `crypto:sign/4`, `crypto:verify/5` (RSA, ECDSA).
-- `crypto:mod_pow/3`.
-- `crypto:hash` blake2b / blake2s / md4.
-- `crypto:mac` cmac / poly1305.
-- `crypto:hash_init/update/final_xof` streaming XOF.
-- AES-GCM, PBKDF2 surfaces.
-- `crypto:supports/*` advertised = backed (currently lies about
-  several algorithms).
-- Proportional reduction cost (large hash inputs).
+- **CLOSED (v0.6 chunk 3).** `crypto:public_encrypt/4`, `crypto:private_decrypt/4`.
+  RSA PKCS1v1.5 + OAEP-SHA256; key format `[E, N]` / `[E, N, D]`. Backend: `rsa` 0.9.
+- **CLOSED (v0.6 chunk 3).** `crypto:sign/4`, `crypto:verify/5` (RSA PKCS1v1.5
+  and ECDSA secp256r1+sha256 / secp384r1+sha384). DER-encoded signatures. Backend:
+  `rsa` 0.9, `p256` 0.13, `p384` 0.13.
+- **CLOSED (v0.6 chunk 3).** `crypto:mod_pow/3`. Backend: `num-bigint::BigUint::modpow`.
+- **CLOSED (v0.6 chunk 1, partial).** `crypto:hash` blake2b / blake2s: both wired
+  (blake2b = 64 bytes, blake2s = 32 bytes). md4 is NOT implemented (deprecated in
+  OTP 24+; no v0.6 consumer). md4 remains deferred; see scope doc.
+- **CLOSED (v0.6 chunk 1).** `crypto:mac` cmac (AES-CMAC, RFC 4493) and poly1305
+  (RFC 8439). Both wired. Backend: `cmac` 0.7, `poly1305` 0.9.
+- **CLOSED (v0.6 chunk 1).** `crypto:hash_init/update/final_xof` streaming XOF
+  for shake128/shake256; `crypto:hash_final_xof/2` finalization. `hash_init/1` now
+  accepts shake128/shake256. Copy-on-update semantics documented as known deviation.
+- **CLOSED (v0.6 chunk 2).** AES-GCM: `crypto_one_time_aead/{6,7}` for aes_128/192/256_gcm
+  + chacha20_poly1305. PBKDF2: `crypto:pbkdf2_hmac/5` (landed pre-sweep).
+- **CLOSED (#cr-1).** `crypto:supports/*` advertised = backed. Removed `dh` from
+  `public_keys` (unbacked; TLS 1.3 gate needs only `ecdh`). `ecdh`, `x25519`, and
+  `rsa_pkcs1_pss_padding` remain: these are TLS-discovery atoms satisfied by the
+  rustls backend in `dreamvm-bif-ssl`; the TLS handshake runs in rustls, not OTP's
+  crypto BIFs. No code path that DREAM actually executes calls `crypto:generate_key/2`
+  or `crypto:compute_key/2`. Documented in `supports.rs` comment and scope doc.
+- Proportional reduction cost (large hash inputs). v0.6-CONTINGENT: land if perf
+  bar measurement shows crypto hash is a bottleneck. See `performance-bar.md`.
 - **`:public_key` module surface** (currently mentioned only via
   crypto cluster but it's a much broader module): X.509 cert
   parsing, PKCS#7 / PKCS#8, OCSP, CRL handling, cert chain

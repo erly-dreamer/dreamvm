@@ -137,10 +137,21 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
 
 ### Supports audit
 
-`supports/0` and `supports/1` now advertise only backed algorithms:
-- `hashs`: added `blake2b`, `blake2s`.
-- `macs`: added `cmac`, `poly1305`.
-- `ciphers`: replaced stub with full list of wired ciphers (AES-CBC/CTR/GCM + ChaCha20-Poly1305).
+`supports/0` and `supports/1` advertise only backed algorithms:
+- `hashs`: sha, sha224, sha256, sha384, sha512, sha512_224, sha512_256, sha3_224,
+  sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5, blake2b, blake2s. All backed.
+- `macs`: hmac, cmac, poly1305. All backed.
+- `ciphers`: full list of wired ciphers (AES-CBC/CTR/GCM + ChaCha20-Poly1305). All backed.
+- `public_keys`: ecdsa, rsa (backed by sign/verify/encrypt/decrypt BIFs) + ecdh
+  (TLS-discovery atom satisfied by rustls; `tls_record:sufficient_crypto_support/1`
+  requires it to report TLS 1.3 available). `dh` removed: not backed as a DREAM
+  BIF, not required by the TLS 1.3 gate, and DREAM has no TLS 1.2 path.
+- `curves`: secp256r1, secp384r1 (backed by ECDSA BIFs) + x25519 (rustls-backed;
+  TLS 1.3 key exchange runs in rustls, not OTP crypto).
+- `rsa_opts`: rsa_pkcs1_padding (backed) + rsa_pkcs1_pss_padding (TLS-discovery;
+  `tls_record:sufficient_crypto_support('tlsv1.3')` requires it; PSS signing
+  runs in rustls, not DREAM's `sign/4`).
+- `kems`: empty list (OTP 27+ KEM types; no consumer; rustls handles key encapsulation).
 
 ## Out of scope
 

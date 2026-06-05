@@ -41,7 +41,7 @@
 //! |                | sha3_224, sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5                |
 //! | `ciphers`      | aes_gcm, aes_128_gcm, aes_256_gcm, chacha20_poly1305                       |
 //! | `macs`         | hmac                                                                       |
-//! | `public_keys`  | ecdh, ecdsa, rsa, dh                                                       |
+//! | `public_keys`  | ecdh, ecdsa, rsa                                                           |
 //! | `curves`       | secp256r1, secp384r1, x25519                                               |
 //! | `rsa_opts`     | rsa_pkcs1_padding, rsa_pkcs1_pss_padding                                   |
 //! | `kems`         | []                                                                         |
@@ -186,18 +186,27 @@ fn mac_atoms() -> Vec<Term> {
 }
 
 fn public_key_atoms() -> Vec<Term> {
-    // TLS-1.3 gate atoms; backed by rustls in `dreamvm-bif-ssl`. `dh` is
-    // advertised because OTP code probes the proplist for it during
-    // pre-1.3 negotiation paths even when only 1.3 is configured.
+    // `ecdsa` and `rsa`: backed directly by `crypto:sign/4` + `crypto:verify/5`
+    // and `crypto:public_encrypt/4` + `crypto:private_decrypt/4` in pubkey.rs.
+    //
+    // `ecdh`: required by `tls_record:sufficient_crypto_support('tlsv1.3')` at
+    // `lib/ssl/src/tls_record.erl:419`. DREAM's TLS uses rustls (not OTP's
+    // handshake code), so the actual ECDH key exchange happens in rustls.
+    // Advertising `ecdh` here makes `ssl:versions/0` report TLS 1.3 available.
+    //
+    // `dh` is intentionally NOT advertised: it is only checked by the TLS 1.2
+    // gate (`sufficient_crypto_support('tlsv1.2')` at tls_record.erl:406,
+    // which requires `ecdh OR dh`). DREAM does not support TLS 1.2 via OTP's
+    // handshake and has no `crypto:generate_key(dh, ...)` or
+    // `crypto:compute_key(dh, ...)` BIFs. Advertising an unbacked algorithm
+    // is a lie; TLS 1.3 does not need it.
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();
-    static D: OnceLock<Atom> = OnceLock::new();
     vec![
         Term::atom(cached_atom(&A, "ecdh")),
         Term::atom(cached_atom(&B, "ecdsa")),
         Term::atom(cached_atom(&C, "rsa")),
-        Term::atom(cached_atom(&D, "dh")),
     ]
 }
 
