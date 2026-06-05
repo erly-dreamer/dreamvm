@@ -31,6 +31,11 @@
 //!    (the `when is_atom(Scope)` clause guard -- `pg.erl` line 412).
 //! 7. `which_groups/1` for an unknown/never-started scope raises `error:badarg`
 //!    (`ets:match` with no `try`/`catch` -- `pg.erl` lines 412-413).
+//! 8. `join/3` with a non-pid/non-list arg raises `error:function_clause`.
+//! 9. `join/3` with a list containing a non-pid raises `error:{nolocal, Bad}`.
+//! 10. `demonitor/2` always returns `ok` (OTP 29: idempotent via data_publisher).
+//!     OTP 28 returned `false` on a second call for an unknown ref; OTP 29
+//!     delegates to `data_publisher:unsubscribe/2` + `flush/1` (always `ok`).
 
 use std::process::Command;
 
@@ -121,13 +126,13 @@ pub fn gen_pg_oracle() -> Result<(), String> {
                   io:format(\"ok~n\"), halt(0).";
     run_spot_check(9, spot9, "ok", &otp_version)?;
 
-    // Spot-check 10 (Z3): demonitor/2 returns ok then false on the simple
-    // cancel-then-unknown path (no divergence; recorded so a future change
-    // cannot silently regress it).
+    // Spot-check 10 (Z3): demonitor/2 always returns ok in OTP 29.
+    // OTP 28 returned `false` for a second call on the same ref; OTP 29
+    // delegates to data_publisher:unsubscribe (idempotent) + flush/1 (always ok).
     let spot10 = "{ok,_} = pg:start_link(s), \
                    {Ref,_} = pg:monitor_scope(s), \
                    ok = pg:demonitor(s, Ref), \
-                   false = pg:demonitor(s, Ref), \
+                   ok = pg:demonitor(s, Ref), \
                    io:format(\"ok~n\"), halt(0).";
     run_spot_check(10, spot10, "ok", &otp_version)?;
 
@@ -142,7 +147,7 @@ pub fn gen_pg_oracle() -> Result<(), String> {
          - which_groups/1 unknown scope raises badarg\n\
          - join/3 non-pid arg raises function_clause (H1: DREAM now matches)\n\
          - join/3 list-with-non-pid raises {{nolocal, Bad}} (H1: DREAM now matches)\n\
-         - demonitor/2 returns ok then false"
+         - demonitor/2 always returns ok (OTP 29: idempotent via data_publisher)"
     );
     eprintln!("gen-pg-oracle: oracle still valid against OTP {otp_version}");
     eprintln!(

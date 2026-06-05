@@ -2,14 +2,14 @@
 #
 # GENERATED FILE -- do not hand-edit. Produced by
 #   cargo xtask gen-asn1-oracle
-# which drives OTP 28.3's asn1rt_nif NIF (encode_per_complete/1,
+# which drives OTP 29.0.1's asn1rt_nif NIF (encode_per_complete/1,
 # decode_ber_tlv/1, encode_ber_tlv/1) over a fixed fixture table.
 #
 # OTP source: lib/asn1/c_src/asn1_erl_nif.c.
 # See ADR 0008 for the oracle curation policy.
 
 [provenance]
-otp_version = "28.3"
+otp_version = "29.0.1"
 xtask_command = "cargo xtask gen-asn1-oracle"
 
 [[entries]]

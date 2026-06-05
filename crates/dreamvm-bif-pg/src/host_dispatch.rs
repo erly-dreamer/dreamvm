@@ -305,21 +305,26 @@ impl PgHostBifDispatch {
     // pg:demonitor/2 -- cancel a subscription
     // -----------------------------------------------------------------------
 
-    /// `pg:demonitor(Scope, Ref) -> ok | false`
+    /// `pg:demonitor(Scope, Ref) -> ok`
     ///
-    /// Cancels the subscription identified by `Ref`. Returns `ok` if a
-    /// subscription was removed, `false` for an unknown ref (matching OTP).
+    /// Cancels the subscription identified by `Ref`. Always returns `ok`
+    /// (idempotent, matching OTP 29+).
     ///
-    /// OTP reference: `pg.erl::demonitor/2`.
+    /// OTP 28 returned `false` for an unknown/already-cancelled ref; OTP 29
+    /// delegates to `data_publisher:unsubscribe/2` (idempotent) then
+    /// `flush/1` which always returns `ok`. DREAM follows the OTP 29 shape.
+    ///
+    /// OTP reference: `pg.erl::demonitor/2` (kernel-11.0.1, OTP 29.0.1).
     fn bif_demonitor(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:demonitor/2 needs exactly 2 args");
         extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let ref_ = extract_ref(&args[1]).map_err(PgBifError::into_exception)?;
-        let removed = self
+        // Idempotent unsubscribe; result is discarded (OTP 29 always returns ok).
+        let _removed = self
             .handle
             .demonitor(ref_)
             .map_err(|e| Self::host_err(e).into_exception())?;
-        Ok(if removed { ok_atom() } else { atom("false") })
+        Ok(ok_atom())
     }
 
     // -----------------------------------------------------------------------

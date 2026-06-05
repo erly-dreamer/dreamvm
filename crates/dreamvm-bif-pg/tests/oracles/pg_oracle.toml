@@ -23,14 +23,14 @@
 # `expected_exception` plus an `expected_reason` for exception entries.
 
 [provenance]
-otp_version = "28.3"
-generated_at = "2026-05-29T00:00:00Z"
+otp_version = "29.0.1"
+generated_at = "2026-06-05T00:00:00Z"
 xtask_command = "cargo xtask gen-pg-oracle"
 
 # ---------------------------------------------------------------------------
 # get_members/2 -- members of a joined group
 #
-# Verified against OTP 28.3:
+# Verified against OTP 28.3 / 29.0.1:
 #   {ok,_} = pg:start_link(s), ok = pg:join(s, g, self()),
 #   [P] = pg:get_members(s, g), true = (P =:= self()).
 # ---------------------------------------------------------------------------
@@ -139,7 +139,7 @@ otp_verification = "{error, badarg} = try pg:which_groups(never_started) catch C
 # join/3 ARGUMENT-VALIDATION error shapes (v0.5 Z3 coverage; these expose two
 # genuine DREAM-vs-OTP divergences -- see the KNOWN DIVERGENCE notes below).
 #
-# OTP 28.3 (mise-pinned kernel-10.5/src/pg.erl):
+# OTP 29.0.1 (mise-pinned kernel-11.0.1/src/pg.erl):
 #   join(Scope, Group, PidOrPids) when is_pid(PidOrPids); is_list(PidOrPids) ->
 #       ok = ensure_local(PidOrPids), ...
 # and
@@ -156,7 +156,7 @@ otp_verification = "{error, badarg} = try pg:which_groups(never_started) catch C
 #       the same path -> error:{nolocal, Bad}.
 # ---------------------------------------------------------------------------
 
-# Verified against OTP 28.3 (live single-node pg scope):
+# Verified against OTP 28.3 / 29.0.1 (live single-node pg scope):
 #   {error, function_clause} = try pg:join(s, g, notapid) catch C:E -> {C,E} end.
 #   {error, function_clause} = try pg:join(s, g, 42)       catch C:E -> {C,E} end.
 #
@@ -173,7 +173,7 @@ expected_reason = "function_clause"
 description = "non-pid/non-list join arg misses the join/3 head guard -> function_clause"
 otp_verification = "{error, function_clause} = try pg:join(s, g, notapid) catch C:E -> {C, E} end."
 
-# Verified against OTP 28.3:
+# Verified against OTP 28.3 / 29.0.1:
 #   {error, {nolocal, notapid}} =
 #     try pg:join(s, g, [notapid]) catch C:E -> {C,E} end.
 #   (a non-local PID takes the same ensure_local path -> {nolocal, Pid}.)
@@ -194,22 +194,23 @@ description = "non-local pid / list-with-non-pid -> error:{nolocal, Bad}"
 otp_verification = "{error, {nolocal, notapid}} = try pg:join(s, g, [notapid]) catch C:E -> {C, E} end."
 
 # ---------------------------------------------------------------------------
-# demonitor/2 -- NO divergence on the simple ok-then-false path (recorded so a
-# future change cannot silently regress it).
+# demonitor/2 -- always returns ok in OTP 29 (idempotent via data_publisher).
 #
-# Verified against live OTP 28.3 (kernel-10.5):
+# OTP 28.3 (kernel-10.5): first call returned ok, second returned false.
+# OTP 29.0.1 (kernel-11.0.1): both calls return ok. pg moved to data_publisher
+#   internally; data_publisher:unsubscribe/2 is idempotent, and flush/1 always
+#   returns ok (pg.erl::flush/1 lines 672-678).
+#
+# DREAM follows OTP 29: bif_demonitor always returns ok.
+#
+# Verified against live OTP 29.0.1 (kernel-11.0.1):
 #   {ok,_}=pg:start_link(s), {Ref,_}=pg:monitor_scope(s),
-#   pg:demonitor(s, Ref) = ok,       (first cancels the subscription)
-#   pg:demonitor(s, Ref) = false.    (second: unknown ref)
-# DREAM's host returns the same ok/false. (OTP's `flush/1`-based return only
-# differs when queued {Ref, join|leave, ...} update messages are present in
-# the caller mailbox; the read-only single-node path here has none, so the
-# observable result coincides. The flush-tied return is the deferred refinement
-# the C7 note + plan open-question track; it is NOT exercised by this oracle.)
+#   ok = pg:demonitor(s, Ref),   (first cancels the subscription)
+#   ok = pg:demonitor(s, Ref).   (second: same ref, still ok)
 [[entries]]
-name = "demonitor_ok_then_false"
+name = "demonitor_always_ok"
 bif = "demonitor"
 args = "s, Ref  (Ref from monitor_scope/1)"
 expected_value = "ok"
-description = "first demonitor of a live subscription returns ok; a second of the same ref returns false"
-otp_verification = "{Ref,_}=pg:monitor_scope(s), ok=pg:demonitor(s,Ref), false=pg:demonitor(s,Ref)."
+description = "demonitor/2 always returns ok in OTP 29 (idempotent via data_publisher)"
+otp_verification = "{Ref,_}=pg:monitor_scope(s), ok=pg:demonitor(s,Ref), ok=pg:demonitor(s,Ref)."
