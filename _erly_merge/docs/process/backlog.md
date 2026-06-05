@@ -138,9 +138,6 @@ removed entirely; git log carries the history.
   `docs/crates/erly-node-tokio.md` Deferred. **Trigger:** consumer that
   hosts the reply target as a Node mailbox pid (the rpc-tokio client
   path already correlates alias replies independently).
-- **`erly-node-blocking`:** OTP-`inet_tls` inbound differential (needs
-  TLS-dist OTP-node support in `erly-otp-harness`). Detail:
-  `docs/crates/erly-node-blocking.md` Deferred.
 - **`erly-supervisor-host-core`:** `substrate.exit` failure propagation
   from `pump_next` / `escalate_in_flight` -- currently
   `let _ = substrate.exit(...)` (fire-and-forget per OTP `exit/2`

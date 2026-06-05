@@ -1992,16 +1992,6 @@ the corresponding `NodeConfig` field is set:
 
 ### Deferred (with engineering reason)
 
-- **OTP-`inet_tls` inbound differential test.** Shipped 2026-06.
-  `tests/realotp_tls_inbound.rs::otp_tls_node_dials_erly_tls_listener`
-  boots a real OTP node with `-proto_dist inet_tls`, has it call
-  `net_kernel:connect_node` targeting our TLS listener, and asserts that
-  `Node::poll` surfaces `PeerConnected { direction: Inbound }` with the
-  correct peer name and that `Node::peers()` includes the OTP peer.
-  The trigger condition (`erly-otp-harness` TLS-dist OTP-node support via
-  `OtpNodeSpec::with_tls`) had landed; the test bootstraps EPMD and the
-  OTP child directly to avoid the harness's plaintext-only readiness probe.
-
 In-domain features a tool builder would reasonably expect,
 deferred for concrete engineering reasons.
 
