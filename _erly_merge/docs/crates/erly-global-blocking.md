@@ -62,7 +62,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   with no `erly-node-blocking` use this path. This is the only
   constructor shipping today.
 
-- **Node-bound** (`Node::start_global_blocking`, anticipated;
+- **Node-bound** (`Node::start_global_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025). When
   a consumer is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
@@ -71,9 +71,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   Reply routing lands in a real mailbox; `group_leader:
   self_pid` becomes meaningful (IO arrives as messages, not
   silent drops); peer-side `process_info(Pid, ...)` sees a
-  real live pid. Lands when the first Node-hosted consumer
-  materialises (likely Wave-4 alongside `erly-node-blocking`'s
-  buildout).
+  real live pid.
 
 The two constructors share the rest of the public surface; the
 typed BIF methods and the error type are identical on either

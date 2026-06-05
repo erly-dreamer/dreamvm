@@ -1096,9 +1096,10 @@ applies.
 **Shipped:** `Node::start_rpc` (the bare RPC client),
 `Node::start_process_info_blocking` (the representative owned-adapter
 `-blocking` family), and the first batch of the cross-family sweep --
-`Node::start_pg_blocking`, `Node::start_supervisor_blocking`,
-`Node::start_sys_blocking`, `Node::start_system_info_blocking`. All are
-part of the current Public surface.
+`Node::start_global_blocking`, `Node::start_pg_blocking`,
+`Node::start_supervisor_blocking`, `Node::start_sys_blocking`,
+`Node::start_system_info_blocking`. All are part of the current Public
+surface.
 
 **Forward-declared (ship per-family on demand):** the remaining
 `-live` families listed below. Per ADR 0025's sequencing they land
@@ -1144,7 +1145,8 @@ return the allocated `Mailbox` alongside the `Pid`:
 - `Node::start_eprof_blocking(&self) -> (EprofClient, Pid)`
 - `Node::start_file_blocking(&self) -> (FileClient, Pid)`
 - `Node::start_fprof_blocking(&self) -> (FprofClient, Pid)`
-- `Node::start_global_blocking(&self) -> (GlobalClient, Pid)`
+- `Node::start_global_blocking` -- **shipped**;
+  `(&mut self, peer: &NodeName) -> Result<(GlobalClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_instrument_blocking(&self) -> (InstrumentClient, Pid)`
 - `Node::start_msacc_blocking(&self) -> (MsaccClient, Pid)`
 - `Node::start_net_kernel_blocking(&self) -> (NetKernelClient, Pid)`
