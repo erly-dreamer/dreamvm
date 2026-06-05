@@ -88,22 +88,23 @@ related categories that the structured audit may have missed.
 
 ## Last completed
 
-**post-reframe preflight green** (two JIT bugs fixed). Surfaced by
-**Chain A -- AC-gated test infrastructure** (commit `401e091`).
-The ADR-0012 implementation had moved `dreamvm_boot_driver.beam`
-and `dreamvm_app_master.beam` from the deleted `dreamvm-application`
-crate into `dreamvm-sched/fixtures/`, but the files themselves were
-never committed. The `include_bytes!` references in
-`dreamvm-sched/src/lib.rs` pointed to non-existent paths, breaking
-clean workspace builds silently (target cache masked the failure).
-Fix: copied `.erl` sources from the `rust-ac` branch into
-`dreamvm-sched/sources/`, compiled `.beam` artefacts via OTP 28.3,
-added `.provenance.toml`, wired `dreamvm-sched` as a `FixtureLocation`
-in `cargo xtask gen-fixtures`. Removed `#[ignore]` from the 5
-AC-gated integration tests (phase3, phase4, phase5,
-telemetry_handler_fire, daemon_start_flag); all 5 pass or skip cleanly.
-The Rust-AC intercept remains active; full OTP gen_server as canonical
-AC is the remaining Chain A substrate work.
+**OTP 29.0.1 toolchain bump (v0.6 top-priority chunk).** Bumped
+`mise.toml` from `erlang = "28.3"` / `elixir = "1.19.4-otp-28"` to
+`erlang = "29.0.1"` / `elixir = "1.20.0-rc.6-otp-29"`, matching erly's
+pin exactly. Regenerated 58 user fixtures + 17 OTP stdlib/kernel copies
+against OTP 29.0.1 (including `maps_fold_throw_probe.beam` which was
+previously missing its compiled artefact). All 16 OTP-backed oracles
+pass against 29.0.1. One genuine OTP behavioral change found and fixed:
+`pg:demonitor/2` now always returns `ok` (idempotent via data_publisher)
+in OTP 29; DREAM updated and oracle entry renamed
+`demonitor_always_ok`. One erly API compat fix: `NodeDownReason::
+SendNetTickFailed` became a struct variant; pattern match updated with
+`{ .. }`. Doc sweep updated all pinned-version references across 20
+files. Closed the "OTP 28.3 -> 29 coordination" open question.
+
+(Prior: Chain A AC-gated test infrastructure landed earlier this
+session -- `dreamvm-sched/fixtures/` files committed, 5 `#[ignore]`
+tests un-ignored. Full OTP gen_server AC remains as a follow-up.)
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
@@ -166,9 +167,9 @@ Genuinely-undecided items only. Decided-but-not-done is
 - **pg `data_publisher` (OTP-29) vs legacy `sync` (OTP 23-28)
   wire-form compat.** Forcing function: OTP 28 -> 29 bump (likely
   Phoenix-dep driven).
-- **OTP 28.3 -> 29.0.1 coordination with erly.** RESOLVED: bumping
-  early in v0.6 per user direction. The "OTP-version-bump dry run"
-  research thread (#5 in backlog) becomes the validation gate.
+- **OTP 28.3 -> 29.0.1 coordination with erly.** RESOLVED: bump
+  landed (see *Last completed*); erly + DREAM both on OTP 29.0.1 +
+  Elixir 1.20.0-rc.6-otp-29.
 - **Oracle generators as true regenerators vs spot-checkers** --
   ADR 0008 deferred decision; no forcing function this milestone.
 - **`erly-file-host` host-loop shape** (driver-supplied waiting)
