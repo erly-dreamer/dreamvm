@@ -2721,6 +2721,22 @@ impl Scheduler {
                     }
                 }
 
+                // AliasSend -- deliver a message via a process alias.
+                //
+                // Resolve `alias` in `ProcessTable::alias_table`; deliver to the
+                // owning pid.  Silent drop when the alias is absent (deregistered
+                // via `erlang:unalias/1` or demonitor-with-flush), matching OTP
+                // `erts_proc_sig_send_alias_msg` semantics.
+                //
+                // OTP citation: `dist.c:2555-2576`.
+                DistEvent::AliasSend { alias, msg } => {
+                    let alias_inner = alias.into_inner();
+                    if let Some(owner) = self.table.alias_table.get(&alias_inner).cloned() {
+                        self.table.deliver_external(&owner, msg);
+                    }
+                    // Alias absent or owner dead: silent drop.
+                }
+
                 // NodeUp -- deliver {nodeup, Node} / {nodeup, Node, Info} to
                 // every process whose monitor_nodes_count is non-zero.
                 //

@@ -363,6 +363,19 @@ pub struct DreamNode {
     /// over DREAM's distribution -- the leg that closes cross-node convergence
     /// (ERLY-4 / G1). `None` whenever `pg_host` is `None`.
     pg_outbound: Option<PgOutboundEvents>,
+    /// Nodes that left the pool since boot and have not yet reconnected.
+    ///
+    /// Populated by [`nodedown_fanout`] when a peer is removed. The daemon's
+    /// periodic reconnect sweep calls [`reconnect_dropped`] to re-dial any
+    /// node in this set that is no longer in the pool, closing the auto-
+    /// reconnect loop for both seed and non-seed peers.
+    ///
+    /// OTP analogue: `net_kernel` retries via `connect_node/1` with a
+    /// backoff after observing `nodedown` on a previously-connected peer.
+    /// DREAM approximates this with a fixed 2-second sweep from the daemon
+    /// (fast enough to heal a flapping node within seconds, slow enough not
+    /// to spam EPMD on a permanently-dead peer).
+    dropped_peers: std::collections::HashSet<String>,
 }
 
 impl DreamNode {
@@ -429,6 +442,7 @@ impl DreamNode {
             pending_nodeups: std::collections::VecDeque::new(),
             pg_host: None,
             pg_outbound: None,
+            dropped_peers: std::collections::HashSet::new(),
         })
     }
 
@@ -1931,6 +1945,55 @@ impl DreamNode {
                 })
                 .collect(),
         });
+
+        // Record the dropped node for the periodic reconnect sweep.
+        // `reconnect_dropped` redials any node in this set that is not
+        // currently in the pool, so both seed and non-seed peers reconnect
+        // automatically after `net_tick_timeout` or a clean disconnect.
+        self.dropped_peers.insert(node.to_owned());
+    }
+
+    /// Re-dial every previously-connected node that has since dropped out of
+    /// the pool.
+    ///
+    /// This is the auto-reconnect sweep called by the daemon's periodic
+    /// reconnect timer.  It mirrors the existing `dial_seeds` path but
+    /// targets nodes in [`Self::dropped_peers`] rather than a static seed
+    /// list, so nodes that were never configured as seeds (they dialed in
+    /// initially) are also healed after a disconnect.
+    ///
+    /// On a successful re-dial the node is removed from `dropped_peers` (it
+    /// is now live in the pool; if it drops again `nodedown_fanout` adds it
+    /// back).  Failed dials are left in `dropped_peers` for the next sweep.
+    ///
+    /// # OTP analogue
+    ///
+    /// `lib/kernel/src/net_kernel.erl` retries previously-up peers by
+    /// calling `connect_node/1` after a `nodedown` event, with the kernel's
+    /// own reconnect timer as the trigger.  DREAM approximates this with the
+    /// daemon's fixed-interval `reconnect_interval` sweep.
+    pub async fn reconnect_dropped(&mut self) -> SeedDialOutcome {
+        // Snapshot the set to avoid borrow conflicts while we dial.
+        let candidates: Vec<String> = self
+            .dropped_peers
+            .iter()
+            .filter(|n| !self.pool.contains_key(*n) && n.as_str() != self.local_name.as_str())
+            .cloned()
+            .collect();
+
+        let mut outcome = SeedDialOutcome::default();
+        for node in candidates {
+            match self.connect(&node).await {
+                Ok(()) => {
+                    self.dropped_peers.remove(&node);
+                    outcome.connected.push(node);
+                }
+                Err(e) => {
+                    outcome.failed.push((node, e.to_string()));
+                }
+            }
+        }
+        outcome
     }
 }
 

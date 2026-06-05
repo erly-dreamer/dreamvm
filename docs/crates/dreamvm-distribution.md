@@ -168,22 +168,31 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   the remote-spawn substrate (`erpc:call`, `peer:start` test harness). No local
   consumer on the acceptance path. v0.6-IN.
 
-- **`DOP_ALIAS_SEND` (opcodes 33-34).** Deferred: requires the alias registry
-  (`erlang:alias/1`, `monitor/3` alias delivery). No local consumer. v0.6-IN;
-  tracked in the process-model backlog.
+- **`DOP_ALIAS_SEND` (opcodes 33-34). DONE.** Wire-level alias delivery is
+  implemented: `collect_dist_events` converts `DistMessage::AliasSend` to
+  `DistEvent::AliasSend`; `apply_events_to_table` and
+  `Scheduler::apply_dist_events` resolve the alias ref in
+  `ProcessTable::alias_table` and deliver to the owning pid (or silent-drop if
+  demonitored/unaliased). Legacy `route_message` updated identically. The alias
+  registry itself (`erlang:alias/1`, `monitor/3` alias option) lives in the
+  process-model; this crate consumes it read-only via the table lookup.
 
 - **OTP-28+ `DOP_ALTACT_SIG_SEND` (opcode 37).** Deferred: new unified signal
   opcode not advertised in DREAM's `DFLAG` set; OTP falls back to the individual
   signal opcodes. v0.6-IN for full OTP-29 compat.
 
-- **Auto-reconnect after `net_tick_timeout`.** Deferred: requires a reconnect
-  timer in `DreamNode::dial_seeds` (the mechanism exists; the trigger is the
-  daemon loop noticing a `NodeDown` event and re-scheduling a seed dial). v0.6-IN.
+- **Auto-reconnect after `net_tick_timeout`. DONE.** `DreamNode::nodedown_fanout`
+  records dropped nodes in `DreamNode::dropped_peers`. The daemon's periodic
+  sweep (every 2 s) calls `DreamNode::reconnect_dropped` which re-dials any
+  node in that set that is no longer in the pool. Both seed and non-seed peers
+  (inbound-only connections) are covered. This approximates OTP `net_kernel`'s
+  per-peer reconnect on `nodedown`.
 
-- **Simultaneous-connect arbitration.** DREAM silently supersedes the existing
-  connection where OTP uses node-name comparison to elect a winner. Deferred:
-  benign for single-tenant v0.6; documented in `dreamvm-node.md` BEAM-compat
-  section.
+- **Simultaneous-connect arbitration. DONE.** Implemented in `dreamvm-node`
+  (`fold_peer` + `incoming_wins_simultaneous`): OTP's `MyNode > Node`
+  lexicographic tiebreak -- the greater-named node keeps its outbound, the
+  lesser-named node keeps its inbound. Both ends compute the same surviving link
+  so no spurious nodedown fires. Tested in `dreamvm-node::node.rs`.
 
 - **`strip_creation` stale-pid detection.** Currently zeroes creation
   unconditionally; the honest check (compare inbound creation against the local

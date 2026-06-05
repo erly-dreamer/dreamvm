@@ -579,6 +579,28 @@ pub fn collect_dist_events(
             true
         }
 
+        // -------------------------------------------------------------------
+        // ALIAS_SEND (op 33 / 33+TT op 34) -- send to a process alias.
+        //
+        // OTP 24+ alias delivery: the sender ships a message to an alias
+        // `ErlRef` (created by `erlang:alias/1` or `monitor/3` with the
+        // `{alias,...}` option). The local `ProcessTable::alias_table` maps
+        // the ref to the owning pid. If the alias has been deregistered the
+        // message is silently dropped at apply time.
+        //
+        // OTP citation: `dist.c:2555-2576` (receive handler).
+        // -------------------------------------------------------------------
+        DistMessage::AliasSend { alias, message, .. } => match etf_to_dream(message, atom_table) {
+            Ok(dream_msg) => {
+                inbox.push(DistEvent::AliasSend {
+                    alias: alias.clone().into(),
+                    msg: dream_msg,
+                });
+                true
+            }
+            Err(_) => false,
+        },
+
         // All other variants are skipped (deferred or no-op at this version).
         _ => false,
     }
@@ -916,6 +938,25 @@ pub fn apply_events_to_table(
                         outcome.delivered += 1;
                     }
                 }
+            }
+
+            // AliasSend -- deliver a message via a process alias.
+            //
+            // Resolve `alias` in the ProcessTable's alias_table; deliver to
+            // the owning pid if found.  Silent drop if the alias was deregistered,
+            // matching OTP `erts_proc_sig_send_alias_msg` (alias absent = no-op).
+            //
+            // OTP citation: `dist.c:2555-2576`.
+            DistEvent::AliasSend { alias, msg } => {
+                // The alias ref is `dreamvm_term::Ref`; `alias_table` keys on
+                // `erly_symbols::Ref`.  `.into_inner()` unwraps the wrapper.
+                let alias_inner = alias.into_inner();
+                if let Some(owner) = table.alias_table.get(&alias_inner).cloned()
+                    && table.deliver_external(&owner, msg)
+                {
+                    outcome.delivered += 1;
+                }
+                // Alias absent or process dead: silent drop (OTP semantics).
             }
 
             // NodeUp -- deliver {nodeup, Node} to monitor_nodes subscribers.
@@ -1760,11 +1801,29 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         // ALIAS_SEND (ops 33/34) -- send to a process alias (OTP-24+).
         //
-        // v0.3: alias table deferred (noted in scope doc).
+        // Resolve the alias ref in the local ProcessTable::alias_table; deliver
+        // to the owning pid.  Silent drop if alias is absent (deregistered),
+        // matching OTP `erts_proc_sig_send_alias_msg`.
+        //
+        // OTP: `dist.c:2555-2576`.
         // -----------------------------------------------------------------------
-        DistMessage::AliasSend { .. } => RouteOutcome::Skipped {
-            reason: "ALIAS_SEND: alias table deferred to v0.4",
-        },
+        DistMessage::AliasSend { alias, message, .. } => {
+            match etf_to_dream(&message, atom_table) {
+                Ok(dream_msg) => {
+                    // `alias_table` keys on `erly_symbols::Ref`.
+                    if let Some(owner) = table.alias_table.get(&alias).cloned()
+                        && table.deliver_external(&owner, dream_msg)
+                    {
+                        return RouteOutcome::Delivered { to: owner };
+                    }
+                    // Alias absent or owner process dead: silent drop.
+                    RouteOutcome::Dropped
+                }
+                Err(_) => RouteOutcome::Skipped {
+                    reason: "ALIAS_SEND payload contains unsupported ETF shape",
+                },
+            }
+        }
 
         // -----------------------------------------------------------------------
         // ALTACT_SIG_SEND (op 37) -- OTP-28 unified signal (DFLAG_ALTACT_SIG).

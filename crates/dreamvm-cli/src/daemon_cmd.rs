@@ -1771,13 +1771,21 @@ async fn run_until_signal(
         }
 
         // 4. Periodic seed reconnect (C9): re-dial any seed not in the pool.
-        //    Newly-connected seeds are announced; failed dials stay quiet (an
-        //    unreachable seed during bring-up retries on the next sweep -- it is
-        //    not an error worth printing on every cycle).
-        if !seeds.is_empty() && Instant::now() >= next_reconnect {
-            let outcome = node.dial_seeds(seeds).await;
-            for name in &outcome.connected {
-                println!("dreamvm daemon: connected to seed {name}");
+        //    Also re-dial any previously-connected non-seed peer that dropped
+        //    (auto-reconnect after `net_tick_timeout` or clean disconnect).
+        //    Newly-connected peers are announced; failed dials stay quiet (an
+        //    unreachable peer during bring-up retries on the next sweep).
+        if Instant::now() >= next_reconnect {
+            if !seeds.is_empty() {
+                let outcome = node.dial_seeds(seeds).await;
+                for name in &outcome.connected {
+                    println!("dreamvm daemon: connected to seed {name}");
+                }
+            }
+            // Reconnect previously-connected non-seed peers.
+            let dropped = node.reconnect_dropped().await;
+            for name in &dropped.connected {
+                println!("dreamvm daemon: reconnected to {name}");
             }
             next_reconnect = Instant::now() + reconnect_interval;
         }

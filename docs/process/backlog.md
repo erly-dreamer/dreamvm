@@ -403,16 +403,23 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - **`DOP_SPAWN_REQUEST` / `DOP_SPAWN_REPLY`.** Remote `spawn/4`
   and `erpc` spawn don't work. Requires remote-spawn substrate.
   Documented in `dreamvm-distribution.md` Deferred section.
-- **`DOP_ALIAS_SEND`.** `monitor/3` alias cross-node doesn't work.
-  Requires alias registry. Documented in scope doc Deferred section.
+- ~~**`DOP_ALIAS_SEND`.** `monitor/3` alias cross-node doesn't work.
+  Requires alias registry.~~ CLOSED: `DistEvent::AliasSend` wired in
+  `dreamvm-resources`; `collect_dist_events`, `apply_events_to_table`,
+  and `Scheduler::apply_dist_events` all handle it; legacy
+  `route_message` updated. Resolves alias ref -> owner pid in
+  `ProcessTable::alias_table`; silent drop when alias absent.
 - **OTP-28 `DOP_ALTACT_SIG_SEND`** unified signal (`DFLAG_ALTACT_
   SIG`). Not implemented. Documented in scope doc Deferred section.
-- **Auto-reconnect after `net_tick_timeout`.** Lost dist
-  connections currently permanent until process restart. Documented
-  in `dreamvm-distribution.md` Deferred section.
-- **Simultaneous-connect arbitration.** DREAM silently supersedes
-  the old connection where OTP uses node-name arbitration. Documented
-  in `dreamvm-node.md` BEAM-compat section.
+- ~~**Auto-reconnect after `net_tick_timeout`.** Lost dist
+  connections currently permanent until process restart.~~ CLOSED:
+  `DreamNode::reconnect_dropped` tracks dropped peers (populated by
+  `nodedown_fanout`) and redials them. Daemon's periodic sweep calls
+  `reconnect_dropped` alongside `dial_seeds` on every reconnect tick.
+- ~~**Simultaneous-connect arbitration.** DREAM silently supersedes
+  the old connection where OTP uses node-name arbitration.~~ CLOSED:
+  `fold_peer` + `incoming_wins_simultaneous` implements OTP's `MyNode
+  > Node` lexicographic tiebreak. Tests in `dreamvm-node::node.rs`.
 - **`strip_creation` real stale-pid detection.** Zeroing is safe for
   single-tenant DREAM v0.6. Honest check (compare inbound creation
   vs local node creation) deferred until local creation is threaded
@@ -954,26 +961,26 @@ Still open:
 
 - **CLOSED (v0.6 Chain F).** Write side of `prim_file`: `write_file`,
   `delete`, `rename`, `make_dir`, open-for-write modes. All BIF wrappers
-  wired and tested (43 tests total across read + write surface). Landed in
-  the Chain F prim_file write-side + file:* intercept commit.
+  wired and tested (43 tests). Landed in the Chain F prim_file write-side
+  + file:* intercept commit.
 - **CLOSED (v0.6 Chain F).** Streaming `file:open` / `write` / `close`
   via `prim_file:open/2`, `prim_file:write/2`, `prim_file:close/1`.
-  Returns `#file_descriptor{module=prim_file}` resource handle. Streaming
-  read (`prim_file:read/{2,3}`) still deferred -- no current consumer.
+  `#file_descriptor{module=prim_file}` resource handle. Streaming read
+  (`prim_file:read/{2,3}`) still deferred -- no current consumer.
 - **CLOSED (v0.6 Chain F).** `file:native_name_encoding/0` real OS
   detection. Probes `LC_ALL`, `LC_CTYPE`, `LANG` for "UTF-8", matching
   OTP `PRIMITIVE_UTF8_CHECK` in `erl_sys_common_misc.c`. Returns `latin1`
   on explicitly Latin-1 locales; defaults to `utf8` otherwise (modern
   Linux/macOS). `OnceLock` -- detected once on first call.
 - **CLOSED (v0.6 Chain F).** `file:read_file_info/{1,2}` proper
-  `#file_info{}` -- all 14 fields populated via `MetadataExt` (size,
-  type, access, atime, mtime, ctime, mode, links, major_device,
+  `#file_info{}` -- all 14 fields populated via `std::os::unix::fs::MetadataExt`
+  (size, type, access, atime, mtime, ctime, mode, links, major_device,
   minor_device, inode, uid, gid). Time format selectable via `{time,
   posix|local|universal}`. `minor_device` is 0 for non-device files
   (only meaningful for char/block device nodes per `file.hrl`).
-- **CLOSED (v0.6 Chain F).** `prim_file:make_link/2` -- real hard link
-  via `std::fs::hard_link`. `prim_file:make_symlink/2` -- real symlink
-  via `std::os::unix::fs::symlink` (Unix-only; `{error, enotsup}` on
+- **CLOSED (v0.6 Chain F).** `prim_file:make_link/2` -- real
+  `std::fs::hard_link`. `prim_file:make_symlink/2` -- real
+  `std::os::unix::fs::symlink` (Unix-only; `{error, enotsup}` on
   non-Unix). `prim_file:read_link/1` -- real `std::fs::read_link`,
   `{error, einval}` for non-symlinks. `prim_file:read_link_all/1` --
   same but returns binary for non-UTF-8 targets.

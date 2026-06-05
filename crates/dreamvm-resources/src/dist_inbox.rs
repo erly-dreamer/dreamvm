@@ -234,6 +234,25 @@ pub enum DistEvent {
         by: ErlPid,
     },
 
+    /// A message sent to a local process via its process alias (`DOP_ALIAS_SEND`,
+    /// opcode 33 / `DOP_ALIAS_SEND_TT`, opcode 34).
+    ///
+    /// The alias is an `ErlRef` that was previously registered in the local
+    /// `ProcessTable::alias_table` by `erlang:alias/1` or `erlang:monitor/3`
+    /// with the `{alias, ...}` option (OTP 24+).  At apply time the ref is
+    /// resolved to the owning pid and the message is delivered.  If no alias
+    /// entry is found (alias was demonitored / unaliased) the message is
+    /// silently dropped, matching OTP `erts_proc_sig_send_alias_msg` behaviour.
+    ///
+    /// OTP citation: `erts/emulator/beam/dist.c:2555-2576` (receive handler).
+    /// Wire shape (op 33): `{33, FromPid, AliasRef}` + payload.
+    AliasSend {
+        /// The process alias reference on the local node.
+        alias: ErlRef,
+        /// The message payload, already converted from ETF.
+        msg: Term,
+    },
+
     /// A remote node went down.
     ///
     /// `link_pairs` lists local-remote pid pairs where a link existed,
