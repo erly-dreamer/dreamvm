@@ -47,12 +47,16 @@ See `loop.md` for how to update this file.
 
 Items in `backlog.md`, in priority order:
 
-- **Periodic-audit continuation.** Axis-2 batches 1-5 closed;
-  axis-3 batches 1-12 closed (149/149; saturation); axis-4
-  batches 1-10 closed (~132/149 crates; 1-2 batches to
-  saturation). See `periodic-audit.md` for axis/batch status.
-  Fix waves track each audit one-for-one (drift / cosmetic items
-  resolved before next batch).
+- **Periodic-audit continuation.** Axis-1 batches 1-9 closed
+  (scope-doc-vs-code coherence); axis-2 batches 1-5 closed
+  (by-design coverage); axis-3 batches 1-12 closed (149/149;
+  saturation); axis-4 batches 1-11 closed (149/149; saturation).
+  See `periodic-audit.md` for axis/batch status. Fix waves track
+  each audit one-for-one (drift / cosmetic items resolved before
+  next batch). Axes 5-10 (identity duplication, ADR-0010
+  misapplication, citations, backlog grooming, open-Q mechanism
+  drift, anticipated-methodology) covered opportunistically as
+  drift surfaces; not on a per-batch cadence.
 - **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
   uniform N-node clusters (2..=5). Deferred until a consumer
   surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
