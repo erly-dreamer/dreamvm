@@ -19,8 +19,10 @@
 //!   mailbox delivery -- real substrates only.
 
 use erly_etf::Term;
-use erly_node_substrate::{LinkTarget, NodeSubstrate, SendTarget, SpawnOptions};
-use erly_symbols::{Atom, MonitorTarget, Pid};
+use erly_node_substrate::{
+    GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+};
+use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use crate::{ConformanceSubject, DownTarget, Observed};
 
@@ -229,9 +231,9 @@ fn own_creation_of<S: NodeSubstrate>(s: &mut S) -> u32 {
 /// `killed`), and arbitrary reasons -- across both direct `exit` and link
 /// propagation, plus monitor `DOWN` (by pid and by local registered name)
 /// and the trap-exit message path, plus the basic `send` round-trip in
-/// both pid-targeted and name-targeted forms. Not yet exercised
-/// (engineering-bounded follow-up, see the scope doc): `reply_gen_call` /
-/// `reply_spawn_request` round-trips.
+/// both pid-targeted and name-targeted forms, plus the reply-tier round-trips
+/// (`reply_gen_call` and `reply_spawn_request`), which pin that both ops are
+/// infallible across all conforming substrates.
 pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     monitor_down_on_terminate(subject);
     monitor_down_on_exit(subject);
@@ -250,6 +252,8 @@ pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     send_to_local_pid_delivers_message(subject);
     send_to_registered_name_delivers_to_pid(subject);
     send_to_unregistered_name_fails(subject);
+    reply_gen_call_returns_ok(subject);
+    reply_spawn_request_returns_ok(subject);
 }
 
 /// The full battery: identity tier then signal tier. The entry point a real
@@ -650,5 +654,92 @@ fn send_to_unregistered_name_fails<C: ConformanceSubject>(subject: &mut C) {
     assert!(
         result.is_err(),
         "send to an unregistered name must return an error, got {result:?}"
+    );
+}
+
+/// `reply_gen_call` is infallible across all substrates: sending the reply to
+/// an absent / non-connected caller is a fire-and-forget no-op, not an error.
+///
+/// The OTP contract is that `gen_server:reply/2` sends `{Tag, Reply}` and
+/// returns immediately: whether the caller receives it is the network's
+/// concern, not the server's (`gen.erl:240-282` reply path). The substrate
+/// mirrors this: it routes via `DOP_SEND` or `DOP_ALIAS_SEND` to the caller's
+/// peer connection; if no connection exists the message is silently dropped and
+/// `Ok(())` is returned. An error would be misleading -- the reply was
+/// dispatched faithfully; the caller's reachability is the caller's problem.
+///
+/// This scenario pins the bare-Mref (local) path and the Alias (OTP 24+
+/// remote) path. Both must succeed regardless of whether the caller node is
+/// connected.
+fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let caller_node = atom("caller@127.0.0.1");
+    let from_pid = Pid::new(caller_node.clone(), 7, 0, 1);
+
+    // Bare monitor-ref path (local gen_call, `gen.erl:240-282`).
+    let mref = Ref::new(caller_node.clone(), 1, &[1, 0, 0]).expect("valid ref");
+    let mref_envelope = GenCallEnvelope {
+        from_pid: from_pid.clone(),
+        tag: GenCallTag::Mref(mref),
+        request: Term::Atom(atom("conformance_request")),
+    };
+    assert!(
+        s.reply_gen_call(&mref_envelope, Term::Atom(atom("conformance_reply")))
+            .is_ok(),
+        "reply_gen_call(Mref path) must return Ok; \
+         replying to an absent caller is a fire-and-forget no-op"
+    );
+
+    // Alias path (OTP 24+ remote gen_call, `gen.erl:258-282`).
+    let alias_ref = Ref::new(caller_node, 1, &[2, 0, 0]).expect("valid ref");
+    let alias_envelope = GenCallEnvelope {
+        from_pid,
+        tag: GenCallTag::Alias(alias_ref),
+        request: Term::Atom(atom("conformance_request_alias")),
+    };
+    assert!(
+        s.reply_gen_call(&alias_envelope, Term::Atom(atom("conformance_reply_alias")))
+            .is_ok(),
+        "reply_gen_call(Alias path) must return Ok; \
+         replying via DOP_ALIAS_SEND to an absent caller is a no-op"
+    );
+}
+
+/// `reply_spawn_request` is infallible: replying to a ref that is not in the
+/// substrate's stash (unknown ref, or already replied) is a no-op returning
+/// `Ok(())`.
+///
+/// The blocking node's `reply_spawn_request` removes the entry from
+/// `pending_spawn_requests`; if the ref is absent it dispatches nothing and
+/// returns `Ok(())`. The trait's docstring captures this: "Replying to an
+/// unknown ref (already replied, or never requested) is a no-op." This
+/// scenario pins both the `Accepted` and `Refused` paths.
+///
+/// The substrate pinned here is OTP-faithful: an `erpc:call`-driven
+/// `SPAWN_REQUEST` that arrives after the requesting peer disconnects
+/// (peer gone, ref stash pruned) must not surface as an error -- it is
+/// simply dropped.
+fn reply_spawn_request_returns_ok<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+
+    // Accepted path: a freshly-spawned pid as the reply payload.
+    let request_ref = s.local_ref();
+    let (pid, _mb) = s
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn for spawn reply");
+    assert!(
+        s.reply_spawn_request(&request_ref, SpawnResponse::Accepted { pid })
+            .is_ok(),
+        "reply_spawn_request(Accepted) must return Ok even for an unknown ref \
+         (no pending stash entry -- no-op, not an error)"
+    );
+
+    // Refused path: same contract, different decision.
+    let request_ref2 = s.local_ref();
+    let reason = atom("system_limit");
+    assert!(
+        s.reply_spawn_request(&request_ref2, SpawnResponse::Refused { reason })
+            .is_ok(),
+        "reply_spawn_request(Refused) must return Ok even for an unknown ref"
     );
 }

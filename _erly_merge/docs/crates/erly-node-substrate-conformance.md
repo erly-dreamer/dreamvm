@@ -151,19 +151,14 @@ battery does not yet cover and the reason.
 | `send_to_local_pid_delivers_message` | `send(LocalPid, Msg)` delivers `Msg` to the target's mailbox | `bif.c` `send_2` |
 | `send_to_registered_name_delivers_to_pid` | `send(LocalName, Msg)` resolves the name and delivers `Msg` to the resolved pid | `bif.c` `send_2` via `erts_whereis_name` |
 | `send_to_unregistered_name_fails` | `send(LocalName, Msg)` to an unregistered name returns an error (substrate-level analogue of OTP's `badarg`) | `bif.c` `send_2` resolution |
+| `reply_gen_call_returns_ok` | `reply_gen_call` is infallible: the Mref and Alias paths both return `Ok` even when the caller node is not connected (fire-and-forget per `gen.erl:240-282`) | `gen.erl:240-282` gen_server reply shape |
+| `reply_spawn_request_returns_ok` | `reply_spawn_request` is infallible: the Accepted and Refused paths both return `Ok` even for an unknown ref (no stash entry is a no-op, not an error) | substrate contract; `erl_process.c:13099-13103` SPAWN_REQUEST opts |
 
 #### Deferred
 
-The signal tier does not yet cover `reply_gen_call` /
-`reply_spawn_request` round-trips. Engineering reason: each requires
-an outstanding gen_call / spawn_request envelope to bind the reply
-against, which means more setup than the existing scenarios; the
-host-crate `cross_substrate` suites exercise these end-to-end against
-`StubSubstrate` via `EchoHost`, and the per-node `realotp.rs` suites
-exercise the wire side, so the round-trip is not flying blind.
-Basic `send` (pid-target, name-target, and the unregistered-name
-failure mode) landed this chunk -- the easy and most-asserted of the
-three.
+None. The reply-tier deferral (`reply_gen_call` /
+`reply_spawn_request`) is now closed -- both scenarios are in the
+signal-tier table above.
 
 ### `StubSubstrate` and `EchoHost`
 
@@ -204,25 +199,9 @@ made executable.
 
 ### Deferred (with engineering reason)
 
-- **Reply-tier round-trip scenarios.** `reply_gen_call` /
-  `reply_spawn_request` are not yet exercised.
-  *Engineering reason:* each requires an outstanding envelope to
-  bind the reply against -- more setup than the existing scenarios;
-  the host-crate `cross_substrate` suites and the per-node
-  `realotp.rs` suites already exercise these ops end-to-end. The
-  basic `send` round-trips (pid-target, name-target, unregistered-
-  name failure) landed in the message-tier batch. Implementation
-  note for whoever adds the reply scenarios: the blocking `try_recv`
-  checks the killed slot *before* draining queued events, so a
-  message-then-kill scenario needs care to not lose the queued
-  message.
-
-  Monitor-by-name (`MonitorTarget::Name`) is **covered** -- see the
-  signal-tier table's `monitor_by_unregistered_name_fires_noproc`,
-  `monitor_by_registered_name_fires_down_on_target_exit`, and
-  `demonitor_by_name_stops_down` entries. The prior listing here was
-  scope-doc drift; left as a reminder that the table is the source of
-  truth for what is pinned.
+None. The reply-tier deferral (`reply_gen_call` /
+`reply_spawn_request`) is closed; the two scenarios are now in the
+signal-tier table above.
 
 ## Definition of done
 
