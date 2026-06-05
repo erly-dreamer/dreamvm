@@ -117,11 +117,6 @@ Each names the trigger that promotes it.
   count dominates over a long daemon (~10^9 slots), the atomic ops
   could be measurable. Defer until a profile points at it.
 
-- **`user_drv.beam` cannot be IR-lowered** (opcode 139
-  `bs_skip_utf8`). Phase 3 sidestepped by `{nouser, []}` in
-  synthesised `init:get_arguments/0`. Real CLI tools (Elixir's
-  `IO` user-driver path, `mix release`) would surface this.
-  Trigger: a real consumer path. Fix: bs_skip_utf8 IR lowering.
 
 ## Internal cleanup (engineering blockers)
 

@@ -4,6 +4,7 @@
 //!   - Constructed-input tests: per-operand and per-opcode lowering.
 //!   - Real-fixture tests: all five `.beam` fixtures lower without error;
 //!     factorial-specific structural assertions.
+//!   - OTP system module lowering: user_drv.beam (opcode 139 bs_skip_utf8).
 //!   - Golden snapshot: factorial IR matches `tests/fixtures/factorial_ir.snap`.
 
 use dreamvm_atom_table::AtomTable;
@@ -2723,4 +2724,51 @@ fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
     // Inside B's body: both paths agree -- IP 7 is B.
     let inside_b = module.function_at_ip(7).expect("ip 7 resolves");
     assert_eq!(inside_b.name, b_atom, "ip 7 must be inside B");
+}
+
+// ---------------------------------------------------------------------------
+// user_drv.beam lowers without error (bs_skip_utf8 / opcode 139)
+//
+// user_drv is a kernel stdlib module that uses bs_skip_utf8 (genop.tab:139)
+// to scan user input for UTF-8 sequences. Phase 3 sidestepped this by
+// synthesising `{nouser, []}` in init:get_arguments/0; real CLI paths
+// (Elixir IO, mix release) load user_drv for real. This test pins that
+// the IR lowering handles opcode 139 and the module lowers cleanly.
+//
+// The test is gated on the mise-pinned OTP install (28.3). If absent it
+// skips with a clear message rather than failing CI that lacks the
+// toolchain.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn user_drv_beam_lowers_without_error() {
+    let home = match std::env::var_os("HOME") {
+        Some(h) => h,
+        None => {
+            eprintln!("SKIP: $HOME not set; cannot locate mise OTP install");
+            return;
+        }
+    };
+    let beam_path = std::path::Path::new(&home)
+        .join(".local/share/mise/installs/erlang/28.3/lib/kernel-10.5/ebin/user_drv.beam");
+    if !beam_path.exists() {
+        eprintln!(
+            "SKIP: mise OTP 28.3 not installed ({}); run `mise install`",
+            beam_path.display()
+        );
+        return;
+    }
+
+    let bytes = std::fs::read(&beam_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", beam_path.display()));
+
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bif_table = BifTable::new();
+
+    let module =
+        parse_beam(&bytes).unwrap_or_else(|e| panic!("user_drv.beam must parse cleanly: {e}"));
+    lower(&module, &lowerer, &bif_table).unwrap_or_else(|e| {
+        panic!("user_drv.beam must lower without error (opcode 139 bs_skip_utf8): {e:?}")
+    });
 }
