@@ -97,7 +97,7 @@ fn assert_pass(result: &Term, fixture_name: &str) {
 /// run with `--test-threads=1`. Mark `#[ignore]` so `cargo test` doesn't count
 /// them as new failures; run explicitly with `-- --ignored` + `--test-threads=1`.
 #[test]
-#[ignore = "BifTable::new() panics on duplicate-registration when run in parallel (pre-existing); run with --ignored --test-threads=1"]
+#[ignore = "unlink_ack_protocol fixture calls erlang:spawn/1(Fun), which DREAM does not yet register; needs the spawn/1 fun-spawn BIF (gap not the original BifTable-dup blocker)"]
 fn unlink_ack_protocol_passes() {
     // Exercises the OTP async unlink protocol end-to-end:
     //   1. link(B) -> unlink(B) -> B runs -> no exit arrives after unlink.
@@ -115,7 +115,6 @@ fn unlink_ack_protocol_passes() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "BifTable::new() panics on duplicate-registration when run in parallel (pre-existing); run with --ignored --test-threads=1"]
 fn max_heap_size_kill_terminates_process() {
     // Unit-level: directly set max_heap_size on a process via the process table,
     // allocate beyond the limit, run GC, and verify the process is Exiting.

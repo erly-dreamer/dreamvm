@@ -20280,11 +20280,7 @@ mod tests {
     /// OTP source: `erts/emulator/beam/erl_map.h` `MAP_SMALL_MAP_LIMIT` = 32;
     /// `lib/stdlib/src/maps.erl` `to_list/1`.
     ///
-    /// Blocked by pre-existing duplicate-BIF-registration panic in `BifTable::new()`
-    /// (duplicate `erlang:crc32/1` registration introduced in the port-BIF-wiring
-    /// commit). Un-ignore when that defect is resolved.
     #[test]
-    #[ignore = "blocked: duplicate BIF registration in BifTable::new (pre-existing, port-BIF-wiring commit)"]
     fn map_large_iteration_sorted_order() {
         let result = run_fixture("map_large_iteration", "run", &[]);
         match result {
@@ -20305,9 +20301,7 @@ mod tests {
     /// OTP source: map equality semantics per `erts/emulator/beam/utils.c`
     /// `compare_terms` flatmap / hashmap arms.
     ///
-    /// Blocked by pre-existing duplicate-BIF-registration panic (same as above).
     #[test]
-    #[ignore = "blocked: duplicate BIF registration in BifTable::new (pre-existing, port-BIF-wiring commit)"]
     fn map_compare_equality_across_representations() {
         let result = run_fixture("map_compare", "run", &[]);
         match result {
