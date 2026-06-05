@@ -1324,6 +1324,23 @@ impl Scheduler {
         // queued externally are not visible until the next slot boundary.
         self.drain_dist_inbox();
 
+        // Wedge sentinel (debug builds only, task #54).
+        //
+        // Invariant: every process with status `Runnable` MUST be in the run
+        // queue (`pool.in_queue`). A "Runnable but unenqueued" process is the
+        // wakeup-loss class of bug -- the producer flipped status without
+        // enqueueing, so the scheduler never schedules it and the process
+        // hangs silently.
+        //
+        // This O(n) scan fires at every slot boundary in debug builds. It is
+        // cheap relative to the slot itself; skip it in release builds where
+        // the overhead would compound over millions of slots.
+        //
+        // Recovery: auto-enqueue the wedged process so the bug is non-fatal
+        // even in a debug build running acceptance tests.
+        #[cfg(debug_assertions)]
+        self.check_wedge_invariant();
+
         // Defensive ghost-pid skip: `Pool::remove_task` now calls
         // `PriorityQueue::remove_by_pid` to scrub the run queue at exit time,
         // so ghost entries (a pid in the queue with no backing Task) should
@@ -2322,6 +2339,66 @@ impl Scheduler {
     }
 
     // -----------------------------------------------------------------------
+    // check_wedge_invariant -- debug-only sentinel (task #54)
+    // -----------------------------------------------------------------------
+
+    /// Scan for the "Runnable but not in run queue" invariant violation.
+    ///
+    /// The invariant `Runnable ⊆ in_queue` must hold at every slot boundary:
+    /// any process whose `ProcessTable` status is `Runnable` MUST also be
+    /// present in `Pool::in_queue`. A violation means some producer flipped
+    /// a process's status to `Runnable` without calling `pool.wake`, leaving
+    /// it permanently unscheduled -- the wakeup-loss class (see commit
+    /// "process,interp,bif: fix wakeup loss on signal delivery to parked process").
+    ///
+    /// This scan is O(n) in the number of tasks. In debug builds the n is
+    /// small (test scenarios) and the cost is negligible relative to a full
+    /// scheduler slot. It is compiled out in release builds.
+    ///
+    /// On detection: logs via `tracing::warn!` (structured, not eprintln) and
+    /// auto-recovers by pushing the wedged pid onto `pending_wakeups` so
+    /// `drain_table_signal_wakeups` will enqueue it. The process is not lost;
+    /// the warning surfaces the bug without wedging the daemon.
+    ///
+    /// OTP analogue: OTP does not have an analogous sentinel because its
+    /// scheduler data structures use atomic operations to maintain the
+    /// invariant at the call site. DREAM's single-threaded scheduler can
+    /// afford an explicit post-hoc check in debug mode.
+    #[cfg(debug_assertions)]
+    fn check_wedge_invariant(&mut self) {
+        let wedged: Vec<erly_symbols::Pid> = self
+            .pool
+            .task_pids()
+            .filter(|pid| {
+                let is_runnable = self
+                    .table
+                    .get(pid)
+                    .map(|p| p.status == ProcessStatus::Runnable)
+                    .unwrap_or(false);
+                is_runnable && !self.pool.is_in_queue(pid)
+            })
+            .cloned()
+            .collect();
+
+        for pid in wedged {
+            tracing::warn!(
+                target: "dreamvm_sched::wedge",
+                pid = ?pid,
+                "wedge-sentinel: process is Runnable but not in run queue; \
+                 producer flipped status without enqueueing -- auto-recovering",
+            );
+            // Push to pending_wakeups; drain_table_signal_wakeups will see
+            // the Runnable status and call pool.wake atomically.
+            self.table.pending_wakeups.push(pid);
+        }
+        if !self.table.pending_wakeups.is_empty() {
+            // Re-run the drain now so the recovered processes are on the run
+            // queue before pool.dequeue() (which runs immediately after this
+            // method returns).
+            self.drain_table_signal_wakeups();
+        }
+    }
+
     // -----------------------------------------------------------------------
     // drain_dist_inbox / apply_dist_events -- dist inbox drain (task #5 chunk 3)
     // -----------------------------------------------------------------------

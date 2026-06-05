@@ -202,6 +202,25 @@ impl<P: SchedulingPolicy> Pool<P> {
     pub fn is_empty(&self) -> bool {
         self.tasks.is_empty()
     }
+
+    /// Whether `pid` is currently on the run queue (as opposed to parked
+    /// waiting in `self.tasks` but not in `run_queue`).
+    ///
+    /// Used by the wedge-sentinel scan in `Scheduler::run_one` to detect the
+    /// "Runnable but not in queue" invariant violation class.
+    #[cfg(debug_assertions)]
+    pub fn is_in_queue(&self, pid: &ErlPid) -> bool {
+        self.in_queue.contains(pid)
+    }
+
+    /// Iterate over all PIDs that have tasks in this pool (runnable and parked).
+    ///
+    /// Used by the wedge-sentinel scan to enumerate all processes without
+    /// requiring access to the `ProcessTable`.
+    #[cfg(debug_assertions)]
+    pub fn task_pids(&self) -> impl Iterator<Item = &ErlPid> {
+        self.tasks.keys()
+    }
 }
 
 impl<P: SchedulingPolicy> Default for Pool<P> {

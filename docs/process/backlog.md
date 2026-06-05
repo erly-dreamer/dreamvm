@@ -119,21 +119,24 @@ revealed (vs items already on the audit list).
   helper backing `erlang:fun_info/2`; either signature is wrong or
   fun's NewUniq calculation diverges from what Elixir expects.
 
-- **Defensive wedge sentinel needed.** The signal-queue wakeup-loss
-  class (closed in `980f2e7`) was diagnosable only by adding
-  eprintln. A defensive O(n) scan at `run_one` entry that asserts
-  "for every Runnable process, it is in_queue" -- or warns under
-  `DREAM_LOG=dreamvm_sched::wedge=warn` -- would surface the next
-  instance loud + fast. Gate on a debug feature so production is
-  cheap.
+- ~~**Defensive wedge sentinel needed.**~~ CLOSED. `#[cfg(debug_assertions)]`
+  sentinel in `run_one` scans for Runnable-but-unenqueued processes via
+  `Pool::is_in_queue` + `task_pids` at every slot boundary. Logs via
+  `tracing::warn!(target: "dreamvm_sched::wedge")` and auto-recovers by
+  pushing to `pending_wakeups`. Two tests in
+  `dreamvm-sched/tests/wedge_sentinel.rs` pin the detection and the
+  no-false-positive invariant. Production release builds pay no cost.
 
-- **`drain_table_signal_wakeups` vs per-slot drain gate
-  inconsistency.** Table-level drain wakes `Runnable | Exiting`
-  (BIF shim pre-flipped); per-slot drains wake `Waiting` (in-slot
-  send did NOT flip). Mirror-image semantics but the API shape
-  diverges and was a recurring source of "which drain do I push to?"
-  confusion contributing to the wakeup-loss class. Document or
-  unify.
+- ~~**`drain_table_signal_wakeups` vs per-slot drain gate
+  inconsistency.**~~ CLOSED (Option A, unified). `drain_table_signal_wakeups`
+  now handles all three wakeup-needed states: `Waiting` (flip to
+  `Runnable` then enqueue -- Category B producers like `apply_dist_events`
+  that push to `pending_wakeups` without pre-flipping), `Runnable` (enqueue
+  only -- Category A producers that pre-flip), and `Exiting` (enqueue so
+  exit cascade runs). The producer contract is fully documented in the
+  method's doc comment with precise file:line citations for each producer
+  site. The gate previously mishandled `Waiting` targets from dist events,
+  which would have silently dropped their wakeup obligation.
 
 - **Stale BIF docstrings audit.** `mc_iterator/1` + `mc_refill/1`
   carried docstrings calling them "match-context iterators for lazy
