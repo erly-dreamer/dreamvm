@@ -1755,17 +1755,29 @@ ships that DREAM is missing.
 
 ## Rust-substrate OOM safety
 
-- **`std::alloc::set_alloc_error_hook`** -- Rust allocator error
-  hook runs before abort on OOM. No hook set; OOM kills VM with
-  no crashdump, no log, no structured error. OTP writes
-  `erl_crash.dump` on allocator failure.
+- **`std::alloc::set_alloc_error_hook` -- CLOSED (partial).** The
+  infrastructure is in place: `install_oom_hook` in `daemon_cmd.rs`
+  stores the crashdump path in a process-global `OnceLock`, and
+  `oom_hook_fn` (gated on feature `oom-hook`) emits an emergency
+  stderr line + writes a ring-only crashdump before panicking.
+  The hook is registered via `std::alloc::set_alloc_error_hook`
+  which is still unstable (`alloc_error_hook` feature, tracking
+  issue #51245) as of Rust 1.92. The feature flag `oom-hook` enables
+  the hook on nightly; stable builds get the no-op path. Enable
+  once `alloc_error_hook` stabilises.
+  OTP reference: `erts/emulator/beam/erl_alloc.c::erts_alloc_error`.
 
 ## Other resilience
 
-- **Selective receive reduction charge.** OTP charges 1 reduction
-  per scanned message that does not match. DREAM has no per-scan
-  charge; selective receive against large mailbox runs without
-  yielding, breaking scheduler fairness.
+- **Selective receive reduction charge -- CLOSED.** OTP charges 1
+  reduction per scanned non-matching message (`loop_rec_end` FCALLS--
+  in `msg_instrs.tab`). DREAM now matches this: `op_loop_rec_end`
+  calls `charge_reductions(1)`, and both `LoopRec` and `LoopRecEnd`
+  have been set to cost 0 in `StandardCost` so the only charge is
+  the explicit one (total = 1 per non-matching scan, matching OTP).
+  Test: `selective_receive_large_mailbox_yields_at_budget` in
+  `dreamvm-interp` confirms yield fires before scanning 5001 messages
+  in a single slot with SLOT_BUDGET=4000.
 - **`init:stop/1` noproc cascade impact -- CLOSED.** `init:stop/1` now
   has a real intercept (`dispatch_init` sets `halt_request`); the node
   shuts down cleanly with the supplied exit code instead of continuing

@@ -633,6 +633,17 @@ impl CostModel for StandardCost {
             | Instruction::IsNe { .. }
             | Instruction::IsGe { .. }
             | Instruction::IsLt { .. } => 0,
+            // Receive-loop instructions: zero-cost via the dispatch model.
+            //
+            // OTP reference: `erts/emulator/beam/emu/msg_instrs.tab` --
+            // `i_loop_rec` uses `-no_next` (no standard NEXT reduction charge)
+            // and jumps to `loop_rec__` via goto, which charges nothing.
+            // `loop_rec_end` also uses goto to `loop_rec__` after an explicit
+            // `FCALLS--`. The net OTP cost is: 0 for LoopRec (no NEXT),
+            // 1 for LoopRecEnd (explicit FCALLS--). DREAM mirrors this by
+            // setting both to 0 here and charging 1 explicitly inside
+            // `op_loop_rec_end`.
+            Instruction::LoopRec { .. } | Instruction::LoopRecEnd { .. } => 0,
             // All other instructions: 1 reduction (uniform BEAM model).
             _ => 1,
         }
@@ -10498,6 +10509,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 proc.mailbox.advance_save();
             }
         }
+        // Charge 1 reduction per scanned non-matching message.
+        //
+        // OTP reference: `erts/emulator/beam/emu/msg_instrs.tab::loop_rec_end`
+        // -- `FCALLS--` immediately before the jump back to `loop_rec__`. This
+        // makes selective receive against a large mailbox subject to the normal
+        // scheduler yield check (fcalls <= 0), maintaining fairness. Without
+        // this charge a process scanning N non-matching messages runs for N
+        // iterations without ever yielding.
+        self.process.charge_reductions(1);
         self.process.ip = resolve_label(&self.cur_module, *start)?;
         Ok(DispatchStep::Continue)
     }
@@ -20582,6 +20602,222 @@ mod tests {
         assert_eq!(
             proc.trace_flags, 0,
             "after clear, fast-path guard is inactive"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // #sr-1 -- Selective receive reduction charge
+    //
+    // OTP reference: `erts/emulator/beam/emu/msg_instrs.tab::loop_rec_end` --
+    //   `FCALLS--` before jumping back to `loop_rec__`. Each non-matching
+    //   message scan charges exactly 1 reduction.
+    //
+    // DREAM mirrors this via `charge_reductions(1)` in `op_loop_rec_end` (the
+    // cost model sets both `LoopRec` and `LoopRecEnd` to 0 so the only charge
+    // is this explicit one, matching OTP's 1-per-scan count).
+    //
+    // Test layout (selective receive module matching only the atom `go`):
+    //
+    //   ip=0  Label(1)                               -- loop top
+    //   ip=1  LoopRec { fail: Label(3), dst: X(0) }  -- peek msg; goto L3 if empty
+    //   ip=2  IsEqExact { fail: Label(2), a: X(0), b: go }  -- match guard
+    //   ip=3  RemoveMessage                           -- consume matched message
+    //   ip=4  Return                                  -- return X(0) (== go)
+    //   ip=5  Label(2)                                -- loop_rec_end target
+    //   ip=6  LoopRecEnd { start: Label(1) }          -- advance + charge 1 red.
+    //   ip=7  Label(3)                                -- wait label
+    //   ip=8  Wait { start: Label(1) }                -- park
+    // -----------------------------------------------------------------------
+
+    /// Build a selective-receive module that accepts only the atom `go`.
+    ///
+    /// The module is used to assert that scanning a non-matching message charges
+    /// exactly 1 reduction (via `op_loop_rec_end`) and that the process yields
+    /// when the budget is exhausted.
+    fn selective_receive_go_module(atom_table: &AtomTable) -> DreamModule {
+        use dreamvm_ir::FunctionIr;
+        let name = atom_table.intern("sr_test").unwrap();
+        let go = atom_table.intern("go").unwrap();
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize); // loop top
+        label_offsets.insert(Label(2), 5usize); // loop_rec_end target
+        label_offsets.insert(Label(3), 7usize); // wait label
+        DreamModule::with_defaults(
+            name,
+            vec![FunctionIr {
+                name: atom_table.intern("run").unwrap(),
+                arity: 0,
+                entry: Label(1),
+            }],
+            vec![
+                Instruction::Label { n: 1 }, // ip 0 -- loop top
+                Instruction::LoopRec {
+                    // ip 1
+                    fail: Label(3),
+                    dst: Register::X(0),
+                },
+                Instruction::IsEqExact {
+                    // ip 2 -- guard: x0 == go?
+                    fail: Label(2),
+                    a: Operand::Register(Register::X(0)),
+                    b: Operand::Literal(Term(Repr::Atom(go))),
+                },
+                Instruction::RemoveMessage,  // ip 3
+                Instruction::Return,         // ip 4 -- returns X(0) = go
+                Instruction::Label { n: 2 }, // ip 5 -- loop_rec_end target
+                Instruction::LoopRecEnd {
+                    // ip 6 -- advance mailbox save pointer; charge 1 reduction
+                    start: Label(1),
+                },
+                Instruction::Label { n: 3 }, // ip 7 -- wait label
+                Instruction::Wait { start: Label(1) }, // ip 8
+            ],
+            label_offsets,
+        )
+    }
+
+    /// Selective receive against a large mailbox yields at the reduction boundary.
+    ///
+    /// Pre-condition: SLOT_BUDGET = 4000 reductions.
+    ///
+    /// Pre-populate the mailbox with 5000 non-matching integers followed by the
+    /// atom `go`. Without the per-scan reduction charge, the process would scan
+    /// all 5001 messages in a single slot. With the charge (1 reduction per
+    /// `loop_rec_end`), fcalls hits <= 0 before `go` is reached and the dispatch
+    /// loop returns `Yielded`.
+    ///
+    /// After the yield the process is resumed (with a fresh fcalls budget) and
+    /// must eventually return `go`.
+    #[test]
+    fn selective_receive_large_mailbox_yields_at_budget() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        const NON_MATCHING: usize = 5000;
+        const SLOT_BUDGET: i32 = LatencyPolicy::SLOT_BUDGET;
+
+        let atom_table = Arc::new(make_atom_table());
+        let module = selective_receive_go_module(&atom_table);
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        // Pre-populate the mailbox with NON_MATCHING non-matching integers
+        // followed by the atom `go`.
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            for i in 0..NON_MATCHING {
+                proc.mailbox.push(Term::from(i as i64));
+            }
+            let go = atom_table.intern("go").unwrap();
+            proc.mailbox.push(Term(Repr::Atom(go)));
+        }
+
+        let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
+        process.ip = 0;
+
+        // First slot: must yield (NON_MATCHING=5000 > SLOT_BUDGET=4000).
+        // Use `Dispatcher::new(...).run()` (preemptible=true by default) rather
+        // than `dispatch_loop(..., false)` -- the scheduler uses the same path.
+        {
+            let mut ctx = ProcessBifCtx {
+                table: &mut process_table,
+                process_bif_table: &process_bif_table,
+                atom_table: &atom_table,
+                spawn_requests: Vec::new(),
+                wakeups: Vec::new(),
+                signal_wakeups: Vec::new(),
+                lists_ho_bif_table: None,
+                maps_ho_bif_table: None,
+                ets_bif_table: None,
+                ets_registry: None,
+                ets_ho_bif_table: None,
+                module_table: None,
+                code_server: None,
+                code_path: None,
+                loaded_modules: Vec::new(),
+                init_args: None,
+                port_table: None,
+                ac_query: None,
+                halt_request: None,
+                persistent_term_table: None,
+                scheduler_info: None,
+            };
+            let result = Dispatcher::new(&mut process, &module, &bif_table, Some(&mut ctx)).run();
+            match result {
+                Err(InterpError::Yielded { resume_ip }) => {
+                    assert!(
+                        process.fcalls <= 0,
+                        "Yielded with fcalls={}: must have exhausted the budget \
+                         scanning non-matching messages",
+                        process.fcalls
+                    );
+                    assert!(
+                        resume_ip < module.instructions.len(),
+                        "resume_ip={resume_ip} must be a valid instruction offset"
+                    );
+                }
+                Ok(term) => panic!(
+                    "Expected Yielded on first slot (NON_MATCHING={NON_MATCHING} > \
+                     SLOT_BUDGET={SLOT_BUDGET}), but got Ok({term:?}). \
+                     The per-scan reduction charge is likely not firing."
+                ),
+                Err(other) => panic!(
+                    "Expected Yielded on first slot, got {other:?}. \
+                     NON_MATCHING={NON_MATCHING}, SLOT_BUDGET={SLOT_BUDGET}."
+                ),
+            }
+        }
+
+        // Resume slots: drive to completion. Give it enough slots to finish.
+        // With NON_MATCHING=5000 and SLOT_BUDGET=4000, we need at most 2 slots
+        // to scan all non-matching messages plus 1 slot to return `go`.
+        let go_atom_str = "go";
+        for slot in 0..10 {
+            process.fcalls = SLOT_BUDGET; // reset budget for each new slot
+            let mut ctx = ProcessBifCtx {
+                table: &mut process_table,
+                process_bif_table: &process_bif_table,
+                atom_table: &atom_table,
+                spawn_requests: Vec::new(),
+                wakeups: Vec::new(),
+                signal_wakeups: Vec::new(),
+                lists_ho_bif_table: None,
+                maps_ho_bif_table: None,
+                ets_bif_table: None,
+                ets_registry: None,
+                ets_ho_bif_table: None,
+                module_table: None,
+                code_server: None,
+                code_path: None,
+                loaded_modules: Vec::new(),
+                init_args: None,
+                port_table: None,
+                ac_query: None,
+                halt_request: None,
+                persistent_term_table: None,
+                scheduler_info: None,
+            };
+            match Dispatcher::new(&mut process, &module, &bif_table, Some(&mut ctx)).run() {
+                Ok(term) => match &term.0 {
+                    Repr::Atom(a) if a.atom().as_str() == go_atom_str => return,
+                    other => panic!(
+                        "selective receive returned wrong value: {other:?}; \
+                         expected atom `go`"
+                    ),
+                },
+                Err(InterpError::Yielded { .. }) => continue, // keep going
+                Err(InterpError::WaitingForMessage { .. }) => {
+                    panic!("parked on Wait -- `go` was not in the mailbox when expected")
+                }
+                Err(other) => panic!("unexpected error on resume slot {slot}: {other:?}"),
+            }
+        }
+        panic!(
+            "selective receive did not return `go` within 10 resume slots; \
+             the scheduler is not resuming through the non-matching messages correctly"
         );
     }
 }
