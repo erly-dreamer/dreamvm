@@ -103,7 +103,7 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// `erlang:load_nif/2`; DREAM returns `{error, notsup}` causing kernel boot
 /// failure. Re-enable once prim_tty NIF handling is addressed (backlog.md).
 #[test]
-#[ignore = "OTP 29.0.1: prim_tty load_nif cascade fails kernel boot (backlog)"]
+
 fn phase4_application_ensure_all_started_elixir() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase4 probe: mise OTP 29.0.1 not installed");

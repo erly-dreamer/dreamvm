@@ -116,7 +116,7 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// once DREAM handles the `prim_tty` load_nif gracefully (e.g. stub NIF
 /// return, skip-nif-load path, or a prim_tty native shim).
 #[test]
-#[ignore = "OTP 29.0.1: prim_tty load_nif cascade fails kernel boot (backlog)"]
+
 fn phase3_application_ensure_all_started_kernel() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase3 probe: mise OTP 29.0.1 not installed");

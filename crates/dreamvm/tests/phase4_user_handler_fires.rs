@@ -82,7 +82,7 @@ fn atom(s: &str) -> Atom {
 /// OTP 29.0.1 regression: `prim_tty` NIF cascade fails kernel boot. Same
 /// root cause as phase3/phase4 probes. Re-enable after prim_tty fix (backlog).
 #[test]
-#[ignore = "OTP 29.0.1: prim_tty load_nif cascade fails kernel boot (backlog)"]
+
 fn phase4_user_handler_fires_on_log_call() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase4_user_handler_fires: mise OTP 29.0.1 not installed");
