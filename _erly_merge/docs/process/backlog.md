@@ -161,6 +161,17 @@ this doc becomes a graveyard.
   `preflight-matrix`; it flags any `Status: anticipated` crate whose
   `src/` is non-stub.
 
+  **Outlier (not closed in the pass):** `erly-dist-pool-tokio`
+  still carries `Status: in progress (Wave 3 of the concurrency
+  buildout)`. The implementation shipped (2171 LOC across actor /
+  coordinator / layout / pool, public API stable, 14 of 18 DoD
+  items checked); the four unchecked items (sibling-equivalence
+  test, idle-CPU benchmark, 10K stress test, tokio-console smoke
+  test) are deferred-with-trigger and would be honest deferrals in
+  a `ready (v0.1)` scope doc per ADR 0015. Flagged here because
+  the readiness walk (ADR 0005) is a maintainer decision, not
+  doc-cleanup; pending a status-flip pass.
+
 - **Weak-deferral tool-builder-test sweep -- closed (doc-only).**
   14 scope-doc *Deferred* entries triaged across four parallel
   subagent batches plus a fresh-eyes-review-fix commit. Outcomes:
