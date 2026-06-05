@@ -93,6 +93,17 @@ command.
   without scheduler context and correct `close_ports_for_owner` matching.
 - Differential oracle: 8 entries verifying message shapes + connected key +
   spawn shell mode against OTP 29.0.1.
+- **Interpreter dispatch wired (v0.6 peer chunk)**: `open_port/2`,
+  `port_command/2`, `port_close/1`, `port_connect/2`, `port_info/1,2` now
+  dispatch through `try_intercept_port` in the interp dispatch loop
+  (`dreamvm-interp::ProcessBifCtx::port_table`). Previously these were
+  registered in the BIF table but the stubs returned `badarg`; now they
+  reach `dreamvm_port::ops::*` via the scheduler's `PortTable` reference.
+  This is the gate item for `peer:start/1` (spawn_executable path).
+- **Charlist path in `term_to_string`**: `open_port({spawn_executable,
+  Charlist}, ...)` now works when the path is an Erlang charlist (list of
+  unicode codepoints). OTP's `os:find_executable/1` returns charlists, so
+  this is load-bearing for peer and any OTP code that builds exec paths.
 
 ## Scope (legacy section, preserved for reference)
 
@@ -121,10 +132,14 @@ command.
 
 ### Deferred (with engineering reason)
 
-- **`#[bif]` dispatch integration.** Port BIFs require mutable `PortTable` +
-  tokio handle -- not available through the standard `BifFn` signature. The
-  BIF registry is present for introspection; real dispatch is out-of-band from
-  the scheduler. Wiring via `#[bif(wants_context = true)]` is v0.6-IN.
+- **`#[bif]` dispatch integration -- DONE (v0.6 peer chunk).** Port BIFs are
+  now dispatched through `try_intercept_port` in the interp dispatch loop;
+  the `ProcessBifCtx::port_table` field carries `&mut PortTable` from the
+  scheduler into each slot. The BIF registry (`dispatch.rs`) remains for
+  introspection but the stubs are bypassed by the intercept. The `#[bif]`
+  macro extension (`wants_context = true`) is still not implemented, but it
+  is no longer needed for port BIF dispatch since the intercept path covers
+  the full surface.
 - **`{packet, N}` framing.** Deferred to v0.4. Engineering reason: not required
   by any v0.3 consumer.
 - **`{fd, In, Out}` open_port mode.** OTP-internal edge case; not needed at v0.6.

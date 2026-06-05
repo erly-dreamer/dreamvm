@@ -88,23 +88,22 @@ related categories that the structured audit may have missed.
 
 ## Last completed
 
-**OTP 29.0.1 toolchain bump (v0.6 top-priority chunk).** Bumped
-`mise.toml` from `erlang = "28.3"` / `elixir = "1.19.4-otp-28"` to
-`erlang = "29.0.1"` / `elixir = "1.20.0-rc.6-otp-29"`, matching erly's
-pin exactly. Regenerated 58 user fixtures + 17 OTP stdlib/kernel copies
-against OTP 29.0.1 (including `maps_fold_throw_probe.beam` which was
-previously missing its compiled artefact). All 16 OTP-backed oracles
-pass against 29.0.1. One genuine OTP behavioral change found and fixed:
-`pg:demonitor/2` now always returns `ok` (idempotent via data_publisher)
-in OTP 29; DREAM updated and oracle entry renamed
-`demonitor_always_ok`. One erly API compat fix: `NodeDownReason::
-SendNetTickFailed` became a struct variant; pattern match updated with
-`{ .. }`. Doc sweep updated all pinned-version references across 20
-files. Closed the "OTP 28.3 -> 29 coordination" open question.
-
-(Prior: Chain A AC-gated test infrastructure landed earlier this
-session -- `dreamvm-sched/fixtures/` files committed, 5 `#[ignore]`
-tests un-ignored. Full OTP gen_server AC remains as a follow-up.)
+**Port BIF interpreter dispatch + peer substrate (v0.6 chunk).** Wired
+`open_port/2`, `port_command/2`, `port_close/1`, `port_connect/2`,
+`port_info/1,2` through the interpreter dispatch loop (`try_intercept_port`
+in `dreamvm-interp`; `ProcessBifCtx::port_table` field mirrors the ETS
+registry pattern). Previously these were BIF table stubs returning badarg;
+now they reach `dreamvm_port::ops::*` via the scheduler's `PortTable`.
+Fixed charlist path in `term_to_string` (OTP's `os:find_executable` returns
+charlists; critical for `peer.erl`'s exec path). Added `erlang:crc32/{1,2}`
++ `crc32_combine/3` (used by peer.erl's encode_port_data framing; reference
+value 907060870 verified against OTP 29.0.1). Added `init:notify_when_started/1`
+intercept (returns `started`; triggers peer's `{started, Node}` notification
+path immediately). Added `init:stop/{0,1}` stub. Fixed two pre-existing
+post-reframe breakages: bif-maps oracle tests used `.0` on a BifReturn enum;
+dreamvm-cli guarded `-s`/`-run` dispatch behind an undeclared
+`otp-interp-boot` Cargo feature. 4 smoke tests in `port_bif_wiring.rs`.
+preflight green. Remaining peer gaps documented in backlog.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

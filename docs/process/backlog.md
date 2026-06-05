@@ -433,13 +433,29 @@ Closed in v0.6 Chain D batch:
   explicit support. Blocks `eunit` test timing; eunit otherwise
   auto-loads cleanly.
 - `tprof` (OTP 26+ profiler). Uses `erlang:trace_pattern/3`.
-- `peer` module + `peer:start/1`. Blocks `mix test --distributed`
-  + ct distributed suites + ANY test suite exercising
-  distribution (spawning a child node is the standard test
-  fixture). Gate: `open_port({spawn_executable, ...})`. The
-  earlier deferral ("not on Phoenix critical path") understated
-  this: every OTP test suite using distribution reaches for
-  peer. Promote to early v0.6 chunk.
+- **`peer` module substrate (partial -- v0.6-IN).** Gate items
+  landed: `open_port/2` + `port_command/2` + `port_close/1` +
+  `port_info/1,2` now dispatch through the interpreter to the
+  scheduler's PortTable (`try_intercept_port`); `erlang:crc32/{1,2}` +
+  `crc32_combine/3` implemented; `init:notify_when_started/1` returns
+  `started`. Charlist path fixed in `term_to_string` (OTP's
+  `os:find_executable` returns charlists). Remaining gaps for
+  `peer:start/1` with distribution:
+  - `net_kernel:longnames/0` (not yet intercepted; peer falls back
+    to short-name mode when node is not alive -- acceptable for
+    non-distributed peer smoke).
+  - `DOP_SPAWN_REQUEST`/`DOP_SPAWN_REPLY` for remote-spawn substrate
+    (see `dreamvm-distribution.md` Deferred).
+  - `port_connect/2` {Port, connected} message to old owner (connect
+    succeeds but does not deliver the notification; v0.6-IN).
+  - `rex` auto-start: `rpc:start_link` is in OTP's kernel supervisor
+    child specs; starts automatically when the OTP kernel supervisor
+    boots with distribution. DREAM's kernel boot may need to enable
+    the distribution child set (see `kernel.erl::start_distribution`).
+  - Full `peer:start/1` end-to-end test (child node spawns, connects
+    back, `Node.list()` includes it) requires a full DREAM daemon boot
+    with `-sname`. Blocked on `erl_distribution` / `net_kernel` boot
+    path in DREAM's OTP-AC runner.
 - `xmerl` auto-load verification (rebar3 hex.pm manifest
   parsing). Pure Erlang but uses binary pattern matching.
 - `net_adm:ping/1` + `names/0,1` (gated on `rpc:call` from
@@ -733,6 +749,16 @@ Closed in v0.6 Chain D batch:
   uses /bin/sh -c; {args, [...]} with spawn raises badarg.
 - **CLOSED: `open_port({spawn_executable, Path}, [{args, [Arg]}])`** --
   already worked since v0.3; confirmed in test coverage.
+- **CLOSED: Port BIF interpreter dispatch** -- `open_port/2`,
+  `port_command/2`, `port_close/1`, `port_connect/2`, `port_info/1,2`
+  now route through `try_intercept_port` in the interp dispatch loop.
+  `ProcessBifCtx::port_table` carries `&mut PortTable` from the scheduler.
+  Charlist path in `term_to_string` fixed (OTP's `os:find_executable`
+  returns charlists; previously returned badarg). Smoke tests in
+  `dreamvm-sched/tests/port_bif_wiring.rs`.
+- **OPEN: `port_connect/2` {Port, connected} delivery** -- `port_connect`
+  succeeds and transfers ownership; the `{Port, connected}` notification to
+  the old owner is not yet delivered. v0.6-IN; no current test consumer.
 - **OPEN: `{Port, eof}` exit-signal delivery** -- without the eof option,
   EOF should send a port-exit signal to the owner. Requires
   Signal::PortExit in the process signal infrastructure. Substrate gap;
