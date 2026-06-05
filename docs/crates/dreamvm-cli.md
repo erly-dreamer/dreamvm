@@ -118,6 +118,34 @@ later `run-release` / `migrate` surface is still future work.
   cookie; this fallback makes a no-cookie-configured daemon behave exactly
   like OTP's `erl`.
 
+  **`init:stop/{0,1}` + `init:reboot/0` intercept (v0.6).** OTP
+  supervision trees call `init:stop/1` on max_restarts breaches; the
+  `init` intercept in `dreamvm-interp` now handles these. `init:stop(0)` /
+  `init:stop()` -> daemon exits with code 0. `init:stop(N)` (N > 0) ->
+  daemon exits with code N. `init:reboot/0` -> daemon exits with code 1
+  (signal for heart/systemd to restart). Previously these fell through to
+  `init.beam`, which tried to contact the (non-existent) `init` gen_server
+  and got `noproc`, leaving a silently broken node. `--shutdown-time MS`
+  CLI flag accepted and logged; full teardown-deadline enforcement is a
+  v0.6 follow-on chunk.
+
+  **Non-zero exit on `NodeTerminated` (v0.6).** When an application crash
+  (permanent/transient app master dies) triggers `NodeTerminated`, the
+  daemon now exits with code 1 instead of 0. This lets systemd / Docker /
+  heart distinguish a clean shutdown from an application crash.
+
+  **Env-var batch (v0.6).** The following OTP / mix-release standard
+  environment variables are now wired:
+
+  | Variable              | Effect |
+  |-----------------------|--------|
+  | `ERL_CRASH_DUMP`      | Crashdump output path (env rung above dream.toml) |
+  | `ERL_EPMD_ADDRESS`    | EPMD host (composed with `ERL_EPMD_PORT`; env rung) |
+  | `ERL_EPMD_PORT`       | EPMD port (composed with `ERL_EPMD_ADDRESS`; env rung) |
+  | `ERL_DIST_PORT`       | Fixed dist listen port; takes precedence over `--listen-port` / `port_range`. Full EPMD-bypass is a follow-on chunk; EPMD registration still attempted at v0.6. |
+  | `RELEASE_DISTRIBUTION` | `none` -> non-distributed even if DREAM_NODE set; `name`/`sname` -> preserve node name |
+  | `RELEASE_VSN/ROOT/TMP/PROG/COMMAND/NODE` | Forwarded as init_args flags for `init:get_argument/1` readback |
+
   **`-mode` flag live (v0.6).** The `-mode interactive|embedded|minimal`
   flag from `vm.args` or the trailing erl_flags is stored in `InitArgs` and
   reflected by `init:get_argument(mode)` and `init:get_arguments/0`. Prior
@@ -252,6 +280,23 @@ later `run-release` / `migrate` surface is still future work.
 
 ### Deferred (with engineering reason)
 
+- **`ERL_DIST_PORT` full EPMD-bypass** -- `ERL_DIST_PORT` is read and
+  the port is applied to the dist listener, but EPMD registration is still
+  attempted. Full bypass (skip EPMD registration entirely, matching OTP 23+
+  container pattern with `-start_epmd false`) is a follow-on chunk that
+  requires a no-EPMD `DreamNode::listen_without_epmd` path. For v0.6, using
+  `ERL_DIST_PORT` gives a fixed port; EPMD failure will log a warning but
+  the daemon keeps running.
+- **`--shutdown-time MS` full teardown-deadline enforcement** -- the flag is
+  parsed and logged. Full enforcement (allow up to `MS` milliseconds for
+  application teardown before force-halt) requires a teardown drain loop in
+  the daemon that doesn't exist yet. Engineering reason: application teardown
+  is driven by the `NodeTerminated` / `HaltRequested` path today; a timeout
+  wrapping it is a straightforward follow-on.
+- **`init:reboot/0` DREAM restart loop** -- DREAM exits with code 1 so
+  heart/systemd can restart it. An in-process restart loop (re-running
+  `run_node` without a process restart) is explicitly OUT per ADR 0012;
+  systemd/Docker restart policies are the intended mechanism.
 - **`-eval <Expr>` dispatch (Chain C second half)** -- the flag is parsed,
   stored in `init_args`, and `tracing::warn!`ed. The dispatch half requires
   calling `erl_scan:string/1` + `erl_parse:parse_exprs/1` + `erl_eval:

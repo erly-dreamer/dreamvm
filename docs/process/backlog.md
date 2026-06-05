@@ -615,10 +615,18 @@ Closed in v0.6 Chain D batch:
   attach as hidden nodes (rebar3 ct, ExUnit distributed).
 - **`global` module BIFs**: `global:register_name/{2,3}`,
   `unregister_name/1`, `re_register_name/{2,3}`, `whereis_name/1`,
-  `send/2`, `sync/0`, `notify_all_name/3`. Erly has `erly-global*`
-  scaffolding. Currently partial coverage; verify full surface.
+  `send/2`, `sync/0`, `notify_all_name/3`. Verified: these are NOT
+  ERTS BIFs -- they are pure-Erlang functions in `global.erl` that
+  call `gen_server:call(global_name_server, ...)`. They auto-load and
+  run through the interpreter unchanged. They work once the kernel
+  application starts `global_name_server` (Chain A AC proper boot
+  prerequisite). `erly-global*` crates are for *external clients*
+  querying a running global registry over dist, not for implementing
+  global itself. No DREAM-side implementation needed; this entry
+  resolves as a verified OTP-compat path once Chain A lands.
 - **`global_group` module BIFs**: cluster partitioning. Same
-  status as `global`.
+  status as `global` -- pure Erlang, auto-loads, depends on kernel
+  being started via Chain A.
 - **`release_handler` / `relup` / `appup` / rolling upgrade.**
   ERLY-OWNED scaffolding (`erly-release`).
 - **Distributed applications** (failover / takeover).
@@ -629,18 +637,25 @@ Closed in v0.6 Chain D batch:
 - **`sys` module surface**: `sys:get_state`, `replace_state`,
   `get_status`, `format_status`. OTP introspection tooling
   depends on this.
-- **`init:stop/{0,1}` intercept** -- OTP supervision trees call
-  `init:stop/1` on max_restarts; currently routes to
-  `init.beam -> init_server:stop` which fails with `noproc`
-  (DREAM does not run `init` as a real gen_server).
-- **`init:reboot/0` intercept** -- restart-equivalent for
-  hot-code-reload recovery patterns.
-- **Non-zero exit code on `NodeTerminated`** -- daemon currently
-  exits 0 even when reason is an application crash. Should
-  propagate non-zero to systemd / Docker / heart.
-- **`-shutdown_time N` flag** -- deadline for clean application
-  shutdown before force-halt. Currently the daemon waits
-  indefinitely on a stuck application.
+- **`init:stop/{0,1}` intercept -- CLOSED.** `dispatch_init` now
+  handles `stop/0` (exit 0), `stop/1` (integer N -> exit N,
+  non-integer falls through to `init.beam`). The `ProcessBifCtx`
+  `halt_request` slot propagates the code; `Scheduler::run_one`
+  surfaces `RunResult::HaltRequested(i32)`; the daemon exits with the
+  correct OS code. See `docs/crates/dreamvm-cli.md`.
+- **`init:reboot/0` intercept -- CLOSED.** `dispatch_init` handles
+  `reboot/0` via the `-1` sentinel; the daemon exits with code 1 so
+  heart/systemd restarts the node. See `docs/crates/dreamvm-cli.md`.
+- **Non-zero exit code on `NodeTerminated` -- CLOSED.** Application
+  crash (`NodeTerminated`) -> daemon exits 1; `HaltRequested(0)` ->
+  exits 0; `HaltRequested(N)` -> exits N.
+- **`-shutdown_time N` flag -- PARTIAL (accepted + logged; full
+  teardown-deadline enforcement deferred).** `--shutdown-time MS`
+  CLI flag is parsed and stored; the daemon logs it but does not yet
+  enforce a timeout on the teardown drain. Engineering reason: full
+  enforcement requires a teardown drain loop wrapper with a timer; the
+  current `HaltRequested` path exits immediately after the intercept
+  returns. Track as a follow-on v0.6 chunk.
 - **`mix release` embedded mode** -- the `embedded` load mode
   flag conflicts with DREAM's lazy-load model; the boot script
   executor needs `embedded` support so `bin/<app> start`
@@ -653,20 +668,26 @@ Closed in v0.6 Chain D batch:
 - **Release-directory auto-discovery** -- when running from a
   standard OTP release layout, auto-discover
   `releases/<vsn>/sys.config` + `vm.args` from the release root.
-- **`RELEASE_DISTRIBUTION` env var** -- mix release sets this to
-  `name` / `sname` / `none`; the `erl` shim must parse to decide
-  `-name` vs `-sname` vs no-distribution.
+- **`RELEASE_DISTRIBUTION` env var -- CLOSED.** `EnvOverrides` reads
+  it; `none` forces non-distributed mode; `name`/`sname` preserve
+  the node name. Forwarded as `init_args` for readback.
 - **`RELEASE_VSN`, `RELEASE_ROOT`, `RELEASE_TMP`, `RELEASE_PROG`,
-  `RELEASE_COMMAND` env var forwarding** -- production release
-  scripts export all of these; mix-release-guide currently only
-  maps `RELEASE_NODE` + `RELEASE_COOKIE`.
-- **`ERL_CRASH_DUMP` env var** -- read at startup to configure
-  the crashdump path (currently `dream.toml [crashdump] path`
-  is the only knob).
-- **`ERL_EPMD_ADDRESS` / `ERL_EPMD_PORT` env var reading** --
-  standard OTP env vars DREAM currently ignores.
-- **`ERL_DIST_PORT` support** -- bypass EPMD entirely for
-  container deployments (OTP 23+).
+  `RELEASE_COMMAND` env var forwarding -- CLOSED.** All forwarded as
+  `-release_<key>` init_args flags so `init:get_argument/1` returns
+  the correct value. `RELEASE_NODE` also forwarded.
+- **`ERL_CRASH_DUMP` env var -- CLOSED.** `EnvOverrides.erl_crash_dump`
+  read at startup; overrides `dream.toml [crashdump] path` at the
+  environment rung.
+- **`ERL_EPMD_ADDRESS` / `ERL_EPMD_PORT` env var reading -- CLOSED.**
+  Composed into a `host:port` string and applied as the EPMD address
+  override at the environment rung (above dream.toml, below CLI).
+- **`ERL_DIST_PORT` support -- PARTIAL (port applied; full EPMD-bypass
+  deferred).** `ERL_DIST_PORT` is read and the port is used for the
+  dist listener (taking precedence over `--listen-port` and
+  `port_range`). Full bypass (skip EPMD registration per OTP 23+
+  `-start_epmd false`) requires a `DreamNode::listen_without_epmd`
+  path; EPMD registration is still attempted in v0.6. Partial
+  implementation is useful for container deployments that have EPMD.
 - **Panic hook installation** -- `std::panic::set_hook` in
   `main` to capture a crashdump snapshot on Rust-level panic
   before abort. Currently Rust panics kill the process without
@@ -1098,10 +1119,10 @@ ships that DREAM is missing.
   per scanned message that does not match. DREAM has no per-scan
   charge; selective receive against large mailbox runs without
   yielding, breaking scheduler fairness.
-- **`init:stop/1` noproc cascade impact.** Supervisor intensity
-  breach calls `init:stop(1)`; current stub returns `noproc` and
-  node silently continues with dead app. Document the failure
-  shape stronger in existing `init:stop` entry.
+- **`init:stop/1` noproc cascade impact -- CLOSED.** `init:stop/1` now
+  has a real intercept (`dispatch_init` sets `halt_request`); the node
+  shuts down cleanly with the supplied exit code instead of continuing
+  silently. See the Application/OTP section above.
 - **`cancel_timer` thread safety** under multi-scheduler.
   `dreamvm_timer` wheel has no documented thread-safety contract;
   latent bug for multi-scheduler chunk. CONTINGENT on multi-
