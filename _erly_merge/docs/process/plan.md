@@ -45,22 +45,23 @@ See `loop.md` for how to update this file.
 
 ## Up next
 
-Items in `backlog.md`, in priority order:
+`backlog.md` carries decided-but-not-yet-done work; every entry
+there is presently trigger-gated (consumer-shape, OTP-version
+drift, write-BIF fixture orchestration, reap-timing rework,
+foreign-substrate emergence, etc.). Pick up items as their
+triggers fire.
 
-- **Periodic-audit continuation.** Axis-1 batches 1-9 closed
-  (scope-doc-vs-code coherence); axis-2 batches 1-5 closed
-  (by-design coverage); axis-3 batches 1-12 closed (149/149;
-  saturation); axis-4 batches 1-11 closed (149/149; saturation).
-  See `periodic-audit.md` for axis/batch status. Fix waves track
-  each audit one-for-one (drift / cosmetic items resolved before
-  next batch). Axes 5-10 (identity duplication, ADR-0010
-  misapplication, citations, backlog grooming, open-Q mechanism
-  drift, anticipated-methodology) covered opportunistically as
-  drift surfaces; not on a per-batch cadence.
-- **`OtpClusterFixture` v2 enhancements (deferred).** v1 supports
-  uniform N-node clusters (2..=5). Deferred until a consumer
-  surfaces concrete need: `OtpClusterSpec::from_specs(Vec<OtpNodeSpec>)`
-  for per-node specs, and lifting the size cap above 5.
+- **Periodic-audit continuation.** Axes 1-4 saturated. Axes 5-9
+  swept fresh in the 2026-06 sweep: axis-2 closed 2 findings
+  (ADR 0030 status drift, ADR 0025 implementation status); axis-5
+  closed 7 findings (NodeDownCause/PeerDirection consolidation,
+  DEFAULT_RPC_TIMEOUT unification, Atom::known + 26+200+146
+  call-site sweep, trace MockAdapter switch, cluster-mutate
+  describe_term, variant-named-atom sweep); axis-9 closed 2
+  (process-info + supervisor BadRpc framing). Axis 1 found 8
+  scope-doc drifts (closed). Run again opportunistically when
+  drift suspected.
+
 - **Small followups (XS each, opportunistic):**
   - **`erly-supervisor` `significant` map key**: ChildSpec builder
     currently omits the OTP-24+ `significant => boolean()` flag;
@@ -80,32 +81,44 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Doc-tree review + cleanup session (2026-06).** Workspace-wide
-sweep enforcing the forward-looking-not-dumping-ground bar:
+**Periodic-audit + consolidation sweep (2026-06).** Multi-axis
+sweep ran fresh, closing the bulk of axis-5's identity-duplication
+findings + axis-2/9 drift, plus the cross-cutting ADR 0025
+sweep that had been queued:
 
-- 47 self-labeled-graveyard docs removed (post-saturation audit-
-  findings, superseded design snapshots).
-- 10 haiku agents read all 150 `docs/crates/*.md`; 6 haiku agents
-  covered by-design.md, design/, process+stewardship, upstream-*,
-  indexes, all 36 ADRs, and the CLAUDE.md/AGENTS.md inline
-  catalog. Concrete drift bugs fixed; retrospective-prose blocks
-  tightened.
-- Workspace `-live` -> `-blocking` rename drift swept.
-- ADR amendments threaded (0024<->0025 amendment markers; ADR
-  0021 file rename; CLAUDE.md/AGENTS.md ADR 0036 description
-  corrected; dead `sweep/...` refs removed).
-- backlog.md purged from 500 to ~190 lines (closed entries
-  removed; forward-looking only); plan.md `Last completed`
-  reframed to current session.
-- erly-dist-pool-tokio walked through ADR-0005 readiness checklist
-  and flipped to `Status: ready (v0.1)`; roadmap row added.
-- xtask `check-test-counts` widened to count `#[tokio::test]`;
-  badrpc-discipline exemption pattern applied to anchor-tokio
-  cross-crate-delegation wrappers.
-
-loop.md Q2 now mandates a write-time ADR-cite-check at scope-doc
-creation. Remaining flagged items are stylistic-only and ride the
-standing periodic-audit cadence.
+- **Node::start_X_blocking sweep complete (ADR 0025).** All 17
+  owned-adapter `-blocking` capability families now have Node-
+  bound constructors on `erly-node-blocking::Node` over the
+  `NodePeerHandle` adapter-borrow primitive. Backlog entry
+  closed; ADR 0025 *Implementation status* section reflects the
+  shipped surface.
+- **Identity consolidation.** `PeerDirection` / `NodeDownCause` /
+  `node_down_reason_term` moved to `erly-node-substrate` (the
+  byte-duplicated copies in blocking/tokio carried derive drift).
+  `Atom::known(&str)` introduced in `erly-symbols`; ~26
+  production + ~200 test-module + ~146 variant-named (atom,
+  static_atom, atom_sym, atom_for, make_atom, test_atom, atom_of,
+  atom_val) helper sites swept to the canonical. Public test-
+  helper API (`erly_otp_harness::mock::atom`) preserved as
+  deliberate domain abbreviation.
+- **Capability-client constant unification.** `DEFAULT_RPC_TIMEOUT`
+  unified across cprof/eprof/trace blocking+tokio (pub use from
+  `erly-rpc-{blocking,tokio}`); `FPROF_RPC_TIMEOUT` renamed where
+  the 30s override is legitimately different.
+- **Doc-drift swept.** 11 scope docs corrected (stale "Wave 4 /
+  anticipated" framings, redundant Deferred entries pointing at
+  shipped siblings, BadRpc-vs-UnexpectedReply Open Q drift).
+  ADR 0030 Phase 2 status flipped to LANDED.
+- **Test-infra cleanups.** Conformance battery `find_name_for_pid`
+  is now O(1) (reverse Pid->Atom index) in both node crates;
+  battery scenarios exposed as discrete `#[test]`s per implementor
+  (29 tests per node crate; nextest reports per-scenario
+  pass/fail); `OtpClusterFixture::from_specs(Vec<OtpNodeSpec>)`
+  shipped + size cap lifted to 1..=10.
+- **MockAdapter consolidation.** `erly-trace-blocking/tests/
+  cleanup.rs` local mock dropped in favour of harness
+  `MockAdapter::failing()`. `erly-cluster-mutate::describe_term`
+  replaced with `pub(crate) use erly_etf::describe_term`.
 
 ## Recent discoveries
 
