@@ -3120,6 +3120,49 @@ fn apply_nodedown_to_table(
         }
     }
 
+    // 2.5. Stale PendingDistMonitor entries for the dead node (Option B).
+    //
+    // `bif_monitor_2` pushes a `PendingDistMonitor` when the target pid lives
+    // on a remote node; the daemon's `flush_pending_dist_monitors` drains it
+    // one loop iteration later and calls `send_monitor_p` on the current
+    // connection. If the target node dropped AND reconnected between queue-time
+    // and drain-time, `flush_pending_dist_monitors` would call `send_monitor_p`
+    // on the NEW (fresh) connection. The new connection has no `monitors_in`
+    // entry for the ref on the remote side (fresh incarnation), so the phantom
+    // `local_monitors` entry on the new connection can never fire a real DOWN;
+    // only a future nodedown of the new connection would eventually synthesise
+    // one, far too late and for the wrong incarnation.
+    //
+    // Fix: at nodedown time, drain any `PendingDistMonitor` entries whose
+    // `target_node` matches the dead peer. Each stale entry is resolved as an
+    // immediate `noconnection` DOWN via the signal queue -- the same path
+    // committed local-origin monitors take in step 2 above. The entry is never
+    // forwarded to the new connection, so no phantom is created.
+    //
+    // The watcher's `monitors_out[ref]` cleanup happens naturally when the
+    // interpreter drains the queued `Signal::Down` at the next `LoopRec`
+    // boundary (the same post-commit path), so no explicit removal is needed here.
+    //
+    // OTP analogue: `erts_do_net_exits` walks the connection's monitor set; this
+    // is the DREAM equivalent for monitors that were queued but not yet committed
+    // to a wire connection.
+    let (stale_pending, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut table.pending_dist_monitors)
+        .into_iter()
+        .partition(|e| e.target_node == node);
+    table.pending_dist_monitors = keep;
+    for entry in stale_pending {
+        let key = entry.watcher.clone();
+        let signal = Signal::Down {
+            ref_id: entry.ref_,
+            pid: dreamvm_term::Pid::new(entry.target),
+            reason: reason_atom.clone(),
+        };
+        if let Some(proc) = table.get_mut(&key) {
+            proc.push_signal(signal);
+            table.pending_wakeups.push(key);
+        }
+    }
+
     // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}
     apply_nodedown_subscriber_messages(node, cause, table, atom_table);
 }

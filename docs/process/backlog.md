@@ -318,23 +318,6 @@ a cold pickup sees them.
   `MonitorNode::start` setup. Promote to a real fix if a third
   dist-integration test pulls the pattern.
 
-- **PendingDistMonitor + reconnect race.** The dist monitor BIF
-  queues a `PendingDistMonitor` for the daemon's next drain. If
-  the target peer drops + reconnects between queue and drain, the
-  daemon's `send_monitor_p` lands the new (fresh) connection. The
-  OLD connection's `local_monitors` was already cleaned by
-  `nodedown_fanout` which delivered `noconnection` DOWN to the
-  watcher; the new connection now carries a phantom monitor
-  reference no client knows about. The remote target on the new
-  connection has no monitors_in entry for the ref. When the new
-  target eventually exits, no DOWN fires (the remote side has no
-  state pointing back). Net effect: the watcher correctly sees
-  the noconnection DOWN but a stale phantom monitor lingers on
-  the new connection's local_monitors until that connection
-  drops too. Latent leak under reconnect-heavy load. Promote when
-  a real consumer's reconnect rate makes the leak measurable.
-
-
 
 - **`Inspect.Reference.inspect/2` format divergence (latent).**
   Production trigger CLOSED by `07cae2d` (prim_tty intercept

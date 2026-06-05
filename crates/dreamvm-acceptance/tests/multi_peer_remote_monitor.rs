@@ -85,8 +85,10 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::PROCESS_BIF_REGISTRY;
 use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
 use dreamvm_node::DreamNode;
-use dreamvm_process::{ExitReason, PidGenerator, ProcessTable, SpawnOpts, signal_queue::Signal};
-use dreamvm_resources::DistInbox;
+use dreamvm_process::{
+    ExitReason, PendingDistMonitor, PidGenerator, ProcessTable, SpawnOpts, signal_queue::Signal,
+};
+use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
 use dreamvm_term::{Pid as DvmPid, Repr, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -884,6 +886,179 @@ async fn monitor_nonexistent_pid_delivers_noproc_down() {
         reason_atom.atom().as_str(),
         "noproc",
         "DOWN reason must be 'noproc' for a monitor on a non-existent pid"
+    );
+
+    // Teardown.
+    for peer in n1.node.nodes_connected() {
+        n1.node.disconnect(&peer).await;
+    }
+    n1.node.stop_listening();
+    for peer in n2.node.nodes_connected() {
+        n2.node.disconnect(&peer).await;
+    }
+    n2.node.stop_listening();
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: PendingDistMonitor + reconnect race (Option B fix, #83)
+// ---------------------------------------------------------------------------
+
+/// A stale `PendingDistMonitor` queued before nodedown is pruned at nodedown
+/// time; no phantom `local_monitors` entry is created on the new connection.
+///
+/// Proves the Option B fix for the PendingDistMonitor + reconnect race:
+///
+/// Setup:
+/// 1. Watcher on n1 has a `PendingDistMonitor` for a target on n2 queued
+///    (simulating `bif_monitor_2` having run but `flush_pending_dist_monitors`
+///    not yet having drained it).
+/// 2. n2's connection drops before the flush.
+///
+/// Without the fix, `flush_pending_dist_monitors` would call `send_monitor_p`
+/// on the NEW (reconnected) n2 connection, inserting a phantom
+/// `local_monitors` entry for a ref the remote side has no `monitors_in`
+/// for.  The phantom would fire a spurious DOWN only when the new connection
+/// eventually drops, not when the target actually exits.
+///
+/// With the fix (`apply_nodedown_to_table` / `deliver_nodedown` drain stale
+/// pending entries at nodedown time), the watcher gets an immediate
+/// `noconnection` DOWN, and `pending_dist_monitors` is empty by the time
+/// any reconnect flush runs.
+///
+/// Assertions:
+/// - The watcher receives a `Signal::Down { reason: noconnection }`.
+/// - `n1.proc_table.pending_dist_monitors` is empty after the nodedown event
+///   (the stale entry was pruned, so no phantom can be forwarded to a new
+///   connection -- a simulated flush at that point would have nothing to send).
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_dist_monitor_reconnect_race_no_phantom() {
+    if !epmd_available() {
+        return;
+    }
+    let Some(epmd) = EpmdGuard::start() else {
+        eprintln!("SKIP: could not start a private epmd");
+        return;
+    };
+    let epmd_addr: SocketAddr = epmd.address().parse().expect("epmd addr parses");
+    let pki = ClusterPki::generate("monitor-reconnect-race", NODE_NAMES.len());
+
+    let (c0, k0, ca) = leaf_paths(&pki, 0);
+    let mut n1 = MonitorNode::start(NODE_NAMES[0], epmd_addr, c0, k0, ca).await;
+    let (c1, k1, _) = leaf_paths(&pki, 1);
+    let mut n2 = MonitorNode::start(NODE_NAMES[1], epmd_addr, c1, k1, ca).await;
+
+    // Form the link: n1 dials n2.
+    link(&mut n1, &mut n2).await;
+
+    // Spawn the target on n2 and the watcher on n1.
+    let target: ErlPid = n2.spawn();
+    let watcher: ErlPid = n1.spawn();
+    let ref_ = make_ref(NODE_NAMES[0], 6);
+
+    // -----------------------------------------------------------------------
+    // Step 1: Push a PendingDistMonitor directly onto n1's ProcessTable,
+    // simulating bif_monitor_2 having queued it but flush_pending_dist_monitors
+    // not yet having drained it (the "between queue and drain" window).
+    //
+    // Also record the ref in the watcher's monitors_out (the BIF side-effect
+    // that bif_monitor_2 performs atomically with the queue push).
+    // -----------------------------------------------------------------------
+    n1.proc_table
+        .pending_dist_monitors
+        .push(PendingDistMonitor {
+            target_node: NODE_NAMES[1].to_owned(),
+            watcher: watcher.clone(),
+            target: target.clone(),
+            ref_: ref_.clone(),
+        });
+    // Record in monitors_out: bif_monitor_2 always sets this.  The interpreter's
+    // Signal::Down drain gates on monitors_out[ref] being present; without this
+    // the DOWN would be discarded as "stale" (as if demonitor had already run).
+    n1.proc_table
+        .get_mut(&watcher)
+        .expect("watcher must exist")
+        .monitors_out
+        .insert(ref_.clone(), target.clone());
+
+    assert_eq!(
+        n1.proc_table.pending_dist_monitors.len(),
+        1,
+        "one pending dist monitor must be in the queue before nodedown"
+    );
+
+    // -----------------------------------------------------------------------
+    // Step 2: Simulate n2 dropping before the flush.
+    //
+    // Inject a DistEvent::NodeDown for n2 directly into n1's dist inbox.
+    // The `local_monitors` list is EMPTY because send_monitor_p was never
+    // called -- the old connection has no committed entry for this ref.
+    // Without the fix, this nodedown delivers no DOWN for ref_; the stale
+    // pending entry survives and would be forwarded to a reconnected n2.
+    // -----------------------------------------------------------------------
+    n1.dist_tx.push(DistEvent::NodeDown {
+        node: NODE_NAMES[1].to_owned(),
+        cause: DistInboxNodeDownCause::ConnectionClosed,
+        link_pairs: vec![],
+        local_monitors: vec![],
+    });
+    apply_events_to_table(n1.dist_rx.drain(), &mut n1.proc_table, &n1.atoms);
+
+    // -----------------------------------------------------------------------
+    // Step 3: Assert the watcher received a noconnection DOWN.
+    //
+    // The fix synthesizes an immediate Signal::Down(noconnection) from the
+    // stale pending entry at nodedown time.
+    // -----------------------------------------------------------------------
+    let down = n1.take_down_signal(&watcher);
+    assert!(
+        down.is_some(),
+        "watcher on {} must receive Signal::Down after the stale pending dist monitor \
+         was pruned by nodedown (PendingDistMonitor + reconnect race fix, #83)",
+        NODE_NAMES[0],
+    );
+    if let Some(Signal::Down { reason, ref_id, .. }) = down {
+        assert_eq!(ref_id, ref_, "DOWN must carry the correct monitor ref");
+        let Repr::Atom(ref reason_atom) = reason.0 else {
+            panic!("DOWN reason must be an atom");
+        };
+        assert_eq!(
+            reason_atom.atom().as_str(),
+            "noconnection",
+            "DOWN reason must be noconnection for a pending monitor on a disconnected node"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 4: Assert the stale pending entry was pruned.
+    //
+    // After apply_events_to_table, the pending queue must be empty.  This is
+    // the proxy for "no phantom on the new connection": if the entry was
+    // consumed here, flush_pending_dist_monitors has nothing to forward to a
+    // reconnected n2.
+    // -----------------------------------------------------------------------
+    assert!(
+        n1.proc_table.pending_dist_monitors.is_empty(),
+        "pending_dist_monitors must be empty after nodedown drains the stale entry; \
+         a surviving entry would be forwarded to a reconnected n2 and create a \
+         phantom local_monitors entry (the #83 race)"
+    );
+
+    // -----------------------------------------------------------------------
+    // Step 5: Verify the new connection would not receive the phantom.
+    //
+    // Since Step 4 proves pending_dist_monitors is empty, a simulated flush
+    // (draining the queue and forwarding to send_monitor_p) has nothing to
+    // forward.  The assertion below is a final proof-of-invariant that the
+    // state is clean even after the simulated nodedown, without requiring an
+    // actual reconnect (which would need to first close the live connection
+    // that was only simulated as down via the inbox injection above).
+    // -----------------------------------------------------------------------
+    let to_flush = n1.proc_table.take_pending_dist_monitors();
+    assert!(
+        to_flush.is_empty(),
+        "pending_dist_monitors must stay empty after nodedown; \
+         a non-empty queue here means the stale entry survived nodedown and \
+         would install a phantom local_monitors entry on a new n2 connection"
     );
 
     // Teardown.

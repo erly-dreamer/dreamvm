@@ -954,6 +954,32 @@ fn deliver_nodedown(
         }
     }
 
+    // 2.5. Stale PendingDistMonitor entries for the dead node (Option B).
+    //
+    // Mirrors the same step in `Scheduler::apply_nodedown_to_table`.  See
+    // that function's comment for the full explanation; the short version:
+    // a queued `PendingDistMonitor` that has not yet been drained by
+    // `flush_pending_dist_monitors` must not be forwarded to a reconnected
+    // peer connection, or a phantom `local_monitors` entry is created on
+    // the new connection.  Drain and synthesise an immediate noconnection
+    // DOWN instead.
+    let (stale_pending, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut table.pending_dist_monitors)
+        .into_iter()
+        .partition(|e| e.target_node == node);
+    table.pending_dist_monitors = keep;
+    for entry in stale_pending {
+        let key = entry.watcher.clone();
+        let signal = Signal::Down {
+            ref_id: entry.ref_,
+            pid: DreamPid::new(entry.target),
+            reason: reason_atom.clone(),
+        };
+        if let Some(proc) = table.get_mut(&key) {
+            proc.push_signal(signal);
+            table.pending_wakeups.push(key);
+        }
+    }
+
     // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}
     deliver_nodedown_subscribers(node, cause, table, atom_table);
 }
