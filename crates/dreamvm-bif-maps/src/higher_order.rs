@@ -107,6 +107,9 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
         Ok(idx) => (idx, pairs[idx].1.clone()),
         Err(_) => return Err(badkey(key.clone())),
     };
+    // Materialise to owned Vec once: the resume path stores it, and the
+    // sync fallback mutates it. Either way we need ownership.
+    let pairs_owned = pairs.into_owned();
     process.charge_reductions(1);
 
     // Try the trap+resume path (real interpreter only).
@@ -119,7 +122,7 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
             // Closure is set up; return ApplyFunCall so the dispatcher parks.
             return Ok(BifReturn::ApplyFunCall {
                 cont: ApplyFunContinuation::MapsUpdateWith3 {
-                    pairs: pairs.clone(),
+                    pairs: pairs_owned,
                     key: key.clone(),
                     idx,
                 },
@@ -132,7 +135,7 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
 
     // Synchronous fallback (stub processes, external funs).
     let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
-    let new_pairs = map_put(pairs.clone(), key.clone(), new_value);
+    let new_pairs = map_put(pairs_owned, key.clone(), new_value);
     Ok(BifReturn::Term(make_map_sorted(new_pairs)))
 }
 
@@ -170,9 +173,13 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
     let init = &args[2];
     let map = &args[3];
     let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
-    match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
+    // Materialise to owned Vec once regardless of path: either the resume
+    // continuation stores it or we mutate it for the sync fallback / absent-key
+    // insert.
+    let pairs_owned = pairs.into_owned();
+    match pairs_owned.binary_search_by(|(k, _)| k.cmp(key)) {
         Ok(idx) => {
-            let old_value = pairs[idx].1.clone();
+            let old_value = pairs_owned[idx].1.clone();
             process.charge_reductions(1);
 
             // Try the trap+resume path (real interpreter only).
@@ -184,7 +191,7 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
                 Some(()) => {
                     return Ok(BifReturn::ApplyFunCall {
                         cont: ApplyFunContinuation::MapsUpdateWith4 {
-                            pairs: pairs.clone(),
+                            pairs: pairs_owned,
                             key: key.clone(),
                             idx,
                         },
@@ -196,12 +203,12 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
             }
 
             let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
-            let new_pairs = map_put(pairs.clone(), key.clone(), new_value);
+            let new_pairs = map_put(pairs_owned, key.clone(), new_value);
             Ok(BifReturn::Term(make_map_sorted(new_pairs)))
         }
         Err(_) => {
             // Key absent: insert Init directly, no fun call.
-            let new_pairs = map_put(pairs.clone(), key.clone(), init.clone());
+            let new_pairs = map_put(pairs_owned, key.clone(), init.clone());
             Ok(BifReturn::Term(make_map_sorted(new_pairs)))
         }
     }
@@ -286,7 +293,7 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
     // iterates linearly (iterate small map, lookup in big map).
 
     // Start with all pairs from map1 (as a mutable sorted vec).
-    let mut result = pairs1.clone();
+    let mut result = pairs1.into_owned();
 
     for (k2, v2) in pairs2.iter() {
         match result.binary_search_by(|(k, _)| k.cmp(k2)) {

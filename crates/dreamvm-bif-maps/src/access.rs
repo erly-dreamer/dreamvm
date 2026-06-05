@@ -105,7 +105,7 @@ pub fn maps_find(key: Term, map: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "maps", name = "put", arity = 3, cost = 2)]
 pub fn maps_put(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    Ok(make_map_sorted(map_put(pairs, key, value)))
+    Ok(make_map_sorted(map_put(pairs.into_owned(), key, value)))
 }
 
 // ---------------------------------------------------------------------------
@@ -126,7 +126,7 @@ pub fn maps_put(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "maps", name = "update", arity = 3, cost = 2)]
 pub fn maps_update(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    match map_update(pairs, &key, value) {
+    match map_update(pairs.into_owned(), &key, value) {
         Some(updated) => Ok(make_map_sorted(updated)),
         None => Err(badkey(key)),
     }
@@ -146,7 +146,7 @@ pub fn maps_update(key: Term, value: Term, map: Term) -> Result<Term, Exception>
 #[dreamvm_bif_macro::bif(module = "maps", name = "remove", arity = 2, cost = 2)]
 pub fn maps_remove(key: Term, map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    Ok(make_map_sorted(map_remove(pairs, &key)))
+    Ok(make_map_sorted(map_remove(pairs.into_owned(), &key)))
 }
 
 // ---------------------------------------------------------------------------
@@ -167,7 +167,7 @@ pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
     if let Ok(idx) = pairs.binary_search_by(|(k, _)| k.cmp(&key)) {
         let value = pairs[idx].1.clone();
-        let mut new_pairs = pairs;
+        let mut new_pairs = pairs.into_owned();
         new_pairs.remove(idx);
         let new_map = make_map_sorted(new_pairs);
         Ok(Term(Repr::Tuple(vec![value, new_map])))
@@ -200,7 +200,7 @@ pub fn maps_without(keys_list: Term, map: Term) -> Result<Term, Exception> {
         None => return Err(badmap(map)),
     };
     let keys = list_to_vec(&keys_list).ok_or_else(badarg)?;
-    let mut current = pairs;
+    let mut current = pairs.into_owned();
     for k in &keys {
         current = map_remove(current, k);
     }

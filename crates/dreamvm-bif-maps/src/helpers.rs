@@ -7,10 +7,19 @@
 //!
 //! Small maps (<=32 entries) are `Repr::Map(SortedMap)`; large maps
 //! (>32 entries) are `Repr::HamtMap(im::HashMap)`. The `as_map` helper
-//! returns an owned sorted `Vec` for both representations. Callers that
-//! previously called `.clone()` on the result should remove the redundant
-//! `.clone()` call; the value is already owned.
+//! returns a `Cow<'_, [(Term, Term)]>`:
+//!
+//! - `Repr::Map(SortedMap)` -- `Cow::Borrowed` over the existing slice.
+//!   Zero allocation; the sorted invariant is already held by `SortedMap`.
+//! - `Repr::HamtMap` -- `Cow::Owned` over a freshly-collected, sorted Vec.
+//!   Allocation is unavoidable: the HAMT has no contiguous sorted slice.
+//!
+//! Read-only callers (`.iter()`, binary-search, `.len()`) use the `Deref`
+//! impl on `Cow` at zero cost for the common small-map path. Callers that
+//! pass the pairs to mutating helpers (`map_put`, `map_remove`, `map_update`)
+//! call `.into_owned()` to materialise the Vec only when needed.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
@@ -21,38 +30,25 @@ use dreamvm_term::{Repr, Term};
 // Map representation helpers
 // ---------------------------------------------------------------------------
 
-/// Extract map pairs as an owned sorted `Vec`, or return `None` if not a map.
+/// Extract map pairs as a sorted slice-or-vec, or return `None` if not a map.
 ///
-/// For `Repr::Map(SortedMap)`: clones the sorted pairs.
-/// For `Repr::HamtMap`: collects, clones, and sorts.
+/// For `Repr::Map(SortedMap)`: returns `Cow::Borrowed` over the existing
+/// sorted slice -- zero allocation on the small-map (common) path.
+/// For `Repr::HamtMap`: collects, sorts, and returns `Cow::Owned`.
 ///
 /// The returned pairs are always in strictly-ascending BEAM term order.
-/// Callers can mutate and re-wrap the Vec via `make_map_sorted` /
-/// `make_map_from_unsorted`.
+/// Read-only callers use the slice via `Deref`. Callers that need an owned
+/// `Vec` for mutation call `.into_owned()` on the returned `Cow`.
 #[inline]
-pub fn as_map(t: &Term) -> Option<Vec<(Term, Term)>> {
+pub fn as_map(t: &Term) -> Option<Cow<'_, [(Term, Term)]>> {
     match &t.0 {
-        Repr::Map(sm) => Some(sm.as_slice().to_vec()),
+        Repr::Map(sm) => Some(Cow::Borrowed(sm.as_slice())),
         Repr::HamtMap(hamt) => {
             let mut pairs: Vec<(Term, Term)> =
                 hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-            Some(pairs)
+            Some(Cow::Owned(pairs))
         }
-        _ => None,
-    }
-}
-
-/// Borrow map pairs as a slice, or return `None` if not a small map.
-///
-/// Only works for `Repr::Map(SortedMap)`; returns `None` for `HamtMap`.
-/// Use `as_map` when you need to handle both representations uniformly.
-/// This exists for hot paths that need zero-copy access to small maps.
-#[allow(dead_code)]
-#[inline]
-pub fn as_small_map(t: &Term) -> Option<&[(Term, Term)]> {
-    match &t.0 {
-        Repr::Map(sm) => Some(sm.as_slice()),
         _ => None,
     }
 }
