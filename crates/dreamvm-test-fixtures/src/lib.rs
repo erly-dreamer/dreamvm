@@ -307,6 +307,9 @@ static ERROR_HANDLER_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/error_handle
 /// OTP `bif.c::process_flag_2` am_max_heap_size arm; `erl_gc.c` kill path.
 static MAX_HEAP_SIZE_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/max_heap_size_flag.beam");
 
+// Chain B trace hooks: emit_return_to, emit_send, emit_recv, emit_spawn, emit_exit, emit_gc.
+static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam");
+
 static G3_CC_ERROR_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_error_test.beam");
 static G3_CC_EXCEPTION_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_exception_test.beam");
 static G3_CC_UNDEF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_undef_test.beam");
@@ -453,6 +456,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "update_record_test" => UPDATE_RECORD_TEST_BEAM,
         "wait_timeout_test" => WAIT_TIMEOUT_TEST_BEAM,
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
+        "trace_events" => TRACE_EVENTS_BEAM,
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
         "otp/gen" => OTP_GEN_BEAM,
         "otp/gen_statem" => OTP_GEN_STATEM_BEAM,
@@ -581,6 +585,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ring",
         "select_arity_test",
         "telemetry_handler_fire_probe",
+        "trace_events",
         "trim_test",
         "try_catch_test",
         "update_record_test",

@@ -155,6 +155,27 @@ impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
 }
 
 // ---------------------------------------------------------------------------
+// Chain B: emit exit trace event before ProcessTable::exit_process
+// ---------------------------------------------------------------------------
+
+/// Read trace state from `pid` and emit `{trace, Pid, exit, Reason}` if
+/// `TRACE_PROCS` is set.  Must be called BEFORE `exit_process` removes the
+/// process from the table.
+///
+/// OTP: `trace_proc(p, ..., am_exit, reason)` in `erl_process.c:14216`.
+fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &ErlPid, reason: Term) {
+    use dreamvm_bif_erlang::trace::{emit_exit_event, process_trace_pair};
+    use dreamvm_process::trace_flags::TRACE_PROCS;
+
+    let (tf, tracer) = process_trace_pair(table, pid);
+    if tf & TRACE_PROCS == 0 {
+        return;
+    }
+    let Some(tracer_pid) = tracer else { return };
+    emit_exit_event(table, pid, &tracer_pid, reason);
+}
+
+// ---------------------------------------------------------------------------
 // Per-fixture parse caches (OnceLock<Arc<ModuleRepr>>)
 //
 // Parsing is a pure function of the embedded bytes.  Each fixture has its
@@ -1233,14 +1254,14 @@ impl Scheduler {
         let entry_ip = match entry_ip {
             Some(ip) => ip,
             None => {
-                self.table.exit_process(
-                    &erl_pid,
-                    ExitReason::Abnormal(Term(dreamvm_term::Repr::Atom(
-                        self.atom_table
-                            .intern("undef")
-                            .expect("atom table cap exceeded"),
-                    ))),
-                );
+                let undef_reason = Term(dreamvm_term::Repr::Atom(
+                    self.atom_table
+                        .intern("undef")
+                        .expect("atom table cap exceeded"),
+                ));
+                maybe_emit_exit_trace(&mut self.table, &erl_pid, undef_reason.clone());
+                self.table
+                    .exit_process(&erl_pid, ExitReason::Abnormal(undef_reason));
                 return erl_pid;
             }
         };
@@ -1631,6 +1652,27 @@ impl Scheduler {
                 })
                 .unwrap_or_default();
 
+            // Chain B: read GC trace state before taking the mutable borrow.
+            // `emit_gc_event` needs `&mut ProcessTable` to call `table.send()`,
+            // which conflicts with the `&mut Process` borrow from `get_mut`.
+            // So: read flags + heap size here, do the GC inside the block, then
+            // emit both gc_start and gc_end after the block releases the borrow.
+            let (gc_tracer, heap_before_gc, did_gc) = {
+                use dreamvm_bif_erlang::trace::process_trace_pair;
+                use dreamvm_process::trace_flags::TRACE_GC;
+                let (tf, tracer) = process_trace_pair(&self.table, &erl_pid);
+                let tracer = if tf & TRACE_GC != 0 { tracer } else { None };
+                let heap_before = self
+                    .table
+                    .get(&erl_pid)
+                    .map(|p| p.heap.young_len())
+                    .unwrap_or(0);
+                (tracer, heap_before, false)
+            };
+            // `did_gc` is updated inside the block below via an out-param trick:
+            // use a Cell to allow mutation without requiring `proc` borrow escape.
+            let did_gc_cell = std::cell::Cell::new(did_gc);
+
             if let Some(proc) = self.table.get_mut(&erl_pid) {
                 // Push live registers into young gen.  This is the v0.2 equivalent
                 // of BEAM's `test_heap` instruction pre-allocating space: BEAM stores
@@ -1671,6 +1713,7 @@ impl Scheduler {
                 if proc.heap.young_len() > 0 || explicit_gc {
                     let hook = ForceCloseResourceDropHook;
                     proc.heap.gc_minor(&roots, Some(&hook));
+                    did_gc_cell.set(true);
                 }
 
                 // max_heap_size enforcement: after GC, check if the total
@@ -1717,6 +1760,35 @@ impl Scheduler {
                 }
             }
 
+            // Chain B: emit gc_minor_start / gc_minor_end trace events now that
+            // the `proc` borrow is released and we can call `table.send()`.
+            // OTP: `trace_gc(p, am_gc_minor_start, ...)` / `am_gc_minor_end` in
+            // erl_trace.c:1439.  Emitted as a gc_start/gc_end pair.
+            if did_gc_cell.get()
+                && let Some(tracer_pid) = &gc_tracer
+            {
+                use dreamvm_bif_erlang::trace::emit_gc_event;
+                let heap_after = self
+                    .table
+                    .get(&erl_pid)
+                    .map(|p| p.heap.young_len())
+                    .unwrap_or(0);
+                emit_gc_event(
+                    &mut self.table,
+                    &erl_pid,
+                    tracer_pid,
+                    "gc_minor_start",
+                    heap_before_gc,
+                );
+                emit_gc_event(
+                    &mut self.table,
+                    &erl_pid,
+                    tracer_pid,
+                    "gc_minor_end",
+                    heap_after,
+                );
+            }
+
             // Truncate y_stack latent slots: anything above y_gc_extent is
             // now unreachable (no active catch frame can restore y_top above
             // it) and was not a GC root, so dropping it here is safe.
@@ -1749,6 +1821,7 @@ impl Scheduler {
                     self.atom_table.intern("normal").expect("atom table cap"),
                 ));
                 let node_down = self.apply_app_master_exit_policy(&erl_pid, &normal_atom);
+                maybe_emit_exit_trace(&mut self.table, &erl_pid, normal_atom.clone());
                 self.table.exit_process(&erl_pid, ExitReason::Normal);
                 if let Some(reason) = node_down {
                     return RunResult::NodeTerminated(reason);
@@ -1954,6 +2027,7 @@ impl Scheduler {
                     // B1b: `exit(normal)` from a master only takes a permanent
                     // app's node down.
                     let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
+                    maybe_emit_exit_trace(&mut self.table, &erl_pid, reason_term.clone());
                     self.table.exit_process(&erl_pid, ExitReason::Normal);
                     if let Some(reason) = node_down {
                         return RunResult::NodeTerminated(reason);
@@ -1963,6 +2037,7 @@ impl Scheduler {
                     // B1b: an abnormal master exit takes the node down for
                     // permanent/transient apps (the start-type policy).
                     let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
+                    maybe_emit_exit_trace(&mut self.table, &erl_pid, reason_term.clone());
                     self.table
                         .exit_process(&erl_pid, ExitReason::Abnormal(reason_term));
                     if let Some(reason) = node_down {

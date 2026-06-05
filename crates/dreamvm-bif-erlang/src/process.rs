@@ -744,6 +744,51 @@ fn bif_send_3(
 }
 
 // ---------------------------------------------------------------------------
+// Chain B trace helper: emit spawn event
+// ---------------------------------------------------------------------------
+
+/// Emit `{trace, ParentPid, spawn, ChildPid, {M, F, Args}}` if the parent
+/// has `TRACE_PROCS` set.
+///
+/// Called after the child PID has been allocated and recorded in the table.
+/// OTP: `trace_proc_spawn` in `erl_trace.c:1384`.
+fn maybe_emit_spawn_trace(
+    table: &mut ProcessTable,
+    parent: &ErlPid,
+    child: &ErlPid,
+    module: &Term,
+    function: &Term,
+    args: Term,
+) {
+    use crate::trace::{emit_spawn_event, process_trace_pair};
+    use dreamvm_process::trace_flags::TRACE_PROCS;
+
+    let (tf, tracer) = process_trace_pair(table, parent);
+    if tf & TRACE_PROCS == 0 {
+        return;
+    }
+    let Some(tracer_pid) = tracer else { return };
+
+    let mod_name = match &module.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return,
+    };
+    let fun_name = match &function.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return,
+    };
+    emit_spawn_event(
+        table,
+        parent,
+        &tracer_pid,
+        child,
+        &mod_name,
+        &fun_name,
+        args,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // erlang:spawn/1
 // ---------------------------------------------------------------------------
 
@@ -776,11 +821,7 @@ fn bif_send_3(
     cost = 5,
     wants_process = true
 )]
-fn bif_spawn_1(
-    _caller: &Pid,
-    fun_or_mf: Term,
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
+fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Result<Term, Exception> {
     // Decompose F into (module, function, env, fun_arity, original_fun_term).
     // Mirrors `bif_spawn_opt_2`'s decomposition without the link / monitor /
     // opts plumbing.
@@ -817,6 +858,8 @@ fn bif_spawn_1(
     // with the captured environment as the initial argument set. Arity-N
     // fun: spawn must succeed (parent observes a pid) and the child must
     // crash with `{badarity, {Fun, []}}` on its first slot.
+    let mod_idx_for_trace = mod_idx.clone();
+    let fun_idx_for_trace = fun_idx.clone();
     let intent = if fun_arity == 0 {
         SpawnIntent::Mfa {
             module: mod_idx,
@@ -828,6 +871,21 @@ fn bif_spawn_1(
     };
     if let Some(proc) = table.get_mut(&child_erl) {
         proc.spawn_intent = Some(intent);
+    }
+
+    // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
+    {
+        let caller_erl = caller.inner().clone();
+        let mod_term = Term(Repr::Atom(mod_idx_for_trace));
+        let fun_term_atom = Term(Repr::Atom(fun_idx_for_trace));
+        maybe_emit_spawn_trace(
+            table,
+            &caller_erl,
+            &child_erl,
+            &mod_term,
+            &fun_term_atom,
+            Term::nil(),
+        );
     }
 
     Ok(child_pid_term)
@@ -853,13 +911,14 @@ fn bif_spawn_1(
     wants_process = true
 )]
 fn bif_spawn(
-    _caller: &Pid,
+    caller: &Pid,
     module: Term,
     function: Term,
     args: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    spawn_mfa(module, function, args, None, table, false)
+    let caller_erl = caller.inner().clone();
+    spawn_mfa(module, function, args, Some(&caller_erl), table, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -952,10 +1011,23 @@ fn spawn_mfa(
     // Record the spawn intent.
     if let Some(proc) = table.get_mut(&erl_pid) {
         proc.spawn_intent = Some(SpawnIntent::Mfa {
-            module: module_idx,
-            function: func_idx,
-            args: spawn_args,
+            module: module_idx.clone(),
+            function: func_idx.clone(),
+            args: spawn_args.clone(),
         });
+    }
+
+    // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
+    // OTP: `trace_proc_spawn` in erl_trace.c:1384.
+    if let Some(parent) = parent_pid {
+        maybe_emit_spawn_trace(
+            table,
+            parent,
+            &erl_pid,
+            &module,
+            &function,
+            args_term.clone(),
+        );
     }
 
     let term_pid = Pid::new(erl_pid);
@@ -1074,6 +1146,16 @@ fn bif_spawn_opt_4(
     }
 
     let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
+
+    // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
+    maybe_emit_spawn_trace(
+        table,
+        &caller_erl,
+        &child_erl,
+        &module,
+        &function,
+        args_term.clone(),
+    );
 
     if do_monitor {
         // Place a monitor from caller onto the child.
@@ -1248,6 +1330,8 @@ fn bif_spawn_opt_2(
         None
     };
 
+    let mod_idx_for_trace = mod_idx.clone();
+    let fun_idx_for_trace = fun_idx.clone();
     let intent = if fun_arity == 0 {
         // Direct dispatch into the closure's defining function with the
         // captured environment loaded as initial registers. (Or the
@@ -1270,6 +1354,21 @@ fn bif_spawn_opt_2(
     };
     if let Some(proc) = table.get_mut(&child_erl) {
         proc.spawn_intent = Some(intent);
+    }
+
+    // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
+    // For fun/closure spawns, use the closure atom names; args are the env.
+    {
+        let mod_term = Term(Repr::Atom(mod_idx_for_trace));
+        let fun_term_atom = Term(Repr::Atom(fun_idx_for_trace));
+        maybe_emit_spawn_trace(
+            table,
+            &caller_erl,
+            &child_erl,
+            &mod_term,
+            &fun_term_atom,
+            Term::nil(),
+        );
     }
 
     match mref_term {

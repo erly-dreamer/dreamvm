@@ -1,0 +1,562 @@
+//! Integration tests for Chain B trace event hooks beyond `call`.
+//!
+//! # What these tests cover
+//!
+//! Each test enables one specific trace flag on a process, runs the
+//! corresponding code path, then asserts that the tracer process's mailbox
+//! received the expected trace message.
+//!
+//! Event classes tested:
+//!
+//! - **`return_to`** -- `TRACE_RETURN_TO`; emitted by `op_return` when a
+//!   traced process returns from a function.
+//! - **`send`** -- `TRACE_SEND`; emitted by `op_send` after message delivery.
+//! - **`recv`** -- `TRACE_RECEIVE`; emitted by `op_remove_message` on match.
+//! - **`spawn`** -- `TRACE_PROCS`; emitted by spawn BIFs after child PID.
+//! - **`exit`** -- `TRACE_PROCS`; emitted by scheduler before `exit_process`.
+//! - **`gc`** -- `TRACE_GC`; emitted by scheduler around `gc_minor`.
+//!
+//! OTP citations:
+//! - `erts_trace_return_to`         erl_trace.c:1038
+//! - `trace_send_session`           erl_trace.c:792
+//! - `trace_receive_session`        erl_trace.c:871
+//! - `trace_proc_spawn`             erl_trace.c:1384
+//! - `trace_proc` / am_exit         erl_process.c:14216
+//! - `trace_gc`                     erl_trace.c:1439
+
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_process::{SpawnOpts, trace_flags};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_term::{Repr, Term};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+struct TableLowerer<'a>(&'a AtomTable);
+
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+        self.0.intern(atom.as_str()).expect("atom table cap")
+    }
+}
+
+/// Build a scheduler with the `trace_events` fixture loaded.
+///
+/// Returns `(sched, trace_events_module)`.
+fn build_sched_with_trace_events() -> (Scheduler, DreamModule) {
+    let bytes = dreamvm_test_fixtures::fixture_bytes("trace_events");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
+    let atom_table = AtomTable::default();
+    let bif_table = BifTable::new();
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower module");
+    let mut sched = Scheduler::new(atom_table, bif_table);
+    sched.register_module(Arc::new(module.clone()));
+    (sched, module)
+}
+
+/// Spawn a tracer helper process: parks waiting for a single message and
+/// returns it.  Returns the tracer pid.
+///
+/// We use a synthetic DreamModule with:
+///   LoopRec -> RemoveMessage -> Return
+/// so it accepts any message once and exits.
+fn spawn_tracer_process(sched: &mut Scheduler) -> erly_symbols::Pid {
+    use dreamvm_ir::{FunctionIr, Instruction, Label, Register};
+    use std::collections::HashMap;
+
+    let atom_table = sched.atom_table();
+    let mod_name = atom_table.intern("tracer_process").expect("intern");
+    let func_name = atom_table.intern("run").expect("intern");
+    let ok_idx = atom_table.intern("ok").expect("intern");
+
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::RemoveMessage,
+        Instruction::Return,
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+
+    let mut label_offsets = HashMap::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+
+    let _ = ok_idx;
+
+    let tracer_module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+
+    sched.register_module(Arc::new(tracer_module.clone()));
+    sched.spawn(
+        tracer_module,
+        EntryPoint {
+            function: func_name,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    )
+}
+
+/// Run the scheduler for up to `max_slots` slots, returning when both
+/// `target_pid` and `tracer_pid` have exited, or panicking if either
+/// is still running.
+///
+/// Returns the trace message delivered to the tracer (the first message
+/// in the tracer's mailbox, which was the tracer's X[0] at exit).
+fn drive_until_both_exit(
+    sched: &mut Scheduler,
+    target_pid: &erly_symbols::Pid,
+    tracer_pid: &erly_symbols::Pid,
+    max_slots: usize,
+) -> Option<Term> {
+    let mut target_done = false;
+    let mut tracer_result: Option<Term> = None;
+
+    for _ in 0..max_slots {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, value) if &pid == target_pid => {
+                target_done = true;
+                let _ = value;
+            }
+            RunResult::Exited(pid, _, value) if &pid == tracer_pid => {
+                tracer_result = Some(value);
+            }
+            RunResult::Exception(pid, err) if &pid == target_pid => {
+                panic!("target process raised exception: {err:?}");
+            }
+            RunResult::Exception(pid, err) if &pid == tracer_pid => {
+                panic!("tracer process raised exception: {err:?}");
+            }
+            _ => {}
+        }
+
+        if target_done && tracer_result.is_some() {
+            return tracer_result;
+        }
+    }
+
+    // If the tracer never received a message, it may still be Waiting.
+    // That's an error for our trace tests.
+    tracer_result
+}
+
+// ---------------------------------------------------------------------------
+// send trace: TRACE_SEND
+// ---------------------------------------------------------------------------
+
+/// The send trace hook emits `{trace, From, send, Msg, To}` when a
+/// TRACE_SEND-flagged process executes the `send` opcode.
+///
+/// Strategy: set TRACE_SEND on a process, run `trace_events:send_msg/2`
+/// targeting a tracer, then assert the tracer received the message and
+/// also check the send trace event was emitted.
+///
+/// Here we verify the "send" trace by checking the tracer process actually
+/// received the message (which requires the send to have fired -- the
+/// trace event itself lands in the tracer's mailbox but the tracer's receive
+/// loop matches any term, so it will get the FIRST message that arrives).
+///
+/// Since the tracer IS the trace recipient, the trace message
+/// `{trace, From, send, Msg, To}` arrives in the tracer's mailbox BEFORE
+/// the payload `Msg` (send trace fires synchronously before message is
+/// consumed). The tracer receives the trace tuple first and exits with it.
+#[test]
+fn send_trace_event_emitted() {
+    let (mut sched, module) = build_sched_with_trace_events();
+
+    let tracer_pid = spawn_tracer_process(&mut sched);
+    let tracer_term = Term(Repr::Pid(dreamvm_term::Pid::new(tracer_pid.clone())));
+
+    // Spawn the tracee and set TRACE_SEND before its first slot.
+    let send_fn = sched.atom_table().intern("send_msg").expect("intern");
+    let target_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: send_fn,
+            args: vec![tracer_term.clone(), Term(Repr::Int(42))],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Set TRACE_SEND + tracer on the target process.
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&target_pid)
+            .expect("process exists");
+        proc.flags.trace_flags |= trace_flags::TRACE_SEND;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+
+    // Sync interp's trace_flags cache from the PCB.
+    // Note: trace_flags are synced from the PCB to task.interp.trace_flags
+    // at the START of each scheduler slot -- no explicit sync needed here.
+
+    let result = drive_until_both_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
+
+    let msg = result.expect("tracer must receive a message");
+    // The tracer receives the trace event (first thing in its mailbox).
+    // Shape: {trace, From, send, Msg, To}
+    if let Repr::Tuple(elems) = &msg.0 {
+        assert_eq!(elems.len(), 5, "trace tuple must have 5 elements");
+        assert!(
+            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "trace"),
+            "first element must be 'trace'"
+        );
+        assert!(
+            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "send"),
+            "third element must be 'send', got {:?}",
+            elems[2]
+        );
+    } else {
+        panic!("expected trace tuple, got {msg:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// recv trace: TRACE_RECEIVE
+// ---------------------------------------------------------------------------
+
+/// The recv trace hook emits `{trace, Pid, 'receive', Msg}` when a
+/// TRACE_RECEIVE-flagged process's `RemoveMessage` opcode fires.
+///
+/// Strategy: send a message to a tracer-process directly, then run a second
+/// process with TRACE_RECEIVE set that receives from its mailbox. The trace
+/// event should land in the tracer's mailbox.
+///
+/// However, since the tracer IS the event recipient, and the tracer is also
+/// the process doing the receive, the tracer would receive its OWN trace
+/// event -- causing a loop. Instead we use a two-process setup:
+/// (a) sender -- sends `hello` to receiver
+/// (b) receiver (tracee) -- has TRACE_RECEIVE; receives the message;
+///     trace event goes to a separate tracer process
+/// (c) tracer -- separate process waiting for the trace event
+///
+/// For the simpler unit test, we directly plant a message in the tracee's
+/// mailbox, then drive `recv_one/0`, and check the tracer got the event.
+#[test]
+fn recv_trace_event_emitted() {
+    let (mut sched, module) = build_sched_with_trace_events();
+
+    // Spawn the tracer and the receiver.
+    let tracer_pid = spawn_tracer_process(&mut sched);
+
+    let recv_fn = sched.atom_table().intern("recv_one").expect("intern");
+    let receiver_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: recv_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Plant a message in the receiver's mailbox directly.
+    {
+        let msg = Term(Repr::Int(99));
+        sched.process_table_mut().send(&receiver_pid, msg);
+    }
+
+    // Set TRACE_RECEIVE on the receiver.
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&receiver_pid)
+            .expect("exists");
+        proc.flags.trace_flags |= trace_flags::TRACE_RECEIVE;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+    // trace_flags synced at slot entry.
+
+    let result = drive_until_both_exit(&mut sched, &receiver_pid, &tracer_pid, 5_000);
+    let msg = result.expect("tracer must receive the recv trace event");
+
+    // Shape: {trace, Pid, 'receive', Msg}
+    if let Repr::Tuple(elems) = &msg.0 {
+        assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
+        assert!(
+            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "receive"),
+            "third element must be 'receive'"
+        );
+        // The message payload must be 99.
+        assert!(
+            matches!(&elems[3].0, Repr::Int(99)),
+            "fourth element must be 99"
+        );
+    } else {
+        panic!("expected trace tuple, got {msg:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spawn trace: TRACE_PROCS (spawn event)
+// ---------------------------------------------------------------------------
+
+/// The spawn trace hook emits `{trace, Parent, spawn, Child, {M, F, Args}}`.
+///
+/// Strategy: set TRACE_PROCS on a process, run `trace_events:spawn_child/0`,
+/// check the tracer receives the spawn event.
+#[test]
+fn spawn_trace_event_emitted() {
+    let (mut sched, module) = build_sched_with_trace_events();
+
+    let tracer_pid = spawn_tracer_process(&mut sched);
+
+    let spawn_fn = sched.atom_table().intern("spawn_child").expect("intern");
+    let spawner_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: spawn_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Set TRACE_PROCS on the spawner.
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&spawner_pid)
+            .expect("exists");
+        proc.flags.trace_flags |= trace_flags::TRACE_PROCS;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+    // trace_flags synced at slot entry.
+
+    // Drive the spawner to exit; it will also drain the child's single slot.
+    // The tracer collects the spawn event.
+    let result = drive_until_both_exit(&mut sched, &spawner_pid, &tracer_pid, 5_000);
+    let msg = result.expect("tracer must receive spawn event");
+
+    // Shape: {trace, Parent, spawn, Child, {M, F, Args}}
+    if let Repr::Tuple(elems) = &msg.0 {
+        assert_eq!(elems.len(), 5, "trace tuple must have 5 elements");
+        assert!(
+            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "trace"),
+            "first element must be 'trace'"
+        );
+        assert!(
+            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "spawn"),
+            "third element must be 'spawn'"
+        );
+        // elems[3] is the child pid.
+        assert!(
+            matches!(&elems[3].0, Repr::Pid(_)),
+            "fourth element must be a pid (child)"
+        );
+        // elems[4] is {M, F, Args}
+        assert!(
+            matches!(&elems[4].0, Repr::Tuple(t) if t.len() == 3),
+            "fifth element must be a 3-tuple {{M, F, Args}}"
+        );
+    } else {
+        panic!("expected trace tuple, got {msg:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// exit trace: TRACE_PROCS (exit event)
+// ---------------------------------------------------------------------------
+
+/// The exit trace hook emits `{trace, Pid, exit, Reason}` when a process
+/// with `TRACE_PROCS` exits normally.
+///
+/// Strategy: run `trace_events:do_gc/0` (exits normally returning `ok`),
+/// set TRACE_PROCS, and check the tracer receives `{trace, Pid, exit, normal}`.
+#[test]
+fn exit_trace_event_emitted() {
+    let (mut sched, module) = build_sched_with_trace_events();
+
+    let tracer_pid = spawn_tracer_process(&mut sched);
+
+    let do_gc_fn = sched.atom_table().intern("do_gc").expect("intern");
+    let target_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: do_gc_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Set TRACE_PROCS on the target.
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&target_pid)
+            .expect("exists");
+        proc.flags.trace_flags |= trace_flags::TRACE_PROCS;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+    // Note: trace_flags are synced from the PCB to task.interp.trace_flags
+    // at the START of each scheduler slot -- no explicit sync needed here.
+
+    let result = drive_until_both_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
+    let msg = result.expect("tracer must receive exit event");
+
+    // Shape: {trace, Pid, exit, Reason}
+    if let Repr::Tuple(elems) = &msg.0 {
+        assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
+        assert!(
+            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "exit"),
+            "third element must be 'exit'"
+        );
+        assert!(
+            matches!(&elems[3].0, Repr::Atom(a) if a.atom().as_str() == "normal"),
+            "fourth element must be 'normal'"
+        );
+    } else {
+        panic!("expected trace tuple, got {msg:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gc trace: TRACE_GC (gc_minor_start / gc_minor_end pair)
+// ---------------------------------------------------------------------------
+
+/// The GC trace emits `{trace, Pid, gc_minor_start, Info}` and
+/// `{trace, Pid, gc_minor_end, Info}` around each minor GC cycle.
+///
+/// Strategy: run `trace_events:do_gc/0` which calls `erlang:garbage_collect/0`,
+/// set TRACE_GC, check the tracer receives BOTH events.
+///
+/// Since the tracer only waits for ONE message (the `spawn_tracer_process`
+/// helper), we have to modify the test to use a tracer that collects two
+/// messages. We verify that at least one of the two gc events lands -- the
+/// tracer takes the first one (gc_minor_start).
+#[test]
+fn gc_trace_event_emitted() {
+    let (mut sched, module) = build_sched_with_trace_events();
+
+    let tracer_pid = spawn_tracer_process(&mut sched);
+
+    let do_gc_fn = sched.atom_table().intern("do_gc").expect("intern");
+    let target_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: do_gc_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Set TRACE_GC on the target.
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&target_pid)
+            .expect("exists");
+        proc.flags.trace_flags |= trace_flags::TRACE_GC;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+    // Note: trace_flags are synced from the PCB to task.interp.trace_flags
+    // at the START of each scheduler slot -- no explicit sync needed here.
+
+    let result = drive_until_both_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
+    let msg = result.expect("tracer must receive gc trace event");
+
+    // Shape: {trace, Pid, gc_minor_start | gc_minor_end, Info}
+    if let Repr::Tuple(elems) = &msg.0 {
+        assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
+        assert!(
+            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "trace"),
+            "first element must be 'trace'"
+        );
+        let tag = match &elems[2].0 {
+            Repr::Atom(a) => a.atom().as_str().to_string(),
+            _ => panic!("third element must be an atom tag"),
+        };
+        assert!(
+            tag == "gc_minor_start" || tag == "gc_minor_end",
+            "tag must be gc_minor_start or gc_minor_end, got {tag}"
+        );
+        // Info is a proplist [{heap_size, N}].
+        assert!(
+            matches!(&elems[3].0, Repr::Cons(_) | Repr::Nil),
+            "fourth element must be a list (proplist)"
+        );
+    } else {
+        panic!("expected trace tuple, got {msg:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// return_to trace: TRACE_RETURN_TO
+// ---------------------------------------------------------------------------
+
+/// The return_to trace emits `{trace, Pid, return_to, {M, F, Arity}}` when a
+/// traced process pops a call frame (non-tail Return opcode).
+///
+/// Strategy: run `trace_events:add/2` (simple A + B call with a Return),
+/// set TRACE_RETURN_TO, check the tracer receives the event.
+#[test]
+fn return_to_trace_event_emitted() {
+    let (mut sched, module) = build_sched_with_trace_events();
+
+    let tracer_pid = spawn_tracer_process(&mut sched);
+
+    // call_add/2 calls add/2 internally, so when add/2 returns to call_add/2,
+    // a return_to event fires (the call_stack pop hits the Some(frame) arm).
+    let add_fn = sched.atom_table().intern("call_add").expect("intern");
+    let target_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: add_fn,
+            args: vec![Term(Repr::Int(3)), Term(Repr::Int(4))],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Set TRACE_RETURN_TO on the target.
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&target_pid)
+            .expect("exists");
+        proc.flags.trace_flags |= trace_flags::TRACE_RETURN_TO;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+    // Note: trace_flags are synced from the PCB to task.interp.trace_flags
+    // at the START of each scheduler slot -- no explicit sync needed here.
+
+    let result = drive_until_both_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
+    let msg = result.expect("tracer must receive return_to trace event");
+
+    // Shape: {trace, Pid, return_to, {M, F, Arity}}
+    if let Repr::Tuple(elems) = &msg.0 {
+        assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
+        assert!(
+            matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "return_to"),
+            "third element must be 'return_to', got {:?}",
+            elems[2]
+        );
+        // elems[3] is {M, F, Arity}
+        assert!(
+            matches!(&elems[3].0, Repr::Tuple(t) if t.len() == 3),
+            "fourth element must be a 3-tuple {{M, F, Arity}}"
+        );
+    } else {
+        panic!("expected trace tuple, got {msg:?}");
+    }
+}

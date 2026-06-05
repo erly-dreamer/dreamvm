@@ -842,7 +842,204 @@ pub fn emit_call_event(
         atom_named("call"),
         mfa_tuple,
     ]));
-    table.send(tracer, msg);
+    // Use `deliver_external` so a Waiting tracer process is woken up.
+    table.deliver_external(tracer, msg);
+}
+
+// ---------------------------------------------------------------------------
+// emit_return_to_event -- called by the interpreter's Return opcode hook
+// ---------------------------------------------------------------------------
+
+/// Emit a `{trace, Tracee, return_to, {M, F, Arity}}` event to the tracer.
+///
+/// Called from the interpreter's `op_return` path when `TRACE_RETURN_TO` is
+/// set on the calling process.  `module`, `function`, `arity` are the MFA of
+/// the frame being returned *to* (the caller), not the callee.
+///
+/// OTP: `erts_trace_return_to` in `erl_trace.c:1038`.
+pub fn emit_return_to_event(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    tracer: &ErlPid,
+    module: &str,
+    function: &str,
+    arity: u32,
+) {
+    let mfa = Term(Repr::Tuple(vec![
+        atom_named(module),
+        atom_named(function),
+        Term(Repr::Int(arity as i64)),
+    ]));
+    let msg = Term(Repr::Tuple(vec![
+        atom_named("trace"),
+        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        atom_named("return_to"),
+        mfa,
+    ]));
+    // Use `deliver_external` so a Waiting tracer process is woken up.
+    table.deliver_external(tracer, msg);
+}
+
+// ---------------------------------------------------------------------------
+// emit_send_event -- called by the interpreter's op_send hook
+// ---------------------------------------------------------------------------
+
+/// Emit a `{trace, From, send, Msg, To}` event to the tracer.
+///
+/// Called from `op_send` after the message has been delivered when the
+/// sender's `TRACE_SEND` flag is set.
+///
+/// OTP: `trace_send` / `trace_send_session` in `erl_trace.c:777`.
+pub fn emit_send_event(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    tracer: &ErlPid,
+    msg: Term,
+    to: Term,
+) {
+    let event_msg = Term(Repr::Tuple(vec![
+        atom_named("trace"),
+        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        atom_named("send"),
+        msg,
+        to,
+    ]));
+    // Use `deliver_external` so a Waiting tracer process is woken up.
+    table.deliver_external(tracer, event_msg);
+}
+
+// ---------------------------------------------------------------------------
+// emit_recv_event -- called by the interpreter's RemoveMessage hook
+// ---------------------------------------------------------------------------
+
+/// Emit a `{trace, Pid, 'receive', Msg}` event to the tracer.
+///
+/// Called from `op_remove_message` when a message is consumed from the
+/// mailbox and `TRACE_RECEIVE` is set on the process.
+///
+/// OTP: `trace_receive` / `trace_receive_session` in `erl_trace.c:854`.
+pub fn emit_recv_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, msg: Term) {
+    let event_msg = Term(Repr::Tuple(vec![
+        atom_named("trace"),
+        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        atom_named("receive"),
+        msg,
+    ]));
+    // Use `deliver_external` so a Waiting tracer process is woken up.
+    table.deliver_external(tracer, event_msg);
+}
+
+// ---------------------------------------------------------------------------
+// emit_spawn_event -- called by spawn BIFs after child PID is allocated
+// ---------------------------------------------------------------------------
+
+/// Emit a `{trace, ParentPid, spawn, ChildPid, {M, F, Args}}` event.
+///
+/// Called from `spawn_mfa`, `bif_spawn_1`, and `bif_spawn_opt_2` after the
+/// child PID has been allocated, when `TRACE_PROCS` is set on the parent.
+///
+/// OTP: `trace_proc_spawn` in `erl_trace.c:1384`.
+pub fn emit_spawn_event(
+    table: &mut ProcessTable,
+    parent: &ErlPid,
+    tracer: &ErlPid,
+    child: &ErlPid,
+    module: &str,
+    function: &str,
+    args: Term,
+) {
+    let mfa = Term(Repr::Tuple(vec![
+        atom_named(module),
+        atom_named(function),
+        args,
+    ]));
+    let msg = Term(Repr::Tuple(vec![
+        atom_named("trace"),
+        Term(Repr::Pid(DreamPid::new(parent.clone()))),
+        atom_named("spawn"),
+        Term(Repr::Pid(DreamPid::new(child.clone()))),
+        mfa,
+    ]));
+    // Use `deliver_external` so a Waiting tracer process is woken up.
+    table.deliver_external(tracer, msg);
+}
+
+// ---------------------------------------------------------------------------
+// emit_exit_event -- called by the scheduler before exit_process
+// ---------------------------------------------------------------------------
+
+/// Emit a `{trace, Pid, exit, Reason}` event to the tracer.
+///
+/// Called from the scheduler before `ProcessTable::exit_process` when
+/// `TRACE_PROCS` is set on the exiting process.
+///
+/// `tracer` is the tracer PID read from the process's PCB before the process
+/// is removed from the table.
+///
+/// OTP: `trace_proc(p, ..., am_exit, reason)` in `erl_process.c:14216`.
+pub fn emit_exit_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, reason: Term) {
+    let msg = Term(Repr::Tuple(vec![
+        atom_named("trace"),
+        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        atom_named("exit"),
+        reason,
+    ]));
+    // Use `deliver_external` so a Waiting tracer process is woken up.
+    table.deliver_external(tracer, msg);
+}
+
+// ---------------------------------------------------------------------------
+// emit_gc_event -- called by the scheduler around gc_minor/gc_major
+// ---------------------------------------------------------------------------
+
+/// Emit `{trace, Pid, gc_minor_start | gc_major_start | gc_minor_end | gc_major_end, Info}`.
+///
+/// `what` is one of `"gc_minor_start"`, `"gc_minor_end"`, `"gc_major_start"`,
+/// `"gc_major_end"` -- mirroring OTP's `am_gc_minor_start` etc.
+///
+/// `heap_size` is the word count of the young generation (heap size proxy;
+/// full `erts_process_gc_info` accounting is not yet available at this layer).
+///
+/// `Info` is a proplist `[{heap_size, N}]` matching OTP's minimal shape.
+///
+/// OTP: `trace_gc` in `erl_trace.c:1439`.
+pub fn emit_gc_event(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    tracer: &ErlPid,
+    what: &str,
+    heap_words: usize,
+) {
+    // Build `[{heap_size, N}]`.
+    let kv = Term(Repr::Tuple(vec![
+        atom_named("heap_size"),
+        Term(Repr::Int(heap_words as i64)),
+    ]));
+    let info = Term(Repr::Cons(Box::new((kv, Term::nil()))));
+    let msg = Term(Repr::Tuple(vec![
+        atom_named("trace"),
+        Term(Repr::Pid(DreamPid::new(tracee.clone()))),
+        atom_named(what),
+        info,
+    ]));
+    // Use `deliver_external` so a Waiting tracer process is woken up.
+    table.deliver_external(tracer, msg);
+}
+
+// ---------------------------------------------------------------------------
+// Helper: read (trace_flags, tracer) from a process without holding a borrow
+// ---------------------------------------------------------------------------
+
+/// Read `(trace_flags, tracer)` from `table[pid]`.
+///
+/// Returns `(0, None)` if the process is not in the table.  The caller can
+/// use this to make a cheap flag check before constructing event terms.
+#[inline]
+pub fn process_trace_pair(table: &ProcessTable, pid: &ErlPid) -> (u32, Option<ErlPid>) {
+    match table.get(pid) {
+        Some(proc) => (proc.flags.trace_flags, proc.flags.tracer.clone()),
+        None => (0, None),
+    }
 }
 
 /// Check if a call to `(module, function, arity)` should generate a trace event.
@@ -1010,6 +1207,140 @@ mod tests {
         let result = trace_info_pid_item("tracer", 0, None).unwrap();
         if let Repr::Tuple(elems) = &result.0 {
             assert!(matches!(elems[1].0, Repr::Nil));
+        } else {
+            panic!("expected tuple");
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Unit tests for the new Chain-B emit functions
+    // ---------------------------------------------------------------------------
+    //
+    // These tests exercise the message shape produced by each emit_* function.
+    // They use a real ProcessTable with two processes so `deliver_external` can
+    // land the message in the tracer's mailbox.
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_process::SpawnOpts;
+
+    fn make_table_with_two_pids() -> (
+        dreamvm_process::ProcessTable,
+        erly_symbols::Pid,
+        erly_symbols::Pid,
+    ) {
+        use std::sync::Arc;
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let tracee = table.spawn(SpawnOpts::default());
+        let tracer = table.spawn(SpawnOpts::default());
+        (table, tracee, tracer)
+    }
+
+    /// Helper: pop the first message from the tracer's mailbox.
+    fn pop_tracer_msg(
+        table: &mut dreamvm_process::ProcessTable,
+        tracer: &erly_symbols::Pid,
+    ) -> Option<Term> {
+        let msg = table.get(tracer)?.mailbox.peek_current().cloned()?;
+        table.get_mut(tracer)?.mailbox.consume_current();
+        Some(msg)
+    }
+
+    #[test]
+    fn emit_return_to_delivers_correct_shape() {
+        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        emit_return_to_event(&mut table, &tracee, &tracer, "mymod", "myfun", 2);
+        let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
+        if let Repr::Tuple(elems) = &msg.0 {
+            assert_eq!(elems.len(), 4, "return_to tuple must have 4 elements");
+            assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "return_to"));
+            // elems[3] is {M, F, Arity}
+            assert!(matches!(&elems[3].0, Repr::Tuple(t) if t.len() == 3));
+        } else {
+            panic!("expected tuple, got {msg:?}");
+        }
+    }
+
+    #[test]
+    fn emit_send_event_delivers_correct_shape() {
+        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        let to_pid = Term(Repr::Pid(DreamPid::new(tracer.clone())));
+        emit_send_event(&mut table, &tracee, &tracer, Term(Repr::Int(42)), to_pid);
+        let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
+        if let Repr::Tuple(elems) = &msg.0 {
+            assert_eq!(elems.len(), 5, "send tuple must have 5 elements");
+            assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "send"));
+            assert!(matches!(&elems[3].0, Repr::Int(42)));
+        } else {
+            panic!("expected tuple");
+        }
+    }
+
+    #[test]
+    fn emit_recv_event_delivers_correct_shape() {
+        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        emit_recv_event(&mut table, &tracee, &tracer, Term(Repr::Int(99)));
+        let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
+        if let Repr::Tuple(elems) = &msg.0 {
+            assert_eq!(elems.len(), 4, "recv tuple must have 4 elements");
+            assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "receive"));
+            assert!(matches!(&elems[3].0, Repr::Int(99)));
+        } else {
+            panic!("expected tuple");
+        }
+    }
+
+    #[test]
+    fn emit_spawn_event_delivers_correct_shape() {
+        let (mut table, parent, tracer) = make_table_with_two_pids();
+        let child = table.spawn(SpawnOpts::default());
+        emit_spawn_event(
+            &mut table,
+            &parent,
+            &tracer,
+            &child,
+            "mymod",
+            "child_fn",
+            Term::nil(),
+        );
+        let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
+        if let Repr::Tuple(elems) = &msg.0 {
+            assert_eq!(elems.len(), 5, "spawn tuple must have 5 elements");
+            assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "spawn"));
+            assert!(matches!(&elems[3].0, Repr::Pid(_)));
+            assert!(matches!(&elems[4].0, Repr::Tuple(t) if t.len() == 3));
+        } else {
+            panic!("expected tuple");
+        }
+    }
+
+    #[test]
+    fn emit_exit_event_delivers_correct_shape() {
+        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        emit_exit_event(&mut table, &tracee, &tracer, atom("normal"));
+        let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
+        if let Repr::Tuple(elems) = &msg.0 {
+            assert_eq!(elems.len(), 4, "exit tuple must have 4 elements");
+            assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "exit"));
+            assert!(matches!(&elems[3].0, Repr::Atom(a) if a.atom().as_str() == "normal"));
+        } else {
+            panic!("expected tuple");
+        }
+    }
+
+    #[test]
+    fn emit_gc_event_delivers_correct_shape() {
+        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        emit_gc_event(&mut table, &tracee, &tracer, "gc_minor_start", 128);
+        let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
+        if let Repr::Tuple(elems) = &msg.0 {
+            assert_eq!(elems.len(), 4, "gc tuple must have 4 elements");
+            assert!(matches!(
+                &elems[2].0,
+                Repr::Atom(a) if a.atom().as_str() == "gc_minor_start"
+            ));
+            // elems[3] is the info proplist
+            assert!(matches!(&elems[3].0, Repr::Cons(_)));
         } else {
             panic!("expected tuple");
         }

@@ -550,7 +550,16 @@ Closed in v0.6 Chain D batch:
   (f) call event emission at `CallExt`/user-module dispatch -- LANDED.
   Remaining deferred items (engineering reasons in `dreamvm-bif-erlang.md`
   Chain B section):
-  (f-remaining) `return_to`, `send`, `recv`, `spawn`, `exit`, `gc` hooks.
+  (f-remaining) `return_to`, `send`, `recv`, `spawn`, `exit`, `gc` hooks --
+  **CLOSED** (#obs-1): all six event classes implemented with per-class unit
+  tests (emit functions in `trace.rs`) and integration tests in
+  `dreamvm-sched/tests/trace_hooks.rs`. OTP citations:
+  `return_to` -- `erts_trace_return_to` erl_trace.c:1038;
+  `send` -- `trace_send_session` erl_trace.c:792;
+  `recv` -- `trace_receive_session` erl_trace.c:871;
+  `spawn` -- `trace_proc_spawn` erl_trace.c:1384;
+  `exit` -- `trace_proc/am_exit` erl_process.c:14216;
+  `gc` -- `trace_gc` erl_trace.c:1439.
   (g) IP-tracer port wiring.
   `system_profile/0,2` config store -- LANDED.
   `system_monitor/0,1,2` config store -- LANDED.
@@ -558,9 +567,6 @@ Closed in v0.6 Chain D batch:
   (`:cprof` substrate). DEFERRED: counter state after call-tracing skeleton.
 - `erlang:trace_pattern/3 [call_time]` per-MFA call-time
   accumulator (`:eprof` substrate). DEFERRED: same.
-- **`erlang:trace/3` remaining event hooks** (return_to, send, recv, spawn,
-  exit, gc): hook at each dispatch point. DEFERRED with engineering reasons
-  in `dreamvm-bif-erlang.md` Chain B deferred section.
 - `erlang:memory/{0,1}` BEAM memory categories (`total`,
   `processes`, `processes_used`, `system`, `atom`, `atom_used`,
   `binary`, `code`, `ets`).
@@ -1116,7 +1122,17 @@ Still open:
 - **`code_change/3`** callback invocation in hot reload.
 - **`sys` module surface**: `sys:get_state`, `replace_state`,
   `get_status`, `format_status`. OTP introspection tooling
-  depends on this.
+  depends on this. **VERIFIED (#obs-2)**: `sys.beam` auto-loads cleanly
+  in DREAM (confirmed by G3 code_change tests which use `sys:suspend/1`,
+  `sys:change_code/4`, `sys:resume/1`). `sys:get_status/1` sends
+  `{system, From, get_status}` to the target gen_server; DREAM routes this
+  through the standard gen_server system-message callback path with no
+  DREAM-side BIF work needed. `sys:get_state` / `replace_state` /
+  `format_status` are the same pure-Erlang `{system, ...}` dispatch path.
+  No blocking BIF gap was found; these work out of the box when `sys.beam`
+  is on the code path. Remaining gap: `format_status/1` produces a default
+  shape but any `format_status/2` callback in the server module fires through
+  the standard gen_server hook -- BEAM-compat.
 - **`init:stop/{0,1}` intercept -- CLOSED.** `dispatch_init` now
   handles `stop/0` (exit 0), `stop/1` (integer N -> exit N,
   non-integer falls through to `init.beam`). The `ProcessBifCtx`

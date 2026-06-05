@@ -1354,7 +1354,38 @@ No events emitted yet (deferred).
 reads from the real store. `erts_internal:system_monitor/3` writes it. No
 events emitted yet (deferred).
 
-### Deferred (Chain B remainder)
+### Chain B complete: event hooks landed (#obs-1)
+
+All six deferred event classes are now implemented. Emission sites:
+
+- **`return_to`**: `op_return` in `dreamvm-interp/src/lib.rs` (the `Some(frame)`
+  arm of call_stack pop). Gate: `TRACE_RETURN_TO`. Message:
+  `{trace, Pid, return_to, {M, F, Arity}}`. OTP: `erl_trace.c:1038`.
+- **`send`**: `op_send` in `dreamvm-interp/src/lib.rs`, BEFORE delivery (OTP
+  semantic: trace fires before message lands). Gate: `TRACE_SEND`. Message:
+  `{trace, From, send, Msg, To}`. OTP: `erl_trace.c:792`.
+- **`recv`**: `op_remove_message` in `dreamvm-interp/src/lib.rs`, reads X[0]
+  (the matched message stored by `LoopRec`). Gate: `TRACE_RECEIVE`. Message:
+  `{trace, Pid, 'receive', Msg}`. OTP: `erl_trace.c:871`.
+- **`spawn`**: `spawn_mfa`, `bif_spawn_1`, `bif_spawn_opt_4`, `bif_spawn_opt_2`
+  in `process.rs`. Gate: `TRACE_PROCS`. Message: `{trace, Parent, spawn, Child,
+  {M, F, Args}}`. OTP: `erl_trace.c:1384`.
+- **`exit`**: `maybe_emit_exit_trace` in `dreamvm-sched/src/lib.rs`, called
+  before each `exit_process` site. Gate: `TRACE_PROCS`. Message:
+  `{trace, Pid, exit, Reason}`. OTP: `erl_process.c:14216`.
+- **`gc`**: `maybe_emit_exit_trace` is NOT GC-related; GC hooks are in
+  `dreamvm-sched/src/lib.rs` around `gc_minor`, emitting `gc_minor_start` before
+  and `gc_minor_end` after. Gate: `TRACE_GC`. Message:
+  `{trace, Pid, gc_minor_start | gc_minor_end, [{heap_size, N}]}`.
+  OTP: `erl_trace.c:1439`.
+
+All emit functions use `deliver_external` (not `send`) to wake a Waiting tracer.
+
+Unit tests: 6 shape-check tests in `trace.rs` `#[cfg(test)]` module.
+Integration tests: 6 per-event-class tests in `dreamvm-sched/tests/trace_hooks.rs`
+using the `trace_events.beam` fixture.
+
+### Remaining deferred (Chain B remainder)
 
 - **`call_count` / `call_time` per-MFA counters** (`:cprof` / `:eprof` substrate):
   substantial counter+timer state; land after call-tracing skeleton works.
@@ -1363,12 +1394,6 @@ events emitted yet (deferred).
 - **IP-tracer port** (`{ip, Port}` tracer): requires the port substrate.
   Engineering reason: the port layer's `PortTable` is not in `ProcessBifCtx`
   at the BIF layer.
-- **`return_to` events**: hook needed at `Return` opcode; deferred.
-- **`send` events**: hook needed at `Send` opcode; deferred.
-- **`recv` events**: hook needed at `LoopRec` / `RemoveMessage`; deferred.
-- **`spawn` events**: hook needed at `ProcessTable::spawn`; deferred.
-- **`exit` events**: hook needed at `exit_process`; deferred.
-- **`gc` events**: hook needed around GC sweep; deferred.
 - **Timestamp emission** (`timestamp` / `cpu_timestamp` flag): parsed and
   stored but not yet appended to trace messages. Straightforward follow-on.
 - **Full match-spec evaluation** (guards, actions): accepted, stored, treated

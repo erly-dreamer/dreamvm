@@ -6554,6 +6554,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if let Some(caller_module) = frame.return_module {
                     self.cur_module = caller_module;
                 }
+
+                // Chain B: emit return_to trace event if TRACE_RETURN_TO is set.
+                // OTP: `erts_trace_return_to` in erl_trace.c:1038.
+                if self.process.trace_flags != 0
+                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                {
+                    use dreamvm_bif_erlang::trace::{emit_return_to_event, process_trace_pair};
+                    use dreamvm_process::trace_flags::TRACE_RETURN_TO;
+
+                    let cur_pid = self.process.pid.inner().clone();
+                    let (tf, tracer) = process_trace_pair(ctx.table, &cur_pid);
+                    if tf & TRACE_RETURN_TO != 0
+                        && let Some(tracer_pid) = tracer
+                    {
+                        // Find the MFA at the return IP in the now-active module.
+                        let (m, f, a) = self
+                            .cur_module
+                            .function_at_ip(self.process.ip)
+                            .map(|fi| {
+                                (
+                                    fi.name.atom().as_str().to_string(),
+                                    fi.name.atom().as_str().to_string(),
+                                    fi.arity,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                (
+                                    self.cur_module.name.atom().as_str().to_string(),
+                                    "unknown".to_string(),
+                                    0,
+                                )
+                            });
+                        // Name is the module name and func name; get module name separately.
+                        let mod_name = self.cur_module.name.atom().as_str().to_string();
+                        emit_return_to_event(ctx.table, &cur_pid, &tracer_pid, &mod_name, &f, a);
+                        let _ = m;
+                    }
+                }
             }
             None => return Ok(DispatchStep::Halt(self.process.x_regs[0].clone())),
         };
@@ -10287,6 +10325,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let to_term = self.process.x_regs[0].clone();
         let msg_term = self.process.x_regs[1].clone();
 
+        // Chain B: emit send trace event BEFORE delivery per OTP semantics.
+        // OTP: `trace_send` fires before `ERL_MESSAGE_SEND` in `do_send`
+        // (bif.c). The trace event arrives in the tracer's mailbox BEFORE
+        // the payload so a tracer parked in receive sees the trace first.
+        if self.process.trace_flags != 0
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+        {
+            use dreamvm_bif_erlang::trace::{emit_send_event, process_trace_pair};
+            use dreamvm_process::trace_flags::TRACE_SEND;
+
+            let cur_pid = self.process.pid.inner().clone();
+            let (tf, tracer) = process_trace_pair(ctx.table, &cur_pid);
+            if tf & TRACE_SEND != 0
+                && let Some(tracer_pid) = tracer
+            {
+                emit_send_event(
+                    ctx.table,
+                    &cur_pid,
+                    &tracer_pid,
+                    msg_term.clone(),
+                    to_term.clone(),
+                );
+            }
+        }
+
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // OTP's `Dest ! Msg` and `erlang:send/2` share `do_send`
             // (bif.c). For a bare atom target with no registered process
@@ -10445,6 +10508,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = self.process.pid.inner().clone();
+
+            // Chain B: emit receive trace event BEFORE consuming the message.
+            // OTP: `trace_receive` / `trace_receive_session` in erl_trace.c:854.
+            //
+            // The matched message is in X[0]: `LoopRec` stored it there when
+            // the pattern succeeded.  Reading X[0] is cheaper than re-peeking
+            // the mailbox and does not require a second table lookup.
+            if self.process.trace_flags != 0 {
+                use dreamvm_bif_erlang::trace::{emit_recv_event, process_trace_pair};
+                use dreamvm_process::trace_flags::TRACE_RECEIVE;
+
+                let (tf, tracer) = process_trace_pair(ctx.table, &caller_erl_pid);
+                if tf & TRACE_RECEIVE != 0
+                    && let Some(tracer_pid) = tracer
+                {
+                    // X[0] holds the matched message (set by LoopRec at match
+                    // time; untouched until RemoveMessage fires).
+                    let msg = self.process.x_regs[0].clone();
+                    emit_recv_event(ctx.table, &caller_erl_pid, &tracer_pid, msg);
+                }
+            }
+
             if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
                 proc.mailbox.consume_current();
             }
