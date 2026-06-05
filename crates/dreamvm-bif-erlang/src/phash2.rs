@@ -623,14 +623,23 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 }
             }
         }
-        Repr::Resource(_) => {
+        Repr::Resource(r) => {
             // Resources are a DREAM additive extension (OTP has no equivalent
-            // value-hashable resource type in make_hash2). We hash a stable
-            // zero word -- the same as the old placeholder -- keeping the value
-            // consistent for any code that already stored or compared a resource
-            // phash2. A proper content hash would require hashing the resource's
-            // unique ID; deferred until a consumer observes a collision gap.
-            h.uint32_hash(0, HCONST);
+            // value-hashable resource type in `make_hash2`). The previous
+            // stub hashed a stable zero word, which meant every resource
+            // collided in `phash2` -- a `HashMap` keyed on `phash2(Resource)`
+            // would degrade to O(n) per insert. We now hash the underlying
+            // `Arc` pointer, which is identity-stable for the lifetime of
+            // the resource and distinct between independent allocations.
+            // Two clones of the same `ResourceRef` still hash equal
+            // (same `Arc::as_ptr`), matching the `Repr::Resource` `Eq` /
+            // `Hash` impls based on `Arc::ptr_eq`.
+            //
+            // BEAM-compat: OTP's `phash2` raises for opaque NIF resources,
+            // so any consumer here is by definition DREAM-specific.
+            let ptr = r.as_ptr() as usize as u64;
+            h.uint32_hash((ptr & 0xFFFF_FFFF) as u32, HCONST);
+            h.uint32_hash((ptr >> 32) as u32, HCONST_14);
         }
         Repr::NonValue | Repr::MatchContext(_) => {
             // NON_VALUE and a binary match context are internal sentinels,
