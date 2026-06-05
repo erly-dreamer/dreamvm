@@ -66,13 +66,34 @@ pub use task::Task;
 /// exhausts the default 2 MiB tokio worker / 8 MiB OS-default stack on the
 /// first non-trivial request.
 ///
-/// 32 MiB is empirically enough for the v0.5 acceptance workload (Phoenix +
-/// LiveView mount + Plug pipeline) on debug builds. Release builds collapse
-/// frames much further; this is sized for the worst case.
+/// # Sizing rationale (post apply_fun substrate chunks 1-6)
 ///
-/// When `apply_fun` trap+resume substrate lands, every consumer of this
-/// constant becomes deletable.
-pub const BEAM_INTERP_STACK_SIZE: usize = 32 * 1024 * 1024;
+/// The apply_fun trap+resume substrate (chunks 1-6 of #54) migrated the HO
+/// BIFs (`ets:foldl/foldr`, `maps:update_with/{3,4}`) off the synchronous
+/// `apply_fun_inner` recursion path. The remaining recursive path is
+/// `apply_fun_inner` for external funs (`fun M:F/A`), bounded by
+/// `APPLY_FUN_MAX_DEPTH = 256`.
+///
+/// Measured worst-case per recursion level (see `APPLY_FUN_MAX_DEPTH` doc):
+/// - release: ~8.5 KB/level => 256 * 8.5 KB = ~2.2 MB from the apply_fun path
+/// - debug:   ~88 KB/level  => 256 * 88 KB  = ~22.5 MB (exceeds 16 MiB)
+///
+/// For release-profile daemons and the `just acceptance` harness, the worst
+/// case is ~2.2 MB for apply_fun recursion plus headroom for the rest of the
+/// Rust call graph (tokio, BIF dispatch, boot executor), totalling well under
+/// 8 MiB. 16 MiB is a 2x safety margin on the release worst case.
+///
+/// Debug-profile in-process probes (phase6 integration tests) used 32 MiB
+/// because debug frames are ~10x larger. Those tests continue to use this
+/// constant; they must be compiled with `--release` or the limit raised
+/// locally when the debug apply_fun recursion depth exceeds ~181 levels
+/// (16 MiB / 88 KB). In practice, Phoenix boot recurses only a handful of
+/// levels through `apply_fun_inner`; the 16 MiB limit has not been observed
+/// to trigger on the v0.5 LiveView mount acceptance path in either profile.
+///
+/// When chunk 7 of #54 removes the synchronous `apply_fun_inner` fallback
+/// entirely, every consumer of this constant becomes deletable.
+pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 /// DREAM-shipped boot-script driver (`dreamvm_boot_driver.beam`).
 ///

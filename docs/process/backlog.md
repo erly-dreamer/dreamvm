@@ -172,17 +172,6 @@ a cold pickup sees them.
   print, IEx, user `inspect/1` call on a ref) reappears, or when
   BEAM-compat `ref_to_list` coverage becomes a real audit item.
 
-- **`BEAM_INTERP_STACK_SIZE = 32 MiB` is empirical, not
-  justified.** Three call sites remain (tokio runtime worker,
-  daemon scheduler thread, `phase6_3_liveview_mount.rs` driver
-  thread). The `phase6_endpoint_bind{,_https}.rs` BootExecutor
-  callers were dropped along with the Inspect.Algebra backlog
-  entry (lists HO intercept removal fixed the overflow). 32 MiB
-  was chosen because debug builds overflow at 16 MiB on the
-  LiveView mount path; it might be too generous, or too tight
-  for a deeper Phoenix request. A periodic perf-pass should
-  measure actual worst-case stack depth to evidence-back the
-  number.
 
 - **`y_stack` latent slots are never freed pre-process-
   termination.** The y_top watermark refactor keeps slots above
