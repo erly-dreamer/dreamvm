@@ -50,28 +50,32 @@ use serde::Deserialize;
 /// required; bare `$VAR` is NOT substituted (ambiguous in hostnames).
 pub fn substitute_env_vars(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        // Look for `${` to start a substitution.
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            // Find the closing `}`.
-            if let Some(close) = bytes[i + 2..].iter().position(|&b| b == b'}') {
-                let var_name = &s[i + 2..i + 2 + close];
-                match std::env::var(var_name) {
-                    Ok(val) => out.push_str(&val),
-                    // Unknown var: preserve the literal `${VAR}`.
-                    Err(_) => out.push_str(&s[i..i + 2 + close + 1]),
+    let mut rest = s;
+    while let Some(dollar) = rest.find("${") {
+        // Emit everything before `${` verbatim (UTF-8 safe: `find` operates on
+        // char boundaries, and `${` is pure ASCII so the slice is valid).
+        out.push_str(&rest[..dollar]);
+        let after_open = &rest[dollar + 2..]; // skip `${`
+        if let Some(close) = after_open.find('}') {
+            let var_name = &after_open[..close];
+            match std::env::var(var_name) {
+                Ok(val) => out.push_str(&val),
+                // Unknown var: preserve the literal `${VAR}`.
+                Err(_) => {
+                    out.push_str("${");
+                    out.push_str(var_name);
+                    out.push('}');
                 }
-                i += 2 + close + 1; // skip `${VAR}`
-                continue;
             }
+            rest = &after_open[close + 1..]; // skip `VAR}`
+        } else {
+            // No closing brace -- emit `${` verbatim and continue scanning.
+            out.push_str("${");
+            rest = after_open;
         }
-        // No substitution: copy byte verbatim (char boundary safe because we
-        // only special-case ASCII `$` and `{`/`}`).
-        out.push(bytes[i] as char);
-        i += 1;
     }
+    // Emit any tail with no more `${` references.
+    out.push_str(rest);
     out
 }
 
