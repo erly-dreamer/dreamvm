@@ -287,7 +287,7 @@ exists) carries the design contract.
   stabilises across two or more such tools (see `erly-cover-blocking`
   open question 7).
 
-## Phase 9.5: -live family (carve-out)
+## Phase 9.5: capability triplet (carve-out)
 
 The static parsers in phase 9 read what BEAM tools wrote.
 Phase 9.5 covers the dual: typed wrappers around live-node
@@ -298,21 +298,23 @@ result values, safety guardrails (match limits, time bounds,
 automatic cleanup on consumer disconnect), and recipe-style
 APIs where the underlying BIFs are easy to misuse.
 
-Per ADR 0017, BIF-query wrappers in this group ship as a
-**sans-io codec crate + `-blocking` sibling pair**. The sans-io
-crate owns the wire encoders / decoders, typed reply shapes,
-and typed error enum; the `-live` sibling owns the
-connection-driving client. Pattern preserves the sans-io
-property of consumers like `erly-cluster` by construction at
-the dep-graph level. Lifecycle-oriented `-live` crates
-(`erly-trace-blocking`, `erly-msacc-blocking`, `erly-anchor`,
-`erly-cover-blocking`) stay single-crate per ADR 0017's
-"split when the seam is load-bearing" rule.
+Per ADR 0017 (broadened by ADR 0029), BIF-query wrappers in
+this group ship as a **sans-io codec crate + `-blocking` +
+`-tokio` triplet**. The sans-io crate owns the wire encoders /
+decoders, typed reply shapes, and typed error enum; the
+runtime-suffixed siblings own the connection-driving client.
+Pattern preserves the sans-io property of consumers like
+`erly-cluster` by construction at the dep-graph level.
+Lifecycle-oriented `-blocking` crates (`erly-trace-blocking`,
+`erly-msacc-blocking`, `erly-anchor`, `erly-cover-blocking`)
+stay single-crate per ADR 0017's "split when the seam is
+load-bearing" rule.
 
-Shipped pairs and single-crate live wrappers are listed in the
-*Foundations laid* section below. Scope docs at
-`docs/crates/erly-<name>.md` and
-`docs/crates/erly-<name>-live.md`.
+Shipped triplets and single-crate lifecycle wrappers are listed
+in the *Foundations laid* section below. Scope docs at
+`docs/crates/erly-<name>.md`,
+`docs/crates/erly-<name>-blocking.md`, and (when present)
+`docs/crates/erly-<name>-tokio.md`.
 
 Three further ADR-0017 pairs are queued by the tool-builder
 wishlist sweep (consumer profile: a downstream erly-node operator tool):
@@ -565,10 +567,12 @@ when the crate actually lands. Scope docs at
 | `erly-authorization`          | 6    | --    | anticipated |
 | `erly-rollout`                | 9    | 11    | anticipated |
 
-Pair rows (`+ -live`) are ADR-0017 sans-io / -live pairs: the
-bare-named crate is the sans-io codec, the `-live` sibling is
-the live client. The pair is the planning unit; tracking them
-as separate rows would double the table without adding signal.
+Pair rows (`+ -blocking`) are ADR-0017 sans-io / `-blocking`
+pairs (broadened by ADR 0029 to triplets when a `-tokio` sibling
+ships): the bare-named crate is the sans-io codec, the suffixed
+sibling is the runtime-driving client. The pair is the planning
+unit; tracking them as separate rows would double the table
+without adding signal.
 
 ## Sequencing principles
 
@@ -591,7 +595,7 @@ as separate rows would double the table without adding signal.
 - **Adapter crates exist to keep foundations focused.** Per
   ADRs 0002 / 0003 / 0017, foundations stay sans-io and
   salsa-free. Adapter crates (`-sync`, `-salsa`, `-blocking`,
-  `-live`) are separate crates rather than features on their
+  `-tokio`) are separate crates rather than features on their
   bases precisely so each piece stays focused on one
   responsibility.
 - **Static parsing is not the whole toolbox.** Static parsers
@@ -727,12 +731,12 @@ commitment when the relevant work begins.
 
 ---
 
-## Concurrency buildout (next major effort)
+## Concurrency buildout
 
-Per ADR 0028-0032 (+ ADR 0034). Foundation buildout is largely
-complete; the concurrency direction is the next major effort. Master
-strategy: `06-concurrency-direction.md`. Detailed wave descriptions
-follow below.
+Per ADR 0028-0032 (+ ADR 0034). Foundation buildout is complete; the
+concurrency direction is in flight, with Waves 0-4 shipped and the
+host tier (Waves 5/7/8/9) the remaining major work. Master strategy:
+`06-concurrency-direction.md`. Detailed wave descriptions follow below.
 
 **DREAM-prerequisite ordering (ADR 0034).** The host tier (Waves 5 / 7 /
 8 / 9) is generic over a `NodeSubstrate` trait, not bound to concrete
