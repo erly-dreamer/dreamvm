@@ -952,3 +952,163 @@ fn cluster_ping_unreachable_peer_reports_pang() {
         .code(1)
         .stdout(predicate::str::contains("pang"));
 }
+
+// ---------------------------------------------------------------------------
+// erl OTP-compat dispatch (#erl-1 / #erl-3)
+// ---------------------------------------------------------------------------
+
+/// Verify that invoking the binary as `erl` (via a symlink) routes to the
+/// OTP-compat flag parser instead of clap subcommands.
+///
+/// The observable invariant: OTP-style flags like `+B` and `-noshell` must
+/// NOT produce a clap "unrecognized argument" exit-2 error. The binary starts
+/// in non-distributed daemon mode (no node name configured -> no EPMD) and
+/// idles until signalled. We send SIGTERM and assert a clean exit.
+///
+/// This is the #erl-3 smoke test: it would have caught the regression before
+/// the argv[0]-aware dispatch landed (the binary would have exited 2 with
+/// clap's error for the unknown `+B` argument).
+#[cfg(unix)]
+#[test]
+fn erl_symlink_otp_compat_dispatch_accepts_plus_b_noshell() {
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    // Build a temp dir with an `erl` symlink pointing at the compiled binary.
+    let tmp = TempDir::new().expect("create tempdir");
+    let erl_path = tmp.path().join("erl");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    symlink(&bin, &erl_path).expect("create erl symlink");
+
+    // Invoke as `erl +B -noshell` -- Gleam's compile-phase prefix flags.
+    // No node name -> non-distributed; no EPMD dependency; hermetic.
+    let mut child = Command::new(&erl_path)
+        .args(["+B", "-noshell"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn erl");
+
+    // Give it a moment to start (same margin as the daemon lifecycle test).
+    std::thread::sleep(Duration::from_millis(500));
+
+    // If the binary exited already it was a clap error (exit 2) -- fail now.
+    if let Some(status) = child.try_wait().expect("try_wait") {
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        panic!(
+            "erl exited prematurely with {status:?} -- expected it to be running.\n\
+             Likely cause: clap rejected the +B flag (exit 2 = usage error).\n\
+             stderr: {stderr}"
+        );
+    }
+
+    // Send SIGTERM.
+    let pid = child.id().to_string();
+    let killed = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(killed.success(), "kill -TERM must succeed");
+
+    // Wait for clean exit.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break s;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("erl did not exit within 5s of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+
+    assert!(
+        status.success(),
+        "erl +B -noshell must exit 0 on SIGTERM, got {status:?}.\nstdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("shutdown complete"),
+        "expected orderly shutdown banner in stdout.\nstdout: {stdout}"
+    );
+}
+
+/// `iex` symlink routes through the same OTP-compat path as `erl`.
+///
+/// Elixir's `iex` invokes `erl -noshell -s elixir start_iex -extra ...`.
+/// When the binary is symlinked as `iex`, it must use the same dispatch.
+/// Minimal check: `iex -noshell` starts and accepts SIGTERM cleanly.
+#[cfg(unix)]
+#[test]
+fn iex_symlink_otp_compat_dispatch_accepts_noshell() {
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let iex_path = tmp.path().join("iex");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    symlink(&bin, &iex_path).expect("create iex symlink");
+
+    let mut child = Command::new(&iex_path)
+        .args(["-noshell"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn iex");
+
+    std::thread::sleep(Duration::from_millis(500));
+
+    if let Some(status) = child.try_wait().expect("try_wait") {
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        panic!("iex exited prematurely with {status:?}.\nstderr: {stderr}");
+    }
+
+    let pid = child.id().to_string();
+    Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break s;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("iex did not exit within 5s of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    assert!(
+        status.success(),
+        "iex -noshell must exit 0 on SIGTERM, got {status:?}"
+    );
+}
