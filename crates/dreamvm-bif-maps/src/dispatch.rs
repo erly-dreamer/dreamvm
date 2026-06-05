@@ -30,8 +30,13 @@ use crate::construction::{
     maps_to_list_shim,
 };
 use crate::erts_internal::bif_map_next_shim;
-use crate::higher_order::{maps_update_with_3_ho, maps_update_with_4_ho};
-use crate::iteration::{maps_keys_shim, maps_values_shim};
+use crate::higher_order::{
+    maps_intersect_with_3_ho, maps_iterator_2_fun_ho, maps_merge_with_3_ho, maps_update_with_3_ho,
+    maps_update_with_4_ho,
+};
+use crate::iteration::{
+    maps_iterator_1_shim, maps_iterator_2_shim, maps_keys_shim, maps_next_shim, maps_values_shim,
+};
 use dreamvm_error::BifReturn;
 
 // ---------------------------------------------------------------------------
@@ -195,6 +200,31 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 2,
         func: maps_values_shim,
     },
+    // iterator/1: undefined-order iterator (returns [0 | Map]).
+    BifEntry {
+        module: "maps",
+        function: "iterator",
+        arity: 1,
+        cost: 2,
+        func: maps_iterator_1_shim,
+    },
+    // iterator/2: ordered/reversed/undefined-order iterator (non-fun Order).
+    // Fun-Order is handled via HoBifTable (maps_iterator_2_fun_ho).
+    BifEntry {
+        module: "maps",
+        function: "iterator",
+        arity: 2,
+        cost: 3,
+        func: maps_iterator_2_shim,
+    },
+    // next/1: advance an iterator one step.
+    BifEntry {
+        module: "maps",
+        function: "next",
+        arity: 1,
+        cost: 2,
+        func: maps_next_shim,
+    },
     // --- Combination (cost = 3) ---
     BifEntry {
         module: "maps",
@@ -319,21 +349,11 @@ pub struct HoBifEntry {
 // HO_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Higher-order `maps:*` BIF registry (v0.4 A4, slimmed at v0.5).
+/// Higher-order `maps:*` BIF registry (v0.4 A4 + v0.6 gap-fill).
 ///
-/// Only `update_with/{3,4}` remain native. Every iterator-shaped HO
-/// BIF (`map/2`, `filter/2`, `fold/3`, `foreach/2`, `filtermap/2`) was
-/// dropped: maps.beam's user-module body for each uses the
-/// iterator protocol (`iterator/1` + `next/1`) which routes through
-/// the native `erts_internal:map_next/3`, and `Fun(K, V[, Acc])` is
-/// invoked from maps.beam's local recursion via the regular `CallFun`
-/// dispatch path (not BIF-internal `apply_fun`). Funs that park on
-/// a receive inside the iteration unwind cleanly.
-///
-/// `update_with/{3,4}` are single-key + single-Fun BIFs (no
-/// iterator-protocol fall-through to maps.beam) so they remain
-/// apply_fun-bound and blocked on the trap+resume substrate alongside
-/// the lists:* / ets:* HO families.
+/// `update_with/{3,4}` remain native (single-key, no iterator fallthrough).
+/// v0.6 adds `merge_with/3`, `intersect_with/3`, and `iterator/2` with fun
+/// comparator. All use the sync `apply_fun` path.
 pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
     HoBifEntry {
         module: "maps",
@@ -346,6 +366,27 @@ pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
         function: "update_with",
         arity: 4,
         cost: 3,
+    },
+    HoBifEntry {
+        module: "maps",
+        function: "merge_with",
+        arity: 3,
+        cost: 5,
+    },
+    HoBifEntry {
+        module: "maps",
+        function: "intersect_with",
+        arity: 3,
+        cost: 5,
+    },
+    // iterator/2 with fun-comparator Order. Note: iterator/2 with atom Order
+    // (undefined/ordered/reversed) is in BIF_REGISTRY as a pure BIF.
+    // The interp must check if Order is a fun and route here vs BIF_REGISTRY.
+    HoBifEntry {
+        module: "maps",
+        function: "iterator",
+        arity: 2,
+        cost: 5,
     },
 ];
 
@@ -422,6 +463,11 @@ impl HoBifTable {
             // erts_internal:map_next/3 -- no apply_fun barrier).
             ("update_with", 3) => maps_update_with_3_ho(process, ctx, args),
             ("update_with", 4) => maps_update_with_4_ho(process, ctx, args),
+            ("merge_with", 3) => maps_merge_with_3_ho(process, ctx, args).map(BifReturn::Term),
+            ("intersect_with", 3) => {
+                maps_intersect_with_3_ho(process, ctx, args).map(BifReturn::Term)
+            }
+            ("iterator", 2) => maps_iterator_2_fun_ho(process, ctx, args).map(BifReturn::Term),
             (f, a) => panic!("unregistered maps HO BIF dispatch: {f}/{a}"),
         }
     }

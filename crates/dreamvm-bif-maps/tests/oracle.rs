@@ -297,6 +297,79 @@ fn dispatch_by_tag(
             return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
 
+        // --- iterator/1 ---
+        "map_iterator_1_badmap" => bif_table.dispatch(bif_ref, &[not_a_map()]),
+        "map_iterator_1_empty_is_cons" => {
+            // iterator(#{}) -> [0 | #{}] (a Cons with integer head and map tail)
+            let result = bif_table.dispatch(bif_ref, &[map_empty()]);
+            return Some(result.map(|iter| {
+                // Validate it's a Cons and return a sentinel integer (1 = is_cons).
+                match &iter.0 {
+                    Repr::Cons(_) => Term::from(1i64),
+                    _ => panic!("iterator/1 on empty map must return a Cons, got {iter:?}"),
+                }
+            }));
+        }
+
+        // --- iterator/2 ---
+        "map_iterator_2_ordered_is_cons" => {
+            let result = bif_table.dispatch(bif_ref, &[map_empty(), make_atom("ordered")]);
+            return Some(result.map(|iter| match &iter.0 {
+                Repr::Cons(_) => Term::from(1i64),
+                _ => panic!("iterator/2 ordered must return a Cons, got {iter:?}"),
+            }));
+        }
+        "map_iterator_2_badmap" => {
+            bif_table.dispatch(bif_ref, &[not_a_map(), make_atom("reversed")])
+        }
+        "map_iterator_2_badarg" => {
+            bif_table.dispatch(bif_ref, &[map_empty(), make_atom("unknown_order")])
+        }
+
+        // --- next/1 ---
+        "map_next_none" => {
+            // next(none) -> none
+            bif_table.dispatch(bif_ref, &[make_atom("none")])
+        }
+        "map_next_first_key" => {
+            // next(iterator(#{1=>10})) -> {1, 10, _}; extract first key.
+            let iter = make_iterator_for_map(&bif_table, map_one());
+            let result = bif_table.dispatch(bif_ref, &[iter]);
+            return Some(result.map(|triple| match &triple.0 {
+                Repr::Tuple(parts) if parts.len() == 3 => parts[0].clone(),
+                _ => panic!("next must return 3-tuple, got {triple:?}"),
+            }));
+        }
+        "map_next_traversal_count" => {
+            // Traverse all keys of #{1=>10, 2=>20} and count them.
+            let m = map_of_two_int_entries();
+            let iter = make_iterator_for_map(&bif_table, m);
+            let result = bif_table.dispatch(bif_ref, &[iter]);
+            return Some(result.map(|r| {
+                let mut count = 1i64; // already consumed one
+                let mut cur = r;
+                loop {
+                    let Repr::Tuple(parts) = &cur.0 else { break };
+                    if parts.len() != 3 { break }
+                    // Step the iterator further.
+                    let next_iter = parts[2].clone();
+                    let next_result = bif_table
+                        .dispatch(
+                            bif_table
+                                .lookup("maps", "next", 1)
+                                .expect("maps:next/1"),
+                            &[next_iter],
+                        )
+                        .expect("next step");
+                    match &next_result.0 {
+                        Repr::Atom(a) if a.atom().as_str() == "none" => break,
+                        _ => { count += 1; cur = next_result; }
+                    }
+                }
+                Term::from(count)
+            }));
+        }
+
         other => {
             panic!(
                 "oracle entry {:?}: unknown oracle_tag {:?}",
@@ -355,6 +428,24 @@ fn list_length(t: &Term) -> Term {
     }
 }
 
+/// `#{1 => 10, 2 => 20}` -- two integer-key entries.
+fn map_of_two_int_entries() -> Term {
+    Term(Repr::Map(vec![
+        (Term::from(1i64), Term::from(10i64)),
+        (Term::from(2i64), Term::from(20i64)),
+    ]))
+}
+
+/// Create a `maps:iterator(Map)` term using the `iterator/1` BIF.
+fn make_iterator_for_map(bif_table: &BifTable, map: Term) -> Term {
+    let bif_ref = bif_table
+        .lookup("maps", "iterator", 1)
+        .expect("maps:iterator/1");
+    bif_table
+        .dispatch(bif_ref, &[map])
+        .expect("maps:iterator/1 dispatch")
+}
+
 fn make_atom(name: &str) -> Term {
     use std::sync::OnceLock;
     static CACHE: OnceLock<
@@ -393,6 +484,10 @@ fn parse_expected(s: &str, entry_name: &str) -> Term {
     // map_empty sentinel.
     if s == "map_empty" {
         return Term::from(0i64); // will be compared after map_size extraction
+    }
+    // cons sentinel -- dispatch_by_tag returns Term::from(1i64) for is_cons checks.
+    if s == "cons" {
+        return Term::from(1i64);
     }
     // General term notation.
     parse_term_notation(s).unwrap_or_else(|e| {

@@ -72,6 +72,21 @@ use crate::helpers::as_map;
 #[bif(module = "erts_internal", name = "map_next", arity = 3, cost = 2)]
 pub fn bif_map_next(path: Term, map: Term, mode: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(Exception::badarg_no_interner)?;
+
+    // Two path forms:
+    //  - Integer: index into the sorted Vec (used by undefined-order iterator).
+    //  - List: ordered-key path (used by ordered/reversed/fun iterators).
+    if matches!(&path.0, Repr::Cons(_) | Repr::Nil) {
+        // List-path form: ordered iterator (keys listed in visit order).
+        // Only iterator mode is supported for list paths; list-mode
+        // accumulator is not needed for ordered iterators in practice.
+        if is_iterator_atom(&mode) {
+            return Ok(build_iterator_chain_list_path(pairs, &path));
+        } else {
+            return Err(Exception::badarg_no_interner());
+        }
+    }
+
     let start = path_to_index(&path)?;
 
     if is_iterator_atom(&mode) {
@@ -83,11 +98,55 @@ pub fn bif_map_next(path: Term, map: Term, mode: Term) -> Result<Term, Exception
     }
 }
 
+/// Convert a Path term to a starting index.
+///
+/// Returns `Err(badarg)` for negative integers or unrecognised forms.
+/// List-path form (used by ordered iterators) is handled via a separate
+/// code path in `bif_map_next`; this function is only called for
+/// integer paths.
 fn path_to_index(path: &Term) -> Result<usize, Exception> {
     match &path.0 {
         Repr::Int(n) if *n >= 0 => Ok(*n as usize),
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Build the iterator chain for a list-path (ordered/reversed/fun iterator).
+///
+/// `keys_path` is a proper list of key terms; the iterator visits those keys
+/// in the order they appear in the list, looking each up in `pairs`.
+///
+/// In iterator mode: returns the nested `{K, V, NextIter}` chain.
+/// Missing keys (key in path but not in map) are silently skipped,
+/// matching OTP's behaviour for maps that have been modified after the
+/// iterator was created.
+fn build_iterator_chain_list_path(pairs: &[(Term, Term)], keys: &Term) -> Term {
+    // Collect the remaining keys.
+    let mut key_list = keys;
+    let mut ordered_pairs: Vec<(Term, Term)> = Vec::new();
+    loop {
+        match &key_list.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let k = &cell.0;
+                if let Some(v) = crate::helpers::map_get(pairs, k) {
+                    ordered_pairs.push((k.clone(), v.clone()));
+                }
+                key_list = &cell.1;
+            }
+            _ => break, // Improper list tail -- stop.
+        }
+    }
+    // Build the nested-tuple chain in reverse.
+    let mut acc = none_atom_owned();
+    for (k, v) in ordered_pairs.into_iter().rev() {
+        acc = Term(Repr::Tuple(vec![k, v, acc]));
+    }
+    acc
+}
+
+fn none_atom_owned() -> Term {
+    Term::atom(Atom::from_utf8(b"none").expect("none is a valid atom"))
 }
 
 fn is_iterator_atom(t: &Term) -> bool {
@@ -99,7 +158,7 @@ fn is_list_or_nil(t: &Term) -> bool {
 }
 
 fn none_atom() -> Term {
-    Term::atom(Atom::from_utf8(b"none").expect("none is a valid atom"))
+    none_atom_owned()
 }
 
 /// Build the iterator-mode nested-tuple chain.

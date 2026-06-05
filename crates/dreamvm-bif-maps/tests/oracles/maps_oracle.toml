@@ -466,3 +466,109 @@ oracle_tag = "map_badmap_put"
 # does not execute them. Add [[entries]] stanzas when the oracle test gains
 # HO_BIF_REGISTRY dispatch support (Z2 or later).
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# maps:iterator/1 -- create a default-order iterator (v0.6)
+#
+# Verified against OTP 28.3:
+#   1> I = maps:iterator(#{1 => 10}). -> improper list [0 | #{1=>10}]
+#   2> maps:iterator(42). -> ** exception error: {badmap,42}
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "iterator_1_non_map_raises_badmap"
+function = "iterator"
+arity = 1
+args = []
+expected_exception = "error"
+oracle_tag = "map_iterator_1_badmap"
+
+[[entries]]
+name = "iterator_1_empty_map_is_cons"
+function = "iterator"
+arity = 1
+args = []
+expected_value = "cons"
+oracle_tag = "map_iterator_1_empty_is_cons"
+
+# ---------------------------------------------------------------------------
+# maps:iterator/2 -- ordered, reversed, undefined iterator (v0.6)
+#
+# Verified against OTP 28.3:
+#   1> maps:iterator(#{}, ordered). -> [[] | #{}]  (key list form, integer 0 for DREAM)
+#   2> maps:iterator(#{}, reversed). -> [[] | #{}]
+#   3> maps:iterator(42, ordered). -> ** exception error: {badmap,42}
+#   4> maps:iterator(#{}, unknown_order). -> ** exception error: badarg
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "iterator_2_ordered_empty_map_is_cons"
+function = "iterator"
+arity = 2
+args = []
+expected_value = "cons"
+oracle_tag = "map_iterator_2_ordered_is_cons"
+
+[[entries]]
+name = "iterator_2_reversed_non_map_raises_badmap"
+function = "iterator"
+arity = 2
+args = []
+expected_exception = "error"
+oracle_tag = "map_iterator_2_badmap"
+
+[[entries]]
+name = "iterator_2_invalid_order_raises_badarg"
+function = "iterator"
+arity = 2
+args = []
+expected_exception = "error"
+oracle_tag = "map_iterator_2_badarg"
+
+# ---------------------------------------------------------------------------
+# maps:next/1 -- advance iterator (v0.6)
+#
+# Verified against OTP 28.3:
+#   1> maps:next(none).        -> none
+#   2> I = maps:iterator(#{1=>10}); {K,V,_} = maps:next(I), {K,V}. -> {1,10}
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "next_none_returns_none"
+function = "next"
+arity = 1
+args = []
+expected_value = "none"
+oracle_tag = "map_next_none"
+
+[[entries]]
+name = "next_integer_path_iterator_first_key"
+function = "next"
+arity = 1
+args = []
+expected_value = "1"
+oracle_tag = "map_next_first_key"
+
+[[entries]]
+name = "next_full_traversal_count"
+function = "next"
+arity = 1
+args = []
+expected_value = "2"
+oracle_tag = "map_next_traversal_count"
+
+# ---------------------------------------------------------------------------
+# maps:merge_with/3 -- HO merge with combiner (v0.6)
+# maps:intersect_with/3 -- HO intersection with combiner (v0.6)
+#
+# Oracle entries require Fun arguments. Documented here for completeness.
+# Unit tests in src/higher_order.rs cover the logic.
+#
+# maps:merge_with(fun(_, V1, V2) -> V1+V2 end, #{1=>10,2=>20}, #{2=>5,3=>30})
+#   = #{1=>10, 2=>25, 3=>30}
+#
+# maps:intersect_with(fun(_, V1, V2) -> V1*V2 end, #{1=>10,2=>20}, #{2=>3,3=>4})
+#   = #{2 => 60}
+#
+# NOTE: HO oracle entries pending .beam fixture + oracle driver support.
+# ---------------------------------------------------------------------------
