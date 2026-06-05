@@ -57,6 +57,8 @@ mod cluster_cmd;
 // The `daemon` node-runner subcommand (v0.5 Z1): the long-lived process G1
 // spawns x3 to form a cluster.
 mod daemon_cmd;
+// The `doctor` health-check subcommand (v0.6).
+mod doctor_cmd;
 
 // ---------------------------------------------------------------------------
 // Exit codes
@@ -146,9 +148,12 @@ enum Command {
     /// `--check` resolves config + prints the banner and exits 0. The behaviour
     /// lives in `daemon_cmd`.
     Daemon(daemon_cmd::DaemonArgs),
-    /// Inspect / probe the cluster (v0.5 Z1): `ping` / `nodes`. The behaviour
-    /// lives in `cluster_cmd`.
+    /// Inspect / probe the cluster (v0.5 Z1): `ping` / `nodes` / `status`.
+    /// The behaviour lives in `cluster_cmd`.
     Cluster(cluster_cmd::ClusterArgs),
+    /// Run local health checks: EPMD reachable, cookie file, OTP toolchain,
+    /// /etc/services. Prints PASS/FAIL for each; exits non-zero on any FAIL.
+    Doctor(doctor_cmd::DoctorArgs),
 }
 
 #[derive(Subcommand)]
@@ -209,6 +214,7 @@ fn main() -> ExitCode {
         Command::Crashdump(args) => crashdump_cmd::run(&args.file),
         Command::Daemon(args) => daemon_cmd::run(args),
         Command::Cluster(args) => cluster_cmd::run(args),
+        Command::Doctor(args) => doctor_cmd::run(args),
     }
 }
 

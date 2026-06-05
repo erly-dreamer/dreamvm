@@ -190,7 +190,12 @@ attribute, not a routing distinction:
   `poll_all` + `poll_accepted`).
 - `DreamNode::nodes()` (visible: peers that negotiated `DFLAG_PUBLISHED`) /
   `nodes_connected()` (visible + hidden) enumerate the pool;
+  `nodes_with_ids()` / `nodes_hidden_with_ids()` return `(name, connection_id)`
+  pairs for use by the BIF layer's `erlang:nodes/2` `connection_id` key;
   `peer_direction(name)` exposes a peer's `PeerDirection`.
+- Each `PooledPeer` carries a `connection_id: u64` field assigned from a
+  VM-global atomic counter (`NEXT_CONNECTION_ID`) on every `fold_peer` call,
+  matching OTP's `erts_find_or_insert_dist_entry` counter semantics (#cc-2).
 - `DreamNode::broadcast(to_name, msg, from)` -- fan a term out to a registered
   name on every pool peer (the thin "for each peer, route" surface D2's
   cross-node hot-reload 2PC consumes; C3 ships the fan-out only, not the 2PC).

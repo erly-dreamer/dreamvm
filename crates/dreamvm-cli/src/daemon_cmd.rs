@@ -2055,7 +2055,7 @@ async fn run_until_signal(
         //     can enumerate connected peers without reaching into dreamvm-node.
         //     This is eventually-consistent (one poll cycle ~50ms); exact
         //     consistency requires a per-VM handle seam (multi-scheduler work).
-        dreamvm_bif_erlang::update_node_pool(node.nodes(), node.nodes_hidden());
+        dreamvm_bif_erlang::update_node_pool(node.nodes_with_ids(), node.nodes_hidden_with_ids());
 
         // 3d. BIF-initiated node-flag changes (erlang:set_node_flag/2).
         //     - Hidden(true/false): re-establish visibility on the dialer.

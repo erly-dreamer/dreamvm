@@ -56,6 +56,14 @@ clap = { workspace = true }
 # not-yet-wired VM flags (`+P`, `+Q`, etc.) so the operator sees the flag was
 # received without bringing the node down (warn-and-continue policy).
 tracing = { workspace = true }
+thiserror = { workspace = true }
+# cluster status: direct dist + RPC path for querying a live peer node.
+# Uses erly-erldist-tokio (already a transitive dep) + the tokio RPC state
+# machine so the CLI can issue erlang:nodes/1 + erlang:statistics(uptime)
+# RPC calls over a transient dist connection without a running scheduler.
+erly-erldist-tokio = { workspace = true }
+erly-rpc-tokio = { workspace = true }
+erly-rpc = { workspace = true }
 # The daemon needs a tokio runtime to drive the async node (listen / accept /
 # poll) plus SIGTERM/SIGINT handling, so it adds the `signal` feature on top of
 # the workspace set (additive; does not affect other crates).

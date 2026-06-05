@@ -123,16 +123,18 @@ pub fn get_default_cookie() -> String {
 // Node pool store (for erlang:nodes/{0,1,2})
 // ---------------------------------------------------------------------------
 
-/// Snapshot of connected peers, split by visibility category.
+/// Snapshot of connected peers, split by visibility category, with connection IDs.
 ///
 /// The daemon pushes an updated snapshot after each `DreamNode::poll_all`
 /// cycle via [`update_node_pool`]. The `nodes/{0,1,2}` BIFs read from here.
 #[derive(Default, Clone)]
 struct NodePoolView {
     /// Peers that negotiated `DFLAG_PUBLISHED` (visible in `nodes/0`).
-    visible: Vec<String>,
+    /// Each entry is `(node_name, connection_id)`.
+    visible: Vec<(String, u64)>,
     /// Peers that did NOT negotiate `DFLAG_PUBLISHED` (hidden nodes).
-    hidden: Vec<String>,
+    /// Each entry is `(node_name, connection_id)`.
+    hidden: Vec<(String, u64)>,
 }
 
 fn node_pool_store() -> &'static RwLock<NodePoolView> {
@@ -145,27 +147,44 @@ fn node_pool_store() -> &'static RwLock<NodePoolView> {
 /// Called by `dreamvm-cli::daemon_cmd` after each `DreamNode::poll_all` to
 /// keep the BIF layer's view of connected peers up to date. The snapshot is a
 /// split of the pool into visible (`DFLAG_PUBLISHED` negotiated) and hidden
-/// (not negotiated).
+/// (not negotiated), with per-peer `connection_id`s from the physical connection
+/// counter (`erts_find_or_insert_dist_entry` analogue).
 ///
 /// OTP analogue: the `connections` ETS table in `net_kernel` is kept up-to-date
 /// in real time; DREAM approximates this with a ~50ms poll-cycle push.
-pub fn update_node_pool(visible: Vec<String>, hidden: Vec<String>) {
+pub fn update_node_pool(visible: Vec<(String, u64)>, hidden: Vec<(String, u64)>) {
     if let Ok(mut view) = node_pool_store().write() {
         view.visible = visible;
         view.hidden = hidden;
     }
 }
 
-/// Read the current visible-peer snapshot (for use by BIF implementations).
+/// Read the current visible-peer snapshot (names only, for use by BIF implementations).
 pub(crate) fn read_visible_peers_bif() -> Vec<String> {
+    node_pool_store()
+        .read()
+        .map(|v| v.visible.iter().map(|(n, _)| n.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Read the current hidden-peer snapshot (names only, for use by BIF implementations).
+pub(crate) fn read_hidden_peers_bif() -> Vec<String> {
+    node_pool_store()
+        .read()
+        .map(|v| v.hidden.iter().map(|(n, _)| n.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Read the current visible-peer snapshot with connection IDs (for `nodes/2`).
+pub(crate) fn read_visible_peers_with_ids_bif() -> Vec<(String, u64)> {
     node_pool_store()
         .read()
         .map(|v| v.visible.clone())
         .unwrap_or_default()
 }
 
-/// Read the current hidden-peer snapshot (for use by BIF implementations).
-pub(crate) fn read_hidden_peers_bif() -> Vec<String> {
+/// Read the current hidden-peer snapshot with connection IDs (for `nodes/2`).
+pub(crate) fn read_hidden_peers_with_ids_bif() -> Vec<(String, u64)> {
     node_pool_store()
         .read()
         .map(|v| v.hidden.clone())
@@ -1142,8 +1161,8 @@ mod tests {
     fn update_node_pool_is_reflected_in_reads() {
         with_lifecycle_lock(|| {
             update_node_pool(
-                vec!["visible_peer@host".to_owned()],
-                vec!["hidden_peer@host".to_owned()],
+                vec![("visible_peer@host".to_owned(), 1u64)],
+                vec![("hidden_peer@host".to_owned(), 2u64)],
             );
             let visible = read_visible_peers_bif();
             let hidden = read_hidden_peers_bif();

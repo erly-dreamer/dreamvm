@@ -89,6 +89,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -157,6 +158,35 @@ pub struct SeedDialOutcome {
     pub failed: Vec<(String, String)>,
 }
 
+/// Monotonic counter for `connection_id` tracking.
+///
+/// Incremented (by 1, wrapping on overflow) every time a new peer is
+/// folded into the pool. Zero is deliberately never issued as a real
+/// ID -- OTP translates `~((Uint32) 0)` to `undefined` for the self-entry;
+/// DREAM reserves 0 as the "not yet assigned" sentinel so BIF code can
+/// tell the difference between an established peer and the local node.
+///
+/// # OTP citation
+///
+/// `erts/emulator/beam/dist.c::nodes_2` (lines ~6340-6370):
+/// `{connection_id, ConnId}` is taken from the dist entry's `connection_id`
+/// field, a monotonically-increasing `Uint32` that `erts_find_or_insert_dist_entry`
+/// increments on each new physical connection.
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_connection_id() -> u64 {
+    // fetch_add wraps on overflow -- a live node cycling through 2^64
+    // connections is not a realistic concern, but the semantics are
+    // well-defined (wrapping u64 arithmetic).
+    let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+    // Skip 0 on the first wrap (astronomically unlikely in practice).
+    if id == 0 {
+        NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)
+    } else {
+        id
+    }
+}
+
 /// One peer in the unified cluster pool: its live connection + how it joined.
 struct PooledPeer {
     /// The established distribution connection (handshake + codec + per-conn
@@ -164,6 +194,20 @@ struct PooledPeer {
     conn: PeerConnection,
     /// Whether DREAM dialed this peer (`Outbound`) or accepted it (`Inbound`).
     direction: PeerDirection,
+    /// Monotonically-increasing connection ID for this peer slot.
+    ///
+    /// Assigned from [`alloc_connection_id`] each time a new physical
+    /// connection is folded in (including reconnects). Matches the
+    /// `connection_id` field OTP's dist entry carries and exposes via
+    /// `erlang:nodes/2` with `#{connection_id => true}`.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/erl_node_tables.c::erts_find_or_insert_dist_entry`:
+    /// increments a VM-global `ErtsDynWarmup` slot each time a dist entry
+    /// is created for a new physical connection, storing the result as
+    /// `dep->connection_id`.
+    connection_id: u64,
 }
 
 /// The bound acceptor + listener, detached from a [`DreamNode`] so the daemon
@@ -1003,11 +1047,18 @@ impl DreamNode {
                 return false;
             }
         }
+        // Every call to fold_peer that actually inserts (whether it's a brand-new
+        // connection or a stale-socket reconnect replacing an old entry) gets a
+        // fresh connection_id. OTP increments its dist-entry counter on each new
+        // physical connection (`erts_find_or_insert_dist_entry`); a stale-socket
+        // replace IS a new physical connection.
+        let connection_id = alloc_connection_id();
         self.pool.insert(
             node.clone(),
             PooledPeer {
                 conn,
                 direction: incoming,
+                connection_id,
             },
         );
         // First-time pool entry: queue a `{nodeup, NodeAtom}` delivery
@@ -1408,6 +1459,41 @@ impl DreamNode {
     /// the `connections` table, visible and hidden alike.
     pub fn nodes_connected(&self) -> Vec<String> {
         self.pool.keys().cloned().collect()
+    }
+
+    /// Visible peers with their `connection_id`s.
+    ///
+    /// Returns `(node_name, connection_id)` pairs for every visible peer
+    /// (same filter as [`nodes`](Self::nodes)). Used by the daemon to push
+    /// real connection IDs into the BIF layer's node pool snapshot so that
+    /// `erlang:nodes/2` with `#{connection_id => true}` returns the actual
+    /// counter rather than the placeholder `0`.
+    pub fn nodes_with_ids(&self) -> Vec<(String, u64)> {
+        self.pool
+            .iter()
+            .filter(|(_, p)| {
+                p.conn
+                    .negotiated_flags
+                    .contains(erly_erldist_tokio::DFlag::Published)
+            })
+            .map(|(name, p)| (name.clone(), p.connection_id))
+            .collect()
+    }
+
+    /// Hidden peers with their `connection_id`s.
+    ///
+    /// Returns `(node_name, connection_id)` pairs for hidden peers
+    /// (same filter as [`nodes_hidden`](Self::nodes_hidden)).
+    pub fn nodes_hidden_with_ids(&self) -> Vec<(String, u64)> {
+        self.pool
+            .iter()
+            .filter(|(_, p)| {
+                !p.conn
+                    .negotiated_flags
+                    .contains(erly_erldist_tokio::DFlag::Published)
+            })
+            .map(|(name, p)| (name.clone(), p.connection_id))
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -2359,6 +2445,35 @@ mod tests {
         let at = atom_table();
         let node = dream_node(&at);
         assert_eq!(node.peer_direction("ghost@nowhere"), None);
+    }
+
+    /// `nodes_with_ids` and `nodes_hidden_with_ids` return empty vecs for an
+    /// empty pool, and `alloc_connection_id` never returns 0.
+    #[test]
+    fn nodes_with_ids_empty_pool() {
+        let at = atom_table();
+        let node = dream_node(&at);
+        assert!(
+            node.nodes_with_ids().is_empty(),
+            "nodes_with_ids must be empty over an empty pool"
+        );
+        assert!(
+            node.nodes_hidden_with_ids().is_empty(),
+            "nodes_hidden_with_ids must be empty over an empty pool"
+        );
+    }
+
+    /// The connection-ID allocator never issues 0 (0 is reserved for the
+    /// `undefined` self-entry in `nodes/2`).
+    #[test]
+    fn connection_id_allocator_never_zero() {
+        for _ in 0..16 {
+            assert_ne!(
+                super::alloc_connection_id(),
+                0,
+                "connection_id 0 is reserved; alloc must skip it"
+            );
+        }
     }
 
     /// `accept_one` before `listen` is a typed `NotListening`, not a panic --

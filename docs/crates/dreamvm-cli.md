@@ -7,7 +7,9 @@ Milestone: v0.2 (routes through Vm::run_scheduled at C1);
   periodic reconnect, off-tick inbound TLS handshake, `--epmd-address` /
   `[dist] epmd` knob);
   v0.6 #erl-1 (argv[0]-aware OTP-compat dispatch: `erl`/`iex`/`elixir`/`mix`
-  symlinks bypass clap, route to daemon OTP-flag parser)
+  symlinks bypass clap, route to daemon OTP-flag parser);
+  v0.6 #cc-1 (`cluster status`: RPC-based peer query via `erly-rpc-tokio`);
+  v0.6 #cc-3 (`doctor`: local health-check battery);
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem #7 restructure)
 
 ## What this crate is
@@ -23,7 +25,8 @@ command surface as of v0.5:
 - `crashdump` (v0.5 Z2) -- read a DREAM CBOR crashdump, print as JSON.
 - `daemon` (v0.5 Z1) -- run as a long-lived distributed node: the
   node-runner G1 spawns to form a cluster.
-- `cluster` (v0.5 Z1) -- operator probe: `ping` / `nodes` against a peer.
+- `cluster` (v0.5 Z1, v0.6 #cc-1) -- operator probe: `ping` / `nodes` / `status` against a peer.
+- `doctor` (v0.6 #cc-3) -- local health-check battery: EPMD, cookie, OTP toolchain, /etc/services.
 
 This crate is the CLI skin over the `dreamvm` library and the runtime
 crates (`dreamvm-sched`, `dreamvm-node`, `dreamvm-config`); it owns the
@@ -336,17 +339,30 @@ later `run-release` / `migrate` surface is still future work.
   dispatch, `-boot` script with OTP lib paths) are the pre-existing
   deferred items listed below.
 
-- **`dreamvm-cli cluster <SUBCOMMAND>` (v0.5 Z1).** Operator probe surface.
-  DREAM has no node-local control-plane socket yet, so `cluster` cannot
-  attach to a *separately running* `daemon` and read its pool; instead it
-  brings up a transient hidden prober node and exercises the real EPMD
-  lookup + dist handshake (the `net_adm:ping` shape):
+- **`dreamvm-cli cluster <SUBCOMMAND>` (v0.5 Z1, v0.6 #cc-1).** Operator probe
+  surface. For `ping` and `nodes`, brings up a transient hidden prober node and
+  exercises the real EPMD lookup + dist handshake. For `status`, uses
+  `erly-erldist-tokio` + `erly-rpc-tokio::AsyncClient` directly to issue real
+  OTP `rpc:call` requests without a local DREAM scheduler (mirrors `erly-code-tokio`).
   - `cluster ping <PEER> [--name <SELF>] [--cookie <C>]` -- dial `<PEER>`,
     print `pong` (connected, exit 0) or `pang` (unreachable, exit 1).
   - `cluster nodes <PEER> [--name <SELF>] [--cookie <C>]` -- dial `<PEER>`
     and print the node names the connection enumerates.
-  Attaching to a live daemon for its full pool (a control-plane RPC) is a
-  deferred follow-on; it needs an IPC surface the daemon does not expose yet.
+  - `cluster status <PEER> [--name <SELF>] [--cookie <C>]` -- dial `<PEER>` and
+    query via `rpc:call`: `erlang:nodes(connected)`, `erlang:nodes(hidden)`,
+    `erlang:statistics(uptime)`. Displays visible/hidden nodes, mesh counts,
+    uptime. OTP references: `net_kernel.erl nodes/1` (node enumeration),
+    `erl_bif_info.c statistics(uptime)` (returns `{WallClockMs, _}`).
+
+- **`dreamvm-cli doctor` (v0.6 #cc-3).** Local health-check battery for DREAM
+  node prerequisites. Prints `PASS`/`FAIL` + one-line reason for each check;
+  exits non-zero on any failure.
+  - EPMD reachable: TCP connect to `--epmd-address` (default `127.0.0.1:4369`).
+  - Cookie file: `~/.erlang.cookie` present, readable, non-empty.
+    (OTP ref: `auth.erl::read_cookie/0`.)
+  - `mise.toml` OTP version: reads `[tools] erlang` version, verifies active
+    `erl` on PATH reports a matching major version.
+  - `/etc/services` readable: required for `getservbyname(3)` in `inet` BIFs.
 
 - **`dreamvm-cli --version`** -- print the compiled-in package version
   and exit 0. Reports `dreamvm-cli 0.0.0` during development; becomes

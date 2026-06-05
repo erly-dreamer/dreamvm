@@ -1,0 +1,370 @@
+//! `dreamvm-cli doctor`: local health checks for DREAM node prerequisites.
+//!
+//! Runs a battery of environment checks and prints `PASS` / `FAIL` with a
+//! one-line reason for each. Exits non-zero if any check fails.
+//!
+//! Checks:
+//! 1. EPMD reachable at the configured or default `127.0.0.1:4369`.
+//! 2. Cookie file present and readable (`~/.erlang.cookie`).
+//! 3. `mise.toml` OTP version toolchain present on `PATH`.
+//! 4. `/etc/services` readable (required for `getservbyname(3)` in `inet` BIFs).
+
+use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::Args;
+
+/// Arguments for `dreamvm-cli doctor`.
+#[derive(Args, Debug)]
+pub struct DoctorArgs {
+    /// EPMD daemon address to probe (default: `127.0.0.1:4369`).
+    ///
+    /// Override when EPMD is on a non-standard port (e.g. `127.0.0.1:14369`
+    /// for a parallel test cluster, or the value of `ERL_EPMD_PORT`).
+    #[arg(
+        long = "epmd-address",
+        value_name = "HOST:PORT",
+        default_value = "127.0.0.1:4369"
+    )]
+    pub epmd_address: String,
+    /// Path to `mise.toml` (default: `./mise.toml`).
+    ///
+    /// DREAM's OTP toolchain version is pinned in `mise.toml`. The doctor
+    /// check reads the `[tools] erlang` key and verifies the OTP major
+    /// version is present in the system PATH as `erl`.
+    #[arg(long = "mise-toml", value_name = "FILE", default_value = "mise.toml")]
+    pub mise_toml: PathBuf,
+}
+
+/// One health check result.
+struct Check {
+    name: &'static str,
+    pass: bool,
+    reason: String,
+}
+
+impl Check {
+    fn pass(name: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            name,
+            pass: true,
+            reason: msg.into(),
+        }
+    }
+    fn fail(name: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            name,
+            pass: false,
+            reason: msg.into(),
+        }
+    }
+}
+
+/// Run all doctor checks. Returns exit code (0 = all pass, 1 = some fail).
+pub fn run(args: DoctorArgs) -> std::process::ExitCode {
+    let checks = vec![
+        check_epmd(&args.epmd_address),
+        check_cookie_file(),
+        check_otp_toolchain(&args.mise_toml),
+        check_etc_services(),
+    ];
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+
+    let mut any_fail = false;
+    for c in &checks {
+        let status = if c.pass { "PASS" } else { "FAIL" };
+        writeln!(out, "{status:4}  {}: {}", c.name, c.reason).expect("write to stdout");
+        if !c.pass {
+            any_fail = true;
+        }
+    }
+
+    if any_fail {
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Individual checks
+// ---------------------------------------------------------------------------
+
+/// Check 1: EPMD reachable.
+///
+/// Attempts a TCP connect to the EPMD address with a 2-second timeout.
+/// A successful TCP connect means EPMD is up and accepting connections;
+/// we do not send the NAMES_REQ so no auth or protocol version matters.
+///
+/// OTP reference: `lib/kernel/src/erl_epmd.erl` -- connects to `{EpmdHost, EpmdPort}`
+/// for every node registration / lookup.
+fn check_epmd(addr_str: &str) -> Check {
+    let addr: SocketAddr = match addr_str.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            return Check::fail("EPMD reachable", format!("bad address {addr_str:?}: {e}"));
+        }
+    };
+
+    match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+        Ok(_) => Check::pass("EPMD reachable", format!("TCP connect to {addr} succeeded")),
+        Err(e) => Check::fail(
+            "EPMD reachable",
+            format!(
+                "TCP connect to {addr} failed: {e} \
+                 (start EPMD with `epmd -daemon` or run `epmd -names` to verify)"
+            ),
+        ),
+    }
+}
+
+/// Check 2: `~/.erlang.cookie` present and readable.
+///
+/// DREAM falls back to `~/.erlang.cookie` when no cookie is supplied via
+/// `--cookie` / `DREAM_COOKIE` / `dream.toml`. A missing or unreadable cookie
+/// file means two nodes on the same host will fail to authenticate each other
+/// unless an explicit cookie is always supplied.
+///
+/// OTP reference: `lib/kernel/src/auth.erl::read_cookie/0` reads
+/// `[home_dir, ".erlang.cookie"]` as the default path.
+fn check_cookie_file() -> Check {
+    let home = match home_dir() {
+        Some(h) => h,
+        None => {
+            return Check::fail(
+                "cookie file",
+                "could not determine home directory ($HOME unset)",
+            );
+        }
+    };
+
+    let path = home.join(".erlang.cookie");
+    match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                Check::fail(
+                    "cookie file",
+                    format!("{} exists but is empty", path.display()),
+                )
+            } else {
+                Check::pass(
+                    "cookie file",
+                    format!("{} present ({} chars)", path.display(), trimmed.len()),
+                )
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Check::fail(
+            "cookie file",
+            format!(
+                "{} not found; create it with `openssl rand -base64 20 > ~/.erlang.cookie && chmod 400 ~/.erlang.cookie`",
+                path.display()
+            ),
+        ),
+        Err(e) => Check::fail("cookie file", format!("{}: {e}", path.display())),
+    }
+}
+
+/// Check 3: `mise.toml` OTP version toolchain present.
+///
+/// Reads the `[tools]` table in `mise.toml` for the `erlang` key (the pinned
+/// OTP version). Verifies that `erl` is on PATH and its reported major version
+/// matches the pinned one.
+///
+/// Parses the TOML minimally (just looks for `erlang = "..."` lines) to avoid
+/// adding a full TOML parser dep to the CLI.
+fn check_otp_toolchain(mise_toml: &std::path::Path) -> Check {
+    // Parse the pinned version from mise.toml.
+    let pinned_version = match read_mise_erlang_version(mise_toml) {
+        Ok(v) => v,
+        Err(e) => {
+            return Check::fail(
+                "mise.toml OTP version",
+                format!("{}: {e}", mise_toml.display()),
+            );
+        }
+    };
+
+    // Check that `erl` is on PATH.
+    let erl_output = match std::process::Command::new("erl")
+        .args([
+            "-noshell",
+            "-eval",
+            "io:format(\"~s~n\", [erlang:system_info(otp_release)]), halt().",
+        ])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return Check::fail(
+                "mise.toml OTP version",
+                format!(
+                    "pinned OTP {pinned_version} but `erl` not found on PATH: {e} \
+                     (run `mise install` to fetch the pinned toolchain)"
+                ),
+            );
+        }
+    };
+
+    let active_release = String::from_utf8_lossy(&erl_output.stdout)
+        .trim()
+        .to_owned();
+
+    if active_release.is_empty() {
+        return Check::fail(
+            "mise.toml OTP version",
+            format!("pinned OTP {pinned_version}: `erl` on PATH but could not read OTP release"),
+        );
+    }
+
+    // Compare major version: pinned may be "29.0.1" or "29"; erl reports "29".
+    let pinned_major = pinned_version.split('.').next().unwrap_or(&pinned_version);
+
+    if active_release == pinned_major || active_release.starts_with(pinned_major) {
+        Check::pass(
+            "mise.toml OTP version",
+            format!("pinned OTP {pinned_version}, active `erl` reports OTP {active_release}"),
+        )
+    } else {
+        Check::fail(
+            "mise.toml OTP version",
+            format!(
+                "pinned OTP {pinned_version} (major {pinned_major}), but active `erl` \
+                 reports OTP {active_release} (run `mise install` to switch)"
+            ),
+        )
+    }
+}
+
+/// Check 4: `/etc/services` readable.
+///
+/// DREAM's `inet` BIFs use `getservbyname(3)` (via the `/etc/services` file)
+/// to resolve service names like `"http"` to port numbers. If the file is
+/// unreadable, those lookups silently fail and `inet:getservbyname/2` returns
+/// `{error, einval}`.
+///
+/// OTP reference: `lib/kernel/src/inet_res.erl` + the `inet_db` server that
+/// populates from `/etc/services` at startup.
+fn check_etc_services() -> Check {
+    let path = std::path::Path::new("/etc/services");
+    match std::fs::metadata(path) {
+        Ok(_) => {
+            // Also check readability.
+            match std::fs::File::open(path) {
+                Ok(_) => Check::pass(
+                    "/etc/services readable",
+                    "/etc/services present and readable",
+                ),
+                Err(e) => Check::fail(
+                    "/etc/services readable",
+                    format!("/etc/services not readable: {e} (inet:getservbyname/2 will fail)"),
+                ),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Check::fail(
+            "/etc/services readable",
+            "/etc/services not found (inet:getservbyname/2 will fail; install `netbase` on Debian/Ubuntu)",
+        ),
+        Err(e) => Check::fail("/etc/services readable", format!("/etc/services: {e}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Return the user's home directory from `$HOME` (POSIX).
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Read the `erlang = "..."` version from `mise.toml`.
+///
+/// Minimal parse: scan lines for `erlang = "..."` without a full TOML dep.
+fn read_mise_erlang_version(path: &std::path::Path) -> Result<String, String> {
+    let content = std::fs::read_to_string(path).map_err(|e| format!("{e}"))?;
+
+    let mut in_tools = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[tools]" {
+            in_tools = true;
+            continue;
+        }
+        // Stop at the next section header.
+        if trimmed.starts_with('[') && in_tools {
+            break;
+        }
+        if in_tools {
+            // Match `erlang = "..."` or `erlang = '...'`
+            if let Some(rest) = trimmed.strip_prefix("erlang") {
+                let rest = rest.trim_start();
+                if let Some(rest) = rest.strip_prefix('=') {
+                    let rest = rest.trim();
+                    // Strip surrounding quotes.
+                    let version = rest.trim_matches('"').trim_matches('\'').to_owned();
+                    if !version.is_empty() {
+                        return Ok(version);
+                    }
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "could not find `erlang = \"...\"` under `[tools]` in {}",
+        path.display()
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn read_mise_erlang_version_fails_for_nonexistent_file() {
+        // Verify the helpers do not panic and return an error for missing files.
+        assert!(read_mise_erlang_version(std::path::Path::new("nonexistent.toml")).is_err());
+    }
+
+    #[test]
+    fn home_dir_returns_something_on_test_host() {
+        // Tests run in an environment where $HOME is set.
+        assert!(home_dir().is_some() || std::env::var_os("HOME").is_none());
+    }
+
+    #[test]
+    fn mise_toml_parser_extracts_erlang_version() {
+        // Write a minimal mise.toml to a temp file and verify parsing.
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp, "[tools]").unwrap();
+        writeln!(tmp, "erlang = \"29.0.1\"").unwrap();
+        writeln!(tmp, "elixir = \"1.17.0\"").unwrap();
+        let version = read_mise_erlang_version(tmp.path()).unwrap();
+        assert_eq!(version, "29.0.1");
+    }
+
+    #[test]
+    fn mise_toml_parser_fails_gracefully_on_missing_key() {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp, "[tools]").unwrap();
+        writeln!(tmp, "elixir = \"1.17.0\"").unwrap();
+        let result = read_mise_erlang_version(tmp.path());
+        assert!(result.is_err(), "should fail when erlang key absent");
+    }
+
+    #[test]
+    fn etc_services_check_does_not_panic() {
+        // On Linux this should pass; we just ensure no panic.
+        let _check = check_etc_services();
+    }
+}

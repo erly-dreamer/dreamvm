@@ -1219,6 +1219,13 @@ Still open:
   by the daemon after each `poll_all` cycle (~50ms eventual consistency).
   `DreamNode::nodes_hidden()` added. `nodes/2` extended to enumerate peers
   with `node_type => visible | hidden` and placeholder `connection_id => 0`.
+  `nodes/2 connection_id real tracking` CLOSED (#cc-2): `PooledPeer`
+  carries a `connection_id: u64` field assigned from a VM-global atomic
+  counter (`NEXT_CONNECTION_ID`) on each `fold_peer` call. Exposed via
+  `DreamNode::nodes_with_ids()` / `nodes_hidden_with_ids()`; daemon pushes
+  real IDs in `update_node_pool`; `bif_nodes_2` now returns the actual counter
+  instead of placeholder 0. Matches OTP `erts_find_or_insert_dist_entry` counter
+  semantics. `dreamvm-node` + `dreamvm-bif-erlang` + `dreamvm-cli` daemon path.
 - **`global` module BIFs**: `global:register_name/{2,3}`,
   `unregister_name/1`, `re_register_name/{2,3}`, `whereis_name/1`,
   `send/2`, `sync/0`, `notify_all_name/3`. Verified: these are NOT
@@ -1606,7 +1613,12 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
   (silent delivery failure).
 - **`dreamvm-cli` `AtomTable::default()` per-call** in helpers.
 - **CLI panic on user-supplied input** -- UX failure.
-- `dreamvm-cli` `cluster status` subcommand (control-plane RPC).
+- `dreamvm-cli` `cluster status` subcommand (control-plane RPC) -- CLOSED
+  (#cc-1): `cluster status <peer>` connects via `erly-erldist-tokio` + drives
+  an `erly-rpc-tokio::AsyncClient` to issue `erlang:nodes(connected)`,
+  `erlang:nodes(hidden)`, and `erlang:statistics(uptime)` RPC calls against
+  the peer. Displays visible nodes, hidden nodes, mesh counts, and uptime.
+  No local DREAM scheduler required (mirrors `erly-code-tokio` pattern).
 
 ---
 
@@ -1637,6 +1649,13 @@ person reach for daily that DREAM may not yet provide?
   `"json"`). `daemon run_inner` calls `dreamvm_logging::init(Format::
   Json, level)` when `format == "json"`. `dream.toml [logging] format`
   and `DREAM_LOG_FORMAT` env var both wired.
+- **`dreamvm-cli doctor` health-check subcommand -- CLOSED (#cc-3).**
+  `doctor [--epmd-address H:P] [--mise-toml F]` runs a battery of local
+  checks: EPMD reachable (TCP connect), `~/.erlang.cookie` present and
+  readable, `mise.toml` OTP version matches active `erl` on PATH, and
+  `/etc/services` readable. Prints `PASS`/`FAIL` + reason per check;
+  exits non-zero on any FAIL. Useful as a first-day setup validator and
+  pre-launch sanity check in deployment scripts.
 - **HTTP `/healthz` + `/readyz` built-in endpoint** -- lightweight
   liveness (process alive) + readiness (AC started + dist mesh
   connected) probes. Avoids bespoke Phoenix middleware for k8s.

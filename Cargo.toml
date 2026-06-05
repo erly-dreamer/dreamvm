@@ -151,6 +151,7 @@ erly-erldist-tokio = { path = "../erly/crates/erly-erldist-tokio" }
 # tokio-rustls socket with mTLS + check_ip peer authentication.
 erly-erldist-tls-tokio = { path = "../erly/crates/erly-erldist-tls-tokio" }
 erly-epmd-tokio = { path = "../erly/crates/erly-epmd-tokio" }
+erly-rpc = { path = "../erly/crates/erly-rpc" }
 erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }
 erly-node-substrate = { path = "../erly/crates/erly-node-substrate" }
 erly-node-tokio = { path = "../erly/crates/erly-node-tokio" }

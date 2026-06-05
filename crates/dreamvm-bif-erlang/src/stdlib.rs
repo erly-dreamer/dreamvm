@@ -784,15 +784,17 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 
     // Visible peers.
     if effective_visible {
-        for name in lifecycle::read_visible_peers_bif() {
+        for (name, cid) in lifecycle::read_visible_peers_with_ids_bif() {
             let node_term = match erly_symbols::Atom::from_utf8(name.as_bytes()) {
                 Ok(a) => Term::atom(a),
                 Err(_) => continue,
             };
             let mut info_pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
             if want_connection_id {
-                // DREAM does not track per-connection IDs; return 0 as placeholder.
-                info_pairs.push((atom_named("connection_id"), Term(Repr::Int(0))));
+                // Real connection_id from the physical connection counter.
+                // OTP returns a Uint32; DREAM uses u64 internally but clamps
+                // to i64 for Term::Int (fits; connection counts never reach 2^63).
+                info_pairs.push((atom_named("connection_id"), Term(Repr::Int(cid as i64))));
             }
             if want_node_type {
                 info_pairs.push((atom_named("node_type"), atom_named("visible")));
@@ -804,14 +806,14 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 
     // Hidden peers.
     if effective_hidden {
-        for name in lifecycle::read_hidden_peers_bif() {
+        for (name, cid) in lifecycle::read_hidden_peers_with_ids_bif() {
             let node_term = match erly_symbols::Atom::from_utf8(name.as_bytes()) {
                 Ok(a) => Term::atom(a),
                 Err(_) => continue,
             };
             let mut info_pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
             if want_connection_id {
-                info_pairs.push((atom_named("connection_id"), Term(Repr::Int(0))));
+                info_pairs.push((atom_named("connection_id"), Term(Repr::Int(cid as i64))));
             }
             if want_node_type {
                 info_pairs.push((atom_named("node_type"), atom_named("hidden")));
@@ -4168,7 +4170,18 @@ mod phase4_iter_tests {
         // Use the shared test lock from lifecycle so stdlib + lifecycle tests
         // don't race on the same global node pool.
         let _guard = crate::lifecycle::test_global_lock().lock().unwrap();
-        crate::lifecycle::update_node_pool(visible, hidden);
+        // Convert to (name, connection_id) pairs; use sequential IDs for tests.
+        let vis: Vec<(String, u64)> = visible
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| (n, (i + 1) as u64))
+            .collect();
+        let hid: Vec<(String, u64)> = hidden
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| (n, (i + 1001) as u64))
+            .collect();
+        crate::lifecycle::update_node_pool(vis, hid);
         f();
         crate::lifecycle::update_node_pool(vec![], vec![]);
     }
@@ -4301,6 +4314,44 @@ mod phase4_iter_tests {
                 assert!(node_types.contains(&"hidden".to_string()));
             },
         );
+    }
+
+    #[test]
+    fn nodes_2_visible_with_connection_id_returns_real_id() {
+        // Verify that real connection IDs (non-zero) flow from the pool into
+        // the nodes/2 return value (regression guard for the old placeholder 0).
+        with_pool(vec!["cid_peer@host".to_owned()], vec![], || {
+            let opts = map_of(&[(atom("connection_id"), atom("true"))]);
+            let r = bif_nodes_2_inner(atom("visible"), opts).unwrap();
+            let mut cur = r;
+            let mut found_cid: Option<i64> = None;
+            loop {
+                match cur.into_repr() {
+                    Repr::Nil => break,
+                    Repr::Cons(cell) => {
+                        let (head, tail) = *cell;
+                        if let Repr::Tuple(t) = head.into_repr()
+                            && let Repr::Map(m) = &t[1].0
+                        {
+                            for (k, v) in m {
+                                if let (Repr::Atom(ka), Repr::Int(cid)) = (&k.0, &v.0)
+                                    && ka.atom().as_str() == "connection_id"
+                                {
+                                    found_cid = Some(*cid);
+                                }
+                            }
+                        }
+                        cur = tail;
+                    }
+                    _ => break,
+                }
+            }
+            let cid = found_cid.expect("connection_id should be present in info map");
+            assert!(
+                cid > 0,
+                "connection_id must be non-zero for a real peer; got {cid}"
+            );
+        });
     }
 
     /// Collect an Erlang proper list of atoms into a Vec<String>.
