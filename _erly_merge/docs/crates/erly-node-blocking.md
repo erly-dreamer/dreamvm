@@ -1098,9 +1098,10 @@ applies.
 `-blocking` family), and the first batch of the cross-family sweep --
 `Node::start_code_blocking`, `Node::start_file_blocking`,
 `Node::start_global_blocking`, `Node::start_net_kernel_blocking`,
-`Node::start_pg_blocking`, `Node::start_supervisor_blocking`,
-`Node::start_sys_blocking`, `Node::start_system_info_blocking`. All
-are part of the current Public surface.
+`Node::start_pg_blocking`, `Node::start_port_info_blocking`,
+`Node::start_supervisor_blocking`, `Node::start_sys_blocking`,
+`Node::start_system_info_blocking`. All are part of the current Public
+surface.
 
 **Forward-declared (ship per-family on demand):** the remaining
 `-live` families listed below. Per ADR 0025's sequencing they land
@@ -1157,7 +1158,8 @@ return the allocated `Mailbox` alongside the `Pid`:
 - `Node::start_persistent_term_blocking(&self) -> (PersistentTermClient, Pid)`
 - `Node::start_pg_blocking` -- **shipped**;
   `(&mut self, peer: &NodeName) -> Result<(PgClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
-- `Node::start_port_info_blocking(&self) -> (PortInfoClient, Pid)`
+- `Node::start_port_info_blocking` -- **shipped**;
+  `(&mut self, peer: &NodeName) -> Result<(PortInfoClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_process_info_blocking` -- **shipped** (see above);
   `(&mut self, peer: &NodeName) -> Result<(ProcessInfoClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_supervisor_blocking` -- **shipped**;

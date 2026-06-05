@@ -33,6 +33,7 @@ erly-file-blocking = { path = "../erly-file-blocking" }
 erly-global-blocking = { path = "../erly-global-blocking" }
 erly-net-kernel-blocking = { path = "../erly-net-kernel-blocking" }
 erly-pg-blocking = { path = "../erly-pg-blocking" }
+erly-port-info-blocking = { path = "../erly-port-info-blocking" }
 erly-process-info-blocking = { path = "../erly-process-info-blocking" }
 erly-supervisor-blocking = { path = "../erly-supervisor-blocking" }
 erly-sys-blocking = { path = "../erly-sys-blocking" }
