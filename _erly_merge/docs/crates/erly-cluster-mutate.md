@@ -690,11 +690,13 @@ canonical type per the CLAUDE.md pitfall; no local copy).
   design question not yet resolved. **Trigger:** cross-version
   consumer appears.
 - **Async-adapter bridge (`erly-cluster-mutate-tokio`-style).**
-  The `Adapter` trait makes async adapters straightforward. v0.1
-  ships against the blocking adapter. Engineering reason: the
-  tokio-side adapter (`erly-erldist-tokio`) is not yet stable.
-  **Trigger:** `erly-erldist-tokio` lands and stabilises the
-  `Adapter` trait shape for async callers.
+  The `Adapter` trait makes async adapters straightforward, and
+  `erly-erldist-tokio` (Status: ready) provides the async
+  adapter shape. Engineering reason: no consumer has surfaced
+  a need for an async `erly-cluster-mutate-tokio` sibling --
+  the bridge would be mechanical wiring, not research. **Trigger:**
+  a consumer that drives cluster mutation from a tokio runtime
+  surfaces.
 - **`erly-authorization` capability-tier gating.** See Q4
   resolution above. Engineering reason: `erly-authorization`
   does not have a scope doc; co-designing the seam before the
