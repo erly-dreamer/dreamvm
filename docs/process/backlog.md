@@ -204,13 +204,12 @@ that warrants attention in the next session.
   the whole milestone. The `#[bif]` macro generates registry
   submission for regular BIFs but not process-aware ones; those must
   be hand-wired into `PROCESS_BIF_REGISTRY` or they are completely
-  unreachable. **Audit pass needed**: grep `#[bif(.*wants_process =
-  true)]` across the codebase; for each, confirm a corresponding
-  entry exists in `PROCESS_BIF_REGISTRY`. **Tooling fix**: extend
-  `cargo xtask check-bif-duplicates` to also flag any
+  unreachable. **Audit pass DONE** (Phase 8b end): grep-confirmed
+  63 `wants_process=true` BIFs match 63 `PROCESS_BIF_REGISTRY`
+  entries. The surface is in sync now. **Tooling fix STILL OPEN**:
+  extend `cargo xtask check-bif-duplicates` to also flag any
   `wants_process = true` BIF that lacks a `PROCESS_BIF_REGISTRY`
-  entry. Today only 5 BIFs were missing (all trace-related); the
-  pattern could hide elsewhere.
+  entry, so future additions can't silently regress.
 
 - **kernel:trace session isolation is missing.** The session-aware
   API surface works end-to-end, but `Session` is accepted-and-
