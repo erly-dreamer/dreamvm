@@ -736,7 +736,6 @@ fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> std::path::PathBuf {
 /// or the Phoenix `_build/` tree) are not present. Unix-only.
 #[cfg(unix)]
 #[test]
-#[ignore = "v0.6: Phoenix PubSub adapter crashes at `pg:notify/4` with `{bad_generator, false}` -- map-comprehension generator (`Key := Value <- Map`) syntax not implemented in interp (standing landmine in plan.md)"]
 fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
     use std::io::Read;
     use std::process::{Command, Stdio};

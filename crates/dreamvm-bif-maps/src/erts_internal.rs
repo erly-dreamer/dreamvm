@@ -48,6 +48,98 @@ use erly_symbols::Atom;
 
 use crate::helpers::as_map;
 
+/// `erts_internal:mc_iterator/1` -- map-comprehension iterator entry.
+///
+/// Compiler-generated code for `[ ... || K := V <- Map ]` calls this once
+/// at comprehension entry. OTP source (`erts/preloaded/src/erts_internal.erl`):
+///
+/// ```erlang
+/// mc_iterator(Map) when is_map(Map) ->
+///     erts_internal:map_next(0, Map, iterator);
+/// mc_iterator([Path | Map]) ->
+///     try erts_internal:map_next(Path, Map, iterator) of
+///         Iter -> Iter
+///     catch error:badarg -> [] end;
+/// mc_iterator(MapIter) ->
+///     case is_map_iter(MapIter) of
+///         true -> MapIter;
+///         false -> []
+///     end.
+/// ```
+///
+/// Returns whatever `map_next/3` produces: the atom `none` (empty map),
+/// or a `{K, V, NextIter}` triple chain.
+///
+/// Non-map / non-iterator inputs return the empty list `[]`, NOT `false`.
+/// The compiler-generated comprehension code reaches a `bad_generator`
+/// error path only when this returns `[]` AND the original argument was
+/// not iterable -- but the outer test for the comprehension's first
+/// `is_nil` check matches an empty result either way, so an empty map /
+/// empty iterator / non-iterable all surface as "no iterations" without
+/// raising. (The compiler emits a `bad_generator` error only on the
+/// inner lambda when the iterator state shape is unrecognised, not
+/// here.)
+#[bif(module = "erts_internal", name = "mc_iterator", arity = 1, cost = 1)]
+pub fn bif_mc_iterator(arg: Term) -> Result<Term, Exception> {
+    // Map: delegate to map_next(0, Map, iterator).
+    if as_map(&arg).is_some() {
+        let zero = Term(Repr::Int(0));
+        let iterator_atom =
+            Term::atom(Atom::from_utf8(b"iterator").expect("iterator is a valid atom"));
+        return bif_map_next_inner(zero, arg, iterator_atom);
+    }
+    // `[Path | Map]` improper-list iterator form.
+    if let Repr::Cons(cell) = &arg.0
+        && as_map(&cell.1).is_some()
+    {
+        let path = cell.0.clone();
+        let map = cell.1.clone();
+        let iterator_atom =
+            Term::atom(Atom::from_utf8(b"iterator").expect("iterator is a valid atom"));
+        // OTP catches badarg here and returns []; we do the same.
+        return Ok(bif_map_next_inner(path, map, iterator_atom).unwrap_or_else(|_| Term::nil()));
+    }
+    // `{K, V, Iter}` triple form: valid iterator -- return as-is.
+    if let Repr::Tuple(elems) = &arg.0
+        && elems.len() == 3
+    {
+        return Ok(arg);
+    }
+    // `none`: valid iterator (exhausted).
+    if matches!(&arg.0, Repr::Atom(a) if a.atom().as_str() == "none") {
+        return Ok(arg);
+    }
+    // Anything else: surface as `[]` (no iterations). Matches OTP's
+    // `is_map_iter -> false -> []` fall-through.
+    Ok(Term::nil())
+}
+
+/// `erts_internal:mc_refill/1` -- advance a map-comprehension iterator.
+///
+/// Compiler-generated code calls this when the iterator is shaped as
+/// `[Path | Map]` (i.e. needs a refill batch). OTP source:
+///
+/// ```erlang
+/// mc_refill([Path | Map]) ->
+///     erts_internal:map_next(Path, Map, iterator).
+/// ```
+///
+/// Raises `error:badarg` for any non-`[Path | Map]` input -- matching
+/// OTP, which has only one clause and crashes on a shape mismatch.
+#[bif(module = "erts_internal", name = "mc_refill", arity = 1, cost = 1)]
+pub fn bif_mc_refill(arg: Term) -> Result<Term, Exception> {
+    if let Repr::Cons(cell) = &arg.0
+        && as_map(&cell.1).is_some()
+    {
+        let path = cell.0.clone();
+        let map = cell.1.clone();
+        let iterator_atom =
+            Term::atom(Atom::from_utf8(b"iterator").expect("iterator is a valid atom"));
+        return bif_map_next_inner(path, map, iterator_atom);
+    }
+    Err(Exception::badarg_no_interner())
+}
+
 /// `erts_internal:map_next/3` -- the iterator-protocol primitive.
 ///
 /// `Path` is an integer index into the map's sorted entries (DREAM's

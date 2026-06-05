@@ -1098,30 +1098,12 @@ pub fn bif_erts_internal_notify_breakpoint_hit(
     Ok(ok())
 }
 
-// ---------------------------------------------------------------------------
-// erts_internal:mc_iterator/1 + erts_internal:mc_refill/1
-// ---------------------------------------------------------------------------
-//
-// Match-context iterators for lazy binary-match iteration (OTP 27+).
-// Used by generated code for `binary:match` and similar patterns.
-// DREAM stub: callers fall back gracefully when the iterator is exhausted.
-
-/// `erts_internal:mc_iterator(Binary) -> iterator() | false`.
-///
-/// Create a match-context iterator for a binary. DREAM returns `false`
-/// (no match context) so callers use the fallback path.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "mc_iterator", arity = 1, cost = 1)]
-pub fn bif_erts_internal_mc_iterator(_binary: Term) -> Result<Term, Exception> {
-    Ok(atom_false())
-}
-
-/// `erts_internal:mc_refill(Iterator) -> {[Match,...], NewIter} | {[], none}`.
-///
-/// Refill a match-context iterator. DREAM returns `{[], none}`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "mc_refill", arity = 1, cost = 1)]
-pub fn bif_erts_internal_mc_refill(_iter: Term) -> Result<Term, Exception> {
-    Ok(Term(Repr::Tuple(vec![Term::nil(), atom_named("none")])))
-}
+// NOTE: erts_internal:mc_iterator/1 + mc_refill/1 are MAP-comprehension
+// iterators (OTP 26+, used by code generated from `[ ... || K := V <- Map ]`).
+// They are implemented in dreamvm-bif-maps (where map_next/3 lives) so they
+// can delegate to map_next directly. The earlier mistake here was treating
+// them as binary match-context iterators -- they are not; they only handle
+// map / map-iterator inputs.
 
 // ---------------------------------------------------------------------------
 // Unit tests
@@ -1433,23 +1415,6 @@ mod tests {
         }
     }
 
-    // ---- mc_iterator / mc_refill ----
-
-    #[test]
-    fn mc_iterator_returns_false() {
-        let b = Term(Repr::Binary(b"abc".to_vec()));
-        let r = bif_erts_internal_mc_iterator_inner(b).unwrap();
-        assert_eq!(r, atom_false());
-    }
-
-    #[test]
-    fn mc_refill_returns_none_pair() {
-        let r = bif_erts_internal_mc_refill_inner(nil()).unwrap();
-        if let Repr::Tuple(elems) = &r.0 {
-            assert_eq!(elems[0], Term::nil());
-            assert_eq!(elems[1], atom_named("none"));
-        } else {
-            panic!("expected tuple");
-        }
-    }
+    // mc_iterator / mc_refill moved to dreamvm-bif-maps -- see the note
+    // above the test module.
 }

@@ -29,7 +29,7 @@ use crate::construction::{
     maps_from_keys_shim, maps_from_list_shim, maps_is_key_shim, maps_new_shim, maps_size_shim,
     maps_to_list_shim,
 };
-use crate::erts_internal::bif_map_next_shim;
+use crate::erts_internal::{bif_map_next_shim, bif_mc_iterator_shim, bif_mc_refill_shim};
 use crate::higher_order::{
     maps_intersect_with_3_ho, maps_iterator_2_fun_ho, maps_merge_with_3_ho, maps_update_with_3_ho,
     maps_update_with_4_ho,
@@ -246,6 +246,24 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: 2,
         func: bif_map_next_shim,
+    },
+    // Map-comprehension iterator helpers (OTP 26+). Compiler-generated
+    // code for `[ ... || K := V <- Map ]` calls mc_iterator/1 at entry
+    // and mc_refill/1 inside the recursive lambda. Both delegate to
+    // map_next/3.
+    BifEntry {
+        module: "erts_internal",
+        function: "mc_iterator",
+        arity: 1,
+        cost: 1,
+        func: bif_mc_iterator_shim,
+    },
+    BifEntry {
+        module: "erts_internal",
+        function: "mc_refill",
+        arity: 1,
+        cost: 1,
+        func: bif_mc_refill_shim,
     },
 ];
 

@@ -85,7 +85,6 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// probe runs on the regular gate now that `dreamvm-sched/fixtures/` is
 /// wired up (Chain A, v0.6). Skips cleanly when acceptance fixtures absent.
 #[test]
-#[ignore = "v0.6: Phoenix PubSub adapter crashes at `pg:notify/4` with `{bad_generator, false}` -- map-comprehension generator (`Key := Value <- Map`) syntax not implemented in interp (standing landmine in plan.md)"]
 fn phase5_application_ensure_all_started_phoenix() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase5 probe: mise OTP 29.0.1 not installed");
