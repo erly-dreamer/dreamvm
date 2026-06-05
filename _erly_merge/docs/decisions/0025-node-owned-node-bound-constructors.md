@@ -486,36 +486,36 @@ owned-adapter `-live` families only.
 
 ## Implementation status
 
-**Phase 1 (pilot pair, LANDED).** The Node-bound construction
-primitive (`NodePeerHandle` in
-`crates/erly-node-blocking/src/client_host.rs`) and its shared
-helper (`Node::start_client_parts` at
-`crates/erly-node-blocking/src/node.rs:2002`) are shipped. Two
-families ride that primitive today:
+**Sweep complete.** The Node-bound construction primitive
+(`NodePeerHandle` in `crates/erly-node-blocking/src/client_host.rs`)
+and its shared helper (`Node::start_client_parts` in
+`crates/erly-node-blocking/src/node.rs`) are shipped, and every
+owned-adapter `-blocking` capability family enumerated in this
+ADR's *Scope* section now has a shipped `Node::start_X_blocking`
+method on `erly-node-blocking`. The canonical pattern -- allocate a
+local pid via `NodeCore::allocate_client_pid`, bind the
+`NodePeerHandle` to the peer entry, wrap with the family's
+`with_adapter`, return `(Client, Pid, Mailbox)` -- is uniform across
+the surface. The two pilots remain instructive:
 
-- `Node::start_rpc` (`crates/erly-node-blocking/src/node.rs:1962`)
-  -- the canonical entry point for the multi-family adapter-
-  sharing case named in ADR 0024.
-- `Node::start_process_info_blocking`
-  (`crates/erly-node-blocking/src/node.rs:1985`) -- the
-  representative phase-9.5 `-blocking` family, demonstrating the
+- `Node::start_rpc` -- the canonical entry point for the
+  multi-family adapter-sharing case named in ADR 0024; its return
+  shape `(Rpc, NodePeerHandle, Pid, Mailbox)` includes the handle
+  because a bare `Rpc` has no adapter to drive.
+- `Node::start_process_info_blocking` -- the representative
+  phase-9.5 `-blocking` family, demonstrating the
   `with_adapter`-wrapping pattern (`(Client, Pid, Mailbox)` return
-  shape) every remaining family inherits.
+  shape) every other family inherits.
 
-The pilot pair pins the shape: allocate a local pid via
-`NodeCore::allocate_client_pid`, bind the `NodePeerHandle` to the
-peer entry, wrap with the family's `with_adapter`, return
-`(Client, Pid, Mailbox)` (or, for `start_rpc`,
-`(Rpc, NodePeerHandle, Pid, Mailbox)` -- the bare-`Rpc` case
-returns the handle so the consumer can drive it).
-
-**Phase 2 (cross-family sweep, queued).** The remaining
-`-blocking` capability families enumerated in this ADR's *Scope*
-section above each take one `Node::start_X_blocking` method per
-the pilot shape. The sweep is queued in
-`docs/process/backlog.md` as the cross-cutting
-`Node::start_X_blocking sweep (ADR 0025)` entry. The engineering
-deferral is the coherent-chunk argument: ~13 families with the
-same mechanical shape are landed as one sweep, not per-family.
-The decision was made here; the queueing is scheduling, not a
-re-open of the design.
+The complete shipped surface: `Node::start_rpc`,
+`Node::start_app_runtime_blocking`, `Node::start_code_blocking`,
+`Node::start_cprof_blocking`, `Node::start_eprof_blocking`,
+`Node::start_file_blocking`, `Node::start_fprof_blocking`,
+`Node::start_global_blocking`, `Node::start_instrument_blocking`,
+`Node::start_msacc_blocking`, `Node::start_net_kernel_blocking`,
+`Node::start_pg_blocking`, `Node::start_port_info_blocking`,
+`Node::start_process_info_blocking`, `Node::start_supervisor_blocking`,
+`Node::start_sys_blocking`, `Node::start_system_info_blocking`,
+`Node::start_trace_blocking`. New owned-adapter `-blocking`
+families adopt the same `Node::start_X_blocking` shape from day
+one.
