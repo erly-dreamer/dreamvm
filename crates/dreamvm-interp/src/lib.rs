@@ -2587,35 +2587,46 @@ fn dispatch_erlang_runtime_bif(
         // erlang:finish_after_on_load(Module, Keep) -> ok
         //
         // OTP: `erts/emulator/beam/erl_bif_info.c:finish_after_on_load_2`
-        // (also `erl_bif_code.c`). Called by `init` after an `on_load`
-        // function has been executed: Keep=true commits the new code,
-        // Keep=false rolls back to the old generation (or removes the module
-        // if there was no prior generation).
+        // (also `erl_bif_code.c`). Called by `erts_code_purger` after an
+        // `on_load` function has been executed: Keep=true commits the new code
+        // (module becomes callable), Keep=false rolls back to the old generation
+        // (or removes the module if there was no prior generation).
         //
-        // DREAM stub: `on_load` hooks are not yet driven through a separate
-        // spawned process at v0.5 (deferred per `docs/crates/
-        // dreamvm-code-server.md` scope doc "on_load deferred to G1"). The
-        // empirical Phase 3 boot loop will surface whether this BIF is
-        // called before Phoenix boots; if it is, a real implementation will
-        // be needed. For now, return `ok` unconditionally.
+        // DREAM architecture: `Scheduler::run_on_load_for_module` handles the
+        // on_load spawning and outcome entirely at the Rust level (before the
+        // module becomes visible in the dispatch table). It calls
+        // `PurgerState::finish_after_on_load` directly when the runner fails.
+        // When it succeeds, the module is already committed.
         //
-        // TODO(G1): implement real Keep=true/false state transition over
-        // `CodeServer::rollback_to_old` / the two-version swap. The
-        // `rollback_to_old` API already exists in `dreamvm-code-server`
-        // for the cluster-reload rollback path; the same mechanic applies
-        // here for the on_load failure path.
+        // This BIF is called by OTP's `erts_code_purger.erl` in response to
+        // the on_load process exiting. In DREAM's execution path the module
+        // state has already been resolved (committed or rolled back) by the
+        // Rust-level logic, so calling this BIF from interpreted code is a
+        // no-op in the common case. We wire it to the code server here for
+        // correctness on the failure path: if for any reason interpreted code
+        // calls `finish_after_on_load(Mod, false)`, we roll back the load.
         ("finish_after_on_load", 2) => {
-            // Validate Module is an atom and Keep is a boolean; badarg otherwise.
-            match &args[0].0 {
-                Repr::Atom(_) => {}
+            // Validate Module is an atom and Keep is true|false; badarg otherwise.
+            let mod_atom = match &args[0].0 {
+                Repr::Atom(a) => a.atom().clone(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
-            }
-            match args[1].0 {
-                Repr::Atom(ref a)
-                    if a.atom().as_str() == "true" || a.atom().as_str() == "false" => {}
+            };
+            let keep = match &args[1].0 {
+                Repr::Atom(a) if a.atom().as_str() == "true" => true,
+                Repr::Atom(a) if a.atom().as_str() == "false" => false,
                 _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+
+            // Wire to the real code server when available.
+            if let Some(code_server) = ctx.code_server.as_deref_mut() {
+                use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
+                let result = if keep {
+                    OnLoadResult::Ok
+                } else {
+                    OnLoadResult::Fail("finish_after_on_load(Mod, false)".to_string())
+                };
+                PurgerState::new().finish_after_on_load(&mod_atom, result, code_server);
             }
-            // Stub: on_load dispatch is deferred to Phase G1 (see module doc).
             Some(Ok(atom("ok")))
         }
 

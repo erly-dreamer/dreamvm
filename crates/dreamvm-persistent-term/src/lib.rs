@@ -69,3 +69,25 @@ pub fn diag_snapshot() -> Vec<(dreamvm_term::Term, dreamvm_term::Term)> {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
+
+/// Look up a single key in the store, returning `None` if absent.
+///
+/// Convenience wrapper for test code that checks whether an on_load
+/// side effect (a `persistent_term:put/2` call) landed. Not a stable
+/// production surface -- tests that need `persistent_term:get/1` semantics
+/// in a running VM should call the BIF through the interpreter instead.
+pub fn diag_get(key: &dreamvm_term::Term) -> Option<dreamvm_term::Term> {
+    store::store_read().get(key).cloned()
+}
+
+/// Clear the entire store.
+///
+/// Test-only reset hook. The process-global store persists across test cases
+/// in the same test binary; callers that write persistent_term entries in one
+/// test must reset before the next test to avoid cross-test pollution.
+///
+/// Not a stable production surface (no OTP equivalent; DREAM's additive
+/// `persistent_term:erase/0` BIF is the canonical public path).
+pub fn reset_for_test() {
+    store::erase_all();
+}

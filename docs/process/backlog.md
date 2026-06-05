@@ -550,19 +550,14 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 
 ## Code loading
 
-- **`on_load` hook actual execution.** Currently `on_load`
-  attribute is detected at load time, but the on_load function is
-  not spawned + called per OTP semantics. Silently breaks any
-  module whose `on_load` sets up state: `ets` (ETS table
-  registry), `persistent_term`, `crypto` (algorithm registry
-  init), `prim_tty` (terminal state), `Logger` (handler registry
-  in some versions), `atomics` (counter pool). This is the
-  single most-undersold correctness gap in the backlog: the
-  symptom is not `undef` (which would be loud), it's "module
-  loaded but its state was never initialized," which surfaces as
-  cryptic downstream errors that look like real BIF bugs.
-  Promote priority within Code loading cluster.
-- `finish_after_on_load/2` real implementation (currently stub).
+- **`on_load` hook actual execution. RESOLVED (v0.6 G1).**
+  `Scheduler::run_on_load_for_module` spawns a BEAM process to run the
+  on_load function before making the module visible; on `ok` the module
+  is committed, on non-ok `PurgerState::finish_after_on_load` rolls it
+  back. `erlang:finish_after_on_load/2` BIF is now wired. Real `.beam`
+  test fixtures (`on_load_ok`, `on_load_fail`) prove both paths.
+  Modules that use `on_load` for state init (`crypto`, `re`,
+  `persistent_term`-writers, etc.) will now initialize correctly.
 - `code:purge/1`, `code:soft_purge/1`, `code:is_loaded/1`,
   `code:load_binary/3`, `code:atomic_load/1` BIFs.
 - Two-version code registry (curr/old generations) for hot reload.
@@ -1767,15 +1762,16 @@ flag, defer the wiring") repeated in many places; the cumulative
 effect is that several `process_flag/2` semantics are silently
 wrong. Fix as a coherent batch under the Process model cluster.
 
-## `on_load` execution is the single biggest undersold gap
+## `on_load` execution gap CLOSED (v0.6 G1)
 
-Detected but not executed (see Code loading cluster). The symptom
-is not `undef` (which would be loud) -- it's "module loaded but
-state never initialized," surfacing as cryptic downstream errors
-that look like BIF bugs. Many OTP modules use `on_load` to set up
-state: `ets`, `persistent_term`, `crypto`, `prim_tty`, `atomics`,
-some `Logger` variants. Every silent breakage here cascades into
-hours of debugging downstream symptoms.
+Previously detected but not executed. The gap was the single most
+undersold correctness issue: "module loaded but state never
+initialized" surfaced as cryptic downstream errors that looked like
+BIF bugs. Now resolved: `Scheduler::run_on_load_for_module` runs
+the hook in a spawned process before the module becomes visible.
+Modules that use `on_load` for state init (`crypto`, `re`,
+`persistent_term`-writers, `prim_file`, `atomics`, etc.) now
+initialize correctly.
 
 ## `apply_fun` substrate complexity smell
 

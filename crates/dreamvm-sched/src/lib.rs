@@ -268,6 +268,34 @@ pub use dreamvm_interp::InitArgs;
 pub use dreamvm_process::SpawnOpts;
 
 // ---------------------------------------------------------------------------
+// OnLoadOutcome
+// ---------------------------------------------------------------------------
+
+/// Outcome of running an `-on_load` function for a freshly-loaded module.
+///
+/// OTP reference: `code_server.erl:schedule_on_load` + `on_load_down/3` +
+/// `handle_loader({finish_on_load, ...})`. The on_load process exits with
+/// the return value of the on_load function as its exit reason; `code_server`
+/// interprets `ok` as success and anything else as failure.
+#[derive(Debug)]
+enum OnLoadOutcome {
+    /// The on_load function returned `ok`; the module should be committed.
+    ///
+    /// OTP: `Keep = true` in `handle_loader({finish_on_load, _, ok}, ...)`.
+    Ok,
+    /// The on_load function returned a non-`ok` value; the load should be
+    /// rolled back.
+    ///
+    /// The string is a debug rendering of the non-ok return value, for diagnostics.
+    ///
+    /// OTP: `Keep = false` in `handle_loader({finish_on_load, _, NonOk}, ...)`.
+    Fail(String),
+    /// The on_load process crashed (uncaught exception, killed, or scheduler
+    /// error). The string is a diagnostic message. Treated as a failed load.
+    Crashed(String),
+}
+
+// ---------------------------------------------------------------------------
 // EntryPoint
 // ---------------------------------------------------------------------------
 
@@ -902,19 +930,216 @@ impl Scheduler {
             .code_server
             .ensure_loaded(&erl_atom, &self.code_path, lower)
         {
-            Ok(_) => {
-                // Mirror the freshly-loaded module into the interpreter dispatch
-                // table. The code server holds the authoritative two-version
-                // registry; the dispatch table is the flat current-generation
-                // view the interpreter reads.
-                if let Some(dm) = self.code_server.lookup_current(&erl_atom) {
+            Ok(dreamvm_code_server::EnsureLoaded::AlreadyLoaded) => {
+                // Already in the code server. Ensure it's also in the dispatch
+                // table (it should be from a prior load, but mirror defensively).
+                if let Some(dm) = self.code_server.lookup_current(&erl_atom)
+                    && !self.module_table.contains_key(module)
+                {
                     self.register_module(dm);
                 }
                 Ok(true)
             }
+            Ok(dreamvm_code_server::EnsureLoaded::Loaded) => {
+                // Freshly loaded from disk. Check for an on_load function before
+                // making the module visible in the dispatch table.
+                //
+                // OTP semantics (code_server.erl:schedule_on_load,
+                // beam_bif_load.c:finish_after_on_load_2): a module with an
+                // on_load attribute is staged in the code server but is NOT
+                // visible to other processes until the on_load function runs and
+                // returns `ok`. Only after a successful on_load does the module
+                // become callable.
+                let repr = self
+                    .code_server
+                    .entry(&erl_atom)
+                    .and_then(|e| e.repr.clone());
+                let on_load_fn = repr
+                    .as_deref()
+                    .and_then(dreamvm_code_server::CodeServer::on_load_function);
+
+                if let Some(fn_name) = on_load_fn {
+                    // Module has an on_load function. Run it before making the
+                    // module visible.
+                    match self.run_on_load_for_module(&erl_atom, &fn_name) {
+                        OnLoadOutcome::Ok => {
+                            // on_load returned `ok`: commit the load.
+                            // The module is already in code_server.curr; now
+                            // add it to the interpreter dispatch table.
+                            if let Some(dm) = self.code_server.lookup_current(&erl_atom) {
+                                self.register_module(dm);
+                            }
+                            Ok(true)
+                        }
+                        OnLoadOutcome::Fail(reason) => {
+                            // on_load returned non-ok: rollback the staged load.
+                            // PurgerState::finish_after_on_load restores the
+                            // old generation (or removes the module entirely on
+                            // a fresh load). The module stays out of the dispatch
+                            // table and is not visible to callers.
+                            use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
+                            PurgerState::new().finish_after_on_load(
+                                &erl_atom,
+                                OnLoadResult::Fail(reason.clone()),
+                                &mut self.code_server,
+                            );
+                            Err(format!(
+                                "on_load for module {} failed: {}",
+                                erl_atom.as_str(),
+                                reason
+                            ))
+                        }
+                        OnLoadOutcome::Crashed(reason) => {
+                            // on_load process crashed. Treat as a failed load.
+                            use dreamvm_code_server::purger::{OnLoadResult, PurgerState};
+                            PurgerState::new().finish_after_on_load(
+                                &erl_atom,
+                                OnLoadResult::Fail(reason.clone()),
+                                &mut self.code_server,
+                            );
+                            Err(format!(
+                                "on_load for module {} crashed: {}",
+                                erl_atom.as_str(),
+                                reason
+                            ))
+                        }
+                    }
+                } else {
+                    // No on_load function: make the module visible immediately.
+                    if let Some(dm) = self.code_server.lookup_current(&erl_atom) {
+                        self.register_module(dm);
+                    }
+                    Ok(true)
+                }
+            }
             Err(dreamvm_code_server::CodeServerError::NoFile(_)) => Ok(false),
             Err(other) => Err(other.to_string()),
         }
+    }
+
+    /// Run the on_load function for a freshly-staged module and return whether
+    /// the load should be committed or rolled back.
+    ///
+    /// OTP semantics (code_server.erl:schedule_on_load): a separate process is
+    /// spawned that calls the on_load function. The on_load function must return
+    /// `ok` for the module to become visible; any other return value (including
+    /// a crash) rolls back the load.
+    ///
+    /// DREAM implements this synchronously: the on_load process runs to
+    /// completion before `ensure_module_loaded` returns, interleaving with other
+    /// runnable processes via the standard scheduler loop. This matches the
+    /// externally-observable contract (the module is not visible until on_load
+    /// finishes) while keeping the implementation straightforward for the
+    /// single-scheduler v0.6 target.
+    ///
+    /// The `module_name` atom must already be in `code_server.curr` (staged by
+    /// `ensure_loaded`). `on_load_fn` is the Erlang function name (atom) of the
+    /// on_load function, detected from the Code-chunk `on_load` instruction.
+    fn run_on_load_for_module(
+        &mut self,
+        module_name: &erly_symbols::Atom,
+        on_load_fn: &erly_symbols::Atom,
+    ) -> OnLoadOutcome {
+        // Resolve the staged module from the code server. It must be present
+        // (we were just called from ensure_module_loaded after a successful
+        // ensure_loaded, so code_server.curr is set). If lookup fails, it is a
+        // logic error -- fail fast.
+        let dm = match self.code_server.lookup_current(module_name) {
+            Some(dm) => dm,
+            None => {
+                return OnLoadOutcome::Crashed(format!(
+                    "on_load: module {} not in code server after successful load",
+                    module_name.as_str()
+                ));
+            }
+        };
+
+        // Intern the on_load function name into this scheduler's atom table.
+        let fn_atom_idx = match self.atom_table.intern(on_load_fn.as_str()) {
+            Ok(idx) => idx,
+            Err(_) => {
+                return OnLoadOutcome::Crashed("on_load: atom table capacity exceeded".to_string());
+            }
+        };
+
+        // Spawn the on_load runner process: Module:on_load_fn() with no args.
+        // The process runs the on_load function and the scheduler drives it
+        // to completion below. No args -- on_load functions are always arity 0.
+        let runner_pid = self.spawn(
+            (*dm).clone(),
+            EntryPoint {
+                function: fn_atom_idx,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // Drive the scheduler until the on_load runner exits. Other runnable
+        // processes interleave normally (this mirrors OTP: the on_load process
+        // is a real concurrent process).
+        //
+        // Slot budget: on_load functions are expected to be short (registry
+        // init, a few BIF calls). 100_000 slots is generous for the expected
+        // workload and acts as a wedge-detector rather than a real constraint.
+        // OTP has no slot budget for on_load; a hung on_load hangs the caller
+        // indefinitely in OTP as well. The cap surfaces as a diagnostic error
+        // rather than a hard kill so regressions are visible.
+        const ON_LOAD_SLOT_BUDGET: usize = 100_000;
+        for _ in 0..ON_LOAD_SLOT_BUDGET {
+            match self.run_one() {
+                RunResult::Exited(pid, ExitReason::Normal, value) if pid == runner_pid => {
+                    // on_load runner exited normally. The return value (X[0])
+                    // must be the atom `ok` for the load to succeed.
+                    // OTP: code_server.erl:1361 -- `Keep = OnLoadRes =:= ok`.
+                    let is_ok = matches!(&value.0, Repr::Atom(a) if a.atom().as_str() == "ok");
+                    if is_ok {
+                        return OnLoadOutcome::Ok;
+                    } else {
+                        return OnLoadOutcome::Fail(format!("{:?}", value));
+                    }
+                }
+                RunResult::Exited(pid, ExitReason::Abnormal(reason), _) if pid == runner_pid => {
+                    // on_load runner called exit(Reason) with a non-normal
+                    // reason. OTP treats this as a failed on_load.
+                    return OnLoadOutcome::Fail(format!("{:?}", reason));
+                }
+                RunResult::Exited(pid, ExitReason::Kill, _) if pid == runner_pid => {
+                    return OnLoadOutcome::Crashed("on_load process was killed".to_string());
+                }
+                RunResult::Exception(pid, InterpError::Exception(exc)) if pid == runner_pid => {
+                    // Uncaught exception in on_load body. OTP: the spawned
+                    // process gets an `exit({error, Reason})` style abnormal
+                    // exit from the uncaught exception; treat as failure.
+                    return OnLoadOutcome::Fail(format!("exception: {:?}", exc.value));
+                }
+                RunResult::Exception(pid, err) if pid == runner_pid => {
+                    return OnLoadOutcome::Crashed(format!("on_load interp error: {err:?}"));
+                }
+                RunResult::NodeTerminated(reason) => {
+                    // The scheduler is going down. Propagate upward; the load
+                    // will be rolled back by the caller.
+                    return OnLoadOutcome::Crashed(format!(
+                        "node terminated during on_load: {reason:?}"
+                    ));
+                }
+                RunResult::Drained => {
+                    // Run queue drained with the on_load runner still alive.
+                    // This is a deadlock (the runner is parked on receive with
+                    // no sender). Surface as a crash with a diagnostic.
+                    return OnLoadOutcome::Crashed(format!(
+                        "on_load for {} wedged: run queue drained while runner alive",
+                        module_name.as_str()
+                    ));
+                }
+                // Other processes ran; keep driving.
+                _ => {}
+            }
+        }
+        OnLoadOutcome::Crashed(format!(
+            "on_load for {} exceeded slot budget ({} slots)",
+            module_name.as_str(),
+            ON_LOAD_SLOT_BUDGET
+        ))
     }
 
     /// Spawn a new process that will execute `entry` against `module`.

@@ -79,7 +79,7 @@ pub use boot::{
     interpret_boot_script, parse_boot_script,
 };
 pub use code_path::{CodePath, CodePathSources, OBJFILE_EXTENSION};
-pub use purger::PurgerState;
+pub use purger::{OnLoadResult, PurgerState};
 pub use registry::{
     CodeServer, CodeServerError, EnsureLoaded, LoadResult, ModuleEntry, ModuleGeneration,
     RollbackResult,

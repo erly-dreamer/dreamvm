@@ -45,19 +45,21 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - Hard purge: kills processes with old-generation frames via exit signal.
 - Process-stack scanning interface: asks `dreamvm-interp` / `dreamvm-process`
   for "does this process have a frame in old code?"
-- `on_load` hook: detect the `on_load` function in a loaded module and expose
-  `finish_after_on_load` for callers to commit or roll back the load. Detection
-  reads the Code chunk, not the Attr chunk: OTP's compiler deletes the `on_load`
-  key from the attributes (`beam_asm.erl:113`) and emits an `on_load`
-  instruction immediately after the function's entry label
-  (`beam_asm.erl:117-122`), which the loader recognises (`emu_load.c:1474-1478`).
-  `CodeServer::on_load_function` mirrors C BEAM by returning the name of the
-  function whose body carries that instruction. Actual hook execution (spawning
-  a process to call the `on_load` function and awaiting the result) is a v0.6-IN
-  BEAM-compat gap; detection is wired but execution is stub. Many OTP modules use
-  `on_load`, so this is a forcing function for v0.6 parity. The failure-rollback
-  semantics (restoring the previous version on `Fail`, leaving the module `undef`
-  on a fresh-load `Fail`) are implemented and tested at v0.3.
+- `on_load` hook: detect the `on_load` function in a loaded module and run it
+  before making the module visible. Detection reads the Code chunk, not the
+  Attr chunk: OTP's compiler deletes the `on_load` key from the attributes
+  (`beam_asm.erl:113`) and emits an `on_load` instruction immediately after
+  the function's entry label (`beam_asm.erl:117-122`), which the loader
+  recognises (`emu_load.c:1474-1478`). `CodeServer::on_load_function` mirrors
+  C BEAM by returning the name of the function whose body carries that
+  instruction. **Execution is now implemented (v0.6 G1)**: when
+  `Scheduler::ensure_module_loaded` loads a module with an on_load attribute,
+  it spawns a BEAM process that calls `Module:on_load_fn()` and drives the
+  scheduler until the runner exits. On `ok` return the module is committed to
+  the dispatch table; on any other return `PurgerState::finish_after_on_load`
+  rolls back the staged load. The failure-rollback semantics (restoring the
+  previous version on `Fail`, leaving the module `undef` on a fresh-load
+  `Fail`) were implemented and tested at v0.3 and remain unchanged.
 - Boot-script interpreter: reads OTP `.boot` files to seed the initial module
   set. The ETF decode + closed-set instruction grammar is **consumed from
   `erly-boot-script`** (ADR 0010); `boot.rs` is the DREAM-side projection +
@@ -159,7 +161,11 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - [x] Module registry with two-version model functional.
 - [x] Soft purge (process-stack scan + conservative proxy) implemented.
 - [x] Hard purge (exit signal to old-code processes) implemented.
-- [x] `on_load` hook detection and on_load failure/rollback semantics documented.
+- [x] `on_load` hook detection, execution, and failure/rollback semantics
+  implemented and tested (v0.6 G1). Detection from the Code-chunk `on_load`
+  instruction; execution via `Scheduler::run_on_load_for_module` (spawns a
+  BEAM process, drives to completion, commits or rolls back); real `.beam`
+  test fixtures (`on_load_ok`, `on_load_fail`) compiled against OTP 29.0.1.
 - [x] Boot-script interpreter: parse + interpret all instruction types.
 - [x] `PurgerState` sub-module implementing the `erts_code_purger` protocol.
 - [x] Differential oracle (13 entries in code_server_oracle.toml).

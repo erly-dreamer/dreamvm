@@ -180,6 +180,24 @@ static ETS_FOLDL_RECEIVE_PARK_TEST_BEAM: &[u8] =
 static NESTED_HO_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/nested_ho_bif_test.beam");
 
 // ---------------------------------------------------------------------------
+// on_load execution fixtures (v0.6 G1 on_load actual execution).
+//
+// Two fixtures exercise the on_load hook protocol:
+//   - `on_load_ok`: `-on_load(init/0)` where `init/0` writes to
+//     `persistent_term` and returns `ok`. Proves the hook fires and side
+//     effects land before the module is visible.
+//   - `on_load_fail`: `-on_load(init/0)` where `init/0` returns
+//     `{error, init_failed}`. Proves the module is rolled back (stays
+//     undef) when the hook returns non-ok.
+//
+// OTP reference: code_server.erl:schedule_on_load, beam_bif_load.c,
+// erts_code_purger.erl:do_finish_after_on_load.
+// ---------------------------------------------------------------------------
+
+static ON_LOAD_OK_BEAM: &[u8] = include_bytes!("../fixtures/on_load_ok.beam");
+static ON_LOAD_FAIL_BEAM: &[u8] = include_bytes!("../fixtures/on_load_fail.beam");
+
+// ---------------------------------------------------------------------------
 // BigInt literal coverage fixture.
 // `pair/0` returns a tuple of two bignums, which the OTP compiler emits into
 // the LitT chunk as an ETF term carrying SMALL_BIG_EXT / LARGE_BIG_EXT
@@ -377,6 +395,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ets_foldl_receive_park_test" => ETS_FOLDL_RECEIVE_PARK_TEST_BEAM,
         // #135: nested HO BIF stack (outer ets:foldl + inner ets:foldl per closure).
         "nested_ho_bif_test" => NESTED_HO_BIF_TEST_BEAM,
+        // v0.6 G1: on_load actual execution fixtures.
+        "on_load_ok" => ON_LOAD_OK_BEAM,
+        "on_load_fail" => ON_LOAD_FAIL_BEAM,
         // BigInt ETF-literal loader coverage.
         "bin_match" => BIN_MATCH_BEAM,
         // v0.5 A2 binary construction.
@@ -508,6 +529,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "map_ops_test",
         "maps_fold_throw_probe",
         "nested_ho_bif_test",
+        "on_load_fail",
+        "on_load_ok",
         "otp/application",
         "otp/code",
         "otp/error_logger",
