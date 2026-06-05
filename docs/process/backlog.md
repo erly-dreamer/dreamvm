@@ -1706,21 +1706,43 @@ person reach for daily that DREAM may not yet provide?
 
 - **`Phoenix.Tracker.Shard` noproc race on first request (3-daemon
   cluster path).** In `g1b_liveview_mounts_over_https`, the first
-  request after `tcp_connectable` can race `Phoenix.Tracker.Shard`'s
-  GenServer name registration. Symptom: `Process.whereis(name)`
-  returns `nil` -> `GenServer.call` exits `:noproc` -> no response.
-  The in-process probe sidesteps this via `ensure_all_started`
-  settling before the request; the daemon path hits the race.
-  A retry loop is in place as a workaround (cluster.rs lines 82-97).
-  Three hypotheses: (a) DREAM's `Process.register/2` has a timing
-  issue where the name-table update is visible to `whereis` before
-  the calling supervisor's `start_link` has returned (out-of-order
-  write visibility); (b) OTP's `gen_server:init_it` sends `{ack, ...}`
-  before the name is registered in the registry, and DREAM's signal
-  delivery allows the parent to observe `started` before the child
-  completes `register`; (c) the harness retry window needs a longer
-  back-off. The architecturally correct fix is a "all named children
-  observable" barrier in the daemon startup path. Source:
+  request after `tcp_connectable` can intermittently find
+  `Process.whereis(name)` returning `nil` -> `GenServer.call` exits
+  `:noproc` -> no response. A retry loop is in place as a workaround
+  (cluster.rs lines 82-97). **Investigation (#tr-1/#tr-2 2026-06-05)
+  eliminated the three original hypotheses:**
+  (a) FALSE -- `ProcessTable::register_name` / `whereis_name` are
+  direct `HashMap` writes/reads; no cache, no queue, no timing gap.
+  (b) FALSE -- OTP's `gen.erl:init_it` calls `register_name(Name)`
+  BEFORE `init_it2` (OTP source: `gen.erl:197`), and `proc_lib:
+  init_ack` is sent only after `gen_server:init_it` returns from
+  `Module:init/1`. The name is in the registry before the ack is
+  delivered to the parent.
+  (c) FALSE as a root-cause explanation -- `ensure_all_started`
+  synchronously waits (via `dreamvm_app_master:boot/4`'s `init_loop`
+  receive) for the `{ack, Master, ok}` sent only after
+  `DreamAcceptance.Application.start/2` returns `{ok, SupPid}`. By
+  the time `run_start_apps` returns and the daemon enters its drive
+  loop, the full supervision tree -- PubSub, Presence, Tracker.Shard,
+  and Endpoint (Bandit) -- is fully started and all names are
+  registered.
+  **Revised diagnosis:** the race is most likely a Tracker.Shard
+  crash-and-restart cycle triggered by cross-node pg/Tracker heartbeat
+  messages arriving immediately after dist connections are established
+  in the 3-daemon case. Between the crash and its supervisor restart,
+  `whereis` returns `nil`. The in-process probe avoids this because it
+  never establishes dist connections; the single-daemon path avoids it
+  because the cluster startup message traffic is absent. Next step:
+  instrument with DREAMVM_TRACE_EXIT_TO=Elixir.Phoenix.Tracker.Shard
+  (or similar) in a 3-daemon run to confirm the crash-restart
+  hypothesis before implementing a targeted fix.
+  **Spawn-timing (#tr-2):** DREAM's `drain_spawn_intents` runs at the
+  end of each slot (before result processing). A spawned child becomes
+  runnable after slot N (when the spawn happens), runs in slot N+1 at
+  the earliest, and sends `init_ack` after its `init/1` completes.
+  The parent's `start_link` returns only after receiving the ack. This
+  is OTP-faithful -- no extra slot inserts between child registration
+  and parent observing the start_link return. Source:
   `crates/dreamvm-acceptance/tests/cluster.rs`, comment at line 82.
 
 - **`user_drv` + `group` + `io_server` stack for remsh.** Single
