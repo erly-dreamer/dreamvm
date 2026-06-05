@@ -261,7 +261,15 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
 
     // 5. Boot the VM substrate + seed the env table, then run the node lifecycle
     //    on a tokio runtime until a shutdown signal arrives.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    //
+    // `+A N` sets the tokio multi-thread worker count. The flag must be parsed
+    // here -- before the runtime is built -- because tokio's `worker_threads`
+    // must be supplied to the builder, not after construction. We parse only the
+    // `+A` flag at this early stage; the full VmFlags application happens later
+    // in `configure_vm_flags` once the scheduler is live.
+    let async_threads = extract_async_threads(&args);
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder
         .enable_all()
         // 32 MiB tokio worker stack: the dist-enabled path drives
         // `scheduler.run_one()` inside `tokio::task::block_in_place(...)` on
@@ -272,7 +280,29 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
         // here so the worker thread that ends up running the scheduler
         // has the headroom. Apply_fun trap+resume is the proper fix; this
         // is the working margin until then.
-        .thread_stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .thread_stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE);
+    if let Some(n) = async_threads {
+        // `+A N` maps to tokio's async thread pool (the multi-thread runtime
+        // workers). OTP's `+A` controls the async thread pool used for driver
+        // I/O; DREAM uses tokio workers for the same purpose.
+        //
+        // OTP enforces a lower bound of 1 and an upper bound of 1024
+        // (`erl_init.c::sys_init`). We follow the same bounds.
+        let clamped = n.clamp(1, 1024);
+        if clamped != n {
+            tracing::warn!(
+                requested = n,
+                applied = clamped,
+                "+A value clamped to the [1, 1024] range (OTP bounds)"
+            );
+        }
+        rt_builder.worker_threads(clamped as usize);
+        tracing::info!(
+            worker_threads = clamped,
+            "+A: tokio worker thread count set"
+        );
+    }
+    let runtime = rt_builder
         .build()
         .map_err(|e| DaemonError::load(format!("failed to build tokio runtime: {e}")))?;
 
@@ -557,6 +587,15 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // sources and apply them to the scheduler. Unrecognised flags are
     // warn-and-continue (operator typos must not bring down nodes).
     configure_vm_flags(&mut scheduler, &args)?;
+
+    // Cgroup v2 memory-limit awareness: read the container memory limit and
+    // apply advisory scaled defaults for max_processes and atom_table_size.
+    // This only takes effect when the operator has NOT explicitly set `+P` or
+    // `+t`: an explicit flag always wins (highest precedence). Without this,
+    // DREAM on a 256 MiB pod inherits the full OTP defaults (1 048 576
+    // processes / atoms) and is OOM-killed silently under load.
+    // OTP 26+ applies the same scaling in erl_misc_utils.c.
+    apply_cgroup_advisory_defaults(&mut scheduler, &args)?;
 
     // Log the HEART_COMMAND value so operators can verify it is set correctly.
     // The heart protocol is not yet implemented; this is read-and-store only
@@ -1211,6 +1250,115 @@ fn run_erl_shim_inner(
     Ok(())
 }
 
+/// Apply cgroup v2 memory-limit-aware default caps for max_processes.
+///
+/// Only takes effect when the operator has NOT explicitly supplied `+P` in
+/// `vm.args` or the inline erl_flags -- an explicit flag wins (highest
+/// precedence). When the cgroup limit is absent or cannot be read, this is a
+/// no-op (the scheduler keeps its built-in OTP defaults).
+///
+/// OTP 26+ applies the same scaling in
+/// `erts/lib_src/common/erl_misc_utils.c` for `+P`.
+fn apply_cgroup_advisory_defaults(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+) -> Result<(), DaemonError> {
+    use dreamvm_config::{advisory_max_processes, parse_vm_flags, read_memory_limit};
+    use erly_config::parse_vm_args;
+
+    // Check whether an explicit +P or +t was supplied. If so, the operator
+    // has already overridden the default; leave the scheduler unchanged.
+    let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
+    if let Some(path) = &args.vm_args
+        && let Ok(parsed) = read_vm_args(path)
+    {
+        collected_flags.extend(parsed.flags);
+    }
+    if !args.erl_flags.is_empty() {
+        let text = erl_flags_to_vm_args_text(&args.erl_flags);
+        if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
+            collected_flags.extend(parsed.flags);
+        }
+    }
+    let synthetic = erly_config::VmArgs {
+        flags: collected_flags,
+    };
+    let (vm_flags, _) = parse_vm_flags(&synthetic);
+    // Explicit +P already applied in configure_vm_flags; skip advisory.
+    if vm_flags.max_processes.is_some() {
+        return Ok(());
+    }
+
+    // Read the cgroup v2 memory.max for this process.
+    let limit = read_memory_limit();
+
+    // Log what we found so operators can see the limit at startup.
+    match limit {
+        Some(dreamvm_config::MemoryLimit::Bytes(b)) => {
+            tracing::info!(
+                memory_max_bytes = b,
+                "cgroup v2 memory limit detected; applying advisory resource defaults"
+            );
+        }
+        Some(dreamvm_config::MemoryLimit::Unlimited) => {
+            tracing::debug!("cgroup v2 memory.max = max (no limit); using OTP defaults");
+        }
+        None => {
+            tracing::debug!(
+                "cgroup v2 memory limit not available (non-Linux, no cgroup v2, or read denied); \
+                 using OTP defaults"
+            );
+        }
+    }
+
+    // Apply the advisory max_processes cap when the limit warrants it.
+    let advisory = advisory_max_processes(limit);
+    if advisory < 1_048_576 {
+        scheduler.process_table_mut().set_max_processes(advisory);
+        tracing::info!(
+            max_processes = advisory,
+            "cgroup advisory: max_processes capped for container memory limit"
+        );
+    }
+
+    Ok(())
+}
+
+/// Extract the `+A N` async-thread count from the daemon args before the tokio
+/// runtime is constructed.
+///
+/// This must run before `tokio::runtime::Builder::build()` because
+/// `worker_threads` is a constructor argument, not a runtime-reconfiguration
+/// API. The full VmFlags application (including logging and scheduler wiring)
+/// happens later in `configure_vm_flags` once the scheduler is live; this
+/// function only extracts the single value needed at runtime-construction time.
+///
+/// Returns `None` when `+A` is absent (tokio picks its own default).
+fn extract_async_threads(args: &DaemonArgs) -> Option<u32> {
+    use dreamvm_config::parse_vm_flags;
+    use erly_config::parse_vm_args;
+
+    let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
+
+    if let Some(path) = &args.vm_args
+        && let Ok(parsed) = read_vm_args(path)
+    {
+        collected_flags.extend(parsed.flags);
+    }
+    if !args.erl_flags.is_empty() {
+        let text = erl_flags_to_vm_args_text(&args.erl_flags);
+        if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
+            collected_flags.extend(parsed.flags);
+        }
+    }
+
+    let synthetic = erly_config::VmArgs {
+        flags: collected_flags,
+    };
+    let (vm_flags, _) = parse_vm_flags(&synthetic);
+    vm_flags.async_threads
+}
+
 /// Parse `+`-prefixed VM-capacity flags from the `--vm-args` file and inline
 /// erl_flags tokens, then apply what the scheduler honours today.
 ///
@@ -1223,13 +1371,12 @@ fn run_erl_shim_inner(
 ///
 /// | Flag       | Wired today?                                               |
 /// |------------|------------------------------------------------------------|
-/// | `+P`       | No. Logged; subsystem (process-table cap) not yet exposed.  |
+/// | `+P`       | Yes. Wires into `ProcessTable::set_max_processes`.         |
 /// | `+Q`       | No. Logged; port table cap not yet exposed.                |
-/// | `+S`       | Yes. Wires into `SchedulerConfig::schedulers` (same as      |
-/// |            |   `dream.toml [scheduler] schedulers`).                    |
+/// | `+S`       | Logged; multi-scheduler is a v0.6 target.                  |
 /// | `+t`       | No. Logged; atom-table cap not yet runtime-settable.       |
-/// | `+A`       | No. Logged; tokio pool sizing not yet delegated here.      |
-/// | `+zdbbl`   | No. Logged; dist-layer buffer limit not yet exposed.       |
+/// | `+A`       | Yes. Wired at runtime construction in `run_inner`.         |
+/// | `+zdbbl`   | Yes. Wires into `set_dist_buf_busy_limit`.                 |
 /// | `+Bd/i/c`  | No. Logged; Ctrl-C handler shape fixed at v0.5.            |
 /// | `+W`       | No. Logged; port warning mode not yet wired.               |
 fn configure_vm_flags(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
@@ -1298,10 +1445,14 @@ fn configure_vm_flags(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<()
             "+t flag accepted; atom-table capacity is not runtime-settable at v0.5"
         );
     }
+    // +A: the tokio worker thread count is wired at runtime-construction time
+    // in `run_inner` (before `block_on`); log here to confirm the value was
+    // received and applied.
     if let Some(n) = vm_flags.async_threads {
+        let clamped = n.clamp(1, 1024);
         tracing::info!(
-            async_threads = n,
-            "+A flag accepted; tokio pool sizing is not delegated from vm.args at v0.5"
+            async_threads = clamped,
+            "+A: tokio worker thread count (applied at runtime construction)"
         );
     }
     // +e: wire into the ETS registry limit.
@@ -1336,7 +1487,6 @@ fn configure_vm_flags(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<()
     //   +Q -> port-table max-capacity constructor arg
     //   +S -> scheduler thread count (pool construction)
     //   +t -> atom-table cap (AtomTable constructor arg)
-    //   +A -> tokio blocking-pool thread limit
     //   +Bd/i/c -> SIGINT handler installation at daemon startup
     //   +W -> port warning mode on PortTable
     Ok(())

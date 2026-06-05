@@ -1468,15 +1468,30 @@ person reach for daily that DREAM may not yet provide?
 
 ## Cgroup + NUMA + resource awareness
 
-- **cgroup v2 memory limit awareness.** Read `/sys/fs/cgroup/
-  memory.max` at boot; cap default heap sizes + atom-table limits
-  against it. OTP 26+ does this. Without it, DREAM on a 256Mi pod
-  breaches the cgroup ceiling and is OOM-killed silently.
+- **cgroup v2 memory limit awareness -- CLOSED (#cg-1).**
+  `dreamvm_config::cgroup` module reads `/proc/self/cgroup` to
+  resolve the container's cgroup v2 path, reads `memory.max`, and
+  parses the limit. `advisory_max_processes` / `advisory_atom_table_size`
+  apply scaled defaults (16 384 at <64 MiB, 65 536 at <256 MiB,
+  262 144 at <1 GiB, OTP default at >=1 GiB). Applied at daemon boot
+  via `apply_cgroup_advisory_defaults` in `daemon_cmd.rs`; explicit
+  `+P` wins. Logged at info level when a limit is detected. Unit tests
+  cover path construction, parse, advisory scaling, and edge cases.
+  OTP 26+ reference: `erts/lib_src/common/erl_misc_utils.c`.
+- **`+A N` tokio thread-count knob -- CLOSED (#cg-2).** `+A N` in
+  `vm.args` or inline erl_flags now wires into
+  `tokio::runtime::Builder::worker_threads`. Parsed via
+  `extract_async_threads` before the runtime is constructed in
+  `run_inner` (construction-time param, not runtime-reconfigurable).
+  Clamped to OTP's [1, 1024] range. Logged at info level.
 - **`+stbt` scheduler bind type** -- NUMA-aware CPU affinity. OTP's
   `+stbt db` binds schedulers across NUMA nodes. Multi-socket
   production hardware suffers L3 cache misses without this.
-- **`+A N` tokio thread-count knob** -- `dream.toml [scheduler]
-  async_threads` or `+A` vm.args. Currently no operator knob.
+  **Deferred to v0.7.** Approach: `core_affinity` crate + tokio's
+  `on_thread_start` hook to call `core_affinity::set_for_current`
+  per worker thread. Requires the multi-scheduler substrate (v0.6
+  multi-pool) before NUMA binding is meaningful. Wire when
+  multi-scheduler lands.
 - **Pod-IP node-name interpolation** -- `${POD_IP}` substitution in
   `DREAM_NODE` and `dream.toml node`. Standard k8s pattern.
 

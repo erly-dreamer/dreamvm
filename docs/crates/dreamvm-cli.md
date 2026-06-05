@@ -247,14 +247,41 @@ later `run-release` / `migrate` surface is still future work.
 
   | Flag       | Meaning                      | Wired today?                  |
   |------------|------------------------------|-------------------------------|
-  | `+P <N>`   | Max processes                | Accepted + logged; subsystem not yet exposed |
-  | `+Q <N>`   | Max ports                    | Accepted + logged; subsystem not yet exposed |
-  | `+S <N>`   | Scheduler count              | Accepted + logged; v0.6 multi-scheduler target |
-  | `+t <N>`   | Atom table size              | Accepted + logged; not runtime-settable |
-  | `+A <N>`   | Async pool size              | Accepted + logged; tokio pool not delegated here |
-  | `+zdbbl <N>` | Dist buffer busy limit     | Accepted + logged; dist layer not yet exposed |
-  | `+Bd/Bi/Bc` | Break/Ctrl-C mode           | Accepted + logged; handler fixed at v0.5 |
-  | `+W w/e/i` | Driver warning mode          | Accepted + logged; port layer not wired |
+  | `+P <N>`   | Max processes                | Yes. Wires `ProcessTable::set_max_processes`. |
+  | `+Q <N>`   | Max ports                    | Logged; port table cap not yet exposed. |
+  | `+S <N>`   | Scheduler count              | Logged; v0.6 multi-scheduler target. |
+  | `+t <N>`   | Atom table size              | Logged; not runtime-settable. |
+  | `+A <N>`   | Async pool size              | Yes. Wires `tokio::Builder::worker_threads` at runtime construction (#cg-2). |
+  | `+zdbbl <N>` | Dist buffer busy limit     | Yes. Wires `set_dist_buf_busy_limit`. |
+  | `+Bd/Bi/Bc` | Break/Ctrl-C mode           | Logged; handler fixed at v0.5. |
+  | `+W w/e/i` | Driver warning mode          | Logged; port layer not wired. |
+
+  **`+A N` wiring detail (#cg-2).** The tokio multi-thread runtime's
+  `worker_threads` count must be supplied to the builder before `build()`;
+  it cannot be changed after the runtime is live. `extract_async_threads`
+  parses the `+A` value from `--vm-args` and inline `erl_flags` before the
+  runtime is constructed in `run_inner`. The value is clamped to OTP's [1,
+  1024] range (`erl_init.c::sys_init`) and logged at info level. When `+A`
+  is absent, tokio picks its own default (one worker per logical CPU).
+
+  **Cgroup v2 memory-limit awareness (#cg-1, v0.6).** At daemon boot,
+  `apply_cgroup_advisory_defaults` reads the container's cgroup v2
+  `memory.max` (via `dreamvm_config::read_memory_limit`) and applies
+  scaled advisory defaults for `max_processes`:
+
+  | Memory limit  | Advisory max_processes |
+  |---------------|------------------------|
+  | < 64 MiB      | 16 384                 |
+  | < 256 MiB     | 65 536                 |
+  | < 1 GiB       | 262 144                |
+  | >= 1 GiB / no limit | 1 048 576 (OTP default) |
+
+  An explicit `+P N` flag always wins (applied first in
+  `configure_vm_flags`; the cgroup step is a no-op when `+P` is present).
+  The limit is logged at info level when detected. Degrades gracefully to
+  OTP defaults on non-Linux hosts, bare-metal without a memory controller,
+  or read-denied containers. OTP 26+ applies the same scaling in
+  `erts/lib_src/common/erl_misc_utils.c`.
 
   **Nested `-args_file` in `vm.args`.** `--vm-args` files may contain
   `-args_file <path>` directives; DREAM recursively loads and splices them
