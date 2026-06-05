@@ -27,5 +27,4 @@ tier because it is on the critical path for booting a real OTP application
 (`application:load` -> `prim_consult` -> `erl_prim_loader:read_file` of the
 `.app`). Depends only on the `erly-file` codec (shipped) and the
 `NodeSubstrate` seam (landed), so it lands as soon as those do. Noted as a
-near-term unblocker in `docs/design/02-roadmap.md` and
-`docs/process/concurrency-buildout-plan.md`.
+near-term unblocker in `docs/design/02-roadmap.md`.

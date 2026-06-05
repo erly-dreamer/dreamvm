@@ -271,10 +271,9 @@ and range violations surface as `DecodeStatistics`.
 target sys-behaviour process's state on the peer node. They live
 in this crate alongside the read-only verbs rather than in a
 sibling `-control` crate -- mixing read + mutate is the canonical
-session decision (see `docs/process/wishlist-session-bootstrap.md`),
-and future tier-based crate feature flags carve out a
-read-only-by-construction subset when a consumer surfaces who
-needs that property.
+workspace decision, and future tier-based crate feature flags
+carve out a read-only-by-construction subset when a consumer
+surfaces who needs that property.
 
 `suspend(name)` halts normal mailbox handling on the target until
 a matching `resume(name)` lands. The peer process keeps responding

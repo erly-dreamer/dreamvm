@@ -2799,14 +2799,13 @@ DFLAG_PUBLISHED bit) all come from the OTP sources verbatim.
 The existing acceptor flow lives in `erly-erldist-blocking`
 (per the foundation buildout amendment to that crate); this
 crate consumes it. The companion-library scope doc
-(`docs/companion/erly_companion.md`) is the sibling artifact
+(`docs/crates/erly-companion-beams.md`) is the sibling artifact
 that some consumers will deploy onto the peers this node talks
 to (for `erly-anchor`-style cleanup-on-disconnect work);
 `erly-node-blocking` itself does not require it. Consumers wanting
 peer-side coordination beyond what dist signals can express
 (ETS introspection, peer-side `monitor_nodes` forwarding, the
-broader hook surface listed in the companion's *Future
-expansion* notes) can deploy the companion alongside the
+broader hook surface) can deploy the companion alongside the
 erly-node-blocking deployment; the integration is loose -- the
 companion exposes a typed RPC surface and erly-node-blocking makes
 ordinary RPC calls through its outbound peer connections.
@@ -2954,7 +2953,7 @@ peer is enough.
 
 ## Cross-doc reference: erly_companion
 
-The peer-side library at `docs/companion/erly_companion.md`
+The peer-side library at `docs/crates/erly-companion-beams.md`
 is intentionally not a dependency: a erly-node-blocking operating
 without the companion is a complete, supported deployment
 shape. The companion earns its place when the consumer wants

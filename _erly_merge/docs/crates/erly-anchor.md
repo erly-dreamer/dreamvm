@@ -693,8 +693,9 @@ are the consumer's responsibility per the scope contract.
 
 The peer-side library is `erly_companion`, in the
 top-level `companion/erly_companion/` directory of this
-repository (sibling of `crates/`). Its scope doc is
-`docs/companion/erly_companion.md`. The library:
+repository (sibling of `crates/`). Its shipped scope doc is
+`docs/crates/erly-companion-beams.md` (the Rust crate that
+bundles the compiled `.beam` blobs). The library:
 
 - Is loaded onto the peer by this crate on every
   `Anchor::install` call. The compiled `.beam` payloads

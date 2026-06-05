@@ -732,9 +732,8 @@ commitment when the relevant work begins.
 
 Per ADR 0028-0032 (+ ADR 0034). Foundation buildout is largely
 complete; the concurrency direction is the next major effort. Master
-strategy: `06-concurrency-direction.md`. Sequencing rationale and
-detailed wave descriptions: `docs/process/concurrency-buildout-plan.md`
-and below.
+strategy: `06-concurrency-direction.md`. Detailed wave descriptions
+follow below.
 
 **DREAM-prerequisite ordering (ADR 0034).** The host tier (Waves 5 / 7 /
 8 / 9) is generic over a `NodeSubstrate` trait, not bound to concrete

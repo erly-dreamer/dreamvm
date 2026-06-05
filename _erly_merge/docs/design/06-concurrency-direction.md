@@ -16,15 +16,13 @@ next action:
 1. **Read `CLAUDE.md` and `docs/process/bootstrap.md` first**
    (they point here).
 2. **Check `docs/process/plan.md`** for the current *Now*
-   item. If the concurrency-direction docs are in flight, the
-   *Now* item is part of the merge sequence; otherwise the
-   *Now* item is later work that may or may not relate.
-3. **Read `docs/process/concurrency-buildout-plan.md`** for
-   the wave-by-wave action plan. Phase 1 (the rename sweep)
-   is the head of the queue once the docs land.
-4. **Read the ADRs in numeric order** (0028 through 0032) for
-   the formal decisions.
-5. **Read the relevant scope doc** in `docs/crates/` for the
+   item. If the concurrency-direction work is in flight, the
+   *Now* item is part of it; otherwise the *Now* item is later
+   work that may or may not relate.
+3. **Read the ADRs in numeric order** (0028 through 0032) for
+   the formal decisions; ADRs 0034-0036 cover the substrate
+   seam, the spawn-request event, and the host oracle carve-out.
+4. **Read the relevant scope doc** in `docs/crates/` for the
    specific crate you are about to touch.
 
 If you are picking this up as a designer / reviewer rather
@@ -664,8 +662,7 @@ sibling. The sweep was pure rename: `erly-X-live` became
 `erly-X-blocking`. The unsuffixed `erly-dist-pool` and
 `erly-node` gained the `-blocking` suffix as well. The rename
 sweep is complete; no `-live` crates remain in the workspace.
-See ADR 0032 for the full convention and
-`docs/process/concurrency-buildout-plan.md` for the execution plan.
+See ADR 0032 for the full convention.
 
 ## Host crates: local protocol participation
 

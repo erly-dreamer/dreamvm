@@ -247,8 +247,7 @@ Because there is no compat cost and the failure mode is silent
 relapse-to-concrete-`Node`, explicit guidance is threaded into **every
 anticipated host scope doc** (`erly-supervisor-host-{blocking,tokio}`,
 `erly-genserver-{blocking,tokio}`, `erly-code-host-*`, `erly-io-host-*`,
-`erly-global-host-*`, `erly-pg-host-*`, `erly-erpc-host-*`), the
-**concurrency-buildout-plan**, and the
+`erly-global-host-*`, `erly-pg-host-*`, `erly-erpc-host-*`) and the
 **roadmap**: hosts **must** be generic over `NodeSubstrate`, never bound
 to concrete `erly-node`, with a pointer to this ADR. The eventual
 implementer reads it before binding to a concrete Node and re-creating

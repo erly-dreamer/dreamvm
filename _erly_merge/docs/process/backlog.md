@@ -235,8 +235,7 @@ this doc becomes a graveyard.
       node[0] followed by a full-mesh cross-connect pass.
       Cluster fixture's Drop tears down nodes then epmd. Realotp
       tests cover 2-node and 3-node clusters asserting
-      `erlang:nodes/0` on each member sees the other N-1.
-      Design at `docs/design/otp-fixture-start-cluster.md`. v2
+      `erlang:nodes/0` on each member sees the other N-1. v2
       deferrals: `from_specs(Vec<OtpNodeSpec>)` per-node-spec
       form, lifting the size cap above 5.
     - ~~`with_coverage_support()` -- ensures BEAMASM build is

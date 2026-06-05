@@ -124,9 +124,10 @@ Per-task:
 
 - `docs/crates/<name>.md` -- per-crate scope doc; the design
   contract for that crate. Read before touching the crate.
-- `docs/companion/erly_companion.md` -- Erlang-side companion
-  library (peer-side helper for anchor cleanup and ETS key
-  iteration).
+- `docs/crates/erly-companion-beams.md` -- the shipped
+  Erlang-side companion library: pre-compiled `.beam` blobs
+  delivered to peers at runtime via `code:load_binary/3`
+  (peer-side helper for anchor cleanup, ETS key iteration, etc.).
 
 Disciplines and decisions:
 

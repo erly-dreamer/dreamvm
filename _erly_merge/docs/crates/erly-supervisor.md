@@ -188,8 +188,7 @@ opaque at v0.1.
 
 `restart_child/2`, `terminate_child/2`, and `delete_child/2` are
 mutating verbs. They land in this crate alongside the read-only
-queries per the canonical session decision (see
-`docs/process/wishlist-session-bootstrap.md`); future tier-based
+queries per the canonical workspace decision; future tier-based
 crate feature flags can carve out a read-only-by-construction
 subset if a consumer surfaces who needs that property.
 

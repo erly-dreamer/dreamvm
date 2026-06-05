@@ -308,5 +308,3 @@ crate's status:
   adapter-borrow primitives this ADR builds on.
 - **The downstream operator toolkit's upstream wishlist** -- contains
   the multi-family RPC need that drove this ADR.
-- **`docs/process/wishlist-session-bootstrap.md`** -- session
-  snapshot covering this sweep's other deliverables.
