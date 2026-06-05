@@ -318,7 +318,7 @@ this doc becomes a graveyard.
   port if EpmdGuard::start fails on EADDRINUSE. Investigation +
   fix queued; recurrence is real and visible.
 
-  **Closed 2026-06.** Implemented option (d) inside
+  **Partial mitigation 2026-06.** Implemented option (d) inside
   `erly-otp-harness`: `EpmdGuard::start_with_version` now probes
   the daemon via `port_please` (200ms budget) after spawn to
   detect a silent `EADDRINUSE` bind failure (hidden by
@@ -327,6 +327,38 @@ this doc becomes a graveyard.
   iteration calling `free_port()` for a fresh candidate. A
   concurrent fixture stress test was added at
   `tests/concurrent_start.rs`.
+
+  **Residual (latent).** Option (d) is statistical, not robust:
+  with N test binaries each retrying 5x, contention can still
+  exhaust the budget under heavy load, and a successful start
+  on an attempt is not provable to avoid a future race with a
+  binary that hasn't yet attempted. Within a single test binary,
+  `FIXTURE_START_LOCK` already serialises fixture creation, so
+  the within-binary race is closed; the residual is purely
+  cross-binary. The robust shape is a single shared EPMD across
+  *all* parallel test binaries -- design options:
+  - **System EPMD on 4369:** rely on the system's default-port
+    EPMD if present; first test that finds 4369 unreachable
+    spawns one under a file-lock (`/tmp/erly-test-epmd.lock`
+    via `fs2::FileExt::try_lock_exclusive`); subsequent binaries
+    block on the lock briefly then re-probe 4369. Last-tester
+    cleanup via lock-file reference counting OR rely on the
+    OS-level EPMD persistence (it doesn't need to die between
+    runs). Trade-off: tests now depend on a daemon outside the
+    test process; CI sandboxing may not tolerate it.
+  - **Workspace-coordinator process:** a small `erly-test-epmd`
+    binary launched by `xtask preflight` that owns one EPMD on
+    a port written to a file in `target/`; test binaries read
+    the port file. Cleaner cleanup, more orchestration.
+  - **Per-binary OnceLock:** within a binary, share one
+    `EpmdGuard` across all fixtures via `static EPMD: OnceLock`.
+    Reduces per-binary EPMDs from N to 1; doesn't address the
+    cross-binary case but lowers the total port-allocation
+    pressure significantly (the cross-binary contention
+    presumably scales with EPMD-spawn count, not fixture count).
+  **Trigger:** option (d)'s retry budget is exhausted in a
+  preflight run, or the cross-binary residual surfaces in CI in
+  a way the current mitigation cannot absorb.
 
 - **`erly-erldist-tls-tokio::TlsConnectOptions::alive_resolution`
   default flipped from accept-takeover (`true`) to `Decline`.** The
