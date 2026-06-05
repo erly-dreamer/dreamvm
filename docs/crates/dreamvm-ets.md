@@ -109,21 +109,31 @@ is deferred.
 - Match-spec compiler and evaluator for the `ets:select*`/`match*` family
   (wired; not a stub). Supported guard set: `==`, `/=`, `=:=`, `=/=`, `<`,
   `>`, `=<`, `>=`, `is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`,
-  `is_binary`, `is_pid`, `is_number`, `not`, `and`, `or`. Equality is split
-  per OTP: `==`/`/=` are ARITHMETIC (number-coercing, `1 == 1.0` is true) via
-  `Term::cmp_equiv_eq` (OTP `CMP_EQ`, `erl_db_util.h:47`); `=:=`/`=/=` are
-  EXACT (no coercion, `1 =:= 1.0` is false) via `Term`'s `PartialEq`. Ordering
-  guards (`<`/`>`/`=<`/`>=`) use BEAM total term order via `Term`'s `Ord`
-  (number < atom < reference < fun < port < pid < tuple < map < nil < list <
-  binary; arithmetic order within numbers). Head patterns: wildcard `_`,
-  variable `$N`, literal, tuple. Expression position (both guard operands and
-  result bodies) is STRICT, matching OTP's `dmc_expr`
-  (`erl_db_util.c`): only the constant-tuple constructor `{{ ... }}` (an
-  arity-1 tuple wrapping a tuple, building that tuple as a value) and the
-  `{element, N, E}` call construct tuples; a bare `{E1, E2, ...}` is rejected
-  with `badarg` ("tuples are written {{ ... }}"). The `{{ ... }}` ctor is what
-  Phoenix.Tracker.State's `not_in/2` guard relies on: `{rep}` where `rep` is a
-  `{name, vsn}` replica ref compiles to the constant `{name, vsn}`.
+  `is_binary`, `is_pid`, `is_number`, `is_reference`, `is_port`,
+  `is_function` (arity-1 and arity-2 `{is_function, E, N}`), `is_map`,
+  `is_map_key`, `is_boolean`, `not`, `and`, `or`, `andalso` (short-circuit),
+  `orelse` (short-circuit), `xor`. Arithmetic guard expressions: `+`, `-`,
+  `*`, `/`, `div`, `rem`, unary `+/-`, `band`, `bor`, `bxor`, `bnot`,
+  `bsl`, `bsr`. BIF guard calls: `abs`, `float`, `round`, `trunc`, `ceil`,
+  `floor`, `hd`, `tl`, `length`, `size`, `tuple_size`, `byte_size`,
+  `bit_size`, `map_size`, `element/2`. `eval_expr` returns `Option<Term>`
+  (None = guard-fail) mirroring OTP's matchCatch semantics. `eval_guard`
+  returns `Option<bool>` (None = guard-fail) propagating from sub-expressions.
+  Equality is split per OTP: `==`/`/=` are ARITHMETIC (number-coercing,
+  `1 == 1.0` is true) via `Term::cmp_equiv_eq` (OTP `CMP_EQ`,
+  `erl_db_util.h:47`); `=:=`/`=/=` are EXACT (no coercion, `1 =:= 1.0` is
+  false) via `Term`'s `PartialEq`. Ordering guards (`<`/`>`/`=<`/`>=`) use
+  BEAM total term order via `Term`'s `Ord` (number < atom < reference < fun <
+  port < pid < tuple < map < nil < list < binary; arithmetic order within
+  numbers). Head patterns: wildcard `_`, variable `$N`, literal, tuple.
+  Expression position (both guard operands and result bodies) is STRICT,
+  matching OTP's `dmc_expr` (`erl_db_util.c`): only the constant-tuple
+  constructor `{{ ... }}` (an arity-1 tuple wrapping a tuple, building that
+  tuple as a value) and the `{element, N, E}` call construct tuples; a bare
+  `{E1, E2, ...}` is rejected with `badarg` ("tuples are written {{ ... }}").
+  The `{{ ... }}` ctor is what Phoenix.Tracker.State's `not_in/2` guard relies
+  on: `{rep}` where `rep` is a `{name, vsn}` replica ref compiles to the
+  constant `{name, vsn}`.
 - Owner-exit signaling: `EtsRegistry::handle_owner_exit` destroys or transfers
   tables owned by an exiting process. `EtsOwnerExitHook` carries the PID;
   scheduler drives the call site.
@@ -164,20 +174,29 @@ is deferred.
 
 ### Deferred (with engineering reason)
 
-- **Full match-spec guard language.** The shipped subset covers Phoenix.PubSub.
-  The full OTP guard language (arithmetic guards `+/2`, `element/2` inside
-  guards, `orelse`/`andalso` with side effects) and the full DMC opcode set are
-  v0.6-IN (BEAM parity).
+- **Match-spec guard language: shipped.** As of the v0.6 match-spec guard
+  buildout the full OTP `guard_tab[]` set is implemented: arithmetic
+  (`+/-/*/div/rem/band/bor/bxor/bnot/bsl/bsr`), BIF calls (`abs`, `float`,
+  `round`, `trunc`, `ceil`, `floor`, `hd`, `tl`, `length`, `size`,
+  `tuple_size`, `byte_size`, `bit_size`, `map_size`, `element/2`), type tests
+  (`is_integer`, `is_atom`, `is_float`, `is_list`, `is_tuple`, `is_binary`,
+  `is_pid`, `is_number`, `is_reference`, `is_port`, `is_function/1`,
+  `is_function/2`, `is_map`, `is_map_key`, `is_boolean`), logical operators
+  (`not`, `and`, `or`, `andalso`, `orelse`, `xor`), and comparison operators.
+  `eval_expr`/`eval_guard` use the correct `Option<Term>` / `Option<bool>`
+  error model (guard-fail propagation). Only `is_record` is absent (not in
+  `guard_tab[]`).
 - **`Guard::IsBinary` vs OTP bitstring semantics.** `IsBinary` currently tests
   `Repr::Binary`, which is byte-granular. OTP's `is_binary/1` returns `false`
   for non-byte-aligned bitstrings; `is_bitstring/1` is the superset. v0.6-IN
   (BEAM parity; trigger: sub-byte bitstring repr landing in GC binary rework).
-- **`eval_expr` error model: Var and Element both default to Nil on miss.**
+- **`eval_expr` error model: Var defaults to Nil on miss.**
   `eval_expr` defaults `Expr::Var(n)` to `Nil` when `n` is out of bounds
-  (unbound `$N`), and defaults `Expr::Element(n, _)` to `Nil` when the tuple
-  index is out of range or the inner value is not a tuple. OTP fails the guard
-  clause at these sites (`erl_db_util.c::db_prog_match`). v0.6-IN (BEAM parity;
-  trigger: full DMC opcode set landing).
+  (unbound `$N`). OTP fails the guard clause at this site
+  (`erl_db_util.c::db_prog_match`). `Expr::Element` now correctly returns
+  `None` (guard-fail) on out-of-range or non-tuple -- the Nil-substitute bug
+  for Element is fixed. The remaining Var gap is v0.6-IN (BEAM parity;
+  low-priority as no known match-spec emits unbound `$N` in a guard position).
 - **`eval_guard` ordering comparators (Lt/Gt/Le/Ge) clone per side per row.**
   O(rows) allocations per comparator per row. Profile when select is benchmarked;
   optimise if hot. v0.6-CONTINGENT (perf trigger).
@@ -197,23 +216,14 @@ is deferred.
   macro rewrite is v0.6-IN (cleanup; trigger: macro extension for
   context-bearing BIFs `#[bif(wants_ets = true)]`). The wired dispatch is
   sufficient for acceptance.
-- **Guard expression error model (fail-the-clause vs nil-substitute).**
-  `eval_expr` returns `Repr::Nil` for an out-of-range or non-tuple `{element,
-  N, E}` instead of failing the guard clause. OTP fails the clause and so
-  excludes the row; DREAM substitutes nil, which usually -- but not always --
-  coincides with exclusion. Related: `{element, 0, _}` and negative indices
-  flow through `wrapping_sub(1)` into a huge `usize`, again yielding `Nil`
-  rather than OTP's `badarg`. The matching latent trap is in `eval_guard`: its
-  signature is `Option<bool>` but every arm returns `Some`, so the `None`
-  (clause-fails) path is dead today. v0.6-IN (BEAM parity); both gaps need
-  real error propagation (`Result` threaded through `eval_expr`/`eval_guard`)
-  and land together with the full-guard-language work.
-- **`is_map`/`is_map_key`/`map_size` guards absent from the `Guard` IR.**
-  `ms_transform` allows them, but Phoenix.Tracker / Phoenix.PubSub do not emit
-  them, so they are not in the `Guard` enum. Land them with the full
-  guard-language buildout. Engineering reason: no current internal consumer
-  emits map guards; adding the IR variants ahead of a consumer is a
-  single-user-abstraction costume.
+- **Guard expression error model: shipped.** `eval_expr` returns `Option<Term>`
+  (None = guard-fail, matching OTP matchCatch semantics); `eval_guard` returns
+  `Option<bool>` (None propagates guard-fail from sub-expressions). The
+  nil-substitute bug for `{element, N, E}` and the dead `None` path in
+  `eval_guard` are fixed. Remaining: `Expr::Var(n)` still returns `Nil` for
+  unbound `$N` (OTP would fail the clause); see above.
+- **`is_map`/`is_map_key`/`map_size` guards: shipped.** All three are in the
+  `Guard` IR and evaluated correctly. The deferred note is obsolete.
 - **`parse_dollar_var` accepts arbitrarily large `$N` variable indices
   (G1 de-risk).** OTP caps match-spec variable indices at `$255`; DREAM allocates
   a per-object `Vec` sized to the largest `$N` seen, so a pathological spec with
@@ -273,6 +283,14 @@ is deferred.
 - [x] `ets:repair_continuation/2` -- restore a select continuation; DREAM
       continuations are term-safe so this is a validated pass-through
       (v0.6 BIF surface chunk).
+- [x] Full OTP `guard_tab[]` match-spec guard set (v0.6 guard buildout):
+      `{is_function, E, N}` arity-2 form; `{is_map_key, Key, MapExpr}`;
+      arithmetic (`+/-/*/div/rem` and bitwise operators); BIF guards
+      (`abs`, `float`, `round`, `trunc`, `ceil`, `floor`, `hd`, `tl`,
+      `length`, `size`, `tuple_size`, `byte_size`, `bit_size`, `map_size`,
+      `element/2`); `andalso`/`orelse` short-circuit; `xor`. All type-test
+      guards complete. `eval_expr`/`eval_guard` use correct `Option<T>`
+      error model (guard-fail propagation, matching OTP matchCatch).
 
 ## Performance budget
 

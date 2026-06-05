@@ -47,7 +47,8 @@
 //! - `{'is_integer', Expr}`, `{'is_atom', Expr}`, `{'is_float', Expr}`,
 //!   `{'is_list', Expr}`, `{'is_tuple', Expr}`, `{'is_binary', Expr}`,
 //!   `{'is_pid', Expr}`, `{'is_number', Expr}`, `{'is_reference', Expr}`,
-//!   `{'is_port', Expr}`, `{'is_function', Expr}`, `{'is_map', Expr}`,
+//!   `{'is_port', Expr}`, `{'is_function', Expr}`, `{'is_function', Expr, N}`,
+//!   `{'is_map', Expr}`, `{'is_map_key', Key, MapExpr}`,
 //!   `{'is_boolean', Expr}`.
 //! - `{'not', Guard}`, `{'and', Guard, Guard}`, `{'or', Guard, Guard}`.
 //! - `{'andalso', Guard, Guard}` -- short-circuit AND; guard-fails (not raises)
@@ -207,13 +208,30 @@ pub enum Guard {
     /// `{'is_function', E}`.
     ///
     /// OTP: `guard_tab[]` `am_is_function` / `is_function_1` (arity-1 form).
-    /// The arity-2 form `{is_function, E, N}` is deferred (requires a second
-    /// integer operand with a separate compile path).
     IsFunction(Expr),
+    /// `{'is_function', E, N}` -- arity-2 form.
+    ///
+    /// True iff `E` evaluates to a fun with exactly `N` arguments. `N` must be
+    /// a non-negative integer literal at compile time (OTP rejects a runtime
+    /// arity expression with `badarg`). Runtime: non-fun `E` -> `false` (not
+    /// guard-fail). `N` cannot match if it exceeds `u32::MAX` (OTP: positive
+    /// bignum is ok as a literal but can never match, so false).
+    ///
+    /// OTP source: `erl_bif_op.c::erl_is_function` (line 238); guard_tab[]
+    /// `am_is_function` / `is_function_2`.
+    IsFunctionArity(Expr, u32),
     /// `{'is_map', E}`.
     ///
     /// OTP: `guard_tab[]` `am_is_map` / `is_map_1`.
     IsMap(Expr),
+    /// `{'is_map_key', Key, MapExpr}` -- true iff `MapExpr` is a map and
+    /// contains the key produced by `Key`.
+    ///
+    /// OTP: `guard_tab[]` `am_is_map_key` / `is_map_key_2`
+    /// (`erl_map.c::maps_is_key_2`). Runtime: `MapExpr` not a map -> guard-fail
+    /// (OTP raises `badmap`; match-spec catches it as guard-fail). `Key` that
+    /// evaluates to `None` (guard-fail) propagates as guard-fail.
+    IsMapKey(Expr, Expr),
     /// `{'is_boolean', E}`.
     ///
     /// OTP: `guard_tab[]` `am_is_boolean` / `is_boolean_1`.
@@ -617,12 +635,58 @@ fn compile_guard(t: &Term) -> Result<Guard, String> {
             Ok(Guard::IsPort(compile_expr(&elems[1])?))
         }
         "is_function" => {
-            check_arity(elems, 2, &op)?;
-            Ok(Guard::IsFunction(compile_expr(&elems[1])?))
+            match elems.len() {
+                2 => Ok(Guard::IsFunction(compile_expr(&elems[1])?)),
+                3 => {
+                    // Arity-2 form: {is_function, E, N}.
+                    // N must be a non-negative integer literal at compile time.
+                    // OTP: `erl_is_function` validates N is non-negative small
+                    // or positive bignum; a negative N is badarg.
+                    let n = match &elems[2].0 {
+                        Repr::Int(n) if *n >= 0 => *n as u32,
+                        Repr::Int(n) => {
+                            return Err(format!(
+                                "is_function/2: arity argument must be non-negative, got {n}"
+                            ));
+                        }
+                        Repr::BigInt(n) => {
+                            // Positive bignum: too large to match any fun arity,
+                            // but OTP treats it as a valid literal (returns false).
+                            if n.sign() == num_bigint::Sign::Minus {
+                                return Err("is_function/2: arity argument must be non-negative"
+                                    .to_string());
+                            }
+                            // Any fun arity fits in u32; bignum arity never matches.
+                            u32::MAX
+                        }
+                        other => {
+                            return Err(format!(
+                                "is_function/2: arity argument must be a non-negative integer \
+                                 literal, got {:?}",
+                                other
+                            ));
+                        }
+                    };
+                    Ok(Guard::IsFunctionArity(compile_expr(&elems[1])?, n))
+                }
+                other => Err(format!(
+                    "'is_function' requires 2 or 3 elements but got {other}"
+                )),
+            }
         }
         "is_map" => {
             check_arity(elems, 2, &op)?;
             Ok(Guard::IsMap(compile_expr(&elems[1])?))
+        }
+        "is_map_key" => {
+            // {is_map_key, Key, MapExpr} -- true iff MapExpr is a map
+            // containing Key.
+            // OTP: guard_tab[] am_is_map_key / is_map_key_2.
+            check_arity(elems, 3, &op)?;
+            Ok(Guard::IsMapKey(
+                compile_expr(&elems[1])?,
+                compile_expr(&elems[2])?,
+            ))
         }
         "is_boolean" => {
             check_arity(elems, 2, &op)?;
@@ -1039,7 +1103,30 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
         Guard::IsReference(e) => Some(eval_expr(e, obj, bindings)?.is_reference()),
         Guard::IsPort(e) => Some(eval_expr(e, obj, bindings)?.is_port()),
         Guard::IsFunction(e) => Some(eval_expr(e, obj, bindings)?.is_function()),
+        Guard::IsFunctionArity(e, expected_arity) => {
+            // `{is_function, E, N}` -- true iff E is a fun with arity N.
+            // OTP: `erl_bif_op.c::erl_is_function` (line 238).
+            // A non-fun E returns `false` (not guard-fail): type mismatch is a
+            // valid `false` answer here, not an exception.
+            let v = eval_expr(e, obj, bindings)?;
+            Some(match &v.0 {
+                Repr::Fun(closure) => closure.arity == *expected_arity,
+                _ => false,
+            })
+        }
         Guard::IsMap(e) => Some(eval_expr(e, obj, bindings)?.is_map()),
+        Guard::IsMapKey(key_expr, map_expr) => {
+            // `{is_map_key, Key, MapExpr}` -- true iff MapExpr is a map
+            // containing Key. Guard-fails if MapExpr is not a map (OTP raises
+            // badmap; match-spec semantics treat it as guard-fail).
+            // OTP: `erl_map.c::maps_is_key_2`.
+            let key = eval_expr(key_expr, obj, bindings)?;
+            let map = eval_expr(map_expr, obj, bindings)?;
+            match &map.0 {
+                Repr::Map(entries) => Some(entries.iter().any(|(k, _)| k == &key)),
+                _ => None, // not a map -> guard-fail (badmap in OTP)
+            }
+        }
         Guard::IsBoolean(e) => {
             // is_boolean: true iff the term is atom 'true' or atom 'false'.
             // OTP: guard_tab[] am_is_boolean / is_boolean_1.
@@ -2107,11 +2194,16 @@ mod tests {
 
     #[test]
     fn compile_error_on_unknown_guard_op() {
+        // Use an op that is genuinely not in the guard_tab[] set.
+        // 'is_record' is NOT in guard_tab[] for match-spec guards.
         let head = tuple(vec![atom("$1")]);
-        let guard = tuple(vec![atom("orelse"), atom("$1"), atom("$1")]);
+        let guard = tuple(vec![atom("is_record"), atom("$1"), atom("foo")]);
         let spec_term = build_spec(head, vec![guard], atom("$_"));
         let result = compile_match_spec(&spec_term);
-        assert!(result.is_err());
+        assert!(
+            result.is_err(),
+            "is_record should not be a supported guard op"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3146,5 +3238,150 @@ mod tests {
 
         let obj = tuple(vec![int(3), int(4)]);
         assert_eq!(spec.run(&obj), Some(int(7)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: is_function/2 (arity-2 form)
+    //
+    // OTP: guard_tab[] am_is_function / is_function_2.
+    // erl_bif_op.c::erl_is_function -- true iff arg1 is a fun with arity N.
+    // -----------------------------------------------------------------------
+
+    fn make_fun(arity: u32) -> Term {
+        use dreamvm_term::{AtomIndex, FunClosure, FunKind};
+        let mk = |s: &str| AtomIndex::pack(s.parse::<erly_symbols::Atom>().unwrap(), 0, 0);
+        Term::fun(FunClosure {
+            module: mk("m"),
+            function: mk("f"),
+            arity,
+            fun_label: 0,
+            env: vec![],
+            index: 0,
+            old_uniq: 0,
+            kind: FunKind::Local,
+            creator: None,
+        })
+    }
+
+    #[test]
+    fn guard_is_function_arity2_matches_exact_arity() {
+        let closure_arity2 = make_fun(2);
+        let closure_arity3 = make_fun(3);
+
+        let head = tuple(vec![atom("$1")]);
+        // Guard: {is_function, '$1', 2}
+        let guard = tuple(vec![atom("is_function"), atom("$1"), int(2)]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // arity-2 fun: matches.
+        assert!(
+            spec.run(&tuple(vec![closure_arity2])).is_some(),
+            "is_function/2 with N=2 must match arity-2 fun"
+        );
+        // arity-3 fun: does not match.
+        assert!(
+            spec.run(&tuple(vec![closure_arity3])).is_none(),
+            "is_function/2 with N=2 must not match arity-3 fun"
+        );
+        // non-fun (integer): false, not guard-fail.
+        assert!(
+            spec.run(&tuple(vec![int(42)])).is_none(),
+            "is_function/2 on non-fun must return false"
+        );
+    }
+
+    #[test]
+    fn guard_is_function_arity2_negative_arity_compile_error() {
+        // OTP: a negative arity is badarg at compile time.
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_function"), atom("$1"), int(-1)]);
+        let spec_term = build_spec(head, vec![guard], atom("$_"));
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "is_function/2 with negative arity must error at compile time"
+        );
+    }
+
+    #[test]
+    fn guard_is_function_arity1_still_works() {
+        // Arity-1 form is unchanged; test it still compiles and runs.
+        let closure = make_fun(0);
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_function"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        assert!(spec.run(&tuple(vec![closure])).is_some());
+        assert!(spec.run(&tuple(vec![int(1)])).is_none());
+        assert!(spec.run(&tuple(vec![atom("foo")])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Guard: is_map_key/2
+    //
+    // OTP: guard_tab[] am_is_map_key / is_map_key_2.
+    // erl_map.c::maps_is_key_2 -- true iff map contains key; guard-fails if
+    // second arg is not a map (OTP raises badmap).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn guard_is_map_key_passes_when_key_present() {
+        let head = tuple(vec![atom("$1")]);
+        // Guard: {is_map_key, key_a, '$1'} -- does $1 contain key_a?
+        let guard = tuple(vec![atom("is_map_key"), atom("key_a"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let m_with_key = Term(Repr::Map(vec![
+            (atom("key_a"), int(1)),
+            (atom("key_b"), int(2)),
+        ]));
+        let m_without_key = Term(Repr::Map(vec![(atom("key_b"), int(2))]));
+
+        assert!(
+            spec.run(&tuple(vec![m_with_key])).is_some(),
+            "is_map_key should pass when key is present"
+        );
+        assert!(
+            spec.run(&tuple(vec![m_without_key])).is_none(),
+            "is_map_key should fail when key is absent"
+        );
+        // Empty map: key absent.
+        let m_empty = Term(Repr::Map(vec![]));
+        assert!(spec.run(&tuple(vec![m_empty])).is_none());
+    }
+
+    #[test]
+    fn guard_is_map_key_guard_fails_on_non_map() {
+        // OTP: is_map_key raises badmap when arg2 is not a map; in match-spec
+        // context badmap is treated as guard-fail (the row is excluded).
+        let head = tuple(vec![atom("$1")]);
+        let guard = tuple(vec![atom("is_map_key"), atom("k"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        // Non-map args: guard-fail, row excluded.
+        assert!(spec.run(&tuple(vec![int(1)])).is_none());
+        assert!(spec.run(&tuple(vec![atom("not_a_map")])).is_none());
+        assert!(
+            spec.run(&tuple(vec![tuple(vec![atom("k"), int(1)])]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn guard_is_map_key_with_variable_key() {
+        // Guard: {is_map_key, '$2', '$1'} -- is $2 a key in $1?
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let guard = tuple(vec![atom("is_map_key"), atom("$2"), atom("$1")]);
+        let spec_term = build_spec(head, vec![guard], atom("$_"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let m = Term(Repr::Map(vec![(atom("x"), int(10))]));
+        // $1 = map with x, $2 = x -> present.
+        assert!(spec.run(&tuple(vec![m.clone(), atom("x")])).is_some());
+        // $1 = map with x, $2 = y -> absent.
+        assert!(spec.run(&tuple(vec![m, atom("y")])).is_none());
     }
 }

@@ -598,14 +598,20 @@ Closed in v0.6 Chain D batch:
 
 ## ETS
 
-- Match-spec `{is_function, E, N}` arity-2 form.
-- Match-spec `is_map` / `is_map_key` / `map_size` guards.
-- Match-spec `element/2` in guards, `orelse` / `andalso`.
-- Match-spec arithmetic guards (`+/2`).
-- `eval_expr` error model: fail-clause vs nil-substitute (current
-  nil-substitute silently produces wrong query results).
-- `eval_guard` returning real `Option<bool>` (currently always
-  `Some`).
+- ~~Match-spec `{is_function, E, N}` arity-2 form.~~ LANDED (v0.6 guard buildout).
+- ~~Match-spec `is_map` / `is_map_key` / `map_size` guards.~~ LANDED (is_map
+  and map_size were already present; is_map_key added in v0.6 guard buildout).
+- ~~Match-spec `element/2` in guards, `orelse` / `andalso`.~~ LANDED (already
+  present; confirmed in v0.6 guard buildout).
+- ~~Match-spec arithmetic guards (`+/2`).~~ LANDED (already present; confirmed
+  in v0.6 guard buildout).
+- ~~`eval_expr` error model: fail-clause vs nil-substitute.~~ LANDED (v0.6 guard
+  buildout: `eval_expr` returns `Option<Term>`, `eval_guard` returns
+  `Option<bool>`; guard-fail propagates correctly).
+- ~~`eval_guard` returning real `Option<bool>`.~~ LANDED (v0.6 guard buildout).
+- **`Expr::Var(n)` still returns `Nil` for unbound `$N`** (OTP would fail the
+  guard clause). Low-priority; no known match-spec emits unbound `$N` in
+  guard position. v0.6-IN when a consumer triggers it.
 - `read_concurrency` / `write_concurrency` real sharding (flags
   accepted today, no structural effect).
 - `ets:select_count/2`, `rename/2`, `setopts/2`, `safe_fixtable/2`,
