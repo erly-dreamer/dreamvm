@@ -1391,6 +1391,7 @@ dependencies = [
  "dreamvm-ets",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-port",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",
@@ -1399,6 +1400,7 @@ dependencies = [
  "erly-symbols",
  "serde",
  "thiserror",
+ "tokio",
  "toml 0.8.23",
  "tracing",
 ]

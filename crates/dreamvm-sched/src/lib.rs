@@ -1373,6 +1373,10 @@ impl Scheduler {
                 code_path: Some(&mut self.code_path),
                 loaded_modules: Vec::new(),
                 init_args: Some(&self.init_args),
+                // Port BIF dispatch: wire the port table so open_port/2,
+                // port_command/2, port_close/1, port_connect/2, and
+                // port_info/1,2 reach the scheduler's PortTable.
+                port_table: Some(&mut self.port_table),
                 // ADR 0012: minimal read-only AC query for is_running/1 and
                 // which_applications/0 / loaded_applications/0 intercepts.
                 // Prevents gen_server:call wedge on placeholder before OTP AC

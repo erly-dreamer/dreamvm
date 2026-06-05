@@ -3478,6 +3478,176 @@ pub fn bif_dt_append_vm_tag_data_1(iodata: Term) -> Result<Term, Exception> {
     Ok(iodata)
 }
 
+// ---------------------------------------------------------------------------
+// erlang:crc32/{1,2} + erlang:crc32_combine/3
+// ---------------------------------------------------------------------------
+//
+// OTP: `erlang:crc32(Data)` computes IEEE 802.3 CRC-32 of an iodata value.
+// `erlang:crc32(OldCrc, Data)` continues an incremental checksum from OldCrc.
+// `erlang:crc32_combine(Crc1, Crc2, Len2)` combines two CRC-32 checksums where
+// Len2 is the byte length of the second message segment.
+//
+// Used by `peer.erl`'s `encode_port_data/1` / `decode_port_data` to frame
+// stdout data from spawned peer nodes over stdin/stdout.
+//
+// OTP source: `erts/emulator/beam/bif.c` `erlang_crc32_1`,
+//             `erlang:crc32_2`, `erlang:crc32_combine_3`.
+// CRC-32 implementation: IEEE 802.3 polynomial, same as OTP / zlib.
+
+fn flatten_iodata_for_crc(data: Term) -> Result<Vec<u8>, Exception> {
+    fn collect(t: Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+        match t.into_repr() {
+            dreamvm_term::Repr::Binary(b) => {
+                out.extend_from_slice(&b);
+                Ok(())
+            }
+            dreamvm_term::Repr::Nil => Ok(()),
+            dreamvm_term::Repr::Cons(pair) => {
+                let (head, tail) = *pair;
+                // Head is either a byte integer or a nested iolist.
+                match head.into_repr() {
+                    dreamvm_term::Repr::Int(n) if (0..=255).contains(&n) => {
+                        out.push(n as u8);
+                    }
+                    // Nested iodata.
+                    other => collect(Term(other), out)?,
+                }
+                collect(tail, out)
+            }
+            _ => Err(Exception::badarg_no_interner()),
+        }
+    }
+    let mut buf = Vec::new();
+    collect(data, &mut buf)?;
+    Ok(buf)
+}
+
+/// `erlang:crc32/1` -- compute CRC-32 of an iodata value.
+///
+/// OTP: `erlang:crc32(Data)` -> non_neg_integer().
+/// The result is the same value as `zlib:crc32(0, Data)`.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `erlang_crc32_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32", arity = 1, cost = 1)]
+pub fn bif_crc32_1(data: Term) -> Result<Term, Exception> {
+    let buf = flatten_iodata_for_crc(data)?;
+    let crc = crc32fast::hash(&buf);
+    Ok(Term::from(crc as i64))
+}
+
+/// `erlang:crc32/2` -- incremental CRC-32: continue from a previous checksum.
+///
+/// OTP: `erlang:crc32(OldCrc, Data)` -> non_neg_integer().
+/// OTP source: `erts/emulator/beam/bif.c` `erlang_crc32_2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32", arity = 2, cost = 1)]
+pub fn bif_crc32_2(old_crc: Term, data: Term) -> Result<Term, Exception> {
+    let init = match old_crc.into_repr() {
+        dreamvm_term::Repr::Int(n) if n >= 0 => n as u32,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let buf = flatten_iodata_for_crc(data)?;
+    let mut hasher = crc32fast::Hasher::new_with_initial(init);
+    hasher.update(&buf);
+    let crc = hasher.finalize();
+    Ok(Term::from(crc as i64))
+}
+
+/// `erlang:crc32_combine/3` -- combine two CRC-32 checksums.
+///
+/// `erlang:crc32_combine(Crc1, Crc2, Len2)` returns the CRC-32 of the
+/// concatenation of two messages where Crc1 covers the first part and Crc2 /
+/// Len2 describe the second part.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `erlang_crc32_combine_3`.
+/// The combine operation matches zlib's `crc32_combine`: see RFC 1952 Section 8
+/// and Nakajima-Tabuchi "A Simple CRC Combine Algorithm".
+#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32_combine", arity = 3, cost = 1)]
+pub fn bif_crc32_combine_3(crc1: Term, crc2: Term, len2: Term) -> Result<Term, Exception> {
+    let c1 = match crc1.into_repr() {
+        dreamvm_term::Repr::Int(n) if n >= 0 => n as u32,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let c2 = match crc2.into_repr() {
+        dreamvm_term::Repr::Int(n) if n >= 0 => n as u32,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let len = match len2.into_repr() {
+        dreamvm_term::Repr::Int(n) if n >= 0 => n as u64,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let combined = crc32_combine_impl(c1, c2, len);
+    Ok(Term::from(combined as i64))
+}
+
+/// IEEE CRC-32 combine: equivalent to zlib's `crc32_combine(crc1, crc2, len2)`.
+///
+/// Algorithm: multiply crc1 by x^(len2*8) mod P(x) in GF(2), then XOR with crc2.
+/// Reference: RFC 1952 §8; zlib `crc32_combine` in `crc32.c`.
+///
+/// This implementation uses the matrix squaring approach from the zlib source:
+/// `gf2_matrix_square` + `gf2_matrix_times`. See zlib `crc32_combine_`.
+fn crc32_combine_impl(mut crc1: u32, crc2: u32, len2: u64) -> u32 {
+    // CRC-32 polynomial in GF(2) -- IEEE 802.3.
+    const CRC32_POLY: u32 = 0xedb8_8320;
+
+    // Build the CRC-32 operator matrix for one byte: 8x32 GF(2) matrix.
+    fn gf2_matrix_times(mat: &[u32; 32], vec: u32) -> u32 {
+        let mut sum = 0u32;
+        let mut v = vec;
+        let mut i = 0;
+        while v != 0 {
+            if v & 1 != 0 {
+                sum ^= mat[i];
+            }
+            v >>= 1;
+            i += 1;
+        }
+        sum
+    }
+
+    fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
+        for i in 0..32 {
+            square[i] = gf2_matrix_times(mat, mat[i]);
+        }
+    }
+
+    if len2 == 0 {
+        return crc1 ^ crc2;
+    }
+
+    // Initialise the first operator matrix (one-bit shift).
+    let mut even = [0u32; 32];
+    even[0] = CRC32_POLY;
+    let mut row = 1u32;
+    for slot in even[1..].iter_mut() {
+        *slot = row;
+        row <<= 1;
+    }
+    let mut odd = [0u32; 32];
+    gf2_matrix_square(&mut odd, &even);
+
+    let mut len = len2;
+    loop {
+        gf2_matrix_square(&mut even, &odd);
+        if len & 1 != 0 {
+            crc1 = gf2_matrix_times(&even, crc1);
+        }
+        len >>= 1;
+        if len == 0 {
+            break;
+        }
+        gf2_matrix_square(&mut odd, &even);
+        if len & 1 != 0 {
+            crc1 = gf2_matrix_times(&odd, crc1);
+        }
+        len >>= 1;
+        if len == 0 {
+            break;
+        }
+    }
+    crc1 ^ crc2
+}
+
 #[cfg(test)]
 mod phase4_iter_tests {
     use super::*;

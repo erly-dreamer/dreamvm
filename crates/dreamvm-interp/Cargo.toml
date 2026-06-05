@@ -26,6 +26,12 @@ dreamvm-config = { path = "../dreamvm-config" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-ir = { path = "../dreamvm-ir" }
+# Port BIF dispatch (same layer 7; same-layer DAG edge is permitted per the
+# erly-equivalent rule). `ProcessBifCtx::port_table` mirrors the
+# `ets_registry` shape: a `&mut PortTable` threaded from the scheduler so the
+# `erlang:open_port/2`, `port_command/2`, `port_close/1`, `port_connect/2`,
+# and `port_info/1,2` intercepts can reach the authoritative port state.
+dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-process = { path = "../dreamvm-process" }
 # dreamvm-resources (layer 5) hosts the K1 async-BIF trap registry: the
@@ -36,6 +42,11 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 thiserror = { workspace = true }
+# tokio::runtime::Handle::current() is called in the port-BIF intercept
+# (try_intercept_port) to get the tokio handle for spawn_executable port opens
+# and port_close reaps. The interp always runs on the scheduler thread which is
+# a tokio worker, so current() is always valid in that context.
+tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

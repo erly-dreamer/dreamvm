@@ -277,6 +277,22 @@ pub struct ProcessBifCtx<'a> {
     /// via `call_function` that do not need ETS). Must be `Some` when
     /// `ets_bif_table` is `Some`.
     pub ets_registry: Option<&'a mut EtsRegistry>,
+    /// The per-scheduler port table, required for port BIF dispatch.
+    ///
+    /// When `Some`, the dispatch loop intercepts `erlang:open_port/2`,
+    /// `erlang:port_command/2`, `erlang:port_close/1`, `erlang:port_connect/2`,
+    /// and `erlang:port_info/1,2` and routes them into this port table via
+    /// the `dreamvm_port::ops::*` functions. `None` means port BIFs return
+    /// `UnsupportedInstruction` (same as any other unregistered MFA).
+    ///
+    /// Paired with `EtsRegistry` in shape: the scheduler holds the authoritative
+    /// `PortTable` and borrows it into each slot's `ProcessBifCtx`. Same-layer
+    /// DAG edge (both layer 7); `dreamvm-port` does not depend on `dreamvm-interp`.
+    ///
+    /// OTP: `open_port`, `port_command`, etc. are BIFs dispatched from
+    /// `erts/preloaded/src/erlang.erl`; the C BEAM's `io.c` / `erl_port.c`
+    /// handle them. DREAM's equivalent is `dreamvm_port::ops::*`.
+    pub port_table: Option<&'a mut dreamvm_port::PortTable>,
     /// Higher-order ETS BIF dispatch table (A5 fix-pass: ets:foldl/3, ets:foldr/3).
     ///
     /// When `Some`, the dispatch loop routes `ets:foldl/3` and `ets:foldr/3`
@@ -1619,6 +1635,27 @@ fn dispatch_init<P: SchedulingPolicy>(
                 acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
             }
             Some(acc)
+        }
+        // init:notify_when_started(Pid) -> started | ok
+        //
+        // OTP: `erts/preloaded/src/init.erl::notify_when_started/1`.
+        // Called by `peer:notify_when_started/2` on the peer node to learn
+        // whether the boot sequence is already complete.  OTP's real impl
+        // checks whether the `init` process has finished booting: if so it
+        // returns `started`; if not it registers the caller for a
+        // notification later.
+        //
+        // DREAM intercept: DREAM's OTP-AC boot reaches this call after
+        // application:boot (or at least after the kernel supervisor is up),
+        // by which point the boot *is* effectively complete for DREAM's
+        // purposes. Returning `started` immediately causes peer to call
+        // `notify_started/2` right away, which sends `{started, node()}`
+        // to the origin control process -- the signal that makes
+        // `peer:start/1` return `{ok, Pid, NodeName}`.
+        ("notify_when_started", 1) => {
+            Some(Term::atom(
+                erly_symbols::Atom::from_utf8(b"started").expect("started atom"),
+            ))
         }
         // init:stop() -> ok
         // Signal a clean shutdown with exit code 0. Mirrors
@@ -6656,6 +6693,148 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
     }
 
+    /// Try the `erlang:open_port/2`, `port_command/2`, `port_close/1`,
+    /// `port_connect/2`, `port_info/1`, `port_info/2` intercept.
+    ///
+    /// Returns `None` for non-port MFAs (fast path: only fires when
+    /// `module_name == "erlang"` and `func_name` is a port BIF). Returns
+    /// `Some(Ok(step))` when handled; `Some(Err(_))` on failure.
+    ///
+    /// Requires `ctx.port_table` to be `Some`; returns `None` otherwise
+    /// (falls through to the BIF table stub which returns badarg, which is the
+    /// correct pre-v0.6 behaviour for schedulers that do not wire a port table).
+    ///
+    /// `port_command/2` may return `BifReturn::Trap`; in that case this method
+    /// surfaces it as `InterpError::Trapped` with `resume_ip = ip + 1` (or
+    /// tail-return-equivalent).
+    ///
+    /// OTP: port BIFs live in `erts/preloaded/src/erlang.erl`; the C BEAM
+    /// dispatches them to `erts/emulator/beam/io.c` / `erl_port.c`.
+    fn try_intercept_port(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erlang" {
+            return None;
+        }
+        let is_port_bif = matches!(
+            (func_name, arity),
+            ("open_port", 2)
+                | ("port_command", 2)
+                | ("port_close", 1)
+                | ("port_connect", 2)
+                | ("port_info", 1)
+                | ("port_info", 2)
+        );
+        if !is_port_bif {
+            return None;
+        }
+        let ctx = self.proc_ctx.as_mut()?;
+        let port_table = ctx.port_table.as_mut()?;
+
+        let args: Vec<Term> = (0..arity as usize)
+            .map(|i| self.process.x_regs[i].clone())
+            .collect();
+
+        // Retrieve the tokio handle from the current scheduler context.
+        // The scheduler runs inside a tokio runtime, so Handle::current() is
+        // always valid here.
+        let handle = tokio::runtime::Handle::current();
+
+        let result: Result<dreamvm_error::BifReturn, dreamvm_error::Exception> =
+            match (func_name, arity) {
+                ("open_port", 2) => {
+                    let owner_pid = self.process.pid.inner().clone();
+                    dreamvm_port::ops::open_port(
+                        args[0].clone(),
+                        args[1].clone(),
+                        owner_pid,
+                        port_table,
+                        &handle,
+                    )
+                    .map(dreamvm_error::BifReturn::Term)
+                }
+                ("port_command", 2) => {
+                    dreamvm_port::ops::port_command(args[0].clone(), args[1].clone(), port_table)
+                }
+                ("port_close", 1) => {
+                    match dreamvm_port::ops::port_close(args[0].clone(), port_table, &handle) {
+                        Ok((result_term, closed_info)) => {
+                            // Deliver {Port, closed} to the owner mailbox if the
+                            // port was open. OTP delivers this synchronously.
+                            if let Some((port_id, owner_pid)) = closed_info {
+                                let closed_msg = dreamvm_port::ops::port_closed_message(&port_id);
+                                ctx.table.send(&owner_pid, closed_msg);
+                                // Wake the owner if it was waiting on a message.
+                                ctx.wakeups.push(owner_pid);
+                            }
+                            Ok(dreamvm_error::BifReturn::Term(result_term))
+                        }
+                        Err(exc) => Err(exc),
+                    }
+                }
+                ("port_connect", 2) => {
+                    match dreamvm_port::ops::port_connect(
+                        args[0].clone(),
+                        args[1].clone(),
+                        port_table,
+                    ) {
+                        Ok((result_term, _connect_info)) => {
+                            // _connect_info is (erl_port, old_owner, new_owner) used to
+                            // deliver {Port, connected} to old_owner. OTP delivers this
+                            // message to the old owner; v0.6-IN to deliver here.
+                            // For now: return true and leave message delivery as a gap.
+                            Ok(dreamvm_error::BifReturn::Term(result_term))
+                        }
+                        Err(exc) => Err(exc),
+                    }
+                }
+                ("port_info", 1) => dreamvm_port::ops::port_info_1(args[0].clone(), port_table)
+                    .map(dreamvm_error::BifReturn::Term),
+                ("port_info", 2) => {
+                    dreamvm_port::ops::port_info_2(args[0].clone(), args[1].clone(), port_table)
+                        .map(dreamvm_error::BifReturn::Term)
+                }
+                _ => return None,
+            };
+
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+
+        Some(match result {
+            Ok(dreamvm_error::BifReturn::Term(v)) => self.finish_intercept_value(v, is_tail),
+            Ok(dreamvm_error::BifReturn::Trap(future)) => {
+                // port_command traps on async write; park the process.
+                let resume_ip = if is_tail {
+                    // Tail call: there's no return frame to pop; when the
+                    // future completes the process returns to its caller.
+                    // Use the tail-return sentinel so the scheduler knows to
+                    // call tail_return_step on resume.
+                    APPLY_FUN_RETURN_SENTINEL
+                } else {
+                    self.process.ip + 1
+                };
+                Err(InterpError::Trapped {
+                    resume_ip,
+                    future: DebugFuture(future),
+                })
+            }
+            Ok(dreamvm_error::BifReturn::ApplyFunCall { .. }) => {
+                unreachable!("port BIFs are not HO BIFs -- ApplyFunCall is impossible here")
+            }
+            Err(exc) => Err(InterpError::Exception(exc)),
+        })
+    }
+
     /// Try the `erlang:apply/3` intercept. Returns `None` for non-apply MFAs;
     /// `Some(Ok(step))` when handled (caller returns the step); `Some(Err(_))`
     /// on badarg / undef / BIF failure.
@@ -7379,6 +7558,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_runtime_bif(module_name, func_name, dest_arity, dest.arity, false)
         {
             return res;
+        } else if let Some(res) =
+            self.try_intercept_port(module_name, func_name, dest_arity, dest.arity, false)
+        {
+            return res;
         } else {
             match self.bif_table.lookup(module_name, func_name, dest_arity) {
                 Some(bif_ref) => {
@@ -7988,6 +8171,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return res;
         } else if let Some(res) =
             self.try_intercept_runtime_bif(module_name, func_name, dest_arity, dest.arity, true)
+        {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_port(module_name, func_name, dest_arity, dest.arity, true)
         {
             return res;
         } else {
@@ -14952,6 +15139,7 @@ mod tests {
             code_path: None,
             loaded_modules: Vec::new(),
             init_args: None,
+            port_table: None,
             ac_query: None,
             halt_request: None,
         };
@@ -17237,6 +17425,7 @@ mod tests {
             code_path: None,
             loaded_modules: Vec::new(),
             init_args: None,
+            port_table: None,
             ac_query: None,
             halt_request: None,
         };
@@ -17304,6 +17493,7 @@ mod tests {
             code_path: None,
             loaded_modules: Vec::new(),
             init_args: None,
+            port_table: None,
             ac_query: None,
             halt_request: None,
         };
@@ -17446,6 +17636,7 @@ mod tests {
             code_path: None,
             loaded_modules: Vec::new(),
             init_args: None,
+            port_table: None,
             ac_query: None,
             halt_request: None,
         };
@@ -17533,6 +17724,7 @@ mod tests {
             code_path: None,
             loaded_modules: Vec::new(),
             init_args: None,
+            port_table: None,
             ac_query: None,
             halt_request: None,
         };
@@ -17628,6 +17820,7 @@ mod tests {
             code_path: None,
             loaded_modules: Vec::new(),
             init_args: None,
+            port_table: None,
             ac_query: None,
             halt_request: None,
         };
@@ -17779,6 +17972,7 @@ mod tests {
             code_path: None,
             loaded_modules: Vec::new(),
             init_args: None,
+            port_table: None,
             ac_query: None,
             halt_request: None,
         };
@@ -17905,6 +18099,7 @@ mod tests {
                 code_path: None,
                 loaded_modules: Vec::new(),
                 init_args: None,
+                port_table: None,
                 ac_query: None,
                 halt_request: None,
             };
@@ -18000,6 +18195,7 @@ mod tests {
             code_path: None,
             loaded_modules: Vec::new(),
             init_args: None,
+            port_table: None,
             ac_query: None,
             halt_request: None,
         };
@@ -18262,6 +18458,7 @@ mod tests {
                 code_path: None,
                 loaded_modules: Vec::new(),
                 init_args: None,
+                port_table: None,
                 ac_query: None,
                 halt_request: None,
             };
@@ -18412,6 +18609,7 @@ mod tests {
             code_path: None,
             loaded_modules: Vec::new(),
             init_args: None,
+            port_table: None,
             ac_query: None,
             halt_request: None,
         };

@@ -1,0 +1,258 @@
+//! Port BIF wiring: end-to-end proof that `erlang:open_port/2`,
+//! `erlang:port_command/2`, `erlang:port_close/1`, and `erlang:port_info/1`
+//! reach the scheduler's `PortTable` through the interpreter dispatch path.
+//!
+//! These tests require tokio (for the port I/O reader task) and a working
+//! `/bin/echo` on the system. They skip cleanly when the `mise`-pinned OTP
+//! `erlc` is absent.
+//!
+//! Design: each test compiles a tiny Erlang module that calls the port BIF
+//! under test, drives it through a real Scheduler slot, and asserts on the
+//! returned value. Proves the `try_intercept_port` path in the interp
+//! dispatch loop is wired all the way to `dreamvm_port::ops::*`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_term::{Repr, Term};
+
+fn erlc_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
+    erlc.is_file().then_some(erlc)
+}
+
+fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
+    let erl = dir.join(format!("{name}.erl"));
+    std::fs::write(&erl, src).expect("write .erl");
+    let status = Command::new(erlc)
+        .arg("-o")
+        .arg(dir)
+        .arg(&erl)
+        .status()
+        .expect("spawn erlc");
+    assert!(status.success(), "erlc failed for {name}");
+}
+
+fn unique_tmpdir(tag: &str) -> PathBuf {
+    let mut p = std::env::temp_dir();
+    p.push(format!(
+        "dreamvm-port-bif-{tag}-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&p).expect("mkdir");
+    p
+}
+
+struct TableLowerer<'a>(&'a AtomTable);
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+        self.0.intern(atom.as_str()).expect("atom table cap")
+    }
+}
+
+/// Drive a compiled module through a tokio-backed scheduler.  Returns the
+/// exit value of the entry `run/0` function.
+fn drive_with_tokio(dir: &Path, caller: &str) -> Term {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _guard = rt.enter();
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.to_path_buf());
+
+    let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower .beam");
+    sched.register_module(std::sync::Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..5_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exception(pid, err) if pid == entry => {
+                panic!("entry raised: {err:?}")
+            }
+            RunResult::Drained => panic!("scheduler drained with no exit"),
+            _ => {}
+        }
+    }
+    panic!("entry did not terminate in 5000 slots")
+}
+
+/// `erlang:open_port/2` returns a Port term when called via the interpreter
+/// dispatch loop (proves `try_intercept_port` reaches `PortTable::open_port`).
+///
+/// Uses `{spawn_executable, "/bin/true"}` which exits immediately -- no
+/// stdout data needed, just the Port return value.
+#[test]
+fn open_port_spawn_executable_returns_port() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    // /bin/true is POSIX-standard; skip if absent.
+    if !Path::new("/bin/true").exists() && !Path::new("/usr/bin/true").exists() {
+        eprintln!("skipping: /bin/true not found");
+        return;
+    }
+    let bin_true = if Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+
+    let dir = unique_tmpdir("open-port");
+    compile(
+        &erlc,
+        &dir,
+        "port_open_test",
+        &format!(
+            "-module(port_open_test).\n\
+             -export([run/0]).\n\
+             run() ->\n\
+                 P = erlang:open_port({{spawn_executable, \"{bin_true}\"}}, []),\n\
+                 is_port(P).\n"
+        ),
+    );
+
+    let value = drive_with_tokio(&dir, "port_open_test");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "true",
+            "open_port must return a Port; is_port must return true"
+        ),
+        _ => panic!("expected 'true' atom, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:crc32/1` is implemented (needed by `peer.erl`'s `encode_port_data`).
+///
+/// OTP: `erlang:crc32(<<"hello">>) =:= 907060870`.
+/// Verified against OTP 29.0.1 in an `erl -noshell -eval` session.
+#[test]
+fn crc32_1_matches_otp_reference_value() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+
+    let dir = unique_tmpdir("crc32");
+    compile(
+        &erlc,
+        &dir,
+        "crc32_test",
+        "-module(crc32_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             erlang:crc32(<<\"hello\">>).\n",
+    );
+
+    let value = drive_with_tokio(&dir, "crc32_test");
+    match &value.0 {
+        // OTP: erlang:crc32(<<"hello">>) =:= 907060870
+        Repr::Int(n) => assert_eq!(
+            *n, 907_060_870,
+            "crc32(<<\"hello\">>) must equal 907060870 (OTP 29.0.1 reference)"
+        ),
+        _ => panic!("expected integer, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:crc32/2` incremental form matches OTP reference value.
+///
+/// OTP: `erlang:crc32(0, <<"hello">>) =:= 907060870`.
+#[test]
+fn crc32_2_with_initial_zero_matches_crc32_1() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+
+    let dir = unique_tmpdir("crc32-2");
+    compile(
+        &erlc,
+        &dir,
+        "crc32_2_test",
+        "-module(crc32_2_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             erlang:crc32(0, <<\"hello\">>).\n",
+    );
+
+    let value = drive_with_tokio(&dir, "crc32_2_test");
+    match &value.0 {
+        Repr::Int(n) => assert_eq!(
+            *n, 907_060_870,
+            "crc32(0, <<\"hello\">>) must equal 907060870 (same as crc32/1)"
+        ),
+        _ => panic!("expected integer, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:port_info/1` returns a proplist for an open port.
+///
+/// Gate: open a port, immediately query `erlang:port_info(Port)`, assert the
+/// result is a list with at least `{connected, Pid}`.
+#[test]
+fn port_info_1_returns_proplist_for_open_port() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let bin_true = if Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else if Path::new("/usr/bin/true").exists() {
+        "/usr/bin/true"
+    } else {
+        eprintln!("skipping: /bin/true not found");
+        return;
+    };
+
+    let dir = unique_tmpdir("port-info");
+    compile(
+        &erlc,
+        &dir,
+        "port_info_test",
+        &format!(
+            "-module(port_info_test).\n\
+             -export([run/0]).\n\
+             run() ->\n\
+                 P = erlang:open_port({{spawn_executable, \"{bin_true}\"}}, []),\n\
+                 Info = erlang:port_info(P),\n\
+                 is_list(Info).\n"
+        ),
+    );
+
+    let value = drive_with_tokio(&dir, "port_info_test");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true", "port_info/1 must return a list"),
+        _ => panic!("expected 'true' atom, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

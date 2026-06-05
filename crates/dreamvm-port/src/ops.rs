@@ -553,6 +553,34 @@ fn term_to_string(t: &Term) -> Result<String, Exception> {
     match &t.0 {
         Repr::Binary(b) => String::from_utf8(b.clone()).map_err(|_| badarg()),
         Repr::Atom(a) => Ok(a.atom().as_str().to_string()),
+        // Charlist: a proper list of unicode codepoints (integers).
+        // OTP's open_port accepts charlists for the path in
+        // {spawn_executable, Path} and {spawn, Cmd} -- same as file:open.
+        // Collect the codepoints and build a UTF-8 string.
+        Repr::Nil => Ok(String::new()),
+        Repr::Cons(_) => {
+            let mut chars = Vec::new();
+            let mut cur = t.clone();
+            loop {
+                match cur.into_repr() {
+                    Repr::Nil => break,
+                    Repr::Cons(cell) => {
+                        let (head, tail) = *cell;
+                        match head.into_repr() {
+                            Repr::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                                let cp = n as u32;
+                                let c = char::from_u32(cp).ok_or_else(badarg)?;
+                                chars.push(c);
+                            }
+                            _ => return Err(badarg()),
+                        }
+                        cur = tail;
+                    }
+                    _ => return Err(badarg()),
+                }
+            }
+            Ok(chars.into_iter().collect())
+        }
         _ => Err(badarg()),
     }
 }
