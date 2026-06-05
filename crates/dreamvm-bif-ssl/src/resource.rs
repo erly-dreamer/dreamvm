@@ -78,19 +78,38 @@ use tokio_rustls::server::TlsStream as ServerTlsStream;
 pub(crate) struct TlsSessionInfo {
     /// TLS protocol version as an OTP atom string, e.g. `"tlsv1.3"`.
     pub(crate) protocol: &'static str,
-    /// Cipher suite debug string from rustls, e.g. `"TLS13_AES_256_GCM_SHA384"`.
-    pub(crate) cipher: String,
+    /// Negotiated cipher suite identifier from rustls.
+    ///
+    /// Stored as the raw `rustls::CipherSuite` variant so that `conn_info_item`
+    /// can pass it through `cipher_desc()` and emit correct OTP atom values
+    /// (`aes_128_gcm`, `ecdhe_rsa`, `sha256`, ...) rather than the raw debug
+    /// string (`"TLS13_AES_256_GCM_SHA384"`).
+    pub(crate) cipher_suite: Option<rustls::SupportedCipherSuite>,
     /// Peer certificate DER bytes, if the peer presented one.
     pub(crate) peer_cert_der: Option<Vec<u8>>,
+    /// SNI hostname presented by the client (server-side) or sent by DREAM as
+    /// the client (client-side). `None` when SNI was not negotiated or not
+    /// available post-handshake.
+    ///
+    /// OTP: `{sni_hostname, SNIHostname}` from
+    /// `lib/ssl/src/ssl_gen_statem.erl:connection_info/1`.
+    pub(crate) sni_hostname: Option<String>,
 }
 
 /// Extract negotiated TLS session metadata from a `rustls::CommonState`.
+///
+/// `sni_hostname` is passed in separately because `CommonState` does not
+/// expose it; the caller extracts it from the typed connection before
+/// splitting the stream:
+/// - Server-side: `ServerConnection::server_name()`.
+/// - Client-side: the SNI hostname sent during `ssl:connect/3,4`.
 ///
 /// Called at socket construction time (before the stream is split) for both
 /// server-side and client-side connections.
 pub(crate) fn extract_session_info(
     state: &rustls::CommonState,
     peer_cert_der: Option<Vec<u8>>,
+    sni_hostname: Option<String>,
 ) -> TlsSessionInfo {
     let protocol = match state.protocol_version() {
         Some(rustls::ProtocolVersion::TLSv1_3) => "tlsv1.3",
@@ -99,14 +118,12 @@ pub(crate) fn extract_session_info(
         Some(rustls::ProtocolVersion::TLSv1_0) => "tlsv1",
         _ => "unknown",
     };
-    let cipher = state
-        .negotiated_cipher_suite()
-        .map(|cs| format!("{:?}", cs.suite()))
-        .unwrap_or_else(|| "unknown".to_string());
+    let cipher_suite = state.negotiated_cipher_suite();
     TlsSessionInfo {
         protocol,
-        cipher,
+        cipher_suite,
         peer_cert_der,
+        sni_hostname,
     }
 }
 
@@ -550,7 +567,12 @@ impl TlsSocketState {
             .1
             .alpn_protocol()
             .map(|bytes| bytes.to_vec());
-        let session_info = extract_session_info(stream.get_ref().1, peer_cert_der);
+        // Capture SNI hostname from the ServerConnection before splitting.
+        // `server_name()` returns the SNI name the client sent in its
+        // ClientHello, if any. Absent for raw-IP or no-SNI connections.
+        // OTP: `sni_hostname` field from `ssl_gen_statem:connection_info/1`.
+        let sni_hostname = stream.get_ref().1.server_name().map(|s| s.to_string());
+        let session_info = extract_session_info(stream.get_ref().1, peer_cert_der, sni_hostname);
         let socket_fd = Arc::new(
             stream
                 .get_ref()
@@ -582,10 +604,16 @@ impl TlsSocketState {
     /// Wrap a client-side `TlsStream` in `TlsSocketState`.
     ///
     /// Called by `ssl:connect/3,4` after the TLS handshake completes.
+    ///
+    /// `sni_hostname` is the SNI name that was sent in the ClientHello (the
+    /// host string passed to `ssl:connect/3,4`, or the `server_name_indication`
+    /// override). This is the value OTP would return for the `sni_hostname`
+    /// `connection_information` key. `None` when SNI was disabled.
     pub fn new_client(
         stream: ClientTlsStream<tokio::net::TcpStream>,
         peer_addr: SocketAddr,
         owner: Option<Pid>,
+        sni_hostname: Option<String>,
     ) -> Self {
         use std::os::unix::io::AsFd;
         let local_addr = stream
@@ -604,7 +632,7 @@ impl TlsSocketState {
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|cert| cert.to_vec());
-        let session_info = extract_session_info(stream.get_ref().1, peer_cert_der);
+        let session_info = extract_session_info(stream.get_ref().1, peer_cert_der, sni_hostname);
         let socket_fd = Arc::new(
             stream
                 .get_ref()

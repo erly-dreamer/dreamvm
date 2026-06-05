@@ -1577,7 +1577,15 @@ fn bif_connect_inner(
             .0
             .peer_addr()
             .unwrap_or_else(|_| "0.0.0.0:0".parse().expect("fallback addr"));
-        let state = Resource::new(TlsSocketState::new_client(tls_stream, peer_addr, owner));
+        // The SNI we sent is `sni_hostname` (either the `server_name_indication`
+        // override or the host string). This is what OTP would return for the
+        // `sni_hostname` connection_information key on the client side.
+        let state = Resource::new(TlsSocketState::new_client(
+            tls_stream,
+            peer_addr,
+            owner,
+            Some(sni_hostname),
+        ));
         let (_key, rref) = register_tls_socket(state);
         ok_tuple(Term::resource(rref))
     })
@@ -1774,13 +1782,25 @@ fn extract_host_string(host: &Term) -> Result<String, Exception> {
 
 /// `ssl:connection_information(SslSocket) -> {ok, PropList} | {error, Reason}`
 ///
-/// Return information about the negotiated TLS session:
-/// - `{protocol, Atom}` -- e.g. `tlsv1.3`
-/// - `{selected_cipher_suite, Map}` -- OTP `erl_cipher_suite()` map
-/// - `{sni_hostname, undefined}` -- SNI not captured post-handshake in rustls
-/// - `{session_id, <<>>}` -- TLS 1.3 dropped session IDs; TLS 1.2 not captured
+/// Return information about the negotiated TLS session.  Items returned:
 ///
-/// OTP: `lib/ssl/src/ssl.erl:connection_information/1`.
+/// - `{protocol, Atom}` -- TLS version: `tlsv1.2` or `tlsv1.3`.
+/// - `{selected_cipher_suite, Map}` -- OTP `erl_cipher_suite()` map with
+///   OTP-canonical atom values (`cipher`, `key_exchange`, `mac`, `prf`).
+///   Derived via the same `cipher_desc` table used by `ssl:cipher_suites/2`.
+/// - `{sni_hostname, Binary | undefined}` -- SNI hostname from the TLS
+///   ClientHello (server-side) or the host sent during `ssl:connect/3,4`
+///   (client-side). `undefined` when SNI was not negotiated.
+/// - `{session_id, <<>>}` -- TLS 1.3 dropped session IDs; TLS 1.2 session IDs
+///   are not captured from rustls post-handshake. Always `<<>>`.
+/// - `{peer_cert, Binary | undefined}` -- DER-encoded peer certificate, if the
+///   peer presented one. DREAM extension: not in OTP's `connection_information`;
+///   equivalent to what `ssl:peercert/1` returns.
+/// - `{client_random, undefined}` -- not exposed by rustls public API.
+/// - `{server_random, undefined}` -- not exposed by rustls public API.
+///
+/// OTP: `lib/ssl/src/ssl.erl:connection_information/1`;
+/// `lib/ssl/src/ssl_gen_statem.erl:connection_info/1`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "connection_information", arity = 1, cost = 2)]
 pub fn bif_connection_information_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match &socket_term.0 {
@@ -1843,11 +1863,23 @@ pub fn bif_connection_information_2(
 }
 
 fn build_conn_info_list(info: &crate::resource::TlsSessionInfo) -> Term {
+    // Keys returned by connection_information/1 (all readable items).
+    //
+    // OTP returns a richer set including session_data, session_resumption,
+    // srp_username, ecc, max_fragment_length, and ssl_options. Those require
+    // internal OTP state not available from rustls; the items below cover the
+    // subset that rustls exposes. Gaps are documented in
+    // `docs/crates/dreamvm-bif-ssl.md`.
+    //
+    // OTP: `lib/ssl/src/ssl_gen_statem.erl:connection_info/1`.
     let keys = [
         "protocol",
         "selected_cipher_suite",
         "sni_hostname",
         "session_id",
+        "peer_cert",
+        "client_random",
+        "server_random",
     ];
     keys.iter()
         .filter_map(|k| conn_info_item(k, info))
@@ -1857,45 +1889,91 @@ fn build_conn_info_list(info: &crate::resource::TlsSessionInfo) -> Term {
         })
 }
 
+/// Build one `{Key, Value}` tuple for the given item name, or `None` if the
+/// name is not recognised.
+///
+/// Uses `cipher_desc()` to map the negotiated rustls `SupportedCipherSuite` to
+/// OTP-canonical atom values (`aes_128_gcm`, `any`, `aead`, `sha256`, ...).
+/// This is the same mapping used by `ssl:cipher_suites/2` -- reusing
+/// `cipher_desc` keeps the two surfaces consistent.
+///
+/// OTP: `lib/ssl/src/ssl_gen_statem.erl:connection_info/1` and
+/// `lib/ssl/src/ssl_gen_statem.erl:security_info/1`.
 fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<Term> {
+    // `undefined` atom used for unavailable optional items.
+    let undef = || Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("static atom"));
+
     let key_atom = erly_symbols::Atom::from_utf8(name.as_bytes()).ok()?;
     let value = match name {
         "protocol" => {
             let a = erly_symbols::Atom::from_utf8(info.protocol.as_bytes()).ok()?;
             Term::atom(a)
         }
-        "selected_cipher_suite" => {
-            let cipher_atom = erly_symbols::Atom::from_utf8(info.cipher.as_bytes())
-                .unwrap_or_else(|_| erly_symbols::Atom::from_utf8(b"unknown").expect("static"));
-            let aead = erly_symbols::Atom::from_utf8(b"aead").expect("static atom");
-            let undef = erly_symbols::Atom::from_utf8(b"undefined").expect("static atom");
-            let ecdhe_rsa = erly_symbols::Atom::from_utf8(b"ecdhe_rsa").expect("static atom");
-            let is_tls13 = info.protocol == "tlsv1.3";
-            let kex = if is_tls13 { undef } else { ecdhe_rsa };
-            let mac = aead.clone();
-            Term::map_from_pairs(vec![
-                (
-                    Term::atom(erly_symbols::Atom::from_utf8(b"cipher").expect("static")),
-                    Term::atom(cipher_atom),
-                ),
-                (
-                    Term::atom(erly_symbols::Atom::from_utf8(b"key_exchange").expect("static")),
-                    Term::atom(kex),
-                ),
-                (
-                    Term::atom(erly_symbols::Atom::from_utf8(b"mac").expect("static")),
-                    Term::atom(mac),
-                ),
-                (
-                    Term::atom(erly_symbols::Atom::from_utf8(b"prf").expect("static")),
-                    Term::atom(aead),
-                ),
-            ])
+        // `cipher_suite` is the legacy OTP name (removed in OTP 23); we map it
+        // to the same value as `selected_cipher_suite` for callers that still
+        // use the old key. OTP: `lib/ssl/src/ssl.erl:2769`.
+        "cipher_suite" | "selected_cipher_suite" => {
+            // Use `cipher_desc()` to produce OTP-canonical field values.
+            // Falls back to a best-effort map using `undefined` for the cipher
+            // if the suite is not in the known table (future rustls expansion).
+            match info.cipher_suite.as_ref().and_then(cipher_desc) {
+                Some(d) => cipher_desc_to_map(d),
+                None => {
+                    // Unknown or no suite negotiated: return a map with all
+                    // fields set to `undefined` rather than crashing. This can
+                    // happen for unknown future suites or before the handshake.
+                    let u = undef();
+                    Term::map_from_pairs(vec![
+                        (
+                            Term::atom(erly_symbols::Atom::from_utf8(b"cipher").expect("static")),
+                            u.clone(),
+                        ),
+                        (
+                            Term::atom(
+                                erly_symbols::Atom::from_utf8(b"key_exchange").expect("static"),
+                            ),
+                            u.clone(),
+                        ),
+                        (
+                            Term::atom(erly_symbols::Atom::from_utf8(b"mac").expect("static")),
+                            u.clone(),
+                        ),
+                        (
+                            Term::atom(erly_symbols::Atom::from_utf8(b"prf").expect("static")),
+                            u,
+                        ),
+                    ])
+                }
+            }
         }
-        "sni_hostname" => {
-            Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("static atom"))
-        }
+        "sni_hostname" => match &info.sni_hostname {
+            Some(sni) => Term(Repr::Binary(sni.as_bytes().to_vec())),
+            None => undef(),
+        },
+        // TLS 1.3 dropped session IDs (RFC 8446 appendix C.4); TLS 1.2 session
+        // IDs are not captured from rustls post-handshake (rustls does not
+        // expose them via the public API). Return `<<>>` matching OTP's
+        // post-TLS-1.3 behaviour.
+        // OTP: `{session_id, SessionId}` from `ssl_gen_statem:connection_info/1`.
         "session_id" => Term(Repr::Binary(vec![])),
+        // Peer certificate DER bytes -- the same value returned by
+        // `ssl:peercert/1`, included here as a convenience item.
+        // OTP does not include `peer_cert` in `connection_information`; this
+        // is a DREAM extension for callers that want one-stop connection
+        // metadata. The value matches `ssl:peercert/1` exactly.
+        "peer_cert" => match &info.peer_cert_der {
+            Some(der) => Term(Repr::Binary(der.clone())),
+            None => undef(),
+        },
+        // `client_random` / `server_random` are in OTP's `security_info/1` set
+        // (returned when `ssl:connection_information/2` is called with those
+        // keys). rustls does not expose the TLS handshake randoms via its
+        // public API without `dangerous_extract_secrets`; return `undefined`
+        // and document the gap.
+        //
+        // OTP: `lib/ssl/src/ssl_gen_statem.erl:security_info/1`;
+        // `lib/ssl/src/ssl.erl:2136` (`security_info()` type).
+        "client_random" | "server_random" | "master_secret" => undef(),
         _ => return None,
     };
     Some(Term(Repr::Tuple(vec![Term::atom(key_atom), value])))
@@ -4768,6 +4846,132 @@ mod tests {
         let _ = t_close_1(listener_rref);
     }
 
+    /// `ssl:connection_information/1` returns `{selected_cipher_suite, Map}` with
+    /// the correct OTP `erl_cipher_suite()` shape:
+    /// `#{cipher := _, key_exchange := _, mac := aead, prf := _}`.
+    ///
+    /// The cipher atom must match the OTP-canonical name (`aes_128_gcm`,
+    /// `aes_256_gcm`, `chacha20_poly1305`), NOT the raw rustls debug string.
+    /// This verifies the `cipher_desc` table is used correctly.
+    #[test]
+    fn connection_information_1_cipher_suite_has_otp_shape() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("ci-cs-cert", &cert_pem);
+        let key_path = write_temp_pem("ci-cs-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listener_rref = rref_term(&listen_result);
+        let port = listener_port(&listener_rref);
+
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept");
+        let server_socket = rref_term(&accept_result);
+        ready_rx.recv().expect("client ready");
+
+        let ci_result = bif_connection_information_1_inner(server_socket.clone())
+            .expect("connection_information must not raise");
+        assert!(
+            is_ok_tuple(&ci_result),
+            "must return {{ok, _}}: {ci_result:?}"
+        );
+
+        let proplist = &match &ci_result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected 2-tuple"),
+        };
+
+        // Find {selected_cipher_suite, Map} in the proplist.
+        let cs_map = find_proplist_value(proplist, "selected_cipher_suite")
+            .expect("selected_cipher_suite must be in the proplist");
+
+        // Verify all four OTP `erl_cipher_suite()` keys are present.
+        let cipher = atom_str(map_get(&cs_map, "cipher"));
+        let kex = atom_str(map_get(&cs_map, "key_exchange"));
+        let mac = atom_str(map_get(&cs_map, "mac"));
+        let prf = atom_str(map_get(&cs_map, "prf"));
+
+        // The cipher must be one of the OTP-canonical names.
+        assert!(
+            ["aes_128_gcm", "aes_256_gcm", "chacha20_poly1305"].contains(&cipher.as_str()),
+            "cipher atom must be an OTP-canonical name, got: {cipher:?}"
+        );
+        // mac is always aead for all rustls suites.
+        assert_eq!(mac, "aead", "mac must be 'aead': {mac:?}");
+        // prf is sha256 or sha384.
+        assert!(
+            ["sha256", "sha384"].contains(&prf.as_str()),
+            "prf must be sha256 or sha384, got: {prf:?}"
+        );
+        // key_exchange depends on TLS version: 'any' for 1.3, ecdhe_* for 1.2.
+        assert!(
+            ["any", "ecdhe_rsa", "ecdhe_ecdsa"].contains(&kex.as_str()),
+            "key_exchange must be any/ecdhe_rsa/ecdhe_ecdsa, got: {kex:?}"
+        );
+
+        // The cipher must NOT be the raw rustls debug string like
+        // "TLS13_AES_256_GCM_SHA384" -- that would be a regression from the
+        // old placeholder implementation.
+        assert!(
+            !cipher.starts_with("TLS"),
+            "cipher must be OTP atom, not rustls debug string: {cipher:?}"
+        );
+
+        let _ = t_close_1(server_socket);
+        let _ = t_close_1(listener_rref);
+    }
+
+    /// `ssl:connection_information/2` with `[selected_cipher_suite]` returns
+    /// only the cipher suite map (same shape verification as /1 above).
+    #[test]
+    fn connection_information_2_selected_cipher_suite_shape() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("ci2-cs-cert", &cert_pem);
+        let key_path = write_temp_pem("ci2-cs-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listener_rref = rref_term(&listen_result);
+        let port = listener_port(&listener_rref);
+
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept");
+        let server_socket = rref_term(&accept_result);
+        ready_rx.recv().expect("client ready");
+
+        let items = list(vec![atom_term("selected_cipher_suite")]);
+        let ci_result = bif_connection_information_2_inner(server_socket.clone(), items)
+            .expect("connection_information/2 must not raise");
+        assert!(
+            is_ok_tuple(&ci_result),
+            "must return {{ok, _}}: {ci_result:?}"
+        );
+
+        let proplist = &match &ci_result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected 2-tuple"),
+        };
+
+        let cs_map = find_proplist_value(proplist, "selected_cipher_suite")
+            .expect("selected_cipher_suite must be present when requested");
+
+        // Spot-check: cipher must be an OTP-canonical atom.
+        let cipher = atom_str(map_get(&cs_map, "cipher"));
+        assert!(
+            ["aes_128_gcm", "aes_256_gcm", "chacha20_poly1305"].contains(&cipher.as_str()),
+            "cipher must be OTP-canonical: {cipher:?}"
+        );
+
+        let _ = t_close_1(server_socket);
+        let _ = t_close_1(listener_rref);
+    }
+
     // -----------------------------------------------------------------------
     // ssl:setopts/2 -- kernel option application
     // -----------------------------------------------------------------------
@@ -4845,6 +5049,29 @@ mod tests {
                     cur = &cell.1;
                 }
                 _ => return false,
+            }
+        }
+    }
+
+    /// Find the value for `key_name` in an Erlang `[{Key, Value}]` proplist.
+    ///
+    /// Returns the cloned value term if found, `None` if the key is absent.
+    fn find_proplist_value(proplist: &Term, key_name: &str) -> Option<Term> {
+        let mut cur = proplist;
+        loop {
+            match &cur.0 {
+                Repr::Nil => return None,
+                Repr::Cons(cell) => {
+                    if let Repr::Tuple(pair) = &cell.0.0
+                        && pair.len() == 2
+                        && let Repr::Atom(k) = &pair[0].0
+                        && k.atom().as_str() == key_name
+                    {
+                        return Some(pair[1].clone());
+                    }
+                    cur = &cell.1;
+                }
+                _ => return None,
             }
         }
     }
