@@ -51,43 +51,6 @@ due. Each item below is "do this and a whole class of bugs goes away"
 rather than "this specific bug needs fixing." Ranked by what unblocks
 the most other work first.
 
-- **Move trap state onto the `Process`; kill the global
-  `async_bif::registry`.** Today the trap registry is a global
-  `HashMap<Pid, PendingTrap>` behind a Mutex. Every `arm` and
-  every `drain` locks it. Cross-thread visibility of the trap
-  slot is fragile (the substrate gap I couldn't fully isolate
-  in Phase 6.3 lives in this seam). The `PENDING_TRAP`
-  thread-local that signals trapped-ness from the BIF body to
-  the dispatcher is also fragile under the scheduler-on-its-own-
-  thread shape. **Fix:** the trap's `Future` + result slot live
-  on the `Process` directly. `BifFn` returns
-  `Result<BifReturn, Exception>` with `BifReturn = Term(t) |
-  Trap(future)`. The dispatcher routes Trap up as `InterpError::
-  Trapped { future }` and the scheduler installs the future on
-  the `Process`. Slot-entry drain polls each trap-parked
-  process's future directly. No global registry, no
-  thread-local signalling. Substantial: touches
-  dreamvm-process, dreamvm-resources, dreamvm-bif-inet,
-  dreamvm-interp, dreamvm-sched, and every BIF that currently
-  calls `arm`/`set_pending_trap` (the ~6 BIF crates above).
-  Second-highest priority -- eliminates the cross-thread
-  visibility class entirely.
-
-- **Event-queue dist→scheduler delivery; kill the
-  `Scheduler` mutex requirement.** Today
-  `node.poll_all(scheduler.process_table_mut())` mutates
-  ProcessTable inline, which is why splitting the scheduler off
-  onto its own thread required wrapping it in a Mutex. **Fix:**
-  collect inbound dist events on the dist side without touching
-  ProcessTable, push them onto a thread-safe inbox (the same
-  pattern `socket_delivery` and `async_bif::drain` already
-  use!), and have the scheduler drain the inbox at slot entry.
-  Then the dist coordinator never needs a scheduler reference
-  -- both threads run independently with no shared mutex.
-  Required precondition for cleanly splitting the scheduler
-  thread (per Phase 6.3 *Up next*); also fixes the
-  active-yield-vs-50ms-poll trade today's daemon makes.
-
 - **Split `Scheduler` from "the rest of the VM environment."**
   Scheduler currently holds the run-loop state PLUS the
   application controller, code server, code path, init args,
@@ -103,17 +66,6 @@ the most other work first.
   BIF crate's dispatch wiring; not a single-session chunk, but
   the right shape post-1.0.
 
-- **Adopt the `tracing` crate for substrate instrumentation.**
-  Today every substrate-debugging session bolts on `eprintln!`
-  guarded by env vars (`DREAMVM_TRACE_DISPATCH`,
-  `DREAMVM_TRACE_TRAPS`). Phase 6.3 burned ~half a session on
-  this. Structured spans + `tracing-subscriber`'s
-  `EnvFilter` would make trap-arm/trap-future/trap-drain
-  timing relationships first-class, and let the existing
-  `dreamvm-logging` ring buffer hook into the same stream.
-  Compounds: every substrate bug in the next year is cheaper
-  by adopting this once.
-
 ## BEAM-compat bugs (substantial substrate)
 
 Each is a real architecture chunk -- not blocked, just substantial.
@@ -121,10 +73,11 @@ Scope each before opening as a chunk; they need real per-crate
 scope-doc updates.
 
 - **`apply_fun` follow-on: nested HO BIF reentrant clobbering +
-  receive-park test gap.** The #54 substrate landed (chunks 1-5)
-  -- `maps:update_with/{3,4}` and `ets:foldl/foldr` migrated to
-  `BifReturn::ApplyFunCall`. Two follow-ons noted by the chunk-4-5
-  review (commit `b09a86b`):
+  receive-park test gap.** The #54 substrate landed (chunks 1-6)
+  -- `maps:update_with/{3,4}`, `ets:foldl/foldr` migrated to
+  `BifReturn::ApplyFunCall`; telemetry intercepts dropped (chunk 6
+  commit `59232f6`). Two follow-ons noted by the chunk-4-5 review
+  (commit `b09a86b`):
   - **Reentrant clobbering**: `Process.pending_apply_fun` is a
     single `Option`, not a stack. A nested HO BIF call (e.g.
     `maps:fold(F1, ets:foldl(F2, ..., T), M)` where F1's body
@@ -136,20 +89,17 @@ scope-doc updates.
   - **Receive-park test gap**: the integration tests cover the
     synchronous closure path. The "closure does `receive after 0
     -> X end` inside fold" path is implicit-pass (acceptance is
-    11/0 + multi_peer 4/0) but no explicit test pins it. Add a
-    targeted test: insert N items, fold with a closure that does
-    `receive after 0 -> Item end`, assert the accumulator carries
-    all items.
-  - **Telemetry intercepts** (#54 chunk 6): still no-op. Drop now
-    that closures can park.
+    11/0 + multi_peer 6/0 post-#83) but no explicit test pins it.
+    Add a targeted test: insert N items, fold with a closure that
+    does `receive after 0 -> Item end`, assert the accumulator
+    carries all items.
 
-- **`apply_fun_inner` runs with `preemptible = false`.** Closure
-  bodies cannot honour `should_yield` at the reduction boundary
-  -- a long-running fun monopolises a slot. Reduction *counting*
-  fires; only the *yield action* is suppressed. **Fix:** same
-  substrate as `apply_fun` trap+resume above; the trap path makes
-  preemption safe inside HO BIFs because the BIF's iteration
-  state is the saved continuation.
+- **`apply_fun_depth` cap retirement (#54 chunk 7, optional).**
+  The cap defended native Rust-stack growth during recursive
+  `dispatch_loop` calls; chunks 4-5 removed the recursion for the
+  migrated HO BIFs. Optional retirement -- the cap also serves as
+  a logical-nesting defence. Delete only if a profile shows it
+  fires (currently never fires in acceptance).
 
 - **`bs_get_integer2` Unaligned deferral.** Non-byte-aligned
   binary inputs raise `UnsupportedInstruction` rather than
