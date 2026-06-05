@@ -36,9 +36,7 @@ References:
 `print_bp_mfa/4`, `string_bp_mfa/4`, `format/3`, `s/1,2,3` at
 lines 696-792 -- the canonical formatting; `log/1` at line
 326 -- the file-redirect API; the format string at line 785 is
-the canonical column layout). Research notes for v0.1 are in
-`docs/process/eprof-research.md` (scratch doc, not part of the
-permanent corpus).
+the canonical column layout).
 
 Oracle posture follows ADR 0008. The differential oracle pins
 the parser's output for each fixture against a deterministic

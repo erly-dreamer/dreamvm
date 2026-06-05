@@ -328,8 +328,10 @@ awaits the supervisor's join handle.
   of `Up` and fires reconnect under the configured policy.
 - [ ] Sibling-equivalence test (subset): selected OtpFixture
   scenarios run against both blocking and tokio pools and
-  produce the same lifecycle-event sequence (deferred until
-  the blocking pool re-architecture per ADR 0030 lands).
+  produce the same lifecycle-event sequence. The ADR-0030
+  blocking-pool re-architecture has landed; pre-1.0 this
+  remains deferred until a downstream consumer surfaces the
+  need for cross-runtime parity assertions.
 - [ ] Idle-CPU benchmark: parked-task draw on Pi-class
   hardware with 100 peers is indistinguishable from baseline
   process overhead.

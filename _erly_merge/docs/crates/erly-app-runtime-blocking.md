@@ -27,7 +27,7 @@ connection-driving wrapper:
   on a single connection. `#[doc(hidden)]`; not intended for
   production callers.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_app_runtime_blocking`](erly-node-blocking-blocking.md), per ADR 0025.
+  [`Node::start_app_runtime_blocking`](erly-node-blocking.md), per ADR 0025.
   The Node-bound entry point cannot live on `AppRuntimeClient`
   itself without violating the layer rule (`erly-node-blocking` is
   layer 7, this crate is layer 5); `Node::start_app_runtime_blocking`

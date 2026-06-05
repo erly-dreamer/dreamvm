@@ -49,9 +49,10 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 
 ## Out of scope
 
-- **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6),
-  same reason as the blocking sibling: the layer rule prevents this crate
-  (layer 5) from depending on the node crate (layer 7).
+- **Node-bound construction** -- deferred to a future `Node::start_net_kernel`
+  on `erly-node-tokio` (no consumer surfaced yet). The layer rule prevents
+  this crate (layer 5) from depending on the node crate (layer 7); same
+  shape as `Node::start_rpc` on `erly-node-blocking` per ADR 0025.
 - **Differential oracle** -- not applicable; this is an adapter-crate
   per ADR 0016 (adapter-crate oracle carve-out); the wire-format oracle
   lives in `erly-net-kernel` and `erly-etf`.

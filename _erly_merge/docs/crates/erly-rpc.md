@@ -192,9 +192,7 @@ on which constructor was used.
   a Node use [`Rpc::new`] instead. The returned `Pid` has a
   real `Mailbox`, so replies land in addressable storage and
   `group_leader: self_pid` becomes meaningful (IO arrives as
-  messages, not silent drops). Anticipated; lands when the
-  first Node-hosted consumer materialises (likely Wave-4
-  alongside `erly-node-blocking`'s buildout).
+  messages, not silent drops).
 - `pub fn Rpc::call(&mut self, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage)`
   -- synthesises a fresh alias-reference, records pending state
   under it, and returns the `DistMessage::RegSend` ready to feed

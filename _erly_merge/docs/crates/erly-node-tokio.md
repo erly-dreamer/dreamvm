@@ -147,33 +147,10 @@ intake and `AsyncAdapter::poll().await`.
 
 **Deferred**:
 
-- **Link subsystem -- outbound wire-send and nodedown EXIT**: shipped
-  2026-06. `Node::link` sends `DistMessage::Link` to the peer when the
-  target is on a connected peer; `Node::unlink` sends `DistMessage::
-  UnlinkId`. Nodedown link EXIT delivers `{'EXIT', RemotePid,
-  noconnection}` to local pids linked to a pid on the disconnected peer
-  (`on_peer_disconnect` link loop; OTP `dist.c:2244-2271`). Tests:
-  `mode_b_outbound_link_sends_link_to_peer`,
-  `mode_b_outbound_unlink_id_sends_unlink_id_to_peer`,
-  `mode_b_nodedown_link_exit_noconnection`.
-- **Monitor / link wire-send (outbound)**: shipped 2026-06.
-  `Node::monitor` sends `DistMessage::MonitorP` for remote pid targets;
-  `Node::monitor_named` sends `MonitorP` to `target_node` when connected;
-  `Node::demonitor` sends `DistMessage::DemonitorP` to the owning peer.
-  Monitor *disconnect cleanup* was already wired (`on_peer_disconnect`
-  fires pid and `{Name, Node}` `DOWN`s with reason `noconnection`).
-  Tests: `mode_b_outbound_monitor_p_sends_monitor_to_peer`,
-  `mode_b_outbound_demonitor_p_suppresses_down`.
 - **`GroupLeader` inbound (op 7)**: silently dropped. Routing it requires
   a new `NodeEvent::IncomingGroupLeader` variant (public API addition).
   **Trigger**: a consumer that needs cross-node `group_leader/2` setup
   observability. Mirrors `erly-node-blocking`'s `NodeEvent::IncomingGroupLeader`.
-- **Local-name monitor DOWN on local exit**: shipped 2026-06. The
-  `name_targeted_by_pid` reverse index (populated by `record_name_targeted_
-  monitor` and `NodeCore::monitor` for local name targets) is consulted by
-  `fire_monitor_down_for_pid` when a pid exits, firing DOWN to any
-  local watcher whose `monitor(from, Name(n))` resolved to that pid.
-  Test: `mode_b_local_name_monitor_down_on_local_exit`.
 - **Backpressure-aware mailbox policy** (`MailboxOverflowPolicy::
   DropNewest` is present; TCP-level backpressure analogous to the
   blocking node's `Backpressure` variant requires a per-task
