@@ -321,32 +321,21 @@ fn phase6_endpoint_binds_on_per_node_port() {
     // listener supervisor binds, so the scheduler thread must be inside a
     // runtime. `dreamvm::Vm::run` enters one in production; for this
     // direct `BootExecutor::run` probe we enter one explicitly.
+    //
+    // The 32 MiB scoped-thread workaround that was here is gone. The
+    // original overflow was Inspect.Algebra/Macro.inspect_atom recursion
+    // through the lists:* HO BIF intercepts, which ran each closure via
+    // `apply_fun_inner` -> `dispatch_loop` (recursive Rust frames). The
+    // lists HO intercepts were dropped in favour of `lists.beam` user-
+    // module code; closures now dispatch through `CallFun` opcodes inside
+    // the non-recursive BEAM dispatch loop. Default thread stacks suffice.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime for phase6 probe");
 
-    // Run the boot driver on a thread with a generous stack. The default
-    // 8 MiB test-thread stack is exhausted in debug builds by the
-    // OTP-side Inspect.Algebra recursion that the crash-report formatter
-    // runs (apply_fun closures recurse on the Rust stack at v0.5; see
-    // CLAUDE.md "v0.5 substrate gaps"). Release builds collapse the
-    // frames enough that the default suffices; debug builds need ~32
-    // MiB. The handoff is just `runtime.handle()` + `&mut sched` for the
-    // duration of the boot.
-    let handle = runtime.handle().clone();
-    let outcome = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .name("phase6-bootexec".into())
-            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || {
-                let _guard = handle.enter();
-                BootExecutor::new(&mut sched).run(&script)
-            })
-            .expect("spawn boot driver thread")
-            .join()
-            .expect("boot driver thread panic")
-    });
+    let _guard = runtime.handle().enter();
+    let outcome = BootExecutor::new(&mut sched).run(&script);
 
     if let Err(e) = outcome {
         panic!(

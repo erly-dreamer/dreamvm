@@ -173,25 +173,16 @@ a cold pickup sees them.
   BEAM-compat `ref_to_list` coverage becomes a real audit item.
 
 - **`BEAM_INTERP_STACK_SIZE = 32 MiB` is empirical, not
-  justified.** Five call sites (tokio runtime worker, daemon
-  scheduler thread, three test probes) reference this single
-  `dreamvm-sched::BEAM_INTERP_STACK_SIZE` constant (extracted
-  this session). 32 MiB was chosen because debug builds
-  overflow at 16 MiB on the LiveView mount path; it might be
-  too generous, or too tight for a deeper Phoenix request.
-  When apply_fun trap+resume substrate lands the constant
-  becomes deletable; until then a periodic perf-pass should
-  measure actual worst-case stack depth so the number is
-  evidence-backed.
-
-- **Inspect.Algebra / Macro.inspect_atom recursion bombs the
-  debug-test stack.** Worked around in
-  `phase6_endpoint_bind{,_https}.rs` by running BootExecutor
-  on a 32 MiB scoped thread (release builds collapse frames
-  enough to fit in 8 MiB). The proper fix is `apply_fun`
-  trap+resume per the substrate cleanups; until then, future
-  Phase 6.x tests will repeat the workaround. Worth noting
-  in the test-author rubric.
+  justified.** Three call sites remain (tokio runtime worker,
+  daemon scheduler thread, `phase6_3_liveview_mount.rs` driver
+  thread). The `phase6_endpoint_bind{,_https}.rs` BootExecutor
+  callers were dropped along with the Inspect.Algebra backlog
+  entry (lists HO intercept removal fixed the overflow). 32 MiB
+  was chosen because debug builds overflow at 16 MiB on the
+  LiveView mount path; it might be too generous, or too tight
+  for a deeper Phoenix request. A periodic perf-pass should
+  measure actual worst-case stack depth to evidence-back the
+  number.
 
 - **`y_stack` latent slots are never freed pre-process-
   termination.** The y_top watermark refactor keeps slots above

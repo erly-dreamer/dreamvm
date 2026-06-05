@@ -323,28 +323,19 @@ fn phase6_endpoint_binds_on_https_port() {
     }
     let script = make_script(instructions);
 
+    // The 32 MiB scoped-thread workaround that was here is gone. Same fix
+    // as `phase6_endpoint_bind.rs`: the Inspect.Algebra/Macro.inspect_atom
+    // overflow was caused by the lists:* HO BIF intercepts calling each
+    // closure via `apply_fun_inner` -> recursive `dispatch_loop`. Those
+    // intercepts were dropped; `lists.beam` now handles the HO calls via
+    // `CallFun` opcodes inside the non-recursive BEAM dispatch loop.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime for phase6 https probe");
 
-    // Run the boot driver on a thread with a generous stack -- same
-    // reason as `phase6_endpoint_bind.rs`: OTP-side Inspect.Algebra
-    // recursion through apply_fun (on the Rust stack at v0.5) exhausts
-    // the default 8 MiB test-thread stack in debug builds.
-    let handle = runtime.handle().clone();
-    let outcome = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .name("phase6-https-bootexec".into())
-            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || {
-                let _guard = handle.enter();
-                BootExecutor::new(&mut sched).run(&script)
-            })
-            .expect("spawn boot driver thread")
-            .join()
-            .expect("boot driver thread panic")
-    });
+    let _guard = runtime.handle().enter();
+    let outcome = BootExecutor::new(&mut sched).run(&script);
 
     if let Err(e) = outcome {
         panic!(
