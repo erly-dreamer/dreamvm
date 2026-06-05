@@ -60,9 +60,9 @@ Prior-art experience suggests this is substantial separable
 work; toolbox philosophy ships small focused crates rather than
 bundling.
 
-Concrete consumer: `erly-elixir-spec` (anticipated) -- it
-consumes the raw `Spec` / `TypeDef` / `Callback` `Term`s this
-crate surfaces and parses the Elixir typespec grammar (which is
+Concrete consumer: `erly-elixir-spec` (Status: ready) consumes
+the raw `Spec` / `TypeDef` / `Callback` `Term`s this crate
+surfaces and parses the Elixir typespec grammar (which is
 Erlang absform, so it reuses `erly-erl-ast`'s type-expression
 parser). More broadly this is the substrate for any analysis
 wanting the post-macro-expansion shape of an Elixir module
@@ -78,8 +78,8 @@ reverse-mapping (tier-A) needs *neither* this crate nor
 erly-cover-blocking's form-patch path already has what it needs (verified
 via probe + realotp). Elixir *line* coverage likewise ships
 without this crate via the same conversion. So this crate's
-trigger is its real consumer above (`erly-elixir-spec`), not
-coverage work.
+trigger was its real consumer above (`erly-elixir-spec`,
+now Status: ready), not coverage work.
 
 References:
 
@@ -279,8 +279,8 @@ Detailed during pickup. Headline guarantees:
   specs / definitions and compose.
 - **Type-grammar typed parsing.** `Spec`, `TypeDef`, and
   `Callback` carry raw `Term` for their spec / definition
-  fields. A future `erly-elixir-spec` typed-grammar parser
-  earns its place when needed.
+  fields. Typed parsing of those terms lives in the sibling
+  `erly-elixir-spec` (Status: ready).
 - **Salsa, async, logging.** Sans-io per ADR 0002.
 
 ### Deferred (with engineering reason)
@@ -371,7 +371,7 @@ for `Term` / `TermDescription`.
    conflate "decode the Dbgi metadata shape" with "parse the
    Elixir typespec mini-grammar." erly-elixir-dbgi surfaces
    `Spec.spec`, `TypeDef.definition`, `Callback.spec` as raw
-   `Term`; erly-elixir-spec (anticipated) consumes those terms
+   `Term`; erly-elixir-spec (Status: ready) consumes those terms
    and produces typed parses. Revisit only if the Elixir
    typespec parser turns out to be small enough (< ~500 LOC)
    to bundle cleanly *and* a consumer surfaces the need for
