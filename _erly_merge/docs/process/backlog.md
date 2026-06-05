@@ -70,31 +70,20 @@ this doc becomes a graveyard.
   chunk shape: `cargo xtask gen-sys-oracle` + escript probe +
   committed `tests/fixtures/sys_oracle.toml` + `tests/oracle.rs`.
 
-- **Scope-doc-vs-code coherence sweep (post-audit follow-up).** The
-  2026-06-03 audit round surfaced scope-doc-vs-code drift in eight
-  crates as incidental finds (eprof-blocking's Pids variant + behaviour
-  guarantee + FileRead shape, erldist-tls-tokio's dropped
-  `TlsHandshake(rustls::Error)` variant still in the scope-doc error
-  table, mnesia's dcd_log header shape + temp-file extensions,
-  process-info's missing `DictionaryKey (OTP 26.2+)` Peer-OTP entry,
-  io-host-core's batch contract claim, supervisor-host-core/blocking
-  scope/code divergence on `Completion::RetainEntry` / `StartOutcome`,
-  dist-pool-blocking's public-surface ADR 0030 leakage). All eight
-  closed in the round, but each was found by the auditor reading one
-  crate at a time. Per `feedback_periodic_cross_cutting_audits`: when a
-  pattern surfaces in N siblings, sweep all siblings. ADR 0005 + the
-  `check-scope-docs` / `check-roadmap-status` xtask gates cover error-
-  table coherence and ready/must-build coherence but not the wider
-  "scope doc claims X behaviour, code does Y" axis. Worth a single
-  cross-cutting sweep pass via `docs/process/periodic-audit.md` -- one
-  iteration per crate, axis-1 (claims vs code state) only.
+- ~~**Scope-doc-vs-code coherence sweep (post-audit follow-up).**~~
+  **Closed 2026-06.** axis-1 batches 1-14 cover all 149 crates in
+  the workspace (batch 14 declared saturation). Fix waves closed the
+  drift findings one-for-one per batch; subsequent audits run the
+  same axis as standing background.
 
-- **Cross-substrate behavioural differential -- battery landed.** The
-  `erly-node-substrate-conformance` battery pins identity/registry plus
-  the full exit/link/monitor/terminate signal rule set against
-  `erly-node-blocking` and `erly-node-tokio` (and, post-v0.5, DREAM).
-  Remaining coverage (in the conformance scope doc Deferred): `send` /
-  `reply_gen_call` / `reply_spawn_request` round-trips, monitor-by-name.
+- ~~**Cross-substrate behavioural differential -- battery landed.**~~
+  **Closed 2026-06.** The `erly-node-substrate-conformance` battery
+  pins identity/registry plus the full exit/link/monitor/terminate
+  signal rule set against `erly-node-blocking` and `erly-node-tokio`
+  (and, post-v0.5, DREAM). The reply-tier round-trip scenarios
+  (`reply_gen_call_returns_ok`, `reply_spawn_request_returns_ok`)
+  landed; monitor-by-name was already covered by the existing signal
+  table. Battery scope-doc Deferred section is now empty.
 
 - **Status-accuracy + readiness fleet pass -- closed.** Every
   host family ships at `Status: ready (v0.1)`. The
@@ -178,10 +167,10 @@ this doc becomes a graveyard.
   completed* and in git log). `erly-cover` parser scope ready;
   BIF-codec relocation queued as a per-crate Deferred entry.
   `erly-app-control` confirmed `anticipated` (0 `src/`, DREAM-pending).
-  `erly-fprof` was already ready. Remaining: the CI-gate enhancement
-  (cross-check `Status: anticipated` against non-stub `src/`), no
-  longer blocked by in-flight Wave-2 work; trigger is now just an
-  `anticipated`-with-shipped-`src/` crate surfacing in the next audit.
+  `erly-fprof` was already ready. The CI-gate enhancement
+  (`cargo xtask check-anticipated-stub`) landed and is wired into
+  `preflight-matrix`; it flags any `Status: anticipated` crate whose
+  `src/` is non-stub.
 
 - **Weak-deferral tool-builder-test sweep -- closed (doc-only).**
   14 scope-doc *Deferred* entries triaged across four parallel
@@ -440,15 +429,11 @@ this doc becomes a graveyard.
   `docs/crates/erly-node-tokio.md` Deferred. **Trigger:** consumer that
   hosts the reply target as a Node mailbox pid (the rpc-tokio client
   path already correlates alias replies independently).
-- **`erly-node-blocking`:** inbound-`Exit2` monitor propagation
-  (`dispatch_exit2_to_local` returns early for an unsubscribed local pid before
-  monitor/link propagation -- the `Exit2` counterpart of the
-  `dispatch_exit_to_local` fix); OTP-`inet_tls` inbound differential (needs
-  TLS-dist OTP-node support in `erly-otp-harness`); `spawn_defer_timeout`
-  (`NodeConfig::spawn_defer_timeout` to auto-refuse stale stashed
-  `SPAWN_REQUEST`s; a bare Node with no spawn consumer hangs the peer until its
-  own timeout); the stale "anticipated Wave-5 gaps" scope-doc section (accuracy
-  pass -- frames as anticipated work that has since landed). Detail:
+- **`erly-node-blocking`:** OTP-`inet_tls` inbound differential
+  (needs TLS-dist OTP-node support in `erly-otp-harness`). The
+  earlier three survey items -- inbound-`Exit2` monitor
+  propagation, `spawn_defer_timeout`, and the stale "anticipated
+  Wave-5 gaps" scope-doc framing -- all shipped 2026-06. Detail:
   `docs/crates/erly-node-blocking.md` Deferred.
 - **`erly-supervisor-host-{core,blocking,tokio}`:** all three at
   `Status: ready (v0.1)`. Remaining live item in the `-core` scope doc's
