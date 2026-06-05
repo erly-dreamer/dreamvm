@@ -14,6 +14,11 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # dreamvm-bif-inet (layer 6) provides the shared K1 blocking-I/O trap helper
 # (`trap_io`). Downward edge from ssl (layer 7) -> inet (layer 6).
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+# dreamvm-process (layer 6) is needed for `controlling_process/2` mailbox
+# flush via the `wants_process = true` BIF surface. Downward edge allowed.
+dreamvm-process = { path = "../dreamvm-process" }
+# dreamvm-mailbox (layer 5) for RecvResult used in the mailbox flush.
+dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }

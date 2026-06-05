@@ -885,9 +885,21 @@ Declined (out-of-domain or already correct):
 Still open:
 - Mutual TLS (client certificate verification on the server side). Per
   `docs/crates/dreamvm-bif-ssl.md` Deferred section.
-- `ssl:getstat/{1,2}` real counters (currently zero). Per scope doc.
-- `ssl:controlling_process/2` mailbox flush + active-message re-delivery.
-  Per scope doc.
+- `ssl:getstat/{1,2}` real counters -- **CLOSED (v0.6)**.  Atomic
+  `recv_oct/cnt/max` and `send_oct/cnt/max` counters added to
+  `TlsSocketState`; incremented on every `tls_socket_send`, `tls_socket_recv`,
+  and active-mode reader read. `getstat/1,2` now returns real values; `recv_avg`
+  and `send_avg` derived; `recv_dvi` and `send_pend` remain 0 (no deeper stats
+  model warranted).
+- `ssl:controlling_process/2` mailbox flush + active-message re-delivery --
+  **CLOSED (v0.6, partial)**.  Full OTP-faithful mailbox flush
+  (`tcp_sync_input` equivalent) is implemented in
+  `bif_controlling_process_2_proc_inner` and exposed via
+  `ssl::PROCESS_BIF_REGISTRY`. Wiring the interpreter to dispatch through
+  `ssl::PROCESS_BIF_REGISTRY` (the same way it dispatches
+  `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY`) is the remaining cross-crate
+  step; until then the regular BIF path (ownership + delivery-registry
+  re-target only) is used. See `docs/crates/dreamvm-bif-ssl.md`.
 - `inet:controlling_process/2` BEAM-faithful semantics (partial): ownership
   transfer is implemented; caller-pid check (`{error, not_owner}`) and
   mailbox flush (`tcp_sync_input`) require caller-pid threading into the BIF
@@ -908,7 +920,12 @@ Still open:
   CONTINGENT).
 - `ssl:filter_cipher_suites/2` with non-empty filter closures (passthrough
   is correct for `[]` filters; non-empty filters not yet applied).
-- SNI server-side dispatch (`{sni_hosts, ...}` / `{sni_fun, F}` in `ssl:listen/2`).
+- SNI server-side dispatch (`{sni_hosts, ...}` / `{sni_fun, F}` in
+  `ssl:listen/2`) -- **CLOSED (v0.6, partial)**. `{sni_hosts, [{Name, Opts}]}`
+  is implemented via rustls `ResolvesServerCertUsingSni`. `{sni_fun, F}` is
+  accepted and ignored (calling an Erlang fun from a rustls handshake callback
+  requires crossing the tokio/Erlang scheduler boundary -- deferred). See
+  `docs/crates/dreamvm-bif-ssl.md`.
 - OCSP stapling.
 - Mutual TLS client cert on the client side in `ssl:connect/3,4`.
 

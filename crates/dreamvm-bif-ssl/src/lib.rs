@@ -79,3 +79,7 @@ pub use resource::{TlsListenerState, TlsSocketState};
 // Owner-EOL cleanup: closes TLS sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tls::close_owned_sockets_for_owner;
+// Process-context BIF registry: `ssl:controlling_process/2` with mailbox flush.
+// The interpreter must register these entries alongside `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY`
+// to enable the full OTP-faithful mailbox-flush behaviour on owner transfer.
+pub use tls::{PROCESS_BIF_REGISTRY, ProcessBifEntry, ProcessBifFn};

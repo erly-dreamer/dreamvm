@@ -55,6 +55,7 @@
 use std::net::SocketAddr;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_term::Pid;
 use tokio::io::{ReadHalf, WriteHalf};
@@ -396,6 +397,90 @@ pub(crate) struct TlsSocketInner {
     pub(crate) socket_fd: Arc<OwnedFd>,
     /// Signals the active-mode reader to stop.
     pub(crate) shutdown: Arc<tokio::sync::Notify>,
+    /// Byte/packet counters for `ssl:getstat/1,2`. Shared with
+    /// `TlsSocketState::counters` via the same `Arc`.
+    pub(crate) counters: Arc<SocketCounters>,
+}
+
+/// Per-socket byte and packet counters for `ssl:getstat/1,2`.
+///
+/// Stored as `Arc<SocketCounters>` on `TlsSocketState` so the send/recv
+/// driver tasks (which clone the `TlsSocketInner` but not the outer state)
+/// can increment them concurrently with the BIF surface reading them.
+///
+/// OTP analogue: the `inet_drv` byte/packet stats updated on every
+/// `sock_recv` / `sock_send` call (`erts/emulator/drivers/common/inet_drv.c`).
+///
+/// OTP `inet:stats()` counters (from `prim_inet.hrl`):
+/// - `recv_oct` -- total received octets
+/// - `recv_cnt` -- number of received packets (one per successful read)
+/// - `recv_max` -- max single-packet size received
+/// - `recv_avg` -- average packet size received (recv_oct / recv_cnt)
+/// - `recv_dvi` -- mean absolute deviation of packet size; always 0 here
+///   (Bandit and ThousandIsland do not consume this for decisions)
+/// - `send_oct` -- total sent octets
+/// - `send_cnt` -- number of send calls
+/// - `send_max` -- max single-send size
+/// - `send_avg` -- average send size (send_oct / send_cnt)
+/// - `send_pend` -- bytes pending in the OS send buffer; always 0 here
+///   (DREAM writes synchronously via tokio -- no DREAM-level pending queue)
+pub struct SocketCounters {
+    pub recv_oct: AtomicU64,
+    pub recv_cnt: AtomicU64,
+    pub recv_max: AtomicU64,
+    pub send_oct: AtomicU64,
+    pub send_cnt: AtomicU64,
+    pub send_max: AtomicU64,
+}
+
+impl SocketCounters {
+    pub fn new() -> Self {
+        Self {
+            recv_oct: AtomicU64::new(0),
+            recv_cnt: AtomicU64::new(0),
+            recv_max: AtomicU64::new(0),
+            send_oct: AtomicU64::new(0),
+            send_cnt: AtomicU64::new(0),
+            send_max: AtomicU64::new(0),
+        }
+    }
+
+    /// Record a completed receive of `n` bytes.
+    pub fn record_recv(&self, n: u64) {
+        self.recv_oct.fetch_add(n, Ordering::Relaxed);
+        self.recv_cnt.fetch_add(1, Ordering::Relaxed);
+        // Update recv_max: we use a CAS loop to track the running maximum.
+        let mut current = self.recv_max.load(Ordering::Relaxed);
+        while n > current {
+            match self.recv_max.compare_exchange_weak(
+                current,
+                n,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Record a completed send of `n` bytes.
+    pub fn record_send(&self, n: u64) {
+        self.send_oct.fetch_add(n, Ordering::Relaxed);
+        self.send_cnt.fetch_add(1, Ordering::Relaxed);
+        let mut current = self.send_max.load(Ordering::Relaxed);
+        while n > current {
+            match self.send_max.compare_exchange_weak(
+                current,
+                n,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
 }
 
 /// Resource state for a connected TLS socket (server-side or client-side).
@@ -428,6 +513,12 @@ pub struct TlsSocketState {
     /// `dreamvm_resources::socket_delivery`, once a reader task is armed. See
     /// the matching field on `dreamvm_bif_inet`'s `SocketState`.
     delivery_id: std::sync::Mutex<Option<u64>>,
+    /// Per-socket byte/packet counters for `ssl:getstat/1,2`.
+    ///
+    /// `Arc` so the counters survive the `TlsSocketInner` clone given to the
+    /// send/recv driver tasks; both the task and the BIF surface update/read
+    /// the same atomic cells.
+    pub(crate) counters: Arc<SocketCounters>,
 }
 
 impl TlsSocketState {
@@ -469,12 +560,14 @@ impl TlsSocketState {
                 .expect("fd dup for socket options"),
         );
         let (read_half, write_half) = tokio::io::split(TlsStreamWrapper::Server(stream));
+        let counters = Arc::new(SocketCounters::new());
         Self {
             inner: TlsSocketInner {
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
                 socket_fd,
                 shutdown: Arc::new(tokio::sync::Notify::new()),
+                counters: Arc::clone(&counters),
             },
             peer_addr,
             local_addr,
@@ -482,6 +575,7 @@ impl TlsSocketState {
             session_info,
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
+            counters,
         }
     }
 
@@ -520,12 +614,14 @@ impl TlsSocketState {
                 .expect("fd dup for socket options"),
         );
         let (read_half, write_half) = tokio::io::split(TlsStreamWrapper::Client(stream));
+        let counters = Arc::new(SocketCounters::new());
         Self {
             inner: TlsSocketInner {
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
                 socket_fd,
                 shutdown: Arc::new(tokio::sync::Notify::new()),
+                counters: Arc::clone(&counters),
             },
             peer_addr,
             local_addr,
@@ -533,6 +629,7 @@ impl TlsSocketState {
             session_info,
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
+            counters,
         }
     }
 
@@ -584,6 +681,11 @@ impl TlsSocketState {
     pub(crate) fn set_delivery_id(&self, id: u64) {
         *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
     }
+
+    /// Return a clone of the counters `Arc` for reading stats.
+    pub(crate) fn counters(&self) -> Arc<SocketCounters> {
+        Arc::clone(&self.counters)
+    }
 }
 
 /// Spawn a tokio reader task pumping the TLS socket's read half into the
@@ -609,6 +711,7 @@ pub fn spawn_tls_socket_reader(
     use tokio::io::AsyncReadExt;
 
     let shutdown = Arc::clone(&inner.shutdown);
+    let counters = Arc::clone(&inner.counters);
     handle.spawn(async move {
         // Take the read half out of the Option under a single lock acquisition.
         // After this the mutex is released and the loop runs lock-free.
@@ -635,6 +738,7 @@ pub fn spawn_tls_socket_reader(
                     break;
                 }
                 Ok(n) => {
+                    counters.record_recv(n as u64);
                     if tx.send(SocketMessage::Data(buf[..n].to_vec())).is_err() {
                         break;
                     }
@@ -661,9 +765,14 @@ pub fn spawn_tls_socket_reader(
 /// OTP: `ssl:send/2` -- `lib/ssl/src/ssl.erl:send/2`.
 pub async fn tls_socket_send(inner: &TlsSocketInner, data: Vec<u8>) -> Result<(), std::io::Error> {
     use tokio::io::AsyncWriteExt;
+    let n = data.len();
     let mut wh = inner.write_half.lock().await;
     match &mut *wh {
-        Some(s) => s.write_all(&data).await,
+        Some(s) => {
+            s.write_all(&data).await?;
+            inner.counters.record_send(n as u64);
+            Ok(())
+        }
         None => Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
             "socket is closed",
@@ -711,10 +820,12 @@ pub async fn tls_socket_recv(
                         Err(_elapsed) => break,      // No more immediately-ready bytes.
                     }
                 }
+                inner.counters.record_recv(out.len() as u64);
                 Ok(out)
             } else {
                 let mut buf = vec![0u8; length];
                 s.read_exact(&mut buf).await?;
+                inner.counters.record_recv(length as u64);
                 Ok(buf)
             }
         }

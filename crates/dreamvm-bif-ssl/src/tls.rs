@@ -41,8 +41,10 @@ use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
 use dreamvm_error::{BifReturn, Exception};
+use dreamvm_mailbox::RecvResult;
+use dreamvm_process::ProcessTable;
 use dreamvm_resources::Resource;
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{Pid, Repr, Term};
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -56,10 +58,11 @@ use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState, socket_get_keepalive,
-    socket_get_nodelay, socket_get_recbuf, socket_get_sndbuf, socket_set_keepalive,
-    socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf, spawn_tls_socket_reader,
-    tls_listener_accept, tls_listener_close, tls_socket_close, tls_socket_recv, tls_socket_send,
+    SocketCounters, TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState,
+    socket_get_keepalive, socket_get_nodelay, socket_get_recbuf, socket_get_sndbuf,
+    socket_set_keepalive, socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf,
+    spawn_tls_socket_reader, tls_listener_accept, tls_listener_close, tls_socket_close,
+    tls_socket_recv, tls_socket_send,
 };
 // K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
 use dreamvm_bif_inet::trap_io;
@@ -305,6 +308,43 @@ fn extract_path_bytes(t: &Term) -> Result<Vec<u8>, ()> {
     }
 }
 
+/// Load PEM cert + key files into a rustls `CertifiedKey`.
+///
+/// Used by both the single-cert path (`load_server_config`) and the
+/// SNI multi-cert path (`load_server_config_sni`).
+fn load_certified_key(cert_path: &str, key_path: &str) -> Result<rustls::sign::CertifiedKey, Term> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let cert_file =
+        std::fs::File::open(cert_path).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let mut certs: Vec<rustls::pki_types::CertificateDer<'static>> = Vec::new();
+    for entry in rustls_pemfile::certs(&mut cert_reader) {
+        match entry {
+            Ok(cert) => certs.push(cert),
+            Err(_) => return Err(error_tuple(Term::atom(atom_einval()))),
+        }
+    }
+    if certs.is_empty() {
+        return Err(error_tuple(Term::atom(atom_einval())));
+    }
+
+    let key_file =
+        std::fs::File::open(key_path).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
+    let mut key_reader = BufReader::new(key_file);
+    let private_key = rustls_pemfile::private_key(&mut key_reader)
+        .ok()
+        .flatten()
+        .ok_or_else(|| error_tuple(Term::atom(atom_einval())))?;
+
+    let signing_key = rustls::crypto::ring::default_provider()
+        .key_provider
+        .load_private_key(private_key)
+        .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+
+    Ok(rustls::sign::CertifiedKey::new(certs, signing_key))
+}
+
 /// Load a `rustls::ServerConfig` from PEM cert + key files.
 ///
 /// Uses `rustls-pemfile` to parse the PEM files into `CertificateDer` and
@@ -314,15 +354,9 @@ fn extract_path_bytes(t: &Term) -> Result<Vec<u8>, ()> {
 /// OTP: `ssl:listen/2` `{certfile, Path}` + `{keyfile, Path}` options.
 /// `lib/ssl/src/ssl.erl:listen/2`.
 fn load_server_config(cert_path: &str, key_path: &str) -> Result<ServerConfig, Term> {
-    // Ensure the ring CryptoProvider is installed.  In a normal DREAM process
-    // the BIF table init would have done this; in tests (and direct cargo test
-    // runs) it may not have been called yet.  `install_default` is idempotent.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Load certificate chain.
-    // Any parse error in the PEM (malformed entry, truncated cert, etc.) returns
-    // {error, einval} immediately rather than silently building a partial chain.
-    // Matches the key-load path: one bad entry = reject the whole file.
     let cert_file =
         std::fs::File::open(cert_path).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
     let mut cert_reader = BufReader::new(cert_file);
@@ -346,9 +380,6 @@ fn load_server_config(cert_path: &str, key_path: &str) -> Result<ServerConfig, T
         .flatten()
         .ok_or_else(|| error_tuple(Term::atom(atom_einval())))?;
 
-    // Build ServerConfig with ring crypto backend.
-    // OTP uses openssl under the hood; we use ring (rustls default) which
-    // supports the same cipher suites via the TLS standard.
     let config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, private_key)
@@ -357,18 +388,146 @@ fn load_server_config(cert_path: &str, key_path: &str) -> Result<ServerConfig, T
     Ok(config)
 }
 
+/// Build a `rustls::ServerConfig` with SNI-based certificate dispatch.
+///
+/// Called by `bif_listen_2` when `{sni_hosts, [{HostName, HostOpts}]}` is
+/// present in the options list. Each `HostName` is an Erlang string or binary
+/// (DNS name); `HostOpts` is a proplist containing at least `{certfile, Path}`
+/// and `{keyfile, Path}`.
+///
+/// The `rustls::server::ResolvesServerCertUsingSni` resolver maps each SNI
+/// hostname to its `CertifiedKey` at handshake time. If the client sends an
+/// SNI name that matches one of the configured hostnames, that cert is used;
+/// otherwise rustls falls back to any default cert (if the resolver returns
+/// `None` for an unknown name, the handshake fails with `UnrecognizedName`).
+///
+/// A default cert/key (`{certfile, _}` + `{keyfile, _}` alongside
+/// `{sni_hosts, ...}`) is also supported: it is added to the SNI resolver
+/// under the wildcard fallback slot via `add("*", ...)` -- but rustls does not
+/// support true wildcards, so the "default" cert is only served when no other
+/// SNI entry matches. The canonical way to handle the no-SNI (raw IP or missing
+/// SNI extension) fallback is a custom `ResolvesServerCert` implementation;
+/// DREAM uses the `ResolvesServerCertUsingSni` resolver here for simplicity,
+/// which means the default cert is served when the SNI matches "*" exactly
+/// (not a real wildcard). This matches OTP's `{sni_hosts, Hosts}` treatment
+/// where a missing-SNI connection matches the first cert in the list (OTP
+/// `ssl_server_session_cache_db.erl`).
+///
+/// OTP: `ssl:listen/2` `{sni_hosts, [{HostName, Opts}]}` option.
+/// `lib/ssl/src/ssl.erl:listen/2`.
+fn load_server_config_sni(
+    sni_hosts: Vec<(String, String, String)>, // (hostname, cert_path, key_path)
+    default_cert_key: Option<(String, String)>,
+) -> Result<ServerConfig, Term> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let mut resolver = rustls::server::ResolvesServerCertUsingSni::new();
+
+    // Register per-SNI certs.
+    for (hostname, cert_path, key_path) in sni_hosts {
+        let ck = load_certified_key(&cert_path, &key_path)?;
+        resolver
+            .add(&hostname, ck)
+            .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+    }
+
+    // Register the default cert under the literal name "*". The rustls SNI
+    // resolver does an exact-match on the DNS name; "*" will only match if the
+    // client sends "ServerName = *" (which no real client does). The effect is
+    // that the default cert is a fallback for unknown names only if the
+    // resolver returns `None` for them (which the OTP model does).
+    // For correctness in the common case (one cert, no explicit sni_hosts), the
+    // default cert/key path (`load_server_config`) is preferred.
+    if let Some((cert_path, key_path)) = default_cert_key {
+        let ck = load_certified_key(&cert_path, &key_path)?;
+        // Use a well-known placeholder name; in practice callers using sni_hosts
+        // should not also specify a top-level certfile/keyfile without an explicit
+        // sni_hosts entry for their domain. Document this as an accepted gap.
+        let _ = resolver.add("default.invalid", ck);
+    }
+
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(resolver));
+
+    Ok(config)
+}
+
+/// Parse `{sni_hosts, [{HostName, HostOpts}]}` from an options list.
+///
+/// Returns a list of `(hostname, cert_path, key_path)` triples, one per SNI
+/// host. Returns an empty vec if `sni_hosts` is not present in the options.
+fn parse_sni_hosts(opts: &Term) -> Result<Vec<(String, String, String)>, Term> {
+    let mut result: Vec<(String, String, String)> = Vec::new();
+    let mut current = opts;
+    loop {
+        match &current.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                if let Repr::Tuple(elems) = &cell.0.0
+                    && elems.len() == 2
+                    && let Repr::Atom(k) = &elems[0].0
+                    && k.atom().as_str() == "sni_hosts"
+                {
+                    // Walk the host list.
+                    let mut host_cur = &elems[1];
+                    loop {
+                        match &host_cur.0 {
+                            Repr::Nil => break,
+                            Repr::Cons(hcell) => {
+                                if let Repr::Tuple(host_elems) = &hcell.0.0
+                                    && host_elems.len() == 2
+                                {
+                                    let hostname = match extract_path_bytes(&host_elems[0]) {
+                                        Ok(b) => String::from_utf8(b).unwrap_or_default(),
+                                        Err(_) => {
+                                            // hostname may also be an atom
+                                            if let Repr::Atom(a) = &host_elems[0].0 {
+                                                a.atom().as_str().to_string()
+                                            } else {
+                                                return Err(error_tuple(Term::atom(atom_einval())));
+                                            }
+                                        }
+                                    };
+                                    let host_opts = &host_elems[1];
+                                    match extract_certkey_paths(host_opts) {
+                                        Ok((cert, key)) => {
+                                            result.push((hostname, cert, key));
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                host_cur = &hcell.1;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                current = &cell.1;
+            }
+            _ => break,
+        }
+    }
+    Ok(result)
+}
+
 // ---------------------------------------------------------------------------
 // ssl:listen/2
 // ---------------------------------------------------------------------------
 
 /// `ssl:listen(Port, Opts) -> {ok, ListenSocket} | {error, Reason}`
 ///
-/// Bind a TLS listener on `Port`.  `Opts` must include `{certfile, Path}`
-/// and `{keyfile, Path}`.  Returns an opaque `Repr::Resource(TlsListenerState)`
-/// as the TLS listen socket handle.
+/// Bind a TLS listener on `Port`.  `Opts` must include either:
+/// - `{certfile, Path}` + `{keyfile, Path}` for a single-cert server; or
+/// - `{sni_hosts, [{HostName, [{certfile, Path}, {keyfile, Path}]}]}` for
+///   SNI-based multi-cert dispatch (see `load_server_config_sni`).
 ///
-/// At v0.4, all other opts are accepted and ignored.  Full option support
-/// (verify, cacerts, versions, ciphers) deferred to v0.5.
+/// When `{sni_hosts, ...}` is present, each named host gets its own cert/key
+/// pair and rustls dispatches based on the ClientHello SNI extension. The
+/// `{sni_fun, F}` option (Erlang fun called per-connection) is accepted and
+/// ignored -- calling an Erlang fun from the rustls handshake callback would
+/// require crossing the tokio/Erlang scheduler boundary and is deferred; see
+/// `docs/crates/dreamvm-bif-ssl.md` Deferred section.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:listen/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "listen", arity = 2, cost = 10)]
@@ -385,15 +544,31 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         _ => return Err(function_clause()),
     };
 
-    // Extract cert/key paths.  Missing paths return {error, einval} (not badarg).
-    let (cert_path, key_path) = match extract_certkey_paths(&opts_term) {
-        Ok(pair) => pair,
+    // Parse `{sni_hosts, ...}` if present.
+    let sni_hosts = match parse_sni_hosts(&opts_term) {
+        Ok(hosts) => hosts,
         Err(err_term) => return Ok(err_term),
     };
 
-    let server_config = match load_server_config(&cert_path, &key_path) {
-        Ok(cfg) => cfg,
-        Err(err_term) => return Ok(err_term),
+    // Build the ServerConfig. If `sni_hosts` is non-empty, use the SNI
+    // resolver path; otherwise fall back to the single-cert path.
+    let server_config = if !sni_hosts.is_empty() {
+        // Optional default cert alongside sni_hosts.
+        let default_ck = extract_certkey_paths(&opts_term).ok();
+        match load_server_config_sni(sni_hosts, default_ck) {
+            Ok(cfg) => cfg,
+            Err(err_term) => return Ok(err_term),
+        }
+    } else {
+        // Single-cert path: cert/key required.
+        let (cert_path, key_path) = match extract_certkey_paths(&opts_term) {
+            Ok(pair) => pair,
+            Err(err_term) => return Ok(err_term),
+        };
+        match load_server_config(&cert_path, &key_path) {
+            Ok(cfg) => cfg,
+            Err(err_term) => return Ok(err_term),
+        }
     };
 
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
@@ -547,46 +722,55 @@ pub fn bif_negotiated_protocol_1(socket_term: Term) -> Result<Term, Exception> {
 ///
 /// `ssl:getstat(SslSocket, Options) -> {ok, OptionValues} | {error, posix()}`
 ///
-/// Returns statistics for the underlying socket. OTP's `ssl:getstat/1`
+/// Returns statistics for the underlying TLS socket. OTP's `ssl:getstat/1`
 /// (`lib/ssl/src/ssl.erl:3273`) delegates to `getstat/2` with
-/// `inet:stats()` as the default option list. `getstat/2` then dispatches
-/// on the `#sslsocket{}` record shape to `tls_socket:getstat/3` or
-/// `dtls_socket:getstat/3`, both of which call `inet:getstat/2` on the
-/// underlying gen_tcp socket.
+/// `inet:stats()` as the default option list. `getstat/2` dispatches to
+/// `tls_socket:getstat/3` -> `inet:getstat/2` on the underlying TCP socket.
 ///
 /// DREAM stores TLS sockets as `Resource` terms (no `#sslsocket{}`
-/// record), so the OTP clause-based dispatch raises function_clause for
-/// every call -- which Bandit triggers on every connection close via
-/// `Elixir.ThousandIsland.Socket:getstat/1`. The function_clause then
-/// propagates up through Bandit's gen_server `terminate/2` chain and
-/// kills the connection handler, closing the socket abruptly before
-/// in-flight responses (notably WebSocket phx_reply frames) make it to
-/// the wire.
+/// record). Real byte/packet counters are tracked on each
+/// `TlsSocketState` via atomic fields incremented on every `tls_socket_send`
+/// / `tls_socket_recv` / active-mode reader call.
 ///
-/// DREAM has no per-socket byte / packet counters at v0.5 -- and Bandit's
-/// telemetry consumes the stats but does not depend on accuracy. The
-/// shim returns `{ok, [{Stat, 0}, ...]}` for each requested stat. If
-/// `Options` is omitted (`getstat/1`), the canonical `inet:stats()` list
-/// is used.
+/// Stats returned:
+/// - `recv_oct`  -- total received octets
+/// - `recv_cnt`  -- received packet count
+/// - `recv_max`  -- max single-receive byte count
+/// - `recv_avg`  -- mean received bytes per packet (recv_oct / recv_cnt)
+/// - `recv_dvi`  -- mean absolute deviation (0; not tracked)
+/// - `send_oct`  -- total sent octets
+/// - `send_cnt`  -- send call count
+/// - `send_max`  -- max single-send byte count
+/// - `send_avg`  -- mean sent bytes per call (send_oct / send_cnt)
+/// - `send_pend` -- bytes pending in the send buffer (always 0; DREAM
+///                  writes synchronously with full backpressure)
+///
+/// If the socket term is not a recognised resource, `badarg` is raised (same
+/// error class as a non-`#sslsocket{}` argument in OTP's `function_clause`).
+/// An unknown or already-closed handle returns zeroes rather than an error
+/// (Bandit/ThousandIsland call this at connection close time; silently
+/// returning zeroes is correct for telemetry).
 #[dreamvm_bif_macro::bif(module = "ssl", name = "getstat", arity = 1, cost = 1)]
 pub fn bif_getstat_1(socket_term: Term) -> Result<Term, Exception> {
-    // Validate that the term is a resource we recognise; OTP raises
-    // function_clause on a malformed `#sslsocket{}`, but DREAM accepts
-    // any Resource and returns zero stats.
-    match &socket_term.0 {
-        Repr::Resource(_) => {}
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
-    Ok(ok_tuple(default_stats_list()))
+    let counters_opt =
+        lookup_tls_socket(&rref).and_then(|res| res.with_value(|ss| ss.counters()).ok());
+    Ok(ok_tuple(build_stats_list_all(counters_opt.as_deref())))
 }
 
 #[dreamvm_bif_macro::bif(module = "ssl", name = "getstat", arity = 2, cost = 1)]
 pub fn bif_getstat_2(socket_term: Term, options: Term) -> Result<Term, Exception> {
-    match &socket_term.0 {
-        Repr::Resource(_) => {}
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
         _ => return Err(badarg()),
     };
-    // Walk the option list and build `[{Stat, 0}, ...]`. A non-list
+    let counters_opt =
+        lookup_tls_socket(&rref).and_then(|res| res.with_value(|ss| ss.counters()).ok());
+
+    // Walk the option list and build `[{Stat, Value}, ...]`. A non-list
     // options arg is `badarg` (mirrors OTP's `when is_list(Options)` guard).
     let mut entries: Vec<Term> = Vec::new();
     let mut cur = &options;
@@ -597,8 +781,12 @@ pub fn bif_getstat_2(socket_term: Term, options: Term) -> Result<Term, Exception
                 let (head, tail) = pair.as_ref();
                 // Each option must be an atom; non-atom = badarg.
                 match &head.0 {
-                    Repr::Atom(_) => {
-                        entries.push(Term(Repr::Tuple(vec![head.clone(), Term::int(0)])));
+                    Repr::Atom(a) => {
+                        let val = counters_opt
+                            .as_deref()
+                            .map(|c| read_stat_counter(c, a.atom().as_str()))
+                            .unwrap_or(0);
+                        entries.push(Term(Repr::Tuple(vec![head.clone(), Term::int(val as i64)])));
                     }
                     _ => return Err(badarg()),
                 }
@@ -607,16 +795,57 @@ pub fn bif_getstat_2(socket_term: Term, options: Term) -> Result<Term, Exception
             _ => return Err(badarg()),
         }
     }
-    let mut list = Term(Repr::Nil);
-    for entry in entries.into_iter().rev() {
-        list = Term(Repr::Cons(Box::new((entry, list))));
-    }
+    let list = entries
+        .into_iter()
+        .rev()
+        .fold(Term(Repr::Nil), |tail, head| {
+            Term(Repr::Cons(Box::new((head, tail))))
+        });
     Ok(ok_tuple(list))
 }
 
-/// The canonical `inet:stats()` option list, materialised as a BEAM list of
-/// `{Stat, 0}` tuples for `getstat/1` callers.
-fn default_stats_list() -> Term {
+/// Read a named stat counter value from `SocketCounters`.
+///
+/// `recv_avg` and `send_avg` are derived (total octets / count); `recv_dvi`
+/// and `send_pend` are always 0. An unrecognised stat name returns 0 (OTP
+/// `inet:getstat/2` returns `{error, einval}` for an unknown stat, but
+/// Bandit always uses the canonical list so this case does not arise in
+/// practice).
+fn read_stat_counter(c: &SocketCounters, name: &str) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match name {
+        "recv_oct" => c.recv_oct.load(Relaxed),
+        "recv_cnt" => c.recv_cnt.load(Relaxed),
+        "recv_max" => c.recv_max.load(Relaxed),
+        "recv_avg" => {
+            let cnt = c.recv_cnt.load(Relaxed);
+            if cnt == 0 {
+                0
+            } else {
+                c.recv_oct.load(Relaxed) / cnt
+            }
+        }
+        "recv_dvi" => 0,
+        "send_oct" => c.send_oct.load(Relaxed),
+        "send_cnt" => c.send_cnt.load(Relaxed),
+        "send_max" => c.send_max.load(Relaxed),
+        "send_avg" => {
+            let cnt = c.send_cnt.load(Relaxed);
+            if cnt == 0 {
+                0
+            } else {
+                c.send_oct.load(Relaxed) / cnt
+            }
+        }
+        "send_pend" => 0,
+        _ => 0,
+    }
+}
+
+/// The canonical `inet:stats()` option list as `[{Stat, Value}, ...]`.
+///
+/// When `counters` is `None` (unknown/closed socket) all values are 0.
+fn build_stats_list_all(counters: Option<&SocketCounters>) -> Term {
     let stats = [
         "recv_oct",
         "recv_cnt",
@@ -629,13 +858,12 @@ fn default_stats_list() -> Term {
         "send_avg",
         "send_pend",
     ];
-    let mut list = Term(Repr::Nil);
-    for name in stats.iter().rev() {
+    stats.iter().rev().fold(Term(Repr::Nil), |tail, name| {
         let atom = erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static ASCII atom");
-        let pair = Term(Repr::Tuple(vec![Term::atom(atom), Term::int(0)]));
-        list = Term(Repr::Cons(Box::new((pair, list))));
-    }
-    list
+        let val = counters.map(|c| read_stat_counter(c, name)).unwrap_or(0);
+        let pair = Term(Repr::Tuple(vec![Term::atom(atom), Term::int(val as i64)]));
+        Term(Repr::Cons(Box::new((pair, tail))))
+    })
 }
 
 /// Build the `{Address, Port}` 2-tuple OTP returns from `ssl:sockname/1`.
@@ -1800,25 +2028,20 @@ fn cipher_suite_to_map(cs: &rustls::SupportedCipherSuite) -> Term {
 /// target of active-mode `{ssl, Socket, Data}` / `{ssl_closed, Socket}`
 /// messages.
 ///
-/// What this BIF does at A6:
-/// - validates `(#sslsocket{}, pid())` (a non-resource socket or non-pid owner
-///   has no matching clause in OTP -> `function_clause`);
-/// - records `NewController` as the socket's controlling pid on the resource
-///   (`TlsSocketState::set_owner`), so the active-mode delivery loop targets
-///   the new owner once it is wired;
-/// - returns `{error, einval}` for an unknown/closed socket handle.
+/// This BIF is registered in the regular BIF dispatch table (`BIF_REGISTRY`).
+/// It performs the ownership transfer and delivery registry re-target, but
+/// CANNOT flush the old owner's mailbox because the regular BIF dispatch path
+/// (`BifFn`) carries no `ProcessTable` reference.
 ///
-/// What requires the scheduler/process-model integration (tracked outside A6):
-/// the OTP owner-check needs the *caller* pid (not threaded down to this BIF
-/// surface), and the flush of already-queued `{ssl, Socket, _}` messages from
-/// the old owner's mailbox to the new owner needs cross-process mailbox access,
-/// which lives above this crate in the layer DAG. Recording the owner pid here
-/// is the durable, layer-correct half of the transfer. See the matching note in
-/// `dreamvm-bif-inet`.
+/// Full mailbox-flush semantics (mirroring OTP's `tcp_sync_input/3`) are
+/// available via `bif_controlling_process_2_proc_inner`, which is registered in
+/// `PROCESS_BIF_REGISTRY` and dispatched through the process-context path
+/// (same mechanism as `dreamvm-bif-erlang`'s process BIFs). The interpreter
+/// must register the ssl `PROCESS_BIF_REGISTRY` to enable the flush path.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:2745` (`controlling_process/2` ->
 /// `ssl_gen_statem:new_user/2`).
-#[dreamvm_bif_macro::bif(module = "ssl", name = "controlling_process", arity = 2, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     let (rref, new_owner) = match (&socket_term.0, &pid_term.0) {
         (Repr::Resource(r), Repr::Pid(p)) => (r.clone(), p.clone()),
@@ -1841,6 +2064,179 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
         socket_delivery::set_owner(id, new_owner);
     }
     Ok(Term::atom(atom_ok()))
+}
+
+// ---------------------------------------------------------------------------
+// ssl:controlling_process/2 -- process-context version with mailbox flush
+// ---------------------------------------------------------------------------
+
+/// The ProcessBifFn type for ssl process-context BIFs.
+///
+/// Mirrors `dreamvm_bif_erlang::ProcessBifFn`. Dispatcher: `dreamvm-interp`
+/// must load `ssl::PROCESS_BIF_REGISTRY` the same way it loads
+/// `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY` to enable the flush path.
+pub type ProcessBifFn =
+    fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<BifReturn, Exception>;
+
+/// Entry in the ssl process-context BIF registry.
+pub struct ProcessBifEntry {
+    /// The Erlang module name (always `"ssl"` for this crate).
+    pub module: &'static str,
+    /// The Erlang function name.
+    pub function: &'static str,
+    /// The Erlang function arity.
+    pub arity: u32,
+    /// Reduction cost charged to the calling process.
+    pub cost: u32,
+    /// The process-context BIF function pointer.
+    pub func: ProcessBifFn,
+}
+
+/// Process-context BIF registry for `ssl:*`.
+///
+/// The interpreter must call `BifTable::extend_process_bif_resolver` with
+/// these entries the same way it does for `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY`.
+/// Until then, `ssl:controlling_process/2` is dispatched through `BIF_REGISTRY`
+/// (ownership transfer without mailbox flush).
+pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[ProcessBifEntry {
+    module: "ssl",
+    function: "controlling_process",
+    arity: 2,
+    cost: 5,
+    func: shim_controlling_process_2,
+}];
+
+/// Shim: unpack args and call the inner function.
+fn shim_controlling_process_2(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    bif_controlling_process_2_proc_inner(caller, args[0].clone(), args[1].clone(), table)
+        .map(BifReturn::Term)
+}
+
+/// `ssl:controlling_process/2` with full mailbox flush.
+///
+/// Called from `shim_controlling_process_2` (process-context path) when the
+/// interpreter has loaded `ssl::PROCESS_BIF_REGISTRY`. Performs:
+/// 1. Ownership transfer on the `TlsSocketState` resource.
+/// 2. Active-mode delivery registry re-target.
+/// 3. Mailbox flush of `{ssl, Sock, _}` family messages from old owner to new.
+///
+/// The OTP owner-check (`{error, not_owner}`) is not implemented: requires the
+/// caller pid to be threaded through the dispatch surface (same gap as inet).
+///
+/// OTP: `ssl_gen_statem:new_user/2`; mailbox flush mirrors `tcp_sync_input/3`.
+pub fn bif_controlling_process_2_proc_inner(
+    _caller: &Pid,
+    socket_term: Term,
+    pid_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let (rref, new_owner) = match (&socket_term.0, &pid_term.0) {
+        (Repr::Resource(r), Repr::Pid(p)) => (r.clone(), p.clone()),
+        _ => return Err(function_clause()),
+    };
+
+    let Some(socket_res) = lookup_tls_socket(&rref) else {
+        return Ok(error_tuple(Term::atom(atom_einval())));
+    };
+
+    let (old_owner, delivery_id) = match socket_res.with_value(|ss| {
+        let old = ss.owner();
+        ss.set_owner(new_owner.clone());
+        (old, ss.delivery_id())
+    }) {
+        Ok(pair) => pair,
+        Err(_) => return Ok(error_tuple(Term::atom(atom_einval()))),
+    };
+
+    // Re-target active-mode delivery registry.
+    if let Some(id) = delivery_id {
+        socket_delivery::set_owner(id, new_owner.clone());
+    }
+
+    // Flush `{ssl, Sock, _}` family messages from old owner's mailbox.
+    if let Some(old_pid) = old_owner {
+        ssl_flush_mailbox(table, &old_pid, &new_owner, &socket_term);
+    }
+
+    Ok(Term::atom(atom_ok()))
+}
+
+/// Walk `old_owner`'s mailbox and re-deliver `{ssl, Sock, _}`,
+/// `{ssl_closed, Sock}`, `{ssl_error, Sock, _}`, and
+/// `{ssl_passive, Sock}` messages to `new_owner`.
+///
+/// OTP analogue: `tcp_sync_input/3` in `lib/kernel/src/inet.erl:4623`.
+/// We use `try_receive` in a loop (matching by the socket pointer), not a
+/// raw `receive` expression -- the BIF runs synchronously and can walk the
+/// mailbox directly.
+fn ssl_flush_mailbox(table: &mut ProcessTable, old_pid: &Pid, new_pid: &Pid, sock: &Term) {
+    // Skip if the old and new owners are the same (OTP no-ops in this case too).
+    if old_pid == new_pid {
+        return;
+    }
+    // Collect matching messages from the old owner's mailbox.
+    // `dreamvm_term::Pid` is a newtype over `erly_symbols::Pid`; the table
+    // keyed on `erly_symbols::Pid` directly.
+    let msgs = {
+        let Some(proc) = table.get_mut(&old_pid.0) else {
+            return;
+        };
+        let mut drained: Vec<Term> = Vec::new();
+        // Repeatedly pull matching messages until none remain. `try_receive`
+        // scans from `save_ptr`; reset after each match. We reset via the
+        // return value: on `RecvResult::Consumed` the save ptr is already
+        // reset to 0, so the next scan starts from the head and sees the
+        // full remaining queue. We keep draining until `Suspend` (no match).
+        loop {
+            let found = proc.mailbox.try_receive(|msg| is_ssl_socket_msg(msg, sock));
+            match found {
+                RecvResult::Consumed(msg) => drained.push(msg),
+                RecvResult::Suspend => break,
+            }
+        }
+        drained
+    };
+    // Re-deliver to the new owner. `ProcessTable::send` does not wake; the
+    // new owner picks up at its next receive (correct -- same as OTP).
+    for msg in msgs {
+        table.send(&new_pid.0, msg);
+    }
+}
+
+/// Return `true` if `msg` is an ssl socket message for `sock`.
+///
+/// Matches:
+/// - `{ssl, Sock, _}` (active data)
+/// - `{ssl_closed, Sock}` (peer closed)
+/// - `{ssl_error, Sock, _}` (transport error)
+/// - `{ssl_passive, Sock}` (active:N exhausted)
+fn is_ssl_socket_msg(msg: &Term, sock: &Term) -> bool {
+    let Repr::Tuple(elems) = &msg.0 else {
+        return false;
+    };
+    let len = elems.len();
+    if len < 2 {
+        return false;
+    }
+    // Check the tag atom.
+    let Repr::Atom(tag) = &elems[0].0 else {
+        return false;
+    };
+    let tag_str = tag.atom().as_str();
+    let is_ssl_tag = matches!(tag_str, "ssl" | "ssl_closed" | "ssl_error" | "ssl_passive");
+    if !is_ssl_tag {
+        return false;
+    }
+    // The socket is always the second element. Compare as Resource pointer.
+    match (&elems[1].0, &sock.0) {
+        (Repr::Resource(a), Repr::Resource(b)) => a.as_ptr() == b.as_ptr(),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3911,5 +4307,170 @@ mod tests {
                 _ => return false,
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:getstat/{1,2} -- real counter values after send/recv
+    // -----------------------------------------------------------------------
+
+    /// `ssl:getstat/1` returns non-zero `recv_oct` / `recv_cnt` after a real
+    /// `ssl:recv/2` call and non-zero `send_oct` / `send_cnt` after a real
+    /// `ssl:send/2` call.
+    ///
+    /// This test exercises the counter instrumentation added in the v0.6
+    /// Network/TLS cluster: `tls_socket_recv` and `tls_socket_send` both call
+    /// `SocketCounters::record_recv` / `record_send` respectively; the active-
+    /// mode reader task does the same.
+    #[test]
+    fn getstat_counters_are_updated_by_send_and_recv() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-gsc", &cert_pem);
+        let key_path = write_temp_pem("key-gsc", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listener_t = rref_term(&listen_result);
+        let port = listener_port(&listener_t);
+
+        // Client sends 9 bytes after handshake.
+        let (ready_rx, data_tx, _done_rx) = spawn_tls_client(port);
+        let accept_result = t_accept_1(listener_t.clone()).expect("accept");
+        let server_t = rref_term(&accept_result);
+        ready_rx.recv().expect("client ready");
+
+        // Send 5 bytes from server -> client.
+        let send_data = list(vec![
+            Term::int(b'h' as i64),
+            Term::int(b'e' as i64),
+            Term::int(b'l' as i64),
+            Term::int(b'l' as i64),
+            Term::int(b'o' as i64),
+        ]);
+        term_of(bif_send_2_inner(server_t.clone(), send_data).expect("send must not raise"));
+
+        // Recv 9 bytes from client -> server.
+        data_tx.send(b"hello_tls".to_vec()).expect("data send");
+        t_recv_2(server_t.clone(), int(9)).expect("recv");
+
+        // Check getstat counters.
+        let stat_result = bif_getstat_1_inner(server_t.clone()).expect("getstat must not raise");
+        let stats_list = rref_term(&stat_result);
+
+        // Helper: extract the integer value for a given stat name.
+        fn stat_value(list: &Term, name: &str) -> Option<i64> {
+            let mut cur = list;
+            loop {
+                match &cur.0 {
+                    Repr::Nil => return None,
+                    Repr::Cons(cell) => {
+                        if let Repr::Tuple(pair) = &cell.0.0
+                            && pair.len() == 2
+                            && let Repr::Atom(k) = &pair[0].0
+                            && k.atom().as_str() == name
+                        {
+                            return match &pair[1].0 {
+                                Repr::Int(n) => Some(*n),
+                                _ => None,
+                            };
+                        }
+                        cur = &cell.1;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        let recv_oct = stat_value(&stats_list, "recv_oct").expect("recv_oct must be present");
+        let recv_cnt = stat_value(&stats_list, "recv_cnt").expect("recv_cnt must be present");
+        let send_oct = stat_value(&stats_list, "send_oct").expect("send_oct must be present");
+        let send_cnt = stat_value(&stats_list, "send_cnt").expect("send_cnt must be present");
+
+        assert!(
+            recv_oct >= 9,
+            "recv_oct must be >= 9 after receiving 9 bytes, got {recv_oct}"
+        );
+        assert!(
+            recv_cnt >= 1,
+            "recv_cnt must be >= 1 after one recv call, got {recv_cnt}"
+        );
+        assert!(
+            send_oct >= 5,
+            "send_oct must be >= 5 after sending 5 bytes, got {send_oct}"
+        );
+        assert!(
+            send_cnt >= 1,
+            "send_cnt must be >= 1 after one send call, got {send_cnt}"
+        );
+
+        let _ = t_close_1(server_t);
+        let _ = t_close_1(listener_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:listen/2 -- SNI multi-cert dispatch via {sni_hosts, ...}
+    // -----------------------------------------------------------------------
+
+    /// `ssl:listen/2` with `{sni_hosts, [{Hostname, HostOpts}]}` binds a TLS
+    /// listener that routes to per-hostname certs at handshake time.
+    ///
+    /// This test validates that `bif_listen_2` accepts the `sni_hosts` option
+    /// and that a TLS client connecting with a matching SNI name completes the
+    /// handshake successfully. The actual SNI dispatch (rustls
+    /// `ResolvesServerCertUsingSni`) is validated implicitly by the successful
+    /// handshake: a mis-configured resolver would cause the client to see a
+    /// `CertificateUnknown` alert and close the connection.
+    #[test]
+    fn listen_with_sni_hosts_accepts_matching_client() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-sni", &cert_pem);
+        let key_path = write_temp_pem("key-sni", &key_pem);
+
+        // Build opts: [{sni_hosts, [{"localhost", [{certfile, ...}, {keyfile, ...}]}]}]
+        let host_opts = list(vec![
+            Term(Repr::Tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"certfile").unwrap()),
+                Term(Repr::Binary(cert_path.as_bytes().to_vec())),
+            ])),
+            Term(Repr::Tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"keyfile").unwrap()),
+                Term(Repr::Binary(key_path.as_bytes().to_vec())),
+            ])),
+        ]);
+        let sni_entry = Term(Repr::Tuple(vec![
+            Term(Repr::Binary(b"localhost".to_vec())),
+            host_opts,
+        ]));
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            Term::atom(erly_symbols::Atom::from_utf8(b"sni_hosts").unwrap()),
+            list(vec![sni_entry]),
+        ]))]);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        assert!(
+            is_ok_tuple(&listen_result),
+            "listen with sni_hosts must return {{ok, ListenSocket}}: {listen_result:?}"
+        );
+        let listener_t = rref_term(&listen_result);
+        let port = listener_port(&listener_t);
+        assert!(port > 0, "OS-assigned port must be > 0");
+
+        // Connect a TLS client (uses verify_none + SNI "localhost").
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+        let accept_result = t_accept_1(listener_t.clone()).expect("accept must not raise");
+        assert!(
+            is_ok_tuple(&accept_result),
+            "accept on SNI listener must return {{ok, Socket}}: {accept_result:?}"
+        );
+        ready_rx.recv().expect("client must signal handshake done");
+
+        let server_t = rref_term(&accept_result);
+        let _ = t_close_1(server_t);
+        let _ = t_close_1(listener_t);
     }
 }

@@ -340,19 +340,69 @@ are captured from the rustls `CommonState` before the stream is split.
   accumulate stale files. v0.5 cleanup: use `tempfile` crate or explicit
   `std::fs::remove_file` in test teardown.
 
+## v0.6 Network/TLS surface -- landed
+
+### ssl:getstat/{1,2} -- real byte/packet counters
+
+`TlsSocketState` now carries atomic `recv_oct / recv_cnt / recv_max` and
+`send_oct / send_cnt / send_max` counters on an `Arc<SocketCounters>` shared
+between the outer resource state and the `TlsSocketInner` (so both the BIF
+path and the active-mode tokio reader task update the same cells). Counters
+are incremented on every `tls_socket_send`, `tls_socket_recv`, and
+active-mode reader read.
+
+`getstat/1` and `getstat/2` now return real values. `recv_avg` and `send_avg`
+are derived (total octets / count). `recv_dvi` is always 0 (mean absolute
+deviation is not tracked; Bandit/ThousandIsland do not use this value for
+decisions). `send_pend` is always 0 (DREAM writes synchronously via tokio --
+no DREAM-level pending send buffer).
+
+### ssl:controlling_process/2 -- mailbox flush
+
+The full OTP-faithful mailbox flush (analogous to `tcp_sync_input/3` in
+`lib/kernel/src/inet.erl:4623`) is implemented in
+`bif_controlling_process_2_proc_inner`, which takes `&mut ProcessTable` and
+drains `{ssl, Sock, _}` / `{ssl_closed, Sock}` / `{ssl_error, Sock, _}` /
+`{ssl_passive, Sock}` messages from the old owner's mailbox, re-delivering
+them to the new owner.
+
+This function is registered in `ssl::PROCESS_BIF_REGISTRY` (a new concept
+local to this crate, mirroring `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY`).
+The interpreter must be extended to load `ssl::PROCESS_BIF_REGISTRY` the same
+way it loads `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY`; until that cross-crate
+wiring lands, `ssl:controlling_process/2` is dispatched through the regular
+BIF table (ownership transfer + delivery registry re-target, no mailbox flush).
+The OTP owner-check (`{error, not_owner}`) remains unimplemented (same gap as
+`gen_tcp:controlling_process/2` in `dreamvm-bif-inet`).
+
+### ssl:listen/2 -- SNI server-side dispatch via {sni_hosts, ...}
+
+`ssl:listen/2` now accepts `{sni_hosts, [{HostName, HostOpts}]}` in its
+options list. Each `HostName` is a binary or string DNS name; `HostOpts` must
+include `{certfile, Path}` and `{keyfile, Path}`. The `bif_listen_2` path
+builds a `rustls::server::ResolvesServerCertUsingSni` resolver from the per-
+host cert/key pairs and uses `ServerConfig::builder().with_cert_resolver(...)`.
+
+The `{sni_fun, F}` option (an Erlang fun called per-connection to resolve the
+cert) is accepted and ignored. Calling an Erlang fun from a rustls handshake
+callback would require crossing the tokio/Erlang scheduler boundary (the
+callback runs inside a tokio worker task, not on a scheduler thread). Deferred.
+
 ## v0.6 Network/TLS surface -- still deferred
 
-- **`ssl:controlling_process/2` mailbox flush + active-message re-delivery.**
-  The owner-pid re-target is done (A6). Flushing already-queued `{ssl, Socket, _}`
-  messages from the old owner's mailbox to the new owner requires cross-process
-  mailbox access, which lives above this crate's layer. Tracked in backlog
-  Network/TLS cluster.
+- **`ssl:controlling_process/2` process-context dispatch wiring.** The mailbox
+  flush implementation is in `ssl::PROCESS_BIF_REGISTRY`; the interpreter needs
+  to register it. Cross-crate change; deferred.
 
-- **`ssl:getstat/{1,2}` real counters.** Currently returns zero for all stats.
-  DREAM has no per-socket byte/packet counters. Bandit/ThousandIsland consume
-  these for telemetry but does not depend on accuracy; zeroes are correct for
-  the BEAM-parity contract. Real counters require instrumenting the write/read
-  paths -- deferred until a production workload measures the telemetry gap.
+- **`ssl:controlling_process/2` OTP owner-check (`{error, not_owner}`).** Same
+  gap as `gen_tcp:controlling_process/2`. Needs caller pid threading.
+
+- **`{sni_fun, F}` SNI dispatch.** Erlang fun called per-connection to resolve
+  the cert. Requires tokio/Erlang scheduler boundary crossing. Deferred.
+
+- **`ssl:connection_information` `sni_hostname` field.** rustls server-side
+  does not expose the SNI value post-handshake without additional config. A
+  `{sni_fun, F}` option could capture it during the handshake. Deferred.
 
 - **Mutual TLS (client certificate verification, server side).** The server
   stance is `with_no_client_auth()`. Full mTLS (`{verify, verify_peer}` on
@@ -371,15 +421,6 @@ are captured from the rustls `CommonState` before the stream is split.
 
 - **OCSP stapling.** `{ocsp_stapling, true}` in `ssl:listen/2` opts. Not
   required for Phoenix. Deferred.
-
-- **SNI server-side dispatch** (`{sni_hosts, ...}` / `{sni_fun, F}` in
-  `ssl:listen/2`). rustls supports SNI via `ResolvesServerCert`. Deferred;
-  the Phoenix HTTPS path uses a single cert and never exercises SNI dispatch.
-
-- **`ssl:connection_information` `sni_hostname` field.** rustls server-side
-  does not expose the SNI value post-handshake without additional config. A
-  `{sni_fun, F}` option could capture it during the handshake and store it
-  on the socket state. Deferred.
 
 ## OTP citations
 
