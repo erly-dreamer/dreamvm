@@ -137,11 +137,51 @@ later `run-release` / `migrate` surface is still future work.
   net-tick on its idle timer throughout, so a fully-idle cluster stays connected.
   - Trailing `-- ERL_FLAGS...` -- OTP `erl`-style forward-compat flags a
     release boot script may pass (`-name`, `-sname`, `-setcookie`, `-config`,
-    `-pa`, `-pz`, `-proto_dist`, `-boot`, `-mode`, ...). Recognised knobs
-    feed the precedence chain via B2's `vm.args` projection; the rest are
-    accepted-and-ignored so a stock boot script does not choke. An explicit
-    `--name`/`--cookie` flag wins over a `-name`/`-setcookie` in the trailing
-    flags (`CliOverrides::merge_over`).
+    `-pa`, `-pz`, `-proto_dist`, `-boot`, `-mode`, `-noshell`, `-s`, `-run`,
+    `-eval`, `+P`, `+Q`, `+S`, `+A`, `+t`, `+zdbbl`, `+Bd`, `+Bi`, `+Bc`,
+    `+W`, ...). Recognised knobs feed the precedence chain via B2's `vm.args`
+    projection; the rest are accepted-and-ignored so a stock boot script does
+    not choke. An explicit `--name`/`--cookie` flag wins over a
+    `-name`/`-setcookie` in the trailing flags (`CliOverrides::merge_over`).
+
+  **erl-shim flags (Chain C, v0.6).** The following OTP-compat flags are
+  now wired:
+
+  - **`-noshell`** -- stored in `init_args` so `init:get_argument(noshell)`
+    answers correctly. The daemon has no interactive shell so it is a
+    semantic no-op; it matters for OTP code that tests this flag at startup.
+  - **`-s M [F [A1...]]`** / **`-run M [F [A1...]]`** -- after boot (after
+    `--start` apps run), call the named MFA via `BootExecutor::run`. `-s`
+    passes args as a single list of atoms (`bs2as` convention); `-run` passes
+    args as individual binary strings (`bs2ss` convention). Multiple `-s`/
+    `-run` flags are executed in source order. Requires the `otp-interp-boot`
+    feature; warn-and-skip without it.
+  - **`-eval <Expr>`** -- accepted, stored in `init_args` (so
+    `init:get_argument(eval)` works), and `tracing::warn!`ed. The dispatch
+    half (calling `erl_eval:exprs/2` inside the running VM) is a v0.6 gap;
+    see *Deferred* below.
+
+  **VM-capacity flags (`+` prefix, Chain C, v0.6).** Parsed via
+  `dreamvm_config::parse_vm_flags` (in `dreamvm-config`); stored as
+  `VmFlags`. Unrecognised `+` flags produce a `tracing::warn!`
+  (warn-and-continue so operator typos do not kill nodes). Recognised flags
+  and their current wiring status:
+
+  | Flag       | Meaning                      | Wired today?                  |
+  |------------|------------------------------|-------------------------------|
+  | `+P <N>`   | Max processes                | Accepted + logged; subsystem not yet exposed |
+  | `+Q <N>`   | Max ports                    | Accepted + logged; subsystem not yet exposed |
+  | `+S <N>`   | Scheduler count              | Accepted + logged; v0.6 multi-scheduler target |
+  | `+t <N>`   | Atom table size              | Accepted + logged; not runtime-settable |
+  | `+A <N>`   | Async pool size              | Accepted + logged; tokio pool not delegated here |
+  | `+zdbbl <N>` | Dist buffer busy limit     | Accepted + logged; dist layer not yet exposed |
+  | `+Bd/Bi/Bc` | Break/Ctrl-C mode           | Accepted + logged; handler fixed at v0.5 |
+  | `+W w/e/i` | Driver warning mode          | Accepted + logged; port layer not wired |
+
+  **Nested `-args_file` in `vm.args`.** `--vm-args` files may contain
+  `-args_file <path>` directives; DREAM recursively loads and splices them
+  in source order. Cycle detection via canonical paths; a self-including or
+  mutually-including pair is a loud usage error.
 
   The `daemon` command delivers the node-runner lifecycle, the B2 consumer
   path, TLS-dist wiring, and the cluster pool. OTP application startup
@@ -211,6 +251,22 @@ later `run-release` / `migrate` surface is still future work.
   `docs/stewardship/ecosystem-citizenship.md`.
 
 ### Deferred (with engineering reason)
+
+- **`-eval <Expr>` dispatch (Chain C second half)** -- the flag is parsed,
+  stored in `init_args`, and `tracing::warn!`ed. The dispatch half requires
+  calling `erl_scan:string/1` + `erl_parse:parse_exprs/1` + `erl_eval:
+  exprs/2` inside the running scheduler, which needs a `BootInstruction`-
+  level shim or a native BIF bridge. Engineering reason: OTP's expression
+  evaluator is deep Erlang infrastructure; a BEAM-faithful `-eval` needs the
+  full `erl_eval` + `erl_parse` + `erl_scan` module chain loaded and the
+  scheduler running. Tracked as Chain C second half in the backlog.
+- **`+P`/`+Q`/`+S`/`+A`/`+t`/`+zdbbl`/`+Bd`/`+W` full wiring (Chain C
+  second half)** -- flags are parsed and logged; subsystem APIs (process-table
+  cap, port-table cap, multi-scheduler pool, atom-table cap, tokio blocking
+  pool, dist buffer limit, SIGINT handler, port warning mode) are not yet
+  runtime-configurable. Each one unblocks on its subsystem landing multi-
+  scheduler, the port-table cap API, etc. Engineering reason: v0.5 is
+  single-scheduler; the API surface for all of these is a v0.6 target.
 
 - **Binary-literal arg parser (`<<...>>`)** -- requires a stable binary
   `Repr` variant in `dreamvm-term`. That variant is a placeholder at
