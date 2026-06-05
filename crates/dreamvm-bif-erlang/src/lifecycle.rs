@@ -292,14 +292,23 @@ pub fn seed_node_alive(alive: bool) {
 /// connection was active and has been closed, `false` when the node was
 /// already not connected, or `ignored` when distribution is not started.
 ///
-/// DREAM: the BIF-layer has no access to the connection registry (that lives
-/// in `dreamvm-node::DreamNode` at layer 9). Returns `ignored` for now.
+/// DREAM: returns `ignored` because the BIF layer (layer 6) cannot reach the
+/// connection pool, which lives in `dreamvm-node::DreamNode` at layer 9.
 ///
 /// ## Deferred
 ///
-/// Full implementation requires a VM-wide connection registry accessible from
-/// layer 6. When that registry exists, this BIF can close the named peer's
-/// `PeerConnection` and return `true`/`false`.
+/// Full implementation requires a VM-wide connection handle accessible from
+/// layer 6 -- the same cross-layer access that `erlang:node/0`,
+/// `erlang:nodes/{0,1}`, and `erlang:set_cookie/{1,2}` need.  The design is:
+/// a thin `Arc<Mutex<Option<NodeHandle>>>` (or similar) that the CLI wires
+/// at boot before spawning BIF calls; the BIF acquires the lock, calls
+/// `DreamNode::disconnect(peer_node).await`, and returns `true`/`false`.
+/// The async call requires an `async BIF` shape (i.e. `BifReturn::Trap`)
+/// or a scheduler-side hook.  This is a v0.6-IN item.
+///
+/// Engineering reason for continuing to return `ignored`: it is the correct
+/// OTP-specified return when distribution is not started, so callers that
+/// check the return value see a semantically valid result rather than garbage.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `disconnect_node/1`.
 #[bif(module = "erlang", name = "disconnect_node", arity = 1, cost = 2)]

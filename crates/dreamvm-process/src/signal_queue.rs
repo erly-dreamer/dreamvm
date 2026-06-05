@@ -204,6 +204,26 @@ pub enum Signal {
         /// The PID of the process requesting the unlink.
         from: Pid,
     },
+
+    /// A group-leader update: set `new_leader` as this process's group leader.
+    ///
+    /// Delivered via `DOP_GROUP_LEADER` from a remote peer. When drained, the
+    /// receiver sets `process.group_leader = Some(new_leader)`.
+    ///
+    /// OTP: `erl_proc_sig_queue.h` `ERTS_SIG_Q_OP_GROUP_LEADER` (11).
+    /// Emitted by `erts_proc_sig_send_group_leader`
+    /// (`erl_proc_sig_queue.c:2970`); applied by `handle_group_leader`
+    /// (`erl_proc_sig_queue.c:5299`) via `erts_set_group_leader`.
+    ///
+    /// # OTP citation
+    ///
+    /// `dist.c:2871-2882` (`DOP_GROUP_LEADER` handler):
+    /// `erts_proc_sig_send_group_leader(NULL, to, from, NIL)` where
+    /// `from = tuple[2]` (leader) and `to = tuple[3]` (member).
+    SetGroupLeader {
+        /// The new group leader pid.
+        new_leader: Pid,
+    },
 }
 
 // ---------------------------------------------------------------------------

@@ -58,11 +58,31 @@ use crate::term_conv::etf_to_dream;
 ///
 /// DREAM v0.5 uses `ErlPid` (which includes `creation`) as the process-table
 /// key, so we mirror OTP's behaviour here: zero the `creation` of any
-/// locally-destined pid before the table lookup. This is safe because:
+/// locally-destined pid before the table lookup.
+///
+/// # Stale-pid detection
+///
+/// A strictly correct implementation would compare `pid.creation()` against
+/// the local node's EPMD-assigned creation: if the creations differ AND the
+/// inbound creation is non-zero, the pid is from a previous incarnation of
+/// this node and should be treated as dead (return `None`).  This prevents a
+/// peer that holds a pre-restart pid from messaging a newly-spawned process
+/// that happened to get the same id+serial.
+///
+/// The zero-creation zeroing done here is safe because:
 /// - SEND / SEND_SENDER are only delivered from a peer that has already
 ///   resolved we are the correct node via the dist handshake.
-/// - DREAM v0.5 is single-tenant and does not need stale-pid detection
-///   across node restarts.
+/// - If a stale-creation pid arrives, the zeroed-creation lookup will
+///   succeed only if a process with the same id+serial was re-used -- an
+///   improbable but theoretically possible collision.  For single-tenant
+///   DREAM v0.6 the collision risk is negligible; for multi-tenant (v0.6-OUT)
+///   the honest creation check is mandatory.
+///
+/// The honest check requires the local node creation (from
+/// `LocalNodeIdentity`), which is not threaded into `collect_dist_events` or
+/// `apply_events_to_table` today.  The v0.6 follow-up is to thread the local
+/// creation through the call chain and replace this function with
+/// `normalize_inbound_pid(pid, local_creation) -> Option<ErlPid>`.
 ///
 /// OTP source: `erts_pid2proc` in `erl_process.c` -- internal pids have no
 /// creation in the process-slot key; external creation is only checked for
@@ -354,72 +374,74 @@ pub fn collect_dist_events(
 
         // -------------------------------------------------------------------
         // EXIT (link-propagated) -- DOP_EXIT.
+        //
+        // Exit-reason validation: if the ETF reason cannot be decoded,
+        // substitute {error, malformed_reason} rather than silently
+        // dropping the exit signal.  A trapping receiver observes the
+        // substituted term; a non-trapping receiver exits abnormally --
+        // both are better than silently losing a cross-node exit.
         // -------------------------------------------------------------------
         DistMessage::Exit {
             from, to, reason, ..
-        } => match etf_to_dream(reason, atom_table) {
-            Ok(reason_term) => {
-                inbox.push(DistEvent::Exit {
-                    to: strip_creation(to.clone()).into(),
-                    from: from.clone().into(),
-                    reason: reason_term,
-                    link_exit: true,
-                });
-                true
-            }
-            Err(_) => false,
-        },
+        } => {
+            let reason_term = etf_to_dream(reason, atom_table)
+                .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+            inbox.push(DistEvent::Exit {
+                to: strip_creation(to.clone()).into(),
+                from: from.clone().into(),
+                reason: reason_term,
+                link_exit: true,
+            });
+            true
+        }
 
         // -------------------------------------------------------------------
         // EXIT2 -- direct erlang:exit/2 (not link-propagated).
         // -------------------------------------------------------------------
         DistMessage::Exit2 {
             from, to, reason, ..
-        } => match etf_to_dream(reason, atom_table) {
-            Ok(reason_term) => {
-                inbox.push(DistEvent::Exit {
-                    to: strip_creation(to.clone()).into(),
-                    from: from.clone().into(),
-                    reason: reason_term,
-                    link_exit: false,
-                });
-                true
-            }
-            Err(_) => false,
-        },
+        } => {
+            let reason_term = etf_to_dream(reason, atom_table)
+                .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+            inbox.push(DistEvent::Exit {
+                to: strip_creation(to.clone()).into(),
+                from: from.clone().into(),
+                reason: reason_term,
+                link_exit: false,
+            });
+            true
+        }
 
         // -------------------------------------------------------------------
         // PAYLOAD_EXIT / PAYLOAD_EXIT2 -- payload variants.
         // -------------------------------------------------------------------
         DistMessage::PayloadExit {
             from, to, reason, ..
-        } => match etf_to_dream(reason, atom_table) {
-            Ok(reason_term) => {
-                inbox.push(DistEvent::Exit {
-                    to: strip_creation(to.clone()).into(),
-                    from: from.clone().into(),
-                    reason: reason_term,
-                    link_exit: true,
-                });
-                true
-            }
-            Err(_) => false,
-        },
+        } => {
+            let reason_term = etf_to_dream(reason, atom_table)
+                .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+            inbox.push(DistEvent::Exit {
+                to: strip_creation(to.clone()).into(),
+                from: from.clone().into(),
+                reason: reason_term,
+                link_exit: true,
+            });
+            true
+        }
 
         DistMessage::PayloadExit2 {
             from, to, reason, ..
-        } => match etf_to_dream(reason, atom_table) {
-            Ok(reason_term) => {
-                inbox.push(DistEvent::Exit {
-                    to: strip_creation(to.clone()).into(),
-                    from: from.clone().into(),
-                    reason: reason_term,
-                    link_exit: false,
-                });
-                true
-            }
-            Err(_) => false,
-        },
+        } => {
+            let reason_term = etf_to_dream(reason, atom_table)
+                .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+            inbox.push(DistEvent::Exit {
+                to: strip_creation(to.clone()).into(),
+                from: from.clone().into(),
+                reason: reason_term,
+                link_exit: false,
+            });
+            true
+        }
 
         // -------------------------------------------------------------------
         // LINK -- remote process establishes a link to a local one.
@@ -434,7 +456,8 @@ pub fn collect_dist_events(
 
         // -------------------------------------------------------------------
         // MONITOR_P (pid target) -- remote process monitors a local one.
-        // Name-targeted monitors stay deferred (same as the old path).
+        // Name-targeted monitors are forwarded as MonitorPName for the
+        // scheduler to resolve (collect_dist_events has no ProcessTable).
         // -------------------------------------------------------------------
         DistMessage::MonitorP { from, to, ref_ } => match to {
             MonitorTarget::Pid(target_pid) => {
@@ -445,7 +468,20 @@ pub fn collect_dist_events(
                 });
                 true
             }
-            MonitorTarget::Name(_) => false,
+            MonitorTarget::Name(name) => {
+                // The collect path has no ProcessTable; pass the name
+                // through as MonitorPName for the scheduler's drain.
+                //
+                // OTP: dist.c:2375-2378 -- `erts_whereis_name_to_id`
+                // resolves the atom; if undefined or a port, the noproc
+                // reply is sent immediately.
+                inbox.push(DistEvent::MonitorPName {
+                    name: name.as_str().to_owned(),
+                    ref_: ref_.clone().into(),
+                    by: from.clone().into(),
+                });
+                true
+            }
         },
 
         // -------------------------------------------------------------------
@@ -524,6 +560,21 @@ pub fn collect_dist_events(
                 to: strip_creation(to.clone()).into(),
                 from: from.clone().into(),
                 id: *id,
+            });
+            true
+        }
+
+        // -------------------------------------------------------------------
+        // GROUP_LEADER (op 7) -- update a process's group leader.
+        //
+        // Wire shape: {7, LeaderPid, MemberPid}.
+        // OTP dist.c:2871-2882: `from = tuple[2]` is the leader,
+        // `to = tuple[3]` is the member process.
+        // -------------------------------------------------------------------
+        DistMessage::GroupLeader { from, to } => {
+            inbox.push(DistEvent::SetGroupLeader {
+                to: strip_creation(to.clone()).into(),
+                leader: from.clone().into(),
             });
             true
         }
@@ -785,6 +836,84 @@ pub fn apply_events_to_table(
                 // Dead pid: silent drop, no ack.
             }
 
+            // SetGroupLeader -- DOP_GROUP_LEADER: update the member's GL.
+            DistEvent::SetGroupLeader { to, leader } => {
+                let key = to.into_inner();
+                if let Some(proc) = table.get_mut(&key) {
+                    // Signal::SetGroupLeader is queued; drain_signals applies it.
+                    proc.push_signal(dreamvm_process::signal_queue::Signal::SetGroupLeader {
+                        new_leader: DreamPid::new(leader.into_inner()),
+                    });
+                    table.pending_wakeups.push(key);
+                    outcome.delivered += 1;
+                }
+                // Dead pid: silent drop per OTP `erts_proc_sig_send_group_leader`.
+            }
+
+            // MonitorPName -- DOP_MONITOR_P with a registered-name target.
+            // Resolve the name; deliver Signal::Monitor or a noproc reply.
+            // Mirrors OTP dist.c:2375-2412.
+            DistEvent::MonitorPName { name, ref_, by } => {
+                let Some(name_idx) = atom_table.by_name(&name) else {
+                    // Name never interned: cannot be registered; noproc.
+                    let noproc = erly_etf::Term::Atom(
+                        erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
+                    );
+                    outcome.replies.push(DistMessage::MonitorPExit {
+                        // `from` = the watched (here: the unresolved name as
+                        // a synthesised pid-shaped term is not meaningful, so
+                        // OTP uses the atom; we mirror that by making `from`
+                        // the watcher pid -- erly accepts a Pid-typed `from`).
+                        from: MonitorTarget::Pid(by.clone().into_inner()),
+                        to: by.clone().into_inner(),
+                        ref_: ref_.clone().into_inner(),
+                        reason: noproc,
+                    });
+                    outcome.delivered += 1;
+                    continue;
+                };
+                match table.whereis_name(&name_idx) {
+                    Some(RegName::Pid(target)) => {
+                        let signal = Signal::Monitor {
+                            ref_id: ref_.clone().into_inner(),
+                            by: by.clone(),
+                        };
+                        if let Some(proc) = table.get_mut(&target) {
+                            proc.push_signal(signal);
+                            table.pending_wakeups.push(target);
+                            outcome.delivered += 1;
+                        } else {
+                            // Name resolved but process already gone: noproc.
+                            let noproc = erly_etf::Term::Atom(
+                                erly_symbols::Atom::from_utf8(b"noproc")
+                                    .expect("noproc is a valid atom"),
+                            );
+                            outcome.replies.push(DistMessage::MonitorPExit {
+                                from: MonitorTarget::Pid(by.clone().into_inner()),
+                                to: by.clone().into_inner(),
+                                ref_: ref_.into_inner(),
+                                reason: noproc,
+                            });
+                            outcome.delivered += 1;
+                        }
+                    }
+                    // Name resolves to a port or is unregistered: noproc.
+                    _ => {
+                        let noproc = erly_etf::Term::Atom(
+                            erly_symbols::Atom::from_utf8(b"noproc")
+                                .expect("noproc is a valid atom"),
+                        );
+                        outcome.replies.push(DistMessage::MonitorPExit {
+                            from: MonitorTarget::Pid(by.clone().into_inner()),
+                            to: by.clone().into_inner(),
+                            ref_: ref_.into_inner(),
+                            reason: noproc,
+                        });
+                        outcome.delivered += 1;
+                    }
+                }
+            }
+
             // NodeUp -- deliver {nodeup, Node} to monitor_nodes subscribers.
             // Mirrors Scheduler::apply_dist_events NodeUp arm (chunk 3b).
             DistEvent::NodeUp { node } => {
@@ -816,6 +945,26 @@ pub fn apply_events_to_table(
 // ---------------------------------------------------------------------------
 // Term -> ExitReason conversion (dist-event path)
 // ---------------------------------------------------------------------------
+
+/// Build a `{error, malformed_reason}` DREAM `Term` for use as an exit-reason
+/// substitute when a peer ships an undecipherable ETF reason.
+///
+/// Used by [`collect_dist_events`] for the Exit / PayloadExit / Exit2 /
+/// PayloadExit2 arms.  The substitution makes the failure observable (a
+/// trapping receiver can match `{error, malformed_reason}`) rather than
+/// silently dropping the exit signal or substituting an opaque atom.
+fn malformed_exit_reason_dream_term(atom_table: &Arc<AtomTable>) -> Term {
+    let error_idx = atom_table
+        .intern("error")
+        .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
+    let reason_idx = atom_table
+        .intern("malformed_reason")
+        .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
+    Term(Repr::Tuple(vec![
+        Term(Repr::Atom(error_idx)),
+        Term(Repr::Atom(reason_idx)),
+    ]))
+}
 
 /// Convert a DREAM `Term` carrying an exit reason to [`ExitReason`].
 ///
@@ -1347,8 +1496,7 @@ pub fn route_message(
             // send is the node-side exit hook (see crate docs / report): the
             // watcher pid is remote, so the local exit-cleanup path cannot
             // deliver a local DOWN -- it must emit DOP_MONITOR_P_EXIT over the
-            // peer connection.  Name-targeted monitors stay deferred until the
-            // registered-name path drives them here too.
+            // peer connection.
             match to {
                 MonitorTarget::Pid(target_pid) => {
                     let signal = Signal::Monitor {
@@ -1381,10 +1529,45 @@ pub fn route_message(
                         other => other,
                     }
                 }
-                MonitorTarget::Name(_) => RouteOutcome::Skipped {
-                    reason: "MONITOR_P with name target: registered-name resolution \
-                             handled by the node coordinator (REG_SEND path)",
-                },
+                MonitorTarget::Name(name) => {
+                    // OTP `dist.c:2375-2378`: resolve via `erts_whereis_name_to_id`.
+                    // If undefined or a port, reply noproc immediately.
+                    let noproc_reply = || {
+                        let noproc = erly_etf::Term::Atom(
+                            erly_symbols::Atom::from_utf8(b"noproc")
+                                .expect("noproc is a valid atom"),
+                        );
+                        Box::new(DistMessage::MonitorPExit {
+                            from: MonitorTarget::Pid(from.clone()),
+                            to: from.clone(),
+                            ref_: ref_.clone(),
+                            reason: noproc,
+                        })
+                    };
+                    let Some(name_idx) = atom_table.by_name(name.as_str()) else {
+                        return RouteOutcome::ReplyOnly {
+                            reply: noproc_reply(),
+                        };
+                    };
+                    match table.whereis_name(&name_idx) {
+                        Some(RegName::Pid(target)) => {
+                            let signal = Signal::Monitor {
+                                ref_id: ref_.clone(),
+                                by: DreamPid::new(from.clone()),
+                            };
+                            match push_signal_to(table, &target, signal) {
+                                RouteOutcome::Dropped => RouteOutcome::ReplyOnly {
+                                    reply: noproc_reply(),
+                                },
+                                other => other,
+                            }
+                        }
+                        // Unregistered name or port: noproc.
+                        _ => RouteOutcome::ReplyOnly {
+                            reply: noproc_reply(),
+                        },
+                    }
+                }
             }
         }
 
@@ -1542,12 +1725,18 @@ pub fn route_message(
         // -----------------------------------------------------------------------
         // GROUP_LEADER (op 7) -- update a process's group leader.
         //
-        // v0.3: group leader tracking deferred; the control message is accepted
-        // but has no effect.
+        // Wire shape: {7, LeaderPid, MemberPid}. Push Signal::SetGroupLeader
+        // onto the member's signal queue; drain_signals applies it.
+        //
+        // OTP: `dist.c:2871-2882` -- `erts_proc_sig_send_group_leader(NULL,
+        // to, from, NIL)` where `from = leader`, `to = member`.
         // -----------------------------------------------------------------------
-        DistMessage::GroupLeader { .. } => RouteOutcome::Skipped {
-            reason: "GROUP_LEADER: group-leader routing deferred to v0.4",
-        },
+        DistMessage::GroupLeader { from, to } => {
+            let signal = Signal::SetGroupLeader {
+                new_leader: DreamPid::new(from),
+            };
+            push_signal_to(table, &strip_creation(to), signal)
+        }
 
         // -----------------------------------------------------------------------
         // SPAWN_REQUEST (ops 29/30) / SPAWN_REPLY (ops 31/32).
@@ -1598,6 +1787,15 @@ pub fn route_message(
 /// the designated kill signal; the atom `normal` is the normal-exit sentinel;
 /// everything else is an abnormal reason.
 ///
+/// # Exit-reason validation
+///
+/// A cookie-authenticated peer is partially trusted, but a malformed reason
+/// (an ETF shape that `etf_to_dream` cannot decode) must not silently become
+/// a raw unintelligible internal state.  When decode fails, the reason is
+/// substituted with `{error, malformed_reason}` -- an observable abnormal
+/// exit that a trapping receiver can pattern-match on, rather than a
+/// silent drop or a meaningless atom.
+///
 /// OTP citation: `erl_proc_sig_queue.c::handle_exit_signal` (line 4633).
 fn etf_term_to_exit_reason(reason: &erly_etf::Term, atom_table: &Arc<AtomTable>) -> ExitReason {
     use erly_etf::Term as EtfTerm;
@@ -1607,15 +1805,36 @@ fn etf_term_to_exit_reason(reason: &erly_etf::Term, atom_table: &Arc<AtomTable>)
         other => match etf_to_dream(other, atom_table) {
             Ok(t) => ExitReason::Abnormal(t),
             Err(_) => {
-                // Fallback: unknown reason shape; treat as abnormal with the
-                // atom `unknown_exit_reason`.
-                let idx = atom_table
-                    .intern("unknown_exit_reason")
-                    .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
-                ExitReason::Abnormal(Term(Repr::Atom(idx)))
+                // Malformed peer reason: substitute {error, malformed_reason}.
+                // A trapping receiver observes this rather than an opaque
+                // internal state; the `error` tag signals the substitution.
+                tracing::debug!(
+                    target: "dreamvm_distribution::exit_reason",
+                    "dist exit reason could not be decoded from ETF; substituting \
+                     {{error, malformed_reason}}"
+                );
+                malformed_reason_term(atom_table)
             }
         },
     }
+}
+
+/// Build the `{error, malformed_reason}` substitution term for undecipherable
+/// peer exit reasons.
+///
+/// Used by both `etf_term_to_exit_reason` (legacy route_message path) and
+/// `term_to_exit_reason` (apply_events_to_table path).
+fn malformed_reason_term(atom_table: &Arc<AtomTable>) -> ExitReason {
+    let error_idx = atom_table
+        .intern("error")
+        .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
+    let reason_idx = atom_table
+        .intern("malformed_reason")
+        .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
+    ExitReason::Abnormal(Term(Repr::Tuple(vec![
+        Term(Repr::Atom(error_idx)),
+        Term(Repr::Atom(reason_idx)),
+    ])))
 }
 
 /// Push an exit signal onto a local process's signal queue.
@@ -2250,9 +2469,12 @@ mod tests {
         }
     }
 
-    /// MONITOR_P with a name target stays deferred (Skipped).
+    /// MONITOR_P with an unregistered name target replies noproc immediately.
+    ///
+    /// OTP `dist.c:2375-2378`: `erts_whereis_name_to_id` returns `am_undefined`
+    /// when the name is not registered; the handler replies `noproc`.
     #[test]
-    fn monitor_p_name_target_is_skipped() {
+    fn monitor_p_unregistered_name_replies_noproc() {
         let at = atom_table();
         let mut table = process_table(&at);
         let watcher = make_erl_pid("watcher@host");
@@ -2265,7 +2487,43 @@ mod tests {
         });
 
         let outcome = route_message(msg, &mut table, &at);
-        assert!(matches!(outcome, RouteOutcome::Skipped { .. }));
+        assert!(
+            matches!(outcome, RouteOutcome::ReplyOnly { .. }),
+            "MONITOR_P to an unregistered name must reply noproc; got {outcome:?}"
+        );
+    }
+
+    /// MONITOR_P with a registered name target pushes Signal::Monitor.
+    ///
+    /// OTP `dist.c:2387-2412`: when the name resolves to a live pid,
+    /// `erts_proc_sig_send_monitor` is called on the target.
+    #[test]
+    fn monitor_p_registered_name_delivers_monitor_signal() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let target = spawn_pid(&mut table);
+        // Register the target under an atom name.
+        let name_idx = at.intern("myserver").unwrap();
+        table
+            .register_name(name_idx.clone(), target.clone())
+            .expect("register should succeed");
+        let watcher = make_erl_pid("watcher@host");
+        let ref_ = make_erl_ref(88);
+
+        let msg = Box::new(DistMessage::MonitorP {
+            from: watcher,
+            to: MonitorTarget::Name(ErlAtom::from_utf8(b"myserver").unwrap()),
+            ref_: ref_.clone(),
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::SignalPushed { .. }),
+            "MONITOR_P to a registered name must push Signal::Monitor; got {outcome:?}"
+        );
+        // The target should have a Monitor signal in its queue.
+        let proc = table.get(&target).unwrap();
+        assert_eq!(proc.signal_queue.len(), 1, "one signal queued");
     }
 
     /// DEMONITOR_P with a pid target removes the monitor recorded on the local
@@ -3042,37 +3300,41 @@ mod tests {
         }
     }
 
-    /// `MONITOR_P` with a name target returns `false` (deferred, nothing pushed).
+    /// `MONITOR_P` with a name target pushes a `DistEvent::MonitorPName`.
     ///
-    /// Name-targeted monitors stay deferred until the registered-name path lands.
-    /// This matches the behaviour of the legacy `route_message` arm which
-    /// returns `RouteOutcome::Skipped`.
+    /// Name-targeted monitors are forwarded as `MonitorPName` for the
+    /// scheduler to resolve (collect_dist_events has no ProcessTable).
+    ///
+    /// OTP `dist.c:2375-2378`: `is_atom(watched)` branch.
     #[test]
-    fn collect_monitor_p_name_target_returns_false() {
-        use dreamvm_resources::DistInbox;
+    fn collect_monitor_p_name_target_pushes_monitor_p_name_event() {
+        use dreamvm_resources::{DistEvent, DistInbox};
 
         let at = atom_table();
         let watcher = make_erl_pid("watcher@host");
         let ref_ = make_erl_ref(56);
 
         let msg = DistMessage::MonitorP {
-            from: watcher,
+            from: watcher.clone(),
             to: MonitorTarget::Name(ErlAtom::from_utf8(b"some_name").unwrap()),
-            ref_,
+            ref_: ref_.clone(),
         };
 
         let (tx, rx) = DistInbox::new();
         let pushed = collect_dist_events(&msg, &at, &tx);
         drop(tx);
 
-        assert!(
-            !pushed,
-            "MONITOR_P with name target must return false (deferred)"
-        );
-        assert!(
-            rx.drain().is_empty(),
-            "no event must be pushed for name target"
-        );
+        assert!(pushed, "MONITOR_P with name target must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::MonitorPName { name, ref_: r, by } => {
+                assert_eq!(name, "some_name", "name string preserved");
+                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
+                assert_eq!(by.inner(), &watcher, "watcher pid preserved");
+            }
+            other => panic!("expected DistEvent::MonitorPName; got {other:?}"),
+        }
     }
 
     /// `DEMONITOR_P` with a pid target pushes a `DistEvent::DemonitorP` with
@@ -3200,5 +3462,94 @@ mod tests {
             }
             other => panic!("expected DistEvent::MonitorPExit; got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // GROUP_LEADER tests
+    // -----------------------------------------------------------------------
+
+    /// `route_message` with `DOP_GROUP_LEADER` pushes `Signal::SetGroupLeader`
+    /// onto the member's signal queue.
+    ///
+    /// OTP `dist.c:2871-2882`: the leader (`from`) and member (`to`) are both
+    /// valid pids; `erts_proc_sig_send_group_leader(NULL, to, from, NIL)` is called.
+    #[test]
+    fn group_leader_pushes_set_group_leader_signal() {
+        use dreamvm_process::signal_queue::Signal;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let member = spawn_pid(&mut table);
+        let leader = make_erl_pid("leader@host");
+
+        let msg = Box::new(DistMessage::GroupLeader {
+            from: leader.clone(),
+            to: member.clone(),
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::SignalPushed { .. }),
+            "GROUP_LEADER to a live local pid must push a signal; got {outcome:?}"
+        );
+        let proc = table.get_mut(&member).unwrap();
+        match proc.next_signal() {
+            Some(Signal::SetGroupLeader { new_leader }) => {
+                assert_eq!(new_leader.inner(), &leader, "leader pid preserved");
+            }
+            other => panic!("expected Signal::SetGroupLeader; got {other:?}"),
+        }
+    }
+
+    /// `collect_dist_events` pushes `DistEvent::SetGroupLeader` for a
+    /// `DOP_GROUP_LEADER` message.
+    #[test]
+    fn collect_group_leader_pushes_set_group_leader_event() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let member = spawn_pid(&mut table);
+        let leader = make_erl_pid("leader@host");
+
+        let msg = DistMessage::GroupLeader {
+            from: leader.clone(),
+            to: member.clone(),
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx);
+        drop(tx);
+
+        assert!(pushed, "GROUP_LEADER must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::SetGroupLeader { to, leader: l } => {
+                assert_eq!(to.inner().id(), member.id(), "member pid preserved");
+                assert_eq!(l.inner(), &leader, "leader pid preserved");
+            }
+            other => panic!("expected DistEvent::SetGroupLeader; got {other:?}"),
+        }
+    }
+
+    /// `route_message` with `DOP_GROUP_LEADER` to a dead pid is a silent drop.
+    #[test]
+    fn group_leader_to_dead_pid_is_dropped() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let dead_member = make_erl_pid("nonode@nohost");
+        let leader = make_erl_pid("leader@host");
+
+        let msg = Box::new(DistMessage::GroupLeader {
+            from: leader,
+            to: dead_member,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::Dropped),
+            "GROUP_LEADER to dead pid must be Dropped; got {outcome:?}"
+        );
     }
 }

@@ -79,8 +79,12 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
 - Outbound distribution connection: dial a named remote node, complete the
   authentication handshake.
 - Distribution handshake using the DREAM node cookie (BEAM-compatible shared secret).
-- Incoming control message decode: SEND, REG_SEND, MONITOR_P, DEMONITOR_P, EXIT2,
-  LINK, UNLINK (the subset required for v0.3 RPC and PubSub).
+- Incoming control message decode: SEND, REG_SEND, MONITOR_P (pid + name targets),
+  DEMONITOR_P, EXIT2, LINK, UNLINK, GROUP_LEADER (the subset required for
+  v0.3-v0.6 OTP distribution). v0.6 Chain D batch adds: GROUP_LEADER wired to
+  `Signal::SetGroupLeader`; MONITOR_P name-target resolved via `whereis_name`;
+  exit-reason validation substituting `{error, malformed_reason}` for
+  undecipherable peer reasons.
 - Outgoing control message encode: SEND, REG_SEND.
 - Encode-time local-node resolution (v0.5 C4c): a locally-minted pid/port/ref
   (node `nonode@nohost`, the `PidGenerator` boot sentinel) is rewritten to the
@@ -143,10 +147,51 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   `dreamvm-distribution` is a pure layer-8 wire crate with no execution loop and
   no upward deps; the accept *loop* lives in `dreamvm-node` (L9), which owns the
   held `DistListener` and iterates these primitives. `check-layers` confirms L8.
-- **Distribution group leader and I/O routing.** The `user` process and remote
-  I/O group leader are OTP infrastructure; required for Phoenix.PubSub's
-  cross-node subscription routing, but the full I/O routing machinery defers to
-  v0.4.
+- **Distribution group leader -- DONE (v0.6 Chain D batch).** `DOP_GROUP_LEADER`
+  (opcode 7) now wires through: `collect_dist_events` pushes
+  `DistEvent::SetGroupLeader`; `apply_events_to_table` queues
+  `Signal::SetGroupLeader`; `drain_signals` in the interpreter applies
+  `process.group_leader = Some(new_leader)`. The full I/O routing machinery (the
+  `user` process, remote IO group leader for `rpc:call` output capture) remains
+  deferred: that requires the `user` process and `group_leader/2` to be wired to
+  an actual IO device. See `dreamvm-node.md` deferred section.
+
+- **Distribution fragmentation (`DOP_*_FRAG`, `DFLAG_FRAGMENTS`).** Deferred:
+  requires a buffer manager for multi-frame reassembly. Engineering reason: erly
+  currently rejects `DFLAG_FRAGMENTS` in the handshake, so OTP sends unfragmented
+  frames -- fragmentation is not yet observable on the acceptance path. v0.6-IN
+  (BEAM parity at scale). The fragmentation path is in erly's
+  `erly-erldist::connection.rs`; when the flag is negotiated DREAM must assemble
+  split frames before routing. Track as a follow-on chunk.
+
+- **`DOP_SPAWN_REQUEST` / `DOP_SPAWN_REPLY` (opcodes 29-32).** Deferred: requires
+  the remote-spawn substrate (`erpc:call`, `peer:start` test harness). No local
+  consumer on the acceptance path. v0.6-IN.
+
+- **`DOP_ALIAS_SEND` (opcodes 33-34).** Deferred: requires the alias registry
+  (`erlang:alias/1`, `monitor/3` alias delivery). No local consumer. v0.6-IN;
+  tracked in the process-model backlog.
+
+- **OTP-28+ `DOP_ALTACT_SIG_SEND` (opcode 37).** Deferred: new unified signal
+  opcode not advertised in DREAM's `DFLAG` set; OTP falls back to the individual
+  signal opcodes. v0.6-IN for full OTP-29 compat.
+
+- **Auto-reconnect after `net_tick_timeout`.** Deferred: requires a reconnect
+  timer in `DreamNode::dial_seeds` (the mechanism exists; the trigger is the
+  daemon loop noticing a `NodeDown` event and re-scheduling a seed dial). v0.6-IN.
+
+- **Simultaneous-connect arbitration.** DREAM silently supersedes the existing
+  connection where OTP uses node-name comparison to elect a winner. Deferred:
+  benign for single-tenant v0.6; documented in `dreamvm-node.md` BEAM-compat
+  section.
+
+- **`strip_creation` stale-pid detection.** Currently zeroes creation
+  unconditionally; the honest check (compare inbound creation against the local
+  node's EPMD-assigned creation) requires threading the node creation into
+  `collect_dist_events` / `apply_events_to_table`. Zeroing is safe for
+  single-tenant DREAM (stale-pid collision is improbable); full detection is a
+  v0.6 follow-on when the local creation is threaded through the call chain.
+  Documented in `strip_creation`'s doc comment in `router.rs`.
 
 ## BEAM-compat deviations (known gaps)
 

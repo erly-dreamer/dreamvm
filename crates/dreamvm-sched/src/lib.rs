@@ -2375,6 +2375,88 @@ impl Scheduler {
                     }
                 }
 
+                // SetGroupLeader -- DOP_GROUP_LEADER: update a process's group
+                // leader. Queue Signal::SetGroupLeader; drain_signals applies.
+                //
+                // OTP: `dist.c:2871-2882`; applied by `handle_group_leader`
+                // via `erts_set_group_leader` (`erl_proc_sig_queue.c:5305`).
+                DistEvent::SetGroupLeader { to, leader } => {
+                    let signal = Signal::SetGroupLeader { new_leader: leader };
+                    let key = to.into_inner();
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key);
+                    }
+                    // Dead pid: silent drop per OTP.
+                }
+
+                // MonitorPName -- DOP_MONITOR_P targeting a registered name.
+                // Resolve the name; deliver Signal::Monitor or queue noproc.
+                //
+                // OTP: dist.c:2375-2412 (`is_atom(watched)` branch).
+                DistEvent::MonitorPName { name, ref_, by } => {
+                    // Sentinel pid used in NoprocReply.to when the name has no
+                    // associated local pid (unregistered or port target). The
+                    // actual wire noproc reply uses the name atom as `from` in
+                    // OTP; NoprocReply.to is informational only and carries a
+                    // null pid here since no real pid was ever allocated.
+                    let null_pid = || {
+                        erly_symbols::Pid::new(
+                            "nonode@nohost"
+                                .parse::<erly_symbols::Atom>()
+                                .expect("static atom"),
+                            0,
+                            0,
+                            0,
+                        )
+                    };
+                    let peer_node = by.inner().node().as_str().to_owned();
+                    let watcher_erl = by.inner().clone();
+                    let Some(name_idx) = self.atom_table.by_name(&name) else {
+                        // Name not interned: noproc.
+                        self.pending_dist_replies.push(crate::NoprocReply {
+                            peer_node,
+                            watcher: watcher_erl,
+                            to: null_pid(),
+                            ref_: ref_.into_inner(),
+                        });
+                        continue;
+                    };
+                    let target_pid_opt = match self.table.whereis_name(&name_idx) {
+                        Some(dreamvm_process::RegName::Pid(p)) => Some(p),
+                        _ => None,
+                    };
+                    match target_pid_opt {
+                        Some(target) => {
+                            let signal = Signal::Monitor {
+                                ref_id: ref_.clone().into_inner(),
+                                by,
+                            };
+                            if let Some(proc) = self.table.get_mut(&target) {
+                                proc.push_signal(signal);
+                                self.table.pending_wakeups.push(target);
+                            } else {
+                                // Name resolved but process gone: noproc.
+                                self.pending_dist_replies.push(crate::NoprocReply {
+                                    peer_node,
+                                    watcher: watcher_erl,
+                                    to: target,
+                                    ref_: ref_.into_inner(),
+                                });
+                            }
+                        }
+                        None => {
+                            // Unregistered name or port target: noproc.
+                            self.pending_dist_replies.push(crate::NoprocReply {
+                                peer_node,
+                                watcher: watcher_erl,
+                                to: null_pid(),
+                                ref_: ref_.into_inner(),
+                            });
+                        }
+                    }
+                }
+
                 // NodeUp -- deliver {nodeup, Node} / {nodeup, Node, Info} to
                 // every process whose monitor_nodes_count is non-zero.
                 //

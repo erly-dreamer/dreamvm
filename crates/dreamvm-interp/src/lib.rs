@@ -11624,6 +11624,15 @@ fn drain_signals(
                     proc.links.remove(&from_erl_pid);
                 }
             }
+            Some(Signal::SetGroupLeader { new_leader }) => {
+                // OTP `handle_group_leader` (`erl_proc_sig_queue.c:5299`):
+                // `erts_set_group_leader` sets `c_p->group_leader`.  The
+                // signal carries no reply reference at the dist level (the
+                // NIL ref from `dist.c:2882`), so no ack is generated here.
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    proc.group_leader = Some(new_leader.into_inner());
+                }
+            }
         }
     }
     Ok(())

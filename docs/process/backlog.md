@@ -146,28 +146,41 @@ Cross-cutting clusters. Per-crate detail in scope docs.
   protocol side; DREAM wires it up. (`dreamvm-distribution.md` C3)
 - **Distribution fragmentation** (`DOP_*_FRAG`, `DFLAG_FRAGMENTS`).
   Large Presence states currently dropped silently. Correctness
-  gap.
-- **Distribution exit-reason validation.** Malformed peer term
-  silently delivered today; needs validation before raise.
-- **Distribution group leader + I/O routing.** `user` process +
-  remote group leader. Needed for `rpc:call` to capture output and
-  for distributed `io:format`.
-- **`DOP_GROUP_LEADER` propagation.** Silently dropped today.
+  gap. Requires a buffer manager; documented in
+  `dreamvm-distribution.md` Deferred section.
+- **Distribution group leader + I/O routing.** The `user` process +
+  remote IO group leader for distributed `io:format` and `rpc:call`
+  output capture. The `DOP_GROUP_LEADER` opcode is wired (v0.6
+  Chain D batch); the full IO device routing defers until the `user`
+  process is built.
 - **`DOP_SPAWN_REQUEST` / `DOP_SPAWN_REPLY`.** Remote `spawn/4`
-  and `erpc` spawn don't work.
+  and `erpc` spawn don't work. Requires remote-spawn substrate.
+  Documented in `dreamvm-distribution.md` Deferred section.
 - **`DOP_ALIAS_SEND`.** `monitor/3` alias cross-node doesn't work.
+  Requires alias registry. Documented in scope doc Deferred section.
 - **OTP-28 `DOP_ALTACT_SIG_SEND`** unified signal (`DFLAG_ALTACT_
-  SIG`). Not implemented.
-- **Cross-node `monitor({name, node}, process)`** registered-name
-  target.
+  SIG`). Not implemented. Documented in scope doc Deferred section.
 - **Auto-reconnect after `net_tick_timeout`.** Lost dist
-  connections currently permanent until process restart.
+  connections currently permanent until process restart. Documented
+  in `dreamvm-distribution.md` Deferred section.
 - **Simultaneous-connect arbitration.** DREAM silently supersedes
-  the old connection where OTP uses node-name arbitration.
-- **Node-down EXIT/DOWN fan-out** to local linked / monitoring
-  processes.
-- **`strip_creation` real stale-pid detection.** Currently zeros
-  creation; needed for correctness (not multi-tenant).
+  the old connection where OTP uses node-name arbitration. Documented
+  in `dreamvm-node.md` BEAM-compat section.
+- **`strip_creation` real stale-pid detection.** Zeroing is safe for
+  single-tenant DREAM v0.6. Honest check (compare inbound creation
+  vs local node creation) deferred until local creation is threaded
+  through the call chain. See `strip_creation` doc in `router.rs` and
+  `dreamvm-distribution.md` Deferred section.
+- **`erlang:disconnect_node/1` real implementation.** Currently
+  returns `ignored`. Requires a cross-layer node handle accessible
+  from the BIF layer (layer 6). v0.6-IN; see lifecycle.rs comment.
+
+Closed in v0.6 Chain D batch:
+- `DOP_GROUP_LEADER` propagation: wired to `Signal::SetGroupLeader`.
+- Distribution exit-reason validation: `{error, malformed_reason}`
+  substituted for undecipherable peer reasons.
+- Cross-node `monitor({name, node}, process)` registered-name target:
+  name resolved via `whereis_name` in both router paths.
 
 ## Process model + signals
 

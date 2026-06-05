@@ -197,6 +197,43 @@ pub enum DistEvent {
         /// The node name that came up.
         node: String,
     },
+    /// A `DOP_GROUP_LEADER` control message: set a local process's group leader.
+    ///
+    /// Delivered by a remote peer via `DOP_GROUP_LEADER` (opcode 7).  When the
+    /// scheduler applies this event it sets `process.group_leader = Some(leader)`
+    /// on the target process.  If `to` is not in the local process table the
+    /// event is silently dropped (matching OTP's `erts_proc_sig_send_group_leader`
+    /// which enqueues the signal and discards it when the target process is gone).
+    ///
+    /// OTP citation: `dist.c:2871-2882` (`DOP_GROUP_LEADER` handler --
+    /// `from = tuple[2]` is the leader, `to = tuple[3]` is the member).
+    SetGroupLeader {
+        /// The local process whose group leader is being updated.
+        to: ErlPid,
+        /// The new group leader pid.
+        leader: ErlPid,
+    },
+
+    /// A `DOP_MONITOR_P` control message targeting a *registered name* on the
+    /// local node (rather than a pid).
+    ///
+    /// `collect_dist_events` cannot resolve the name because it has no access
+    /// to `ProcessTable`.  It defers the resolution to the scheduler's drain
+    /// path: `apply_dist_events` resolves `name` via `whereis_name`, and then
+    /// either delivers `Signal::Monitor` to the found pid or synthesises a
+    /// `noproc` reply.
+    ///
+    /// OTP citation: `dist.c:2340-2412` (`DOP_MONITOR_P` handler, the
+    /// `is_atom(watched)` branch).
+    MonitorPName {
+        /// The registered name to resolve (atom string).
+        name: String,
+        /// The monitor reference.
+        ref_: ErlRef,
+        /// The remote pid requesting the monitor (the watcher).
+        by: ErlPid,
+    },
+
     /// A remote node went down.
     ///
     /// `link_pairs` lists local-remote pid pairs where a link existed,

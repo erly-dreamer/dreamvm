@@ -367,6 +367,19 @@ said `nonode@nohost` / `0` and a real OTP peer mis-routed replies/monitors/links
   the BIF surface to be wired to `DreamNode`. v0.6-IN (BEAM-compat).
 - **`erlang:set_cookie/1-2`, `erlang:get_cookie/0-1` BIFs.** Still gaps.
   Same wiring requirement. v0.6-IN (BEAM-compat).
+- **`erlang:disconnect_node/1` real implementation.** Returns `ignored` today
+  because the BIF layer (layer 6) cannot reach the connection pool. Requires a
+  VM-wide connection handle threaded from the CLI boot path to the BIF table.
+  Design: `Arc<Mutex<Option<DreamNodeHandle>>>` registered at boot; BIF acquires
+  lock and calls `DreamNode::disconnect(peer).await` via an async BIF trap. See
+  `dreamvm-bif-erlang/src/lifecycle.rs` for the current stub and the full
+  engineering reason. v0.6-IN.
+- **Full IO group-leader routing.** `DOP_GROUP_LEADER` is now wired (v0.6 Chain D
+  batch): a remote peer can update a local process's `group_leader` field. The
+  full IO routing machinery -- forwarding IO requests to the group leader pid, the
+  `user` process, distributed `io:format` output capture -- requires the `user`
+  process to be built and the BIF surface for `io:put_chars` / `io:request` to be
+  wired. Deferred to the Chain F / `user`-process work.
 
 ## Differential oracle (ADR 0008)
 
