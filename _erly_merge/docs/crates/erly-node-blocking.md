@@ -1099,11 +1099,12 @@ applies.
 `Node::start_app_runtime_blocking`, `Node::start_code_blocking`,
 `Node::start_cprof_blocking`, `Node::start_eprof_blocking`,
 `Node::start_file_blocking`, `Node::start_fprof_blocking`,
-`Node::start_global_blocking`, `Node::start_net_kernel_blocking`,
-`Node::start_pg_blocking`, `Node::start_port_info_blocking`,
-`Node::start_supervisor_blocking`, `Node::start_sys_blocking`,
-`Node::start_system_info_blocking`, `Node::start_trace_blocking`.
-All are part of the current Public surface.
+`Node::start_global_blocking`, `Node::start_instrument_blocking`,
+`Node::start_net_kernel_blocking`, `Node::start_pg_blocking`,
+`Node::start_port_info_blocking`, `Node::start_supervisor_blocking`,
+`Node::start_sys_blocking`, `Node::start_system_info_blocking`,
+`Node::start_trace_blocking`. All are part of the current Public
+surface.
 
 **Forward-declared (ship per-family on demand):** the remaining
 `-live` families listed below. Per ADR 0025's sequencing they land
@@ -1157,7 +1158,8 @@ return the allocated `Mailbox` alongside the `Pid`:
   `(&mut self, peer: &NodeName) -> Result<(FprofClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_global_blocking` -- **shipped**;
   `(&mut self, peer: &NodeName) -> Result<(GlobalClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
-- `Node::start_instrument_blocking(&self) -> (InstrumentClient, Pid)`
+- `Node::start_instrument_blocking` -- **shipped**;
+  `(&mut self, peer: &NodeName) -> Result<(InstrumentClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_msacc_blocking(&self) -> (MsaccClient, Pid)`
 - `Node::start_net_kernel_blocking` -- **shipped**;
   `(&mut self, peer: &NodeName) -> Result<(NetKernelClient<NodePeerHandle>, Pid, Mailbox), NodeError>`

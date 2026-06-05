@@ -35,6 +35,7 @@ erly-eprof-blocking = { path = "../erly-eprof-blocking" }
 erly-file-blocking = { path = "../erly-file-blocking" }
 erly-fprof-blocking = { path = "../erly-fprof-blocking" }
 erly-global-blocking = { path = "../erly-global-blocking" }
+erly-instrument-blocking = { path = "../erly-instrument-blocking" }
 erly-net-kernel-blocking = { path = "../erly-net-kernel-blocking" }
 erly-pg-blocking = { path = "../erly-pg-blocking" }
 erly-port-info-blocking = { path = "../erly-port-info-blocking" }

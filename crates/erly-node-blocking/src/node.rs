@@ -24,6 +24,7 @@ use erly_etf::Term;
 use erly_file_blocking::FileClient;
 use erly_fprof_blocking::FprofClient;
 use erly_global_blocking::GlobalClient;
+use erly_instrument_blocking::InstrumentClient;
 use erly_net_kernel_blocking::NetKernelClient;
 use erly_pg_blocking::PgClient;
 use erly_port_info_blocking::PortInfoClient;
@@ -2112,6 +2113,26 @@ impl Node {
         let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
         Ok((
             GlobalClient::with_adapter(handle, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound `erly-instrument-blocking` client targeting `peer`
+    /// (ADR 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`InstrumentClient`]
+    /// via its `with_adapter` entry point. `instrument` BIFs use the rex
+    /// `gen_server:call` path (no spawn negotiation), matching
+    /// `InstrumentClient::connect`.
+    ///
+    /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
+    /// connection.
+    pub fn start_instrument_blocking(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<(InstrumentClient<NodePeerHandle>, Pid, Mailbox), NodeError> {
+        let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
+        Ok((
+            InstrumentClient::with_adapter(handle, rpc, peer_info),
             pid,
             mailbox,
         ))
