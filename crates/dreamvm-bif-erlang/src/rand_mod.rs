@@ -19,12 +19,11 @@
 //! `exsss` (Xorshift116**); we do NOT claim bit-exact equivalence with that
 //! generator. Two consequences:
 //!
-//! - State-passing variants (`uniform_s/1`, `uniform_s/2`, `seed_s/*`) are
-//!   intentionally NOT shipped here. A caller that pattern-matches on the
-//!   state tuple to drive `uniform_s/2` would need the real `rand.beam`
-//!   body, which cannot load until opcode 118 (`bs_get_float2`) lands in
-//!   the IR. Until then, the stateful PRNG API only works through the
-//!   process-implicit form (`seed` + `uniform`).
+//! - State-passing variants (`uniform_s/1`, `uniform_s/2`, `seed_s/1,2`)
+//!   are now also shipped (v0.6 backlog cleanup). They are purely functional
+//!   (no pdict write) and compose with the state tuple we already produce.
+//!   Note that `rand.beam` itself still cannot load (opcode 118 `bs_get_float2`
+//!   is unimplemented), so these are native BIFs that bypass the Erlang body.
 //! - Streams seeded with the same integer here will NOT match OTP's
 //!   `rand:seed(exsss, 4711)` sequence. The contract is "uniformly
 //!   distributed, reproducible from a given seed" -- not "matches OTP
@@ -43,8 +42,8 @@
 //! - `AlgState` is a 4-element tuple of `non_neg_integer()` -- our internal
 //!   Xoshiro256++ state, encoded as Erlang integers. The exact bit-encoding
 //!   is opaque; callers that round-trip the tuple back through `seed_s/1`
-//!   would get the same stream out, but we do not implement that path
-//!   today.
+//!   get the same stream out (this path is now implemented via `seed_s/1`
+//!   with a state-tuple argument, which calls `decode_state_tuple`).
 //!
 //! Returning a real 2-tuple (not the atom `ok`) is the
 //! BEAM-compat-correct stance: `global:init/1` calls
