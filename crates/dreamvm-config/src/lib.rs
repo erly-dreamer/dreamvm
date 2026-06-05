@@ -82,6 +82,7 @@
 #![forbid(unsafe_code)]
 
 mod cgroup;
+mod hosts_erlang;
 mod seed;
 mod vm_args;
 mod vm_config;
@@ -89,13 +90,14 @@ mod vm_config;
 pub use cgroup::{
     MemoryLimit, advisory_atom_table_size, advisory_max_processes, read_memory_limit,
 };
-pub use seed::{LoadAppError, SeedError, seed_app_env, seed_sys_config};
+pub use hosts_erlang::{HostsErlangError, parse_hosts_erlang, read_hosts_erlang};
+pub use seed::{LoadAppError, SeedError, extract_kernel_sync_nodes, seed_app_env, seed_sys_config};
 pub use vm_args::{parse_vm_flags, vm_arg_value};
 pub use vm_config::{
     BootConfig, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CrashdumpConfig,
     CrashdumpTable, DistConfig, DistTable, DistTlsParams, DistTlsVerify, DreamToml, DriverWarning,
-    EnvOverrides, LoggingConfig, LoggingTable, SchedulerConfig, SchedulerTable, VmConfig, VmFlags,
-    resolve,
+    EnvOverrides, LoggingConfig, LoggingTable, SchedulerConfig, SchedulerTable, SyncNodesConfig,
+    VmConfig, VmFlags, resolve, substitute_env_vars,
 };
 
 #[cfg(test)]

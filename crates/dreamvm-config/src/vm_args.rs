@@ -21,7 +21,7 @@
 
 use erly_config::VmArgs;
 
-use crate::{BreakMode, CliOverrides, DriverWarning, VmFlags};
+use crate::{BreakMode, CliOverrides, DriverWarning, VmFlags, substitute_env_vars};
 
 impl CliOverrides {
     /// Project a parsed `vm.args` into CLI-rung overrides.
@@ -29,7 +29,9 @@ impl CliOverrides {
     /// Recognised flags:
     /// - `-name` / `-sname` -> [`CliOverrides::node`] (first occurrence wins,
     ///   matching `erl`, which takes the first `-name`/`-sname` and ignores
-    ///   later ones).
+    ///   later ones). `${VAR}` references in the value are substituted against
+    ///   the process environment (k8s downward-API pattern; unknown vars are
+    ///   left as the literal `${VAR}`).
     /// - `-setcookie` -> [`CliOverrides::cookie`].
     ///
     /// Code-path flags (`-pa`/`-pz`) and the log level are NOT projected here:
@@ -43,8 +45,13 @@ impl CliOverrides {
                 .find_map(|f| f.args.first().cloned())
                 .filter(|s| !s.is_empty())
         };
+        // Apply ${VAR} substitution to the node name so vm.args entries like
+        // `-name myapp-${POD_IP}@cluster.local` work with the k8s downward API.
+        let node_raw = first_value("-name").or_else(|| first_value("-sname"));
         CliOverrides {
-            node: first_value("-name").or_else(|| first_value("-sname")),
+            node: node_raw
+                .map(|v| substitute_env_vars(&v))
+                .filter(|v| !v.is_empty()),
             cookie: first_value("-setcookie"),
             log_level: None,
             // No `vm.args` flag projects to the EPMD address (OTP carries it as

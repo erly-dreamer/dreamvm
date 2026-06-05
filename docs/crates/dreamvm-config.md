@@ -124,6 +124,27 @@ remain supported for OTP-release compatibility and are parsed here too.
   static-seed pattern; the BEAM analogue of `-kernel sync_nodes_optional`. B2
   carries the list forward; the daemon does the dialing via
   `DreamNode::dial_seeds`.
+- **`${VAR}` substitution in node-name sources (#co-1):** `substitute_env_vars`
+  processes `${VAR}` patterns against `std::env` at ingestion time. Applied to
+  `DREAM_NODE` in `EnvOverrides::from_env`, `dream.toml [node]` in `resolve()`,
+  and `-name`/`-sname` in `CliOverrides::from_vm_args`. Unknown vars stay as
+  the literal `${VAR}`. Exported as `dreamvm_config::substitute_env_vars`.
+- **`~/.hosts.erlang` parsing (#co-2):** `parse_hosts_erlang(bytes)` parses the
+  `file:consult`-style format (quoted/bare atoms, dot-terminated) via
+  `erly-erl-term`. `read_hosts_erlang()` searches `[cwd, $HOME]` matching OTP's
+  `net_adm:host_file/0` path (OTP also checks `code:root_dir()` which DREAM
+  omits). Result cached in `VmConfig::erlang_hosts` at `resolve()` time. The
+  BEAM-side `net_adm:host_file/0` is pure Erlang and uses `file:path_consult`;
+  it just works once file BIFs are functional. This Rust-level cache serves
+  tooling that needs the host list before the interpreter boots.
+- **`kernel sync_nodes_*` env key extraction (#co-3):** `SyncNodesConfig`
+  carries `optional`, `mandatory`, and `timeout_ms` from the `kernel`
+  application env. `extract_kernel_sync_nodes(sys_config)` extracts these from a
+  parsed `sys.config` before ETS seeding. `VmConfig::sync_nodes` holds the
+  result. The boot-path wait loop (blocking until mandatory nodes connect, or
+  aborting if they don't within `timeout_ms`) is deferred to a follow-on chunk
+  once Chain A AC is complete; this commit is the read-and-store minimum that
+  makes the config queryable.
 - `[boot] controller` (v0.5 Phase 2, ADR 0011): which application-controller
   path drives node boot, parsed into `VmConfig::boot.controller` as a
   `BootController` (`Otp` -- the BEAM-faithful default, runs OTP's real
@@ -233,6 +254,15 @@ code-server resolver and `dreamvm_logging::configure`.
       `VmConfig::boot.controller` (`BootController`, defaults to `Otp`).
       Validated eagerly at `DreamToml::parse` (`BadBootController` on an
       unknown value); resolve is file-only (no CLI/env rung). Unit-tested.
+- [x] `${VAR}` substitution in node-name sources (#co-1). `substitute_env_vars`
+      applied at `DREAM_NODE`, `dream.toml [node]`, and `-name`/`-sname` in
+      `vm.args`. Unknown vars stay literal. Unit-tested.
+- [x] `~/.hosts.erlang` parsing (#co-2). `parse_hosts_erlang` + `read_hosts_erlang`
+      in `hosts_erlang.rs`; `VmConfig::erlang_hosts` cached at `resolve()` time.
+      Unit-tested. `net_adm:host_file/0` (pure Erlang) works via file BIFs.
+- [x] `kernel sync_nodes_*` key extraction (#co-3). `SyncNodesConfig` +
+      `extract_kernel_sync_nodes`. `VmConfig::sync_nodes` populated at resolve.
+      Boot-path wait loop deferred (see scope). Unit-tested.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers,
       verify-fixtures).
 - [x] Scope doc flipped to `Status: ready`; ADR-0005 release-readiness walk

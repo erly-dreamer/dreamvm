@@ -101,6 +101,9 @@ erly-beam-disasm = { path = "../erly/crates/erly-beam-disasm" }
 erly-boot-script = { path = "../erly/crates/erly-boot-script" }
 erly-config = { path = "../erly/crates/erly-config" }
 erly-app-resource = { path = "../erly/crates/erly-app-resource" }
+# Erlang-term (file:consult-style) parser: used by dreamvm-config to parse
+# .hosts.erlang (net_adm:host_file/0 file format, #co-2).
+erly-erl-term = { path = "../erly/crates/erly-erl-term" }
 
 # Build-time and runtime workspace deps. New entries land here as
 # crates require them; pinning is policy and the rationale belongs in

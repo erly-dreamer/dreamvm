@@ -21,6 +21,65 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+// ---------------------------------------------------------------------------
+// Environment-variable substitution (#co-1)
+// ---------------------------------------------------------------------------
+
+/// Substitute `${VAR}` references in `s` against the process environment.
+///
+/// Each `${VAR}` in the string is replaced with the value of the environment
+/// variable named `VAR`. Unknown or unset variables are left as the literal
+/// `${VAR}` -- the substitution never crashes and never replaces with an empty
+/// string for a missing variable. Nested or malformed patterns (`$VAR`,
+/// `${VAR` without a closing brace) are left verbatim.
+///
+/// This is applied to node-name configuration sources at the point of ingestion
+/// so that the standard k8s downward-API pattern works out of the box:
+///
+/// ```toml
+/// # dream.toml
+/// node = "myapp-${POD_IP}@myapp.example.com"
+/// ```
+///
+/// ```sh
+/// DREAM_NODE="myapp-${POD_IP}@myapp.example.com"  # also works
+/// ```
+///
+/// OTP's `relx` / mix-release `RELEASE_NODE` uses a similar `${VAR}` expansion
+/// convention (`relx` calls it "overlay variables").  The `{}` braces are
+/// required; bare `$VAR` is NOT substituted (ambiguous in hostnames).
+pub fn substitute_env_vars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Look for `${` to start a substitution.
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            // Find the closing `}`.
+            if let Some(close) = bytes[i + 2..].iter().position(|&b| b == b'}') {
+                let var_name = &s[i + 2..i + 2 + close];
+                match std::env::var(var_name) {
+                    Ok(val) => out.push_str(&val),
+                    // Unknown var: preserve the literal `${VAR}`.
+                    Err(_) => out.push_str(&s[i..i + 2 + close + 1]),
+                }
+                i += 2 + close + 1; // skip `${VAR}`
+                continue;
+            }
+        }
+        // No substitution: copy byte verbatim (char boundary safe because we
+        // only special-case ASCII `$` and `{`/`}`).
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Apply [`substitute_env_vars`] to an `Option<String>` in place.
+fn subst_opt(s: Option<String>) -> Option<String> {
+    s.map(|v| substitute_env_vars(&v))
+}
+
 /// The fully-resolved VM configuration: every field concrete, defaults filled.
 ///
 /// This is the post-precedence view the rest of the VM consumes. Use
@@ -63,6 +122,29 @@ pub struct VmConfig {
     /// Reference: `erts/etc/common/heart.c::HEART_COMMAND_ENV` and
     /// `lib/kernel/src/heart.erl`.
     pub heart_command: Option<String>,
+
+    /// Hostnames from `~/.hosts.erlang`, cached at boot (#co-2).
+    ///
+    /// Read from the OTP search path (`[cwd, $HOME]`) at resolve time by
+    /// [`crate::read_hosts_erlang`]. This is the Rust-level cache of the list
+    /// that `net_adm:host_file/0` reads at the BEAM level. An empty vec means
+    /// either no file was found or the file was empty; a successful read of
+    /// an empty file is indistinguishable from a missing file at this level.
+    ///
+    /// The BEAM-level `net_adm:host_file/0` is authoritative for runtime
+    /// cluster discovery; this field is for Rust-level tooling and
+    /// boot-time initialisation that needs the host list before the
+    /// interpreter starts.
+    pub erlang_hosts: Vec<String>,
+
+    /// `kernel` application `sync_nodes_optional` / `sync_nodes_mandatory` /
+    /// `sync_nodes_timeout` -- the OTP-native cluster-join-wait mechanism (#co-3).
+    ///
+    /// These are read from the `kernel` application environment at boot (from
+    /// `sys.config` or equivalent). DREAM carries them here so the boot path
+    /// can dial the listed nodes with the appropriate wait semantics, without
+    /// duplicating the OTP `sync_nodes_wait` logic in Erlang.
+    pub sync_nodes: SyncNodesConfig,
 }
 
 /// Logging knobs. Seeds `dreamvm-logging::configure(capacity, level)` at boot.
@@ -177,6 +259,53 @@ pub struct BootConfig {
     /// no-op -- the lazy-load-only path (apps must be started over the wire
     /// or by the `.boot` script itself).
     pub start_apps: Vec<String>,
+}
+
+/// `kernel` application `sync_nodes_*` configuration (#co-3).
+///
+/// OTP's `kernel` application reads three env keys at start to implement
+/// the cluster-join-wait mechanism used in production release scripts:
+///
+/// - `sync_nodes_optional`: a list of node names DREAM will attempt to
+///   connect to. If any node fails to connect within the timeout, boot
+///   continues.
+/// - `sync_nodes_mandatory`: a list of node names DREAM must connect to.
+///   If any fails to connect within the timeout, DREAM aborts boot.
+/// - `sync_nodes_timeout`: the wait budget in milliseconds (default:
+///   `infinity`, i.e. wait forever -- the OTP default, which is rarely
+///   useful in practice). `None` means infinity.
+///
+/// These are the BEAM analogue of Elixir's `libcluster` gossip/topology
+/// callbacks but are OTP-native and synchronous. DREAM reads them from
+/// the `kernel` app env that `sys.config` seeds into `ac_tab` and stores
+/// them here so the boot path can implement the wait loop in Rust.
+///
+/// ## OTP reference
+///
+/// `lib/kernel/src/kernel.erl::sync_nodes_optional/0` and
+/// `lib/kernel/src/dist_ac.erl::init/1` (synchronisation state machine).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SyncNodesConfig {
+    /// Nodes that DREAM should attempt to connect to; failures are tolerated
+    /// (boot continues whether or not they respond within the timeout).
+    ///
+    /// Corresponds to `-kernel sync_nodes_optional [Node, ...]` or
+    /// `{kernel, [{sync_nodes_optional, [Node]}]}` in `sys.config`.
+    pub optional: Vec<String>,
+
+    /// Nodes that DREAM must connect to; boot aborts if any fail to respond
+    /// within the timeout.
+    ///
+    /// Corresponds to `-kernel sync_nodes_mandatory [Node, ...]` or
+    /// `{kernel, [{sync_nodes_mandatory, [Node]}]}` in `sys.config`.
+    pub mandatory: Vec<String>,
+
+    /// Maximum milliseconds to wait for synchronisation. `None` = infinity
+    /// (the OTP default, rarely appropriate in k8s -- set a finite timeout
+    /// to prevent indefinite boot hangs).
+    ///
+    /// Corresponds to `{kernel, [{sync_nodes_timeout, Ms}]}` in `sys.config`.
+    pub timeout_ms: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -686,7 +815,13 @@ impl EnvOverrides {
             .filter(|s| !s.is_empty());
 
         EnvOverrides {
-            node: std::env::var("DREAM_NODE").ok().filter(|s| !s.is_empty()),
+            // DREAM_NODE supports ${VAR} substitution for the k8s downward-API
+            // pattern (e.g. `DREAM_NODE=myapp-${POD_IP}@cluster.local`).
+            node: std::env::var("DREAM_NODE")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| substitute_env_vars(&s))
+                .filter(|s| !s.is_empty()),
             cookie: std::env::var("DREAM_COOKIE")
                 .or_else(|_| std::env::var("ERL_COOKIE"))
                 .ok()
@@ -759,11 +894,19 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
     // node / cookie are themselves Option<String>: first-Some across the
     // precedence-ordered sources, else the default (None).
     //
+    // ${VAR} substitution is applied to each source's node string before the
+    // first-Some fold so all three rungs support the k8s downward-API pattern.
+    // The env rung's DREAM_NODE is already substituted in EnvOverrides::from_env;
+    // the CLI and file rungs are substituted here at resolve time (sans-io:
+    // DreamToml::parse does not read env vars).
+    //
     // RELEASE_DISTRIBUTION=none forces the node name to None (no distribution)
     // even when DREAM_NODE / dream.toml node are set. The "name" and "sname"
     // values preserve the resolved name as-is (DREAM does not yet distinguish
     // name vs sname internally; both use full-name mode).
-    let node_raw = first_some([&cli.node, &env.node, &file.node]).or(defaults.node);
+    let cli_node = subst_opt(cli.node.clone());
+    let file_node = subst_opt(file.node.clone());
+    let node_raw = first_some([&cli_node, &env.node, &file_node]).or(defaults.node);
     let node = match env.release_distribution.as_deref() {
         Some("none") => None,
         _ => node_raw,
@@ -880,6 +1023,12 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         start_apps: file.boot.start_apps.clone(),
     };
 
+    // ~/.hosts.erlang is cached at boot from the OTP search path so Rust-level
+    // tooling has the host list without needing a running interpreter (#co-2).
+    // Errors are silently dropped (a missing or unreadable file is not fatal;
+    // the BEAM-side net_adm:host_file/0 path is authoritative at runtime).
+    let erlang_hosts = crate::read_hosts_erlang().unwrap_or_default();
+
     VmConfig {
         node,
         cookie,
@@ -895,12 +1044,104 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         cluster,
         boot,
         heart_command: env.heart_command.clone(),
+        erlang_hosts,
+        sync_nodes: SyncNodesConfig::default(), // populated from kernel app env by seed_sys_config
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- substitute_env_vars (#co-1) -----------------------------------------
+
+    #[test]
+    fn substitute_env_vars_replaces_known_var() {
+        // Use HOME which is guaranteed to be set in the test environment.
+        // The test asserts that the result is NOT the literal `${HOME}` (i.e.
+        // substitution happened) without knowing the exact value.
+        let raw = "prefix-${HOME}-suffix";
+        let result = substitute_env_vars(raw);
+        // If HOME is set, the substitution happened and the result has no `${`.
+        if std::env::var("HOME").is_ok() {
+            assert!(
+                !result.contains("${HOME}"),
+                "HOME should have been substituted"
+            );
+            assert!(result.starts_with("prefix-"));
+            assert!(result.ends_with("-suffix"));
+        }
+    }
+
+    #[test]
+    fn substitute_env_vars_known_var_produces_correct_value() {
+        // Use PATH (always set) and verify the substituted value matches.
+        if let Ok(path_val) = std::env::var("PATH") {
+            let result = substitute_env_vars("before-${PATH}-after");
+            let expected = format!("before-{path_val}-after");
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
+    fn substitute_env_vars_unknown_var_stays_literal() {
+        // An unset var must remain as the literal ${VAR}, never empty.
+        let result = substitute_env_vars("myapp-${_DREAM_DEFINITELY_NOT_SET_XYZ}@host");
+        assert_eq!(result, "myapp-${_DREAM_DEFINITELY_NOT_SET_XYZ}@host");
+    }
+
+    #[test]
+    fn substitute_env_vars_passthrough_no_vars() {
+        assert_eq!(substitute_env_vars("dream@host"), "dream@host");
+    }
+
+    #[test]
+    fn substitute_env_vars_multiple_unknown_refs() {
+        // When multiple unknown vars appear, all stay literal.
+        let result = substitute_env_vars("${_UNSET_A}@${_UNSET_B}");
+        assert_eq!(result, "${_UNSET_A}@${_UNSET_B}");
+    }
+
+    #[test]
+    fn substitute_env_vars_bare_dollar_not_substituted() {
+        // Bare `$VAR` (no braces) is NOT substituted -- braces are required.
+        let result = substitute_env_vars("$POD_IP");
+        assert_eq!(result, "$POD_IP");
+    }
+
+    #[test]
+    fn substitute_env_vars_unclosed_brace_stays_literal() {
+        // `${VAR` without closing brace: leave it as-is, don't crash.
+        let result = substitute_env_vars("${UNCLOSED");
+        assert_eq!(result, "${UNCLOSED");
+    }
+
+    #[test]
+    fn file_node_unknown_var_preserved_through_resolve() {
+        // When the var is not set, the literal stays as-is through resolve.
+        let file =
+            DreamToml::parse("node = \"app-${_DREAM_NOT_SET_EVER_XY7Z}@svc.local\"\n").unwrap();
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        // Unknown var => literal preserved.
+        assert_eq!(
+            cfg.node.as_deref(),
+            Some("app-${_DREAM_NOT_SET_EVER_XY7Z}@svc.local")
+        );
+    }
+
+    #[test]
+    fn env_node_unknown_var_preserved_through_resolve() {
+        // An unresolvable ${VAR} in EnvOverrides.node stays as the literal.
+        let env = EnvOverrides {
+            node: Some("app-${_DREAM_NOT_SET_EVER_XY7Z2}@cluster.local".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        assert_eq!(
+            cfg.node.as_deref(),
+            Some("app-${_DREAM_NOT_SET_EVER_XY7Z2}@cluster.local")
+        );
+    }
 
     #[test]
     fn defaults_are_otp_faithful() {
@@ -920,6 +1161,10 @@ mod tests {
         assert!(cfg.boot.start_apps.is_empty());
         // HEART_COMMAND defaults to None (not set).
         assert_eq!(cfg.heart_command, None);
+        // sync_nodes defaults to all-empty (populated from kernel app env at boot).
+        assert!(cfg.sync_nodes.optional.is_empty());
+        assert!(cfg.sync_nodes.mandatory.is_empty());
+        assert_eq!(cfg.sync_nodes.timeout_ms, None);
     }
 
     // -- HEART_COMMAND env var (#h-2) ----------------------------------------

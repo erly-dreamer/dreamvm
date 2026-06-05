@@ -74,6 +74,116 @@ pub fn seed_app_env(
     Ok(())
 }
 
+/// Extract `kernel` application `sync_nodes_*` keys from a parsed `sys.config`
+/// (#co-3).
+///
+/// `kernel` uses three env keys for the cluster-join-wait mechanism:
+///
+/// - `sync_nodes_optional` -- list of node-name atoms, failures tolerated.
+/// - `sync_nodes_mandatory` -- list of node-name atoms, failures abort boot.
+/// - `sync_nodes_timeout` -- integer milliseconds, or the atom `infinity`.
+///
+/// This function walks the `kernel` section of `sys.config` and extracts those
+/// three keys into a [`crate::SyncNodesConfig`]. It is called before seeding
+/// so the boot path can implement the wait loop without parsing the raw ETS table.
+///
+/// Keys with unrecognised shapes are silently ignored (defensive: a mis-typed
+/// node list in a production `sys.config` must not crash VM startup).
+///
+/// ## OTP reference
+///
+/// `lib/kernel/src/kernel.erl::sync_nodes_optional/0` -- the kernel startup
+/// reads `application:get_env(kernel, sync_nodes_optional)` and
+/// `application:get_env(kernel, sync_nodes_mandatory)`, then starts the
+/// `dist_ac` process which waits on them.
+pub fn extract_kernel_sync_nodes(config: &SysConfig) -> crate::SyncNodesConfig {
+    use crate::SyncNodesConfig;
+
+    let mut optional: Vec<String> = Vec::new();
+    let mut mandatory: Vec<String> = Vec::new();
+    let mut timeout_ms: Option<u64> = None;
+
+    let merged = config.merged_env();
+    if let Some(kernel_env) = merged
+        .iter()
+        .find(|(app, _)| app.as_str() == "kernel")
+        .map(|(_, env)| env)
+    {
+        for (key, val) in kernel_env {
+            match key.as_str() {
+                "sync_nodes_optional" => {
+                    optional = extract_atom_list(val);
+                }
+                "sync_nodes_mandatory" => {
+                    mandatory = extract_atom_list(val);
+                }
+                "sync_nodes_timeout" => {
+                    timeout_ms = extract_timeout(val);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    SyncNodesConfig {
+        optional,
+        mandatory,
+        timeout_ms,
+    }
+}
+
+/// Extract a list of atom names from an ETF term.
+///
+/// The OTP `sync_nodes_optional`/`sync_nodes_mandatory` values are lists of
+/// node-name atoms: `['n1@host', 'n2@host']`. Returns only the atoms; any
+/// non-atom list element is silently skipped (defensive).
+fn extract_atom_list(term: &erly_etf::Term) -> Vec<String> {
+    use erly_etf::Term as T;
+    match term {
+        T::List { elements, .. } => elements
+            .iter()
+            .filter_map(|elem| {
+                if let T::Atom(a) = elem {
+                    Some(a.as_str().to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        T::Nil => Vec::new(),
+        _ => Vec::new(),
+    }
+}
+
+/// Extract a timeout value from an ETF term.
+///
+/// `sync_nodes_timeout` is either an integer (milliseconds) or the atom
+/// `infinity`. Returns `None` for `infinity` or unrecognised shapes.
+fn extract_timeout(term: &erly_etf::Term) -> Option<u64> {
+    use erly_etf::Term as T;
+    match term {
+        T::SmallInteger(n) => Some(u64::from(*n)),
+        T::Integer(n) => u64::try_from(*n).ok(),
+        T::BigInt(bi) => {
+            // Treat any positive BigInt as a large timeout; OTP allows it.
+            // We cap at u64::MAX (a timeout > ~5e11 years is effectively infinity).
+            use erly_etf::Sign;
+            if bi.sign == Sign::Negative {
+                None
+            } else {
+                // Compute the u64 value from the little-endian base-256 digits.
+                let mut val: u128 = 0;
+                for (i, &byte) in bi.digits.iter().enumerate().take(16) {
+                    val |= (byte as u128) << (i * 8);
+                }
+                Some(val.min(u64::MAX as u128) as u64)
+            }
+        }
+        T::Atom(a) if a.as_str() == "infinity" => None,
+        _ => None,
+    }
+}
+
 /// Seed a parsed `sys.config` into `ac_tab` (precedence rung 2).
 ///
 /// Walks the merged per-application env (OTP `merge_env/2` last-wins across
@@ -192,6 +302,71 @@ mod tests {
             cur = &pair.1;
         }
         None
+    }
+
+    // -- extract_kernel_sync_nodes (#co-3) ------------------------------------
+
+    #[test]
+    fn extract_sync_nodes_optional_from_kernel_section() {
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_optional, ['n1@host', 'n2@host']}]}].")
+            .unwrap();
+        let sync = extract_kernel_sync_nodes(&cfg);
+        assert_eq!(sync.optional, vec!["n1@host", "n2@host"]);
+        assert!(sync.mandatory.is_empty());
+        assert_eq!(sync.timeout_ms, None);
+    }
+
+    #[test]
+    fn extract_sync_nodes_mandatory_from_kernel_section() {
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_mandatory, ['n1@host']}]}].").unwrap();
+        let sync = extract_kernel_sync_nodes(&cfg);
+        assert_eq!(sync.mandatory, vec!["n1@host"]);
+        assert!(sync.optional.is_empty());
+    }
+
+    #[test]
+    fn extract_sync_nodes_timeout_integer() {
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, 30000}]}].").unwrap();
+        let sync = extract_kernel_sync_nodes(&cfg);
+        assert_eq!(sync.timeout_ms, Some(30_000));
+    }
+
+    #[test]
+    fn extract_sync_nodes_timeout_infinity_atom() {
+        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, infinity}]}].").unwrap();
+        let sync = extract_kernel_sync_nodes(&cfg);
+        assert_eq!(sync.timeout_ms, None);
+    }
+
+    #[test]
+    fn extract_sync_nodes_all_three_keys() {
+        let cfg = parse_sys_config(
+            b"[{kernel, [{sync_nodes_optional, ['n1@h']}, {sync_nodes_mandatory, ['n2@h']}, {sync_nodes_timeout, 5000}]}]."
+        ).unwrap();
+        let sync = extract_kernel_sync_nodes(&cfg);
+        assert_eq!(sync.optional, vec!["n1@h"]);
+        assert_eq!(sync.mandatory, vec!["n2@h"]);
+        assert_eq!(sync.timeout_ms, Some(5_000));
+    }
+
+    #[test]
+    fn extract_sync_nodes_empty_when_no_kernel_section() {
+        let cfg = parse_sys_config(b"[{myapp, [{port, 8080}]}].").unwrap();
+        let sync = extract_kernel_sync_nodes(&cfg);
+        assert!(sync.optional.is_empty());
+        assert!(sync.mandatory.is_empty());
+        assert_eq!(sync.timeout_ms, None);
+    }
+
+    #[test]
+    fn extract_sync_nodes_empty_when_empty_lists() {
+        let cfg = parse_sys_config(
+            b"[{kernel, [{sync_nodes_optional, []}, {sync_nodes_mandatory, []}]}].",
+        )
+        .unwrap();
+        let sync = extract_kernel_sync_nodes(&cfg);
+        assert!(sync.optional.is_empty());
+        assert!(sync.mandatory.is_empty());
     }
 
     #[test]

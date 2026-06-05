@@ -1360,6 +1360,7 @@ dependencies = [
  "dreamvm-term",
  "erly-app-resource",
  "erly-config",
+ "erly-erl-term",
  "erly-etf",
  "erly-symbols",
  "serde",

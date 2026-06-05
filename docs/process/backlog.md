@@ -1567,8 +1567,13 @@ person reach for daily that DREAM may not yet provide?
   per worker thread. Requires the multi-scheduler substrate (v0.6
   multi-pool) before NUMA binding is meaningful. Wire when
   multi-scheduler lands.
-- **Pod-IP node-name interpolation** -- `${POD_IP}` substitution in
-  `DREAM_NODE` and `dream.toml node`. Standard k8s pattern.
+- **Pod-IP node-name interpolation -- CLOSED (#co-1).** `substitute_env_vars`
+  helper in `dreamvm-config` processes `${VAR}` references in node-name
+  configuration sources against `std::env`. Applied at the three ingestion
+  points: `DREAM_NODE` in `EnvOverrides::from_env`, `dream.toml [node]` in
+  `resolve()`, and `-name`/`-sname` in `CliOverrides::from_vm_args`. Unknown
+  vars stay as the literal `${VAR}`. Unit-tested. Exported as
+  `dreamvm_config::substitute_env_vars`.
 
 ## Cluster ops + discovery
 
@@ -1579,16 +1584,31 @@ person reach for daily that DREAM may not yet provide?
   operation (Process.list, GenServer.call, :sys.get_state,
   Node.list) requires custom HTTP admin endpoints. **Promote to
   early v0.6 chunk; daily-ops blocker.**
-- **`~/.hosts.erlang` parsing** for `net_adm:host_file/0`. Used by
-  `net_adm:world/0` and some production cluster-discovery scripts.
+- **`~/.hosts.erlang` parsing -- CLOSED (#co-2).** `parse_hosts_erlang`
+  and `read_hosts_erlang` in `dreamvm-config/src/hosts_erlang.rs` parse the
+  `file:consult`-style format (quoted/bare atoms, one per dot-terminated line)
+  via `erly-erl-term`. `read_hosts_erlang` searches `[cwd, $HOME]` matching
+  OTP's path. Result cached in `VmConfig::erlang_hosts` at resolve time.
+  `net_adm:host_file/0` is pure Erlang and uses `file:path_consult` -- it
+  just works once the file BIF surface is functional. Unit-tested with
+  `HostsErlangError` error type. Exported as `dreamvm_config::{parse_hosts_erlang,
+  read_hosts_erlang}`.
 - **`inet:setopts` multicast options** -- **LANDED (v0.6)** alongside
   `gen_udp`. `add_membership`, `drop_membership`, `multicast_ttl`,
   `multicast_loop` apply via `setsockopt`. `multicast_if` is
   accept-and-ignored (tokio 1.x gap). `Cluster.Strategy.Gossip` can
   now use `gen_udp` + multicast.
-- **`kernel sync_nodes_optional` / `sync_nodes_mandatory` env
-  keys** -- OTP-native cluster-join-wait mechanism. Production
-  release scripts set them; DREAM's AC silently ignores.
+- **`kernel sync_nodes_optional` / `sync_nodes_mandatory` env keys --
+  CLOSED (#co-3).** `SyncNodesConfig` struct in `dreamvm-config` carries
+  `optional`, `mandatory`, and `timeout_ms` from the `kernel` app env.
+  `extract_kernel_sync_nodes(sys_config)` extracts these from a parsed
+  `sys.config` before seeding to ETS. `VmConfig::sync_nodes` populated at
+  `resolve()` (defaults to empty/infinity until wired with sys.config in the
+  boot path). `extract_kernel_sync_nodes` is exported from
+  `dreamvm_config`. Unit-tested. Boot-path wiring (actual sync wait loop in
+  the daemon) is deferred: the extract function is the read-and-store
+  minimum; the blocking wait loop is a follow-on chunk once Chain A AC is
+  complete.
 
 ## Persistence
 

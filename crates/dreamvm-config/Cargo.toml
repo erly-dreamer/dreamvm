@@ -21,6 +21,7 @@ erly-config = { workspace = true }
 erly-app-resource = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
+erly-erl-term = { workspace = true }
 # dream.toml parse.
 toml = { workspace = true }
 serde = { workspace = true }
