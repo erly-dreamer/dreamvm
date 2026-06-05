@@ -51,6 +51,10 @@
 //!   - `exit(Pid, kill)` to trapping pid: kill bypasses trap; pid killed
 //!   - `exit(Pid, {shutdown,foo})` to non-trapping: killed; MonitorDown carries reason
 //!   - inbound Exit2 `normal` to non-trapping local pid: ignored
+//!   - inbound Exit2 to unsubscribed pid: fires MonitorDown to watcher and
+//!     link-EXIT to linked pid (propagate_exit_from_kill no-mailbox branch)
+//! - `Node::reply_gen_call` AliasSend round-trip: inbound $gen_call delivers
+//!   GenCall event; reply_gen_call emits AliasSend with alias from the envelope
 //! - `NodeError::DispatchFailed` preserves typed `PeerConnError` source chain.
 //! - `DistMessage::GroupLeader` (DOP op 7) surfaces as `NodeEvent::IncomingGroupLeader` [F-0010]
 //! - `DistMessage::AltactSigSend` (DOP op 37) pid-targeted send delivers to mailbox [F-0011]
@@ -4947,6 +4951,275 @@ fn inbound_gen_call_reply_round_trips_through_node() {
         }
         other => panic!("AliasSend message must be a 2-tuple {{Tag, Reply}}; got {other:?}"),
     }
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Inbound Exit2 to an unsubscribed local pid fires DOWN to watcher and
+// EXIT to linked pid
+// ---------------------------------------------------------------------------
+//
+// OTP rule: an unsubscribed local pid is a "real process" from the wire's
+// perspective (erpc-spawned pids, for example). An inbound peer Exit2 or
+// PayloadExit2 addressed to it must still propagate: link-EXIT to linked pids
+// and MonitorDown to monitoring pids. The code path is
+// `dispatch_exit_to_local` -> no-mailbox branch -> `propagate_exit_from_kill`.
+
+/// Inbound `Exit2` to an **unsubscribed** local pid fires MonitorDown to the
+/// watcher and a link-EXIT to a pid that is linked to the unsubscribed target.
+///
+/// Verifies that the scope-doc stale deferral ("Monitor/link propagation on
+/// inbound peer Exit2 to an unsubscribed local pid") is already handled: the
+/// no-mailbox branch of `dispatch_exit_to_local` calls
+/// `propagate_exit_from_kill`, which fires to both monitors and links.
+#[test]
+fn inbound_exit2_to_unsubscribed_pid_fires_down_to_watcher() {
+    use erly_erldist::MonitorTarget;
+    use erly_node_blocking::LinkTarget;
+
+    let cookie = "exit2_unsub_cookie";
+    let node_name_str = "exit2unsub@127.0.0.1";
+    let peer_name_str = "exit2unsubpeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // Allocate an unsubscribed local target pid (no mailbox).
+    let target = node.local_pid();
+    assert!(
+        !node.is_process_alive(&target),
+        "sanity: unsubscribed local pid must not be alive"
+    );
+
+    // Watcher: subscribed, trap_exit=true so link-EXIT arrives as a message
+    // rather than also killing the watcher.
+    let watcher = node.local_pid();
+    let mut watcher_mb = node.subscribe(watcher.clone()).expect("subscribe watcher");
+    watcher_mb.set_trap_exit(true);
+
+    // Monitor: watcher -> unsubscribed target.
+    node.monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
+        .expect("monitor should succeed");
+
+    // Linked pid: subscribed, trap_exit=true so we receive the EXIT signal.
+    let linked = node.local_pid();
+    let mut linked_mb = node.subscribe(linked.clone()).expect("subscribe linked");
+    linked_mb.set_trap_exit(true);
+
+    // Link: linked -> unsubscribed target.
+    node.link(linked.clone(), LinkTarget::LocalPid(target.clone()))
+        .expect("link should succeed");
+
+    // Peer sends Exit2 with a non-normal reason to the unsubscribed target.
+    let reason = Term::Tuple(vec![
+        Term::Atom(atom("shutdown")),
+        Term::Atom(atom("peer_exit")),
+    ]);
+    let from_pid = make_pid_for_peer(peer_name_str, 1);
+    peer_conn
+        .send(DistMessage::Exit2 {
+            from: from_pid,
+            to: target.clone(),
+            reason: reason.clone(),
+            trace_token: None,
+        })
+        .expect("send Exit2 to unsubscribed target");
+
+    // Drive both sides so the message is processed.
+    drain_until_or_timeout(&mut node, &mut peer_conn, |_| false, 200);
+
+    // Watcher must receive MonitorDown with the exact reason.
+    let watcher_event = watcher_mb
+        .try_recv()
+        .expect("try_recv must not error")
+        .expect("watcher must receive a mailbox event");
+    match watcher_event {
+        MailboxEvent::MonitorDown {
+            reason: got_reason, ..
+        } => {
+            assert_eq!(
+                got_reason, reason,
+                "MonitorDown reason must match the Exit2 reason; got {got_reason:?}"
+            );
+        }
+        other => panic!("expected MonitorDown for watcher, got {other:?}"),
+    }
+
+    // Linked pid must receive EXIT with the same reason.
+    let linked_event = linked_mb
+        .try_recv()
+        .expect("try_recv must not error")
+        .expect("linked pid must receive a mailbox event");
+    match linked_event {
+        MailboxEvent::Exit {
+            from,
+            reason: got_reason,
+        } => {
+            assert_eq!(
+                from, target,
+                "EXIT from-pid must be the unsubscribed target; got {from:?}"
+            );
+            assert_eq!(
+                got_reason, reason,
+                "EXIT reason must match the Exit2 reason; got {got_reason:?}"
+            );
+        }
+        other => panic!("expected Exit for linked pid, got {other:?}"),
+    }
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// reply_gen_call emits AliasSend for inbound call (round-trip)
+// ---------------------------------------------------------------------------
+//
+// End-to-end correlation: peer sends a `$gen_call` envelope addressed to a
+// local subscribed pid, the node delivers `MailboxEvent::GenCall`, the host
+// calls `Node::reply_gen_call`, the node emits an outbound `AliasSend`
+// carrying the reply via the alias path.
+
+/// Peer delivers a `$gen_call` with alias tag to a local named pid; host calls
+/// `reply_gen_call`; the outbound `AliasSend` carries the reply and the alias
+/// from the inbound envelope.
+#[test]
+fn reply_gen_call_emits_aliassend_for_inbound_call() {
+    use erly_erldist::DistEvent;
+
+    let cookie = "reply_alias_cookie";
+    let node_name_str = "reply_alias_node@127.0.0.1";
+    let peer_name_str = "reply_alias_peer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // Spawn and subscribe a local pid; register it so the peer can address it
+    // by name via RegSend.
+    let service = node.local_pid();
+    let mut svc_mb = node.subscribe(service.clone()).expect("subscribe service");
+    let svc_name = atom("reply_alias_svc");
+    node.register_name(svc_name.clone(), service.clone())
+        .expect("register_name should succeed");
+
+    // Build a $gen_call envelope with the alias tag shape:
+    //   {'$gen_call', {FromPid, [alias | AliasRef]}, Request}
+    // The peer pid and alias ref are peer-side identities.
+    let from_pid = make_pid_for_peer(peer_name_str, 1);
+    let alias_ref = make_ref_for_peer(peer_name_str);
+    let alias_atom_val = atom("alias");
+    let alias_tag = Term::List {
+        elements: vec![Term::Atom(alias_atom_val)],
+        tail: Box::new(Term::Reference(alias_ref.clone())),
+    };
+    let gen_call_atom = atom("$gen_call");
+    let request = Term::Atom(atom("ping"));
+    let envelope_term = Term::Tuple(vec![
+        Term::Atom(gen_call_atom),
+        Term::Tuple(vec![Term::Pid(from_pid.clone()), alias_tag]),
+        request.clone(),
+    ]);
+
+    // Peer sends a RegSend addressed to the registered name.
+    peer_conn
+        .send(DistMessage::RegSend {
+            from: from_pid.clone(),
+            to_name: svc_name,
+            message: envelope_term,
+            trace_token: None,
+        })
+        .expect("send RegSend with $gen_call");
+
+    // Drive both sides until the service mailbox receives the GenCall event.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut gen_call_event: Option<MailboxEvent> = None;
+    while std::time::Instant::now() < deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+        if let Ok(Some(ev)) = svc_mb.try_recv() {
+            gen_call_event = Some(ev);
+            break;
+        }
+    }
+
+    let gen_call_envelope = match gen_call_event.expect("service must receive a GenCall event") {
+        MailboxEvent::GenCall { envelope } => envelope,
+        other => panic!("expected MailboxEvent::GenCall, got {other:?}"),
+    };
+    assert_eq!(
+        gen_call_envelope.request, request,
+        "GenCall request must be `ping`; got {:?}",
+        gen_call_envelope.request
+    );
+    // The alias extracted from the envelope must match what the peer sent.
+    let envelope_alias = match &gen_call_envelope.tag {
+        GenCallTag::Alias(r) => r.clone(),
+        other => panic!("expected Alias tag in envelope, got {other:?}"),
+    };
+    assert_eq!(
+        envelope_alias, alias_ref,
+        "envelope alias must match the peer's alias ref"
+    );
+
+    // Host replies via reply_gen_call.
+    let reply_term = Term::Atom(atom("pong"));
+    node.reply_gen_call(&gen_call_envelope, reply_term.clone())
+        .expect("reply_gen_call must succeed");
+
+    // Drive both sides; collect the AliasSend that the node sends to the peer.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut received_alias_send: Option<(Ref, Term)> = None;
+    while std::time::Instant::now() < deadline {
+        let peer_events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in peer_events {
+            if let DistEvent::Message(boxed) = ev
+                && let DistMessage::AliasSend { alias, message, .. } = *boxed
+            {
+                received_alias_send = Some((alias, message));
+            }
+        }
+        if received_alias_send.is_some() {
+            break;
+        }
+        let _ = node.poll(Duration::from_millis(5));
+    }
+
+    let (got_alias, got_message) =
+        received_alias_send.expect("peer must receive an AliasSend carrying the reply");
+
+    // Alias must match the one from the inbound call.
+    assert_eq!(
+        got_alias, alias_ref,
+        "AliasSend alias must match the inbound call's alias ref; got {got_alias:?}"
+    );
+
+    // Message shape: {[alias | AliasRef], Reply}
+    let Term::Tuple(parts) = &got_message else {
+        panic!("AliasSend message must be a 2-tuple; got {got_message:?}");
+    };
+    assert_eq!(
+        parts.len(),
+        2,
+        "AliasSend message must be a 2-element tuple; got {got_message:?}"
+    );
+    // parts[1] is the reply payload.
+    assert_eq!(
+        parts[1], reply_term,
+        "AliasSend message payload must be the reply term; got {:?}",
+        parts[1]
+    );
 
     node.shutdown().unwrap();
 }

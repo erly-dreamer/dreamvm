@@ -2030,24 +2030,6 @@ deferred for concrete engineering reasons.
   Complementary to inbound delivery; lands when a tool
   surfaces that needs the cluster-wide view from a peer's
   perspective.
-- **Monitor/link propagation on inbound peer `Exit2` to an
-  unsubscribed local pid.** *Tool-builder test:* a tool that
-  monitors a node-blocking-hosted pid which never subscribed a
-  mailbox, where a peer sends `EXIT2` / `PAYLOAD_EXIT2` for it --
-  the watcher should still get its `DOWN`. *Engineering reason:*
-  `dispatch_exit2_to_local` returns early when the target pid has
-  no mailbox subscription, before monitor/link propagation -- the
-  same early-return that was fixed for the explicit-`Node::exit`
-  path (`dispatch_exit_to_local`) when the accepted-spawn monitor
-  work landed. It is NOT on the erpc critical path (erpc exits
-  its own pid via `Node::exit`), so it was left to avoid scope
-  creep. *Trigger:* a consumer that monitors an unsubscribed
-  node-blocking-hosted pid and expects an inbound peer-initiated
-  exit to fire `DOWN`. (The accepted-spawn remote
-  `MONITOR_P_EXIT` path and the raw sys-message replies that were
-  previously deferred here are now implemented -- erpc round-trips
-  against real OTP, and `dispatch_system_message` forwards the
-  per-command reply without the `{ok, _}` wrap.)
 - **Dynamic node names (`DFLAG_NAME_ME`).** *Tool-builder
   test:* a short-lived erly-node-blocking that wants the peer to
   assign its name (the way ephemeral observer nodes do).
