@@ -1005,6 +1005,7 @@ dependencies = [
  "dreamvm-test-fixtures",
  "erly-app-resource",
  "erly-config",
+ "erly-cookie",
  "erly-etf",
  "erly-symbols",
  "predicates",
@@ -1576,6 +1577,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-cookie"
+version = "0.0.0"
+dependencies = [
+ "erly-symbols",
+ "rand",
+]
+
+[[package]]
 name = "erly-epmd"
 version = "0.0.0"
 
@@ -1701,6 +1710,7 @@ dependencies = [
 name = "erly-node-substrate"
 version = "0.0.0"
 dependencies = [
+ "erly-erldist",
  "erly-etf",
  "erly-symbols",
 ]

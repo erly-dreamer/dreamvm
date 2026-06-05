@@ -44,6 +44,9 @@ dreamvm-distribution = { path = "../dreamvm-distribution" }
 # reads bytes + calls B2; the mapping logic stays in dreamvm-config.
 erly-config = { workspace = true }
 erly-app-resource = { workspace = true }
+# Cookie fallback: read ~/.erlang.cookie (or mint one via ensure_default) when
+# no cookie is configured via --cookie / DREAM_COOKIE / dream.toml.
+erly-cookie = { workspace = true }
 # ETF term type used as ApplyEntry::args elements when building an in-memory
 # BootScript for run_start_apps (Phase 6.0). Same format crate dreamvm-code-server uses.
 erly-etf = { workspace = true }

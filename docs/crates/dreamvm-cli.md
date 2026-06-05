@@ -79,8 +79,9 @@ later `run-release` / `migrate` surface is still future work.
   `ProcessTable` the node routes into and the `ac_tab` the seeders write);
   seed `.app` env then `sys.config` into that controller at boot order via
   B2's `seed_app_env` / `seed_sys_config`; construct a `DreamNode` from the
-  resolved node name + cookie, enabling TLS distribution (the C5
-  `DreamNode::with_tls` seam) when `dream.toml [dist]` carries TLS material;
+  resolved node name + cookie (see cookie fallback below), enabling TLS
+  distribution (the C5 `DreamNode::with_tls` seam) when `dream.toml [dist]`
+  carries TLS material;
   `listen` (bind dist listener + register with EPMD, at the resolved
   `[dist] epmd` address) when a node name is set; dial the configured
   `[cluster] seed_nodes` on boot; print the banner; run the unified drive loop
@@ -106,6 +107,22 @@ later `run-release` / `migrate` surface is still future work.
   - `--check` -- resolve config + init logging + print banner, then exit 0
     without binding any socket (the G1 health-check / config-validation
     hook).
+
+  **Cookie fallback (v0.6).** When no cookie is supplied via `--cookie` /
+  `DREAM_COOKIE` / `dream.toml`, the daemon falls back to
+  `erly_cookie::read_default()` to read `~/.erlang.cookie` (OTP's
+  `auth.erl` two-tier path search: `$HOME/.erlang.cookie`, then the XDG
+  path). If neither exists, `erly_cookie::ensure_default()` mints a new
+  20-character cookie file at `$HOME/.erlang.cookie`. Using an empty
+  string silently breaks distribution with any node that auto-generated its
+  cookie; this fallback makes a no-cookie-configured daemon behave exactly
+  like OTP's `erl`.
+
+  **`-mode` flag live (v0.6).** The `-mode interactive|embedded|minimal`
+  flag from `vm.args` or the trailing erl_flags is stored in `InitArgs` and
+  reflected by `init:get_argument(mode)` and `init:get_arguments/0`. Prior
+  to this, mode was hardcoded to `embedded` regardless of what the operator
+  passed. Default remains `embedded` when no `-mode` is supplied.
 
   **Cluster mesh (C8/C9).** A daemon configured with `[cluster] seed_nodes`
   dials each seed on boot via `DreamNode::dial_seeds` and re-dials any dropped
@@ -384,6 +401,10 @@ async choice lives here at the binary (L9), the correct place for it.
 - `erly-config`, `erly-app-resource` (workspace deps, v0.5 Z1) -- the
   sans-io `vm.args` / `sys.config` / `.app` parsers whose output feeds B2's
   projection + seeders. The CLI reads bytes + calls B2; the mapping is B2's.
+- `erly-cookie` (workspace dep, v0.6) -- `read_default` / `ensure_default`:
+  the `~/.erlang.cookie` fallback when no cookie is configured via
+  `--cookie` / `DREAM_COOKIE` / `dream.toml`. External path dep; not in the
+  layer map (exempt as a non-workspace dep per `check-layers` policy).
 - `tokio` (workspace dep + `signal` feature) -- the daemon/cluster runtime.
 - `dreamvm-atom-table`, `dreamvm-bif-erlang`, `dreamvm-interp`,
   `dreamvm-ir`, `dreamvm-loader`, `dreamvm-term` -- accessed directly by

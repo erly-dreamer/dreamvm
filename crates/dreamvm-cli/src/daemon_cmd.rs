@@ -445,7 +445,31 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
         return Ok(EXIT_SUCCESS);
     };
 
-    let cookie = config.cookie.clone().unwrap_or_default();
+    // Cookie: explicit config wins; absent -> read ~/.erlang.cookie (OTP
+    // auth.erl semantics); absent and unreadable -> mint one via ensure_default.
+    // Using an empty string silently breaks distribution with any node that
+    // auto-generated its cookie, so we always resolve to a real value.
+    let cookie: String = match config.cookie.clone() {
+        Some(explicit) => explicit,
+        None => match erly_cookie::read_default() {
+            Ok(c) => {
+                println!("dreamvm daemon: using cookie from ~/.erlang.cookie");
+                c.as_atom().as_str().to_owned()
+            }
+            Err(erly_cookie::CookieError::NotFound) => {
+                let c = erly_cookie::ensure_default().map_err(|e| {
+                    DaemonError::usage(format!("cannot read or create ~/.erlang.cookie: {e}"))
+                })?;
+                println!("dreamvm daemon: minted new ~/.erlang.cookie");
+                c.as_atom().as_str().to_owned()
+            }
+            Err(e) => {
+                return Err(DaemonError::usage(format!(
+                    "cannot read ~/.erlang.cookie: {e}"
+                )));
+            }
+        },
+    };
     // The EPMD daemon address: the resolved `[dist] epmd` / `--epmd-address`,
     // else the standard 127.0.0.1:4369. A private EPMD on an ephemeral port lets
     // the acceptance harness + parallel dist tests stop contending for the
