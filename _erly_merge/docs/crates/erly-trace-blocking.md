@@ -205,7 +205,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   Mode-A initiator-only consumers with no `erly-node-blocking` use this
   path. This is the only constructor shipping today.
 
-- **Node-bound** (`Node::start_trace_blocking`, anticipated; hosted
+- **Node-bound** (`Node::start_trace_blocking`, **shipped**; hosted
   on `erly-node-blocking` per ADR 0025). When a
   consumer is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
@@ -225,9 +225,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   trace data would reach for a separate verb (e.g.
   `Node::start_trace_blocking_message_tracing`); that's a different
   data-plane shape, not something to retrofit into
-  `Node::start_trace_blocking`. Lands when the first Node-hosted consumer
-  materialises (likely Wave-4 alongside `erly-node-blocking`'s
-  buildout).
+  `Node::start_trace_blocking`.
 
 Both constructors share the rest of the public surface
 (trace, peer, close, the `TraceSession` iterator); state-machine

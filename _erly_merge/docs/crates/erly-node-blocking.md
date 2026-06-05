@@ -1102,8 +1102,8 @@ applies.
 `Node::start_global_blocking`, `Node::start_net_kernel_blocking`,
 `Node::start_pg_blocking`, `Node::start_port_info_blocking`,
 `Node::start_supervisor_blocking`, `Node::start_sys_blocking`,
-`Node::start_system_info_blocking`. All are part of the current
-Public surface.
+`Node::start_system_info_blocking`, `Node::start_trace_blocking`.
+All are part of the current Public surface.
 
 **Forward-declared (ship per-family on demand):** the remaining
 `-live` families listed below. Per ADR 0025's sequencing they land
@@ -1174,7 +1174,8 @@ return the allocated `Mailbox` alongside the `Pid`:
   `(&mut self, peer: &NodeName) -> Result<(SysClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_system_info_blocking` -- **shipped**;
   `(&mut self, peer: &NodeName) -> Result<(SystemInfoClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
-- `Node::start_trace_blocking(&self) -> (TraceClient, Pid)`
+- `Node::start_trace_blocking` -- **shipped**;
+  `(&mut self, peer: &NodeName) -> Result<(TraceClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 
 The adapter-borrow shape ADR 0025 deferred is resolved (amendment):
 `NodePeerHandle`, an `Adapter` impl over `Rc<RefCell<NodeCore>>`,

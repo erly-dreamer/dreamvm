@@ -33,6 +33,7 @@ use erly_supervisor_blocking::SupervisorClient;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 use erly_sys_blocking::SysClient;
 use erly_system_info_blocking::SystemInfoClient;
+use erly_trace_blocking::TraceClient;
 
 use crate::client_host::NodePeerHandle;
 use crate::conn::{PeerConn, PeerConnError};
@@ -2250,6 +2251,25 @@ impl Node {
         let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
         Ok((
             SystemInfoClient::with_adapter(handle, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound `erly-trace-blocking` client targeting `peer` (ADR
+    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`TraceClient`] via its
+    /// `with_adapter` entry point. `trace` BIFs use the rex `gen_server:call`
+    /// path (no spawn negotiation), matching `TraceClient::connect`.
+    ///
+    /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
+    /// connection.
+    pub fn start_trace_blocking(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<(TraceClient<NodePeerHandle>, Pid, Mailbox), NodeError> {
+        let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
+        Ok((
+            TraceClient::with_adapter(handle, rpc, peer_info),
             pid,
             mailbox,
         ))
