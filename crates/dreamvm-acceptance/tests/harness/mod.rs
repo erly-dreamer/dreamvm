@@ -982,8 +982,8 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
 fn acceptance_ebins() -> Option<Vec<PathBuf>> {
     let home = std::env::var_os("HOME")?;
     let home_path = Path::new(&home);
-    let otp_root = home_path.join(".local/share/mise/installs/erlang/28.3");
-    let elixir_root = home_path.join(".local/share/mise/installs/elixir/1.19.4-otp-28");
+    let otp_root = home_path.join(".local/share/mise/installs/erlang/29.0.1");
+    let elixir_root = home_path.join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
     let phoenix_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../acceptance/phoenix_app/_build/prod/lib")
         .canonicalize()

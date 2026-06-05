@@ -109,7 +109,7 @@ fn bif_oracle_passes() {
 
     // Verify we loaded the right file (sanity check on provenance).
     assert_eq!(
-        oracle.provenance.otp_version, "28.3",
+        oracle.provenance.otp_version, "29.0.1",
         "oracle provenance otp_version mismatch"
     );
 
@@ -238,5 +238,5 @@ fn bif_oracle_file_loads_cleanly() {
         !oracle.entries.is_empty(),
         "oracle must contain at least one entry"
     );
-    assert_eq!(oracle.provenance.otp_version, "28.3");
+    assert_eq!(oracle.provenance.otp_version, "29.0.1");
 }

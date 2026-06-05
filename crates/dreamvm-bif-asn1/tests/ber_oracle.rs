@@ -388,7 +388,7 @@ fn ber_oracle_file_loads_cleanly() {
         "oracle must contain at least one entry"
     );
     assert_eq!(
-        oracle.provenance.otp_version, "28.3",
-        "oracle must target OTP 28.3"
+        oracle.provenance.otp_version, "29.0.1",
+        "oracle must target OTP 29.0.1"
     );
 }

@@ -38,7 +38,7 @@
 # is v0.4 scope (the G1 gen_server acceptance chunk will land the runner).
 
 [provenance]
-otp_version = "28.3"
+otp_version = "29.0.1"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "manual -- see header"
 

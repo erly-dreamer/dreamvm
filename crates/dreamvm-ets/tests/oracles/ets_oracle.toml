@@ -18,7 +18,7 @@
 # `expected_exception`.
 
 [provenance]
-otp_version = "28.3"
+otp_version = "29.0.1"
 generated_at = "2026-05-29T00:00:00Z"
 xtask_command = "cargo xtask gen-ets-oracle"
 

@@ -123,7 +123,7 @@ fn port_oracle_passes() {
         toml::from_str(&toml_text).unwrap_or_else(|e| panic!("failed to parse oracle: {e}"));
 
     assert_eq!(
-        oracle.provenance.otp_version, "28.3",
+        oracle.provenance.otp_version, "29.0.1",
         "provenance otp_version mismatch"
     );
 

@@ -1294,7 +1294,7 @@ mod tests {
     fn oracle_file_deserializes_from_inline_toml() {
         let toml_str = r#"
 [provenance]
-otp_version = "28.3"
+otp_version = "29.0.1"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-factorial-oracle"
 
@@ -1315,7 +1315,7 @@ expected_value = "2432902008176640000"
 "#;
         let oracle: OracleFile = toml::from_str(toml_str).expect("oracle TOML must parse cleanly");
 
-        assert_eq!(oracle.provenance.otp_version, "28.3");
+        assert_eq!(oracle.provenance.otp_version, "29.0.1");
         assert_eq!(oracle.provenance.generated_at, "2026-05-26T00:00:00Z");
         assert_eq!(
             oracle.provenance.xtask_command,
@@ -1339,7 +1339,7 @@ expected_value = "2432902008176640000"
     fn oracle_entry_with_exception_field_deserializes() {
         let toml_str = r#"
 [provenance]
-otp_version = "28.3"
+otp_version = "29.0.1"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-test-oracle"
 
@@ -1449,7 +1449,7 @@ expected_exception = "error"
         // files that omit it must continue to parse unchanged.
         let toml_str = r#"
 [provenance]
-otp_version = "28.3"
+otp_version = "29.0.1"
 generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-test-oracle"
 

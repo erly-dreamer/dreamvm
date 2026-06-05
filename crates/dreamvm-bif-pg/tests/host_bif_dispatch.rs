@@ -479,7 +479,10 @@ fn monitor_returns_ref_and_member_list() {
 }
 
 #[test]
-fn demonitor_returns_ok_then_false() {
+fn demonitor_always_returns_ok() {
+    // OTP 29.0.1: pg:demonitor/2 always returns ok (idempotent via
+    // data_publisher:unsubscribe + flush/1). OTP 28 returned false on
+    // the second call; DREAM follows OTP 29.
     let rt = runtime();
     let (d, handle, _at) = dispatch(&rt);
     let monitor_scope = lookup(&d, "monitor_scope", 1);
@@ -498,11 +501,11 @@ fn demonitor_returns_ok_then_false() {
         .dispatch(demonitor, &[atom_term("pg"), ref_term.clone()])
         .expect("demonitor ok");
     assert_eq!(first, atom_term("ok"));
-    // Second demonitor of the same ref -> false (unknown).
+    // Second demonitor of the same ref -> ok (OTP 29: idempotent).
     let second = d
         .dispatch(demonitor, &[atom_term("pg"), ref_term])
         .expect("demonitor again");
-    assert_eq!(second, atom_term("false"));
+    assert_eq!(second, atom_term("ok"));
 
     handle.shutdown();
 }

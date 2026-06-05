@@ -2799,7 +2799,7 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
         "system_version" => Some(charlist_from_str(&format!(
             "DREAM {} -- BEAM-compatible VM (OTP-{} compatible)\n",
             env!("CARGO_PKG_VERSION"),
-            "28.3",
+            "29.0.1",
         ))),
         "version" => Some(charlist_from_str(env!("CARGO_PKG_VERSION"))),
         "wordsize" | "wordsize_external" | "wordsize_internal" => {

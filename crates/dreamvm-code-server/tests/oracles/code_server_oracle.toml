@@ -22,7 +22,7 @@
 #   emu_load.c:1474-1478); the compiler strips it from the Attr chunk
 
 [provenance]
-otp_version = "28.3"
+otp_version = "29.0.1"
 generated_by = "hand-curated"
 note = "Boot-script parser + two-version model; verified against OTP 28.3"
 
