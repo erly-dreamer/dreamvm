@@ -2388,6 +2388,33 @@ fn lower_bs_match_commands(
                 i += 3;
                 cmds.push(BsMatchCommand::GetTail { live, unit, dst });
             }
+            // {utf8, Live, Flags, Dst} -- decode one UTF-8 code point.
+            // OTP 29 emits standalone bs_get_utf8 instead; this arm is
+            // present for forward-compat with compilers that fold utf8
+            // into a bs_match command list.
+            "utf8" => {
+                let live = bs_u32(op, items, i, "utf8 live")?;
+                let flags = bs_flags(op, items, i + 1, "utf8 flags")?;
+                let dst = bs_reg(op, items, i + 2, "utf8 dst")?;
+                i += 3;
+                cmds.push(BsMatchCommand::Utf8 { live, flags, dst });
+            }
+            // {utf16, Live, Flags, Dst} -- decode one UTF-16 code point.
+            "utf16" => {
+                let live = bs_u32(op, items, i, "utf16 live")?;
+                let flags = bs_flags(op, items, i + 1, "utf16 flags")?;
+                let dst = bs_reg(op, items, i + 2, "utf16 dst")?;
+                i += 3;
+                cmds.push(BsMatchCommand::Utf16 { live, flags, dst });
+            }
+            // {utf32, Live, Flags, Dst} -- read 32 bits as a Unicode scalar.
+            "utf32" => {
+                let live = bs_u32(op, items, i, "utf32 live")?;
+                let flags = bs_flags(op, items, i + 1, "utf32 flags")?;
+                let dst = bs_reg(op, items, i + 2, "utf32 dst")?;
+                i += 3;
+                cmds.push(BsMatchCommand::Utf32 { live, flags, dst });
+            }
             other => {
                 return Err(mismatch(
                     op,

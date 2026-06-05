@@ -274,6 +274,59 @@ fn run_command(
             Ok(()) => Ok(CommandOutcome::Continue),
             Err(_) => Ok(CommandOutcome::Fail),
         },
+        // utf8: decode one UTF-8 code point and store in dst.
+        //
+        // Mirrors the standalone bs_get_utf8 opcode path (`get_utf8` above)
+        // but operates on the BinaryMatchContext directly within run_command.
+        // OTP 29 emits bs_get_utf8 as a standalone opcode; this arm handles
+        // the command-list form for forward-compat.
+        BsMatchCommand::Utf8 { dst, .. } => match ctx.get_utf8() {
+            Ok(cp) => {
+                writes.push((*dst, cp));
+                Ok(CommandOutcome::Continue)
+            }
+            Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
+                Ok(CommandOutcome::Fail)
+            }
+            Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+                name: "bs_match utf8: unexpected Unaligned (UTF-8 reads are whole-byte)",
+            }),
+            Err(BitExtractError::InvalidFloatSize) => {
+                unreachable!("get_utf8 never returns InvalidFloatSize")
+            }
+        },
+        // utf16: decode one UTF-16 code point.
+        BsMatchCommand::Utf16 { flags, dst, .. } => match ctx.get_utf16(term_flags(*flags)) {
+            Ok(cp) => {
+                writes.push((*dst, cp));
+                Ok(CommandOutcome::Continue)
+            }
+            Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
+                Ok(CommandOutcome::Fail)
+            }
+            Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+                name: "bs_match utf16: unexpected Unaligned (UTF-16 reads are whole-byte)",
+            }),
+            Err(BitExtractError::InvalidFloatSize) => {
+                unreachable!("get_utf16 never returns InvalidFloatSize")
+            }
+        },
+        // utf32: read 32 bits and validate as a Unicode scalar value.
+        BsMatchCommand::Utf32 { flags, dst, .. } => match ctx.get_utf32(term_flags(*flags)) {
+            Ok(cp) => {
+                writes.push((*dst, cp));
+                Ok(CommandOutcome::Continue)
+            }
+            Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
+                Ok(CommandOutcome::Fail)
+            }
+            Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+                name: "bs_match utf32: unexpected Unaligned (UTF-32 reads are whole-byte)",
+            }),
+            Err(BitExtractError::InvalidFloatSize) => {
+                unreachable!("get_utf32 never returns InvalidFloatSize")
+            }
+        },
         // get_tail: bind the remaining bits as a sub-binary into dst.
         BsMatchCommand::GetTail { unit, dst, .. } => {
             // The tail length must be a multiple of unit (BEAM checks this via

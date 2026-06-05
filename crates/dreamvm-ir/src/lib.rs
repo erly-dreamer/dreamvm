@@ -2014,9 +2014,10 @@ pub enum Instruction {
 ///
 /// The decode mirrors `resolve_bs_match_commands`
 /// (`lib/compiler/src/beam_disasm.erl:1462-1480`). Commands `utf8`/`utf16`/
-/// `utf32` do not appear in the OTP 28 `bs_match` command set -- UTF segments
-/// are emitted as separate `bs_get_utf*` opcodes -- so they are not modelled
-/// here; see the scope doc's Deferred section.
+/// `utf32` do not appear in OTP 29 `bs_match` command lists -- UTF segments
+/// are emitted as standalone `bs_get_utf*` opcodes by the OTP 29 compiler.
+/// The variants are modelled here for completeness and forward-compat with
+/// compilers that may fold them into `bs_match` command lists.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BsMatchCommand {
     /// `{ensure_at_least, Size, Unit}` -- fail unless at least `size` bits
@@ -2087,6 +2088,44 @@ pub enum BsMatchCommand {
         /// Bits-per-unit; the remaining length must be a multiple of this.
         unit: u32,
         /// Destination register for the tail binary.
+        dst: Register,
+    },
+    /// `{utf8, Live, Flags, Dst}` -- decode one UTF-8 code point from the
+    /// match context and store the codepoint integer in `dst`.
+    ///
+    /// Mirrors `BsGetUtf8` but folded into a `bs_match` command list.
+    /// The OTP 29 compiler emits standalone `bs_get_utf8` opcodes instead;
+    /// this variant is here for forward-compat.
+    Utf8 {
+        /// Live X-register count (GC hint; unused).
+        live: u32,
+        /// Field flags (endianness hints; not meaningful for UTF-8 but
+        /// carried through for symmetry with utf16/utf32).
+        flags: BsFieldFlags,
+        /// Destination register for the decoded codepoint.
+        dst: Register,
+    },
+    /// `{utf16, Live, Flags, Dst}` -- decode one UTF-16 code point.
+    ///
+    /// Big-endian by default; `flags.little = true` selects little-endian.
+    Utf16 {
+        /// Live X-register count (GC hint; unused).
+        live: u32,
+        /// Field flags (endianness).
+        flags: BsFieldFlags,
+        /// Destination register for the decoded codepoint.
+        dst: Register,
+    },
+    /// `{utf32, Live, Flags, Dst}` -- read 32 bits and validate as a Unicode
+    /// scalar value.
+    ///
+    /// Big-endian by default; `flags.little = true` selects little-endian.
+    Utf32 {
+        /// Live X-register count (GC hint; unused).
+        live: u32,
+        /// Field flags (endianness).
+        flags: BsFieldFlags,
+        /// Destination register for the decoded codepoint.
         dst: Register,
     },
 }
