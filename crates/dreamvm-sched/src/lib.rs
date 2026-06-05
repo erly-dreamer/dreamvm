@@ -1023,15 +1023,13 @@ impl Scheduler {
         // queued externally are not visible until the next slot boundary.
         self.drain_dist_inbox();
 
-        // Loop past any ghost pids: a pid is "ghost" when it is in the run
-        // queue but its task is already gone (the exit cleanup path removed
-        // the task without scrubbing the run queue, since PriorityQueue has
-        // no remove-by-pid op). Hit at multi-daemon cluster scale where a
-        // signal-wake races a concurrent exit. Skipping the pid and
-        // dequeuing the next is OTP-faithful: a dead pid in the run queue
-        // is a no-op for scheduling. The alternative would be to scrub the
-        // queue at remove_task time, but that is O(n) per exit and gives no
-        // better invariant in practice.
+        // Defensive ghost-pid skip: `Pool::remove_task` now calls
+        // `PriorityQueue::remove_by_pid` to scrub the run queue at exit time,
+        // so ghost entries (a pid in the queue with no backing Task) should
+        // not occur under normal operation.  However a `wake` that races past
+        // `remove_task` can still inject one, so the skip loop is kept as a
+        // fallback.  Skipping a ghost pid is OTP-faithful: a dead pid in the
+        // run queue is a no-op for scheduling.
         let (erl_pid, task) = loop {
             let candidate = match self.pool.dequeue() {
                 Some(pid) => pid,

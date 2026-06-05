@@ -161,6 +161,31 @@ impl PriorityQueue {
         }
     }
 
+    /// Remove all entries for `pid` from every priority sub-queue.
+    ///
+    /// Returns `true` if at least one entry was found and removed.
+    ///
+    /// Used by `Pool::remove_task` to scrub the run queue when a process exits,
+    /// eliminating ghost-pid entries that would otherwise linger until the
+    /// scheduler's skip-loop consumed them.  The skip-loop (in
+    /// `Scheduler::run_one`) remains as a defensive fallback for any entry that
+    /// races past this scrub (e.g. a `wake` that arrives after `remove_task`
+    /// but before the slot runs), but under normal operation the queue is clean
+    /// after this call.
+    ///
+    /// Complexity: O(n) where n is the total queue depth.  That is acceptable
+    /// here because `remove_task` is called at process exit, not on the hot
+    /// scheduling path, and ghost entries are uncommon (they arise only from
+    /// multi-signal races at the boundary of concurrent exit + wakeup).
+    pub fn remove_by_pid(&mut self, pid: &ErlPid) -> bool {
+        let before = self.max.len() + self.high.len() + self.normal.len();
+        self.max.retain(|p| p != pid);
+        self.high.retain(|p| p != pid);
+        self.normal.retain(|(p, _)| p != pid);
+        let after = self.max.len() + self.high.len() + self.normal.len();
+        before != after
+    }
+
     /// Total number of entries across all priority levels.
     #[allow(dead_code)] // used in unit tests
     pub fn len(&self) -> usize {
@@ -339,5 +364,77 @@ mod tests {
             Some(low),
             "a low process alone in the queue must run on the first dequeue"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // remove_by_pid: run-queue scrubbing at remove_task time
+    // -----------------------------------------------------------------------
+
+    /// Enqueue three Normal pids, remove the middle one, then drain the queue
+    /// and assert that the removed pid is absent and the remaining two come
+    /// out in FIFO order.
+    #[test]
+    fn remove_by_pid_scrubs_middle_entry() {
+        let mut q = PriorityQueue::new();
+        let p1 = make_pid(1);
+        let p2 = make_pid(2);
+        let p3 = make_pid(3);
+        q.enqueue(p1.clone(), Priority::Normal);
+        q.enqueue(p2.clone(), Priority::Normal);
+        q.enqueue(p3.clone(), Priority::Normal);
+
+        let found = q.remove_by_pid(&p2);
+        assert!(
+            found,
+            "remove_by_pid must return true when the pid was present"
+        );
+
+        assert_eq!(q.len(), 2);
+        assert_eq!(
+            q.dequeue(),
+            Some(p1),
+            "p1 should be first after p2 is removed"
+        );
+        assert_eq!(
+            q.dequeue(),
+            Some(p3),
+            "p3 should be second after p2 is removed"
+        );
+        assert!(q.dequeue().is_none(), "queue must be empty after draining");
+    }
+
+    /// Removing a pid that was never enqueued returns false and leaves the
+    /// queue unchanged.
+    #[test]
+    fn remove_by_pid_absent_returns_false() {
+        let mut q = PriorityQueue::new();
+        let p1 = make_pid(1);
+        let ghost = make_pid(99);
+        q.enqueue(p1.clone(), Priority::Normal);
+
+        let found = q.remove_by_pid(&ghost);
+        assert!(!found, "remove_by_pid must return false for an absent pid");
+        assert_eq!(q.len(), 1, "queue must be unchanged after a no-op remove");
+        assert_eq!(q.dequeue(), Some(p1));
+    }
+
+    /// remove_by_pid works across all three sub-queues: a pid sitting in
+    /// the `max` or `high` lane is also scrubbed.
+    #[test]
+    fn remove_by_pid_works_across_priority_lanes() {
+        let mut q = PriorityQueue::new();
+        let low = make_pid(1);
+        let high = make_pid(2);
+        let max = make_pid(3);
+        q.enqueue(low.clone(), Priority::Low);
+        q.enqueue(high.clone(), Priority::High);
+        q.enqueue(max.clone(), Priority::Max);
+
+        assert!(q.remove_by_pid(&high));
+        assert!(q.remove_by_pid(&max));
+
+        // Only the low pid should remain.
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.dequeue(), Some(low));
     }
 }

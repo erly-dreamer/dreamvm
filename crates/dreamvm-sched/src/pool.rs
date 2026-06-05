@@ -122,14 +122,20 @@ impl<P: SchedulingPolicy> Pool<P> {
 
     /// Remove a task from the pool (process has exited or raised).
     ///
-    /// Also clears membership tracking so a stale wake that races with
-    /// the remove cannot inject a ghost pid via the membership set.
-    /// (The PID may still sit in `run_queue` -- removal-by-pid from a
-    /// VecDeque is O(n); the scheduler skips ghost dequeues by
-    /// re-checking `tasks.contains_key` after dequeue.)
+    /// Scrubs `pid` from the run queue via `PriorityQueue::remove_by_pid` so
+    /// that the entry does not linger as a ghost.  Also clears membership
+    /// tracking so a stale wake that races with the remove cannot re-inject
+    /// the pid via the membership set.
+    ///
+    /// The scheduler's ghost-pid skip loop (`Scheduler::run_one`) remains as
+    /// a defensive fallback for any entry that races past this scrub (e.g. a
+    /// `wake` call that arrives between `remove_task` and the next slot's
+    /// `pool.dequeue`), but under normal operation the queue is clean after
+    /// this call.
     pub fn remove_task(&mut self, pid: &ErlPid) {
         self.tasks.remove(pid);
         self.in_queue.remove(pid);
+        self.run_queue.remove_by_pid(pid);
     }
 
     /// Move a process from runnable to waiting (blocked on receive).

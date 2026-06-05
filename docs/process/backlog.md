@@ -263,16 +263,6 @@ a cold pickup sees them.
   print, IEx, user `inspect/1` call on a ref) reappears, or when
   BEAM-compat `ref_to_list` coverage becomes a real audit item.
 
-- **Scheduler ghost-pid: skip-instead-of-panic.** When
-  `remove_task` runs ahead of a pending wake (multi-daemon
-  signal race), a pid stays in `PriorityQueue` with no backing
-  Task. The prior code panicked on the "scheduler invariant"
-  message; closed this session by converting to skip-and-
-  redequeue. The proper fix is to scrub the run queue at
-  `remove_task` time (PriorityQueue currently has no remove-
-  by-pid op); skip works today because a dead pid in the queue
-  is an OTP-faithful no-op for scheduling.
-
 - **`BEAM_INTERP_STACK_SIZE = 32 MiB` is empirical, not
   justified.** Five call sites (tokio runtime worker, daemon
   scheduler thread, three test probes) reference this single
