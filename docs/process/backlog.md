@@ -510,8 +510,11 @@ Closed in v0.6 Chain D batch:
   -- see dreamvm-bif-erlang.md deferred section.)
   Remaining deferred: cross-process `dictionary` real snapshot,
   `stack_size` real value, `garbage_collecting` status during GC sweep.
-- **`erlang:suspend_process/1`** + `Suspended` process state.
-  Missing; OTP debugger relies on it.
+- **CLOSED (#sf-2).** `erlang:suspend_process/1` + `erlang:resume_process/1` +
+  `ProcessStatus::Suspended`. Single-level boolean suspend (debugger use case);
+  multi-level nesting is deferred. Scheduler wakeup paths gate on == Waiting,
+  so Suspended is structurally excluded from premature wake. OTP source:
+  bif.c:suspend_process_1, erl_process.c:erts_suspend.
 
 ## BIF surface gap-fill (erlang module)
 
@@ -563,8 +566,10 @@ Closed in v0.6 Chain D batch:
   (g) IP-tracer port wiring.
   `system_profile/0,2` config store -- LANDED.
   `system_monitor/0,1,2` config store -- LANDED.
-- `erlang:trace_pattern/3 [call_count]` per-MFA counter
-  (`:cprof` substrate). DEFERRED: counter state after call-tracing skeleton.
+- **CLOSED (#sf-3).** `erlang:trace_pattern/3 [call_count]` per-MFA counter
+  (`:cprof` substrate). TraceRegistry gains call_count_enabled: HashSet<MfaKey>
+  and call_counts: HashMap<MfaKey, u64>. emit_call_event increments on match.
+  trace_info({M,F,A}, call_count) returns {call_count, N} or {call_count, false}.
 - `erlang:trace_pattern/3 [call_time]` per-MFA call-time
   accumulator (`:eprof` substrate). DEFERRED: same.
 - `erlang:memory/{0,1}` BEAM memory categories (`total`,
@@ -959,9 +964,12 @@ Still open:
   and ECDSA secp256r1+sha256 / secp384r1+sha384). DER-encoded signatures. Backend:
   `rsa` 0.9, `p256` 0.13, `p384` 0.13.
 - **CLOSED (v0.6 chunk 3).** `crypto:mod_pow/3`. Backend: `num-bigint::BigUint::modpow`.
+- **CLOSED (#sf-1, #sf-4).** `crypto:hash(md4, Bin)` and `crypto:supports(hashes)`
+  md4 advertisement. md4 crate (RustCrypto digest-0.10; RFC 1320) wired into
+  bif_hash_2 and supports.rs hash_atoms(). Tests: RFC 1320 Section A.5 vectors
+  for empty string and "abc".
 - **CLOSED (v0.6 chunk 1, partial).** `crypto:hash` blake2b / blake2s: both wired
-  (blake2b = 64 bytes, blake2s = 32 bytes). md4 is NOT implemented (deprecated in
-  OTP 24+; no v0.6 consumer). md4 remains deferred; see scope doc.
+  (blake2b = 64 bytes, blake2s = 32 bytes).
 - **CLOSED (v0.6 chunk 1).** `crypto:mac` cmac (AES-CMAC, RFC 4493) and poly1305
   (RFC 8439). Both wired. Backend: `cmac` 0.7, `poly1305` 0.9.
 - **CLOSED (v0.6 chunk 1).** `crypto:hash_init/update/final_xof` streaming XOF
