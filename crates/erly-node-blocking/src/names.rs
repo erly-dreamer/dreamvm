@@ -8,7 +8,15 @@ use erly_symbols::{Atom, Pid};
 use crate::error::NodeError;
 
 pub struct NamedProcessRegistry {
+    /// Forward map: name -> pid. Authoritative for `whereis`.
     map: HashMap<Atom, Pid>,
+    /// Reverse index: pid -> name. Populated alongside `map` so
+    /// [`find_name_for_pid`] is an O(1) lookup rather than an O(N) scan over
+    /// every name. OTP's `register/2` rule allows at most one name per pid;
+    /// the index reflects that 1:1 shape directly.
+    ///
+    /// [`find_name_for_pid`]: NamedProcessRegistry::find_name_for_pid
+    by_pid: HashMap<Pid, Atom>,
 }
 
 impl Default for NamedProcessRegistry {
@@ -21,6 +29,7 @@ impl NamedProcessRegistry {
     pub fn new() -> Self {
         Self {
             map: HashMap::new(),
+            by_pid: HashMap::new(),
         }
     }
 
@@ -31,15 +40,19 @@ impl NamedProcessRegistry {
                 current: current.clone(),
             });
         }
+        self.by_pid.insert(pid.clone(), name.clone());
         self.map.insert(name, pid);
         Ok(())
     }
 
     pub fn unregister_name(&mut self, name: Atom) -> Result<(), NodeError> {
-        if self.map.remove(&name).is_none() {
-            return Err(NodeError::NameNotRegistered { name });
+        match self.map.remove(&name) {
+            Some(pid) => {
+                self.by_pid.remove(&pid);
+                Ok(())
+            }
+            None => Err(NodeError::NameNotRegistered { name }),
         }
-        Ok(())
     }
 
     /// Remove every name mapping that points at `pid`.
@@ -48,8 +61,14 @@ impl NamedProcessRegistry {
     /// terminating process holds only its pid, not its registered name, so the
     /// registry resolves the reverse direction. A no-op when `pid` holds no
     /// name. (A pid can hold at most one name under the `register_name`
-    /// invariant, but the scan tolerates more without relying on that.)
+    /// invariant, but the path tolerates more without relying on that.)
     pub fn unregister_pid(&mut self, pid: &Pid) {
+        if let Some(name) = self.by_pid.remove(pid) {
+            self.map.remove(&name);
+        }
+        // Defensive: if the reverse index ever lagged the forward map (older
+        // history, or a future code path that bypasses register_name), drop any
+        // stale forward entries too. Cheap when the invariant holds.
         self.map.retain(|_, registered| registered != pid);
     }
 
@@ -59,14 +78,10 @@ impl NamedProcessRegistry {
 
     /// Reverse lookup: return the name registered to `pid`, if any.
     ///
-    /// O(N) scan over the registry; toolbox-grade scale (tens of registered
-    /// names per node) makes this fine. Called by `NodeCore::register_name`
-    /// to enforce OTP's "a pid holds at most one name" rule.
+    /// O(1) via the `by_pid` index. Called by `NodeCore::register_name` to
+    /// enforce OTP's "a pid holds at most one name" rule.
     pub fn find_name_for_pid(&self, pid: &Pid) -> Option<Atom> {
-        self.map
-            .iter()
-            .find(|(_, registered)| *registered == pid)
-            .map(|(name, _)| name.clone())
+        self.by_pid.get(pid).cloned()
     }
 
     pub fn registered_names(&self) -> Vec<Atom> {
