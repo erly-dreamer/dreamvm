@@ -139,8 +139,11 @@ loop picks up.
 - **File I/O + io_lib are erly-first**
   (`docs/stewardship/erly-boundary.md`): consume `erly-file-host`
   + `erly-io-lib`.
-- **OTP stays pinned at 28.3** in `mise.toml` (bump only if a
-  Phoenix dep or v0.6 work item forces it).
+- **OTP bumping to 29.0.1** (user-directed early in v0.6 -- top
+  priority sequencing per `v0.6-sequencing.md`). Closes the
+  "OTP 28.3 -> 29 coordination with erly" open question; coordinates
+  with erly's `mise.toml` bump. Slotted before any other v0.6 chunk
+  begins so the rest of v0.6 targets the right oracle reference.
 - **Acceptance harness extends to v0.6**: from "Phoenix boots"
   to "Phoenix runs production-grade under load" -- concurrent
   sessions, cross-node Presence churn, rolling reload mid-traffic,
@@ -188,9 +191,9 @@ Genuinely-undecided items only. Decided-but-not-done is
 - **pg `data_publisher` (OTP-29) vs legacy `sync` (OTP 23-28)
   wire-form compat.** Forcing function: OTP 28 -> 29 bump (likely
   Phoenix-dep driven).
-- **OTP 28.3 -> 29 coordination with erly.** DREAM bumps
-  deliberately; erly must follow. Phase 8 research thread #5
-  drives this.
+- **OTP 28.3 -> 29.0.1 coordination with erly.** RESOLVED: bumping
+  early in v0.6 per user direction. The "OTP-version-bump dry run"
+  research thread (#5 in backlog) becomes the validation gate.
 - **Oracle generators as true regenerators vs spot-checkers** --
   ADR 0008 deferred decision; no forcing function this milestone.
 - **`erly-file-host` host-loop shape** (driver-supplied waiting)

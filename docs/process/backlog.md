@@ -40,6 +40,74 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ---
 
+# v0.6-IN: top priority -- OTP-29.0.1 bump
+
+The pinned reference OTP version is bumping from 28.3 to **29.0.1**.
+This affects the entire v0.6 program because: (a) several BEAM-shape
+items that were "OTP 27/28-only" become hard requirements; (b) the
+deprecation horizon shifts; (c) regen of every committed differential
+oracle is required; (d) erly + Phoenix-stack coordination must follow.
+
+**Concrete changes:**
+
+- Bump `mise.toml` `erlang = "28.3"` -> `erlang = "29.0.1"`.
+- Bump `mise.toml` `elixir = "1.19.4-otp-28"` -> matching `-otp-29`
+  variant (verify the latest Elixir release for OTP-29 compatibility).
+- Regen every committed differential oracle TOML under
+  `crates/*/tests/oracles/` using `cargo xtask gen-oracle` against the
+  new OTP. Audit each diff: real semantic change (DREAM follows) vs
+  OTP bugfix that DREAM already handled (oracle entry updates) vs
+  unintentional churn (investigate).
+- Update every reference to `OTP 28.3` in docs (this file + plan.md +
+  scope docs + CLAUDE.md + bootstrap.md + design/02-roadmap.md).
+- Coordinate with erly: erly's `mise.toml` must bump in lockstep, and
+  any erly crates that pin OTP-version-specific code paths
+  (`erly-etf`, `erly-erldist`, `erly-trace-events`, `erly-symbols`)
+  need their own regen.
+- Re-run `just acceptance` against the new OTP -- the Phoenix
+  acceptance app's deps (Phoenix 1.8.7, Bandit, etc.) must support
+  OTP 29.
+
+**Why this is a v0.6-IN top priority (not deferred research):**
+
+OTP 29 introduces several BIF additions, the `kernel:trace` session
+API (OTP 27+, increasingly load-bearing), the OTP `json` module
+(OTP 27+ stdlib), the OTP `:public_key` cert chain updates, and
+behaviour changes to `pg` (`data_publisher` vs legacy `sync`). Doing
+the bump after substantial v0.6 substrate work means every chunk
+landing in the interim is targeting a moving reference. Doing it
+first means each subsequent v0.6 chunk targets the right oracle.
+
+**Recommended sequencing:**
+
+This is one of the *highest-leverage cheap chunks* per
+`docs/process/v0.6-sequencing.md`. Slot it before any other v0.6 work
+begins. Single chunk: bump mise pin, regen oracles, sweep doc
+references, run preflight + acceptance, commit.
+
+**Knock-on effects already surfaced by the Phase 8b OTP source walk:**
+
+- New BIFs in OTP 29 that the source walker reports:
+  `erlang:exit_signal/{2,3}`, `erlang:is_record/1`,
+  `erlang:is_integer/3`, `stdlib:graph` (full module). Each becomes
+  v0.6-IN once the bump lands.
+- `persistent_term:put_new/2` (OTP 28.4+) becomes immediately
+  required (DREAM's current `dreamvm-persistent-term` does not have
+  it; was a 28.3-vs-28.4 gap).
+- `kernel:trace` session API (OTP 27+) becomes load-bearing -- many
+  consumers (tprof, dbg in OTP 27+ mode, recon) switch to it as the
+  default path. The legacy `erlang:trace/3` path remains but loses
+  primary-consumer status.
+- `stdlib:json` becomes the recommended JSON path for stdlib code;
+  DREAM's `jiffy` strategy may want a `:json` shim that delegates.
+
+**Once the bump lands, supersede / close:**
+
+- `docs/process/plan.md` *Open questions* entry "OTP 28.3 -> 29
+  coordination with erly" is closed (the bump is the resolution).
+- Research thread #5 ("OTP-version-bump dry run") becomes the
+  validation gate for the bump rather than a future thread.
+
 # v0.6-IN -- BEAM-compat parity (must fix)
 
 Cross-cutting clusters. Per-crate detail in scope docs.
@@ -249,6 +317,89 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - `erts_internal:atomics_*` family (`atomics_new`, `_get`,
   `_put`, `_add`, `_exchange`, `_compare_exchange`, `_info`)
   -- the BIF layer under `atomics.erl`.
+- **OTP 27+ `kernel:trace` session BIFs** (load-bearing post-29
+  bump): `erts_internal:trace_session_create/3`,
+  `erts_internal:trace_session_destroy/1`,
+  `erts_internal:trace/4` (session-scoped),
+  `erts_internal:trace_pattern/4` (session-scoped),
+  `erts_internal:trace_info/3`. Back the `kernel:trace` module
+  introduced in OTP 27.0. Primary path for `tprof`, `dbg`
+  (OTP 27+ mode), `:cprof`, `:eprof`, `recon`. Legacy
+  `erlang:trace/3` becomes the secondary path.
+- **OTP 28+ `kernel:erl_debugger`** BIFs:
+  `erts_internal:breakpoint/4`,
+  `erts_internal:notify_breakpoint_hit/3`. Back the
+  `erl_debugger` kernel module (OTP 28+ process-level debugger).
+- `erts_internal:term_to_string/{1,2}` (internal pretty-print
+  for error messages).
+- `erts_internal:processes_next/1` (underlying
+  `erlang:processes_next/1`).
+- `erts_internal:purge_module/2` -- backend for `code:purge/1`.
+- `erlang:check_old_code/1` -- queries two-version registry.
+  Required by `release_handler_1` pre-flight scan.
+- `erlang:check_process_code/{2,3}` -- old-code frame scan.
+  `/3` async form (`erts_internal:check_process_code/1`).
+  Required by `release_handler` and safe `code:purge` paths.
+- `erlang:adler32/{1,2}` + `adler32_combine/3` on erlang module
+  (distinct from `zlib:adler32`).
+- `erlang:crc32/{1,2}` + `crc32_combine/3` on erlang module
+  (distinct from `zlib:crc32`).
+- `erlang:md5/1` + `md5_init/0` + `md5_update/2` + `md5_final/1`
+  (legacy MD5 BIFs; used by `beam_lib` chunk identity,
+  `systools_make`).
+- `erlang:now/0` (deprecated OTP 18+; legacy code).
+- `erlang:timestamp/0` -- preferred replacement for `now/0`
+  wall-clock 3-tuple. Trivial given existing time substrate.
+- `erlang:is_alive/0` -- returns `true` when node has registered
+  name. Called by `net_kernel`, `global`.
+- `erlang:is_builtin/3` -- BIF predicate; dialyzer + `erl_eval`.
+- `erlang:bump_reductions/1` -- explicit reduction charge.
+- `erlang:iolist_to_iovec/1` -- iolist -> binary list (iovec);
+  used by `gen_tcp`/`ssl` scatter-gather.
+- `erlang:list_to_port/1`, `erlang:list_to_ref/1` -- inverses
+  of `port_to_list`, `ref_to_list`.
+- `erlang:seq_trace/{1,2}`, `seq_trace_print/{1,2}`,
+  `seq_trace_info/1` -- underlying `seq_trace` kernel module.
+  Used by `dbg`, `ttb`, distributed causality tracing.
+- `erlang:alias/{0,1}`, `erlang:unalias/1` -- standalone alias
+  BIFs (OTP 24+); distinct from `monitor/3` alias option.
+- `erlang:processes_iterator/0`, `erlang:processes_next/1` --
+  OTP 28+ chunked process-table iteration.
+- `erlang:link/2` -- 2-arity form with options (OTP 28+,
+  `priority` option).
+- `erlang:dist_ctrl_*` family (6 BIFs) -- hooks for custom
+  distribution transports. DREAM bypasses; auto-loaded OTP
+  dist modules calling them silently undef.
+- `erlang:date/0`, `erlang:time/0`, `erlang:localtime/0`,
+  `erlang:universaltime/0` -- old-style calendar BIFs. Used by
+  `error_logger_*`, `log_mf_h`, `sys.erl`,
+  `calendar:local_time/0`, `calendar:universal_time/0`.
+- `erlang:localtime_to_universaltime/{1,2}` -- inverse of
+  `universaltime_to_localtime`.
+- `erlang:universaltime_to_posixtime/1` -- inverse of
+  `posixtime_to_universaltime`. Used by
+  `calendar:datetime_to_system_time/1`,
+  `calendar:rfc3339_to_system_time` (logger RFC 3339).
+- `erlang:system_info` time-keys (`start_time`, `end_time`,
+  `time_warp_mode`, `time_correction`, `time_offset`,
+  `os_monotonic_time_source`, `os_system_time_source`).
+  `start_time` required by `start_timer/4 {abs, true}`.
+- `erlang:statistics/1` time-keys (`wall_clock`, `runtime`,
+  `exact_reductions`, `reductions`) -- block eunit timing.
+- `erlang:monitor(time_offset, clock_service)` -- must not
+  crash in no-time-warp mode; OTel + telemetry arm this.
+- `erlang:set_cookie/2` per-node-name override table (distinct
+  from `set_cookie/1` global).
+- **Zero-length cookie startup warning/error.** If no cookie
+  configured AND `~/.erlang.cookie` fallback fails, warn loudly
+  (open authentication is a silent security failure).
+- `erlang:system_flag/2` real surface: `fullsweep_after`,
+  `min_heap_size`, `min_bin_vheap_size`, `backtrace_depth`,
+  `cpu_topology`, `schedulers_online`, `microstate_accounting`
+  (currently only `system_logger` handled). `observer` writes
+  `schedulers_online` interactively.
+- `garbage_collecting` process status must be set around the GC
+  sweep (`process_info(P, status)` currently never reports it).
 - **`erts_internal:*` surface audit.** This module is "OTP
   internal" but real OTP `.beam` code calls many of its BIFs
   (`open_port/2`, `port_command/2`, `port_control/3`,
@@ -328,6 +479,56 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - `meck`, `proper`, `triq` verification once `apply_fun`
   trap+resume + `code:load_binary/3` + `function_exported/3`
   land.
+- `stdlib:json` (OTP 27+ pure-Erlang JSON). Should auto-load
+  given UTF8 binary instructions are implemented; verify with a
+  differential oracle run. Post-OTP-29-bump becomes the
+  recommended JSON path for stdlib code.
+- `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl
+  in DREAM; would undef on any call.
+- `stdlib:graph` (new OTP 29 module per source walk).
+- `kernel:trace` (OTP 27+ session-scoped trace API). Gated on
+  the OTP 27 trace session BIFs above; primary trace path
+  post-OTP-29 bump.
+- `kernel:erl_debugger` (OTP 28+ process debugger). Gated on
+  `erts_internal:breakpoint/4` BIFs above.
+- `kernel:seq_trace` -- auto-loads but immediately undefs on
+  `erlang:seq_trace/2` (added above).
+- `kernel:erts_debug` -- auto-loads but mostly undefs (`flat_
+  size`, `size` already in backlog; remaining surface unaudited).
+- `dets:*` standalone BIF surface -- distinct from `:mnesia`.
+  Many OTP apps use `dets` for lightweight persistent storage.
+  Erly has `erly-dets`. Dependency: file write path.
+- `os_mon` application (`cpu_sup`, `memsup`, `disksup`).
+  `:telemetry_poller`'s default `vm_measurements()` calls
+  `memsup:get_system_memory_data/0` + `cpu_sup:avg1/0`. Without
+  `:os_mon`, Prometheus VM metrics are missing/crash.
+  Dependency: `open_port({spawn_executable, ...})` + erlang:memory.
+- `ets:tab2file/2` + `ets:file2tab/1` -- standard ETS persistence.
+  Used by `:cover`, dialyzer PLT, operator warm-cache scripts.
+- `persistent_term:get/0` (arity-0; list all keys). Missing form.
+- `persistent_term:put_new/2` (OTP 28.4+).
+- `code:load_abs/1` -- path-based loader. eunit blocker (test
+  fixtures specifying file path).
+- `code:delete/1` -- complement to `code:purge/1`; current ->
+  old slot move without process kill. Used by meck/mox before
+  reload. Required by `{remove, ...}` relup instruction.
+- `code:replace_path/2` -- updates code path during relup
+  `point_of_no_return`.
+- OTP 27+ native coverage BIFs: `code:coverage_support/0`,
+  `code:get_coverage_mode/{0,1}`, `code:get_coverage/2`,
+  `code:reset_coverage/1`, `code:set_coverage_mode/1`. Minimum:
+  `coverage_support/0` returns `false` so `cover.erl` falls back
+  to form-patch path without crashing.
+- `prim_file:sendfile/8` -- zero-copy file-to-socket. Used by
+  `file:sendfile/{2-5}` which Bandit + Cowboy use for static files.
+- `prim_file:copy/3` -- in-kernel file copy. Used by
+  `file:copy/{2,3}`.
+- `compile:forms/2` auto-load chain -- gates `meck` (mock
+  generation) and `cover` form-patch fallback. Compiler is pure
+  Erlang; blockers are bit-binary repr + HAMT maps + ~30
+  compiler module auto-load chain.
+- `beam_lib:chunks/2` streaming-file-I/O dep -- cover form-patch
+  needs `beam_lib:chunks` which needs streaming file reads.
 
 ## Network / TLS
 
@@ -694,6 +895,418 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
 - `dreamvm-cli` `cluster status` subcommand (control-plane RPC).
 
 ---
+
+# Production deployment / SRE primitives (Phase 8b)
+
+Net-new from the SRE-operator angle. What does a production BEAM ops
+person reach for daily that DREAM may not yet provide?
+
+## Daemon lifecycle + systemd
+
+- **SIGHUP as log-file reopen signal.** `logrotate postrotate` +
+  `copytruncate` expect the process to reopen its stderr/log file on
+  SIGHUP. DREAM ignores SIGHUP. Wire a handler that flushes + reopens
+  the log sink (or document the limitation in deploy-guide).
+- **`sd_notify` / `NOTIFY_SOCKET` readiness signal.** Emit `READY=1`
+  via `sd_notify(3)` after OTP boot completes and all applications
+  are started. Required for `Type=notify` systemd units and k8s
+  readiness probes using systemd protocol.
+- **`logger_disk_log_h` file handler** -- OTP's rotating file log
+  backend (`max_no_bytes` + `max_no_files`). Required for file-based
+  logging (vs stderr-only). Dependency: `disk_log:*` + file write.
+- **`DREAM_LOG_FORMAT=json` env / `dream.toml [logging] format`** --
+  structured JSON output selector. The tracing-subscriber JSON
+  feature is compiled in; the selector is missing.
+- **HTTP `/healthz` + `/readyz` built-in endpoint** -- lightweight
+  liveness (process alive) + readiness (AC started + dist mesh
+  connected) probes. Avoids bespoke Phoenix middleware for k8s.
+- **`ERL_CRASH_DUMP_SECONDS` env var** -- timeout budget for crash
+  dump write before truncation. Critical for large production nodes.
+
+## Cgroup + NUMA + resource awareness
+
+- **cgroup v2 memory limit awareness.** Read `/sys/fs/cgroup/
+  memory.max` at boot; cap default heap sizes + atom-table limits
+  against it. OTP 26+ does this. Without it, DREAM on a 256Mi pod
+  breaches the cgroup ceiling and is OOM-killed silently.
+- **`+stbt` scheduler bind type** -- NUMA-aware CPU affinity. OTP's
+  `+stbt db` binds schedulers across NUMA nodes. Multi-socket
+  production hardware suffers L3 cache misses without this.
+- **`+A N` tokio thread-count knob** -- `dream.toml [scheduler]
+  async_threads` or `+A` vm.args. Currently no operator knob.
+- **Pod-IP node-name interpolation** -- `${POD_IP}` substitution in
+  `DREAM_NODE` and `dream.toml node`. Standard k8s pattern.
+
+## Cluster ops + discovery
+
+- **`user_drv` + `group` + `io_server` stack for remsh.** Single
+  highest daily-ops pain point. `erl -remsh n@host` requires
+  `user_drv`, `group` processes, and functional `io_server`
+  protocol on the target node. Without these, every live triage
+  operation (Process.list, GenServer.call, :sys.get_state,
+  Node.list) requires custom HTTP admin endpoints. **Promote to
+  early v0.6 chunk; daily-ops blocker.**
+- **`~/.hosts.erlang` parsing** for `net_adm:host_file/0`. Used by
+  `net_adm:world/0` and some production cluster-discovery scripts.
+- **`inet:setopts` multicast options** (`add_membership`,
+  `drop_membership`, `multicast_ttl`, `multicast_loop`) -- required
+  for `Cluster.Strategy.Gossip` once `gen_udp` lands.
+- **`kernel sync_nodes_optional` / `sync_nodes_mandatory` env
+  keys** -- OTP-native cluster-join-wait mechanism. Production
+  release scripts set them; DREAM's AC silently ignores.
+
+## Persistence
+
+- **`Config.Provider` runtime injection** -- `application:set_env/3`
+  called after boot. Requires AC proper boot (Chain A). Document
+  the dependency.
+- **`RELEASES` file persistence** -- `release_handler` reads/writes
+  `$ROOT/releases/RELEASES` via `file:consult` + `file:write_file`.
+  Hard dependency on Chain F (file write side).
+
+## Security primitives (Phase 8b)
+
+Surfaced by the security-auditor angle. Multi-tenant remains OUT;
+these are single-tenant production primitives.
+
+### TLS hardening (single-tenant)
+
+- **`ssl:cipher_suites/{2,3}` + `ssl:filter_cipher_suites/2`** --
+  BIF stubs returning the rustls-backed list. Any security-conscious
+  Phoenix deployment that builds a constrained cipher list calls
+  these and currently hits undef.
+- **`ssl:connection_information/{1,2}`** -- returns negotiated
+  protocol/version/cipher/cert subject. Used by audit logging +
+  compliance reporting. Stub from existing `TlsSocketState`.
+- **SNI server-side dispatch** (`{sni_hosts, ...}` / `{sni_fun, F}`
+  in `ssl:listen/2`). rustls supports via `ResolvesServerCert`.
+  Required for multi-domain HTTPS on single IP.
+- **OCSP stapling knob** in `dream.toml [tls]` + `ssl:listen/2`
+  options. Currently hardcoded `false` with no enable path.
+  Required for PCI-DSS + similar regulated environments.
+
+### Crypto API surface
+
+- **`crypto:crypto_init/{3,4}` + `crypto_update/2` +
+  `crypto_final/1` + `crypto_one_time/{4,5}` +
+  `crypto_one_time_aead/{6,7}`** -- OTP 24+'s streaming cipher API
+  replacing deprecated `block_encrypt`/`block_decrypt`. Used by any
+  AES-CBC / AES-CTR / AES-GCM code (cookie signing, field-level DB
+  encryption, log encryption).
+- **`crypto:generate_key/2`** -- ECDH/DH/RSA key generation. Called
+  by `public_key:generate_key/1`, OTP TLS key exchange, JWT
+  libraries using ECDH-ES.
+- **Password hashing strategy.** OTP doesn't ship argon2/bcrypt/
+  scrypt; community NIFs (`:argon2_elixir`, `:bcrypt_elixir`,
+  `:comeonin`) do. DREAM has no C NIF ABI. **Decision needed:**
+  (a) ship `dreamvm-bif-password` (Argon2id + bcrypt + scrypt
+  native Rust); (b) make NIF load failure surface clearly with
+  guidance; (c) document as v0.6 limitation. (a) is the right
+  production answer; (c) is the minimum acceptable.
+
+### `:public_key` surface (beyond sign/verify)
+
+- **`public_key:pkix_path_validation/3` chain broken at
+  `crypto:verify/5`.** Silently returns wrong results rather than
+  raising undef. Document the call chain in the crypto cluster
+  explicitly.
+- **PKCS#12 parsing** -- `.p12` / `.pfx` cert bundle loading.
+  Common in enterprise PKI provisioning. asn1rt TLV doesn't cover
+  PKCS#12 outer framing. v0.6-CONTINGENT (trigger: operator with
+  PKCS#12 provisioning).
+
+### Distribution + cookie security
+
+- **`~/.erlang.cookie` permission check** -- validate file mode
+  `& 0o077 == 0` at startup, matching OTP's
+  `auth.erl check_cookie_permissions/1`. Warn/refuse on insecure
+  permissions. Operator footgun today.
+- **Cert-to-node-name CN/SAN pinning in mTLS dist** -- promote
+  from "later hardening" comment in `tls_config.rs` to v0.6-IN
+  or explicit v0.6-OUT decision. With CA verify but no node-name
+  pin, any node with valid cert can impersonate any cluster member.
+- **Atom-cap error handling in `etf_to_dream` / dist router** --
+  authenticated peer flooding novel atoms can exhaust the atom
+  table. Currently panics or misbehaves on `AtomTableError::
+  CapExceeded`. Add explicit handling that terminates the dist
+  connection cleanly.
+- **Depth+size cap on distribution exit-reason terms** -- complement
+  to existing exit-reason validation entry. OOM-prevention angle:
+  authenticated peer can deliver arbitrarily deep/wide term that
+  heap-allocates on the receiver.
+
+### Binary_to_term safety (single-tenant, not multi-tenant)
+
+- **`binary_to_term/2 [safe]` actual enforcement.** Currently
+  parsed and ignored. Reject `NEW_ATOM_UTF8_EXT` / `ATOM_UTF8_EXT`
+  tags creating new atoms when `safe` is set. **Highest security
+  priority single-tenant gap** -- Phoenix sessions + Ecto cache
+  deserialization use this on untrusted bytes.
+- **`binary_to_term` max-term-depth + max-term-size cap** in
+  `erly-etf`. Configurable, OTP-faithful defaults. Process
+  receiving ETF from network (HTTP body, DB result, dist peer)
+  can produce arbitrarily deep/wide term with no DREAM-side guard.
+
+# Resilience + OOM defenses (Phase 8b)
+
+Net-new from the resilience angle. Production-grade defenses BEAM
+ships that DREAM is missing.
+
+## VM-wide resource limits
+
+- **`+P` enforcement at spawn.** Parse-and-store exists; the
+  enforcement check in `ProcessTable::spawn` does not. A spawn
+  flood fills the unbounded HashMap until OOM. OTP raises
+  `error:system_limit`. **Top resilience blocker.**
+- **`+e` ETS table enforcement.** Same shape: `EtsRegistry::
+  new_table` has no cap. ETS leak grows HashMap unbounded.
+- **`erlang:system_info(dist_buf_busy_limit)` key** -- `+zdbbl`
+  value query. `net_kernel` + monitoring tools call this; returns
+  badarg today.
+
+## Process-level resource caps (per-process flags wire up)
+
+- **`fullsweep_after` process flag wire to `ProcessHeap::
+  set_max_minor_gcs`.** Mechanism exists in GC; wire from flag
+  storage is absent.
+- **`erlang:system_flag(fullsweep_after, N)`** + similar for
+  `min_heap_size`, `min_bin_vheap_size`, `backtrace_depth` --
+  VM-wide spawn defaults for these flags.
+- **`max_heap_size` kill path structural gap.** GC has no
+  process-table reference to deliver kill signal from post-GC
+  heap overflow check. Structural inter-layer signal needed.
+
+## Network back-pressure + correctness
+
+- **EMFILE -> `{error, emfile}` mapping.** Current catch-all in
+  `io_error_term` returns `{error, closed}`. Ranch + Cowboy
+  acceptor pools detect `emfile` to pause acceptors; mapping to
+  `closed` breaks the pause logic.
+- **`send_timeout` socket option enforcement.** Currently
+  silently accepted, never enforced. `gen_tcp:send` hangs
+  indefinitely on slow consumer. Phoenix WebSocket write path is
+  exposed; under adversarial clients the acceptor pool drains.
+- **`{active, N}` negative delta semantics.** OTP accumulates
+  negative N onto existing count (capped at 32767); DREAM rejects
+  with einval. Cowboy + Bandit use negative N for backlog
+  pressure reduction. BEAM-compat divergence.
+- **`{exit_on_close, false}` option** -- TCP half-close semantics
+  for HTTP/1.1 pipelines. Currently accepted, ignored.
+
+## Production monitor hooks (system_monitor + system_profile)
+
+- **`{large_heap, N}` GC instrumentation hook.** Post-sweep heap
+  sampling + monitor message emission. Without it, runaway-process
+  load-shedding has no substrate.
+- **`{long_gc, N}` GC wall-clock instrumentation.** GC has no
+  elapsed-time measurement; monitor message emission absent.
+- **`{long_schedule, N}` scheduler instrumentation.** `fcalls`
+  exists but no wall-clock correlation. Production safety valve
+  for stuck CPU-bound processes.
+- **`{busy_port, true}` + `{busy_dist_port, true}`** -- back-
+  pressure signal from port + dist send paths. No instrumentation
+  today; absent from the codebase entirely.
+- **`erlang:system_monitor/1` (get-current-settings form).**
+  Returns active monitor pid + options. Both `/1` and `/2` forms
+  unregistered.
+- **`system_profile` event hook points.** `runnable_procs`,
+  `scheduler` activity, `exclusive` mode. `ProcessStatus`
+  transitions exist; profiling channel hooks don't.
+
+## Rust-substrate OOM safety
+
+- **`std::alloc::set_alloc_error_hook`** -- Rust allocator error
+  hook runs before abort on OOM. No hook set; OOM kills VM with
+  no crashdump, no log, no structured error. OTP writes
+  `erl_crash.dump` on allocator failure.
+
+## Other resilience
+
+- **Selective receive reduction charge.** OTP charges 1 reduction
+  per scanned message that does not match. DREAM has no per-scan
+  charge; selective receive against large mailbox runs without
+  yielding, breaking scheduler fairness.
+- **`init:stop/1` noproc cascade impact.** Supervisor intensity
+  breach calls `init:stop(1)`; current stub returns `noproc` and
+  node silently continues with dead app. Document the failure
+  shape stronger in existing `init:stop` entry.
+- **`cancel_timer` thread safety** under multi-scheduler.
+  `dreamvm_timer` wheel has no documented thread-safety contract;
+  latent bug for multi-scheduler chunk. CONTINGENT on multi-
+  scheduler landing.
+- **`HEART_COMMAND` env var read.** Heart binary restarts VM via
+  this env var; DREAM never propagates it.
+- **`-heart` flag handling.** Production `mix release` defaults
+  to `-heart`. DREAM crashes on boot when flag is present (not
+  silent degradation). Hard failure for any standard production
+  release. Promote heart from v0.6-OUT to at least "stub-handle
+  the flag gracefully."
+
+# Hot upgrade lifecycle (Phase 8b expansion)
+
+The existing `release_handler` / `relup` / `appup` entry is
+ERLY-OWNED but the BIFs + behaviour callbacks it needs are spread
+across other clusters. This section names them as a coherent set.
+
+## Release handler dependencies
+
+- **AC proper boot (Chain A) is a hard prerequisite.**
+  `release_handler` calls `application_controller:get_master/1`,
+  `application:which_applications/0`,
+  `application_controller:prep_config_change/0` + `config_change/1`
+  + `change_application_data/2` on every install.
+- **Chain F (file write) prerequisite.** `release_handler` needs
+  `file:consult` + `file:write_file` + `file:rename/2` +
+  `file:make_link/2` for `RELEASES` file persistence and
+  `set_permanent_files`. Add `file:rename/2` + `file:make_link/2`
+  to Chain F work list explicitly.
+- **`application_master:get_child/1` live on DREAM's AC.**
+  `release_handler_1:get_supervised_procs` calls
+  `application_controller:get_master(App)` then
+  `application_master:get_child(MasterPid)`. If the AC placeholder
+  doesn't start real masters, `get_supervised_procs` returns `[]`
+  and all `{suspend/resume/code_change}` instructions silently
+  no-op.
+- **`erl_prim_loader:read_file/1`** on DREAM's code path. Used by
+  `release_handler_1:load_object_code`. Auto-loaded
+  `erl_prim_loader.beam` calls down into `prim_file` (already
+  present read side); smoke test needed before relup work.
+
+## Behaviour callback dispatch verification
+
+- **`sys:get_status` shape verification.** `release_handler_1:
+  get_proc_state` pattern-matches
+  `{status, _, {module, _}, [_, State, _, _, _]}` where `State`
+  is `running | suspended`. DREAM's gen_server `system_get_status`
+  reply shape must match exactly.
+- **`gen_statem:system_code_change/4` dispatch.** gen_statem uses
+  `code_change/4` (arity 4), not `/3`. Verify DREAM's sys-chain
+  dispatches `/4` for gen_statem processes vs `/3` for
+  gen_server/gen_event. Currently unverified.
+- **`supervisor:code_change/3` upgrade path.** `{update, Mod,
+  supervisor}` low-level instruction calls `supervisor:code_
+  change/3` which calls `Module:init/1` to get new child spec
+  + diffs against current. Live upgrade test needed.
+
+## Cluster semantics doc
+
+- **`code:atomic_load/1` cluster meaning** -- "atomic" is single-
+  node; cross-node atomicity requires `sync_nodes` in relup OR
+  the DREAM 2PC path. Document when `atomic_load` lands.
+- **DREAM 2PC vs OTP `release_handler` division of labour** --
+  `release_handler` is per-node (with optional `sync_nodes`
+  barriers); DREAM's `dreamvm-code-server-cluster` 2PC is a
+  parallel DREAM-native fast path. They don't bridge today.
+  Document the division to avoid operator confusion.
+- **`restart_emulator` in relup = clean shutdown in DREAM.**
+  No in-process restart loop (heart-driven path is OUT); rely
+  on systemd/Docker restart policies. Fail loudly on
+  `restart_new_emulator` with `{error, no_erts_upgrade_path}`.
+
+# Test infrastructure (Phase 8b expansion)
+
+Beyond differential oracles.
+
+- **`cargo-fuzz` harness for `dreamvm-loader`** -- fuzz target
+  over `.beam` chunk parser. Entry: `dreamvm_loader::load_bytes`.
+  Contract: returns Err, not panic. Required for resilience.md
+  guarantee on user `.beam` files.
+- **`cargo-fuzz` harness for `dreamvm-etf` / `erly-etf`** --
+  fuzz target over ETF decode. Same panic-free contract.
+- **`cargo-fuzz` harness for `dreamvm-distribution`** -- wire
+  framing + DOP dispatch + embedded ETF.
+- **`loom` concurrency test harness** -- add as dev-dep gated
+  `#[cfg(loom)]`. Tests for (a) MPSC signal queue replacement,
+  (b) `DistInboxRouter` sharding, (c) `PortTable Send+Sync`.
+  Required as DoD on every multi-scheduler substrate chunk.
+- **Property differential oracle xtask** -- given a proper
+  property module, run against pinned OTP + DREAM, compare
+  outcomes. Extends differential discipline to composition-level
+  correctness.
+- **Rust proptest expansion** to `dreamvm-interp` (load+call
+  soundness), `dreamvm-ets` (match-spec purity), `dreamvm-gc`
+  (reachability preservation), `dreamvm-distribution` (ETF
+  round-trip identity). Proptest already a workspace dep.
+- **`proper_statem` / `proper_fsm` stateful unlock** requires
+  `erlang:trace/3` in addition to `apply_fun`. Document the two-
+  phase dependency.
+
+# Erly consumption (Phase 8b -- DREAM-could-consume-but-doesn't)
+
+Net-new erly crates DREAM should consume for v0.6. Each names a
+specific v0.6 use case + wire-up location.
+
+- **`erly-cookie`** -- `daemon_cmd.rs:448` cookie fallback. Wire
+  `ensure_default()`. (Already named under known-fix-locations.)
+- **`erly-rpc-tokio`** -- `rpc:call/4` substrate. Wire in
+  `dreamvm-distribution`. (Already named under ERLY-OWNED.)
+- **`erly-io-host-core`** -- substrate-generic `io_protocol`
+  group-leader host. Required for distributed `io:format`,
+  `rpc:call` output capture, eunit io capture. Wire into a new
+  `dreamvm-bif-io` or fold into `dreamvm-host-runtime`.
+- **`erly-erpc-host-tokio`** -- erpc `SPAWN_REQUEST` handler.
+  Required for `erpc:call/4` (Elixir's default RPC). Wire into
+  `dreamvm-host-runtime`.
+- **`erly-dist-pool-tokio`** -- async multi-peer connection pool
+  + reconnect + fan-out. Wire into `dreamvm-node`. Solves the
+  auto-reconnect + `DistInboxRouter` items.
+- **`erly-trace-events`** + **`erly-tracer-client`** -- OTP binary
+  trace file reader + IP-tracer client. Wire into new `dreamvm-
+  trace` crate.
+- **`erly-fprof-tokio`** + **`erly-eprof-tokio`** +
+  **`erly-msacc-tokio`** + **`erly-cprof-blocking`** +
+  **`erly-cover-blocking`** -- profiling/coverage async clients.
+  Wire into new `dreamvm-bif-runtime-tools`.
+- **`erly-crashdump`** -- OTP `erl_crash.dump` reader. Wire into
+  future `dreamvm-crashdump` for OTP-text crashdump emit
+  alongside CBOR.
+- **`erly-process-info-tokio`** + **`erly-system-info-tokio`** --
+  async cross-node introspection clients. Wire into
+  `dreamvm-host-runtime` for cluster-ops queries.
+- **`erly-persistent-term-tokio`** -- async cross-node
+  `persistent_term` queries. Wire into `dreamvm-host-runtime`.
+- **`erly-global-tokio`** -- async `global` registered-name
+  queries. Wire into `dreamvm-host-runtime`.
+- **`erly-anchor-tokio`** -- peer-side cleanup-on-disconnect.
+  Required for tracing teardown on observer disconnect.
+- **`erly-net-kernel-tokio`** -- async client for `net_kernel:
+  get_state`, `connect_node`. Wire into `dreamvm-node`.
+- **`erly-code-host-core`** -- substrate-generic `code_server`
+  host. Required when peers query DREAM's code server via
+  `{code_call, Pid, Req}`. Wire into `dreamvm-host-runtime` or
+  new `dreamvm-bif-code-host`.
+
+## Erly-side roadmap items DREAM should track
+
+- **`erly-etf` is the leading 1.0 candidate per erly's plan.**
+  `dreamvm-etf` + `dreamvm-distribution` + `dreamvm-bif-erlang` +
+  `dreamvm-loader` all depend. Ensure DREAM's thin wrappers are
+  clean before erly-etf hits 1.0 (Hyrum's Law kicks in).
+- **`erly-sys` oracle is the last unfinished ADR-0008 oracle**
+  per erly's plan. DREAM's `sys:get_state`/`replace_state`/
+  `get_status` items depend. Watch for the oracle to clear.
+- **Phase 9.5 capability triplets active in erly** (`erly-code` +
+  `erly-code-blocking`, `erly-port-info` + `erly-port-info-
+  blocking`). When erly ships `erly-code-blocking`, DREAM's
+  `dreamvm-host-runtime` should pick it up rather than
+  reinventing the wire codec.
+
+## Erly crates NOT to consume (preempting future questions)
+
+- `erly-node-blocking`, `erly-erldist-blocking`, `erly-dist-pool-
+  blocking`, `erly-rpc-blocking` -- blocking-runtime variants;
+  DREAM is tokio.
+- `erly-genserver-*`, `erly-supervisor-host-*` -- DREAM runs OTP
+  `.beam` files through interp; consuming Rust-native gen_server
+  hosting would bypass interp + break BEAM-compat.
+- `erly-erl-ast`, `erly-erl-rewrite`, `erly-core-erlang`,
+  `erly-spec*`, `erly-types*` (direct) -- static-analysis tools;
+  only earn place if Tier 2 JIT triggers.
+- `erly-cluster*` (full surface) -- operator control-plane tools,
+  not node-participant. DREAM is a participant.
+- `erly-mnesia`, `erly-dets`, `erly-disk-log`, `erly-ets-snapshot`
+  -- offline file readers, not runtime modules. (DREAM
+  implements mnesia/dets BIFs and lets the `.beam` run.)
 
 # Crate organization (new + split + branched)
 
