@@ -204,12 +204,14 @@ revealed (vs items already on the audit list).
 
 ## BIF surface hygiene
 
-- **No compile-time check for duplicate `#[bif]` registrations.**
-  The `crc32` clash (two agents independently landed it in
-  `stdlib.rs` + `checksum.rs`) only surfaced at `BifTable::new()`
-  panic time. Add `cargo xtask check-bif-duplicates` that walks
-  inventory and asserts uniqueness on `(module, name, arity)` --
-  fast-fail at gate, not at test-run time.
+- ~~**No compile-time check for duplicate `#[bif]` registrations.**~~
+  CLOSED -- `cargo xtask check-bif-duplicates` added; wired into
+  `just gate`. Walks the inventory-collected BIFs and `PROCESS_BIF_REGISTRY`,
+  reports any `(module, name, arity)` triple registered more than once.
+  `dreamvm-bif-jiffy` added to xtask's dep tree for full coverage of the
+  linked BIF surface; `dreamvm-bif-pg` noted as the remaining gap (accepted:
+  pg BIFs live on a distinct module namespace, collision risk is low, and
+  any duplicate would still surface at `BifTable::new()` panic during tests).
 
 - **Trace event emission does HashMap lookup per BIF call.** Even
   with no tracer set, `maybe_emit_call_trace` does
@@ -228,9 +230,12 @@ revealed (vs items already on the audit list).
 - ~~**`erlang:phash2/1,2` for Resources returns stable zero.**~~
   CLOSED in `22aadf9` -- now hashes the `Arc` pointer.
 
-- **`zlib:*` BIFs (9+ entries) landed without differential oracle
-  assertions.** BEAM-divergence bugs latent. Add oracle entries for
-  `compress/uncompress`, `gzip/gunzip`, streaming round-trips.
+- ~~**`zlib:*` BIFs (9+ entries) landed without differential oracle
+  assertions.**~~ CLOSED -- `zlib_oracle.toml` added with 16 entries
+  covering `compress/uncompress`, `gzip/gunzip`, `zip/unzip` (round-trip +
+  OTP cross-compat vectors), plus streaming deflate/inflate and gzip round-trip
+  tests. `cargo xtask gen-zlib-oracle` spot-check added and wired into
+  `gen-all-oracles`. All 9 oracle tests green.
 
 - **`init:stop/1` non-integer fall-through.** Integer Status is
   intercepted; non-integer (string/binary) falls through to

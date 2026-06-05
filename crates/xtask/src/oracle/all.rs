@@ -16,6 +16,9 @@
 //! # Crate coverage
 //!
 //! Oracles with xtask spot-check generators (OTP-backed):
+//!   dreamvm-bif-erlang     -- gen-zlib-oracle     (zlib_oracle.toml; compress/
+//!                             uncompress/gzip/gunzip/zip/unzip round-trips and
+//!                             cross-compat with OTP-committed compressed bytes)
 //!   dreamvm-bif-erlang     -- gen-bif-oracle      (bif_oracle.toml)
 //!   dreamvm-bif-erlang     -- gen-counters-oracle (counters:* + time/unique_integer
 //!                             BIFs; behavioural proof in
@@ -52,7 +55,7 @@ use super::{
     gen_application_oracle, gen_asn1_oracle, gen_bif_oracle, gen_code_server_oracle,
     gen_counters_oracle, gen_crypto_oracle, gen_ets_oracle, gen_gc_oracle, gen_interp_oracle,
     gen_lists_oracle, gen_logger_oracle, gen_mailbox_oracle, gen_maps_oracle,
-    gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle,
+    gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle, gen_zlib_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -77,6 +80,7 @@ pub fn gen_all_oracles() -> Result<(), String> {
     // Table of (subcommand-label, crate, generator-fn).
     // Each entry is tried in order; failures accumulate but do not abort.
     let generators: &[GeneratorRow] = &[
+        ("gen-zlib-oracle", "dreamvm-bif-erlang", gen_zlib_oracle),
         ("gen-bif-oracle", "dreamvm-bif-erlang", gen_bif_oracle),
         (
             "gen-counters-oracle",
