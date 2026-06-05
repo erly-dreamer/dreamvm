@@ -7,10 +7,17 @@
 //!
 //! ## What this module ships
 //!
+//! Process-implicit API (stores state in `Process::rand_state`):
 //! - `rand:seed/1`     -- seed-and-store via an `Alg` atom; returns a state().
 //! - `rand:seed/2`     -- seed-and-store via `(Alg, Seed)`; returns a state().
 //! - `rand:uniform/0`  -- next float in `[0.0, 1.0)`.
 //! - `rand:uniform/1`  -- next integer in `1..=N` (positive integer N).
+//!
+//! State-passing API (purely functional, no pdict write):
+//! - `rand:seed_s/1`     -- produce a fresh state from alg atom or state tuple.
+//! - `rand:seed_s/2`     -- produce a fresh state from `(Alg, Seed)`.
+//! - `rand:uniform_s/1`  -- returns `{Float, NewState}` from a state.
+//! - `rand:uniform_s/2`  -- returns `{Int, NewState}` from `(N, State)`.
 //!
 //! ## Algorithm
 //!
