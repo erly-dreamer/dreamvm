@@ -30,9 +30,6 @@ use num_traits::ToPrimitive;
 
 use crate::numeric::as_bigint;
 
-/// Reduction cost for bitwise BIFs. Matches the arithmetic family (`cost = 2`).
-pub const BITWISE_COST: u32 = 2;
-
 /// A defensive cap on left-shift counts. OTP raises `system_limit` once the
 /// resulting bignum would exceed `BIG_ARITY_MAX` words. We approximate by
 /// rejecting absolute shift counts beyond `MAX_SHIFT_BITS`; the constant is

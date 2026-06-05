@@ -17,17 +17,17 @@
 //! - `<name>_bif<P, Proc>(process: &mut Proc, args: &[Term]) -> Term` -- the
 //!   per-pool generic wrapper (P: SchedulingPolicy, Proc: BifProcess).
 //!
-//! The [`BIF_REGISTRY`] stores thin per-arity shims over the `_inner`
-//! functions. The `_bif` wrappers are available for direct use by callers
-//! with a concrete `Proc` type.
+//! The shim (`<name>_shim`) is submitted to the inventory via
+//! `inventory::submit!{ BifRegistration { ... } }`. The `_bif` wrappers are
+//! available for direct use by callers with a concrete `Proc` type.
 //!
-//! ## Dispatch model (v0.2)
+//! ## Dispatch model (v0.2+)
 //!
-//! BIFs are registered in [`BIF_REGISTRY`], a static `&[BifEntry]`. At VM
-//! startup, [`BifTable::new`] walks the registry and builds a [`HashMap`]
-//! keyed by `(module, function, arity)` MFA. The returned [`BifRef`] is an
-//! index into the registry; it is stable within a VM instance but re-resolved
-//! on restart.
+//! Each `#[bif]`-annotated function emits an `inventory::submit!` at link
+//! time. At VM startup, [`BifTable::new`] walks `inventory::iter()` and
+//! builds a [`HashMap`] keyed by `(module, function, arity)` MFA. The
+//! returned [`BifRef`] is an index into the table's internal Vec; it is
+//! stable within a VM instance but re-resolved on restart.
 //!
 //! ## Layer
 //!

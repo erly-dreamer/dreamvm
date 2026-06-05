@@ -26,6 +26,7 @@ dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
+inventory = { workspace = true }
 erly-pg-tokio = { workspace = true }
 erly-erldist-tokio = { workspace = true }
 thiserror = { workspace = true }

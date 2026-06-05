@@ -30,9 +30,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
-/// Reduction cost for list, map, and general stdlib BIFs.
-pub const STDLIB_COST: u32 = 1;
-
 // ---------------------------------------------------------------------------
 // Atom helpers
 // ---------------------------------------------------------------------------

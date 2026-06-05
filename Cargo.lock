@@ -724,6 +724,7 @@ dependencies = [
  "dreamvm-test-fixtures",
  "erly-etf",
  "erly-symbols",
+ "inventory",
  "rcgen",
  "rustls",
  "tempfile",
@@ -773,6 +774,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",
+ "inventory",
  "serde",
  "toml 0.8.23",
 ]
@@ -791,6 +793,7 @@ dependencies = [
  "dreamvm-test-harness",
  "erly-symbols",
  "hmac",
+ "inventory",
  "md-5",
  "ring",
  "ripemd",
@@ -820,6 +823,7 @@ dependencies = [
  "erly-etf",
  "erly-io-lib",
  "erly-symbols",
+ "inventory",
  "num-bigint",
  "num-traits",
  "regex",
@@ -841,6 +845,7 @@ dependencies = [
  "erly-file",
  "erly-file-host-core",
  "erly-symbols",
+ "inventory",
  "num-bigint",
  "tempfile",
 ]
@@ -855,6 +860,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "erly-symbols",
+ "inventory",
  "tokio",
  "tracing",
 ]
@@ -870,6 +876,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",
+ "inventory",
  "num-bigint",
  "num-traits",
  "serde",
@@ -887,6 +894,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",
+ "inventory",
  "num-bigint",
  "serde",
  "toml 0.8.23",
@@ -916,6 +924,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",
+ "inventory",
  "serde",
  "toml 0.8.23",
 ]
@@ -936,6 +945,7 @@ dependencies = [
  "erly-otp-harness",
  "erly-pg-tokio",
  "erly-symbols",
+ "inventory",
  "num-bigint",
  "thiserror",
  "tokio",
@@ -952,6 +962,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "erly-symbols",
+ "inventory",
  "rcgen",
  "rustls",
  "rustls-pemfile",
@@ -1093,6 +1104,7 @@ version = "0.4.0"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
+ "inventory",
 ]
 
 [[package]]
@@ -1242,6 +1254,7 @@ dependencies = [
  "dreamvm-test-harness",
  "erly-etf",
  "erly-symbols",
+ "inventory",
  "serde",
  "serde_json",
  "toml 0.8.23",
@@ -1295,6 +1308,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",
+ "inventory",
  "serde",
  "toml 0.8.23",
 ]
@@ -2179,6 +2193,15 @@ dependencies = [
  "hashbrown 0.17.1",
  "serde",
  "serde_core",
+]
+
+[[package]]
+name = "inventory"
+version = "0.3.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4f0c30c76f2f4ccee3fe55a2435f691ca00c0e4bd87abe4f4a851b1d4dac39b"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]

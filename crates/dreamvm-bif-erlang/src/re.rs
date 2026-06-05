@@ -29,9 +29,6 @@ use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
 use regex::bytes::Regex;
 
-/// Reduction cost for `re:*` BIFs.
-pub const RE_COST: u32 = 10;
-
 /// Compiled-regex resource backing `Repr::Resource` for `re:compile/2` output.
 struct CompiledRegex {
     regex: Regex,

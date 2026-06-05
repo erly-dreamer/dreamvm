@@ -270,7 +270,7 @@ fn unique_callers(mfas: &ModuleMfaCallers) -> BTreeSet<String> {
 fn known_bifs() -> HashSet<(String, String, u32)> {
     let mut set: HashSet<(String, String, u32)> = HashSet::new();
 
-    for e in BIF_REGISTRY {
+    for e in BIF_REGISTRY.iter() {
         set.insert((e.module.into(), e.function.into(), e.arity));
     }
     for e in dreamvm_bif_lists::BIF_REGISTRY {

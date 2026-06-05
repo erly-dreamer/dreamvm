@@ -23,11 +23,6 @@ use std::sync::OnceLock;
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
-/// Reduction cost for type-test BIFs.
-///
-/// At v0.2 this is supplied via `#[bif(cost = 1)]`.
-pub const TYPE_TEST_COST: u32 = 1;
-
 // ---------------------------------------------------------------------------
 // Internal helper
 // ---------------------------------------------------------------------------

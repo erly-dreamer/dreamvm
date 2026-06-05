@@ -494,9 +494,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         )
     };
 
-    // Metadata constants for the MFA triple. Useful for introspection and
-    // for the B3-era inventory registration that will be added when
-    // BifRegistration is defined in dreamvm-bif-erlang.
+    // Metadata constants for the MFA triple. Useful for introspection.
     let module_str = &args.module;
     let bif_name_str = &args.name;
     let arity_val = args.arity;
@@ -536,12 +534,42 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         is_bif_return,
     );
 
+    // Inventory registration: non-process-aware BIFs emit an
+    // `inventory::submit!` so `BifTable::new` can walk
+    // `inventory::iter::<::dreamvm_error::BifRegistration>()` to build the
+    // merged dispatch table rather than a hand-curated static array.
+    //
+    // `wants_process = true` BIFs use `ProcessBifFn` (a different signature)
+    // and live in `PROCESS_BIF_REGISTRY`; they are NOT submitted here.
+    //
+    // The static cost token is the cost expression as a constant. For literal
+    // and path costs this is a compile-time constant. For DSL expressions
+    // (e.g. `len(arg1) / 16`) -- none exist in current BIF crates; they are
+    // doc/test-only -- the static cost falls back to 0u32.
+    let inventory_submit = if args.wants_process {
+        quote! {}
+    } else {
+        let static_cost_token = args.cost.to_static_cost_token();
+        quote! {
+            ::inventory::submit! {
+                ::dreamvm_error::BifRegistration {
+                    module: #module_str,
+                    function: #bif_name_str,
+                    arity: #arity_val,
+                    cost: #static_cost_token,
+                    func: #shim_name,
+                }
+            }
+        }
+    };
+
     Ok(quote! {
         #inner_fn
         #cost_fn
         #wrapper_fn
         #shim_fn
         #metadata
+        #inventory_submit
     })
 }
 

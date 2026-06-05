@@ -36,11 +36,6 @@ use num_traits::ToPrimitive;
 
 use crate::numeric::as_bigint;
 
-/// Reduction cost for arithmetic BIFs.
-///
-/// At v0.2 this is supplied via `#[bif(cost = 2)]`.
-pub const ARITH_COST: u32 = 2;
-
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------

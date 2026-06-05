@@ -27,11 +27,6 @@ use std::sync::OnceLock;
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
-/// Reduction cost for comparison BIFs.
-///
-/// At v0.2 this is supplied via `#[bif(cost = 1)]`.
-pub const CMP_COST: u32 = 1;
-
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------

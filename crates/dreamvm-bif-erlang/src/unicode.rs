@@ -25,9 +25,6 @@
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
-/// Reduction cost for unicode BIFs.
-pub const UNICODE_COST: u32 = 1;
-
 /// Walk `data` as chardata, append each decoded codepoint to `out`. The
 /// chardata grammar:
 ///

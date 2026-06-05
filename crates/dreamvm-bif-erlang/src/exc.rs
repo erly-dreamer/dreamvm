@@ -33,11 +33,6 @@
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
-/// Reduction cost for exception-raising BIFs.
-///
-/// At v0.2 this is supplied via `#[bif(cost = 1)]`.
-pub const EXC_COST: u32 = 1;
-
 // ---------------------------------------------------------------------------
 // erlang:error/1
 // ---------------------------------------------------------------------------

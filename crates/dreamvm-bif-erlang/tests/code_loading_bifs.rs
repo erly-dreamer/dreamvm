@@ -47,8 +47,8 @@ fn binary(bytes: Vec<u8>) -> Term {
     Term(Repr::Binary(bytes))
 }
 
-fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry {
-    BIF_REGISTRY
+fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
+    *BIF_REGISTRY
         .iter()
         .find(|e| e.module == "erlang" && e.function == function && e.arity == arity)
         .unwrap_or_else(|| panic!("erlang:{function}/{arity} not in BIF_REGISTRY"))

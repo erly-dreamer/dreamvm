@@ -13,6 +13,7 @@ dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-symbols = { workspace = true }
+inventory = { workspace = true }
 ring = { workspace = true }
 # SHA3 (sha3_256, sha3_512) -- ring 0.17 does not expose SHA-3; tiny-keccak is
 # the idiomatic pure-Rust alternative. OTP source: lib/crypto/c_src/crypto.c

@@ -52,12 +52,6 @@ use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
-/// Cost charged per `decode_packet/3` call. The packet parse is O(N) in
-/// the buffer; charge a modest fixed cost since the buffers Bandit
-/// passes are bounded by `max_request_line_length` / `max_header_length`
-/// (10 KiB defaults).
-pub const DECODE_PACKET_COST: u32 = 5;
-
 /// `erlang:decode_packet(Type, Bin, Options) -> {ok, Packet, Rest}
 ///                                            | {more, Length}
 ///                                            | {error, Reason}`

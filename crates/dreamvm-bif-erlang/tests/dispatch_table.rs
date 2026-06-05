@@ -107,7 +107,7 @@ fn entry_resolves_is_integer_bif_ref() {
 fn entry_for_out_of_range_bif_ref_returns_none() {
     use dreamvm_term::BifRef;
     let table = BifTable::new();
-    let oob = BifRef::new(BIF_REGISTRY.len() as u32 + 1);
+    let oob = BifRef::new(table.inventory_len() as u32 + 1);
     assert!(table.entry(oob).is_none());
 }
 
@@ -185,7 +185,7 @@ fn registry_has_no_duplicate_mfas() {
     // even built.
     use std::collections::HashSet;
     let mut seen: HashSet<(&str, &str, u32)> = HashSet::new();
-    for entry in BIF_REGISTRY {
+    for entry in BIF_REGISTRY.iter() {
         let key = (entry.module, entry.function, entry.arity);
         assert!(
             seen.insert(key),
@@ -230,7 +230,7 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
     // `string:list_to_integer/1`).
     // logger:* and error_logger:* moved to the `dreamvm-logging` backend in
     // v0.5 B3 and are no longer registered here. See `crate::io_format`.
-    for entry in BIF_REGISTRY {
+    for entry in BIF_REGISTRY.iter() {
         assert!(
             matches!(
                 entry.module,

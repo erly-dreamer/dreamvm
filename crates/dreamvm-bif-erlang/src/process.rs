@@ -2488,7 +2488,7 @@ fn is_builtin_by_idx(
 ) -> bool {
     use crate::dispatch::BIF_REGISTRY;
     // Check pure BIF registry.
-    for entry in BIF_REGISTRY {
+    for entry in BIF_REGISTRY.iter() {
         if entry.arity == arity
             && is_atom_named_idx(module_atom, entry.module)
             && is_atom_named_idx(function_atom, entry.function)

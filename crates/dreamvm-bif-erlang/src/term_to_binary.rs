@@ -42,13 +42,6 @@
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
-/// Reduction cost for the term<->binary BIFs.
-///
-/// OTP charges work proportional to the term/binary size and traps for large
-/// inputs; at the v0.4 dispatch granularity DREAM charges a flat cost, matching
-/// the other data-structure BIFs in this crate.
-pub const TERM_TO_BINARY_COST: u32 = 1;
-
 /// Walk a proper Erlang list into a `Vec` of its elements.
 ///
 /// Returns `None` for an improper list (non-`Nil`, non-`Cons` tail) or a

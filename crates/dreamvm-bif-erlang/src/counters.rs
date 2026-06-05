@@ -46,9 +46,6 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
 
-/// Reduction cost for the counters BIFs.
-pub const COUNTERS_COST: u32 = 1;
-
 // ---------------------------------------------------------------------------
 // CountersResource -- the backing array, stored as a Repr::Resource term.
 // ---------------------------------------------------------------------------

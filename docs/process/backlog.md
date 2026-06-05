@@ -122,17 +122,6 @@ Each names the trigger that promotes it.
 
 In-DREAM cleanup blocked on concrete dependencies.
 
-- **`#[bif]` macro registry entries still hand-listed.** The macro
-  now emits the per-arity `_shim` wrapper (the
-  `BifFn = fn(&[Term]) -> Result<Term, Exception>` sibling) so each
-  BIF no longer needs a hand-written shim. The remaining boilerplate
-  is the static `BifEntry { module, function, arity, cost, func }`
-  array entry. Closing this fully needs `inventory` / `linkme`
-  collection so each `#[bif]` emits the registry entry inline and
-  `BifTable::new` walks the distributed-slice rather than the static
-  array. Promote when the maintenance pain re-surfaces (next big BIF
-  add) or when the registry grows past ~300 entries.
-
 - **`dreamvm-term::float_fmt` retirement is blocked by a layer
   cycle.** `Display for Term` routes through `float_fmt` in
   `dreamvm-term`; the erly-side renderer would need

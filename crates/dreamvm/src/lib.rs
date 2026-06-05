@@ -44,8 +44,16 @@ pub use dreamvm_term::{AtomIndex, Repr, Term};
 
 /// Build the full merged BIF dispatch table.
 ///
-/// Starts from the static `erlang:*` registry and extends with every pure
-/// BIF crate that exposes a static `BIF_REGISTRY`:
+/// Starts from `BifTable::new()` which collects all `erlang:*` BIFs (and others
+/// from `dreamvm-bif-erlang`) via `inventory::iter::<dreamvm_error::BifRegistration>()`.
+/// Each `#[bif]`-annotated function emits an `inventory::submit!` at link time.
+///
+/// The non-erlang BIF crates are explicitly extended via their `BIF_REGISTRY`
+/// static slices. The `extend()` call uses insert-or-skip semantics: BIFs
+/// already in the table (collected via inventory because the crate's object
+/// files were included by the linker) are silently skipped. BIFs not yet in
+/// the table are added explicitly. This makes `build_bif_table()` correct
+/// regardless of linker dead-stripping behaviour.
 ///
 /// - `lists:*`           (`dreamvm-bif-lists`)
 /// - `maps:*`            (`dreamvm-bif-maps`)
@@ -57,15 +65,6 @@ pub use dreamvm_term::{AtomIndex, Repr, Term};
 /// - `jiffy:*`           (`dreamvm-bif-jiffy`)
 /// - `logger:*` / `error_logger:*` (`dreamvm-logging`)
 /// - `prim_file:*` / `erl_prim_loader:read_file/1` (`dreamvm-bif-file`)
-///
-/// **Why this is the canonical builder.** A bare `BifTable::new()` returns
-/// ONLY the built-in `erlang:*` set; constructing a scheduler with that
-/// (as the daemon path did pre-Phase-0) means a real Phoenix/Elixir boot
-/// auto-loads a real OTP `.beam` whose body is `erlang:nif_error(undef)`
-/// (the C-BIF stub) and executes the stub -- there is nothing native for
-/// the dispatch loop to prefer. Every production entry point (`Vm`, the
-/// daemon, the CLI) builds through this function. The bare
-/// `BifTable::new()` remains for unit tests that exercise only built-ins.
 ///
 /// **What is not here (and why).**
 ///
@@ -83,6 +82,9 @@ pub use dreamvm_term::{AtomIndex, Repr, Term};
 /// - **`application_controller:*`.** ADR 0012: the Rust intercept is removed;
 ///   the real OTP `application_controller.beam` runs in the interpreter.
 pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
+    // BifTable::new() walks inventory::iter() to collect erlang:* BIFs and all
+    // other BIFs submitted by #[bif] in linked crates. extend() silently skips
+    // any BIF already registered; explicitly extends with any that aren't yet.
     let mut table = dreamvm_bif_erlang::BifTable::new();
 
     // --- lists:* ---
@@ -205,21 +207,13 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
-    // --- process-BIF resolver stubs ---
-    // Populates the resolver-only index so that BifTable::resolve_bif
+    // Populate the resolver-only index so that BifTable::resolve_bif
     // (called at IR-lowering time) returns Some(BifRef) for every
-    // PROCESS_BIF_REGISTRY MFA. This closes the latent IrError::UnknownBif
-    // risk if a future OTP version emits gc_bif*/bif1/bif2 for a
-    // process-context BIF.
-    //
-    // The resolver-only stubs are NOT inserted into the runtime dispatch
-    // path (BifTable::by_mfa / BifTable::lookup), so the existing
-    // ProcessBifCtx fallback in the interpreter is unaffected.
+    // PROCESS_BIF_REGISTRY MFA.
     table.extend_process_bif_resolver();
 
     table
 }
-
 // ---------------------------------------------------------------------------
 // Internal: AtomLowerer adapter
 // ---------------------------------------------------------------------------

@@ -17,9 +17,6 @@
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
-/// Reduction cost for `binary:*` BIFs.
-pub const BINARY_COST: u32 = 1;
-
 fn atom_named(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
 }

@@ -86,6 +86,26 @@ impl CostExpr {
         self.lower(param_names)
     }
 
+    /// Return a constant token for use in `inventory::submit!{ BifRegistration { cost: ... } }`.
+    ///
+    /// For `Literal(n)` returns the integer literal; for `Path(p)` returns the
+    /// path (must resolve to a `u32` const in the consumer crate's scope).
+    /// For dynamic DSL expressions (`Len`, `Add`, etc.) returns `0u32` -- no
+    /// current BIF crate uses DSL cost expressions in production; they appear
+    /// only in compile-fail tests and documentation.
+    pub(crate) fn to_static_cost_token(&self) -> TokenStream2 {
+        match self {
+            CostExpr::Literal(n) => {
+                let lit = Literal::u32_suffixed(*n);
+                quote! { #lit }
+            }
+            CostExpr::Path(path) => quote! { #path },
+            // Dynamic DSL expressions are not constant; fall back to 0.
+            // No production BIF uses a DSL cost expression.
+            _ => quote! { 0u32 },
+        }
+    }
+
     fn lower(&self, params: &[Ident]) -> syn::Result<TokenStream2> {
         match self {
             CostExpr::Literal(n) => {

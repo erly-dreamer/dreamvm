@@ -18,6 +18,7 @@ dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
 dreamvm-error = { path = "../dreamvm-error" }
+inventory = { workspace = true }
 dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-ir = { path = "../dreamvm-ir" }

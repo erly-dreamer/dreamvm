@@ -75,13 +75,6 @@ use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 use num_traits::Signed;
 
-/// Reduction cost for the `phash2` BIFs.
-///
-/// OTP charges `make_hash2` work per reduction (it traps for very large
-/// terms), but at the v0.4 dispatch granularity DREAM charges a flat cost.
-/// A small constant matches the other data-structure BIFs in this crate.
-pub const PHASH2_COST: u32 = 1;
-
 // ---------------------------------------------------------------------------
 // Bob Jenkins lookup2 constants and MIX
 // ---------------------------------------------------------------------------

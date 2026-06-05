@@ -16,6 +16,7 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-symbols = { workspace = true }
+inventory = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 rustls = { workspace = true }

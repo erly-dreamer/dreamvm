@@ -43,9 +43,6 @@ use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 use num_traits::ToPrimitive;
 
-/// Reduction cost for math BIFs.
-pub const MATH_COST: u32 = 1;
-
 /// Coerce a numeric Term to `f64`, returning `badarg` on non-numbers and
 /// `badarith` on BigInts that exceed the `f64` range.
 ///

@@ -81,8 +81,8 @@ fn charlist(s: &str) -> Term {
 // BIF invocation
 // ---------------------------------------------------------------------------
 
-fn find_bif(function: &str, arity: u32) -> &'static dreamvm_bif_erlang::BifEntry {
-    BIF_REGISTRY
+fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
+    *BIF_REGISTRY
         .iter()
         .find(|e| e.module == "erlang" && e.function == function && e.arity == arity)
         .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"))
