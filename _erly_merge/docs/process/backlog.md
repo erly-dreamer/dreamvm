@@ -417,9 +417,10 @@ this doc becomes a graveyard.
   2026-06 at `ready (v0.1)`. ~~`erly-cover-tokio`~~ shipped
   2026-06 at `ready (v0.1)` (native-path only; form-patch +
   ClusterCoverSession deferred-with-trigger pending
-  `erly-anchor-tokio`). The named-by-roadmap remainder is
-  `erly-statistics-tokio` (statistics codec sibling); pull when
-  a consumer surfaces a need.
+  `erly-anchor-tokio`). No remainder: `erly-statistics-tokio`
+  was named in earlier roadmap framing, but there is no
+  `erly-statistics` codec crate to sibling (confirmed by axis-2
+  batch-2 audit), so it is not a Wave-4 target.
 - **`erly-dist-pool-tokio-local`** (Pattern G: per-core `LocalSet` /
   `LocalAsyncAdapter`). Deferred-with-trigger: a thread-per-core consumer
   surfaces a concrete shape.
