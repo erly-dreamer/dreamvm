@@ -1839,27 +1839,66 @@ fn dispatch_init<P: SchedulingPolicy>(
             ))
         }
         // init:stop(Status) -> ok
-        // `Status` is a non-negative integer (0-255) or a string/binary
-        // (in OTP used for error-message printing before halt). We handle
-        // the integer case; a non-integer falls through so the real
-        // `init.beam` can try its string path.
+        // OTP spec: Status is a non-negative integer (exit code) or a
+        // bytelist/charlist (passed to halt/1, which writes a crash dump).
+        // DREAM intercepts all cases here rather than falling through to
+        // init.beam (which requires a live init process message loop):
+        //
+        //   - Integer >= 0  : exit with that code.
+        //   - Charlist       : log reason to stderr, exit 0.
+        //   - Binary         : decode UTF-8, log reason, exit 0.
+        //   - Atom           : log atom name as reason, exit 0.
+        //   - Anything else  : format with ~p, log, exit 0.
+        //
+        // OTP source: erts/preloaded/src/init.erl stop/1 + do_stop/2.
         ("stop", 1) => {
-            let code = match &args[0].0 {
-                Repr::Int(n) if *n >= 0 => Some(*n as i32),
-                _ => None,
-            };
-            if let Some(c) = code {
-                if let Some(req) = ctx.halt_request.as_deref_mut() {
-                    *req = Some(c);
+            let status = &args[0];
+            match &status.0 {
+                Repr::Int(n) if *n >= 0 => {
+                    if let Some(req) = ctx.halt_request.as_deref_mut() {
+                        *req = Some(*n as i32);
+                    }
                 }
-                Some(Term::atom(
-                    erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
-                ))
-            } else {
-                // Non-integer Status: fall through to the real init.beam
-                // which handles the string form.
-                None
+                _ => {
+                    // Non-integer Status: derive a human-readable reason and
+                    // exit 0 (DREAM does not generate crash dumps for the
+                    // charlist path; logging to stderr is the equivalent).
+                    let reason = match &status.0 {
+                        Repr::Nil => String::new(),
+                        Repr::Cons(_) => {
+                            // Charlist: collect integer codepoints into a String.
+                            // Codepoints outside 0..=0x10FFFF or non-Int heads
+                            // fall back to the ~p representation.
+                            let mut s = String::new();
+                            let mut ok = true;
+                            for elem in proper_list_iter(status) {
+                                if let Repr::Int(c) = elem.0
+                                    && (0..=0x10FFFF_i64).contains(&c)
+                                    && let Some(ch) = char::from_u32(c as u32)
+                                {
+                                    s.push(ch);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok { s } else { format!("{status}") }
+                        }
+                        Repr::Binary(b) => {
+                            String::from_utf8(b.clone()).unwrap_or_else(|_| format!("{status}"))
+                        }
+                        Repr::Atom(a) => a.atom().as_str().to_owned(),
+                        _ => format!("{status}"),
+                    };
+                    eprintln!("Init stopping: {reason}");
+                    if let Some(req) = ctx.halt_request.as_deref_mut() {
+                        *req = Some(0);
+                    }
+                }
             }
+            Some(Term::atom(
+                erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
+            ))
         }
         // init:reboot() -> ok
         // Signal a restart. OTP calls `halt()` (exit 0) and relies on
@@ -14427,16 +14466,53 @@ mod tests {
     }
 
     #[test]
-    fn init_stop_1_non_integer_falls_through() {
-        // A non-integer Status (e.g. an atom) must return None so the real
-        // init.beam can handle the string/binary form.
-        let status = Term::atom(erly_symbols::Atom::from_utf8(b"somestring").unwrap());
+    fn init_stop_1_atom_status_exits_zero_and_returns_ok() {
+        // init:stop(atom) -- DREAM intercepts, logs, exits 0.
+        let status = Term::atom(erly_symbols::Atom::from_utf8(b"shutdown").unwrap());
         let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
         assert!(
-            result.is_none(),
-            "init:stop/1 with non-integer must return None (fall through), got {result:?}"
+            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
+            "init:stop/1 atom must return ok, got {result:?}"
         );
-        assert_eq!(halt, None, "non-integer stop must not set halt code");
+        assert_eq!(halt, Some(0), "init:stop/1 atom must set halt code 0");
+    }
+
+    #[test]
+    fn init_stop_1_charlist_status_exits_zero_and_returns_ok() {
+        // init:stop("reason") charlist -- DREAM intercepts, logs, exits 0.
+        let status = charlist_from_str("shutdown reason");
+        let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
+        assert!(
+            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
+            "init:stop/1 charlist must return ok, got {result:?}"
+        );
+        assert_eq!(halt, Some(0), "init:stop/1 charlist must set halt code 0");
+    }
+
+    #[test]
+    fn init_stop_1_binary_status_exits_zero_and_returns_ok() {
+        // init:stop(<<"reason">>) binary -- DREAM intercepts, logs, exits 0.
+        let status = Term(Repr::Binary(b"binary reason".to_vec()));
+        let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
+        assert!(
+            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
+            "init:stop/1 binary must return ok, got {result:?}"
+        );
+        assert_eq!(halt, Some(0), "init:stop/1 binary must set halt code 0");
+    }
+
+    #[test]
+    fn init_stop_1_tuple_status_exits_zero_and_returns_ok() {
+        // init:stop({error, reason}) tuple -- any other term -> exits 0.
+        let error_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap());
+        let reason_atom = Term::atom(erly_symbols::Atom::from_utf8(b"reason").unwrap());
+        let status = Term(Repr::Tuple(vec![error_atom, reason_atom]));
+        let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
+        assert!(
+            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
+            "init:stop/1 tuple must return ok, got {result:?}"
+        );
+        assert_eq!(halt, Some(0), "init:stop/1 tuple must set halt code 0");
     }
 
     #[test]
