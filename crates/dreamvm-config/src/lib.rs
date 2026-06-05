@@ -81,10 +81,14 @@
 
 #![forbid(unsafe_code)]
 
+mod cgroup;
 mod seed;
 mod vm_args;
 mod vm_config;
 
+pub use cgroup::{
+    MemoryLimit, advisory_atom_table_size, advisory_max_processes, read_memory_limit,
+};
 pub use seed::{LoadAppError, SeedError, seed_app_env, seed_sys_config};
 pub use vm_args::{parse_vm_flags, vm_arg_value};
 pub use vm_config::{

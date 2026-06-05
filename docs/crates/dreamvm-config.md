@@ -69,6 +69,19 @@ remain supported for OTP-release compatibility and are parsed here too.
 
 ## Scope
 
+- **Cgroup v2 memory-limit detection (#cg-1, v0.6).** `cgroup` module
+  (`src/cgroup.rs`) reads `/proc/self/cgroup`, resolves the container's
+  cgroup v2 path, reads `memory.max`, and parses the limit. Public API:
+  `read_memory_limit() -> Option<MemoryLimit>`,
+  `advisory_max_processes(limit) -> u32`,
+  `advisory_atom_table_size(limit) -> u64`. The advisory functions scale
+  down from OTP defaults (<64 MiB -> 16 384, <256 MiB -> 65 536, <1 GiB
+  -> 262 144, otherwise OTP default 1 048 576). Degrades gracefully to
+  `None` on any I/O or parse failure. The daemon consumer
+  (`apply_cgroup_advisory_defaults` in `dreamvm-cli::daemon_cmd`) applies
+  the advisory defaults only when no explicit `+P` flag was supplied.
+  OTP 26+ reference: `erts/lib_src/common/erl_misc_utils.c`.
+
 - `dream.toml` parser -> `VmConfig` (via the `toml` crate).
 - Precedence resolution, highest wins: CLI flags > environment variables >
   `dream.toml` > built-in defaults. One documented merge order; each field
