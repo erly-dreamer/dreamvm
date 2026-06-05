@@ -97,7 +97,7 @@ fn assert_pass(result: &Term, fixture_name: &str) {
 /// run with `--test-threads=1`. Mark `#[ignore]` so `cargo test` doesn't count
 /// them as new failures; run explicitly with `-- --ignored` + `--test-threads=1`.
 #[test]
-#[ignore = "unlink_ack_protocol fixture calls erlang:spawn/1(Fun), which DREAM does not yet register; needs the spawn/1 fun-spawn BIF (gap not the original BifTable-dup blocker)"]
+#[ignore = "unlink_ack_protocol fixture now resolves spawn/1 (commit 8b8d399) but the child process running the closure does not appear to be scheduled before the parent's `receive {b_exiting, B}` times the scheduler drain test out. Needs a deeper look at SpawnIntent::Mfa closure entry vs. the captured-env initial-register convention."]
 fn unlink_ack_protocol_passes() {
     // Exercises the OTP async unlink protocol end-to-end:
     //   1. link(B) -> unlink(B) -> B runs -> no exit arrives after unlink.
