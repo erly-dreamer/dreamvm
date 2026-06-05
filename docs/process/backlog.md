@@ -1569,15 +1569,23 @@ ships that DREAM is missing.
 
 ## VM-wide resource limits
 
-- **`+P` enforcement at spawn.** Parse-and-store exists; the
-  enforcement check in `ProcessTable::spawn` does not. A spawn
-  flood fills the unbounded HashMap until OOM. OTP raises
-  `error:system_limit`. **Top resilience blocker.**
-- **`+e` ETS table enforcement.** Same shape: `EtsRegistry::
-  new_table` has no cap. ETS leak grows HashMap unbounded.
-- **`erlang:system_info(dist_buf_busy_limit)` key** -- `+zdbbl`
-  value query. `net_kernel` + monitoring tools call this; returns
-  badarg today.
+- ~~**`+P` enforcement at spawn.**~~ CLOSED. `ProcessTable` gains
+  `max_processes` (default 1 048 576, wired from `+P`), `try_spawn` /
+  `try_spawn_link` cap-checked variants, `SpawnLimitError` typed error.
+  All BEAM spawn BIFs use the checked path and raise `error:system_limit`
+  on overflow. Internal VM paths keep the un-checked `spawn` / `spawn_link`
+  (panic on overflow, never user-triggered). Tests: 4 unit tests.
+  OTP source: `bif.c::spawn_3` + `erl_process.c::create_process` NULL check.
+- ~~**`+e` ETS table enforcement.**~~ CLOSED. `EtsRegistry` gains
+  `max_tables` (default 1 400, wired from `+e`). `new_table` returns
+  `Err(EtsError::SystemLimit)` -- which maps to `error:system_limit` -- when
+  the cap is hit. Tests: 4 unit tests.
+  OTP source: `erl_db.c::ets_new_2` + `erl_db.h::DB_DEF_MAX_TABS`.
+- ~~**`erlang:system_info(dist_buf_busy_limit)` key.**~~ CLOSED.
+  `SchedulerInfo` gains `dist_buf_busy_limit` (default 1 048 576 bytes =
+  OTP's `ERTS_DE_BUSY_LIMIT`). `+zdbbl` arg is now stored in bytes.
+  `system_info_value` handles the key. Tests: 2 .beam-fixture tests.
+  OTP source: `erl_bif_info.c::system_info_1` + `dist.h::ERTS_DE_BUSY_LIMIT`.
 
 ## Process-level resource caps (per-process flags wire up)
 
