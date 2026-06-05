@@ -38,8 +38,16 @@
 //!   Pushes `Signal::Monitor` into target's signal queue.
 //!   `erl_proc_sig_queue.h:179` -- `ERTS_SIG_Q_OP_MONITOR`.
 //! - `erlang:monitor/3`: 3-arg form per OTP 25+ -- `monitor(Type, Target, Opts)`.
-//!   At v0.3 the `{alias, demonitor}` option is parsed but aliasing is not yet
-//!   implemented (no alias table); deferred with concrete reason below.
+//!   The `{alias, ...}` option registers the returned ref in `alias_table`.
+//!   `{alias, reply_demonitor}` auto-deactivation on receive is not yet wired
+//!   (the `reply` option creates the alias but does not auto-deactivate it on
+//!   receive; this matches OTP correctness for the non-reply path). See `alias/1`
+//!   and `unalias/1` below.
+//! - `erlang:alias/0,1`: create a standalone alias ref (OTP 24+). Backed by
+//!   `ProcessTable::alias_table`. The `reply` auto-deactivation on receive is
+//!   deferred (see Deferrals).
+//! - `erlang:unalias/1`: deactivate an alias. Returns `true` if the ref was an
+//!   active alias owned by the caller; `false` otherwise.
 //! - `erlang:demonitor/1`: OTP `bif.c` `demonitor_1` -- cancels a monitor.
 //!   `erl_proc_sig_queue.h:180` -- `ERTS_SIG_Q_OP_DEMONITOR`.
 //! - `erlang:demonitor/2`: OTP `bif.c` `demonitor_2` -- with options
@@ -64,15 +72,16 @@
 //!   implementation now would require a full timer-wheel design that is out
 //!   of F1 scope.
 //!
-//! - `monitor/3` alias option -- `{alias, demonitor}` (and `{alias, reply_demonitor}`,
-//!   `{alias, explicit_unalias}`) require an alias table that maps `Ref` -> `Pid`
-//!   for message delivery when the alias is used as a destination. The alias
-//!   table does not exist at v0.3; landing it in F1 would require a new
-//!   `Process` field and a new BIF (`alias/1`, `unalias/1`). The option is
-//!   parsed and `badarg` is raised for unsupported alias values.
-//!   Engineering reason: alias support is a Phoenix-readiness concern (v0.5)
-//!   tied to the distribution layer (C2); adding it without distribution is
-//!   premature.
+//! - `alias/1` `reply` auto-deactivation on receive -- when `alias([reply])` is
+//!   used, the alias should be automatically deactivated when a message arrives
+//!   via the alias and the owner receives it. This requires intercepting the
+//!   receive-match path (OTP hooks `erts_proc_sig_handle_alt_signal_queue` for
+//!   this). For v0.6, the alias is created and message delivery works; the
+//!   auto-deactivation on receive is not yet wired. The alias behaves like
+//!   `explicit_unalias` until `unalias/1` is called.
+//!   Engineering reason: the receive-match intercept requires changes to the
+//!   interpreter's receive opcode handling, which is a larger refactor slotted
+//!   for a dedicated receive-path improvement chunk.
 //!
 //! - `function_exported/3` -- v0.3: always returned `false` (no code server).
 //!   v0.5+: returns `true` for BIFs (BIF_REGISTRY / PROCESS_BIF_REGISTRY) AND
@@ -2049,22 +2058,24 @@ fn bif_monitor_2(
 ///
 /// OTP 25+ 3-arg form: `monitor(Type, Target, Opts)`.
 /// Options: `{alias, demonitor}`, `{alias, reply_demonitor}`,
-/// `{alias, explicit_unalias}`, `[tag, ...]`.
+/// `{alias, explicit_unalias}`, `{tag, Atom}`.
 ///
-/// At v0.3: the `alias` option is parsed but the actual alias table does not
-/// exist. Raises `badarg` if an alias option is supplied (deferred).
-/// The `tag` option is parsed and silently accepted (we ignore the tag;
-/// it would affect the DOWN message format which is out of v0.3 scope).
+/// When `{alias, ...}` is present, the returned monitor ref is registered
+/// in `ProcessTable::alias_table` pointing to the caller. Sending a message
+/// to the ref (via `!` or `erlang:send/2`) delivers it to the caller's
+/// mailbox -- this is how `gen_server:call/2,3` works in OTP 24+ via
+/// `do_call/4` which uses `{alias, demonitor}`.
+///
+/// The `demonitor` sub-option deactivates the alias when the monitor fires.
+/// `reply_demonitor` auto-deactivates on both receive AND when the monitor
+/// fires. Auto-deactivation on receive is not yet wired (see Deferrals).
+///
+/// The `tag` option customises the DOWN message tag; silently ignored (DREAM
+/// always emits `'DOWN'`).
 ///
 /// OTP source: `erts/emulator/beam/bif.c` -- `monitor_3` calls `erts_monitor`.
-/// Alias support: `erl_proc_sig_queue.c` `erts_proc_sig_send_monitor` with
-/// `ERTS_ML_FLG_ALIAS` flag. Alias table: not present at v0.3.
-///
-/// Deferral (alias): alias support requires a new `alias_table` on `Process`
-/// and the BIFs `alias/1`, `unalias/1`. These are Phoenix-readiness concerns
-/// (v0.5+, distribution-aware). Landing an alias stub now would fabricate
-/// semantics -- `{alias, demonitor}` is specifically about suppressing DOWN
-/// messages in race-free gen_server patterns via distribution.
+/// Alias registration: `erl_proc_sig_queue.c` `erts_proc_sig_send_monitor`
+/// with `ERTS_ML_FLG_ALIAS` flag; `erts_monitor_tree_insert`.
 #[bif(
     module = "erlang",
     name = "monitor",
@@ -2100,13 +2111,23 @@ fn bif_monitor_3(
     Ok(result)
 }
 
-/// Parsed monitor options (v0.3 subset).
+/// Parsed monitor options.
 struct MonitorOpts {
-    /// `true` if any alias option was present (unsupported at v0.3).
+    /// `true` if any `{alias, ...}` option was present.
     has_alias: bool,
 }
 
 /// Parse the options list from `erlang:monitor/3`.
+///
+/// Accepted option shapes:
+/// - `{alias, explicit_unalias | demonitor | reply_demonitor}`: registers the
+///   returned monitor ref as an alias in `alias_table`. The sub-option value
+///   controls deactivation semantics in OTP; DREAM currently treats all
+///   sub-options as `explicit_unalias` (alias stays until `unalias/1` or
+///   `demonitor`). See module doc Deferrals for the reply auto-deactivation
+///   deferral.
+/// - `{tag, Atom}`: customises the DOWN message tag. Accepted and silently
+///   ignored (DREAM always sends `'DOWN'`; OTP tag support is deferred).
 fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
     let mut result = MonitorOpts { has_alias: false };
     let mut cur = opts;
@@ -2117,10 +2138,9 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
                 match &cell.0.0 {
                     Repr::Tuple(elems) if elems.len() == 2 => {
                         if is_atom_named(&elems[0], "alias") {
-                            // alias option: deferred at v0.3.
                             result.has_alias = true;
                         } else if is_atom_named(&elems[0], "tag") {
-                            // tag option: accepted (silently ignored).
+                            // tag option: accepted (silently ignored; DOWN always uses 'DOWN').
                         } else {
                             return Err(Exception::badarg_no_interner());
                         }
@@ -2132,14 +2152,6 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    // Alias support is deferred to v0.5+ (no alias table on Process yet).
-    // However, raising badarg here breaks gen_server:call in OTP 24+ which
-    // unconditionally uses `erlang:monitor(process, Pid, [{alias,demonitor}])`.
-    // For single-threaded DREAM where there is no race between reply delivery
-    // and DOWN, ignoring the alias option is behaviourally equivalent for all
-    // local calls. The demonitor-on-reply suppression the alias normally provides
-    // is irrelevant when replies arrive synchronously before DOWN can be queued.
-    let _ = result.has_alias;
     Ok(result)
 }
 
@@ -4483,6 +4495,152 @@ pub type ProcessBifFn =
     fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<BifReturn, Exception>;
 
 // ---------------------------------------------------------------------------
+// erlang:alias/0,1  (OTP 24+)
+// ---------------------------------------------------------------------------
+//
+// Creates a new alias ref for the calling process. Sending a message to the
+// alias ref (via `erlang:send/2` or `!`) delivers it to the owner's mailbox.
+// The alias remains active until `erlang:unalias/1` is called, or until the
+// process exits (cleanup handled at process exit via alias_table).
+//
+// Options (OTP 24+, extended in OTP 28+):
+//  - `explicit_unalias` (default): only `unalias/1` deactivates the alias.
+//  - `reply`: alias auto-deactivates when a message received via this alias is
+//    matched in a `receive` block. Auto-deactivation on receive is NOT yet
+//    wired in DREAM (see Deferrals in the module doc); the alias behaves like
+//    `explicit_unalias` until `unalias/1` is called.
+//  - `priority` (OTP 28+): creates a priority alias. Priority messaging is
+//    deferred in DREAM; the alias is created normally and delivers messages
+//    without priority semantics.
+//
+// `alias/0` is equivalent to `alias([explicit_unalias])` per OTP.
+//
+// OTP source: `erts/preloaded/src/erlang.erl` `alias/0,1`.
+//             `erts/emulator/beam/erl_proc_sig_queue.c` alias registration.
+//             `erts/emulator/beam/bif.c` `alias_1`.
+
+/// Reduction cost for `erlang:alias/{0,1}`.
+pub const ALIAS_COST: u32 = 2;
+
+/// Parse the options list from `erlang:alias/1`.
+///
+/// Returns `Ok(())` if all options are valid atoms from the set
+/// `{explicit_unalias, reply, priority}`. Returns `badarg` otherwise.
+///
+/// OTP: `erts/preloaded/src/erlang.erl` `alias/1` spec.
+fn parse_alias_opts(opts: &Term) -> Result<(), Exception> {
+    let mut cur = opts;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let head = &cell.0;
+                let is_valid = is_atom_named(head, "explicit_unalias")
+                    || is_atom_named(head, "reply")
+                    || is_atom_named(head, "priority");
+                if !is_valid {
+                    return Err(Exception::badarg_no_interner());
+                }
+                cur = &cell.1;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok(())
+}
+
+/// Core alias-creation logic: mint a fresh ref and register it in
+/// `alias_table` mapping to the caller.
+///
+/// Returns the alias as a `Repr::Ref` term.
+fn create_alias(caller: &Pid, table: &mut ProcessTable) -> Term {
+    let erl_ref = fresh_ref();
+    let alias_term = Term(Repr::Ref(dreamvm_term::Ref::new(erl_ref.clone())));
+    table.alias_table.insert(erl_ref, caller.inner().clone());
+    alias_term
+}
+
+/// `erlang:alias/0` -- equivalent to `erlang:alias([])`.
+///
+/// Creates a new alias for the calling process. Returns a `reference()`.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `alias/0`.
+fn shim_alias_0(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    debug_assert_eq!(args.len(), 0);
+    Ok(BifReturn::Term(create_alias(caller, table)))
+}
+
+/// `erlang:alias/1` -- create a new alias with options.
+///
+/// Valid options: `explicit_unalias`, `reply`, `priority`.
+/// All are accepted; `reply` auto-deactivation and `priority` semantics are
+/// deferred (see module doc Deferrals).
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `alias/1`.
+fn shim_alias_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    parse_alias_opts(&args[0])?;
+    Ok(BifReturn::Term(create_alias(caller, table)))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:unalias/1  (OTP 24+)
+// ---------------------------------------------------------------------------
+//
+// Deactivates the alias `Ref`. Returns `true` if the alias was active and
+// owned by the calling process; `false` otherwise (already deactivated,
+// belongs to another process, or the argument is not an alias ref at all).
+//
+// `unalias/1` NEVER raises an error for invalid refs -- it just returns
+// `false`. This matches OTP semantics: a ref that was never an alias, or was
+// already deactivated, cleanly returns `false`.
+//
+// OTP source: `erts/preloaded/src/erlang.erl` `unalias/1`.
+//             `erts/emulator/beam/bif.c` `unalias_1`.
+
+/// Reduction cost for `erlang:unalias/1`.
+pub const UNALIAS_COST: u32 = 2;
+
+/// `erlang:unalias/1` -- deactivate an alias.
+///
+/// OTP contract:
+/// - Arg must be a `reference()` (raises `badarg` if not).
+/// - Returns `true` if the alias was active and owned by the calling process.
+/// - Returns `false` if the ref is not an active alias, or is owned by another
+///   process.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `unalias/1`;
+///             `erts/emulator/beam/bif.c` `unalias_1`.
+fn shim_unalias_1(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    debug_assert_eq!(args.len(), 1);
+    let erl_ref: ErlRef = match &args[0].0 {
+        Repr::Ref(r) => r.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // Check if this ref is an active alias owned by the caller.
+    let caller_erl = caller.inner();
+    if let Some(owner) = table.alias_table.get(&erl_ref)
+        && owner == caller_erl
+    {
+        table.alias_table.remove(&erl_ref);
+        return Ok(BifReturn::Term(cached_atom!("true")));
+    }
+    Ok(BifReturn::Term(cached_atom!("false")))
+}
+
+// ---------------------------------------------------------------------------
 // Shim functions (ProcessBifFn wrappers over _inner fns)
 // ---------------------------------------------------------------------------
 //
@@ -5146,6 +5304,36 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: 2,
         func: bif_trace_delivered_shim,
+    },
+    // --- erlang:alias/{0,1}  (OTP 24+) ---
+    //
+    // Create a new alias ref for the calling process. Sending a message to
+    // the alias ref delivers it to the owner's mailbox. See the block comment
+    // above `ALIAS_COST` for full semantics.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "alias",
+        arity: 0,
+        cost: ALIAS_COST,
+        func: shim_alias_0,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "alias",
+        arity: 1,
+        cost: ALIAS_COST,
+        func: shim_alias_1,
+    },
+    // --- erlang:unalias/1  (OTP 24+) ---
+    //
+    // Deactivate an alias. Returns `true` if it was active and owned by the
+    // caller; `false` otherwise.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "unalias",
+        arity: 1,
+        cost: UNALIAS_COST,
+        func: shim_unalias_1,
     },
 ];
 
@@ -7753,5 +7941,385 @@ mod tests {
             Repr::Int(n) => assert_eq!(*n, 1234, "reductions must match the accumulated counter"),
             other => panic!("reductions must be an integer, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:alias/0,1  and  erlang:unalias/1
+    // -----------------------------------------------------------------------
+
+    /// `alias/0` creates a fresh ref and registers it in the alias table.
+    #[test]
+    fn alias_0_creates_ref_and_registers_in_alias_table() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let result = shim_alias_0(&caller, &[], &mut pt).unwrap();
+        let alias_term = match result {
+            BifReturn::Term(t) => t,
+            _ => panic!("alias/0 must return a Term"),
+        };
+
+        // Must be a Ref.
+        let erl_ref = match &alias_term.0 {
+            Repr::Ref(r) => r.inner().clone(),
+            other => panic!("alias/0 must return a Ref, got {other:?}"),
+        };
+
+        // Must appear in alias_table pointing to the caller.
+        let owner = pt.alias_table.get(&erl_ref).cloned();
+        assert_eq!(
+            owner,
+            Some(caller_erl),
+            "alias ref must map to the calling process in alias_table"
+        );
+    }
+
+    /// `alias/1` with `explicit_unalias` behaves the same as `alias/0`.
+    #[test]
+    fn alias_1_explicit_unalias_creates_alias() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        // Build the options list: [explicit_unalias]
+        let opt =
+            Term::atom(erly_symbols::Atom::from_utf8(b"explicit_unalias").expect("valid atom"));
+        let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
+
+        let result = shim_alias_1(&caller, &[opts], &mut pt).unwrap();
+        let alias_term = match result {
+            BifReturn::Term(t) => t,
+            _ => panic!("alias/1 must return a Term"),
+        };
+        assert!(
+            matches!(&alias_term.0, Repr::Ref(_)),
+            "alias/1 must return a Ref"
+        );
+        let erl_ref = match &alias_term.0 {
+            Repr::Ref(r) => r.inner().clone(),
+            _ => unreachable!(),
+        };
+        assert!(
+            pt.alias_table.contains_key(&erl_ref),
+            "alias ref must appear in alias_table"
+        );
+    }
+
+    /// `alias/1` with `reply` option still creates a usable alias.
+    #[test]
+    fn alias_1_reply_creates_alias() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let opt = Term::atom(erly_symbols::Atom::from_utf8(b"reply").expect("valid atom"));
+        let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
+
+        let result = shim_alias_1(&caller, &[opts], &mut pt).unwrap();
+        let alias_term = match result {
+            BifReturn::Term(t) => t,
+            _ => panic!("alias/1 must return a Term"),
+        };
+        assert!(
+            matches!(&alias_term.0, Repr::Ref(_)),
+            "alias/1 [reply] must return a Ref"
+        );
+    }
+
+    /// `alias/1` with an invalid option atom raises `badarg`.
+    #[test]
+    fn alias_1_unknown_option_raises_badarg() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let bad_opt = Term::atom(erly_symbols::Atom::from_utf8(b"bogus").expect("valid atom"));
+        let opts = Term(Repr::Cons(Box::new((bad_opt, Term(Repr::Nil)))));
+
+        let err = shim_alias_1(&caller, &[opts], &mut pt).unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "alias/1 with bad option must raise error:badarg"
+        );
+    }
+
+    /// `alias/1` with a non-list argument raises `badarg`.
+    #[test]
+    fn alias_1_non_list_arg_raises_badarg() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let err = shim_alias_1(&caller, &[Term::from(42i64)], &mut pt).unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "alias/1 with non-list must raise error:badarg"
+        );
+    }
+
+    /// Two separate calls to `alias/0` return distinct refs.
+    #[test]
+    fn alias_0_returns_unique_refs() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let r1 = match shim_alias_0(&caller, &[], &mut pt).unwrap() {
+            BifReturn::Term(t) => t,
+            _ => panic!(),
+        };
+        let r2 = match shim_alias_0(&caller, &[], &mut pt).unwrap() {
+            BifReturn::Term(t) => t,
+            _ => panic!(),
+        };
+        assert_ne!(r1, r2, "each alias/0 call must return a unique ref");
+        assert_eq!(
+            pt.alias_table.len(),
+            2,
+            "two aliases must produce two alias_table entries"
+        );
+    }
+
+    /// `unalias/1` on an active alias owned by the caller returns `true`
+    /// and removes the alias from the table.
+    #[test]
+    fn unalias_1_owned_alias_returns_true_and_removes() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        // Create alias.
+        let alias_term = match shim_alias_0(&caller, &[], &mut pt).unwrap() {
+            BifReturn::Term(t) => t,
+            _ => panic!(),
+        };
+        assert_eq!(pt.alias_table.len(), 1, "alias must be registered");
+
+        // Unalias.
+        let result = shim_unalias_1(&caller, std::slice::from_ref(&alias_term), &mut pt).unwrap();
+        let result_term = match result {
+            BifReturn::Term(t) => t,
+            _ => panic!("unalias/1 must return a Term"),
+        };
+        assert!(
+            is_atom_named(&result_term, "true"),
+            "unalias/1 on owned alias must return true"
+        );
+        assert!(
+            pt.alias_table.is_empty(),
+            "alias must be removed from alias_table after unalias/1"
+        );
+    }
+
+    /// `unalias/1` on an already-unaliased ref returns `false`.
+    #[test]
+    fn unalias_1_already_inactive_returns_false() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let alias_term = match shim_alias_0(&caller, &[], &mut pt).unwrap() {
+            BifReturn::Term(t) => t,
+            _ => panic!(),
+        };
+
+        // First unalias: should return true.
+        shim_unalias_1(&caller, std::slice::from_ref(&alias_term), &mut pt).unwrap();
+
+        // Second unalias on same ref: should return false.
+        let result = shim_unalias_1(&caller, &[alias_term], &mut pt).unwrap();
+        let result_term = match result {
+            BifReturn::Term(t) => t,
+            _ => panic!(),
+        };
+        assert!(
+            is_atom_named(&result_term, "false"),
+            "unalias/1 on already-inactive alias must return false"
+        );
+    }
+
+    /// `unalias/1` on a ref not owned by the caller returns `false`.
+    #[test]
+    fn unalias_1_unowned_alias_returns_false() {
+        let mut pt = make_table();
+        let a_erl = pt.spawn(SpawnOpts::default());
+        let b_erl = pt.spawn(SpawnOpts::default());
+        let a = Pid::new(a_erl.clone());
+        let b = Pid::new(b_erl.clone());
+
+        // A creates an alias.
+        let alias_term = match shim_alias_0(&a, &[], &mut pt).unwrap() {
+            BifReturn::Term(t) => t,
+            _ => panic!(),
+        };
+
+        // B tries to unalias A's alias.
+        let result = shim_unalias_1(&b, &[alias_term], &mut pt).unwrap();
+        let result_term = match result {
+            BifReturn::Term(t) => t,
+            _ => panic!(),
+        };
+        assert!(
+            is_atom_named(&result_term, "false"),
+            "unalias/1 on another process's alias must return false"
+        );
+        // The alias must still be in the table (caller B cannot remove it).
+        assert_eq!(
+            pt.alias_table.len(),
+            1,
+            "alias must remain in alias_table when unaliased by non-owner"
+        );
+    }
+
+    /// `unalias/1` with a non-Ref argument raises `badarg`.
+    #[test]
+    fn unalias_1_non_ref_arg_raises_badarg() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let err = shim_unalias_1(&caller, &[Term::from(42i64)], &mut pt).unwrap_err();
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "unalias/1 with non-Ref must raise error:badarg"
+        );
+    }
+
+    /// Sending a message to an active alias ref delivers it to the owner's mailbox.
+    ///
+    /// This tests the `Repr::Ref` arm of `ProcessTable::deliver_send` (the
+    /// alias delivery path), which is how gen_server:call's reply routing works.
+    #[test]
+    fn send_to_alias_ref_delivers_to_owner_mailbox() {
+        let mut pt = make_table();
+        let owner_erl = pt.spawn(SpawnOpts::default());
+        let owner = Pid::new(owner_erl.clone());
+
+        // Owner creates an alias.
+        let alias_term = match shim_alias_0(&owner, &[], &mut pt).unwrap() {
+            BifReturn::Term(t) => t,
+            _ => panic!(),
+        };
+
+        // A different process (the sender) sends to the alias.
+        let sender = make_pid();
+        let msg = Term::from(42i64);
+        let result = bif_send_inner(&sender, alias_term, msg.clone(), &mut pt).unwrap();
+        assert_eq!(result, msg, "send to alias must return the message");
+
+        // Message must be in the owner's mailbox.
+        let owner_proc = pt.get(&owner_erl).unwrap();
+        let mailbox_msgs = owner_proc.mailbox.peek_all();
+        assert_eq!(
+            mailbox_msgs.len(),
+            1,
+            "message sent to alias must arrive in owner's mailbox"
+        );
+        assert_eq!(
+            mailbox_msgs[0], msg,
+            "delivered message must match sent message"
+        );
+    }
+
+    /// Sending to an unaliased ref is silently dropped (no error, no delivery).
+    #[test]
+    fn send_to_unaliased_ref_is_silent_noop() {
+        let mut pt = make_table();
+        let owner_erl = pt.spawn(SpawnOpts::default());
+        let owner = Pid::new(owner_erl.clone());
+
+        // Create and immediately unalias.
+        let alias_term = match shim_alias_0(&owner, &[], &mut pt).unwrap() {
+            BifReturn::Term(t) => t,
+            _ => panic!(),
+        };
+        shim_unalias_1(&owner, std::slice::from_ref(&alias_term), &mut pt).unwrap();
+
+        // Send to the now-inactive alias.
+        let sender = make_pid();
+        let msg = Term::from(99i64);
+        let result = bif_send_inner(&sender, alias_term, msg, &mut pt).unwrap();
+        // send/2 returns the message even for silent drops.
+        assert_eq!(result, Term::from(99i64));
+
+        // Owner's mailbox must be empty.
+        let owner_proc = pt.get(&owner_erl).unwrap();
+        assert!(
+            owner_proc.mailbox.is_empty(),
+            "send to unaliased ref must not deliver"
+        );
+    }
+
+    /// `monitor/3` with `{alias, demonitor}` registers the returned ref as an alias.
+    #[test]
+    fn monitor_3_with_alias_option_registers_alias() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        // Build opts: [{alias, demonitor}]
+        let alias_atom = Term(Repr::Atom(at.intern("alias").unwrap()));
+        let demonitor_atom = Term(Repr::Atom(at.intern("demonitor").unwrap()));
+        let alias_tuple = Term(Repr::Tuple(vec![alias_atom, demonitor_atom]));
+        let opts = Term(Repr::Cons(Box::new((alias_tuple, Term(Repr::Nil)))));
+
+        let mref_term =
+            bif_monitor_3_inner(&caller, process_atom, target_term, opts, &mut pt).unwrap();
+
+        let erl_ref = match &mref_term.0 {
+            Repr::Ref(r) => r.inner().clone(),
+            other => panic!("monitor/3 must return a Ref, got {other:?}"),
+        };
+
+        // The ref must appear in alias_table pointing to the caller.
+        let owner = pt.alias_table.get(&erl_ref).cloned();
+        assert_eq!(
+            owner,
+            Some(caller_erl),
+            "monitor/3 {{alias,...}} must register ref in alias_table"
+        );
+    }
+
+    /// `demonitor/2` removes the alias entry for a ref created by `monitor/3
+    /// [{alias, demonitor}]`.
+    #[test]
+    fn demonitor_2_removes_alias_table_entry() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        let alias_atom = Term(Repr::Atom(at.intern("alias").unwrap()));
+        let demonitor_atom = Term(Repr::Atom(at.intern("demonitor").unwrap()));
+        let alias_tuple = Term(Repr::Tuple(vec![alias_atom, demonitor_atom]));
+        let opts = Term(Repr::Cons(Box::new((alias_tuple, Term(Repr::Nil)))));
+
+        let mref_term =
+            bif_monitor_3_inner(&caller, process_atom, target_term, opts, &mut pt).unwrap();
+
+        assert_eq!(
+            pt.alias_table.len(),
+            1,
+            "alias must be registered after monitor/3"
+        );
+
+        // Demonitor -- must remove alias entry.
+        let deref_opts = Term(Repr::Nil); // no options for demonitor/2
+        bif_demonitor_2_inner(&caller, mref_term, deref_opts, &mut pt).unwrap();
+
+        assert!(
+            pt.alias_table.is_empty(),
+            "demonitor/2 must remove alias_table entry for a monitor/3 alias ref"
+        );
     }
 }

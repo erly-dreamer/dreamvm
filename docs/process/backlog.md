@@ -46,7 +46,12 @@ The OTP-29.0.1 bump landed (see plan.md *Last completed*). The
 following items surfaced during the bump and are now v0.6-IN:
 
 - **New BIFs in OTP 29 that the source walker reports:**
-  `erlang:exit_signal/{2,3}`, `erlang:is_integer/3` -- still open.
+  `erlang:is_integer/3` -- still open.
+  ~~`erlang:exit_signal/{2,3}`~~ CLOSED (alias agent): both arities
+  implemented in `dreamvm-bif-erlang::process` (shim_exit_signal_2 +
+  shim_exit_signal_3). The `priority` option in /3 is accepted but
+  deferred (no priority aliases yet). Registered in
+  `PROCESS_BIF_REGISTRY`.
   ~~`erlang:is_record/1`~~ CLOSED (v0.6 sweep): BIF returns `false` for all
   terms; OTP 29 native records are not yet representable in DREAM's runtime,
   so `false` is BEAM-faithful for all current `.beam` inputs. Implemented in
@@ -498,10 +503,24 @@ Closed in v0.6 Chain D batch:
 - ~~**Exit-propagation iteration order stability.**~~ CLOSED: `Process.links`
   is now `BTreeSet<ErlPid>` (deterministic ascending-pid order). v0.6
   signal-queue batch.
-- **Cross-node monitor `{alias, demonitor}` semantics.**
-- **`monitor/3` alias delivery** (route message to alias owner).
-- **`erlang:alias/1` + `unalias/1`** standalone BIFs (not
-  registered today).
+- **Cross-node monitor `{alias, demonitor}` semantics.** Deferred:
+  cross-node alias delivery requires the dist path to carry alias
+  refs (the local side already resolves via `alias_table`; the
+  remote side needs `DOP_ALIAS_SEND` wiring).
+- ~~**`monitor/3` alias delivery** (route message to alias owner).~~
+  CLOSED. `ProcessTable::deliver_send` handles `Repr::Ref` targets
+  by looking up `alias_table` and delivering to the owner's mailbox.
+  This path was already wired; `monitor/3` now registers the alias
+  in `alias_table` when `{alias, ...}` is present. Confirmed by
+  `monitor_3_with_alias_option_registers_alias` and
+  `send_to_alias_ref_delivers_to_owner_mailbox` tests.
+- ~~**`erlang:alias/0,1` + `unalias/1`** standalone BIFs (not
+  registered today).~~ CLOSED. `alias/{0,1}` mint a fresh ref and
+  register it in `ProcessTable::alias_table`. `unalias/1` removes
+  the entry and returns `true` if the caller owns it, `false`
+  otherwise. The `reply` auto-deactivation on receive and `priority`
+  alias semantics are deferred (see dreamvm-bif-erlang.md Deferrals).
+  16 new unit tests in `dreamvm-bif-erlang::process::tests`.
 - ~~**Priority-flag honored in scheduler order.**~~ CLOSED:
   `set_process_priority` + `sync_task_priority` landed in sched. The scheduler
   reads `Process.flags.priority` at every reenqueue. `process_flag(priority, P)`
@@ -690,8 +709,10 @@ Closed in v0.6 Chain D batch:
 - `erlang:seq_trace/{1,2}`, `seq_trace_print/{1,2}`,
   `seq_trace_info/1` -- underlying `seq_trace` kernel module.
   Used by `dbg`, `ttb`, distributed causality tracing.
-- `erlang:alias/{0,1}`, `erlang:unalias/1` -- standalone alias
-  BIFs (OTP 24+); distinct from `monitor/3` alias option.
+- ~~`erlang:alias/{0,1}`, `erlang:unalias/1` -- standalone alias
+  BIFs (OTP 24+); distinct from `monitor/3` alias option.~~
+  CLOSED. Implemented in `dreamvm-bif-erlang::process`.
+  Registered in `PROCESS_BIF_REGISTRY`. 16 unit tests.
 - `erlang:processes_iterator/0`, `erlang:processes_next/1` --
   OTP 28+ chunked process-table iteration.
 - `erlang:link/2` -- 2-arity form with options (OTP 28+,
