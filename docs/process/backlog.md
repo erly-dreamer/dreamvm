@@ -509,12 +509,16 @@ Closed in v0.6 Chain D batch:
 - `inet:controlling_process/2` BEAM-faithful semantics.
 - `prim_inet:open/{3,4}` real implementation (currently returns
   `{error, eafnosupport}` stub).
-- `gen_udp:*` (missing entirely). Real consumer list: DNS
-  resolution (`inet:gethostbyname` falls back to gen_udp resolver),
-  service discovery libraries, multicast cluster discovery,
-  Sentry / OpenTelemetry UDP exporters, syslog forwarders. The
-  "not on Phoenix critical path" deferral was too narrow; many
-  production deployments rely on these indirectly.
+- `gen_udp:*` -- **LANDED (v0.6)**. `open/1,2`, `close/1`, `send/3,4`,
+  `recv/2,3`, `controlling_process/2` implemented in `udp.rs`. Active mode
+  delivers `{udp, S, IP, Port, Data}` via `SocketKind::Udp`. Multicast
+  options (`add_membership`, `drop_membership`, `multicast_ttl`,
+  `multicast_loop`) landed; `multicast_if` accept-and-ignored (tokio 1.x
+  gap). `inet:gethostbyname/1,2` landed via `tokio::net::lookup_host`.
+  Remaining gaps: `getopts`/`port`/`sockname` for UDP sockets (dispatch
+  needs extending to `UDP_TABLE`); owner-EOL sweep not yet wired in sched;
+  `multicast_if` needs `socket2` or raw setsockopt. See
+  `docs/crates/dreamvm-bif-inet.md` *Deferred / known gaps*.
 - `resolve_port` via `getservbyname(3)` (currently static table).
 - Active mode owner-check (currently silent on no-owner).
 - TLS session resumption (correctness-acceptable today, perf
@@ -939,9 +943,11 @@ person reach for daily that DREAM may not yet provide?
   early v0.6 chunk; daily-ops blocker.**
 - **`~/.hosts.erlang` parsing** for `net_adm:host_file/0`. Used by
   `net_adm:world/0` and some production cluster-discovery scripts.
-- **`inet:setopts` multicast options** (`add_membership`,
-  `drop_membership`, `multicast_ttl`, `multicast_loop`) -- required
-  for `Cluster.Strategy.Gossip` once `gen_udp` lands.
+- **`inet:setopts` multicast options** -- **LANDED (v0.6)** alongside
+  `gen_udp`. `add_membership`, `drop_membership`, `multicast_ttl`,
+  `multicast_loop` apply via `setsockopt`. `multicast_if` is
+  accept-and-ignored (tokio 1.x gap). `Cluster.Strategy.Gossip` can
+  now use `gen_udp` + multicast.
 - **`kernel sync_nodes_optional` / `sync_nodes_mandatory` env
   keys** -- OTP-native cluster-join-wait mechanism. Production
   release scripts set them; DREAM's AC silently ignores.

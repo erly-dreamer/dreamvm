@@ -170,6 +170,12 @@ fn io_error_term(e: &std::io::Error) -> Term {
 }
 
 /// Flatten a proper Erlang list of integers 0..=255 to a `Vec<u8>`.
+///
+/// `pub(crate)` so `udp.rs` can share the same helper without duplication.
+pub(crate) fn collect_list_bytes_pub(list: &Term) -> Result<Vec<u8>, Exception> {
+    collect_list_bytes(list)
+}
+
 fn collect_list_bytes(list: &Term) -> Result<Vec<u8>, Exception> {
     let mut bytes = Vec::new();
     let mut current = list;
@@ -199,6 +205,12 @@ fn collect_list_bytes(list: &Term) -> Result<Vec<u8>, Exception> {
 /// integer is rejected here (OTP `send/2` takes `iodata()`, which is a binary
 /// or a list -- not a naked integer); only integers nested inside a list are
 /// treated as bytes.
+///
+/// `pub(crate)` so `udp.rs` can share the same helper.
+pub(crate) fn extract_iodata_pub(t: &Term) -> Result<Vec<u8>, Exception> {
+    extract_iodata(t)
+}
+
 fn extract_iodata(t: &Term) -> Result<Vec<u8>, Exception> {
     match &t.0 {
         Repr::Binary(bytes) => Ok(bytes.clone()),
@@ -1072,6 +1084,15 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
     match &socket_term.0 {
         Repr::Resource(_) => {}
         _ => return Err(badarg()),
+    }
+
+    // Delegate to the UDP handler if this is a UDP socket.
+    // `try_udp_setopts` returns:
+    //   `Ok(Some(term))` -- the socket was UDP; result term ready.
+    //   `Ok(None)`       -- not a UDP socket; fall through to TCP path.
+    //   `Err(_)`         -- argument error (propagate).
+    if let Some(result) = crate::udp::try_udp_setopts(&socket_term, &opts_term)? {
+        return Ok(result);
     }
 
     // Walk the opts list, validating structure and extracting the last

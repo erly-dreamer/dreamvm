@@ -51,9 +51,68 @@ and Phoenix Channels WebSocket upgrades.
 
 ### Deferred from v0.4 scope
 
-- **UDP sockets (`gen_udp:`).** Not required for the v0.5 acceptance path.
-  v0.6-IN (BEAM parity).
 - **SCTP (`gen_sctp:`).** Out of domain.
+
+## v0.6 gen_udp + multicast + inet:gethostbyname (landed)
+
+### gen_udp BIF surface
+
+All implementation lives in `crates/dreamvm-bif-inet/src/udp.rs`.
+
+- `gen_udp:open/1` -- bind UDP socket to port (0 = OS-assigned).
+- `gen_udp:open/2` -- bind with options: `{ip, IpAddr}`, `{active, Mode}`,
+  `{recbuf, N}` (accept-and-ignore), `{sndbuf, N}` (accept-and-ignore),
+  `{broadcast, Bool}`, `inet6`.
+- `gen_udp:close/1` -- close socket, deregister active-mode delivery, `ok`.
+- `gen_udp:send/3` -- `(Socket, {IP, Port}, Data)` -- sends datagram via trap.
+- `gen_udp:send/4` -- `(Socket, IP, Port, Data)` -- sends datagram via trap.
+- `gen_udp:recv/2` -- `(Socket, Length)` -- blocking recv via trap, returns
+  `{ok, {IP, Port, Data}}` or `{error, Reason}`.
+- `gen_udp:recv/3` -- `(Socket, Length, Timeout)` -- recv with timeout.
+- `gen_udp:controlling_process/2` -- transfer ownership, re-target active-mode
+  delivery.
+
+Active mode: `inet:setopts({active, once|true|N})` on a UDP socket arms a
+tokio reader task that delivers `{udp, Socket, IP, Port, Data}` /
+`{udp_closed, S}` / `{udp_error, S, Reason}` / `{udp_passive, S}` to the
+controlling process. The `SocketKind::Udp` variant in
+`dreamvm-resources::socket_delivery` handles the UDP atom family.
+
+### inet multicast options (via `inet:setopts/2` on UDP sockets)
+
+`bif_setopts_2` now delegates to `udp::try_udp_setopts` when the socket is a
+UDP resource:
+
+- `{add_membership, {GroupIP, IfaceIP}}` -- `join_multicast_v4`.
+- `{drop_membership, {GroupIP, IfaceIP}}` -- `leave_multicast_v4`.
+- `{multicast_ttl, N}` -- `set_multicast_ttl_v4`.
+- `{multicast_loop, Bool}` -- `set_multicast_loop_v4`.
+- `{multicast_if, IfaceIP}` -- accepted-and-ignored (tokio 1.x does not expose
+  `IP_MULTICAST_IF`; tracked as a v0.6 gap below).
+
+### inet:gethostbyname/1,2
+
+Resolves via `tokio::net::lookup_host` (OS `getaddrinfo`). Returns
+`{ok, {hostent, Name, [], AddrType, AddrLen, AddrList}}` on success,
+`{error, nxdomain}` on resolution failure.
+
+### Deferred / known gaps
+
+- **`multicast_if` (`IP_MULTICAST_IF`)**: tokio 1.x exposes no setter. The
+  option is accepted-and-ignored. Fix requires either `socket2` crate or a
+  raw `setsockopt` wrapper; tracked as a v0.6 follow-up.
+- **IPv6 multicast**: `join_multicast_v6` / `leave_multicast_v6` require
+  an interface index (not available from the 2-tuple address form OTP uses).
+  Returns `{error, einval}` on IPv6 membership attempts.
+- **UDP `inet:getopts/2`**: the UDP socket is not in `SOCKET_TABLE` so the
+  existing `getopts` BIF returns `badarg`. A follow-up should teach `getopts`
+  to also look in `UDP_TABLE`.
+- **`inet:port/1` / `inet:sockname/1` for UDP**: same gap -- UDP sockets are
+  not in `SOCKET_TABLE`. `local_addr` is stored on `UdpSocketState`; the
+  dispatch just needs extending.
+- **Owner-EOL UDP sweep**: `close_owned_udp_for_owner` is implemented but
+  not yet called from the scheduler's process-exit path. Needs wiring in
+  `dreamvm-sched` alongside the TCP counterpart.
 
 ## Out of scope
 

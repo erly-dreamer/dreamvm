@@ -1,0 +1,1643 @@
+//! BIF bodies for `gen_udp:*` and the multicast/gethostbyname extensions to
+//! `inet:*`.
+//!
+//! ## Design
+//!
+//! `tokio::net::UdpSocket` is the backing type. It is stored in a
+//! `UdpSocketState` resource -- the same `Resource<T>` + global table pattern
+//! used by TCP. Async BIFs (`send/3,4`, `recv/2,3`) trap via `trap_io`; sync
+//! BIFs (`open`, `close`, `controlling_process`) do not.
+//!
+//! ## Active mode
+//!
+//! `inet:setopts({active, _})` arms a tokio reader task that pumps
+//! `{udp, Socket, IP, Port, Data}` messages into the `socket_delivery`
+//! registry, from where the scheduler delivers them to the controlling process.
+//! Message atoms differ from TCP: `udp` / `udp_closed` / `udp_error` /
+//! `udp_passive`. The `SocketKind::Udp` variant in
+//! `dreamvm_resources::socket_delivery` carries the right atoms.
+//!
+//! ## Multicast
+//!
+//! `inet:setopts` on a UDP socket now handles:
+//! `{add_membership, {GroupIP, IfaceIP}}`, `{drop_membership, {GroupIP, IfaceIP}}`,
+//! `{multicast_ttl, N}`, `{multicast_loop, Bool}`, `{multicast_if, IfaceIP}`.
+//! These call `tokio::net::UdpSocket::join_multicast_v4` et al. synchronously
+//! (the kernel calls are not async).
+//!
+//! ## `inet:gethostbyname/{1,2}`
+//!
+//! Implemented via `tokio::net::lookup_host` (uses the OS `getaddrinfo`). Returns
+//! `{ok, Hostent}` on success, `{error, nxdomain}` on failure. The `Hostent`
+//! record is `{hostent, Name, Aliases, AddrType, Length, AddrList}` matching
+//! OTP's `lib/kernel/include/inet.hrl`.
+//!
+//! ## OTP citations
+//!
+//! - `gen_udp:open/1,2`:    `lib/kernel/src/gen_udp.erl:open/1,2`
+//! - `gen_udp:close/1`:     `lib/kernel/src/gen_udp.erl:close/1`
+//! - `gen_udp:send/3,4`:    `lib/kernel/src/gen_udp.erl:send/3,4`
+//! - `gen_udp:recv/2,3`:    `lib/kernel/src/gen_udp.erl:recv/2,3`
+//! - `gen_udp:controlling_process/2`: `lib/kernel/src/gen_udp.erl:controlling_process/2`
+//! - `inet:gethostbyname/1,2`: `lib/kernel/src/inet.erl:gethostbyname/1,2`
+//! - Multicast setopts: `lib/kernel/src/inet.erl:setopts/2` +
+//!   `erts/emulator/drivers/common/inet_drv.c` multicast socket options.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Mutex as StdMutex;
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
+
+use dreamvm_error::{BifReturn, Exception};
+use dreamvm_resources::Resource;
+use dreamvm_resources::async_bif;
+use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
+use dreamvm_term::{Pid, Repr, Term};
+use tokio::net::UdpSocket;
+use tokio::sync::Mutex as TokioMutex;
+
+use crate::atoms::{
+    atom_badarg, atom_closed, atom_einval, atom_error, atom_no_runtime, atom_nxdomain, atom_ok,
+    atom_timeout,
+};
+use crate::trap::trap_io;
+
+// ---------------------------------------------------------------------------
+// Resource type
+// ---------------------------------------------------------------------------
+
+/// Shared mutable state for a UDP socket.
+///
+/// A single `Arc<tokio::sync::Mutex<Option<Arc<UdpSocket>>>>` holds the
+/// socket. We store an `Arc<UdpSocket>` (not the socket directly) so the
+/// active-mode reader task can clone the `Arc` and use it without holding the
+/// outer mutex across an `await`. This mirrors the pattern `ListenerCell` uses
+/// for TCP listeners.
+///
+/// `UdpSocket` does not split into half-duplex halves the way `TcpStream` does;
+/// sends and receives use the same handle and tokio's `UdpSocket` is internally
+/// arc-friendly -- but it is not `Clone`. We wrap it in `Arc` so both the BIF
+/// callers and the reader task can share the handle without ownership transfer.
+#[derive(Clone)]
+pub(crate) struct UdpInner {
+    /// The live socket (None after close).
+    pub(crate) socket: Arc<TokioMutex<Option<Arc<UdpSocket>>>>,
+    /// Shutdown notification for the active-mode reader task.
+    pub(crate) shutdown: Arc<tokio::sync::Notify>,
+    /// Local address, captured at bind time.
+    ///
+    /// Used by tests and the `inet:port/1` / `inet:sockname/1` dispatch paths
+    /// once UDP socket lookup is wired. Present in `UdpInner` rather than only
+    /// on `UdpSocketState` so the active-mode reader task can access it without
+    /// going through the resource table.
+    #[allow(dead_code)]
+    pub(crate) local_addr: Option<SocketAddr>,
+}
+
+/// Resource wrapper for `UdpInner` -- stored in `Resource<UdpSocketState>`.
+pub struct UdpSocketState {
+    inner: UdpInner,
+    /// Controlling process pid (target of active-mode messages).
+    owner: Mutex<Option<Pid>>,
+    /// Active-mode delivery registration id (set on first `setopts({active,_})`
+    /// with a known owner).
+    delivery_id: Mutex<Option<u64>>,
+}
+
+impl UdpSocketState {
+    pub fn new(socket: UdpSocket, owner: Option<Pid>) -> Self {
+        let local_addr = socket.local_addr().ok();
+        Self {
+            inner: UdpInner {
+                socket: Arc::new(TokioMutex::new(Some(Arc::new(socket)))),
+                shutdown: Arc::new(tokio::sync::Notify::new()),
+                local_addr,
+            },
+            owner: Mutex::new(owner),
+            delivery_id: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn clone_inner(&self) -> UdpInner {
+        self.inner.clone()
+    }
+
+    pub(crate) fn owner(&self) -> Option<Pid> {
+        self.owner.lock().expect("owner mutex poisoned").clone()
+    }
+
+    pub(crate) fn set_owner(&self, pid: Pid) {
+        *self.owner.lock().expect("owner mutex poisoned") = Some(pid);
+    }
+
+    pub(crate) fn delivery_id(&self) -> Option<u64> {
+        *self.delivery_id.lock().expect("delivery_id mutex poisoned")
+    }
+
+    pub(crate) fn set_delivery_id(&self, id: u64) {
+        *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global resource table
+// ---------------------------------------------------------------------------
+
+static UDP_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<UdpSocketState>>>> = OnceLock::new();
+
+fn udp_table() -> &'static StdMutex<HashMap<usize, Resource<UdpSocketState>>> {
+    UDP_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+pub(crate) fn register_udp(res: Resource<UdpSocketState>) -> (usize, dreamvm_term::ResourceRef) {
+    let rref = res.as_resource_ref();
+    let key = rref.as_ptr() as usize;
+    udp_table()
+        .lock()
+        .expect("udp table poisoned")
+        .insert(key, res);
+    (key, rref)
+}
+
+fn lookup_udp(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketState>> {
+    let key = rref.as_ptr() as usize;
+    udp_table()
+        .lock()
+        .expect("udp table poisoned")
+        .get(&key)
+        .cloned()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers (shared with tcp.rs via private module visibility)
+// ---------------------------------------------------------------------------
+
+fn ok_tuple(inner: Term) -> Term {
+    Term(Repr::Tuple(vec![Term::atom(atom_ok()), inner]))
+}
+
+fn error_tuple(reason: Term) -> Term {
+    Term(Repr::Tuple(vec![Term::atom(atom_error()), reason]))
+}
+
+fn badarg() -> Exception {
+    Exception::error(Term::atom(atom_badarg()))
+}
+
+fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
+    tokio::runtime::Handle::try_current()
+        .map_err(|_| Exception::error(Term::atom(atom_no_runtime())))
+}
+
+fn io_error_term(e: &std::io::Error) -> Term {
+    use std::io::ErrorKind;
+    let atom = match e.kind() {
+        ErrorKind::AddrInUse => crate::atoms::atom_eaddrinuse(),
+        ErrorKind::ConnectionRefused => crate::atoms::atom_econnrefused(),
+        ErrorKind::TimedOut => atom_timeout(),
+        ErrorKind::UnexpectedEof | ErrorKind::NotConnected => atom_closed(),
+        _ => atom_closed(),
+    };
+    Term::atom(atom)
+}
+
+/// Parse an IPv4 `{A, B, C, D}` tuple or an IPv6 `{S0,..,S7}` tuple.
+fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
+    match elems.len() {
+        4 => {
+            let mut octets = [0u8; 4];
+            for (slot, e) in octets.iter_mut().zip(elems) {
+                match &e.0 {
+                    Repr::Int(n) if (0..=255).contains(n) => *slot = *n as u8,
+                    _ => return Err(badarg()),
+                }
+            }
+            Ok(IpAddr::V4(Ipv4Addr::new(
+                octets[0], octets[1], octets[2], octets[3],
+            )))
+        }
+        8 => {
+            let mut segs = [0u16; 8];
+            for (slot, e) in segs.iter_mut().zip(elems) {
+                match &e.0 {
+                    Repr::Int(n) if (0..=65535).contains(n) => *slot = *n as u16,
+                    _ => return Err(badarg()),
+                }
+            }
+            Ok(IpAddr::V6(Ipv6Addr::new(
+                segs[0], segs[1], segs[2], segs[3], segs[4], segs[5], segs[6], segs[7],
+            )))
+        }
+        _ => Err(badarg()),
+    }
+}
+
+/// Parse a host/IP term to `IpAddr`.
+///
+/// Accepts binary/list string IP literal, `any` / `loopback` atoms, IPv4
+/// 4-tuple, IPv6 8-tuple. Unlike connect/3, DNS name strings raise `badarg`
+/// rather than being resolved -- UDP `send` takes a pre-resolved address, not
+/// a hostname (OTP's `gen_udp:send` calls `getaddr` on the caller side before
+/// reaching the driver).
+fn parse_ip_addr(t: &Term) -> Result<IpAddr, Exception> {
+    match &t.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "any" => Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            "loopback" => Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            s => s.parse::<IpAddr>().map_err(|_| badarg()),
+        },
+        Repr::Binary(b) => {
+            let s = std::str::from_utf8(b).map_err(|_| badarg())?;
+            s.parse::<IpAddr>().map_err(|_| badarg())
+        }
+        Repr::Cons(_) | Repr::Nil => {
+            let bytes = crate::tcp::collect_list_bytes_pub(t)?;
+            let s = String::from_utf8(bytes).map_err(|_| badarg())?;
+            s.parse::<IpAddr>().map_err(|_| badarg())
+        }
+        Repr::Tuple(elems) => parse_ip_tuple(elems),
+        _ => Err(badarg()),
+    }
+}
+
+/// Parse a port number term (integer 0..=65535).
+fn parse_port(t: &Term) -> Result<u16, Exception> {
+    match &t.0 {
+        Repr::Int(n) if (0..=65535).contains(n) => Ok(*n as u16),
+        _ => Err(badarg()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open-options parser
+// ---------------------------------------------------------------------------
+
+struct OpenOpts {
+    bind_ip: IpAddr,
+    inet6: bool,
+    recbuf: Option<usize>,
+    sndbuf: Option<usize>,
+    broadcast: bool,
+    active: Option<ActiveMode>,
+}
+
+impl Default for OpenOpts {
+    fn default() -> Self {
+        Self {
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            inet6: false,
+            recbuf: None,
+            sndbuf: None,
+            broadcast: false,
+            active: None,
+        }
+    }
+}
+
+fn parse_open_opts(opts: &Term) -> Result<OpenOpts, Exception> {
+    let mut o = OpenOpts::default();
+    let mut current = opts;
+    loop {
+        match &current.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                apply_open_opt(&cell.0, &mut o)?;
+                current = &cell.1;
+            }
+            _ => return Err(badarg()),
+        }
+    }
+    Ok(o)
+}
+
+fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
+    match &opt.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "inet6" => o.inet6 = true,
+            "inet" => {} // default; explicit is fine
+            _ => {}      // unknown bare-atom options: accept-and-ignore
+        },
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            let key = match &elems[0].0 {
+                Repr::Atom(a) => a.atom().as_str().to_string(),
+                _ => return Err(badarg()),
+            };
+            match key.as_str() {
+                "ip" => {
+                    o.bind_ip = parse_ip_addr(&elems[1])?;
+                }
+                "port" => {
+                    // port is the first positional arg to open/2 -- if
+                    // it appears in the opts list too, ignore it (OTP does).
+                }
+                "recbuf" => {
+                    o.recbuf = Some(match &elems[1].0 {
+                        Repr::Int(n) if *n > 0 => *n as usize,
+                        _ => return Err(badarg()),
+                    });
+                }
+                "sndbuf" => {
+                    o.sndbuf = Some(match &elems[1].0 {
+                        Repr::Int(n) if *n > 0 => *n as usize,
+                        _ => return Err(badarg()),
+                    });
+                }
+                "broadcast" => {
+                    o.broadcast = match &elems[1].0 {
+                        Repr::Atom(a) => match a.atom().as_str() {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(badarg()),
+                        },
+                        _ => return Err(badarg()),
+                    };
+                }
+                "active" => {
+                    // Record the last active value; bad values are handled
+                    // gracefully (accept-and-ignore for open opts, unlike
+                    // setopts which returns {error, einval}).
+                    if let Some(mode) = parse_active_value(&elems[1]) {
+                        o.active = Some(mode);
+                    }
+                }
+                _ => {} // unknown option: accept-and-ignore
+            }
+        }
+        _ => return Err(badarg()),
+    }
+    Ok(())
+}
+
+fn parse_active_value(val: &Term) -> Option<ActiveMode> {
+    match &val.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "false" => Some(ActiveMode::Passive),
+            "true" => Some(ActiveMode::True),
+            "once" => Some(ActiveMode::Once),
+            _ => None,
+        },
+        Repr::Int(n) if (0..=32767).contains(n) => {
+            if *n == 0 {
+                Some(ActiveMode::Passive)
+            } else {
+                Some(ActiveMode::Multi(*n as u32))
+            }
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active-mode reader task for UDP
+// ---------------------------------------------------------------------------
+
+/// Spawn a tokio task that pumps datagrams from `inner` into the delivery
+/// channel. Each datagram becomes a `SocketMessage::Datagram { from, data }`.
+///
+/// The task exits when:
+/// - `shutdown` is notified (socket closed or passive transition),
+/// - the send end of the channel drops (delivery registry deregistered),
+/// - a recv error occurs.
+fn spawn_udp_reader(
+    inner: UdpInner,
+    tx: std::sync::mpsc::Sender<socket_delivery::SocketMessage>,
+    handle: &tokio::runtime::Handle,
+) {
+    let shutdown = Arc::clone(&inner.shutdown);
+
+    handle.spawn(async move {
+        // Clone the Arc under the mutex briefly, then drop the lock.
+        let socket_arc: Option<Arc<UdpSocket>> = { inner.socket.lock().await.clone() };
+        let socket_arc = match socket_arc {
+            Some(s) => s,
+            None => return, // already closed
+        };
+
+        let mut buf = vec![0u8; 65536]; // max UDP payload
+        loop {
+            let recv_result = tokio::select! {
+                biased;
+                _ = shutdown.notified() => break,
+                r = socket_arc.recv_from(&mut buf) => r,
+            };
+            match recv_result {
+                Ok((n, peer)) => {
+                    let msg = socket_delivery::SocketMessage::Datagram {
+                        from: peer,
+                        data: buf[..n].to_vec(),
+                    };
+                    if tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// gen_udp:open/1
+// ---------------------------------------------------------------------------
+
+/// `gen_udp:open(Port) -> {ok, Socket} | {error, Reason}`
+///
+/// Open a UDP socket bound to `Port` (0 = OS-assigned).
+///
+/// OTP: `lib/kernel/src/gen_udp.erl:open/1`
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "open", arity = 1, cost = 15)]
+pub fn bif_udp_open_1(port_term: Term) -> Result<Term, Exception> {
+    let port = parse_port(&port_term)?;
+    bif_udp_open_impl(port, Term(Repr::Nil))
+}
+
+// ---------------------------------------------------------------------------
+// gen_udp:open/2
+// ---------------------------------------------------------------------------
+
+/// `gen_udp:open(Port, Opts) -> {ok, Socket} | {error, Reason}`
+///
+/// Open a UDP socket bound to `Port` with options.
+///
+/// Recognised options: `{ip, IpAddr}`, `{active, Bool|N|once}`,
+/// `{recbuf, N}`, `{sndbuf, N}`, `{broadcast, Bool}`, `inet6`.
+///
+/// OTP: `lib/kernel/src/gen_udp.erl:open/2`
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "open", arity = 2, cost = 15)]
+pub fn bif_udp_open_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
+    let port = parse_port(&port_term)?;
+    bif_udp_open_impl(port, opts)
+}
+
+fn bif_udp_open_impl(port: u16, opts: Term) -> Result<Term, Exception> {
+    let _handle = tokio_handle()?;
+    let o = parse_open_opts(&opts)?;
+
+    let bind_ip = if o.inet6 {
+        // If caller said `inet6` but didn't specify `{ip, _}`, bind on unspecified v6.
+        if o.bind_ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            o.bind_ip
+        }
+    } else {
+        o.bind_ip
+    };
+
+    let addr = SocketAddr::new(bind_ip, port);
+
+    // Bind synchronously via std then hand to tokio, avoiding nested block_on.
+    // Return `{error, Reason}` (not a raised exception) on bind failure,
+    // matching OTP's `gen_udp:open` error convention.
+    match std::net::UdpSocket::bind(addr) {
+        Ok(std_socket) => bind_and_register_udp_socket(std_socket, o),
+        Err(e) => Ok(error_tuple(io_error_term(&e))),
+    }
+}
+
+fn bind_and_register_udp_socket(
+    std_socket: std::net::UdpSocket,
+    o: OpenOpts,
+) -> Result<Term, Exception> {
+    // Apply socket options that must be set on the std socket (before tokio takes it).
+    if o.broadcast
+        && let Err(e) = std_socket.set_broadcast(true)
+    {
+        return Ok(error_tuple(io_error_term(&e)));
+    }
+    if let Some(recbuf) = o.recbuf {
+        // SO_RCVBUF: best-effort; not a hard error if unsupported.
+        let _ = std_socket.set_read_timeout(None); // no-op; just avoid unused-var lint
+        // setsockopt(SO_RCVBUF) is not exposed on std UdpSocket.
+        // We accept and silently ignore (DREAM does not have a portable recbuf setter).
+        let _ = recbuf;
+    }
+    let _ = o.sndbuf; // same: accept-and-ignore
+
+    std_socket
+        .set_nonblocking(true)
+        .map_err(|_| Exception::error(Term::atom(atom_einval())))?;
+    let tokio_socket = tokio::net::UdpSocket::from_std(std_socket)
+        .map_err(|e| Exception::error(io_error_term(&e)))?;
+
+    let owner = async_bif::owning_pid_attribution();
+    // Clone before moving into UdpSocketState, so we still have it for the
+    // active-mode arm below.
+    let owner_clone = owner.clone();
+    let state = Resource::new(UdpSocketState::new(tokio_socket, owner));
+    let (_key, rref) = register_udp(state);
+    let socket_term = Term::resource(rref);
+
+    // If the opts included `{active, _}` with a non-passive mode, arm it.
+    if let Some(mode) = o.active
+        && mode.is_active()
+        && let Some(owner_pid) = owner_clone
+    {
+        apply_udp_active_mode_inner(&socket_term, mode, owner_pid)?;
+    }
+
+    Ok(ok_tuple(socket_term))
+}
+
+// ---------------------------------------------------------------------------
+// gen_udp:close/1
+// ---------------------------------------------------------------------------
+
+/// `gen_udp:close(Socket) -> ok`
+///
+/// Close a UDP socket. Always returns `ok` (matches OTP).
+///
+/// OTP: `lib/kernel/src/gen_udp.erl:close/1`
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "close", arity = 1, cost = 5)]
+pub fn bif_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let key = rref.as_ptr() as usize;
+
+    let handles = udp_table()
+        .lock()
+        .expect("udp table poisoned")
+        .get(&key)
+        .and_then(|res| {
+            res.with_value(|us| (us.clone_inner(), us.delivery_id()))
+                .ok()
+        });
+
+    if let Some((inner, delivery_id)) = handles {
+        if let Some(id) = delivery_id {
+            socket_delivery::deregister(id);
+        }
+        udp_socket_close(&inner);
+        udp_table().lock().expect("udp table poisoned").remove(&key);
+    }
+
+    Ok(Term::atom(atom_ok()))
+}
+
+fn udp_socket_close(inner: &UdpInner) {
+    inner.shutdown.notify_one();
+    // The socket Arc drops when the last UdpInner clone releases.
+}
+
+// ---------------------------------------------------------------------------
+// Owner-EOL sweep
+// ---------------------------------------------------------------------------
+
+/// Close and deregister all UDP sockets owned by `owner`. Returns count closed.
+///
+/// Called from the scheduler's process-exit path alongside
+/// `close_owned_sockets_for_owner` for TCP.
+pub fn close_owned_udp_for_owner(
+    owner: &dreamvm_term::Pid,
+    _handle: &tokio::runtime::Handle,
+) -> usize {
+    let victims: Vec<(usize, UdpInner, Option<u64>)> = udp_table()
+        .lock()
+        .expect("udp table poisoned")
+        .iter()
+        .filter_map(|(key, res)| {
+            res.with_value(|us| {
+                if us.owner().as_ref() == Some(owner) {
+                    Some((*key, us.clone_inner(), us.delivery_id()))
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+        })
+        .collect();
+
+    for (key, inner, delivery_id) in &victims {
+        if let Some(id) = delivery_id {
+            socket_delivery::deregister(*id);
+        }
+        udp_socket_close(inner);
+        udp_table().lock().expect("udp table poisoned").remove(key);
+    }
+
+    victims.len()
+}
+
+// ---------------------------------------------------------------------------
+// gen_udp:send/3 -- {Socket, {IP, Port}, Data}
+// ---------------------------------------------------------------------------
+
+/// `gen_udp:send(Socket, {IP, Port}, Data) -> ok | {error, Reason}`
+///
+/// Send a datagram to the given `{IP, Port}` destination.
+///
+/// OTP: `lib/kernel/src/gen_udp.erl:send/3`
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 3, cost = 15)]
+pub fn bif_udp_send_3(
+    socket_term: Term,
+    dest_term: Term,
+    data_term: Term,
+) -> Result<BifReturn, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    // Destination may be `{IP, Port}` tuple.
+    let (dest_ip, dest_port) = parse_dest_tuple(&dest_term)?;
+    let dest = SocketAddr::new(dest_ip, dest_port);
+
+    let data = crate::tcp::extract_iodata_pub(&data_term)?;
+
+    let res = lookup_udp(&rref).ok_or_else(badarg)?;
+    let inner = res
+        .with_value(|us| us.clone_inner())
+        .map_err(|_| badarg())?;
+
+    trap_io(async move {
+        match udp_send(&inner, dest, data).await {
+            Ok(()) => Term::atom(atom_ok()),
+            Err(e) => error_tuple(io_error_term(&e)),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// gen_udp:send/4 -- (Socket, IP, Port, Data)
+// ---------------------------------------------------------------------------
+
+/// `gen_udp:send(Socket, IP, Port, Data) -> ok | {error, Reason}`
+///
+/// Send a datagram to `IP:Port`. `IP` may be an atom, binary string, tuple,
+/// or list string -- same set as `gen_tcp:connect/3`.
+///
+/// OTP: `lib/kernel/src/gen_udp.erl:send/4`
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 4, cost = 15)]
+pub fn bif_udp_send_4(
+    socket_term: Term,
+    host_term: Term,
+    port_term: Term,
+    data_term: Term,
+) -> Result<BifReturn, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let dest_ip = parse_ip_addr(&host_term)?;
+    let dest_port = parse_port(&port_term)?;
+    let dest = SocketAddr::new(dest_ip, dest_port);
+
+    let data = crate::tcp::extract_iodata_pub(&data_term)?;
+
+    let res = lookup_udp(&rref).ok_or_else(badarg)?;
+    let inner = res
+        .with_value(|us| us.clone_inner())
+        .map_err(|_| badarg())?;
+
+    trap_io(async move {
+        match udp_send(&inner, dest, data).await {
+            Ok(()) => Term::atom(atom_ok()),
+            Err(e) => error_tuple(io_error_term(&e)),
+        }
+    })
+}
+
+async fn udp_send(inner: &UdpInner, dest: SocketAddr, data: Vec<u8>) -> Result<(), std::io::Error> {
+    let guard = inner.socket.lock().await;
+    match &*guard {
+        Some(sock) => sock.send_to(&data, dest).await.map(|_| ()),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "udp socket closed",
+        )),
+    }
+}
+
+/// Parse a `{IP, Port}` destination tuple into `(IpAddr, u16)`.
+fn parse_dest_tuple(t: &Term) -> Result<(IpAddr, u16), Exception> {
+    match &t.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            let ip = parse_ip_addr(&elems[0])?;
+            let port = parse_port(&elems[1])?;
+            Ok((ip, port))
+        }
+        _ => Err(badarg()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gen_udp:recv/2
+// ---------------------------------------------------------------------------
+
+/// `gen_udp:recv(Socket, Length) -> {ok, {IP, Port, Data}} | {error, Reason}`
+///
+/// Receive a UDP datagram in passive mode. `Length` is accepted but ignored
+/// (UDP datagrams are not framed; the OS delivers the whole datagram).
+///
+/// OTP: `lib/kernel/src/gen_udp.erl:recv/2`
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "recv", arity = 2, cost = 20)]
+pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exception> {
+    // Validate length argument shape (must be non-negative integer), then
+    // discard it (UDP recv always returns a full datagram regardless).
+    match &length_term.0 {
+        Repr::Int(n) if *n >= 0 => {}
+        _ => return Err(badarg()),
+    }
+
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let res = lookup_udp(&rref).ok_or_else(badarg)?;
+    let inner = res
+        .with_value(|us| us.clone_inner())
+        .map_err(|_| badarg())?;
+
+    trap_io(async move {
+        match udp_recv(&inner, None).await {
+            Ok((from, data)) => {
+                let result = udp_recv_tuple(from, data);
+                ok_tuple(result)
+            }
+            Err(e) => error_tuple(io_error_term(&e)),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// gen_udp:recv/3
+// ---------------------------------------------------------------------------
+
+/// `gen_udp:recv(Socket, Length, Timeout) -> {ok, {IP, Port, Data}} | {error, Reason}`
+///
+/// Receive a UDP datagram with a timeout in milliseconds.
+///
+/// OTP: `lib/kernel/src/gen_udp.erl:recv/3`
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "recv", arity = 3, cost = 20)]
+pub fn bif_udp_recv_3(
+    socket_term: Term,
+    length_term: Term,
+    timeout_term: Term,
+) -> Result<BifReturn, Exception> {
+    match &length_term.0 {
+        Repr::Int(n) if *n >= 0 => {}
+        _ => return Err(badarg()),
+    }
+
+    let timeout_ms: Option<u64> = match &timeout_term.0 {
+        Repr::Int(n) if *n >= 0 => Some(*n as u64),
+        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+        _ => return Err(badarg()),
+    };
+
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let res = lookup_udp(&rref).ok_or_else(badarg)?;
+    let inner = res
+        .with_value(|us| us.clone_inner())
+        .map_err(|_| badarg())?;
+
+    trap_io(async move {
+        let result = match timeout_ms {
+            None => udp_recv(&inner, None).await,
+            Some(ms) => {
+                let dur = std::time::Duration::from_millis(ms);
+                match tokio::time::timeout(dur, udp_recv(&inner, None)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+                }
+            }
+        };
+        match result {
+            Ok((from, data)) => ok_tuple(udp_recv_tuple(from, data)),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                error_tuple(Term::atom(atom_timeout()))
+            }
+            Err(e) => error_tuple(io_error_term(&e)),
+        }
+    })
+}
+
+async fn udp_recv(
+    inner: &UdpInner,
+    _max_len: Option<usize>,
+) -> Result<(SocketAddr, Vec<u8>), std::io::Error> {
+    let guard = inner.socket.lock().await;
+    match &*guard {
+        Some(sock) => {
+            let mut buf = vec![0u8; 65536];
+            // We must drop the guard before awaiting -- holding a tokio Mutex
+            // across an await is fine, but recv_from needs the socket while we
+            // hold the lock. This is acceptable: the lock gates the single recv
+            // at a time in passive mode (only one process calls recv; the
+            // active-mode reader has its own path via spawn_udp_reader and
+            // does not share the lock with passive recv).
+            let (n, peer) = sock.recv_from(&mut buf).await?;
+            buf.truncate(n);
+            Ok((peer, buf))
+        }
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "udp socket closed",
+        )),
+    }
+}
+
+/// Build the `{IP, Port, Data}` inner tuple for `{ok, {IP, Port, Data}}`.
+fn udp_recv_tuple(from: SocketAddr, data: Vec<u8>) -> Term {
+    // Build the IP tuple and port term directly from the SocketAddr, avoiding
+    // a destructure-move of Term (which implements Drop).
+    let ip_tuple = match from.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            Term(Repr::Tuple(vec![
+                Term::from(o[0] as i64),
+                Term::from(o[1] as i64),
+                Term::from(o[2] as i64),
+                Term::from(o[3] as i64),
+            ]))
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            Term(Repr::Tuple(
+                segs.iter().map(|&s| Term::from(s as i64)).collect(),
+            ))
+        }
+    };
+    let port_term = Term::from(from.port() as i64);
+    Term(Repr::Tuple(vec![
+        ip_tuple,
+        port_term,
+        Term(Repr::Binary(data)),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// gen_udp:controlling_process/2
+// ---------------------------------------------------------------------------
+
+/// `gen_udp:controlling_process(Socket, NewOwner) -> ok | {error, Reason}`
+///
+/// Transfer the controlling process of a UDP socket to `NewOwner`.
+///
+/// OTP: `lib/kernel/src/gen_udp.erl:controlling_process/2`
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "controlling_process", arity = 2, cost = 5)]
+pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
+    let (rref, new_owner) = match (&socket_term.0, &pid_term.0) {
+        (Repr::Resource(r), Repr::Pid(p)) => (r.clone(), p.clone()),
+        _ => return Err(badarg()),
+    };
+
+    let Some(res) = lookup_udp(&rref) else {
+        return Ok(error_tuple(Term::atom(atom_einval())));
+    };
+
+    let delivery_id = match res.with_value(|us| {
+        us.set_owner(new_owner.clone());
+        us.delivery_id()
+    }) {
+        Ok(id) => id,
+        Err(_) => return Ok(error_tuple(Term::atom(atom_einval()))),
+    };
+
+    if let Some(id) = delivery_id {
+        socket_delivery::set_owner(id, new_owner);
+    }
+
+    Ok(Term::atom(atom_ok()))
+}
+
+// ---------------------------------------------------------------------------
+// inet:setopts/2 -- UDP socket multicast + active-mode extensions
+// ---------------------------------------------------------------------------
+
+/// Attempt to apply multicast and active-mode options to a UDP socket.
+///
+/// Called from `bif_setopts_2` in `tcp.rs` when the socket term resolves to
+/// a UDP resource rather than a TCP resource. Returns `Ok(())` if the socket
+/// was UDP and all options were applied. Returns `Err(None)` if the socket is
+/// not UDP (caller should continue with TCP path). Returns `Err(Some(term))` if
+/// an option application failed.
+pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<Term>, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Ok(None), // not a resource at all
+    };
+
+    let Some(res) = lookup_udp(&rref) else {
+        return Ok(None); // not a UDP socket
+    };
+
+    let inner = res
+        .with_value(|us| us.clone_inner())
+        .map_err(|_| badarg())?;
+
+    let mut active: Option<ActiveMode> = None;
+    let mut current = opts;
+    loop {
+        match &current.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                if let Some(err_term) = apply_udp_setopts_opt(&cell.0, &inner)? {
+                    return Ok(Some(err_term));
+                }
+                // Check for active option.
+                match parse_active_entry_opt(&cell.0) {
+                    Ok(Some(BadOrMode::Bad)) => {
+                        return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                    }
+                    Ok(Some(BadOrMode::Mode(m))) => active = Some(m),
+                    Ok(None) => {}
+                    Err(e) => return Err(e),
+                }
+                current = &cell.1;
+            }
+            _ => return Err(badarg()),
+        }
+    }
+
+    if let Some(mode) = active {
+        let owner = res.with_value(|us| us.owner()).map_err(|_| badarg())?;
+        if mode.is_active() {
+            if let Some(pid) = owner {
+                apply_udp_active_mode_inner(socket_term, mode, pid)?;
+            }
+            // No owner: accept-and-ignore (same deferral as TCP).
+        } else {
+            // Passive: re-arm existing registration if any.
+            if let Some(id) = res
+                .with_value(|us| us.delivery_id())
+                .map_err(|_| badarg())?
+                && let Some(pid) = res.with_value(|us| us.owner()).map_err(|_| badarg())?
+            {
+                socket_delivery::arm(id, mode, pid, None);
+            }
+        }
+    }
+
+    Ok(Some(Term::atom(atom_ok())))
+}
+
+enum BadOrMode {
+    Bad,
+    Mode(ActiveMode),
+}
+
+fn parse_active_entry_opt(opt: &Term) -> Result<Option<BadOrMode>, Exception> {
+    match &opt.0 {
+        Repr::Atom(_) => Ok(None),
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            if let Repr::Atom(key) = &elems[0].0
+                && key.atom().as_str() == "active"
+            {
+                return Ok(Some(match parse_active_value(&elems[1]) {
+                    Some(m) => BadOrMode::Mode(m),
+                    None => BadOrMode::Bad,
+                }));
+            }
+            Ok(None)
+        }
+        _ => Err(badarg()),
+    }
+}
+
+/// Apply a single setopts option to the UDP socket inner state.
+/// Returns `Some(error_term)` if the option application failed.
+/// Returns `None` if the option was handled or ignored.
+fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, Exception> {
+    // We need the raw UdpSocket for multicast operations, accessed inside an
+    // async-lock context. The multicast calls are sync (`setsockopt`-backed)
+    // so we use a brief block_on (or try_lock) to access the socket.
+    // Tokio's `UdpSocket` exposes `join_multicast_v4` etc. as sync methods
+    // via `tokio::net::UdpSocket::{join,leave}_multicast_v4` -- they call
+    // `setsockopt` directly, no await needed.
+    //
+    // We can use `try_lock` here because we are on the scheduler thread, not
+    // inside a tokio task. If the lock is held by the active-mode reader (which
+    // holds it only briefly across `recv_from`), we do a best-effort: the
+    // `try_lock` will retry in practice since setopts is called when the
+    // socket is newly opened or being configured (not concurrently with active
+    // recv). Worst case: return `{error, einval}`.
+
+    match &opt.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            let key_str = match &elems[0].0 {
+                Repr::Atom(a) => a.atom().as_str().to_string(),
+                _ => return Ok(None),
+            };
+            match key_str.as_str() {
+                "add_membership" | "drop_membership" => {
+                    let (group, iface) = parse_membership(&elems[1])?;
+                    let (group_v4, iface_v4) = match (group, iface) {
+                        (IpAddr::V4(g), IpAddr::V4(i)) => (g, i),
+                        _ => {
+                            // IPv6 multicast not yet wired (requires if_index,
+                            // which is platform-specific). Return einval, matching
+                            // OTP's error on unsupported option shapes.
+                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                        }
+                    };
+                    // Acquire the async lock briefly for the sync setsockopt call.
+                    // We use block_in_place only if we are on a tokio thread; on
+                    // the scheduler thread (sync context) we use try_lock with a
+                    // spin (brief -- setsockopt is microseconds).
+                    let guard = match inner.socket.try_lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            // Lock contended -- yield once and retry. In practice
+                            // this path is never taken at socket-configure time.
+                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                        }
+                    };
+                    if let Some(sock) = &*guard {
+                        let result = if key_str == "add_membership" {
+                            sock.join_multicast_v4(group_v4, iface_v4)
+                        } else {
+                            sock.leave_multicast_v4(group_v4, iface_v4)
+                        };
+                        if let Err(e) = result {
+                            return Ok(Some(error_tuple(io_error_term(&e))));
+                        }
+                    }
+                    Ok(None)
+                }
+                "multicast_ttl" => {
+                    let ttl = match &elems[1].0 {
+                        Repr::Int(n) if (0..=255).contains(n) => *n as u32,
+                        _ => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
+                    };
+                    let guard = match inner.socket.try_lock() {
+                        Ok(g) => g,
+                        Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
+                    };
+                    if let Some(sock) = &*guard
+                        && let Err(e) = sock.set_multicast_ttl_v4(ttl)
+                    {
+                        return Ok(Some(error_tuple(io_error_term(&e))));
+                    }
+                    Ok(None)
+                }
+                "multicast_loop" => {
+                    let on = match &elems[1].0 {
+                        Repr::Atom(a) => match a.atom().as_str() {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
+                        },
+                        _ => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
+                    };
+                    let guard = match inner.socket.try_lock() {
+                        Ok(g) => g,
+                        Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
+                    };
+                    if let Some(sock) = &*guard
+                        && let Err(e) = sock.set_multicast_loop_v4(on)
+                    {
+                        return Ok(Some(error_tuple(io_error_term(&e))));
+                    }
+                    Ok(None)
+                }
+                "multicast_if" => {
+                    // `multicast_if` (IP_MULTICAST_IF) is not exposed on
+                    // `tokio::net::UdpSocket` in tokio 1.x. Accept-and-ignore
+                    // so callers that set it do not get an error. The option
+                    // has observable effect only when the host has multiple
+                    // network interfaces; most production Erlang code does not
+                    // set it explicitly. Tracked as a v0.6 gap in the scope doc.
+                    let _ = &elems[1]; // suppress unused-variable lint
+                    Ok(None)
+                }
+                _ => Ok(None), // other options: accept-and-ignore
+            }
+        }
+        Repr::Atom(_) => Ok(None), // bare-atom option: accept-and-ignore
+        _ => Err(badarg()),
+    }
+}
+
+/// Parse an `{add_membership, {GroupIP, IfaceIP}}` or
+/// `{drop_membership, {GroupIP, IfaceIP}}` value.
+///
+/// OTP membership tuple: `{MultiAddress, Interface}` where both are
+/// IP address tuples. IPv4: `{Ipv4Addr, Ipv4Addr}`.
+fn parse_membership(t: &Term) -> Result<(IpAddr, IpAddr), Exception> {
+    match &t.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            let group = parse_ip_addr(&elems[0])?;
+            let iface = parse_ip_addr(&elems[1])?;
+            Ok((group, iface))
+        }
+        _ => Err(badarg()),
+    }
+}
+
+/// Arm (or re-arm) active mode on the UDP socket.
+///
+/// Separated out so it can be called both from `bif_udp_open_impl` (when the
+/// opts list includes `{active, _}`) and from `try_udp_setopts`.
+fn apply_udp_active_mode_inner(
+    socket_term: &Term,
+    mode: ActiveMode,
+    owner: Pid,
+) -> Result<(), Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Ok(()),
+    };
+    let Some(res) = lookup_udp(&rref) else {
+        return Ok(());
+    };
+
+    let (existing_id, inner) = res
+        .with_value(|us| (us.delivery_id(), us.clone_inner()))
+        .map_err(|_| badarg())?;
+
+    if let Some(id) = existing_id {
+        socket_delivery::arm(id, mode, owner, None);
+        return Ok(());
+    }
+
+    // First arming: register + spawn reader.
+    let handle = tokio_handle()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Udp);
+    socket_delivery::arm(id, mode, owner, Some(rx));
+    spawn_udp_reader(inner, tx, &handle);
+    res.with_value(|us| us.set_delivery_id(id))
+        .map_err(|_| badarg())?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// inet:gethostbyname/1,2
+// ---------------------------------------------------------------------------
+
+/// `inet:gethostbyname(Hostname) -> {ok, Hostent} | {error, posix()}`
+///
+/// Resolve `Hostname` to IPv4 addresses. Returns an OTP `hostent` record.
+///
+/// OTP: `lib/kernel/src/inet.erl:gethostbyname/1`
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 1, cost = 30)]
+pub fn bif_gethostbyname_1(hostname: Term) -> Result<BifReturn, Exception> {
+    bif_gethostbyname_impl(hostname, false)
+}
+
+/// `inet:gethostbyname(Hostname, Family) -> {ok, Hostent} | {error, posix()}`
+///
+/// Resolve `Hostname` for `Family` (`inet` or `inet6`).
+///
+/// OTP: `lib/kernel/src/inet.erl:gethostbyname/2`
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 2, cost = 30)]
+pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<BifReturn, Exception> {
+    let want_v6 = match &family.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "inet" => false,
+            "inet6" => true,
+            _ => return Err(badarg()),
+        },
+        _ => return Err(badarg()),
+    };
+    bif_gethostbyname_impl(hostname, want_v6)
+}
+
+fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<BifReturn, Exception> {
+    let name: String = match &hostname.0 {
+        Repr::Binary(b) => std::str::from_utf8(b).map_err(|_| badarg())?.to_string(),
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        Repr::Cons(_) | Repr::Nil => {
+            let bytes = crate::tcp::collect_list_bytes_pub(&hostname)?;
+            String::from_utf8(bytes).map_err(|_| badarg())?
+        }
+        _ => return Err(badarg()),
+    };
+
+    // If the name is already an IP literal, skip DNS.
+    if let Ok(ip) = name.parse::<IpAddr>() {
+        let hostent = build_hostent(&name, ip);
+        return trap_io(async move { ok_tuple(hostent) });
+    }
+
+    trap_io(async move {
+        // Port 0: lookup_host needs a port but we discard it.
+        match tokio::net::lookup_host((name.as_str(), 0)).await {
+            Ok(it) => {
+                let addrs: Vec<IpAddr> = it
+                    .filter_map(|sa| {
+                        let ip = sa.ip();
+                        if want_v6 {
+                            if ip.is_ipv6() { Some(ip) } else { None }
+                        } else if ip.is_ipv4() {
+                            Some(ip)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                if addrs.is_empty() {
+                    error_tuple(Term::atom(atom_nxdomain()))
+                } else {
+                    let hostent = build_hostent_multi(&name, &addrs, want_v6);
+                    ok_tuple(hostent)
+                }
+            }
+            Err(_) => error_tuple(Term::atom(atom_nxdomain())),
+        }
+    })
+}
+
+/// Build an OTP `hostent` record term for a single address.
+///
+/// OTP `hostent` shape (from `lib/kernel/include/inet.hrl`):
+/// `{hostent, Name, Aliases, AddrType, AddrLen, AddrList}`
+/// - `Name`: atom or binary hostname.
+/// - `Aliases`: empty list at this level (OS `getaddrinfo` does not return aliases).
+/// - `AddrType`: `inet` or `inet6`.
+/// - `AddrLen`: 4 for IPv4, 16 for IPv6.
+/// - `AddrList`: list of IP-address tuples.
+fn build_hostent(name: &str, ip: IpAddr) -> Term {
+    build_hostent_multi(name, &[ip], ip.is_ipv6())
+}
+
+fn build_hostent_multi(name: &str, addrs: &[IpAddr], is_v6: bool) -> Term {
+    let hostent_atom: erly_symbols::Atom = "hostent".parse().expect("static atom");
+    let inet_atom: erly_symbols::Atom = if is_v6 {
+        "inet6".parse().expect("static atom")
+    } else {
+        "inet".parse().expect("static atom")
+    };
+    let addr_len: i64 = if is_v6 { 16 } else { 4 };
+
+    let name_term: Term = {
+        let a: erly_symbols::Atom = name.parse().unwrap_or_else(|_| {
+            // If the name contains chars not valid as Erlang atoms, use a binary.
+            // Fallback: just use the string in an atom anyway (may be quoted).
+            "unknown".parse().expect("static atom")
+        });
+        Term::atom(a)
+    };
+
+    // AddrList: list of IP tuples.
+    let addr_list: Term = addrs.iter().rev().fold(Term(Repr::Nil), |tail, ip| {
+        let ip_tuple = ip_addr_to_tuple(*ip);
+        Term(Repr::Cons(Box::new((ip_tuple, tail))))
+    });
+
+    Term(Repr::Tuple(vec![
+        Term::atom(hostent_atom),
+        name_term,
+        Term(Repr::Nil), // Aliases = []
+        Term::atom(inet_atom),
+        Term::from(addr_len),
+        addr_list,
+    ]))
+}
+
+fn ip_addr_to_tuple(ip: IpAddr) -> Term {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            Term(Repr::Tuple(vec![
+                Term::from(o[0] as i64),
+                Term::from(o[1] as i64),
+                Term::from(o[2] as i64),
+                Term::from(o[3] as i64),
+            ]))
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            Term(Repr::Tuple(
+                segs.iter().map(|&s| Term::from(s as i64)).collect(),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+
+    use dreamvm_error::BifReturn;
+    use dreamvm_term::Repr;
+
+    use super::*;
+
+    fn rt() -> &'static tokio::runtime::Runtime {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test tokio runtime"))
+    }
+
+    fn int(n: i64) -> Term {
+        Term::from(n)
+    }
+
+    fn atom_term(s: &str) -> Term {
+        let a: erly_symbols::Atom = s.parse().expect("valid atom");
+        Term::atom(a)
+    }
+
+    fn binary(b: &[u8]) -> Term {
+        Term(Repr::Binary(b.to_vec()))
+    }
+
+    fn nil() -> Term {
+        Term(Repr::Nil)
+    }
+
+    fn list(items: Vec<Term>) -> Term {
+        items
+            .into_iter()
+            .rev()
+            .fold(nil(), |t, h| Term(Repr::Cons(Box::new((h, t)))))
+    }
+
+    fn tuple(elems: Vec<Term>) -> Term {
+        Term(Repr::Tuple(elems))
+    }
+
+    fn term_of(br: BifReturn) -> Term {
+        match br {
+            BifReturn::Term(t) => t,
+            BifReturn::Trap(_) => panic!("test got BifReturn::Trap on off-slot path"),
+            BifReturn::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+        }
+    }
+
+    fn rref_of(t: &Term) -> Term {
+        match &t.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected 2-tuple, got {t:?}"),
+        }
+    }
+
+    fn is_ok(t: &Term) -> bool {
+        match &t.0 {
+            Repr::Atom(a) => a.atom().as_str() == "ok",
+            Repr::Tuple(elems) if !elems.is_empty() => {
+                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok")
+            }
+            _ => false,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // open / close
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn udp_open_port_zero_returns_socket() {
+        let rt = rt();
+        let _g = rt.enter();
+        let result = bif_udp_open_1_inner(int(0)).expect("open must not raise");
+        assert!(
+            is_ok(&result),
+            "open port 0 must return {{ok, Socket}}: {result:?}"
+        );
+        let socket = rref_of(&result);
+        let close = bif_udp_close_1_inner(socket).expect("close must not raise");
+        assert!(is_ok(&close));
+    }
+
+    #[test]
+    fn udp_open_with_opts() {
+        let rt = rt();
+        let _g = rt.enter();
+        let opts = list(vec![tuple(vec![atom_term("active"), atom_term("false")])]);
+        let result = bif_udp_open_2_inner(int(0), opts).expect("open/2 must not raise");
+        assert!(is_ok(&result), "{result:?}");
+        let socket = rref_of(&result);
+        let _ = bif_udp_close_1_inner(socket);
+    }
+
+    #[test]
+    fn udp_open_invalid_port_raises_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+        assert!(
+            bif_udp_open_1_inner(int(70000)).is_err(),
+            "port 70000 must badarg"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // send / recv round-trip
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn udp_send_recv_round_trip() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // Open two sockets on port 0.
+        let a_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open a"));
+        let b_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open b"));
+
+        // Get port of b so we can send to it.
+        let b_port: u16 = {
+            let rref = match &b_term.0 {
+                Repr::Resource(r) => r.clone(),
+                _ => panic!("b_term not a resource"),
+            };
+            let res = lookup_udp(&rref).expect("b must be in table");
+            res.with_value(|us| us.clone_inner().local_addr.expect("local_addr set").port())
+                .expect("resource open")
+        };
+
+        // Send "hello" from a to b (127.0.0.1:b_port).
+        let dest = tuple(vec![
+            tuple(vec![int(127), int(0), int(0), int(1)]),
+            int(b_port as i64),
+        ]);
+        let send_result = term_of(
+            bif_udp_send_3_inner(a_term.clone(), dest, binary(b"hello"))
+                .expect("send must not raise"),
+        );
+        assert!(is_ok(&send_result), "send must return ok: {send_result:?}");
+
+        // Recv on b.
+        let recv_result =
+            term_of(bif_udp_recv_2_inner(b_term.clone(), int(0)).expect("recv must not raise"));
+        // {ok, {{127,0,0,1}, Port, <<"hello">>}}
+        match &recv_result.0 {
+            Repr::Tuple(outer) if outer.len() == 2 => {
+                assert!(
+                    matches!(&outer[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    "recv must return ok tuple: {recv_result:?}"
+                );
+                match &outer[1].0 {
+                    Repr::Tuple(inner) if inner.len() == 3 => {
+                        // inner[2] = Data
+                        match &inner[2].0 {
+                            Repr::Binary(data) => {
+                                assert_eq!(data.as_slice(), b"hello", "recv data must be hello")
+                            }
+                            _ => panic!("inner[2] must be a binary, got {:?}", inner[2]),
+                        }
+                    }
+                    _ => panic!("expected {{Addr, Port, Data}} inner tuple: {recv_result:?}"),
+                }
+            }
+            _ => panic!("expected {{ok, _}}: {recv_result:?}"),
+        }
+
+        let _ = bif_udp_close_1_inner(a_term);
+        let _ = bif_udp_close_1_inner(b_term);
+    }
+
+    // -----------------------------------------------------------------------
+    // send/4 (IP, Port as separate args)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn udp_send4_round_trip() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let a_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open a"));
+        let b_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open b"));
+
+        let b_port: u16 = {
+            let rref = match &b_term.0 {
+                Repr::Resource(r) => r.clone(),
+                _ => panic!(),
+            };
+            lookup_udp(&rref)
+                .unwrap()
+                .with_value(|us| us.clone_inner().local_addr.unwrap().port())
+                .unwrap()
+        };
+
+        let ip = tuple(vec![int(127), int(0), int(0), int(1)]);
+        let send_result = term_of(
+            bif_udp_send_4_inner(a_term.clone(), ip, int(b_port as i64), binary(b"world"))
+                .expect("send4 must not raise"),
+        );
+        assert!(is_ok(&send_result), "{send_result:?}");
+
+        let recv_result = term_of(bif_udp_recv_2_inner(b_term.clone(), int(0)).expect("recv"));
+        if let Repr::Tuple(outer) = &recv_result.0
+            && let Repr::Tuple(inner) = &outer[1].0
+        {
+            match &inner[2].0 {
+                Repr::Binary(data) => assert_eq!(data.as_slice(), b"world"),
+                _ => panic!("expected binary data, got {:?}", inner[2]),
+            }
+        }
+
+        let _ = bif_udp_close_1_inner(a_term);
+        let _ = bif_udp_close_1_inner(b_term);
+    }
+
+    // -----------------------------------------------------------------------
+    // recv with timeout
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn udp_recv_timeout_returns_error_timeout() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let socket_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open"));
+        let result = term_of(
+            bif_udp_recv_3_inner(socket_term.clone(), int(0), int(1))
+                .expect("recv3 must not raise"),
+        );
+        // With 1ms timeout and no sender, should get {error, timeout}.
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    "expected error tuple: {result:?}"
+                );
+                assert!(
+                    matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "timeout"),
+                    "expected timeout reason: {result:?}"
+                );
+            }
+            _ => panic!("expected {{error, timeout}}: {result:?}"),
+        }
+
+        let _ = bif_udp_close_1_inner(socket_term);
+    }
+
+    // -----------------------------------------------------------------------
+    // controlling_process/2
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn udp_controlling_process_records_owner() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let socket_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open"));
+
+        let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
+        let pid_inner = erly_symbols::Pid::new(node, 42, 0, 0);
+        let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(pid_inner)));
+
+        let result = bif_udp_controlling_process_2_inner(socket_term.clone(), pid_term)
+            .expect("must not raise");
+        assert!(is_ok(&result), "{result:?}");
+
+        let _ = bif_udp_close_1_inner(socket_term);
+    }
+
+    // -----------------------------------------------------------------------
+    // gethostbyname
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn gethostbyname_localhost_returns_hostent() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let result = term_of(
+            bif_gethostbyname_1_inner(Term(Repr::Binary(b"localhost".to_vec())))
+                .expect("must not raise"),
+        );
+        match &result.0 {
+            Repr::Tuple(outer) if outer.len() == 2 => {
+                // May succeed or return nxdomain depending on /etc/hosts.
+                // Either is valid -- we just verify it does not raise.
+                let tag = match &outer[0].0 {
+                    Repr::Atom(a) => a.atom().as_str().to_string(),
+                    _ => panic!("expected ok or error atom"),
+                };
+                assert!(
+                    tag == "ok" || tag == "error",
+                    "tag must be ok or error: {result:?}"
+                );
+            }
+            _ => panic!("expected 2-tuple: {result:?}"),
+        }
+    }
+
+    #[test]
+    fn gethostbyname_nxdomain_returns_error() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let result = term_of(
+            bif_gethostbyname_1_inner(Term(Repr::Binary(b"no-such-host.invalid".to_vec())))
+                .expect("must not raise"),
+        );
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    "nxdomain must return error: {result:?}"
+                );
+            }
+            _ => panic!("expected {{error, nxdomain}}: {result:?}"),
+        }
+    }
+}

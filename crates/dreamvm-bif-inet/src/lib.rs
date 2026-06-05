@@ -66,11 +66,14 @@ mod dispatch;
 mod resource;
 mod tcp;
 mod trap;
+pub(crate) mod udp;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 pub use resource::{ListenerState, SocketState};
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tcp::close_owned_sockets_for_owner;
+// UDP equivalent of the above.
+pub use udp::close_owned_udp_for_owner;
 // The K1 blocking-I/O trap helper, shared with `dreamvm-bif-ssl`.
 pub use trap::trap_io;

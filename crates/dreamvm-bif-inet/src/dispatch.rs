@@ -19,6 +19,11 @@ use crate::tcp::{
     bif_port_1_shim, bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim,
     bif_sockname_1_shim,
 };
+use crate::udp::{
+    bif_gethostbyname_1_shim, bif_gethostbyname_2_shim, bif_udp_close_1_shim,
+    bif_udp_controlling_process_2_shim, bif_udp_open_1_shim, bif_udp_open_2_shim,
+    bif_udp_recv_2_shim, bif_udp_recv_3_shim, bif_udp_send_3_shim, bif_udp_send_4_shim,
+};
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -259,6 +264,79 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     // the lying return shape needed fixing -- the BIF table is a flat
     // namespace, not a per-module-crate registry, so the rand surface
     // belongs alongside the rest of the `erlang:*`-adjacent natives.
+    //
+    // v0.6 gen_udp surface (DNS / service-discovery / multicast):
+    BifEntry {
+        module: "gen_udp",
+        function: "open",
+        arity: 1,
+        cost: 15,
+        func: bif_udp_open_1_shim,
+    },
+    BifEntry {
+        module: "gen_udp",
+        function: "open",
+        arity: 2,
+        cost: 15,
+        func: bif_udp_open_2_shim,
+    },
+    BifEntry {
+        module: "gen_udp",
+        function: "close",
+        arity: 1,
+        cost: 5,
+        func: bif_udp_close_1_shim,
+    },
+    BifEntry {
+        module: "gen_udp",
+        function: "send",
+        arity: 3,
+        cost: 15,
+        func: bif_udp_send_3_shim,
+    },
+    BifEntry {
+        module: "gen_udp",
+        function: "send",
+        arity: 4,
+        cost: 15,
+        func: bif_udp_send_4_shim,
+    },
+    BifEntry {
+        module: "gen_udp",
+        function: "recv",
+        arity: 2,
+        cost: 20,
+        func: bif_udp_recv_2_shim,
+    },
+    BifEntry {
+        module: "gen_udp",
+        function: "recv",
+        arity: 3,
+        cost: 20,
+        func: bif_udp_recv_3_shim,
+    },
+    BifEntry {
+        module: "gen_udp",
+        function: "controlling_process",
+        arity: 2,
+        cost: 5,
+        func: bif_udp_controlling_process_2_shim,
+    },
+    // v0.6 inet:gethostbyname -- DNS resolution via OS getaddrinfo.
+    BifEntry {
+        module: "inet",
+        function: "gethostbyname",
+        arity: 1,
+        cost: 30,
+        func: bif_gethostbyname_1_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "gethostbyname",
+        arity: 2,
+        cost: 30,
+        func: bif_gethostbyname_2_shim,
+    },
 ];
 
 // ---------------------------------------------------------------------------

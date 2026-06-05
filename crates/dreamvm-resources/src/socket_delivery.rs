@@ -79,14 +79,25 @@ use dreamvm_term::{Pid, Term};
 /// `inet_drv.c:4037`), `{tcp_error, S, Reason}` (`tcp_error_message`,
 /// `inet_drv.c:4058`). SSL mirrors these as `{ssl, S, Data}` /
 /// `{ssl_closed, S}` / `{ssl_error, S, Reason}` (`lib/ssl/src/ssl_gen_statem.erl`).
+/// UDP delivers `{udp, S, IP, Port, Data}` (`gen_udp.erl` active-mode shape).
 #[derive(Debug, Clone)]
 pub enum SocketMessage {
-    /// Inbound bytes arrived from the peer.
+    /// Inbound bytes arrived from the peer (TCP / SSL).
     Data(Vec<u8>),
     /// The peer closed the connection (read returned EOF).
     Closed,
     /// A read error occurred; the string is the POSIX-style reason atom name.
     Error(String),
+    /// A UDP datagram arrived (active-mode `gen_udp`).
+    ///
+    /// Carried separately from `Data` because the `{udp, S, IP, Port, Data}`
+    /// shape includes the sender address, which TCP's `{tcp, S, Data}` does not.
+    Datagram {
+        /// Sender address (IP + port).
+        from: std::net::SocketAddr,
+        /// Datagram payload bytes.
+        data: Vec<u8>,
+    },
 }
 
 /// Selects which atom family wraps delivered messages.
@@ -96,6 +107,11 @@ pub enum SocketKind {
     Tcp,
     /// `ssl` socket: `{ssl, ...}` family.
     Ssl,
+    /// `gen_udp` socket: `{udp, ...}` family.
+    ///
+    /// Active-mode delivery shape: `{udp, Socket, IP, Port, Data}`.
+    /// OTP: `lib/kernel/src/gen_udp.erl` active-mode message format.
+    Udp,
 }
 
 /// Active-mode state, mirroring OTP's `inet_drv.c` active-state machine.
@@ -319,6 +335,20 @@ pub fn drain() -> Vec<PendingDelivery> {
                         emit_passive,
                     });
                 }
+                SocketMessage::Datagram { from, data } => {
+                    // UDP datagrams use the same active-mode budget as TCP data.
+                    // Each datagram is one active-mode credit, matching OTP
+                    // `inet_drv.c:1554` -- one message per credit regardless of
+                    // whether the message is TCP data or a UDP datagram.
+                    let emit_passive = s.active.consume_one();
+                    out.push(PendingDelivery {
+                        owner: s.owner.clone(),
+                        socket_term: s.socket_term.clone(),
+                        kind: s.kind,
+                        message: SocketMessage::Datagram { from, data },
+                        emit_passive,
+                    });
+                }
                 close_or_err @ (SocketMessage::Closed | SocketMessage::Error(_)) => {
                     // A close/error is terminal: deliver once, mark finished, and
                     // stop pulling. OTP delivers `{tcp_closed, S}` then the socket
@@ -342,12 +372,14 @@ pub fn drain() -> Vec<PendingDelivery> {
 
 /// Build the BEAM mailbox term for a delivery's data/close/error message.
 ///
-/// Shapes (OTP `inet_drv.c` / `ssl`):
-/// - `Data`  -> `{tcp, Socket, <<Data>>}` / `{ssl, Socket, <<Data>>}`
-/// - `Closed`-> `{tcp_closed, Socket}` / `{ssl_closed, Socket}`
-/// - `Error` -> `{tcp_error, Socket, Reason}` / `{ssl_error, Socket, Reason}`
+/// Shapes (OTP `inet_drv.c` / `ssl` / `gen_udp`):
+/// - TCP `Data`  -> `{tcp, Socket, <<Data>>}`
+/// - SSL `Data`  -> `{ssl, Socket, <<Data>>}`
+/// - `Closed`    -> `{tcp_closed, Socket}` / `{ssl_closed, Socket}` / `{udp_closed, Socket}`
+/// - `Error`     -> `{tcp_error, Socket, Reason}` / `{ssl_error, Socket, Reason}` / `{udp_error, Socket, Reason}`
+/// - UDP `Datagram { from, data }` -> `{udp, Socket, IP, Port, <<Data>>}`
 ///
-/// The `tcp`/`ssl`/`*_closed`/`*_error` atoms are interned via the supplied
+/// The `tcp`/`ssl`/`udp`/`*_closed`/`*_error` atoms are interned via the supplied
 /// closure so this module stays free of an atom-table dependency.
 pub fn message_term<F>(delivery: &PendingDelivery, mut atom: F) -> Term
 where
@@ -357,6 +389,7 @@ where
     let (data_atom, closed_atom, error_atom) = match delivery.kind {
         SocketKind::Tcp => ("tcp", "tcp_closed", "tcp_error"),
         SocketKind::Ssl => ("ssl", "ssl_closed", "ssl_error"),
+        SocketKind::Udp => ("udp", "udp_closed", "udp_error"),
     };
     match &delivery.message {
         SocketMessage::Data(bytes) => Term(Repr::Tuple(vec![
@@ -364,6 +397,19 @@ where
             delivery.socket_term.clone(),
             Term(Repr::Binary(bytes.clone())),
         ])),
+        SocketMessage::Datagram { from, data } => {
+            // OTP: `{udp, Socket, IP, Port, Data}`
+            // `lib/kernel/src/gen_udp.erl` active-mode message shape.
+            let ip_tuple = sockaddr_ip_to_term(from.ip());
+            let port_term = Term(Repr::Int(from.port() as i64));
+            Term(Repr::Tuple(vec![
+                atom(data_atom),
+                delivery.socket_term.clone(),
+                ip_tuple,
+                port_term,
+                Term(Repr::Binary(data.clone())),
+            ]))
+        }
         SocketMessage::Closed => Term(Repr::Tuple(vec![
             atom(closed_atom),
             delivery.socket_term.clone(),
@@ -376,10 +422,36 @@ where
     }
 }
 
-/// Build the `{tcp_passive, Socket}` / `{ssl_passive, Socket}` notification term.
+/// Convert an `IpAddr` to an OTP-style IP-address tuple term.
+///
+/// IPv4: `{A, B, C, D}`. IPv6: `{S0, .., S7}`.
+fn sockaddr_ip_to_term(ip: std::net::IpAddr) -> Term {
+    use dreamvm_term::Repr;
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            Term(Repr::Tuple(vec![
+                Term(Repr::Int(o[0] as i64)),
+                Term(Repr::Int(o[1] as i64)),
+                Term(Repr::Int(o[2] as i64)),
+                Term(Repr::Int(o[3] as i64)),
+            ]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            Term(Repr::Tuple(
+                segs.iter().map(|&s| Term(Repr::Int(s as i64))).collect(),
+            ))
+        }
+    }
+}
+
+/// Build the `{tcp_passive, Socket}` / `{ssl_passive, Socket}` /
+/// `{udp_passive, Socket}` notification term.
 ///
 /// OTP: `packet_passive_message` (`inet_drv.c:4190`), emitted when an active:N
-/// socket reverts to passive.
+/// socket reverts to passive. For UDP the message is `{udp_passive, Socket}`,
+/// matching `lib/kernel/src/gen_udp.erl` active-mode passive notification.
 pub fn passive_term<F>(delivery: &PendingDelivery, mut atom: F) -> Term
 where
     F: FnMut(&str) -> Term,
@@ -388,6 +460,7 @@ where
     let passive_atom = match delivery.kind {
         SocketKind::Tcp => "tcp_passive",
         SocketKind::Ssl => "ssl_passive",
+        SocketKind::Udp => "udp_passive",
     };
     Term(Repr::Tuple(vec![
         atom(passive_atom),
