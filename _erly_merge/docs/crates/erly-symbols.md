@@ -34,6 +34,13 @@ Identity types and their construction / conversion helpers:
   - All three enforce a length cap of 255 *characters* per OTP
     (not bytes; UTF-8 makes those non-equal). Construction
     returns `AtomError::TooLong` past the cap.
+  - `Atom::known(&str) -> Atom` is the infallible convenience for
+    statically-known atom literals (`"ok"`, `"reply"`, `"badrpc"`
+    and similar short keyword atoms). Panics past the cap -- the
+    contract is "the caller has pre-validated the length." Used
+    pervasively across BIF-wrapper codec crates to keep the call
+    sites compact; for user-supplied or wire-decoded input the
+    fallible constructors above remain the right call.
 - **`ModuleRef`** -- a cross-language module reference. Enum keyed
   by source language, carrying enough to reconstruct the canonical
   BEAM atom form on demand. Conversion rules per OTP semantics

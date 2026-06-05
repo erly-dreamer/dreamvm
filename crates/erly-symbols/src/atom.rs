@@ -104,6 +104,22 @@ impl Atom {
         })
     }
 
+    /// Construct an [`Atom`] from a statically-known string literal.
+    ///
+    /// Convenience constructor for atom names known at compile time to
+    /// fit OTP's 255-character cap (typically short keyword atoms like
+    /// `"ok"`, `"reply"`, `"badrpc"`). Panics if the input exceeds the
+    /// cap -- the contract is "the caller has pre-validated the
+    /// length," so a violation is a programmer error, not a runtime
+    /// concern.
+    ///
+    /// For user-supplied or wire-decoded input where the length cap
+    /// is a real possibility, use [`Atom::from_utf8`] (fallible) or
+    /// `s.parse::<Atom>()` via [`FromStr`] instead.
+    pub fn known(s: &str) -> Self {
+        Self::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+    }
+
     /// View the atom as a UTF-8 string slice.
     pub fn as_str(&self) -> &str {
         &self.inner
@@ -145,5 +161,24 @@ impl fmt::Display for Atom {
     /// policy.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_builds_atom_from_literal() {
+        let atom = Atom::known("ok");
+        assert_eq!(atom.as_str(), "ok");
+    }
+
+    #[test]
+    #[should_panic(expected = "statically-known atom fits the OTP cap")]
+    fn known_panics_past_cap() {
+        // 256 ASCII characters exceeds OTP's 255-character cap.
+        let too_long: String = "a".repeat(256);
+        let _ = Atom::known(&too_long);
     }
 }
