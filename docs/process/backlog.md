@@ -88,16 +88,6 @@ scope-doc updates.
   comment in `dispatch/binary.rs`. **Fix:** bit-level binary
   representation in `dreamvm-term` (see scope doc *Deferred*).
 
-- **`telemetry:{attach,attach_many,detach,execute/{2,3},list_
-  handlers}` are no-op intercepts.** Phoenix's request-logging
-  handler, channel metrics, bandit's connection counters all
-  silently see no events. **Fix:** either drop the intercepts
-  and require `apply_fun` trap+resume (so the OTP telemetry
-  handler chain runs), or replicate the handler dispatch inside
-  the BIF (read the handler ETS table, invoke each handler's
-  fun via apply_fun -- but apply_fun park is the same gap).
-  Most BEAM-faithful: drop intercepts + land trap+resume.
-
 - **`strip_creation()` zeros creation on every inbound dist
   pid used as a ProcessTable / DistLinkTable / DistMonitor-
   Table key.** Sites: SEND / SEND_SENDER (340b001), Link /
