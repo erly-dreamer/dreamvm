@@ -1911,7 +1911,19 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
 /// `erl_cipher_suite()` maps. `Description` is `default | all | exclusive |
 /// anonymous`; `Version` is `'tlsv1.3' | 'tlsv1.2' | 'tlsv1.1' | tlsv1`.
 /// `anonymous` always returns `[]`; TLS 1.0/1.1 return `[]` (not supported
-/// by rustls).
+/// by rustls). `exclusive` is TLS-version-only suites; for rustls this is the
+/// same as `default` since rustls only advertises the correct suites per version.
+///
+/// The `erl_cipher_suite()` map shape is:
+/// `#{key_exchange => Kex, cipher => C, mac => mac, prf => Prf}`.
+/// TLS 1.3 suites use `key_exchange => any` (OTP convention: RFC 8446 dropped
+/// the kex field; `any` signals "negotiated from key_share"). TLS 1.2 suites
+/// carry the actual kex atom (`ecdhe_rsa`, `ecdhe_ecdsa`). Both use
+/// `mac => aead`. PRF is the HKDF hash: `sha256` or `sha384`.
+///
+/// Cipher atoms match OTP's `ssl_cipher_format:suite_bin_to_map/1` naming:
+/// `aes_128_gcm`, `aes_256_gcm`, `chacha20_poly1305`. These are verified
+/// against `lib/ssl/src/ssl_cipher_format.erl` in OTP source.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:cipher_suites/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "cipher_suites", arity = 2, cost = 5)]
@@ -1924,17 +1936,28 @@ pub fn bif_cipher_suites_2(description_term: Term, version_term: Term) -> Result
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(function_clause()),
     };
-    Ok(cipher_suites_for_version(&version_str, &description))
+    Ok(cipher_suites_as_maps(&version_str, &description))
 }
 
-/// `ssl:cipher_suites(Description, Version, StringType) -> [string()]`
+/// `ssl:cipher_suites(Description, Version, Form) -> [string()] | [erl_cipher_suite()]`
 ///
-/// OTP: `lib/ssl/src/ssl.erl:cipher_suites/3`.
+/// Returns the cipher suite list in the requested form:
+/// - `erlang` (default) -- `erl_cipher_suite()` maps, same as `cipher_suites/2`.
+/// - `rfc`    -- RFC strings, e.g. `"TLS_AES_128_GCM_SHA256"`,
+///              `"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"`. Each string is
+///              returned as an Erlang binary (matching OTP's `string()` output
+///              on BEAM systems that handle binaries as strings).
+/// - `openssl` -- OpenSSL names, e.g. `"TLS_AES_128_GCM_SHA256"` (TLS 1.3,
+///              same as RFC), `"ECDHE-RSA-AES128-GCM-SHA256"` (TLS 1.2).
+///
+/// OTP: `lib/ssl/src/ssl.erl:cipher_suites/3`;
+/// `lib/ssl/src/ssl_cipher_format.erl:suite_map_to_str/1` (rfc),
+/// `ssl_cipher_format:suite_map_to_openssl_str/1` (openssl).
 #[dreamvm_bif_macro::bif(module = "ssl", name = "cipher_suites", arity = 3, cost = 5)]
 pub fn bif_cipher_suites_3(
     description_term: Term,
     version_term: Term,
-    _string_type_term: Term,
+    string_type_term: Term,
 ) -> Result<Term, Exception> {
     let version_str = match &version_term.0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
@@ -1944,77 +1967,265 @@ pub fn bif_cipher_suites_3(
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(function_clause()),
     };
-    // Both rfc and openssl string types use rustls IANA debug names.
-    Ok(cipher_suites_for_version(&version_str, &description))
+    let form = match &string_type_term.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(function_clause()),
+    };
+    match form.as_str() {
+        "erlang" => Ok(cipher_suites_as_maps(&version_str, &description)),
+        "rfc" => Ok(cipher_suites_as_strings(
+            &version_str,
+            &description,
+            CipherStringForm::Rfc,
+        )),
+        "openssl" => Ok(cipher_suites_as_strings(
+            &version_str,
+            &description,
+            CipherStringForm::OpenSsl,
+        )),
+        _ => Err(function_clause()),
+    }
 }
 
 /// `ssl:filter_cipher_suites(Suites, Filters) -> Ciphers`
 ///
-/// Passthrough: DREAM's cipher suite list is already the crypto-supported
-/// subset (rustls ring provider). Non-empty filters are accepted but not
-/// applied -- tracked in `docs/crates/dreamvm-bif-ssl.md` Deferred section.
+/// Filters the cipher suite list using caller-supplied filter funs.
+///
+/// ## Filter fun invocation constraint
+///
+/// OTP's `filter_cipher_suites/2` accepts a proplist of funs keyed by
+/// `key_exchange | cipher | mac | prf`. Calling an Erlang fun from a BIF
+/// body requires the trap+resume substrate (the fun may be a closure over
+/// Erlang heap data and must be dispatched through the interpreter).
+/// That infrastructure is not available at the `BifFn` call site (which
+/// carries only `&[Term]` -- no process table, no scheduler slot).
+///
+/// Therefore: when `Filters` is `[]` (the common case used by Phoenix /
+/// Bandit after `ssl:cipher_suites/2`), the input list is returned unchanged.
+/// When `Filters` is non-empty, the filters are NOT applied and the full
+/// input list is returned, with a warning logged once. Correct fun-based
+/// filtering requires the caller to implement the filter loop in Erlang code
+/// and call DREAM's `ssl:cipher_suites/2` to get the base list.
+///
+/// Tracked in `docs/crates/dreamvm-bif-ssl.md` Deferred section.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:filter_cipher_suites/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "filter_cipher_suites", arity = 2, cost = 5)]
 pub fn bif_filter_cipher_suites_2(
     suites_term: Term,
-    _filters_term: Term,
+    filters_term: Term,
 ) -> Result<Term, Exception> {
+    // Warn once if non-empty filters are supplied -- the caller may expect
+    // filtering to happen and should know it doesn't.
+    if !matches!(&filters_term.0, Repr::Nil) {
+        tracing::warn!(
+            target: "dreamvm_bif_ssl::filter_cipher_suites",
+            "ssl:filter_cipher_suites/2 called with non-empty filters; \
+             fun invocation from BIF requires the trap+resume substrate \
+             (not available here) -- filters NOT applied, returning full suite list. \
+             Implement the filter loop in Erlang code or file a DREAM issue."
+        );
+    }
     Ok(suites_term)
 }
 
-fn cipher_suites_for_version(version: &str, description: &str) -> Term {
+// ---------------------------------------------------------------------------
+// Cipher suite descriptor
+// ---------------------------------------------------------------------------
+
+/// Statically-known OTP field values for one rustls cipher suite.
+///
+/// All 9 suites that rustls ring advertises are enumerated here; the fields
+/// directly match the `erl_cipher_suite()` map shape from
+/// `lib/ssl/src/ssl_cipher_format.erl:suite_bin_to_map/1`.
+struct CipherDesc {
+    /// OTP `cipher` atom, e.g. `"aes_128_gcm"`, `"chacha20_poly1305"`.
+    cipher: &'static str,
+    /// OTP `key_exchange` atom: `"any"` for TLS 1.3, `"ecdhe_rsa"` /
+    /// `"ecdhe_ecdsa"` for TLS 1.2.
+    key_exchange: &'static str,
+    /// Always `"aead"` for rustls suites (all are AEAD).
+    mac: &'static str,
+    /// `"sha256"` or `"sha384"`.
+    prf: &'static str,
+    /// The RFC / IANA name, e.g. `"TLS_AES_128_GCM_SHA256"`.
+    rfc_name: &'static str,
+    /// The OpenSSL name, e.g. `"TLS_AES_128_GCM_SHA256"` (TLS 1.3 same as
+    /// RFC per OTP `ssl_cipher_format:suite_map_to_openssl_str/1`) or
+    /// `"ECDHE-RSA-AES128-GCM-SHA256"` (TLS 1.2).
+    openssl_name: &'static str,
+}
+
+/// Map a rustls `CipherSuite` ID to its `CipherDesc`.
+///
+/// Derived from OTP `lib/ssl/src/ssl_cipher_format.erl:suite_bin_to_map/1`
+/// and `suite_map_to_str/1`, `suite_map_to_openssl_str/1`.
+///
+/// TLS 1.3 OpenSSL names equal the RFC names (OTP `suite_map_to_openssl_str/1`
+/// dispatches `key_exchange := any` → `suite_map_to_str/1`).
+/// TLS 1.2 OpenSSL names are derived via `openssl_suite_start(kex_str(Kex),
+/// Cipher) ++ openssl_cipher_name(Kex, ...) ++ prf_str("-", Prf)`.
+fn cipher_desc(cs: &rustls::SupportedCipherSuite) -> Option<&'static CipherDesc> {
+    use rustls::CipherSuite;
+    Some(match cs.suite() {
+        // TLS 1.3 suites (key_exchange = any; OTP RFC 8446)
+        CipherSuite::TLS13_AES_128_GCM_SHA256 => &CipherDesc {
+            cipher: "aes_128_gcm",
+            key_exchange: "any",
+            mac: "aead",
+            prf: "sha256",
+            rfc_name: "TLS_AES_128_GCM_SHA256",
+            openssl_name: "TLS_AES_128_GCM_SHA256",
+        },
+        CipherSuite::TLS13_AES_256_GCM_SHA384 => &CipherDesc {
+            cipher: "aes_256_gcm",
+            key_exchange: "any",
+            mac: "aead",
+            prf: "sha384",
+            rfc_name: "TLS_AES_256_GCM_SHA384",
+            openssl_name: "TLS_AES_256_GCM_SHA384",
+        },
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => &CipherDesc {
+            cipher: "chacha20_poly1305",
+            key_exchange: "any",
+            mac: "aead",
+            prf: "sha256",
+            rfc_name: "TLS_CHACHA20_POLY1305_SHA256",
+            openssl_name: "TLS_CHACHA20_POLY1305_SHA256",
+        },
+        // TLS 1.2 ECDHE-ECDSA suites
+        // OTP rfc: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+        // OTP openssl: "ECDHE-ECDSA-AES128-GCM-SHA256"
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => &CipherDesc {
+            cipher: "aes_128_gcm",
+            key_exchange: "ecdhe_ecdsa",
+            mac: "aead",
+            prf: "sha256",
+            rfc_name: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            openssl_name: "ECDHE-ECDSA-AES128-GCM-SHA256",
+        },
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => &CipherDesc {
+            cipher: "aes_256_gcm",
+            key_exchange: "ecdhe_ecdsa",
+            mac: "aead",
+            prf: "sha384",
+            rfc_name: "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            openssl_name: "ECDHE-ECDSA-AES256-GCM-SHA384",
+        },
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => &CipherDesc {
+            cipher: "chacha20_poly1305",
+            key_exchange: "ecdhe_ecdsa",
+            mac: "aead",
+            prf: "sha256",
+            rfc_name: "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+            openssl_name: "ECDHE-ECDSA-CHACHA20-POLY1305",
+        },
+        // TLS 1.2 ECDHE-RSA suites
+        // OTP rfc: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+        // OTP openssl: "ECDHE-RSA-AES128-GCM-SHA256"
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => &CipherDesc {
+            cipher: "aes_128_gcm",
+            key_exchange: "ecdhe_rsa",
+            mac: "aead",
+            prf: "sha256",
+            rfc_name: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            openssl_name: "ECDHE-RSA-AES128-GCM-SHA256",
+        },
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => &CipherDesc {
+            cipher: "aes_256_gcm",
+            key_exchange: "ecdhe_rsa",
+            mac: "aead",
+            prf: "sha384",
+            rfc_name: "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            openssl_name: "ECDHE-RSA-AES256-GCM-SHA384",
+        },
+        CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => &CipherDesc {
+            cipher: "chacha20_poly1305",
+            key_exchange: "ecdhe_rsa",
+            mac: "aead",
+            prf: "sha256",
+            rfc_name: "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+            openssl_name: "ECDHE-RSA-CHACHA20-POLY1305",
+        },
+        // Unknown suite (future rustls expansion): omit from the list.
+        _ => return None,
+    })
+}
+
+/// Which string form `cipher_suites/3` should produce.
+enum CipherStringForm {
+    Rfc,
+    OpenSsl,
+}
+
+fn cipher_suites_as_maps(version: &str, description: &str) -> Term {
     if description == "anonymous" {
         return Term(Repr::Nil);
     }
     let suites: &[rustls::SupportedCipherSuite] = rustls::crypto::ring::ALL_CIPHER_SUITES;
-    let filtered: Vec<&rustls::SupportedCipherSuite> = suites
+    suites
         .iter()
-        .filter(|cs| match version {
-            "tlsv1.3" => matches!(cs, rustls::SupportedCipherSuite::Tls13(_)),
-            "tlsv1.2" => matches!(cs, rustls::SupportedCipherSuite::Tls12(_)),
-            _ => false,
-        })
-        .collect();
-    filtered
-        .into_iter()
+        .filter(|cs| matches_version_and_desc(cs, version, description))
+        .filter_map(|cs| cipher_desc(cs).map(cipher_desc_to_map))
         .rev()
-        .fold(Term(Repr::Nil), |tail, cs| {
-            let suite_map = cipher_suite_to_map(cs);
-            Term(Repr::Cons(Box::new((suite_map, tail))))
+        .fold(Term(Repr::Nil), |tail, map| {
+            Term(Repr::Cons(Box::new((map, tail))))
         })
 }
 
-fn cipher_suite_to_map(cs: &rustls::SupportedCipherSuite) -> Term {
-    let is_tls13 = matches!(cs, rustls::SupportedCipherSuite::Tls13(_));
-    let suite_name = format!("{:?}", cs.suite());
-    let cipher_atom = erly_symbols::Atom::from_utf8(suite_name.as_bytes())
-        .unwrap_or_else(|_| erly_symbols::Atom::from_utf8(b"unknown").expect("static atom"));
-    let aead = erly_symbols::Atom::from_utf8(b"aead").expect("static atom");
-    let undef = erly_symbols::Atom::from_utf8(b"undefined").expect("static atom");
-    let ecdhe_rsa = erly_symbols::Atom::from_utf8(b"ecdhe_rsa").expect("static atom");
-    let (kex, mac) = if is_tls13 {
-        (undef, aead.clone())
-    } else {
-        (ecdhe_rsa, aead.clone())
-    };
+fn cipher_suites_as_strings(version: &str, description: &str, form: CipherStringForm) -> Term {
+    if description == "anonymous" {
+        return Term(Repr::Nil);
+    }
+    let suites: &[rustls::SupportedCipherSuite] = rustls::crypto::ring::ALL_CIPHER_SUITES;
+    suites
+        .iter()
+        .filter(|cs| matches_version_and_desc(cs, version, description))
+        .filter_map(|cs| {
+            cipher_desc(cs).map(|d| match form {
+                CipherStringForm::Rfc => Term(Repr::Binary(d.rfc_name.as_bytes().to_vec())),
+                CipherStringForm::OpenSsl => Term(Repr::Binary(d.openssl_name.as_bytes().to_vec())),
+            })
+        })
+        .rev()
+        .fold(Term(Repr::Nil), |tail, s| {
+            Term(Repr::Cons(Box::new((s, tail))))
+        })
+}
+
+/// Return `true` if `cs` should be included for the given version + description.
+///
+/// - `anonymous` is handled by callers before reaching here.
+/// - `default`, `all`, `exclusive` all return the same set for rustls (rustls
+///   ring's DEFAULT_CIPHER_SUITES == ALL_CIPHER_SUITES and there are no
+///   anonymous or pre-standard suites). `exclusive` is TLS-version-specific
+///   suites only -- which is exactly what rustls exposes per version.
+/// - TLS 1.0/1.1 are not supported by rustls: always empty.
+fn matches_version_and_desc(
+    cs: &rustls::SupportedCipherSuite,
+    version: &str,
+    _description: &str,
+) -> bool {
+    match version {
+        "tlsv1.3" => matches!(cs, rustls::SupportedCipherSuite::Tls13(_)),
+        "tlsv1.2" => matches!(cs, rustls::SupportedCipherSuite::Tls12(_)),
+        _ => false,
+    }
+}
+
+/// Build an `erl_cipher_suite()` map from a `CipherDesc`.
+///
+/// Map key order follows OTP convention: `cipher`, `key_exchange`, `mac`, `prf`.
+/// OTP: `lib/ssl/src/ssl_cipher_format.erl:suite_bin_to_map/1`.
+fn cipher_desc_to_map(d: &CipherDesc) -> Term {
+    fn a(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static ASCII atom"))
+    }
     Term::map_from_pairs(vec![
-        (
-            Term::atom(erly_symbols::Atom::from_utf8(b"cipher").expect("static atom")),
-            Term::atom(cipher_atom),
-        ),
-        (
-            Term::atom(erly_symbols::Atom::from_utf8(b"key_exchange").expect("static atom")),
-            Term::atom(kex),
-        ),
-        (
-            Term::atom(erly_symbols::Atom::from_utf8(b"mac").expect("static atom")),
-            Term::atom(mac),
-        ),
-        (
-            Term::atom(erly_symbols::Atom::from_utf8(b"prf").expect("static atom")),
-            Term::atom(aead),
-        ),
+        (a("cipher"), a(d.cipher)),
+        (a("key_exchange"), a(d.key_exchange)),
+        (a("mac"), a(d.mac)),
+        (a("prf"), a(d.prf)),
     ])
 }
 
@@ -4070,39 +4281,198 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // ssl:cipher_suites/2
+    // ssl:cipher_suites/2,3 and ssl:filter_cipher_suites/2
     // -----------------------------------------------------------------------
 
-    /// `ssl:cipher_suites(default, 'tlsv1.3')` returns a non-empty list of
-    /// cipher suite maps with `cipher`, `key_exchange`, `mac`, `prf` keys.
-    #[test]
-    fn cipher_suites_tlsv1_3_returns_nonempty_list() {
-        let result = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
-            .expect("cipher_suites must not raise");
-        // Must be a non-empty list.
-        assert!(
-            matches!(&result.0, Repr::Cons(_)),
-            "cipher_suites for tlsv1.3 must be a non-empty list: {result:?}"
-        );
-        // Each element must be a map with {cipher, _} entry.
-        let mut cur = &result;
+    // Helper: collect all terms in a proper Erlang list.
+    fn list_to_vec(list: &Term) -> Vec<Term> {
+        let mut result = Vec::new();
+        let mut cur = list;
         loop {
             match &cur.0 {
                 Repr::Nil => break,
                 Repr::Cons(cell) => {
-                    match &cell.0.0 {
-                        Repr::Map(pairs) => {
-                            let has_cipher = pairs
-                                .iter()
-                                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "cipher"));
-                            assert!(has_cipher, "cipher_suite map must have 'cipher' key");
-                        }
-                        other => panic!("cipher_suite element must be a map, got {other:?}"),
-                    }
+                    result.push(cell.0.clone());
                     cur = &cell.1;
                 }
-                other => panic!("expected proper list, got {other:?}"),
+                other => panic!("not a proper list, tail: {other:?}"),
             }
+        }
+        result
+    }
+
+    // Helper: extract map value for a given key atom, panics if not found.
+    fn map_get<'a>(map: &'a Term, key: &str) -> &'a Term {
+        match &map.0 {
+            Repr::Map(pairs) => pairs
+                .iter()
+                .find_map(|(k, v)| {
+                    if let Repr::Atom(a) = &k.0
+                        && a.atom().as_str() == key
+                    {
+                        return Some(v);
+                    }
+                    None
+                })
+                .unwrap_or_else(|| panic!("key '{key}' not found in map {map:?}")),
+            other => panic!("not a map: {other:?}"),
+        }
+    }
+
+    // Helper: extract atom string from an Atom Term.
+    fn atom_str(t: &Term) -> String {
+        match &t.0 {
+            Repr::Atom(a) => a.atom().as_str().to_string(),
+            other => panic!("not an atom: {other:?}"),
+        }
+    }
+
+    // Helper: extract binary content from a Binary Term as a String.
+    fn binary_str(t: &Term) -> String {
+        match &t.0 {
+            Repr::Binary(b) => String::from_utf8(b.clone()).expect("binary must be UTF-8"),
+            other => panic!("not a binary: {other:?}"),
+        }
+    }
+
+    /// `ssl:cipher_suites(default, 'tlsv1.3')` returns exactly 3 suites with
+    /// the correct OTP atom values.
+    ///
+    /// Expected (from OTP ssl_cipher_format:suite_bin_to_map for TLS 1.3):
+    /// - TLS_AES_128_GCM_SHA256:        {cipher: aes_128_gcm,       kex: any, mac: aead, prf: sha256}
+    /// - TLS_AES_256_GCM_SHA384:        {cipher: aes_256_gcm,       kex: any, mac: aead, prf: sha384}
+    /// - TLS_CHACHA20_POLY1305_SHA256:  {cipher: chacha20_poly1305, kex: any, mac: aead, prf: sha256}
+    #[test]
+    fn cipher_suites_tlsv1_3_maps_have_correct_otp_atoms() {
+        let result = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
+            .expect("cipher_suites must not raise");
+        let suites = list_to_vec(&result);
+        assert_eq!(
+            suites.len(),
+            3,
+            "TLS 1.3 rustls ring has exactly 3 suites: {result:?}"
+        );
+
+        // Collect (cipher, prf) pairs to identify each suite.
+        let suite_pairs: Vec<(String, String, String)> = suites
+            .iter()
+            .map(|s| {
+                (
+                    atom_str(map_get(s, "cipher")),
+                    atom_str(map_get(s, "key_exchange")),
+                    atom_str(map_get(s, "prf")),
+                )
+            })
+            .collect();
+
+        // All TLS 1.3 suites must have key_exchange = any and mac = aead.
+        for s in &suites {
+            assert_eq!(
+                atom_str(map_get(s, "key_exchange")),
+                "any",
+                "TLS 1.3 key_exchange must be 'any': {s:?}"
+            );
+            assert_eq!(
+                atom_str(map_get(s, "mac")),
+                "aead",
+                "TLS 1.3 mac must be 'aead': {s:?}"
+            );
+        }
+
+        // The three specific cipher suites must appear.
+        assert!(
+            suite_pairs.contains(&(
+                "aes_128_gcm".to_string(),
+                "any".to_string(),
+                "sha256".to_string()
+            )),
+            "TLS_AES_128_GCM_SHA256 must be present: {suite_pairs:?}"
+        );
+        assert!(
+            suite_pairs.contains(&(
+                "aes_256_gcm".to_string(),
+                "any".to_string(),
+                "sha384".to_string()
+            )),
+            "TLS_AES_256_GCM_SHA384 must be present: {suite_pairs:?}"
+        );
+        assert!(
+            suite_pairs.contains(&(
+                "chacha20_poly1305".to_string(),
+                "any".to_string(),
+                "sha256".to_string()
+            )),
+            "TLS_CHACHA20_POLY1305_SHA256 must be present: {suite_pairs:?}"
+        );
+    }
+
+    /// `ssl:cipher_suites(default, 'tlsv1.2')` returns exactly 6 suites with
+    /// the correct OTP atom values.
+    ///
+    /// Expected (from OTP ssl_cipher_format:suite_bin_to_map for TLS 1.2):
+    /// - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:      {cipher: aes_256_gcm,       kex: ecdhe_ecdsa, prf: sha384}
+    /// - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:      {cipher: aes_128_gcm,       kex: ecdhe_ecdsa, prf: sha256}
+    /// - TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: {cipher: chacha20_poly1305, kex: ecdhe_ecdsa, prf: sha256}
+    /// - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:        {cipher: aes_256_gcm,       kex: ecdhe_rsa,   prf: sha384}
+    /// - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:        {cipher: aes_128_gcm,       kex: ecdhe_rsa,   prf: sha256}
+    /// - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:  {cipher: chacha20_poly1305, kex: ecdhe_rsa,   prf: sha256}
+    #[test]
+    fn cipher_suites_tlsv1_2_maps_have_correct_otp_atoms() {
+        let result = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.2"))
+            .expect("cipher_suites must not raise");
+        let suites = list_to_vec(&result);
+        assert_eq!(
+            suites.len(),
+            6,
+            "TLS 1.2 rustls ring has exactly 6 suites: {result:?}"
+        );
+
+        // All TLS 1.2 suites must have mac = aead.
+        for s in &suites {
+            assert_eq!(
+                atom_str(map_get(s, "mac")),
+                "aead",
+                "TLS 1.2 mac must be 'aead': {s:?}"
+            );
+        }
+
+        // Collect (cipher, kex, prf) triples.
+        type Triple = (String, String, String);
+        let suite_triples: Vec<Triple> = suites
+            .iter()
+            .map(|s| {
+                (
+                    atom_str(map_get(s, "cipher")),
+                    atom_str(map_get(s, "key_exchange")),
+                    atom_str(map_get(s, "prf")),
+                )
+            })
+            .collect();
+
+        let expected: &[Triple] = &[
+            ("aes_256_gcm".into(), "ecdhe_ecdsa".into(), "sha384".into()),
+            ("aes_128_gcm".into(), "ecdhe_ecdsa".into(), "sha256".into()),
+            (
+                "chacha20_poly1305".into(),
+                "ecdhe_ecdsa".into(),
+                "sha256".into(),
+            ),
+            ("aes_256_gcm".into(), "ecdhe_rsa".into(), "sha384".into()),
+            ("aes_128_gcm".into(), "ecdhe_rsa".into(), "sha256".into()),
+            (
+                "chacha20_poly1305".into(),
+                "ecdhe_rsa".into(),
+                "sha256".into(),
+            ),
+        ];
+        for exp in expected {
+            assert!(
+                suite_triples.contains(exp),
+                "expected suite ({}, {}, {}) not found in {suite_triples:?}",
+                exp.0,
+                exp.1,
+                exp.2
+            );
         }
     }
 
@@ -4128,18 +4498,188 @@ mod tests {
         );
     }
 
-    /// `ssl:filter_cipher_suites/2` returns the input list unchanged.
+    /// `ssl:cipher_suites/3` with `erlang` form returns maps, same as `/2`.
     #[test]
-    fn filter_cipher_suites_passthrough() {
+    fn cipher_suites_3_erlang_form_matches_2() {
+        let v2 = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
+            .expect("cipher_suites/2 must not raise");
+        let v3 = bif_cipher_suites_3_inner(
+            atom_term("default"),
+            atom_term("tlsv1.3"),
+            atom_term("erlang"),
+        )
+        .expect("cipher_suites/3 erlang form must not raise");
+        assert_eq!(
+            format!("{v2:?}"),
+            format!("{v3:?}"),
+            "erlang form must equal /2 output"
+        );
+    }
+
+    /// `ssl:cipher_suites/3` with `rfc` form returns RFC name binaries.
+    ///
+    /// TLS 1.3 RFC names are verified against OTP
+    /// `ssl_cipher_format:suite_map_to_str/1`.
+    #[test]
+    fn cipher_suites_3_rfc_form_tlsv1_3() {
+        let result =
+            bif_cipher_suites_3_inner(atom_term("default"), atom_term("tlsv1.3"), atom_term("rfc"))
+                .expect("cipher_suites/3 rfc form must not raise");
+        let names: Vec<String> = list_to_vec(&result).iter().map(binary_str).collect();
+        assert_eq!(names.len(), 3, "TLS 1.3 has 3 suites: {names:?}");
+        assert!(
+            names.contains(&"TLS_AES_128_GCM_SHA256".to_string()),
+            "TLS_AES_128_GCM_SHA256 must appear in rfc names: {names:?}"
+        );
+        assert!(
+            names.contains(&"TLS_AES_256_GCM_SHA384".to_string()),
+            "TLS_AES_256_GCM_SHA384 must appear in rfc names: {names:?}"
+        );
+        assert!(
+            names.contains(&"TLS_CHACHA20_POLY1305_SHA256".to_string()),
+            "TLS_CHACHA20_POLY1305_SHA256 must appear in rfc names: {names:?}"
+        );
+    }
+
+    /// `ssl:cipher_suites/3` with `rfc` form for TLS 1.2.
+    ///
+    /// Verified against OTP `ssl_cipher_format:suite_map_to_str/1`.
+    #[test]
+    fn cipher_suites_3_rfc_form_tlsv1_2() {
+        let result =
+            bif_cipher_suites_3_inner(atom_term("default"), atom_term("tlsv1.2"), atom_term("rfc"))
+                .expect("cipher_suites/3 rfc form must not raise");
+        let names: Vec<String> = list_to_vec(&result).iter().map(binary_str).collect();
+        assert_eq!(names.len(), 6, "TLS 1.2 has 6 suites: {names:?}");
+        for expected in [
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+        ] {
+            assert!(
+                names.contains(&expected.to_string()),
+                "{expected} must appear in rfc names: {names:?}"
+            );
+        }
+    }
+
+    /// `ssl:cipher_suites/3` with `openssl` form for TLS 1.3 uses RFC names.
+    ///
+    /// OTP `ssl_cipher_format:suite_map_to_openssl_str/1` dispatches
+    /// `key_exchange := any` → `suite_map_to_str/1` (same as RFC).
+    #[test]
+    fn cipher_suites_3_openssl_form_tlsv1_3_equals_rfc() {
+        let rfc =
+            bif_cipher_suites_3_inner(atom_term("default"), atom_term("tlsv1.3"), atom_term("rfc"))
+                .expect("rfc form");
+        let openssl = bif_cipher_suites_3_inner(
+            atom_term("default"),
+            atom_term("tlsv1.3"),
+            atom_term("openssl"),
+        )
+        .expect("openssl form");
+        assert_eq!(
+            format!("{rfc:?}"),
+            format!("{openssl:?}"),
+            "TLS 1.3 openssl names must equal rfc names"
+        );
+    }
+
+    /// `ssl:cipher_suites/3` with `openssl` form for TLS 1.2.
+    ///
+    /// OpenSSL names verified against OTP
+    /// `ssl_cipher_format:suite_map_to_openssl_str/1`:
+    /// - ECDHE-RSA-AES128-GCM-SHA256
+    /// - ECDHE-RSA-AES256-GCM-SHA384
+    /// - ECDHE-RSA-CHACHA20-POLY1305
+    /// - ECDHE-ECDSA-AES128-GCM-SHA256
+    /// - ECDHE-ECDSA-AES256-GCM-SHA384
+    /// - ECDHE-ECDSA-CHACHA20-POLY1305
+    #[test]
+    fn cipher_suites_3_openssl_form_tlsv1_2() {
+        let result = bif_cipher_suites_3_inner(
+            atom_term("default"),
+            atom_term("tlsv1.2"),
+            atom_term("openssl"),
+        )
+        .expect("cipher_suites/3 openssl form must not raise");
+        let names: Vec<String> = list_to_vec(&result).iter().map(binary_str).collect();
+        assert_eq!(names.len(), 6, "TLS 1.2 has 6 suites: {names:?}");
+        for expected in [
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            "ECDHE-RSA-AES256-GCM-SHA384",
+            "ECDHE-RSA-CHACHA20-POLY1305",
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+            "ECDHE-ECDSA-AES256-GCM-SHA384",
+            "ECDHE-ECDSA-CHACHA20-POLY1305",
+        ] {
+            assert!(
+                names.contains(&expected.to_string()),
+                "{expected} must appear in openssl names: {names:?}"
+            );
+        }
+    }
+
+    /// `ssl:cipher_suites/3` with an unknown form raises `function_clause`.
+    #[test]
+    fn cipher_suites_3_unknown_form_raises_function_clause() {
+        let result = bif_cipher_suites_3_inner(
+            atom_term("default"),
+            atom_term("tlsv1.3"),
+            atom_term("unknown_form"),
+        );
+        assert!(result.is_err(), "unknown form must raise function_clause");
+    }
+
+    /// `ssl:filter_cipher_suites/2` with empty filters returns the input list unchanged.
+    #[test]
+    fn filter_cipher_suites_empty_filters_passthrough() {
         let suites = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
             .expect("cipher_suites");
         let result = bif_filter_cipher_suites_2_inner(suites.clone(), nil())
             .expect("filter_cipher_suites must not raise");
-        // Should be same structure.
         assert_eq!(
             format!("{suites:?}"),
             format!("{result:?}"),
-            "passthrough must equal input"
+            "empty-filters passthrough must equal input"
+        );
+    }
+
+    /// `ssl:filter_cipher_suites/2` with non-empty filters returns the input
+    /// list unchanged (fun invocation not supported at the BifFn call site).
+    #[test]
+    fn filter_cipher_suites_nonempty_filters_still_returns_suites() {
+        let suites = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
+            .expect("cipher_suites");
+        // Supply a non-empty (but syntactically valid) filters proplist.
+        let filter_entry = Term(Repr::Tuple(vec![
+            atom_term("key_exchange"),
+            atom_term("some_fun"),
+        ]));
+        let filters = list(vec![filter_entry]);
+        let result = bif_filter_cipher_suites_2_inner(suites.clone(), filters)
+            .expect("filter_cipher_suites must not raise even with non-empty filters");
+        assert_eq!(
+            format!("{suites:?}"),
+            format!("{result:?}"),
+            "non-empty filters: full suite list returned unchanged"
+        );
+    }
+
+    /// `ssl:cipher_suites(all, 'tlsv1.3')` returns the same list as `default`.
+    /// For rustls ring, DEFAULT == ALL.
+    #[test]
+    fn cipher_suites_all_equals_default_for_rustls() {
+        let default =
+            bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3")).expect("default");
+        let all = bif_cipher_suites_2_inner(atom_term("all"), atom_term("tlsv1.3")).expect("all");
+        assert_eq!(
+            format!("{default:?}"),
+            format!("{all:?}"),
+            "rustls ring: all == default for TLS 1.3"
         );
     }
 
