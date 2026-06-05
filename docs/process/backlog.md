@@ -67,9 +67,89 @@ following items surfaced during the bump and are now v0.6-IN:
 
 # v0.6-IN -- design observations from the v0.6 sweep session
 
-Issues surfaced during the massive parallel-subagent v0.6 landing.
-Each is a real correctness, performance, or hygiene gap that the
-sweep itself revealed (vs items already on the audit list).
+Issues surfaced during the massive parallel-subagent v0.6 landing
+AND during the follow-up Phoenix-boot unblock chain. Each is a real
+correctness, performance, or hygiene gap that the work itself
+revealed (vs items already on the audit list).
+
+## From the Phoenix-boot session
+
+- **Closure-spawn child not scheduled.** After landing
+  `erlang:spawn/1` (`8b8d399`), `unlink_ack_protocol_passes` still
+  fails -- parent's `receive {b_exiting, B}` times the scheduler-
+  drain test out. SpawnIntent::Mfa is set with the closure's
+  defining function + args=env, scheduler looks up by name +
+  arity=args.len(), enqueues. Suspect: env-only args pushed to x_regs
+  but the closure entry expects them at offset != 0, OR child
+  enqueued but the Unlink + 'go' signal/message race somewhere.
+  Reproduce: `cargo test -p dreamvm-sched --test process_model_flags
+  unlink_ack -- --include-ignored --nocapture` + trace child status
+  across slots.
+
+- **`erlang:apply/2` unresolvable at spawn entry.** The BadArityFun
+  arm comment in `dreamvm-sched/src/lib.rs:2937-2939` documents that
+  the OTP-faithful `spawn(F) -> spawn(erlang, apply, [F, []])`
+  lowering cannot be used "without depending on erlang:apply/2 being
+  resolvable at the moment of spawn." This implies `apply/2` errors
+  when reached via the spawn entry path. Investigation: is `apply/2`
+  intercept-only and unreachable from spawn-target lookup? Closing
+  this would let spawn/1 (Fun) optionally go through the
+  OTP-faithful apply path AND fixes supervisor restart of
+  function-spawned children.
+
+- **`logger_formatter:format_msg/4` undef cascade.** Visible across
+  phase5/phase6 boot tests as "DEFAULT FORMATTER CRASHED". Boot
+  completes (supervisor catches) but production logs are spammed.
+  Likely `logger_formatter.beam` autoloads but `format_msg/4`
+  (OTP 27+) is missing from DREAM's BIF surface, or the autoloaded
+  body is a NIF stub.
+
+- **`io_lib:scan_format/2` undef.** Cascading sub-issue of the
+  formatter crash -- the formatter eventually calls
+  `io_lib:scan_format/2` to parse the format string. Probably blocks
+  proper Phoenix log formatting; closing it + format_msg/4 cleans
+  up boot output considerably.
+
+- **`erlang:fun_info_1/3` badarg in Elixir Inspect chain.** Visible
+  during Inspect.Function during the formatter cascade:
+  `{error, badarg, [{erlang, fun_info_1, 3, []}, ...]}`. Internal
+  helper backing `erlang:fun_info/2`; either signature is wrong or
+  fun's NewUniq calculation diverges from what Elixir expects.
+
+- **Defensive wedge sentinel needed.** The signal-queue wakeup-loss
+  class (closed in `980f2e7`) was diagnosable only by adding
+  eprintln. A defensive O(n) scan at `run_one` entry that asserts
+  "for every Runnable process, it is in_queue" -- or warns under
+  `DREAM_LOG=dreamvm_sched::wedge=warn` -- would surface the next
+  instance loud + fast. Gate on a debug feature so production is
+  cheap.
+
+- **`drain_table_signal_wakeups` vs per-slot drain gate
+  inconsistency.** Table-level drain wakes `Runnable | Exiting`
+  (BIF shim pre-flipped); per-slot drains wake `Waiting` (in-slot
+  send did NOT flip). Mirror-image semantics but the API shape
+  diverges and was a recurring source of "which drain do I push to?"
+  confusion contributing to the wakeup-loss class. Document or
+  unify.
+
+- **Stale BIF docstrings audit.** `mc_iterator/1` + `mc_refill/1`
+  carried docstrings calling them "match-context iterators for lazy
+  binary-match iteration" -- they are actually map-comprehension
+  iterators. The misdocumentation hid the bug for one full
+  milestone. Sweep dreamvm-bif-erlang (especially `erts_internal`
+  stubs) for similar misclassifications. Cheap: regenerate the OTP
+  source reference per docstring and compare bodies.
+
+- **Autoload trace doesn't surface in `cargo test`.** `DREAM_LOG=
+  dreamvm_interp::dispatch=trace cargo test ...` does not surface
+  `trace_autoload_*` events because the trace subscriber requires
+  the daemon's `subscriber::try_init` path, which cargo test
+  bypasses. Diagnosis required adding an eprintln. Wire a
+  `tracing_subscriber::EnvFilter` default in the test harness
+  (gated on DREAM_LOG) so future autoload-failure investigations
+  are a one-flag operation.
+
+## From the v0.6 sweep
 
 ## Substrate
 
