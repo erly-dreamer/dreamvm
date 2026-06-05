@@ -156,13 +156,24 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   deferred: that requires the `user` process and `group_leader/2` to be wired to
   an actual IO device. See `dreamvm-node.md` deferred section.
 
-- **Distribution fragmentation (`DOP_*_FRAG`, `DFLAG_FRAGMENTS`).** Deferred:
-  requires a buffer manager for multi-frame reassembly. Engineering reason: erly
-  currently rejects `DFLAG_FRAGMENTS` in the handshake, so OTP sends unfragmented
-  frames -- fragmentation is not yet observable on the acceptance path. v0.6-IN
-  (BEAM parity at scale). The fragmentation path is in erly's
-  `erly-erldist::connection.rs`; when the flag is negotiated DREAM must assemble
-  split frames before routing. Track as a follow-on chunk.
+- **Distribution fragmentation send-side + full reassembly (`DOP_*_FRAG`,
+  `DFLAG_FRAGMENTS`).** Partially addressed (#df-1): erly's connection state
+  machine now emits `DistEvent::FragmentFrame` (non-fatal skip with debug log)
+  instead of `DistEvent::BadFrame` (fatal connection kill) for inbound fragment
+  frames. `PeerConnection::route_events` and `route_events_to_inbox` handle the
+  variant gracefully. Remaining gap: (1) erly does not yet advertise
+  `DFLAG_FRAGMENTS` in the default handshake flags -- OTP will not send
+  fragmented messages to DREAM until it does; (2) send-side fragmentation (DREAM
+  splitting outgoing messages >64KB into fragments) is not implemented; (3) a
+  `FragmentBuffer` reassembly buffer (keyed by `seq_id`, accumulating payload
+  bytes per `frag_id` counting down from N to 1, reassembling when `frag_id==1`)
+  is needed for full inbound reassembly once the flag is advertised.
+  Engineering reason for continuing to defer: erly `DFLAG_FRAGMENTS` exclusion
+  makes the gap unobservable on the current acceptance path; the change lands
+  when an acceptance workload sends >64KB messages. v0.6-IN.
+  OTP wire format: `erts/emulator/beam/external.h` (`DIST_FRAG_HEADER='E'`,
+  `DIST_FRAG_CONT='F'`); `erts/emulator/beam/dist.h`
+  (`DFLAG_FRAGMENTS=0x800000`, `ERTS_DIST_FRAGMENT_SIZE=64*1024`).
 
 - **`DOP_SPAWN_REQUEST` / `DOP_SPAWN_REPLY` (opcodes 29-32).** Deferred: requires
   the remote-spawn substrate (`erpc:call`, `peer:start` test harness). No local

@@ -391,10 +391,22 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 - **`rpc:call/4`** end-to-end. Requires `erly-rpc-tokio`
   integration + `user` process for I/O. ERLY-OWNED on the
   protocol side; DREAM wires it up. (`dreamvm-distribution.md` C3)
-- **Distribution fragmentation** (`DOP_*_FRAG`, `DFLAG_FRAGMENTS`).
-  Large Presence states currently dropped silently. Correctness
-  gap. Requires a buffer manager; documented in
-  `dreamvm-distribution.md` Deferred section.
+- ~~**Distribution fragmentation recv-safe** (`DOP_*_FRAG`, `DFLAG_FRAGMENTS`
+  connection kill on fragment frames).~~ CLOSED (#df-1, partial): erly's
+  connection state machine now emits `DistEvent::FragmentFrame` (non-fatal
+  skip) instead of `BadFrame` (connection kill) for `DIST_FRAG_HEADER`/
+  `DIST_FRAG_CONT` frames. DREAM's `PeerConnection::route_events` and
+  `route_events_to_inbox` both handle the new variant with a debug-log skip.
+  Erly-side: `erly-erldist/src/connection.rs`, `erly-node-tokio/src/conn.rs`,
+  `erly-erldist-blocking/src/driver.rs` updated; 7 new unit tests.
+  OTP refs: `erts/emulator/beam/external.h` `DIST_FRAG_HEADER='E'`,
+  `DIST_FRAG_CONT='F'`; `erts/emulator/beam/dist.h` `DFLAG_FRAGMENTS=0x800000`.
+  **Remaining (still open):** send-side fragmentation (DREAM splitting large
+  outgoing messages into fragments) requires erly to advertise `DFLAG_FRAGMENTS`
+  in the default handshake flags AND a `FragmentBuffer` reassembly in
+  `dreamvm-distribution` for inbound reassembly. Deferred: the flag is not yet
+  advertised; large Presence states are still split at the application level or
+  dropped by OTP (OTP won't fragment without the flag). Track as v0.6-IN follow-on.
 - **Distribution group leader + I/O routing.** The `user` process +
   remote IO group leader for distributed `io:format` and `rpc:call`
   output capture. The `DOP_GROUP_LEADER` opcode is wired (v0.6
@@ -425,14 +437,17 @@ Cross-cutting clusters. Per-crate detail in scope docs.
   vs local node creation) deferred until local creation is threaded
   through the call chain. See `strip_creation` doc in `router.rs` and
   `dreamvm-distribution.md` Deferred section.
-- **`erlang:disconnect_node/1` real implementation.** Currently
-  returns `ignored`. Requires a cross-layer node handle accessible
-  from the BIF layer (layer 6). Investigated in bg-1 sweep: no
-  `NodeHandle` / dist connection registry is threaded into `ProcessBifCtx`
-  or `ProcessTable`. The correct fix is a `Arc<Mutex<Option<NodeHandle>>>`
-  seam wired at daemon boot (same pattern as the cookie store). Deferred
-  until the multi-scheduler refactor provides the right per-VM handle seam.
-  v0.6-IN; see lifecycle.rs comment.
+- ~~**`erlang:disconnect_node/1` real implementation.**~~ CLOSED (#df-2,
+  partial): BIF now returns `ignored` when distribution is not running
+  (correct OTP semantics), or queues the disconnect request and returns `true`
+  when distribution is running. Daemon drains the queue each event-loop
+  iteration (`daemon_cmd.rs` step 3b) and calls `DreamNode::disconnect`.
+  OTP source: `erts/preloaded/src/erlang.erl` `disconnect_node/1`.
+  **Remaining gap:** the BIF cannot return `false` (node not connected) --
+  that requires a synchronous read of the connection pool from the BIF layer,
+  which still needs the per-VM node handle seam. `true` is returned optimistically
+  for any call when distribution is running. Track as v0.6 follow-on (same seam
+  as the multi-scheduler per-VM isolation refactor).
 
 Closed in v0.6 Chain D batch:
 - `DOP_GROUP_LEADER` propagation: wired to `Signal::SetGroupLeader`.

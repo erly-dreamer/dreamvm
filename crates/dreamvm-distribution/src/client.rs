@@ -465,6 +465,21 @@ impl PeerConnection {
                         closed: Some(NodeDownCause::BadFrame),
                     });
                 }
+                // Fragment frames: DFLAG_FRAGMENTS not negotiated; skip non-fatally.
+                // See the route_events_to_inbox arm for the shared rationale.
+                DistEvent::FragmentFrame {
+                    seq_id,
+                    frag_id,
+                    is_header,
+                } => {
+                    tracing::debug!(
+                        seq_id,
+                        frag_id,
+                        is_header,
+                        "dist: received fragment frame (route_events path); \
+                         DFLAG_FRAGMENTS not negotiated -- skipping"
+                    );
+                }
             }
         }
         Ok(PollOutcome {
@@ -609,6 +624,27 @@ impl PeerConnection {
                         routed,
                         closed: Some(NodeDownCause::BadFrame),
                     });
+                }
+                // Fragment frames: DFLAG_FRAGMENTS is not advertised by erly v0.1,
+                // so a well-behaved OTP peer never sends these. If received anyway,
+                // skip gracefully (non-fatal). When full fragment reassembly is
+                // implemented (dreamvm-distribution `FragmentBuffer`), this arm
+                // will feed the buffer instead of dropping.
+                // OTP wire refs: erts/emulator/beam/external.h DIST_FRAG_HEADER/'E',
+                //   DIST_FRAG_CONT/'F'; erts/emulator/beam/dist.h DFLAG_FRAGMENTS=0x800000.
+                DistEvent::FragmentFrame {
+                    seq_id,
+                    frag_id,
+                    is_header,
+                } => {
+                    tracing::debug!(
+                        seq_id,
+                        frag_id,
+                        is_header,
+                        "dist: received fragment frame; \
+                         DFLAG_FRAGMENTS not negotiated -- skipping \
+                         (full reassembly is a v0.6-IN follow-on)"
+                    );
                 }
             }
         }
