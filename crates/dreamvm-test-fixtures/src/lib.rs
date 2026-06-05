@@ -20,7 +20,7 @@
 //!
 //! The G1 set adds user-written callback-module fixtures and committed copies
 //! of the standard OTP behaviour `.beam` files from the pinned OTP installation
-//! (OTP 28.3, stdlib-7.2, kernel-10.5).
+//! (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
 //!
 //! User-written callback modules (compiled from `sources/g1_*.erl`):
 //! - `g1_counter`  -- minimal gen_server callback (increment/get_count).
@@ -41,7 +41,7 @@
 //!   before acking; `boot/4`'s `trap_exit` must catch it and return
 //!   `{error, _}` rather than killing the booting process.
 //!
-//! OTP behaviour modules (source: OTP 28.3 stdlib + kernel ebin):
+//! OTP behaviour modules (source: OTP 29.0.1 stdlib + kernel ebin):
 //! - `gen_server`, `gen`, `proc_lib`, `supervisor`, `gen_statem`
 //! - `application`, `code`, `error_logger`, `logger`
 //! - `lists`, `maps`, `io`, `io_lib`
@@ -81,7 +81,7 @@ static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 
 // ---------------------------------------------------------------------------
 // G1 user-written callback modules (compiled from sources/g1_*.erl).
-// OTP 28.3, stdlib-7.2.
+// OTP 29.0.1, stdlib-8.0.
 // ---------------------------------------------------------------------------
 
 static G1_COUNTER_BEAM: &[u8] = include_bytes!("../fixtures/g1_counter.beam");
@@ -286,7 +286,7 @@ static G4_MAX_RESTART_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g4_max_re
 
 // ---------------------------------------------------------------------------
 // OTP behaviour modules from the pinned OTP installation.
-// Source: OTP 28.3, stdlib-7.2, kernel-10.5.
+// Source: OTP 29.0.1, stdlib-8.0, kernel-11.0.1.
 // These are the canonical .beam files DREAM must be compatible with.
 // ---------------------------------------------------------------------------
 
@@ -404,7 +404,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "try_catch_test" => TRY_CATCH_TEST_BEAM,
         "update_record_test" => UPDATE_RECORD_TEST_BEAM,
         "wait_timeout_test" => WAIT_TIMEOUT_TEST_BEAM,
-        // OTP behaviour modules (OTP 28.3, stdlib-7.2, kernel-10.5).
+        // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
         "otp/gen" => OTP_GEN_BEAM,
         "otp/gen_statem" => OTP_GEN_STATEM_BEAM,

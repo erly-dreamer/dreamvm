@@ -18,11 +18,11 @@
 [tools]
 # Canonical BEAM reference. DREAM differential tests run against this
 # version. See ADR 0008.
-erlang = "28.3"
+erlang = "29.0.1"
 
 # Elixir release compiled for the pinned OTP. The version string's
 # `-otp-NN` suffix must match the major OTP above.
-elixir = "1.19.4-otp-28"
+elixir = "1.20.0-rc.6-otp-29"
 
 # Gleam release. Bumped deliberately when a fixture needs a newer
 # compiler.
