@@ -117,12 +117,6 @@ Each names the trigger that promotes it.
   count dominates over a long daemon (~10^9 slots), the atomic ops
   could be measurable. Defer until a profile points at it.
 
-- **`prepare_apply2_dispatch` allocates owned strings on every call
-  for `closure_mod_name` / `closure_fun_name`** (used only by
-  `trace_dispatch`). Trace-disabled cold path pays dead allocs.
-  `Cow<'_, str>` or lazy formatter. Defer until profiling shows it
-  matters.
-
 - **`user_drv.beam` cannot be IR-lowered** (opcode 139
   `bs_skip_utf8`). Phase 3 sidestepped by `{nouser, []}` in
   synthesised `init:get_arguments/0`. Real CLI tools (Elixir's

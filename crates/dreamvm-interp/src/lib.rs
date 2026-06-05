@@ -4013,20 +4013,14 @@ enum Apply2Setup {
     /// Dispatch into a user-module closure body. The caller swaps
     /// `cur_module` to `target_module`, sets `process.ip = entry_ip`,
     /// and (CallExt only) pushes a return frame.
+    ///
+    /// `trace_dispatch` is emitted inside `prepare_apply2_dispatch` before
+    /// returning this variant, so the caller needs no MFA fields here.
     UserCall {
         /// The module hosting the closure body.
         target_module: Arc<DreamModule>,
         /// The bytecode entry IP for the closure body.
         entry_ip: usize,
-        /// Module / function atom indices for `trace_dispatch`. Carried as
-        /// `AtomIndex` rather than owned `String`s so the per-call atom
-        /// `as_str()` clone is paid only when tracing is enabled
-        /// (post-iter-52 issues queue cleanup).
-        closure_mod: AtomIndex,
-        closure_fun: AtomIndex,
-        /// The effective arity (args.len()), distinct from
-        /// `closure.arity + env.len()`; needed by the trace call.
-        eff_arity: u32,
     },
     /// External fun targeted a registered native BIF; the BIF has already
     /// been dispatched against `args` (read from x_regs before being
@@ -4034,6 +4028,9 @@ enum Apply2Setup {
     /// and advances IP (CallExt) or tail-returns (CallExtOnly).
     /// `Err(exc)` means the BIF raised; the caller propagates as
     /// `InterpError::Exception(exc)`.
+    ///
+    /// `trace_dispatch` is emitted inside `prepare_apply2_dispatch` before
+    /// returning this variant, so the caller needs no MFA fields here.
     BifResult {
         /// The BIF's return value (wrapped in `BifReturn::Term`), or its raised
         /// exception. Changed from `Result<Term, Exception>` in chunk 1 of the
@@ -4041,11 +4038,6 @@ enum Apply2Setup {
         /// future BIF emits it (chunk 3 wires the interpreter to extract and
         /// install the future; chunk 1 arms the unreachable! guard).
         value: Result<BifReturn, Exception>,
-        /// Module / function atom indices for `trace_dispatch`.
-        closure_mod: AtomIndex,
-        closure_fun: AtomIndex,
-        /// The effective arity.
-        eff_arity: u32,
     },
     /// The closure's defining module isn't loaded yet. The caller's
     /// arm signals autoload via `signal_autoload` so the dispatcher's
@@ -4088,6 +4080,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     proc_ctx: Option<&ProcessBifCtx<'_>>,
     cur_module: &Arc<DreamModule>,
     bif_table: &dreamvm_bif_erlang::BifTable,
+    trace_label: &str,
 ) -> Result<Apply2Setup, Exception> {
     let apply_fun = process.x_regs[0].clone();
     let apply_a = process.x_regs[1].clone();
@@ -4119,9 +4112,6 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         ));
     }
 
-    let closure_mod = closure.module.clone();
-    let closure_fun = closure.function.clone();
-
     // Iter 39: external-fun -> BIF priority (Phase 0 task #71 BEAM-faithful
     // BIF rule). If the external fun's M:F/A targets a registered native
     // BIF, dispatch the BIF here -- BEFORE the module_table lookup that
@@ -4137,19 +4127,26 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     // arm and the regular CallExt / CallExtOnly arms do at top level.
     if closure.fun_label == u32::MAX
         && let Some(bif_ref) = bif_table.lookup(
-            closure_mod.atom().as_str(),
-            closure_fun.atom().as_str(),
+            closure.module.atom().as_str(),
+            closure.function.atom().as_str(),
             eff_arity,
         )
     {
         let value = bif_table.dispatch(bif_ref, &expanded);
         process.charge_reductions(APPLY2_COST);
-        return Ok(Apply2Setup::BifResult {
-            value,
-            closure_mod,
-            closure_fun,
-            eff_arity,
-        });
+        // Trace only when a subscriber has enabled the target+level; the
+        // `as_str()` borrows are free but we gate them here to make the
+        // policy explicit.
+        if tracing::enabled!(target: "dreamvm_interp::dispatch", tracing::Level::TRACE) {
+            trace_dispatch(
+                trace_label,
+                closure.module.atom().as_str(),
+                closure.function.atom().as_str(),
+                eff_arity,
+                DispatchOutcome::Bif,
+            );
+        }
+        return Ok(Apply2Setup::BifResult { value });
     }
 
     // Lay out args + env into x_regs (the `call_fun` calling convention).
@@ -4240,12 +4237,20 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
 
     process.charge_reductions(APPLY2_COST);
 
+    // Trace only when a subscriber has enabled the target+level.
+    if tracing::enabled!(target: "dreamvm_interp::dispatch", tracing::Level::TRACE) {
+        trace_dispatch(
+            trace_label,
+            closure.module.atom().as_str(),
+            closure.function.atom().as_str(),
+            eff_arity,
+            DispatchOutcome::UserModule,
+        );
+    }
+
     Ok(Apply2Setup::UserCall {
         target_module,
         entry_ip,
-        closure_mod,
-        closure_fun,
-        eff_arity,
     })
 }
 
@@ -5953,21 +5958,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.proc_ctx.as_deref(),
             &self.cur_module,
             self.bif_table,
+            trace_label,
         ) {
             Ok(Apply2Setup::UserCall {
                 target_module,
                 entry_ip,
-                closure_mod,
-                closure_fun,
-                eff_arity,
             }) => {
-                trace_dispatch(
-                    trace_label,
-                    closure_mod.atom().as_str(),
-                    closure_fun.atom().as_str(),
-                    eff_arity,
-                    DispatchOutcome::UserModule,
-                );
                 if !is_tail {
                     self.process.call_stack.push(ReturnFrame {
                         return_ip: self.process.ip + 1,
@@ -5978,19 +5974,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = entry_ip;
                 Some(Ok(DispatchStep::Continue))
             }
-            Ok(Apply2Setup::BifResult {
-                value,
-                closure_mod,
-                closure_fun,
-                eff_arity,
-            }) => {
-                trace_dispatch(
-                    trace_label,
-                    closure_mod.atom().as_str(),
-                    closure_fun.atom().as_str(),
-                    eff_arity,
-                    DispatchOutcome::Bif,
-                );
+            Ok(Apply2Setup::BifResult { value }) => {
                 match value {
                     Ok(BifReturn::Term(result)) => {
                         self.process.x_regs[0] = result;
