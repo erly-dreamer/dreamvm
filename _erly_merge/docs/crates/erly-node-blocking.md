@@ -2174,11 +2174,13 @@ deferred for concrete engineering reasons.
   the named pid's mailbox as a `'$gen_call'` envelope;
   `GenCallEnvelope::try_from_term` decodes both the legacy
   Mref shape and the OTP-24+ `[alias | Mref]` shape. The
-  reply path (`Node::reply_gen_call`) is wired for both shapes
-  but the alias-path delivery does not yet round-trip
-  through a real OTP `gen_server:call`; see Open question 14.
-  Decode is realotp-validated (the envelope appears correctly
-  in the mailbox); the alias-reply delivery fix is post-v0.1.
+  reply path (`Node::reply_gen_call`) is wired for both shapes.
+  The alias-path round-trip is validated in two places: the
+  `inbound_gen_call_decode_and_reply` realotp test drives a
+  real OTP `gen_server:call` end-to-end; the unit test
+  `reply_gen_call_emits_aliassend_for_inbound_call` verifies
+  the outbound `AliasSend` carries the correct alias and
+  reply term without an OTP peer.
 - `process_info` responder: implementation responds to a
   peer's `process_info(OurPid, Item | ItemList)` per the
   *`process_info` responder semantics* section (supported
@@ -2186,17 +2188,12 @@ deferred for concrete engineering reasons.
   single-item form; unsupported keys are omitted from list
   form and return `undefined` from single-item form;
   unknown pid returns `undefined`; `registered_name` special
-  case handled). End-to-end round-trip shares the alias-reply
-  delivery state as the inbound-RPC bullet above (Open
-  question 14).
+  case handled).
 - `SystemMessageHandler`: when registered, a peer's
   `sys:get_state({my_service, OurNode})` reaches the
   handler and the handler's `Some(reply)` is dispatched
-  through `Node::reply_gen_call`. End-to-end round-trip
-  shares the same alias-reply delivery state as the
-  inbound-RPC bullet above (Open question 14). With no
-  handler registered, the call times out (drop-silent
-  semantics, unit-tested).
+  through `Node::reply_gen_call`. With no handler registered,
+  the call times out (drop-silent semantics, unit-tested).
 - Real-OTP integration tests at
   `crates/erly-node-blocking/tests/realotp.rs`. Self-skip when
   `epmd` / `erl` are absent; otherwise run live by default
