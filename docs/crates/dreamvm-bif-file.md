@@ -41,12 +41,13 @@ reads a `.app` via `file:consult/1` -> `file_server_2` ->
 
 - **erly (`erly-file-host-core`):** the `std::fs` operation surface
   (`fs_ops::read_file` / `read_file_info` / `read_link_info` / `list_dir` /
-  `get_cwd` / write verbs) plus the `std::io::Error -> PosixError` mapping
-  (`posix::io_error_to_posix`). At v0.5 these are consumed *directly* as
-  pub modules, not through the `FileHost` gen-server routing -- the boot
+  `fs_ops::cwd_raw` / write verbs) plus the `std::io::Error -> PosixError`
+  mapping (`posix::io_error_to_posix`). At v0.5 these are consumed *directly*
+  as pub modules, not through the `FileHost` gen-server routing -- the boot
   path's whole-file reads do not need the gen-call envelope machinery. erly
   owns the semantics (posix taxonomy, encoding-on-read, link semantics);
-  DREAM owns none of them.
+  DREAM owns none of them. `fs_ops::cwd_raw()` is the no-sandbox escape hatch
+  for callers (like DREAM's daemon) that have no configured `FileRoot`.
 - **DREAM (this crate):** register the `prim_file:*` BIFs the interpreter
   dispatches at the NIF boundary (matching how OTP's `prim_file.erl` wraps
   `read_file_nif` etc.) plus `erl_prim_loader:read_file/1` (the gen_server's

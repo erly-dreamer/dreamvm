@@ -438,6 +438,29 @@ fn prim_file_get_cwd_returns_ok_charlist() {
     assert!(matches!(outer[1].0, Repr::Cons(_)));
 }
 
+#[test]
+fn prim_file_get_cwd_matches_process_cwd() {
+    // Assert that the BIF returns the actual process CWD -- not some
+    // sandbox-rooted or hard-coded path. This pins the routing through
+    // `fs_ops::cwd_raw()`.
+    let bif = lookup("prim_file", "get_cwd", 0);
+    let reply = expect_term((bif.func)(&[]).expect("BIF body ok"));
+
+    let expected = std::env::current_dir().expect("current_dir");
+
+    let Repr::Tuple(outer) = &reply.0 else {
+        panic!("expected tuple, got {reply:?}");
+    };
+    assert_eq!(outer[0], atom_term("ok"));
+
+    let got = charlist_to_string(&outer[1]);
+    assert_eq!(
+        got,
+        expected.to_str().unwrap(),
+        "get_cwd/0 must match std::env::current_dir()"
+    );
+}
+
 // `set_cwd` mutates global process state, so the successful-call path
 // is verified indirectly by `prim_file_get_cwd_returns_ok_charlist`
 // (the cwd always exists for the daemon). The failure paths below

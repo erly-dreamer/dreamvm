@@ -17,7 +17,7 @@
 //!   `SkipInvalid=true` (the OTP `+fnuw` default). Reference: `prim_file.erl`
 //!   `list_dir_1/2`.
 //! - `prim_file:get_cwd/0` -- `{ok, Charlist} | {error, Posix}`. Reference:
-//!   `prim_file.erl` `get_cwd/0`.
+//!   `prim_file.erl` `get_cwd/0`. Routes through `fs_ops::cwd_raw()`.
 //! - `prim_file:set_cwd/1` -- `ok | {error, Posix}`. Reference:
 //!   `prim_file.erl` `set_cwd/1`.
 //! - `erl_prim_loader:read_file/1` -- `{ok, Bin} | error`. Reference:
@@ -168,13 +168,12 @@ pub fn bif_prim_file_list_dir_1(dirname: Term) -> Result<Term, Exception> {
 
 /// `prim_file:get_cwd() -> {ok, Charlist} | {error, Posix}`.
 ///
-/// `fs_ops` exposes `get_cwd` only via the `FileRoot` of an instantiated
-/// `FileHost`; without one we resolve via `std::env::current_dir()`, mapping
-/// `std::io::Error` through the shared posix mapping. Identical behaviour
-/// to the OTP NIF, which calls `getcwd(3)` directly.
+/// Routes through `erly_file_host_core::fs_ops::cwd_raw()`, the no-sandbox
+/// escape hatch for callers without a configured `FileRoot`. Identical
+/// behaviour to the OTP NIF, which calls `getcwd(3)` directly.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "get_cwd", arity = 0, cost = 1)]
 pub fn bif_prim_file_get_cwd_0() -> Result<Term, Exception> {
-    match env::current_dir() {
+    match fs_ops::cwd_raw() {
         Ok(p) => Ok(ok_charlist(p.as_os_str().as_encoded_bytes())),
         Err(e) => Ok(error_posix(io_error_to_posix(&e))),
     }

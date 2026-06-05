@@ -174,13 +174,6 @@ In-DREAM cleanup blocked on concrete dependencies.
   Retiring float_fmt proper needs the `Display` impl moved up the
   layer stack first.
 
-- **`prim_file:get_cwd/0` calls `std::env::current_dir()` directly**
-  rather than `erly_file_host_core::fs_ops`, because `fs_ops::get_
-  cwd` takes a `FileRoot` and the daemon has no sandbox. Clean fix
-  is an erly-side `fs_ops::cwd_raw()` helper. Not on the boot-path
-  critical path; route to erly when erly is open for changes.
-
-
 - **External-fun closure-resolution: BIF priority + autoload paths
   still duplicated.** The entry-IP-by-(function, arity) lookup is
   now shared via `find_function_entry_ip` (one place). The remaining
