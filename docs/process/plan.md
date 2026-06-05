@@ -76,48 +76,54 @@ through the full kernel/sasl/dream_acceptance chain.
 
 ## Last completed
 
-**Map-comprehension generator + bif3 opcode + wakeup-loss fix
-(`67afba9` + `c98036d` + `980f2e7`).** Three-step chain that unblocked
-three boot tests in one session:
+**Phoenix-boot unblock chain (~10 commits this session).** A chained
+set of substrate fixes that took Phoenix LiveView + PubSub from
+"three `#[ignore]`'d wedges" to "boots through dream_acceptance and
+serves requests on HTTP/HTTPS":
 
-1. **`980f2e7`** -- fixed signal-queue wakeup-loss in four producer
-   sites (`drain_signals` Signal::Unlink ack, `bif_link`, `bif_unlink`,
-   `bif_monitor_2_inner`). Producers were flipping a parked receiver
+1. **`980f2e7`** -- signal-queue wakeup-loss fix. Four producer sites
+   (`drain_signals` Signal::Unlink ack, `bif_link`, `bif_unlink`,
+   `bif_monitor_2_inner`) were flipping a parked receiver
    Waiting -> Runnable without enqueueing it; the per-slot wake drain
-   skipped the pre-flipped status. Fix: producers leave status Waiting
-   and push the receiver onto a wakeup vec; drain flips + enqueues.
-   `telemetry_handler_fires_via_native_dispatch` un-ignored.
-2. **`c98036d`** -- added `bif3` opcode (185) in `dreamvm-ir` +
-   `op_bif3` in `dreamvm-interp`. OTP 29's `inet_db` and `rand`
-   modules use the non-GC 3-arg BIF form which DREAM did not lower.
-   With `inet_db` autoloading cleanly, the kernel-app supervisor's
-   `inet_db:start_link/0` no longer reports undef. Probed by
-   `phase3_otp_boot_modules_lower_cleanly` (rand pinned `Expect::Ok`).
-3. **`67afba9`** -- ported real `erts_internal:mc_iterator/1` +
-   `mc_refill/1` from OTP source into `dreamvm-bif-maps`. The
-   stubs in `dreamvm-bif-erlang` were misclassified as binary
-   match-context BIFs returning `false` / `{[], none}`; that surfaced
-   as `{bad_generator, false}` the first time Phoenix PubSub hit a
-   `:=` map-comprehension generator. The real BIFs delegate to
-   `map_next/3` (which already worked).
-   `phase5_application_ensure_all_started_phoenix` and
-   `daemon_start_flag_boots_acceptance_app_and_exits_cleanly` both
-   un-ignored. Phoenix LiveView + Phoenix PubSub + dream_acceptance
-   now boot under DREAM.
+   gates on `== Waiting`, so the pre-flipped status was silently
+   skipped. Fix: producers keep status Waiting and push the receiver
+   onto a wakeup vec; the drain flips + `pool.wake`s atomically.
+2. **`c98036d`** -- `bif3` opcode (185) in `dreamvm-ir` + `op_bif3` in
+   `dreamvm-interp`. OTP 29's `inet_db` and `rand` modules use the
+   non-GC 3-arg BIF form. `phase3_otp_boot_modules_lower_cleanly`
+   (rand pinned `Expect::Ok`).
+3. **`67afba9`** -- real `erts_internal:mc_iterator/1` + `mc_refill/1`
+   in `dreamvm-bif-maps`. The stubs in `dreamvm-bif-erlang` were
+   misclassified as binary match-context BIFs returning `false`;
+   that surfaced as `{bad_generator, false}` the first time Phoenix
+   PubSub hit a `:=` map-comprehension generator.
+4. **`22aadf9`** -- `phash2` Resources now hashes the `Arc` pointer
+   instead of stable zero (no more collision storm).
+5. **`8b8d399`** -- native `erlang:spawn/1` BIF (Fun | {M,F}).
+   Closure-decomposition mirrors `bif_spawn_opt_2`; no dependency on
+   `erlang.beam` `apply/2`.
 
-Pre-this: **wakeup-loss fix details collapsed into item 1 above.**
-Four producer sites (`drain_signals` Signal::Unlink ack, `bif_link`,
-`bif_unlink`, `bif_monitor_2_inner`) were flipping a parked receiver
-Waiting -> Runnable without enqueueing it. The per-slot wake drain
-then skipped (its gate is `== Waiting`), leaving the process Runnable
-but unscheduled. Fix: the producers now keep status Waiting and push
-the receiver onto a wakeup vec; the drain reads `Waiting`, flips, and
-`pool.wake`s atomically. Three previously `#[ignore]`'d tests:
-`telemetry_handler_fires_via_native_dispatch` un-ignored (passes);
-`phase5_application_ensure_all_started_phoenix` +
-`daemon_start_flag_boots_acceptance_app_and_exits_cleanly` get past
-the wedge but surface a separate `inet_db:start_link/0` undef gap
-(now their `#[ignore]` reason). Preflight green (64.1s).
+Un-ignored across the chain (12 tests):
+`telemetry_handler_fires_via_native_dispatch`,
+`phase5_application_ensure_all_started_phoenix`,
+`daemon_start_flag_boots_acceptance_app_and_exits_cleanly`,
+`phase3_otp_boot` + `phase4_elixir_boot` + `phase4_user_handler_fires`
+(prim_tty cascade rationale was stale),
+`phase6_endpoint_bind` + `phase6_endpoint_bind_https`,
+`json_map_roundtrip`,
+`map_large_iteration_sorted_order` +
+`map_compare_equality_across_representations`,
+`max_heap_size_kill_terminates_process`. Preflight green (~75s).
+
+Documented gaps still open (and queued in backlog/tasks):
+
+- `unlink_ack_protocol_passes` -- spawn/1 now resolves but the
+  spawned closure does not appear to be scheduled before the
+  parent's receive times the scheduler-drain test out. Needs a deeper
+  look at the closure-entry / captured-env initial-register
+  convention. Ignored with the new boundary in its reason.
+- `phase6_3_liveview_mount` -- LiveView mount hangs (probably
+  WebSocket substrate gap). Phase 6.3 in-flight.
 
 Pre-this: **wakeup-loss fix details collapsed into item 1 above.**
 **v0.6 sweep -- ~75 commits across nearly every v0.6-IN cluster
