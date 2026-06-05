@@ -213,7 +213,7 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
         ]))
         .expect("local_data");
 
-    let dispatch =
+    let mut dispatch =
         PgHostBifDispatch::new(handle.clone(), Arc::clone(&atom_table), erl_atom(HOST_NODE));
     let get_members = dispatch
         .lookup("pg", "get_members", 2)
@@ -221,10 +221,15 @@ fn host_bif_get_members_reads_the_inbound_overlay() {
     let scope_term = Term(Repr::Atom(AtomIndex::pack(erl_atom(SCOPE), 0, 0)));
     let group_term = Term(Repr::Atom(AtomIndex::pack(erl_atom("g"), 0, 0)));
 
+    let test_caller = ErlPid::new(erl_atom(HOST_NODE), 1, 0, 1);
     let mut members = Term(Repr::Nil);
     for _ in 0..50 {
         members = dispatch
-            .dispatch(get_members, &[scope_term.clone(), group_term.clone()])
+            .dispatch(
+                get_members,
+                &[scope_term.clone(), group_term.clone()],
+                &test_caller,
+            )
             .expect("get_members ok");
         if !matches!(members.0, Repr::Nil) {
             break;

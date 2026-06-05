@@ -310,9 +310,13 @@ Genuinely-undecided items only. Decided-but-not-done is
 `backlog.md`; per-crate questions live in each crate's scope-doc
 *Open questions* section.
 
-- **pg `data_publisher` (OTP-29) vs legacy `sync` (OTP 23-28)
-  wire-form compat.** Forcing function: OTP 28 -> 29 bump (likely
-  Phoenix-dep driven).
+- ~~**pg `data_publisher` (OTP-29) vs legacy `sync` (OTP 23-28)
+  wire-form compat.**~~ RESOLVED: erly-pg-host-core already implements
+  both V0 (OTP 23-28 sync/join/leave) and V1 (OTP 29 data_publisher
+  discover/local_data/update) with per-peer version negotiation. DREAM's
+  pg.beam uses the OTP-29 data_publisher path; erly speaks both. No
+  DREAM-side work needed. Verified against OTP source
+  (kernel/src/data_publisher.erl, kernel/src/pg.erl).
 - **OTP 28.3 -> 29.0.1 coordination with erly.** RESOLVED: bump
   landed (see *Last completed*); erly + DREAM both on OTP 29.0.1 +
   Elixir 1.20.0-rc.6-otp-29.

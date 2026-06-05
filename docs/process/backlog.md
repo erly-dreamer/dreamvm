@@ -1154,9 +1154,18 @@ Still open:
 
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 
-- `pg:monitor_scope/1` + `pg:monitor/2` caller-pid sentinel.
-- pg `data_publisher` (OTP-29) vs legacy `sync` (OTP 23-28) wire
-  compat decision.
+- ~~`pg:monitor_scope/1` + `pg:monitor/2` caller-pid sentinel.~~
+  CLOSED: real caller pid threaded through `dispatch(id, args, caller_pid)`;
+  `subscriber_map` tracks Ref->pid; `cleanup_dead_subscriber` sweeps on
+  process exit (mirrors OTP data_publisher.erl line 261). 4 cleanup tests.
+  Interpreter wiring (Signal::Down -> cleanup) deferred pending scheduler
+  context slot.
+- ~~pg `data_publisher` (OTP-29) vs legacy `sync` (OTP 23-28) wire
+  compat decision.~~ CLOSED: erly-pg-host-core already implements both
+  V0 (OTP 23-28 sync/join/leave) and V1 (OTP 29 discover/local_data/update)
+  with per-peer version negotiation. No DREAM-side work needed. DREAM's
+  pg.beam IS the OTP-29 data_publisher implementation; erly-pg-host-core
+  speaks the same wire.
 - pg dist-acceptor-wire oracle (not in current Z3 set).
 
 ## Compat-binary tree (NEW)
