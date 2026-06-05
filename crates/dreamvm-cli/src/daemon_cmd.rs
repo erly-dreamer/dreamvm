@@ -557,7 +557,15 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // drive loop lets a Phase 6.3 single-daemon test isolate dist as a
     // variable.
     let Some(node_name) = config.node.clone() else {
-        eprintln!("note: no node name configured; running non-distributed");
+        // RELEASE_DISTRIBUTION=none is the canonical reason for forced
+        // non-distributed mode from a mix/Elixir release script; log it
+        // explicitly so the operator can distinguish "forgot to set DREAM_NODE"
+        // from "intentionally non-distributed."
+        if std::env::var("RELEASE_DISTRIBUTION").as_deref() == Ok("none") {
+            eprintln!("note: RELEASE_DISTRIBUTION=none -- running non-distributed");
+        } else {
+            eprintln!("note: no node name configured; running non-distributed");
+        }
         let exit_code = drive_scheduler_until_signal(scheduler, args.shutdown_time).await;
         println!("dreamvm daemon: shutdown complete");
         return Ok(exit_code);
@@ -616,12 +624,26 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
         node = node.with_tls(build_tls_config(tls_params));
     }
 
-    // Bind the dist listener + register with EPMD. The listen port is the
-    // explicit --listen-port, else dream.toml [dist] port_min, else ephemeral.
-    let port = args
-        .listen_port
+    // Bind the dist listener + register with EPMD. Port precedence (highest
+    // first):
+    //   1. `ERL_DIST_PORT` env var (container deployments -- fixed port,
+    //      logged so the operator can see EPMD is still attempted at v0.6;
+    //      full EPMD-bypass is a follow-on chunk).
+    //   2. `--listen-port` CLI flag.
+    //   3. `dream.toml [dist] port_min`.
+    //   4. Ephemeral (0).
+    let port = config
+        .dist
+        .erl_dist_port
+        .or(args.listen_port)
         .or(config.dist.port_range.map(|(lo, _hi)| lo))
         .unwrap_or(0);
+    if config.dist.erl_dist_port.is_some() {
+        println!(
+            "dreamvm daemon: ERL_DIST_PORT={port} (fixed dist port; EPMD registration \
+             still attempted -- full EPMD-bypass is a v0.6 follow-on)"
+        );
+    }
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
     let bound = node
         .listen(listen_addr)
@@ -769,6 +791,29 @@ fn configure_init_args(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(
             .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
         for flag in &parsed.flags {
             pairs.push((flag.name.clone(), flag.args.clone()));
+        }
+    }
+
+    // Forward `RELEASE_*` env vars as init_args flags so OTP and user code can
+    // read them via `init:get_argument(release_vsn)` etc.  mix/Elixir release
+    // boot scripts export these before starting the node; they are part of the
+    // standard OTP release environment contract.  The flag name is stored
+    // without a leading `-` to match OTP's `init.erl get_argument/1` convention
+    // (OTP stores flags as atoms without the dash -- `init.erl:391`).
+    let release_vars: &[(&str, &str)] = &[
+        ("RELEASE_VSN", "-release_vsn"),
+        ("RELEASE_ROOT", "-release_root"),
+        ("RELEASE_TMP", "-release_tmp"),
+        ("RELEASE_PROG", "-release_prog"),
+        ("RELEASE_COMMAND", "-release_command"),
+        ("RELEASE_DISTRIBUTION", "-release_distribution"),
+        ("RELEASE_NODE", "-release_node"),
+    ];
+    for (env_var, flag_name) in release_vars {
+        if let Ok(val) = std::env::var(env_var)
+            && !val.is_empty()
+        {
+            pairs.push((flag_name.to_string(), vec![val]));
         }
     }
 

@@ -111,6 +111,12 @@ pub struct DistConfig {
     /// well-known port (#53). Carried forward as a resolved [`SocketAddr`] so the
     /// boot path threads it straight into `DreamNode::with_epmd`.
     pub epmd: Option<SocketAddr>,
+    /// Fixed distribution listen port from `ERL_DIST_PORT` (OTP 23+ container
+    /// pattern). When `Some`, the daemon binds this exact port and EPMD
+    /// registration is bypassed (peers that also know the port can connect
+    /// directly without EPMD lookup). Takes precedence over `port_range` and
+    /// `--listen-port`. `None` = use `port_range` / ephemeral + EPMD.
+    pub erl_dist_port: Option<u16>,
 }
 
 /// Cluster-formation knobs.
@@ -516,11 +522,82 @@ pub struct EnvOverrides {
     pub cookie: Option<String>,
     /// `DREAM_LOG_LEVEL` -> primary log level.
     pub log_level: Option<String>,
+    /// `ERL_CRASH_DUMP` -> crashdump output path.
+    ///
+    /// OTP standard: when set, crash dumps are written to this path instead
+    /// of the default `erl_crash.dump` in the current working directory.
+    /// `dream.toml [crashdump] path` is the file-level rung; this env var
+    /// sits at the environment rung (below CLI, above file).
+    pub erl_crash_dump: Option<PathBuf>,
+    /// `ERL_EPMD_ADDRESS` / `ERL_EPMD_PORT` -> EPMD daemon address override.
+    ///
+    /// OTP reads these to locate the EPMD daemon. `ERL_EPMD_ADDRESS` sets the
+    /// host (default `127.0.0.1`); `ERL_EPMD_PORT` sets the port (default
+    /// 4369). When present, the resolved `host:port` overrides `dream.toml
+    /// [dist] epmd` at the environment rung.
+    pub epmd_address: Option<String>,
+    /// `ERL_DIST_PORT` -> bypass EPMD and use this port for distribution.
+    ///
+    /// OTP 23+ container pattern: when set, the node binds the dist listener
+    /// on this exact port and does NOT register with EPMD (peers that also set
+    /// the var can find each other directly). The env var is the environment-
+    /// rung equivalent of `--listen-port`.
+    pub erl_dist_port: Option<u16>,
+    /// `RELEASE_DISTRIBUTION` -> distribution mode from a mix release.
+    ///
+    /// Values: `"name"` (full node name), `"sname"` (short node name),
+    /// `"none"` (no distribution). Mix/Elixir release boot scripts export
+    /// this so the node runner knows whether to start as distributed. When
+    /// set to `"none"`, the resolved node name is forced to `None` (no dist)
+    /// even if `DREAM_NODE` or `dream.toml node` are set. DREAM currently
+    /// does not distinguish `name` vs `sname` (both are full-name mode); the
+    /// value is stored for `init:get_argument(release_distribution)` readback.
+    pub release_distribution: Option<String>,
 }
 
 impl EnvOverrides {
     /// Read the recognised environment variables from the process environment.
     pub fn from_env() -> Self {
+        let erl_crash_dump = std::env::var("ERL_CRASH_DUMP")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        // ERL_EPMD_ADDRESS + ERL_EPMD_PORT: compose into a host:port string
+        // using OTP's defaults when only one is set.
+        let epmd_address = {
+            let host = std::env::var("ERL_EPMD_ADDRESS")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "127.0.0.1".to_owned());
+            let port = std::env::var("ERL_EPMD_PORT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "4369".to_owned());
+            // Only produce a non-None value when at least one variable is set,
+            // so an unset environment yields `None` (no override).
+            let host_set = std::env::var("ERL_EPMD_ADDRESS")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let port_set = std::env::var("ERL_EPMD_PORT")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            if host_set || port_set {
+                Some(format!("{host}:{port}"))
+            } else {
+                None
+            }
+        };
+
+        let erl_dist_port = std::env::var("ERL_DIST_PORT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u16>().ok());
+
+        let release_distribution = std::env::var("RELEASE_DISTRIBUTION")
+            .ok()
+            .filter(|s| !s.is_empty());
+
         EnvOverrides {
             node: std::env::var("DREAM_NODE").ok().filter(|s| !s.is_empty()),
             cookie: std::env::var("DREAM_COOKIE")
@@ -530,6 +607,10 @@ impl EnvOverrides {
             log_level: std::env::var("DREAM_LOG_LEVEL")
                 .ok()
                 .filter(|s| !s.is_empty()),
+            erl_crash_dump,
+            epmd_address,
+            erl_dist_port,
+            release_distribution,
         }
     }
 }
@@ -587,7 +668,16 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
 
     // node / cookie are themselves Option<String>: first-Some across the
     // precedence-ordered sources, else the default (None).
-    let node = first_some([&cli.node, &env.node, &file.node]).or(defaults.node);
+    //
+    // RELEASE_DISTRIBUTION=none forces the node name to None (no distribution)
+    // even when DREAM_NODE / dream.toml node are set. The "name" and "sname"
+    // values preserve the resolved name as-is (DREAM does not yet distinguish
+    // name vs sname internally; both use full-name mode).
+    let node_raw = first_some([&cli.node, &env.node, &file.node]).or(defaults.node);
+    let node = match env.release_distribution.as_deref() {
+        Some("none") => None,
+        _ => node_raw,
+    };
     let cookie = first_some([&cli.cookie, &env.cookie, &file.cookie]).or(defaults.cookie);
 
     // Code paths come only from dream.toml (the file-level rung of ADR 0010);
@@ -606,9 +696,18 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         .ring_capacity
         .unwrap_or(defaults.logging.ring_capacity);
 
+    // Crashdump path precedence: env (ERL_CRASH_DUMP) > file > default.
+    // The file rung carries its own `enabled` knob; the env var only overrides
+    // the path (it does not toggle enabled -- setting ERL_CRASH_DUMP means the
+    // operator wants a dump, which implicitly means enabled).
+    let crashdump_path = env
+        .erl_crash_dump
+        .clone()
+        .or_else(|| file.crashdump.path.clone())
+        .or(defaults.crashdump.path);
     let crashdump = CrashdumpConfig {
         enabled: file.crashdump.enabled.unwrap_or(defaults.crashdump.enabled),
-        path: file.crashdump.path.clone().or(defaults.crashdump.path),
+        path: crashdump_path,
     };
 
     let scheduler = SchedulerConfig {
@@ -638,15 +737,16 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         _ => defaults.dist.tls,
     };
 
-    // EPMD address: CLI flag wins over the file value, else the default (None,
-    // which the boot path maps to the standard 127.0.0.1:4369). Both rungs are
-    // already-validated shapes by the time they reach here -- the CLI layer and
-    // `parse` reject a malformed `host:port` -- so a stray unparseable value
-    // falls through rather than poisoning the resolve.
+    // EPMD address precedence: CLI > env (ERL_EPMD_ADDRESS/ERL_EPMD_PORT) >
+    // file > default (None -> 127.0.0.1:4369 at boot time). The CLI layer
+    // and `parse` reject malformed `host:port` values before they reach here;
+    // env values are validated here -- a malformed value is silently dropped
+    // (operator env typo must not crash node startup; the default takes over).
     let epmd = cli
         .epmd_address
         .as_deref()
         .and_then(parse_epmd_address)
+        .or_else(|| env.epmd_address.as_deref().and_then(parse_epmd_address))
         .or_else(|| file.dist.epmd.as_deref().and_then(parse_epmd_address))
         .or(defaults.dist.epmd);
 
@@ -657,6 +757,10 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         },
         tls: dist_tls,
         epmd,
+        // ERL_DIST_PORT bypasses EPMD entirely; env-rung only (no CLI/file
+        // equivalent -- use --listen-port for a CLI pin, or port_range in
+        // dream.toml for a file pin).
+        erl_dist_port: env.erl_dist_port.or(defaults.dist.erl_dist_port),
     };
 
     // Seed nodes come only from dream.toml (a deployment-topology concern, like
@@ -1034,5 +1138,80 @@ mod tests {
         // A bare host without a port is also rejected.
         let err = DreamToml::parse("[dist]\nepmd = \"127.0.0.1\"\n").unwrap_err();
         assert!(matches!(err, ConfigError::BadEpmdAddress(_)));
+    }
+
+    // -- env var batch: ERL_CRASH_DUMP, ERL_EPMD_*, ERL_DIST_PORT, RELEASE_DISTRIBUTION --
+
+    #[test]
+    fn erl_crash_dump_env_overrides_file_path() {
+        let env = EnvOverrides {
+            erl_crash_dump: Some(PathBuf::from("/var/log/crash.dump")),
+            ..EnvOverrides::default()
+        };
+        let file = DreamToml::parse("[crashdump]\npath = \"/old/path.dump\"\n").unwrap();
+        let cfg = resolve(&CliOverrides::default(), &env, &file);
+        assert_eq!(
+            cfg.crashdump.path,
+            Some(PathBuf::from("/var/log/crash.dump"))
+        );
+    }
+
+    #[test]
+    fn erl_crash_dump_env_uses_file_when_env_absent() {
+        let file = DreamToml::parse("[crashdump]\npath = \"/from/file.dump\"\n").unwrap();
+        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        assert_eq!(cfg.crashdump.path, Some(PathBuf::from("/from/file.dump")));
+    }
+
+    #[test]
+    fn epmd_address_env_overrides_file() {
+        let env = EnvOverrides {
+            epmd_address: Some("192.168.1.1:5555".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let file = DreamToml::parse("[dist]\nepmd = \"127.0.0.1:4369\"\n").unwrap();
+        let cfg = resolve(&CliOverrides::default(), &env, &file);
+        assert_eq!(
+            cfg.dist.epmd,
+            Some("192.168.1.1:5555".parse::<SocketAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn erl_dist_port_env_is_resolved() {
+        let env = EnvOverrides {
+            erl_dist_port: Some(4200),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        assert_eq!(cfg.dist.erl_dist_port, Some(4200));
+    }
+
+    #[test]
+    fn release_distribution_none_forces_non_distributed() {
+        // RELEASE_DISTRIBUTION=none must suppress the node name even when
+        // DREAM_NODE is set -- the mix release script explicitly opted out of
+        // distribution.
+        let env = EnvOverrides {
+            node: Some("mynode@host".to_owned()),
+            release_distribution: Some("none".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        assert_eq!(
+            cfg.node, None,
+            "RELEASE_DISTRIBUTION=none must zero out the node name"
+        );
+    }
+
+    #[test]
+    fn release_distribution_name_preserves_node() {
+        let env = EnvOverrides {
+            node: Some("mynode@host".to_owned()),
+            release_distribution: Some("name".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        assert_eq!(cfg.node.as_deref(), Some("mynode@host"));
     }
 }
