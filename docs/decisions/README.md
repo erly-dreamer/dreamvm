@@ -16,7 +16,7 @@ supersede older ones.
 - [0008 -- Differential testing and committed oracles](0008-differential-testing.md)
 - [0009 -- Feature-gated unsafe performance paths](0009-feature-gated-unsafe-performance.md)
 - [0010 -- Runtime module loading from an on-disk code path](0010-runtime-code-path.md)
-- [0011 -- Dual application-controller (OTP-faithful default + Rust-native alternative)](0011-dual-application-controller.md) (partially superseded by 0012)
+- [0011 -- Dual application-controller (OTP-faithful default + Rust-native alternative)](0011-dual-application-controller.md) (superseded by 0012)
 - [0012 -- Sunset the Rust-native application controller; OTP-AC is canonical](0012-rust-ac-sunset.md)
 
 ## How to add an ADR
