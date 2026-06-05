@@ -24,25 +24,14 @@ this doc becomes a graveyard.
 
 ## Cross-cutting work
 
-- **Template-copy ADR-citation drift -- meta-discipline.** Three
-  distinct workspace patterns this session show that when a NEW
-  scope doc is copied from a SIBLING template, ADR citations get
-  copied without per-instance validation. Evidence: (a) 7 phase-9.5
-  BIF codec crates miscited ADR 0016 ("adapter-crate oracle
-  carve-out") to defer their own ADR 0008 oracle obligations, despite
-  ADR 0016's "What this does not say" section explicitly excluding
-  BIF reply parsing; (b) 10 phase-9.5 client crates shipped ADR 0024
-  `with_adapter` constructors without documenting them in scope
-  docs; (c) 23 phase-9.5 client crates lacked rpc_timeout doc
-  coverage. `check-scope-docs` catches error-table drift but not
-  citation-misuse. Options: (1) brief sibling-copy buildouts to
-  validate each ADR citation against the target ADR's scope
-  section; (2) add an xtask check parsing `"per ADR XXXX"` patterns
-  against ADR file content (would require ADR-side machine-readable
-  metadata or a Naive grep heuristic). Currently a periodic-audit
-  catches these; the meta-discipline could prevent them at write
-  time. Worth a `docs/process/loop.md` discipline note + a memory
-  entry for subagent briefs.
+- ~~**Template-copy ADR-citation drift -- meta-discipline.**~~
+  **Closed 2026-06 (loop.md note).** Q2 of `docs/process/loop.md`
+  now calls out the template-copy ADR-cite-check at the self-review
+  step. The remaining mechanical option -- an xtask check parsing
+  `"per ADR XXXX"` against ADR scope -- is unscheduled (no ADR-side
+  machine-readable metadata exists; a Naive grep heuristic would
+  produce too many false positives). Periodic audits remain the
+  backstop; the loop discipline shifts catches to write-time.
 
 - **Phase-9.5 BIF-codec oracle implementation -- closed 2026-06
   (11 crates); erly-sys queued as follow-up.**
@@ -394,11 +383,13 @@ this doc becomes a graveyard.
   rule now pinned in `by-design.md` ("Killed-vs-Exit on the substrate seam"):
   every convenience drive loop intercepts `MailboxEvent::Killed` BEFORE the
   `From` conversion, so `SubstrateEvent::Exit` always means "host alive."
-  `erly-genserver-tokio`'s `run_drive_loop` follows it; the **supervisor-host
-  tokio retrofit MUST do the same** (it consumes the same `From` impl). If the
-  convention proves fragile, the tightening is `TryFrom` (drop the `Killed`
-  arm). Optionally pin the rule in the `erly-node-substrate-conformance` battery
-  when the supervisor lands.
+  `erly-genserver-tokio`'s `run_drive_loop` follows it; supervisor-host-tokio
+  consumes the same `From` impl and follows the convention. The conformance
+  battery is **not** the right home for this rule: the battery tests substrate
+  impls, and Killed-interception is a host-driver discipline (which event a
+  drive loop synthesises from `Killed`, not what the substrate emits). If the
+  convention proves fragile across new hosts, the tightening is `TryFrom` (drop
+  the `Killed` arm) which is enforced at the seam itself.
 
 ## Wave buildout (concurrency waves, remaining)
 

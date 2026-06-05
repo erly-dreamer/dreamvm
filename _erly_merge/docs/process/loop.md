@@ -71,7 +71,13 @@ silently is the failure mode this loop exists to prevent.
 
 2. Walk through your changes file by file. For each change: what
    does it do, was it required by the *Now* item, and is it
-   minimal? List anything that snuck in beyond the task.
+   minimal? List anything that snuck in beyond the task. When the
+   change copies a sibling scope doc as a template (new crate
+   buildouts, sibling-pair triplets), open each cited ADR file and
+   confirm the citation matches the ADR's actual scope -- the
+   template-copy ADR-citation drift pattern (axis-4 batch sweep
+   2026-06 found 7 phase-9.5 BIF codec crates miscited ADR 0016)
+   is invisible to the gates.
 3. What edge cases or failure modes does your code not handle?
    For each: acceptable per the scope doc, or a gap?
 
