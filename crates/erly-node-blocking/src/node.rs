@@ -21,6 +21,7 @@ use erly_process_info_blocking::ProcessInfoClient;
 use erly_rpc::{LocalCaller, Rpc};
 use erly_supervisor_blocking::SupervisorClient;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
+use erly_sys_blocking::SysClient;
 
 use crate::client_host::NodePeerHandle;
 use crate::conn::{PeerConn, PeerConnError};
@@ -2010,6 +2011,25 @@ impl Node {
         let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
         Ok((
             SupervisorClient::with_adapter(handle, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound `erly-sys-blocking` client targeting `peer` (ADR
+    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`SysClient`] via its
+    /// `with_adapter` entry point. `sys` BIFs use the rex `gen_server:call`
+    /// path (no spawn negotiation), matching `SysClient::connect`.
+    ///
+    /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
+    /// connection.
+    pub fn start_sys_blocking(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<(SysClient<NodePeerHandle>, Pid, Mailbox), NodeError> {
+        let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
+        Ok((
+            SysClient::with_adapter(handle, rpc, peer_info),
             pid,
             mailbox,
         ))
