@@ -6,10 +6,12 @@ Milestone: v0.3; v0.4 (G3 async loader); post-v0.4 audit (on_load detection
   code search path + on-disk lazy loading + release-artifact ingestion;
   boot.rs migrated onto erly-boot-script -- ADR 0010); v0.5 D3 (`can_load`
   prepare-time purge-state probe + `rollback_to_old` reverse-swap for the
-  cluster-reload rollback); v0.5 boot-substrate Phase 2 (`BootContext`
-  trait/seam shipped here; the live `.boot` executor ships in
-  `dreamvm-sched::boot_executor` behind the `otp-interp-boot` Cargo feature;
-  the runtime selector is `dream.toml [boot] controller = "otp" | "rust"` -- ADR 0011)
+  cluster-reload rollback); v0.5 boot-substrate Phase 2 (scaffolding LANDED --
+  `BootContext` trait/seam stays here; the live `.boot` executor (a `BootContext`
+  impl that drives `Scheduler::ensure_module_loaded` / `Scheduler::spawn` /
+  `Scheduler::run_one`) ships in `dreamvm-sched::boot_executor` behind the
+  `otp-interp-boot` Cargo feature; the runtime selector is `dream.toml [boot]
+  controller = "otp" | "rust"` -- ADR 0011)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -45,21 +47,19 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - Hard purge: kills processes with old-generation frames via exit signal.
 - Process-stack scanning interface: asks `dreamvm-interp` / `dreamvm-process`
   for "does this process have a frame in old code?"
-- `on_load` hook: detect the `on_load` function in a loaded module and run it
-  before making the module visible. Detection reads the Code chunk, not the
-  Attr chunk: OTP's compiler deletes the `on_load` key from the attributes
-  (`beam_asm.erl:113`) and emits an `on_load` instruction immediately after
-  the function's entry label (`beam_asm.erl:117-122`), which the loader
-  recognises (`emu_load.c:1474-1478`). `CodeServer::on_load_function` mirrors
-  C BEAM by returning the name of the function whose body carries that
-  instruction. **Execution is now implemented (v0.6 G1)**: when
-  `Scheduler::ensure_module_loaded` loads a module with an on_load attribute,
-  it spawns a BEAM process that calls `Module:on_load_fn()` and drives the
-  scheduler until the runner exits. On `ok` return the module is committed to
-  the dispatch table; on any other return `PurgerState::finish_after_on_load`
-  rolls back the staged load. The failure-rollback semantics (restoring the
-  previous version on `Fail`, leaving the module `undef` on a fresh-load
-  `Fail`) were implemented and tested at v0.3 and remain unchanged.
+- `on_load` hook: detect the `on_load` function in a loaded module and expose
+  `finish_after_on_load` for callers to commit or roll back the load. Detection
+  reads the Code chunk, not the Attr chunk: OTP's compiler deletes the `on_load`
+  key from the attributes (`beam_asm.erl:113`) and emits an `on_load`
+  instruction immediately after the function's entry label
+  (`beam_asm.erl:117-122`), which the loader recognises (`emu_load.c:1474-1478`).
+  `CodeServer::on_load_function` mirrors C BEAM by returning the name of the
+  function whose body carries that instruction. Actual
+  hook execution (spawning a process to call the `on_load` function and awaiting
+  the result) defers to G1 when `application:boot/1` integration drives the
+  requirement. The failure-rollback semantics (restoring the previous version on
+  `Fail`, leaving the module `undef` on a fresh-load `Fail`) are implemented and
+  tested at v0.3.
 - Boot-script interpreter: reads OTP `.boot` files to seed the initial module
   set. The ETF decode + closed-set instruction grammar is **consumed from
   `erly-boot-script`** (ADR 0010); `boot.rs` is the DREAM-side projection +
@@ -123,7 +123,8 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   caller can fail loud rather than silently corrupt.
 - Core BIFs: `code:load_file/1`, `code:load_binary/3`, `code:purge/1`,
   `code:soft_purge/1`, `code:ensure_loaded/1`, `code:is_loaded/1`,
-  `code:module_info/1-2`, `code:which/1`.
+  `code:module_info/1-2`, `code:which/1`, `code:root_dir/0`, `code:lib_dir/0`,
+  `code:delete/1`, `code:atomic_load/1`, `erlang:check_old_code/1`.
 - Differential oracle entries for each BIF (ADR 0008).
 
 ## Out of scope
@@ -153,19 +154,17 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - **Full `.boot` `{path, [Dir]}` variable resolution.** `$ROOT` / `$<Var>`
   placeholders in boot-script `path` entries are surfaced verbatim by
   `BootScript::path_dirs`; OTP's `init.erl::patch_path` resolution of those
-  placeholders is deferred (erly-boot-script defers it too). v0.6-IN
-  (BEAM-compat gap; trigger: a release whose `.boot` uses `$ROOT` path entries).
+  placeholders is deferred (erly-boot-script defers it too -- see its
+  path-variable note). Engineering reason: the resolution rules are
+  emulator-version-sensitive and no acceptance path needs the variable form
+  yet (the mise OTP install supplies absolute `ebin` dirs).
 
 ## Definition of done
 
 - [x] Module registry with two-version model functional.
 - [x] Soft purge (process-stack scan + conservative proxy) implemented.
 - [x] Hard purge (exit signal to old-code processes) implemented.
-- [x] `on_load` hook detection, execution, and failure/rollback semantics
-  implemented and tested (v0.6 G1). Detection from the Code-chunk `on_load`
-  instruction; execution via `Scheduler::run_on_load_for_module` (spawns a
-  BEAM process, drives to completion, commits or rolls back); real `.beam`
-  test fixtures (`on_load_ok`, `on_load_fail`) compiled against OTP 29.0.1.
+- [x] `on_load` hook detection and on_load failure/rollback semantics documented.
 - [x] Boot-script interpreter: parse + interpret all instruction types.
 - [x] `PurgerState` sub-module implementing the `erts_code_purger` protocol.
 - [x] Differential oracle (13 entries in code_server_oracle.toml).
@@ -194,16 +193,20 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `-pa` / `-pz` from a parsed `vm.args`.
 - [x] Core BIF set (`code:ensure_loaded/1`, `load_file/1`, `which/1`,
   `get_path/0`, `add_path/1`, `add_patha/1`, `add_pathz/1`, `add_paths/1`,
-  `lib_dir/1-2`, `priv_dir/1`, `is_loaded/1`) wired to the interpreter (v0.5
-  D1b). Not via the `#[bif]` table -- these need the scheduler-owned
-  `CodeServer` + `CodePath`, which the pure `BifFn(&[Term]) -> Term` surface
-  cannot reach -- but as a native dispatch-loop interception
-  (`dreamvm-interp::dispatch_code_bif`), the same shape as the `ets:*` and
-  `application_controller:*` interceptions. The two halves (`CodeServer`,
-  `CodePath`) thread into `ProcessBifCtx`; the scheduler passes
-  `Some(&mut self.code_server)` / `Some(&mut self.code_path)`. Loads land in the
-  registry; the interpreter `module_table` is mirrored lazily by the auto-load
-  hook on the module's first cross-module call (the registry is authoritative).
+  `lib_dir/0-2`, `priv_dir/1`, `is_loaded/1`, `root_dir/0`, `purge/1`,
+  `soft_purge/1`, `delete/1`, `load_binary/3`, `atomic_load/1`) wired to the
+  interpreter (v0.5 D1b; extended v0.6). Not via the `#[bif]` table -- these
+  need the scheduler-owned `CodeServer` + `CodePath`, which the pure
+  `BifFn(&[Term]) -> Term` surface cannot reach -- but as a native
+  dispatch-loop interception (`dreamvm-interp::dispatch_code_bif`), the same
+  shape as the `ets:*` and `application_controller:*` interceptions. The two
+  halves (`CodeServer`, `CodePath`) thread into `ProcessBifCtx`; the scheduler
+  passes `Some(&mut self.code_server)` / `Some(&mut self.code_path)`. Loads
+  land in the registry; the interpreter `module_table` is mirrored lazily by
+  the auto-load hook on the module's first cross-module call (the registry is
+  authoritative). `erlang:check_old_code/1` is also wired (in
+  `dispatch_erlang_runtime_bif`) and queries the `CodeServer` entry for the
+  old-generation slot directly.
 - [x] **On-demand auto-load hook (v0.5 D1b -- the headline).** A cross-module
   call/apply that misses the dispatch table makes the interpreter signal
   `InterpError::ModuleNotLoaded { module, resume_ip }`; the scheduler's
@@ -266,7 +269,7 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 ## Test strategy
 
 - **Differential oracle**: 16 entries in `tests/oracles/code_server_oracle.toml`
-  against OTP 29.0.1, verified green by `cargo xtask gen-code-server-oracle`
+  against OTP 28.3, verified green by `cargo xtask gen-code-server-oracle`
   (4 spot-checks: `code:ensure_loaded/1`, `code:soft_purge/1` on absent module,
   boot ETF round-trip, `code:is_loaded/1`). Coverage: two-version model (fresh
   load, upgrade, not-purged), all boot-script instruction types (preLoaded,
@@ -351,24 +354,32 @@ applies to foundation layers 4-6, not layer 7).
   may over-block in that case. Full frame-level precision requires the
   interpreter to expose a "has frame in module X?" query (v0.4 concern).
 
-- **Core BIF surface** (resolved -- landed at v0.5 D1b):
+- **Core BIF surface** (resolved -- D1b + v0.6 extension):
+  The full core BIF set is now wired in `dispatch_code_bif`:
   `code:ensure_loaded/1`, `load_file/1`, `which/1`, `get_path/0`, `add_path/1`,
-  `add_patha/1`, `add_pathz/1`, `add_paths/1`, `lib_dir/1-2`, `priv_dir/1`,
-  `is_loaded/1` are wired -- NOT via `#[bif]` (the pure `BifFn(&[Term]) -> Term`
-  surface cannot reach the scheduler-owned `CodeServer` + `CodePath`), but as a
-  native dispatch-loop interception (`dreamvm-interp::dispatch_code_bif`), the
-  same shape as `ets:*` / `application_controller:*`.
+  `add_patha/1`, `add_pathz/1`, `add_paths/1`, `lib_dir/0-2`, `priv_dir/1`,
+  `is_loaded/1`, `root_dir/0`, `purge/1`, `soft_purge/1`, `delete/1`,
+  `load_binary/3`, `atomic_load/1`. `erlang:check_old_code/1` is wired in
+  `dispatch_erlang_runtime_bif`.
 
-  The `code:is_loaded/1` interception returns `{file, ModuleNameCharlist}` for a
-  loaded module (best-effort: DREAM records no per-module absolute path string,
-  and the boot path only branches loaded-vs-`false`) or `false`. OTP's faithful
-  shape is `{file, Loaded} | false` where `Loaded` is the absolute `.beam` path,
-  `preloaded`, or `cover_compiled` (`lib/kernel/src/code.erl:744-756`);
-  recording the resolved path per module is a v0.6-IN BEAM-compat item.
-
-  `code:load_binary/3` and `code:purge/1` / `code:soft_purge/1` are NOT yet
-  wired as BIFs -- they are v0.6-IN (BEAM parity; trigger: a consumer calls
-  them from interpreted code).
+  Open sub-gaps:
+  - `code:is_loaded/1` returns `{file, ModuleNameCharlist}` (best-effort; DREAM
+    records no per-module absolute path string). OTP's faithful shape is
+    `{file, Loaded}` where `Loaded` is the absolute `.beam` path, `preloaded`,
+    or `cover_compiled` (`lib/kernel/src/code.erl:744-756`). Recording the
+    resolved path per module is a follow-up when a consumer reads it.
+  - `code:root_dir/0` derives the root from `$DREAM_ROOT` env var or from the
+    code path. A stable answer requires an installer convention setting
+    `$DREAM_ROOT`; without it, callers that compute `code:root_dir() ++ "/lib"`
+    get the best-effort code-path-derived value (see `resolve_dream_root` in
+    `dreamvm-interp::lib`).
+  - `code:atomic_load/1` does not check for `on_load` hooks and does not raise
+    `on_load_not_allowed` (OTP raises this when a module in the batch has an
+    `on_load` function, since atomic_load cannot satisfy the on_load protocol
+    atomically). The on_load dispatch path is deferred to Phase G1.
+  - `code:purge/1` / `code:soft_purge/1` use the conservative `spawn_intent`
+    proxy for process-stack scanning (v0.3 precision; see Process-stack scanning
+    precision note above). Full frame-level scanning is a v0.6+ concern.
 
 - **Boot-script format confirmation** (resolved):
   `erly-etf::decode_with_prefix` covers all ETF term shapes used in OTP `.boot`

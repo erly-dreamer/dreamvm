@@ -249,3 +249,282 @@ fn finish_loading_badarg_on_non_handle_list() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `code:root_dir/0` returns a non-empty charlist.
+///
+/// We cannot assert an exact path (it varies by machine and install), but
+/// the result must be a non-empty charlist -- not an error tuple, not an atom.
+/// The test also verifies that `code:lib_dir/0` is root_dir ++ "/lib".
+#[test]
+fn code_root_dir_and_lib_dir_return_strings() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 28.3 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("root-dir");
+
+    compile(
+        &erlc,
+        &dir,
+        "root_dir_caller",
+        "-module(root_dir_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Root = code:root_dir(),\n\
+             Lib  = code:lib_dir(),\n\
+             %% Root must be a non-empty list (charlist) and Lib = Root ++ \"/lib\".\n\
+             true = is_list(Root),\n\
+             true = length(Root) > 0,\n\
+             true = is_list(Lib),\n\
+             true = Lib =:= Root ++ \"/lib\",\n\
+             ok.\n",
+    );
+
+    let value = drive_caller(&dir, "root_dir_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "ok",
+            "code:root_dir/0 and code:lib_dir/0 must return non-empty charlists"
+        ),
+        _ => panic!("expected ok, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `code:load_binary/3` loads a module from an in-memory binary.
+///
+/// The caller compiles a target module, reads its BEAM bytes, then calls
+/// `code:load_binary/3` to load it. After the call, `code:is_loaded/1`
+/// must return `{file, _}` (truthy) for that module.
+#[test]
+fn code_load_binary_loads_module_from_bytes() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 28.3 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("load-binary");
+
+    compile(
+        &erlc,
+        &dir,
+        "lb_target",
+        "-module(lb_target).\n\
+         -export([ping/0]).\n\
+         ping() -> pong.\n",
+    );
+
+    let target_bytes = std::fs::read(dir.join("lb_target.beam")).expect("read target .beam");
+    let byte_list: String = target_bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if i == 0 {
+                b.to_string()
+            } else {
+                format!(",{b}")
+            }
+        })
+        .collect();
+
+    let caller_src = format!(
+        "-module(lb_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Bytes = <<{byte_list}>>,\n\
+             {{module, lb_target}} = code:load_binary(lb_target, \"lb_target.beam\", Bytes),\n\
+             {{file, _}} = code:is_loaded(lb_target),\n\
+             loaded_ok.\n"
+    );
+    compile(&erlc, &dir, "lb_caller", &caller_src);
+
+    let value = drive_caller(&dir, "lb_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "loaded_ok",
+            "code:load_binary/3 must load the module and make is_loaded return {{file,_}}"
+        ),
+        _ => panic!("expected loaded_ok, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `code:load_binary/3`, `code:soft_purge/1`, `erlang:check_old_code/1` lifecycle.
+///
+/// After `code:load_binary/3` installs a module:
+///   1. `erlang:check_old_code/1` -> `false` (no old gen yet).
+///   2. `code:load_binary/3` again to upgrade it (curr -> old).
+///   3. `erlang:check_old_code/1` -> `true` (old gen present).
+///   4. `code:soft_purge/1` -> `true` (no processes in old code).
+///   5. `erlang:check_old_code/1` -> `false` (old gen cleared).
+///
+/// This exercises the two-version model round-trip from Erlang.
+#[test]
+fn code_soft_purge_and_check_old_code_lifecycle() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 28.3 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("purge-lifecycle");
+
+    // v1 of the target module.
+    compile(
+        &erlc,
+        &dir,
+        "purge_target",
+        "-module(purge_target).\n\
+         -export([version/0]).\n\
+         version() -> v1.\n",
+    );
+    let v1_bytes = std::fs::read(dir.join("purge_target.beam")).expect("read v1");
+
+    // v2 of the same module (same name, different export body).
+    compile(
+        &erlc,
+        &dir,
+        "purge_target",
+        "-module(purge_target).\n\
+         -export([version/0]).\n\
+         version() -> v2.\n",
+    );
+    let v2_bytes = std::fs::read(dir.join("purge_target.beam")).expect("read v2");
+
+    let v1_list: String = v1_bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if i == 0 {
+                b.to_string()
+            } else {
+                format!(",{b}")
+            }
+        })
+        .collect();
+    let v2_list: String = v2_bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if i == 0 {
+                b.to_string()
+            } else {
+                format!(",{b}")
+            }
+        })
+        .collect();
+
+    let caller_src = format!(
+        "-module(purge_lifecycle_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             V1 = <<{v1_list}>>,\n\
+             V2 = <<{v2_list}>>,\n\
+             %% Load v1.\n\
+             {{module, purge_target}} = code:load_binary(purge_target, \"purge_target.beam\", V1),\n\
+             false = erlang:check_old_code(purge_target),\n\
+             %% Load v2: v1 -> old, v2 -> curr.\n\
+             {{module, purge_target}} = code:load_binary(purge_target, \"purge_target.beam\", V2),\n\
+             true  = erlang:check_old_code(purge_target),\n\
+             %% Soft purge the old (v1) generation.\n\
+             true  = code:soft_purge(purge_target),\n\
+             false = erlang:check_old_code(purge_target),\n\
+             lifecycle_ok.\n"
+    );
+    compile(&erlc, &dir, "purge_lifecycle_caller", &caller_src);
+
+    let value = drive_caller(&dir, "purge_lifecycle_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "lifecycle_ok",
+            "two-version lifecycle (load -> upgrade -> check_old -> soft_purge) must work"
+        ),
+        _ => panic!("expected lifecycle_ok, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `code:atomic_load/1` commits a list of modules atomically.
+///
+/// Loads two independent modules as a batch. Both should be visible via
+/// `code:is_loaded/1` after the call returns `ok`.
+#[test]
+fn code_atomic_load_commits_batch() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 28.3 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("atomic-load");
+
+    compile(
+        &erlc,
+        &dir,
+        "al_mod_a",
+        "-module(al_mod_a).\n\
+         -export([hello/0]).\n\
+         hello() -> a.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "al_mod_b",
+        "-module(al_mod_b).\n\
+         -export([hello/0]).\n\
+         hello() -> b.\n",
+    );
+
+    let a_bytes = std::fs::read(dir.join("al_mod_a.beam")).expect("read al_mod_a");
+    let b_bytes = std::fs::read(dir.join("al_mod_b.beam")).expect("read al_mod_b");
+
+    let a_list: String = a_bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if i == 0 {
+                b.to_string()
+            } else {
+                format!(",{b}")
+            }
+        })
+        .collect();
+    let b_list: String = b_bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if i == 0 {
+                b.to_string()
+            } else {
+                format!(",{b}")
+            }
+        })
+        .collect();
+
+    let caller_src = format!(
+        "-module(al_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             BA = <<{a_list}>>,\n\
+             BB = <<{b_list}>>,\n\
+             ok = code:atomic_load([{{al_mod_a, \"al_mod_a.beam\", BA}},\n\
+                                     {{al_mod_b, \"al_mod_b.beam\", BB}}]),\n\
+             {{file, _}} = code:is_loaded(al_mod_a),\n\
+             {{file, _}} = code:is_loaded(al_mod_b),\n\
+             atomic_ok.\n"
+    );
+    compile(&erlc, &dir, "al_caller", &caller_src);
+
+    let value = drive_caller(&dir, "al_caller");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "atomic_ok",
+            "code:atomic_load/1 must commit all modules and make them is_loaded"
+        ),
+        _ => panic!("expected atomic_ok, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

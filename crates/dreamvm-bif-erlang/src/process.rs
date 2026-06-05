@@ -74,11 +74,11 @@
 //!   tied to the distribution layer (C2); adding it without distribution is
 //!   premature.
 //!
-//! - `function_exported/3` -- always returns `false` at v0.3. At v0.3 there is
-//!   no code server (`dreamvm-code-server` is B2, a v0.3 new crate), so there
-//!   is no module table to query. Engineering reason: returning `false`
-//!   is BEAM-faithful (no modules are loaded from the code server's perspective)
-//!   and avoids fabricating semantics.
+//! - `function_exported/3` -- v0.3: always returned `false` (no code server).
+//!   v0.5+: returns `true` for BIFs (BIF_REGISTRY / PROCESS_BIF_REGISTRY) AND
+//!   for functions in user modules loaded by the per-Scheduler `ExportRegistry`
+//!   (populated by `Scheduler::register_module` / `Scheduler::ensure_module_loaded`
+//!   and installed on `ProcessTable` via `set_export_lookup`).
 //!
 //! - `process_flag/2` flags other than `trap_exit` and `priority` -- flags
 //!   `sensitive`, `fullsweep_after`, `min_heap_size`, `min_bin_vheap_size`,
@@ -2624,17 +2624,20 @@ fn terms_to_list(mut v: Vec<Term>) -> Term {
 /// `erlang:function_exported/3` -- check if a function is exported.
 ///
 /// OTP `bif.c:4400-4406` `function_exported_3` -- checks `erts_is_builtin`
-/// first, then the code table. DREAM mirrors this: BIFs registered in
-/// `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY` are always exported (they are
-/// builtins); user-loaded modules would need a code server (B2, v0.3 new
-/// crate). At v0.3 with no code server we return `true` for registered BIFs
-/// and `false` for everything else.
+/// first, then the code table. DREAM mirrors this two-step check:
+///
+///   1. BIFs in `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY` are always exported
+///      (they are DREAM's `erts_is_builtin` equivalent).
+///   2. User modules: the per-Scheduler `ExportRegistry` (populated by
+///      `dreamvm-sched::Scheduler::register_module` and
+///      `Scheduler::ensure_module_loaded` whenever a module is loaded) is
+///      consulted through `ProcessTable::export_lookup`. This covers the OTP
+///      case where `erlang:function_exported/3` is called after a module has
+///      been auto-loaded (e.g. `logger_server` checks
+///      `erlang:function_exported(logger_std_h, log, 2)` after the module
+///      loads via `code:ensure_loaded`).
 ///
 /// Raises `badarg` if M or F is not an atom, or A is not a non-negative integer.
-///
-/// Deferral: user-module lookup depends on `dreamvm-code-server` (B2).
-/// Engineering reason: the code server is a separate v0.3 chunk; we cannot
-/// fabricate code-table semantics that do not exist yet.
 #[bif(
     module = "erlang",
     name = "function_exported",
@@ -2684,7 +2687,8 @@ fn bif_function_exported(
         return Ok(cached_atom!("true"));
     }
 
-    // Not a known builtin or loaded module; code-server full lookup deferred.
+    // Not a known builtin and not in the per-Scheduler export registry (i.e.
+    // the module is not loaded or the function is not exported). Return false.
     Ok(cached_atom!("false"))
 }
 

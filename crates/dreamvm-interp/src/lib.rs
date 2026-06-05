@@ -2189,8 +2189,367 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         }
         // code:priv_dir(App) -> Dir/priv | {error, bad_name}
         ("priv_dir", 1) => Some(Ok(lib_dir_outcome(ctx, &args[0], Some("priv")))),
+
+        // code:root_dir/0 -> Filename (charlist)
+        //
+        // OTP: `code_server.erl::do_dir(Root, root_dir, _) -> Root`.
+        // Returns the OTP/DREAM installation root directory. For DREAM, we:
+        //   1. Check `$DREAM_ROOT` env var (explicit deployment override).
+        //   2. Derive from the code path (same heuristic `init:get_argument(root)`
+        //      uses -- scan for the first OTP-layout `<root>/lib/<app>/ebin` entry
+        //      and walk up to `<root>`).
+        //   3. Fall back to the current working directory as a last resort (allows
+        //      `cargo run` + dev-layout workloads to get a non-crashing answer;
+        //      documented gap in scope doc).
+        //
+        // Design note: DREAM does not have a single installed root at v0.6.
+        // The honest implementation is the env-var + code-path derivation above.
+        // A future `$DREAM_ROOT` installer convention will make the answer stable
+        // across runs; until then, derivation from the code path is the best proxy
+        // for the directories a caller reaches via `code:root_dir() ++ "/lib"`.
+        // See `docs/crates/dreamvm-code-server.md` for the design decision record.
+        //
+        // OTP source: `lib/kernel/src/code_server.erl:1029`.
+        ("root_dir", 0) => {
+            let dir = resolve_dream_root(ctx.code_path.as_deref());
+            Some(Ok(charlist_from_str(&dir)))
+        }
+
+        // code:lib_dir/0 -> Filename (charlist)
+        //
+        // OTP: `code_server.erl::do_dir(Root, lib_dir, _) -> filename:append(Root, "lib")`.
+        // Simply root_dir ++ "/lib".
+        //
+        // OTP source: `lib/kernel/src/code_server.erl:1027`.
+        ("lib_dir", 0) => {
+            let root = resolve_dream_root(ctx.code_path.as_deref());
+            let lib = format!("{root}/lib");
+            Some(Ok(charlist_from_str(&lib)))
+        }
+
+        // code:purge(Module) -> boolean()
+        //
+        // OTP: hard purge -- kill processes running old code, then remove old
+        // generation. Returns `true` if any processes were killed; `false` if
+        // old was absent or no processes needed killing.
+        //
+        // OTP source: `lib/kernel/src/code.erl:purge/1` -> `code_server` ->
+        // `erts_code_purger.erl:do_purge/2`.
+        //
+        // Two-version registry: the `CodeServer` already tracks current + old
+        // generations. `PurgerState::purge` drives `hard_purge` via the same
+        // process table we have in `ctx.table`.
+        ("purge", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            let purger = dreamvm_code_server::PurgerState::new();
+            let killed = {
+                let server = ctx.code_server.as_deref_mut().unwrap();
+                let outcome = purger.purge(&m, server, ctx.table);
+                outcome.did_kill
+            };
+            Some(Ok(if killed { atom("true") } else { atom("false") }))
+        }
+
+        // code:soft_purge(Module) -> boolean()
+        //
+        // OTP: soft purge -- remove old generation ONLY if no process is running
+        // it. Returns `true` if old was purged (or absent); `false` if consumers
+        // exist.
+        //
+        // OTP source: `lib/kernel/src/code.erl:soft_purge/1` -> `code_server` ->
+        // `erts_code_purger.erl:do_soft_purge/2`.
+        ("soft_purge", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            let purger = dreamvm_code_server::PurgerState::new();
+            let ok = {
+                let server = ctx.code_server.as_deref_mut().unwrap();
+                purger.soft_purge(&m, server, ctx.table)
+            };
+            Some(Ok(if ok { atom("true") } else { atom("false") }))
+        }
+
+        // code:delete(Module) -> boolean()
+        //
+        // OTP: makes the current code for `Module` old, but does NOT kill any
+        // processes. Returns `true` if successful, `false` if there is already
+        // an old generation that must be purged first, or the module is not
+        // loaded.
+        //
+        // OTP source: `lib/kernel/src/code.erl:delete/1` -> `code_server` ->
+        // `code_server.erl::handle_call({delete, Mod})`.
+        //
+        // The `CodeServer` two-version model: `curr` -> `old` promotion is
+        // exactly what happens during a hot reload when a new version is loaded.
+        // `delete/1` promotes `curr` to `old` without installing a new `curr`
+        // (so `curr` becomes `None` after the call). OTP's semantics:
+        //   - module not loaded  -> `false`
+        //   - old slot occupied  -> `false` (must purge first)
+        //   - curr exists, old free -> promote curr->old, curr=None; `true`
+        //
+        // The registry does not have a standalone `delete` operation; we
+        // implement it by directly manipulating the entry via `entry_mut`.
+        ("delete", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            let server = ctx.code_server.as_deref_mut().unwrap();
+            let result = match server.entry_mut(&m) {
+                None => false, // module not loaded
+                Some(entry) => match (&entry.curr, &entry.old) {
+                    (None, _) => false,          // not currently loaded (only old present)
+                    (Some(_), Some(_)) => false, // old slot occupied, must purge first
+                    (Some(_), None) => {
+                        // Promote curr -> old; curr becomes None.
+                        entry.old = entry.curr.take();
+                        entry.repr_old = entry.repr.take();
+                        true
+                    }
+                },
+            };
+            Some(Ok(if result { atom("true") } else { atom("false") }))
+        }
+
+        // code:load_binary(Module, Filename, Binary) ->
+        //   {module, Module} | {error, What}
+        //
+        // OTP: loads a module from an in-memory binary (the `.beam` bytes).
+        // `Filename` is advisory (used for error reporting and recording the
+        // loaded-from path; DREAM records it in the `ModuleRepr` name field
+        // since we don't track a per-module path string separately yet).
+        //
+        // OTP source: `lib/kernel/src/code.erl:load_binary/3` ->
+        // `erlang:prepare_loading/2` -> `code_server` `load_module`.
+        //
+        // Constraints (per OTP):
+        //   - `Module` must be an atom matching the module name in the binary.
+        //   - `Filename` must be an atom or a charlist.
+        //   - `Binary` must be a binary (the raw `.beam` bytes).
+        //   - If the old generation slot is occupied, returns `{error, not_purged}`.
+        //     Call `code:purge/1` first.
+        //
+        // Two-version registry: after successful load, old generation tracking
+        // applies (if `curr` existed, it is promoted to `old`).
+        ("load_binary", 3) => {
+            let Some(m) = module_atom(&args[0]) else {
+                return Some(Ok(tuple(vec![atom("error"), atom("badarg")])));
+            };
+            // Filename arg: atom or charlist -- advisory; we accept both.
+            if term_to_path_string(&args[1]).is_none() {
+                return Some(Ok(tuple(vec![atom("error"), atom("badarg")])));
+            }
+            // Binary arg: must be a Repr::Binary carrying the .beam bytes.
+            let beam_bytes = match &args[2].0 {
+                Repr::Binary(b) => b.clone(),
+                _ => return Some(Ok(tuple(vec![atom("error"), atom("badarg")]))),
+            };
+            // Parse the .beam bytes.
+            let repr = match dreamvm_loader::parse_beam(&beam_bytes) {
+                Ok(r) => r,
+                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
+            };
+            // Verify the module name in the binary matches the given `Module`.
+            if repr.name.as_str() != m.as_str() {
+                return Some(Ok(tuple(vec![atom("error"), atom("badarg")])));
+            }
+            // Lower to IR.
+            let atom_table = ctx.atom_table;
+            let lower = |r: &dreamvm_loader::ModuleRepr| {
+                dreamvm_ir::lower(r, &AtomTableLowerer(atom_table), bif_resolver)
+            };
+            let dream_module = match lower(&repr) {
+                Ok(dm) => dm,
+                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
+            };
+            // Register in the two-version model. Returns NotPurged when old slot
+            // is occupied (OTP: `{error, not_purged}`).
+            let server = ctx.code_server.as_deref_mut().unwrap();
+            if server.load_module(std::sync::Arc::new(dream_module), std::sync::Arc::new(repr))
+                == dreamvm_code_server::LoadResult::NotPurged
+            {
+                return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
+            }
+            // Mirror into module_table snapshot so same-slot dispatch works.
+            if let Some(dm) = server.lookup_current(&m) {
+                splice_and_track_loaded(ctx, dm);
+            }
+            Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
+        }
+
+        // code:atomic_load(Modules) -> ok | {error, [{Module, What}]}
+        //
+        // OTP: atomically loads a list of modules from binary or filename
+        // entries. All-or-nothing: if any fails, none are committed.
+        //
+        // OTP source: `lib/kernel/src/code.erl:atomic_load/1` ->
+        // `do_prepare_loading/1` -> `erlang:finish_loading/1`.
+        //
+        // Each list element is one of:
+        //   Module          -- atom, load from code path (same as ensure_loaded)
+        //   {Module, File, Binary} -- atom + filename + binary (same as load_binary)
+        //
+        // DREAM simplification: atomicity is advisory at v0.6 (single-scheduler;
+        // no concurrent loaders). We validate + lower all entries first; if ALL
+        // succeed, commit them. If any fail, return `{error, [{Mod, Reason}]}`
+        // and commit nothing.
+        //
+        // Note: modules with on_load hooks raise `on_load_not_allowed` per OTP
+        // but DREAM does not check for this at v0.6 (the on_load dispatch path
+        // is deferred). Gap noted in scope doc.
+        ("atomic_load", 1) => {
+            if ctx.code_server.is_none() {
+                return Some(Ok(atom("ok")));
+            }
+
+            // Collect and lower all entries.
+            let mut prepared: Vec<(dreamvm_ir::DreamModule, dreamvm_loader::ModuleRepr)> =
+                Vec::new();
+            let mut errors: Vec<Term> = Vec::new();
+            let mut cur = args[0].clone();
+
+            loop {
+                match cur.into_repr() {
+                    Repr::Nil => break,
+                    Repr::Cons(cell) => {
+                        let (head, tail) = *cell;
+                        let (mod_atom, beam_bytes_opt) = match &head.0 {
+                            // Atom: load from code path.
+                            Repr::Atom(a) => (a.atom().clone(), None),
+                            // {Module, Filename, Binary}: explicit binary.
+                            Repr::Tuple(elems) if elems.len() == 3 => {
+                                let Repr::Atom(mod_idx) = &elems[0].0 else {
+                                    errors.push(Term(Repr::Tuple(vec![
+                                        head.clone(),
+                                        atom("badarg"),
+                                    ])));
+                                    cur = tail;
+                                    continue;
+                                };
+                                let Repr::Binary(b) = &elems[2].0 else {
+                                    let mod_t = Term::atom(mod_idx.atom().clone());
+                                    errors.push(Term(Repr::Tuple(vec![mod_t, atom("badarg")])));
+                                    cur = tail;
+                                    continue;
+                                };
+                                (mod_idx.atom().clone(), Some(b.clone()))
+                            }
+                            _ => {
+                                errors.push(Term(Repr::Tuple(vec![head.clone(), atom("badarg")])));
+                                cur = tail;
+                                continue;
+                            }
+                        };
+
+                        // Get .beam bytes: from binary arg or from code path.
+                        let bytes = if let Some(b) = beam_bytes_opt {
+                            b
+                        } else {
+                            let path = ctx.code_path.as_deref().unwrap();
+                            match path.which(&mod_atom) {
+                                None => {
+                                    let mod_t = Term::atom(mod_atom.clone());
+                                    errors.push(Term(Repr::Tuple(vec![mod_t, atom("nofile")])));
+                                    cur = tail;
+                                    continue;
+                                }
+                                Some(p) => match std::fs::read(&p) {
+                                    Ok(b) => b,
+                                    Err(_) => {
+                                        let mod_t = Term::atom(mod_atom.clone());
+                                        errors
+                                            .push(Term(Repr::Tuple(vec![mod_t, atom("badfile")])));
+                                        cur = tail;
+                                        continue;
+                                    }
+                                },
+                            }
+                        };
+
+                        let repr = match dreamvm_loader::parse_beam(&bytes) {
+                            Ok(r) => r,
+                            Err(_) => {
+                                let mod_t = Term::atom(mod_atom.clone());
+                                errors.push(Term(Repr::Tuple(vec![mod_t, atom("badfile")])));
+                                cur = tail;
+                                continue;
+                            }
+                        };
+                        let atom_table = ctx.atom_table;
+                        match dreamvm_ir::lower(&repr, &AtomTableLowerer(atom_table), bif_resolver)
+                        {
+                            Ok(dm) => prepared.push((dm, repr)),
+                            Err(e) => {
+                                let mod_t = Term::atom(mod_atom.clone());
+                                let reason = atom(&e.to_string());
+                                errors.push(Term(Repr::Tuple(vec![mod_t, reason])));
+                            }
+                        }
+                        cur = tail;
+                    }
+                    _ => {
+                        errors.push(Term(Repr::Tuple(vec![atom("badarg"), atom("badarg")])));
+                        break;
+                    }
+                }
+            }
+
+            if !errors.is_empty() {
+                let mut err_list = Term(Repr::Nil);
+                for e in errors.into_iter().rev() {
+                    err_list = Term(Repr::Cons(Box::new((e, err_list))));
+                }
+                return Some(Ok(tuple(vec![atom("error"), err_list])));
+            }
+
+            // All succeeded -- commit to CodeServer.
+            let server = ctx.code_server.as_deref_mut().unwrap();
+            for (dm, repr) in prepared {
+                server.load_module(std::sync::Arc::new(dm), std::sync::Arc::new(repr));
+            }
+            Some(Ok(atom("ok")))
+        }
+
         _ => None,
     }
+}
+
+/// Resolve the DREAM installation root directory for `code:root_dir/0`.
+///
+/// Resolution order:
+///   1. `$DREAM_ROOT` environment variable -- set by the installer or deployment
+///      tooling, gives the exact root without heuristics.
+///   2. Code-path derivation -- scan the code path for the first entry in an
+///      OTP-layout `<root>/lib/<app>/ebin/` directory and return `<root>`.
+///      This is the same heuristic `derive_otp_root_from_code_path` uses for
+///      `init:get_argument(root)`.
+///   3. Current working directory -- last resort; avoids a crash when neither
+///      `$DREAM_ROOT` is set nor the code path has an OTP-layout entry. This
+///      happens with `cargo run` and ad-hoc test invocations.
+///
+/// Design note: DREAM does not have a fixed install root at v0.6. Until an
+/// `$DREAM_ROOT` installer convention is established, callers that compute
+/// paths via `code:root_dir() ++ "/lib"` will get a best-effort answer from
+/// the code-path heuristic. See `docs/crates/dreamvm-code-server.md`.
+fn resolve_dream_root(code_path: Option<&dreamvm_code_server::CodePath>) -> String {
+    // Priority 1: explicit env var.
+    if let Ok(root) = std::env::var("DREAM_ROOT")
+        && !root.is_empty()
+    {
+        return root;
+    }
+    // Priority 2: derive from the code path.
+    if let Some(path) = code_path
+        && let Some(root) = derive_otp_root_from_code_path(path)
+    {
+        return root;
+    }
+    // Priority 3: current working directory.
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "/".to_owned())
 }
 
 /// Resolve `code:lib_dir(App[, Sub])` / `code:priv_dir(App)` against the code
@@ -2814,6 +3173,36 @@ fn dispatch_erlang_runtime_bif(
                 Some(v) => Some(Ok(v)),
                 None => Some(Err(Exception::badarg_no_interner())),
             }
+        }
+
+        // erlang:check_old_code(Module) -> boolean()
+        //
+        // OTP: returns `true` if `Module` has an old-generation code entry
+        // awaiting purge; `false` otherwise.
+        //
+        // Called by `release_handler_1` during release upgrade pre-flight:
+        // it scans the module list and refuses to proceed if any module still
+        // has old code hanging around.
+        //
+        // OTP source: `erts/emulator/beam/beam_bif_load.c:check_old_code_1`.
+        // The C implementation reads `modp->old.code_hdr` from the code index.
+        // DREAM queries the `CodeServer::entry/1` for the module and checks
+        // whether the `old` slot is occupied.
+        //
+        // Raises `badarg` if `Module` is not an atom (matching OTP's
+        // `BIF_ERROR(BIF_P, BADARG)` on a non-atom input).
+        ("check_old_code", 1) => {
+            let m_atom = match &args[0].0 {
+                Repr::Atom(a) => a.atom().clone(),
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+            let has_old = ctx
+                .code_server
+                .as_deref()
+                .and_then(|cs| cs.entry(&m_atom))
+                .map(|entry| entry.old.is_some())
+                .unwrap_or(false);
+            Some(Ok(if has_old { atom("true") } else { atom("false") }))
         }
 
         _ => None,
