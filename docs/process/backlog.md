@@ -133,21 +133,6 @@ In-DREAM cleanup blocked on concrete dependencies.
   array. Promote when the maintenance pain re-surfaces (next big BIF
   add) or when the registry grows past ~300 entries.
 
-- **`BifFn` type alias duplicated across 12 crates.** Each BIF crate
-  (dreamvm-bif-erlang / -maps / -lists / -crypto / -ssl / -inet /
-  -file / -asn1 / -jiffy / -port / -logging / -persistent-term)
-  redefines `pub type BifFn = fn(args: &[Term]) -> Result<Term,
-  Exception>` identically. The duplication is a known smell that
-  surfaces sharply when #4 chunk 1 (BifReturn signature change)
-  lands -- the sweep would touch 12 files just for the type alias.
-  Pre-#84 chunk-0 candidate: hoist `BifFn` into a shared crate
-  (probably `dreamvm-error` or a tiny `dreamvm-bif-core`), let each
-  BIF crate re-export. Single point of update for the signature
-  change. Bounded refactor; ~12 files, no behaviour change.
-  Land BEFORE #84 to reduce the chunk-1 sweep scope; otherwise the
-  sweep has to update 12 identical aliases as a no-op subtask.
-
-
 - **`dreamvm-term::float_fmt` retirement is blocked by a layer
   cycle.** `Display for Term` routes through `float_fmt` in
   `dreamvm-term`; the erly-side renderer would need
