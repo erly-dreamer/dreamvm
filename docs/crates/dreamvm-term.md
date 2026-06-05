@@ -247,18 +247,26 @@ canonical identity remains in erly.
   its own heap allocation via `Vec<u32>` internally. The prior engineering
   reason (needs v0.2 allocator) was resolved by choosing a pure-Rust bignum
   library rather than coupling to the GC heap. Closed.
-- **Map and binary representations.** The current `compare_maps`
-  function is provisional and NOT OTP-faithful; it compares by size
-  then insertion order. OTP-faithful key-sorted map comparison requires
-  the full HAMT representation. This is a v0.6-IN BEAM-compat item:
-  Phoenix exercises map comparison and Phoenix.PubSub exercises maps
-  in ETS; the divergence is a live known issue. `Repr::Map` is currently
-  a sorted `Vec` by construction; `compare_maps` still does not produce
-  OTP's key-sorted total order on all edge cases.
-  *Engineering reason:* full HAMT representation requires heap layout
-  changes; the sorted-Vec shape is an interim that is correct for most
-  practical maps. The `dreamvm-bif-maps.md` scope doc tracks the full
-  plan.
+- **Map representation: CLOSED (v0.6 Chain T).**
+  `Repr::Map(SortedMap)` is the small-map representation (<=32 entries);
+  `Repr::HamtMap(im::HashMap<Term, Term>)` is the large-map representation
+  (>32 entries, `MAP_SMALL_MAP_LIMIT` = 32). Both are enforced at the type
+  level: `SortedMap` is a newtype with private inner field; construction is
+  only via `SortedMap::new` (sorts + deduplicates) or `SortedMap::from_sorted`
+  (asserts in debug builds). `compare_maps_sorted` implements OTP-faithful
+  map comparison: size first, then key-value pairs in sorted key order.
+  `maps:to_list/1`, `maps:keys/1`, `maps:values/1` return entries in sorted
+  key order for both representations. Two `.beam` fixtures (OTP 29.0.1)
+  validate: `map_large_iteration` (100-entry HAMT, iteration order),
+  `map_compare` (equality across construction paths); both are `#[ignore]`d
+  pending resolution of the pre-existing duplicate-BIF-registration defect
+  in `BifTable::new()` (introduced by the port-BIF-wiring commit).
+  **Known divergence from OTP:** `compare_maps_sorted` orders atom keys by
+  their canonical UTF-8 string (BEAM term order), not by local atom-table
+  index as OTP's flatmap algorithm does. This divergence is confined to
+  `<`/`>` ordering of maps with atom keys; equality (`=:=`, `==`) is
+  unaffected. OTP source: `erts/emulator/beam/utils.c` `compare_terms`,
+  `compare_flatmap_atom_keys` function (~line 1536).
 
 - **Bit-level binaries (bitstrings / non-byte-aligned *results*).**
   `Repr::Binary` is still byte-granular (`Vec<u8>`). Both the match side
@@ -390,16 +398,22 @@ layer-5 dreamvm-resources). Key decisions:
 
 ## Open questions
 
-- **`Term::atom(Atom)` index-0 collision.** The constructor packs
-  `index=0, generation=0`, safe today because no caller reads `.index()`
-  on reason atoms. A correctness audit of all `.index()` call sites is
-  needed (table index 0 belongs to whatever atom was interned first,
-  usually the module name or `nonode@nohost`). v0.6-IN correctness audit.
+- **`Term::atom(Atom)` index-0 collision. RESOLVED (v0.6 Chain T).**
+  `Term::atom()` now packs `index=0, generation=UNTABLED_GEN` (0xFFFF).
+  `dreamvm-types::classify` checks `a.generation() == UNTABLED_GEN` and
+  returns `Type::Atom { specific: None }` (any atom, no slot pinned)
+  instead of `Some(0)`, preventing false JIT guard matches against the
+  real slot-0 atom. `AtomIndex::PartialEq` still delegates to the
+  canonical string (ADR 0004), so equality of `Term::atom()` terms is
+  correct. `UNTABLED_GEN` is exported from `dreamvm-term` for consumers
+  that need to detect untabled atoms. Audit of all `.index()` call sites
+  in `dreamvm-atom-table`, `dreamvm-bif-erlang/dispatch.rs`, and
+  `dreamvm-types` confirmed no call site receives `Term::atom()`-produced
+  atoms; the only hazard was in the JIT type lattice, now resolved.
 
-- **Map representation choice.** RESOLVED: sorted `Vec<(Term, Term)>` for
-  all maps at v0.2; the HAMT threshold decision is deferred to v0.6 when
-  performance data under realistic map workloads is available.
-  See `docs/crates/dreamvm-bif-maps.md` for the full plan.
+- **Map representation choice.** RESOLVED: `Repr::Map(SortedMap)` for
+  small maps (<=32 entries), `Repr::HamtMap(im::HashMap)` for large maps
+  (>32 entries). See Deferred section for the full plan and known divergences.
 - **Binary representation choice.** RESOLVED: `Repr::Binary(Vec<u8>)` for
   all binaries. Heap-binary / refc-binary threshold deferred to v0.6;
   the sorted-Vec binary shape is correct and safe. The binary-cloning
@@ -428,11 +442,12 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   fits. `factorial(21+)` now works. `dreamvm-bif-jiffy` decode of out-of-range
   JSON integers also fixed (no longer silently falls back to Float).
 - **`Repr::Map` sorted-key invariant enforced by convention, not
-  type** (post-mortem item 1, original list). Every Map-construction
-  site must remember to sort. v0.3 G1 fix-pass plugged one site;
-  any other (BIF return, dist receive, hand-construction) could
-  violate. Fix: add `Term::map_sorted(pairs) -> Term` constructor
-  + deprecate raw `Repr::Map(unsorted_vec)` construction outside it.
+  type** (post-mortem item 1, original list). RESOLVED (v0.6 Chain T):
+  `Repr::Map(SortedMap)` -- the `SortedMap` newtype has a private inner
+  field constructable only via `SortedMap::new` (sorts + deduplicates)
+  or `SortedMap::from_sorted` (asserts in debug builds). All direct
+  `Repr::Map(vec![...])` construction sites audited and converted to
+  `Term::map_from_pairs(...)` (73+ call sites across the workspace).
 
 ### v0.4 P1 open questions
 

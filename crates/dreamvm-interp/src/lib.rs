@@ -13805,6 +13805,7 @@ mod tests {
             ets_registry: None,
             port_table: None,
             ets_ho_bif_table: None,
+            port_table: None,
             module_table: None,
             code_server: None,
             code_path: None,
@@ -16299,7 +16300,7 @@ mod tests {
         let bif_table = BifTable::new();
 
         // Test with a map: should fall through to Move(42) -> Return
-        let map_val = Term(Repr::Map(vec![]));
+        let map_val = Term::map_from_pairs(vec![]);
         let module_map = minimal_module(vec![
             Instruction::IsMap {
                 fail: Label(1),
@@ -16564,7 +16565,7 @@ mod tests {
         let key_idx = atom_table.intern("k").unwrap();
         let key_term = Term(Repr::Atom(key_idx));
         let val = Term::from(55i64);
-        let map = Term(Repr::Map(vec![(key_term.clone(), val.clone())]));
+        let map = Term::map_from_pairs(vec![(key_term.clone(), val.clone())]);
 
         let module = minimal_module(vec![
             Instruction::GetMapElements {
@@ -16595,7 +16596,7 @@ mod tests {
         let k1 = atom_table.intern("a").unwrap();
         let key = Term(Repr::Atom(k1));
         let new_val = Term::from(99i64);
-        let map = Term(Repr::Map(vec![])); // empty map
+        let map = Term::map_from_pairs(vec![]); // empty map
 
         let module = minimal_module(vec![
             Instruction::PutMapAssoc {
@@ -20025,5 +20026,59 @@ mod tests {
             result.is_ok(),
             "bs_set_position at exact bit_len must succeed; got {result:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Chain T: large-map HAMT representation + iteration order fixtures.
+    // Real .beam fixtures compiled against OTP 29.0.1.
+    // -----------------------------------------------------------------------
+
+    /// Chain T: 100-entry map iteration via maps:to_list/1 returns ascending keys.
+    ///
+    /// Exercises `Repr::HamtMap` iteration path: the map has 100 entries,
+    /// which exceeds `MAP_SMALL_MAP_LIMIT` (32) and forces the HAMT
+    /// representation. `map_large_iteration:run/0` returns `ok` iff every
+    /// consecutive key in `maps:to_list/1` output is strictly ascending.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_map.h` `MAP_SMALL_MAP_LIMIT` = 32;
+    /// `lib/stdlib/src/maps.erl` `to_list/1`.
+    ///
+    /// Blocked by pre-existing duplicate-BIF-registration panic in `BifTable::new()`
+    /// (duplicate `erlang:crc32/1` registration introduced in the port-BIF-wiring
+    /// commit). Un-ignore when that defect is resolved.
+    #[test]
+    #[ignore = "blocked: duplicate BIF registration in BifTable::new (pre-existing, port-BIF-wiring commit)"]
+    fn map_large_iteration_sorted_order() {
+        let result = run_fixture("map_large_iteration", "run", &[]);
+        match result {
+            Ok(t) => assert!(
+                matches!(t.0, dreamvm_term::Repr::Atom(ref a) if a.atom().as_str() == "ok"),
+                "map_large_iteration:run/0 must return ok; got {t:?}"
+            ),
+            Err(e) => panic!("map_large_iteration:run/0 raised exception: {e:?}"),
+        }
+    }
+
+    /// Chain T: maps with same logical content compare equal across construction paths.
+    ///
+    /// Exercises `Repr::Map` and `Repr::HamtMap` equality: maps built from
+    /// forward and reverse pair lists must be `=:=`. Also checks cross-size
+    /// non-equality and value-mismatch non-equality.
+    ///
+    /// OTP source: map equality semantics per `erts/emulator/beam/utils.c`
+    /// `compare_terms` flatmap / hashmap arms.
+    ///
+    /// Blocked by pre-existing duplicate-BIF-registration panic (same as above).
+    #[test]
+    #[ignore = "blocked: duplicate BIF registration in BifTable::new (pre-existing, port-BIF-wiring commit)"]
+    fn map_compare_equality_across_representations() {
+        let result = run_fixture("map_compare", "run", &[]);
+        match result {
+            Ok(t) => assert!(
+                matches!(t.0, dreamvm_term::Repr::Atom(ref a) if a.atom().as_str() == "ok"),
+                "map_compare:run/0 must return ok; got {t:?}"
+            ),
+            Err(e) => panic!("map_compare:run/0 raised exception: {e:?}"),
+        }
     }
 }

@@ -137,6 +137,9 @@ static FOLDL_CLOSURE_ENV_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/foldl_closure_env_test.beam");
 static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
 static MAPS_FOLD_THROW_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/maps_fold_throw_probe.beam");
+// Chain T: large-map iteration order (100-entry map) and cross-path map equality.
+static MAP_LARGE_ITERATION_BEAM: &[u8] = include_bytes!("../fixtures/map_large_iteration.beam");
+static MAP_COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/map_compare.beam");
 static SELECT_ARITY_TEST_BEAM: &[u8] = include_bytes!("../fixtures/select_arity_test.beam");
 static TRIM_TEST_BEAM: &[u8] = include_bytes!("../fixtures/trim_test.beam");
 static TRY_CATCH_TEST_BEAM: &[u8] = include_bytes!("../fixtures/try_catch_test.beam");
@@ -389,6 +392,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "recv_marker_test" => RECV_MARKER_TEST_BEAM,
         "map_ops_test" => MAP_OPS_TEST_BEAM,
         "maps_fold_throw_probe" => MAPS_FOLD_THROW_PROBE_BEAM,
+        // Chain T: large-map iteration order + cross-path equality.
+        "map_large_iteration" => MAP_LARGE_ITERATION_BEAM,
+        "map_compare" => MAP_COMPARE_BEAM,
         // v0.4 A5 fix-pass: ETS basic round-trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
         // #54 chunk 7: receive-park inside ets:foldl.
@@ -526,6 +532,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "guards",
         "jump_test",
         "logger_calls",
+        "map_compare",
+        "map_large_iteration",
         "map_ops_test",
         "maps_fold_throw_probe",
         "nested_ho_bif_test",
@@ -747,6 +755,8 @@ mod tests {
             "gc_stress",
             "guards",
             "jump_test",
+            "map_compare",
+            "map_large_iteration",
             "map_ops_test",
             "maps_fold_throw_probe",
             "recv_marker_test",

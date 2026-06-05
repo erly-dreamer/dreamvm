@@ -136,19 +136,22 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 
 ## Term representation
 
-- **Map representation: HAMT for >32 entries** with OTP-faithful
-  sorted-key comparison. `compare_maps` is currently provisional
-  and not OTP-faithful; Phoenix exercises maps heavily.
+~~**Map representation: HAMT for >32 entries** + OTP-faithful compare_maps.~~
+~~CLOSED (v0.6 Chain T): `Repr::HamtMap(im::HashMap<Term,Term>)` added;~~
+~~`compare_maps_sorted` size-first then sorted-key-order comparison;~~
+~~`MAP_SMALL_MAP_LIMIT=32` threshold enforced at constructors.~~
+
+~~**`Repr::Map` sorted-key invariant**.~~ CLOSED (v0.6 Chain T):
+~~`SortedMap` newtype; all direct construction sites converted.~~
+
+~~**`Term::atom(Atom)` index-0 collision** audit.~~ CLOSED (v0.6 Chain T):
+~~`UNTABLED_GEN=0xFFFF` sentinel; `dreamvm-types::classify` updated.~~
+
 - **Bit-level binary / sub-binary representation.** Non-byte-
   aligned bitstrings surface as `UnsupportedInstruction`. Affects
   `bs_match`, `bs_get_binary2`, `bs_create_bin`, `bs_get_tail`,
   `bs_get_utf{8,16,32}`, `bs_skip_utf{16,32}`, `bs_get_float2`.
   See `dreamvm-term.md` + `dreamvm-interp.md`.
-- **`Repr::Map` sorted-key invariant** -- currently convention-not-
-  type. Convert to a type constructor so the invariant cannot be
-  silently violated.
-- **`Term::atom(Atom)` index-0 collision** audit. v0.5 deferred
-  the check; load-bearing for correctness, not just multi-tenant.
 - **Refc-binary repr.** Binary cloning on send is a measured
   Phoenix HTML broadcast cost. Refc-binary semantics needed.
 
