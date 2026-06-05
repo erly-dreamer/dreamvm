@@ -328,12 +328,12 @@ fn known_bifs() -> HashSet<(String, String, u32)> {
 
 fn mise_otp_root() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").ok_or("HOME unset")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
     if root.is_dir() {
         Ok(root)
     } else {
         Err(format!(
-            "mise OTP 28.3 not installed at {} -- run `mise install` from the workspace",
+            "mise OTP 29.0.1 not installed at {} -- run `mise install` from the workspace",
             root.display()
         ))
     }

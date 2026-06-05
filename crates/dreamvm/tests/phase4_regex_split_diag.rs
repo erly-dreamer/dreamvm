@@ -20,13 +20,13 @@ use erly_symbols::Atom;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
     root.is_dir().then_some(root)
 }
 
 fn mise_elixir_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.19.4-otp-28");
+    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
     root.is_dir().then_some(root)
 }
 
@@ -55,7 +55,7 @@ fn atom(s: &str) -> Atom {
 #[ignore = "Phase 4 Logger.Formatter divergence diagnostic"]
 fn phase4_regex_split_diag() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let Some(elixir_root) = mise_elixir_root() else {

@@ -52,13 +52,13 @@ use tokio_rustls::TlsConnector;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
     root.is_dir().then_some(root)
 }
 
 fn mise_elixir_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.19.4-otp-28");
+    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
     root.is_dir().then_some(root)
 }
 
@@ -275,7 +275,7 @@ async fn tls_handshake(port: u16, leaf_der: Vec<u8>) -> Result<(), String> {
 #[ignore = "probe needs updating post-ADR-0012 (application_controller gen_server required before ensure_all_started)"]
 fn phase6_endpoint_binds_on_https_port() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping phase6 https probe: mise OTP 28.3 not installed");
+        eprintln!("skipping phase6 https probe: mise OTP 29.0.1 not installed");
         return;
     };
     let Some(elixir_root) = mise_elixir_root() else {

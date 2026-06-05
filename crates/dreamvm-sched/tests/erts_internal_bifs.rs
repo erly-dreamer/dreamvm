@@ -24,7 +24,7 @@ use dreamvm_term::{Repr, Term};
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/28.3/bin/erlc");
+    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
     erlc.is_file().then_some(erlc)
 }
 
@@ -103,7 +103,7 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
 #[test]
 fn erts_internal_purge_module_returns_correct_op_shapes() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("purge-module");
@@ -166,7 +166,7 @@ fn erts_internal_purge_module_returns_correct_op_shapes() {
 #[test]
 fn erts_internal_purge_module_unknown_op_raises_badarg() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("purge-module-bad-op");
@@ -202,7 +202,7 @@ fn erts_internal_purge_module_unknown_op_raises_badarg() {
 #[test]
 fn erts_internal_purge_module_non_atom_module_raises_badarg() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("purge-module-bad-mod");

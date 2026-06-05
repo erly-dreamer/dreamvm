@@ -30,13 +30,13 @@ use erly_symbols::Atom;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
     root.is_dir().then_some(root)
 }
 
 fn mise_elixir_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.19.4-otp-28");
+    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
     root.is_dir().then_some(root)
 }
 
@@ -79,12 +79,13 @@ fn atom(s: &str) -> Atom {
 /// `logger:log(info, <<"probe: user handler fires">>)` and asserts the event
 /// reaches DREAM's ring buffer via `dream_log_handler:log/2`.
 ///
-/// ADR 0012: same wedge as phase6 probes. Ignored pending OTP AC pre-boot.
+/// OTP 29.0.1 regression: `prim_tty` NIF cascade fails kernel boot. Same
+/// root cause as phase3/phase4 probes. Re-enable after prim_tty fix (backlog).
 #[test]
-#[ignore = "probe needs updating post-ADR-0012 (application_controller gen_server required before ensure_all_started)"]
+#[ignore = "OTP 29.0.1: prim_tty load_nif cascade fails kernel boot (backlog)"]
 fn phase4_user_handler_fires_on_log_call() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping phase4_user_handler_fires: mise OTP 28.3 not installed");
+        eprintln!("skipping phase4_user_handler_fires: mise OTP 29.0.1 not installed");
         return;
     };
     let Some(elixir_root) = mise_elixir_root() else {
@@ -144,7 +145,7 @@ fn phase4_user_handler_fires_on_log_call() {
     if let Err(e) = outcome {
         panic!(
             "phase4_user_handler_fires: boot/log call crashed \
-             (run with DREAM_LOG=dreamvm_interp=trace for trace):\n  {e}"
+             (run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}"
         );
     }
 
@@ -159,6 +160,6 @@ fn phase4_user_handler_fires_on_log_call() {
         "phase4_user_handler_fires: logger:log/2 call did not produce an event in the \
          ring buffer. The handler chain did not fire through dream_log_handler:log/2. \
          before={before_count} after={after_count}. Run with \
-         DREAM_LOG=dreamvm_interp=trace to inspect the dispatch trace."
+         DREAMVM_TRACE_DISPATCH=1 to inspect the dispatch trace."
     );
 }

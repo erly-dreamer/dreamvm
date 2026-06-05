@@ -679,14 +679,15 @@ fn collect_ebins_from_root(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// Locate the mise OTP 28.3 install root.
 fn mise_otp_root_dir() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = std::path::Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
+    let root = std::path::Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
     root.is_dir().then_some(root)
 }
 
 /// Locate the mise Elixir 1.19.4-otp-28 install root.
 fn mise_elixir_root_dir() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = std::path::Path::new(&home).join(".local/share/mise/installs/elixir/1.19.4-otp-28");
+    let root =
+        std::path::Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
     root.is_dir().then_some(root)
 }
 
@@ -741,7 +742,7 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
     use std::time::{Duration, Instant};
 
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skipping phase6.0 integration: mise OTP 28.3 not installed");
+        eprintln!("skipping phase6.0 integration: mise OTP 29.0.1 not installed");
         return;
     };
     let Some(elixir_root) = mise_elixir_root_dir() else {

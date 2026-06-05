@@ -56,7 +56,7 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/28.3/bin/erlc");
+    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
     erlc.is_file().then_some(erlc)
 }
 
@@ -225,7 +225,7 @@ fn has_prepared_code_on_load_badarg_on_wrong_length_tuple() {
 #[test]
 fn prepare_loading_on_valid_beam_returns_sentinel_tuple() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("prepare-loading");
@@ -268,7 +268,7 @@ fn prepare_loading_on_valid_beam_returns_sentinel_tuple() {
 #[test]
 fn has_prepared_code_on_load_false_for_plain_module() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("has-on-load-false");
@@ -303,7 +303,7 @@ fn has_prepared_code_on_load_false_for_plain_module() {
 #[test]
 fn has_prepared_code_on_load_true_for_on_load_module() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("has-on-load-true");

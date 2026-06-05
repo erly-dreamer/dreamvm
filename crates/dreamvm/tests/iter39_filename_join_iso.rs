@@ -33,7 +33,7 @@ impl AtomLowerer for SchedAtomLowerer<'_> {
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
     root.is_dir().then_some(root)
 }
 
@@ -56,7 +56,7 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let erlc = Path::new(&home)
-        .join(".local/share/mise/installs/erlang/28.3/bin/erlc")
+        .join(".local/share/mise/installs/erlang/29.0.1/bin/erlc")
         .to_path_buf();
     erlc.is_file().then_some(erlc)
 }
@@ -110,11 +110,11 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Option<Ter
 #[test]
 fn filename_join_isolated_does_not_crash() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 28.3 not installed");
+        eprintln!("SKIP: mise OTP 29.0.1 not installed");
         return;
     };
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 28.3 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
         return;
     };
 
@@ -175,16 +175,16 @@ fn filename_join_isolated_does_not_crash() {
     let paths: Vec<&str> = if same_path {
         // All three slots are the SAME path -- proves the crash is
         // iteration-count dependent, not path-content dependent.
-        vec!["/home/devuser/.local/share/mise/installs/erlang/28.3/lib/asn1-5.4.2/ebin"]
+        vec!["/home/devuser/.local/share/mise/installs/erlang/29.0.1/lib/asn1-5.5/ebin"]
             .into_iter()
             .cycle()
             .take(count)
             .collect()
     } else {
         vec![
-            "/home/devuser/.local/share/mise/installs/erlang/28.3/lib/asn1-5.4.2/ebin",
-            "/home/devuser/.local/share/mise/installs/erlang/28.3/lib/common_test-1.29.1/ebin",
-            "/home/devuser/.local/share/mise/installs/erlang/28.3/lib/compiler-9.0.4/ebin",
+            "/home/devuser/.local/share/mise/installs/erlang/29.0.1/lib/asn1-5.5/ebin",
+            "/home/devuser/.local/share/mise/installs/erlang/29.0.1/lib/common_test-1.31/ebin",
+            "/home/devuser/.local/share/mise/installs/erlang/29.0.1/lib/compiler-10.0.1/ebin",
         ]
         .into_iter()
         .take(count)

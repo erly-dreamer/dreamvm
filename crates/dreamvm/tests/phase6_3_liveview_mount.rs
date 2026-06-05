@@ -36,13 +36,13 @@ use tokio_rustls::TlsConnector;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
     root.is_dir().then_some(root)
 }
 
 fn mise_elixir_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.19.4-otp-28");
+    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
     root.is_dir().then_some(root)
 }
 
@@ -253,7 +253,7 @@ async fn http_get(port: u16, leaf_der: Vec<u8>) -> Result<Vec<u8>, String> {
             Run with `--ignored --nocapture` for the empirical loop."]
 fn phase6_3_get_root_returns_liveview_html() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping phase6.3 probe: mise OTP 28.3 not installed");
+        eprintln!("skipping phase6.3 probe: mise OTP 29.0.1 not installed");
         return;
     };
     let Some(elixir_root) = mise_elixir_root() else {

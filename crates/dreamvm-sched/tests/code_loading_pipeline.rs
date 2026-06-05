@@ -28,7 +28,7 @@ use dreamvm_term::{Repr, Term};
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/28.3/bin/erlc");
+    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
     erlc.is_file().then_some(erlc)
 }
 
@@ -111,7 +111,7 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
 #[test]
 fn code_loading_pipeline_end_to_end() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("pipeline");
@@ -183,7 +183,7 @@ fn code_loading_pipeline_end_to_end() {
 #[test]
 fn finish_after_on_load_stub_returns_ok() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("finish-after-on-load");
@@ -218,7 +218,7 @@ fn finish_after_on_load_stub_returns_ok() {
 #[test]
 fn finish_loading_badarg_on_non_handle_list() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("finish-loading-badarg");

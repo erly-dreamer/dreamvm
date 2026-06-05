@@ -35,7 +35,7 @@ fn otp_lib_dir() -> Option<PathBuf> {
     // Resolve `$HOME` rather than hardcoding the user.
     let home = std::env::var_os("HOME")?;
     let lib = Path::new(&home)
-        .join(".local/share/mise/installs/erlang/28.3/lib")
+        .join(".local/share/mise/installs/erlang/29.0.1/lib")
         .to_path_buf();
     lib.is_dir().then_some(lib)
 }
@@ -80,7 +80,7 @@ const CANDIDATE_MODULES: &[&str] = &["lists", "string", "proplists", "dict", "qu
 #[test]
 fn loads_a_real_otp_module_from_disk_via_the_code_path() {
     let Some(lib) = otp_lib_dir() else {
-        eprintln!("SKIP: mise OTP 28.3 not installed; run `mise install`");
+        eprintln!("SKIP: mise OTP 29.0.1 not installed; run `mise install`");
         return;
     };
 

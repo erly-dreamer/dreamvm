@@ -57,7 +57,7 @@ use dreamvm_term::{Repr, Term};
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let erlc = Path::new(&home)
-        .join(".local/share/mise/installs/erlang/28.3/bin/erlc")
+        .join(".local/share/mise/installs/erlang/29.0.1/bin/erlc")
         .to_path_buf();
     erlc.is_file().then_some(erlc)
 }
@@ -216,7 +216,7 @@ fn expect_native_wins(outcome: Outcome, site: &str) {
 #[test]
 fn call_ext_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 28.3 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("callext");
@@ -239,7 +239,7 @@ fn call_ext_prefers_native_bif_over_stub_body() {
 #[test]
 fn call_ext_only_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 28.3 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("calltail");
@@ -263,7 +263,7 @@ fn call_ext_only_prefers_native_bif_over_stub_body() {
 #[test]
 fn apply_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 28.3 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("apply");
@@ -286,7 +286,7 @@ fn apply_prefers_native_bif_over_stub_body() {
 #[test]
 fn apply_last_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 28.3 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("applylast");
@@ -312,7 +312,7 @@ fn apply_last_prefers_native_bif_over_stub_body() {
 #[test]
 fn call_fun_external_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 28.3 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("callfun");
@@ -342,7 +342,7 @@ fn call_fun_external_prefers_native_bif_over_stub_body() {
 #[test]
 fn apply_fun_external_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 28.3 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("applyfun");
@@ -369,7 +369,7 @@ fn apply_fun_external_prefers_native_bif_over_stub_body() {
 #[test]
 fn erlang_apply_3_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 28.3 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("erlapply3");
@@ -392,7 +392,7 @@ fn erlang_apply_3_prefers_native_bif_over_stub_body() {
 #[test]
 fn erlang_apply_3_tail_prefers_native_bif_over_stub_body() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 28.3 erlc not installed");
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
         return;
     };
     let dir = unique_tmpdir("erlapply3tail");

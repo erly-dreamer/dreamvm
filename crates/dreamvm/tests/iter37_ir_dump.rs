@@ -20,7 +20,7 @@ impl AtomLowerer for SchedAtomLowerer<'_> {
 
 fn module_path(module: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let root = PathBuf::from(home).join(".local/share/mise/installs/erlang/28.3/lib");
+    let root = PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/lib");
     for entry in std::fs::read_dir(&root).ok()?.flatten() {
         let p = entry.path().join("ebin").join(format!("{module}.beam"));
         if p.is_file() {

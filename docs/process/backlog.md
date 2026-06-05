@@ -40,73 +40,30 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ---
 
-# v0.6-IN: top priority -- OTP-29.0.1 bump
+# v0.6-IN -- knock-on effects from the OTP-29.0.1 bump
 
-The pinned reference OTP version is bumping from 28.3 to **29.0.1**.
-This affects the entire v0.6 program because: (a) several BEAM-shape
-items that were "OTP 27/28-only" become hard requirements; (b) the
-deprecation horizon shifts; (c) regen of every committed differential
-oracle is required; (d) erly + Phoenix-stack coordination must follow.
+The OTP-29.0.1 bump landed (see plan.md *Last completed*). The
+following items surfaced during the bump and are now v0.6-IN:
 
-**Concrete changes:**
-
-- Bump `mise.toml` `erlang = "28.3"` -> `erlang = "29.0.1"`.
-- Bump `mise.toml` `elixir = "1.19.4-otp-28"` -> matching `-otp-29`
-  variant (verify the latest Elixir release for OTP-29 compatibility).
-- Regen every committed differential oracle TOML under
-  `crates/*/tests/oracles/` using `cargo xtask gen-oracle` against the
-  new OTP. Audit each diff: real semantic change (DREAM follows) vs
-  OTP bugfix that DREAM already handled (oracle entry updates) vs
-  unintentional churn (investigate).
-- Update every reference to `OTP 28.3` in docs (this file + plan.md +
-  scope docs + CLAUDE.md + bootstrap.md + design/02-roadmap.md).
-- Coordinate with erly: erly's `mise.toml` must bump in lockstep, and
-  any erly crates that pin OTP-version-specific code paths
-  (`erly-etf`, `erly-erldist`, `erly-trace-events`, `erly-symbols`)
-  need their own regen.
-- Re-run `just acceptance` against the new OTP -- the Phoenix
-  acceptance app's deps (Phoenix 1.8.7, Bandit, etc.) must support
-  OTP 29.
-
-**Why this is a v0.6-IN top priority (not deferred research):**
-
-OTP 29 introduces several BIF additions, the `kernel:trace` session
-API (OTP 27+, increasingly load-bearing), the OTP `json` module
-(OTP 27+ stdlib), the OTP `:public_key` cert chain updates, and
-behaviour changes to `pg` (`data_publisher` vs legacy `sync`). Doing
-the bump after substantial v0.6 substrate work means every chunk
-landing in the interim is targeting a moving reference. Doing it
-first means each subsequent v0.6 chunk targets the right oracle.
-
-**Recommended sequencing:**
-
-This is one of the *highest-leverage cheap chunks* per
-`docs/process/v0.6-sequencing.md`. Slot it before any other v0.6 work
-begins. Single chunk: bump mise pin, regen oracles, sweep doc
-references, run preflight + acceptance, commit.
-
-**Knock-on effects already surfaced by the Phase 8b OTP source walk:**
-
-- New BIFs in OTP 29 that the source walker reports:
+- **New BIFs in OTP 29 that the source walker reports:**
   `erlang:exit_signal/{2,3}`, `erlang:is_record/1`,
-  `erlang:is_integer/3`, `stdlib:graph` (full module). Each becomes
-  v0.6-IN once the bump lands.
-- `persistent_term:put_new/2` (OTP 28.4+) becomes immediately
-  required (DREAM's current `dreamvm-persistent-term` does not have
-  it; was a 28.3-vs-28.4 gap).
-- `kernel:trace` session API (OTP 27+) becomes load-bearing -- many
-  consumers (tprof, dbg in OTP 27+ mode, recon) switch to it as the
-  default path. The legacy `erlang:trace/3` path remains but loses
-  primary-consumer status.
-- `stdlib:json` becomes the recommended JSON path for stdlib code;
-  DREAM's `jiffy` strategy may want a `:json` shim that delegates.
-
-**Once the bump lands, supersede / close:**
-
-- `docs/process/plan.md` *Open questions* entry "OTP 28.3 -> 29
-  coordination with erly" is closed (the bump is the resolution).
-- Research thread #5 ("OTP-version-bump dry run") becomes the
-  validation gate for the bump rather than a future thread.
+  `erlang:is_integer/3`, `stdlib:graph` (full module).
+- **`persistent_term:put_new/2`** (OTP 28.4+) -- DREAM's current
+  `dreamvm-persistent-term` does not have it.
+- **`kernel:trace` session API** (OTP 27+) -- now load-bearing;
+  many consumers (tprof, dbg in OTP 27+ mode, recon) switch to it
+  as the default path. Legacy `erlang:trace/3` becomes secondary.
+- **`stdlib:json`** becomes the recommended JSON path for stdlib
+  code; DREAM's `jiffy` strategy may want a `:json` shim that
+  delegates.
+- **`prim_tty` `erlang:load_nif/2` graceful failure path** --
+  in OTP 29, prim_tty calls `erlang:load_nif/2` at module load;
+  DREAM's load_nif should return `{error, load_failed}` gracefully
+  so the prim_tty fallback path runs. Currently 3 acceptance probes
+  (phase3/phase4/user_handler) `#[ignore]`'d.
+- **`rand.beam` uses opcode `bif3`** (num 185) -- needs
+  `Instruction::Bif3` in dreamvm-ir + dispatch arm in
+  dreamvm-interp; one acceptance probe `#[ignore]`'d.
 
 # v0.6-IN -- BEAM-compat parity (must fix)
 

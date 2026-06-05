@@ -47,7 +47,7 @@ fn preload_otp_lists(sched: &mut Scheduler) {
 /// `None` when not installed -- the calling test skips cleanly.
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/28.3/bin/erlc");
+    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
     erlc.is_file().then_some(erlc)
 }
 
@@ -98,7 +98,7 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 #[test]
 fn phase2_executor_drives_prim_load_and_apply_end_to_end() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("apply");
@@ -165,7 +165,7 @@ fn phase2_executor_surfaces_primload_nofile_loudly() {
 #[test]
 fn phase2_executor_surfaces_apply_crash() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("apply-crash");
@@ -244,7 +244,7 @@ fn phase2_executor_surfaces_apply_crash() {
 #[test]
 fn phase2_executor_cross_module_closure_after_autoload() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("xmod-closure-autoload");
@@ -319,7 +319,7 @@ fn phase2_executor_cross_module_closure_after_autoload() {
 #[test]
 fn phase2_executor_surfaces_apply_returning_error_tuple() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("apply-returns-error");
@@ -375,7 +375,7 @@ fn phase2_executor_surfaces_apply_returning_error_tuple() {
 #[test]
 fn phase2_executor_apply_undef_surfaces_dead_on_arrival() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("apply-undef");
@@ -476,7 +476,7 @@ fn phase2_executor_kernel_process_failure_stops_subsequent_instructions() {
 #[test]
 fn phase2_executor_registers_kernel_processes() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 28.3 not installed");
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
     let dir = unique_tmpdir("kproc");
