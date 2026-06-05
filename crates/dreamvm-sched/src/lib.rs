@@ -1376,6 +1376,21 @@ impl Scheduler {
             proc.status = ProcessStatus::Running;
         }
 
+        // Sync the trace-flag cache on ProcessImpl from the authoritative
+        // Process.flags.trace_flags at slot entry.  This keeps the fast-path
+        // `process.trace_flags != 0` guard in maybe_emit_call_trace accurate
+        // for the full slot without any per-call table lookup.  Trace-flag
+        // mutations (erts_internal:trace/{3,4}) write Process.flags; the next
+        // slot's sync picks up the change.
+        //
+        // OTP keeps trace flags directly on the PCB so the no-trace fast path
+        // is a field load; this mirrors that design.
+        task.interp.trace_flags = self
+            .table
+            .get(&erl_pid)
+            .map(|p| p.flags.trace_flags)
+            .unwrap_or(0);
+
         // Reset reduction budget for this slot.
         task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
 

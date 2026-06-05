@@ -213,13 +213,19 @@ revealed (vs items already on the audit list).
   pg BIFs live on a distinct module namespace, collision risk is low, and
   any duplicate would still surface at `BifTable::new()` panic during tests).
 
-- **Trace event emission does HashMap lookup per BIF call.** Even
+- ~~**Trace event emission does HashMap lookup per BIF call.** Even
   with no tracer set, `maybe_emit_call_trace` does
   `table.get(current_pid)` to read flags. OTP keeps trace flags on
   the proc struct so the check is a field load. Move
   `trace_flags: u32 + tracer: Option<ErlPid>` to a fast-path
   accessible from the BIF dispatch site without re-borrowing the
-  ProcessTable.
+  ProcessTable.~~ CLOSED in task #43. `trace_flags: u32` added to
+  `ProcessImpl`; synced from `Process.flags.trace_flags` at slot
+  entry in `dreamvm-sched`; both `maybe_emit_call_trace` call sites
+  (BIF path and user-module path) in `dreamvm-interp` now guard with
+  `self.process.trace_flags != 0` before acquiring `proc_ctx`. Two
+  unit tests added: `process_impl_trace_flags_initialised_to_zero`
+  and `process_impl_trace_flags_writable`.
 
 - **`erlang:fun_to_list/1` may diverge for OTP 21+ bytecode.**
   DREAM emits `#Fun<Mod.Index.OldUniq>`. OTP newer compiler uses

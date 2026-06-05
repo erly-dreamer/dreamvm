@@ -1388,6 +1388,23 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// the same as OTP's documented behaviour (`erlang.erl`).
     pub caught_stacktrace: Term,
 
+    /// Fast-path trace-flag cache, synced from `Process.flags.trace_flags` at slot entry.
+    ///
+    /// OTP keeps trace flags directly on the PCB so the no-trace check at every
+    /// call site is a single field load with no table indirection.  DREAM mirrors
+    /// this: at slot entry the scheduler copies `Process.flags.trace_flags` here;
+    /// `maybe_emit_call_trace` checks this field first and skips the
+    /// `ProcessTable::get` HashMap lookup entirely when it is zero (the
+    /// overwhelmingly common case).
+    ///
+    /// The cache is valid for the duration of one scheduler slot.  Trace-flag
+    /// mutation (via `erts_internal:trace/{3,4}`) writes to `Process.flags`; the
+    /// next slot's sync picks up the change.
+    ///
+    /// OTP source: `erl_process.h` -- `F_TRACE_*` flags sit directly on the
+    /// process control block (`Process.flags`).
+    pub trace_flags: u32,
+
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -4417,6 +4434,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             failed_autoload: None,
             pending_apply_fun: Vec::new(),
             caught_stacktrace: Term(Repr::Nil),
+            trace_flags: 0,
             _policy: std::marker::PhantomData,
         }
     }
@@ -7960,7 +7978,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .map(|i| self.process.x_regs[i].clone())
                         .collect();
                     // Chain B (f): emit call trace event if the process has TRACE_CALLS.
-                    if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                    // Fast path: skip the ProcessTable HashMap lookup entirely when no
+                    // trace flags are set on this process (the 99% production case).
+                    // OTP keeps flags directly on the PCB; DREAM mirrors this via the
+                    // slot-entry-synced `process.trace_flags` cache.
+                    if self.process.trace_flags != 0
+                        && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                    {
                         let cur_pid = self.process.pid.inner().clone();
                         maybe_emit_call_trace(
                             ctx.table,
@@ -8331,7 +8355,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                 // Chain B (f): emit call trace for user-module calls.
                                                 // NOTE: ctx is already borrowed in the outer arm;
                                                 // call maybe_emit_call_trace directly on its table.
-                                                {
+                                                // Fast path: skip the HashMap lookup when no trace
+                                                // flags are set (the 99% production case).
+                                                if self.process.trace_flags != 0 {
                                                     let call_args: Vec<Term> = (0..dest.arity
                                                         as usize)
                                                         .map(|i| self.process.x_regs[i].clone())
@@ -20363,5 +20389,61 @@ mod tests {
             ),
             Err(e) => panic!("map_compare:run/0 raised exception: {e:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Task #43: trace-flag PCB fast-path
+    //
+    // Verify that ProcessImpl initialises trace_flags to 0 so the no-trace
+    // fast-path guard (`process.trace_flags != 0`) is inactive on a fresh
+    // process.  Also verify that writing the field works correctly -- the
+    // scheduler syncs it from Process.flags.trace_flags at slot entry; these
+    // tests exercise the field in isolation.
+    //
+    // OTP design rationale: trace flags live directly on the PCB so the
+    // no-trace check at every call site is a single field load with no table
+    // indirection.  DREAM mirrors this via a slot-entry sync from the
+    // authoritative Process.flags.
+    // -----------------------------------------------------------------------
+
+    /// A freshly-created ProcessImpl has trace_flags == 0.
+    ///
+    /// This is the invariant the fast-path guard relies on: a new process is
+    /// never traced until `erts_internal:trace` explicitly sets the flag on
+    /// its `Process.flags.trace_flags` and the next slot sync propagates it.
+    #[test]
+    fn process_impl_trace_flags_initialised_to_zero() {
+        let proc = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        assert_eq!(
+            proc.trace_flags, 0,
+            "ProcessImpl::new must initialise trace_flags to 0; \
+             otherwise the no-trace fast-path guard misfires"
+        );
+    }
+
+    /// trace_flags can be updated (simulating the slot-entry scheduler sync).
+    ///
+    /// The scheduler writes `task.interp.trace_flags = Process.flags.trace_flags`
+    /// at each slot entry.  This test exercises the write path so any accidental
+    /// typing change (e.g. the field becoming private) produces a compile error
+    /// rather than a silent behavioural break.
+    #[test]
+    fn process_impl_trace_flags_writable() {
+        use dreamvm_process::trace_flags::TRACE_CALLS;
+
+        let mut proc = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        assert_eq!(proc.trace_flags, 0, "starts at zero");
+
+        // Simulate slot-entry sync: the scheduler reads Process.flags.trace_flags
+        // and copies it here.
+        proc.trace_flags = TRACE_CALLS;
+        assert_ne!(proc.trace_flags, 0, "after sync, fast-path guard fires");
+
+        // Clearing mirrors the transition back to no-trace.
+        proc.trace_flags = 0;
+        assert_eq!(
+            proc.trace_flags, 0,
+            "after clear, fast-path guard is inactive"
+        );
     }
 }
