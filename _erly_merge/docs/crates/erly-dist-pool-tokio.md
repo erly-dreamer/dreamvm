@@ -1,6 +1,6 @@
 # erly-dist-pool-tokio
 
-Status: in progress (Wave 3 of the concurrency buildout)
+Status: ready (v0.1)
 Release: v0.1
 Layer: 6
 Peer-OTP: not directly applicable (pool tier does not call
@@ -276,6 +276,29 @@ drop.
   `AbortHandle` exposure is an ergonomic question; defer until
   a consumer asks.
 
+#### Deferred test coverage
+
+- **Sibling-equivalence test (subset)** vs `erly-dist-pool-blocking`.
+  Selected `OtpFixture` scenarios run against both pools and produce
+  the same lifecycle-event sequence. The ADR-0030 blocking-pool
+  re-architecture has landed; pre-1.0 this is deferred until a
+  downstream consumer surfaces the need for cross-runtime parity
+  assertions.
+- **Idle-CPU benchmark** (parked-task draw on Pi-class hardware
+  with 100 peers, target: indistinguishable from baseline process
+  overhead). Per ADR 0015 (deferred-with-trigger benchmarks at
+  v0.1); promoted when a measured performance question surfaces or
+  a consumer reports unexpected overhead.
+- **10K-`with_peer` stress test** (10K concurrent calls across 100
+  peers complete without deadlock or resource leak). Bounded-
+  workload test that requires substantial fixture setup; trigger:
+  a deployment surfaces a high-fan-in shape, or admission-control
+  work lands.
+- **`tokio-console` smoke test** under the `console` feature.
+  Trigger: tokio-console adoption surfaces as a real consumer use
+  case, or the existing `console` feature's surface needs a
+  contract-pin (currently a passthrough).
+
 ### Lifecycle supervisor
 
 A single `run_supervisor` task drains an unbounded mpsc of
@@ -326,20 +349,11 @@ awaits the supervisor's join handle.
 - [x] Post-`Up` state-leak fix landed (see Lifecycle
   supervisor): panic / adapter-close transitions entry out
   of `Up` and fires reconnect under the configured policy.
-- [ ] Sibling-equivalence test (subset): selected OtpFixture
-  scenarios run against both blocking and tokio pools and
-  produce the same lifecycle-event sequence. The ADR-0030
-  blocking-pool re-architecture has landed; pre-1.0 this
-  remains deferred until a downstream consumer surfaces the
-  need for cross-runtime parity assertions.
-- [ ] Idle-CPU benchmark: parked-task draw on Pi-class
-  hardware with 100 peers is indistinguishable from baseline
-  process overhead.
-- [ ] Stress test: 10K concurrent `with_peer` calls across
-  100 peers complete without deadlock or resource leak.
-- [ ] `tokio-console` smoke test under the `console` feature.
-- [ ] Scope doc walked end-to-end against ADR 0005's
-  release-readiness checklist before flipping to `ready`.
+- [x] Scope doc walked end-to-end against ADR 0005's
+  release-readiness checklist (2026-06).
+
+Test/benchmark items deferred from v0.1 with concrete triggers --
+see *Out of scope -> Deferred test coverage* below.
 
 ## Performance budget
 
