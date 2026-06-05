@@ -1348,3 +1348,43 @@ events emitted yet (deferred).
   `trace_session_destroy/1`): the `TraceSessionHandle` resource is already
   allocated; the actual per-session trace state is the shared global (session
   isolation deferred as above).
+
+## v0.6 stdlib autoload sweep + duplicate crc32 fix
+
+### Duplicate `erlang:crc32/{1,2}` + `crc32_combine/3` removed from `stdlib.rs`
+
+`stdlib.rs` had a full real implementation of `erlang:crc32/1,2` and
+`erlang:crc32_combine/3` predating `checksum.rs`. When `checksum.rs` landed
+(MD5 + Adler-32 sweep), it also added complete `crc32/*` implementations,
+creating a duplicate `inventory` registration that panicked in `BifTable::new()`
+whenever any other test crate imported `dreamvm-bif-erlang` in parallel.
+
+Fix: removed the `stdlib.rs` versions (including the `flatten_iodata_for_crc`
+helper and `crc32_combine_impl` GF(2) polynomial logic). The canonical
+implementations in `checksum.rs` are the authoritative set; they have higher
+reduction-cost estimates and better documentation. The test suite that validated
+the `stdlib.rs` versions has been retired since `checksum.rs` covers the same
+cases.
+
+### Stdlib auto-load sweep results (OTP 29.0.1)
+
+Results from `crates/dreamvm-sched/tests/stdlib_autoload_smoke.rs`:
+
+| Module | Status | Notes |
+| --- | --- | --- |
+| `gb_trees` | PASS | Pure Erlang; no ETS |
+| `gb_sets` | PASS | Pure Erlang; no ETS |
+| `digraph` | PASS | ETS (bag + set); all ops pass |
+| `digraph_utils` | PASS | Depends on `digraph`; topological sort works |
+| `queue` | PASS | Pure Erlang |
+| `filename` | PASS | Needs `os:type/0` from kernel ebin; pure path ops work |
+| `base64` | PASS | `bs_match`-heavy but byte-aligned; passes |
+| `sets` (OTP 24+ map-backed) | PASS | Pure Erlang; uses maps |
+| `json` (OTP 27+, scalar) | PASS | `json:encode(42)`, `json:decode/1` work |
+| `graph` (OTP 29 functional) | PASS | Immutable graph; no ETS; passes |
+| `uri_string` | FAIL | `bs_match` `{utf8,...}` commands; see backlog |
+| `json` (map encode) | FAIL | Map comprehension generator (`Key := V <- Map`) |
+| `xmerl` | FAIL | `xmerl_scan` calls `file:get_cwd/0` via `file_server_2` |
+
+The three failing tests are marked `#[ignore]` with engineering-reason comments
+in the test file. Backlog entries added for the two new gaps.

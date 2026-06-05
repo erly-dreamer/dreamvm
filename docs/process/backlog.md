@@ -496,20 +496,61 @@ Closed in v0.6 Chain D batch:
   parsing). Pure Erlang but uses binary pattern matching.
 - `net_adm:ping/1` + `names/0,1` (gated on `rpc:call` from
   ERLY-OWNED cluster).
-- `gb_trees`, `gb_sets`, `digraph`, `digraph_utils`, `queue`,
+- ~~`gb_trees`, `gb_sets`, `digraph`, `digraph_utils`, `queue`,
   `filename`, `base64`, `uri_string`, `xmerl`, `sets` (OTP 24+)
   auto-load verification sweep. Surface any `bs_match` or
-  unaligned-binary cliffs.
+  unaligned-binary cliffs.~~ DONE (v0.6 stdlib autoload sweep).
+  Results: `gb_trees`, `gb_sets`, `digraph`, `digraph_utils`,
+  `queue`, `filename`, `base64`, `sets` -- all PASS. `graph`
+  (OTP 29 immutable functional graph) -- PASS. `json` scalar
+  encode/decode -- PASS. Gaps found:
+  - `uri_string` -- FAIL: `lower_bs_match_commands` does not
+    handle `{utf8, ...}` selector inside `bs_match`; see new
+    entry below.
+  - `json` map encode -- FAIL: map comprehension generator
+    (`Key := Value <- Map`); see new entry below.
+  - `xmerl` -- FAIL: `xmerl_scan` calls `file:get_cwd/0` which
+    requires `file_server_2` (Chain F); defer until Chain F lands.
+  Tests live in `crates/dreamvm-sched/tests/stdlib_autoload_smoke.rs`.
+- **`bs_match` `{utf8,...}` command selector.** `lower_bs_match_
+  commands` in `dreamvm-ir/src/lower.rs` has no arm for `"utf8"`,
+  `"utf16"`, `"utf32"` selectors in the `bs_match` combined
+  instruction. These selectors appear when the OTP 25+ compiler
+  folds a `<<C/utf8, _/binary>>` guard into a `bs_match` command
+  list. When the loader encounters this selector it returns
+  `IrError("unsupported bs_match command utf8")`, causing the
+  module to fail to load (surfaces as `undef` on call). Fix:
+  add `"utf8"` / `"utf16"` / `"utf32"` arms to
+  `lower_bs_match_commands` emitting a new `BsMatchCommand::
+  GetUtf8 { live, flags, dst }` variant (and corresponding
+  `Binary::GetUtf16`/`GetUtf32` siblings), with dispatch in
+  `dispatch::binary::bs_match`. Blocked modules: `uri_string`,
+  possibly `json:decode` on non-ASCII inputs. See test
+  `uri_string_smoke #[ignore]` for exact failure evidence.
+- **Map comprehension generator (`Key := Value <- Map`).** OTP
+  25+ list comprehensions over maps using `:=` generator syntax
+  emit `{bc_start_m, 2}` in the generated comprehension lambda.
+  DREAM's list-comprehension machinery receives `false` as the
+  generator initializer (where it expects a list or binary) and
+  raises `{bad_generator, false}`. Fix: detect the map generator
+  initializer (`{bc_start_m, Map}` pattern) in the comprehension
+  dispatch and produce an iterator over `maps:next/1` rather than
+  treating it as a list. Blocked: `json:encode(Map)` (any map
+  arg), any module using `[f(K, V) || K := V <- M]` syntax. See
+  test `json_map_roundtrip #[ignore]` for exact failure evidence.
 - `meck`, `proper`, `triq` verification once `apply_fun`
   trap+resume + `code:load_binary/3` + `function_exported/3`
   land.
-- `stdlib:json` (OTP 27+ pure-Erlang JSON). Should auto-load
-  given UTF8 binary instructions are implemented; verify with a
-  differential oracle run. Post-OTP-29-bump becomes the
-  recommended JSON path for stdlib code.
+- ~~`stdlib:json` (OTP 27+ pure-Erlang JSON). Should auto-load
+  given UTF8 binary instructions are implemented.~~ PARTIAL (v0.6
+  stdlib sweep): scalar encode/decode passes; map encode blocked
+  by map comprehension generator (see above). `json:decode` works
+  for ASCII JSON; non-ASCII inputs use `bs_match utf8` (see above).
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl
   in DREAM; would undef on any call.
-- `stdlib:graph` (new OTP 29 module per source walk).
+- ~~`stdlib:graph` (new OTP 29 module per source walk).~~ DONE (v0.6
+  stdlib sweep): `graph:new/0`, `add_vertex/2`, `add_edge/4`,
+  `vertices/1` pass. Immutable functional style (no ETS).
 - `kernel:trace` (OTP 27+ session-scoped trace API). Gated on
   the OTP 27 trace session BIFs above; primary trace path
   post-OTP-29 bump.
@@ -907,6 +948,12 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
   Observer. Pure Erlang, needs `erlang:trace/3` BIF support.
 - **`:recon` / `:redbug`** -- community but ubiquitous; pure
   Erlang. Auto-load + the trace primitives.
+  Note: `:recon` and `:redbug` are hex.pm packages not installed
+  in the OTP distribution; they are not available as bare beam
+  files without a hex dependency. Smoke test requires a rebar3 or
+  mix project with the packages fetched; deferred until a test
+  project has them as deps. Prerequisite: `erlang:trace/3` BIF
+  (already landed as Chain B keystone).
 - **`:fprof`** -- ERLY-OWNED (`erly-fprof` + `-tokio` exist);
   DREAM consumes.
 - **`:eprof`** -- ERLY-OWNED (`erly-eprof` + `-tokio`).
@@ -915,16 +962,37 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
 - **`:msacc`** -- ERLY-OWNED (`erly-msacc` + `-blocking` +
   `-tokio`).
 - **`observer_cli`** -- community curses; pure Erlang. Drives
-  every introspection BIF; smoke test surfaces gaps.
+  every introspection BIF; smoke test surfaces gaps. Same
+  community-package availability constraint as `:recon`.
 - **`erlang:trace/3` + trace-spec primitives.**
 - **`erlang:system_profile/2`**, **`erlang:system_monitor/{1,2}`**.
 - **`erl_crash.dump`** format -- ERLY-OWNED (`erly-crashdump`).
-- **SASL error reports** + legacy `error_logger` shape.
+- **SASL error reports + legacy `error_logger` shape.** The
+  `error_logger.beam` auto-loads and routes calls through OTP's
+  gen_event mechanism. DREAM intercepts `error_logger:get_format_
+  depth/0` and `error_logger:limit_term/1` (pure accessors).
+  The full legacy SASL report path (error_report, info_report,
+  warning_report) routes through `error_logger.beam`'s gen_event
+  body; no native intercept needed. Residual gap: `error_logger`
+  gen_event subscriptions require the OTP event manager to be
+  running (Chain A kernel boot). Without Chain A, `error_logger:
+  add_report_handler/1,2` and the gen_event dispatch paths are
+  no-ops (gen_server:call to an unregistered name returns
+  `noproc`). Not a BIF surface gap; a Chain A dependency.
 - **`logger_olp`** overload protection + async-mode.
-- **Logger metadata propagation** through `proc_meta/0`
+- ~~**Logger metadata propagation** through `proc_meta/0`
   (currently silently dropped; observable as no correlation ID in
   Phoenix logs). Wire `'$logger_metadata$'` from process
-  dictionary into the BIF path.
+  dictionary into the BIF path.~~ RESOLVED (option (a) refactor):
+  `logger.beam` now runs the full handler chain. `proc_meta/0`
+  (line 1971 of `logger.erl`) calls `get_process_metadata/0`
+  which calls `erlang:get('$logger_metadata$')` -- a standard
+  process dictionary read intercepted by DREAM's pdict path. The
+  metadata is assembled into the OTP log event map before
+  `emit_log_event/1` receives it; no special DREAM wiring needed.
+  The old "silently dropped" description was accurate for the
+  prior native BIF intercept path which bypassed the chain
+  entirely; option (a) closes it.
 - **`logger_std_h` + `logger_olp` substrate** -- allow OTP's
   default handler to run (currently suppressed in `ac_tab`
   seeding). Requires `logger_sup` + `logger_olp` as real

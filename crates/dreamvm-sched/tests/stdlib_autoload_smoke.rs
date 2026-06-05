@@ -1,0 +1,692 @@
+//! Stdlib auto-load verification sweep (v0.6 backlog item).
+//!
+//! Checks that OTP stdlib pure-Erlang modules auto-load correctly from the
+//! OTP ebin dir when placed on the code path. For each module a small smoke
+//! fixture is compiled at test time, the OTP ebin dir is added to the
+//! scheduler's code path, and the fixture is driven to completion.
+//!
+//! The tests are arranged in two groups:
+//!
+//! **Part A** -- basic data-structure + utility modules:
+//!   `gb_trees`, `gb_sets`, `digraph`, `digraph_utils`, `queue`,
+//!   `filename`, `base64`, `uri_string`, `sets`, `xmerl`.
+//!
+//! **Part B** -- OTP 27+/29 new modules:
+//!   `stdlib:json` (OTP 27+), `stdlib:graph` (OTP 29+).
+//!
+//! Modules that crash document the failure reason as a Rust comment above
+//! the `#[ignore]` tag so a future agent sees exactly what to fix without
+//! re-running.
+//!
+//! ## Design
+//!
+//! Each test:
+//! 1. Checks `erlc` is on the mise path; skips cleanly if absent.
+//! 2. Compiles a small `<mod>_smoke.erl` to a unique tmp dir.
+//! 3. Builds a [`Scheduler`] with the OTP stdlib ebin + xmerl ebin (where
+//!    needed) added to the code path ahead of the tmp dir.
+//! 4. Registers only the smoke module; the stdlib module auto-loads on demand.
+//! 5. Drives the scheduler until the entry process exits or raises.
+//! 6. Asserts `ok` (or a specific known atom) was returned.
+//!
+//! Where a module requires ETS (digraph, graph) the scheduler is used in its
+//! full form (run_scheduled path) so the ETS registry is live.
+//!
+//! OTP reference: OTP 29.0.1 stdlib-8.0, xmerl-2.2.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_term::{Repr, Term};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Locate the `mise`-pinned OTP 29.0.1 `erlc`.
+fn erlc_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let erlc = Path::new(&home)
+        .join(".local/share/mise/installs/erlang/29.0.1/bin/erlc")
+        .to_path_buf();
+    erlc.is_file().then_some(erlc)
+}
+
+/// Locate the OTP 29.0.1 stdlib ebin directory.
+fn stdlib_ebin() -> PathBuf {
+    let home = std::env::var("HOME").expect("HOME must be set");
+    PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/lib/stdlib-8.0/ebin")
+}
+
+/// Locate the OTP 29.0.1 xmerl ebin directory.
+fn xmerl_ebin() -> PathBuf {
+    let home = std::env::var("HOME").expect("HOME must be set");
+    PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/lib/xmerl-2.2/ebin")
+}
+
+/// Locate the OTP 29.0.1 kernel ebin directory (needed by some stdlib deps).
+fn kernel_ebin() -> PathBuf {
+    let home = std::env::var("HOME").expect("HOME must be set");
+    PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/lib/kernel-11.0.1/ebin")
+}
+
+/// Compile `<name>.erl` from `src` into `dir` via `erlc`.
+fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
+    let erl = dir.join(format!("{name}.erl"));
+    std::fs::write(&erl, src).expect("write .erl source");
+    let out = Command::new(erlc)
+        .arg("-o")
+        .arg(dir)
+        .arg(&erl)
+        .output()
+        .expect("spawn erlc");
+    assert!(
+        out.status.success(),
+        "erlc failed for {name}:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        dir.join(format!("{name}.beam")).is_file(),
+        "{name}.beam must exist after erlc"
+    );
+}
+
+/// Create a unique tmp dir tagged with `tag` + PID + timestamp.
+fn unique_tmpdir(tag: &str) -> PathBuf {
+    let mut p = std::env::temp_dir();
+    p.push(format!(
+        "dreamvm-stdlib-smoke-{tag}-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&p).expect("mkdir");
+    p
+}
+
+/// Atom-lowering adapter for the scheduler's own atom table.
+struct TableLowerer<'a>(&'a AtomTable);
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+        self.0.intern(atom.as_str()).expect("atom table cap")
+    }
+}
+
+/// Outcome of driving the entry process to a terminal state.
+#[derive(Debug)]
+enum Outcome {
+    /// Process exited normally with a value.
+    Exited(Term),
+    /// Process raised an exception.
+    Raised(String),
+    /// Run queue drained with no exit.
+    Drained,
+}
+
+/// Build a scheduler with `extra_paths` on the code path (in order),
+/// lower + register the smoke module at `dir/<name>.beam`, spawn
+/// `<name>:run/0`, and drive up to `max_slots` steps.
+///
+/// `extra_paths` are added in the order given; the smoke dir is always last
+/// (auto-load finds stdlib before smoke).
+fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize) -> Outcome {
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+
+    // Register lists + maps (harness baseline; many stdlib modules need them).
+    for mod_name in &["lists", "maps"] {
+        // Try to load from the stdlib ebin (they're on the code path we're
+        // about to add, but register eagerly so the BIF table resolves).
+        let beam = stdlib_ebin().join(format!("{mod_name}.beam"));
+        if beam.is_file()
+            && let Ok(bytes) = std::fs::read(&beam)
+            && let Ok(repr) = dreamvm_loader::parse_beam(&bytes)
+            && let Ok(module) = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
+        {
+            sched.register_module(Arc::new(module));
+        }
+    }
+
+    // Code paths: stdlib + any extras (xmerl, kernel, ...) + the smoke dir.
+    for p in extra_paths {
+        sched.code_path_mut().add_pathz(p.to_path_buf());
+    }
+    sched.code_path_mut().add_pathz(stdlib_ebin());
+    sched.code_path_mut().add_pathz(dir.to_path_buf());
+
+    // Lower and register the smoke module.
+    let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read smoke .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse smoke .beam");
+    let module: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
+        .expect("lower smoke .beam");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    for _ in 0..max_slots {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return Outcome::Exited(value);
+            }
+            RunResult::Exception(pid, err) if pid == entry => {
+                return Outcome::Raised(format!("{err:?}"));
+            }
+            RunResult::Drained => return Outcome::Drained,
+            _ => {}
+        }
+    }
+    Outcome::Drained
+}
+
+/// Assert the outcome is `ok` (the atom).
+fn assert_ok(outcome: Outcome, label: &str) {
+    match outcome {
+        Outcome::Exited(v) => match &v.0 {
+            Repr::Atom(a) if a.atom().as_str() == "ok" => {}
+            other => panic!("{label}: expected atom `ok`, got {other:?}"),
+        },
+        Outcome::Raised(e) => panic!("{label}: process raised: {e}"),
+        Outcome::Drained => panic!("{label}: run queue drained with no exit"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Part A: gb_trees
+// ---------------------------------------------------------------------------
+
+/// `gb_trees` smoke: `from_orddict/1`, `lookup/2`.
+/// Pure Erlang; no ETS. Should auto-load and pass immediately.
+#[test]
+fn gb_trees_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("gb-trees");
+    compile(
+        &erlc,
+        &dir,
+        "gb_trees_smoke",
+        "-module(gb_trees_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             T = gb_trees:from_orddict([{1, a}, {2, b}, {3, c}]),\n\
+             {value, a} = gb_trees:lookup(1, T),\n\
+             {value, b} = gb_trees:lookup(2, T),\n\
+             none = gb_trees:lookup(99, T),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "gb_trees_smoke", &[], 1000);
+    assert_ok(outcome, "gb_trees");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part A: gb_sets
+// ---------------------------------------------------------------------------
+
+/// `gb_sets` smoke: `from_list/1`, `is_member/2`, `size/1`.
+/// Pure Erlang; no ETS.
+#[test]
+fn gb_sets_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("gb-sets");
+    compile(
+        &erlc,
+        &dir,
+        "gb_sets_smoke",
+        "-module(gb_sets_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             S = gb_sets:from_list([a, b, c, a]),\n\
+             true = gb_sets:is_member(a, S),\n\
+             false = gb_sets:is_member(z, S),\n\
+             3 = gb_sets:size(S),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "gb_sets_smoke", &[], 1000);
+    assert_ok(outcome, "gb_sets");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part A: digraph
+// ---------------------------------------------------------------------------
+
+/// `digraph` smoke: `new/0`, `add_vertex/1`, `add_edge/3`, `vertices/1`.
+/// Uses ETS internally (bag + set tables). Requires the scheduler's ETS
+/// registry, which `drive_smoke`'s `Scheduler::new` provides.
+///
+/// Known cliff: digraph calls `ets:new/2` with `[set, private]` and
+/// `[bag, private]`, then inserts + looks up. If DREAM's ETS is missing any
+/// of those operations this test will raise.
+#[test]
+fn digraph_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("digraph");
+    compile(
+        &erlc,
+        &dir,
+        "digraph_smoke",
+        "-module(digraph_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             G = digraph:new(),\n\
+             V1 = digraph:add_vertex(G),\n\
+             V2 = digraph:add_vertex(G),\n\
+             _E = digraph:add_edge(G, V1, V2),\n\
+             [V1, V2] = lists:sort(digraph:vertices(G)),\n\
+             true = digraph:delete(G),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "digraph_smoke", &[], 5000);
+    assert_ok(outcome, "digraph");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part A: digraph_utils
+// ---------------------------------------------------------------------------
+
+/// `digraph_utils` smoke: `topsort/1` on an acyclic graph.
+/// Depends on `digraph` (via ETS) + `lists`.
+#[test]
+fn digraph_utils_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("digraph-utils");
+    compile(
+        &erlc,
+        &dir,
+        "digraph_utils_smoke",
+        "-module(digraph_utils_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             G = digraph:new([acyclic]),\n\
+             A = digraph:add_vertex(G, a),\n\
+             B = digraph:add_vertex(G, b),\n\
+             C = digraph:add_vertex(G, c),\n\
+             digraph:add_edge(G, A, B),\n\
+             digraph:add_edge(G, B, C),\n\
+             Sorted = digraph_utils:topsort(G),\n\
+             [a, b, c] = Sorted,\n\
+             digraph:delete(G),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "digraph_utils_smoke", &[], 5000);
+    assert_ok(outcome, "digraph_utils");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part A: queue
+// ---------------------------------------------------------------------------
+
+/// `queue` smoke: `new/0`, `in/2`, `out/1`, `is_empty/1`.
+/// Pure Erlang; no ETS.
+#[test]
+fn queue_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("queue");
+    compile(
+        &erlc,
+        &dir,
+        "queue_smoke",
+        "-module(queue_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Q0 = queue:new(),\n\
+             true = queue:is_empty(Q0),\n\
+             Q1 = queue:in(a, Q0),\n\
+             Q2 = queue:in(b, Q1),\n\
+             {{value, a}, Q3} = queue:out(Q2),\n\
+             {{value, b}, Q4} = queue:out(Q3),\n\
+             true = queue:is_empty(Q4),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "queue_smoke", &[], 1000);
+    assert_ok(outcome, "queue");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part A: filename
+// ---------------------------------------------------------------------------
+
+/// `filename` smoke: `basename/1`, `dirname/1`, `join/1`, `extension/1`.
+/// Pure Erlang; uses binary pattern matching internally.
+///
+/// Known cliff: `filename` uses `unicode` module for some paths. The
+/// basic operations (basename/dirname/join) are pure ASCII and avoid
+/// the unicode path.
+#[test]
+fn filename_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("filename");
+    compile(
+        &erlc,
+        &dir,
+        "filename_smoke",
+        "-module(filename_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             <<\"bar.txt\">> = filename:basename(<<\"/foo/bar.txt\">>),\n\
+             <<\"/foo\">> = filename:dirname(<<\"/foo/bar.txt\">>),\n\
+             <<\".txt\">> = filename:extension(<<\"bar.txt\">>),\n\
+             <<\"/a/b/c\">> = filename:join([<<\"/a\">>, <<\"b\">>, <<\"c\">>]),\n\
+             ok.\n",
+    );
+    // filename:basename/1 on binaries calls os:type/0 (from kernel); add kernel ebin.
+    let outcome = drive_smoke(&dir, "filename_smoke", &[kernel_ebin()], 2000);
+    assert_ok(outcome, "filename");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part A: base64
+// ---------------------------------------------------------------------------
+
+/// `base64` smoke: `encode/1`, `decode/1` round-trip.
+/// Pure Erlang in OTP 29 (was a NIF in older OTPs).
+///
+/// Known cliff: `base64.beam` in OTP 29 uses `bs_match` / `bs_create_bin`
+/// for the binary-pattern-match encode/decode path. If DREAM's binary
+/// opcode coverage is incomplete this will surface a
+/// `UnsupportedInstruction` on an unaligned-binary arm.
+#[test]
+fn base64_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("base64");
+    compile(
+        &erlc,
+        &dir,
+        "base64_smoke",
+        "-module(base64_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Enc = base64:encode(<<\"hello world\">>),\n\
+             <<\"hello world\">> = base64:decode(Enc),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "base64_smoke", &[], 2000);
+    assert_ok(outcome, "base64");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part A: uri_string
+// ---------------------------------------------------------------------------
+
+/// `uri_string` smoke: `parse/1`, `compose_query/1`.
+/// Pure Erlang; uses binary pattern matching + unicode module.
+///
+/// Known cliff: `uri_string.beam` uses `bs_match` with a `{utf8, ...}` command
+/// inside the combined binary pattern instruction (`parse_scheme_start` and
+/// related helpers). DREAM's IR lowerer (`lower_bs_match_commands` in
+/// `dreamvm-ir/src/lower.rs`) does not yet have a case for the `utf8` selector
+/// and returns `IrError` for that module, which surfaces as `undef` when the
+/// module is called.
+///
+/// Root cause: `lower_bs_match_commands` needs a `"utf8"` arm that emits a
+/// `BsMatchCommand::GetUtf8 { live, flags, dst }` variant (which also needs to
+/// be added to the `BsMatchCommand` enum and dispatched in
+/// `dispatch::binary::bs_match`). This is the same "bit-level binary repr /
+/// `bs_match` utf8" backlog item that blocks several other modules.
+///
+/// Unignore when `bs_match` utf8 commands are implemented.
+#[test]
+#[ignore = "bs_match {utf8,...} commands not implemented in IR lowerer (lower_bs_match_commands)"]
+fn uri_string_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("uri-string");
+    compile(
+        &erlc,
+        &dir,
+        "uri_string_smoke",
+        "-module(uri_string_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Map = uri_string:parse(<<\"https://example.com/path?k=v\">>),\n\
+             <<\"https\">> = maps:get(scheme, Map),\n\
+             <<\"example.com\">> = maps:get(host, Map),\n\
+             <<\"/path\">> = maps:get(path, Map),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "uri_string_smoke", &[], 3000);
+    assert_ok(outcome, "uri_string");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part A: sets (OTP 24+)
+// ---------------------------------------------------------------------------
+
+/// `sets` smoke (OTP 24+ map-backed implementation):
+/// `new/1`, `add_element/2`, `is_element/2`, `size/1`.
+/// Pure Erlang; uses maps internally in OTP 24+.
+#[test]
+fn sets_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sets");
+    compile(
+        &erlc,
+        &dir,
+        "sets_smoke",
+        "-module(sets_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             S0 = sets:new([{version, 2}]),\n\
+             S1 = sets:add_element(a, S0),\n\
+             S2 = sets:add_element(b, S1),\n\
+             S3 = sets:add_element(a, S2),\n\
+             true = sets:is_element(a, S3),\n\
+             false = sets:is_element(z, S3),\n\
+             2 = sets:size(S3),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "sets_smoke", &[], 1000);
+    assert_ok(outcome, "sets");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part A: xmerl
+// ---------------------------------------------------------------------------
+
+/// `xmerl` smoke: `xmerl_scan:string/1` on a minimal XML fragment.
+///
+/// xmerl auto-loads many helper modules (`xmerl_scan`, `xmerl_lib`, etc.).
+/// `xmerl_scan` calls `file:get_cwd/0` early in its initialisation, which
+/// routes to `gen_server:call(file_server_2, get_cwd)`. The `file_server_2`
+/// gen_server is not started in a bare scheduler test (it is a supervised
+/// kernel process that requires the full OTP kernel/stdlib app chain).
+///
+/// Root cause: Chain F (file_server_2 registered process) must be running
+/// for any module that uses `file:*` functions. The test scheduler has no
+/// `file_server_2`. Backlog: `file_server_2` registered process.
+///
+/// Unignore when `file_server_2` is started in the test scheduler.
+#[test]
+#[ignore = "xmerl_scan calls file:get_cwd/0 which needs file_server_2 (Chain F not in test sched)"]
+fn xmerl_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("xmerl");
+    // Use erlc include path for xmerl.hrl so we can match on the record.
+    // Alternatively, match on the tuple shape (xmlElement is a record = tagged tuple).
+    // xmlElement record tag is `xmlElement` (the atom); element 2 is the name.
+    compile(
+        &erlc,
+        &dir,
+        "xmerl_smoke",
+        "-module(xmerl_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {Elem, _Rest} = xmerl_scan:string(\"<foo/>\"),\n\
+             xmlElement = element(1, Elem),\n\
+             foo = element(2, Elem),\n\
+             ok.\n",
+    );
+    // xmerl is in a separate lib dir; add both xmerl + stdlib ebins.
+    let outcome = drive_smoke(&dir, "xmerl_smoke", &[xmerl_ebin(), kernel_ebin()], 10000);
+    assert_ok(outcome, "xmerl");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part B: stdlib:json (OTP 27+)
+// ---------------------------------------------------------------------------
+
+/// `json` smoke (OTP 27+): `encode/1`, `decode/1`.
+/// Pure Erlang; uses binary pattern matching + unicode module.
+///
+/// Known cliffs:
+/// - `json:encode/1` produces iodata (nested iolist), not a flat binary.
+///   `iolist_to_binary/1` is required to materialise the result.
+/// - `json:decode/1` uses `bs_match` for UTF-8 scanning.
+#[test]
+fn json_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("json");
+    compile(
+        &erlc,
+        &dir,
+        "json_smoke",
+        "-module(json_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Encoded = iolist_to_binary(json:encode(42)),\n\
+             <<\"42\">> = Encoded,\n\
+             42 = json:decode(<<\"42\">>),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "json_smoke", &[], 3000);
+    assert_ok(outcome, "json");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `json` smoke -- map encode + decode round-trip (exercising the map path).
+///
+/// `json:do_encode_map/2` uses a map comprehension:
+/// `[...|Key := Value <- Map]` which emits a `{bc_start_m, 2}` generator
+/// instruction. DREAM's interpreter does not yet support map comprehension
+/// generators (the `{bad_generator, false}` error fires in the list-
+/// comprehension machinery when it encounters a non-list generator).
+///
+/// Root cause: map comprehension generators (`Key := Value <- Map` syntax)
+/// compile to a new opcode family not yet handled in DREAM's interpreter.
+/// Backlog: map comprehension generator support.
+///
+/// The basic scalar `json:encode(42)` and `json:decode/1` paths (tested by
+/// `json_smoke`) work correctly; only the map encode path is gated.
+///
+/// Unignore when map comprehension generators are implemented.
+#[test]
+#[ignore = "json:do_encode_map uses map comprehension generator (bc_start_m) not yet supported"]
+fn json_map_roundtrip() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("json-map");
+    compile(
+        &erlc,
+        &dir,
+        "json_map_roundtrip",
+        "-module(json_map_roundtrip).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Map = #{<<\"key\">> => 1},\n\
+             Enc = iolist_to_binary(json:encode(Map)),\n\
+             #{<<\"key\">> := 1} = json:decode(Enc),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "json_map_roundtrip", &[], 3000);
+    assert_ok(outcome, "json map roundtrip");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Part B: stdlib:graph (OTP 29)
+// ---------------------------------------------------------------------------
+
+/// `graph` smoke (OTP 29): `new/0`, `add_vertex/2`, `add_edge/4`,
+/// `vertices/1`.
+///
+/// `graph` is OTP 29's new functional (immutable) graph module, distinct
+/// from the ETS-backed `digraph`. It uses maps and `sets` internally.
+///
+/// Known cliff: `graph` uses `sets:new([{version,2}])`, `sets:add_element`,
+/// `ordsets`, and `maps` heavily. Functionally pure; no ETS.
+#[test]
+fn graph_smoke() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("graph");
+    // graph:add_vertex/2 and add_edge/4 return the updated graph (immutable style).
+    // add_vertex/1 (auto-id) returns {vertex(), graph()}.
+    compile(
+        &erlc,
+        &dir,
+        "graph_smoke",
+        "-module(graph_smoke).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             G0 = graph:new(),\n\
+             G1 = graph:add_vertex(G0, a),\n\
+             G2 = graph:add_vertex(G1, b),\n\
+             G3 = graph:add_edge(G2, a, b, label),\n\
+             Vs = lists:sort(graph:vertices(G3)),\n\
+             [a, b] = Vs,\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "graph_smoke", &[], 3000);
+    assert_ok(outcome, "graph");
+    let _ = std::fs::remove_dir_all(&dir);
+}
