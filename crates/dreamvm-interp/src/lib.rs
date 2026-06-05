@@ -460,6 +460,12 @@ pub struct SchedulerInfo {
     pub scheduler_id: u32,
     /// Whether SMP is enabled (`smp_support`). Currently false.
     pub smp_support: bool,
+    /// Distribution buffer busy limit in bytes (`+zdbbl`).
+    ///
+    /// OTP default: 1 048 576 bytes (1 MB, `ERTS_DE_BUSY_LIMIT` in
+    /// `erts/emulator/beam/dist.h`). Surfaced by
+    /// `erlang:system_info(dist_buf_busy_limit)`.
+    pub dist_buf_busy_limit: u64,
 }
 
 impl Default for SchedulerInfo {
@@ -468,6 +474,9 @@ impl Default for SchedulerInfo {
             scheduler_count: 1,
             scheduler_id: 1,
             smp_support: false,
+            // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 bytes.
+            // Source: erts/emulator/beam/dist.h line 213.
+            dist_buf_busy_limit: 1_048_576,
         }
     }
 }
@@ -4261,6 +4270,19 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
                 pair("extended", atom("no")),
                 pair("parallel", atom("yes")),
             ]))
+        }
+
+        // `dist_buf_busy_limit` -- distribution buffer busy limit in bytes.
+        // OTP default: `ERTS_DE_BUSY_LIMIT = 1024*1024` (dist.h:213).
+        // Wired from `+zdbbl`; the scheduler holds the resolved value (in bytes).
+        // OTP source: `erl_bif_info.c::system_info_1` `am_dist_buf_busy_limit`.
+        "dist_buf_busy_limit" => {
+            let limit = ctx
+                .scheduler_info
+                .map(|s| s.dist_buf_busy_limit)
+                .unwrap_or(1_048_576);
+            // OTP returns the value as an integer (bytes).
+            Some(Term::from(limit as i64))
         }
 
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:

@@ -644,3 +644,77 @@ fn erlang_statistics_other_keys_return_without_raising() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// #res-3: erlang:system_info(dist_buf_busy_limit) (#res-3)
+// ---------------------------------------------------------------------------
+
+/// `erlang:system_info(dist_buf_busy_limit)` returns an integer (bytes).
+///
+/// OTP source: `erl_bif_info.c::system_info_1` `am_dist_buf_busy_limit`;
+/// default is `ERTS_DE_BUSY_LIMIT = 1024 * 1024` (`dist.h:213`).
+///
+/// This exercises the full `system_info` dispatch path from BEAM bytecode.
+#[test]
+fn system_info_dist_buf_busy_limit_returns_integer() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("dist-buf-busy-limit");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_dbbl",
+        "-module(erlang_dbbl).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             erlang:system_info(dist_buf_busy_limit).\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_dbbl");
+    match &value.0 {
+        // Must be a positive integer (bytes). OTP default: 1 048 576.
+        Repr::Int(n) => assert!(
+            *n > 0,
+            "dist_buf_busy_limit must be a positive integer, got {n}"
+        ),
+        other => panic!("dist_buf_busy_limit must return an integer, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:system_info(dist_buf_busy_limit)` returns the default OTP value
+/// (1 048 576 bytes = 1 MB) when `+zdbbl` is not set.
+#[test]
+fn system_info_dist_buf_busy_limit_default_is_otp_default() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("dist-buf-busy-limit-default");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_dbbl_default",
+        "-module(erlang_dbbl_default).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             erlang:system_info(dist_buf_busy_limit).\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_dbbl_default");
+    match &value.0 {
+        // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 = 1 048 576 bytes.
+        Repr::Int(n) => assert_eq!(
+            *n, 1_048_576,
+            "dist_buf_busy_limit default must be 1 048 576 (OTP ERTS_DE_BUSY_LIMIT)"
+        ),
+        other => panic!("dist_buf_busy_limit must return an integer, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
