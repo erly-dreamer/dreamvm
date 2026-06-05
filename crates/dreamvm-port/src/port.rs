@@ -46,7 +46,7 @@ use dreamvm_error::{BifReturn, Exception};
 use dreamvm_term::Term;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 
 use erly_symbols::{Pid as ErlPid, Port as ErlPort};
 
@@ -224,6 +224,11 @@ impl Port {
     /// The stdout-reader task is spawned on `handle`; it exits when the child
     /// closes its stdout.
     ///
+    /// `data_notify` is a shared `Notify` the reader task fires after each
+    /// successful channel send. The scheduler's idle-park path (`park_until_next_timer`)
+    /// awaits this notify so it wakes immediately when port data arrives rather
+    /// than sleeping until the next timer deadline or 1 ms spin expiry.
+    ///
     /// OTP: `open_port({spawn_executable, Path}, Opts)` --
     /// `erts/preloaded/src/erlang.erl` line 7960;
     /// `erts/emulator/beam/io.c` `open_driver`.
@@ -232,6 +237,7 @@ impl Port {
         id: ErlPort,
         owner_pid: ErlPid,
         handle: &tokio::runtime::Handle,
+        data_notify: Arc<Notify>,
     ) -> Result<Self, std::io::Error> {
         use tokio::process::Command;
 
@@ -286,8 +292,9 @@ impl Port {
             // already None (taken by the reader task after natural exit).
             // We move the child into the task; self.child is set to None here.
             let mut child_for_task = child;
+            let notify_for_task = Arc::clone(&data_notify);
             handle.spawn(async move {
-                let eof = read_stdout_framed(stdout, packet_mode, &tx).await;
+                let eof = read_stdout_framed(stdout, packet_mode, &tx, &notify_for_task).await;
                 if eof {
                     // Stdout is at EOF.  Reap the child to capture exit status
                     // and avoid zombies, regardless of options.
@@ -295,11 +302,12 @@ impl Port {
                         Ok(status) => status.code().unwrap_or(-1),
                         Err(_) => -1,
                     };
-                    if want_exit_status {
-                        let _ = tx.send(PortMessage::ExitStatus(exit_code)).await;
+                    if want_exit_status && tx.send(PortMessage::ExitStatus(exit_code)).await.is_ok()
+                    {
+                        notify_for_task.notify_one();
                     }
-                    if want_eof {
-                        let _ = tx.send(PortMessage::Eof).await;
+                    if want_eof && tx.send(PortMessage::Eof).await.is_ok() {
+                        notify_for_task.notify_one();
                     }
                     // If neither option is set: no message is emitted here.  The
                     // port-exit-signal to the owner is the correct OTP behaviour
@@ -454,6 +462,10 @@ impl Port {
 /// Read stdout from a port and dispatch `PortMessage::Data` frames per
 /// `packet_mode`, sending each into `tx`.
 ///
+/// Fires `notify.notify_one()` after each successful channel send so the
+/// scheduler's idle-park path wakes immediately on new port data instead of
+/// sleeping until the next timer deadline.
+///
 /// Returns `true` when stdout reaches EOF (normal path); returns `false` if
 /// the channel was closed (receiver dropped, meaning the port was closed
 /// before EOF -- the caller should not reap the child or emit exit messages
@@ -467,13 +479,14 @@ async fn read_stdout_framed(
     stdout: ChildStdout,
     mode: PacketMode,
     tx: &mpsc::Sender<PortMessage>,
+    notify: &Notify,
 ) -> bool {
     match mode {
-        PacketMode::Raw => read_raw(stdout, tx).await,
-        PacketMode::N1 => read_n_byte_prefix(stdout, tx, 1).await,
-        PacketMode::N2 => read_n_byte_prefix(stdout, tx, 2).await,
-        PacketMode::N4 => read_n_byte_prefix(stdout, tx, 4).await,
-        PacketMode::Line => read_lines(stdout, tx).await,
+        PacketMode::Raw => read_raw(stdout, tx, notify).await,
+        PacketMode::N1 => read_n_byte_prefix(stdout, tx, notify, 1).await,
+        PacketMode::N2 => read_n_byte_prefix(stdout, tx, notify, 2).await,
+        PacketMode::N4 => read_n_byte_prefix(stdout, tx, notify, 4).await,
+        PacketMode::Line => read_lines(stdout, tx, notify).await,
     }
 }
 
@@ -482,7 +495,13 @@ async fn read_stdout_framed(
 /// Each `read()` syscall produces one `PortMessage::Data`.  This matches
 /// OTP's behaviour: the BEAM does not accumulate raw bytes; it delivers
 /// whatever the driver handed up.
-async fn read_raw(mut stdout: ChildStdout, tx: &mpsc::Sender<PortMessage>) -> bool {
+///
+/// Fires `notify.notify_one()` after each successful send.
+async fn read_raw(
+    mut stdout: ChildStdout,
+    tx: &mpsc::Sender<PortMessage>,
+    notify: &Notify,
+) -> bool {
     let mut buf = vec![0u8; 4096];
     loop {
         match stdout.read(&mut buf).await {
@@ -491,6 +510,7 @@ async fn read_raw(mut stdout: ChildStdout, tx: &mpsc::Sender<PortMessage>) -> bo
                 if tx.send(PortMessage::Data(buf[..n].to_vec())).await.is_err() {
                     return false; // receiver dropped
                 }
+                notify.notify_one();
             }
             Err(_) => return true, // read error -- treat as EOF
         }
@@ -503,9 +523,12 @@ async fn read_raw(mut stdout: ChildStdout, tx: &mpsc::Sender<PortMessage>) -> bo
 /// OTP: `erts/emulator/beam/io.c` packet-1/2/4 paths use a fixed-size
 /// header followed by `len` data bytes.  The header is consumed and not
 /// included in the delivered data.
+///
+/// Fires `notify.notify_one()` after each successful send.
 async fn read_n_byte_prefix(
     mut stdout: ChildStdout,
     tx: &mpsc::Sender<PortMessage>,
+    notify: &Notify,
     prefix_bytes: usize,
 ) -> bool {
     let mut hdr = vec![0u8; prefix_bytes];
@@ -533,6 +556,7 @@ async fn read_n_byte_prefix(
         if tx.send(PortMessage::Data(data)).await.is_err() {
             return false;
         }
+        notify.notify_one();
     }
 }
 
@@ -543,7 +567,9 @@ async fn read_n_byte_prefix(
 /// are preserved (OTP does not strip CR; only `\n` is the delimiter).
 ///
 /// OTP: `erts/emulator/beam/io.c` `ERTS_PORT_IOFLAGS_IS_LINE` path.
-async fn read_lines(stdout: ChildStdout, tx: &mpsc::Sender<PortMessage>) -> bool {
+///
+/// Fires `notify.notify_one()` after each successful send.
+async fn read_lines(stdout: ChildStdout, tx: &mpsc::Sender<PortMessage>, notify: &Notify) -> bool {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     loop {
@@ -560,6 +586,7 @@ async fn read_lines(stdout: ChildStdout, tx: &mpsc::Sender<PortMessage>) -> bool
                 if tx.send(PortMessage::Data(bytes)).await.is_err() {
                     return false;
                 }
+                notify.notify_one();
             }
             Err(_) => return true,
         }
@@ -609,8 +636,9 @@ mod tests {
         let handle = local_handle();
         let cfg = raw_config("/bin/echo", vec!["hello".to_string()]);
         let id = make_port_id(1);
-        let mut port =
-            Port::spawn(&cfg, id, test_owner(), &handle).expect("spawn /bin/echo must succeed");
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/echo must succeed");
 
         // Give the reader task time to receive output.
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(100)).await });
@@ -646,8 +674,9 @@ mod tests {
         let handle = local_handle();
         let cfg = raw_config("/bin/cat", vec![]);
         let id = make_port_id(2);
-        let mut port =
-            Port::spawn(&cfg, id, test_owner(), &handle).expect("spawn /bin/cat must succeed");
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/cat must succeed");
 
         // Write a line to cat's stdin.  `trap_io` falls back to `block_on`
         // when no scheduler slot is active.  Enter the runtime context so
@@ -683,8 +712,9 @@ mod tests {
         let handle = local_handle();
         let cfg = raw_config("/bin/cat", vec![]);
         let id = make_port_id(3);
-        let mut port =
-            Port::spawn(&cfg, id, test_owner(), &handle).expect("spawn /bin/cat must succeed");
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/cat must succeed");
         assert!(!port.closed);
         port.close(&handle);
         assert!(port.closed);
@@ -705,8 +735,9 @@ mod tests {
             packet: PacketMode::Raw,
         };
         let id = make_port_id(4);
-        let mut port =
-            Port::spawn(&cfg, id, test_owner(), &handle).expect("spawn /bin/true must succeed");
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/true must succeed");
 
         // Give the reader task time to reap the child and emit ExitStatus.
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
@@ -732,8 +763,9 @@ mod tests {
         let handle = local_handle();
         let cfg = raw_config("/bin/true", vec![]);
         let id = make_port_id(5);
-        let mut port =
-            Port::spawn(&cfg, id, test_owner(), &handle).expect("spawn /bin/true must succeed");
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/true must succeed");
 
         handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
 

@@ -26,9 +26,11 @@
 //! caller (scheduler) converts each to a mailbox term and delivers to the owner.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use dreamvm_error::{BifReturn, Exception};
 use erly_symbols::{Pid as ErlPid, Port as ErlPort};
+use tokio::sync::Notify;
 
 use crate::port::{Port, PortConfig, PortMessage};
 use crate::port_id::PortIdGenerator;
@@ -46,9 +48,22 @@ use crate::port_id::PortIdGenerator;
 /// At v0.3 there is one `PortTable` per scheduler (single-scheduler VM).
 /// Multi-scheduler support is deferred to v0.4+ when `dreamvm-sched` grows
 /// multi-pool scheduling.
+///
+/// ## Port-data wakeup notify
+///
+/// `data_notify` is a `tokio::sync::Notify` shared with every reader task
+/// spawned by this table.  A reader task fires `notify_one()` after each
+/// successful channel send. The scheduler's `park_until_next_timer` awaits
+/// it (via `select!`) so the thread wakes immediately when port data arrives
+/// rather than sleeping until the next timer deadline.
 pub struct PortTable {
     ports: HashMap<u64, Port>,
     id_gen: PortIdGenerator,
+    /// Shared wakeup notifier fired by port reader tasks on every data arrival.
+    ///
+    /// Exposed via [`Self::data_notify`] so the scheduler can await it when
+    /// parked with no runnable processes but open ports exist.
+    data_notify: Arc<Notify>,
 }
 
 impl PortTable {
@@ -57,13 +72,25 @@ impl PortTable {
         Self {
             ports: HashMap::new(),
             id_gen: PortIdGenerator::local(),
+            data_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Return the shared port-data wakeup notify.
+    ///
+    /// The scheduler awaits this (with a timeout) when it parks with an empty
+    /// run queue but open ports are present, so port data wakes the scheduler
+    /// immediately rather than waiting for the next 1 ms poll tick.
+    pub fn data_notify(&self) -> &Arc<Notify> {
+        &self.data_notify
     }
 
     /// Open a new port from the given config.
     ///
     /// Issues a fresh `erly_symbols::Port` ID, spawns the OS process, and
-    /// inserts the port into the table.
+    /// inserts the port into the table.  The port's reader task receives a
+    /// clone of `self.data_notify` and fires it on each channel send, so the
+    /// scheduler can wake immediately when port data arrives.
     ///
     /// Returns the `ErlPort` identifier on success, or an `std::io::Error`
     /// if the OS process could not be spawned.
@@ -77,7 +104,8 @@ impl PortTable {
         handle: &tokio::runtime::Handle,
     ) -> Result<ErlPort, std::io::Error> {
         let id = self.id_gen.next();
-        let port = Port::spawn(config, id.clone(), owner_pid, handle)?;
+        let notify = Arc::clone(&self.data_notify);
+        let port = Port::spawn(config, id.clone(), owner_pid, handle, notify)?;
         let key = id.id();
         self.ports.insert(key, port);
         Ok(id)
