@@ -80,7 +80,13 @@ fn term_to_json(term: Term) -> Result<serde_json::Value, Exception> {
         // Tuples: proplist encoding ({K, V} in a list) is deferred to a
         // follow-up sub-chunk; until then a tuple has no JSON representation.
         Repr::Tuple(items) => Err(jiffy_error::invalid_ejson(Term(Repr::Tuple(items)))),
-        Repr::Map(pairs) => map_to_json(pairs),
+        Repr::Map(sm) => map_to_json(sm.into_vec()),
+        Repr::HamtMap(hamt) => {
+            // Encode large map; sort for deterministic JSON output.
+            let mut pairs: Vec<(Term, Term)> = hamt.into_iter().collect();
+            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            map_to_json(pairs)
+        }
         // BigInt: no JSON representation. JSON has no native arbitrary-precision
         // integer type; encoding a BigInt as a JSON number would silently lose
         // precision on most JSON parsers. String-encoding (jiffy's `force_utf8`)

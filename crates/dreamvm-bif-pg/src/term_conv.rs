@@ -173,7 +173,17 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
         // stores map pairs in term-sorted key order; OTP's map iteration order
         // is implementation-defined, so the emitted pair order is a documented
         // BEAM-safe choice. OTP source: `external.c` enc_term MAP_EXT arm.
-        Repr::Map(pairs) => {
+        Repr::Map(sm) => {
+            let converted: Result<Vec<(EtfTerm, EtfTerm)>, PgBifError> = sm
+                .iter()
+                .map(|(k, v)| Ok((dream_to_etf_group(k)?, dream_to_etf_group(v)?)))
+                .collect();
+            Ok(EtfTerm::Map(converted?))
+        }
+        Repr::HamtMap(hamt) => {
+            // Large map: encode in sorted-key order for deterministic ETF output.
+            let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
+            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
             let converted: Result<Vec<(EtfTerm, EtfTerm)>, PgBifError> = pairs
                 .iter()
                 .map(|(k, v)| Ok((dream_to_etf_group(k)?, dream_to_etf_group(v)?)))

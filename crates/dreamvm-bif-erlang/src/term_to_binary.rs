@@ -171,9 +171,8 @@ fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symb
             let t = rewrite_pids_inner(&cell.1, nonode, live);
             Term(Repr::Cons(Box::new((h, t))))
         }
-        Repr::Map(pairs) => Term(Repr::Map(
-            pairs
-                .iter()
+        Repr::Map(sm) => Term::map_from_pairs(
+            sm.iter()
                 .map(|(k, v)| {
                     (
                         rewrite_pids_inner(k, nonode, live),
@@ -181,7 +180,17 @@ fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symb
                     )
                 })
                 .collect(),
-        )),
+        ),
+        Repr::HamtMap(hamt) => Term::map_from_pairs(
+            hamt.iter()
+                .map(|(k, v)| {
+                    (
+                        rewrite_pids_inner(k, nonode, live),
+                        rewrite_pids_inner(v, nonode, live),
+                    )
+                })
+                .collect(),
+        ),
         // All other shapes carry no Pid nodes to rewrite.
         _ => term.clone(),
     }

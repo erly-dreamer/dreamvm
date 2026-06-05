@@ -188,10 +188,10 @@ fn parse_encode_arg(s: &str) -> Term {
         let val: i64 = v
             .parse()
             .unwrap_or_else(|_| panic!("invalid val in map_int_key: {s}"));
-        return Term(Repr::Map(vec![(Term::from(key), Term::from(val))]));
+        return Term::map_from_pairs(vec![(Term::from(key), Term::from(val))]);
     }
     if s == "map_empty" {
-        return Term(Repr::Map(vec![]));
+        return Term::map_from_pairs(vec![]);
     }
     if let Some(rest) = s.strip_prefix("map_bin_kv:") {
         // Format: "KEY=INTVAL"
@@ -202,7 +202,7 @@ fn parse_encode_arg(s: &str) -> Term {
             .parse()
             .unwrap_or_else(|_| panic!("invalid int val in map_bin_kv: {s}"));
         let key = Term(Repr::Binary(key_str.as_bytes().to_vec()));
-        return Term(Repr::Map(vec![(key, Term::from(val))]));
+        return Term::map_from_pairs(vec![(key, Term::from(val))]);
     }
     match s {
         "true" => make_atom("true"),
@@ -376,7 +376,7 @@ fn parse_expected_for_function(function: &str, s: &str) -> ExpectedOutcome {
                 return ExpectedOutcome::Term(Term::from(v));
             }
             if s == "map_empty" {
-                return ExpectedOutcome::Term(Term(Repr::Map(vec![])));
+                return ExpectedOutcome::Term(Term::map_from_pairs(vec![]));
             }
             if let Some(rest) = s.strip_prefix("map_bin_kv:") {
                 let (key_str, val_str) = rest
@@ -386,7 +386,7 @@ fn parse_expected_for_function(function: &str, s: &str) -> ExpectedOutcome {
                     .parse()
                     .unwrap_or_else(|_| panic!("invalid int val in map_bin_kv expected: {s}"));
                 let key = Term(Repr::Binary(key_str.as_bytes().to_vec()));
-                return ExpectedOutcome::Term(Term(Repr::Map(vec![(key, Term::from(val))])));
+                return ExpectedOutcome::Term(Term::map_from_pairs(vec![(key, Term::from(val))]));
             }
             match s {
                 "true" => ExpectedOutcome::Term(make_atom("true")),

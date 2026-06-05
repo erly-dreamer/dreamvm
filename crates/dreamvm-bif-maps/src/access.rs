@@ -29,7 +29,7 @@ use crate::helpers::{
 #[dreamvm_bif_macro::bif(module = "maps", name = "get", arity = 2, cost = 1)]
 pub fn maps_get_2(key: Term, map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    match map_get(pairs, &key) {
+    match map_get(&pairs, &key) {
         Some(v) => Ok(v.clone()),
         None => Err(badkey(key)),
     }
@@ -58,7 +58,7 @@ pub fn maps_get_2(key: Term, map: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "maps", name = "get", arity = 3, cost = 1)]
 pub fn maps_get_3(key: Term, map: Term, default: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    match map_get(pairs, &key) {
+    match map_get(&pairs, &key) {
         Some(v) => Ok(v.clone()),
         None => Ok(default),
     }
@@ -82,7 +82,7 @@ pub fn maps_get_3(key: Term, map: Term, default: Term) -> Result<Term, Exception
 #[dreamvm_bif_macro::bif(module = "maps", name = "find", arity = 2, cost = 1)]
 pub fn maps_find(key: Term, map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    match map_get(pairs, &key) {
+    match map_get(&pairs, &key) {
         Some(v) => {
             let ok_atom = atom_term("ok");
             Ok(Term(Repr::Tuple(vec![ok_atom, v.clone()])))
@@ -104,7 +104,7 @@ pub fn maps_find(key: Term, map: Term) -> Result<Term, Exception> {
 /// always succeeds for a valid map; replaces if present, inserts if absent.
 #[dreamvm_bif_macro::bif(module = "maps", name = "put", arity = 3, cost = 2)]
 pub fn maps_put(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?.clone();
+    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
     Ok(make_map_sorted(map_put(pairs, key, value)))
 }
 
@@ -125,7 +125,7 @@ pub fn maps_put(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
 /// This distinction matters for OTP gen_server pattern-matched state updates.
 #[dreamvm_bif_macro::bif(module = "maps", name = "update", arity = 3, cost = 2)]
 pub fn maps_update(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?.clone();
+    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
     match map_update(pairs, &key, value) {
         Some(updated) => Ok(make_map_sorted(updated)),
         None => Err(badkey(key)),
@@ -145,7 +145,7 @@ pub fn maps_update(key: Term, value: Term, map: Term) -> Result<Term, Exception>
 /// idempotent; absent key returns the original map.
 #[dreamvm_bif_macro::bif(module = "maps", name = "remove", arity = 2, cost = 2)]
 pub fn maps_remove(key: Term, map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?.clone();
+    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
     Ok(make_map_sorted(map_remove(pairs, &key)))
 }
 
@@ -164,7 +164,7 @@ pub fn maps_remove(key: Term, map: Term) -> Result<Term, Exception> {
 /// - Not a map: `BIF_P->fvalue = BIF_ARG_2; BIF_ERROR(BIF_P, BADMAP)`.
 #[dreamvm_bif_macro::bif(module = "maps", name = "take", arity = 2, cost = 2)]
 pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?.clone();
+    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
     if let Ok(idx) = pairs.binary_search_by(|(k, _)| k.cmp(&key)) {
         let value = pairs[idx].1.clone();
         let mut new_pairs = pairs;
@@ -196,7 +196,7 @@ pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
 pub fn maps_without(keys_list: Term, map: Term) -> Result<Term, Exception> {
     // Check map type first (matches OTP's error priority: badmap before badarg).
     let pairs = match as_map(&map) {
-        Some(p) => p.clone(),
+        Some(p) => p,
         None => return Err(badmap(map)),
     };
     let keys = list_to_vec(&keys_list).ok_or_else(badarg)?;
@@ -225,7 +225,7 @@ pub fn maps_without(keys_list: Term, map: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "maps", name = "with", arity = 2, cost = 2)]
 pub fn maps_with(keys_list: Term, map: Term) -> Result<Term, Exception> {
     let pairs = match as_map(&map) {
-        Some(p) => p.clone(),
+        Some(p) => p,
         None => return Err(badmap(map)),
     };
     let keys = list_to_vec(&keys_list).ok_or_else(badarg)?;

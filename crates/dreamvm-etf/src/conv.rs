@@ -280,11 +280,21 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
         Repr::Binary(bytes) => Ok(EtfTerm::Binary(bytes.clone())),
 
         // MAP_EXT (tag 116). Each key/value is converted recursively. DREAM
-        // already stores map pairs in term-sorted key order; OTP does not
-        // guarantee a particular order, so the pair order DREAM emits is a
-        // documented BEAM-safe choice.
+        // stores map pairs in term-sorted key order; OTP does not guarantee a
+        // particular order, so the pair order DREAM emits is a documented
+        // BEAM-safe choice.
         // OTP source: `erts/emulator/beam/external.c` `enc_term` MAP_EXT arm.
-        Repr::Map(pairs) => {
+        Repr::Map(sm) => {
+            let converted: Result<Vec<(EtfTerm, EtfTerm)>, EtfError> = sm
+                .iter()
+                .map(|(k, v)| Ok((dream_to_etf_inner(k)?, dream_to_etf_inner(v)?)))
+                .collect();
+            Ok(EtfTerm::Map(converted?))
+        }
+        Repr::HamtMap(hamt) => {
+            // Encode large map in sorted-key order for deterministic ETF output.
+            let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
+            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
             let converted: Result<Vec<(EtfTerm, EtfTerm)>, EtfError> = pairs
                 .iter()
                 .map(|(k, v)| Ok((dream_to_etf_inner(k)?, dream_to_etf_inner(v)?)))

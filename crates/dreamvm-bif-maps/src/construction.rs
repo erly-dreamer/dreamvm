@@ -123,7 +123,7 @@ pub fn maps_size(map: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "maps", name = "is_key", arity = 2, cost = 1)]
 pub fn maps_is_key(key: Term, map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    let found = map_contains_key(pairs, &key);
+    let found = map_contains_key(&pairs, &key);
     Ok(bool_term(found))
 }
 

@@ -55,7 +55,7 @@ fn binary(bytes: &[u8]) -> Term {
     Term(Repr::Binary(bytes.to_vec()))
 }
 fn map(pairs: Vec<(Term, Term)>) -> Term {
-    Term(Repr::Map(pairs))
+    Term::map_from_pairs(pairs)
 }
 fn bignum(s: &str) -> Term {
     // Construct via Term::bigint so a value that fits i64 demotes to Int,

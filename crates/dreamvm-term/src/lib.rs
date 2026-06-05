@@ -60,4 +60,4 @@ pub use float_fmt::format_float;
 pub use identity::{NodeName, Pid, Port, Ref, next_ref_counter, ref_counter_words};
 pub use match_context::{BinaryMatchContext, BitExtractError, FieldFlags};
 pub use resource::{ErasedResource, ResourceRef};
-pub use term::{FunClosure, FunKind, Repr, Term};
+pub use term::{FunClosure, FunKind, Repr, SortedMap, Term, UNTABLED_GEN};

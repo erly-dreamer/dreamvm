@@ -98,7 +98,7 @@ fn build_sorted_map(pairs: Vec<(Term, Term)>) -> Term {
         }
     }
     deduped.sort_by(|(a, _), (b, _)| a.cmp(b));
-    Term(Repr::Map(deduped))
+    Term::map_from_sorted(deduped)
 }
 
 // ---------------------------------------------------------------------------
@@ -132,7 +132,7 @@ proptest! {
     /// Empty maps trivially satisfy the invariant.
     #[test]
     fn empty_map_satisfies_invariant(_dummy in 0u8..1) {
-        let t = Term(Repr::Map(vec![]));
+        let t = Term::map_from_pairs(vec![]);
         if let Repr::Map(ref kv) = t.0 {
             prop_assert!(is_map_sorted(kv), "empty map is trivially sorted");
         }
@@ -141,7 +141,7 @@ proptest! {
     /// A single-pair map trivially satisfies the invariant.
     #[test]
     fn singleton_map_satisfies_invariant(k in key_strategy(), v in value_strategy()) {
-        let t = Term(Repr::Map(vec![(k, v)]));
+        let t = Term::map_from_pairs(vec![(k, v)]);
         if let Repr::Map(ref kv) = t.0 {
             prop_assert!(is_map_sorted(kv), "singleton map is trivially sorted");
         }

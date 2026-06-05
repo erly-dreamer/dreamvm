@@ -234,6 +234,12 @@ ciborium = "0.2"
 # zlib compression for `term_to_binary/2 [compressed]`. Matches OTP's
 # COMPRESSED_EXT (131 prefix -> zlib deflate wrapper -> raw ETF bytes).
 flate2 = "1"
+# Persistent HAMT-backed HashMap for large maps (>32 entries, Repr::HamtMap).
+# `im` provides an immutable HashMap with structural sharing via HAMT;
+# insertion/lookup/deletion are O(log n) with low clone cost. Used by
+# dreamvm-term for the Repr::HamtMap variant (MAP_SMALL_MAP_LIMIT = 32).
+# OTP reference: erts/emulator/beam/erl_map.h hashmap_head_t.
+im = "15"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

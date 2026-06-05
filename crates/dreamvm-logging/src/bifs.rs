@@ -90,7 +90,19 @@ fn as_atom_str(t: &Term) -> Option<&str> {
     cost = 2
 )]
 pub fn bif_dream_internal_emit_log_event_1(log_event: Term) -> Result<Term, Exception> {
-    let Repr::Map(pairs) = &log_event.0 else {
+    // Extract map pairs from either representation (small SortedMap or large HamtMap).
+    let pairs_owned: Option<std::borrow::Cow<'_, [(dreamvm_term::Term, dreamvm_term::Term)]>> =
+        match &log_event.0 {
+            Repr::Map(sm) => Some(std::borrow::Cow::Borrowed(sm.as_slice())),
+            Repr::HamtMap(hamt) => {
+                let mut v: Vec<(dreamvm_term::Term, dreamvm_term::Term)> =
+                    hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+                Some(std::borrow::Cow::Owned(v))
+            }
+            _ => None,
+        };
+    let Some(pairs) = pairs_owned else {
         return Ok(atom_ok());
     };
 
@@ -114,7 +126,7 @@ pub fn bif_dream_internal_emit_log_event_1(log_event: Term) -> Result<Term, Exce
         .iter()
         .find(|(k, _)| as_atom_str(k) == Some("meta"))
         .map(|(_, v)| v.clone())
-        .unwrap_or_else(|| Term(Repr::Map(Vec::new())));
+        .unwrap_or_else(|| Term::map_from_pairs(vec![]));
 
     let message = render_msg(&msg);
     let meta_pairs = flatten_meta(&meta);

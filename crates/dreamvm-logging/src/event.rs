@@ -75,7 +75,7 @@ pub fn render_msg(msg: &Term) -> String {
             }
         }
         // A bare report map (some call sites pass the report directly).
-        Repr::Map(_) => render_report(msg),
+        Repr::Map(_) | Repr::HamtMap(_) => render_report(msg),
         // Anything else: render the term as-is.
         _ => render_chardata(msg),
     }
@@ -93,11 +93,20 @@ pub fn render_msg(msg: &Term) -> String {
 /// in the SASL formatter, `report.rs`).
 pub fn render_report(report: &Term) -> String {
     match &report.0 {
-        Repr::Map(pairs) => pairs
+        Repr::Map(sm) => sm
             .iter()
             .map(|(k, v)| format!("{k}: {v}"))
             .collect::<Vec<_>>()
             .join(", "),
+        Repr::HamtMap(hamt) => {
+            let mut pairs: Vec<_> = hamt.iter().collect();
+            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            pairs
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
         Repr::Cons(_) | Repr::Nil => {
             let mut out = Vec::new();
             for item in iter_list(report) {
@@ -175,10 +184,18 @@ impl<'a> Iterator for ListIter<'a> {
 /// reached.
 pub fn flatten_meta(meta: &Term) -> Vec<(String, String)> {
     match &meta.0 {
-        Repr::Map(pairs) => pairs
+        Repr::Map(sm) => sm
             .iter()
             .map(|(k, v)| (render_chardata(k), format!("{v}")))
             .collect(),
+        Repr::HamtMap(hamt) => {
+            let mut pairs: Vec<_> = hamt.iter().collect();
+            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            pairs
+                .iter()
+                .map(|(k, v)| (render_chardata(k), format!("{v}")))
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -273,10 +290,10 @@ mod tests {
 
     #[test]
     fn flatten_meta_pairs() {
-        let meta = Term(Repr::Map(vec![
+        let meta = Term::map_from_pairs(vec![
             (atom("mfa"), atom("foo")),
             (atom("line"), Term::int(10)),
-        ]));
+        ]);
         let flat = flatten_meta(&meta);
         assert!(flat.contains(&("mfa".to_string(), "foo".to_string())));
         assert!(flat.contains(&("line".to_string(), "10".to_string())));

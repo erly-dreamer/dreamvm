@@ -697,7 +697,7 @@ fn dream_to_etf_group_map_converts() {
     // #{workers => 1}
     let key = atom_term("workers");
     let val = Term(Repr::Int(1));
-    let t = Term(Repr::Map(vec![(key, val)]));
+    let t = Term::map_from_pairs(vec![(key, val)]);
     let etf = dream_to_etf_group(&t).expect("map group is a valid term()");
     match etf {
         EtfTerm::Map(pairs) => {

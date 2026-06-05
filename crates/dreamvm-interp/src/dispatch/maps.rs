@@ -28,15 +28,25 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
     pairs: &[(Operand, Register)],
 ) -> Result<(), InterpError> {
     let map_val = eval_operand(src, process)?;
-    match map_val.0 {
-        Repr::Map(ref entries) => {
+    let entries_opt: Option<Vec<(Term, Term)>> = match &map_val.0 {
+        Repr::Map(sm) => Some(sm.as_slice().to_vec()),
+        Repr::HamtMap(hamt) => {
+            let mut v: Vec<(Term, Term)> =
+                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            Some(v)
+        }
+        _ => None,
+    };
+    match entries_opt {
+        Some(entries) => {
             // Eval keys (may be literals or registers) and resolve values.
             // Check all keys first to avoid partial writes on failure.
             let mut resolved = Vec::with_capacity(pairs.len());
             let mut all_found = true;
             for (key_op, _dst) in pairs {
                 let key = eval_operand(key_op, process)?;
-                // Binary search on sorted-Vec map (Repr::Map invariant).
+                // Binary search on sorted entries.
                 match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
                     Ok(idx) => resolved.push(entries[idx].1.clone()),
                     Err(_) => {
@@ -58,7 +68,7 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
                 process.ip = resolve_label(module, fail)?;
             }
         }
-        _ => {
+        None => {
             // src is not a map -- branch to fail or raise badmatch.
             if fail == Label::NO_FAIL {
                 return Err(InterpError::Exception(
@@ -81,8 +91,18 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
     keys: &[Operand],
 ) -> Result<(), InterpError> {
     let map_val = eval_operand(src, process)?;
-    match map_val.0 {
-        Repr::Map(ref entries) => {
+    let entries_opt: Option<Vec<(Term, Term)>> = match &map_val.0 {
+        Repr::Map(sm) => Some(sm.as_slice().to_vec()),
+        Repr::HamtMap(hamt) => {
+            let mut v: Vec<(Term, Term)> =
+                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            Some(v)
+        }
+        _ => None,
+    };
+    match entries_opt {
+        Some(entries) => {
             let mut all_found = true;
             for key_op in keys {
                 let key = eval_operand(key_op, process)?;
@@ -101,7 +121,7 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
                 process.ip = resolve_label(module, fail)?;
             }
         }
-        _ => {
+        None => {
             if fail == Label::NO_FAIL {
                 return Err(InterpError::Exception(
                     dreamvm_error::Exception::badmatch_no_interner(map_val),
@@ -130,8 +150,18 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
     pairs: &[(Operand, Operand)],
 ) -> Result<(), InterpError> {
     let src_val = eval_operand(src, process)?;
-    match src_val.0 {
-        Repr::Map(ref entries) => {
+    let entries_opt: Option<Vec<(Term, Term)>> = match &src_val.0 {
+        Repr::Map(sm) => Some(sm.as_slice().to_vec()),
+        Repr::HamtMap(hamt) => {
+            let mut v: Vec<(Term, Term)> =
+                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            Some(v)
+        }
+        _ => None,
+    };
+    match entries_opt {
+        Some(entries) => {
             // Evaluate all new (key, value) pairs.
             let mut new_pairs: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
             for (k_op, v_op) in pairs {
@@ -142,7 +172,7 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             // Merge: start with a clone of the existing map and insert/update
             // each new pair. Keep the sorted invariant by inserting in sorted
             // position.
-            let mut merged: Vec<(Term, Term)> = entries.clone();
+            let mut merged: Vec<(Term, Term)> = entries;
             for (k, v) in new_pairs {
                 match merged.binary_search_by(|(ek, _)| ek.cmp(&k)) {
                     Ok(idx) => merged[idx].1 = v,
@@ -155,7 +185,7 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             store_register(dst, new_map, process)?;
             process.ip += 1;
         }
-        _ => {
+        None => {
             // src is not a map.
             if fail == Label::NO_FAIL {
                 return Err(InterpError::Exception(
@@ -185,8 +215,18 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
     pairs: &[(Operand, Operand)],
 ) -> Result<(), InterpError> {
     let src_val = eval_operand(src, process)?;
-    match src_val.0 {
-        Repr::Map(ref entries) => {
+    let entries_opt: Option<Vec<(Term, Term)>> = match &src_val.0 {
+        Repr::Map(sm) => Some(sm.as_slice().to_vec()),
+        Repr::HamtMap(hamt) => {
+            let mut v: Vec<(Term, Term)> =
+                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            Some(v)
+        }
+        _ => None,
+    };
+    match entries_opt {
+        Some(entries) => {
             // Validate all keys exist before writing anything.
             let mut resolved: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
             let mut all_found = true;
@@ -201,7 +241,7 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 }
             }
             if all_found {
-                let mut merged: Vec<(Term, Term)> = entries.clone();
+                let mut merged: Vec<(Term, Term)> = entries;
                 for (k, v) in resolved {
                     if let Ok(idx) = merged.binary_search_by(|(ek, _)| ek.cmp(&k)) {
                         merged[idx].1 = v;
@@ -221,7 +261,7 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 process.ip = resolve_label(module, fail)?;
             }
         }
-        _ => {
+        None => {
             // src is not a map.
             if fail == Label::NO_FAIL {
                 return Err(InterpError::Exception(

@@ -199,7 +199,8 @@ pub fn bif_tuple_size(tuple: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "map_size", arity = 1, cost = 1)]
 pub fn bif_map_size(map: Term) -> Result<Term, Exception> {
     match &map.0 {
-        Repr::Map(pairs) => Ok(Term::from(pairs.len() as i64)),
+        Repr::Map(sm) => Ok(Term::from(sm.len() as i64)),
+        Repr::HamtMap(h) => Ok(Term::from(h.len() as i64)),
         _ => Err(Exception::badmap_no_interner(map)),
     }
 }
@@ -218,14 +219,14 @@ pub fn bif_map_size(map: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "map_get", arity = 2, cost = 1)]
 pub fn bif_map_get(key: Term, map: Term) -> Result<Term, Exception> {
     match &map.0 {
-        Repr::Map(pairs) => {
-            for (k, v) in pairs {
-                if k == &key {
-                    return Ok(v.clone());
-                }
-            }
-            Err(Exception::badkey_no_interner(key))
-        }
+        Repr::Map(sm) => match sm.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(idx) => Ok(sm[idx].1.clone()),
+            Err(_) => Err(Exception::badkey_no_interner(key)),
+        },
+        Repr::HamtMap(hamt) => match hamt.get(&key) {
+            Some(v) => Ok(v.clone()),
+            None => Err(Exception::badkey_no_interner(key)),
+        },
         _ => Err(Exception::badmap_no_interner(map)),
     }
 }
@@ -243,10 +244,11 @@ pub fn bif_map_get(key: Term, map: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_map_key", arity = 2, cost = 1)]
 pub fn bif_is_map_key(key: Term, map: Term) -> Result<Term, Exception> {
     match &map.0 {
-        Repr::Map(pairs) => {
-            let found = pairs.iter().any(|(k, _)| k == &key);
+        Repr::Map(sm) => {
+            let found = sm.binary_search_by(|(k, _)| k.cmp(&key)).is_ok();
             Ok(bool_term(found))
         }
+        Repr::HamtMap(hamt) => Ok(bool_term(hamt.contains_key(&key))),
         _ => Err(Exception::badmap_no_interner(map)),
     }
 }
@@ -655,9 +657,19 @@ fn nodes_type_includes_self(arg: &Term) -> Result<bool, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 2, cost = 1)]
 pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
     // Enforce InfoOpts is a map (the OTP-faithful badarg shape).
-    let pairs = match &opts.0 {
-        Repr::Map(p) => p,
-        _ => return Err(Exception::badarg_no_interner()),
+    let pairs_owned: Option<std::borrow::Cow<'_, [(Term, Term)]>> = match &opts.0 {
+        Repr::Map(sm) => Some(std::borrow::Cow::Borrowed(sm.as_slice())),
+        Repr::HamtMap(hamt) => {
+            let mut v: Vec<(Term, Term)> =
+                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            Some(std::borrow::Cow::Owned(v))
+        }
+        _ => None,
+    };
+    let pairs = match pairs_owned {
+        Some(p) => p,
+        None => return Err(Exception::badarg_no_interner()),
     };
 
     // Walk InfoOpts. OTP only accepts `connection_id` and `node_type`;
@@ -666,7 +678,7 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
     let mut want_connection_id = false;
     let mut want_node_type = false;
     let mut consumed = 0;
-    for (k, v) in pairs {
+    for (k, v) in pairs.iter() {
         let key_name = match &k.0 {
             Repr::Atom(a) => a.atom().as_str(),
             _ => return Err(Exception::badarg_no_interner()),

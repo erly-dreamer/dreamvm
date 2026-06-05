@@ -45,6 +45,145 @@ use crate::match_context::BinaryMatchContext;
 use crate::resource::ResourceRef;
 use crate::{AtomIndex, Pid, Port, Ref};
 
+/// Sentinel generation for atoms constructed via `Term::atom()` that bypass
+/// the atom table. The real atom table uses `generation < 0xFFFF` for live
+/// entries; this value signals "not from a table slot" to `dreamvm-types`
+/// `classify`, which maps these atoms to `Type::Atom { specific: None }`
+/// instead of pinning a table index.
+///
+/// Background: `Term::atom(a)` packs `index=0, generation=UNTABLED_GEN`.
+/// Without this sentinel, `classify` would produce `Type::Atom { specific: Some(0) }`,
+/// which would incorrectly match any atom at table slot 0 (the first interned
+/// atom) in a JIT type guard. The sentinel makes the "not interned" state
+/// distinguishable from a real slot-0 atom.
+pub const UNTABLED_GEN: u16 = 0xFFFF;
+
+/// The maximum entry count for a `Repr::Map` (sorted-Vec representation).
+/// Maps with more entries use `Repr::HamtMap`. Matches OTP's `MAP_SMALL_MAP_LIMIT`
+/// (`erts/emulator/beam/erl_map.h`, line 96: `#define MAP_SMALL_MAP_LIMIT (32)`).
+const MAP_SMALL_MAP_LIMIT: usize = 32;
+
+// ---------------------------------------------------------------------------
+// SortedMap -- compile-time sorted-key invariant for Repr::Map
+// ---------------------------------------------------------------------------
+
+/// A sorted key-value map: `Vec<(Term, Term)>` guaranteed to be in strictly
+/// ascending BEAM term-order by key, with no duplicate keys.
+///
+/// The invariant is unforgeable: the private inner field can only be written
+/// via `SortedMap::new` (which sorts + deduplicates) or `SortedMap::from_sorted`
+/// (which asserts the invariant in debug builds and trusts it in release builds).
+/// Every `Repr::Map(SortedMap)` value therefore carries the invariant by
+/// construction; no consumer needs to remember to sort.
+///
+/// ## OTP-faithful ordering
+///
+/// Keys are ordered by BEAM term order (`Term: Ord`). This matches OTP's
+/// flatmap key ordering for non-atom keys and for equality comparisons; see
+/// `docs/crates/dreamvm-term.md` for the known divergence on atom key ordering
+/// in the total-order comparison (`<`/`>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SortedMap(Vec<(Term, Term)>);
+
+impl SortedMap {
+    /// Build a `SortedMap` from unsorted, potentially-duplicate pairs.
+    ///
+    /// Sorts the input in ascending BEAM term order by key, then de-duplicates
+    /// by key keeping the last value (matching `maps:from_list/1` semantics).
+    ///
+    /// OTP source: `lib/stdlib/src/maps.erl` `from_list/1` -- later value for
+    /// duplicate key wins; `cmp_term` (`utils.c`) is the sort predicate.
+    pub fn new(mut pairs: Vec<(Term, Term)>) -> Self {
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut deduped: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            match deduped.last_mut() {
+                Some(last) if last.0 == k => last.1 = v,
+                _ => deduped.push((k, v)),
+            }
+        }
+        SortedMap(deduped)
+    }
+
+    /// Build a `SortedMap` from pairs that the caller guarantees are already
+    /// in strictly-ascending BEAM term order with no duplicate keys.
+    ///
+    /// In debug builds, a panic fires if the invariant is violated (keys not
+    /// strictly ascending). In release builds the invariant is trusted: this
+    /// is a zero-cost wrapper around the raw `Vec`. Use `SortedMap::new` when
+    /// the ordering is not already established.
+    #[inline]
+    pub fn from_sorted(pairs: Vec<(Term, Term)>) -> Self {
+        debug_assert!(
+            pairs.windows(2).all(|w| w[0].0 < w[1].0),
+            "SortedMap::from_sorted: keys must be strictly-ascending in BEAM term order \
+             (use SortedMap::new if order is unknown)"
+        );
+        SortedMap(pairs)
+    }
+
+    /// The number of key-value pairs.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` iff the map has no entries.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Borrow the underlying sorted pairs.
+    #[inline]
+    pub fn as_slice(&self) -> &[(Term, Term)] {
+        &self.0
+    }
+
+    /// Consume the `SortedMap`, returning the owned sorted pairs.
+    ///
+    /// The caller receives a `Vec<(Term, Term)>` that is guaranteed to be
+    /// in sorted order. If the caller intends to insert or remove entries,
+    /// it must re-wrap the result in a new `SortedMap` via `new` or
+    /// `from_sorted` to restore the invariant.
+    #[inline]
+    pub fn into_vec(self) -> Vec<(Term, Term)> {
+        self.0
+    }
+
+    /// Iterate over the sorted key-value pairs.
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, (Term, Term)> {
+        self.0.iter()
+    }
+}
+
+impl std::ops::Deref for SortedMap {
+    type Target = [(Term, Term)];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a SortedMap {
+    type Item = &'a (Term, Term);
+    type IntoIter = std::slice::Iter<'a, (Term, Term)>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for SortedMap {
+    type Item = (Term, Term);
+    type IntoIter = std::vec::IntoIter<(Term, Term)>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FunClosure
 // ---------------------------------------------------------------------------
@@ -277,30 +416,41 @@ pub enum Repr {
     /// A tuple of arbitrary arity. BEAM's `SMALL_TUPLE_EXT` / `LARGE_TUPLE_EXT`.
     Tuple(Vec<Term>),
 
-    // --- map rank (rank 7) -- placeholder for v0.1 ---
-    /// A map term. Representation deferred to v0.2.
+    // --- map rank (rank 7) ---
+    /// A small map term (up to `MAP_SMALL_MAP_LIMIT` = 32 entries).
     ///
-    /// The `Vec<(Term, Term)>` is a minimal placeholder carrying key-value
-    /// pairs in insertion order. The full small-map / HAMT representation
-    /// lands at v0.2 with `dreamvm-gc`.
+    /// Backed by a `SortedMap` whose keys are guaranteed (by construction)
+    /// to be in strictly-ascending BEAM term order with no duplicates.
+    /// The invariant is unforgeable: `SortedMap`'s private inner field
+    /// can only be written via `SortedMap::new` (sorts + deduplicates) or
+    /// `SortedMap::from_sorted` (asserts in debug builds).
     ///
-    /// ## Iteration order vs OTP
+    /// Maps with more than 32 entries are represented as `HamtMap`.
+    /// Conversion happens automatically at the `Term::map_from_pairs` /
+    /// `Term::map_from_sorted` constructors.
     ///
-    /// DREAM iterates maps in term-sorted key order (ascending BEAM term
-    /// order). OTP guarantees only "arbitrary but stable" iteration order
-    /// for maps; it does not guarantee term-sorted order. In practice OTP
-    /// uses a hash-array-mapped-trie which produces neither insertion order
-    /// nor lexicographic order. For small maps the two orders can coincide;
-    /// for larger maps they will generally diverge.
+    /// ## OTP correspondence
     ///
-    /// This is a documented BEAM-safe divergence: no correct Erlang/OTP
-    /// program may depend on the specific arbitrary order OTP uses (the
-    /// OTP spec explicitly states the order is implementation-defined).
-    /// Code that observes only the key-set and values, or that sorts before
-    /// comparing, is unaffected. Matching OTP's specific arbitrary order
-    /// is impossible without embedding OTP's internal hash function, and
-    /// pointless since no correct program relies on it.
-    Map(Vec<(Term, Term)>),
+    /// OTP uses `flatmap_t` (a sorted key-tuple + values array) for maps
+    /// with <= `MAP_SMALL_MAP_LIMIT` (32) entries.
+    /// (`erts/emulator/beam/erl_map.h`, `MAP_SMALL_MAP_LIMIT` = 32.)
+    Map(SortedMap),
+
+    // --- map rank (rank 7) -- HAMT for >32 entries ---
+    /// A large map term (more than `MAP_SMALL_MAP_LIMIT` = 32 entries).
+    ///
+    /// Backed by `im::HashMap<Term, Term>`: an immutable, persistent hash-
+    /// array-mapped trie. Lookups, insertions, and deletions are O(log n);
+    /// structural sharing keeps clone cost low.
+    ///
+    /// `HamtMap` degrades back to `Map` when deletions bring the entry
+    /// count to <= 32.
+    ///
+    /// ## OTP correspondence
+    ///
+    /// OTP uses a HAMT (`hashmap_t`) for maps with > 32 entries.
+    /// (`erts/emulator/beam/erl_map.h` `hashmap_head_t`.)
+    HamtMap(im::HashMap<Term, Term>),
 
     // --- nil rank (rank 8) ---
     /// The empty list, `[]`. BEAM's `NIL_EXT` (tag 106).
@@ -384,7 +534,8 @@ impl std::fmt::Debug for Repr {
             Self::Resource(r) => write!(f, "Resource({})", r.type_name()),
             Self::Pid(p) => write!(f, "Pid({p:?})"),
             Self::Tuple(elems) => write!(f, "Tuple({elems:?})"),
-            Self::Map(pairs) => write!(f, "Map({pairs:?})"),
+            Self::Map(sm) => write!(f, "Map({:?})", sm.as_slice()),
+            Self::HamtMap(m) => write!(f, "HamtMap(size={})", m.len()),
             Self::Nil => write!(f, "Nil"),
             Self::Cons(cell) => write!(f, "Cons({:?}, {:?})", cell.0, cell.1),
             Self::Binary(bytes) => write!(f, "Binary({bytes:?})"),
@@ -481,17 +632,23 @@ impl Term {
     /// canonical `erly_symbols::Atom` (string content), so this works
     /// for any code path that uses `==` or `Hash` on the atom.
     ///
-    /// **Foot-gun:** any code that calls `.index()` on the returned
-    /// AtomIndex will get 0, which collides with whatever atom IS at
-    /// table index 0. Safe today (no v0.2 caller reads `.index()` on
-    /// reason atoms), but documented to flag the v0.5 trust-model
-    /// review trigger.
+    /// **Index-0 collision fix (v0.6):** the atom is packed with
+    /// `index=0, generation=UNTABLED_GEN` (0xFFFF). The sentinel
+    /// generation distinguishes "not-from-table" atoms from real table
+    /// atoms (which always have `generation < 0xFFFF`). `dreamvm-types`
+    /// `classify` checks `generation == UNTABLED_GEN` and maps to
+    /// `Type::Atom { specific: None }` (any atom, no table slot pinned),
+    /// avoiding the false-equality hazard in JIT type guards.
+    ///
+    /// Callers MUST NOT pass `Term::atom()`-produced terms to any code
+    /// that uses `.index()` as a table lookup key. The only safe operations
+    /// on the result are `==`, `Hash`, and `Display`.
     ///
     /// Intended use: BIF panic-recovery exception reasons via the
     /// `#[bif]` macro's OnceLock-cached `rust_panic` atom.
     #[inline]
     pub fn atom(a: Atom) -> Term {
-        Term(Repr::Atom(AtomIndex::pack(a, 0, 0)))
+        Term(Repr::Atom(AtomIndex::pack(a, 0, UNTABLED_GEN)))
     }
 
     /// Construct an integer `Term` from a `num_bigint::BigInt`, eagerly
@@ -636,7 +793,7 @@ impl Term {
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_map_1`.
     #[inline]
     pub fn is_map(&self) -> bool {
-        matches!(self.0, Repr::Map(_))
+        matches!(self.0, Repr::Map(_) | Repr::HamtMap(_))
     }
 
     /// Returns `true` iff this term is a pid (`Repr::Pid`).
@@ -742,56 +899,49 @@ impl Term {
     /// Construct a map `Term` from owned key-value pairs, sorted into
     /// OTP map-key order.
     ///
-    /// `Repr::Map(Vec<(Term, Term)>)` carries a sorted-key invariant:
-    /// every construction site must emit pairs in OTP map-key order so
-    /// `maps:get/2` / `is_map_key/2` / direct iteration observe BEAM-
-    /// faithful key resolution. Raw `Repr::Map(vec)` is constructable
-    /// anywhere; a single forgotten sort silently breaks lookups. This
-    /// constructor sorts the input and de-duplicates by key (later
-    /// value wins -- matching `maps:from_list/1`), making the
-    /// invariant a property of *every* map term that flows through it.
+    /// Sorts the input in ascending BEAM term order by key and de-duplicates
+    /// by key (later value wins -- matching `maps:from_list/1`). Maps with
+    /// <= `MAP_SMALL_MAP_LIMIT` (32) entries become `Repr::Map(SortedMap)`;
+    /// larger maps become `Repr::HamtMap(im::HashMap)`.
     ///
-    /// OTP source: `lib/stdlib/src/maps.erl::from_list/1` returns the
-    /// last value for duplicate keys; the BEAM-internal sort uses
-    /// `cmp_term` (`utils.c::compare_terms`), which is what `Term: Ord`
-    /// implements.
+    /// OTP source: `lib/stdlib/src/maps.erl::from_list/1` -- later value for
+    /// duplicate key wins; the BEAM-internal sort uses `cmp_term`
+    /// (`utils.c::compare_terms`), which is what `Term: Ord` implements.
+    /// `MAP_SMALL_MAP_LIMIT` = 32 (`erts/emulator/beam/erl_map.h`).
     #[inline]
-    pub fn map_from_pairs(mut pairs: Vec<(Term, Term)>) -> Term {
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        // De-duplicate by key, keeping the last occurrence's value
-        // (matches `maps:from_list/1` semantics: later overrides
-        // earlier).
-        let mut deduped: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            match deduped.last_mut() {
-                Some(last) if last.0 == k => last.1 = v,
-                _ => deduped.push((k, v)),
-            }
+    pub fn map_from_pairs(pairs: Vec<(Term, Term)>) -> Term {
+        let sm = SortedMap::new(pairs);
+        if sm.len() > MAP_SMALL_MAP_LIMIT {
+            let hamt: im::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
+            Term(Repr::HamtMap(hamt))
+        } else {
+            Term(Repr::Map(sm))
         }
-        Term(Repr::Map(deduped))
     }
 
     /// Construct a map `Term` from key-value pairs whose key order the
-    /// caller asserts is already correct.
+    /// caller asserts is already correct (strictly-ascending, no duplicates).
     ///
-    /// Sibling of [`Self::map_from_pairs`] for hot paths where the caller
-    /// has already established the sort + dedup invariant by construction
-    /// (e.g. cloning an existing map and inserting via `binary_search_by`,
-    /// or decoding a fixed-shape literal in lexicographic order). Saves a
-    /// per-call `sort` over the no-op-cost `map_from_pairs` would do.
+    /// Sibling of [`Self::map_from_pairs`] for hot paths where the sort +
+    /// dedup invariant is already established by construction (e.g. cloning
+    /// an existing map and inserting via `binary_search_by`, or decoding a
+    /// fixed-shape literal in lexicographic order).
     ///
-    /// Under `debug_assertions`, the invariant is checked at construction:
-    /// strictly-ascending keys, no duplicates. The check fires in tests +
-    /// `cargo run` (debug) and disappears under `cargo build --release`.
+    /// Under `debug_assertions`, the invariant is checked at construction.
     /// A violation indicates a bug at the call site -- prefer
-    /// [`Self::map_from_pairs`] when the order is genuinely unknown.
+    /// [`Self::map_from_pairs`] when order is genuinely unknown.
+    ///
+    /// Maps with <= `MAP_SMALL_MAP_LIMIT` (32) entries become
+    /// `Repr::Map(SortedMap)`; larger maps become `Repr::HamtMap`.
     #[inline]
     pub fn map_from_sorted(pairs: Vec<(Term, Term)>) -> Term {
-        debug_assert!(
-            pairs.windows(2).all(|w| w[0].0 < w[1].0),
-            "map_from_sorted: keys must be strictly-ascending in BEAM term order (use map_from_pairs if order is unknown)",
-        );
-        Term(Repr::Map(pairs))
+        let sm = SortedMap::from_sorted(pairs);
+        if sm.len() > MAP_SMALL_MAP_LIMIT {
+            let hamt: im::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
+            Term(Repr::HamtMap(hamt))
+        } else {
+            Term(Repr::Map(sm))
+        }
     }
 
     /// Construct a binary `Term` from owned bytes.
@@ -1095,17 +1245,31 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(f, "}}")
         }
 
-        // --- map ---
+        // --- map (small, sorted-Vec) ---
         // OTP source: `lib/stdlib/src/io_lib.erl` `write_map/4` (line ~882):
         // `#{k => v, ...}` with keys in sorted map order.
-        Repr::Map(pairs) => {
+        Repr::Map(sm) => {
             write!(f, "#{{")?;
-            // Sort pairs by key (BEAM term order) for deterministic output.
-            // OTP maps are always stored sorted; we sort here in case the vec
-            // was built out of order (defensive).
-            let mut sorted: Vec<_> = pairs.iter().collect();
-            sorted.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-            for (i, (k, v)) in sorted.iter().enumerate() {
+            // SortedMap invariant: pairs are already in sorted key order.
+            for (i, (k, v)) in sm.as_slice().iter().enumerate() {
+                if i > 0 {
+                    write!(f, ",")?;
+                }
+                display_term(k, f)?;
+                write!(f, " => ")?;
+                display_term(v, f)?;
+            }
+            write!(f, "}}")
+        }
+
+        // --- map (large, HAMT) ---
+        // Display in sorted-key order for deterministic output, matching
+        // OTP's `write_map/4` which writes keys in sorted map order.
+        Repr::HamtMap(hamt) => {
+            write!(f, "#{{")?;
+            let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
+            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            for (i, (k, v)) in pairs.iter().enumerate() {
                 if i > 0 {
                     write!(f, ",")?;
                 }
@@ -1601,32 +1765,32 @@ mod display_tests {
     // OTP: io_lib.erl write_map/4: "#{k => v, ...}".
     #[test]
     fn display_empty_map() {
-        let t = Term(Repr::Map(vec![]));
+        let t = Term::map_from_pairs(vec![]);
         assert_eq!(display(&t), "#{}");
     }
 
     #[test]
     fn display_map_single_pair() {
-        let t = Term(Repr::Map(vec![(atom("a"), int(1))]));
+        let t = Term::map_from_pairs(vec![(atom("a"), int(1))]);
         assert_eq!(display(&t), "#{a => 1}");
     }
 
     #[test]
     fn display_map_sorted_by_key() {
         // Keys: atom "b" > atom "a" in BEAM order; output should be sorted.
-        let t = Term(Repr::Map(vec![(atom("b"), int(2)), (atom("a"), int(1))]));
+        let t = Term::map_from_pairs(vec![(atom("b"), int(2)), (atom("a"), int(1))]);
         assert_eq!(display(&t), "#{a => 1,b => 2}");
     }
 
     #[test]
     fn map_from_pairs_sorts_keys_into_otp_order() {
         let t = Term::map_from_pairs(vec![(atom("b"), int(2)), (atom("a"), int(1))]);
-        let Repr::Map(pairs) = t.into_repr() else {
+        let Repr::Map(sm) = t.into_repr() else {
             panic!("expected Map");
         };
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(pairs[0].0, atom("a"));
-        assert_eq!(pairs[1].0, atom("b"));
+        assert_eq!(sm.len(), 2);
+        assert_eq!(sm.as_slice()[0].0, atom("a"));
+        assert_eq!(sm.as_slice()[1].0, atom("b"));
     }
 
     #[test]
@@ -1640,21 +1804,65 @@ mod display_tests {
             (atom("a"), int(2)),
             (atom("a"), int(3)),
         ]);
-        let Repr::Map(pairs) = t.into_repr() else {
+        let Repr::Map(sm) = t.into_repr() else {
             panic!("expected Map");
         };
-        assert_eq!(pairs.len(), 1, "duplicate keys must collapse to one");
-        assert_eq!(pairs[0].0, atom("a"));
-        assert_eq!(pairs[0].1, int(3), "last value must win");
+        assert_eq!(sm.len(), 1, "duplicate keys must collapse to one");
+        assert_eq!(sm.as_slice()[0].0, atom("a"));
+        assert_eq!(sm.as_slice()[0].1, int(3), "last value must win");
     }
 
     #[test]
     fn map_from_pairs_handles_empty_input() {
         let t = Term::map_from_pairs(vec![]);
-        let Repr::Map(pairs) = t.into_repr() else {
+        let Repr::Map(sm) = t.into_repr() else {
             panic!("expected Map");
         };
-        assert!(pairs.is_empty());
+        assert!(sm.is_empty());
+    }
+
+    #[test]
+    fn map_large_promotes_to_hamt() {
+        // A map with > MAP_SMALL_MAP_LIMIT entries becomes HamtMap.
+        let pairs: Vec<(Term, Term)> = (0..=32).map(|i| (int(i), int(i * 10))).collect();
+        let t = Term::map_from_pairs(pairs);
+        assert!(
+            matches!(t.0, Repr::HamtMap(_)),
+            "map with 33 entries must be HamtMap"
+        );
+    }
+
+    #[test]
+    fn map_small_stays_sorted_map() {
+        // A map with exactly MAP_SMALL_MAP_LIMIT entries stays SortedMap.
+        let pairs: Vec<(Term, Term)> = (0..32).map(|i| (int(i), int(i * 10))).collect();
+        let t = Term::map_from_pairs(pairs);
+        assert!(
+            matches!(t.0, Repr::Map(_)),
+            "map with 32 entries must be Map(SortedMap)"
+        );
+    }
+
+    #[test]
+    fn hamt_map_equality() {
+        // Two large maps with same content must be equal.
+        let pairs: Vec<(Term, Term)> = (0..40).map(|i| (int(i), int(i))).collect();
+        let a = Term::map_from_pairs(pairs.clone());
+        let b = Term::map_from_pairs(pairs);
+        assert_eq!(a, b, "large maps with same content must be equal");
+    }
+
+    #[test]
+    fn hamt_map_display_sorted() {
+        // Large map display must emit keys in sorted order.
+        let pairs: Vec<(Term, Term)> = (0..33).map(|i| (int(i), int(i))).collect();
+        let t = Term::map_from_pairs(pairs);
+        let s = display(&t);
+        // The first entry must be key 0, second must be key 1, etc.
+        assert!(
+            s.starts_with("#{0 => 0,1 => 1,"),
+            "display must be in sorted key order: {s}"
+        );
     }
 
     // --- binaries ---
@@ -2088,7 +2296,7 @@ fn term_rank(repr: &Repr) -> u8 {
         Repr::Resource(_) => 2,
         Repr::Pid(_) => 5,
         Repr::Tuple(_) => 6,
-        Repr::Map(_) => 7,
+        Repr::Map(_) | Repr::HamtMap(_) => 7,
         Repr::Nil => 8,
         Repr::Cons(_) => 9,
         Repr::Binary(_) => 10,
@@ -2178,7 +2386,17 @@ impl PartialEq for Term {
             (Repr::Resource(a), Repr::Resource(b)) => a.ptr_eq(b),
             // Structural variants.
             (Repr::Tuple(a), Repr::Tuple(b)) => a == b,
-            (Repr::Map(a), Repr::Map(b)) => a == b,
+            // Map equality: same key set and same values. Both representations
+            // compare logically; a SortedMap and a HamtMap with the same
+            // key-value pairs are equal.
+            (Repr::Map(a), Repr::Map(b)) => a.as_slice() == b.as_slice(),
+            (Repr::HamtMap(a), Repr::HamtMap(b)) => a == b,
+            (Repr::Map(sm), Repr::HamtMap(hamt)) | (Repr::HamtMap(hamt), Repr::Map(sm)) => {
+                if sm.len() != hamt.len() {
+                    return false;
+                }
+                sm.as_slice().iter().all(|(k, v)| hamt.get(k) == Some(v))
+            }
             (Repr::Nil, Repr::Nil) => true,
             (Repr::Cons(a), Repr::Cons(b)) => a == b,
             (Repr::Binary(a), Repr::Binary(b)) => a == b,
@@ -2352,7 +2570,18 @@ impl Ord for Term {
             }
             (Repr::Pid(a), Repr::Pid(b)) => compare_pids(a, b),
             (Repr::Tuple(a), Repr::Tuple(b)) => compare_tuples(a, b),
-            (Repr::Map(a), Repr::Map(b)) => compare_maps(a, b),
+            // Map comparison: normalise both to sorted-key order, then compare
+            // size first, then key-value pairs in sorted order.
+            (Repr::Map(a), Repr::Map(b)) => compare_maps_sorted(a.as_slice(), b.as_slice()),
+            (Repr::HamtMap(a), Repr::HamtMap(b)) => compare_hamt_maps(a, b),
+            (Repr::Map(sm), Repr::HamtMap(hamt)) => {
+                let b_pairs = sorted_hamt_pairs(hamt);
+                compare_maps_sorted(sm.as_slice(), &b_pairs)
+            }
+            (Repr::HamtMap(hamt), Repr::Map(sm)) => {
+                let a_pairs = sorted_hamt_pairs(hamt);
+                compare_maps_sorted(&a_pairs, sm.as_slice())
+            }
             (Repr::Nil, Repr::Nil) => Ordering::Equal,
             (Repr::Cons(a), Repr::Cons(b)) => compare_cons(a, b),
             (Repr::Binary(a), Repr::Binary(b)) => compare_binaries(a, b),
@@ -2479,9 +2708,20 @@ impl Hash for Term {
                 6u8.hash(state);
                 elems.hash(state);
             }
-            Repr::Map(pairs) => {
+            Repr::Map(sm) => {
                 7u8.hash(state);
-                pairs.hash(state);
+                // SortedMap is in sorted order; hash pairs directly.
+                sm.as_slice().hash(state);
+            }
+            Repr::HamtMap(hamt) => {
+                7u8.hash(state);
+                // Normalise to sorted order so equal maps hash equal (Eq/Hash contract).
+                let mut pairs: Vec<_> = hamt.iter().collect();
+                pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+                for (k, v) in pairs {
+                    k.hash(state);
+                    v.hash(state);
+                }
             }
             Repr::Nil => {
                 8u8.hash(state);
@@ -2528,7 +2768,8 @@ impl Clone for Term {
             Repr::Resource(r) => Self(Repr::Resource(r.clone())),
             Repr::Pid(p) => Self(Repr::Pid(p.clone())),
             Repr::Tuple(elems) => Self(Repr::Tuple(elems.clone())),
-            Repr::Map(pairs) => Self(Repr::Map(pairs.clone())),
+            Repr::Map(sm) => Self(Repr::Map(sm.clone())),
+            Repr::HamtMap(hamt) => Self(Repr::HamtMap(hamt.clone())),
             Repr::Nil => Self(Repr::Nil),
             Repr::Cons(cell) => Self(Repr::Cons(cell.clone())),
             Repr::Binary(bytes) => Self(Repr::Binary(bytes.clone())),
@@ -2857,13 +3098,38 @@ fn compare_tuples(a: &[Term], b: &[Term]) -> Ordering {
 ///
 /// This implementation compares maps by size first, then pairs in insertion
 /// order. OTP's canonical map ordering is defined in
-/// `erts/emulator/beam/utils.c` and compares keys in sorted term order;
-/// the full HAMT-based comparison lands at v0.2 with `dreamvm-gc`. v0.1
-/// programs do not exercise maps, so this placeholder does not affect
-/// the v0.1 factorial test path. Do not rely on this ordering being
-/// OTP-faithful; it will change at v0.2.
-fn compare_maps(a: &[(Term, Term)], b: &[(Term, Term)]) -> Ordering {
+/// OTP-faithful map comparison for sorted-Vec maps.
+///
+/// Compares by size first (smaller map < larger map), then by key-value pairs
+/// in sorted key order. This matches OTP's `compare_terms` for flatmaps:
+/// size first, then key-by-key comparison.
+///
+/// OTP source: `erts/emulator/beam/utils.c` `compare_terms`, flatmap case
+/// (~line 1971): `if (i != flatmap_get_size(bfm)) RETURN_NEQ(...)`.
+///
+/// ## Atom-key ordering note
+///
+/// OTP's flatmap comparison uses atom index order for atom keys (not term
+/// order). DREAM orders all atoms by their canonical string (BEAM term order),
+/// which differs from OTP's atom-index-based ordering. Equality is unaffected;
+/// the divergence is confined to `<`/`>` ordering on maps with atom keys.
+/// Documented in `docs/crates/dreamvm-term.md` as a known v0.6 limitation.
+fn compare_maps_sorted(a: &[(Term, Term)], b: &[(Term, Term)]) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.iter().cmp(b.iter()))
+}
+
+/// Extract sorted key-value pairs from a HAMT map for comparison.
+fn sorted_hamt_pairs(hamt: &im::HashMap<Term, Term>) -> Vec<(Term, Term)> {
+    let mut pairs: Vec<(Term, Term)> = hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+    pairs
+}
+
+/// OTP-faithful map comparison for two HAMT maps.
+fn compare_hamt_maps(a: &im::HashMap<Term, Term>, b: &im::HashMap<Term, Term>) -> Ordering {
+    let a_pairs = sorted_hamt_pairs(a);
+    let b_pairs = sorted_hamt_pairs(b);
+    compare_maps_sorted(&a_pairs, &b_pairs)
 }
 
 /// Cons (list) comparison: element-wise, head then tail.
@@ -4164,6 +4430,99 @@ mod tests {
             term_hash(&t1),
             term_hash(&t2),
             "same Arc => same hash (required by Hash/Eq contract)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Part C: Term::atom(Atom) index-0 collision audit tests
+    // -----------------------------------------------------------------------
+
+    /// `Term::atom()` uses `UNTABLED_GEN` (0xFFFF) to signal "not from table".
+    ///
+    /// Verifies that the sentinel generation is set correctly and that
+    /// equality between two `Term::atom()` terms for the same atom holds
+    /// via the canonical `erly_symbols::Atom` comparison, NOT via index.
+    #[test]
+    fn term_atom_carries_untabled_gen_sentinel() {
+        let a: erly_symbols::Atom = "badarg".parse().expect("valid atom");
+        let t = Term::atom(a.clone());
+        if let Repr::Atom(ref ai) = t.0 {
+            assert_eq!(
+                ai.generation(),
+                UNTABLED_GEN,
+                "Term::atom() must set generation = UNTABLED_GEN (0xFFFF)"
+            );
+            assert_eq!(
+                ai.index(),
+                0,
+                "Term::atom() must set index = 0 (irrelevant; sentinel gen identifies it)"
+            );
+        } else {
+            panic!("Term::atom() must produce Repr::Atom");
+        }
+    }
+
+    /// Two `Term::atom()` calls on the same atom are equal.
+    ///
+    /// Equality must hold via canonical string comparison even though both
+    /// carry `index=0` -- the `AtomIndex::PartialEq` impl delegates to the
+    /// canonical `Atom`, not the packed bits.
+    #[test]
+    fn term_atom_equality_same_atom() {
+        let a: erly_symbols::Atom = "ok".parse().expect("valid atom");
+        let t1 = Term::atom(a.clone());
+        let t2 = Term::atom(a);
+        assert_eq!(
+            t1, t2,
+            "two Term::atom() calls on the same atom must be equal"
+        );
+    }
+
+    /// Two `Term::atom()` calls on different atoms are not equal.
+    #[test]
+    fn term_atom_inequality_different_atoms() {
+        let a1: erly_symbols::Atom = "ok".parse().expect("valid atom");
+        let a2: erly_symbols::Atom = "error".parse().expect("valid atom");
+        let t1 = Term::atom(a1);
+        let t2 = Term::atom(a2);
+        assert_ne!(t1, t2, "Term::atom() on different atoms must not be equal");
+    }
+
+    /// A table-interned atom at index 0 must NOT equal a `Term::atom()` term
+    /// with the same string but different generation.
+    ///
+    /// This is the collision DREAM's `UNTABLED_GEN` sentinel prevents: without
+    /// the sentinel, `AtomIndex::pack(a, 0, 0)` for a `Term::atom()` call and
+    /// `AtomIndex::pack(a, 0, 0)` from the real table (slot 0) would both hash
+    /// and compare identically, making the JIT type guard `Type::Atom {
+    /// specific: Some(0) }` match any untabled atom as if it were the real
+    /// slot-0 atom. With the sentinel, `classify(Term::atom(a))` produces
+    /// `Type::Atom { specific: None }` (any atom), which is correct.
+    ///
+    /// This test verifies the equality of the sentinel-generation atom and
+    /// a real slot-0 atom WITH the same string is still correct (they ARE
+    /// equal via PartialEq because AtomIndex::PartialEq delegates to the
+    /// canonical string, not the packed bits). The fix is in the type lattice
+    /// (`dreamvm-types::classify`), not in `Eq`.
+    #[test]
+    fn term_atom_equality_holds_regardless_of_generation() {
+        // Two AtomIndex values for the same atom but different generations
+        // must be equal (ADR 0004: identity by canonical string, not packed bits).
+        let a: erly_symbols::Atom = "foo".parse().expect("valid atom");
+        let real_slot0 = AtomIndex::pack(a.clone(), 0, 0);
+        let untabled = AtomIndex::pack(a, 0, UNTABLED_GEN);
+        // PartialEq on AtomIndex is identity-by-string, so these must be equal.
+        assert_eq!(
+            real_slot0, untabled,
+            "AtomIndex equality is by canonical string (ADR 0004): \
+             same string => equal regardless of generation"
+        );
+        // But their generations differ, which `dreamvm-types::classify` uses
+        // to distinguish table atoms from untabled atoms.
+        assert_ne!(
+            real_slot0.generation(),
+            untabled.generation(),
+            "generations must differ so classify can identify untabled atoms"
         );
     }
 }

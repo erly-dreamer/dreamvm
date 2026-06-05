@@ -22,6 +22,6 @@ use crate::helpers::{as_map, badmap, make_map_sorted, map_merge};
 pub fn maps_merge(map1: Term, map2: Term) -> Result<Term, Exception> {
     let pairs1 = as_map(&map1).ok_or_else(|| badmap(map1.clone()))?;
     let pairs2 = as_map(&map2).ok_or_else(|| badmap(map2.clone()))?;
-    let merged = map_merge(pairs1, pairs2);
+    let merged = map_merge(&pairs1, &pairs2);
     Ok(make_map_sorted(merged))
 }

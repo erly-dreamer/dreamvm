@@ -284,7 +284,7 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
 
     let payload = Term(Repr::Tuple(vec![
         presence,
-        Term(Repr::Map(vec![(key, pid_term(&map_pid))])),
+        Term::map_from_pairs(vec![(key, pid_term(&map_pid))]),
         Term(Repr::Cons(Box::new((pid_term(&list_pid), Term(Repr::Nil))))),
         Term(Repr::Tuple(vec![tag, pid_term(&tuple_pid)])),
     ]));

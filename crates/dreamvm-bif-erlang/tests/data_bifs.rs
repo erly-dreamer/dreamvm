@@ -407,7 +407,7 @@ fn bit_size_cost_is_1() {
 // ---------------------------------------------------------------------------
 
 fn map_term(pairs: Vec<(Term, Term)>) -> Term {
-    Term(Repr::Map(pairs))
+    Term::map_from_pairs(pairs)
 }
 
 /// Assert an exception is `error:{badmap, Expected}`.

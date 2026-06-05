@@ -54,21 +54,21 @@ struct MapsOracleFile {
 
 /// Empty map: `#{}`.
 fn map_empty() -> Term {
-    Term(Repr::Map(vec![]))
+    Term::map_from_pairs(vec![])
 }
 
 /// Single-entry integer map: `#{1 => 42}`.
 fn map_one() -> Term {
-    Term(Repr::Map(vec![(Term::from(1i64), Term::from(42i64))]))
+    Term::map_from_pairs(vec![(Term::from(1i64), Term::from(42i64))])
 }
 
 /// Three-entry integer map: `#{1 => 10, 2 => 20, 3 => 30}`.
 fn map_three() -> Term {
-    Term(Repr::Map(vec![
+    Term::map_from_pairs(vec![
         (Term::from(1i64), Term::from(10i64)),
         (Term::from(2i64), Term::from(20i64)),
         (Term::from(3i64), Term::from(30i64)),
-    ]))
+    ])
 }
 
 /// Not-a-map: just an integer.
@@ -79,7 +79,7 @@ fn not_a_map() -> Term {
 /// Map with answer=>42: `#{answer => 42}`.
 /// Uses integer 1 as the key since we can't intern atoms here without a table.
 fn map_answer_42() -> Term {
-    Term(Repr::Map(vec![(Term::from(1i64), Term::from(42i64))]))
+    Term::map_from_pairs(vec![(Term::from(1i64), Term::from(42i64))])
 }
 
 /// List of integer tuples for `from_list`.
@@ -259,8 +259,8 @@ fn dispatch_by_tag(
         }
         "map_merge_disjoint_size" => {
             // merge(#{1=>a}, #{2=>b}) -> size 2
-            let m1 = Term(Repr::Map(vec![(Term::from(1i64), Term::from(10i64))]));
-            let m2 = Term(Repr::Map(vec![(Term::from(2i64), Term::from(20i64))]));
+            let m1 = Term::map_from_pairs(vec![(Term::from(1i64), Term::from(10i64))]);
+            let m2 = Term::map_from_pairs(vec![(Term::from(2i64), Term::from(20i64))]);
             let result = bif_table.dispatch(bif_ref, &[m1, m2]);
             return Some(result.map(|br| map_size(&unwrap_br(br))));
         }
@@ -444,10 +444,10 @@ fn list_length(t: &Term) -> Term {
 
 /// `#{1 => 10, 2 => 20}` -- two integer-key entries.
 fn map_of_two_int_entries() -> Term {
-    Term(Repr::Map(vec![
+    Term::map_from_pairs(vec![
         (Term::from(1i64), Term::from(10i64)),
         (Term::from(2i64), Term::from(20i64)),
-    ]))
+    ])
 }
 
 /// Create a `maps:iterator(Map)` term using the `iterator/1` BIF.

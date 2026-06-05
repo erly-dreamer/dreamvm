@@ -1123,7 +1123,8 @@ fn eval_guard(g: &Guard, obj: &Term, bindings: &[Option<Term>]) -> Option<bool> 
             let key = eval_expr(key_expr, obj, bindings)?;
             let map = eval_expr(map_expr, obj, bindings)?;
             match &map.0 {
-                Repr::Map(entries) => Some(entries.iter().any(|(k, _)| k == &key)),
+                Repr::Map(sm) => Some(sm.iter().any(|(k, _)| k == &key)),
+                Repr::HamtMap(hamt) => Some(hamt.contains_key(&key)),
                 _ => None, // not a map -> guard-fail (badmap in OTP)
             }
         }
@@ -1406,6 +1407,7 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
             let av = eval_expr(a, obj, bindings)?;
             match &av.0 {
                 Repr::Map(m) => Some(Term(Repr::Int(m.len() as i64))),
+                Repr::HamtMap(h) => Some(Term(Repr::Int(h.len() as i64))),
                 _ => None,
             }
         }
@@ -2696,7 +2698,7 @@ mod tests {
         let spec_term = build_spec(head, vec![guard], atom("$1"));
         let spec = compile_match_spec(&spec_term).unwrap();
 
-        let map = Term(Repr::Map(vec![(atom("k"), int(1))]));
+        let map = Term::map_from_pairs(vec![(atom("k"), int(1))]);
         assert!(spec.run(&tuple(vec![map])).is_some());
         assert!(spec.run(&tuple(vec![tuple(vec![int(1)])])).is_none());
         assert!(spec.run(&tuple(vec![int(1)])).is_none());
@@ -3183,8 +3185,8 @@ mod tests {
         let spec_term = build_spec(head, vec![guard], atom("$1"));
         let spec = compile_match_spec(&spec_term).unwrap();
 
-        let m2 = Term(Repr::Map(vec![(atom("a"), int(1)), (atom("b"), int(2))]));
-        let m1 = Term(Repr::Map(vec![(atom("a"), int(1))]));
+        let m2 = Term::map_from_pairs(vec![(atom("a"), int(1)), (atom("b"), int(2))]);
+        let m1 = Term::map_from_pairs(vec![(atom("a"), int(1))]);
         assert!(spec.run(&tuple(vec![m2])).is_some());
         assert!(spec.run(&tuple(vec![m1])).is_none());
         assert!(spec.run(&tuple(vec![int(2)])).is_none()); // not a map
@@ -3333,11 +3335,9 @@ mod tests {
         let spec_term = build_spec(head, vec![guard], atom("$1"));
         let spec = compile_match_spec(&spec_term).unwrap();
 
-        let m_with_key = Term(Repr::Map(vec![
-            (atom("key_a"), int(1)),
-            (atom("key_b"), int(2)),
-        ]));
-        let m_without_key = Term(Repr::Map(vec![(atom("key_b"), int(2))]));
+        let m_with_key =
+            Term::map_from_pairs(vec![(atom("key_a"), int(1)), (atom("key_b"), int(2))]);
+        let m_without_key = Term::map_from_pairs(vec![(atom("key_b"), int(2))]);
 
         assert!(
             spec.run(&tuple(vec![m_with_key])).is_some(),
@@ -3348,7 +3348,7 @@ mod tests {
             "is_map_key should fail when key is absent"
         );
         // Empty map: key absent.
-        let m_empty = Term(Repr::Map(vec![]));
+        let m_empty = Term::map_from_pairs(vec![]);
         assert!(spec.run(&tuple(vec![m_empty])).is_none());
     }
 
@@ -3378,7 +3378,7 @@ mod tests {
         let spec_term = build_spec(head, vec![guard], atom("$_"));
         let spec = compile_match_spec(&spec_term).unwrap();
 
-        let m = Term(Repr::Map(vec![(atom("x"), int(10))]));
+        let m = Term::map_from_pairs(vec![(atom("x"), int(10))]);
         // $1 = map with x, $2 = x -> present.
         assert!(spec.run(&tuple(vec![m.clone(), atom("x")])).is_some());
         // $1 = map with x, $2 = y -> absent.

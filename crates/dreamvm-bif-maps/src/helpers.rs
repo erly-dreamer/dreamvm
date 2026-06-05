@@ -2,6 +2,14 @@
 //!
 //! Centralises map-type checking, `{badmap, M}` / `{badkey, K}` exception
 //! construction, and the sorted-Vec map representation utilities.
+//!
+//! ## Two-representation maps
+//!
+//! Small maps (<=32 entries) are `Repr::Map(SortedMap)`; large maps
+//! (>32 entries) are `Repr::HamtMap(im::HashMap)`. The `as_map` helper
+//! returns an owned sorted `Vec` for both representations. Callers that
+//! previously called `.clone()` on the result should remove the redundant
+//! `.clone()` call; the value is already owned.
 
 use std::cmp::Ordering;
 use std::sync::OnceLock;
@@ -13,14 +21,38 @@ use dreamvm_term::{Repr, Term};
 // Map representation helpers
 // ---------------------------------------------------------------------------
 
-/// Extract the `Vec<(Term, Term)>` from a `Repr::Map`, or return `None`.
+/// Extract map pairs as an owned sorted `Vec`, or return `None` if not a map.
 ///
-/// The Vec is sorted by BEAM term order (key). All map constructors in this
-/// crate maintain this invariant.
+/// For `Repr::Map(SortedMap)`: clones the sorted pairs.
+/// For `Repr::HamtMap`: collects, clones, and sorts.
+///
+/// The returned pairs are always in strictly-ascending BEAM term order.
+/// Callers can mutate and re-wrap the Vec via `make_map_sorted` /
+/// `make_map_from_unsorted`.
 #[inline]
-pub fn as_map(t: &Term) -> Option<&Vec<(Term, Term)>> {
+pub fn as_map(t: &Term) -> Option<Vec<(Term, Term)>> {
     match &t.0 {
-        Repr::Map(pairs) => Some(pairs),
+        Repr::Map(sm) => Some(sm.as_slice().to_vec()),
+        Repr::HamtMap(hamt) => {
+            let mut pairs: Vec<(Term, Term)> =
+                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            Some(pairs)
+        }
+        _ => None,
+    }
+}
+
+/// Borrow map pairs as a slice, or return `None` if not a small map.
+///
+/// Only works for `Repr::Map(SortedMap)`; returns `None` for `HamtMap`.
+/// Use `as_map` when you need to handle both representations uniformly.
+/// This exists for hot paths that need zero-copy access to small maps.
+#[allow(dead_code)]
+#[inline]
+pub fn as_small_map(t: &Term) -> Option<&[(Term, Term)]> {
+    match &t.0 {
+        Repr::Map(sm) => Some(sm.as_slice()),
         _ => None,
     }
 }

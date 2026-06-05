@@ -81,7 +81,7 @@ pub fn bif_map_next(path: Term, map: Term, mode: Term) -> Result<Term, Exception
         // Only iterator mode is supported for list paths; list-mode
         // accumulator is not needed for ordered iterators in practice.
         if is_iterator_atom(&mode) {
-            return Ok(build_iterator_chain_list_path(pairs, &path));
+            return Ok(build_iterator_chain_list_path(&pairs, &path));
         } else {
             return Err(Exception::badarg_no_interner());
         }
@@ -90,9 +90,9 @@ pub fn bif_map_next(path: Term, map: Term, mode: Term) -> Result<Term, Exception
     let start = path_to_index(&path)?;
 
     if is_iterator_atom(&mode) {
-        Ok(build_iterator_chain(pairs, start))
+        Ok(build_iterator_chain(&pairs, start))
     } else if is_list_or_nil(&mode) {
-        Ok(build_list_prefix(pairs, start, mode))
+        Ok(build_list_prefix(&pairs, start, mode))
     } else {
         Err(Exception::badarg_no_interner())
     }

@@ -44,7 +44,7 @@
 
 #![forbid(unsafe_code)]
 
-use dreamvm_term::{Repr, Term};
+use dreamvm_term::{Repr, Term, UNTABLED_GEN};
 
 // ---------------------------------------------------------------------------
 // Type
@@ -183,8 +183,16 @@ pub fn classify(term: &Term) -> Type {
         Repr::Int(n) => Type::Integer { min: *n, max: *n },
         Repr::BigInt(_) => Type::BigInt,
         Repr::Float(_) => Type::Float,
+        // Atoms constructed via `Term::atom()` bypass the table and carry
+        // `generation == UNTABLED_GEN` (0xFFFF). Their `index()` is 0, which
+        // would collide with slot-0 in the table. Guard against it: return
+        // `Type::Atom { specific: None }` (any atom) for untabled atoms.
         Repr::Atom(a) => Type::Atom {
-            specific: Some(a.index()),
+            specific: if a.generation() == UNTABLED_GEN {
+                None
+            } else {
+                Some(a.index())
+            },
         },
         Repr::Ref(_) => Type::Reference,
         Repr::Fun(c) => Type::Fun {
@@ -196,7 +204,7 @@ pub fn classify(term: &Term) -> Type {
         Repr::Tuple(elems) => Type::Tuple {
             arity: Some(elems.len() as u32),
         },
-        Repr::Map(_) => Type::Map,
+        Repr::Map(_) | Repr::HamtMap(_) => Type::Map,
         Repr::Nil => Type::List,
         Repr::Cons(_) => Type::List,
         Repr::Binary(_) => Type::Binary,
@@ -445,7 +453,7 @@ pub fn satisfies(term: &Term, ty: &Type) -> bool {
             _ => false,
         },
         Type::List => matches!(&term.0, Repr::Nil | Repr::Cons(_)),
-        Type::Map => matches!(&term.0, Repr::Map(_)),
+        Type::Map => matches!(&term.0, Repr::Map(_) | Repr::HamtMap(_)),
         Type::Binary => matches!(&term.0, Repr::Binary(_)),
         Type::Pid => matches!(&term.0, Repr::Pid(_)),
         Type::Reference => matches!(&term.0, Repr::Ref(_)),
@@ -512,7 +520,7 @@ mod tests {
 
     #[test]
     fn classify_map() {
-        let t = Term(Repr::Map(vec![]));
+        let t = Term::map_from_pairs(vec![]);
         assert_eq!(classify(&t), Type::Map);
     }
 

@@ -171,7 +171,7 @@ fn nodes_1_list_with_non_atom_element_is_badarg() {
 // ---------------------------------------------------------------------------
 
 fn empty_map() -> Term {
-    Term(Repr::Map(Default::default()))
+    Term::map_from_pairs(vec![])
 }
 
 #[test]

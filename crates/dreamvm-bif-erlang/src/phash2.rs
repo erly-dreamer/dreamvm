@@ -540,15 +540,12 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
         Repr::Cons(cell) => {
             hash_list(h, stack, Term(Repr::Cons(cell)));
         }
-        Repr::Map(pairs) => {
-            let size = pairs.len() as u32;
+        Repr::Map(sm) => {
+            let size = sm.len() as u32;
             h.uint32_hash(size, HCONST_16);
             if size == 0 {
                 return;
             }
-            // OTP computes each key/value pair hash independently (hash reset
-            // to 0) and xor-folds them so the result is order-independent.
-            // Save the outer hash and fold, then push a MapTail to restore.
             let saved_hash = h.hash;
             let saved_xor = *hash_xor_pairs;
             stack.push(Work::MapTail {
@@ -557,14 +554,32 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
             });
             h.hash = 0;
             *hash_xor_pairs = 0;
-            // Push pairs; each pair pushes value then key (key hashed first)
-            // followed by a MapPair sentinel that folds the pair hash.
-            // DREAM stores maps in term-sorted key order; the xor fold makes
-            // iteration order irrelevant, so the result still matches OTP.
-            for (k, v) in pairs.into_iter().rev() {
+            // xor fold: order-independent; iterate in any order.
+            for (k, v) in sm.as_slice().iter().rev().cloned() {
                 stack.push(Work::MapPair);
                 stack.push(Work::Term(v));
                 stack.push(Work::Term(k));
+            }
+        }
+        Repr::HamtMap(hamt) => {
+            let size = hamt.len() as u32;
+            h.uint32_hash(size, HCONST_16);
+            if size == 0 {
+                return;
+            }
+            let saved_hash = h.hash;
+            let saved_xor = *hash_xor_pairs;
+            stack.push(Work::MapTail {
+                saved_hash,
+                saved_xor,
+            });
+            h.hash = 0;
+            *hash_xor_pairs = 0;
+            // xor fold: order-independent; iterate HAMT in any order.
+            for (k, v) in hamt.iter() {
+                stack.push(Work::MapPair);
+                stack.push(Work::Term(v.clone()));
+                stack.push(Work::Term(k.clone()));
             }
         }
         Repr::Binary(bytes) => {
