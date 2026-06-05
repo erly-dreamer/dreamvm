@@ -135,13 +135,13 @@ revealed (vs items already on the audit list).
   site. The gate previously mishandled `Waiting` targets from dist events,
   which would have silently dropped their wakeup obligation.
 
-- **Stale BIF docstrings audit.** `mc_iterator/1` + `mc_refill/1`
-  carried docstrings calling them "match-context iterators for lazy
-  binary-match iteration" -- they are actually map-comprehension
-  iterators. The misdocumentation hid the bug for one full
-  milestone. Sweep dreamvm-bif-erlang (especially `erts_internal`
-  stubs) for similar misclassifications. Cheap: regenerate the OTP
-  source reference per docstring and compare bodies.
+- ~~**Stale BIF docstrings audit.**~~ CLOSED. Swept all `#[bif]`
+  entries in `erts_internal.rs`; found and fixed two real behavioral
+  bugs (term_to_string returning binary instead of charlist;
+  processes_next returning a tuple instead of the atom `none`) plus five
+  docstring/citation errors (mc_iterator/mc_refill table entries,
+  dynamic_node_name/0 + /1 wrong source files, breakpoint/4 wrong arg
+  name and wrong classification as NIF). See commit `ef8187d`.
 
 - ~~**Autoload trace doesn't surface in `cargo test`.**~~ CLOSED.
   `dreamvm_test_harness::init_tracing()` wired into `Harness::new()`
