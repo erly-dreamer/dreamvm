@@ -55,7 +55,7 @@ References:
 
 ```text
 pub const DEFAULT_TRACE_FILE: &str = "fprof.trace";
-pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+pub const FPROF_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Generic over adapter; default is erly_erldist_tokio::DistConnection.
 pub struct FprofTokioClient<A: AsyncAdapter + Send + 'static> { ... }
@@ -126,10 +126,10 @@ pub enum FprofTokioClientError {
 }
 ```
 
-`DEFAULT_TRACE_FILE` matches `?TRACE_FILE` in `fprof.erl`. `DEFAULT_RPC_TIMEOUT`
+`DEFAULT_TRACE_FILE` matches `?TRACE_FILE` in `fprof.erl`. `FPROF_RPC_TIMEOUT`
 is 30 s (not 5 s); the longer budget covers the profile step, which reads
 potentially large trace files on the remote. For `sample`, the sleep leg uses
-`DEFAULT_RPC_TIMEOUT + duration` (window-aware timeout). The `with_adapter`
+`FPROF_RPC_TIMEOUT + duration` (window-aware timeout). The `with_adapter`
 constructor does not override the default; it keeps the `AsyncClient` default
 of 5 s unless the caller calls `set_rpc_timeout`.
 
@@ -144,7 +144,7 @@ Re-exports: `FprofError`, `FprofEvent`, `FprofMfa`, `FprofMfaArgs`,
 
 Connect-time gleader bootstrap runs as a single async RPC against the raw
 adapter before `AsyncClient::spawn`; the drive loop polls `rpc.poll(pending_id)`
-until the reply arrives. Bounded by `DEFAULT_RPC_TIMEOUT`; returns
+until the reply arrives. Bounded by `FPROF_RPC_TIMEOUT`; returns
 `RpcTimeout` on elapse.
 
 ## Out of scope
@@ -167,7 +167,7 @@ until the reply arrives. Bounded by `DEFAULT_RPC_TIMEOUT`; returns
   `trace_stop` + `profile_file`.
 - `connect` (gleader bootstrap + `AsyncClient::spawn`), `with_adapter`
   (doc(hidden)), `peer`, `close`.
-- `DEFAULT_TRACE_FILE` and `DEFAULT_RPC_TIMEOUT` constants exported.
+- `DEFAULT_TRACE_FILE` and `FPROF_RPC_TIMEOUT` constants exported.
 - Re-exports listed above present.
 - Test files `tests/bootstrap_timeout.rs` and
   `tests/reply_unwrapping.rs` present and passing, all without `#[ignore]`.

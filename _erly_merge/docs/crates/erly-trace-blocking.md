@@ -889,7 +889,8 @@ session, by design).
    into `into_summary` + `cleanup`. Not earned at v0.1; revisit
    when a consumer needs the partial summary on the error path.
 7. **`DEFAULT_RPC_TIMEOUT` test seam.** The 5-second per-RPC
-   timeout is a private constant in `session.rs`. The
+   timeout is the canonical `erly_rpc_blocking::DEFAULT_RPC_TIMEOUT`
+   re-imported in `session.rs`. The
    `dropping_after_stop_does_not_resend` mock-adapter test
    takes 5 seconds because `stop()` drives the cleanup RPC to
    completion against a mock that never replies. A

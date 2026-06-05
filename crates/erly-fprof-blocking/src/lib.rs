@@ -84,7 +84,7 @@ pub use erly_erldist_blocking::ConnectOptions;
 #[doc(hidden)]
 pub mod _internals {
     pub use crate::client::{
-        DEFAULT_RPC_TIMEOUT, DEFAULT_TRACE_FILE, bootstrap_default_gleader, duration_to_ms,
+        DEFAULT_TRACE_FILE, FPROF_RPC_TIMEOUT, bootstrap_default_gleader, duration_to_ms,
         sample_sleep_timeout,
     };
     pub use crate::procs::FprofProcs;

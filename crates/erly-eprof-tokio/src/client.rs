@@ -4,17 +4,17 @@ use std::time::Duration;
 
 use erly_eprof::{EprofAnalysis, parse};
 use erly_eprof_blocking::_internals::{
-    DEFAULT_RPC_TIMEOUT, duration_to_ms, encode_analyze_call, encode_analyze_procs_call,
-    encode_delete_file_call, encode_eprof_start_call, encode_eprof_stop_call,
-    encode_erlang_processes_call, encode_log_call, encode_sleep_call, encode_start_profiling_call,
-    encode_start_profiling_pids_call, encode_stop_profiling_call, sample_sleep_timeout,
+    duration_to_ms, encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
+    encode_eprof_start_call, encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call,
+    encode_sleep_call, encode_start_profiling_call, encode_start_profiling_pids_call,
+    encode_stop_profiling_call, sample_sleep_timeout,
 };
 use erly_eprof_blocking::{EprofPattern, EprofScope};
 use erly_erldist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_file::encode_read_file_call;
 use erly_rpc::{LocalCaller, PendingId, Rpc, Status, is_badrpc};
-use erly_rpc_tokio::AsyncClient;
+use erly_rpc_tokio::{AsyncClient, DEFAULT_RPC_TIMEOUT};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::EprofTokioClientError;

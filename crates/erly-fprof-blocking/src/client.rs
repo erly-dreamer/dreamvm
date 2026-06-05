@@ -28,9 +28,12 @@ pub const DEFAULT_TRACE_FILE: &str = "fprof.trace";
 /// are well within this budget; the profile step is the one that can
 /// take meaningful time on large traces.
 ///
+/// Wider than the canonical [`erly_rpc_blocking::DEFAULT_RPC_TIMEOUT`]
+/// (5s); named distinctly so the canonical symbol is not shadowed.
+///
 /// For `sample(filename, procs, duration)` the per-call sleep deadline is
-/// `DEFAULT_RPC_TIMEOUT + duration`.
-pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// `FPROF_RPC_TIMEOUT + duration`.
+pub const FPROF_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A live connection to a remote BEAM node for function-call profiling
 /// via `fprof:trace/1` (start/stop) and `fprof:profile/0,1`.
@@ -114,7 +117,7 @@ impl FprofClient<DistConnection> {
         let mut inner = BlockingClient::connect(local, peer, cookie, options)?;
         // BlockingClient defaults to 5s; override to fprof's 30s budget before the
         // gleader bootstrap (which issues an RPC under this deadline).
-        inner.set_rpc_timeout(DEFAULT_RPC_TIMEOUT);
+        inner.set_rpc_timeout(FPROF_RPC_TIMEOUT);
         // Bootstrap the default group leader: fprof's profile/analyse produce
         // IO that must reach the peer-side `user` server; without this they
         // block on a dead synthesised pid.
@@ -132,13 +135,13 @@ impl<A: Adapter> FprofClient<A> {
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         let mut inner = BlockingClient::with_adapter(adapter, rpc, peer_info);
-        inner.set_rpc_timeout(DEFAULT_RPC_TIMEOUT);
+        inner.set_rpc_timeout(FPROF_RPC_TIMEOUT);
         Self(inner)
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
     /// for a reply before returning [`FprofClientError::RpcTimeout`]).
-    /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (30s).
+    /// Defaults to [`FPROF_RPC_TIMEOUT`] (30s).
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
     }
@@ -303,7 +306,7 @@ impl<A: Adapter> FprofClient<A> {
     /// is the operator's concern. See `docs/crates/erly-fprof-blocking.md`.
     ///
     /// The remote BEAM blocks for `duration` during the sleep step; the
-    /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
+    /// per-call RPC timeout for that step is `FPROF_RPC_TIMEOUT +
     /// duration` so the deadline is not exhausted by the window itself.
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
@@ -482,7 +485,7 @@ pub fn bootstrap_default_gleader<A: Adapter>(
 /// of the base envelope budget, otherwise any window above 30s would always
 /// trip `RpcTimeout`.
 pub fn sample_sleep_timeout(duration: Duration) -> Duration {
-    DEFAULT_RPC_TIMEOUT + duration
+    FPROF_RPC_TIMEOUT + duration
 }
 
 /// Convert a `Duration` to milliseconds, rounding up so any non-zero

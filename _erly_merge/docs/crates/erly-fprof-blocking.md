@@ -333,7 +333,7 @@ never panics on unexpected input from the peer.
 
 1. **`profile` timeout.** The profiling step reads the trace file;
    for large traces (hundreds of MB) this could take longer than
-   `DEFAULT_RPC_TIMEOUT` (30s). For v0.1 the 30s default is
+   `FPROF_RPC_TIMEOUT` (30s). For v0.1 the 30s default is
    sufficient for realistic short-window profiling. A caller-supplied
    timeout override is the natural next step if a consumer surfaces
    with very large trace files.

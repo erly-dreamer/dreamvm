@@ -22,9 +22,14 @@ pub const DEFAULT_TRACE_FILE: &str = "fprof.trace";
 /// Default envelope timeout for fprof BIF calls.
 ///
 /// 30 seconds covers the profile step, which reads potentially large
-/// trace files on the remote node. For `sample(filename, procs, duration)`
-/// the sleep leg uses `DEFAULT_RPC_TIMEOUT + duration`.
-pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// trace files on the remote node.
+///
+/// Wider than the canonical [`erly_rpc_tokio::DEFAULT_RPC_TIMEOUT`]
+/// (5s); named distinctly so the canonical symbol is not shadowed.
+///
+/// For `sample(filename, procs, duration)` the sleep leg uses
+/// `FPROF_RPC_TIMEOUT + duration`.
+pub const FPROF_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An async connection to a remote BEAM node for function-call profiling
 /// via `fprof:trace/1` (start/stop) and `fprof:profile/0,1`.
@@ -94,11 +99,11 @@ impl FprofTokioClient<erly_erldist_tokio::DistConnection> {
         // round-trip deadline before the bootstrap for the same reason
         // (`erly-fprof-blocking::FprofClient::connect`).
         let mut conn = conn;
-        bootstrap_gleader_on_rpc(&mut conn, &mut rpc, DEFAULT_RPC_TIMEOUT).await?;
+        bootstrap_gleader_on_rpc(&mut conn, &mut rpc, FPROF_RPC_TIMEOUT).await?;
         // Override the default timeout to fprof's 30s budget before spawning.
         let inner = AsyncClient::spawn(conn, rpc);
         let mut client = Self(inner, peer_info);
-        client.0.set_rpc_timeout(DEFAULT_RPC_TIMEOUT);
+        client.0.set_rpc_timeout(FPROF_RPC_TIMEOUT);
         Ok(client)
     }
 }
@@ -118,7 +123,7 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     }
 
     /// The per-call RPC timeout.
-    /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (30s) when constructed via
+    /// Defaults to [`FPROF_RPC_TIMEOUT`] (30s) when constructed via
     /// [`connect`](FprofTokioClient::connect); 5s for `with_adapter`.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -426,5 +431,5 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofTokioClientErro
 /// Compute the per-call `run_rpc_with_timeout` deadline for the sleep leg
 /// of `sample`.
 pub fn fprof_sample_sleep_timeout(duration: Duration) -> Duration {
-    DEFAULT_RPC_TIMEOUT + duration
+    FPROF_RPC_TIMEOUT + duration
 }

@@ -7,6 +7,7 @@ use erly_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use erly_erldist_blocking::{ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc};
+use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
 use erly_symbols::{Atom, NodeName};
 use erly_tracer_client::{TraceEvent, TracerClient};
 
@@ -19,13 +20,6 @@ use crate::recipe::{
     encode_stop_clear_call, encode_trace_port_control_call, encode_trace_port_spec_call,
     encode_tracer_call,
 };
-
-/// Default per-RPC round-trip timeout used during `trace()` setup.
-///
-/// 5 seconds is plenty for `dbg:tp` / `dbg:p` / `dbg:tracer` calls
-/// against a healthy node and short enough to fail visibly when the
-/// node is unhealthy.
-const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn known_atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")

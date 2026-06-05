@@ -92,13 +92,14 @@ pub use erly_erldist_blocking::ConnectOptions;
 /// signatures may change without notice.
 #[doc(hidden)]
 pub mod _internals {
-    pub use crate::client::{DEFAULT_RPC_TIMEOUT, duration_to_ms, sample_sleep_timeout};
+    pub use crate::client::{duration_to_ms, sample_sleep_timeout};
     pub use crate::wire::{
         RpcEnvelope, encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
         encode_eprof_start_call, encode_eprof_stop_call, encode_erlang_processes_call,
         encode_log_call, encode_sleep_call, encode_start_profiling_call,
         encode_start_profiling_pids_call, encode_stop_profiling_call,
     };
+    pub use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
     // file:read_file/1 encoder now lives in erly-file; re-exported here so
     // wire_encoding tests continue to reach it via _internals without
     // knowing which crate owns it.

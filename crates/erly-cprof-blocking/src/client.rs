@@ -8,7 +8,7 @@ use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_rpc::{Rpc, is_badrpc};
-use erly_rpc_blocking::BlockingClient;
+use erly_rpc_blocking::{BlockingClient, DEFAULT_RPC_TIMEOUT};
 use erly_symbols::NodeName;
 
 use crate::error::CprofClientError;
@@ -18,12 +18,6 @@ use crate::wire::{
     encode_sleep_call, encode_start_call, encode_stop_call,
 };
 use erly_symbols::Atom;
-
-/// Default envelope timeout for cprof BIF calls.
-///
-/// For `sample(scope, duration)` the per-call sleep deadline is
-/// `DEFAULT_RPC_TIMEOUT + duration`.
-pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A live connection to a remote BEAM node for call-count profiling via
 /// `cprof:start/*`, `cprof:analyse/*`, `cprof:stop/0`, and

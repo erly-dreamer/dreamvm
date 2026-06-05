@@ -19,7 +19,7 @@
 //! call events from every running process (scheduler, kernel, supervision
 //! trees, etc.), producing a multi-MB trace file that `fprof:profile/1`
 //! reads and processes for many seconds -- well beyond the 30s
-//! `DEFAULT_RPC_TIMEOUT`. This is a fundamental fprof design constraint,
+//! `FPROF_RPC_TIMEOUT`. This is a fundamental fprof design constraint,
 //! not a missing pattern-restriction API.
 //!
 //! `FprofProcs::New` traces only processes spawned after tracing starts.

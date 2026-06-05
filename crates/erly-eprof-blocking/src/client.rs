@@ -9,7 +9,7 @@ use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_file::{FileError, PosixError, encode_read_file_call};
 use erly_rpc::{Rpc, is_badrpc};
-use erly_rpc_blocking::BlockingClient;
+use erly_rpc_blocking::{BlockingClient, DEFAULT_RPC_TIMEOUT};
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::EprofClientError;
@@ -20,12 +20,6 @@ use crate::wire::{
     encode_sleep_call, encode_start_profiling_call, encode_start_profiling_pids_call,
     encode_stop_profiling_call,
 };
-
-/// Default envelope timeout for eprof BIF calls.
-///
-/// For `sample(scope, duration)` the per-call sleep deadline is
-/// `DEFAULT_RPC_TIMEOUT + duration`.
-pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Per-call timeout for `eprof:stop_profiling/0` and `eprof:analyze/2`.
 ///
