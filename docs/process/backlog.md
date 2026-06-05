@@ -496,13 +496,20 @@ Closed in v0.6 Chain D batch:
   same observer (each with a distinct ref). Confirmed in scope-doc.
 - **Unbounded signal queue / unbounded mailbox.** Production OOM
   risk. `max_heap_size` is BEAM-standard.
-- **`process_info(Pid, X)` for X in {current_function,
-  current_location, current_stacktrace, dictionary, heap_size,
-  stack_size, reductions, status, memory, total_heap_size,
-  garbage_collection}**. Currently stubs / zeros. Required for OTP
-  introspection tooling and crash reports. (`initial_call` and
-  `monitored_by` landed; `backtrace` / `last_calls` are stubbed --
-  see dreamvm-bif-erlang.md deferred section.)
+- **PARTIALLY CLOSED.** `process_info(Pid, X)` for X in {heap_size,
+  total_heap_size, stack_size, reductions, status, memory,
+  garbage_collection}: real implementations landed (process_info stubs
+  fill-in commit). `dictionary` for `self()` landed via interp intercept;
+  cross-process `dictionary` returns `[]` (pdict lives on layer-7
+  ProcessImpl; snapshot mechanism deferred). `current_function`,
+  `current_location`, `current_stacktrace` for `self()` already served
+  by interp intercept; cross-process targets return stub values (require
+  layer-7 execution state). `stack_size` returns 0 (cross-process stack
+  depth requires layer-7 ProcessImpl; deferred). (`initial_call` and
+  `monitored_by` landed earlier; `backtrace` / `last_calls` are stubbed
+  -- see dreamvm-bif-erlang.md deferred section.)
+  Remaining deferred: cross-process `dictionary` real snapshot,
+  `stack_size` real value, `garbage_collecting` status during GC sweep.
 - **`erlang:suspend_process/1`** + `Suspended` process state.
   Missing; OTP debugger relies on it.
 
@@ -565,9 +572,11 @@ Closed in v0.6 Chain D batch:
   calling `halt/1` hits `undef`).
 - `erlang:process_info/1` (arity 1, all-keys form; currently
   not registered).
-- `process_info/2` keys: `total_heap_size` + `garbage_collection` map
-  (GC substrate dependency). (`initial_call`, `monitored_by`, `backtrace`
-  stub, `last_calls` stub all landed.)
+- **CLOSED.** `process_info/2` keys `total_heap_size`, `heap_size`,
+  `memory`, `reductions`, `status`, `garbage_collection`, `stack_size`
+  (returns 0; cross-process stack depth deferred), `dictionary` for
+  `self()` via interp intercept. All implemented in process_info stubs
+  fill-in commit.
 - `erlang:system_info` missing keys: `atom_count`, `atom_limit`,
   `ets_count`, `ets_limit`, `port_count`, `port_limit`,
   `memory`, `allocated_areas`, `lock_counters`,
