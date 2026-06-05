@@ -1128,21 +1128,32 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Nested-`apply_fun` recursion depth.
     ///
     /// `BifProcess::apply_fun` re-enters [`dispatch_loop`] on the Rust/C
-    /// stack to run a closure body. A higher-order BIF whose fun argument
-    /// itself calls a higher-order BIF (e.g. `lists:foldl` over a closure
-    /// that folds) recurses one Rust frame deeper per nested `apply_fun`.
-    /// Without a bound, a pathological chain (~10k deep) blows the OS stack
-    /// and segfaults the VM -- strictly worse than a typed, catchable error.
+    /// stack to run a closure body via the synchronous fallback path.  This
+    /// path is still active for:
+    ///
+    /// - **External funs** (`fun M:F/A` references): `apply_fun_inner` drives
+    ///   these via a recursive `dispatch_loop` call since `setup_closure_entry`
+    ///   returns `Ok(None)` for them (no label to set up asynchronously).
+    /// - **Any HO BIF that has not yet been migrated** to the
+    ///   `BifReturn::ApplyFunCall` trap+resume shape (all migrated at v0.5).
+    ///
+    /// The migrated HO BIFs (`ets:foldl/foldr`, `maps:update_with/{3,4}`)
+    /// use `setup_closure_entry` + `ApplyFunCall` and do NOT increment this
+    /// counter -- their closure bodies run through the normal preemptible
+    /// dispatch loop without Rust-stack recursion.
+    ///
+    /// Without a bound on the synchronous path, a chain of external-fun calls
+    /// that re-enter `apply_fun` (~10k deep) blows the OS stack and segfaults
+    /// the VM -- strictly worse than a typed, catchable error.
     ///
     /// This counter increments on `apply_fun` entry and decrements once the
     /// nested call returns, covering both the normal-return AND the
     /// exception-unwind (`Err`) paths so a caught `system_limit` never leaves
     /// the counter stuck high. When it would exceed [`APPLY_FUN_MAX_DEPTH`],
-    /// `apply_fun`
-    /// raises a catchable `error:system_limit` instead of recursing,
-    /// matching OTP's "fail rather than die" stance on resource exhaustion
-    /// (`erts/emulator/beam/beam_common.c` sets `freason = SYSTEM_LIMIT`,
-    /// reason atom `am_system_limit`).
+    /// `apply_fun` raises a catchable `error:system_limit` instead of
+    /// recursing, matching OTP's "fail rather than die" stance on resource
+    /// exhaustion (`erts/emulator/beam/beam_common.c` sets `freason =
+    /// SYSTEM_LIMIT`, reason atom `am_system_limit`).
     ///
     /// Reset to 0 in [`ProcessImpl::new`].
     pub apply_fun_depth: u32,
@@ -1208,6 +1219,34 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 
 /// Maximum nesting depth for `BifProcess::apply_fun` re-entry.
 ///
+/// # Chunk 7 (#54) decision: keep the cap
+///
+/// The `#[54]` chunk 7 spec asked whether this cap was still load-bearing after
+/// chunks 4-5 removed the recursive `dispatch_loop` call from the migrated HO
+/// BIFs (`ets:foldl/foldr`, `maps:update_with/{3,4}`).  Investigation shows
+/// it is still load-bearing for the synchronous fallback path:
+///
+/// `apply_fun_inner` still calls `dispatch_loop` recursively for:
+///
+/// - **External funs** (`fun M:F/A`): `setup_closure_entry` returns `Ok(None)`
+///   for these (no label to set up asynchronously); `apply_fun_inner` drives
+///   them via a recursive `dispatch_loop` call.
+/// - **Any unmigrated HO BIF**: the current set is fully migrated at v0.5, but
+///   future BIFs that call `process.apply_fun(...)` directly (before migration)
+///   would recurse.
+///
+/// Removing the cap entirely would leave the external-fun path unguarded.
+/// Reducing the cap below 256 would be premature: external-fun chains are rare
+/// but legitimate (e.g., deeply nested `fun M:F/A` invocations in metaprogramming
+/// patterns), and the release profile gives ~968 levels before stack overflow.
+///
+/// **Decision: keep the cap at 256.**  The migrated HO BIFs bypass it
+/// (they use `setup_closure_entry` + `ApplyFunCall`, not `apply_fun_inner`),
+/// so the cap no longer bounds ETS-fold or maps-update-with depth.  It does
+/// still bound the synchronous external-fun and legacy-BIF paths.
+///
+/// # Stack budget
+///
 /// Each nested `apply_fun` consumes one Rust frame of `apply_fun` plus the
 /// `dispatch_loop` and HO-BIF frames it drives. `dispatch_loop` is a very
 /// large function, so its frame dominates. Measured cost per nested level on
@@ -1225,12 +1264,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 /// *release* budget: the debug profile is dev-only, and a debug VM that wants
 /// to exercise this path can raise its OS thread stack.
 ///
-/// This is a *graceful degradation* bound, not the real fix. The full fix is
-/// an explicit trampoline / continuation handoff that runs nested closure
-/// bodies on a heap-allocated work stack instead of the native stack; that is
-/// a substantial v0.5 perf refactor (see the deferred-work note on
-/// `apply_fun`). Until then this cap converts a segfault into a catchable
-/// `error:system_limit`.
+/// This converts a segfault into a catchable `error:system_limit`.
 const APPLY_FUN_MAX_DEPTH: u32 = 256;
 
 /// Build the `error:system_limit` exception raised when `apply_fun` nesting
@@ -3223,23 +3257,23 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         args: &[Term],
         ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Term, Exception> {
-        // Recursion depth-guard (A.18). `apply_fun_inner` re-enters the
-        // dispatch loop on the native stack; a deeply-nested HO-BIF chain
-        // (e.g. `lists:foldl` over a closure that itself folds, ~10k deep)
-        // would otherwise overflow the OS stack and segfault the VM --
+        // Recursion depth-guard (A.18 / #54 chunk 7 decision: keep).
+        //
+        // `apply_fun_inner` still re-enters the dispatch loop on the native
+        // stack for the synchronous fallback path: external funs (`fun M:F/A`)
+        // and any legacy HO BIF that calls `process.apply_fun(...)` directly.
+        // Migrated HO BIFs (ets:foldl, maps:update_with) use `setup_closure_entry`
+        // + `ApplyFunCall` and bypass this guard.
+        //
+        // A pathological chain of external-fun calls that re-enter apply_fun
+        // (~10k deep) would overflow the OS stack and segfault the VM --
         // strictly worse than a typed error. Refuse to recurse past
         // APPLY_FUN_MAX_DEPTH with a catchable `error:system_limit` (OTP's
         // resource-exhaustion reason; `beam_common.c` sets `freason =
         // SYSTEM_LIMIT`). The depth is decremented unconditionally after the
         // inner call returns -- covering both the normal-return and the
         // exception-unwind (`Err`) paths -- so a caught system_limit never
-        // leaves the counter stuck high.
-        //
-        // DEFERRED (v0.5 perf): replace this Rust-stack recursion with an
-        // explicit trampoline / continuation handoff so nested closure
-        // bodies run on a heap work-stack with no native-stack growth. That
-        // removes the cap entirely; until then the guard trades a crash for
-        // a typed error.
+        // leaves the counter stuck high. See [`APPLY_FUN_MAX_DEPTH`].
         if self.apply_fun_depth >= APPLY_FUN_MAX_DEPTH {
             return Err(system_limit_exception());
         }

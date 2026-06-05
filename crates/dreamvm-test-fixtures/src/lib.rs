@@ -160,6 +160,17 @@ static RECV_MARKER_TEST_BEAM: &[u8] = include_bytes!("../fixtures/recv_marker_te
 static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.beam");
 
 // ---------------------------------------------------------------------------
+// #54 chunk 7: receive-park inside ets:foldl regression pin.
+// The closure does `receive after 0` on every element, exercising the
+// trap+resume substrate (PendingApplyFun + WaitingForTimeout) that replaced
+// the synchronous apply_fun_inner recursion.  Pre-#54 this path would
+// promote to apply_fun_interp_fault; post-#54 it parks + resumes correctly.
+// ---------------------------------------------------------------------------
+
+static ETS_FOLDL_RECEIVE_PARK_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/ets_foldl_receive_park_test.beam");
+
+// ---------------------------------------------------------------------------
 // BigInt literal coverage fixture.
 // `pair/0` returns a tuple of two bignums, which the OTP compiler emits into
 // the LitT chunk as an ETF term carrying SMALL_BIG_EXT / LARGE_BIG_EXT
@@ -342,6 +353,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "maps_fold_throw_probe" => MAPS_FOLD_THROW_PROBE_BEAM,
         // v0.4 A5 fix-pass: ETS basic round-trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
+        // #54 chunk 7: receive-park inside ets:foldl.
+        "ets_foldl_receive_park_test" => ETS_FOLDL_RECEIVE_PARK_TEST_BEAM,
         // BigInt ETF-literal loader coverage.
         "bin_match" => BIN_MATCH_BEAM,
         // v0.5 A2 binary construction.
@@ -440,6 +453,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_try_callee",
         "cross_module_try_caller",
         "ets_basic_test",
+        "ets_foldl_receive_park_test",
         "exceptions",
         "factorial",
         "file_bif_test",
