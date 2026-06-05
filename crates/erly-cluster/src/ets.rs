@@ -274,8 +274,8 @@ pub enum EtsFixation {
 pub fn all(
     rpc: &mut Rpc,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<EtsTableId>>), ClusterError> {
-    let ets = known_atom("ets");
-    let all_f = known_atom("all");
+    let ets = Atom::known("ets");
+    let all_f = Atom::known("all");
     let (id, msg) = rpc.call(ets, all_f, Term::Nil);
     let parser = ReplyParser::new(parse_all);
     Ok((id, msg, parser))
@@ -315,8 +315,8 @@ pub fn info(
     table: EtsTableId,
     keys: EtsInfoKeys,
 ) -> Result<(PendingId, DistMessage, ReplyParser<EtsInfo>), ClusterError> {
-    let ets = known_atom("ets");
-    let info_f = known_atom("info");
+    let ets = Atom::known("ets");
+    let info_f = Atom::known("info");
     let args = Term::List {
         elements: vec![table.to_term()],
         tail: Box::new(Term::Nil),
@@ -515,10 +515,10 @@ pub fn fixation(
 
 /// Issue `ets:info(Table, Item)` -- the keyed two-arg form.
 fn info_2_call(rpc: &mut Rpc, table: &EtsTableId, item: &str) -> (PendingId, DistMessage) {
-    let ets = known_atom("ets");
-    let info_f = known_atom("info");
+    let ets = Atom::known("ets");
+    let info_f = Atom::known("info");
     let args = Term::List {
-        elements: vec![table.to_term(), Term::Atom(known_atom(item))],
+        elements: vec![table.to_term(), Term::Atom(Atom::known(item))],
         tail: Box::new(Term::Nil),
     };
     rpc.call(ets, info_f, args)
@@ -583,8 +583,8 @@ pub fn first_keys(
     table: EtsTableId,
     max: usize,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<Term>>), ClusterError> {
-    let module = known_atom("erly_companion");
-    let func = known_atom("ets_first_keys");
+    let module = Atom::known("erly_companion");
+    let func = Atom::known("ets_first_keys");
 
     // OTP integers are arbitrary precision; usize fits in u64 on 64-bit.
     // Encode as SmallInteger if it fits (0..=255), Integer if it fits i32,
@@ -662,8 +662,4 @@ fn usize_to_term(n: usize) -> Term {
             digits: (n as u64).to_le_bytes().into_iter().collect(),
         })
     }
-}
-
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }

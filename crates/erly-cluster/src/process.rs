@@ -190,8 +190,8 @@ pub enum WhereisTarget {
 pub fn list(
     rpc: &mut Rpc,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<Pid>>), ClusterError> {
-    let erlang = known_atom("erlang");
-    let processes = known_atom("processes");
+    let erlang = Atom::known("erlang");
+    let processes = Atom::known("processes");
     let (id, msg) = rpc.call(erlang, processes, Term::Nil);
     let parser = ReplyParser::new(parse_pid_list);
     Ok((id, msg, parser))
@@ -232,8 +232,8 @@ pub fn info(
 pub fn registered(
     rpc: &mut Rpc,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<RegisteredEntry>>), ClusterError> {
-    let erlang = known_atom("erlang");
-    let registered = known_atom("registered");
+    let erlang = Atom::known("erlang");
+    let registered = Atom::known("registered");
     let (id, msg) = rpc.call(erlang, registered, Term::Nil);
     let parser = ReplyParser::new(parse_registered);
     Ok((id, msg, parser))
@@ -259,8 +259,8 @@ pub fn whereis(
     rpc: &mut Rpc,
     name: Atom,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Option<WhereisTarget>>), ClusterError> {
-    let erlang = known_atom("erlang");
-    let whereis = known_atom("whereis");
+    let erlang = Atom::known("erlang");
+    let whereis = Atom::known("whereis");
     let args = Term::List {
         elements: vec![Term::Atom(name)],
         tail: Box::new(Term::Nil),
@@ -287,8 +287,8 @@ pub fn is_alive(
     rpc: &mut Rpc,
     pid: Pid,
 ) -> Result<(PendingId, DistMessage, ReplyParser<bool>), ClusterError> {
-    let erlang = known_atom("erlang");
-    let is_process_alive = known_atom("is_process_alive");
+    let erlang = Atom::known("erlang");
+    let is_process_alive = Atom::known("is_process_alive");
     let args = Term::List {
         elements: vec![Term::Pid(pid)],
         tail: Box::new(Term::Nil),
@@ -343,7 +343,3 @@ fn reply_parse_error_from_process_info(err: ProcessInfoError) -> ReplyParseError
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}

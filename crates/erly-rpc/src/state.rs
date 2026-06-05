@@ -173,7 +173,7 @@ impl GleaderSlot {
         match self {
             GleaderSlot::Pid(p) => Term::Pid(p),
             GleaderSlot::SendStdoutToCaller(p) => Term::Tuple(vec![
-                Term::Atom(known_atom("send_stdout_to_caller")),
+                Term::Atom(Atom::known("send_stdout_to_caller")),
                 Term::Pid(p),
             ]),
         }
@@ -445,16 +445,16 @@ impl Rpc {
             self_pid,
             self_node_atom: atom_from_node_name(&local),
             self_creation: local.creation.get(),
-            rex_atom: known_atom("rex"),
-            gen_call_atom: known_atom("$gen_call"),
-            gen_cast_atom: known_atom("$gen_cast"),
-            call_atom: known_atom("call"),
-            cast_atom: known_atom("cast"),
-            block_call_atom: known_atom("block_call"),
-            alias_atom: known_atom("alias"),
-            erpc_atom: known_atom("erpc"),
-            execute_call_atom: known_atom("execute_call"),
-            execute_cast_atom: known_atom("execute_cast"),
+            rex_atom: Atom::known("rex"),
+            gen_call_atom: Atom::known("$gen_call"),
+            gen_cast_atom: Atom::known("$gen_cast"),
+            call_atom: Atom::known("call"),
+            cast_atom: Atom::known("cast"),
+            block_call_atom: Atom::known("block_call"),
+            alias_atom: Atom::known("alias"),
+            erpc_atom: Atom::known("erpc"),
+            execute_call_atom: Atom::known("execute_call"),
+            execute_cast_atom: Atom::known("execute_cast"),
             spawn_negotiated,
             next_alias_counter: 1,
             ref_instance_word,
@@ -463,7 +463,7 @@ impl Rpc {
             alias_index: HashMap::new(),
             spawn_index: HashMap::new(),
             outbound: VecDeque::new(),
-            noproc_atom: known_atom("noproc"),
+            noproc_atom: Atom::known("noproc"),
             default_gleader: None,
             close_reason: None,
         }
@@ -1595,8 +1595,4 @@ fn atom_from_node_name(local: &LocalCaller) -> Atom {
     // NodeName::parse enforces the 255-codepoint OTP atom cap on its full
     // input, so `Atom::from_utf8` always succeeds on a NodeName's bytes.
     Atom::from_utf8(local.node.as_str().as_bytes()).expect("NodeName is always a valid atom")
-}
-
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }

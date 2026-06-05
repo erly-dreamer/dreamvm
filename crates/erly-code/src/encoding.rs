@@ -42,8 +42,8 @@ pub use erly_rpc::RpcEnvelope;
 /// Reference: `lib/kernel/src/code.erl:794-797`.
 pub fn encode_all_loaded_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("code"),
-        function: known_atom("all_loaded"),
+        module: Atom::known("code"),
+        function: Atom::known("all_loaded"),
         args: Term::Nil,
         label: "code:all_loaded",
     }
@@ -61,8 +61,8 @@ pub fn encode_all_loaded_call() -> RpcEnvelope {
 /// Reference: `lib/kernel/src/code.erl:1779-1789`.
 pub fn encode_which_call(module: &Atom) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("code"),
-        function: known_atom("which"),
+        module: Atom::known("code"),
+        function: Atom::known("which"),
         args: list1(Term::Atom(module.clone())),
         label: "code:which",
     }
@@ -76,8 +76,8 @@ pub fn encode_which_call(module: &Atom) -> RpcEnvelope {
 /// Reference: `lib/kernel/src/code.erl:2083-2089`.
 pub fn encode_module_status_call(module: &Atom) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("code"),
-        function: known_atom("module_status"),
+        module: Atom::known("code"),
+        function: Atom::known("module_status"),
         args: list1(Term::Atom(module.clone())),
         label: "code:module_status",
     }
@@ -105,8 +105,8 @@ pub fn encode_module_status_list_call(modules: &[Atom]) -> RpcEnvelope {
         }
     };
     RpcEnvelope {
-        module: known_atom("code"),
-        function: known_atom("module_status"),
+        module: Atom::known("code"),
+        function: Atom::known("module_status"),
         args: list1(module_list),
         label: "code:module_status/1[list]",
     }
@@ -121,8 +121,8 @@ pub fn encode_module_status_list_call(modules: &[Atom]) -> RpcEnvelope {
 /// Reference: `lib/kernel/src/code.erl:2054-2057`.
 pub fn encode_module_status_all_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("code"),
-        function: known_atom("module_status"),
+        module: Atom::known("code"),
+        function: Atom::known("module_status"),
         args: Term::Nil,
         label: "code:module_status/0",
     }
@@ -137,8 +137,8 @@ pub fn encode_module_status_all_call() -> RpcEnvelope {
 /// Reference: `lib/kernel/src/code.erl:1063-1065`.
 pub fn encode_get_path_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("code"),
-        function: known_atom("get_path"),
+        module: Atom::known("code"),
+        function: Atom::known("get_path"),
         args: Term::Nil,
         label: "code:get_path",
     }
@@ -152,8 +152,8 @@ pub fn encode_get_path_call() -> RpcEnvelope {
 /// Reference: `lib/kernel/src/code.erl:1278-1279`.
 pub fn encode_get_mode_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("code"),
-        function: known_atom("get_mode"),
+        module: Atom::known("code"),
+        function: Atom::known("get_mode"),
         args: Term::Nil,
         label: "code:get_mode",
     }
@@ -173,8 +173,8 @@ pub fn encode_get_mode_call() -> RpcEnvelope {
 /// `lib/kernel/src/code_server.erl:1202-1204`.
 pub fn encode_purge_call(module: &Atom) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("code"),
-        function: known_atom("purge"),
+        module: Atom::known("code"),
+        function: Atom::known("purge"),
         args: list1(Term::Atom(module.clone())),
         label: "code:purge",
     }
@@ -195,8 +195,8 @@ pub fn encode_purge_call(module: &Atom) -> RpcEnvelope {
 /// Reference: `lib/kernel/src/code.erl:738-740`.
 pub fn encode_soft_purge_call(module: &Atom) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("code"),
-        function: known_atom("soft_purge"),
+        module: Atom::known("code"),
+        function: Atom::known("soft_purge"),
         args: list1(Term::Atom(module.clone())),
         label: "code:soft_purge",
     }
@@ -211,8 +211,4 @@ fn list1(elem: Term) -> Term {
         elements: vec![elem],
         tail: Box::new(Term::Nil),
     }
-}
-
-pub(crate) fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }

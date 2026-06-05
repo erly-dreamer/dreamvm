@@ -110,15 +110,11 @@ pub enum AppStopResult {
 // ---------------------------------------------------------------------------
 
 fn application_atom() -> Atom {
-    known_atom("application")
-}
-
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits OTP cap")
+    Atom::known("application")
 }
 
 fn atom_term(s: &str) -> Term {
-    Term::Atom(known_atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn one_arg_list(a: Term) -> Term {
@@ -149,7 +145,7 @@ pub fn start(
 ) -> Result<(PendingId, DistMessage, ReplyParser<AppStartResult>), MutateError> {
     let (id, msg) = rpc.call(
         application_atom(),
-        known_atom("start"),
+        Atom::known("start"),
         one_arg_list(Term::Atom(app)),
     );
     let parser = ReplyParser::new(|t| parse_start_reply(t, "application:start/1"));
@@ -168,7 +164,7 @@ pub fn start_typed(
     let type_term = atom_term(start_type.as_atom_str());
     let (id, msg) = rpc.call(
         application_atom(),
-        known_atom("start"),
+        Atom::known("start"),
         two_arg_list(Term::Atom(app), type_term),
     );
     let parser = ReplyParser::new(|t| parse_start_reply(t, "application:start/2"));
@@ -188,7 +184,7 @@ pub fn ensure_started(
 ) -> Result<(PendingId, DistMessage, ReplyParser<AppStartResult>), MutateError> {
     let (id, msg) = rpc.call(
         application_atom(),
-        known_atom("ensure_started"),
+        Atom::known("ensure_started"),
         one_arg_list(Term::Atom(app)),
     );
     let parser = ReplyParser::new(|t| parse_start_reply(t, "application:ensure_started/1"));
@@ -204,7 +200,7 @@ pub fn ensure_started_typed(
     let type_term = atom_term(start_type.as_atom_str());
     let (id, msg) = rpc.call(
         application_atom(),
-        known_atom("ensure_started"),
+        Atom::known("ensure_started"),
         two_arg_list(Term::Atom(app), type_term),
     );
     let parser = ReplyParser::new(|t| parse_start_reply(t, "application:ensure_started/2"));
@@ -221,7 +217,7 @@ pub fn stop(
 ) -> Result<(PendingId, DistMessage, ReplyParser<AppStopResult>), MutateError> {
     let (id, msg) = rpc.call(
         application_atom(),
-        known_atom("stop"),
+        Atom::known("stop"),
         one_arg_list(Term::Atom(app)),
     );
     let parser = ReplyParser::new(|t| parse_stop_reply(t, "application:stop/1"));

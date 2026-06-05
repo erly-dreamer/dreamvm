@@ -53,7 +53,7 @@ impl AppTimeout {
                     })
                 }
             }
-            AppTimeout::Infinity => Term::Atom(crate::keys::known_atom("infinity")),
+            AppTimeout::Infinity => Term::Atom(Atom::known("infinity")),
         }
     }
 }

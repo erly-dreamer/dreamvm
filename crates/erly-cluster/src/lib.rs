@@ -698,8 +698,8 @@ impl<'a, A: Adapter> Session<'a, A> {
         module: erly_symbols::Atom,
         deadline: Instant,
     ) -> Result<(), SessionError<A::Error>> {
-        let code = known_atom("code");
-        let which = known_atom("which");
+        let code = erly_symbols::Atom::known("code");
+        let which = erly_symbols::Atom::known("which");
         let args = erly_etf::Term::List {
             elements: vec![erly_etf::Term::Atom(module.clone())],
             tail: Box::new(erly_etf::Term::Nil),
@@ -863,10 +863,6 @@ fn observe_close_reason(events: &[DistEvent]) -> Option<erly_erldist::NodeDownRe
     })
 }
 
-fn known_atom(s: &str) -> erly_symbols::Atom {
-    erly_symbols::Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
-
 fn companion_atom() -> erly_symbols::Atom {
-    known_atom("erly_companion")
+    erly_symbols::Atom::known("erly_companion")
 }

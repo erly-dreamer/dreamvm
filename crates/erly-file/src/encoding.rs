@@ -34,8 +34,8 @@ use crate::types::FileTimeFormat;
 /// Reference: `kernel/src/file.erl:1075-1076`.
 pub fn encode_read_file_call(path: &str) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("file"),
-        function: known_atom("read_file"),
+        module: erly_symbols::Atom::known("file"),
+        function: erly_symbols::Atom::known("read_file"),
         args: list1(str_to_charlist(path)),
         label: "file:read_file/1",
     }
@@ -50,8 +50,8 @@ pub fn encode_read_file_call(path: &str) -> RpcEnvelope {
 /// Reference: `kernel/src/file.erl:1044-1045`.
 pub fn encode_list_dir_call(path: &str) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("file"),
-        function: known_atom("list_dir"),
+        module: erly_symbols::Atom::known("file"),
+        function: erly_symbols::Atom::known("list_dir"),
         args: list1(str_to_charlist(path)),
         label: "file:list_dir/1",
     }
@@ -68,8 +68,8 @@ pub fn encode_list_dir_call(path: &str) -> RpcEnvelope {
 /// Reference: `kernel/src/file.erl:665-666`.
 pub fn encode_read_file_info_call(path: &str) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("file"),
-        function: known_atom("read_file_info"),
+        module: erly_symbols::Atom::known("file"),
+        function: erly_symbols::Atom::known("read_file_info"),
         args: list1(str_to_charlist(path)),
         label: "file:read_file_info/1",
     }
@@ -99,8 +99,8 @@ pub fn encode_read_file_info_with_opts_call(
         tail: Box::new(Term::Nil),
     };
     RpcEnvelope {
-        module: known_atom("file"),
-        function: known_atom("read_file_info"),
+        module: erly_symbols::Atom::known("file"),
+        function: erly_symbols::Atom::known("read_file_info"),
         args,
         label: "file:read_file_info/2",
     }
@@ -131,8 +131,4 @@ pub(crate) fn str_to_charlist(s: &str) -> Term {
             tail: Box::new(Term::Nil),
         }
     }
-}
-
-pub(crate) fn known_atom(s: &str) -> erly_symbols::Atom {
-    erly_symbols::Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }

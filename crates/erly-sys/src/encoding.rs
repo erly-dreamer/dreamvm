@@ -42,8 +42,8 @@ pub use erly_rpc::RpcEnvelope;
 /// Reference: `lib/stdlib/src/sys.erl::get_status/1` spec, lines 296-305.
 pub fn encode_get_status_call(name: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("sys"),
-        function: known_atom("get_status"),
+        module: Atom::known("sys"),
+        function: Atom::known("get_status"),
         args: list1(name),
         label: "sys:get_status",
     }
@@ -58,8 +58,8 @@ pub fn encode_get_status_call(name: Term) -> RpcEnvelope {
 /// Reference: `lib/stdlib/src/sys.erl::get_state/1` spec, lines 336-345.
 pub fn encode_get_state_call(name: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("sys"),
-        function: known_atom("get_state"),
+        module: Atom::known("sys"),
+        function: Atom::known("get_state"),
         args: list1(name),
         label: "sys:get_state",
     }
@@ -73,8 +73,8 @@ pub fn encode_get_state_call(name: Term) -> RpcEnvelope {
 /// Reference: `lib/stdlib/src/sys.erl::log/2` spec, lines 570-577.
 pub fn encode_log_call(name: Term, flag: LogFlag) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("sys"),
-        function: known_atom("log"),
+        module: Atom::known("sys"),
+        function: Atom::known("log"),
         args: list2(name, log_flag_term(flag)),
         label: "sys:log",
     }
@@ -88,8 +88,8 @@ pub fn encode_log_call(name: Term, flag: LogFlag) -> RpcEnvelope {
 /// Reference: `lib/stdlib/src/sys.erl::statistics/2` spec, lines 639-652.
 pub fn encode_statistics_call(name: Term, flag: StatisticsFlag) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("sys"),
-        function: known_atom("statistics"),
+        module: Atom::known("sys"),
+        function: Atom::known("statistics"),
         args: list2(name, statistics_flag_term(flag)),
         label: "sys:statistics",
     }
@@ -104,8 +104,8 @@ pub fn encode_statistics_call(name: Term, flag: StatisticsFlag) -> RpcEnvelope {
 /// Reference: `lib/stdlib/src/sys.erl::suspend/1` spec.
 pub fn encode_suspend_call(name: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("sys"),
-        function: known_atom("suspend"),
+        module: Atom::known("sys"),
+        function: Atom::known("suspend"),
         args: list1(name),
         label: "sys:suspend",
     }
@@ -119,8 +119,8 @@ pub fn encode_suspend_call(name: Term) -> RpcEnvelope {
 /// Reference: `lib/stdlib/src/sys.erl::resume/1` spec.
 pub fn encode_resume_call(name: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("sys"),
-        function: known_atom("resume"),
+        module: Atom::known("sys"),
+        function: Atom::known("resume"),
         args: list1(name),
         label: "sys:resume",
     }
@@ -215,12 +215,7 @@ fn list2(a: Term, b: Term) -> Term {
     }
 }
 
-/// Intern a statically-known UTF-8 atom.
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
-
 /// Intern a statically-known UTF-8 atom and wrap in `Term::Atom`.
 fn known_atom_term(s: &str) -> Term {
-    Term::Atom(known_atom(s))
+    Term::Atom(Atom::known(s))
 }

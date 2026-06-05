@@ -242,8 +242,8 @@ pub fn supervision_tree(
     rpc: &mut Rpc,
     root: SupervisorRef,
 ) -> Result<(PendingId, DistMessage, ReplyParser<SupervisionTree>), ClusterError> {
-    let supervisor = known_atom("supervisor");
-    let which_children = known_atom("which_children");
+    let supervisor = Atom::known("supervisor");
+    let which_children = Atom::known("which_children");
     let args = Term::List {
         elements: vec![root.to_term()],
         tail: Box::new(Term::Nil),
@@ -323,8 +323,8 @@ pub fn application_master(
     rpc: &mut Rpc,
     app: Atom,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Option<Pid>>), ClusterError> {
-    let application_controller = known_atom("application_controller");
-    let get_master = known_atom("get_master");
+    let application_controller = Atom::known("application_controller");
+    let get_master = Atom::known("get_master");
     let args = Term::List {
         elements: vec![Term::Atom(app)],
         tail: Box::new(Term::Nil),
@@ -354,8 +354,8 @@ pub fn count_children(
     rpc: &mut Rpc,
     root: SupervisorRef,
 ) -> Result<(PendingId, DistMessage, ReplyParser<ChildCounts>), ClusterError> {
-    let supervisor = known_atom("supervisor");
-    let count_children_fn = known_atom("count_children");
+    let supervisor = Atom::known("supervisor");
+    let count_children_fn = Atom::known("count_children");
     let args = Term::List {
         elements: vec![root.to_term()],
         tail: Box::new(Term::Nil),
@@ -422,8 +422,8 @@ pub fn application_master_child(
     rpc: &mut Rpc,
     master: Pid,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Option<Pid>>), ClusterError> {
-    let application_master = known_atom("application_master");
-    let get_child = known_atom("get_child");
+    let application_master = Atom::known("application_master");
+    let get_child = Atom::known("get_child");
     let args = Term::List {
         elements: vec![Term::Pid(master)],
         tail: Box::new(Term::Nil),
@@ -505,7 +505,3 @@ fn reply_parse_error_from_app_runtime(err: AppRuntimeError) -> ReplyParseError {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}

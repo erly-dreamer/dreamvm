@@ -133,25 +133,25 @@ impl MaxHeapSizeOpts {
         // Otherwise encode as a map.
         let mut pairs: Vec<(Term, Term)> = Vec::new();
         pairs.push((
-            Term::Atom(known_atom("size")),
+            Term::Atom(Atom::known("size")),
             Term::Integer(self.size.try_into().unwrap_or(i32::MAX)),
         ));
         if let Some(k) = self.kill {
             pairs.push((
-                Term::Atom(known_atom("kill")),
-                Term::Atom(known_atom(if k { "true" } else { "false" })),
+                Term::Atom(Atom::known("kill")),
+                Term::Atom(Atom::known(if k { "true" } else { "false" })),
             ));
         }
         if let Some(el) = self.error_logger {
             pairs.push((
-                Term::Atom(known_atom("error_logger")),
-                Term::Atom(known_atom(if el { "true" } else { "false" })),
+                Term::Atom(Atom::known("error_logger")),
+                Term::Atom(Atom::known(if el { "true" } else { "false" })),
             ));
         }
         if let Some(isb) = self.include_shared_binaries {
             pairs.push((
-                Term::Atom(known_atom("include_shared_binaries")),
-                Term::Atom(known_atom(if isb { "true" } else { "false" })),
+                Term::Atom(Atom::known("include_shared_binaries")),
+                Term::Atom(Atom::known(if isb { "true" } else { "false" })),
             ));
         }
         Term::Map(pairs)
@@ -216,16 +216,16 @@ impl ProcessFlag {
     /// Convert the flag value to an ETF term.
     fn value_term(&self) -> Term {
         match self {
-            Self::TrapExit(b) => Term::Atom(known_atom(if *b { "true" } else { "false" })),
-            Self::Priority(p) => Term::Atom(known_atom(p.as_atom_str())),
+            Self::TrapExit(b) => Term::Atom(Atom::known(if *b { "true" } else { "false" })),
+            Self::Priority(p) => Term::Atom(Atom::known(p.as_atom_str())),
             Self::MinHeapSize(n) => Term::Integer((*n).try_into().unwrap_or(i32::MAX)),
             Self::MinBinVheapSize(n) => Term::Integer((*n).try_into().unwrap_or(i32::MAX)),
             Self::MaxHeapSize(opts) => opts.to_term(),
-            Self::MessageQueueData(mqd) => Term::Atom(known_atom(mqd.as_atom_str())),
+            Self::MessageQueueData(mqd) => Term::Atom(Atom::known(mqd.as_atom_str())),
             Self::SaveCalls(n) => Term::Integer(*n as i32),
-            Self::Sensitive(b) => Term::Atom(known_atom(if *b { "true" } else { "false" })),
+            Self::Sensitive(b) => Term::Atom(Atom::known(if *b { "true" } else { "false" })),
             Self::FullsweepAfter(n) => Term::Integer(*n as i32),
-            Self::AsyncDist(b) => Term::Atom(known_atom(if *b { "true" } else { "false" })),
+            Self::AsyncDist(b) => Term::Atom(Atom::known(if *b { "true" } else { "false" })),
         }
     }
 }
@@ -233,10 +233,6 @@ impl ProcessFlag {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits OTP cap")
-}
 
 fn list2(a: Term, b: Term) -> Term {
     Term::List {
@@ -356,11 +352,11 @@ pub fn set_flag(
     flag: ProcessFlag,
 ) -> Result<(PendingId, DistMessage, ReplyParser<ProcessFlag>), MutateError> {
     let flag_atom_str = flag.flag_atom();
-    let flag_term = Term::Atom(known_atom(flag_atom_str));
+    let flag_term = Term::Atom(Atom::known(flag_atom_str));
     let value_term = flag.value_term();
     let (id, msg) = rpc.call(
-        known_atom("erlang"),
-        known_atom("process_flag"),
+        Atom::known("erlang"),
+        Atom::known("process_flag"),
         list2(flag_term, value_term),
     );
     let parser =
@@ -378,11 +374,11 @@ pub fn set_save_calls(
     n: u32,
 ) -> Result<(PendingId, DistMessage, ReplyParser<u32>), MutateError> {
     let (id, msg) = rpc.call(
-        known_atom("erlang"),
-        known_atom("process_flag"),
+        Atom::known("erlang"),
+        Atom::known("process_flag"),
         list3(
             Term::Pid(pid),
-            Term::Atom(known_atom("save_calls")),
+            Term::Atom(Atom::known("save_calls")),
             Term::Integer(n as i32),
         ),
     );

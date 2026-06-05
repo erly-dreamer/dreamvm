@@ -4,16 +4,6 @@
 //! Closed at v0.1; a `Custom(Atom)` escape hatch is deferred per the scope
 //! doc -- vendor / long-tail keys land in `AppKeys::other` from `get_all_key`.
 
-use erly_symbols::Atom;
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-pub(crate) fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
-
 // ---------------------------------------------------------------------------
 // ApplicationKey
 // ---------------------------------------------------------------------------

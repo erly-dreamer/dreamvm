@@ -29,7 +29,7 @@ pub use erly_rpc::RpcEnvelope;
 ///
 /// Reference: `lib/kernel/src/pg.erl` line 180 (`?DEFAULT_SCOPE = ?MODULE`).
 pub fn default_scope() -> Atom {
-    known_atom("pg")
+    Atom::known("pg")
 }
 
 /// Encode a `pg:which_groups(Scope)` envelope.
@@ -44,8 +44,8 @@ pub fn default_scope() -> Atom {
 /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
 pub fn encode_which_groups_call(scope: Atom) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("pg"),
-        function: known_atom("which_groups"),
+        module: Atom::known("pg"),
+        function: Atom::known("which_groups"),
         args: list1(Term::Atom(scope)),
         label: "pg:which_groups",
     }
@@ -63,8 +63,8 @@ pub fn encode_which_groups_call(scope: Atom) -> RpcEnvelope {
 /// Reference: `lib/kernel/src/pg.erl::get_members/2` spec, lines 357-375.
 pub fn encode_get_members_call(scope: Atom, group: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("pg"),
-        function: known_atom("get_members"),
+        module: Atom::known("pg"),
+        function: Atom::known("get_members"),
         args: list2(Term::Atom(scope), group),
         label: "pg:get_members",
     }
@@ -81,8 +81,8 @@ pub fn encode_get_members_call(scope: Atom, group: Term) -> RpcEnvelope {
 /// Reference: `lib/kernel/src/pg.erl::get_local_members/2` spec, lines 380-398.
 pub fn encode_get_local_members_call(scope: Atom, group: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("pg"),
-        function: known_atom("get_local_members"),
+        module: Atom::known("pg"),
+        function: Atom::known("get_local_members"),
         args: list2(Term::Atom(scope), group),
         label: "pg:get_local_members",
     }
@@ -106,9 +106,4 @@ fn list2(a: Term, b: Term) -> Term {
         elements: vec![a, b],
         tail: Box::new(Term::Nil),
     }
-}
-
-/// Intern a statically-known UTF-8 atom.
-pub(crate) fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }

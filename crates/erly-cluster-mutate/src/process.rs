@@ -62,8 +62,8 @@ impl ExitOpts {
                     ExitPriority::Max => "max",
                 };
                 let pair = Term::Tuple(vec![
-                    Term::Atom(known_atom("priority")),
-                    Term::Atom(known_atom(prio_atom)),
+                    Term::Atom(Atom::known("priority")),
+                    Term::Atom(Atom::known(prio_atom)),
                 ]);
                 Term::List {
                     elements: vec![pair],
@@ -95,13 +95,13 @@ impl SuspendOpts {
     fn to_term(&self) -> Term {
         let mut elements = Vec::new();
         if self.asynchronous {
-            elements.push(Term::Atom(known_atom("asynchronous")));
+            elements.push(Term::Atom(Atom::known("asynchronous")));
         }
         if self.unless_suspending {
-            elements.push(Term::Atom(known_atom("unless_suspending")));
+            elements.push(Term::Atom(Atom::known("unless_suspending")));
         }
         if self.no_suspending {
-            elements.push(Term::Atom(known_atom("no_suspending")));
+            elements.push(Term::Atom(Atom::known("no_suspending")));
         }
         if elements.is_empty() {
             Term::Nil
@@ -118,12 +118,8 @@ impl SuspendOpts {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits OTP cap")
-}
-
 fn erlang_atom() -> Atom {
-    known_atom("erlang")
+    Atom::known("erlang")
 }
 
 fn list2(a: Term, b: Term) -> Term {
@@ -201,7 +197,7 @@ pub fn exit(
 ) -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError> {
     let (id, msg) = rpc.call(
         erlang_atom(),
-        known_atom("exit"),
+        Atom::known("exit"),
         list2(Term::Pid(pid), reason),
     );
     let parser = ReplyParser::new(|t| parse_true_reply(t, "erlang:exit/2"));
@@ -222,7 +218,7 @@ pub fn exit_opts(
     let opts_term = opts.to_term();
     let (id, msg) = rpc.call(
         erlang_atom(),
-        known_atom("exit"),
+        Atom::known("exit"),
         list3(Term::Pid(pid), reason, opts_term),
     );
     let parser = ReplyParser::new(|t| parse_true_reply(t, "erlang:exit/3"));
@@ -239,7 +235,7 @@ pub fn suspend(
 ) -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError> {
     let (id, msg) = rpc.call(
         erlang_atom(),
-        known_atom("suspend_process"),
+        Atom::known("suspend_process"),
         Term::List {
             elements: vec![Term::Pid(pid)],
             tail: Box::new(Term::Nil),
@@ -261,7 +257,7 @@ pub fn suspend_opts(
     let opts_term = opts.to_term();
     let (id, msg) = rpc.call(
         erlang_atom(),
-        known_atom("suspend_process"),
+        Atom::known("suspend_process"),
         list2(Term::Pid(pid), opts_term),
     );
     let parser = ReplyParser::new(|t| parse_suspend_reply(t, "erlang:suspend_process/2"));
@@ -278,7 +274,7 @@ pub fn resume(
 ) -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError> {
     let (id, msg) = rpc.call(
         erlang_atom(),
-        known_atom("resume_process"),
+        Atom::known("resume_process"),
         Term::List {
             elements: vec![Term::Pid(pid)],
             tail: Box::new(Term::Nil),

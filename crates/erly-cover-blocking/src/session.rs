@@ -27,10 +27,6 @@ use crate::types::{
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits OTP cap")
-}
-
 fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CoverClientError> {
     adapter
         .send(msg)
@@ -98,7 +94,7 @@ fn query_loaded_modules<A: Adapter>(
     adapter: &mut A,
     timeout: Duration,
 ) -> Result<Vec<Atom>, CoverClientError> {
-    let (pending_id, msg) = rpc.call(known_atom("erlang"), known_atom("loaded"), Term::Nil);
+    let (pending_id, msg) = rpc.call(Atom::known("erlang"), Atom::known("loaded"), Term::Nil);
     send_msg(adapter, msg)?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "erlang:loaded/0")?;
     parse_loaded_modules(reply)
@@ -193,13 +189,17 @@ pub(crate) fn probe_companion_present<A: Adapter>(
 ) -> Result<(), CoverClientError> {
     let args = Term::List {
         elements: vec![
-            Term::Atom(known_atom("erly_companion")),
-            Term::Atom(known_atom("cover_instrument")),
+            Term::Atom(Atom::known("erly_companion")),
+            Term::Atom(Atom::known("cover_instrument")),
             Term::Integer(3),
         ],
         tail: Box::new(Term::Nil),
     };
-    let (pending_id, msg) = rpc.call(known_atom("erlang"), known_atom("function_exported"), args);
+    let (pending_id, msg) = rpc.call(
+        Atom::known("erlang"),
+        Atom::known("function_exported"),
+        args,
+    );
     send_msg(adapter, msg)?;
     let reply = drive_pending(
         adapter,
@@ -298,8 +298,8 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         } else {
             let coverage_support = {
                 let (pending_id, msg) = rpc.call(
-                    known_atom("code"),
-                    known_atom("coverage_support"),
+                    Atom::known("code"),
+                    Atom::known("coverage_support"),
                     args_coverage_support(),
                 );
                 send_msg(adapter, msg)?;
@@ -585,8 +585,8 @@ impl<A: Adapter> Drop for CoverSession<'_, A> {
             // fire-and-forget dispatch is skipped.
             if let Ok(args) = args_cleanup_anchor_term(pid, action_count) {
                 let (_pending_id, msg) = self.rpc.call(
-                    known_atom("erly_companion"),
-                    known_atom("cleanup_anchor"),
+                    Atom::known("erly_companion"),
+                    Atom::known("cleanup_anchor"),
                     args,
                 );
                 let _ = self.adapter.send(msg);
@@ -606,8 +606,8 @@ fn native_set_coverage_mode<A: Adapter>(
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
     let (pending_id, msg) = rpc.call(
-        known_atom("code"),
-        known_atom("set_coverage_mode"),
+        Atom::known("code"),
+        Atom::known("set_coverage_mode"),
         args_set_coverage_mode(mode),
     );
     send_msg(adapter, msg)?;
@@ -639,8 +639,8 @@ fn native_snapshot<A: Adapter>(
     };
     for module in modules {
         let (pending_id, msg) = rpc.call(
-            known_atom("code"),
-            known_atom("get_coverage"),
+            Atom::known("code"),
+            Atom::known("get_coverage"),
             args_get_coverage(mode, module),
         );
         send_msg(adapter, msg)?;
@@ -667,8 +667,8 @@ fn native_reset<A: Adapter>(
 ) -> Result<(), CoverClientError> {
     for module in modules {
         let (pending_id, msg) = rpc.call(
-            known_atom("code"),
-            known_atom("reset_coverage"),
+            Atom::known("code"),
+            Atom::known("reset_coverage"),
             args_reset_coverage(module),
         );
         send_msg(adapter, msg)?;
@@ -687,8 +687,8 @@ fn update_anchor_actions<A: Adapter>(
 ) -> Result<(), CoverClientError> {
     use erly_anchor::args_update_anchor;
     let (pending_id, msg) = rpc.call(
-        known_atom("erly_companion"),
-        known_atom("update_anchor"),
+        Atom::known("erly_companion"),
+        Atom::known("update_anchor"),
         args_update_anchor(pid, actions),
     );
     send_msg(adapter, msg)?;
@@ -723,8 +723,8 @@ fn cleanup_anchor_now<A: Adapter>(
 ) -> Result<(), CoverClientError> {
     let args = args_cleanup_anchor_term(pid, action_count)?;
     let (pending_id, msg) = rpc.call(
-        known_atom("erly_companion"),
-        known_atom("cleanup_anchor"),
+        Atom::known("erly_companion"),
+        Atom::known("cleanup_anchor"),
         args,
     );
     send_msg(adapter, msg)?;

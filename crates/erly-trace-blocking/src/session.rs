@@ -21,10 +21,6 @@ use crate::recipe::{
     encode_tracer_call,
 };
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
-
 /// A live tracer attached to a remote BEAM node.
 ///
 /// Owns the dist control plane (an [`Adapter`]) and an [`Rpc`] state
@@ -141,8 +137,8 @@ impl<A: Adapter> TraceClient<A> {
     /// Returns the peer's `node()` atom on success.
     pub fn probe(&mut self) -> Result<Atom, TraceClientError> {
         let term = self.run_rpc(RpcEnvelope {
-            module: known_atom("erlang"),
-            function: known_atom("node"),
+            module: Atom::known("erlang"),
+            function: Atom::known("node"),
             args: Term::Nil,
             label: "erlang:node",
         })?;
@@ -709,8 +705,8 @@ mod tests {
     #[test]
     fn check_trace_pattern_reply_detects_badrpc() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("badrpc")),
-            Term::Atom(known_atom("nodedown")),
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
         ]);
         let err = check_trace_pattern_reply(&reply).unwrap_err();
         assert!(
@@ -728,8 +724,8 @@ mod tests {
     #[test]
     fn check_setup_reply_detects_badrpc() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("badrpc")),
-            Term::Atom(known_atom("nodedown")),
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
         ]);
         let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
         assert!(
@@ -741,8 +737,8 @@ mod tests {
     #[test]
     fn parse_listen_port_reply_detects_badrpc() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("badrpc")),
-            Term::Atom(known_atom("nodedown")),
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
         ]);
         let err = parse_listen_port_reply(&reply).unwrap_err();
         assert!(
@@ -764,15 +760,15 @@ mod tests {
         // {ok, [{matched, 'node@host', 0, {error, some_reason}}]}
         // models the shape dbg:do_tp_on_nodes emits when per-node tp fails.
         let rpc_error = Term::Tuple(vec![
-            Term::Atom(known_atom("error")),
-            Term::Atom(known_atom("some_reason")),
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("some_reason")),
         ]);
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("ok")),
+            Term::Atom(Atom::known("ok")),
             Term::List {
                 elements: vec![Term::Tuple(vec![
-                    Term::Atom(known_atom("matched")),
-                    Term::Atom(known_atom("node@host")),
+                    Term::Atom(Atom::known("matched")),
+                    Term::Atom(Atom::known("node@host")),
                     Term::SmallInteger(0),
                     rpc_error.clone(),
                 ])],
@@ -802,8 +798,8 @@ mod tests {
     #[test]
     fn check_trace_pattern_reply_surfaces_error_tuple() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("error")),
-            Term::Atom(known_atom("badarg")),
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("badarg")),
         ]);
         let err = check_trace_pattern_reply(&reply).unwrap_err();
         assert!(matches!(
@@ -817,7 +813,7 @@ mod tests {
 
     #[test]
     fn check_trace_pattern_reply_unexpected_shape() {
-        let reply = Term::Atom(known_atom("wat"));
+        let reply = Term::Atom(Atom::known("wat"));
         let err = check_trace_pattern_reply(&reply).unwrap_err();
         assert!(matches!(
             err,
@@ -831,11 +827,11 @@ mod tests {
     #[test]
     fn check_setup_reply_accepts_ok_match_list() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("ok")),
+            Term::Atom(Atom::known("ok")),
             Term::List {
                 elements: vec![Term::Tuple(vec![
-                    Term::Atom(known_atom("matched")),
-                    Term::Atom(known_atom("node@host")),
+                    Term::Atom(Atom::known("matched")),
+                    Term::Atom(Atom::known("node@host")),
                     Term::SmallInteger(3),
                 ])],
                 tail: Box::new(Term::Nil),
@@ -847,8 +843,8 @@ mod tests {
     #[test]
     fn check_setup_reply_surfaces_error() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("error")),
-            Term::Atom(known_atom("badarg")),
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("badarg")),
         ]);
         let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
         match err {
@@ -862,7 +858,7 @@ mod tests {
 
     #[test]
     fn check_setup_reply_unexpected_shape() {
-        let reply = Term::Atom(known_atom("yolo"));
+        let reply = Term::Atom(Atom::known("yolo"));
         let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
         assert!(matches!(
             err,
@@ -872,21 +868,21 @@ mod tests {
 
     #[test]
     fn parse_listen_port_reply_ok() {
-        let reply = Term::Tuple(vec![Term::Atom(known_atom("ok")), Term::Integer(54321)]);
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::Integer(54321)]);
         assert_eq!(parse_listen_port_reply(&reply).unwrap(), 54321);
     }
 
     #[test]
     fn parse_listen_port_reply_small_integer() {
-        let reply = Term::Tuple(vec![Term::Atom(known_atom("ok")), Term::SmallInteger(42)]);
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::SmallInteger(42)]);
         assert_eq!(parse_listen_port_reply(&reply).unwrap(), 42);
     }
 
     #[test]
     fn parse_listen_port_reply_error_term() {
         let reply = Term::Tuple(vec![
-            Term::Atom(known_atom("error")),
-            Term::Atom(known_atom("not_a_port")),
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("not_a_port")),
         ]);
         let err = parse_listen_port_reply(&reply).unwrap_err();
         assert!(matches!(
@@ -900,7 +896,7 @@ mod tests {
 
     #[test]
     fn parse_listen_port_reply_unexpected_shape() {
-        let reply = Term::Atom(known_atom("nope"));
+        let reply = Term::Atom(Atom::known("nope"));
         let err = parse_listen_port_reply(&reply).unwrap_err();
         assert!(matches!(err, TraceClientError::UnexpectedReply { .. }));
     }

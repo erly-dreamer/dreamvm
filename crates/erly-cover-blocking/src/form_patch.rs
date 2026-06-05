@@ -97,12 +97,8 @@ pub(crate) struct FormPatchModuleState {
 // Internal RPC helpers (use the session's Rpc + Adapter indirectly)
 // ---------------------------------------------------------------------------
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom")
-}
-
 fn a(s: &str) -> Atom {
-    known_atom(s)
+    Atom::known(s)
 }
 
 /// Drive one pending RPC call to completion, returning the reply term.

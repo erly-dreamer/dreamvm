@@ -25,10 +25,6 @@ use crate::{DistMessage, ReplyParser};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits OTP cap")
-}
-
 fn list1(a: Term) -> Term {
     Term::List {
         elements: vec![a],
@@ -128,8 +124,8 @@ pub fn register(
     pid: Pid,
 ) -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError> {
     let (id, msg) = rpc.call(
-        known_atom("erlang"),
-        known_atom("register"),
+        Atom::known("erlang"),
+        Atom::known("register"),
         list2(Term::Atom(name), Term::Pid(pid)),
     );
     let parser = ReplyParser::new(|t| parse_true_reply(t, "erlang:register/2"));
@@ -147,8 +143,8 @@ pub fn unregister(
     name: Atom,
 ) -> Result<(PendingId, DistMessage, ReplyParser<()>), MutateError> {
     let (id, msg) = rpc.call(
-        known_atom("erlang"),
-        known_atom("unregister"),
+        Atom::known("erlang"),
+        Atom::known("unregister"),
         list1(Term::Atom(name)),
     );
     let parser = ReplyParser::new(|t| parse_true_reply(t, "erlang:unregister/1"));

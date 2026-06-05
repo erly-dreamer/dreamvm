@@ -39,8 +39,8 @@ pub use erly_rpc::RpcEnvelope;
 /// lines 777-784.
 pub fn encode_which_children_call(sup_ref: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("supervisor"),
-        function: known_atom("which_children"),
+        module: Atom::known("supervisor"),
+        function: Atom::known("which_children"),
         args: list1(sup_ref),
         label: "supervisor:which_children",
     }
@@ -55,8 +55,8 @@ pub fn encode_which_children_call(sup_ref: Term) -> RpcEnvelope {
 /// lines 822-830.
 pub fn encode_count_children_call(sup_ref: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("supervisor"),
-        function: known_atom("count_children"),
+        module: Atom::known("supervisor"),
+        function: Atom::known("count_children"),
         args: list1(sup_ref),
         label: "supervisor:count_children",
     }
@@ -75,8 +75,8 @@ pub fn encode_count_children_call(sup_ref: Term) -> RpcEnvelope {
 /// lines 752-758.
 pub fn encode_get_childspec_call(sup_ref: Term, id: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("supervisor"),
-        function: known_atom("get_childspec"),
+        module: Atom::known("supervisor"),
+        function: Atom::known("get_childspec"),
         args: list2(sup_ref, id),
         label: "supervisor:get_childspec",
     }
@@ -97,8 +97,8 @@ pub fn encode_get_childspec_call(sup_ref: Term, id: Term) -> RpcEnvelope {
 /// supervisor pid from `which_children` on a parent or `erlang:whereis/1`.
 pub fn encode_get_callback_module_call(pid: Pid) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("supervisor"),
-        function: known_atom("get_callback_module"),
+        module: Atom::known("supervisor"),
+        function: Atom::known("get_callback_module"),
         args: list1(Term::Pid(pid)),
         label: "supervisor:get_callback_module",
     }
@@ -125,8 +125,8 @@ pub fn encode_get_callback_module_call(pid: Pid) -> RpcEnvelope {
 /// lines 644-651.
 pub fn encode_start_child_call(sup_ref: Term, child_spec_or_args: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("supervisor"),
-        function: known_atom("start_child"),
+        module: Atom::known("supervisor"),
+        function: Atom::known("start_child"),
         args: list2(sup_ref, child_spec_or_args),
         label: "supervisor:start_child",
     }
@@ -165,8 +165,8 @@ pub fn encode_start_child_call_typed(
 /// Reference: `lib/stdlib/src/supervisor.erl::restart_child/2`.
 pub fn encode_restart_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("supervisor"),
-        function: known_atom("restart_child"),
+        module: Atom::known("supervisor"),
+        function: Atom::known("restart_child"),
         args: list2(sup_ref, id),
         label: "supervisor:restart_child",
     }
@@ -180,8 +180,8 @@ pub fn encode_restart_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {
 /// Reference: `lib/stdlib/src/supervisor.erl::terminate_child/2`.
 pub fn encode_terminate_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("supervisor"),
-        function: known_atom("terminate_child"),
+        module: Atom::known("supervisor"),
+        function: Atom::known("terminate_child"),
         args: list2(sup_ref, id),
         label: "supervisor:terminate_child",
     }
@@ -197,8 +197,8 @@ pub fn encode_terminate_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {
 /// Reference: `lib/stdlib/src/supervisor.erl::delete_child/2`.
 pub fn encode_delete_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("supervisor"),
-        function: known_atom("delete_child"),
+        module: Atom::known("supervisor"),
+        function: Atom::known("delete_child"),
         args: list2(sup_ref, id),
         label: "supervisor:delete_child",
     }
@@ -243,9 +243,4 @@ fn list2(a: Term, b: Term) -> Term {
         elements: vec![a, b],
         tail: Box::new(Term::Nil),
     }
-}
-
-/// Intern a statically-known UTF-8 atom.
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }

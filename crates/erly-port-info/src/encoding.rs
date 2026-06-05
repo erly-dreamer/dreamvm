@@ -28,8 +28,8 @@ pub use erly_rpc::RpcEnvelope;
 /// Reference: `erts/preloaded/src/erlang.erl:5085-5087`.
 pub fn encode_ports_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("erlang"),
-        function: known_atom("ports"),
+        module: Atom::known("erlang"),
+        function: Atom::known("ports"),
         args: Term::Nil,
         label: "erlang:ports",
     }
@@ -43,8 +43,8 @@ pub fn encode_ports_call() -> RpcEnvelope {
 /// Reference: `erts/preloaded/src/erlang.erl:12248-12267`.
 pub fn encode_port_info_call_all(port: &Port) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("erlang"),
-        function: known_atom("port_info"),
+        module: Atom::known("erlang"),
+        function: Atom::known("port_info"),
         args: list1(Term::Port(port.clone())),
         label: "erlang:port_info/1",
     }
@@ -60,8 +60,8 @@ pub fn encode_port_info_call_all(port: &Port) -> RpcEnvelope {
 /// Reference: `erts/preloaded/src/erlang.erl:12269-12322`.
 pub fn encode_port_info_call_item(port: &Port, item: &Item) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("erlang"),
-        function: known_atom("port_info"),
+        module: Atom::known("erlang"),
+        function: Atom::known("port_info"),
         args: list2(Term::Port(port.clone()), item.to_term()),
         label: "erlang:port_info/2",
     }
@@ -83,8 +83,4 @@ fn list2(a: Term, b: Term) -> Term {
         elements: vec![a, b],
         tail: Box::new(Term::Nil),
     }
-}
-
-pub(crate) fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }

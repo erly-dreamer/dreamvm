@@ -168,10 +168,11 @@ impl Item {
     /// produces `Term::Tuple(vec![Atom("dictionary"), key.clone()])`.
     pub fn to_term(&self) -> Term {
         match self {
-            Self::DictionaryKey(key) => {
-                Term::Tuple(vec![Term::Atom(known_atom("dictionary")), key.clone()])
-            }
-            _ => Term::Atom(known_atom(self.atom_name())),
+            Self::DictionaryKey(key) => Term::Tuple(vec![
+                Term::Atom(erly_symbols::Atom::known("dictionary")),
+                key.clone(),
+            ]),
+            _ => Term::Atom(erly_symbols::Atom::known(self.atom_name())),
         }
     }
 
@@ -229,10 +230,6 @@ impl Item {
             Item::PriorityMessages,
         ]
     }
-}
-
-pub(crate) fn known_atom(s: &str) -> erly_symbols::Atom {
-    erly_symbols::Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }
 
 #[cfg(test)]

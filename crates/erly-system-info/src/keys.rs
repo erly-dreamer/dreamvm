@@ -9,10 +9,6 @@ use erly_symbols::Atom;
 // Helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
-
 // ---------------------------------------------------------------------------
 // SystemInfoKey
 // ---------------------------------------------------------------------------
@@ -454,25 +450,26 @@ impl SystemInfoKey {
         use erly_etf::Term;
         match self {
             Self::WordsizeInternal => Term::Tuple(vec![
-                Term::Atom(known_atom("wordsize")),
-                Term::Atom(known_atom("internal")),
+                Term::Atom(Atom::known("wordsize")),
+                Term::Atom(Atom::known("internal")),
             ]),
             Self::WordsizeExternal => Term::Tuple(vec![
-                Term::Atom(known_atom("wordsize")),
-                Term::Atom(known_atom("external")),
+                Term::Atom(Atom::known("wordsize")),
+                Term::Atom(Atom::known("external")),
             ]),
-            Self::AllocatorInfo(alloc) => {
-                Term::Tuple(vec![Term::Atom(known_atom("allocator")), Term::Atom(alloc)])
-            }
+            Self::AllocatorInfo(alloc) => Term::Tuple(vec![
+                Term::Atom(Atom::known("allocator")),
+                Term::Atom(alloc),
+            ]),
             Self::AllocatorSizes(alloc) => Term::Tuple(vec![
-                Term::Atom(known_atom("allocator_sizes")),
+                Term::Atom(Atom::known("allocator_sizes")),
                 Term::Atom(alloc),
             ]),
             Self::CpuTopologyVariant(v) => Term::Tuple(vec![
-                Term::Atom(known_atom("cpu_topology")),
-                Term::Atom(known_atom(v.atom_name())),
+                Term::Atom(Atom::known("cpu_topology")),
+                Term::Atom(Atom::known(v.atom_name())),
             ]),
-            other => Term::Atom(known_atom(other.atom_name())),
+            other => Term::Atom(Atom::known(other.atom_name())),
         }
     }
 }

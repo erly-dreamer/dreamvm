@@ -35,8 +35,8 @@ pub use erly_rpc::RpcEnvelope;
 /// lines 173-176.
 pub fn encode_get_all_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("persistent_term"),
-        function: known_atom("get"),
+        module: Atom::known("persistent_term"),
+        function: Atom::known("get"),
         args: Term::Nil,
         label: "persistent_term:get/0",
     }
@@ -55,8 +55,8 @@ pub fn encode_get_all_call() -> RpcEnvelope {
 /// lines 192-196.
 pub fn encode_get_call(key: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("persistent_term"),
-        function: known_atom("get"),
+        module: Atom::known("persistent_term"),
+        function: Atom::known("get"),
         args: list1(key),
         label: "persistent_term:get/1",
     }
@@ -74,8 +74,8 @@ pub fn encode_get_call(key: Term) -> RpcEnvelope {
 /// lines 211-216.
 pub fn encode_get_default_call(key: Term, default: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("persistent_term"),
-        function: known_atom("get"),
+        module: Atom::known("persistent_term"),
+        function: Atom::known("get"),
         args: list2(key, default),
         label: "persistent_term:get/2",
     }
@@ -90,8 +90,8 @@ pub fn encode_get_default_call(key: Term, default: Term) -> RpcEnvelope {
 /// lines 229-234.
 pub fn encode_info_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("persistent_term"),
-        function: known_atom("info"),
+        module: Atom::known("persistent_term"),
+        function: Atom::known("info"),
         args: Term::Nil,
         label: "persistent_term:info",
     }
@@ -115,9 +115,4 @@ fn list2(a: Term, b: Term) -> Term {
         elements: vec![a, b],
         tail: Box::new(Term::Nil),
     }
-}
-
-/// Intern a statically-known UTF-8 atom.
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }

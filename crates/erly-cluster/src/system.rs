@@ -199,8 +199,8 @@ pub fn schedulers_online(
 /// classifier) provides a deterministic readiness sentinel before real
 /// work proceeds.
 pub fn node(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Atom>), ClusterError> {
-    let erlang = known_atom("erlang");
-    let node = known_atom("node");
+    let erlang = Atom::known("erlang");
+    let node = Atom::known("node");
     let (id, msg) = rpc.call(erlang, node, Term::Nil);
     let parser = ReplyParser::new(parse_node);
     Ok((id, msg, parser))
@@ -222,8 +222,8 @@ fn parse_node(t: Term) -> Result<Atom, ReplyParseError> {
 pub fn nodes(
     rpc: &mut Rpc,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError> {
-    let erlang = known_atom("erlang");
-    let nodes = known_atom("nodes");
+    let erlang = Atom::known("erlang");
+    let nodes = Atom::known("nodes");
     let (id, msg) = rpc.call(erlang, nodes, Term::Nil);
     let parser = ReplyParser::new(parse_nodes);
     Ok((id, msg, parser))
@@ -244,9 +244,9 @@ pub fn nodes(
 pub fn nodes_connected(
     rpc: &mut Rpc,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError> {
-    let erlang = known_atom("erlang");
-    let nodes = known_atom("nodes");
-    let connected = known_atom("connected");
+    let erlang = Atom::known("erlang");
+    let nodes = Atom::known("nodes");
+    let connected = Atom::known("connected");
     let args = Term::List {
         elements: vec![Term::Atom(connected)],
         tail: Box::new(Term::Nil),
@@ -320,7 +320,3 @@ fn reply_parse_error_from_system_info(
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}

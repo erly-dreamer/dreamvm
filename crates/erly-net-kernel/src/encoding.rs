@@ -37,8 +37,8 @@ pub use erly_rpc::RpcEnvelope;
 /// `handle_call(nodename, ...)` lines 1242-1243.
 pub fn encode_nodename_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("net_kernel"),
-        function: known_atom("nodename"),
+        module: Atom::known("net_kernel"),
+        function: Atom::known("nodename"),
         args: Term::Nil,
         label: "net_kernel:nodename",
     }
@@ -53,8 +53,8 @@ pub fn encode_nodename_call() -> RpcEnvelope {
 /// spec lines 324-327; handler lines 1322-1343.
 pub fn encode_get_state_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("net_kernel"),
-        function: known_atom("get_state"),
+        module: Atom::known("net_kernel"),
+        function: Atom::known("get_state"),
         args: Term::Nil,
         label: "net_kernel:get_state",
     }
@@ -73,8 +73,8 @@ pub fn encode_get_state_call() -> RpcEnvelope {
 /// `handle_call(ticktime, ...)` lines 1256-1259.
 pub fn encode_get_net_ticktime_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("net_kernel"),
-        function: known_atom("get_net_ticktime"),
+        module: Atom::known("net_kernel"),
+        function: Atom::known("get_net_ticktime"),
         args: Term::Nil,
         label: "net_kernel:get_net_ticktime",
     }
@@ -93,8 +93,8 @@ pub fn encode_get_net_ticktime_call() -> RpcEnvelope {
 /// spec lines 274-275; `handle_call(allowed, ...)` lines 1222-1223.
 pub fn encode_allowed_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("net_kernel"),
-        function: known_atom("allowed"),
+        module: Atom::known("net_kernel"),
+        function: Atom::known("allowed"),
         args: Term::Nil,
         label: "net_kernel:allowed",
     }
@@ -103,8 +103,3 @@ pub fn encode_allowed_call() -> RpcEnvelope {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-/// Allocate an Atom from a statically-known UTF-8 string.
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}

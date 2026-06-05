@@ -155,8 +155,8 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// non-bool unexpected reply is an error.
     pub async fn coverage_support(&self) -> Result<bool, CoverTokioClientError> {
         let env = RpcEnvelope {
-            module: known_atom("code"),
-            function: known_atom("coverage_support"),
+            module: Atom::known("code"),
+            function: Atom::known("coverage_support"),
             args: args_coverage_support(),
             label: "code:coverage_support/0",
         };
@@ -197,8 +197,8 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 
         // Call code:set_coverage_mode(Mode).
         let env = RpcEnvelope {
-            module: known_atom("code"),
-            function: known_atom("set_coverage_mode"),
+            module: Atom::known("code"),
+            function: Atom::known("set_coverage_mode"),
             args: args_set_coverage_mode(config.mode),
             label: "code:set_coverage_mode/1",
         };
@@ -300,7 +300,7 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
             Some(mode) => Ok(mode),
             None => Err(CoverTokioClientError::UnexpectedReply {
                 context: call,
-                term: erly_etf::describe_term(&Term::Atom(known_atom("session_not_begun"))),
+                term: erly_etf::describe_term(&Term::Atom(Atom::known("session_not_begun"))),
             }),
         }
     }
@@ -308,8 +308,8 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// Query `erlang:loaded/0` to get all loaded module atoms.
     async fn query_loaded_modules(&self) -> Result<Vec<Atom>, CoverTokioClientError> {
         let env = RpcEnvelope {
-            module: known_atom("erlang"),
-            function: known_atom("loaded"),
+            module: Atom::known("erlang"),
+            function: Atom::known("loaded"),
             args: Term::Nil,
             label: "erlang:loaded/0",
         };
@@ -341,8 +341,8 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         };
         for module in &self.instrumented {
             let env = RpcEnvelope {
-                module: known_atom("code"),
-                function: known_atom("get_coverage"),
+                module: Atom::known("code"),
+                function: Atom::known("get_coverage"),
                 args: args_get_coverage(mode, module),
                 label: "code:get_coverage/2",
             };
@@ -361,8 +361,8 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     async fn native_reset(&self) -> Result<(), CoverTokioClientError> {
         for module in &self.instrumented {
             let env = RpcEnvelope {
-                module: known_atom("code"),
-                function: known_atom("reset_coverage"),
+                module: Atom::known("code"),
+                function: Atom::known("reset_coverage"),
                 args: args_reset_coverage(module),
                 label: "code:reset_coverage/1",
             };
@@ -376,10 +376,6 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits OTP cap")
-}
 
 /// Convert a `CoverClientError` (from the blocking sibling's parse helpers)
 /// into a `CoverTokioClientError`.

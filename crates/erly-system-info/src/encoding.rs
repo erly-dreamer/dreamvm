@@ -12,10 +12,11 @@
 //! - `encode_system_flag_call` -- `erlang:system_flag(Flag, Value)`
 
 use erly_etf::{BigInt, Sign, Term};
+use erly_symbols::Atom;
 
 use crate::error::SystemInfoError;
 use crate::keys::{
-    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey, known_atom,
+    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
 };
 
 pub use erly_rpc::RpcEnvelope;
@@ -32,8 +33,8 @@ pub use erly_rpc::RpcEnvelope;
 /// Reference: `erts/preloaded/src/erlang.erl::system_info/1`, lines 10409-10510.
 pub fn encode_system_info_call(key: SystemInfoKey) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("erlang"),
-        function: known_atom("system_info"),
+        module: Atom::known("erlang"),
+        function: Atom::known("system_info"),
         args: list1(key.key_term()),
         label: "erlang:system_info",
     }
@@ -44,9 +45,9 @@ pub fn encode_system_info_call(key: SystemInfoKey) -> RpcEnvelope {
 /// Reference: `erts/preloaded/src/erlang.erl::statistics/1`, lines 9372-9432.
 pub fn encode_statistics_call(key: StatisticsKey) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("erlang"),
-        function: known_atom("statistics"),
-        args: list1(Term::Atom(known_atom(key.atom_name()))),
+        module: Atom::known("erlang"),
+        function: Atom::known("statistics"),
+        args: list1(Term::Atom(Atom::known(key.atom_name()))),
         label: "erlang:statistics",
     }
 }
@@ -58,8 +59,8 @@ pub fn encode_statistics_call(key: StatisticsKey) -> RpcEnvelope {
 /// Reference: `erts/preloaded/src/erlang.erl::memory/0`, lines 13018-13035.
 pub fn encode_memory_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("erlang"),
-        function: known_atom("memory"),
+        module: Atom::known("erlang"),
+        function: Atom::known("memory"),
         args: Term::Nil,
         label: "erlang:memory",
     }
@@ -72,9 +73,9 @@ pub fn encode_memory_call() -> RpcEnvelope {
 /// Reference: `erts/preloaded/src/erlang.erl::memory/1`, lines 13062-13099.
 pub fn encode_memory_one_call(ty: MemoryType) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("erlang"),
-        function: known_atom("memory"),
-        args: list1(Term::Atom(known_atom(ty.atom_name()))),
+        module: Atom::known("erlang"),
+        function: Atom::known("memory"),
+        args: list1(Term::Atom(Atom::known(ty.atom_name()))),
         label: "erlang:memory",
     }
 }
@@ -86,8 +87,8 @@ pub fn encode_memory_one_call(ty: MemoryType) -> RpcEnvelope {
 /// Reference: `erts/preloaded/src/erlang.erl::nodes/0`, lines 11530-11639.
 pub fn encode_nodes_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("erlang"),
-        function: known_atom("nodes"),
+        module: Atom::known("erlang"),
+        function: Atom::known("nodes"),
         args: Term::Nil,
         label: "erlang:nodes",
     }
@@ -106,8 +107,8 @@ pub fn encode_nodes_call() -> RpcEnvelope {
 pub fn encode_nodes_filtered_call(filter: &NodeFilter) -> Result<RpcEnvelope, SystemInfoError> {
     let arg = node_filter_to_term(filter)?;
     Ok(RpcEnvelope {
-        module: known_atom("erlang"),
-        function: known_atom("nodes"),
+        module: Atom::known("erlang"),
+        function: Atom::known("nodes"),
         args: list1(arg),
         label: "erlang:nodes",
     })
@@ -135,20 +136,20 @@ pub fn encode_nodes_with_info_call(
     let mut pairs: Vec<(Term, Term)> = Vec::new();
     if opts.connection_id {
         pairs.push((
-            Term::Atom(known_atom("connection_id")),
-            Term::Atom(known_atom("true")),
+            Term::Atom(Atom::known("connection_id")),
+            Term::Atom(Atom::known("true")),
         ));
     }
     if opts.node_type {
         pairs.push((
-            Term::Atom(known_atom("node_type")),
-            Term::Atom(known_atom("true")),
+            Term::Atom(Atom::known("node_type")),
+            Term::Atom(Atom::known("true")),
         ));
     }
     let opts_term = Term::Map(pairs);
     Ok(RpcEnvelope {
-        module: known_atom("erlang"),
-        function: known_atom("nodes"),
+        module: Atom::known("erlang"),
+        function: Atom::known("nodes"),
         args: Term::List {
             elements: vec![filter_term, opts_term],
             tail: Box::new(Term::Nil),
@@ -173,11 +174,11 @@ pub fn encode_nodes_with_info_call(
 ///
 /// Reference: `erts/preloaded/src/erlang.erl::system_flag/2`, lines 9912-9975.
 pub fn encode_system_flag_call(flag: &SystemFlag) -> Result<RpcEnvelope, SystemInfoError> {
-    let flag_atom = Term::Atom(known_atom(flag.flag_name()));
+    let flag_atom = Term::Atom(Atom::known(flag.flag_name()));
     let value_term = system_flag_value_to_term(flag)?;
     Ok(RpcEnvelope {
-        module: known_atom("erlang"),
-        function: known_atom("system_flag"),
+        module: Atom::known("erlang"),
+        function: Atom::known("system_flag"),
         args: Term::List {
             elements: vec![flag_atom, value_term],
             tail: Box::new(Term::Nil),
@@ -211,7 +212,7 @@ fn node_filter_to_term(filter: &NodeFilter) -> Result<Term, SystemInfoError> {
             let mut atoms: Vec<Term> = Vec::with_capacity(filters.len());
             for f in filters {
                 match f.atom_name() {
-                    Some(name) => atoms.push(Term::Atom(known_atom(name))),
+                    Some(name) => atoms.push(Term::Atom(Atom::known(name))),
                     None => return Err(SystemInfoError::NestedMultiFilter),
                 }
             }
@@ -224,7 +225,7 @@ fn node_filter_to_term(filter: &NodeFilter) -> Result<Term, SystemInfoError> {
                 })
             }
         }
-        other => Ok(Term::Atom(known_atom(
+        other => Ok(Term::Atom(Atom::known(
             other
                 .atom_name()
                 .expect("non-Multi filter must have atom_name"),
@@ -244,14 +245,14 @@ fn system_flag_value_to_term(flag: &SystemFlag) -> Result<Term, SystemInfoError>
         SystemFlag::BacktraceDepth(n) => u32_to_nonneg_integer_term(*n),
         SystemFlag::FullsweepAfter(n) => u32_to_nonneg_integer_term(*n),
         SystemFlag::SchedulerWallTime(b) => {
-            Term::Atom(known_atom(if *b { "true" } else { "false" }))
+            Term::Atom(Atom::known(if *b { "true" } else { "false" }))
         }
-        SystemFlag::MicrostateAccounting(a) => Term::Atom(known_atom(a.atom_name())),
+        SystemFlag::MicrostateAccounting(a) => Term::Atom(Atom::known(a.atom_name())),
         SystemFlag::SchedulersOnline(n) => Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?),
         SystemFlag::DirtyCpuSchedulersOnline(n) => {
             Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?)
         }
-        SystemFlag::MultiScheduling(s) => Term::Atom(known_atom(s.atom_name())),
+        SystemFlag::MultiScheduling(s) => Term::Atom(Atom::known(s.atom_name())),
         SystemFlag::OutstandingSystemRequestsLimit(n) => {
             Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?)
         }

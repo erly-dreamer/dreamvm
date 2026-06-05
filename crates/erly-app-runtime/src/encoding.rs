@@ -13,7 +13,7 @@
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-use crate::keys::{ApplicationKey, known_atom};
+use crate::keys::ApplicationKey;
 use crate::types::{AppTimeout, PidOrModule};
 
 pub use erly_rpc::RpcEnvelope;
@@ -30,8 +30,8 @@ pub use erly_rpc::RpcEnvelope;
 /// lines 710-716.
 pub fn encode_which_applications_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("application"),
-        function: known_atom("which_applications"),
+        module: Atom::known("application"),
+        function: Atom::known("which_applications"),
         args: Term::Nil,
         label: "application:which_applications",
     }
@@ -51,8 +51,8 @@ pub fn encode_which_applications_call() -> RpcEnvelope {
 /// lines 729-738.
 pub fn encode_which_applications_with_timeout_call(timeout: AppTimeout) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("application"),
-        function: known_atom("which_applications"),
+        module: Atom::known("application"),
+        function: Atom::known("which_applications"),
         args: list1(timeout.to_term()),
         label: "application:which_applications/1",
     }
@@ -68,8 +68,8 @@ pub fn encode_which_applications_with_timeout_call(timeout: AppTimeout) -> RpcEn
 /// spec, lines 746-752.
 pub fn encode_loaded_applications_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("application"),
-        function: known_atom("loaded_applications"),
+        module: Atom::known("application"),
+        function: Atom::known("loaded_applications"),
         args: Term::Nil,
         label: "application:loaded_applications",
     }
@@ -85,8 +85,8 @@ pub fn encode_loaded_applications_call() -> RpcEnvelope {
 /// lines 948-953.
 pub fn encode_get_all_env_call(app: Atom) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("application"),
-        function: known_atom("get_all_env"),
+        module: Atom::known("application"),
+        function: Atom::known("get_all_env"),
         args: list1(Term::Atom(app)),
         label: "application:get_all_env",
     }
@@ -100,8 +100,8 @@ pub fn encode_get_all_env_call(app: Atom) -> RpcEnvelope {
 /// lines 996-1002.
 pub fn encode_get_all_key_call(app: Atom) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("application"),
-        function: known_atom("get_all_key"),
+        module: Atom::known("application"),
+        function: Atom::known("get_all_key"),
         args: list1(Term::Atom(app)),
         label: "application:get_all_key",
     }
@@ -123,8 +123,8 @@ pub fn encode_get_application_call(arg: PidOrModule) -> RpcEnvelope {
         PidOrModule::Module(module) => Term::Atom(module),
     };
     RpcEnvelope {
-        module: known_atom("application"),
-        function: known_atom("get_application"),
+        module: Atom::known("application"),
+        function: Atom::known("get_application"),
         args: list1(arg_term),
         label: "application:get_application",
     }
@@ -137,10 +137,10 @@ pub fn encode_get_application_call(arg: PidOrModule) -> RpcEnvelope {
 /// Reference: `lib/kernel/src/application.erl::get_key/2` spec,
 /// lines 972-978.
 pub fn encode_get_key_call(app: Atom, key: ApplicationKey) -> RpcEnvelope {
-    let key_atom = Term::Atom(known_atom(key.atom_name()));
+    let key_atom = Term::Atom(Atom::known(key.atom_name()));
     RpcEnvelope {
-        module: known_atom("application"),
-        function: known_atom("get_key"),
+        module: Atom::known("application"),
+        function: Atom::known("get_key"),
         args: Term::List {
             elements: vec![Term::Atom(app), key_atom],
             tail: Box::new(Term::Nil),

@@ -27,8 +27,8 @@ pub use erly_rpc::RpcEnvelope;
 /// lines 531-535.
 pub fn encode_registered_names_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("global"),
-        function: known_atom("registered_names"),
+        module: Atom::known("global"),
+        function: Atom::known("registered_names"),
         args: Term::Nil,
         label: "global:registered_names",
     }
@@ -47,8 +47,8 @@ pub fn encode_registered_names_call() -> RpcEnvelope {
 /// lines 380-383.
 pub fn encode_whereis_name_call(name: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: known_atom("global"),
-        function: known_atom("whereis_name"),
+        module: Atom::known("global"),
+        function: Atom::known("whereis_name"),
         args: list1(name),
         label: "global:whereis_name",
     }
@@ -64,9 +64,4 @@ fn list1(elem: Term) -> Term {
         elements: vec![elem],
         tail: Box::new(Term::Nil),
     }
-}
-
-/// Intern a statically-known UTF-8 atom.
-fn known_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }
