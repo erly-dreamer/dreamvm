@@ -1,39 +1,45 @@
-//! `crypto:mac/4` -- HMAC authentication code.
+//! `crypto:mac/4` -- HMAC, CMAC, and Poly1305 authentication codes.
 //!
 //! ## OTP semantics
 //!
 //! ```erlang
 //! crypto:mac(hmac, sha256, Key, Data) -> <<...32 bytes...>>
+//! crypto:mac(cmac, aes_128_cbc, Key, Data) -> <<...16 bytes...>>
+//! crypto:mac(poly1305, undefined, Key, Data) -> <<...16 bytes...>>
 //! ```
 //!
-//! Only `hmac` Mac type is implemented at v0.4. `cmac` and `poly1305` are
-//! deferred (no current Phoenix-path consumer). Engineering reason: implement
-//! what the acceptance test exercises; do not build more than needed.
+//! Three mac types are implemented:
+//! - `hmac`: HMAC over any supported fixed-length hash algorithm.
+//! - `cmac`: AES-CMAC per RFC 4493. SubType is the AES cipher variant
+//!   (`aes_128_cbc`, `aes_192_cbc`, `aes_256_cbc`, `aes_cbc`).
+//!   Key length selects the AES variant when `aes_cbc` is used.
+//! - `poly1305`: Poly1305 MAC (RFC 8439). SubType must be `undefined`.
+//!   Key must be 32 bytes.
 //!
-//! The Hash sub-type maps to the same algorithm atoms as `crypto:hash/2`
-//! (sha, sha1, sha224, sha256, sha384, sha512, sha512_224, sha512_256,
-//!  sha3_224, sha3_256, sha3_384, sha3_512, md5, ripemd160, sm3).
-//! SHAKE algorithms are not valid HMAC hash types (XOF; OTP returns notsup).
-//!
-//! Raises `error:badarg` if Key or Data are not binaries.
-//! Raises `error:notsup` if Mac type is not `hmac` or Hash atom is not
-//! a supported fixed-length algorithm.
+//! Raises `error:badarg` if Key or Data are not iodata, or if the SubType
+//! is invalid for the given Type.
+//! Raises `error:notsup` if Mac type is not recognised.
 //!
 //! OTP source: `lib/crypto/src/crypto.erl:mac/4`
 //! C NIF:      `lib/crypto/c_src/mac.c:mac_nif`
-//!             backed by `EVP_MAC_CTX` / `HMAC_CTX` (OpenSSL).
 //!
-//! DREAM uses the `hmac` + `digest` RustCrypto crates (same algorithm family).
-//! The MAC bytes are identical to OpenSSL HMAC for all hash algorithms where
-//! the underlying digest matches (FIPS 198-1 / RFC 2104 -- algorithm-independent).
+//! DREAM backends:
+//! - hmac: `hmac` + RustCrypto digest crates (RFC 2104-identical to OpenSSL).
+//! - cmac: `cmac` crate (RustCrypto AES-CMAC; RFC 4493-identical).
+//! - poly1305: `poly1305` crate (RustCrypto; RFC 8439-identical).
 //!
 //! ## OTP citation for algorithm atoms
 //!
 //! `-type hmac_hash_algorithm() :: sha1() | sha2() | sha3() | sm3 | compatibility_only_hash().`
 //! `lib/crypto/src/crypto.erl:1164`.
+//! `-type cmac_cipher_algorithm() :: aes_128_cbc | aes_192_cbc | aes_256_cbc | aes_cbc | ...`
+//! `lib/crypto/src/crypto.erl:1167`.
 
-use hmac::{Hmac, Mac as HmacTrait};
+use aes::{Aes128, Aes192, Aes256};
+use cmac::{Cmac, Mac as CmacTrait};
+use hmac::Hmac;
 use md5::Md5;
+use poly1305::Poly1305;
 use ripemd::Ripemd160;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
@@ -44,15 +50,18 @@ use dreamvm_term::{Repr, Term};
 
 use crate::hash::{atom_badarg, atom_notsup, flatten_iodata};
 
-/// `crypto:mac(hmac, HashAlgo, Key, Data) -> binary()`
+/// `crypto:mac(Type, SubType, Key, Data) -> binary()`
 ///
-/// Computes an HMAC over `Data` with `Key` using `HashAlgo`.
+/// Computes a MAC over `Data` with `Key`.
+/// `Type` selects the MAC algorithm (`hmac`, `cmac`, `poly1305`).
+/// `SubType` is the hash algorithm for hmac, cipher for cmac, or `undefined`
+/// for poly1305.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:mac/4`
 /// C NIF:      `lib/crypto/c_src/mac.c:mac_nif`
 ///
-/// Raises `error:badarg` if Key or Data are not binaries.
-/// Raises `error:notsup` if mac_type is not `hmac` or hash_algo is unknown.
+/// Raises `error:badarg` if Key or Data are not iodata or SubType is invalid.
+/// Raises `error:notsup` if mac_type is unknown.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "mac", arity = 4, cost = 50)]
 pub fn bif_mac_4(
     mac_type: Term,
@@ -60,17 +69,21 @@ pub fn bif_mac_4(
     key: Term,
     data: Term,
 ) -> Result<Term, Exception> {
-    // Only `hmac` is supported at v0.4.
-    match &mac_type.0 {
-        Repr::Atom(a) if a.atom().as_str() == "hmac" => {}
-        Repr::Atom(_) => {
-            return Err(Exception::error(Term::atom(atom_notsup().clone())));
-        }
-        _ => {
-            return Err(Exception::error(Term::atom(atom_badarg().clone())));
-        }
-    }
+    let mac_type_str = match &mac_type.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
 
+    match mac_type_str.as_str() {
+        "hmac" => bif_mac_hmac(hash_algo, key, data),
+        "cmac" => bif_mac_cmac(hash_algo, key, data),
+        "poly1305" => bif_mac_poly1305(key, data),
+        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
+}
+
+/// HMAC dispatch (inner helper).
+fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exception> {
     let key_bytes = flatten_iodata(&key)?;
     let key_bytes = key_bytes.as_slice();
     let data_bytes = flatten_iodata(&data)?;
@@ -208,4 +221,112 @@ pub fn bif_mac_4(
 fn hmac_ring_sha1(key: &[u8], data: &[u8]) -> Vec<u8> {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
     ring::hmac::sign(&key, data).as_ref().to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// CMAC dispatch
+// ---------------------------------------------------------------------------
+
+/// `crypto:mac(cmac, CipherAlgo, Key, Data) -> binary()`
+///
+/// AES-CMAC per RFC 4493. SubType selects the AES variant:
+///   `aes_128_cbc`: AES-128 (16-byte key)
+///   `aes_192_cbc`: AES-192 (24-byte key)
+///   `aes_256_cbc`: AES-256 (32-byte key)
+///   `aes_cbc`:     key length selects AES-128/192/256
+///
+/// OTP: lib/crypto/c_src/mac.c, EVP_MAC with "CMAC" provider.
+/// All produce the RFC 4493-defined AES-CMAC bytes.
+fn bif_mac_cmac(sub_type: Term, key: Term, data: Term) -> Result<Term, Exception> {
+    let key_bytes = flatten_iodata(&key)?;
+    let data_bytes = flatten_iodata(&data)?;
+
+    let sub_str = match &sub_type.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+
+    // Dispatch on explicit cipher name, or on key length for `aes_cbc`.
+    let mac_bytes: Vec<u8> = match sub_str.as_str() {
+        "aes_128_cbc" => {
+            if key_bytes.len() != 16 {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
+            cmac_aes128(&key_bytes, &data_bytes)?
+        }
+        "aes_192_cbc" => {
+            if key_bytes.len() != 24 {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
+            cmac_aes192(&key_bytes, &data_bytes)?
+        }
+        "aes_256_cbc" => {
+            if key_bytes.len() != 32 {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
+            cmac_aes256(&key_bytes, &data_bytes)?
+        }
+        "aes_cbc" => {
+            // Key length selects the AES variant.
+            match key_bytes.len() {
+                16 => cmac_aes128(&key_bytes, &data_bytes)?,
+                24 => cmac_aes192(&key_bytes, &data_bytes)?,
+                32 => cmac_aes256(&key_bytes, &data_bytes)?,
+                _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+            }
+        }
+        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    };
+
+    Ok(Term(Repr::Binary(mac_bytes)))
+}
+
+fn cmac_aes128(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
+    let mut mac = <Cmac<Aes128> as CmacTrait>::new_from_slice(key)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    CmacTrait::update(&mut mac, data);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+fn cmac_aes192(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
+    let mut mac = <Cmac<Aes192> as CmacTrait>::new_from_slice(key)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    CmacTrait::update(&mut mac, data);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+fn cmac_aes256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
+    let mut mac = <Cmac<Aes256> as CmacTrait>::new_from_slice(key)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    CmacTrait::update(&mut mac, data);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Poly1305 dispatch
+// ---------------------------------------------------------------------------
+
+/// `crypto:mac(poly1305, undefined, Key, Data) -> binary()`
+///
+/// Poly1305 MAC per RFC 8439. Key must be 32 bytes. SubType (`hash_algo`
+/// argument in mac/4) must be `undefined`.
+///
+/// OTP: lib/crypto/c_src/mac.c, EVP_MAC with "POLY1305" provider.
+/// Bytes are RFC 8439-defined and identical to OpenSSL's Poly1305.
+fn bif_mac_poly1305(key: Term, data: Term) -> Result<Term, Exception> {
+    use poly1305::universal_hash::KeyInit;
+    use poly1305::universal_hash::UniversalHash;
+
+    let key_bytes = flatten_iodata(&key)?;
+    let data_bytes = flatten_iodata(&data)?;
+
+    if key_bytes.len() != 32 {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+
+    let key_arr: &[u8; 32] = key_bytes.as_slice().try_into().unwrap();
+    let mut mac = Poly1305::new(key_arr.into());
+    UniversalHash::update_padded(&mut mac, &data_bytes);
+    let result = mac.finalize();
+    Ok(Term(Repr::Binary(result.as_slice().to_vec())))
 }

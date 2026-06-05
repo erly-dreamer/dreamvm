@@ -380,12 +380,46 @@ algo = "blake3"
 input_hex = "616263"
 expected_exception = "error:notsup"
 
+# ---------------------------------------------------------------------------
+# crypto:hash/2 -- blake2b (BLAKE2b-512) and blake2s (BLAKE2s-256)
+#
+# OTP 22+: -type blake2() :: blake2b | blake2s.
+# blake2b: 512-bit (64-byte) output.
+# blake2s: 256-bit (32-byte) output.
+# Verified against OTP 29.0.1:
+#   1> crypto:hash(blake2b, <<"abc">>).
+#   <<186,128,165,63,...>>  (64 bytes)
+#   2> crypto:hash(blake2s, <<"abc">>).
+#   <<80,140,94,...>>  (32 bytes)
+# ---------------------------------------------------------------------------
+
 [[entries]]
-name = "hash_notsup_blake2b_deferred"
+name = "hash_blake2b_abc"
 function = "hash"
 algo = "blake2b"
 input_hex = "616263"
-expected_exception = "error:notsup"
+expected_hex = "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+
+[[entries]]
+name = "hash_blake2b_empty"
+function = "hash"
+algo = "blake2b"
+input_hex = ""
+expected_hex = "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+
+[[entries]]
+name = "hash_blake2s_abc"
+function = "hash"
+algo = "blake2s"
+input_hex = "616263"
+expected_hex = "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
+
+[[entries]]
+name = "hash_blake2s_empty"
+function = "hash"
+algo = "blake2s"
+input_hex = ""
+expected_hex = "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9"
 
 # ---------------------------------------------------------------------------
 # crypto:hash_xof/3 -- shake128 and shake256

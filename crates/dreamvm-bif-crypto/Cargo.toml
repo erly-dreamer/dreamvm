@@ -38,6 +38,17 @@ ripemd = { workspace = true }
 sm3 = { workspace = true }
 hmac = { workspace = true }
 digest = { workspace = true }
+# v0.6 crypto sweep additions.
+blake2 = { workspace = true }
+aes-gcm = { workspace = true }
+chacha20poly1305 = { workspace = true }
+aes = { workspace = true }
+ctr = { workspace = true }
+poly1305 = { workspace = true }
+cmac = { workspace = true }
+rsa = { workspace = true }
+p256 = { workspace = true }
+p384 = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

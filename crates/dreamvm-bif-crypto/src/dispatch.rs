@@ -17,7 +17,9 @@ use crate::hash::{bif_hash_2_shim, bif_hash_xof_3_shim};
 use crate::mac::bif_mac_4_shim;
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
 use crate::rand::bif_strong_rand_bytes_1_shim;
-use crate::streaming::{bif_hash_final_1_shim, bif_hash_init_1_shim, bif_hash_update_2_shim};
+use crate::streaming::{
+    bif_hash_final_1_shim, bif_hash_final_xof_2_shim, bif_hash_init_1_shim, bif_hash_update_2_shim,
+};
 use crate::supports::{bif_supports_0_shim, bif_supports_1_shim};
 
 // ---------------------------------------------------------------------------
@@ -48,6 +50,9 @@ const CRYPTO_HASH_UPDATE_COST: u32 = 10;
 
 /// Baseline cost for `hash_final` (clone + finalize).
 const CRYPTO_HASH_FINAL_COST: u32 = 8;
+
+/// Baseline cost for `hash_final_xof` (XOF finalize, output length variable).
+const CRYPTO_HASH_FINAL_XOF_COST: u32 = 10;
 
 /// Baseline cost for `strong_rand_bytes`. OS syscall-backed; higher cost.
 const CRYPTO_RAND_COST: u32 = 15;
@@ -83,7 +88,7 @@ pub struct BifEntry {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The v0.4 A2 static BIF registry for `crypto:*`.
+/// The v0.6 static BIF registry for `crypto:*`.
 ///
 /// BIFs shipped:
 /// - `crypto:hash/2` -- one-shot hash; 14 algorithms.
@@ -135,6 +140,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: CRYPTO_HASH_FINAL_COST,
         func: bif_hash_final_1_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "hash_final_xof",
+        arity: 2,
+        cost: CRYPTO_HASH_FINAL_XOF_COST,
+        func: bif_hash_final_xof_2_shim,
     },
     BifEntry {
         module: "crypto",

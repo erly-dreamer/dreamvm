@@ -41,20 +41,27 @@
 //!
 //! ## Supported algorithms
 //!
-//! Same fixed-length set as `crypto:hash/2`. SHAKE128/256 (XOF) are not
-//! supported; `hash_xof/3` is the XOF surface. Raises `error:notsup` for
-//! unsupported or XOF algorithms; `error:badarg` for bad argument types.
+//! Fixed-length set as `crypto:hash/2` plus SHAKE128/SHAKE256 (XOF).
+//! XOF states must be finalized via `hash_final_xof/2`; calling
+//! `hash_final/1` on a XOF state raises `error:badarg`.
+//! Fixed-length states may not be passed to `hash_final_xof/2`.
+//!
+//! OTP source: `lib/crypto/src/crypto.erl:hash_final_xof/2`,
+//!             `lib/crypto/c_src/hash.c:hash_final_xof_nif`.
+//! Length in `hash_final_xof/2` is in BITS (same as `hash_xof/3`).
+//! OTP verified: `len>>3` bytes produced per `EVP_DigestFinalXOF`.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 
+use blake2::{Blake2b512, Blake2s256};
 use digest::Digest;
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
 use md5::Md5;
 use ripemd::Ripemd160;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
-use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
+use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256};
 use sm3::Sm3;
 
 use crate::hash::{atom_badarg, atom_notsup};
@@ -95,7 +102,8 @@ impl RingSha1Ctx {
 ///
 /// An enum avoids the need for unsafe transmute when re-boxing a cloned
 /// `Box<dyn DynDigest>` back to `Box<dyn DynDigest + Send + Sync>`. This is
-/// the 14-variant fixed-length algorithm set for v0.4.
+/// the 16-variant fixed-length algorithm set (14 from v0.4 + blake2b/blake2s
+/// added in v0.6).
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub(crate) enum HashStateInner {
@@ -113,6 +121,8 @@ pub(crate) enum HashStateInner {
     Ripemd160(Ripemd160),
     Sm3(Sm3),
     Md5(Md5),
+    Blake2b512(Blake2b512),
+    Blake2s256(Blake2s256),
 }
 
 impl HashStateInner {
@@ -132,6 +142,8 @@ impl HashStateInner {
             Self::Ripemd160(h) => Digest::update(h, data),
             Self::Sm3(h) => Digest::update(h, data),
             Self::Md5(h) => Digest::update(h, data),
+            Self::Blake2b512(h) => Digest::update(h, data),
+            Self::Blake2s256(h) => Digest::update(h, data),
         }
     }
 
@@ -151,6 +163,63 @@ impl HashStateInner {
             Self::Ripemd160(h) => Digest::finalize(h).to_vec(),
             Self::Sm3(h) => Digest::finalize(h).to_vec(),
             Self::Md5(h) => Digest::finalize(h).to_vec(),
+            Self::Blake2b512(h) => Digest::finalize(h).to_vec(),
+            Self::Blake2s256(h) => Digest::finalize(h).to_vec(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XofStateInner -- enum over XOF (extendable-output) hasher types
+// ---------------------------------------------------------------------------
+
+/// Enum over XOF hasher types (SHAKE128, SHAKE256) for streaming XOF.
+///
+/// XOF states are finalized via `hash_final_xof/2`; `hash_final/1` on an XOF
+/// state raises `error:badarg` (the OTP NIF distinguishes state types).
+#[derive(Clone)]
+pub(crate) enum XofStateInner {
+    Shake128(Shake128),
+    Shake256(Shake256),
+}
+
+impl XofStateInner {
+    fn update(&mut self, data: &[u8]) {
+        use sha3::digest::Update;
+        match self {
+            Self::Shake128(h) => Update::update(h, data),
+            Self::Shake256(h) => Update::update(h, data),
+        }
+    }
+
+    /// Finalize and produce `out_bits / 8` bytes (length is in bits, OTP semantics).
+    fn finalize_xof(self, out_bits: usize) -> Vec<u8> {
+        use sha3::digest::ExtendableOutput;
+        let out_len = out_bits / 8;
+        match self {
+            Self::Shake128(h) => h.finalize_boxed(out_len).to_vec(),
+            Self::Shake256(h) => h.finalize_boxed(out_len).to_vec(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HashOrXofInner -- union type for the two state classes
+// ---------------------------------------------------------------------------
+
+/// Holds either a fixed-length hash state or a XOF state.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+pub(crate) enum HashOrXofInner {
+    Fixed(HashStateInner),
+    Xof(XofStateInner),
+}
+
+impl HashOrXofInner {
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Fixed(h) => h.update(data),
+            Self::Xof(x) => x.update(data),
         }
     }
 }
@@ -165,17 +234,28 @@ impl HashStateInner {
 /// `Resource<T>`) so that `as_any()` returns `self` as `&dyn Any`, enabling
 /// typed downcast from a `ResourceRef` in `hash_update`/`hash_final`.
 ///
-/// Copy-on-update: `clone_and_update` clones the inner `HashStateInner` and
-/// returns a new `Arc<HashStateResource>`, leaving `self` unchanged.
+/// Holds either a fixed-length `HashStateInner` or a XOF `XofStateInner`
+/// so a single resource type covers both `hash_final/1` and `hash_final_xof/2`.
+///
+/// Copy-on-update: `clone_and_update` clones the inner state and returns a
+/// new `Arc<HashStateResource>`, leaving `self` unchanged.
 pub(crate) struct HashStateResource {
-    state: Mutex<Option<HashStateInner>>,
+    state: Mutex<Option<HashOrXofInner>>,
 }
 
 impl HashStateResource {
-    fn new(inner: HashStateInner) -> Arc<Self> {
+    fn new(inner: HashOrXofInner) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(Some(inner)),
         })
+    }
+
+    fn new_fixed(inner: HashStateInner) -> Arc<Self> {
+        Self::new(HashOrXofInner::Fixed(inner))
+    }
+
+    fn new_xof(inner: XofStateInner) -> Arc<Self> {
+        Self::new(HashOrXofInner::Xof(inner))
     }
 
     /// Clone the inner state, apply `data`, and return a new Arc.
@@ -189,13 +269,30 @@ impl HashStateResource {
         Self::new(cloned)
     }
 
-    /// Clone the inner state and finalize, returning the digest bytes.
-    fn finalize_cloned(&self) -> Vec<u8> {
+    /// Clone the fixed-length inner state and finalize.
+    /// Returns `Err(badarg)` if the inner state is XOF.
+    fn finalize_cloned(&self) -> Result<Vec<u8>, Exception> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let inner = guard
             .as_ref()
             .expect("hash_final called on a closed hash state resource");
-        inner.clone().finalize()
+        match inner {
+            HashOrXofInner::Fixed(h) => Ok(h.clone().finalize()),
+            HashOrXofInner::Xof(_) => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        }
+    }
+
+    /// Clone the XOF inner state and finalize with `out_bits` bits of output.
+    /// Returns `Err(badarg)` if the inner state is fixed-length.
+    fn finalize_xof_cloned(&self, out_bits: usize) -> Result<Vec<u8>, Exception> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let inner = guard
+            .as_ref()
+            .expect("hash_final_xof called on a closed hash state resource");
+        match inner {
+            HashOrXofInner::Xof(x) => Ok(x.clone().finalize_xof(out_bits)),
+            HashOrXofInner::Fixed(_) => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        }
     }
 
     /// Produce a `ResourceRef` from this `Arc<HashStateResource>`.
@@ -249,41 +346,101 @@ fn downcast_hash_resource_ref(resource_ref: &ResourceRef) -> Result<&HashStateRe
 /// `crypto:hash_init(Algorithm) -> HashState`
 ///
 /// Returns an opaque state term (`Repr::Resource`) wrapping the initial
-/// accumulator for `Algorithm`.
+/// accumulator for `Algorithm`. Accepts both fixed-length and XOF (SHAKE)
+/// algorithms. XOF states must be finalized via `hash_final_xof/2`.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:hash_init/1`
 /// C NIF:      `lib/crypto/c_src/hash.c:hash_init_nif`
 ///
-/// Raises `error:notsup` for unknown or XOF algorithms.
+/// Raises `error:notsup` for unknown algorithms.
 /// Raises `error:badarg` if Algorithm is not an atom.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_init", arity = 1, cost = 10)]
 pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
-    let inner = match &algo.0 {
+    match &algo.0 {
         Repr::Atom(a) => match a.atom().as_str() {
-            "sha" | "sha1" => HashStateInner::Sha1(RingSha1Ctx::new()),
-            "sha224" => HashStateInner::Sha224(Sha224::new()),
-            "sha256" => HashStateInner::Sha256(Sha256::new()),
-            "sha384" => HashStateInner::Sha384(Sha384::new()),
-            "sha512" => HashStateInner::Sha512(Sha512::new()),
-            "sha512_224" => HashStateInner::Sha512_224(Sha512_224::new()),
-            "sha512_256" => HashStateInner::Sha512_256(Sha512_256::new()),
-            "sha3_224" => HashStateInner::Sha3_224(Sha3_224::new()),
-            "sha3_256" => HashStateInner::Sha3_256(Sha3_256::new()),
-            "sha3_384" => HashStateInner::Sha3_384(Sha3_384::new()),
-            "sha3_512" => HashStateInner::Sha3_512(Sha3_512::new()),
-            "ripemd160" => HashStateInner::Ripemd160(Ripemd160::new()),
-            "sm3" => HashStateInner::Sm3(Sm3::new()),
-            "md5" => HashStateInner::Md5(Md5::new()),
-            "shake128" | "shake256" => {
-                return Err(Exception::error(Term::atom(atom_notsup().clone())));
+            "sha" | "sha1" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Sha1(RingSha1Ctx::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
             }
-            _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+            "sha224" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Sha224(Sha224::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "sha256" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Sha256(Sha256::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "sha384" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Sha384(Sha384::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "sha512" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Sha512(Sha512::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "sha512_224" => {
+                let arc =
+                    HashStateResource::new_fixed(HashStateInner::Sha512_224(Sha512_224::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "sha512_256" => {
+                let arc =
+                    HashStateResource::new_fixed(HashStateInner::Sha512_256(Sha512_256::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "sha3_224" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Sha3_224(Sha3_224::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "sha3_256" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Sha3_256(Sha3_256::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "sha3_384" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Sha3_384(Sha3_384::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "sha3_512" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Sha3_512(Sha3_512::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "ripemd160" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Ripemd160(Ripemd160::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "sm3" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Sm3(Sm3::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "md5" => {
+                let arc = HashStateResource::new_fixed(HashStateInner::Md5(Md5::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "blake2b" => {
+                let arc =
+                    HashStateResource::new_fixed(HashStateInner::Blake2b512(Blake2b512::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "blake2s" => {
+                let arc =
+                    HashStateResource::new_fixed(HashStateInner::Blake2s256(Blake2s256::new()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            // XOF algorithms: hash_init/1 also accepts them per OTP source.
+            // The state is finalized via hash_final_xof/2, not hash_final/1.
+            // OTP source: hash_init_nif handles any hash_algorithm() including xof.
+            "shake128" => {
+                let arc = HashStateResource::new_xof(XofStateInner::Shake128(Shake128::default()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            "shake256" => {
+                let arc = HashStateResource::new_xof(XofStateInner::Shake256(Shake256::default()));
+                Ok(Term::resource(arc.into_resource_ref()))
+            }
+            _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
         },
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
-
-    let arc = HashStateResource::new(inner);
-    Ok(Term::resource(arc.into_resource_ref()))
+        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    }
 }
 
 /// `crypto:hash_update(State, Data) -> NewState`
@@ -312,11 +469,13 @@ pub fn bif_hash_update_2(state: Term, data: Term) -> Result<Term, Exception> {
 /// `crypto:hash_final(State) -> Digest`
 ///
 /// Finalise the hash computation and return the digest binary.
+/// Only valid for fixed-length states; raises `error:badarg` for XOF states
+/// (which must use `hash_final_xof/2`).
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:hash_final/1`
 /// C NIF:      `lib/crypto/c_src/hash.c:hash_final_nif`
 ///
-/// Raises `error:badarg` if State is not a hash resource.
+/// Raises `error:badarg` if State is not a hash resource or is a XOF state.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_final", arity = 1, cost = 10)]
 pub fn bif_hash_final_1(state: Term) -> Result<Term, Exception> {
     let resource_ref = match state.into_repr() {
@@ -325,6 +484,35 @@ pub fn bif_hash_final_1(state: Term) -> Result<Term, Exception> {
     };
 
     let hash_state = downcast_hash_resource_ref(&resource_ref)?;
-    let digest = hash_state.finalize_cloned();
+    let digest = hash_state.finalize_cloned()?;
+    Ok(Term(Repr::Binary(digest)))
+}
+
+/// `crypto:hash_final_xof(State, Length) -> Digest`
+///
+/// Finalise a XOF (extendable-output function) streaming hash and return
+/// `Length / 8` bytes of output. Only valid for XOF states (shake128, shake256);
+/// raises `error:badarg` for fixed-length states.
+///
+/// Length is in BITS (same as `hash_xof/3`).
+/// OTP source: `lib/crypto/src/crypto.erl:hash_final_xof/2`
+/// C NIF:      `lib/crypto/c_src/hash.c:hash_final_xof_nif`
+///
+/// Raises `error:badarg` if State is not a XOF hash resource, or Length is not
+/// a non-negative integer.
+#[dreamvm_bif_macro::bif(module = "crypto", name = "hash_final_xof", arity = 2, cost = 10)]
+pub fn bif_hash_final_xof_2(state: Term, length: Term) -> Result<Term, Exception> {
+    let out_bits = match &length.0 {
+        Repr::Int(n) if *n >= 0 => *n as usize,
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+
+    let resource_ref = match state.into_repr() {
+        Repr::Resource(r) => r,
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+
+    let hash_state = downcast_hash_resource_ref(&resource_ref)?;
+    let digest = hash_state.finalize_xof_cloned(out_bits)?;
     Ok(Term(Repr::Binary(digest)))
 }

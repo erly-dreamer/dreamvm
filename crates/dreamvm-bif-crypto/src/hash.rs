@@ -52,6 +52,7 @@
 
 use std::sync::OnceLock;
 
+use blake2::{Blake2b512, Blake2s256};
 use digest::Digest;
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -230,6 +231,13 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
                 use digest::Digest as _;
                 Md5::digest(bytes).to_vec()
             }
+            // BLAKE2b-512 and BLAKE2s-256.
+            // OTP: lib/crypto/src/crypto.erl, -type blake2() :: blake2b | blake2s.
+            // OTP 22+: lib/crypto/c_src/hash.c EVP_blake2b512 / EVP_blake2s256.
+            // blake2 crate (RustCrypto): Blake2b512 = 64-byte output,
+            //   Blake2s256 = 32-byte output (matching OpenSSL EVP defaults).
+            "blake2b" => Blake2b512::digest(bytes).to_vec(),
+            "blake2s" => Blake2s256::digest(bytes).to_vec(),
             // SHAKE128/256 are XOF algorithms -- variable-length output.
             // OTP uses crypto:hash_xof/3 for these; crypto:hash/2 raises notsup.
             // OTP source: lib/crypto/src/crypto.erl, hash_algorithm() type does

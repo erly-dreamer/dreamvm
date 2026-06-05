@@ -81,8 +81,11 @@ fn t_pair(key: Term, value: Term) -> Term {
 }
 
 fn hash_atoms() -> Vec<Term> {
-    // Mirrors the algorithms wired in `hash::bif_hash_2_inner`.
-    static SLOTS: [OnceLock<Atom>; 14] = [
+    // Mirrors the algorithms wired in `hash::bif_hash_2_inner` + streaming.
+    // v0.6: blake2b and blake2s added.
+    static SLOTS: [OnceLock<Atom>; 16] = [
+        OnceLock::new(),
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -113,6 +116,8 @@ fn hash_atoms() -> Vec<Term> {
         "ripemd160",
         "sm3",
         "md5",
+        "blake2b",
+        "blake2s",
     ];
     names
         .iter()
@@ -138,8 +143,15 @@ fn cipher_atoms() -> Vec<Term> {
 }
 
 fn mac_atoms() -> Vec<Term> {
+    // v0.6: cmac and poly1305 added.
     static A: OnceLock<Atom> = OnceLock::new();
-    vec![Term::atom(cached_atom(&A, "hmac"))]
+    static B: OnceLock<Atom> = OnceLock::new();
+    static C: OnceLock<Atom> = OnceLock::new();
+    vec![
+        Term::atom(cached_atom(&A, "hmac")),
+        Term::atom(cached_atom(&B, "cmac")),
+        Term::atom(cached_atom(&C, "poly1305")),
+    ]
 }
 
 fn public_key_atoms() -> Vec<Term> {

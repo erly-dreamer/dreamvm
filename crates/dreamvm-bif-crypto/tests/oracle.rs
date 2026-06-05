@@ -335,9 +335,10 @@ fn hash_non_binary_data_raises_badarg() {
     assert!(result.is_err(), "hash(sha256, 42) must raise an exception");
 }
 
-/// `crypto:hash(blake2b, <<>>)` raises `notsup` (deferred; no offline crate).
+/// `crypto:hash(blake2b, <<"abc">>)` returns the expected BLAKE2b-512 digest.
+/// Replaces the old "deferred" test: blake2b landed in v0.6.
 #[test]
-fn hash_blake2b_deferred_raises_notsup() {
+fn hash_blake2b_returns_correct_digest() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table
         .lookup("crypto", "hash", 2)
@@ -346,10 +347,13 @@ fn hash_blake2b_deferred_raises_notsup() {
     let algo = atom_term("blake2b");
     let data = Term(Repr::Binary(b"abc".to_vec()));
     let result = bif_table.dispatch(bif_ref, &[algo, data]);
-    assert!(
-        result.is_err(),
-        "hash(blake2b, _) must raise notsup (deferred)"
-    );
+    let term = unwrap_bif_return(result).expect("hash(blake2b, abc) must succeed");
+    let Repr::Binary(bytes) = term.into_repr() else {
+        panic!("expected binary result");
+    };
+    assert_eq!(bytes.len(), 64, "blake2b output is 64 bytes");
+    // First 4 bytes of BLAKE2b-512("abc"): ba 80 a5 3f
+    assert_eq!(&bytes[..4], &[0xba, 0x80, 0xa5, 0x3f]);
 }
 
 /// `crypto:hash(shake128, <<>>)` raises `error:notsup` from `hash/2`
@@ -904,13 +908,18 @@ fn hash_init_non_atom_raises_badarg() {
     assert_eq!(error_reason(&result), "badarg");
 }
 
-/// `crypto:hash_init(shake128)` (XOF algo) raises `error:notsup`.
+/// `crypto:hash_init(shake128)` creates a XOF state (succeeds in v0.6).
+/// The state is finalizable via `hash_final_xof/2`.
 #[test]
-fn hash_init_xof_algo_raises_notsup() {
+fn hash_init_xof_creates_state() {
     let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let result = bif_table.dispatch(bif_ref, &[atom_term("shake128")]);
-    assert_eq!(error_reason(&result), "notsup");
+    let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
+    let result = bif_table.dispatch(init_ref, &[atom_term("shake128")]);
+    let state = unwrap_bif_return(result).expect("hash_init(shake128) must succeed in v0.6");
+    assert!(
+        matches!(state.0, Repr::Resource(_)),
+        "hash_init(shake128) must return a resource term"
+    );
 }
 
 /// `crypto:hash_update(ValidState, not_a_binary)` raises `error:badarg`.

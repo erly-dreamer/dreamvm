@@ -175,6 +175,30 @@ ripemd = "0.1"
 sm3 = "0.4"
 hmac = "0.12"
 digest = "0.10"
+# v0.6 crypto sweep: blake2, aes-gcm, chacha20poly1305, poly1305, aes (CTR mode),
+# num-bigint bignum (already present), rsa (RSA), p256/p384 (ECDSA), crc32fast,
+# adler (adler32), cmac (AES-CMAC).
+#
+# aes-gcm 0.10 / chacha20poly1305 0.10 / aes 0.9 are the stable (non-RC)
+# releases compatible with the digest 0.10 / aes-traits 0.10 ecosystem.
+# blake2 0.10 is the digest-0.10-compatible release.
+# poly1305 0.9 implements poly1305 MAC; cmac 0.7 implements AES-CMAC.
+# rsa 0.9 is the current stable; p256 0.13 / p384 0.13 for ECDSA.
+# crc32fast 1.x for crc32; adler 1.x for adler32 (both zlib-compatible values).
+blake2 = "0.10"
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+# aes 0.8.x: cipher 0.4 ecosystem (compatible with cmac 0.7, ctr 0.9, aes-gcm 0.10).
+# NOTE: aes 0.9+ uses cipher 0.5 which is incompatible with cmac/ctr/aes-gcm stable.
+aes = "0.8"
+ctr = "0.9"
+poly1305 = "0.9"
+cmac = "0.7"
+rsa = { version = "0.9", features = [] }
+p256 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
+crc32fast = "1"
+adler = "1"
 # v0.4 C2 TLS crates (dreamvm-bif-ssl).
 # rustls 0.23 + tokio-rustls 0.26 are the current stable pair.
 # rustls-pemfile 2.x is the companion PEM parser; API-stable with rustls 0.23.
