@@ -118,24 +118,22 @@ landings; this section names only what is *currently in flight* and the
 running session log moved out of *Now* on each completion -- a non-empty
 "this session's landed work" list here means the loop was not followed.
 
-**In flight:** #54 chunk 6 -- drop the telemetry no-op intercepts.
+**In flight:** nothing dispatched.
 
 **Immediately next:**
 
-- **#54 chunk 7 (optional)** -- retire `apply_fun_depth` cap. The cap
-  defended native Rust-stack growth during recursive `dispatch_loop`
-  calls; chunks 4-5 removed the recursion for the migrated HO BIFs.
-  Optional because the cap also serves as a logical-nesting defence;
-  delete only if a profile shows the cap fires (it currently never
-  fires in acceptance).
-- **Wider HO BIF migration** -- NON-TASK. `lists:foldl/foldr/map/
-  foreach/filter` were dropped from the BIF registry at v0.5; they
-  execute via `lists.beam` -- the real OTP `.beam` file -- through
-  `CallFun` -> regular trap substrate. Closures that park on receive
-  already unwind cleanly. `maps:fold/map/filter` may still be BIF
-  intercepts (verify); if so, migration is the same pattern as the
-  ets/maps:update_with work, but the priority is low because Phoenix's
-  hot path doesn't typically park inside `maps:*` HO BIFs.
+All session-actionable backlog items are closed. Remaining backlog
+entries are explicitly v0.6+ scope (`Tier 2 JIT`, `X-register file
+scale + multi-scheduler`, `Multi-tenant hardening`, `strip_creation
+multi-tenant detection`), post-1.0 refactor (`Split Scheduler`),
+or wait-for-trigger (`bs_get_integer2 Unaligned` -- needs bit-level
+binary repr; `Inspect.Reference format divergence` -- waits for a
+non-cosmetic consumer; `Acceptor pool serialises` -- waits for load
+characterisation; `Phoenix.Logger crash-flood` -- waits for a real
+trace; `Deferred crypto surface` -- waits for application-level
+consumer; `Next bif-gap-sweep batch` -- waits for the next
+Phoenix-feature empirical-loop trace). Methodology entries are
+durable knowledge, not work items.
 
 The v0.5 closure work (Z4 + Z5 + Z6) is summarised in commit
 history before the tag (`0e2828a`) and in
