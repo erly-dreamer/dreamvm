@@ -201,3 +201,117 @@ pub fn bif_is_boolean(term: Term) -> Result<Term, Exception> {
 pub fn bif_is_bitstring(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_binary()))
 }
+
+// ---------------------------------------------------------------------------
+// erlang:is_integer/3  (OTP 29.0+)
+// ---------------------------------------------------------------------------
+
+/// `erlang:is_integer(Term, LB, UB) -> boolean()`
+///
+/// Returns `true` when `Term` is an integer in the closed interval `[LB, UB]`;
+/// `false` if `Term` is not an integer or is out of range.
+///
+/// Raises `error:badarg` if `LB` or `UB` is not an integer.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `is_integer/3` (OTP 29.0).
+/// OTP spec: `is_integer(Term, LB, UB) -> boolean() when LB, UB :: integer()`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 3, cost = 2)]
+pub fn bif_is_integer_3(term: Term, lb: Term, ub: Term) -> Result<Term, Exception> {
+    // LB and UB must be integers; raise badarg if not.
+    if !lb.is_integer() || !ub.is_integer() {
+        static BADARG: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+        let atom = BADARG
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"badarg").expect("valid atom"))
+            .clone();
+        return Err(Exception::error(Term::atom(atom)));
+    }
+    // If Term is not an integer, return false immediately.
+    if !term.is_integer() {
+        return Ok(bool_term(false));
+    }
+    // Compare using OTP-compatible ordering: Term >= LB && Term <= UB.
+    // Both bignums and small ints are handled by dreamvm_term::Term::cmp.
+    use std::cmp::Ordering;
+    let ge_lb = matches!(
+        compare_terms_for_range(&term, &lb),
+        Ordering::Greater | Ordering::Equal
+    );
+    let le_ub = matches!(
+        compare_terms_for_range(&term, &ub),
+        Ordering::Less | Ordering::Equal
+    );
+    Ok(bool_term(ge_lb && le_ub))
+}
+
+/// Compare two integer `Term` values for the is_integer/3 range check.
+///
+/// Both `a` and `b` are guaranteed to be integers (Int or BigInt) by the
+/// caller. The Repr::BigInt path uses `num_bigint::BigInt` ordering.
+fn compare_terms_for_range(a: &Term, b: &Term) -> std::cmp::Ordering {
+    use dreamvm_term::Repr;
+    match (&a.0, &b.0) {
+        (Repr::Int(x), Repr::Int(y)) => x.cmp(y),
+        (Repr::BigInt(x), Repr::BigInt(y)) => x.cmp(y),
+        (Repr::Int(x), Repr::BigInt(y)) => {
+            use num_traits::ToPrimitive;
+            match y.to_i64() {
+                Some(yv) => x.cmp(&yv),
+                // y > i64::MAX or y < i64::MIN: x (i64) is always smaller/larger.
+                None => {
+                    use num_bigint::Sign;
+                    if y.sign() == Sign::Plus {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                }
+            }
+        }
+        (Repr::BigInt(x), Repr::Int(y)) => {
+            use num_traits::ToPrimitive;
+            match x.to_i64() {
+                Some(xv) => xv.cmp(y),
+                None => {
+                    use num_bigint::Sign;
+                    if x.sign() == Sign::Plus {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Less
+                    }
+                }
+            }
+        }
+        _ => std::cmp::Ordering::Equal, // unreachable: caller ensures integers
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:is_record/1  (OTP 29.0+)
+// ---------------------------------------------------------------------------
+
+/// `erlang:is_record(Term) -> boolean()`
+///
+/// Returns `true` if `Term` is a native record (OTP 29 records concept);
+/// `false` otherwise.
+///
+/// OTP 29 introduced "native records" as a language extension. In the
+/// current DREAM implementation, native records have not yet been introduced
+/// into the runtime; the only record form in BEAM is the traditional tuple
+/// record `{RecordName, Field1, ...}`. There is no runtime tag that
+/// distinguishes a native record from any other tuple.
+///
+/// DREAM returns `false` for all terms: no native records exist yet.
+/// This is BEAM-faithful for any `.beam` file compiled before OTP 29's
+/// native-record extension; the moment DREAM adds native-record support,
+/// this BIF must be updated.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `is_record/1` (OTP 29.0).
+/// OTP spec: `is_record(Term) -> boolean() when Term :: term()`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 1, cost = 1)]
+pub fn bif_is_record_1(_term: Term) -> Result<Term, Exception> {
+    // Native records (OTP 29 records) are not yet represented in DREAM's
+    // runtime. Return false for all terms; pure-BEAM code compiled against
+    // pre-native-record OTP never calls this BIF, so the false return is
+    // only observable by OTP-29 native-record user code.
+    Ok(bool_term(false))
+}

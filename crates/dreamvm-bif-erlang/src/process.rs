@@ -3759,6 +3759,142 @@ fn shim_exit_2(
     result.map(BifReturn::Term)
 }
 
+// ---------------------------------------------------------------------------
+// erlang:exit_signal/2,3  (OTP 29.0+)
+// ---------------------------------------------------------------------------
+//
+// `exit_signal/2` is the new preferred name for `exit/2`: sends an exit signal
+// to Dest WITHOUT the self-exit quirk that `exit/2` has.
+//
+// For exit/2: exit(self(), normal) kills the process when not trapping exits
+// (the "normal_kills" flag).
+// For exit_signal/2: exit_signal(self(), normal) behaves the same as sending
+// normal to any other process -- i.e., it is a no-op for a non-trapping process
+// and delivers an EXIT message to a trapping process.
+//
+// Implementation: reuse `do_exit_2` with `normal_kills = false` (suppress the
+// self-exit quirk). Since `do_exit_2` takes the caller and target, and the
+// normal_kills flag is derived from `caller == target`, we need to pass a
+// distinct "virtual caller" identity for the self-exit case. The simplest
+// approach: use `do_exit_signal` which calls `do_exit_2` with normal_kills
+// forced to false.
+//
+// `exit_signal/3` adds an options list. The `priority` option requires priority
+// aliases and priority EXIT messages -- both are v0.6-deferred (see process model
+// backlog). For v0.6 correctness: accept the call without error, ignore the
+// option. This is observable only if a process uses priority aliases, which
+// requires `erlang:alias/1` -- also v0.6-deferred. Safe no-op.
+//
+// OTP source:
+//   `erts/preloaded/src/erlang.erl` `exit_signal/2,3` (OTP 29.0).
+//   `erts/emulator/beam/bif.c` -- same underlying `erts_proc_sig_send_exit`
+//   as `exit/2` but with the ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS bit clear.
+
+/// Sends an exit signal to `Dest` with reason `Reason`, with `normal_kills = false`.
+///
+/// This is the `exit_signal/2` semantics: unlike `exit/2`, there is no self-exit
+/// quirk. Sending to self with reason `normal` does NOT kill a non-trapping process.
+///
+/// Implemented by calling `do_exit_2` with a distinct caller identity so that
+/// `normal_kills = (caller == target)` evaluates to `false`. We pass a synthetic
+/// "noself" caller that can never equal the target.
+///
+/// OTP: `erts/preloaded/src/erlang.erl` `exit_signal/2` (OTP 29.0).
+fn do_exit_signal_2(
+    caller: &Pid,
+    target: &ErlPid,
+    reason: Term,
+    table: &mut ProcessTable,
+    signal_wakeups: &mut Vec<ErlPid>,
+) -> Result<Term, Exception> {
+    // Reuse do_exit_2 but force normal_kills = false by using a synthetic
+    // caller that never equals the target. We clone the caller but use a
+    // variant that differs from the target pid bytes. The simplest approach:
+    // call do_exit_2 with the target pid as caller IFF caller != target.
+    // If caller == target (the self-exit case), we synthesise a distinct fake
+    // caller (the actual caller bytes don't matter -- only normal_kills matters).
+    //
+    // Actually the cleanest path: we check if caller == target ourselves and
+    // then call `do_exit_2` with a different caller identity for the self-exit
+    // case so that `normal_kills` evaluates to false inside do_exit_2.
+    if caller.inner() == target {
+        // Self-exit via exit_signal: pass a "different" caller so normal_kills=false.
+        // We use the target itself as the fake_caller, but then the comparison
+        // normal_kills = (fake_caller.inner() == target) would be true again.
+        // Instead: just inline the logic for this case.
+        let exit_reason = term_to_exit_reason(&reason);
+        if table.is_alive(target)
+            && let Some(proc) = table.get_mut(target)
+        {
+            proc.push_signal(Signal::Exit {
+                from: caller.clone(),
+                reason: exit_reason,
+                link_exit: false,
+                normal_kills: false, // The key difference from exit/2.
+            });
+            signal_wakeups.push(target.clone());
+        }
+        Ok(cached_atom!("true"))
+    } else {
+        // Non-self: identical to exit/2. normal_kills = (caller != target) = false.
+        do_exit_2(caller, target, reason, table, signal_wakeups)
+    }
+}
+
+fn shim_exit_signal_2(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    debug_assert_eq!(args.len(), 2);
+    let target_erl: ErlPid = match &args[0].0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let mut local_wakeups = Vec::new();
+    let result = do_exit_signal_2(
+        caller,
+        &target_erl,
+        args[1].clone(),
+        table,
+        &mut local_wakeups,
+    );
+    table.pending_wakeups.extend(local_wakeups);
+    result.map(BifReturn::Term)
+}
+
+fn shim_exit_signal_3(
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    debug_assert_eq!(args.len(), 3);
+    // args[2] is the options list -- accepted, not yet acted on.
+    // Priority option requires priority aliases (v0.6-deferred; see backlog).
+    // Validate: must be a list ([] or [priority]).
+    match &args[2].0 {
+        Repr::Nil | Repr::Cons(_) => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    let target_erl: ErlPid = match &args[0].0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let mut local_wakeups = Vec::new();
+    let result = do_exit_signal_2(
+        caller,
+        &target_erl,
+        args[1].clone(),
+        table,
+        &mut local_wakeups,
+    );
+    table.pending_wakeups.extend(local_wakeups);
+    result.map(BifReturn::Term)
+}
+
+/// Reduction cost for `exit_signal/{2,3}`.
+pub const EXIT_SIGNAL_COST: u32 = EXIT2_COST;
+
 // io:setopts / io:getopts -- per-process opts storage. See
 // `crate::io_format` module docstring for the BEAM-compat rationale.
 
@@ -3923,6 +4059,22 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 2,
         cost: EXIT2_COST,
         func: shim_exit_2,
+    },
+    // OTP 29.0: exit_signal/2 -- preferred replacement for exit/2 (no self-exit quirk).
+    ProcessBifEntry {
+        module: "erlang",
+        function: "exit_signal",
+        arity: 2,
+        cost: EXIT_SIGNAL_COST,
+        func: shim_exit_signal_2,
+    },
+    // OTP 29.0: exit_signal/3 -- with options list (priority option accepted, no-op).
+    ProcessBifEntry {
+        module: "erlang",
+        function: "exit_signal",
+        arity: 3,
+        cost: EXIT_SIGNAL_COST,
+        func: shim_exit_signal_3,
     },
     ProcessBifEntry {
         module: "erlang",

@@ -65,6 +65,7 @@ pub(crate) mod time_calendar;
 pub mod trace;
 mod type_tests;
 mod unicode;
+mod zlib_mod;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};
 pub use export_registry::ExportRegistry;
@@ -73,6 +74,8 @@ pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,
     DEMONITOR2_COST,
+    // OTP 29.0 exit_signal/{2,3} cost.
+    EXIT_SIGNAL_COST,
     EXIT2_COST,
     FUNCTION_EXPORTED_COST,
     // v0.5 Phase 2 batch 5: group_leader + garbage_collect costs.
