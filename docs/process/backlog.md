@@ -191,6 +191,115 @@ revealed (vs items already on the audit list).
   dreamvm-test-harness` now surfaces dispatch TRACE events; default
   `just preflight` stays clean.
 
+## From the Phase 8b session
+
+Observations and gaps surfaced during the parallel-agent fan-out
+that landed ~30 backlog closures (#obs-1 through #cs-3, #res-1
+through #ot-4, etc.). Each is something noted-but-not-fully-fixed
+that warrants attention in the next session.
+
+- **`#[bif(wants_process = true)]` silently suppresses
+  `inventory::submit!`.** A class bug that hid `erts_internal:trace/
+  {3,4}`, `trace_info/2`, `trace_delivered/1` from BEAM bytecode for
+  the whole milestone. The `#[bif]` macro generates registry
+  submission for regular BIFs but not process-aware ones; those must
+  be hand-wired into `PROCESS_BIF_REGISTRY` or they are completely
+  unreachable. **Audit pass needed**: grep `#[bif(.*wants_process =
+  true)]` across the codebase; for each, confirm a corresponding
+  entry exists in `PROCESS_BIF_REGISTRY`. **Tooling fix**: extend
+  `cargo xtask check-bif-duplicates` to also flag any
+  `wants_process = true` BIF that lacks a `PROCESS_BIF_REGISTRY`
+  entry. Today only 5 BIFs were missing (all trace-related); the
+  pattern could hide elsewhere.
+
+- **kernel:trace session isolation is missing.** The session-aware
+  API surface works end-to-end, but `Session` is accepted-and-
+  discarded -- all sessions share global `TRACE_REGISTRY` state.
+  Single-session use cases work; multi-tracer scenarios (one tracer
+  watching `:dbg`, another watching `:recon`, etc.) interfere.
+  Promote when a real consumer needs isolation.
+
+- **alias_table dead-process cleanup gap.** `ProcessTable::alias_
+  table` entries for dead processes are not cleaned up on `exit_
+  process`. Semantically benign (sends hit the dead-pid `false`
+  return) but a minor memory leak. Fix: drain alias_table entries
+  owned by the exiting pid in `exit_process` alongside the link /
+  monitor sweeps.
+
+- **`bs_match` `{utf8,...}` commands are forward-compat only.**
+  Lowering arms for `utf8`/`utf16`/`utf32` commands added, but
+  OTP 29.0.1 emits standalone `bs_get_utf8`/`16`/`32` opcodes; the
+  combined-command path is OTP 30+ tooling. No consumer in OTP 29
+  exercises these arms; the dispatch is correct but untested by
+  any real `.beam` fixture. Re-verify when the OTP toolchain bumps.
+
+- **`uri_string` was actually missing `erlang:split_binary/2`, not
+  bs_match utf8.** The test's `#[ignore]` reason misdiagnosed the
+  blocker as bit-level repr for ~a milestone. The lesson: when a
+  test fails inside an `erlang:raise(error, badarg, ...)` catch
+  block, the surface error obscures the root cause. **Pattern**:
+  any "blocked on bit-level repr" ignore reason should be re-
+  verified against a fresh fixture run; the surface error may be
+  hiding a missing BIF.
+
+- **Worktree shared `target/` dir hazard.** Multiple agents
+  (`public-key`, `system-flag`, `port-etf`) reported that
+  worktrees share the main repo's `target/` directory, causing
+  stale binaries when an agent's `cargo test` ran but the binary
+  was rebuilt from main. Workaround: use `cargo test --target-dir
+  /tmp/dream-wt-target` per agent. **Real fix**: agent worktrees
+  should pin a per-worktree `CARGO_TARGET_DIR` env var; or the
+  workspace `target/` should be locked when an agent is active.
+
+- **`erlang:disconnect_node/1` cannot return `false`.** Implemented
+  as fire-and-forget queue + daemon drain; cannot return `false`
+  (not-connected) without a synchronous read of the connection
+  pool from layer 6. Deferred to the same seam as the per-VM
+  isolation refactor (#39 Phase 1.5).
+
+- **DOP_FRAG send-side missing.** DREAM accepts fragmented inbound
+  messages (recv-safe) but does not fragment outgoing payloads
+  >64 KB. Large Phoenix Presence state replication may silently
+  drop on the wire. Send-side fragmentation requires erly to
+  advertise `DFLAG_FRAGMENTS=0x800000` in the default handshake
+  flags + a buffer manager. Promote when a real consumer hits the
+  wall.
+
+- **`Tracker.Shard` noproc race in 3-daemon cluster.** Investigated
+  (#tr-1/#tr-2): not a spawn-timing or name-registration race.
+  Working hypothesis: the Shard process is crashing-and-restarting
+  due to cross-node Tracker heartbeat traffic arriving right after
+  dist connections establish. **Next step**: enable
+  `DREAMVM_TRACE_EXIT_TO` on the Shard process name in a 3-daemon
+  run to capture the actual exit reason. Existing retry loop in
+  `cluster.rs` is a workaround.
+
+- **`SYSTEM_MONITOR` global state flakiness across parallel test
+  threads.** The `system_monitor_large_heap_fires` test races
+  against the global static under `cargo test`. Already serialized
+  via a per-binary `Mutex<()>` in `66b3df2e`. Root fix is per-VM
+  isolation (#39 Phase 1.5 includes this).
+
+- **`process_info(Pid, backtrace|stack_size)` cross-process.**
+  Returns empty for non-self pids because the call stack lives on
+  layer-7 (`ProcessImpl`), inaccessible from layer-6 (the BIF
+  surface). Architectural gap: would need a snapshot mechanism
+  threaded through the scheduler. Promote when a debugger / observer
+  consumer needs it.
+
+- **`PrivateKeyInfo` (PKCS#8) `der_decode` gap.** The public-key
+  agent left this open: `pem_decode/1` tags PKCS#8 entries
+  correctly but `der_decode('PrivateKeyInfo', Der)` returns
+  unknown-type. Phoenix mTLS with PKCS#8-provisioned keys may need
+  this. Small chunk: ASN.1 decode -> inner key + recurse to
+  `RSAPrivateKey` or `ECPrivateKey`.
+
+- **bin/erl OTP-compat is wired but Gleam still has gaps.** The
+  argv[0]-aware dispatch lands (`#erl-1`/`#erl-2`/`#erl-3`); Gleam
+  also needs `-eval` dispatch (Chain C second half), `escript`
+  module reachability on the code path, and `-boot` with OTP lib
+  paths. Documented in backlog as Compat-binary tree work.
+
 ## From the v0.6 sweep
 
 ## Substrate
