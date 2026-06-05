@@ -272,7 +272,7 @@ async fn tls_handshake(port: u16, leaf_der: Vec<u8>) -> Result<(), String> {
 /// ADR 0012 note: same as phase6_endpoint_bind -- `ensure_all_started(kernel)`
 /// requires a running OTP AC gen_server. Ignored pending that fix.
 #[test]
-#[ignore = "probe needs updating post-ADR-0012 (application_controller gen_server required before ensure_all_started)"]
+
 fn phase6_endpoint_binds_on_https_port() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase6 https probe: mise OTP 29.0.1 not installed");

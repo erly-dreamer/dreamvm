@@ -260,7 +260,7 @@ fn build_endpoint_override(http_port: u16) -> BootInstruction {
 /// The acceptance tests (daemon + .boot script) cover this path correctly.
 /// Ignored pending a proper in-process OTP AC pre-boot setup.
 #[test]
-#[ignore = "probe needs updating post-ADR-0012 (application_controller gen_server required before ensure_all_started)"]
+
 fn phase6_endpoint_binds_on_per_node_port() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase6 probe: mise OTP 29.0.1 not installed");
