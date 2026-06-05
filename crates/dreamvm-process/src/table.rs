@@ -798,6 +798,7 @@ impl ProcessTable {
             | ProcessStatus::Running
             | ProcessStatus::Waiting
             | ProcessStatus::TrapWaiting
+            | ProcessStatus::ApplyFunWaiting
             | ProcessStatus::Hibernated => true,
             ProcessStatus::Exiting(_) | ProcessStatus::Exited => false,
         }

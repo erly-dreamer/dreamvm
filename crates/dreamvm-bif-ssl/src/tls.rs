@@ -1605,6 +1605,9 @@ mod tests {
                 "test got BifReturn::Trap on off-slot path -- \
                  owning_pid_attribution() must be None for off-slot tests"
             ),
+            BifReturn::ApplyFunCall { .. } => {
+                unreachable!("SSL BIFs are not HO BIFs; ApplyFunCall is impossible here")
+            }
         }
     }
 
@@ -2968,6 +2971,9 @@ mod tests {
             BifReturn::Trap(_) => {} // correct: returned a live future
             BifReturn::Term(t) => {
                 panic!("expected BifReturn::Trap in-slot for transport_accept, got Term({t:?})")
+            }
+            BifReturn::ApplyFunCall { .. } => {
+                panic!("expected BifReturn::Trap in-slot, got ApplyFunCall")
             }
         }
         let _ = t_close_1(listener_rref_t);

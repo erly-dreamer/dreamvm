@@ -51,6 +51,9 @@ fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
+        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     })
 }
 

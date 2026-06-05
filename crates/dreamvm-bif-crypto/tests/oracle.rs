@@ -84,6 +84,9 @@ fn unwrap_bif_return(
         BifReturn::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
+        BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     })
 }
 
@@ -1112,6 +1115,9 @@ fn check_result(
         Ok(BifReturn::Trap(_)) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
+        Ok(BifReturn::ApplyFunCall { .. }) => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
         Err(e) => Err(e),
     };
     match (&term_result, &entry.expected_hex, &entry.expected_exception) {

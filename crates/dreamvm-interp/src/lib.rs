@@ -17,7 +17,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{ApplyFunContinuation, BifReturn, Exception};
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg, Instruction,
@@ -790,6 +790,37 @@ pub enum InterpError {
         /// Instruction pointer to resume at after the module is loaded -- the
         /// offset of the call/apply instruction itself, re-executed in place.
         resume_ip: usize,
+    },
+
+    /// A higher-order BIF returned `BifReturn::ApplyFunCall { cont }` (#54).
+    ///
+    /// Analogous to [`Self::Trapped`] for async I/O BIFs. The dispatcher
+    /// raises this when a BIF wants the scheduler to park the process with a
+    /// continuation so the closure body can run through the normal preemptible
+    /// dispatch loop on the next scheduler slot.
+    ///
+    /// The scheduler handles this by:
+    /// 1. Installing `cont` on `Process.pending_apply_fun`.
+    /// 2. Setting `process.status = ProcessStatus::ApplyFunWaiting`.
+    /// 3. Setting `task.interp.ip = resume_ip`.
+    /// 4. Parking the process.
+    ///
+    /// No BIF body emits `BifReturn::ApplyFunCall` in chunks 1-3 (infrastructure
+    /// install). The arm compiles cleanly; it becomes reachable from chunk 4
+    /// onward when `maps:update_with` and `ets:foldl/foldr` are migrated.
+    #[error("apply_fun call requested by HO BIF (resume ip: {resume_ip})")]
+    ApplyFunRequested {
+        /// Instruction pointer to resume at when the closure finishes.
+        /// Set to the post-BIF-call IP so the process continues execution
+        /// after the closure returns its result.
+        resume_ip: usize,
+        /// The HO BIF's typed iteration continuation, to be stored on
+        /// `Process.pending_apply_fun` by the scheduler.
+        ///
+        /// Boxed to keep `InterpError` within clippy's `result_large_err`
+        /// budget. `ApplyFunContinuation` carries Vec fields per variant;
+        /// inlining would add ~160 bytes to every `Err` arm.
+        cont: Box<ApplyFunContinuation>,
     },
 }
 
@@ -1692,6 +1723,12 @@ fn dispatch_erl_prim_loader(
             Ok(BifReturn::Trap(_)) => {
                 // prim_file BIFs are synchronous-only; Trap is unreachable.
                 unreachable!("prim_file BIF returned Trap -- prim_file BIFs do not trap")
+            }
+            Ok(BifReturn::ApplyFunCall { .. }) => {
+                // prim_file BIFs are synchronous-only; ApplyFunCall is unreachable.
+                unreachable!(
+                    "prim_file BIF returned ApplyFunCall -- prim_file BIFs are not HO BIFs"
+                )
             }
             Err(_) => Some(atom("error")),
         }
@@ -3224,6 +3261,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         unreachable!(
                             "BIF returned Trap inside apply_fun_inner -- \
                              trapping BIFs must be called via CallExt/Apply, not apply_fun_inner"
+                        )
+                    }
+                    BifReturn::ApplyFunCall { .. } => {
+                        // apply_fun_inner runs synchronously; ApplyFunCall
+                        // requires the scheduler to park and resume the closure.
+                        // This path becomes reachable only after the full
+                        // apply_fun_inner flattening (chunk 3 of #54). Until
+                        // then, HO BIFs called via apply_fun_inner are the old
+                        // recursive dispatch path which does not support parks.
+                        unreachable!(
+                            "BIF returned ApplyFunCall inside apply_fun_inner -- \
+                             HO BIFs must be called via CallExt/Apply after #54 chunk 3"
                         )
                     }
                 });
@@ -5371,6 +5420,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         })),
                     }
                 }
+                Ok(BifReturn::ApplyFunCall { cont }) => {
+                    // HO BIF returned a continuation: non-tail = ip+1; tail mirrors
+                    // the Trap arm (no current HO BIF is tail-called, but be safe).
+                    if !is_tail {
+                        self.process.ip += 1;
+                        return Some(Err(InterpError::ApplyFunRequested {
+                            resume_ip: self.process.ip,
+                            cont: Box::new(cont),
+                        }));
+                    }
+                    Some(Err(InterpError::UnsupportedInstruction {
+                        name: "apply_fun_call_from_tail_bif",
+                    }))
+                }
                 Err(exc) => Some(Err(InterpError::Exception(exc))),
             }
         } else if let Some(idx) = process_bif_ref {
@@ -5408,6 +5471,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Some(Err(InterpError::Trapped {
                             resume_ip: self.process.ip,
                             future: DebugFuture(future),
+                        }))
+                    }
+                }
+                Ok(BifReturn::ApplyFunCall { cont }) => {
+                    // Process BIFs don't currently emit ApplyFunCall; wire the arm.
+                    if is_tail {
+                        Some(Err(InterpError::UnsupportedInstruction {
+                            name: "apply_fun_call_from_process_bif_tail",
+                        }))
+                    } else {
+                        self.process.ip += 1;
+                        Some(Err(InterpError::ApplyFunRequested {
+                            resume_ip: self.process.ip,
+                            cont: Box::new(cont),
                         }))
                     }
                 }
@@ -5588,6 +5665,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             Some(Err(InterpError::Trapped {
                                 resume_ip: self.process.ip,
                                 future: DebugFuture(future),
+                            }))
+                        }
+                    }
+                    Ok(BifReturn::ApplyFunCall { cont }) => {
+                        if is_tail {
+                            Some(Err(InterpError::UnsupportedInstruction {
+                                name: "apply_fun_call_from_closure_tail",
+                            }))
+                        } else {
+                            self.process.ip += 1;
+                            Some(Err(InterpError::ApplyFunRequested {
+                                resume_ip: self.process.ip,
+                                cont: Box::new(cont),
                             }))
                         }
                     }
@@ -5865,6 +5955,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 future: DebugFuture(future),
                             });
                         }
+                        Ok(BifReturn::ApplyFunCall { cont }) => {
+                            return Err(InterpError::ApplyFunRequested {
+                                resume_ip: self.process.ip + 1,
+                                cont: Box::new(cont),
+                            });
+                        }
                         Err(exc) => {
                             return Err(InterpError::Exception(exc));
                         }
@@ -5894,6 +5990,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     return Err(InterpError::Trapped {
                                         resume_ip: self.process.ip + 1,
                                         future: DebugFuture(future),
+                                    });
+                                }
+                                Ok(BifReturn::ApplyFunCall { cont }) => {
+                                    return Err(InterpError::ApplyFunRequested {
+                                        resume_ip: self.process.ip + 1,
+                                        cont: Box::new(cont),
                                     });
                                 }
                                 Err(exc) => {
@@ -6466,6 +6568,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 }
                             }
                         }
+                        Ok(BifReturn::ApplyFunCall { cont }) => {
+                            // Tail HO BIF: pop frame, mirror Trap arm.
+                            match self.process.call_stack.pop() {
+                                Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "apply_fun_call_from_tail_call_sentinel",
+                                    });
+                                }
+                                Some(frame) => {
+                                    self.process.ip = frame.return_ip;
+                                    if let Some(cm) = frame.return_module {
+                                        self.cur_module = cm;
+                                    }
+                                    return Err(InterpError::ApplyFunRequested {
+                                        resume_ip: self.process.ip,
+                                        cont: Box::new(cont),
+                                    });
+                                }
+                                None => {
+                                    return Err(InterpError::UnsupportedInstruction {
+                                        name: "apply_fun_call_from_tail_call_empty_stack",
+                                    });
+                                }
+                            }
+                        }
                         Err(exc) => {
                             return Err(InterpError::Exception(exc));
                         }
@@ -6549,6 +6676,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         None => {
                                             return Err(InterpError::UnsupportedInstruction {
                                                 name: "trap_from_top_level_tail_call",
+                                            });
+                                        }
+                                    }
+                                }
+                                Ok(BifReturn::ApplyFunCall { cont }) => {
+                                    // Tail process-BIF HO call: mirror Trap arm.
+                                    match self.process.call_stack.pop() {
+                                        Some(frame)
+                                            if frame.return_ip == APPLY_FUN_RETURN_SENTINEL =>
+                                        {
+                                            return Err(InterpError::UnsupportedInstruction {
+                                                name: "apply_fun_call_from_tail_sentinel",
+                                            });
+                                        }
+                                        Some(frame) => {
+                                            self.process.ip = frame.return_ip;
+                                            if let Some(cm) = frame.return_module {
+                                                self.cur_module = cm;
+                                            }
+                                            return Err(InterpError::ApplyFunRequested {
+                                                resume_ip: self.process.ip,
+                                                cont: Box::new(cont),
+                                            });
+                                        }
+                                        None => {
+                                            return Err(InterpError::UnsupportedInstruction {
+                                                name: "apply_fun_call_from_tail_empty_stack",
                                             });
                                         }
                                     }
@@ -7034,6 +7188,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            Ok(BifReturn::ApplyFunCall { cont }) => {
+                // gc_bif2 dispatches pure BIFs; no HO BIF emits ApplyFunCall
+                // here in chunks 1-3. Wire the arm so the match is exhaustive.
+                return Err(InterpError::ApplyFunRequested {
+                    resume_ip: self.process.ip + 1,
+                    cont: Box::new(cont),
+                });
+            }
             Err(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
@@ -7077,6 +7239,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
                     future: DebugFuture(future),
+                });
+            }
+            Ok(BifReturn::ApplyFunCall { cont }) => {
+                return Err(InterpError::ApplyFunRequested {
+                    resume_ip: self.process.ip + 1,
+                    cont: Box::new(cont),
                 });
             }
             Err(_) if *fail != Label::NO_FAIL => {
@@ -7124,6 +7292,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
                     future: DebugFuture(future),
+                });
+            }
+            Ok(BifReturn::ApplyFunCall { cont }) => {
+                return Err(InterpError::ApplyFunRequested {
+                    resume_ip: self.process.ip + 1,
+                    cont: Box::new(cont),
                 });
             }
             Err(_) if *fail != Label::NO_FAIL => {
@@ -7176,6 +7350,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            Ok(BifReturn::ApplyFunCall { cont }) => {
+                return Err(InterpError::ApplyFunRequested {
+                    resume_ip: self.process.ip + 1,
+                    cont: Box::new(cont),
+                });
+            }
             Err(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
@@ -7215,6 +7395,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
                     future: DebugFuture(future),
+                });
+            }
+            Ok(BifReturn::ApplyFunCall { cont }) => {
+                return Err(InterpError::ApplyFunRequested {
+                    resume_ip: self.process.ip + 1,
+                    cont: Box::new(cont),
                 });
             }
             Err(_) if *fail != Label::NO_FAIL => {
@@ -7490,6 +7676,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         future: DebugFuture(future),
                     });
                 }
+                BifReturn::ApplyFunCall { cont } => {
+                    return Err(InterpError::ApplyFunRequested {
+                        resume_ip: self.process.ip + 1,
+                        cont: Box::new(cont),
+                    });
+                }
             }
         } else if let Some(ctx) = self.proc_ctx.as_mut() {
             // Process-aware BIF fallback (e.g. erlang:self/0).
@@ -7507,6 +7699,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return Err(InterpError::Trapped {
                             resume_ip: self.process.ip + 1,
                             future: DebugFuture(future),
+                        });
+                    }
+                    BifReturn::ApplyFunCall { cont } => {
+                        return Err(InterpError::ApplyFunRequested {
+                            resume_ip: self.process.ip + 1,
+                            cont: Box::new(cont),
                         });
                     }
                 }
@@ -8766,6 +8964,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             future: DebugFuture(future),
                         });
                     }
+                    Ok(BifReturn::ApplyFunCall { cont }) => {
+                        return Err(InterpError::ApplyFunRequested {
+                            resume_ip: self.process.ip + 1,
+                            cont: Box::new(cont),
+                        });
+                    }
                     Err(exc) => return Err(InterpError::Exception(exc)),
                 }
             } else if let Some(idx) = self
@@ -8798,6 +9002,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return Err(InterpError::Trapped {
                             resume_ip: self.process.ip + 1,
                             future: DebugFuture(future),
+                        });
+                    }
+                    Ok(BifReturn::ApplyFunCall { cont }) => {
+                        return Err(InterpError::ApplyFunRequested {
+                            resume_ip: self.process.ip + 1,
+                            cont: Box::new(cont),
                         });
                     }
                     Err(exc) => return Err(InterpError::Exception(exc)),
@@ -9009,6 +9219,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         future: DebugFuture(future),
                     });
                 }
+                Ok(BifReturn::ApplyFunCall { cont }) => {
+                    return Err(InterpError::ApplyFunRequested {
+                        resume_ip: self.process.ip + 1,
+                        cont: Box::new(cont),
+                    });
+                }
                 Err(exc) => return Err(InterpError::Exception(exc)),
             }
         } else if let Some(idx) = self.proc_ctx.as_ref().and_then(|ctx| {
@@ -9035,6 +9251,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(InterpError::Trapped {
                         resume_ip: self.process.ip + 1,
                         future: DebugFuture(future),
+                    });
+                }
+                Ok(BifReturn::ApplyFunCall { cont }) => {
+                    return Err(InterpError::ApplyFunRequested {
+                        resume_ip: self.process.ip + 1,
+                        cont: Box::new(cont),
                     });
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
@@ -9272,6 +9494,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         future: DebugFuture(future),
                     });
                 }
+                Ok(BifReturn::ApplyFunCall { cont }) => {
+                    return Err(InterpError::ApplyFunRequested {
+                        resume_ip: self.process.ip + 1,
+                        cont: Box::new(cont),
+                    });
+                }
                 Err(exc) => return Err(InterpError::Exception(exc)),
             }
         } else if let Some(idx) = self.proc_ctx.as_ref().and_then(|ctx| {
@@ -9298,6 +9526,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(InterpError::Trapped {
                         resume_ip: self.process.ip + 1,
                         future: DebugFuture(future),
+                    });
+                }
+                Ok(BifReturn::ApplyFunCall { cont }) => {
+                    return Err(InterpError::ApplyFunRequested {
+                        resume_ip: self.process.ip + 1,
+                        cont: Box::new(cont),
                     });
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),

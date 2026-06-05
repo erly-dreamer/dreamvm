@@ -143,6 +143,9 @@ fn dispatch_by_tag(
         BifReturn::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
+        BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     };
 
     let tag = entry.oracle_tag.as_deref()?;

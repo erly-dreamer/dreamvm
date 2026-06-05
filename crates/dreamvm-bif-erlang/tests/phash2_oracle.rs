@@ -97,6 +97,9 @@ fn phash2_1(t: &Term) -> i64 {
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
+        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     };
     match r.into_repr() {
         Repr::Int(n) => n,
@@ -113,6 +116,9 @@ fn phash2_2(t: &Term, range: i64) -> i64 {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
+        }
+        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
     match r.into_repr() {
@@ -474,6 +480,9 @@ fn term_to_binary_bytes(t: &Term) -> Vec<u8> {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
+        }
+        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
     match r.into_repr() {

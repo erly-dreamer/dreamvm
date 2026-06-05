@@ -62,6 +62,9 @@ fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_err
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
+        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     })
 }
 

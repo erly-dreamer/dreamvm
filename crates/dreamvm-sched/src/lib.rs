@@ -105,7 +105,7 @@ use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{Dispatcher, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_port::{PortMessage, PortTable};
-use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
+use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, ProcessTable};
 use dreamvm_resources::{
     DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, socket_delivery,
 };
@@ -1509,6 +1509,38 @@ impl Scheduler {
                 }
                 self.pool.reenqueue(erl_pid.clone());
                 RunResult::Yielded(erl_pid)
+            }
+            Err(InterpError::ApplyFunRequested { resume_ip, cont }) => {
+                // #54: a higher-order BIF returned `BifReturn::ApplyFunCall { cont }`.
+                //
+                // The BIF set up closure-body entry on the interpreter state (ip points
+                // at the closure's entry label, APPLY_FUN_RETURN_SENTINEL is on the
+                // call stack). Install the continuation on `Process.pending_apply_fun`
+                // and park in the DISTINCT `ApplyFunWaiting` state so the next slot
+                // can drive the closure body through the normal preemptible dispatch
+                // loop.
+                //
+                // No BIF body emits `BifReturn::ApplyFunCall` in chunks 1-3 (infrastructure
+                // install); this arm is dead code until chunks 4-5 migrate the real HO BIFs
+                // (`maps:update_with`, `ets:foldl/foldr`). The arm compiles cleanly so the
+                // `InterpError` match remains exhaustive.
+                //
+                // Invariant (Q5 in apply-fun design doc): `pending_apply_fun` is `Some`
+                // whenever `status == ApplyFunWaiting`. A `debug_assert!` enforcing
+                // trap-closer-to-running-code ordering when both fields are `Some` will
+                // be added at the wake site (chunks 4-5 will have real paths to test).
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    proc.status = ProcessStatus::ApplyFunWaiting;
+                    proc.pending_apply_fun = Some(PendingApplyFun {
+                        continuation: *cont,
+                        wait_signal: None,
+                    });
+                }
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                }
+                self.pool.park(&erl_pid);
+                RunResult::Waiting(erl_pid)
             }
             Err(other_err) => {
                 // Interpreter fault (framework invariant violation).

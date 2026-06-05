@@ -783,9 +783,10 @@ fn build_wrapper_fn(
 
     let call_and_convert = if is_bif_return {
         // Inner fn returns `Result<BifReturn, Exception>`. The wrapper returns
-        // `Term` (for the pool/JIT path). `BifReturn::Trap` cannot be surfaced
-        // through this synchronous wrapper -- trapping BIFs must go through the
-        // shim path (via `BIF_REGISTRY`). Panic here to catch mis-routing.
+        // `Term` (for the pool/JIT path). `BifReturn::Trap` and
+        // `BifReturn::ApplyFunCall` cannot be surfaced through this synchronous
+        // wrapper -- trapping/HO BIFs must go through the shim path (via
+        // `BIF_REGISTRY`). Panic here to catch mis-routing.
         quote! {
             let __result = ::std::panic::catch_unwind(
                 ::std::panic::AssertUnwindSafe(|| #inner_name(#(#param_names),*))
@@ -796,6 +797,12 @@ fn build_wrapper_fn(
                     panic!(
                         "trapping BIF called through pool wrapper -- \
                          trapping BIFs must be dispatched via BIF_REGISTRY shim"
+                    );
+                }
+                Ok(Ok(::dreamvm_error::BifReturn::ApplyFunCall { .. })) => {
+                    panic!(
+                        "HO BIF returned ApplyFunCall through pool wrapper -- \
+                         HO BIFs must be dispatched via the direct dispatch path"
                     );
                 }
                 Ok(Err(exc)) => {
@@ -977,7 +984,8 @@ fn build_process_wrapper_fn(
 
     let call_and_convert = if is_bif_return {
         // Inner fn returns `Result<BifReturn, Exception>`. Same as normal wrapper
-        // but `BifReturn::Trap` cannot be surfaced here -- panic to catch mis-routing.
+        // but `BifReturn::Trap` and `BifReturn::ApplyFunCall` cannot be surfaced
+        // here -- panic to catch mis-routing.
         quote! {
             let __result = ::std::panic::catch_unwind(
                 ::std::panic::AssertUnwindSafe(|| #inner_name(#(#inner_call_args),*))
@@ -988,6 +996,12 @@ fn build_process_wrapper_fn(
                     panic!(
                         "trapping BIF called through pool wrapper -- \
                          trapping BIFs must be dispatched via BIF_REGISTRY shim"
+                    );
+                }
+                Ok(Ok(::dreamvm_error::BifReturn::ApplyFunCall { .. })) => {
+                    panic!(
+                        "HO BIF returned ApplyFunCall through pool wrapper -- \
+                         HO BIFs must be dispatched via the direct dispatch path"
                     );
                 }
                 Ok(Err(exc)) => {

@@ -393,6 +393,9 @@ fn fun_info(fun: &Term, key: &str) -> Term {
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
+        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     };
     // Result is `{Key, Val}`; return Val.
     match res.into_repr() {

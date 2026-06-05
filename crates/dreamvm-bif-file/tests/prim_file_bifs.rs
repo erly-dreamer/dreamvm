@@ -30,6 +30,9 @@ fn expect_term(br: BifReturn) -> Term {
     match br {
         BifReturn::Term(t) => t,
         BifReturn::Trap(_) => panic!("unexpected BifReturn::Trap -- prim_file BIFs do not trap"),
+        BifReturn::ApplyFunCall { .. } => {
+            unreachable!("prim_file BIFs are not HO BIFs; ApplyFunCall is impossible")
+        }
     }
 }
 

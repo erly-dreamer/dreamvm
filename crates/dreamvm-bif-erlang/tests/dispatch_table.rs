@@ -124,6 +124,9 @@ fn dispatch_add_returns_correct_result() {
         BifReturn::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
+        BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     };
     assert_eq!(result, int(7));
 }
@@ -137,6 +140,9 @@ fn dispatch_sub_returns_correct_result() {
         BifReturn::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
+        BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     };
     assert_eq!(result, int(7));
 }

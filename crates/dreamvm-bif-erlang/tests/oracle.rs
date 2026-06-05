@@ -165,6 +165,7 @@ fn bif_oracle_passes() {
                     "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                 )
             }
+            (Ok(BifReturn::ApplyFunCall { .. }), _, _) => unreachable!("not an HO BIF"),
 
             // Exception expected.
             (Err(_), None, Some(_class_str)) => {

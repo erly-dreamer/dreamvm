@@ -280,6 +280,11 @@ pub fn port_command(
             _ => Ok(bif_return),
         },
         BifReturn::Trap(_) => Ok(bif_return),
+        BifReturn::ApplyFunCall { .. } => {
+            // port write BIFs are not HO BIFs; ApplyFunCall is architecturally
+            // impossible here. Treat as a passthrough the same as Trap.
+            unreachable!("port write BIF returned ApplyFunCall -- port BIFs are not HO BIFs")
+        }
     }
 }
 
@@ -561,6 +566,9 @@ mod tests {
             dreamvm_error::BifReturn::Trap(_) => {
                 panic!("expected BifReturn::Term off-slot, got Trap")
             }
+            dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+                unreachable!("port BIFs are not HO BIFs")
+            }
         }
     }
 
@@ -832,6 +840,9 @@ mod tests {
             dreamvm_error::BifReturn::Term(t) => {
                 panic!("expected BifReturn::Trap in-slot, got BifReturn::Term({t:?})")
             }
+            dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+                panic!("expected BifReturn::Trap in-slot, got ApplyFunCall")
+            }
         }
     }
 
@@ -853,6 +864,9 @@ mod tests {
             dreamvm_error::BifReturn::Term(_) => {} // correct
             dreamvm_error::BifReturn::Trap(_) => {
                 panic!("expected BifReturn::Term off-slot, got BifReturn::Trap")
+            }
+            dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+                unreachable!("port BIFs are not HO BIFs")
             }
         }
     }

@@ -39,6 +39,9 @@ fn expect_term(br: BifReturn) -> Term {
         BifReturn::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
+        BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     }
 }
 

@@ -155,6 +155,9 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                         "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                     )
                 }
+                BifReturn::ApplyFunCall { .. } => {
+                    unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+                }
             };
 
             // Unpack {TLV, Rest}.
@@ -256,6 +259,9 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 BifReturn::Trap(_) => unreachable!(
                     "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                 ),
+                BifReturn::ApplyFunCall { .. } => {
+                    unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+                }
             };
 
             let tlv = match decoded.0 {
@@ -271,6 +277,9 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 BifReturn::Trap(_) => unreachable!(
                     "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                 ),
+                BifReturn::ApplyFunCall { .. } => {
+                    unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+                }
             };
 
             let encoded_bytes = match encoded.into_repr() {
@@ -309,6 +318,9 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 BifReturn::Trap(_) => unreachable!(
                     "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                 ),
+                BifReturn::ApplyFunCall { .. } => {
+                    unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+                }
             };
 
             if let Some(expected_code) = entry.expected_error_code {

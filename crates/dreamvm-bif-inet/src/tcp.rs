@@ -1546,6 +1546,9 @@ mod tests {
                 "test got BifReturn::Trap on off-slot path -- \
                  owning_pid_attribution() must be None for off-slot tests"
             ),
+            BifReturn::ApplyFunCall { .. } => {
+                panic!("test got BifReturn::ApplyFunCall -- inet BIFs are not HO BIFs")
+            }
         }
     }
 
@@ -2869,6 +2872,9 @@ mod tests {
             BifReturn::Term(t) => {
                 panic!("expected BifReturn::Trap in-slot, got BifReturn::Term({t:?})")
             }
+            BifReturn::ApplyFunCall { .. } => {
+                panic!("expected BifReturn::Trap in-slot, got BifReturn::ApplyFunCall")
+            }
         }
 
         // Clean up: the accept task is parked waiting; close the listener to
@@ -2896,6 +2902,9 @@ mod tests {
         match result {
             BifReturn::Term(_) => {} // correct
             BifReturn::Trap(_) => panic!("expected BifReturn::Term off-slot, got BifReturn::Trap"),
+            BifReturn::ApplyFunCall { .. } => {
+                panic!("expected BifReturn::Term off-slot, got BifReturn::ApplyFunCall")
+            }
         }
 
         let _ = bif_close_1_inner(listener_rref_t);

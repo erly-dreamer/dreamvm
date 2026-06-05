@@ -490,6 +490,9 @@ fn pg_bif_dispatch_which_groups_returns_group_list() {
     let result = match bif_return {
         BifReturn::Term(t) => t,
         BifReturn::Trap(_) => panic!("off-slot dispatch must not return Trap"),
+        BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     };
 
     // Flatten the resulting list and check we get exactly two atom terms.
@@ -541,6 +544,9 @@ fn pg_bif_dispatch_get_members_non_atom_scope_returns_empty() {
     let result = match bif_return {
         BifReturn::Term(t) => t,
         BifReturn::Trap(_) => panic!("sync short-circuit must not return Trap"),
+        BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     };
     assert!(
         matches!(result.0, Repr::Nil),
@@ -572,6 +578,9 @@ fn pg_bif_dispatch_get_local_members_non_atom_scope_returns_empty() {
     let result = match bif_return {
         BifReturn::Term(t) => t,
         BifReturn::Trap(_) => panic!("sync short-circuit must not return Trap"),
+        BifReturn::ApplyFunCall { .. } => {
+            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
+        }
     };
     assert!(
         matches!(result.0, Repr::Nil),
