@@ -5952,3 +5952,44 @@ fn start_cprof_blocking_allocates_local_pid() {
 
     node.shutdown().unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Node::start_eprof_blocking allocates a real local pid + mailbox
+// ---------------------------------------------------------------------------
+
+/// `Node::start_eprof_blocking(&peer)` returns Ok with a freshly-
+/// allocated local pid and its mailbox once `peer` is connected. Mirrors the
+/// pilot pattern (ADR 0025) -- pid is real (passes `is_local_pid`), mailbox
+/// is drainable.
+#[test]
+fn start_eprof_blocking_allocates_local_pid() {
+    let cookie = "start_ep_cookie";
+    let node_name_str = "startepnode@127.0.0.1";
+    let peer_name_str = "starteppeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let peer = node_name(peer_name_str);
+    let (_client, pid, mut mailbox) = node
+        .start_eprof_blocking(&peer)
+        .expect("start_eprof_blocking");
+
+    assert!(
+        node.is_local_pid(&pid),
+        "start_eprof_blocking must allocate a real local pid"
+    );
+    assert!(
+        matches!(mailbox.try_recv(), Ok(None)),
+        "freshly-allocated mailbox must be empty"
+    );
+
+    node.shutdown().unwrap();
+}
