@@ -197,6 +197,9 @@ cranelift-native = "0.131"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ciborium = "0.2"
+# zlib compression for `term_to_binary/2 [compressed]`. Matches OTP's
+# COMPRESSED_EXT (131 prefix -> zlib deflate wrapper -> raw ETF bytes).
+flate2 = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

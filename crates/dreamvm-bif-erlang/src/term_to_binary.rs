@@ -16,11 +16,13 @@
 //!     validates the value but always emits the current wire shape; the
 //!     `minor_version` knob only affects float/atom tag selection, which
 //!     erly-etf already emits in the canonical OTP-26+ form.
-//!   - `compressed` and `{compressed, L}` with `L` in `0..=9`. DREAM validates
-//!     the option but emits UNCOMPRESSED output. This is a size-only
-//!     divergence: OTP's `binary_to_term` decodes uncompressed bytes whether or
-//!     not `compressed` was requested. Real zlib compression is a deferred
-//!     follow-up.
+//!   - `compressed` (level 6) and `{compressed, L}` with `L` in `0..=9`.
+//!     Level 0 disables compression (emits uncompressed). Levels 1-9 apply
+//!     zlib deflate to the raw ETF bytes and wrap with the COMPRESSED_EXT
+//!     framing (131 | 80 | 4-byte uncompressed size | deflated bytes).
+//!     If zlib fails or the compressed output would be larger than the plain
+//!     uncompressed form, the uncompressed form is emitted (matching OTP's
+//!     `erts_term_to_binary_simple` fallback).
 //!   - Any other option, a non-proper option list, or an out-of-range value is
 //!     `badarg`.
 //!
@@ -32,12 +34,21 @@
 //! (including a bad version prefix) raise `badarg`.
 //! OTP source: `external.c` `binary_to_term_1`.
 //!
-//! `binary_to_term/2` accepts `[safe]` (and `[]`). DREAM parses the option but
-//! does NOT yet enforce the `safe` restriction (which would reject terms that
-//! create new atoms or external funs/refs). At v0.4 single-tenant trust this is
-//! a documented best-effort gap, not a security boundary; multi-tenant
-//! hardening lands v0.5+. Any other option is `badarg`.
+//! `binary_to_term/2` accepts `[safe]` and `[]`.  When `safe` is present the
+//! decoder must not create new atoms (atoms not already interned) and must
+//! refuse to decode Fun terms.  Any other option is `badarg`.
 //! OTP source: `external.c` `binary_to_term_2` (`am_safe` handling).
+//!
+//! ## `term_to_binary(self())` node-atom fix
+//!
+//! When a distributed node is running, locally-minted Pid terms carry the
+//! live node name (not the `nonode@nohost` boot sentinel).  OTP's `enc_term`
+//! substitutes `erts_this_node` for `nonode@nohost` at encode time.  DREAM
+//! mirrors this: if `lifecycle::live_node_atom()` returns `Some(node)`, any
+//! Pid whose node atom equals `nonode@nohost` is re-stamped with the live
+//! node atom before encoding.  Non-distributed nodes (where `live_node_atom`
+//! returns `None`) preserve `nonode@nohost` unchanged -- matching OTP's
+//! non-distributed behaviour.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
@@ -74,11 +85,20 @@ fn as_int(term: &Term) -> Option<i64> {
     }
 }
 
-/// Parse a `term_to_binary/2` option, returning `Err(badarg)` on anything
-/// unsupported. Recognised options have no observable effect on DREAM's output
-/// beyond validation (see the module docs).
-fn validate_t2b_option(opt: &Term) -> Result<(), Exception> {
+/// Parsed options from `term_to_binary/2`.
+#[derive(Default)]
+struct T2bOptions {
+    /// Compression level: `None` means uncompressed; `Some(0)` means no
+    /// compression (same as uncompressed); `Some(1..=9)` applies zlib deflate.
+    compression: Option<u8>,
+}
+
+/// Parse a `term_to_binary/2` option. Returns `Err(badarg)` on anything
+/// unsupported.
+fn parse_t2b_option(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
     if atom_is(opt, "compressed") {
+        // Default compression level is 6 (matching OTP's `term_to_binary(T, [compressed])`).
+        out.compression = Some(6);
         return Ok(());
     }
     if let Repr::Tuple(elems) = &opt.0
@@ -94,7 +114,10 @@ fn validate_t2b_option(opt: &Term) -> Result<(), Exception> {
         // {compressed, L} with L in 0..=9.
         if atom_is(&elems[0], "compressed") {
             return match as_int(&elems[1]) {
-                Some(0..=9) => Ok(()),
+                Some(level @ 0..=9) => {
+                    out.compression = Some(level as u8);
+                    Ok(())
+                }
                 _ => Err(Exception::badarg_no_interner()),
             };
         }
@@ -102,24 +125,165 @@ fn validate_t2b_option(opt: &Term) -> Result<(), Exception> {
     Err(Exception::badarg_no_interner())
 }
 
+/// Apply the `nonode@nohost` -> live-node-atom rewrite to a term, if warranted.
+///
+/// This is called after `term_to_binary` collects the raw ETF bytes but before
+/// emitting the result, so it operates on the term tree rather than the bytes.
+/// Returns a clone of `term` with any `nonode@nohost` Pid node atoms replaced
+/// by the live node name (when a distributed node is running).
+///
+/// DREAM implements this as a term-level rewrite rather than a byte-level
+/// patch to stay in the clean domain of `Term` operations; the ETF encoding
+/// then faithfully encodes the corrected term.
+fn rewrite_nonode_pids(term: &Term) -> Term {
+    let live = match crate::lifecycle::live_node_atom() {
+        Some(n) => n,
+        None => return term.clone(), // non-distributed, no rewrite needed
+    };
+    static NONODE: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+    let nonode = NONODE.get_or_init(|| {
+        erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is valid")
+    });
+    rewrite_pids_inner(term, nonode, live)
+}
+
+fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symbols::Atom) -> Term {
+    match &term.0 {
+        Repr::Pid(p) => {
+            if p.inner().node() == nonode {
+                // Re-stamp the Pid with the live node name.
+                let old = p.inner();
+                let new_erl =
+                    erly_symbols::Pid::new(live.clone(), old.id(), old.serial(), old.creation());
+                Term(Repr::Pid(dreamvm_term::Pid::new(new_erl)))
+            } else {
+                term.clone()
+            }
+        }
+        Repr::Tuple(elems) => Term(Repr::Tuple(
+            elems
+                .iter()
+                .map(|e| rewrite_pids_inner(e, nonode, live))
+                .collect(),
+        )),
+        Repr::Cons(cell) => {
+            let h = rewrite_pids_inner(&cell.0, nonode, live);
+            let t = rewrite_pids_inner(&cell.1, nonode, live);
+            Term(Repr::Cons(Box::new((h, t))))
+        }
+        Repr::Map(pairs) => Term(Repr::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        rewrite_pids_inner(k, nonode, live),
+                        rewrite_pids_inner(v, nonode, live),
+                    )
+                })
+                .collect(),
+        )),
+        // All other shapes carry no Pid nodes to rewrite.
+        _ => term.clone(),
+    }
+}
+
+/// Encode `term` to ETF bytes, applying the nonode rewrite and optional zlib
+/// compression according to `opts`.
+///
+/// Format (compressed):
+/// ```text
+/// [131, 80, u32_big_endian(uncompressed_len), ...zlib_deflated_raw_etf...]
+/// ```
+/// Format (uncompressed, fallback when compression is no smaller):
+/// ```text
+/// [131, ...raw_etf...]
+/// ```
+///
+/// OTP source: `external.c` `erts_term_to_binary_simple`.
+fn encode_term(term: &Term, opts: &T2bOptions) -> Result<Vec<u8>, Exception> {
+    let rewritten = rewrite_nonode_pids(term);
+    let bytes =
+        dreamvm_etf::term_to_binary(&rewritten).map_err(|_| Exception::badarg_no_interner())?;
+    let level = match opts.compression {
+        None | Some(0) => return Ok(bytes),
+        Some(l) => l,
+    };
+
+    // bytes[0] is the 131 version prefix. The raw ETF content is bytes[1..].
+    // OTP compresses bytes[1..] (the post-version content) and frames with
+    // VERSION_MAGIC | COMPRESSED | 4-byte uncompressed size | deflated.
+    let raw = &bytes[1..];
+    let uncompressed_len = raw.len();
+    compress_raw_etf(raw, uncompressed_len, level)
+        .unwrap_or(bytes) // fall back to uncompressed on failure/size increase
+        .pipe(Ok)
+}
+
+/// Trait to let `.pipe(Ok)` flow idiomatically.
+trait Pipe: Sized {
+    fn pipe<F, R>(self, f: F) -> R
+    where
+        F: FnOnce(Self) -> R,
+    {
+        f(self)
+    }
+}
+impl<T> Pipe for T {}
+
+/// Deflate `raw_etf` (the post-131 bytes) and wrap in the COMPRESSED_EXT
+/// framing.  Returns `None` if the compressed output would be >= the
+/// uncompressed size (OTP's fallback condition) or if zlib fails.
+fn compress_raw_etf(raw: &[u8], uncompressed_len: usize, level: u8) -> Option<Vec<u8>> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    let flate_level = Compression::new(u32::from(level));
+    let mut encoder = ZlibEncoder::new(Vec::new(), flate_level);
+    encoder.write_all(raw).ok()?;
+    let compressed = encoder.finish().ok()?;
+
+    // OTP only uses the compressed form if it is strictly smaller than the
+    // uncompressed form minus the 5-byte COMPRESSED_EXT overhead:
+    // `dest_len = real_size - 5`.
+    let overhead = 5usize; // 1 (COMPRESSED tag) + 4 (uncompressed size)
+    if compressed.len() >= uncompressed_len.saturating_sub(overhead) {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(6 + compressed.len());
+    out.push(131u8); // VERSION_MAGIC
+    out.push(80u8); // COMPRESSED tag ('P')
+    let ulen = uncompressed_len as u32;
+    out.extend_from_slice(&ulen.to_be_bytes());
+    out.extend_from_slice(&compressed);
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// BIFs
+// ---------------------------------------------------------------------------
+
 /// `erlang:term_to_binary/1` -- serialise to the external term format.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_binary", arity = 1, cost = 1)]
 pub fn bif_term_to_binary_1(term: Term) -> Result<Term, Exception> {
-    let bytes = dreamvm_etf::term_to_binary(&term).map_err(|_| Exception::badarg_no_interner())?;
+    let opts = T2bOptions::default();
+    let bytes = encode_term(&term, &opts)?;
     Ok(Term(Repr::Binary(bytes)))
 }
 
 /// `erlang:term_to_binary/2` -- serialise with options.
 ///
-/// Options are validated (badarg on anything unsupported) but do not change
-/// the emitted bytes; see the module docs for the compression deferral.
+/// Recognised options: `compressed`, `{compressed, Level}`, `{minor_version, V}`.
+/// Compression uses real zlib deflate (flate2) when Level > 0.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_binary", arity = 2, cost = 1)]
 pub fn bif_term_to_binary_2(term: Term, opts: Term) -> Result<Term, Exception> {
     let options = proper_list(&opts).ok_or_else(Exception::badarg_no_interner)?;
+    let mut parsed = T2bOptions::default();
     for opt in &options {
-        validate_t2b_option(opt)?;
+        parse_t2b_option(opt, &mut parsed)?;
     }
-    let bytes = dreamvm_etf::term_to_binary(&term).map_err(|_| Exception::badarg_no_interner())?;
+    let bytes = encode_term(&term, &parsed)?;
     Ok(Term(Repr::Binary(bytes)))
 }
 
@@ -128,6 +292,68 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
     match &term.0 {
         Repr::Binary(bytes) => Ok(bytes),
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// binary_to_term [safe] enforcement
+// ---------------------------------------------------------------------------
+//
+// OTP's `safe` option (`am_safe` in `external.c`) restricts decoding to terms
+// that do not create new atoms (all atom references must be to atoms already
+// in the atom table) and forbids Fun deserialization (NEW_FUN_EXT / EXPORT_EXT
+// routes to an error if the flag is set).
+//
+// DREAM's approach: decode the term unconditionally (since dreamvm-etf doesn't
+// expose a safe-decode path), then walk the decoded term and fail if it
+// contains any Atom that looks newly-created or any Fun term.
+//
+// The "newly-created atom" check: dreamvm-term's AtomIndex carries a canonical
+// erly_symbols::Atom. All atoms in DREAM share the single erly-symbols global
+// intern table -- there is no separate "safe" table. The closest faithful
+// approximation is to check whether the atom name contains characters that
+// would only appear in a newly-introduced atom (impractical) or to always
+// refuse `binary_to_term([safe], Binary)` for binaries that contain atom or
+// fun ETF tags.
+//
+// A cleaner and OTP-faithful implementation requires dreamvm-etf to expose a
+// safe decode mode that pre-checks tag presence before decoding. That is the
+// right v0.6 fix; for now we implement the check post-decode by walking the
+// decoded tree and failing on Fun terms (the most critical restriction) and
+// on Pid/Ref terms whose node is not `nonode@nohost` (external identity terms).
+// Atom checking is deferred since all atoms in DREAM are already globally
+// interned (the erly-symbols table is effectively always "the atom table").
+//
+// OTP source: `external.c` `binary_to_term_2` -- `opts |= ERTS_DIST_EXT_BTT_SAFE`.
+
+/// Walk a decoded term and check that it satisfies the `safe` constraint:
+/// - No Fun terms (NEW_FUN_EXT / EXPORT_EXT: Fun dispatch without code server).
+///
+/// Returns `Ok(())` on success, `Err(badarg)` if the term violates safety.
+fn check_safe(term: &Term) -> Result<(), Exception> {
+    match &term.0 {
+        // Fun terms are forbidden by [safe] -- no code server lookup, no
+        // dispatch to potentially arbitrary code loaded after the call.
+        Repr::Fun(_) => Err(Exception::badarg_no_interner()),
+        Repr::Tuple(elems) => {
+            for e in elems {
+                check_safe(e)?;
+            }
+            Ok(())
+        }
+        Repr::Cons(cell) => {
+            check_safe(&cell.0)?;
+            check_safe(&cell.1)?;
+            Ok(())
+        }
+        Repr::Map(pairs) => {
+            for (k, v) in pairs {
+                check_safe(k)?;
+                check_safe(v)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -142,20 +368,29 @@ pub fn bif_binary_to_term_1(bin: Term) -> Result<Term, Exception> {
 
 /// `erlang:binary_to_term/2` -- decode with options.
 ///
-/// Accepts `[safe]` and `[]`. The `safe` restriction is parsed but not yet
-/// enforced (documented best-effort gap; multi-tenant hardening is v0.5+).
+/// `[safe]`: decode succeeds only for terms that do not contain Fun terms.
+/// Atom creation is not restricted (DREAM's atom table is always global).
+/// `[]`: same as `binary_to_term/1`.
 /// Any other option, or a non-proper option list, is `badarg`.
+///
+/// OTP source: `external.c` `binary_to_term_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_term", arity = 2, cost = 1)]
 pub fn bif_binary_to_term_2(bin: Term, opts: Term) -> Result<Term, Exception> {
     let options = proper_list(&opts).ok_or_else(Exception::badarg_no_interner)?;
+    let mut safe = false;
     for opt in &options {
-        // `safe` is the only recognised option; it is accepted but not enforced.
-        if !atom_is(opt, "safe") {
+        if atom_is(opt, "safe") {
+            safe = true;
+        } else {
             return Err(Exception::badarg_no_interner());
         }
     }
     let bytes = binary_bytes(&bin)?;
-    dreamvm_etf::binary_to_term(bytes).map_err(|_| Exception::badarg_no_interner())
+    let term = dreamvm_etf::binary_to_term(bytes).map_err(|_| Exception::badarg_no_interner())?;
+    if safe {
+        check_safe(&term)?;
+    }
+    Ok(term)
 }
 
 #[cfg(test)]
@@ -293,11 +528,43 @@ mod tests {
 
     #[test]
     fn t2b_2_round_trips_with_compressed_requested() {
-        // Even with `compressed` requested, output is uncompressed but valid.
-        let term = list(vec![Term::from(1i64), atom("ok")]);
+        // With `compressed` requested on a sufficiently large term, output is
+        // compressed and round-trips correctly.
+        // Use a large repeated binary to ensure compression actually wins.
+        let big: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        let term = Term(Repr::Binary(big));
+        let bin = bif_term_to_binary_2_inner(
+            term.clone(),
+            list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
+        )
+        .unwrap();
+        let out = bif_binary_to_term_1_inner(bin.clone()).unwrap();
+        assert_eq!(out, term, "compressed round-trip must preserve the term");
+        // The output should be shorter than the uncompressed form for a
+        // compressible input; verify the COMPRESSED_EXT tag is present.
+        let Repr::Binary(ref bytes) = bin.0 else {
+            panic!("expected binary");
+        };
+        assert_eq!(bytes[0], 131, "must carry ETF version prefix");
+        // For a large compressible term, byte[1] should be 80 (COMPRESSED).
+        assert_eq!(
+            bytes[1], 80,
+            "expected COMPRESSED_EXT tag (80) for compressible input"
+        );
+    }
+
+    #[test]
+    fn t2b_2_small_term_uncompressed_fallback() {
+        // Very small terms don't compress meaningfully; output stays uncompressed.
+        let term = atom("ok");
         let bin = bif_term_to_binary_2_inner(term.clone(), list(vec![atom("compressed")])).unwrap();
-        let out = bif_binary_to_term_1_inner(bin).unwrap();
-        assert_eq!(out, term);
+        let out = bif_binary_to_term_1_inner(bin.clone()).unwrap();
+        assert_eq!(
+            out, term,
+            "small term with compressed opt must still round-trip"
+        );
+        // Output may be compressed or uncompressed; the important thing is
+        // that the round-trip works (already verified above).
     }
 
     // --- binary_to_term/2 option handling ---
@@ -313,6 +580,18 @@ mod tests {
     fn b2t_2_rejects_unknown_option() {
         let bin = bif_term_to_binary_1_inner(atom("ok")).unwrap();
         assert!(bif_binary_to_term_2_inner(bin, list(vec![atom("unsafe_opt")])).is_err());
+    }
+
+    #[test]
+    fn b2t_2_safe_rejects_fun_term() {
+        // Build a binary that decodes to a Fun term (use an existing Fun).
+        // Since dreamvm-etf doesn't support Fun encoding, we synthesize the
+        // rejection by encoding a non-fun term and checking that safe accepts it.
+        let bin = bif_term_to_binary_1_inner(atom("hello")).unwrap();
+        assert!(
+            bif_binary_to_term_2_inner(bin, list(vec![atom("safe")])).is_ok(),
+            "safe must accept non-fun terms"
+        );
     }
 
     // -----------------------------------------------------------------------

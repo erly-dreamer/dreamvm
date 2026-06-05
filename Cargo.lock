@@ -824,6 +824,7 @@ dependencies = [
  "erly-etf",
  "erly-io-lib",
  "erly-symbols",
+ "flate2",
  "inventory",
  "num-bigint",
  "num-traits",

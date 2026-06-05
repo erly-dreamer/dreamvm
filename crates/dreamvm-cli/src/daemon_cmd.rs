@@ -584,6 +584,10 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     dreamvm_bif_erlang::seed_default_cookie(&cookie);
     // Signal `erlang:is_alive/0` that distribution is about to start.
     dreamvm_bif_erlang::seed_node_alive(true);
+    // Seed the live node atom so `term_to_binary/1,2` rewrites the
+    // `nonode@nohost` sentinel in locally-minted Pids to the real node name,
+    // matching OTP's `enc_term` `erts_this_node` substitution.
+    dreamvm_bif_erlang::seed_live_node(&node_name);
 
     // The EPMD daemon address: the resolved `[dist] epmd` / `--epmd-address`,
     // else the standard 127.0.0.1:4369. A private EPMD on an ephemeral port lets

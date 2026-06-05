@@ -282,6 +282,36 @@ pub fn seed_node_alive(alive: bool) {
     IS_ALIVE_OVERRIDE.store(alive, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The live node atom, seeded by the daemon at boot for distributed nodes.
+///
+/// Used by `term_to_binary` to substitute the actual node name into Pid terms
+/// that carry the `nonode@nohost` boot sentinel. OTP's `enc_term`
+/// (`erts/emulator/beam/external.c`) substitutes `erts_this_node` into any
+/// locally-owned Pid's node field at encode time; DREAM mirrors that at the
+/// BIF layer by reading this store.
+///
+/// `None` (the default) means non-distributed; the sentinel `nonode@nohost`
+/// is preserved verbatim.
+static LIVE_NODE_ATOM: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+
+/// Seed the live node atom for `term_to_binary` pid-rewrite.
+///
+/// Called by `dreamvm-cli::daemon_cmd` alongside `seed_node_alive`.
+/// After this call, `term_to_binary` substitutes the live node name for
+/// `nonode@nohost` in any Pid terms it encodes.
+pub fn seed_live_node(node_name: &str) {
+    if let Ok(atom) = erly_symbols::Atom::from_utf8(node_name.as_bytes()) {
+        let _ = LIVE_NODE_ATOM.set(atom);
+    }
+}
+
+/// Return the live node atom if one has been seeded, otherwise `None`.
+///
+/// Used by `term_to_binary/1,2` to rewrite `nonode@nohost` Pid node fields.
+pub(crate) fn live_node_atom() -> Option<&'static erly_symbols::Atom> {
+    LIVE_NODE_ATOM.get()
+}
+
 // ---------------------------------------------------------------------------
 // erlang:disconnect_node/1
 // ---------------------------------------------------------------------------
