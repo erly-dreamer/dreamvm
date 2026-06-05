@@ -744,6 +744,93 @@ fn bif_send_3(
 }
 
 // ---------------------------------------------------------------------------
+// erlang:spawn/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:spawn/1` -- spawn a process running `Fun()`.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::spawn/1`:
+///
+/// ```erlang
+/// spawn(F) when erlang:is_function(F) ->
+///     erlang:spawn(erlang, apply, [F, []]);
+/// spawn({M,F}=MF) when erlang:is_atom(M), erlang:is_atom(F) ->
+///     erlang:spawn(erlang, apply, [MF, []]);
+/// spawn(F) ->
+///     badarg_with_info([F]).
+/// ```
+///
+/// DREAM implements this natively by translating to `spawn(erlang, apply,
+/// [F, []])`. When the spawned process starts, `erlang:apply/2` (DREAM's
+/// fun-aware intercept in dreamvm-interp) extracts the Fun and runs it.
+///
+/// Accepted shapes:
+/// - `Fun :: function()` -- closure or external fun.
+/// - `{M, F} :: {atom(), atom()}` -- legacy two-tuple form.
+///
+/// Anything else raises `badarg`.
+#[bif(
+    module = "erlang",
+    name = "spawn",
+    arity = 1,
+    cost = 5,
+    wants_process = true
+)]
+fn bif_spawn_1(
+    _caller: &Pid,
+    fun_or_mf: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Decompose F into (module, function, env, fun_arity, original_fun_term).
+    // Mirrors `bif_spawn_opt_2`'s decomposition without the link / monitor /
+    // opts plumbing.
+    let (mod_idx, fun_idx, env, fun_arity, fun_term) = match &fun_or_mf.0 {
+        Repr::Fun(closure) => (
+            closure.module.clone(),
+            closure.function.clone(),
+            closure.env.clone(),
+            closure.arity,
+            fun_or_mf.clone(),
+        ),
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            let m = match &elems[0].0 {
+                Repr::Atom(a) => a.clone(),
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            let f = match &elems[1].0 {
+                Repr::Atom(a) => a.clone(),
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            (m, f, Vec::new(), 0, fun_or_mf.clone())
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // Spawn the child process (no link, no monitor for the 1-arg form).
+    let child_erl = table.spawn(SpawnOpts::default());
+    let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
+
+    // Arity-0 fun: dispatch directly into the closure's defining function
+    // with the captured environment as the initial argument set. Arity-N
+    // fun: spawn must succeed (parent observes a pid) and the child must
+    // crash with `{badarity, {Fun, []}}` on its first slot.
+    let intent = if fun_arity == 0 {
+        SpawnIntent::Mfa {
+            module: mod_idx,
+            function: fun_idx,
+            args: env,
+        }
+    } else {
+        SpawnIntent::BadArityFun { closure: fun_term }
+    };
+    if let Some(proc) = table.get_mut(&child_erl) {
+        proc.spawn_intent = Some(intent);
+    }
+
+    Ok(child_pid_term)
+}
+
+// ---------------------------------------------------------------------------
 // erlang:spawn/3
 // ---------------------------------------------------------------------------
 
@@ -4254,6 +4341,14 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 3,
         cost: SPAWN_COST,
         func: bif_spawn_shim,
+    },
+    // spawn/1 (Fun | {M,F}) -- delegates to spawn(erlang, apply, [F, []]).
+    ProcessBifEntry {
+        module: "erlang",
+        function: "spawn",
+        arity: 1,
+        cost: SPAWN_COST,
+        func: bif_spawn_1_shim,
     },
     // v0.3 new
     ProcessBifEntry {
