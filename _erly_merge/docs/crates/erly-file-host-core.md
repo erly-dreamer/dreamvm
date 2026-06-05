@@ -136,11 +136,10 @@ re-encoded to the OTP wire reply, and answered via
   (`SkipInvalid=false`).
 
   **Encoding scope note:** the UTF-8 native encoding case (`+fnw` / `+fnuw`)
-  is modelled. The latin-1 native encoding flag (`+fnl`) and the error-mode
-  (`+fnue`) no_translation path are out of scope for v0.1. `get_cwd` renders
-  the consumer-supplied `FileRoot` path via lossy conversion
-  (`to_string_lossy`) -- consumer-controlled path, known minor gap, not part
-  of this fix.
+  is modelled; latin-1 (`+fnl`) and no_translation (`+fnue`) are
+  deferred-with-engineering-reason (see *Out of scope*). `get_cwd` renders
+  the consumer-supplied `FileRoot` path via `to_string_lossy` -- a
+  consumer-controlled path tracked as a known edge case under Deferred.
 - `get_cwd` / `{get_cwd}` -> `{ok, Cwd} | {error, Posix}` (the `FileRoot`)
 - `{altname, Name}` -> `{error, enotsup}` (faithful to OTP on Linux/macOS:
   `unix_prim_file.c` `efile_altname` unconditionally returns ENOTSUP on
@@ -238,6 +237,28 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
   `.beam` reads) is whole-file, and the handle state machine is a separate,
   larger protocol. Trigger: a consumer needing server-side
   `file:open`/`pread`/`pwrite`.
+
+- **Latin-1 native filename encoding (`+fnl`) and no_translation error
+  mode (`+fnue`)** -- **deferred-with-engineering-reason**: the codec
+  models the UTF-8 path (`+fnw` / `+fnuw`); latin-1 needs the encoder
+  to translate between Erlang's latin-1 byte sequences and Rust's
+  `OsStr`/`PathBuf` representations on POSIX. The boot path runs
+  under UTF-8 in all currently-supported deployment shapes; adding
+  the latin-1 paths is bounded encode/decode work but adds no
+  consumer value until a deployment configures the BEAM peer with
+  `+fnl`. **Trigger**: a consumer surfaces a deployment whose
+  peer is configured with `+fnl` or `+fnue`.
+
+- **`get_cwd` lossy filename conversion** -- **deferred** known edge
+  case: the consumer-supplied `FileRoot` path is rendered through
+  `to_string_lossy`, which replaces non-UTF-8 bytes with the Unicode
+  replacement character before sending to the peer. The consumer
+  controls the FileRoot it constructs, so a non-UTF-8 root is a
+  consumer choice; the lossy rendering is a graceful fallback rather
+  than an error. **Trigger**: a consumer that needs lossless
+  non-UTF-8 `get_cwd` responses (would shift the conversion to
+  encode the FileRoot as raw bytes per the peer's filename-encoding
+  config, dovetailing with the `+fnl` deferral above).
 
 ### Out of domain
 
