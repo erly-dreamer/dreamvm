@@ -384,32 +384,23 @@ produces an empty file. The parser yields an empty
   requires re-encoding through the same runtime that wrote the
   file. Lands when a consumer (e.g. a coverage-data filtering
   or anonymising tool) surfaces with a write requirement.
-- **Native coverage BIF codec relocation.** The sans-io codec
-  helpers for OTP 27+'s four coverage BIFs --
-  `code:set_coverage_mode/1`, `code:get_coverage/2`,
-  `code:reset_coverage/1`, `code:coverage_support/0` -- were
-  built as part of the v0.1 `erly-cover-blocking` buildout and
-  currently reside in `crates/erly-cover-blocking/src/native.rs`
-  (`args_coverage_support`, `args_get_coverage`,
-  `args_reset_coverage`, `args_set_coverage_mode`,
-  `parse_coverage_support`, `parse_get_coverage`,
-  `parse_reset_coverage`, `parse_set_coverage_mode`,
-  `CoverageMode`, `CoverageLevel`, `CoverageEntry`,
-  `CoverageInfo`). By the ADR-0029 capability-triplet shape,
-  these codec helpers should live in this crate (the sans-io
-  tier) so that a future `erly-cover-tokio` sibling can depend
-  on the codec without depending on `erly-cover-blocking` (a
-  layer-rule violation). *Engineering reason:* relocating the
-  codec requires moving the source files, updating all
-  `erly-cover-blocking` import paths, and authoring a separate
-  differential oracle for the BIF codec replies distinct from
-  the existing `.coverdata` parser oracle. This is multi-step
-  code refactor work that is not a prerequisite for either
-  crate at v0.1 -- `erly-cover-blocking` ships with the codec
-  in-crate and `erly-cover-tokio` does not yet exist. *Trigger:*
-  the `erly-cover-tokio` buildout, which cannot import the
-  codec from `erly-cover-blocking` per the layer rule and
-  requires the codec at this tier.
+- **Native coverage BIF codec location: resolved as same-layer
+  share.** The sans-io codec helpers for OTP 27+'s four
+  coverage BIFs (`code:set_coverage_mode/1`,
+  `code:get_coverage/2`, `code:reset_coverage/1`,
+  `code:coverage_support/0`) live in
+  `crates/erly-cover-blocking/src/_internals/native.rs` and
+  are imported by both `erly-cover-blocking` (Status: ready)
+  and `erly-cover-tokio` (Status: ready) via
+  `erly_cover_blocking::_internals::native::{...}`. ADR 0009
+  amends ADR 0001's sibling clause to allow same-layer DAGs,
+  so a sibling `-tokio` crate importing the codec module from
+  its `-blocking` peer is not a layer-rule violation. The
+  earlier framing -- "the codec must move up to this sans-io
+  tier so `-tokio` can import it without violating layers" --
+  predated ADR 0009 and is closed as resolved-by-different-
+  shape. No relocation is in flight; the `_internals::native`
+  module is the canonical home.
 
 ## Definition of done for v0.1
 
