@@ -453,25 +453,16 @@ fn base64_smoke() {
 // Part A: uri_string
 // ---------------------------------------------------------------------------
 
-/// `uri_string` smoke: `parse/1`, `compose_query/1`.
+/// `uri_string` smoke: `parse/1`.
 /// Pure Erlang; uses binary pattern matching + unicode module.
 ///
-/// Known cliff: `uri_string.beam` uses `bs_match` with a `{utf8, ...}` command
-/// inside the combined binary pattern instruction (`parse_scheme_start` and
-/// related helpers). DREAM's IR lowerer (`lower_bs_match_commands` in
-/// `dreamvm-ir/src/lower.rs`) does not yet have a case for the `utf8` selector
-/// and returns `IrError` for that module, which surfaces as `undef` when the
-/// module is called.
-///
-/// Root cause: `lower_bs_match_commands` needs a `"utf8"` arm that emits a
-/// `BsMatchCommand::GetUtf8 { live, flags, dst }` variant (which also needs to
-/// be added to the `BsMatchCommand` enum and dispatched in
-/// `dispatch::binary::bs_match`). This is the same "bit-level binary repr /
-/// `bs_match` utf8" backlog item that blocks several other modules.
-///
-/// Unignore when `bs_match` utf8 commands are implemented.
+/// The original ignore was "bs_match utf8 command not lowered", but with
+/// OTP 29.0.1 the compiler emits standalone `bs_get_utf8` opcodes rather
+/// than utf8 commands inside `bs_match` command lists. The blocking issue
+/// for this test was `erlang:split_binary/2` missing from DREAM's BIF table.
+/// Both issues are now fixed: `BsMatchCommand::Utf8/Utf16/Utf32` added for
+/// forward-compat, and `erlang:split_binary/2` implemented in stdlib.rs.
 #[test]
-#[ignore = "bs_match {utf8,...} commands not implemented in IR lowerer (lower_bs_match_commands)"]
 fn uri_string_smoke() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");

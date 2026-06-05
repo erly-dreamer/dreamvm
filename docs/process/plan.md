@@ -242,8 +242,10 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
 - **Bit-level binary repr** is a substrate prerequisite for
   `bs_get_integer2` unaligned + several `bs_*` opcode arms +
   `Inspect.Reference` non-ASCII codepath. Multiple v0.6 items
-  block on it. New consumers surfaced this session: `uri_string`
-  (utf8 selector in `bs_match`), `json:decode` non-ASCII.
+  block on it. `uri_string` unblocked separately: OTP 29.0.1 uses
+  standalone `bs_get_utf8` (not `bs_match` utf commands), and the
+  actual blocker was `erlang:split_binary/2` (now implemented).
+  `json:decode` non-ASCII may still block on bit-level repr.
 - ~~**Map comprehension generator (`Key := Value <- Map`)**~~ FIXED
   in `67afba9` -- `mc_iterator/1` + `mc_refill/1` ported from OTP
   source into `dreamvm-bif-maps`. Phoenix PubSub + `json:encode(Map)`

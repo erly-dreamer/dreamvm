@@ -825,21 +825,16 @@ Closed in v0.6 Chain D batch:
   - `xmerl` -- FAIL: `xmerl_scan` calls `file:get_cwd/0` which
     requires `file_server_2` (Chain F); defer until Chain F lands.
   Tests live in `crates/dreamvm-sched/tests/stdlib_autoload_smoke.rs`.
-- **`bs_match` `{utf8,...}` command selector.** `lower_bs_match_
-  commands` in `dreamvm-ir/src/lower.rs` has no arm for `"utf8"`,
-  `"utf16"`, `"utf32"` selectors in the `bs_match` combined
-  instruction. These selectors appear when the OTP 25+ compiler
-  folds a `<<C/utf8, _/binary>>` guard into a `bs_match` command
-  list. When the loader encounters this selector it returns
-  `IrError("unsupported bs_match command utf8")`, causing the
-  module to fail to load (surfaces as `undef` on call). Fix:
-  add `"utf8"` / `"utf16"` / `"utf32"` arms to
-  `lower_bs_match_commands` emitting a new `BsMatchCommand::
-  GetUtf8 { live, flags, dst }` variant (and corresponding
-  `Binary::GetUtf16`/`GetUtf32` siblings), with dispatch in
-  `dispatch::binary::bs_match`. Blocked modules: `uri_string`,
-  possibly `json:decode` on non-ASCII inputs. See test
-  `uri_string_smoke #[ignore]` for exact failure evidence.
+- ~~**`bs_match` `{utf8,...}` command selector.**~~ CLOSED.
+  `BsMatchCommand::Utf8/Utf16/Utf32` variants added to the IR;
+  `lower_bs_match_commands` arms added in `dreamvm-ir/src/lower.rs`;
+  `run_command` arms added in
+  `dreamvm-interp/src/dispatch/binary.rs`.
+  Note: OTP 29.0.1 does NOT emit utf8/16/32 inside bs_match command
+  lists -- the compiler emits standalone `bs_get_utf8/16/32` opcodes
+  instead. The variants are present for forward-compat. The
+  `uri_string_smoke` failure was actually caused by missing
+  `erlang:split_binary/2` (also fixed; added to `stdlib.rs`).
 - ~~**Map comprehension generator (`Key := Value <- Map`).**~~ CLOSED.
   `erts_internal:mc_iterator/1` + `mc_refill/1` ported to
   `dreamvm-bif-maps`; `json_map_roundtrip` now passes.
@@ -1640,6 +1635,25 @@ person reach for daily that DREAM may not yet provide?
   `dreamvm_config::substitute_env_vars`.
 
 ## Cluster ops + discovery
+
+- **`Phoenix.Tracker.Shard` noproc race on first request (3-daemon
+  cluster path).** In `g1b_liveview_mounts_over_https`, the first
+  request after `tcp_connectable` can race `Phoenix.Tracker.Shard`'s
+  GenServer name registration. Symptom: `Process.whereis(name)`
+  returns `nil` -> `GenServer.call` exits `:noproc` -> no response.
+  The in-process probe sidesteps this via `ensure_all_started`
+  settling before the request; the daemon path hits the race.
+  A retry loop is in place as a workaround (cluster.rs lines 82-97).
+  Three hypotheses: (a) DREAM's `Process.register/2` has a timing
+  issue where the name-table update is visible to `whereis` before
+  the calling supervisor's `start_link` has returned (out-of-order
+  write visibility); (b) OTP's `gen_server:init_it` sends `{ack, ...}`
+  before the name is registered in the registry, and DREAM's signal
+  delivery allows the parent to observe `started` before the child
+  completes `register`; (c) the harness retry window needs a longer
+  back-off. The architecturally correct fix is a "all named children
+  observable" barrier in the daemon startup path. Source:
+  `crates/dreamvm-acceptance/tests/cluster.rs`, comment at line 82.
 
 - **`user_drv` + `group` + `io_server` stack for remsh.** Single
   highest daily-ops pain point. `erl -remsh n@host` requires

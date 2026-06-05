@@ -3441,6 +3441,38 @@ pub fn bif_binary_part_2(subject: Term, pos_len: Term) -> Result<Term, Exception
 }
 
 // ---------------------------------------------------------------------------
+// erlang:split_binary/2 -- split a binary at a byte position
+// ---------------------------------------------------------------------------
+
+/// `erlang:split_binary(Bin, Pos)` -- split `Bin` at byte offset `Pos`,
+/// returning `{Part1, Part2}` where `Part1 = binary_part(Bin, 0, Pos)` and
+/// `Part2 = binary_part(Bin, Pos, byte_size(Bin) - Pos)`.
+///
+/// `Pos` must be in `0..=byte_size(Bin)`. `Pos = 0` gives `{<<>>, Bin}`;
+/// `Pos = byte_size(Bin)` gives `{Bin, <<>>}`.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::split_binary/2` (NIF stub);
+/// `bif erlang:split_binary/2` in `bif.tab:143`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "split_binary", arity = 2, cost = 1)]
+pub fn bif_split_binary_2(bin: Term, pos: Term) -> Result<Term, Exception> {
+    let bytes = match &bin.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let pos_i = match &pos.0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    if pos_i < 0 || pos_i as usize > bytes.len() {
+        return Err(Exception::badarg_no_interner());
+    }
+    let split = pos_i as usize;
+    let first = Term::binary(bytes[..split].to_vec());
+    let second = Term::binary(bytes[split..].to_vec());
+    Ok(Term(Repr::Tuple(vec![first, second])))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:binary_to_atom/{1,2} / erlang:binary_to_existing_atom/{1,2}
 // ---------------------------------------------------------------------------
 
