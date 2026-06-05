@@ -1093,9 +1093,11 @@ applies.
 
 #### Canonical Node-bound construction surface
 
-**Shipped:** `Node::start_rpc` (the bare RPC client) and
+**Shipped:** `Node::start_rpc` (the bare RPC client),
 `Node::start_process_info_blocking` (the representative owned-adapter
-`-blocking` family). Both are part of the current Public surface.
+`-blocking` family), and the first batch of the cross-family sweep --
+`Node::start_supervisor_blocking`. All are part of the current Public
+surface.
 
 **Forward-declared (ship per-family on demand):** the remaining
 `-live` families listed below. Per ADR 0025's sequencing they land
@@ -1150,7 +1152,8 @@ return the allocated `Mailbox` alongside the `Pid`:
 - `Node::start_port_info_blocking(&self) -> (PortInfoClient, Pid)`
 - `Node::start_process_info_blocking` -- **shipped** (see above);
   `(&mut self, peer: &NodeName) -> Result<(ProcessInfoClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
-- `Node::start_supervisor_blocking(&self) -> (SupervisorClient, Pid)`
+- `Node::start_supervisor_blocking` -- **shipped**;
+  `(&mut self, peer: &NodeName) -> Result<(SupervisorClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_sys_blocking(&self) -> (SysClient, Pid)`
 - `Node::start_system_info_blocking(&self) -> (SystemInfoClient, Pid)`
 - `Node::start_trace_blocking(&self) -> (TraceClient, Pid)`

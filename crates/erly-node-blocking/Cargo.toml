@@ -26,10 +26,10 @@ erly-epmd-blocking = { path = "../erly-epmd-blocking" }
 # Node-bound RPC client construction (`Node::start_rpc` returns `erly_rpc::Rpc`
 # bound to a Node-allocated pid via `Rpc::with_self_pid`). Layer 4, downward.
 erly-rpc = { path = "../erly-rpc" }
-# Representative Node-hosted `-blocking` family (`Node::start_process_info_blocking`,
-# ADR 0025). Layer 5, downward. The remaining families ship per-family on
-# demand per ADR 0025's sequencing; each adds its own dep when built.
+# Node-hosted `-blocking` families (`Node::start_X_blocking`, ADR 0025).
+# Layer 5, downward. Each `start_X_blocking` adds its family's dep here.
 erly-process-info-blocking = { path = "../erly-process-info-blocking" }
+erly-supervisor-blocking = { path = "../erly-supervisor-blocking" }
 thiserror.workspace = true
 
 [dev-dependencies]
