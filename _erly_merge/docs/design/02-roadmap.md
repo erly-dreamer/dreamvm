@@ -779,7 +779,7 @@ Wave 4.7.
 Stewardship updates, ADRs 0028-0032, design docs 06-08 + glossary.
 No code changes.
 
-### Wave 1 -- naming sweep
+### Wave 1 -- naming sweep (complete)
 
 No new crates. Rename per ADR 0032. Every `-live` crate
 already has a sans-io codec sibling; the sweep is pure rename.
@@ -795,7 +795,7 @@ the existing `erly-rpc-blocking` (the synchronous RPC driver).
 to `BlockingClient<A, E>`; `LiveError` renamed to
 `BlockingError`; `erly-rpc-live` deleted. See ADR 0032 caveat.
 
-### Wave 1.5 -- shared pool types
+### Wave 1.5 -- shared pool types (complete)
 
 **`erly-dist-pool-types`** (layer 4, sans-io). Holds
 `PoolConfig`, `PoolEvent`, `PeerDownReason`, `PeerSnapshot`,
@@ -805,7 +805,7 @@ Extracted so the blocking and tokio pool crates are siblings
 rather than one depending on the other for shared type
 definitions.
 
-### Wave 2 -- async adapter tier
+### Wave 2 -- async adapter tier (complete)
 
 Four new crates + harness surface:
 
@@ -820,7 +820,7 @@ Four new crates + harness surface:
 - **`erly-otp-harness`** async surface -- `MockAsyncAdapter`
   behind a `mock-tokio` feature (not a new crate).
 
-### Wave 3 -- async pool tier
+### Wave 3 -- async pool tier (complete)
 
 - **`erly-dist-pool-tokio`** -- task-per-peer pool over
   `AsyncAdapter`. Public API mirrors `erly-dist-pool-blocking`.
@@ -828,7 +828,7 @@ Four new crates + harness surface:
 - **`erly-dist-pool-tokio-local`** (deferred; see Wave 10) --
   single-threaded variant for `LocalSet` / per-core consumers.
 
-### Wave 4 -- async capability client tier
+### Wave 4 -- async capability client tier (complete)
 
 For every capability codec, add a `-tokio` client (one per
 existing blocking sibling). Mechanical; parallelisable across
@@ -845,7 +845,7 @@ list is empty. (`erly-statistics-tokio` was never started -- no
 `erly-statistics` codec crate exists and no scope doc was ever
 filed for it.)
 
-### Wave 4.7 -- NodeSubstrate seam (Wave-5 prerequisite, ADR 0034)
+### Wave 4.7 -- NodeSubstrate seam (Wave-5 prerequisite, ADR 0034) (complete)
 
 Lands before any OTP-service host. ADR 0034 amends ADR 0031: host logic
 is generic over a `NodeSubstrate` trait (sans-io applied to the process
@@ -861,7 +861,7 @@ cooperative scheduler (DREAM).
 - A de-risking spike: one trivial gen_server host driven by both
   `erly-node-blocking` and a minimal foreign-scheduler stub, unchanged.
 
-### Wave 4.8 -- erly-file-host (near-term DREAM unblocker)
+### Wave 4.8 -- erly-file-host (near-term DREAM unblocker) (complete)
 
 The local `prim_file` / `file_server_2` host that `application:load` ->
 `file:consult` of a `.app` needs; `erly-file` today is codec +
@@ -876,7 +876,7 @@ The mutating application-lifecycle host **`erly-app-control`**
 query-only `erly-app-runtime` codec) is sequenced later in the host tier;
 scope doc `docs/crates/erly-app-control.md`.
 
-### Wave 5 -- host tier 1 (blocking)
+### Wave 5 -- host tier 1 (blocking) (complete)
 
 Generic over `NodeSubstrate` (Wave 4.7 / ADR 0034); `erly-node-blocking`
 is one `impl NodeSubstrate` they target -- NOT a concrete `&mut Node`
