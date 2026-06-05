@@ -431,18 +431,11 @@ Three load-bearing decisions:
   handles every atom shape). If round-trip parsing of the
   rendered output fails, that is a parser bug, not a renderer
   bug.
-- **`api_funs`/`ApiSurface` removed (no OTP provenance).** An
-  `api_funs` property was once typed as `ApiSurface(Vec<(Atom,
-  u8)>)`. It was removed: the property is absent from the OTP-29
-  canonical property catalogue (`lib/kernel/doc/references/app.md`),
-  absent from `lib/tools/src/` (including xref files) and
-  `lib/kernel/src/`, and absent from rebar3/relx and other tools and
-  every repo under `~/github/`. The `xref_parser.erl` file cited
-  in the original scope doc does not exist in OTP-29, indicating
-  the property's typed shape was fabricated. Removed per the
-  no-fabrication and simplicity disciplines. An `api_funs` key
-  in a real `.app` file still round-trips cleanly via `App.other`
-  (the wildcard parse arm routes it there; the key is not in the
-  reserved-key filter so the renderer emits it through the `other`
-  renderer). If a real `api_funs` property surfaces upstream with
-  a citable OTP source, re-add the typed shape then.
+- **`api_funs` rides through `App.other` until OTP provenance
+  surfaces.** No OTP-29 source defines `api_funs` as a canonical
+  property (absent from `lib/kernel/doc/references/app.md`,
+  `lib/kernel/src/`, `lib/tools/src/`, and from rebar3/relx). An
+  `api_funs` key in a real `.app` file round-trips via `App.other`
+  (the wildcard parse arm routes it there; the renderer's `other`
+  path emits it). If a citable OTP source surfaces, add the typed
+  shape then.

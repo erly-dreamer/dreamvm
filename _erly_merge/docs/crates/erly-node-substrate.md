@@ -3,19 +3,11 @@
 **Status:** ready (v0.1)
 **Release:** v0.1
 
-The trait + lifted value types are built;
-`erly-node-blocking` and `erly-node-tokio` both implement it (the
-tokio node via `NodeSubstrateGuard<'a>`). The de-risking spike --
-since graduated to the permanent test-only conformance crate
-`erly-node-substrate-conformance` -- proved the seam (one host,
-byte-identical, over both `Node` and a foreign-scheduler stub -- no
-operation resisted the non-blocking shape). The `erly-node-tokio` retrofit confirmed the
-seam at production scale: the sync trait served the
-`Arc<Mutex<NodeCore>>` async node without any new method or
-`SubstrateEvent` variant. It lands *before* the first OTP-service host
-(`erly-supervisor-host-blocking` / `erly-genserver-blocking`), which
-re-targets the trait. Held to the same release-readiness bar as any crate
-(ADR 0005) when flipped to `ready`.
+Sans-io trait crate. `erly-node-blocking` and `erly-node-tokio` both
+implement it (the tokio node via `NodeSubstrateGuard<'a>`). Host crates
+(layer 8) compose against the trait so they can target either runtime
+without a recompile of consumer code. Cross-substrate behaviour is
+pinned by `erly-node-substrate-conformance::run_all`.
 
 **Layer:** 6 (sans-io trait crate; below `erly-node-{blocking,tokio}`
 at layer 7 so both Node siblings *and* the layer-8 host crates can
