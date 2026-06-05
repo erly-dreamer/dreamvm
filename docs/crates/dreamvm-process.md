@@ -1,7 +1,7 @@
 # dreamvm-process
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key)
+Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key; signal queue fixes: HashSet->BTreeSet for links, Signal::Down through queue, kill priority two-queue, SignalQueue::flush_down_signal)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -181,8 +181,9 @@ Exit signal semantics cited from OTP source:
   receive boundaries). LANDED at v0.3 E2: `Process::signal_queue`
   (`SignalQueue`), `push_signal`, `next_signal`, `has_pending_signals`.
   Drain at `LoopRec` boundaries in `dreamvm-interp`. Remaining deferred
-  items: signal priority ordering beyond FIFO (v0.6-IN), async
-  multi-scheduler outer queue (v0.6-IN).
+  items: async multi-scheduler outer queue (v0.6-IN). Signal priority
+  ordering (kill priority two-queue) and Signal::Down routing through
+  the queue both landed in v0.6 signal-queue fixes batch.
 - **Priority scheduling with effect.** LANDED at v0.2 B2 (four-level
   priority queue). The multi-queue scheduler runs high/low/normal/max
   queues separately via `PriorityQueue` in `dreamvm-sched`.
@@ -277,21 +278,26 @@ crates.
 
 ## BEAM-compat deviations
 
-- **Signal drain only at `LoopRec` boundaries** (E2, v0.3). v0.6-IN.
-  DREAM drains the per-process signal queue exclusively at
-  `Instruction::LoopRec` dispatch boundaries, before the mailbox scan. A
-  CPU-bound process with no receive expression will not see incoming signals
-  (Exit, Monitor, Link, Unlink, Down) until it enters a receive. C BEAM
-  checks signals at multiple boundaries: `erts_proc_sig_receive_helper` is
-  called at the `loop_rec__` label when the inner queue is empty
-  (`msg_instrs.tab:88`), and a separate signal-fetch (`erts_proc_sig_fetch`)
-  runs in the `do_schedule` preemption path when `FCALLS <= neg_o_reds`
-  (`msg_instrs.tab:69-71`). In C BEAM, reduction-budget exhaustion therefore
-  triggers a signal check even without a receive; DREAM does not yet do this.
-  The gap narrows when `dreamvm-interp`'s preemption hook gains additional
-  signal-check boundaries, tied to the K3 reduction-accounting work.
-  OTP citations: `msg_instrs.tab:69-71`, `msg_instrs.tab:88`,
-  `beam_common.c:1587` (`erts_proc_sig_fetch` in the hibernate path).
+- **Signal drain at LoopRec AND reduction boundaries (A.15) -- RESOLVED.**
+  `drain_signals` is called at both `LoopRec` dispatch boundaries (matching
+  OTP's `erts_proc_sig_receive_helper` at `msg_instrs.tab:88`) AND at the
+  reduction-budget preemption point in `dispatch_loop` (matching OTP's
+  `erts_proc_sig_fetch` at `msg_instrs.tab:69-71`). A CPU-bound process
+  that never reaches a `receive` now sees queued exit signals at each
+  scheduler yield. Tests: `signal_drain_at_reduction_boundary_kills_non_receiving_loop`
+  and `signal_drain_at_reduction_boundary_normal_exit_is_noop` in
+  `dreamvm-sched/tests/signal_drain.rs`. OTP citations: `msg_instrs.tab:69-71`,
+  `beam_common.c:1587`.
+
+- **`unlink/1` is synchronous** (v0.6-IN). OTP's `unlink(Pid)` is async: the
+  unlinker sends `Signal::Unlink { id }` to the target; the target responds
+  with `Signal::UnlinkAck { id }`, and only on receipt of the ack does the
+  unlinker remove the target from its link set. Until the ack, an exit from
+  the target still propagates along the link. DREAM removes the link from
+  BOTH sides synchronously at BIF call time (`table.unlink` + `Signal::Unlink`
+  push). Observable difference under exit races. Implementing the full OTP
+  async protocol requires: per-process unlink-ID tracking, `Signal::UnlinkAck`
+  variant, changed `bif_unlink` semantics. Deferred to its own chunk.
 
 ## Open questions
 
@@ -311,17 +317,10 @@ crates.
 - **Concurrent `ProcessTable`.** v0.2 table uses a plain `HashMap`
   (single-scheduler). v0.3+ multi-pool operation needs a sharded
   concurrent map or per-process `RwLock`. Flag for the v0.3 kickoff.
-- **Exit-propagation order is non-deterministic at v0.2.**
-  `links` is a `HashSet<ErlPid>`, so propagation order across the link
-  set is hash-randomised. BEAM uses `erts_link_tree` (an AA-tree keyed
-  by pid) which gives stable iteration order. The v0.2 differential
-  oracle (C3) may surface this as a divergence. Two paths forward at C3:
-  (a) Replace `HashSet` with an order-preserving container (e.g.,
-  `IndexSet` or `BTreeSet` keyed by pid) -- a single-type change.
-  (b) Accept the divergence and document it in a `BEAM-compat deviations`
-  section -- only acceptable if the oracle's framing is broad enough that
-  order-randomised iteration is within tolerance.
-  Decision deferred to C3 when the oracle runs.
+- **Exit-propagation order -- RESOLVED (v0.6 signal-queue fixes).**
+  `Process.links` is now `BTreeSet<ErlPid>` (ascending pid order),
+  matching C BEAM's `erts_link_tree` (AA-tree) iteration order.
+  The `HashSet`-randomised order is gone.
 - **`spawn` vs `spawn_link` return type asymmetry.**
   `spawn` returns `ErlPid`; `spawn_link` returns `Option<ErlPid>`.
   The `None` case is "parent not in table" -- a programmer error inside
@@ -352,9 +351,10 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   creation-counter rollover also not exercised. **ERLY-OWNED**: routes
   to `~/projects/erly/crates/erly-symbols/`; cross-ref here because
   multi-scheduler spawn pressure is the forcing consumer. v0.6-IN.
-- **`Signal::Down` has no producer** (E.9 residual). DOWN messages are
-  delivered straight to the observer mailbox rather than routed through
-  the signal queue. Correct at v0.4 single-scheduler; at v0.5
-  multi-scheduler it becomes a queue-ordering concern (a DOWN must
-  interleave with other signals in FIFO order). Wire a `Signal::Down`
-  producer when multi-scheduler ordering matters.
+- **`Signal::Down` producer -- RESOLVED (v0.6 signal-queue fixes).**
+  `ProcessTable::exit_process` now routes DOWN through `Signal::Down`
+  in the signal queue rather than injecting directly into the observer
+  mailbox. The drain loop converts it to a `{'DOWN', Ref, process, Pid,
+  Reason}` message at the observer's next `LoopRec`. Relative ordering
+  with other queued signals is now correct. `SignalQueue::flush_down_signal`
+  handles the `demonitor(Ref, [flush])` scrub from the signal queue.

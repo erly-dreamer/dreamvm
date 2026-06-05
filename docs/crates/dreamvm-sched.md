@@ -568,6 +568,17 @@ process correctness fixture with C BEAM differential).
   a committed `signal_oracle.toml` and `.beam` fixture. K3 oracle chunk.
   OTP ref: `erl_proc_sig_queue.c:4768-4779`, `erl_process.c:14265`.
 
+- **Signal queue fixes (v0.6 batch).** Three items landed:
+  (1) `Process.links` changed from `HashSet` to `BTreeSet` -- deterministic
+  exit-propagation order matching C BEAM's AA-tree. (2) `Signal::Down` routed
+  through the signal queue (not injected directly into the mailbox) --
+  correct FIFO interleaving of DOWN with other queued signals. (3) `SignalQueue`
+  two-queue priority model -- direct kill jumps the queue so a kill signal
+  cannot be delayed by an arbitrarily-long queue of normal-priority signals.
+  Tests: `dreamvm-process` (94 passing, 2 new kill-priority tests).
+  The `monitor_down_does_not_wake_trap_parked_process` sched test updated
+  to verify the DOWN is in the signal queue (not the mailbox) while parked.
+
 ## Definition of done
 
 - `Pool<LatencyPolicy>` and `Scheduler` types defined and building.
