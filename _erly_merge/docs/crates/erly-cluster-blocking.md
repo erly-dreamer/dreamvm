@@ -64,39 +64,17 @@ conventions (entry points, BadRpc lifting, group-leader handling, test strategy)
 
 ## Why this exists
 
-`erly-cluster::Session<'a, A>` borrows the `Rpc` state machine and
-the adapter, which means callers must construct and own both
-separately:
+Two consumer profiles, one seam (per ADR 0017's "split when the seam is
+load-bearing"):
 
-```rust
-let mut conn = erly_erldist_blocking::connect(&local, &peer, cookie, &opts)?;
-let mut rpc = Rpc::new(local_caller, false)?;
-let mut session = Session::new(&mut rpc, &mut conn);
-let pids = session.process_list(timeout)?;
-```
-
-That's appropriate for the sans-io aggregator -- consumers that want to
-multiplex non-RPC work over the same dist channel keep ownership of
-`conn` and `rpc`. But the borrow shape is awkward for the common case
-where a tool just wants to issue cluster queries against a peer:
-
-- Realotp tests for `erly-cluster` resort to passing
-  `(DistConnection, Rpc)` tuples through
-  `OtpFixture::connect_live_with_retry`, then re-construct a `Session`
-  outside the helper.
-- Consumers wrapping this shape ad-hoc benefit from a typed
-  `ClusterClient` that retires the boilerplate at every call site.
-- The `Session::probe_companion` and `Session::drive_codec` helpers
-  are not externally callable when `Session` is borrow-scoped to a
-  single function; `ClusterClient` owns them across the connection
-  lifetime.
-
-Single-crate vs split was considered. The decision matches ADR 0017's
-"split when the seam is load-bearing": tool builders writing a
-sans-io-friendly analyser (e.g. one that also handles trace events on
-the same dist channel) want the borrow-based `Session`; tool builders
-writing a "tool wants a typed connection to a cluster" want the
-owning `ClusterClient`. Two consumer profiles, one seam.
+- The borrow-based `erly-cluster::Session<'a, A>` (sans-io) fits
+  consumers that multiplex non-RPC work over the same dist channel and
+  keep ownership of `(DistConnection, Rpc)`.
+- The owning `ClusterClient` (this crate) fits the common case where a
+  tool just wants a typed connection to a cluster: it owns the adapter
+  and the `Rpc` across the connection lifetime, exposes
+  `probe_companion` / `drive_codec` as instance methods, and removes
+  the `(conn, rpc, session)` boilerplate at every call site.
 
 ## Scope
 

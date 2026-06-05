@@ -21,15 +21,13 @@ to stdout and, when an `eprof:log/1` file is open, to that file.
 This crate parses the file shape -- not stdout, which is
 tee'd from the same source.
 
-This is the second profiler-output crate after `erly-fprof`.
-The two are siblings -- same role (third-party tool consumes
-profiler output), different format (eprof writes pre-aggregated
-text; fprof writes a binary trace stream that consumers
-aggregate themselves). Forcing function: consumers building
-production-profiling dashboards, regression-detection harnesses,
-or post-mortem analysers want to read archived eprof
-outputs without re-running the profiler or parsing the text by
-hand.
+Sibling to `erly-fprof` (same role: third-party tool consumes
+profiler output; different format: eprof writes pre-aggregated
+text, fprof writes a binary trace stream the consumer aggregates).
+Tool builders reach for this crate when they need to read archived
+eprof outputs (production-profiling dashboards, regression-detection
+harnesses, post-mortem analysers) without re-running the profiler or
+hand-parsing the text.
 
 References:
 `~/github/erlang/otp/lib/tools/src/eprof.erl` (`analyze/4`,

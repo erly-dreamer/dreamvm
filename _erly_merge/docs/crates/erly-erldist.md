@@ -45,14 +45,10 @@ declared domain covers the handshake, the post-handshake
 control-message family, the atom-cache header path, and the
 SPAWN family that `erpc:call` routes through.
 
-## Currently implemented / Pending implementation
+## Implemented
 
-The crate has prior implementation work covering the
-previously-narrower scope; the foundation-buildout amendment
-widened the declared domain past what is in the codebase
-today.
-
-**Currently implemented (extant scope):**
+The crate covers the declared scope; the items below describe the
+public surface and the OTP-source-cited subset each item maps to.
 
 - Two-stage state machine: `Handshake` (initiator + acceptor)
   and `Connection` with `feed_bytes` / `send` / `send_tick` /

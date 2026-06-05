@@ -31,19 +31,13 @@ window, the choice between `sample` (windowed) and `stats`
 (instantaneous), reply-shape unwrapping, and a connection
 type that carries the dist control plane.
 
-This is the next phase-9.5 trigger-and-collect adapter after
-`erly-instrument-blocking` and follows the same template:
-`Adapter` trait abstraction, `connect()` / `peer()` /
-`close()` surface, `Decode` error wrapping the upstream
-`MsaccError`, and no separate oracle file (ADR 0016 carve-
-out -- the format-decode oracle lives in `erly-msacc`).
-
-The crate is slightly larger than instrument-blocking because
-`msacc:start/1`'s remote-window blocking shape forces an
-adjustable RPC timeout, but it stays smaller than trace-blocking
-because msacc has no per-call lifecycle to multiplex (each
-`sample` is self-contained -- `msacc:start/1` always ends in
-`stop()` on the BEAM side).
+A phase-9.5 trigger-and-collect adapter: `Adapter` trait abstraction,
+`connect()` / `peer()` / `close()` surface, `Decode` error wrapping the
+upstream `MsaccError`. No separate oracle file (ADR 0016 carve-out --
+the format-decode oracle lives in `erly-msacc`). `msacc:start/1`'s
+remote-window blocking shape forces an adjustable RPC timeout; each
+`sample` is self-contained (`msacc:start/1` always ends in `stop()` on
+the BEAM side), so no per-call lifecycle to multiplex.
 
 Tool builders reach for this crate when they need:
 

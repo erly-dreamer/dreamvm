@@ -39,38 +39,25 @@ to drive bytes through it.
 
 ## Implementation notes
 
-All scope items are implemented. The full surface includes `connect`
-+ `bind` (with EPMD registration via `erly-epmd-blocking`),
-`DistConnection` (send, send_blocking, poll, lifecycle_events,
-pending_write_bytes, health_check, stats, close, into_inner, Drop),
-`DistListener` + `DistListenerNoEpmd` (accept, accept_with_timeout,
-set_accept_predicate, local_addr, epmd_registered_port), `AcceptOptions`
-(including `check_ip`), `AcceptDecision`, `TickConfig` (with ClockSource),
-`DistConnectionEvent`, `DistConnectionStats`, and the full
-`DistBlockingError` + `TimeoutStage` enumerations.
-`impl erly_erldist::Adapter for DistConnection` ships here next to the type.
-
 The `check_ip` subnet filter mirrors OTP's `check_ip/2` in
-`inet_tcp_dist.erl:559-589`. Both the plaintext and TLS adapters implement
-the same gate; the shared helpers (`is_same_subnet`, `check_ip_for_peer`)
-live in this crate's `check_ip` module and are re-used by
-`erly-erldist-tls-blocking` via its dependency on this crate. The filter
-scans every interface returned by `if_addrs::get_if_addrs()` and applies the
-bitwise `PeerIp band Netmask =:= IfaceIp band Netmask` test against each
+`inet_tcp_dist.erl:559-589`. Both the plaintext and TLS adapters share
+the gate via this crate's `check_ip` module (`is_same_subnet`,
+`check_ip_for_peer`); `erly-erldist-tls-blocking` reuses it through its
+dependency on this crate. The filter scans every interface from
+`if_addrs::get_if_addrs()` and applies the bitwise
+`PeerIp band Netmask =:= IfaceIp band Netmask` test against each
 interface in turn, permitting on the first match and rejecting only when
-no interface matches -- the same algorithm OTP runs via `inet:getif/1` plus
-the recursion at `inet_tcp_dist.erl:583-589` (terminating with
-`{false, PeerIP}` at `:588-589` when the interface list is exhausted).
-The only deliberate divergence is the `get_if_addrs()`-error path: erly
-permits rather than rejecting, where OTP would `?shutdown(no_node)` on a
-`get_ifs` failure -- a filter that cannot enumerate interfaces is itself
-best-effort, and rejecting every connection in that state is harsher than
-the gate's contract warrants.
+no interface matches -- the same algorithm OTP runs via `inet:getif/1`
+plus the recursion at `inet_tcp_dist.erl:583-589`. The one deliberate
+divergence is the `get_if_addrs()`-error path: erly permits rather than
+rejecting (a filter that cannot enumerate interfaces is itself
+best-effort; rejecting every connection in that state is harsher than
+the gate's contract warrants).
 
-Acceptor-side integration test against a real OTP node (`tests/realotp.rs`
-acceptor half) is not yet scripted; when written it will self-skip via
-inline toolchain checks (project discipline: no `#[ignore]`-gating); the
-unit-level acceptor tests cover the wire sequence against the in-process
+Acceptor-side integration test against a real OTP node
+(`tests/realotp.rs` acceptor half) is deferred; when written it will
+self-skip via inline toolchain checks (no `#[ignore]`-gating). Unit-
+level acceptor tests cover the wire sequence against the in-process
 harness.
 
 ## Scope

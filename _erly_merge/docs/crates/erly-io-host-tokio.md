@@ -23,15 +23,12 @@ Layer: 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 All host logic (protocol decoding, reply construction, `IoSink` dispatch) lives
 in `erly-io-host-core`. This crate is glue only.
 
-## Asymmetry vs the blocking bridge
+## Inbound delivery
 
-`erly-node-blocking` surfaces inbound `'$gen_call'` messages as structured
-`MailboxEvent::GenCall` variants. `erly-node-tokio` does NOT: its `MailboxEvent`
-has no `GenCall` variant. However, the io_protocol
-(`{io_request, From, MRef, Request}`) is a **plain `!` message**, not a
-`'$gen_call'`, so this asymmetry is irrelevant here. Both bridges route
-inbound messages through `SubstrateEvent::Message` identically. No
-`decode_gen_call` step is needed (unlike `erly-code-host-tokio`).
+The io protocol (`{io_request, From, MRef, Request}`) is a plain `!`
+message, not a `'$gen_call'`. Both node substrates route it via
+`SubstrateEvent::Message` identically; no `decode_gen_call` bridge
+step is needed (unlike `erly-code-host-tokio`).
 
 ## Public surface
 
