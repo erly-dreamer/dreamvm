@@ -3110,9 +3110,7 @@ impl Scheduler {
                     // function's contract is to return its result regardless of
                     // orphan workers (otherwise `ring(1, 0)` and any flow that
                     // leaves workers parked on `receive` would hang forever).
-                    if node_termination.is_none()
-                        && entry_result.is_none()
-                        && !self.pool.is_empty()
+                    if node_termination.is_none() && entry_result.is_none() && !self.pool.is_empty()
                     {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                         continue;

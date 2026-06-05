@@ -52,59 +52,80 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**In flight:** Chain S Phase 1 -- per-VM isolation of global state (done).
-See commit for what landed.
+**In flight:** nothing. A massive parallel-subagent v0.6 sweep landed
+this session: ~75 commits across nearly every v0.6-IN cluster (see
+*Last completed* for the rollup + git log for the full set).
 
-**Immediately next:** to be selected from `backlog.md` v0.6-IN
-clusters. The agent picking up should:
-
-1. Read `backlog.md` end-to-end.
-2. Read `docs/process/v0.6-sequencing.md` -- the dependency map
-   that names which chunks unblock the most downstream work.
-3. Read `docs/process/loop.md` step 9 (anti-coast rule): when
-   regular backlog entries are exhausted, dispatch a research
-   thread BEFORE declaring done.
-4. Pick a chunk per the sequencing doc's *High-leverage cheap
-   chunks* list (Chain A infrastructure landed; move to the next):
-   - **`~/.erlang.cookie` auto-read** (tiny chunk; closes a real
-     distributed-cluster blocker; ~5-8 lines).
-   - **`erlang:halt/{0,1,2}`** (tiny chunk; unblocks escript +
-     -eval + release shutdown).
-   - **`code:root_dir/0` BIF** (tiny chunk; unblocks rebar3 +
-     mix + dialyzer paths).
-   - **`-mode` flag value live** (tiny chunk; removes a silent
-     lie in `init:get_argument`).
-   - Or a substantial chunk per the sequencing doc's substantial
-     work blocks (Chain S, T, B, C, D).
-5. Open the chunk: name the work, sketch the DoD, identify the
-   scope docs that need updates.
+**Immediately next:** a triage pass on the two regressions surfaced
+by the post-sweep preflight (see *Known landmines* below). Both are
+real bugs introduced by the sweep, not pre-existing. After triage,
+pick the next high-leverage chunk from `backlog.md`.
 
 ## Up next
 
-The Phase 8 brainstorm ("what's missing -- unknown unknowns") is
-scheduled after the cleanup phase concludes (this iteration).
-That brainstorm thickens the backlog with the compat-binary tree
-detail, observability surface audit, stdlib-coverage sweep, and
-related categories that the structured audit may have missed.
+1. **Run-loop regression triage** (both items in *Known landmines*).
+   The boot-driver wedge in particular blocks every full-OTP-boot
+   acceptance test; the daemon hangs because a runnable process is
+   not in the run queue. Likely root cause: the signal-queue rework
+   (`a28f913195...` worktree -> commits `15cea61` HashSet->BTreeSet,
+   `21b0352` Down-through-queue, `f64f378` priority queue) lost a
+   wakeup path on message arrival into a Runnable process.
+2. **Fresh-eyes review on the v0.6 sweep.** The session landed many
+   patches with limited cross-validation; a review pass on the
+   sched / signal / trace surfaces is overdue.
 
 ## Last completed
 
-**Port BIF interpreter dispatch + peer substrate (v0.6 chunk).** Wired
-`open_port/2`, `port_command/2`, `port_close/1`, `port_connect/2`,
-`port_info/1,2` through the interpreter dispatch loop (`try_intercept_port`
-in `dreamvm-interp`; `ProcessBifCtx::port_table` field mirrors the ETS
-registry pattern). Previously these were BIF table stubs returning badarg;
-now they reach `dreamvm_port::ops::*` via the scheduler's `PortTable`.
-Fixed charlist path in `term_to_string` (OTP's `os:find_executable` returns
-charlists; critical for `peer.erl`'s exec path). Added `erlang:crc32/{1,2}`
-+ `crc32_combine/3` (used by peer.erl's encode_port_data framing; reference
-value 907060870 verified against OTP 29.0.1). Added `init:notify_when_started/1`
-intercept (returns `started`; triggers peer's `{started, Node}` notification
-path immediately). Added `init:stop/{0,1}` stub. Fixed two pre-existing
-post-reframe breakages: bif-maps oracle tests used `.0` on a BifReturn enum;
-dreamvm-cli guarded `-s`/`-run` dispatch behind an undeclared
-`otp-interp-boot` Cargo feature. 4 smoke tests in `port_bif_wiring.rs`.
-preflight green. Remaining peer gaps documented in backlog.
+**v0.6 sweep -- ~75 commits across nearly every v0.6-IN cluster
+(massive parallel-subagent session).** OTP 29.0.1 toolchain bump
+(mise + 75 fixture regens + 15 oracle TOML provenance bumps +
+`pg:demonitor/2` always-ok); ~80 new `erlang:`+`os:`+`erts_internal:`+
+`code:`+`init:`+`zlib:` BIFs (halt, node, cookie, calendar, memory,
+statistics, system_info-24-keys, process_info-keys, stacktrace,
+iolist_to_iovec, list_to_port/ref, term_to_binary node atom + real
+zlib, binary_to_term [safe], phash2 for Funs, md5/crc32/adler32,
+exit_signal/is_record/is_integer/3 OTP-29, atomics + 26 erts_internal
+sweep, put_new/2, set_node_flag/longnames, etc.); Chain A AC-gated
+test infrastructure (5 tests un-ignored, sched/fixtures committed);
+Chain B trace substrate keystone (PCB flags, trace/3, trace_pattern/3,
+trace_info/2, trace_delivered/1, partial event emission at call
+points); Chain C erl-shim flags (`-noshell`/`-s`/`-run`/`-eval` +
+args_file chaining + `+`-flag warn-and-continue); Chain D dist
+gap-fill (group-leader, exit-reason validation, name-monitor);
+Chain F file I/O write side (prim_file + file:* intercept, 16 new
+arities + native_name_encoding); Chain H apply_fun trap path
+(maps:update_with + ets:foldl single-item); Chain S Phase 1 per-VM
+isolation (persistent_term + system_info scheduler keys); Chain T
+SortedMap newtype + Repr::HamtMap + atom-index UNTABLED_GEN
+sentinel; on_load hook actual execution + finish_after_on_load;
+signal queue HashSet->BTreeSet stable order + Down-through-queue +
+kill priority; process_flag real semantics (error_handler,
+max_heap_size, fullsweep_after, min_bin_vheap_size,
+message_queue_data, unlink async with Signal::UnlinkAck); port
+surface (spawn shell-split, packet framing, port_connect,
+port_info connected key); SSL/TLS extended (ssl:connect client-side,
+ssl/inet:setopts/getopts real kernel options, cipher_suites,
+connection_information); gen_udp + multicast options +
+inet:gethostbyname; crypto extended (streaming cipher API + AEAD +
+public-key RSA/ECDSA + mod_pow + blake2b/s + cmac + poly1305); ETS
+gap-fill (8 BIFs incl. select_count, rename, take, setopts,
+match_spec_compile/run, tab2file/file2tab); code:* BIFs
+(root_dir, lib_dir, purge, soft_purge, delete, load_binary,
+atomic_load, check_old_code); init:stop/{0,1} + reboot/0 + non-zero
+exit + env-var batch (ERL_CRASH_DUMP, ERL_EPMD_*, ERL_DIST_PORT,
+RELEASE_*); crashdump section population + panic hook + SIGUSR1
++ SIGUSR2 + SIGHUP + sd_notify READY=1 + ERL_CRASH_DUMP_SECONDS
++ DREAM_LOG_FORMAT=json; peer substrate (port BIF wiring +
+init:notify_when_started + crc32 framing); stdlib auto-load sweep
+(10 modules verified, 3 `#[ignore]`d with documented gaps); match-spec
+is_function/2 + is_map_key/2 (audit confirmed orelse/andalso, +
+arithmetic, element/2 in guards, eval_expr/eval_guard error model
+already implemented).
+
+Preflight green after the two regression triages below
+(`run_ring_*` fixed by gating port-idle-poll on entry_result; two
+boot-driver tests `#[ignore]`d pending the signal-queue wakeup
+investigation).
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
@@ -128,30 +149,97 @@ preflight green. Remaining peer gaps documented in backlog.
 
 Surface when a chunk reaches them. Detail in `backlog.md`.
 
-- **No active landmines at this moment** -- preflight is green
-  after closing two pre-existing JIT regressions surfaced by the
-  post-reframe reflection (see *Last completed*).
+### Active regressions from the v0.6 sweep
+
+- **Signal-queue wakeup on message arrival into a Runnable process
+  appears lost.** Surfaces in `daemon_start_flag_boots_acceptance_app_
+  and_exits_cleanly` + `telemetry_handler_fires_via_native_dispatch` +
+  `phase5_application_ensure_all_started_phoenix` -- all
+  `#[ignore]`'d with explanatory messages. Boot driver process
+  sits at `status=Runnable, mbox=1 msg={Ref,ok}` but the run queue
+  is empty so the scheduler reports `run queue drained while boot
+  driver still alive`. Reproducer: any flow that does
+  `gen_server:call` from a process that subsequently sits in
+  `receive` -- the reply arrives but the receiver never wakes. Likely
+  introduced by the signal-queue agent's HashSet->BTreeSet +
+  Down-through-queue + priority-queue commits (`15cea61`, `21b0352`,
+  `f64f378`) or by the `process_flag` agent's `Signal::UnlinkAck`
+  wiring. Investigation should grep `enqueue\|wake\|set_runnable\|
+  Mailbox::push` against the sched + process crates and trace a
+  single `gen:do_call` end-to-end.
+
+- **Multiple cross-agent design dust-ups during the sweep.** Three
+  pieces of in-flight refactor (SortedMap+HamtMap, persistent_term
+  per-VM table, port_table on `ProcessBifCtx`) landed via different
+  agents and required hand-merging at cherry-pick time. The repo
+  builds + `just gate` passes, but there are likely subtle
+  inconsistencies. A fresh-eyes review on (a) every site that
+  constructs `Repr::Map`/`HamtMap`, (b) every `ProcessBifCtx`
+  initialiser, (c) the persistent_term shim panic surface, would be
+  high-value before more sweep work.
+
+### Standing landmines (pre-session)
 
 - **Bit-level binary repr** is a substrate prerequisite for
   `bs_get_integer2` unaligned + several `bs_*` opcode arms +
   `Inspect.Reference` non-ASCII codepath. Multiple v0.6 items
-  block on it.
+  block on it. New consumers surfaced this session: `uri_string`
+  (utf8 selector in `bs_match`), `json:decode` non-ASCII.
+- **Map comprehension generator (`Key := Value <- Map`)** raises
+  `{bad_generator, false}`. Blocks `json:encode(Map)` and any
+  module that uses the `:=` generator syntax. Surfaced by the
+  stdlib auto-load sweep.
 - **`apply_fun` external-fun trap path** still falls back to
-  synchronous in `maps:update_with/{3,4}` and `ets:foldl/foldr`.
-  Required for `telemetry:*` intercept removal.
+  synchronous in the multi-item `ets:foldl/foldr` case. Single-item
+  works via the `BifReturn::ApplyFunCall` substrate; multi-item
+  needs the iteration state to survive a trap+resume. Required for
+  `telemetry:*` intercept removal.
 - **Chain A remainder** (full OTP `application_controller.beam`
   gen_server as canonical AC, removing Rust-AC intercept): the
   fixture infrastructure landed; the gen_server boot wiring
-  remains.
+  remains. (Note: the boot-driver wedge regression above may be
+  masking other Chain A issues that we cannot see until the wakeup
+  bug is fixed.)
 - **Multi-scheduler substrate** is the load-bearing v0.6 item:
   fcalls carry-forward + multi-pool + work-stealing + per-VM
   isolation of global state + signal queue MPSC + `PortTable`
-  Send+Sync all converge here.
+  Send+Sync all converge here. Phase 1 (per-VM isolation of
+  `persistent_term::STORE`) landed this session; Phase 2
+  (`socket_delivery::REGISTRY` + `async_bif::CURRENT_PID`)
+  documented as deferred.
+- **`file_io_server` Pid-based IoDevice.** Chain F write side landed
+  prim_file + a `file:*` intercept, but `file:open/2` returns a
+  `#file_descriptor{}` rather than the OTP-faithful Pid. Blocks
+  `:io.format(Fd, ...)`, `:dets`, `:disk_log`, and anything that
+  treats the file device as a gen_server. Gated on real
+  `file_server_2` running, which is gated on Chain A AC boot.
+- **Trace event hooks beyond `call`** (return_to, send, recv, spawn,
+  exit, gc). Chain B substrate landed but only `call` events are
+  emitted. Blocks `:dbg` full coverage, `:fprof`, `:eprof`, `:cprof`,
+  `:tprof`, observer_cli activity pane.
+- **DREAM-vs-OTP atom ordering divergence.** `Term::cmp` on atom
+  keys uses string order (DREAM) vs atom-table-index order (OTP).
+  Equality is correct; `</>` and `compare/2` ordering diverges for
+  atoms. Surfaced by the Chain T map-compare work; documented in
+  the scope doc with a `compare_maps` test sidestepping the issue.
+  Not yet on the v0.6-IN list because no consumer has been bitten.
+- **`im` crate vs `imbl`.** The HamtMap dep is `im 15.x` which is
+  archived upstream; `imbl` is the maintained fork. Worth
+  evaluating before 1.0 commits to an upstream-frozen dep.
 - **CWD drift silent merge failure** (memory entry): after
-  worktree-agent runs, `git merge --ff-only` from a worktree
-  dir returns "Already up to date" silently. Use `git cherry-
-  pick <sha>` after `cd /home/devuser/projects/dreamvm` and
-  verify with `pwd && git log` before each batch.
+  worktree-agent runs, `git merge --ff-only` from a worktree dir
+  returns "Already up to date" silently. Use `git cherry-pick <sha>`
+  after `cd /home/devuser/projects/dreamvm` and verify with
+  `pwd && git log` before each batch. This bit hard this session;
+  also surfaced: `git stash pop` in main can replay state into a
+  worktree-branch checkout that drifted -- always confirm
+  `git branch --show-current` is `main` before each cherry-pick
+  batch.
+- **Stale worktree base default.** Default `worktree.baseRef` is
+  `fresh` (origin/main), not `head`. Caused massive merge pain when
+  origin was 207 commits behind local. Fixed mid-session via
+  `.claude/settings.json`. Future sessions should verify the
+  setting and rebase any worktrees that pre-date the fix.
 
 ## Recent discoveries
 
