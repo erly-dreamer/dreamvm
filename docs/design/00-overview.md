@@ -13,9 +13,11 @@ becoming production tools. What's different now:
 
 - **erly exists.** Foundation crates (`erly-symbols`, `erly-etf`,
   `erly-beam-format`, `erly-beam-disasm`, `erly-erldist`,
-  `erly-types`) handle protocol / format / identity / type-lattice
-  work that prior attempts built from scratch. DREAM starts with
-  ~15% of the C BEAM's substrate already implemented in Rust.
+  `erly-types`, plus the host-tier crates DREAM consumes for file
+  I/O, pg, RPC, EPMD, observability, and crash-dump generation)
+  handle protocol / format / identity / type-lattice work that
+  prior attempts built from scratch. DREAM starts with a substantial
+  fraction of the C BEAM's substrate already implemented in Rust.
 - **Cranelift is production-grade.** Wasmtime-backed, mature,
   ergonomic. Lumen used MLIR; Cranelift was not production-shape
   when Lumen started. DREAM gets a better JIT substrate than any
@@ -48,39 +50,73 @@ committed oracle file produced by driving real `erl -noshell`
 against curated inputs. Tests assert DREAM matches; diffs to the
 oracle are audited explicitly.
 
-## The v0.5 acceptance test
+## Where DREAM is today
 
-The headline target is a **3-node DREAM cluster running Phoenix
-LiveView with Phoenix.PubSub + Phoenix.Presence across nodes, with
-TLS, hot code reload, and the major BEAM strengths intact**.
+v0.1 through v0.5 have shipped. The v0.5 acceptance test (a 3-node
+DREAM cluster running Phoenix LiveView with PubSub + Presence,
+TLS, hot code reload) passes on `main`.
 
-If a `phoenix new myapp --live`-generated application can deploy
-across 3 DREAM nodes, with cross-node Presence working, with code
-reload working, with TLS endpoints serving -- DREAM is a drop-in
-BEAM replacement for the canonical production stack.
+**v0.6 is the current target.** It is the production-grade
+milestone: DREAM as a drop-in BEAM replacement, full OTP parity
+with no known incompatibilities, comparable-or-better performance
+than C BEAM on the named workloads, and an empty backlog of items
+that are BEAM-shaped but missing. 1.0 follows v0.6 after the API
+soak per ADR 0007.
 
-Everything in the roadmap is shaped toward that acceptance test.
-Tangential items (OpenTelemetry, multi-tenant primitives, WASM,
-embedded microcontroller) are post-headline: they may come later,
-but they are not on the path.
+What v0.6 explicitly includes:
 
-## Consumer profiles
+- **BEAM-compat parity sweep.** Every observable divergence from
+  C BEAM on a `.beam` input gets surfaced and closed. The latent
+  format / semantic / error-shape gaps that v0.5 deferred ("happens
+  to work on ASCII," "Phoenix doesn't hit this path," "single-tenant
+  is fine") are the headline.
+- **Compat-binary tree.** `erl`, `erlc`, `iex`, `elixir`, `mix`,
+  `gleam`, `epmd`, `heart`, `run_erl`, `to_erl` -- the binaries a
+  BEAM developer reaches for. Elixir and Gleam runtimes compose
+  on `erl`, so the work mostly collapses to a faithful `erl`, an
+  `erlc` decision (shim system / embed / document), and packaging.
+- **VM startup flags + boot config.** `+P`, `+Q`, `+S`, `+K`,
+  `+M*`, `vm.args`, `.erlang.cookie`, `-pa` / `-pz`, `-eval` / `-s`
+  / `-run`, `-config`.
+- **Cluster ops primitives.** What BEAM ships and operators reach
+  for: `release_handler` / rolling upgrade, drain, node health,
+  dynamic add / remove. Not DREAM-specific tooling beyond what
+  BEAM provides.
+- **BEAM observability.** `:dbg`, `:recon`, `:fprof`, `:eprof`,
+  `:lcnt`, `:msacc`, `observer_cli`, `erlang:trace/3`,
+  `erlang:system_profile/2`, SASL error reports, `erl_crash.dump`.
+  Erly provides several host-tier crates here (`erly-fprof`,
+  `erly-eprof`, `erly-msacc`, `erly-crashdump`); DREAM consumes
+  + wraps.
+- **Multi-scheduler execution.** Threaded scheduler pool. BEAM
+  has had this since R12 (2007). Single-scheduler will lose the
+  perf comparison on multi-core hardware regardless of JIT tier.
+- **Performance parity.** Comparable-or-better than C BEAM on the
+  named workloads (LiveView IO, compute-bound microbenchmarks,
+  distribution throughput, process spawn / exit rate). See
+  `docs/stewardship/performance-bar.md`.
 
-Three notional consumer profiles, each with a worked example at
-`~/projects/dreamvm-docs/worked-examples/`:
+What v0.6 explicitly **does not** include (out of scope, not
+deferred):
 
-1. **Multi-tenant serverless platforms.** Function-execution
-   platforms running untrusted user code. Multi-tenancy is the
-   v0.5+ work (per `~/projects/dreamvm-docs/multi-tenant-security/`).
-2. **Rust-first low-latency services.** Trading engines, embedded
-   systems, hardware adjacency. Rust as the primary language with
-   BEAM semantics on top for supervision and distribution.
-3. **Single-binary CLIs.** Elixir-flavoured utilities shipping
-   without bundling the C BEAM. Startup latency, static linking,
-   cross-compilation.
+- **Multi-tenant primitives** (per-tenant resource limits, sandbox
+  primitives, audit-log infrastructure). Out of the BEAM-parity
+  scope; revisited from external sources if DREAM ever serves a
+  multi-tenant deployment shape.
+- **WASM, embedded microcontroller, unikernel** targets.
+- **DREAM-specific OpenTelemetry / observability stack** beyond
+  what BEAM ships. Telemetry handlers fire correctly per BEAM
+  contract; new DREAM-shaped surfaces are out.
 
-The v0.5 acceptance test covers the OTP-application shape that all
-three profiles depend on.
+Some items are **CONTINGENT on the v0.6 perf bar**:
+
+- **JIT Tier 2** (type-specialized dispatch). Lands if the perf
+  bar requires it; skipped if Tier 1 plus LatencyPolicy plus
+  multi-scheduler meets the gate.
+- **X-register file scale** (NaN-boxing / tagged pointer rep).
+  Same trigger.
+- **Per-pool GC variation, CATree ETS, lock-free atom-table read
+  path**, etc. All gated by measurement, not promise.
 
 ## Architecture in one paragraph
 
@@ -89,8 +125,10 @@ layers (4-5) own term representation, atom tables, exception
 machinery, and `.beam` loading -- consuming only erly crates. The
 runtime layer (6-7) owns IR, BIFs, the interpreter, and the top-
 level library facade. The application layer (8) is the CLI binary.
-Later milestones add the distribution tier (v0.3+), the JIT
-(v0.4+), and the multi-tenant primitives (v0.5+).
+Distribution (layer 10) shipped at v0.3; JIT (layer 11) shipped at
+v0.4; the `dreamvm-node-substrate` seam (layer 7+) is the
+post-v0.5 north star that converges DREAM onto erly's OTP-service
+hosts.
 
 The layer rule is enforced by `cargo xtask check-layers`; see
 ADR 0001 and `docs/design/01-architecture.md` for the layer map.
@@ -100,30 +138,19 @@ ADR 0001 and `docs/design/01-architecture.md` for the layer map.
 The milestone arc (full detail in `docs/design/02-roadmap.md`):
 
 - **v0.1**: factorial end-to-end. Loader + IR + interpreter + ~10
-  BIFs. ~90 days.
+  BIFs. Shipped.
 - **v0.2**: real processes. Spawn / send / receive / link /
-  monitor. Generational GC. `#[bif]` macro. ~3-4 months.
+  monitor. Generational GC. `#[bif]` macro. Shipped.
 - **v0.3**: distribution begins. OTP behaviours (gen_server,
   supervisor, gen_statem, application). First curated NIFs.
-  ~4-6 months.
-- **v0.4**: Cranelift JIT. TLS dist. pg cluster groups. Hot
-  reload polish.
+  Shipped.
+- **v0.4**: Cranelift JIT (Tier 1). TLS dist. pg cluster groups.
+  Hot reload polish. Shipped.
 - **v0.5**: Phoenix LiveView acceptance test. Full Phoenix stack
-  clustered.
-- **v0.6+**: production hardening, performance work,
-  multi-tenant primitives.
-- **v1.0**: stability commitment per ADR 0007.
-
-## Where this design came from
-
-This document synthesizes from `~/projects/dreamvm-docs/`, the
-design exploration directory (~33 topic dirs, ~90 files, Phase 1-8
-complete, smoke-tested across 5 personas). The braindumps are the
-deep reference; the workspace docs (this one, the stewardship
-docs, the ADRs, the scope docs) are the workspace-authoritative
-posture for shipping work.
-
-Both directories co-evolve. When implementation surfaces a new
-design question, the answer goes back to `~/projects/dreamvm-docs/`
-as a new topic doc or amendment to an existing one; the
-workspace-side ADR / scope-doc references it.
+  clustered. Shipped.
+- **v0.6**: production-grade. Drop-in BEAM replacement; full OTP
+  parity; comparable-or-better perf vs C BEAM; empty BEAM-shaped
+  backlog. Current target.
+- **v1.0**: stability commitment per ADR 0007 (triggers after v0.6
+  ships + ~3 months API soak + at least one external production
+  consumer).

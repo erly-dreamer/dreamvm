@@ -1,354 +1,314 @@
 # Roadmap
 
-The milestone-by-milestone arc. Synthesized from
-`~/projects/dreamvm-docs/roadmap/discussion.md`; durations and
-scope details live there in more depth.
+The milestone-by-milestone arc. v0.1-v0.5 shipped; v0.6 is the
+current target; 1.0 follows v0.6.
 
-## The headline goal
+## The headline
 
-**v0.5 acceptance test**: a 3-node DREAM cluster runs Phoenix
-LiveView with Phoenix.PubSub + Phoenix.Presence across nodes, TLS,
-hot code reload, the major BEAM strengths intact (fault tolerance
-via supervisors, lightweight processes, preemptive scheduling,
-distribution).
+DREAM's purpose is to be a **drop-in replacement for the C BEAM
+VM**. The shipped milestones (v0.1-v0.5) built the foundation and
+the BEAM-node half. **v0.6 is the production-grade milestone:**
+full OTP parity with no known incompatibilities, comparable-or-
+better performance vs C BEAM on the named workloads, and an empty
+backlog of items that are BEAM-shaped. 1.0 follows v0.6 after the
+API soak per ADR 0007.
 
-Everything below is shaped toward that test. Tangential items
-(OpenTelemetry, multi-tenant primitives, WASM, embedded
-microcontroller) are post-headline.
+Out of v0.6 scope, permanently: multi-tenant primitives, WASM,
+embedded microcontroller, DREAM-specific OpenTelemetry stack,
+anything that is not BEAM-shaped parity.
 
 ## Per-crate at-a-glance
 
-| Crate                  | Layer | v0.1   | v0.2   | v0.3   | v0.4   | v0.5   |
-| ---------------------- | ----- | ------ | ------ | ------ | ------ | ------ |
-| dreamvm-term           | 4     | ready  | ready  | grow   | grow   | stable |
-| dreamvm-loader         | 4     | ready  | stable | grow   | grow   | stable |
-| dreamvm-atom-table     | 5     | ready  | stable | stable | stable | grow   |
-| dreamvm-error          | 5     | ready  | ready  | stable | grow   | stable |
-| dreamvm-ir             | 6     | ready  | ready  | grow   | grow   | stable |
-| dreamvm-bif-erlang     | 6     | ready  | ready  | grow   | grow   | stable |
-| dreamvm-interp         | 7     | ready  | ready  | grow   | grow   | grow   |
-| dreamvm                | 7     | ready  | ready  | grow   | grow   | grow   |
-| dreamvm-cli            | 8     | ready  | ready  | grow   | grow   | grow   |
-| dreamvm-test-harness   | n/a   | ready  | ready  | grow   | grow   | grow   |
-| dreamvm-test-fixtures  | n/a   | ready  | ready  | grow   | grow   | grow   |
-| dreamvm-bif-macro      | n/a   | --     | ready  | stable | stable | stable |
-| dreamvm-bif-traits     | 5     | --     | ready  | stable | grow   | stable |
-| dreamvm-mailbox        | 5     | --     | ready  | grow   | grow   | grow   |
-| dreamvm-process        | 6     | --     | ready  | grow   | grow   | grow   |
-| dreamvm-sched          | 7     | --     | ready  | grow   | grow   | grow   |
-| dreamvm-gc             | 6     | --     | ready  | grow   | grow   | grow   |
-| dreamvm-resources      | 5     | --     | ready  | stable | grow   | stable |
-| dreamvm-bif-lists      | 6     | --     | --     | ready  | grow   | stable |
-| dreamvm-bif-maps       | 6     | --     | --     | ready  | grow   | stable |
-| dreamvm-ets            | 9     | --     | --     | ready  | grow   | stable |
-| dreamvm-persistent-term| 9     | --     | --     | ready  | stable | stable |
-| dreamvm-code-server    | 9     | --     | --     | ready  | grow   | grow   |
-| dreamvm-distribution   | 10    | --     | --     | ready  | grow   | grow   |
-| dreamvm-node           | 10    | --     | --     | ready  | grow   | grow   |
-| dreamvm-port           | 10    | --     | --     | ready  | grow   | stable |
-| dreamvm-bif-crypto     | 10    | --     | --     | ready  | grow   | stable |
-| dreamvm-bif-jiffy      | 10    | --     | --     | ready  | stable | stable |
-| dreamvm-bif-inet       | 6     | --     | --     | --     | ready  | grow   |
-| dreamvm-bif-ssl        | 10    | --     | --     | --     | ready  | stable |
-| dreamvm-bif-asn1       | 10    | --     | --     | --     | ready  | stable |
-| dreamvm-bif-pg         | 8     | --     | --     | --     | ready  | grow   |
-| dreamvm-jit-cranelift  | 11    | --     | --     | --     | ready  | grow   |
-| dreamvm-rust-process   | 7     | --     | --     | --     | ready  | grow   |
-| dreamvm-types          | 6     | --     | --     | --     | ready  | stable |
-| dreamvm-application    | 7     | --     | --     | --     | --     | **removed (ADR 0012; rust-ac branch)** |
-| dreamvm-config         | 7     | --     | --     | --     | --     | new    |
-| dreamvm-logging        | 7     | --     | --     | --     | --     | new    |
-| dreamvm-host-runtime   | 8     | --     | --     | --     | --     | new    |
-| dreamvm-bif-file       | 6-7   | --     | --     | --     | --     | new    |
-| dreamvm-node-substrate | 7+    | --     | --     | --     | --     | (post) |
+Status legend: `ready` = scope doc at `Status: ready` for this
+milestone, release-readiness walk clean per ADR 0005. `new` =
+first ships this milestone. `grow` = scope expands. `stable` = no
+change. `removed` = crate retired. `(post)` = post-v0.6 north
+star, not on the critical path.
 
-Status legend: `new` = first ships this milestone (scope doc
-declares the deliverable, not yet implemented); `ready` = scope
-doc at `Status: ready` for this milestone with the release-
-readiness walk per ADR 0005 clean; `grow` = scope expands;
-`rewrite` = significant refactor against new substrate; `stable`
-= no change. Layer numbers are projections; the xtask
-`layer_map` is the authoritative source.
+| Crate                  | Layer | v0.1   | v0.2   | v0.3   | v0.4   | v0.5   | v0.6   |
+| ---------------------- | ----- | ------ | ------ | ------ | ------ | ------ | ------ |
+| dreamvm-term           | 4     | ready  | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-loader         | 4     | ready  | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-atom-table     | 5     | ready  | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-error          | 5     | ready  | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-ir             | 6     | ready  | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-bif-erlang     | 6     | ready  | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-interp         | 7     | ready  | ready  | ready  | ready  | ready  | grow   |
+| dreamvm                | 7     | ready  | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-cli            | 8     | ready  | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-test-harness   | n/a   | ready  | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-test-fixtures  | n/a   | ready  | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-bif-macro      | n/a   | --     | ready  | ready  | ready  | ready  | ready  |
+| dreamvm-bif-traits     | 5     | --     | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-mailbox        | 5     | --     | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-process        | 6     | --     | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-sched          | 7     | --     | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-gc             | 6     | --     | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-resources      | 5     | --     | ready  | ready  | ready  | ready  | grow   |
+| dreamvm-bif-lists      | 6     | --     | --     | ready  | ready  | ready  | grow   |
+| dreamvm-bif-maps       | 6     | --     | --     | ready  | ready  | ready  | grow   |
+| dreamvm-ets            | 9     | --     | --     | ready  | ready  | ready  | grow   |
+| dreamvm-persistent-term| 9     | --     | --     | ready  | ready  | ready  | grow   |
+| dreamvm-code-server    | 9     | --     | --     | ready  | ready  | ready  | grow   |
+| dreamvm-distribution   | 10    | --     | --     | ready  | ready  | ready  | grow   |
+| dreamvm-node           | 10    | --     | --     | ready  | ready  | ready  | grow   |
+| dreamvm-port           | 10    | --     | --     | ready  | ready  | ready  | grow   |
+| dreamvm-bif-crypto     | 10    | --     | --     | ready  | ready  | ready  | grow   |
+| dreamvm-bif-jiffy      | 10    | --     | --     | ready  | ready  | ready  | grow   |
+| dreamvm-bif-inet       | 6     | --     | --     | --     | ready  | ready  | grow   |
+| dreamvm-bif-ssl        | 10    | --     | --     | --     | ready  | ready  | grow   |
+| dreamvm-bif-asn1       | 10    | --     | --     | --     | ready  | ready  | stable |
+| dreamvm-bif-pg         | 8     | --     | --     | --     | ready  | ready  | grow   |
+| dreamvm-jit-cranelift  | 11    | --     | --     | --     | ready  | ready  | grow*  |
+| dreamvm-rust-process   | 7     | --     | --     | --     | ready  | ready  | grow   |
+| dreamvm-types          | 6     | --     | --     | --     | ready  | ready  | grow*  |
+| dreamvm-application    | 7     | --     | --     | --     | --     | **removed (ADR 0012)** | -- |
+| dreamvm-config         | 7     | --     | --     | --     | --     | ready  | grow   |
+| dreamvm-logging        | 7     | --     | --     | --     | --     | ready  | grow   |
+| dreamvm-host-runtime   | 8     | --     | --     | --     | --     | ready  | grow   |
+| dreamvm-bif-file       | 6-7   | --     | --     | --     | --     | ready  | grow   |
+| dreamvm-node-substrate | 7+    | --     | --     | --     | --     | (post) | (post) |
+| dreamvm-acceptance     | n/a   | --     | --     | --     | --     | ready  | grow   |
+| dreamvm-bench          | n/a   | --     | --     | --     | --     | ready  | grow   |
+| dreamvm-code-server-cluster | 10 | --   | --     | --     | --     | ready  | grow   |
+| dreamvm-timer          | 7     | --     | --     | --     | --     | ready  | grow   |
 
-Note on v0.5 `grow` scope: `dreamvm-jit-cranelift`'s v0.5 growth is
-Tier-1 (latency) only -- JIT Tier 2 (type-specialized dispatch) moves to
-v0.6. `dreamvm-sched`'s v0.5 growth is LatencyPolicy only -- the
-ThroughputPolicy second `SchedulingPolicy` moves to v0.6. See the v0.5
-and v0.6 sections below.
+`grow*` for jit-cranelift + types: contingent on the v0.6 perf
+bar. Tier 2 JIT + the dreamvm-types lattice consumer land only if
+Tier 1 + LatencyPolicy + multi-scheduler does not meet the gate.
+
+The `xtask layer_map` is the authoritative source for layer
+numbers; the column above is informational.
 
 ## v0.1 -- bootstrap (factorial runs)
 
-**Goal**: prove the end-to-end loader -> IR -> interpreter -> BIF
-path.
+Shipped. Loader + IR + interpreter + ~10 BIFs. `dreamvm-cli run
+factorial.beam fact 20` prints `2432902008176640000` matching
+C BEAM. The 11-crate v0.1 set (8 lib + 2 test infra + 1 binary)
+is the foundation that everything else built on.
 
-**Crates** (11 total: 8 lib + 2 test infra + 1 bin):
-- Foundation: `dreamvm-term`, `dreamvm-loader`.
-- Subsystems: `dreamvm-atom-table`, `dreamvm-error`.
-- IR + BIFs: `dreamvm-ir`, `dreamvm-bif-erlang` (hand-written,
-  ~10 BIFs).
-- Runtime: `dreamvm-interp`, `dreamvm`.
-- Binary: `dreamvm-cli`.
-- Test infra: `dreamvm-test-harness`, `dreamvm-test-fixtures`.
+## v0.2 -- process model + #[bif] macro
 
-**Dependencies**: erly's pre-concurrency foundation crates
-(`erly-symbols`, `erly-etf`, `erly-beam-format`,
-`erly-beam-disasm`). All available today.
+Shipped. Spawn / send / receive / link / monitor. Generational
+copying GC. The `#[bif]` proc-macro lands; `dreamvm-bif-erlang`
+rewritten on top of it. `dreamvm-process`, `dreamvm-sched`,
+`dreamvm-gc`, `dreamvm-resources`, `dreamvm-mailbox`,
+`dreamvm-bif-macro` ship at v0.2.
 
-**Success criteria**:
-- `dreamvm-cli run factorial.beam fact 20` prints
-  `2432902008176640000`.
-- Output byte-equivalent to C BEAM (differential oracle against
-  pinned OTP).
-- All workspace gates green (fmt, clippy, test, layer check).
-- Per-crate scope docs at `ready` status.
+## v0.3 -- stdlib, distribution begins, OTP behaviours
 
-**Duration**: 90 days per `~/projects/dreamvm-docs/first-90-days/`.
-
-## v0.2 -- process model, mailbox, GC, `#[bif]` macro
-
-**Goal**: real processes. Spawn / send / receive / link / monitor.
-Untyped mailbox. Generational copying GC. The `#[bif]` proc-macro
-lands; `dreamvm-bif-erlang` rewritten on top of it.
-
-**Crates added** (~6 new):
-- `dreamvm-bif-macro` (proc-macro).
-- `dreamvm-mailbox` (untyped only at v0.2).
-- `dreamvm-process`.
-- `dreamvm-sched` (latency pool only at v0.2; throughput
-  placeholder).
-- `dreamvm-gc`.
-- `dreamvm-resources`.
-
-**Phoenix readiness**: still nothing user-facing. But: any Erlang
-program that spawns processes, sends messages, and uses
-links / monitors now runs.
-
-**Success criteria** (excerpt):
-- `spawn(fn -> ... end)` works.
-- `send(Pid, Msg)` works including selective receive.
-- `link(Pid)` and `monitor(Pid)` produce BEAM-faithful
-  exit / DOWN signals.
-- GC runs without observable corruption under load (differential
-  against C BEAM on a GC-stress workload).
-- The `#[bif]` macro generates the per-pool monomorphized wrapper
-  per `~/projects/dreamvm-docs/trait-shapes/bif-macro.md`.
-
-**Duration**: 3-4 months estimated.
-
-## v0.3 -- stdlib core, distribution begins, first NIFs, OTP behaviours
-
-**Goal**: real Phoenix-stack pieces start landing. Distribution at
-initiator-client level (DREAM can connect to remote BEAM nodes).
-First curated NIF set. OTP behaviours (gen_server, supervisor,
-gen_statem, application) work via the standard OTP modules running
-in the interpreter.
-
-**Crates added** (~9 new):
-- BIF surface: `dreamvm-bif-lists`, `dreamvm-bif-maps`.
-- ETS + module loading: `dreamvm-ets`, `dreamvm-persistent-term`,
-  `dreamvm-code-server`.
-- Distribution: `dreamvm-distribution`, `dreamvm-node`,
-  `dreamvm-port`.
-- Curated NIFs (demonstration set):
-  `dreamvm-bif-crypto`, `dreamvm-bif-jiffy`.
-
-**Dependencies**: v0.2 + erly-concurrency Wave 2 (the `-tokio`
-adapter crates: `erly-erldist-tokio`, `erly-rpc-tokio`,
-`erly-epmd-tokio`).
-
-**Phoenix readiness**: OTP behaviours work; gen_server-based services
-load and run; Phoenix's core modules compile and load. (Reconciled
-post-v0.4: "compile and load" is module-level, not application boot. A
-real Phoenix *application* does not boot until the v0.5 boot-substrate
-program -- file I/O, the OTP `.boot` executor, and the iterative Elixir /
-`:logger` / Phoenix runtime boot. See the v0.5 section and
-`docs/process/plan.md`.)
-
-**Duration**: 4-6 months estimated.
+Shipped. OTP behaviours (gen_server, supervisor, gen_statem,
+application) work via the standard OTP modules running in the
+interpreter. Distribution initiator-client. First curated NIFs
+(`crypto`, `jiffy`). ETS + module loading + persistent_term.
 
 ## v0.4 -- JIT, ETS robust, :ssl, pg, hot reload polish
 
-**Goal**: Phoenix can serve HTTPS. pg works for cross-node groups.
-Cranelift JIT lands (Tier 1, non-specialized). ETS production-
-robust. Hot reload cluster-wide.
+Shipped. Cranelift JIT (Tier 1, non-specialized). TLS dist.
+Phoenix can serve HTTPS at the substrate level. pg cross-node
+groups. ETS production-robust. Hot reload cluster-wide.
 
-**Crates added** (~6 new):
-- `dreamvm-jit-cranelift` (Tier 1; Tier 2 at v0.5+).
-- `dreamvm-rust-process` (Rust-as-process; Resource types).
-- `dreamvm-types` (erly-types adapter for JIT type-guarded entries).
-- `dreamvm-bif-ssl`, `dreamvm-bif-asn1` (Phoenix-needed for HTTPS).
-- pg integration crates.
-- Expanded NIF set as needed (`dreamvm-bif-cowboy-clock` if
-  running with Cowboy; Bandit does not need it).
+`dreamvm-jit-cranelift`, `dreamvm-rust-process`, `dreamvm-types`,
+`dreamvm-bif-ssl`, `dreamvm-bif-asn1`, `dreamvm-bif-pg`,
+`dreamvm-bif-inet` ship at v0.4.
 
-**Phoenix readiness**: the substrate pieces -- HTTPS serving, the
-PubSub / pg cross-node membership machinery, the LiveView WebSocket
-transport, module-level hot reload -- are built and exercised at the
-crate / fixture level. (Reconciled post-v0.4: these are substrate
-capabilities proven in isolation, not a booted Phoenix app. Booting the
-*real* provisioned Phoenix tree is the v0.5 boot-substrate program; the
-v0.4 work is the BEAM-node half it builds on. See the v0.5 section.)
+## v0.5 -- Phoenix LiveView clustered (the acceptance gate)
 
-**Dependencies**: v0.3 + erly-concurrency Wave 4 (capability
-`-tokio` clients) + Wave 5/7 (host-tier 1 blocking + tokio crates).
-
-**Duration**: estimated 4-6 months.
-
-## v0.5 -- Phoenix LiveView clustered (the acceptance test)
-
-**Goal**: a 3-node DREAM cluster runs Phoenix LiveView with
+Shipped. A 3-node DREAM cluster runs Phoenix LiveView with
 PubSub + Presence across nodes, TLS, hot code reload, the major
-BEAM strengths intact.
+BEAM strengths intact (supervisors, processes, preemption,
+distribution).
 
-### The reset: a boot-substrate program, not a feature flip
+The work landed via a prereqs-first boot-substrate program
+(Phases 0-7): dispatch foundation, file I/O (erly-first), OTP
+`.boot` executor, OTP / Elixir / Phoenix empirical boot loop,
+G1a cluster acceptance, G1b LiveView assertions, close-out.
 
-v0.5 was initially modelled as feature chunks bolted onto a working
-substrate, with "Phoenix boots" assumed near the end. Running the *real*
-provisioned Phoenix tree (OTP 28.3 / Elixir 1.19.4 / Phoenix 1.8.7)
-proved otherwise: **booting a real Elixir/Phoenix OTP application is
-"the rest of being a real BEAM node" -- a substrate program.** The chunk
-work landed and is green; it built the **BEAM-node half** (3-node TLS
-cluster, EPMD, mesh, crash/nodedown, on-demand code loading, the unified
-single-scheduler run-loop with BIF trap/resume, the Rust
-`application_controller`, pg cross-node convergence, the G1a cluster
-acceptance). What remains is the **boot path itself**, ordered
-prereqs-first as Phases 0-7. The canonical phase detail and the
-`#1-72` task-list reconciliation live in `docs/process/plan.md`.
+`dreamvm-config`, `dreamvm-logging`, `dreamvm-host-runtime`,
+`dreamvm-bif-file`, `dreamvm-acceptance`, `dreamvm-bench`,
+`dreamvm-code-server-cluster`, `dreamvm-timer` ship at v0.5.
+`dreamvm-application` was removed by ADR 0012 (the OTP-faithful
+application controller is the canonical and only path on `main`).
 
-The phases:
+**Honest scope assessment.** v0.5 cleared the Phoenix-LiveView-
+clustered acceptance gate, but real production-grade work was
+deferred to make the tag. The known-but-deferred items become the
+v0.6 backlog. Performance bars (cold-start, throughput vs
+C BEAM) re-baselined to v0.6.
 
-- **Phase 0 -- Dispatch foundation.** Native BIF wins over an auto-loaded
-  `nif_error`/`undef` stub across all dispatch sites; exhaustive
-  `build_bif_table`; env-gated dispatch instrumentation.
-- **Phase 1 -- File I/O (erly-first).** Consume an erly `erly-file-host`
-  (no file/`prim_file` host exists in erly yet -- built there per the
-  erly-first policy); DREAM adds the thin `file:`/`prim_file:`
-  registration + the `file_server_2` process. Adopt `erly-io-lib`. Prove
-  `file:consult` of a real `.app`.
-- **Phase 2 -- Dual-impl scaffolding + BIF gap-fill.** The OTP `.boot`
-  *executor* + the Cargo-feature/runtime selector (ADR 0011);
-  survey-driven BIF gap-fill.
-- **Phases 3-5 -- OTP kernel/stdlib, then Elixir + `:logger`, then
-  Phoenix + bandit boot.** An empirical, instrumented "boot -> observe
-  next undef -> implement -> repeat" loop, serialized.
-- **Phase 6 -- the 6 G1b assertions** on the real binary
-  (`cargo build --release -p dreamvm-cli && just acceptance`).
-- **Phase 7 -- release close-out** (G2 personas, Z4 perf, Z5 readiness,
-  Z6 tag, the quality tail).
+## v0.6 -- production-grade BEAM replacement (current target)
 
-### Dual application-controller (ADR 0011)
+The 1.0-eligible milestone. Three gates, all hard:
 
-**ADR 0012 (Rust-AC sunset, 2026-06-04)**: the OTP path is the **canonical
-and only** application-controller path on `main`. The Rust-native path
-(`dreamvm-application`) is removed from `main` and preserved on the
-`rust-ac` branch (long-lived, unmerged) for future revival if the
-post-v0.5 north-star convergence work ever activates. The OTP path runs
-the real OTP `application_controller.erl` / `init` via the `.boot`-script
-executor in `dreamvm-code-server::boot.rs` (consuming `erly-boot-script`)
--- this is what boots Phoenix exactly as C BEAM does, and the v0.5
-headline driver. The `otp-interp-boot` Cargo feature gate is also removed
-(the OTP path is now the only path; nothing to feature-gate).
+1. **No known incompatibilities.** Every observable divergence
+   from C BEAM on a `.beam` input is surfaced and closed. Format
+   gaps, semantic gaps, error-shape gaps, error-message phrasing
+   that real BEAM tooling consumes. The latent "happens to work
+   on ASCII," "Phoenix doesn't hit this path," "single-tenant is
+   fine" items become real backlog entries and grind to zero.
+2. **Comparable-or-better performance vs C BEAM.** On the named
+   workloads in `docs/stewardship/performance-bar.md`: LiveView
+   IO, compute-bound microbenchmarks (ring, factorial, primes),
+   distribution throughput, process spawn / exit rate, cold-start
+   latency. No workload more than 1.5x slower than C BEAM; ideally
+   all comparable or better.
+3. **Empty BEAM-shaped backlog.** When v0.6 ships, every
+   BEAM-shaped item in `docs/process/backlog.md` is closed.
+   Remaining entries are DREAM-extension (typed mailboxes, native
+   Rust processes), CONTINGENT (gated by perf measurement), or
+   out-of-scope (multi-tenant, WASM, embedded -- documented as
+   such, not as deferred).
 
-**Crates** (built; the BEAM-node half):
-- `dreamvm-config` (`dream.toml`/`VmConfig` + `sys.config` ingestion;
-  env seeding writes directly to `ac_tab` ETS per ADR 0012).
-- `dreamvm-logging` (structured logging; tracing-based, not OTel).
-- `dreamvm-host-runtime` (layer-8 adapter wrapping `erly-pg-host-tokio`).
+### v0.6 work clusters
 
-**Crates** (the boot-substrate program):
-- `dreamvm-bif-file` (Phase 1; thin wrapper over `erly-file-host`).
-- The OTP `.boot` executor lands in `dreamvm-code-server` (Phase 2,
-  ADR 0011), not a new crate.
+Detailed entries live in `docs/process/backlog.md`. The clusters:
 
-Scope reconciliation: JIT Tier 2 (type-specialized dispatch) and the
-ThroughputPolicy second `SchedulingPolicy` are deferred to v0.6 (see
-below). The v0.5 JIT growth is Tier-1/latency only; the scheduler stays
-LatencyPolicy-only, which matches the IO/latency-bound LiveView workload.
+- **Substrate / scheduler readiness.** Multi-scheduler / threaded
+  pool execution. Mid-run preemption. `fcalls` carry-forward.
+  Idle scheduler work-stealing. Per-VM isolation of global state
+  (persistent_term store, socket_delivery registry, async_bif
+  CURRENT_PID).
+- **GC + reduction model (K3 cluster).** GC reduction-cost
+  charging, allocation-pressure trigger, live-tagged x_reg root
+  subset, `Deallocate` zero-cost convergence, per-pool GC
+  variation, reduction-count differential oracle.
+- **Term representation.** Map HAMT for >32 entries with OTP-
+  faithful sorted-key comparison; bit-level binary / sub-binary
+  representation; X-register file scale (NaN-boxing / tagged
+  pointer rep -- contingent on perf bar).
+- **Distribution.** `rpc:call/4` end-to-end; fragmentation
+  (`DOP_*_FRAG`); group leader and I/O routing; remote spawn
+  (`DOP_SPAWN_REQUEST/REPLY`); alias send; OTP-28 unified signal;
+  registered-name cross-node monitors; auto-reconnect after
+  `net_tick_timeout`; simultaneous-connect arbitration; node-down
+  EXIT/DOWN fan-out.
+- **Process model + signals.** `Signal::Down` producer through
+  the signal queue; signal priority ordering; signal drain at
+  non-LoopRec boundaries; `unlink/1` async semantics with
+  UnlinkAck; full `process_info(Pid, X)` coverage;
+  `erlang:suspend_process/1` and the `Suspended` state.
+- **BIF surface gap-fill.** Erlang module: `garbage_collect`,
+  `function_exported`, `load_nif` honest error, `error/3` EEP-54,
+  `get_stacktrace`, `statistics/1`, `set_cookie` + `get_cookie`,
+  `node/0`, `nodes/{0,1}`, `term_to_binary` registered node name +
+  real `[compressed]`, `binary_to_term [safe]` enforcement, ETF
+  Port encoding, `phash2` for Funs / Resources / Refs.
+- **Stdlib BIFs.** `lists:sort/2`, `merge/3`, `umerge/3`,
+  `filtermap/2`, `zipwith/{3,4}`; `maps:iterator/{1,2}`,
+  `maps:next/1`, `maps:merge_with/3`, `intersect_with/3`,
+  `filter/2` iterator argument; `re:` PCRE2 (lookahead /
+  lookbehind / backrefs); `rand:` state-passing API + OTP-compat
+  sequence; `binary:replace`, real Aho-Corasick for
+  `compile_pattern`; `io:format` group-leader routing + `~p` +
+  `~g`; real `io_server` protocol replacing the
+  `io:format / put_chars / setopts` intercepts.
+- **Network / TLS.** `ssl:connect/{3,4}` client side; mutual TLS;
+  `ssl:setopts/2` and `inet:setopts/2` real options applied;
+  `gen_udp:*`; `prim_inet:open/{3,4}` real; `controlling_process/2`
+  BEAM-faithful semantics with mailbox flush.
+- **Crypto.** `crypto:public_encrypt`, `private_decrypt`, `sign`,
+  `verify` (RSA, ECDSA); `mod_pow/3`; blake2b/2s/md4; cmac /
+  poly1305; AES-GCM; PBKDF2; `supports/*` matches backing.
+- **File I/O.** Write side of `prim_file`; `file_server_2`
+  registered process; streaming `file:open/read/write/close`;
+  async file I/O off scheduler thread; real
+  `file:native_name_encoding/0`.
+- **Code loading.** `on_load` hook actual execution;
+  `finish_after_on_load/2`; `code:purge/1`, `code:soft_purge/1`,
+  `code:is_loaded/1`, `code:load_binary/3`, `code:atomic_load/1`;
+  two-version registry (curr/old); `.boot` `$ROOT` /
+  `$<Var>` resolution; full `.boot` instruction set; `.ez`
+  archive loading.
+- **ETS.** Match-spec `is_function/2` arity-2; `is_map` /
+  `is_map_key` / `map_size` guards; `element/2` in guards;
+  `orelse` / `andalso`; arithmetic guards; `eval_expr` /
+  `eval_guard` correct error model (fail-clause vs nil-substitute);
+  `read_concurrency` / `write_concurrency` real sharding;
+  `ets:select_count`, `rename`, `setopts`, `safe_fixtable`, `take`,
+  `match_spec_run`, `match_spec_compile`, `repair_continuation`.
+- **Application / OTP.** OTP `application_controller` proper boot
+  (un-ignore phase3/4/5 probes); `release_handler` / `relup` /
+  `appup` / rolling upgrade; distributed applications (failover /
+  takeover); `shutdown_func` / `shutdown_timeout` kernel hooks;
+  live config reload (`config_change/3`); `sys.config` includes
+  chaining; `sys` module surface (`sys:get_state`, `replace_state`,
+  `get_status`, `format_status`).
+- **Port.** Stdin `block_on` removal (scheduler-freezing decline
+  rule violation); port owner-exit auto-close; `{Port, eof}` exit
+  signal; `port_info/1` `connected` key; `{packet, N}` framing;
+  `{connect, Pid}` ownership transfer; `open_port({spawn, Cmd})`
+  shell-splitting.
+- **Compat-binary tree.** `erl`, `erlc`, `iex`, `elixir`, `mix`,
+  `gleam`, `epmd`, `heart`, `run_erl`, `to_erl`, `erl_call`. VM
+  startup flags (`+P`, `+Q`, `+S`, `+K`, `+M*`). Boot config
+  files (`vm.args`, `.erlang`, `.erlang.cookie`, `-config`).
+  FHS layout decision. asdf / mise / kerl plugin.
+- **Observability / introspection.** `:dbg`, `:fprof`, `:eprof`,
+  `:lcnt`, `:msacc`, `observer_cli`, `erlang:trace/3`,
+  `erlang:system_profile/2`, `erlang:system_monitor`,
+  `erl_crash.dump`, SASL error reports, `logger_olp` overload
+  protection, logger metadata propagation.
+- **Test discipline / oracles.** HO BIF differential oracles
+  (lists + maps `fold` / `map` / `filter` / `foreach` and 16
+  others are documentation-only today); atom-table oracle;
+  exception oracle; jiffy oracle; mailbox-ordering oracle;
+  signal-propagation oracle; scheduling-fairness oracle;
+  `.provenance.toml` source-file hashes.
+- **JIT (perf-bar CONTINGENT).** Tier 2 type-specialized
+  dispatch lands only if the v0.6 perf bar requires it. JIT
+  reduction accounting and `BifReturn::Trap` shim correctness
+  are v0.6-IN regardless (correctness, not perf).
 
-**Phoenix readiness**: the headline. The real provisioned Phoenix
-LiveView app deploys, runs across 3 DREAM nodes, serves HTTPS,
-hot-reloads, with cross-node Presence working -- proven only when the
-boot-substrate program completes and `just acceptance` passes on the
-release binary.
+### v0.6 acceptance shape
 
-**Success criteria**:
-- The full Phoenix LiveView acceptance test passes.
-- Performance within 1.5x of C BEAM on the cluster benchmark.
-- Startup latency under 100ms cold. (The earlier benchmarking-design
-  draft cited a <200ms bar for an earlier milestone; <100ms is the v0.5
-  target.)
+`just acceptance` extends from "Phoenix boots" (v0.5) to "Phoenix
+runs production-grade under load." The extended harness drives
+the v0.5 acceptance app under: concurrent sessions, cross-node
+Presence churn, rolling reload mid-traffic, partition-and-heal,
+the BEAM-developer first-day flow (`mix new` / `mix deps.get` /
+`iex -S mix` / `mix test` / `mix release`) via the compat-binary
+tree. Perf workloads run alongside and are compared against C
+BEAM on the pinned OTP.
 
-This is the **first 1.0-eligible milestone**. The 1.0 sweep
-follows v0.5 once stability soaks (per ADR 0007).
+### v0.6 anti-coast: the backlog refills itself
 
-## North star -- pure-Rust DREAM (post-v0.5; documented, not built)
+The backlog has a *Research threads* section with named research
+prompts that fire when the regular backlog thins. The loop
+dispatches a thread before declaring done. The threads
+(empirical-loop driven, persona-driven, parity sweeps,
+OTP-version-bump dry runs, perf bar measurement, observability
+audits) keep finding work that the structured audit missed.
 
-The pure-Rust single-binary DREAM = **erly's OTP-service hosts (on the
-`NodeSubstrate` seam) + DREAM's VM substrate.** erly's host crates
-(supervisor / gen_server / `application_controller` logic) become generic
-over a `NodeSubstrate` trait (the keystone seam, brief §3); DREAM's
-scheduler/process-table implement it (`dreamvm-node-substrate`). The Rust
-OTP services converge into erly over time. ADR 0012 preserves the Rust-AC
-substrate on the `rust-ac` branch (long-lived, unmerged); a revival needs
-a fresh ADR with a real trigger (erly's `NodeSubstrate` seam must be ready).
-This realizes the pure-Rust + hybrid vision (native Rust processes getting
-the full BEAM treatment alongside interpreted BEAM; M:N vs 1:1 process
-models selectable). Also long-term:
-migrate pure BIF computation (lists/maps/binary/string/crypto) into erly
-as reusable primitives, DREAM keeping dispatch/cost wrappers. See ADR
-0011, `docs/stewardship/erly-boundary.md`, and
-`docs/crates/dreamvm-node-substrate.md`. Sequenced after the v0.5
-headline (which boots on the OTP path and needs no seam).
+## North star -- pure-Rust DREAM (post-v0.6)
 
-## v0.6+ -- production hardening (post-headline)
+The `dreamvm-node-substrate` seam (ADR 0011, the erly-boundary
+doctrine) converges DREAM and erly so that erly's OTP-service
+hosts (supervisor / gen_server / application_controller /
+release-handler) run on a substrate trait DREAM implements. The
+result is a pure-Rust single-binary DREAM where the OTP-interp
+boot path is one option and a native Rust OTP service tree is
+another, both speaking the same scheduler / process / mailbox
+substrate.
 
-Work beyond v0.5 follows the consumer-profile priorities:
+The erly side of the seam (`erly-node-substrate`,
+`erly-node-substrate-conformance`) is already in flight. ADR 0012
+preserves the Rust-AC reference shape on the `rust-ac` branch;
+a revival needs a fresh ADR with a real trigger (typically: the
+erly seam ready + a measured benefit + a consumer).
 
-- **Multi-tenant primitives** (per
-  `~/projects/dreamvm-docs/multi-tenant-security/`): per-tenant
-  atom partitioning, ETS quotas, reduction budgets, audit log,
-  sandbox policies, SOC2 / HIPAA / GDPR compliance posture.
-- **Cluster ops hardening**: rolling upgrades, drain, health,
-  add / remove nodes per `~/projects/dreamvm-docs/ops-story/`.
-- **Observability stack**: structured logging, distributed
-  tracing, metrics, profiling per
-  `~/projects/dreamvm-docs/ops-story/`.
-- **Performance**: JIT Tier 2 (type-specialized dispatch) and the
-  ThroughputPolicy second `SchedulingPolicy` (both reconciled out of
-  v0.5 -- the v0.5 headline is functional and its LiveView workload is
-  IO/latency-bound, so neither is on the acceptance critical path);
-  per-pool GC strategies, allocator tuning.
-- **Embedded shapes**: WASM, microcontroller, unikernel.
-
-These are not on the v0.5 critical path. They are real work that
-gets prioritized post-headline based on which consumer profiles
-have shipped.
+This is post-v0.6. v0.6 ships on the OTP-faithful path that v0.5
+shipped; the seam migration is a 1.x or 2.0 program.
 
 ## 1.0 -- stability commitment
 
-Per ADR 0007. Triggers when:
+Per ADR 0007 (amended). Triggers when:
 
-- v0.5 is stable in production-shape use.
-- At least one external consumer using DREAM in production.
-- ~3 months of API soak without major restructurings.
+- v0.6 has shipped (production-grade BEAM replacement gate met).
+- At least one external consumer is using DREAM in production
+  (or a representative production-shape workload).
+- The API has been through at least one "soak period" of ~3
+  months with no major restructurings.
 
 The 1.0 sweep walks every public surface for stability, adds
 `#[non_exhaustive]` where appropriate, locks the supported OTP
 range, and tags. Post-1.0, semver is strict.
-
-## Dependencies between milestones
-
-Each milestone depends on its predecessor being **complete and fit
-for purpose within its declared scope** (per
-`docs/stewardship/scope-and-completeness.md`). No partial-milestone
-work; no "v0.1 mostly done so we'll start v0.2."
-
-Additionally, milestones v0.3+ depend on erly-concurrency wave
-landings:
-
-- v0.3 -> Wave 2 (`-tokio` adapter crates).
-- v0.4 -> Waves 4-5 (capability `-tokio` clients, host tier 1).
-- v0.5 -> Waves 7-9 (host tier 2/3, full cluster ops).
-
-Confirm erly's wave landing dates against DREAM's milestone
-starts; coordination point.
