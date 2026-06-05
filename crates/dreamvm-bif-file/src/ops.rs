@@ -23,6 +23,23 @@
 //! - `erl_prim_loader:read_file/1` -- `{ok, Bin} | error`. Reference:
 //!   `erts/preloaded/src/erl_prim_loader.erl` `read_file/1` (the gen_server
 //!   query API; `error` is the bare-atom failure shape, not a posix tuple).
+//!
+//! ## v0.6 Chain F additions (write side)
+//!
+//! - `prim_file:write_file/2` -- `ok | {error, Posix}`. Whole-file write.
+//! - `prim_file:write_file/3` -- `ok | {error, Posix}`. Whole-file write with mode list.
+//! - `prim_file:delete/1` -- `ok | {error, Posix}`. Delete file.
+//! - `prim_file:rename/2` -- `ok | {error, Posix}`. Rename / move.
+//! - `prim_file:make_dir/1` -- `ok | {error, Posix}`. Create directory (single level).
+//! - `prim_file:del_dir/1` -- `ok | {error, Posix}`. Remove empty directory.
+//! - `prim_file:make_link/2` -- `ok | {error, Posix}`. Hard link.
+//! - `prim_file:make_symlink/2` -- `ok | {error, Posix}`. Symbolic link.
+//! - `prim_file:read_link/1` -- `{ok, Charlist} | {error, Posix}`. Read symlink target.
+//! - `prim_file:read_link_info/1` -- `{ok, #file_info{}} | {error, Posix}`. lstat.
+//! - `prim_file:read_link_info/2` -- `{ok, #file_info{}} | {error, Posix}`. lstat + opts.
+//! - `prim_file:open/2` -- `{ok, #file_descriptor{}} | {error, Posix}`. Open for write/append.
+//! - `prim_file:write/2` -- `ok | {error, Posix}`. Write to open handle.
+//! - `prim_file:close/1` -- `ok | {error, Posix}`. Close open handle.
 
 use std::env;
 
@@ -30,6 +47,8 @@ use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 use erly_file_host_core::{fs_ops, posix::io_error_to_posix};
 
+use crate::handles;
+use crate::iolist::flatten_iolist;
 use crate::path::extract_path;
 use crate::reply::{
     TimeFormat, error_atom, error_posix, ok_atom, ok_binary, ok_charlist, ok_charlist_list,
@@ -48,19 +67,49 @@ use crate::reply::{
 /// OTP's `file:native_name_encoding/0` reports the encoding the runtime
 /// uses for filenames at the BEAM/OS boundary. The body in `file.erl` is
 /// `erlang:nif_error(undef)` -- the real value is supplied by the BEAM
-/// emulator after parsing the `+fnu`/`+fnl` boot flag (modern Linux,
-/// macOS, and Windows default to `utf8` since OTP 17).
+/// emulator after parsing the `+fnu`/`+fnl` boot flag.
 ///
-/// DREAM hardcodes `utf8`: the v0.5 acceptance target is a Linux host
-/// with a UTF-8 locale, and erly-file-host's filename handling is
-/// UTF-8 on every supported platform. When DREAM grows a CLI flag for
-/// filename encoding (post-v0.5 if a user asks), thread the value
-/// through here instead of returning a literal.
+/// DREAM detects the OS default once at first call (lazy `OnceLock`):
+/// reads `LC_ALL`, `LC_CTYPE`, and `LANG` environment variables for the
+/// string "UTF-8", returning `utf8` when found, `latin1` otherwise.
+/// This matches OTP's `PRIMITIVE_UTF8_CHECK` path in
+/// `erts/emulator/sys/common/erl_sys_common_misc.c` (the portable Linux
+/// branch that does not require `nl_langinfo(CODESET)` at compile time).
+///
+/// Modern Linux and macOS systems are nearly always UTF-8; `latin1` is
+/// only relevant on rare legacy configurations.
+///
+/// The CLI `+fnu` / `+fnl` flag (user-override of encoding) is not yet
+/// wired into the DREAM CLI -- when it is, the override should be stored
+/// during boot and consulted here before the env-var detection.
 #[dreamvm_bif_macro::bif(module = "file", name = "native_name_encoding", arity = 0, cost = 1)]
 pub fn bif_file_native_name_encoding_0() -> Result<Term, Exception> {
+    static ENCODING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let is_utf8 = ENCODING.get_or_init(detect_utf8_filename_encoding);
+    let atom_name: &[u8] = if *is_utf8 { b"utf8" } else { b"latin1" };
     Ok(Term::atom(
-        erly_symbols::Atom::from_utf8(b"utf8").expect("ascii atom"),
+        erly_symbols::Atom::from_utf8(atom_name).expect("static atom"),
     ))
+}
+
+/// Detect whether the OS filename encoding is UTF-8.
+///
+/// Checks `LC_ALL`, `LC_CTYPE`, and `LANG` in order (first non-empty wins).
+/// Returns `true` if the value contains the substring "UTF-8" (case-sensitive,
+/// matching OTP's `PRIMITIVE_UTF8_CHECK` branch in `erl_sys_common_misc.c`).
+/// Returns `true` by default when no relevant variable is set (modern Linux
+/// and macOS systems are UTF-8 unless explicitly configured otherwise).
+fn detect_utf8_filename_encoding() -> bool {
+    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(val) = env::var(var)
+            && !val.is_empty()
+        {
+            return val.contains("UTF-8");
+        }
+    }
+    // No locale variable set: modern Linux/macOS default to UTF-8.
+    // Return true as the safe default (matches OTP's +fnu default on Linux).
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -210,4 +259,342 @@ pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<Term, Exception
         Ok(bytes) => Ok(ok_binary(bytes)),
         Err(_) => Ok(error_atom()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:write_file/2
+// ---------------------------------------------------------------------------
+
+/// `prim_file:write_file(Filename, Bytes) -> ok | {error, Posix}`.
+///
+/// Whole-file write: creates or overwrites the file at `Filename` with the
+/// contents of the iolist `Bytes`.
+///
+/// OTP reference: `prim_file.erl:write_file/2` -> `open/2` + `write/2` +
+/// `close/1`. DREAM shortcuts to `fs_ops::write_file` directly (the open +
+/// write + close triple is equivalent; no intermediate fd is exposed).
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file", arity = 2, cost = 10)]
+pub fn bif_prim_file_write_file_2(filename: Term, bytes: Term) -> Result<Term, Exception> {
+    let path = extract_path(&filename)?;
+    let data = flatten_iolist(&bytes).ok_or_else(Exception::badarg_no_interner)?;
+    match fs_ops::write_file(&path, &data) {
+        Ok(()) => Ok(ok_atom()),
+        Err(p) => Ok(error_posix(p)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:write_file/3
+// ---------------------------------------------------------------------------
+
+/// `prim_file:write_file(Filename, Bytes, Modes) -> ok | {error, Posix}`.
+///
+/// Whole-file write with mode list. OTP's `prim_file:write_file/3` opens
+/// with `[write, binary | Modes]` then writes the full iolist. The `Modes`
+/// list can carry `append` (append instead of overwrite) and `exclusive`
+/// (fail if file exists -- `O_EXCL`).
+///
+/// Reference: `prim_file.erl:write_file/3`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "write_file", arity = 3, cost = 10)]
+pub fn bif_prim_file_write_file_3(
+    filename: Term,
+    bytes: Term,
+    modes: Term,
+) -> Result<Term, Exception> {
+    let path = extract_path(&filename)?;
+    let data = flatten_iolist(&bytes).ok_or_else(Exception::badarg_no_interner)?;
+
+    // Inspect mode list for `append` or `exclusive`. All other atoms are
+    // inert (consistent with `build_fd_data`'s `_Ignored` arm in OTP).
+    let (append_mode, exclusive_mode) = parse_write_modes(&modes)?;
+
+    let result = if append_mode {
+        // Append mode: open for append + write.
+        use std::io::Write as _;
+        match std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)
+        {
+            Ok(mut f) => f.write_all(&data).map_err(|e| io_error_to_posix(&e)),
+            Err(e) => Err(io_error_to_posix(&e)),
+        }
+    } else if exclusive_mode {
+        // Exclusive: O_EXCL semantics -- fail if the file exists.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                f.write_all(&data).map_err(|e| io_error_to_posix(&e))
+            }
+            Err(e) => Err(io_error_to_posix(&e)),
+        }
+    } else {
+        fs_ops::write_file(&path, &data)
+    };
+
+    match result {
+        Ok(()) => Ok(ok_atom()),
+        Err(p) => Ok(error_posix(p)),
+    }
+}
+
+/// Parse `append` and `exclusive` flags out of a write-mode proplist.
+/// Returns `Err(badarg)` only for non-list shapes.
+fn parse_write_modes(modes: &Term) -> Result<(bool, bool), Exception> {
+    let mut append = false;
+    let mut exclusive = false;
+    let mut cur = modes;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                if let Repr::Atom(a) = &cell.0.0 {
+                    match a.atom().as_str() {
+                        "append" => append = true,
+                        "exclusive" => exclusive = true,
+                        _ => {}
+                    }
+                }
+                cur = &cell.1;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok((append, exclusive))
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:delete/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:delete(Path) -> ok | {error, Posix}`.
+///
+/// OTP reference: `prim_file.erl:delete/1` -> `del_file_nif`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "delete", arity = 1, cost = 5)]
+pub fn bif_prim_file_delete_1(path: Term) -> Result<Term, Exception> {
+    let p = extract_path(&path)?;
+    match fs_ops::delete(&p) {
+        Ok(()) => Ok(ok_atom()),
+        Err(posix) => Ok(error_posix(posix)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:rename/2
+// ---------------------------------------------------------------------------
+
+/// `prim_file:rename(Source, Destination) -> ok | {error, Posix}`.
+///
+/// OTP reference: `prim_file.erl:rename/2` -> `rename_nif`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "rename", arity = 2, cost = 5)]
+pub fn bif_prim_file_rename_2(src: Term, dst: Term) -> Result<Term, Exception> {
+    let from = extract_path(&src)?;
+    let to = extract_path(&dst)?;
+    match fs_ops::rename(&from, &to) {
+        Ok(()) => Ok(ok_atom()),
+        Err(posix) => Ok(error_posix(posix)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:make_dir/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:make_dir(Path) -> ok | {error, Posix}`.
+///
+/// Single-level mkdir (not recursive). OTP reference: `prim_file.erl:make_dir/1`
+/// -> `make_dir_nif`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "make_dir", arity = 1, cost = 5)]
+pub fn bif_prim_file_make_dir_1(path: Term) -> Result<Term, Exception> {
+    let p = extract_path(&path)?;
+    match fs_ops::make_dir(&p) {
+        Ok(()) => Ok(ok_atom()),
+        Err(posix) => Ok(error_posix(posix)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:del_dir/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:del_dir(Path) -> ok | {error, Posix}`.
+///
+/// Remove an empty directory. OTP reference: `prim_file.erl:del_dir/1`
+/// -> `del_dir_nif`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "del_dir", arity = 1, cost = 5)]
+pub fn bif_prim_file_del_dir_1(path: Term) -> Result<Term, Exception> {
+    let p = extract_path(&path)?;
+    match fs_ops::del_dir(&p) {
+        Ok(()) => Ok(ok_atom()),
+        Err(posix) => Ok(error_posix(posix)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:make_link/2
+// ---------------------------------------------------------------------------
+
+/// `prim_file:make_link(Existing, New) -> ok | {error, Posix}`.
+///
+/// Create a hard link. OTP reference: `prim_file.erl:make_link/2`
+/// -> `make_hard_link_nif`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "make_link", arity = 2, cost = 5)]
+pub fn bif_prim_file_make_link_2(existing: Term, new: Term) -> Result<Term, Exception> {
+    let e_path = extract_path(&existing)?;
+    let n_path = extract_path(&new)?;
+    match fs_ops::make_link(&e_path, &n_path) {
+        Ok(()) => Ok(ok_atom()),
+        Err(posix) => Ok(error_posix(posix)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:make_symlink/2
+// ---------------------------------------------------------------------------
+
+/// `prim_file:make_symlink(Existing, New) -> ok | {error, Posix}`.
+///
+/// Create a symbolic link. Unix-only (returns `{error, enotsup}` on non-Unix).
+/// OTP reference: `prim_file.erl:make_symlink/2` -> `make_soft_link_nif`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "make_symlink", arity = 2, cost = 5)]
+pub fn bif_prim_file_make_symlink_2(existing: Term, new: Term) -> Result<Term, Exception> {
+    let e_path = extract_path(&existing)?;
+    let n_path = extract_path(&new)?;
+    match fs_ops::make_symlink(&e_path, &n_path) {
+        Ok(()) => Ok(ok_atom()),
+        Err(posix) => Ok(error_posix(posix)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:read_link/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:read_link(Path) -> {ok, Charlist} | {error, Posix}`.
+///
+/// Read the target of a symbolic link. Returns `{error, einval}` when `Path`
+/// is not a symlink (consistent with OTP's `translate_raw_name` path when
+/// `AcceptRawNames=false`).
+///
+/// OTP reference: `prim_file.erl:read_link/1` -> `read_link_1(Name, false)`
+/// -> `read_link_nif`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link", arity = 1, cost = 5)]
+pub fn bif_prim_file_read_link_1(path: Term) -> Result<Term, Exception> {
+    let p = extract_path(&path)?;
+    match fs_ops::read_link(&p) {
+        Ok(bytes) => Ok(ok_charlist(&bytes)),
+        Err(posix) => Ok(error_posix(posix)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:read_link_all/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:read_link_all(Path) -> {ok, Charlist | Binary} | {error, Posix}`.
+///
+/// Like `read_link/1` but accepts raw (non-UTF-8) names without converting to
+/// `{error, einval}`. OTP reference: `prim_file.erl:read_link_all/1` ->
+/// `read_link_1(Name, true)`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_all", arity = 1, cost = 5)]
+pub fn bif_prim_file_read_link_all_1(path: Term) -> Result<Term, Exception> {
+    let p = extract_path(&path)?;
+    match fs_ops::read_link(&p) {
+        Ok(bytes) => {
+            // AcceptRawNames=true: if bytes are valid UTF-8 return charlist,
+            // otherwise return the raw bytes as a binary (OTP: `{ok, RawName}`
+            // where RawName is a binary for non-decodable paths).
+            let term = if std::str::from_utf8(&bytes).is_ok() {
+                ok_charlist(&bytes)
+            } else {
+                ok_binary(bytes)
+            };
+            Ok(term)
+        }
+        Err(posix) => Ok(error_posix(posix)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:read_link_info/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:read_link_info(Path) -> {ok, #file_info{}} | {error, Posix}`.
+///
+/// lstat: does not follow symlinks. OTP reference: `prim_file.erl:read_link_info/1`
+/// -> `read_info_nif(Path, 0)` (0 = lstat, 1 = stat).
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_info", arity = 1, cost = 5)]
+pub fn bif_prim_file_read_link_info_1(filename: Term) -> Result<Term, Exception> {
+    read_link_info_with_time(&filename, TimeFormat::Local)
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:read_link_info/2
+// ---------------------------------------------------------------------------
+
+/// `prim_file:read_link_info(Path, Opts) -> {ok, #file_info{}} | {error, Posix}`.
+///
+/// lstat with optional `{time, posix | local | universal}`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_info", arity = 2, cost = 5)]
+pub fn bif_prim_file_read_link_info_2(filename: Term, opts: Term) -> Result<Term, Exception> {
+    read_link_info_with_time(&filename, time_format_from_opts(&opts))
+}
+
+fn read_link_info_with_time(filename: &Term, time: TimeFormat) -> Result<Term, Exception> {
+    let path = extract_path(filename)?;
+    match fs_ops::read_link_info(&path) {
+        Ok(info) => Ok(ok_file_info(info, time)),
+        Err(p) => Ok(error_posix(p)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:open/2
+// ---------------------------------------------------------------------------
+
+/// `prim_file:open(Name, Modes) -> {ok, #file_descriptor{}} | {error, Posix}`.
+///
+/// Opens a file with the given mode list. Returns a DREAM-native
+/// `#file_descriptor{module=prim_file, data=<Resource>}` tuple. The resource
+/// wraps a `std::fs::File`; DREAM intercepts `prim_file:write/2` and
+/// `prim_file:close/1` to operate on it.
+///
+/// OTP reference: `prim_file.erl:open/2` -> `open_nif/2` + `make_fd/2`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "open", arity = 2, cost = 10)]
+pub fn bif_prim_file_open_2(name: Term, modes: Term) -> Result<Term, Exception> {
+    let path = extract_path(&name)?;
+    handles::open(&path, &modes)
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:write/2
+// ---------------------------------------------------------------------------
+
+/// `prim_file:write(Fd, IOData) -> ok | {error, Posix}`.
+///
+/// Write `IOData` (iolist or binary) to the open file handle `Fd`. `Fd` must
+/// be a `#file_descriptor{module=prim_file}` returned by `prim_file:open/2`.
+///
+/// OTP reference: `prim_file.erl:write/2` -> `write_nif/2`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "write", arity = 2, cost = 10)]
+pub fn bif_prim_file_write_2(fd: Term, data: Term) -> Result<Term, Exception> {
+    handles::write(&fd, &data)
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:close/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:close(Fd) -> ok | {error, Posix}`.
+///
+/// Close the open file handle `Fd`. Idempotent.
+///
+/// OTP reference: `prim_file.erl:close/1` -> `close_nif/1`.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "close", arity = 1, cost = 5)]
+pub fn bif_prim_file_close_1(fd: Term) -> Result<Term, Exception> {
+    handles::close(&fd)
 }

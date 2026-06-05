@@ -1,0 +1,312 @@
+//! File handle resource for streaming `prim_file:open` / `write` / `close`.
+//!
+//! ## Design
+//!
+//! OTP's `prim_file:open/2` returns `#file_descriptor{module=prim_file,
+//! data=#{handle=>NifRef, owner=>Pid}}` -- the `data` field is a NIF resource
+//! (an Erlang reference pointing at a C `efile_data_t`). DREAM has no NIF
+//! boundary for file ops; instead, `prim_file:open/2` is a BIF that opens a
+//! real `std::fs::File` and wraps it in a `PrimFileHandle` resource.
+//!
+//! The returned term shape is:
+//! ```text
+//! {ok, {file_descriptor, prim_file, <Resource>}}
+//! ```
+//! where `<Resource>` is a `Repr::Resource(PrimFileHandle)`. The 3-element
+//! `{file_descriptor, prim_file, Data}` tuple is what OTP's `is_record(X,
+//! file_descriptor)` guard checks (tuple of size 3, element 1 =
+//! `file_descriptor`).
+//!
+//! `prim_file:write/2` and `prim_file:close/1` extract the resource from
+//! position 3 of the tuple. The internal layout is DREAM-private; interpreted
+//! `file.erl` only observes `element(2, Fd) =:= prim_file` and element(3)
+//! opaquely.
+//!
+//! ## Modes
+//!
+//! A subset of OTP's `prim_file:open/2` mode atoms are accepted:
+//! - `write` -- create/overwrite; start at offset 0.
+//! - `append` -- create/append; writes go to the end.
+//! - `read_write` -- create/read-write.
+//! - `read` -- read-only (equivalent to the existing `read_file` BIFs but via
+//!   a handle; required when `file_server_2` routes `{open, ..., [read]}`).
+//! - `binary` -- accepted but inert (DREAM always returns binaries on read).
+//! - `raw` -- accepted but inert (DREAM's BIF layer is always raw).
+//! - All other atoms -- ignored (consistent with OTP's `build_fd_data` loop).
+//!
+//! ## Thread safety
+//!
+//! `PrimFileHandle` is `Send + Sync` (required by `ErasedResource`). The
+//! inner `File` is accessed only from the BIF body, which runs single-threaded
+//! per process. The `Mutex` guard is coarse-grained (whole file) and is
+//! held only for the duration of a BIF call -- never across a yield/trap.
+
+use std::any::Any;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use dreamvm_error::Exception;
+use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
+use erly_file::PosixError;
+use erly_file_host_core::posix::io_error_to_posix;
+use erly_symbols::Atom;
+
+use crate::iolist::flatten_iolist;
+
+// ---------------------------------------------------------------------------
+// PrimFileHandle
+// ---------------------------------------------------------------------------
+
+/// A DREAM-native file handle wrapping a `std::fs::File`.
+///
+/// Stored as `Repr::Resource` inside the `data` field of a DREAM
+/// `#file_descriptor{module=prim_file}` tuple.
+pub(crate) struct PrimFileHandle {
+    /// The underlying file; `None` after `close` (idempotent).
+    file: Mutex<Option<File>>,
+}
+
+impl PrimFileHandle {
+    /// Create a `PrimFileHandle` from an open `File`.
+    fn new(file: File) -> Arc<Self> {
+        Arc::new(Self {
+            file: Mutex::new(Some(file)),
+        })
+    }
+
+    /// Produce a `ResourceRef` from this `Arc<PrimFileHandle>`.
+    pub(crate) fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
+        let erased: Arc<dyn ErasedResource> = self;
+        ResourceRef::from_erased(erased, std::any::type_name::<PrimFileHandle>())
+    }
+}
+
+impl ErasedResource for PrimFileHandle {
+    fn is_closed(&self) -> bool {
+        self.file
+            .lock()
+            .expect("PrimFileHandle mutex poisoned in is_closed")
+            .is_none()
+    }
+
+    fn force_close(&self) {
+        // Drop the File, which flushes any OS-level buffer and closes the fd.
+        let _ = self
+            .file
+            .lock()
+            .expect("PrimFileHandle mutex poisoned in force_close")
+            .take();
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open
+// ---------------------------------------------------------------------------
+
+/// Open a file at `path` with the given mode atoms list, returning the
+/// `{ok, #file_descriptor{}} | {error, Posix}` reply term.
+///
+/// OTP reference: `prim_file:open/2` -> `open_nif/2`.
+pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
+    let (write_flag, append_flag, read_flag) = parse_modes(modes)?;
+
+    let file_result = OpenOptions::new()
+        .read(read_flag || (!write_flag && !append_flag))
+        .write(write_flag)
+        .append(append_flag)
+        .create(write_flag || append_flag)
+        .truncate(write_flag && !append_flag)
+        .open(path);
+
+    match file_result {
+        Ok(file) => {
+            let handle = PrimFileHandle::new(file);
+            let resource = Term(Repr::Resource(handle.into_resource_ref()));
+            Ok(ok_file_descriptor(resource))
+        }
+        Err(e) => Ok(error_posix_term(io_error_to_posix(&e))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Write
+// ---------------------------------------------------------------------------
+
+/// Write `data` to the handle embedded in a `#file_descriptor{}` term.
+///
+/// OTP reference: `prim_file:write/2` -> `write_nif/2`.
+/// The `data` argument is an iolist or binary; OTP converts via
+/// `erlang:iolist_to_iovec`; DREAM flattens here using the same byte
+/// semantics.
+pub(crate) fn write(fd_term: &Term, data: &Term) -> Result<Term, Exception> {
+    let handle = extract_handle(fd_term)?;
+    let bytes = flatten_iolist(data).ok_or_else(Exception::badarg_no_interner)?;
+
+    let mut guard = handle
+        .file
+        .lock()
+        .expect("PrimFileHandle mutex poisoned in write");
+    match guard.as_mut() {
+        None => Ok(error_posix_term(PosixError::Ebadf)),
+        Some(file) => match file.write_all(&bytes) {
+            Ok(()) => Ok(atom_ok()),
+            Err(e) => Ok(error_posix_term(io_error_to_posix(&e))),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Close
+// ---------------------------------------------------------------------------
+
+/// Close the handle embedded in a `#file_descriptor{}` term.
+///
+/// OTP reference: `prim_file:close/1` -> `close_nif/1`.
+/// Idempotent: closing an already-closed handle returns `ok`.
+pub(crate) fn close(fd_term: &Term) -> Result<Term, Exception> {
+    let handle = extract_handle(fd_term)?;
+    // force_close drops the File, flushing and closing the underlying fd.
+    handle.force_close();
+    Ok(atom_ok())
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Extract the `PrimFileHandle` resource from a `#file_descriptor{}` term.
+///
+/// Accepted shape: `{file_descriptor, prim_file, <Resource>}` (3-element
+/// tuple, element 1 = `file_descriptor` atom, element 2 = `prim_file` atom,
+/// element 3 = our `Repr::Resource(PrimFileHandle)`).
+///
+/// Returns `Err(badarg)` for any other shape.
+pub(crate) fn extract_handle(term: &Term) -> Result<&PrimFileHandle, Exception> {
+    let Repr::Tuple(elems) = &term.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if elems.len() != 3 {
+        return Err(Exception::badarg_no_interner());
+    }
+    let Repr::Atom(tag) = &elems[0].0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if tag.atom().as_str() != "file_descriptor" {
+        return Err(Exception::badarg_no_interner());
+    }
+    // element 2 must be `prim_file` (DREAM's module name in the fd).
+    let Repr::Atom(module) = &elems[1].0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if module.atom().as_str() != "prim_file" {
+        return Err(Exception::badarg_no_interner());
+    }
+    let Repr::Resource(ref res_ref) = elems[2].0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if res_ref.type_name() != std::any::type_name::<PrimFileHandle>() {
+        return Err(Exception::badarg_no_interner());
+    }
+    res_ref
+        .as_erased_any()
+        .downcast_ref::<PrimFileHandle>()
+        .ok_or_else(Exception::badarg_no_interner)
+}
+
+/// Parse the mode list, returning `(write, append, read)` flags.
+///
+/// OTP reference: `prim_file.erl:build_fd_data` mode accumulator.
+/// Unrecognised atoms are ignored (consistent with OTP's `_Ignored` arm).
+fn parse_modes(modes: &Term) -> Result<(bool, bool, bool), Exception> {
+    let mut write = false;
+    let mut append = false;
+    let mut read = false;
+    let mut cur = modes;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                match &cell.0.0 {
+                    Repr::Atom(a) => match a.atom().as_str() {
+                        "write" => write = true,
+                        "append" => append = true,
+                        "read" => read = true,
+                        // binary, raw, compressed, delayed_write, read_ahead,
+                        // sync, exclusive -- inert at this layer.
+                        _ => {}
+                    },
+                    // {read_ahead, N}, {delayed_write, ...} -- inert.
+                    Repr::Tuple(_) => {}
+                    // Anything else in the mode list is a badarg.
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = &cell.1;
+            }
+            // Improper list -- badarg.
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok((write, append, read))
+}
+
+// ---------------------------------------------------------------------------
+// Term constructors
+// ---------------------------------------------------------------------------
+
+fn atom_ok() -> Term {
+    static CACHE: OnceLock<Atom> = OnceLock::new();
+    Term::atom(
+        CACHE
+            .get_or_init(|| Atom::from_utf8(b"ok").expect("static atom"))
+            .clone(),
+    )
+}
+
+fn atom_prim_file() -> Term {
+    static CACHE: OnceLock<Atom> = OnceLock::new();
+    Term::atom(
+        CACHE
+            .get_or_init(|| Atom::from_utf8(b"prim_file").expect("static atom"))
+            .clone(),
+    )
+}
+
+fn atom_file_descriptor() -> Term {
+    static CACHE: OnceLock<Atom> = OnceLock::new();
+    Term::atom(
+        CACHE
+            .get_or_init(|| Atom::from_utf8(b"file_descriptor").expect("static atom"))
+            .clone(),
+    )
+}
+
+fn atom_error() -> Term {
+    static CACHE: OnceLock<Atom> = OnceLock::new();
+    Term::atom(
+        CACHE
+            .get_or_init(|| Atom::from_utf8(b"error").expect("static atom"))
+            .clone(),
+    )
+}
+
+/// `{ok, {file_descriptor, prim_file, Resource}}`.
+fn ok_file_descriptor(resource: Term) -> Term {
+    let fd = Term(Repr::Tuple(vec![
+        atom_file_descriptor(),
+        atom_prim_file(),
+        resource,
+    ]));
+    Term(Repr::Tuple(vec![atom_ok(), fd]))
+}
+
+/// `{error, Posix}`.
+fn error_posix_term(p: PosixError) -> Term {
+    let posix_atom = Term::atom(Atom::from_utf8(p.to_atom_str().as_bytes()).expect("posix atom"));
+    Term(Repr::Tuple(vec![atom_error(), posix_atom]))
+}

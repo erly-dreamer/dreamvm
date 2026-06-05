@@ -69,6 +69,8 @@
 #![forbid(unsafe_code)]
 
 mod dispatch;
+mod handles;
+mod iolist;
 mod ops;
 mod path;
 mod reply;

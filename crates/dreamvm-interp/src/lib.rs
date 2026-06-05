@@ -1705,11 +1705,9 @@ fn dispatch_init<P: SchedulingPolicy>(
         // `notify_started/2` right away, which sends `{started, node()}`
         // to the origin control process -- the signal that makes
         // `peer:start/1` return `{ok, Pid, NodeName}`.
-        ("notify_when_started", 1) => {
-            Some(Term::atom(
-                erly_symbols::Atom::from_utf8(b"started").expect("started atom"),
-            ))
-        }
+        ("notify_when_started", 1) => Some(Term::atom(
+            erly_symbols::Atom::from_utf8(b"started").expect("started atom"),
+        )),
         // init:stop() -> ok
         // Signal a clean shutdown with exit code 0. Mirrors
         // `init.erl::stop/0` which sends `{stop, stop}` to the init
@@ -2036,6 +2034,133 @@ fn dispatch_erl_prim_loader(
         //
         // Same delegation pattern as read_file_info.
         ("list_dir", 1) => delegate_to_prim_file("list_dir", &[args[0].clone()]),
+        _ => None,
+    }
+}
+
+/// Intercept a `file:Func/Arity` external call.
+///
+/// `file.erl` in OTP routes most operations through `gen_server:call(file_server_2,
+/// Req)`. DREAM has no `file_server_2` gen_server process at the interpreter level
+/// (see `docs/crates/dreamvm-bif-file.md` Deferred section and Chain A in
+/// `docs/process/v0.6-sequencing.md`). This intercept provides the same public
+/// `file:*` API by delegating directly to the registered `prim_file:*` BIFs,
+/// bypassing the gen_server protocol entirely.
+///
+/// Returns `Some(Ok(term))` for handled MFAs; `Some(Err(exc))` for errors;
+/// `None` to fall through to the module table (which would autoload `file.beam`
+/// and attempt the gen_server protocol -- failing without a running `file_server_2`).
+///
+/// ## file_server_2 dependency (Chain A)
+///
+/// The full OTP `file:*` API surface goes through `file_server_2`. OTP code that
+/// calls `file:open/2` with streaming semantics receives a `file_io_server` Pid
+/// back, not a `#file_descriptor{}` -- the `file_io_server` is a separate process
+/// started by `file_server_2`. DREAM's intercept covers the most common subset
+/// (whole-file reads/writes, stat, delete, rename, mkdir, symlinks, streaming
+/// prim_file handle open/write/close) and defers the `file_io_server` streaming
+/// path to Chain A. Any `file:*` MFA not in this list falls through to the
+/// autoload chain; if `file.beam` is not on the path or `file_server_2` is not
+/// registered, the call raises `undef` or `noproc` -- a loud signal, not a silent
+/// wrong answer.
+///
+/// Reference: `lib/kernel/src/file.erl` + `lib/kernel/src/file_server.erl`.
+fn dispatch_file_bif(
+    args: &[Term],
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    func_name: &str,
+    arity: u32,
+) -> Option<Result<Term, Exception>> {
+    /// Invoke a `prim_file:fn_name/len(args)` BIF and return its `Ok(Term)`.
+    /// Returns `Some(Err(exc))` if the BIF raises; `None` if unregistered.
+    ///
+    /// prim_file BIFs do not trap (synchronous-only); any `Trap` or
+    /// `ApplyFunCall` return is an invariant violation.
+    fn delegate(
+        bif_table: &dreamvm_bif_erlang::BifTable,
+        fn_name: &str,
+        args: &[Term],
+    ) -> Option<Result<Term, Exception>> {
+        let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
+        Some(match bif_table.dispatch(bif_ref, args) {
+            Ok(BifReturn::Term(t)) => Ok(t),
+            Ok(BifReturn::Trap(_)) => {
+                unreachable!("prim_file BIF returned Trap -- prim_file BIFs are synchronous-only")
+            }
+            Ok(BifReturn::ApplyFunCall { .. }) => {
+                unreachable!(
+                    "prim_file BIF returned ApplyFunCall -- prim_file BIFs are not HO BIFs"
+                )
+            }
+            Err(e) => Err(e),
+        })
+    }
+
+    match (func_name, arity) {
+        // -----------------------------------------------------------------------
+        // Read side (already worked via prim_file:* BIFs; alias for file:* callers)
+        // -----------------------------------------------------------------------
+        // file:read_file(Filename) -> {ok, Binary} | {error, Posix}
+        ("read_file", 1) => delegate(bif_table, "read_file", args),
+        // file:read_file_info(Filename) -> {ok, #file_info{}} | {error, Posix}
+        ("read_file_info", 1) => delegate(bif_table, "read_file_info", args),
+        // file:read_file_info(Filename, Opts) -> {ok, #file_info{}} | {error, Posix}
+        ("read_file_info", 2) => delegate(bif_table, "read_file_info", args),
+        // file:read_link_info(Path) -> {ok, #file_info{}} | {error, Posix}
+        ("read_link_info", 1) => delegate(bif_table, "read_link_info", args),
+        // file:read_link_info(Path, Opts) -> {ok, #file_info{}} | {error, Posix}
+        ("read_link_info", 2) => delegate(bif_table, "read_link_info", args),
+        // file:list_dir(Dir) -> {ok, [Filename]} | {error, Posix}
+        ("list_dir", 1) => delegate(bif_table, "list_dir", args),
+        // file:list_dir_all(Dir) -- equivalent to list_dir at DREAM's level
+        // (prim_file BIF does not skip invalid names).
+        ("list_dir_all", 1) => delegate(bif_table, "list_dir", args),
+        // file:get_cwd() -> {ok, Dir} | {error, Posix}
+        ("get_cwd", 0) => delegate(bif_table, "get_cwd", args),
+        // file:set_cwd(Dir) -> ok | {error, Posix}
+        ("set_cwd", 1) => delegate(bif_table, "set_cwd", args),
+        // file:read_link(Path) -> {ok, Charlist} | {error, Posix}
+        ("read_link", 1) => delegate(bif_table, "read_link", args),
+        // file:read_link_all(Path) -> {ok, Charlist | Binary} | {error, Posix}
+        ("read_link_all", 1) => delegate(bif_table, "read_link_all", args),
+        // -----------------------------------------------------------------------
+        // Write side (v0.6 Chain F)
+        // -----------------------------------------------------------------------
+        // file:write_file(Filename, Bytes) -> ok | {error, Posix}
+        ("write_file", 2) => delegate(bif_table, "write_file", args),
+        // file:write_file(Filename, Bytes, Modes) -> ok | {error, Posix}
+        ("write_file", 3) => delegate(bif_table, "write_file", args),
+        // file:delete(Filename) -> ok | {error, Posix}
+        ("delete", 1) => delegate(bif_table, "delete", args),
+        // file:rename(Source, Destination) -> ok | {error, Posix}
+        ("rename", 2) => delegate(bif_table, "rename", args),
+        // file:make_dir(Dir) -> ok | {error, Posix}
+        ("make_dir", 1) => delegate(bif_table, "make_dir", args),
+        // file:del_dir(Dir) -> ok | {error, Posix}
+        ("del_dir", 1) => delegate(bif_table, "del_dir", args),
+        // file:make_link(Existing, New) -> ok | {error, Posix}
+        ("make_link", 2) => delegate(bif_table, "make_link", args),
+        // file:make_symlink(Existing, New) -> ok | {error, Posix}
+        ("make_symlink", 2) => delegate(bif_table, "make_symlink", args),
+        // file:open(Filename, Modes) -> {ok, #file_descriptor{}} | {error, Posix}
+        //
+        // Returns a prim_file #file_descriptor{} handle (DREAM-native Resource).
+        // file:write/2 and file:close/1 call prim_file:write/2 and prim_file:close/1
+        // via the #file_descriptor{module=prim_file} dispatch in file.erl.
+        // The file_io_server streaming path (OTP's Pid-based IoDevice) is deferred
+        // to Chain A (file_server_2 as a proper gen_server process).
+        ("open", 2) => delegate(bif_table, "open", args),
+        // file:write(Fd, Data) -> ok | {error, Posix}
+        // Note: Fd is a #file_descriptor{module=prim_file,...} from file:open/2.
+        // file.erl:1789 dispatches to Module:write(Handle, Bytes) = prim_file:write/2.
+        // We intercept here for callers that call file:write/2 directly with a Fd
+        // obtained from our file:open/2 intercept.
+        ("write", 2) => delegate(bif_table, "write", args),
+        // file:close(Fd) -> ok | {error, Posix}
+        ("close", 1) => delegate(bif_table, "close", args),
+        // Everything else: fall through. Unknown file:* calls autoload file.beam
+        // and attempt the gen_server protocol, raising loudly if file_server_2
+        // is not registered.
         _ => None,
     }
 }
@@ -6649,6 +6774,50 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.finish_intercept_value(epl_result, is_tail))
     }
 
+    /// Intercept `file:*` external calls, bypassing `gen_server:call(file_server_2, ...)`.
+    ///
+    /// v0.6 Chain F: the `file.erl` module routes most operations through the
+    /// `file_server_2` registered gen_server process. DREAM's `file_server_2`
+    /// as a proper running gen_server requires Chain A (full OTP AC boot) to
+    /// have landed first. This intercept provides the common `file:*` API
+    /// surface by delegating directly to the registered `prim_file:*` BIFs,
+    /// bypassing the gen_server protocol.
+    ///
+    /// Unrecognised `file:*` MFAs fall through (`None`), which causes the
+    /// dispatch loop to autoload `file.beam` and attempt the gen_server path
+    /// -- raising loudly if `file_server_2` is not registered.
+    ///
+    /// See `dispatch_file_bif` for the full list of handled MFAs and the
+    /// `file_server_2` dependency note.
+    fn try_intercept_file(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "file" {
+            return None;
+        }
+        let bif_table = self.bif_table;
+        let args: Vec<Term> = (0..arity as usize)
+            .map(|i| self.process.x_regs[i].clone())
+            .collect();
+        let file_result = dispatch_file_bif(&args, bif_table, func_name, arity)?;
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(match file_result {
+            Ok(v) => self.finish_intercept_value(v, is_tail),
+            Err(exc) => Err(InterpError::Exception(exc)),
+        })
+    }
+
     /// Intercept `standard_error:start_link/0` -- return `ignore` so
     /// `kernel_sup` removes the temporary child cleanly instead of letting
     /// the supervisor_bridge crash cascade.
@@ -7604,6 +7773,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ) {
             return res;
         } else if let Some(res) =
+            self.try_intercept_file(module_name, func_name, dest_arity, dest.arity, false)
+        {
+            return res;
+        } else if let Some(res) =
             self.try_intercept_standard_error(module_name, func_name, dest_arity, dest.arity, false)
         {
             return res;
@@ -8246,6 +8419,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return res;
         } else if let Some(res) =
             self.try_intercept_erl_prim_loader(module_name, func_name, dest_arity, dest.arity, true)
+        {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_file(module_name, func_name, dest_arity, dest.arity, true)
         {
             return res;
         } else if let Some(res) =
@@ -13519,6 +13696,7 @@ mod tests {
             maps_ho_bif_table: None,
             ets_bif_table: None,
             ets_registry: None,
+            port_table: None,
             ets_ho_bif_table: None,
             module_table: None,
             code_server: None,

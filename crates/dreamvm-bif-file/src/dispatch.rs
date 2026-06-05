@@ -12,9 +12,14 @@ pub use dreamvm_error::BifFn;
 
 use crate::ops::{
     bif_erl_prim_loader_read_file_1_shim, bif_file_native_name_encoding_0_shim,
-    bif_prim_file_get_cwd_0_shim, bif_prim_file_list_dir_1_shim, bif_prim_file_read_file_1_shim,
-    bif_prim_file_read_file_info_1_shim, bif_prim_file_read_file_info_2_shim,
-    bif_prim_file_set_cwd_1_shim,
+    bif_prim_file_close_1_shim, bif_prim_file_del_dir_1_shim, bif_prim_file_delete_1_shim,
+    bif_prim_file_get_cwd_0_shim, bif_prim_file_list_dir_1_shim, bif_prim_file_make_dir_1_shim,
+    bif_prim_file_make_link_2_shim, bif_prim_file_make_symlink_2_shim, bif_prim_file_open_2_shim,
+    bif_prim_file_read_file_1_shim, bif_prim_file_read_file_info_1_shim,
+    bif_prim_file_read_file_info_2_shim, bif_prim_file_read_link_1_shim,
+    bif_prim_file_read_link_all_1_shim, bif_prim_file_read_link_info_1_shim,
+    bif_prim_file_read_link_info_2_shim, bif_prim_file_rename_2_shim, bif_prim_file_set_cwd_1_shim,
+    bif_prim_file_write_2_shim, bif_prim_file_write_file_2_shim, bif_prim_file_write_file_3_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -41,8 +46,13 @@ pub struct BifEntry {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The v0.5 Phase 1 static registry for the boot-path file BIFs.
+/// BIF registry for `prim_file:*`, `erl_prim_loader:*`, and `file:*` BIFs.
+///
+/// v0.5 Phase 1 (read side) + v0.6 Chain F (write side) entries.
 pub static BIF_REGISTRY: &[BifEntry] = &[
+    // -----------------------------------------------------------------------
+    // prim_file -- read side (v0.5 Phase 1)
+    // -----------------------------------------------------------------------
     BifEntry {
         module: "prim_file",
         function: "read_file",
@@ -66,6 +76,20 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
     BifEntry {
         module: "prim_file",
+        function: "read_link_info",
+        arity: 1,
+        cost: 5,
+        func: bif_prim_file_read_link_info_1_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "read_link_info",
+        arity: 2,
+        cost: 5,
+        func: bif_prim_file_read_link_info_2_shim,
+    },
+    BifEntry {
+        module: "prim_file",
         function: "list_dir",
         arity: 1,
         cost: 5,
@@ -85,6 +109,103 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 1,
         func: bif_prim_file_set_cwd_1_shim,
     },
+    // -----------------------------------------------------------------------
+    // prim_file -- write side (v0.6 Chain F)
+    // -----------------------------------------------------------------------
+    BifEntry {
+        module: "prim_file",
+        function: "write_file",
+        arity: 2,
+        cost: 10,
+        func: bif_prim_file_write_file_2_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "write_file",
+        arity: 3,
+        cost: 10,
+        func: bif_prim_file_write_file_3_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "delete",
+        arity: 1,
+        cost: 5,
+        func: bif_prim_file_delete_1_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "rename",
+        arity: 2,
+        cost: 5,
+        func: bif_prim_file_rename_2_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "make_dir",
+        arity: 1,
+        cost: 5,
+        func: bif_prim_file_make_dir_1_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "del_dir",
+        arity: 1,
+        cost: 5,
+        func: bif_prim_file_del_dir_1_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "make_link",
+        arity: 2,
+        cost: 5,
+        func: bif_prim_file_make_link_2_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "make_symlink",
+        arity: 2,
+        cost: 5,
+        func: bif_prim_file_make_symlink_2_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "read_link",
+        arity: 1,
+        cost: 5,
+        func: bif_prim_file_read_link_1_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "read_link_all",
+        arity: 1,
+        cost: 5,
+        func: bif_prim_file_read_link_all_1_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "open",
+        arity: 2,
+        cost: 10,
+        func: bif_prim_file_open_2_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "write",
+        arity: 2,
+        cost: 10,
+        func: bif_prim_file_write_2_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "close",
+        arity: 1,
+        cost: 5,
+        func: bif_prim_file_close_1_shim,
+    },
+    // -----------------------------------------------------------------------
+    // erl_prim_loader (v0.5 Phase 1)
+    // -----------------------------------------------------------------------
     BifEntry {
         module: "erl_prim_loader",
         function: "read_file",
@@ -92,6 +213,9 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 10,
         func: bif_erl_prim_loader_read_file_1_shim,
     },
+    // -----------------------------------------------------------------------
+    // file module (v0.5 Phase 1 + v0.6 Chain F)
+    // -----------------------------------------------------------------------
     BifEntry {
         module: "file",
         function: "native_name_encoding",

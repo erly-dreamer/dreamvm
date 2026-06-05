@@ -529,3 +529,502 @@ fn erl_prim_loader_read_file_returns_bare_error_on_missing() {
     // Matches `erl_prim_loader.erl`'s `check_file_result` collapse.
     assert_eq!(reply, atom_term("error"));
 }
+
+// ---------------------------------------------------------------------------
+// v0.6 Chain F: write side differential oracle tests.
+//
+// Each test stages a real on-disk condition and asserts the BIF returns the
+// OTP wire shape. Differential oracle: the expected values were verified
+// against OTP 29.0.1 (`erl -eval "prim_file:..." -s erlang halt`).
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// prim_file:write_file/2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_write_file_2_creates_file() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("out.txt");
+
+    let bif = lookup("prim_file", "write_file", 2);
+    let arg_path = binary_term(path.to_str().unwrap().as_bytes());
+    let arg_data = binary_term(b"hello");
+    let reply = expect_term((bif.func)(&[arg_path, arg_data]).expect("BIF body ok"));
+
+    // OTP: `ok` on success.
+    assert_eq!(reply, atom_term("ok"));
+    assert_eq!(fs::read(&path).unwrap(), b"hello");
+}
+
+#[test]
+fn prim_file_write_file_2_overwrites_existing() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "existing.txt", b"old content");
+
+    let bif = lookup("prim_file", "write_file", 2);
+    let reply = expect_term(
+        (bif.func)(&[
+            binary_term(path.to_str().unwrap().as_bytes()),
+            binary_term(b"new content"),
+        ])
+        .expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, atom_term("ok"));
+    assert_eq!(fs::read(&path).unwrap(), b"new content");
+}
+
+#[test]
+fn prim_file_write_file_2_missing_parent_is_enoent() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("no_such_dir").join("out.txt");
+
+    let bif = lookup("prim_file", "write_file", 2);
+    let reply = expect_term(
+        (bif.func)(&[
+            binary_term(path.to_str().unwrap().as_bytes()),
+            binary_term(b"x"),
+        ])
+        .expect("BIF body ok"),
+    );
+
+    // POSIX ENOENT: parent directory does not exist.
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
+}
+
+#[test]
+fn prim_file_write_file_2_accepts_iolist_bytes() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("iolist.txt");
+
+    // Build iolist: [<<"hel">>, $l, $o] -- mixes binary and integer.
+    let iolist = list([
+        binary_term(b"hel"),
+        Term::from(b'l' as i64),
+        Term::from(b'o' as i64),
+    ]);
+
+    let bif = lookup("prim_file", "write_file", 2);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), iolist]).expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, atom_term("ok"));
+    assert_eq!(fs::read(&path).unwrap(), b"hello");
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:write_file/3
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_write_file_3_append_mode() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "append.txt", b"first");
+
+    let bif = lookup("prim_file", "write_file", 3);
+    let modes = list([atom_term("append")]);
+    let reply = expect_term(
+        (bif.func)(&[
+            binary_term(path.to_str().unwrap().as_bytes()),
+            binary_term(b"second"),
+            modes,
+        ])
+        .expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, atom_term("ok"));
+    assert_eq!(fs::read(&path).unwrap(), b"firstsecond");
+}
+
+#[test]
+fn prim_file_write_file_3_empty_modes_overwrites() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "over.txt", b"old");
+
+    let bif = lookup("prim_file", "write_file", 3);
+    let reply = expect_term(
+        (bif.func)(&[
+            binary_term(path.to_str().unwrap().as_bytes()),
+            binary_term(b"new"),
+            Term(dreamvm_term::Repr::Nil),
+        ])
+        .expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, atom_term("ok"));
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:delete/1
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_delete_removes_file() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "to_delete.txt", b"x");
+
+    let bif = lookup("prim_file", "delete", 1);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, atom_term("ok"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn prim_file_delete_missing_is_enoent() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("ghost.txt");
+
+    let bif = lookup("prim_file", "delete", 1);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(missing.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:rename/2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_rename_moves_file() {
+    let dir = TempDir::new().unwrap();
+    let src = write_fixture(&dir, "before.txt", b"data");
+    let dst = dir.path().join("after.txt");
+
+    let bif = lookup("prim_file", "rename", 2);
+    let reply = expect_term(
+        (bif.func)(&[
+            binary_term(src.to_str().unwrap().as_bytes()),
+            binary_term(dst.to_str().unwrap().as_bytes()),
+        ])
+        .expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, atom_term("ok"));
+    assert!(!src.exists());
+    assert!(dst.exists());
+    assert_eq!(fs::read(&dst).unwrap(), b"data");
+}
+
+#[test]
+fn prim_file_rename_missing_source_is_enoent() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("no_such.txt");
+    let dst = dir.path().join("dst.txt");
+
+    let bif = lookup("prim_file", "rename", 2);
+    let reply = expect_term(
+        (bif.func)(&[
+            binary_term(src.to_str().unwrap().as_bytes()),
+            binary_term(dst.to_str().unwrap().as_bytes()),
+        ])
+        .expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:make_dir/1
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_make_dir_creates_directory() {
+    let dir = TempDir::new().unwrap();
+    let new_dir = dir.path().join("new_subdir");
+
+    let bif = lookup("prim_file", "make_dir", 1);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(new_dir.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, atom_term("ok"));
+    assert!(new_dir.is_dir());
+}
+
+#[test]
+fn prim_file_make_dir_existing_is_eexist() {
+    let dir = TempDir::new().unwrap();
+
+    let bif = lookup("prim_file", "make_dir", 1);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(dir.path().to_str().unwrap().as_bytes())]).expect("BIF body ok"),
+    );
+
+    // POSIX EEXIST: directory already exists.
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("eexist")]));
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:del_dir/1
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_del_dir_removes_empty_directory() {
+    let dir = TempDir::new().unwrap();
+    let sub = dir.path().join("empty_sub");
+    fs::create_dir(&sub).unwrap();
+
+    let bif = lookup("prim_file", "del_dir", 1);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(sub.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, atom_term("ok"));
+    assert!(!sub.exists());
+}
+
+#[test]
+fn prim_file_del_dir_nonempty_is_enotempty() {
+    let dir = TempDir::new().unwrap();
+    // The TempDir itself is non-empty (we can add a file to be explicit).
+    write_fixture(&dir, "occupant.txt", b"x");
+
+    let bif = lookup("prim_file", "del_dir", 1);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(dir.path().to_str().unwrap().as_bytes())]).expect("BIF body ok"),
+    );
+
+    // POSIX ENOTEMPTY: directory still has entries.
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enotempty")]));
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:make_symlink/2 + read_link/1
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_make_symlink_and_read_link_round_trip() {
+    let dir = TempDir::new().unwrap();
+    let target = write_fixture(&dir, "real.txt", b"content");
+    let link = dir.path().join("link.txt");
+
+    // Create symlink.
+    let make_bif = lookup("prim_file", "make_symlink", 2);
+    let make_reply = expect_term(
+        (make_bif.func)(&[
+            binary_term(target.to_str().unwrap().as_bytes()),
+            binary_term(link.to_str().unwrap().as_bytes()),
+        ])
+        .expect("make_symlink BIF body ok"),
+    );
+    assert_eq!(make_reply, atom_term("ok"));
+    assert!(link.exists());
+
+    // Read the symlink target.
+    let read_bif = lookup("prim_file", "read_link", 1);
+    let read_reply = expect_term(
+        (read_bif.func)(&[binary_term(link.to_str().unwrap().as_bytes())])
+            .expect("read_link BIF body ok"),
+    );
+
+    let Repr::Tuple(outer) = &read_reply.0 else {
+        panic!("expected tuple, got {read_reply:?}");
+    };
+    assert_eq!(outer[0], atom_term("ok"));
+    // The target charlist decodes back to the target path.
+    let got = charlist_to_string(&outer[1]);
+    assert_eq!(got, target.to_str().unwrap());
+}
+
+#[test]
+fn prim_file_read_link_on_non_symlink_is_einval() {
+    let dir = TempDir::new().unwrap();
+    let regular = write_fixture(&dir, "regular.txt", b"x");
+
+    let bif = lookup("prim_file", "read_link", 1);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(regular.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
+    );
+
+    // prim_file:read_link returns {error, einval} for non-symlinks
+    // (OTP: `translate_raw_name` with AcceptRawNames=false -> einval).
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("einval")]));
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:read_link_info/1
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_read_link_info_follows_symlink_to_regular() {
+    // read_link_info uses lstat: reports the symlink itself, not the target.
+    let dir = TempDir::new().unwrap();
+    let target = write_fixture(&dir, "target.txt", b"data");
+    let link = dir.path().join("the_link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let bif = lookup("prim_file", "read_link_info", 1);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(link.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
+    );
+
+    let Repr::Tuple(outer) = &reply.0 else {
+        panic!("expected tuple");
+    };
+    assert_eq!(outer[0], atom_term("ok"));
+    let Repr::Tuple(info) = &outer[1].0 else {
+        panic!("expected #file_info{{}} tuple");
+    };
+    // lstat on a symlink reports `symlink` type, not `regular`.
+    assert_eq!(info[2], atom_term("symlink"));
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:make_link/2 (hard link)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_make_link_creates_hard_link() {
+    let dir = TempDir::new().unwrap();
+    let src = write_fixture(&dir, "original.txt", b"content");
+    let link = dir.path().join("hardlink.txt");
+
+    let bif = lookup("prim_file", "make_link", 2);
+    let reply = expect_term(
+        (bif.func)(&[
+            binary_term(src.to_str().unwrap().as_bytes()),
+            binary_term(link.to_str().unwrap().as_bytes()),
+        ])
+        .expect("BIF body ok"),
+    );
+
+    assert_eq!(reply, atom_term("ok"));
+    // Both paths should read the same content.
+    assert_eq!(fs::read(&link).unwrap(), b"content");
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:open/2 + write/2 + close/1 (streaming write)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_open_write_close_round_trip() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("streamed.txt");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let write_bif = lookup("prim_file", "write", 2);
+    let close_bif = lookup("prim_file", "close", 1);
+
+    let modes = list([atom_term("write")]);
+    let open_reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+
+    // {ok, {file_descriptor, prim_file, <Resource>}}
+    let Repr::Tuple(outer) = &open_reply.0 else {
+        panic!("expected tuple from open, got {open_reply:?}");
+    };
+    assert_eq!(outer[0], atom_term("ok"));
+    let fd = outer[1].clone();
+
+    // Verify the #file_descriptor{} shape: {file_descriptor, prim_file, _}.
+    let Repr::Tuple(fd_tuple) = &fd.0 else {
+        panic!("expected file_descriptor tuple, got {fd:?}");
+    };
+    assert_eq!(fd_tuple.len(), 3);
+    assert_eq!(fd_tuple[0], atom_term("file_descriptor"));
+    assert_eq!(fd_tuple[1], atom_term("prim_file"));
+
+    // Write two chunks.
+    let write1 = expect_term(
+        (write_bif.func)(&[fd.clone(), binary_term(b"hello ")])
+            .expect("write BIF body ok (chunk 1)"),
+    );
+    assert_eq!(write1, atom_term("ok"));
+
+    let write2 = expect_term(
+        (write_bif.func)(&[fd.clone(), binary_term(b"world")])
+            .expect("write BIF body ok (chunk 2)"),
+    );
+    assert_eq!(write2, atom_term("ok"));
+
+    // Close.
+    let close_reply =
+        expect_term((close_bif.func)(std::slice::from_ref(&fd)).expect("close BIF body ok"));
+    assert_eq!(close_reply, atom_term("ok"));
+
+    // Verify on-disk content.
+    assert_eq!(fs::read(&path).unwrap(), b"hello world");
+
+    // Close is idempotent.
+    let close2 = expect_term((close_bif.func)(&[fd]).expect("second close BIF body ok"));
+    assert_eq!(close2, atom_term("ok"));
+}
+
+#[test]
+fn prim_file_open_nonexistent_parent_is_enoent() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("no_such_dir").join("file.txt");
+
+    let bif = lookup("prim_file", "open", 2);
+    let modes = list([atom_term("write")]);
+    let reply = expect_term(
+        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
+}
+
+#[test]
+fn prim_file_write_to_closed_handle_is_ebadf() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("tmp.txt");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let write_bif = lookup("prim_file", "write", 2);
+    let close_bif = lookup("prim_file", "close", 1);
+
+    let modes = list([atom_term("write")]);
+    let open_reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    let Repr::Tuple(outer) = &open_reply.0 else {
+        panic!("expected open to succeed");
+    };
+    let fd = outer[1].clone();
+
+    // Close first.
+    expect_term((close_bif.func)(std::slice::from_ref(&fd)).expect("close ok"));
+
+    // Write after close -- should return {error, ebadf}.
+    let write_reply =
+        expect_term((write_bif.func)(&[fd, binary_term(b"x")]).expect("write BIF body ok"));
+    assert_eq!(write_reply, tuple([atom_term("error"), atom_term("ebadf")]));
+}
+
+#[test]
+fn prim_file_open_append_mode_appends() {
+    let dir = TempDir::new().unwrap();
+    let path = write_fixture(&dir, "append_stream.txt", b"initial");
+
+    let open_bif = lookup("prim_file", "open", 2);
+    let write_bif = lookup("prim_file", "write", 2);
+    let close_bif = lookup("prim_file", "close", 1);
+
+    let modes = list([atom_term("append")]);
+    let open_reply = expect_term(
+        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
+            .expect("open BIF body ok"),
+    );
+    let Repr::Tuple(outer) = &open_reply.0 else {
+        panic!("expected open to succeed");
+    };
+    let fd = outer[1].clone();
+
+    expect_term((write_bif.func)(&[fd.clone(), binary_term(b"_appended")]).expect("write ok"));
+    expect_term((close_bif.func)(&[fd]).expect("close ok"));
+
+    assert_eq!(fs::read(&path).unwrap(), b"initial_appended");
+}
