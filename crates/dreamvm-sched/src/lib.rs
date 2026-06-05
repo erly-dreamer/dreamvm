@@ -2216,66 +2216,112 @@ impl Scheduler {
 
     /// Drain pending wakeups from `ProcessTable` into the run pool.
     ///
-    /// `ProcessTable::exit_process` enqueues observer PIDs into
-    /// `pending_wakeups` when delivering DOWN messages. Those wakeups
-    /// occur outside the normal slot execution (after `match result`), so they
-    /// are not covered by the `signal_wakeups` drain that runs mid-slot. This
-    /// method flushes them at the top of the next `run_one` call so that
-    /// observers woken by monitor DOWN signals are re-enqueued before the
-    /// run-queue empty check.
+    /// Drains `ProcessTable::pending_wakeups` and re-enqueues any process that
+    /// needs scheduler attention. Called at slot entry from `run_one`, after
+    /// `expire_timers` and before `pool.dequeue`.
     ///
-    /// OTP: `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c` handles the
-    /// equivalent wake-up when a signal is enqueued in the outer signal queue.
+    /// # Producer contract (task #55)
     ///
-    /// # E.8 audit: which process states need a signal wakeup?
+    /// `pending_wakeups` is pushed by two categories of producer:
     ///
-    /// A newly-enqueued signal must reschedule a process only when that process
-    /// is parked (off the run queue). The `ProcessStatus` states and their
-    /// wakeup obligation:
+    /// **Category A -- pre-flipped (status already changed before push)**
+    /// - `expire_timers` (`ReceiveTimeout`): flips `Waiting -> Runnable`,
+    ///   records the resume IP, then pushes.
+    ///   (`dreamvm-process/src/table.rs::expire_timers`)
+    /// - `expire_timers` (message delivery): flips `Waiting -> Runnable`
+    ///   then pushes if the target was `Waiting`.
+    ///   (`dreamvm-process/src/table.rs::expire_timers`)
+    /// - `deliver_external`: flips `Waiting -> Runnable` then pushes.
+    ///   (`dreamvm-process/src/table.rs::deliver_external`)
+    /// - `exit_process` cascade: sets `Exiting` then pushes linked / monitor
+    ///   observers. (`dreamvm-sched/src/lib.rs::exit_process`)
     ///
-    /// | State        | Parked? | Needs wakeup | Notes                          |
-    /// |--------------|---------|--------------|--------------------------------|
-    /// | `Created`    | no      | no           | not yet scheduled; spawn-intent drain enqueues it |
-    /// | `Runnable`   | no      | no           | already on the run queue (waking again double-enqueues) |
-    /// | `Running`    | no      | no           | executing this slot; drains the signal at its next `LoopRec` |
-    /// | `Waiting`    | yes     | YES          | parked on `receive`; handled here + in the per-slot drains |
-    /// | `TrapWaiting`| yes     | NO (K1)      | parked on a blocking-I/O BIF trap; a signal/DOWN must NOT wake it (its IP is past the call, X[0] is a placeholder). Only `resume_completed_traps` exits this state. The signal is still delivered to the mailbox; the wake is suppressed because every wake gates on `== Waiting`. An abnormal kill still sets `Exiting` (see below). |
-    /// | `Hibernated` | (unused by the runtime resume path) | -- | `erlang:hibernate/3` now parks as `Waiting` (with the heap shrunk and the resume MFA set up), NOT `Hibernated`: OTP does not expose a separate "hibernated" status to Erlang (`process_info(Pid, status)` reports `waiting`), so reusing `Waiting` is BEAM-faithful and inherits the message/signal wake machinery verbatim. The `Hibernated` variant + `SignalDispatch::hibernate` remain for the (test-only) direct heap-shrink API; the interpreter's `InterpError::Hibernate` path is the live one. See the `Err(InterpError::Hibernate { .. })` arm in `run_one`. |
-    /// | `Exiting`    | n/a     | YES          | dying; rescheduled so the scheduler can drive its own `exit_process` cascade |
-    /// | `Exited`     | n/a     | no           | already removed from the table |
+    /// **Category B -- status NOT pre-flipped (still `Waiting` at push time)**
+    /// - `apply_dist_events` (Exit, Link, MonitorP, Unlink, MonitorPExit,
+    ///   SetGroupLeader, MonitorPName): pushes signal into process queue then
+    ///   pushes pid into `pending_wakeups` without flipping.
+    ///   (`dreamvm-sched/src/lib.rs::apply_dist_events`)
     ///
-    /// DREAM has no `Suspended` / `GcWaiting` / `Garbing` states (suspend is
-    /// not implemented; GC is synchronous at the slot boundary), so those OTP
-    /// states have no analogue to wake. The reachable parked states are
-    /// `Waiting` (woken here) and `TrapWaiting` (deliberately NOT woken here --
-    /// only `resume_completed_traps` exits it).
+    /// The per-slot `wakeups` and `signal_wakeups` drains in `run_one` are a
+    /// DIFFERENT path: producers there leave status `Waiting` and push directly
+    /// onto `ctx.wakeups` or `ctx.signal_wakeups` (BIF-slot-local vecs), and
+    /// the scheduler drains them immediately after the slot completes, flipping
+    /// `Waiting -> Runnable` at that point. Those vecs do NOT go through
+    /// `pending_wakeups`.
+    ///
+    /// The two paths are complementary:
+    /// - `pending_wakeups` / `drain_table_signal_wakeups`: for events that fire
+    ///   OUTSIDE a slot (timer expiry, dist events at slot entry, exit cascades
+    ///   after a slot completes). The scheduler is the authority on the status
+    ///   flip for Category B producers; Category A producers pre-flip because
+    ///   they need the flip to be atomic with other state changes (e.g. timer
+    ///   fires recording the resume IP on the process before pushing).
+    /// - `ctx.wakeups` / `ctx.signal_wakeups`: for events fired INSIDE a slot
+    ///   (op_send, signal BIFs like bif_link/bif_unlink/bif_monitor). Producers
+    ///   keep status `Waiting` and rely on the post-slot drain to flip.
+    ///
+    /// # Which states this drain handles
+    ///
+    /// | State        | Parked? | Action here                                    |
+    /// |--------------|---------|------------------------------------------------|
+    /// | `Waiting`    | yes     | Flip -> Runnable + enqueue (Category B producers + any pre-flip gap) |
+    /// | `Runnable`   | no      | Enqueue only (Category A pre-flipped; also catches recovered wedges) |
+    /// | `Exiting`    | n/a     | Enqueue so the scheduler drives exit_process   |
+    /// | `Running`    | no      | Skip: already in a slot, will drain at LoopRec |
+    /// | `TrapWaiting`| yes     | Skip: must NOT wake (K1 contract; only resume_completed_traps exits this) |
+    /// | `Created`    | no      | Skip: spawn-intent drain handles this          |
+    /// | `Exited`     | n/a     | Skip: already removed from table               |
+    ///
+    /// OTP: `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c` is the
+    /// unified "signal-enqueued, schedule if parked" gate. DREAM splits it
+    /// across this drain (for out-of-slot events) and the per-slot
+    /// `signal_wakeups` drain (for in-slot BIF calls).
     fn drain_table_signal_wakeups(&mut self) {
         let pending = self.table.take_pending_wakeups();
         for pid in pending {
-            // Wake on Runnable (the common case: monitor/link/trap_exit
-            // delivery flipped the process from Waiting -> Runnable) and on
-            // Exiting (cascading link death: the linked process is now dying
-            // and needs the scheduler to drive its exit_process pass).
-            let should_wake = self
-                .table
-                .get(&pid)
-                .map(|p| {
-                    matches!(
-                        p.status,
-                        ProcessStatus::Runnable | ProcessStatus::Exiting(_)
-                    )
-                })
-                .unwrap_or(false);
-            if should_wake {
-                // If this wakeup came from a `receive ... after` timer firing,
-                // advance the IP to the `after` clause before re-enqueueing.
-                self.resume_after_timeout(&pid);
-                self.sync_task_priority(&pid);
-                self.pool.wake(pid);
+            let status = self.table.get(&pid).map(|p| p.status.clone());
+            match status {
+                Some(ProcessStatus::Waiting) => {
+                    // Category B producer: status not pre-flipped. Flip here
+                    // so pool.wake sees Runnable and can enqueue.
+                    if let Some(proc) = self.table.get_mut(&pid) {
+                        proc.status = ProcessStatus::Runnable;
+                    }
+                    // If this wakeup came from a `receive ... after` timer
+                    // firing, advance the IP to the `after` clause before
+                    // re-enqueueing (timer expiry records the resume IP on
+                    // the process before pushing to pending_wakeups).
+                    self.resume_after_timeout(&pid);
+                    self.sync_task_priority(&pid);
+                    self.pool.wake(pid);
+                }
+                Some(ProcessStatus::Runnable) => {
+                    // Category A producer already flipped status. Just enqueue.
+                    // resume_after_timeout is still needed: the ReceiveTimeout
+                    // arm of expire_timers sets receive_timed_out before pushing.
+                    self.resume_after_timeout(&pid);
+                    self.sync_task_priority(&pid);
+                    self.pool.wake(pid);
+                }
+                Some(ProcessStatus::Exiting(_)) => {
+                    // Exit cascade: the process is dying and needs the scheduler
+                    // to drive its exit_process sweep.
+                    self.sync_task_priority(&pid);
+                    self.pool.wake(pid);
+                }
+                // Running: already in a slot -- signal will be drained at its
+                //   next LoopRec boundary; no re-enqueue needed.
+                // TrapWaiting: K1 contract -- must NOT wake prematurely.
+                //   Only resume_completed_traps exits this state.
+                // Created: spawn-intent drain handles this.
+                // Exited: already removed from table -- wake is a no-op.
+                // None (not in table): process exited; drop the wakeup.
+                _ => {}
             }
         }
     }
 
+    // -----------------------------------------------------------------------
     // -----------------------------------------------------------------------
     // drain_dist_inbox / apply_dist_events -- dist inbox drain (task #5 chunk 3)
     // -----------------------------------------------------------------------
