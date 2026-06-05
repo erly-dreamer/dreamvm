@@ -6933,6 +6933,7 @@ mod tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            new_uniq: None,
             kind: dreamvm_term::FunKind::Local,
             creator: None,
         })

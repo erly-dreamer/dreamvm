@@ -2062,6 +2062,7 @@ mod display_tests {
             env: vec![],
             index: 3,
             old_uniq: 99,
+            new_uniq: None,
             kind: crate::FunKind::Local,
             creator: None,
         };
@@ -2083,6 +2084,7 @@ mod display_tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            new_uniq: None,
             kind: FunKind::External,
             creator: None,
         };
@@ -2102,6 +2104,7 @@ mod display_tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            new_uniq: None,
             kind: FunKind::Local,
             creator: None,
         });
@@ -2113,6 +2116,7 @@ mod display_tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            new_uniq: None,
             kind: FunKind::External,
             creator: None,
         });
@@ -2170,6 +2174,7 @@ mod display_tests {
             env: vec![],
             index: 1,
             old_uniq: 0,
+            new_uniq: None,
             kind: FunKind::Local,
             creator: None,
         });
@@ -2182,6 +2187,7 @@ mod display_tests {
             env: vec![],
             index: 2,
             old_uniq: 0,
+            new_uniq: None,
             kind: FunKind::Local,
             creator: None,
         });
@@ -2200,6 +2206,7 @@ mod display_tests {
             env: vec![],
             index: 5,
             old_uniq: 1,
+            new_uniq: None,
             kind: FunKind::Local,
             creator: None,
         });
@@ -2211,6 +2218,7 @@ mod display_tests {
             env: vec![],
             index: 5,
             old_uniq: 2,
+            new_uniq: None,
             kind: FunKind::Local,
             creator: None,
         });
@@ -2229,6 +2237,7 @@ mod display_tests {
             env: vec![],
             index: 3,
             old_uniq: 7,
+            new_uniq: None,
             kind: FunKind::Local,
             creator: None,
         });
@@ -2240,6 +2249,7 @@ mod display_tests {
             env: vec![],
             index: 3,
             old_uniq: 7,
+            new_uniq: None,
             kind: FunKind::Local,
             creator: None,
         });

@@ -77,6 +77,8 @@ fn make_fun_term(
         env,
         index,
         old_uniq,
+        // Property test funs have no module MD5 (hand-constructed).
+        new_uniq: None,
         // The ordering property generator exercises local closures; external
         // funs follow a distinct (module -> function -> arity) chain covered
         // by the unit tests in `term.rs`.

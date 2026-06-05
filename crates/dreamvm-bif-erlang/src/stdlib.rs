@@ -1659,8 +1659,15 @@ pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
             (true, Some(pid)) => Term(Repr::Pid(pid.clone())),
             _ => undefined(),
         },
-        // `new_uniq` needs the 16-byte MD5 body digest, which DREAM does not
-        // compute. Refuse rather than fabricate.
+        // `new_uniq` is the 16-byte module MD5 checksum (OTP `ErlFunEntry.uniq`,
+        // set from `stp->beam.checksum` at load time). DREAM populates it in
+        // `op_make_fun3` from `DreamModule::metadata.md5`. For external funs or
+        // funs constructed without a loaded module the field is `None`; OTP
+        // returns `undefined` for external funs, so we do the same.
+        "new_uniq" => match (is_local, &closure.new_uniq) {
+            (true, Some(md5)) => Term(Repr::Binary(md5.to_vec())),
+            _ => undefined(),
+        },
         _ => return Err(Exception::badarg_no_interner()),
     };
 

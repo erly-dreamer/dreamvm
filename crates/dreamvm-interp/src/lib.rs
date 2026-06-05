@@ -16259,6 +16259,7 @@ mod tests {
             old_uniq: 0,
             kind: dreamvm_term::FunKind::Local,
             creator: None,
+            new_uniq: None,
         });
 
         assert_eq!(
@@ -16313,6 +16314,7 @@ mod tests {
             old_uniq: 0,
             kind: dreamvm_term::FunKind::Local,
             creator: None,
+            new_uniq: None,
         });
 
         let exc = process
@@ -17863,6 +17865,7 @@ mod tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            new_uniq: None,
             kind: dreamvm_term::FunKind::Local,
             creator: None,
         };
@@ -17898,6 +17901,7 @@ mod tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            new_uniq: None,
             kind: dreamvm_term::FunKind::Local,
             creator: None,
         };
@@ -17975,6 +17979,7 @@ mod tests {
             env: vec![],
             index: 0,
             old_uniq: 0,
+            new_uniq: None,
             kind: dreamvm_term::FunKind::Local,
             creator: None,
         };

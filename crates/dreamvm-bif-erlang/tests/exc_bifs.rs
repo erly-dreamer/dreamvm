@@ -337,6 +337,7 @@ fn raise_3_accepts_fun_args_entry() {
         env: vec![],
         index: 0,
         old_uniq: 0,
+        new_uniq: None,
         kind: dreamvm_term::FunKind::Local,
         creator: None,
     });
@@ -364,6 +365,7 @@ fn local_fun(env: Vec<Term>) -> Term {
         env,
         index: 3,
         old_uniq: 99,
+        new_uniq: None,
         kind: dreamvm_term::FunKind::Local,
         creator: None,
     })
@@ -378,6 +380,7 @@ fn external_fun() -> Term {
         env: vec![],
         index: 0,
         old_uniq: 0,
+        new_uniq: None,
         kind: dreamvm_term::FunKind::External,
         creator: None,
     })
@@ -443,13 +446,26 @@ fn fun_info_env_returns_captured_vars() {
 }
 
 #[test]
-fn fun_info_new_uniq_is_badarg() {
-    // DREAM does not compute the 16-byte MD5; `new_uniq` is refused rather
-    // than fabricated.
+fn fun_info_new_uniq_returns_undefined_for_unknown_md5() {
+    // Test fixtures construct closures without populating `new_uniq` (the
+    // 16-byte module MD5 is only attached when `op_make_fun3` runs against a
+    // loaded `DreamModule`). With no MD5 available, OTP returns
+    // `{new_uniq, undefined}`; we do the same.
     let res = (find_bif("fun_info", 2).func)(&[local_fun(vec![]), atom_term("new_uniq")]);
+    let val = res.expect("new_uniq must not raise; returns undefined for unknown MD5");
+    let t = match val {
+        dreamvm_error::BifReturn::Term(t) => t,
+        other => panic!("fun_info(new_uniq) must return a Term, got {other:?}"),
+    };
+    // Expect {new_uniq, undefined} tuple shape.
+    let dreamvm_term::Repr::Tuple(elems) = &t.0 else {
+        panic!("expected {{new_uniq, undefined}} tuple, got {:?}", t);
+    };
+    assert_eq!(elems.len(), 2);
     assert!(
-        res.is_err(),
-        "new_uniq must raise badarg (no MD5 available)"
+        matches!(&elems[1].0, dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "undefined"),
+        "expected undefined value, got {:?}",
+        elems[1]
     );
 }
 
