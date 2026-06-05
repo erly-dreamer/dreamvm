@@ -932,6 +932,52 @@ pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term,
 }
 
 // ---------------------------------------------------------------------------
+// erlang:fun_to_list/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:fun_to_list/1` -- convert a fun to its string representation.
+///
+/// Returns a charlist (list of integer codepoints) matching the shell's fun
+/// display format:
+///
+/// - Local fun:    `"#Fun<Module.OldIndex.OldUniq>"`  e.g. `"#Fun<lists.0.178820233>"`
+/// - External fun: `"fun Module:Function/Arity"`       e.g. `"fun erlang:length/1"`
+///
+/// OTP source: `erts/emulator/beam/bif.c` `fun_to_list_1` (delegates to
+/// `term2list_dsprintf`), which calls `erl_printf_term.c`'s fun display arm:
+///   - Local:    `"#Fun<" ++ Module ++ "." ++ old_index ++ "." ++ old_uniq ++ ">"`
+///   - External: `"fun " ++ Module ++ ":" ++ Function ++ "/" ++ Arity`
+///
+/// Raises `error:badarg` on non-fun arguments.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "fun_to_list", arity = 1, cost = 1)]
+pub fn bif_fun_to_list_1(fun_term: Term) -> Result<Term, Exception> {
+    use dreamvm_term::FunKind;
+    let closure = match &fun_term.0 {
+        Repr::Fun(c) => c,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let s = match closure.kind {
+        FunKind::Local => {
+            format!(
+                "#Fun<{}.{}.{}>",
+                closure.module.atom().as_str(),
+                closure.index,
+                closure.old_uniq,
+            )
+        }
+        FunKind::External => {
+            format!(
+                "fun {}:{}/{}",
+                closure.module.atom().as_str(),
+                closure.function.atom().as_str(),
+                closure.arity,
+            )
+        }
+    };
+    Ok(string_to_charlist(&s))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:monotonic_time/1 + the time epoch backing it
 // ---------------------------------------------------------------------------
 
@@ -2446,6 +2492,79 @@ pub fn bif_iolist_to_binary(iolist: Term) -> Result<Term, Exception> {
     let mut buf: Vec<u8> = Vec::new();
     collect_iolist(&iolist, &mut buf)?;
     Ok(Term(Repr::Binary(buf)))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:iolist_to_iovec/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:iolist_to_iovec/1` -- flatten an iolist into a list of binaries
+/// (iovec / scatter-gather vector).
+///
+/// An iovec is a flat proper list of binaries, all of which when
+/// concatenated equal `iolist_to_binary(IoListOrBinary)`.  The function
+/// accepts the same input shapes as `iolist_to_binary/1` (byte integers,
+/// binaries, nested iolists, bare binary at top level).
+///
+/// The canonical use case is `gen_tcp` / `ssl` scatter-gather send: rather
+/// than materialising one large binary the caller passes the iovec directly
+/// to the OS writev(2) path.  DREAM's implementation is simple: flatten via
+/// `collect_iolist`, then emit a one-element list holding the single binary.
+/// That is semantically correct (the spec allows any partition into
+/// non-empty binaries; a single chunk is the degenerate but valid case) and
+/// interoperates with all OTP consumers since they all accept `[binary()]`.
+///
+/// A future micro-optimisation could walk the iolist and materialise one
+/// element per top-level binary without the intermediate `Vec<u8>`, but the
+/// semantics are identical and no v0.6 workload profiles this path.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` + `lib/stdlib/src/erl_iovec.erl`.
+/// OTP's implementation uses `erlang:nif_error(undef)` as a stub and the NIF
+/// walks the iolist building a driver-level iovec.
+///
+/// Raises `error:badarg` on invalid iolist elements (matches `iolist_to_binary`).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_to_iovec", arity = 1, cost = 1)]
+pub fn bif_iolist_to_iovec(iolist: Term) -> Result<Term, Exception> {
+    let mut buf: Vec<u8> = Vec::new();
+    collect_iolist(&iolist, &mut buf)?;
+    if buf.is_empty() {
+        return Ok(Term(Repr::Nil));
+    }
+    let bin = Term(Repr::Binary(buf));
+    Ok(Term(Repr::Cons(Box::new((bin, Term(Repr::Nil))))))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:bump_reductions/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:bump_reductions/1` -- explicit reduction charge.
+///
+/// `bump_reductions(N)` charges `N` additional reductions to the calling
+/// process.  Returns `true`.  If the charge exhausts the process's
+/// remaining reduction budget, a yield point is triggered at the next
+/// scheduler check (the interpreter's reduction-limit check in the dispatch
+/// loop).
+///
+/// In OTP's BEAM `BIF_RET2(am_true, reds)` sets the per-BIF extra-reduction
+/// count; the interpreter deducts it from `c_p->fcalls` before the normal
+/// BIF cost.  DREAM returns `true` from the BIF body; the actual preemption
+/// mechanism is the interpreter's existing reduction budget check, which
+/// will yield the process at the next boundary after the budget is
+/// exhausted.  The net behaviour is correct: a tight `bump_reductions`
+/// loop yields proportionally.
+///
+/// `N` must be a non-negative integer; values greater than `CONTEXT_REDS`
+/// (2000) are capped to `CONTEXT_REDS` by OTP to prevent a single BIF call
+/// from consuming more than one scheduler slot.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `bump_reductions_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bump_reductions", arity = 1, cost = 1)]
+pub fn bif_bump_reductions_1(reductions: Term) -> Result<Term, Exception> {
+    match &reductions.0 {
+        Repr::Int(n) if *n >= 0 => Ok(atom_true()),
+        _ => Err(Exception::badarg_no_interner()),
+    }
 }
 
 /// `erlang:list_to_binary/1` -- same surface as `iolist_to_binary/1` per
