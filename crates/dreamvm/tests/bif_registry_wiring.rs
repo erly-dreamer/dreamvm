@@ -95,3 +95,47 @@ fn iter_23_erlang_round_bif_is_registered() {
     let t = table();
     assert_resolves(&t, "erlang", "round", 1);
 }
+
+#[test]
+fn process_bifs_resolve_after_build_bif_table() {
+    // BifTable::resolve_bif must return Some for every process-BIF MFA so
+    // that IR lowering never fails with IrError::UnknownBif if a future OTP
+    // version emits gc_bif*/bif1/bif2 for one of these. The canonical table
+    // built by build_bif_table() calls extend_process_bifs() which registers
+    // stub entries for each PROCESS_BIF_REGISTRY member.
+    let t = table();
+    for (m, f, a) in [
+        ("erlang", "self", 0),
+        ("erlang", "node", 0),
+        ("erlang", "send", 2),
+        ("erlang", "send", 3),
+        ("erlang", "spawn", 3),
+        ("erlang", "spawn_link", 3),
+        ("erlang", "spawn_opt", 2),
+        ("erlang", "spawn_opt", 4),
+        ("erlang", "exit", 2),
+        ("erlang", "monitor", 2),
+        ("erlang", "monitor", 3),
+        ("erlang", "demonitor", 1),
+        ("erlang", "demonitor", 2),
+        ("erlang", "link", 1),
+        ("erlang", "unlink", 1),
+        ("erlang", "process_flag", 2),
+        ("erlang", "process_info", 2),
+        ("erlang", "register", 2),
+        ("erlang", "unregister", 1),
+        ("erlang", "whereis", 1),
+        ("erlang", "registered", 0),
+        ("erlang", "is_process_alive", 1),
+        ("erlang", "function_exported", 3),
+        ("erlang", "group_leader", 0),
+        ("erlang", "group_leader", 2),
+        ("erlang", "garbage_collect", 0),
+        ("erlang", "garbage_collect", 1),
+        ("erlang", "ref_to_list", 1),
+        ("erlang", "pid_to_list", 1),
+        ("erlang", "port_to_list", 1),
+    ] {
+        assert_resolves(&t, m, f, a);
+    }
+}

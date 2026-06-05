@@ -1875,8 +1875,24 @@ pub struct ExtBifEntry {
 
 /// The runtime BIF dispatch table.
 ///
-/// Built from the static [`BIF_REGISTRY`] (the registered `erlang:*` BIFs) plus any
-/// additional entries registered at VM startup via [`BifTable::extend`].
+/// Base index for process-BIF sentinel [`BifRef`] values.
+///
+/// Process BIFs registered via [`BifTable::extend_process_bif_resolver`] are
+/// assigned indices in the range
+/// `[PROCESS_BIF_SENTINEL_BASE, PROCESS_BIF_SENTINEL_BASE + N)`.
+/// These indices are placed in a separate lookup map that
+/// [`BifTable::resolve_bif`] consults but [`BifTable::lookup`] does NOT.
+/// This keeps the runtime dispatch path (scheduler, interpreter call_ext
+/// intercept) unchanged while giving the IR lowerer a non-`None` result.
+///
+/// If dispatch of a sentinel index is ever attempted (e.g. via a future
+/// `gc_bif*` opcode for a process BIF), `BifTable::dispatch` panics with a
+/// diagnostic.
+pub(crate) const PROCESS_BIF_SENTINEL_BASE: u32 = u32::MAX / 2;
+
+/// BIF dispatch table built from [`BIF_REGISTRY`] (the registered `erlang:*`
+/// BIFs) plus any additional entries registered at VM startup via
+/// [`BifTable::extend`].
 ///
 /// `BifRef` indices 0..N point into the static registry; indices N..M point
 /// into the owned [`ExtBifEntry`] vec appended by `extend`. The combined
@@ -1889,6 +1905,12 @@ pub struct BifTable {
     by_mfa: HashMap<(String, String, u32), BifRef>,
     /// Extra entries from external BIF crates (lists, maps, crypto, etc.).
     ext: Vec<ExtBifEntry>,
+    /// Resolver-only index for process-context BIFs.
+    ///
+    /// Not consulted by [`BifTable::lookup`] (runtime dispatch); only by
+    /// [`BifTable::resolve_bif`] (IR lowering). Indices are in the sentinel
+    /// range starting at [`PROCESS_BIF_SENTINEL_BASE`].
+    process_resolver: HashMap<(String, String, u32), BifRef>,
 }
 
 impl BifTable {
@@ -1916,6 +1938,7 @@ impl BifTable {
         Self {
             by_mfa,
             ext: Vec::new(),
+            process_resolver: HashMap::new(),
         }
     }
 
@@ -2031,12 +2054,26 @@ impl BifTable {
     /// Retrieves the entry and invokes the BIF body shim with `args`.
     /// Panics if the [`BifRef`] is out of range (a programming error;
     /// the interpreter should only dispatch valid refs).
+    ///
+    /// Panics with a descriptive diagnostic if `bif` is a process-BIF
+    /// sentinel (index >= [`PROCESS_BIF_SENTINEL_BASE`]): those BIFs require
+    /// `ProcessTable` access and must be dispatched via the
+    /// `ProcessBifCtx` path, not the `BifFn` path.
     pub fn dispatch(
         &self,
         bif: BifRef,
         args: &[Term],
     ) -> Result<dreamvm_error::BifReturn, Exception> {
         let idx = bif.index() as usize;
+        if bif.index() >= PROCESS_BIF_SENTINEL_BASE {
+            panic!(
+                "BifRef({}) is a process-BIF sentinel -- a process-context BIF was dispatched \
+                 through the BifFn path, which has no ProcessTable access. OTP should never \
+                 emit gc_bif*/bif1/bif2 for process-aware BIFs (they arrive via call_ext and \
+                 are routed through ProcessBifCtx). This is an IR-lowering or OTP-version bug.",
+                bif.index()
+            );
+        }
         if idx < BIF_REGISTRY.len() {
             (BIF_REGISTRY[idx].func)(args)
         } else {
@@ -2056,6 +2093,47 @@ impl BifTable {
     /// Return the total number of registered BIFs (static + ext).
     pub fn total_len(&self) -> usize {
         BIF_REGISTRY.len() + self.ext.len()
+    }
+
+    /// Populate the resolver-only index for process-context BIFs.
+    ///
+    /// After this call, [`BifTable::resolve_bif`] returns `Some(BifRef)` for
+    /// every MFA in [`crate::process::PROCESS_BIF_REGISTRY`]. The returned
+    /// [`BifRef`] values use sentinel indices (>= [`PROCESS_BIF_SENTINEL_BASE`])
+    /// that are outside the normal dispatch range.
+    ///
+    /// **This does NOT touch the runtime dispatch path.** [`BifTable::lookup`]
+    /// is unchanged; the interpreter's `static_bif_ref` lookup still returns
+    /// `None` for process BIFs, leaving the `ProcessBifCtx` fallback chain
+    /// intact.
+    ///
+    /// **Why resolver stubs, not real entries.** Process BIFs require `&Pid`
+    /// and `&mut ProcessTable` context that the `BifFn` signature
+    /// (`fn(&[Term]) -> Result<BifReturn, Exception>`) cannot carry. OTP never
+    /// emits `gc_bif*` / `bif1` / `bif2` for process-context BIFs (they
+    /// arrive via `call_ext` and are intercepted by `ProcessBifCtx`). If a
+    /// future OTP version changes that, [`BifTable::dispatch`] detects the
+    /// sentinel index and panics with a diagnostic rather than silently
+    /// corrupting state.
+    ///
+    /// Must be called at most once; panics in debug builds on duplicate MFA.
+    pub fn extend_process_bif_resolver(&mut self) {
+        for (offset, entry) in crate::process::PROCESS_BIF_REGISTRY.iter().enumerate() {
+            let key = (
+                entry.module.to_string(),
+                entry.function.to_string(),
+                entry.arity,
+            );
+            let sentinel = BifRef::new(PROCESS_BIF_SENTINEL_BASE + offset as u32);
+            debug_assert!(
+                !self.process_resolver.contains_key(&key),
+                "duplicate process BIF resolver entry for {}:{}/{}",
+                entry.module,
+                entry.function,
+                entry.arity,
+            );
+            self.process_resolver.insert(key, sentinel);
+        }
     }
 }
 
@@ -2088,8 +2166,26 @@ impl Default for BifTable {
 }
 
 impl BifResolver for BifTable {
+    /// Resolve an MFA to a [`BifRef`] at IR-lowering time.
+    ///
+    /// Checks the runtime dispatch table first (`by_mfa`: static +
+    /// ext BIFs). If not found there, checks the resolver-only index
+    /// populated by [`BifTable::extend_process_bif_resolver`] for
+    /// process-context BIFs.
+    ///
+    /// The sentinel [`BifRef`] values returned for process BIFs are
+    /// valid at lowering time; if ever dispatched at runtime via the
+    /// `BifFn` path, [`BifTable::dispatch`] panics with a diagnostic.
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
+            .or_else(|| {
+                let key = (
+                    module.as_str().to_string(),
+                    function.as_str().to_string(),
+                    arity,
+                );
+                self.process_resolver.get(&key).copied()
+            })
     }
 }
 
@@ -2316,6 +2412,100 @@ mod tests {
             table.total_len(),
             before + 1,
             "after extend with one entry, total_len must be static + 1"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // extend_process_bif_resolver: process BIF sentinel indices are
+    // resolvable via resolve_bif but NOT via lookup (runtime dispatch path)
+    // -----------------------------------------------------------------------
+
+    fn atom(s: &str) -> erly_symbols::Atom {
+        erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom")
+    }
+
+    #[test]
+    fn extend_process_bif_resolver_makes_process_bif_resolvable_via_resolve_bif() {
+        // After extend_process_bif_resolver, resolve_bif returns Some for
+        // erlang:self/0. This closes the latent IrError::UnknownBif gap
+        // described in the BifTable::resolve_bif backlog entry.
+        use dreamvm_term::BifResolver;
+        let mut table = BifTable::new();
+        table.extend_process_bif_resolver();
+        let bif_ref = table.resolve_bif(&atom("erlang"), &atom("self"), 0);
+        assert!(
+            bif_ref.is_some(),
+            "erlang:self/0 must resolve via resolve_bif after extend_process_bif_resolver"
+        );
+    }
+
+    #[test]
+    fn extend_process_bif_resolver_does_not_affect_lookup() {
+        // The runtime dispatch path (BifTable::lookup) must NOT return Some
+        // for process BIFs -- that would bypass ProcessBifCtx and dispatch
+        // the sentinel through BifFn, which panics.
+        let mut table = BifTable::new();
+        table.extend_process_bif_resolver();
+        let bif_ref = table.lookup("erlang", "self", 0);
+        assert!(
+            bif_ref.is_none(),
+            "erlang:self/0 must NOT appear in lookup() -- runtime dispatch goes via ProcessBifCtx"
+        );
+    }
+
+    #[test]
+    fn extend_process_bif_resolver_sentinel_index_is_in_sentinel_range() {
+        // Sentinel BifRef indices must be >= PROCESS_BIF_SENTINEL_BASE so
+        // BifTable::dispatch detects and panics on them if ever called.
+        use dreamvm_term::BifResolver;
+        let mut table = BifTable::new();
+        table.extend_process_bif_resolver();
+        let bif_ref = table
+            .resolve_bif(&atom("erlang"), &atom("self"), 0)
+            .expect("erlang:self/0 must resolve");
+        assert!(
+            bif_ref.index() >= super::PROCESS_BIF_SENTINEL_BASE,
+            "process BIF sentinel BifRef index {} must be >= PROCESS_BIF_SENTINEL_BASE {}",
+            bif_ref.index(),
+            super::PROCESS_BIF_SENTINEL_BASE,
+        );
+    }
+
+    #[test]
+    fn extend_process_bif_resolver_covers_representative_mfas() {
+        // Spot-check representative process BIFs via the resolver path.
+        use dreamvm_term::BifResolver;
+        let mut table = BifTable::new();
+        table.extend_process_bif_resolver();
+        for (m, f, a) in [
+            ("erlang", "self", 0),
+            ("erlang", "node", 0),
+            ("erlang", "send", 2),
+            ("erlang", "spawn", 3),
+            ("erlang", "spawn_link", 3),
+            ("erlang", "exit", 2),
+            ("erlang", "monitor", 2),
+            ("erlang", "link", 1),
+            ("erlang", "whereis", 1),
+        ] {
+            assert!(
+                table.resolve_bif(&atom(m), &atom(f), a).is_some(),
+                "{m}:{f}/{a} must resolve via resolve_bif after extend_process_bif_resolver"
+            );
+        }
+    }
+
+    #[test]
+    fn extend_process_bif_resolver_total_len_is_unchanged() {
+        // extend_process_bif_resolver must not alter total_len() (no ext entries
+        // are added -- only the resolver-only map is populated).
+        let mut table = BifTable::new();
+        let before = table.total_len();
+        table.extend_process_bif_resolver();
+        let after = table.total_len();
+        assert_eq!(
+            before, after,
+            "total_len must not change after extend_process_bif_resolver (resolver-only)"
         );
     }
 }

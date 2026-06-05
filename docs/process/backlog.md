@@ -140,20 +140,6 @@ Each names the trigger that promotes it.
 
 In-DREAM cleanup blocked on concrete dependencies.
 
-- **`BifTable::resolve_bif` only covers `BIF_REGISTRY`, not
-  `PROCESS_BIF_REGISTRY`.** IR lowering's `require_bif` calls
-  `bif_resolver.resolve_bif(...)`. The resolver is implemented
-  only for the static `BifTable`. Today this is fine because
-  the gc_bif / bif1 / bif2 / bif3 opcodes (which use
-  `require_bif`) are never emitted for process-BIFs by OTP --
-  they're for arithmetic, comparison, list ops, etc. The
-  `bif0` opcode uses `require_ext_func` (no resolver
-  requirement) which is why `erlang:node/0` works as a
-  process-BIF. Latent risk: if a future OTP bump emits
-  `gc_bif*` for any process-BIF, the lowering fails with
-  `IrError::UnknownBif`. Worth tracking; the fix is to thread
-  the `ProcessBifTable` through the resolver chain.
-
 - **`#[bif]` macro registry entries still hand-listed.** The macro
   now emits the per-arity `_shim` wrapper (the
   `BifFn = fn(&[Term]) -> Result<Term, Exception>` sibling) so each

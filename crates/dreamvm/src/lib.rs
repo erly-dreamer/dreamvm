@@ -205,6 +205,18 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
+    // --- process-BIF resolver stubs ---
+    // Populates the resolver-only index so that BifTable::resolve_bif
+    // (called at IR-lowering time) returns Some(BifRef) for every
+    // PROCESS_BIF_REGISTRY MFA. This closes the latent IrError::UnknownBif
+    // risk if a future OTP version emits gc_bif*/bif1/bif2 for a
+    // process-context BIF.
+    //
+    // The resolver-only stubs are NOT inserted into the runtime dispatch
+    // path (BifTable::by_mfa / BifTable::lookup), so the existing
+    // ProcessBifCtx fallback in the interpreter is unaffected.
+    table.extend_process_bif_resolver();
+
     table
 }
 
