@@ -221,9 +221,10 @@ Closed in v0.6 Chain D batch:
 - **`process_info(Pid, X)` for X in {current_function,
   current_location, current_stacktrace, dictionary, heap_size,
   stack_size, reductions, status, memory, total_heap_size,
-  garbage_collection, initial_call, monitored_by}**. Currently
-  stubs / zeros. Required for OTP introspection tooling and crash
-  reports.
+  garbage_collection}**. Currently stubs / zeros. Required for OTP
+  introspection tooling and crash reports. (`initial_call` and
+  `monitored_by` landed; `backtrace` / `last_calls` are stubbed --
+  see dreamvm-bif-erlang.md deferred section.)
 - **`erlang:suspend_process/1`** + `Suspended` process state.
   Missing; OTP debugger relies on it.
 
@@ -233,9 +234,9 @@ Closed in v0.6 Chain D batch:
 - `erlang:function_exported/3` for user modules (returns `false`
   today regardless of load state).
 - `erlang:load_nif/2` honest result (real load or honest error).
-- `erlang:nif_error/2` carry `Args` for stacktrace.
-- `erlang:error/3` EEP-54 `error_info` map (OTP 24+).
-- `erlang:get_stacktrace/0` real stacktrace (currently `[]`).
+- `erlang:error/3` EEP-54 `error_info` map (OTP 24+) -- options accepted
+  and discarded; materialising the map in the stacktrace is deferred
+  (no real consumer at v0.6; see dreamvm-bif-erlang.md).
 - `erlang:statistics/1` (missing from BIF table).
 - `erlang:universaltime_to_localtime/1` real timezone (currently
   UTC).
@@ -271,11 +272,9 @@ Closed in v0.6 Chain D batch:
   calling `halt/1` hits `undef`).
 - `erlang:process_info/1` (arity 1, all-keys form; currently
   not registered).
-- `process_info/2` keys: `initial_call` (persist `SpawnIntent::
-  Mfa` on `Process`), `monitored_by` (expose `monitors_in`
-  set), `total_heap_size` + `garbage_collection` map (GC
-  substrate dependency), `backtrace` / `last_calls` (stacktrace
-  materialisation).
+- `process_info/2` keys: `total_heap_size` + `garbage_collection` map
+  (GC substrate dependency). (`initial_call`, `monitored_by`, `backtrace`
+  stub, `last_calls` stub all landed.)
 - `erlang:system_info` missing keys: `atom_count`, `atom_limit`,
   `ets_count`, `ets_limit`, `port_count`, `port_limit`,
   `memory`, `allocated_areas`, `lock_counters`,
