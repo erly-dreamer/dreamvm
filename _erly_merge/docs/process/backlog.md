@@ -39,14 +39,6 @@ removed entirely; git log carries the history.
     heuristic strips `//`-prefixed lines but would still inflate on
     block-commented `#[test]` (inside `/* ... */`). No instances
     currently in the tree; revisit if a test file gains one.
-  - *Conformance battery `find_name_for_pid` O(N) per `register_name`.*
-    Toolbox-scale fine; quadratic for a host registering many named
-    children. **Trigger:** a host with hundreds of named children
-    surfaces a scaling concern.
-  - *Conformance battery is one big test.* All scenarios run in
-    `run_all`; first failing assertion stops the whole battery.
-    **Trigger:** a chunk where a battery failure obscures multiple
-    unrelated regressions.
 
 - **`erly-otp-harness` `MockAdapter` modes 5, 7, 8 (design-blocked).**
   Layering rationale recorded in `docs/by-design.md`:
@@ -61,10 +53,6 @@ removed entirely; git log carries the history.
     `erly-otp-harness::mock_tls` module.
   - *Mode 8: `with_panicking_handler`* -- needs a wrapper around event
     dispatch at the consumer-event level, beyond the `Adapter` trait.
-
-  v2 enhancements on `OtpClusterFixture` (per-node specs via
-  `from_specs(Vec<OtpNodeSpec>)`, lifting the size cap above 5) deferred
-  until a consumer needs them.
 
 - **Multi-toolchain fixture regeneration.** Workspace pins one OTP
   version in `mise.toml`; per-row fixture regeneration is deferred
