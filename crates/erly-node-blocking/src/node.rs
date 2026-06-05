@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use erly_app_runtime_blocking::AppRuntimeClient;
 use erly_code_blocking::CodeClient;
+use erly_cprof_blocking::CprofClient;
 use erly_erldist::{Adapter, PeerInfo};
 use erly_erldist::{AltactTarget, MonitorTarget, SpawnReplyFlags, SpawnResult};
 use erly_erldist::{DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole};
@@ -2013,6 +2014,25 @@ impl Node {
         let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
         Ok((
             CodeClient::with_adapter(handle, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound `erly-cprof-blocking` client targeting `peer` (ADR
+    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`CprofClient`] via its
+    /// `with_adapter` entry point. `cprof` BIFs use the rex `gen_server:call`
+    /// path (no spawn negotiation), matching `CprofClient::connect`.
+    ///
+    /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
+    /// connection.
+    pub fn start_cprof_blocking(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<(CprofClient<NodePeerHandle>, Pid, Mailbox), NodeError> {
+        let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
+        Ok((
+            CprofClient::with_adapter(handle, rpc, peer_info),
             pid,
             mailbox,
         ))

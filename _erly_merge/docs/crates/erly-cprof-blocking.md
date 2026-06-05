@@ -162,8 +162,8 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   Mode-A initiator-only consumers with no `erly-node-blocking` use this
   path. This is the only constructor shipping today.
 
-- **Node-bound** (`Node::start_cprof_blocking`, anticipated; hosted
-  on `erly-node-blocking` per ADR 0025). When a
+- **Node-bound** (`Node::start_cprof_blocking`, **shipped**;
+  hosted on `erly-node-blocking` per ADR 0025). When a
   consumer is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the
@@ -171,9 +171,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   Reply routing lands in a real mailbox; `group_leader:
   self_pid` becomes meaningful (IO arrives as messages, not
   silent drops); peer-side `process_info(Pid, ...)` sees a
-  real live pid. Lands when the first Node-hosted consumer
-  materialises (likely Wave-4 alongside `erly-node-blocking`'s
-  buildout).
+  real live pid.
 
 Both constructors share the rest of the public surface (sample,
 start, analyse, stop, restart, peer, close); state-machine
