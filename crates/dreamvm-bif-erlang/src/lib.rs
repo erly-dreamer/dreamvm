@@ -50,6 +50,7 @@ mod dispatch;
 mod exc;
 pub mod export_registry;
 pub(crate) mod io_format;
+pub mod lifecycle;
 mod math_mod;
 mod numeric;
 mod phash2;
@@ -64,6 +65,7 @@ mod unicode;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};
 pub use export_registry::ExportRegistry;
+pub use lifecycle::{get_default_cookie, seed_default_cookie, seed_node_alive};
 pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,
