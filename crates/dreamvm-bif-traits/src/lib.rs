@@ -97,6 +97,48 @@ pub trait BifProcess {
         args: &[Term],
         ctx: Option<&mut Self::Ctx<'_>>,
     ) -> Result<Term, Exception>;
+
+    /// Set up a closure for asynchronous trap+resume dispatch (#54 chunks 4-5).
+    ///
+    /// Called by higher-order BIF bodies that want to park the current process
+    /// and resume after the closure returns (instead of running the closure
+    /// synchronously via [`Self::apply_fun`]).
+    ///
+    /// When `Some(())` is returned, the implementation has:
+    /// - Placed `args` in the process X-registers.
+    /// - Placed the closure's captured environment in the X-registers following
+    ///   the args (matching OTP's `call_fun` env layout).
+    /// - Pushed an `APPLY_FUN_RETURN_SENTINEL` frame on the call stack.
+    /// - Set `self.ip` to the closure's entry label offset.
+    ///
+    /// The BIF body then returns `BifReturn::ApplyFunCall { cont }` to the
+    /// dispatcher; the dispatcher issues `InterpError::ApplyFunRequested`,
+    /// and the scheduler parks the process with `pending_apply_fun = Some(cont)`.
+    /// The closure runs through the normal preemptible dispatch loop on the
+    /// next scheduler slot. On `APPLY_FUN_RETURN_SENTINEL` pop (clean return),
+    /// the scheduler calls the HO BIF's resume hook with the closure result.
+    ///
+    /// Returns `Ok(None)` on stub implementations (unit test stubs) -- the
+    /// BIF body falls back to the synchronous [`Self::apply_fun`] path.
+    ///
+    /// Returns `Err(Exception)` if the fun_term is invalid (badarity, badfun)
+    /// or if the closure is an external-fun pointing to a native BIF that cannot
+    /// be run asynchronously (the BIF body falls back to [`Self::apply_fun`]
+    /// for that variant). Returning `Ok(None)` is always safe as a fallback.
+    ///
+    /// Only regular closures (fun_label != `u32::MAX`) are set up on the first
+    /// call. External-fun references (fun M:F/A) whose target is a native BIF
+    /// dispatch synchronously via the BIF table; external-fun references to
+    /// user-module functions are deferred to a later chunk.
+    fn setup_closure_entry(
+        &mut self,
+        _fun_term: &Term,
+        _args: &[Term],
+        _ctx: Option<&mut Self::Ctx<'_>>,
+    ) -> Result<Option<()>, Exception> {
+        // Default: not a real interpreter; fall back to apply_fun.
+        Ok(None)
+    }
 }
 
 /// Per-pool monomorphization knobs the `#[bif]`-generated wrapper

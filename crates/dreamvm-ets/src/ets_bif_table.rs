@@ -802,6 +802,7 @@ impl Default for EtsBifTable {
 // ---------------------------------------------------------------------------
 
 use dreamvm_bif_traits::BifProcess;
+use dreamvm_error::{BifReturn, EtsFoldKind};
 
 /// Which fold direction an ETS HO BIF entry performs.
 ///
@@ -932,15 +933,25 @@ impl EtsHoBifTable {
     /// Generic over `P` (not `dyn`) because naming `P::Ctx<'_>` requires the
     /// concrete process type; the `#[bif]` dispatch path monomorphizes this
     /// at the interp call site where `P` is known.
+    /// Fold a pre-computed object snapshot, calling `Fun(Object, Acc)`.
+    ///
+    /// (#54 chunk 5) Returns `BifReturn::ApplyFunCall { cont }` when running
+    /// inside a real interpreter (trap+resume path), or `BifReturn::Term(acc)`
+    /// when all objects have been processed synchronously (stub processes).
+    ///
+    /// `args` is the original `[Fun, Acc0, TableId]` slice; `objects` is the
+    /// pre-ordered snapshot; `fold_kind` is the traversal direction (from the
+    /// registry entry's `FoldKind`, mapped to `EtsFoldKind` for the continuation).
     pub fn fold<P: BifProcess + ?Sized>(
         &self,
         proc: &mut P,
         ctx: Option<&mut P::Ctx<'_>>,
         args: &[Term],
         objects: Vec<Term>,
-    ) -> Result<Term, Exception> {
+        fold_kind: EtsFoldKind,
+    ) -> Result<BifReturn, Exception> {
         debug_assert_eq!(args.len(), 3);
-        crate::registry::fold_objects(proc, ctx, &args[0], args[1].clone(), objects)
+        crate::registry::fold_objects(proc, ctx, &args[0], args[1].clone(), objects, fold_kind)
             .map_err(|e| e.into_exception())
     }
 }

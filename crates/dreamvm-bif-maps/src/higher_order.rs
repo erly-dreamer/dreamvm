@@ -1,22 +1,19 @@
-//! Higher-order `maps:*` BIFs (v0.4 A4).
+//! Higher-order `maps:*` BIFs (v0.4 A4, migrated to trap+resume in #54 chunks 4-5).
 //!
-//! These BIFs take a `Fun` term as an argument and call it via
-//! `BifProcess::apply_fun`. Each is generic over `P: BifProcess` (so it can
-//! name `P::Ctx<'_>`) and registered by metadata in `HO_BIF_REGISTRY`;
-//! `HoBifTable::dispatch::<P>` maps the index to the matching function.
+//! `maps:update_with/{3,4}` take a `Fun` term as an argument.  They use the
+//! trap+resume substrate (#54): when the implementation is a real interpreter
+//! (`BifProcess::setup_closure_entry` returns `Some`), the closure is set up
+//! for asynchronous dispatch and the BIF returns `BifReturn::ApplyFunCall`.
+//! On stub processes (unit tests), `setup_closure_entry` returns `None` and
+//! the synchronous `apply_fun` path is used as a fallback.
 //!
 //! ## OTP sources (`lib/stdlib/src/maps.erl`)
 //!
-//! - `map/2`:       line 926  `map(Fun, Map) when is_map(Map), ...`
-//! - `filter/2`:    line 700 (filter only; filtermap uses a sub-function)
-//! - `fold/3`:      line 881  `fold(Fun, Init, Map) when is_map(Map), ...`
-//! - `foreach/2`:   line 830  `foreach(Fun, Map) when is_map(Map), ...`
-//! - `filtermap/2`: line 778  `filtermap(Fun, Map) when is_map(Map), ...`
+//! - `update_with/3`: line 629  `update_with(Key, Fun, Map) when ...`
+//! - `update_with/4`: line 659  `update_with(Key, Fun, Init, Map) when ...`
 //!
 //! ## Notes
 //!
-//! - All 5 BIFs operate directly on `Repr::Map` pairs (sorted Vec). They
-//!   raise `{badmap, Arg}` if the map argument is not a map, matching OTP.
 //! - `iterator/1`, `iterator/2`, and `next/1` are deferred: they require
 //!   the internal BEAM iterator protocol (`erts_internal:map_next`) which
 //!   has no layer-6 equivalent. The interp returns `undef` for those MFAs.
@@ -24,7 +21,7 @@
 #![forbid(unsafe_code)]
 
 use dreamvm_bif_traits::BifProcess;
-use dreamvm_error::Exception;
+use dreamvm_error::{ApplyFunContinuation, BifReturn, Exception};
 use dreamvm_term::Term;
 
 use crate::helpers::{as_map, badkey, badmap, make_map_sorted, map_put};
@@ -76,26 +73,57 @@ fn reborrow_ctx<'a, C: ?Sized>(ctx: &'a mut Option<&mut C>) -> Option<&'a mut C>
 /// Raises `error:{badkey, Key}` if `Key` is not present.
 /// Propagates exceptions raised by `Fun`.
 ///
+/// (#54 chunk 4) When running inside a real interpreter,
+/// `setup_closure_entry` is used to set up the closure for async dispatch.
+/// The BIF returns `BifReturn::ApplyFunCall { cont }` so the scheduler can
+/// park the process. On resume (after the closure returns), `resume_maps_update_with`
+/// splices the new value into the map and returns it.
+///
+/// On stub processes (unit tests), falls back to the synchronous `apply_fun` path.
+///
 /// (Supervisor's `set_pid/3` uses this BIF on each restart to update the
 /// child's pid in the children map; G1f surfaced its absence.)
 pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 3);
     let key = &args[0];
     let fun_term = &args[1];
     let map = &args[2];
     let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
-    let old_value = match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
-        Ok(idx) => pairs[idx].1.clone(),
+    let (idx, old_value) = match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
+        Ok(idx) => (idx, pairs[idx].1.clone()),
         Err(_) => return Err(badkey(key.clone())),
     };
     process.charge_reductions(1);
+
+    // Try the trap+resume path (real interpreter only).
+    match process.setup_closure_entry(
+        fun_term,
+        std::slice::from_ref(&old_value),
+        reborrow_ctx(&mut ctx),
+    )? {
+        Some(()) => {
+            // Closure is set up; return ApplyFunCall so the dispatcher parks.
+            return Ok(BifReturn::ApplyFunCall {
+                cont: ApplyFunContinuation::MapsUpdateWith3 {
+                    pairs: pairs.clone(),
+                    key: key.clone(),
+                    idx,
+                },
+            });
+        }
+        None => {
+            // Stub process / external fun fallback: call synchronously.
+        }
+    }
+
+    // Synchronous fallback (stub processes, external funs).
     let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
     let new_pairs = map_put(pairs.clone(), key.clone(), new_value);
-    Ok(make_map_sorted(new_pairs))
+    Ok(BifReturn::Term(make_map_sorted(new_pairs)))
 }
 
 // ---------------------------------------------------------------------------
@@ -116,27 +144,90 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
 ///
 /// Raises `error:{badmap, Map}` if `Map` is not a map.
 /// Propagates exceptions raised by `Fun`.
+///
+/// (#54 chunk 4) Same trap+resume substrate as `update_with/3`. When key is
+/// present, sets up the closure and returns `ApplyFunCall`. When key is
+/// absent, inserts `Init` and returns `Term(updated_map)` synchronously
+/// (no fun call needed; no trap).
 pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 4);
     let key = &args[0];
     let fun_term = &args[1];
     let init = &args[2];
     let map = &args[3];
     let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
-    let new_value = match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
+    match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
         Ok(idx) => {
             let old_value = pairs[idx].1.clone();
             process.charge_reductions(1);
-            process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?
+
+            // Try the trap+resume path (real interpreter only).
+            match process.setup_closure_entry(
+                fun_term,
+                std::slice::from_ref(&old_value),
+                reborrow_ctx(&mut ctx),
+            )? {
+                Some(()) => {
+                    return Ok(BifReturn::ApplyFunCall {
+                        cont: ApplyFunContinuation::MapsUpdateWith4 {
+                            pairs: pairs.clone(),
+                            key: key.clone(),
+                            idx,
+                        },
+                    });
+                }
+                None => {
+                    // Synchronous fallback.
+                }
+            }
+
+            let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
+            let new_pairs = map_put(pairs.clone(), key.clone(), new_value);
+            Ok(BifReturn::Term(make_map_sorted(new_pairs)))
         }
-        Err(_) => init.clone(),
-    };
-    let new_pairs = map_put(pairs.clone(), key.clone(), new_value);
-    Ok(make_map_sorted(new_pairs))
+        Err(_) => {
+            // Key absent: insert Init directly, no fun call.
+            let new_pairs = map_put(pairs.clone(), key.clone(), init.clone());
+            Ok(BifReturn::Term(make_map_sorted(new_pairs)))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resume hooks -- called by the scheduler after the closure returns (#54 chunk 4)
+// ---------------------------------------------------------------------------
+
+/// Resume hook for `maps:update_with/3`.
+///
+/// Called by the scheduler at `APPLY_FUN_RETURN_SENTINEL` pop with the
+/// closure's return value (`closure_result`). Splices `closure_result` as
+/// the new value at `idx` in `pairs` and returns the updated map.
+///
+/// Returns `BifReturn::Term(updated_map)` -- a single fun call, no next
+/// iteration.
+pub fn resume_maps_update_with_3(
+    pairs: Vec<(Term, Term)>,
+    key: Term,
+    _idx: usize,
+    closure_result: Term,
+) -> Result<BifReturn, Exception> {
+    let new_pairs = map_put(pairs, key, closure_result);
+    Ok(BifReturn::Term(make_map_sorted(new_pairs)))
+}
+
+/// Resume hook for `maps:update_with/4`. Same shape as `/3`.
+pub fn resume_maps_update_with_4(
+    pairs: Vec<(Term, Term)>,
+    key: Term,
+    _idx: usize,
+    closure_result: Term,
+) -> Result<BifReturn, Exception> {
+    let new_pairs = map_put(pairs, key, closure_result);
+    Ok(BifReturn::Term(make_map_sorted(new_pairs)))
 }
 
 // ---------------------------------------------------------------------------
@@ -147,26 +238,17 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
 mod tests {
     use super::*;
     use dreamvm_term::Repr;
-    use std::sync::OnceLock;
-
-    fn cached_true_atom() -> erly_symbols::Atom {
-        static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-        TRUE_ATOM
-            .get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("valid ASCII atom"))
-            .clone()
-    }
 
     // -----------------------------------------------------------------------
     // Stub BifProcess for unit testing (no interpreter needed).
     //
+    // `setup_closure_entry` returns `Ok(None)` (the default trait impl) so the
+    // BIF falls back to the synchronous `apply_fun` path. Tests verify that the
+    // synchronous path still computes the correct map values.
+    //
     // Maps HO BIFs call Fun(Key, Value) or Fun(Key, Value, Acc). The stub
     // dispatches on fun_term:
-    //   Int(0) -- (k, v) -> v          (identity on value; returns second arg)
-    //   Int(1) -- always returns true
-    //   Int(2) -- always returns false
-    //   Int(3) -- (k, v) -> v * 2      (double the integer value)
-    //   Int(4) -- (k, v, acc) -> acc + v (fold-add on value)
-    //   Int(5) -- (k, v) -> {true, v*2}  (filtermap: double-and-keep)
+    //   Int(6) -- (V) -> V + 100 (used by update_with tests)
     // -----------------------------------------------------------------------
 
     struct StubProcess;
@@ -183,33 +265,6 @@ mod tests {
             _ctx: Option<&mut ()>,
         ) -> Result<Term, Exception> {
             match &fun_term.0 {
-                // identity on value (returns second arg)
-                Repr::Int(0) => Ok(args[1].clone()),
-                // always true
-                Repr::Int(1) => Ok(true_term()),
-                // always false
-                Repr::Int(2) => Ok(false_term()),
-                // double the integer value (second arg)
-                Repr::Int(3) => match &args[1].0 {
-                    Repr::Int(v) => Ok(Term(Repr::Int(v * 2))),
-                    _ => Err(Exception::badarg_no_interner()),
-                },
-                // fold-add: acc + value (args[2] = acc, args[1] = value)
-                Repr::Int(4) => match (&args[1].0, &args[2].0) {
-                    (Repr::Int(v), Repr::Int(acc)) => Ok(Term(Repr::Int(v + acc))),
-                    _ => Err(Exception::badarg_no_interner()),
-                },
-                // filtermap: {true, value*2} for double-and-keep
-                Repr::Int(5) => match &args[1].0 {
-                    Repr::Int(v) => {
-                        let true_a = cached_true_atom();
-                        Ok(Term(Repr::Tuple(vec![
-                            Term::atom(true_a),
-                            Term(Repr::Int(v * 2)),
-                        ])))
-                    }
-                    _ => Err(Exception::badarg_no_interner()),
-                },
                 // arity-1 fun: (V) -> V + 100 (used by update_with tests)
                 Repr::Int(6) => match &args[0].0 {
                     Repr::Int(v) => Ok(Term(Repr::Int(v + 100))),
@@ -218,14 +273,6 @@ mod tests {
                 _ => Err(Exception::badarg_no_interner()),
             }
         }
-    }
-
-    fn true_term() -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(b"true").unwrap())
-    }
-
-    fn false_term() -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(b"false").unwrap())
     }
 
     fn int(n: i64) -> Term {
@@ -259,7 +306,12 @@ mod tests {
         let input = make_map(vec![(a.clone(), int(1)), (b.clone(), int(2))]);
         let expected = make_map(vec![(a.clone(), int(101)), (b.clone(), int(2))]);
         let result = maps_update_with_3_ho(&mut proc, None, &[a, int(6), input]).unwrap();
-        assert_eq!(result, expected);
+        // Stub process: synchronous path returns BifReturn::Term.
+        let result_term = match result {
+            BifReturn::Term(t) => t,
+            other => panic!("expected BifReturn::Term, got {:?}", other),
+        };
+        assert_eq!(result_term, expected);
     }
 
     #[test]
@@ -291,7 +343,11 @@ mod tests {
         let input = make_map(vec![(a.clone(), int(1))]);
         let expected = make_map(vec![(a.clone(), int(101))]);
         let result = maps_update_with_4_ho(&mut proc, None, &[a, int(6), int(999), input]).unwrap();
-        assert_eq!(result, expected);
+        let result_term = match result {
+            BifReturn::Term(t) => t,
+            other => panic!("expected BifReturn::Term, got {:?}", other),
+        };
+        assert_eq!(result_term, expected);
     }
 
     #[test]
@@ -304,6 +360,29 @@ mod tests {
         let expected = make_map(vec![(a, int(1)), (missing.clone(), int(42))]);
         let result =
             maps_update_with_4_ho(&mut proc, None, &[missing, int(6), int(42), input]).unwrap();
-        assert_eq!(result, expected);
+        let result_term = match result {
+            BifReturn::Term(t) => t,
+            other => panic!("expected BifReturn::Term, got {:?}", other),
+        };
+        assert_eq!(result_term, expected);
+    }
+
+    // -----------------------------------------------------------------------
+    // Resume hooks (unit test with static pairs/key/idx)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn resume_maps_update_with_3_produces_correct_map() {
+        // Simulate: closure returned Term(200) for key `a` at idx 0
+        // in pairs [(a, 1), (b, 2)].
+        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
+        let pairs = vec![(a.clone(), int(1)), (b.clone(), int(2))];
+        let result = resume_maps_update_with_3(pairs, a.clone(), 0, int(200)).unwrap();
+        let expected = make_map(vec![(a, int(200)), (b, int(2))]);
+        match result {
+            BifReturn::Term(t) => assert_eq!(t, expected),
+            other => panic!("expected BifReturn::Term, got {:?}", other),
+        }
     }
 }

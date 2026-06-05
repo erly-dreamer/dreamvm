@@ -126,9 +126,14 @@ pub enum WaitSignal {
 /// to park).
 ///
 /// On wake, the scheduler re-enters the dispatch loop; the closure resumes
-/// normally. On `APPLY_FUN_RETURN_SENTINEL` pop, the dispatcher observes
-/// `pending_apply_fun.is_some()`, takes the continuation, and calls the HO
-/// BIF's resume hook with the closure's result (X[0] at pop time).
+/// normally. When the closure returns normally (APPLY_FUN_RETURN_SENTINEL pop),
+/// the dispatcher surfaces `InterpError::ApplyFunSentinelHit { result }`, and
+/// the scheduler calls the HO BIF's resume hook with the closure result, then
+/// either re-parks (next iteration) or resumes the process at `resume_ip`.
+///
+/// Invariant: `closure_entry_ip` is set by `ProcessImpl::setup_closure_entry`
+/// at BIF-dispatch time. `resume_ip` is the instruction following the HO BIF
+/// call site (set by the scheduler from `InterpError::ApplyFunRequested`).
 #[derive(Debug)]
 pub struct PendingApplyFun {
     /// The HO BIF's typed iteration state. Produced by the BIF via
@@ -140,6 +145,15 @@ pub struct PendingApplyFun {
     /// was just installed and the closure is about to run for the first time
     /// (or has already returned normally).
     pub wait_signal: Option<WaitSignal>,
+    /// The ip of the closure's entry label. Set by `setup_closure_entry` at
+    /// BIF-dispatch time. The scheduler writes `task.interp.ip = closure_entry_ip`
+    /// after installing the continuation so the closure runs from the start on
+    /// the next scheduler slot.
+    pub closure_entry_ip: usize,
+    /// The instruction pointer to resume at after the HO BIF finishes (the
+    /// instruction following the HO BIF call site in the outer function).
+    /// Set by the scheduler from `InterpError::ApplyFunRequested::resume_ip`.
+    pub resume_ip: usize,
 }
 
 // ---------------------------------------------------------------------------

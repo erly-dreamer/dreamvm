@@ -18,6 +18,7 @@
 //! The oracle TOML records the OTP verification expression as documentation.
 
 use dreamvm_bif_traits::BifProcess;
+use dreamvm_error::BifReturn;
 use dreamvm_ets::{AccessMode, EtsError, EtsRegistry, TableOptions, TableType};
 use dreamvm_ets::{term_to_list, vec_to_list};
 use dreamvm_term::{Repr, Term};
@@ -886,9 +887,13 @@ fn oracle_foldl_sums_values() {
         .unwrap();
     let mut proc = SumFoldProcess;
     let fun_term = nil();
-    let result = reg
+    let bif_return = reg
         .foldl(&mut proc, None, &tid, &owner, &fun_term, int(0))
         .unwrap();
+    let result = match bif_return {
+        BifReturn::Term(t) => t,
+        other => panic!("expected BifReturn::Term, got {:?}", other),
+    };
     assert_eq!(result, int(60));
 }
 
@@ -902,9 +907,13 @@ fn oracle_foldl_empty_table_returns_acc0() {
         .unwrap();
     let tid = id.to_term();
     let mut proc = SumFoldProcess;
-    let result = reg
+    let bif_return = reg
         .foldl(&mut proc, None, &tid, &owner, &nil(), atom_term("seed"))
         .unwrap();
+    let result = match bif_return {
+        BifReturn::Term(t) => t,
+        other => panic!("expected BifReturn::Term, got {:?}", other),
+    };
     assert_eq!(result, atom_term("seed"));
 }
 
@@ -927,9 +936,13 @@ fn oracle_foldr_sums_values() {
     reg.insert(&tid, &owner, tuple(vec![int(2), int(15)]))
         .unwrap();
     let mut proc = SumFoldProcess;
-    let result = reg
+    let bif_return = reg
         .foldr(&mut proc, None, &tid, &owner, &nil(), int(0))
         .unwrap();
+    let result = match bif_return {
+        BifReturn::Term(t) => t,
+        other => panic!("expected BifReturn::Term, got {:?}", other),
+    };
     assert_eq!(result, int(20));
 }
 

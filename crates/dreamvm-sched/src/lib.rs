@@ -1510,37 +1510,61 @@ impl Scheduler {
                 self.pool.reenqueue(erl_pid.clone());
                 RunResult::Yielded(erl_pid)
             }
-            Err(InterpError::ApplyFunRequested { resume_ip, cont }) => {
-                // #54: a higher-order BIF returned `BifReturn::ApplyFunCall { cont }`.
+            Err(InterpError::ApplyFunRequested {
+                closure_entry_ip,
+                resume_ip,
+                cont,
+            }) => {
+                // #54 chunks 4-5: a higher-order BIF returned `BifReturn::ApplyFunCall { cont }`.
                 //
-                // The BIF set up closure-body entry on the interpreter state (ip points
-                // at the closure's entry label, APPLY_FUN_RETURN_SENTINEL is on the
-                // call stack). Install the continuation on `Process.pending_apply_fun`
-                // and park in the DISTINCT `ApplyFunWaiting` state so the next slot
-                // can drive the closure body through the normal preemptible dispatch
-                // loop.
+                // `setup_closure_entry` already set up the closure entry on the interpreter
+                // (sentinel on call_stack, ip = closure_entry_ip). Install the continuation
+                // on `Process.pending_apply_fun` and park in `ApplyFunWaiting` so the next
+                // slot runs the closure body through the normal preemptible dispatch loop.
                 //
-                // No BIF body emits `BifReturn::ApplyFunCall` in chunks 1-3 (infrastructure
-                // install); this arm is dead code until chunks 4-5 migrate the real HO BIFs
-                // (`maps:update_with`, `ets:foldl/foldr`). The arm compiles cleanly so the
-                // `InterpError` match remains exhaustive.
+                // `resume_ip` is the instruction following the HO BIF call site (outer);
+                // `closure_entry_ip` is where the closure runs. Set `task.interp.ip =
+                // closure_entry_ip` so the next slot starts at the closure entry.
+                // `resume_ip` is stored on `PendingApplyFun.resume_ip` so the sentinel
+                // handler can return there after the HO BIF finishes.
                 //
                 // Invariant (Q5 in apply-fun design doc): `pending_apply_fun` is `Some`
-                // whenever `status == ApplyFunWaiting`. A `debug_assert!` enforcing
-                // trap-closer-to-running-code ordering when both fields are `Some` will
-                // be added at the wake site (chunks 4-5 will have real paths to test).
+                // whenever `status == ApplyFunWaiting`. When both `pending_trap` and
+                // `pending_apply_fun` are `Some`, the trap represents the INNER (closer-
+                // to-running) closure I/O; `pending_apply_fun` is the OUTER HO BIF
+                // iteration. The scheduler MUST poll the trap before the apply_fun cont.
+                debug_assert!(
+                    self.table
+                        .get(&erl_pid)
+                        .map(|p| p.pending_trap.is_none())
+                        .unwrap_or(true),
+                    "ApplyFunRequested with pending_trap already set -- Q5 invariant violated"
+                );
                 if let Some(proc) = self.table.get_mut(&erl_pid) {
-                    proc.status = ProcessStatus::ApplyFunWaiting;
+                    // The closure hasn't run yet -- it will run on the next slot.
+                    proc.status = ProcessStatus::Runnable;
                     proc.pending_apply_fun = Some(PendingApplyFun {
-                        continuation: *cont,
+                        continuation: (*cont).clone(),
                         wait_signal: None,
+                        closure_entry_ip,
+                        resume_ip,
                     });
                 }
+                // Point the interpreter at the closure entry AND install the
+                // continuation in the interp-side pending_apply_fun so that
+                // handle_sentinel_with_pending_apply_fun can find it during the
+                // next slot.
                 if let Some(task) = self.pool.get_task_mut(&erl_pid) {
-                    task.interp.ip = resume_ip;
+                    task.interp.ip = closure_entry_ip;
+                    task.interp.pending_apply_fun = Some(PendingApplyFun {
+                        continuation: *cont,
+                        wait_signal: None,
+                        closure_entry_ip,
+                        resume_ip,
+                    });
                 }
-                self.pool.park(&erl_pid);
-                RunResult::Waiting(erl_pid)
+                self.pool.reenqueue(erl_pid.clone());
+                RunResult::Yielded(erl_pid)
             }
             Err(other_err) => {
                 // Interpreter fault (framework invariant violation).

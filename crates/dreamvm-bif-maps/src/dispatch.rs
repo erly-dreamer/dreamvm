@@ -32,6 +32,7 @@ use crate::construction::{
 use crate::erts_internal::bif_map_next_shim;
 use crate::higher_order::{maps_update_with_3_ho, maps_update_with_4_ho};
 use crate::iteration::{maps_keys_shim, maps_values_shim};
+use dreamvm_error::BifReturn;
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -393,6 +394,10 @@ impl HoBifTable {
 
     /// Dispatch a higher-order BIF call.
     ///
+    /// Returns `Result<BifReturn, Exception>` so that the caller (the interp
+    /// dispatch site) can handle both synchronous results (`BifReturn::Term`)
+    /// and the trap+resume path (`BifReturn::ApplyFunCall`). (#54 chunk 4)
+    ///
     /// Generic over `P` (not `dyn`) so the HO BIF bodies can name
     /// `P::Ctx<'_>`; the interp monomorphizes at the call site. The registry
     /// index is mapped to the corresponding generic function via the entry's
@@ -403,7 +408,7 @@ impl HoBifTable {
         process: &mut P,
         ctx: Option<&mut P::Ctx<'_>>,
         args: &[Term],
-    ) -> Result<Term, Exception> {
+    ) -> Result<BifReturn, Exception> {
         let entry = HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
             panic!(
                 "HoBifTable index {} out of range (HO_BIF_REGISTRY len {})",

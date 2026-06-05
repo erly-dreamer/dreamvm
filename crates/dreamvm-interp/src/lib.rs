@@ -17,7 +17,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
-use dreamvm_error::{ApplyFunContinuation, BifReturn, Exception};
+use dreamvm_bif_maps::{resume_maps_update_with_3, resume_maps_update_with_4};
+use dreamvm_error::{ApplyFunContinuation, BifReturn, EtsFoldKind, Exception};
+use dreamvm_ets::resume_ets_fold;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg, Instruction,
@@ -802,17 +804,29 @@ pub enum InterpError {
     /// The scheduler handles this by:
     /// 1. Installing `cont` on `Process.pending_apply_fun`.
     /// 2. Setting `process.status = ProcessStatus::ApplyFunWaiting`.
-    /// 3. Setting `task.interp.ip = resume_ip`.
+    /// 3. Setting `task.interp.ip = closure_entry_ip` (not `resume_ip`; the
+    ///    closure runs first).
     /// 4. Parking the process.
+    ///
+    /// `resume_ip` is stored on `PendingApplyFun.resume_ip` so the scheduler
+    /// can return there after the HO BIF's resume hook produces a final result.
     ///
     /// No BIF body emits `BifReturn::ApplyFunCall` in chunks 1-3 (infrastructure
     /// install). The arm compiles cleanly; it becomes reachable from chunk 4
     /// onward when `maps:update_with` and `ets:foldl/foldr` are migrated.
-    #[error("apply_fun call requested by HO BIF (resume ip: {resume_ip})")]
+    #[error(
+        "apply_fun call requested by HO BIF (closure ip: {closure_entry_ip}, resume ip: {resume_ip})"
+    )]
     ApplyFunRequested {
-        /// Instruction pointer to resume at when the closure finishes.
+        /// The instruction pointer at the closure's entry label.
+        /// Set by `ProcessImpl::setup_closure_entry`; the scheduler writes
+        /// this into `task.interp.ip` so the closure runs from the start.
+        closure_entry_ip: usize,
+        /// Instruction pointer to resume at when the HO BIF completes.
         /// Set to the post-BIF-call IP so the process continues execution
-        /// after the closure returns its result.
+        /// after the entire HO BIF (not just the closure) finishes.
+        /// Stored on `PendingApplyFun.resume_ip`; the task ip is set to
+        /// `closure_entry_ip` instead.
         resume_ip: usize,
         /// The HO BIF's typed iteration continuation, to be stored on
         /// `Process.pending_apply_fun` by the scheduler.
@@ -821,6 +835,25 @@ pub enum InterpError {
         /// budget. `ApplyFunContinuation` carries Vec fields per variant;
         /// inlining would add ~160 bytes to every `Err` arm.
         cont: Box<ApplyFunContinuation>,
+    },
+
+    /// The closure body returned via the `APPLY_FUN_RETURN_SENTINEL` barrier
+    /// while `pending_apply_fun` is `Some` (#54 chunks 4-5).
+    ///
+    /// Raised by the `Return` opcode (and the tail-call BIF sentinel arm) when
+    /// they pop the sentinel frame and observe that `pending_apply_fun` is
+    /// currently installed. Signals to the scheduler that the closure finished
+    /// normally; the scheduler takes the continuation, calls the HO BIF resume
+    /// hook with `result` (the closure's return value from X[0]), and either
+    /// installs the next iteration or resumes the process at `resume_ip`.
+    ///
+    /// Distinct from `DispatchStep::Halt` so the dispatch_loop trampoline can
+    /// route this to the scheduler without exiting cleanly (which would trigger
+    /// the normal-process-exit path).
+    #[error("apply_fun closure returned (result sentinel hit)")]
+    ApplyFunSentinelHit {
+        /// The closure's return value (from X[0] at sentinel pop time).
+        result: dreamvm_term::Term,
     },
 }
 
@@ -1152,6 +1185,23 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// loop once consumed, and by the scheduler on a successful load, so it
     /// never leaks into an unrelated later call.
     pub failed_autoload: Option<AtomIndex>,
+
+    /// Pending higher-order BIF continuation (#54 chunks 4-5).
+    ///
+    /// Installed by the interp BIF dispatch site when a HO BIF emits
+    /// `BifReturn::ApplyFunCall { cont }` (after `setup_closure_entry` sets up
+    /// the closure entry). Consumed by `handle_sentinel_with_pending_apply_fun`
+    /// when the APPLY_FUN_RETURN_SENTINEL is popped.
+    ///
+    /// Mirrored on `dreamvm_process::Process.pending_apply_fun` (the scheduler
+    /// installs it there for inter-slot park/wake). The interp-side copy is what
+    /// `handle_sentinel_with_pending_apply_fun` reads; the scheduler-side copy is
+    /// what the wake paths consult.
+    ///
+    /// Invariant: both copies are consistent. The interp sets/clears its copy;
+    /// the scheduler sets/clears the process-table copy at park/wake time.
+    pub pending_apply_fun: Option<dreamvm_process::PendingApplyFun>,
+
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -2921,6 +2971,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             apply_fun_depth: 0,
             fr_regs: Vec::new(),
             failed_autoload: None,
+            pending_apply_fun: None,
             _policy: std::marker::PhantomData,
         }
     }
@@ -3196,6 +3247,146 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         let result = self.apply_fun_inner(fun_term, args, ctx);
         self.apply_fun_depth = self.apply_fun_depth.saturating_sub(1);
         result
+    }
+
+    fn setup_closure_entry(
+        &mut self,
+        fun_term: &Term,
+        args: &[Term],
+        ctx: Option<&mut ProcessBifCtx<'_>>,
+    ) -> Result<Option<()>, Exception> {
+        // Delegate to the inherent method on ProcessImpl.
+        ProcessImpl::setup_closure_entry(self, fun_term, args, ctx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProcessImpl::setup_closure_entry -- inherent method for BifProcess trait impl
+// ---------------------------------------------------------------------------
+
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Set up a regular (label-bearing) closure for asynchronous trap+resume
+    /// dispatch (#54 chunks 4-5). Returns `Ok(Some(()))` on success; the
+    /// caller then returns `BifReturn::ApplyFunCall { cont }` and the
+    /// dispatcher issues `InterpError::ApplyFunRequested`.
+    ///
+    /// Only handles regular closures (fun_label != `u32::MAX`). Returns
+    /// `Ok(None)` for external funs (native BIF or external user-module
+    /// reference) so the BIF body can fall back to `apply_fun`.
+    ///
+    /// After `Ok(Some(()))` returns:
+    /// - `self.ip` is at the closure's entry label offset.
+    /// - `self.call_stack` has `APPLY_FUN_RETURN_SENTINEL` on top.
+    /// - `self.x_regs[0..arity]` hold `args`; `self.x_regs[arity..]` hold
+    ///   the closure's captured environment (env slots).
+    fn setup_closure_entry(
+        &mut self,
+        fun_term: &Term,
+        args: &[Term],
+        ctx: Option<&mut ProcessBifCtx<'_>>,
+    ) -> Result<Option<()>, Exception> {
+        let closure = match &fun_term.0 {
+            Repr::Fun(f) => f.as_ref().clone(),
+            _ => {
+                return Err(dreamvm_error::Exception::badfun_no_interner(
+                    fun_term.clone(),
+                ));
+            }
+        };
+
+        let expected_arity = closure.arity as usize;
+        if args.len() != expected_arity {
+            let args_list = args.iter().rev().fold(Term(Repr::Nil), |acc, t| {
+                Term(Repr::Cons(Box::new((t.clone(), acc))))
+            });
+            return Err(dreamvm_error::Exception::badarity_no_interner(
+                fun_term.clone(),
+                args_list,
+            ));
+        }
+
+        // External fun: fall back to synchronous apply_fun.
+        if closure.fun_label == u32::MAX {
+            return Ok(None);
+        }
+
+        // Regular closure: resolve module.
+        let bif_table_for_autoload = self.bif_table.as_ref().map(Arc::clone);
+        let home_module = self.module.as_ref();
+        let mut ctx = ctx;
+        let module = if let Some(home) = home_module {
+            if home.name == closure.module {
+                Arc::clone(home)
+            } else {
+                let from_table = self
+                    .module_table
+                    .as_ref()
+                    .and_then(|mt| mt.get(&closure.module))
+                    .map(Arc::clone);
+                match from_table {
+                    Some(m) => m,
+                    None => {
+                        // Try autoload.
+                        let loaded = match (ctx.as_deref_mut(), bif_table_for_autoload.as_ref()) {
+                            (Some(c), Some(bt)) => {
+                                match (c.code_server.as_deref_mut(), c.code_path.as_deref()) {
+                                    (Some(server), Some(path)) => inline_load_module(
+                                        server,
+                                        path,
+                                        c.atom_table,
+                                        bt.as_ref(),
+                                        closure.module.atom(),
+                                    ),
+                                    _ => Ok(None),
+                                }
+                            }
+                            _ => Ok(None),
+                        };
+                        match loaded {
+                            Ok(Some(dm)) => {
+                                splice_autoloaded_module(
+                                    &mut self.module_table,
+                                    ctx,
+                                    Arc::clone(&dm),
+                                );
+                                dm
+                            }
+                            Ok(None) | Err(()) => {
+                                return Err(dreamvm_error::Exception::badfun_no_interner(
+                                    fun_term.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            return Err(dreamvm_error::Exception::badarg_no_interner());
+        };
+
+        // Resolve entry label.
+        let entry_ip = module
+            .label_offsets
+            .get(&Label(closure.fun_label))
+            .copied()
+            .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(fun_term.clone()))?;
+
+        // Set up X-registers: args then env.
+        for (i, arg) in args.iter().enumerate() {
+            self.x_regs[i] = arg.clone();
+        }
+        for (i, env_term) in closure.env.iter().enumerate() {
+            self.x_regs[expected_arity + i] = env_term.clone();
+        }
+
+        // Push APPLY_FUN_RETURN_SENTINEL and set ip to closure entry.
+        self.call_stack.push(ReturnFrame {
+            return_ip: APPLY_FUN_RETURN_SENTINEL,
+            return_module: Some(Arc::clone(&module)),
+        });
+        self.ip = entry_ip;
+
+        Ok(Some(()))
     }
 }
 
@@ -4206,11 +4397,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Pop the call stack for a tail exit (tail call whose result is in X[0]).
-    fn tail_return_step(&mut self) -> DispatchStep {
+    ///
+    /// Returns `Err(InterpError::ApplyFunSentinelHit)` when the sentinel frame
+    /// is popped with `pending_apply_fun.is_some()` -- the closure body finished
+    /// inside an HO BIF iteration. The scheduler calls the HO BIF resume hook.
+    fn tail_return_step(&mut self) -> Result<DispatchStep, InterpError> {
         match self.process.call_stack.pop() {
             Some(frame) => {
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                    return DispatchStep::Halt(self.process.x_regs[0].clone());
+                    if self.process.pending_apply_fun.is_some() {
+                        let closure_result = self.process.x_regs[0].clone();
+                        return self.handle_sentinel_with_pending_apply_fun(closure_result);
+                    }
+                    return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
                 }
                 tracing::trace!(
                     target: "dreamvm_interp::tail_return",
@@ -4224,9 +4423,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if let Some(caller_module) = frame.return_module {
                     self.cur_module = caller_module;
                 }
-                DispatchStep::Continue
+                Ok(DispatchStep::Continue)
             }
-            None => DispatchStep::Halt(self.process.x_regs[0].clone()),
+            None => Ok(DispatchStep::Halt(self.process.x_regs[0].clone())),
         }
     }
 
@@ -4801,10 +5000,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         match self.process.call_stack.pop() {
             Some(frame) => {
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                    // `apply_fun` barrier: closure body finished. Return the
-                    // result in X[0] to the recursive dispatch_loop caller
-                    // (`apply_fun`). The outer dispatch_loop continues from
-                    // wherever it was when it invoked the HO BIF.
+                    // `apply_fun` barrier: closure body finished.
+                    if self.process.pending_apply_fun.is_some() {
+                        // (#54 chunk 4+5) A HO BIF parked the process with a
+                        // continuation. Resume the HO BIF with the closure result.
+                        let closure_result = self.process.x_regs[0].clone();
+                        return self.handle_sentinel_with_pending_apply_fun(closure_result);
+                    }
+                    // No pending continuation: old-style apply_fun_inner recursion path.
                     return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
                 }
                 // Per-Return trace (companion to `tail_return`). The tail trace
@@ -4832,6 +5035,93 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             None => return Ok(DispatchStep::Halt(self.process.x_regs[0].clone())),
         };
         Ok(DispatchStep::Continue)
+    }
+
+    // ---------------------------------------------------------------------------
+    // HO BIF sentinel handler (#54 chunks 4-5)
+    // ---------------------------------------------------------------------------
+
+    /// Called when the `APPLY_FUN_RETURN_SENTINEL` is popped with
+    /// `pending_apply_fun.is_some()`. The closure body finished normally;
+    /// `closure_result` is the value in X[0] at pop time.
+    ///
+    /// Dispatches to the appropriate resume hook based on the continuation
+    /// variant, then either:
+    /// - Sets `self.process.ip = resume_ip` and returns `Continue` (final
+    ///   result placed in X[0], outer execution resumes), or
+    /// - Sets up the next iteration (via `setup_closure_entry`) and returns
+    ///   `Continue` (next closure entry in `self.process.ip`).
+    ///
+    /// On exception from the resume hook, returns `Err(InterpError::Exception)`.
+    fn handle_sentinel_with_pending_apply_fun(
+        &mut self,
+        closure_result: dreamvm_term::Term,
+    ) -> Result<DispatchStep, InterpError> {
+        use dreamvm_process::PendingApplyFun;
+
+        let pending = self
+            .process
+            .pending_apply_fun
+            .take()
+            .expect("handle_sentinel_with_pending_apply_fun: pending_apply_fun was None");
+
+        let resume_ip = pending.resume_ip;
+
+        let bif_result = match pending.continuation {
+            ApplyFunContinuation::MapsUpdateWith3 { pairs, key, idx } => {
+                resume_maps_update_with_3(pairs, key, idx, closure_result)
+                    .map_err(InterpError::Exception)?
+            }
+            ApplyFunContinuation::MapsUpdateWith4 { pairs, key, idx } => {
+                resume_maps_update_with_4(pairs, key, idx, closure_result)
+                    .map_err(InterpError::Exception)?
+            }
+            ApplyFunContinuation::EtsFold {
+                objects,
+                next_idx,
+                acc,
+                fun_term,
+                kind,
+            } => {
+                let ctx = self.proc_ctx.as_deref_mut();
+                resume_ets_fold(
+                    self.process,
+                    ctx,
+                    objects,
+                    next_idx,
+                    acc,
+                    fun_term,
+                    kind,
+                    closure_result,
+                )
+                .map_err(InterpError::Exception)?
+            }
+        };
+
+        match bif_result {
+            BifReturn::Term(result) => {
+                // HO BIF is done: place result in X[0] and continue from resume_ip.
+                self.process.x_regs[0] = result;
+                self.process.ip = resume_ip;
+                Ok(DispatchStep::Continue)
+            }
+            BifReturn::ApplyFunCall { cont } => {
+                // Next iteration: closure entry is already set up in self.process.ip
+                // (done by setup_closure_entry inside the resume hook).
+                let closure_entry_ip = self.process.ip;
+                self.process.pending_apply_fun = Some(PendingApplyFun {
+                    continuation: cont,
+                    wait_signal: None,
+                    closure_entry_ip,
+                    resume_ip,
+                });
+                // Continue dispatch: the next instruction is the closure entry.
+                Ok(DispatchStep::Continue)
+            }
+            BifReturn::Trap(_) => {
+                unreachable!("HO BIF resume hooks do not emit Trap")
+            }
+        }
     }
 
     /// call {arity, label}
@@ -4926,13 +5216,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// advances IP and returns `Continue`; tail pops the call stack via
     /// `tail_return_step`. Shared by the simple-shape intercepts that boil
     /// down to "BIF returned a Term, charge nothing, advance".
-    fn finish_intercept_value(&mut self, value: Term, is_tail: bool) -> DispatchStep {
+    fn finish_intercept_value(
+        &mut self,
+        value: Term,
+        is_tail: bool,
+    ) -> Result<DispatchStep, InterpError> {
         self.process.x_regs[0] = value;
         if is_tail {
             self.tail_return_step()
         } else {
             self.process.ip += 1;
-            DispatchStep::Continue
+            Ok(DispatchStep::Continue)
         }
     }
 
@@ -4970,7 +5264,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             DispatchOutcome::Intercept,
         );
         Some(match ac_result {
-            AcDispatchOutcome::Value(result) => Ok(self.finish_intercept_value(result, is_tail)),
+            AcDispatchOutcome::Value(result) => self.finish_intercept_value(result, is_tail),
             AcDispatchOutcome::Raise(exc) => Err(InterpError::Exception(exc)),
             AcDispatchOutcome::Redirect {
                 module: redir_mod,
@@ -5030,7 +5324,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             DispatchOutcome::Intercept,
         );
         Some(match code_result {
-            Ok(v) => Ok(self.finish_intercept_value(v, is_tail)),
+            Ok(v) => self.finish_intercept_value(v, is_tail),
             Err(exc) => Err(InterpError::Exception(exc)),
         })
     }
@@ -5062,7 +5356,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest_arity,
             DispatchOutcome::Intercept,
         );
-        Some(Ok(self.finish_intercept_value(init_result, is_tail)))
+        Some(self.finish_intercept_value(init_result, is_tail))
     }
 
     /// Try the `erl_prim_loader:*` intercept (iter 34). The OTP module sends
@@ -5094,7 +5388,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest_arity,
             DispatchOutcome::Intercept,
         );
-        Some(Ok(self.finish_intercept_value(epl_result, is_tail)))
+        Some(self.finish_intercept_value(epl_result, is_tail))
     }
 
     /// Intercept `standard_error:start_link/0` -- return `ignore` so
@@ -5156,7 +5450,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest_arity,
             DispatchOutcome::Intercept,
         );
-        Some(Ok(self.finish_intercept_value(ignore, is_tail)))
+        Some(self.finish_intercept_value(ignore, is_tail))
     }
 
     /// Try the runtime `erlang:*` / `erts_internal:*` intercept (v0.5 Phase 2
@@ -5189,7 +5483,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             DispatchOutcome::Intercept,
         );
         Some(match rt_result {
-            Ok(v) => Ok(self.finish_intercept_value(v, is_tail)),
+            Ok(v) => self.finish_intercept_value(v, is_tail),
             Err(exc) => Err(InterpError::Exception(exc)),
         })
     }
@@ -5377,6 +5671,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     match self.process.call_stack.pop() {
                         Some(frame) => {
                             if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                                if self.process.pending_apply_fun.is_some() {
+                                    let closure_result = self.process.x_regs[0].clone();
+                                    return Some(
+                                        self.handle_sentinel_with_pending_apply_fun(closure_result),
+                                    );
+                                }
                                 return Some(Ok(DispatchStep::Halt(
                                     self.process.x_regs[0].clone(),
                                 )));
@@ -5426,6 +5726,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if !is_tail {
                         self.process.ip += 1;
                         return Some(Err(InterpError::ApplyFunRequested {
+                            closure_entry_ip: self.process.ip,
                             resume_ip: self.process.ip,
                             cont: Box::new(cont),
                         }));
@@ -5453,7 +5754,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.x_regs[0] = result;
                     ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                     if is_tail {
-                        Some(Ok(self.tail_return_step()))
+                        Some(self.tail_return_step())
                     } else {
                         self.process.ip += 1;
                         Some(Ok(DispatchStep::Continue))
@@ -5483,6 +5784,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     } else {
                         self.process.ip += 1;
                         Some(Err(InterpError::ApplyFunRequested {
+                            closure_entry_ip: self.process.ip,
                             resume_ip: self.process.ip,
                             cont: Box::new(cont),
                         }))
@@ -5513,7 +5815,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(result) => {
                         self.process.x_regs[0] = result;
                         if is_tail {
-                            Some(Ok(self.tail_return_step()))
+                            Some(self.tail_return_step())
                         } else {
                             self.process.ip += 1;
                             Some(Ok(DispatchStep::Continue))
@@ -5648,7 +5950,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(BifReturn::Term(result)) => {
                         self.process.x_regs[0] = result;
                         if is_tail {
-                            Some(Ok(self.tail_return_step()))
+                            Some(self.tail_return_step())
                         } else {
                             self.process.ip += 1;
                             Some(Ok(DispatchStep::Continue))
@@ -5676,6 +5978,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         } else {
                             self.process.ip += 1;
                             Some(Err(InterpError::ApplyFunRequested {
+                                closure_entry_ip: self.process.ip,
                                 resume_ip: self.process.ip,
                                 cont: Box::new(cont),
                             }))
@@ -5957,6 +6260,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                         Ok(BifReturn::ApplyFunCall { cont }) => {
                             return Err(InterpError::ApplyFunRequested {
+                                closure_entry_ip: self.process.ip,
                                 resume_ip: self.process.ip + 1,
                                 cont: Box::new(cont),
                             });
@@ -5994,6 +6298,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 }
                                 Ok(BifReturn::ApplyFunCall { cont }) => {
                                     return Err(InterpError::ApplyFunRequested {
+                                        closure_entry_ip: self.process.ip,
                                         resume_ip: self.process.ip + 1,
                                         cont: Box::new(cont),
                                     });
@@ -6043,7 +6348,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .maps_ho_bif_table
                             .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                         {
-                            // Fallback 2b: higher-order maps BIF (A4).
+                            // Fallback 2b: higher-order maps BIF (A4, #54 chunk 4).
+                            let outer_resume_ip = self.process.ip + 1;
                             let args: Vec<Term> = (0..arg_count)
                                 .map(|i| self.process.x_regs[i].clone())
                                 .collect();
@@ -6056,9 +6362,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 &args,
                             );
                             match result {
-                                Ok(result) => {
+                                Ok(BifReturn::Term(result)) => {
                                     self.process.x_regs[0] = result;
-                                    self.process.ip += 1;
+                                    self.process.ip = outer_resume_ip;
+                                }
+                                Ok(BifReturn::ApplyFunCall { cont }) => {
+                                    // setup_closure_entry set self.process.ip = closure_entry.
+                                    let closure_entry_ip = self.process.ip;
+                                    return Err(InterpError::ApplyFunRequested {
+                                        closure_entry_ip,
+                                        resume_ip: outer_resume_ip,
+                                        cont: Box::new(cont),
+                                    });
+                                }
+                                Ok(BifReturn::Trap(_)) => {
+                                    unreachable!("maps HO BIFs do not trap")
                                 }
                                 Err(exc) => {
                                     return Err(InterpError::Exception(exc));
@@ -6142,22 +6460,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     .and_then(|t| t.lookup(func_name, dest.arity));
                                 if let Some(ho_idx) = ho_idx {
                                     let ho_table = ctx.ets_ho_bif_table.unwrap();
+                                    let outer_resume_ip = self.process.ip + 1;
                                     let args: Vec<Term> = (0..arg_count)
                                         .map(|i| self.process.x_regs[i].clone())
                                         .collect();
                                     let caller_erl = self.process.pid.inner().clone();
-                                    let snapshot = match ctx.ets_registry.as_mut() {
+                                    let (snapshot, fold_kind) = match ctx.ets_registry.as_mut() {
                                         Some(ets) => {
                                             let kind = ho_table.kind(ho_idx);
                                             let tid = &args[2];
-                                            match kind {
-                                                dreamvm_ets::FoldKind::Left => {
-                                                    ets.snapshot_foldl(tid, &caller_erl)
-                                                }
-                                                dreamvm_ets::FoldKind::Right => {
-                                                    ets.snapshot_foldr(tid, &caller_erl)
-                                                }
-                                            }
+                                            let (snap, ek) = match kind {
+                                                dreamvm_ets::FoldKind::Left => (
+                                                    ets.snapshot_foldl(tid, &caller_erl),
+                                                    EtsFoldKind::Left,
+                                                ),
+                                                dreamvm_ets::FoldKind::Right => (
+                                                    ets.snapshot_foldr(tid, &caller_erl),
+                                                    EtsFoldKind::Right,
+                                                ),
+                                            };
+                                            (snap, ek)
                                         }
                                         None => {
                                             return Err(InterpError::UnsupportedInstruction {
@@ -6173,13 +6495,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             Some(ctx),
                                             &args,
                                             objects,
+                                            fold_kind,
                                         ),
                                         Err(e) => Err(e.into_exception()),
                                     };
                                     match result {
-                                        Ok(result) => {
+                                        Ok(BifReturn::Term(result)) => {
                                             self.process.x_regs[0] = result;
-                                            self.process.ip += 1;
+                                            self.process.ip = outer_resume_ip;
+                                        }
+                                        Ok(BifReturn::ApplyFunCall { cont }) => {
+                                            // setup_closure_entry set self.process.ip = closure entry.
+                                            let closure_entry_ip = self.process.ip;
+                                            return Err(InterpError::ApplyFunRequested {
+                                                closure_entry_ip,
+                                                resume_ip: outer_resume_ip,
+                                                cont: Box::new(cont),
+                                            });
+                                        }
+                                        Ok(BifReturn::Trap(_)) => {
+                                            unreachable!("ETS fold does not trap")
                                         }
                                         Err(exc) => {
                                             return Err(InterpError::Exception(exc));
@@ -6426,14 +6761,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // tail-form pops the call stack same as Return.
         if module_name == "erlang" && Self::is_pdict_intercept(func_name, dest.arity) {
             self.dispatch_pdict_intercept(func_name, dest.arity);
-            return Ok(self.tail_return_step());
+            return self.tail_return_step();
         } else if let Some(reply) =
             self.try_process_info_self_intercept(module_name, func_name, dest.arity)
         {
             // erlang:process_info(self(), Key) intercept (tail-call path).
             // Shared with op_call_ext; tail pops same as Return.
             self.process.x_regs[0] = reply;
-            return Ok(self.tail_return_step());
+            return self.tail_return_step();
         } else if let Some(res) =
             self.try_intercept_apply2(module_name, func_name, dest.arity, true)
         {
@@ -6514,6 +6849,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     // sentinel here -> return the result to
                                     // apply_fun, never load the sentinel IP.
                                     if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                                        if self.process.pending_apply_fun.is_some() {
+                                            let closure_result = self.process.x_regs[0].clone();
+                                            return self.handle_sentinel_with_pending_apply_fun(
+                                                closure_result,
+                                            );
+                                        }
                                         return Ok(DispatchStep::Halt(
                                             self.process.x_regs[0].clone(),
                                         ));
@@ -6582,6 +6923,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         self.cur_module = cm;
                                     }
                                     return Err(InterpError::ApplyFunRequested {
+                                        closure_entry_ip: self.process.ip,
                                         resume_ip: self.process.ip,
                                         cont: Box::new(cont),
                                     });
@@ -6631,6 +6973,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         {
                                             ctx.signal_wakeups
                                                 .extend(ctx.table.take_pending_wakeups());
+                                            if self.process.pending_apply_fun.is_some() {
+                                                let closure_result = self.process.x_regs[0].clone();
+                                                return self
+                                                    .handle_sentinel_with_pending_apply_fun(
+                                                        closure_result,
+                                                    );
+                                            }
                                             return Ok(DispatchStep::Halt(
                                                 self.process.x_regs[0].clone(),
                                             ));
@@ -6696,6 +7045,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                 self.cur_module = cm;
                                             }
                                             return Err(InterpError::ApplyFunRequested {
+                                                closure_entry_ip: self.process.ip,
                                                 resume_ip: self.process.ip,
                                                 cont: Box::new(cont),
                                             });
@@ -6733,7 +7083,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             match result {
                                 Ok(result) => {
                                     self.process.x_regs[0] = result;
-                                    return Ok(self.tail_return_step());
+                                    return self.tail_return_step();
                                 }
                                 Err(exc) => {
                                     return Err(InterpError::Exception(exc));
@@ -6743,7 +7093,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .maps_ho_bif_table
                             .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                         {
-                            // Fallback 2b: higher-order maps BIF (tail, A4).
+                            // Fallback 2b: higher-order maps BIF (tail, A4, #54 chunk 4).
+                            // For tail calls, `outer_resume_ip` is the return frame's ip
+                            // (whatever tail_return_step would return to). Pop the frame
+                            // now to get outer_resume_ip, then dispatch.
+                            let outer_resume_ip = match self.process.call_stack.last() {
+                                Some(frame) if frame.return_ip != APPLY_FUN_RETURN_SENTINEL => {
+                                    frame.return_ip
+                                }
+                                _ => self.process.ip + 1, // Top-level or sentinel: use post-bif ip.
+                            };
                             let args: Vec<Term> = (0..arg_count)
                                 .map(|i| self.process.x_regs[i].clone())
                                 .collect();
@@ -6756,9 +7115,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 &args,
                             );
                             match result {
-                                Ok(result) => {
+                                Ok(BifReturn::Term(result)) => {
                                     self.process.x_regs[0] = result;
-                                    return Ok(self.tail_return_step());
+                                    return self.tail_return_step();
+                                }
+                                Ok(BifReturn::ApplyFunCall { cont }) => {
+                                    // setup_closure_entry set self.process.ip = closure entry.
+                                    let closure_entry_ip = self.process.ip;
+                                    return Err(InterpError::ApplyFunRequested {
+                                        closure_entry_ip,
+                                        resume_ip: outer_resume_ip,
+                                        cont: Box::new(cont),
+                                    });
+                                }
+                                Ok(BifReturn::Trap(_)) => {
+                                    unreachable!("maps HO BIFs do not trap")
                                 }
                                 Err(exc) => {
                                     return Err(InterpError::Exception(exc));
@@ -6793,7 +7164,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             // Tail: pop same as Return.
                                             // Sentinel-aware (see the
                                             // process_bif arm above).
-                                            return Ok(self.tail_return_step());
+                                            return self.tail_return_step();
                                         }
                                         Err(exc) => {
                                             return Err(InterpError::Exception(exc));
@@ -6816,22 +7187,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     .and_then(|t| t.lookup(func_name, dest.arity));
                                 if let Some(ho_idx) = ho_idx {
                                     let ho_table = ctx.ets_ho_bif_table.unwrap();
+                                    // For tail calls, outer_resume_ip is the caller's return ip.
+                                    let outer_resume_ip = match self.process.call_stack.last() {
+                                        Some(frame)
+                                            if frame.return_ip != APPLY_FUN_RETURN_SENTINEL =>
+                                        {
+                                            frame.return_ip
+                                        }
+                                        _ => self.process.ip + 1,
+                                    };
                                     let args: Vec<Term> = (0..arg_count)
                                         .map(|i| self.process.x_regs[i].clone())
                                         .collect();
                                     let caller_erl = self.process.pid.inner().clone();
-                                    let snapshot = match ctx.ets_registry.as_mut() {
+                                    let (snapshot, fold_kind) = match ctx.ets_registry.as_mut() {
                                         Some(ets) => {
                                             let kind = ho_table.kind(ho_idx);
                                             let tid = &args[2];
-                                            match kind {
-                                                dreamvm_ets::FoldKind::Left => {
-                                                    ets.snapshot_foldl(tid, &caller_erl)
-                                                }
-                                                dreamvm_ets::FoldKind::Right => {
-                                                    ets.snapshot_foldr(tid, &caller_erl)
-                                                }
-                                            }
+                                            let (snap, ek) = match kind {
+                                                dreamvm_ets::FoldKind::Left => (
+                                                    ets.snapshot_foldl(tid, &caller_erl),
+                                                    EtsFoldKind::Left,
+                                                ),
+                                                dreamvm_ets::FoldKind::Right => (
+                                                    ets.snapshot_foldr(tid, &caller_erl),
+                                                    EtsFoldKind::Right,
+                                                ),
+                                            };
+                                            (snap, ek)
                                         }
                                         None => {
                                             return Err(InterpError::UnsupportedInstruction {
@@ -6845,16 +7228,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             Some(ctx),
                                             &args,
                                             objects,
+                                            fold_kind,
                                         ),
                                         Err(e) => Err(e.into_exception()),
                                     };
                                     match result {
-                                        Ok(result) => {
+                                        Ok(BifReturn::Term(result)) => {
                                             self.process.x_regs[0] = result;
                                             // Tail: pop same as Return.
                                             // Sentinel-aware (see the
                                             // process_bif arm above).
-                                            return Ok(self.tail_return_step());
+                                            return self.tail_return_step();
+                                        }
+                                        Ok(BifReturn::ApplyFunCall { cont }) => {
+                                            let closure_entry_ip = self.process.ip;
+                                            return Err(InterpError::ApplyFunRequested {
+                                                closure_entry_ip,
+                                                resume_ip: outer_resume_ip,
+                                                cont: Box::new(cont),
+                                            });
+                                        }
+                                        Ok(BifReturn::Trap(_)) => {
+                                            unreachable!("ETS fold does not trap")
                                         }
                                         Err(exc) => {
                                             return Err(InterpError::Exception(exc));
@@ -7192,6 +7587,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // gc_bif2 dispatches pure BIFs; no HO BIF emits ApplyFunCall
                 // here in chunks 1-3. Wire the arm so the match is exhaustive.
                 return Err(InterpError::ApplyFunRequested {
+                    closure_entry_ip: self.process.ip,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
@@ -7243,6 +7639,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Ok(BifReturn::ApplyFunCall { cont }) => {
                 return Err(InterpError::ApplyFunRequested {
+                    closure_entry_ip: self.process.ip,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
@@ -7296,6 +7693,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Ok(BifReturn::ApplyFunCall { cont }) => {
                 return Err(InterpError::ApplyFunRequested {
+                    closure_entry_ip: self.process.ip,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
@@ -7352,6 +7750,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Ok(BifReturn::ApplyFunCall { cont }) => {
                 return Err(InterpError::ApplyFunRequested {
+                    closure_entry_ip: self.process.ip,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
@@ -7399,6 +7798,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Ok(BifReturn::ApplyFunCall { cont }) => {
                 return Err(InterpError::ApplyFunRequested {
+                    closure_entry_ip: self.process.ip,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
@@ -7678,6 +8078,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 BifReturn::ApplyFunCall { cont } => {
                     return Err(InterpError::ApplyFunRequested {
+                        closure_entry_ip: self.process.ip,
                         resume_ip: self.process.ip + 1,
                         cont: Box::new(cont),
                     });
@@ -7703,6 +8104,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     BifReturn::ApplyFunCall { cont } => {
                         return Err(InterpError::ApplyFunRequested {
+                            closure_entry_ip: self.process.ip,
                             resume_ip: self.process.ip + 1,
                             cont: Box::new(cont),
                         });
@@ -8966,6 +9368,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     Ok(BifReturn::ApplyFunCall { cont }) => {
                         return Err(InterpError::ApplyFunRequested {
+                            closure_entry_ip: self.process.ip,
                             resume_ip: self.process.ip + 1,
                             cont: Box::new(cont),
                         });
@@ -9006,6 +9409,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     Ok(BifReturn::ApplyFunCall { cont }) => {
                         return Err(InterpError::ApplyFunRequested {
+                            closure_entry_ip: self.process.ip,
                             resume_ip: self.process.ip + 1,
                             cont: Box::new(cont),
                         });
@@ -9221,6 +9625,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Ok(BifReturn::ApplyFunCall { cont }) => {
                     return Err(InterpError::ApplyFunRequested {
+                        closure_entry_ip: self.process.ip,
                         resume_ip: self.process.ip + 1,
                         cont: Box::new(cont),
                     });
@@ -9255,6 +9660,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Ok(BifReturn::ApplyFunCall { cont }) => {
                     return Err(InterpError::ApplyFunRequested {
+                        closure_entry_ip: self.process.ip,
                         resume_ip: self.process.ip + 1,
                         cont: Box::new(cont),
                     });
@@ -9496,6 +9902,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Ok(BifReturn::ApplyFunCall { cont }) => {
                     return Err(InterpError::ApplyFunRequested {
+                        closure_entry_ip: self.process.ip,
                         resume_ip: self.process.ip + 1,
                         cont: Box::new(cont),
                     });
@@ -9530,6 +9937,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Ok(BifReturn::ApplyFunCall { cont }) => {
                     return Err(InterpError::ApplyFunRequested {
+                        closure_entry_ip: self.process.ip,
                         resume_ip: self.process.ip + 1,
                         cont: Box::new(cont),
                     });

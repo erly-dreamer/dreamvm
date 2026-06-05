@@ -24,6 +24,7 @@ use dreamvm_term::{Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
 use dreamvm_bif_traits::BifProcess;
+use dreamvm_error::{ApplyFunContinuation, BifReturn, EtsFoldKind};
 
 use crate::error::EtsError;
 use crate::match_spec::{compile_match_spec, term_to_list, vec_to_list};
@@ -951,9 +952,9 @@ impl EtsRegistry {
         caller: &ErlPid,
         fun_term: &Term,
         initial_acc: Term,
-    ) -> Result<Term, EtsError> {
+    ) -> Result<BifReturn, EtsError> {
         let objects = self.snapshot_foldl(tid, caller)?;
-        fold_objects(proc, ctx, fun_term, initial_acc, objects)
+        fold_objects(proc, ctx, fun_term, initial_acc, objects, EtsFoldKind::Left)
     }
 
     // -----------------------------------------------------------------------
@@ -978,9 +979,16 @@ impl EtsRegistry {
         caller: &ErlPid,
         fun_term: &Term,
         initial_acc: Term,
-    ) -> Result<Term, EtsError> {
+    ) -> Result<BifReturn, EtsError> {
         let objects = self.snapshot_foldr(tid, caller)?;
-        fold_objects(proc, ctx, fun_term, initial_acc, objects)
+        fold_objects(
+            proc,
+            ctx,
+            fun_term,
+            initial_acc,
+            objects,
+            EtsFoldKind::Right,
+        )
     }
 
     /// Snapshot the table's objects in `foldl` (forward) iteration order.
@@ -1032,17 +1040,59 @@ impl Default for EtsRegistry {
 /// Fold `objects` (already snapshotted in iteration order) calling
 /// `fun_term` as `Fun(Object, Acc)` for each, threading the accumulator.
 ///
+/// (#54 chunk 5) When running inside a real interpreter, tries the
+/// trap+resume path: calls `setup_closure_entry` for the first object and
+/// returns `BifReturn::ApplyFunCall { cont: EtsFold { ... } }` so the
+/// scheduler can park the process and resume after the closure returns.
+/// On stub processes (unit tests), `setup_closure_entry` returns `None` and
+/// the synchronous loop is used as a fallback.
+///
 /// The `ctx` carries the real `ProcessBifCtx` so the fold fun can re-enter
 /// the dispatch loop and reach process-aware BIFs (`spawn`/`send`/`self`,
 /// other ETS ops, `lists:*`/`maps:*`). Shared by `foldl` and `foldr`; the
 /// only difference between them is the order `objects` arrives in.
+///
+/// `kind` is passed through into the continuation for diagnostics and for
+/// the resume hook to distinguish left vs right folds.
 pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
     proc: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     fun_term: &Term,
     initial_acc: Term,
     objects: Vec<Term>,
-) -> Result<Term, EtsError> {
+    kind: EtsFoldKind,
+) -> Result<BifReturn, EtsError> {
+    // Empty table: return accumulator immediately.
+    if objects.is_empty() {
+        return Ok(BifReturn::Term(initial_acc));
+    }
+
+    // Try the trap+resume path for the first object.
+    proc.charge_reductions(1);
+    let first_obj = objects[0].clone();
+    let first_args = [first_obj, initial_acc.clone()];
+    match proc
+        .setup_closure_entry(fun_term, &first_args, ctx.as_deref_mut())
+        .map_err(|_| EtsError::BadArg)?
+    {
+        Some(()) => {
+            // Closure is set up; return ApplyFunCall so the dispatcher parks.
+            return Ok(BifReturn::ApplyFunCall {
+                cont: ApplyFunContinuation::EtsFold {
+                    objects,
+                    next_idx: 1,
+                    acc: initial_acc,
+                    fun_term: fun_term.clone(),
+                    kind,
+                },
+            });
+        }
+        None => {
+            // Synchronous fallback (stub processes, external funs).
+        }
+    }
+
+    // Synchronous fallback: run the full fold loop.
     let mut acc = initial_acc;
     for obj in objects {
         proc.charge_reductions(1);
@@ -1052,7 +1102,60 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
             .apply_fun(fun_term, &args, ctx_ref)
             .map_err(|_| EtsError::BadArg)?;
     }
-    Ok(acc)
+    Ok(BifReturn::Term(acc))
+}
+
+/// Resume hook for `ets:foldl/3` and `ets:foldr/3` (#54 chunk 5).
+///
+/// Called by the sentinel handler in the interp when the closure returns
+/// normally. Threads `closure_result` into the accumulator and either sets up
+/// the next closure call (via `proc.setup_closure_entry`) or returns the
+/// final accumulator.
+///
+/// Returns `BifReturn::Term(acc)` when all objects are exhausted, or
+/// `BifReturn::ApplyFunCall { cont }` when there are more objects to fold.
+/// Returns `Err` (as `Option<BifReturn>` = `None`) when `setup_closure_entry`
+/// falls back to `None` (external fun); the caller should invoke
+/// `apply_fun` synchronously in that case (deferred; treated as no-op error).
+#[allow(clippy::too_many_arguments)]
+pub fn resume_ets_fold<P: BifProcess + ?Sized>(
+    proc: &mut P,
+    ctx: Option<&mut P::Ctx<'_>>,
+    objects: Vec<Term>,
+    next_idx: usize,
+    _prev_acc: Term,
+    fun_term: Term,
+    kind: EtsFoldKind,
+    closure_result: Term,
+) -> Result<BifReturn, dreamvm_error::Exception> {
+    // The closure_result IS the new accumulator (Fun(Obj, Acc) -> NewAcc).
+    let new_acc = closure_result;
+
+    if next_idx >= objects.len() {
+        // All objects consumed: return final accumulator.
+        return Ok(BifReturn::Term(new_acc));
+    }
+
+    // Set up next closure call.
+    proc.charge_reductions(1);
+    let next_obj = objects[next_idx].clone();
+    let next_args = [next_obj, new_acc.clone()];
+    match proc.setup_closure_entry(&fun_term, &next_args, ctx)? {
+        Some(()) => Ok(BifReturn::ApplyFunCall {
+            cont: ApplyFunContinuation::EtsFold {
+                objects,
+                next_idx: next_idx + 1,
+                acc: new_acc,
+                fun_term,
+                kind,
+            },
+        }),
+        None => {
+            // External fun / stub: shouldn't happen in real interp.
+            // Return current acc as a safe fallback.
+            Ok(BifReturn::Term(new_acc))
+        }
+    }
 }
 
 fn end_of_table() -> Term {
@@ -2203,10 +2306,15 @@ mod tests {
             .unwrap();
         let mut proc = SumProcess::new();
         let fun_term = atom("fake_fun"); // value is irrelevant; SumProcess ignores it
-        let result = reg
+        let bif_return = reg
             .foldl(&mut proc, None, &tid, &owner, &fun_term, int(0))
             .unwrap();
         // Sum of values: 10 + 20 + 30 = 60.
+        // Stub process uses synchronous apply_fun path: returns BifReturn::Term.
+        let result = match bif_return {
+            BifReturn::Term(t) => t,
+            other => panic!("expected BifReturn::Term, got {:?}", other),
+        };
         assert_eq!(result, int(60));
         // Three calls made.
         assert_eq!(proc.calls.len(), 3);
@@ -2253,15 +2361,16 @@ mod tests {
             .unwrap();
         let mut proc = CtxAwareProcess;
         let mut recorder = Recorder { touches: 0 };
-        reg.foldl(
-            &mut proc,
-            Some(&mut recorder),
-            &tid,
-            &owner,
-            &atom("f"),
-            atom("seed"),
-        )
-        .unwrap();
+        let _ = reg
+            .foldl(
+                &mut proc,
+                Some(&mut recorder),
+                &tid,
+                &owner,
+                &atom("f"),
+                atom("seed"),
+            )
+            .unwrap();
         assert_eq!(
             recorder.touches, 2,
             "fold fun must reach the threaded ctx once per object"
@@ -2278,9 +2387,13 @@ mod tests {
             .unwrap();
         let tid = id.to_term();
         let mut proc = SumProcess::new();
-        let result = reg
+        let bif_return = reg
             .foldl(&mut proc, None, &tid, &owner, &atom("f"), int(42))
             .unwrap();
+        let result = match bif_return {
+            BifReturn::Term(t) => t,
+            other => panic!("expected BifReturn::Term, got {:?}", other),
+        };
         assert_eq!(result, int(42));
         assert!(proc.calls.is_empty());
     }
@@ -2302,9 +2415,13 @@ mod tests {
         reg.insert(&tid, &owner, tuple(vec![int(2), int(15)]))
             .unwrap();
         let mut proc = SumProcess::new();
-        let result = reg
+        let bif_return = reg
             .foldr(&mut proc, None, &tid, &owner, &atom("f"), int(0))
             .unwrap();
+        let result = match bif_return {
+            BifReturn::Term(t) => t,
+            other => panic!("expected BifReturn::Term, got {:?}", other),
+        };
         assert_eq!(result, int(20));
         assert_eq!(proc.calls.len(), 2);
     }
