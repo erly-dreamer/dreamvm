@@ -25,6 +25,13 @@ dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
+# dreamvm-bif-jiffy is included so check-bif-duplicates covers its BIFs.
+# dreamvm-bif-pg is intentionally omitted: it pulls in tokio + erly-pg-tokio
+# which would substantially increase xtask build time. pg BIFs live on the
+# `pg` module (not `erlang`/`lists`/etc), making cross-crate MFA collisions
+# with the covered surface unlikely. Any duplicate would still surface at
+# BifTable::new() panic during cargo test.
+dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
 
 [lints]
 workspace = true

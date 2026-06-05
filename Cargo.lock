@@ -4587,6 +4587,7 @@ dependencies = [
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
  "dreamvm-bif-inet",
+ "dreamvm-bif-jiffy",
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
  "dreamvm-bif-ssl",

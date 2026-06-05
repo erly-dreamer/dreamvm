@@ -52,6 +52,8 @@
 //!   reproducible, so no static wire-byte oracle is generated; live-node
 //!   conformance is the `tests/live_node.rs` integration test (gated on
 //!   `TEST_ERL_SNAME`).
+//! - `gen-zlib-oracle`    -- spot-check the committed zlib:* oracle against the
+//!   pinned OTP. Verifies compress/uncompress, gzip/gunzip, zip/unzip outputs.
 //! - `gen-all-oracles`    -- run every individual gen-X-oracle spot-check and
 //!   aggregate results into a single pass/fail report. All OTP-backed oracles
 //!   are attempted regardless of earlier failures. Useful for pre-tag
@@ -59,6 +61,11 @@
 //! - `verify-fixtures`    -- verify that every committed `.erl` source matches
 //!   its recorded sha256 in `.provenance.toml`. Read-only; safe for CI.
 //!   Reports mismatches (source edited without re-running gen-fixtures).
+//! - `check-bif-duplicates` -- walk the inventory-collected BIFs and the
+//!   static `PROCESS_BIF_REGISTRY`, assert each `(module, name, arity)` triple
+//!   appears exactly once. Duplicate `#[bif]` annotations (the `crc32` clash
+//!   pattern) are reported with the MFA. Wired into `just gate` for fast-fail
+//!   before commits land.
 
 use std::collections::{HashMap, HashSet};
 use std::process::{self, Command};
@@ -67,6 +74,7 @@ use std::time::Instant;
 use cargo_metadata::{DependencyKind, MetadataCommand};
 
 mod bif_gap_sweep;
+mod check_bif_duplicates;
 mod fixtures;
 mod oracle;
 
@@ -95,8 +103,12 @@ fn main() {
         Some("gen-application-oracle") => exit_on_err(oracle::gen_application_oracle()),
         Some("gen-logger-oracle") => exit_on_err(oracle::gen_logger_oracle()),
         Some("gen-distribution-oracle") => exit_on_err(oracle::gen_distribution_oracle()),
+        Some("gen-zlib-oracle") => exit_on_err(oracle::gen_zlib_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
         Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
+        Some("check-bif-duplicates") => {
+            exit_on_err(check_bif_duplicates::cmd_check_bif_duplicates())
+        }
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -151,8 +163,13 @@ fn usage() {
         "  gen-distribution-oracle  run the ETF round-trip suite (reproducible \
          distribution oracle; nonces are non-reproducible so no static wire oracle)"
     );
+    eprintln!("  gen-zlib-oracle    spot-check the zlib:* oracle against pinned OTP");
     eprintln!("  gen-all-oracles    run every gen-X-oracle and aggregate results");
     eprintln!("  bif-gap-sweep      enumerate BIF MFAs DREAM doesn't yet implement vs OTP modules");
+    eprintln!(
+        "  check-bif-duplicates  detect duplicate (module, name, arity) BIF registrations \
+         in the inventory and PROCESS_BIF_REGISTRY; fast-fail gate"
+    );
     eprintln!("  verify-fixtures    verify .erl sha256 matches provenance (read-only; CI-safe)");
     eprintln!(
         "  verify-otp-fixtures  verify committed otp/*.beam match the pinned OTP install (drift check)"
