@@ -7987,6 +7987,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let module_name: &str = &module_name_owned;
         let func_name: &str = &func_name_owned;
         let dest_arity: u32 = dest.arity;
+        // #ep-5 (Phase 8b): record EVERY CallExt onto the last_calls ring
+        // buffer when `save_calls > 0`, regardless of which dispatch path
+        // (intercept / BIF / user-module / autoload) the call takes.
+        // Recording at the head of op_call_ext makes the ring symmetric
+        // across BIF and user-module sites. Fast-path: `None` is the 99%
+        // case (same gate as trace_flags).
+        if self.process.save_calls_depth.is_some()
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+        {
+            let cur_pid = self.process.pid.inner().clone();
+            if let Some(proc) = ctx.table.get_mut(&cur_pid) {
+                proc.push_last_call(dest.module.clone(), dest.function.clone(), dest_arity);
+            }
+        }
         let arg_count = *arity as usize;
         // erlang:hibernate/{0,3} intercepts. OTP 28: /0 resumes normally to
         // the caller with `ok` (parks awaiting a message, GC-shrinks the
@@ -8481,20 +8495,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                         &call_args,
                                                     );
                                                 }
-                                                // ep-5: push onto last_calls ring buffer when
-                                                // save_calls is enabled.  Fast path: `None` is the
-                                                // 99% production case (same gate as trace_flags).
-                                                if self.process.save_calls_depth.is_some() {
-                                                    let cur_pid = self.process.pid.inner().clone();
-                                                    if let Some(proc) = ctx.table.get_mut(&cur_pid)
-                                                    {
-                                                        proc.push_last_call(
-                                                            dest.module.clone(),
-                                                            dest.function.clone(),
-                                                            dest.arity,
-                                                        );
-                                                    }
-                                                }
+                                                // ep-5: last_calls record now lives at the head of
+                                                // op_call_ext (covers BIF + user-module + intercept
+                                                // paths symmetrically).
                                                 // Push cross-module return frame.
                                                 self.process.call_stack.push(ReturnFrame {
                                                     return_ip: self.process.ip + 1,
