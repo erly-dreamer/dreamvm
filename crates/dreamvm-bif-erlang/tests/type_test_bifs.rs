@@ -1,9 +1,12 @@
-//! Tests for `erlang:is_integer/1` and `erlang:is_atom/1`.
+//! Tests for `erlang:is_integer/1`, `erlang:is_integer/3` (OTP 29), and
+//! `erlang:is_atom/1`.
 //!
 //! Coverage:
 //! - Happy path: correct term type returns `true`.
 //! - Negative path: wrong term type returns `false`.
 //! - Neither BIF raises.
+//! - `is_integer/3` range-check: in-range, out-of-range, non-integer term,
+//!   non-integer bounds (raises `badarg`).
 
 mod mock_interner;
 
@@ -49,6 +52,18 @@ fn call(function: &str, args: &[Term]) -> Term {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     }
+}
+
+fn call3(function: &str, args: &[Term]) -> Term {
+    match (find_bif(function, 3).func)(args).unwrap() {
+        dreamvm_error::BifReturn::Term(t) => t,
+        dreamvm_error::BifReturn::Trap(_) => unreachable!("unexpected Trap"),
+        dreamvm_error::BifReturn::ApplyFunCall { .. } => unreachable!("not an HO BIF"),
+    }
+}
+
+fn call3_err(function: &str, args: &[Term]) -> dreamvm_error::Exception {
+    (find_bif(function, 3).func)(args).unwrap_err()
 }
 
 // ---------------------------------------------------------------------------
@@ -100,6 +115,86 @@ fn is_integer_never_raises() {
 #[test]
 fn is_integer_cost_is_1() {
     assert_eq!(find_bif("is_integer", 1).cost, 1);
+}
+
+// ---------------------------------------------------------------------------
+// erlang:is_integer/3  (OTP 29.0)
+// ---------------------------------------------------------------------------
+//
+// Contract (OTP source erlang.erl is_integer/3):
+//   is_integer(Term, LB, UB) -> boolean()
+//   Raises badarg if LB or UB is not an integer.
+//   Returns false if Term is not an integer.
+//   Returns true  iff LB =< Term =< UB.
+
+#[test]
+fn is_integer_3_term_in_range_returns_true() {
+    // 15 in [0, 1024] -> true  (OTP docs example 1)
+    assert_eq!(
+        call3("is_integer", &[int(15), int(0), int(1024)]),
+        true_term()
+    );
+}
+
+#[test]
+fn is_integer_3_term_below_lb_returns_false() {
+    // -1 in [0, 1] -> false  (OTP docs example 2)
+    assert_eq!(
+        call3("is_integer", &[int(-1), int(0), int(1)]),
+        false_term()
+    );
+}
+
+#[test]
+fn is_integer_3_term_above_ub_returns_false() {
+    assert_eq!(call3("is_integer", &[int(5), int(0), int(4)]), false_term());
+}
+
+#[test]
+fn is_integer_3_term_at_lb_boundary_returns_true() {
+    assert_eq!(call3("is_integer", &[int(0), int(0), int(10)]), true_term());
+}
+
+#[test]
+fn is_integer_3_term_at_ub_boundary_returns_true() {
+    assert_eq!(
+        call3("is_integer", &[int(10), int(0), int(10)]),
+        true_term()
+    );
+}
+
+#[test]
+fn is_integer_3_non_integer_term_returns_false() {
+    // float is not an integer -- returns false, does not raise
+    assert_eq!(
+        call3("is_integer", &[float(3.0), int(0), int(10)]),
+        false_term()
+    );
+}
+
+#[test]
+fn is_integer_3_non_integer_lb_raises_badarg() {
+    // LB is a float: raises badarg
+    call3_err("is_integer", &[int(5), float(0.0), int(10)]);
+}
+
+#[test]
+fn is_integer_3_non_integer_ub_raises_badarg() {
+    // UB is a float: raises badarg
+    call3_err("is_integer", &[int(5), int(0), float(10.0)]);
+}
+
+#[test]
+fn is_integer_3_negative_range_in_range_returns_true() {
+    assert_eq!(
+        call3("is_integer", &[int(-5), int(-10), int(-1)]),
+        true_term()
+    );
+}
+
+#[test]
+fn is_integer_3_cost_is_2() {
+    assert_eq!(find_bif("is_integer", 3).cost, 2);
 }
 
 // ---------------------------------------------------------------------------

@@ -634,6 +634,47 @@ fn json_map_roundtrip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `json:decode/1` -- non-ASCII JSON unicode escape (`é` -> <<195, 169>>).
+///
+/// OTP 27 `json:decode/1` decodes `\uXXXX` escape sequences by calling
+/// `hex_to_int/4` to get a codepoint, then constructing `<<SAcc/binary, CP/utf8>>`
+/// (binary *construction* with `/utf8`). The input itself is all ASCII; no
+/// `bs_match utf8` is needed.
+///
+/// This test verifies DREAM can handle this path end-to-end:
+///   json:decode(<<"\"é\"">>) == <<195, 169>>   (UTF-8 for U+00E9 = 'e with acute')
+///
+/// The backlog entry "Non-ASCII `bs_match utf8` in `json:decode`" referred to
+/// decoding a JSON string whose source bytes contain literal multi-byte UTF-8
+/// characters in the *input* binary (not `\uXXXX` escape sequences). That path
+/// uses the `utf8t/utf8s` lookup tables, not `Char/utf8` bit-syntax matching.
+/// This test exercises the escape-to-codepoint path which is distinct.
+#[test]
+fn json_decode_unicode_escape() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("json-unicode");
+    // The Erlang source contains the literal JSON bytes: "é"
+    // In Erlang binary notation: <<34, 92, 117, 48, 48, 101, 57, 34>>
+    // After json:decode this must equal <<195, 169>> (UTF-8 for U+00E9).
+    compile(
+        &erlc,
+        &dir,
+        "json_decode_unicode_escape",
+        "-module(json_decode_unicode_escape).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Input = <<34, 92, 117, 48, 48, 101, 57, 34>>,\n\
+             <<195, 169>> = json:decode(Input),\n\
+             ok.\n",
+    );
+    let outcome = drive_smoke(&dir, "json_decode_unicode_escape", &[], 3000);
+    assert_ok(outcome, "json decode unicode escape");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // Part B: stdlib:graph (OTP 29)
 // ---------------------------------------------------------------------------

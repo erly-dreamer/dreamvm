@@ -338,6 +338,7 @@ fn bif_table_has_all_persistent_term_mfas() {
     let table = BifTable::new();
     let mfas = [
         ("persistent_term", "put", 2),
+        ("persistent_term", "put_new", 2),
         ("persistent_term", "get", 0),
         ("persistent_term", "get", 1),
         ("persistent_term", "get", 2),
@@ -351,4 +352,48 @@ fn bif_table_has_all_persistent_term_mfas() {
             "persistent_term:{f}/{a} must be registered"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// persistent_term:put_new/2  (OTP 28.4+)
+// ---------------------------------------------------------------------------
+//
+// OTP contract:
+//   persistent_term:put_new(Key, Value) -> true | false
+//   Returns true if Key was absent (inserted); false if Key already exists.
+//   Never raises.
+
+#[test]
+fn put_new_absent_key_returns_true() {
+    let t = Arc::new(PersistentTermTable::new());
+    let r = call(&t, "put_new", 2, &[atom("pn_key"), int(42)]).unwrap();
+    assert_eq!(expect_term(r), atom("true"));
+}
+
+#[test]
+fn put_new_stored_value_is_readable() {
+    let t = Arc::new(PersistentTermTable::new());
+    call(&t, "put_new", 2, &[atom("pn_rk"), int(99)]).unwrap();
+    let r = call(&t, "get", 1, &[atom("pn_rk")]).unwrap();
+    assert_eq!(expect_term(r), int(99));
+}
+
+#[test]
+fn put_new_existing_key_returns_false() {
+    let t = Arc::new(PersistentTermTable::new());
+    // Establish the key first via put/2.
+    call(&t, "put", 2, &[atom("pn_exist"), int(1)]).unwrap();
+    // put_new must return false -- does not overwrite.
+    let r = call(&t, "put_new", 2, &[atom("pn_exist"), int(2)]).unwrap();
+    assert_eq!(expect_term(r), atom("false"));
+}
+
+#[test]
+fn put_new_does_not_overwrite_existing_value() {
+    let t = Arc::new(PersistentTermTable::new());
+    call(&t, "put", 2, &[atom("pn_ow"), int(7)]).unwrap();
+    call(&t, "put_new", 2, &[atom("pn_ow"), int(99)]).unwrap();
+    // Value must still be 7.
+    let r = call(&t, "get", 1, &[atom("pn_ow")]).unwrap();
+    assert_eq!(expect_term(r), int(7));
 }

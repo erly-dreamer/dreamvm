@@ -46,7 +46,11 @@ The OTP-29.0.1 bump landed (see plan.md *Last completed*). The
 following items surfaced during the bump and are now v0.6-IN:
 
 - **New BIFs in OTP 29 that the source walker reports:**
-  `erlang:is_integer/3` -- still open.
+  ~~`erlang:is_integer/3`~~ CLOSED (#ot-1): BIF implemented in
+  `dreamvm-bif-erlang::type_tests::bif_is_integer_3`; 10 unit tests
+  (in-range, out-of-range, boundary, non-integer term, badarg on
+  non-integer LB/UB, negative range, cost) in
+  `tests/type_test_bifs.rs`.
   ~~`erlang:exit_signal/{2,3}`~~ CLOSED (alias agent): both arities
   implemented in `dreamvm-bif-erlang::process` (shim_exit_signal_2 +
   shim_exit_signal_3). The `priority` option in /3 is accepted but
@@ -58,8 +62,14 @@ following items surfaced during the bump and are now v0.6-IN:
   `dreamvm-bif-erlang` `type_tests.rs`.
   ~~`stdlib:graph` (full module)~~ CLOSED (v0.6 stdlib sweep): see stdlib
   section below.
-- **`persistent_term:put_new/2`** (OTP 28.4+) -- DREAM's current
-  `dreamvm-persistent-term` does not have it.
+- ~~**`persistent_term:put_new/2`** (OTP 28.4+)~~ CLOSED (#ot-3):
+  BIF implemented in `dreamvm-persistent-term::bifs::persistent_term_put_new_2_inner`;
+  dispatched via `dispatch.rs`; BIF table entry in `BifTable::new()`.
+  4 unit tests (absent key returns true, stored value readable,
+  existing key returns false, does not overwrite) in
+  `tests/oracle.rs`; BIF table check updated to include `put_new/2`.
+  Note: the backlog text "does not have it" was stale -- the
+  implementation had already landed in the v0.6 sweep.
 - ~~**`kernel:trace` session API** (OTP 27+) -- now load-bearing;
   many consumers (tprof, dbg in OTP 27+ mode, recon) switch to it
   as the default path. Legacy `erlang:trace/3` becomes secondary.~~
@@ -79,16 +89,21 @@ following items surfaced during the bump and are now v0.6-IN:
   delegates.~~ CLOSED. `json.erl` auto-loads cleanly from the OTP
   stdlib ebin. `json:encode/1`, `json:decode/1` (scalar + map
   round-trip) pass via `json_smoke` + `json_map_roundtrip` tests --
-  no native BIFs needed. Non-ASCII `bs_match utf8` in `json:decode`
-  deferred (see uri_string gap in this backlog).
-- **`prim_tty` `erlang:load_nif/2` graceful failure path** --
-  in OTP 29, prim_tty calls `erlang:load_nif/2` at module load;
-  DREAM's load_nif should return `{error, load_failed}` gracefully
-  so the prim_tty fallback path runs. Currently 3 acceptance probes
-  (phase3/phase4/user_handler) `#[ignore]`'d.
-- **`rand.beam` uses opcode `bif3`** (num 185) -- needs
-  `Instruction::Bif3` in dreamvm-ir + dispatch arm in
-  dreamvm-interp; one acceptance probe `#[ignore]`'d.
+  no native BIFs needed. `json:decode` unicode escape (`\uXXXX` ->
+  UTF-8 binary) passes via `json_decode_unicode_escape` test (#ot-4);
+  the code path uses `hex_to_int` + binary construction (`<<SAcc/binary,
+  CP/utf8>>`), not `bs_match utf8`. Literal non-ASCII UTF-8 input (bytes
+  >= 128 in JSON strings) uses the `utf8s0()/utf8s()` state-machine path,
+  not bit-syntax matching; no remaining blocker here.
+- ~~**`prim_tty` `erlang:load_nif/2` graceful failure path**~~
+  CLOSED. `phase3_otp_boot` + `phase4_elixir_boot` + `phase4_user_handler_fires`
+  were un-ignored as part of the Phoenix-boot unblock chain (see plan.md
+  *Last completed*). The `load_nif` graceful-failure path was resolved
+  before these tests were re-enabled.
+- ~~**`rand.beam` uses opcode `bif3`** (num 185)~~ CLOSED.
+  `Instruction::Bif3` landed in `dreamvm-ir`; `op_bif3` in
+  `dreamvm-interp` (commit noted in plan.md as `c98036d`).
+  `phase3_otp_boot_modules_lower_cleanly` pinned `("rand", Expect::Ok)`.
 
 # v0.6-IN -- design observations from the v0.6 sweep session
 
