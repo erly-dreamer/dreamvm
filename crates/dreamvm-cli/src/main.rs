@@ -231,7 +231,7 @@ fn parse_term_arg(s: &str) -> Result<dreamvm::Term, String> {
     // Quoted atom: `'...'`
     if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
         let name = &s[1..s.len() - 1];
-        return Ok(make_atom_term(name));
+        return make_atom_term(name);
     }
     // Unquoted atom: starts with lowercase letter or underscore.
     if s.chars()
@@ -241,7 +241,7 @@ fn parse_term_arg(s: &str) -> Result<dreamvm::Term, String> {
         && s.chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '@')
     {
-        return Ok(make_atom_term(s));
+        return make_atom_term(s);
     }
     Err(format!(
         "cannot parse {s:?} as a Term; supported: integers, atoms, lists, tuples"
@@ -252,12 +252,12 @@ fn parse_term_arg(s: &str) -> Result<dreamvm::Term, String> {
 ///
 /// Uses a temporary `AtomTable` to intern the atom name. The atoms passed to
 /// `Vm::call` are re-interned by the `Vm`'s own atom table internally.
-fn make_atom_term(name: &str) -> dreamvm::Term {
+fn make_atom_term(name: &str) -> Result<dreamvm::Term, String> {
     let table = dreamvm_atom_table::AtomTable::default();
     let idx = table
         .intern(name)
-        .expect("atom table cap exceeded in arg parser");
-    dreamvm::Term(Repr::Atom(idx))
+        .map_err(|e| format!("atom table cap exceeded for atom {name:?}: {e}"))?;
+    Ok(dreamvm::Term(Repr::Atom(idx)))
 }
 
 /// Split a comma-separated element string respecting brackets/braces.

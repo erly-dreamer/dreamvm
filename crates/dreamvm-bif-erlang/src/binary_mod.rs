@@ -415,6 +415,103 @@ pub fn bif_binary_part_mod_3(subject: Term, start: Term, length: Term) -> Result
 // matters (the same Phase 4 trajectory the binary_mod doc-comment already
 // names).
 
+// ---------------------------------------------------------------------------
+// binary:replace/{3,4}
+// ---------------------------------------------------------------------------
+//
+// OTP source: `erts/emulator/beam/erl_bif_binary.c` `binary_replace_3/4`.
+// Replaces occurrences of `Pattern` in `Subject` with the literal binary
+// `Replacement`. The `global` option replaces all matches; without it only
+// the first match is replaced.
+//
+// `{insert_replaced, Pos}` and fun-based replacement are not yet supported
+// (no internal consumer at v0.6; badarg on those paths surfaces the gap
+// rather than silently lying).
+//
+// OTP semantics: `binary:replace(Subject, Pattern, Replacement) -> binary()`
+//                `binary:replace(Subject, Pattern, Replacement, Options) -> binary()`
+
+/// `binary:replace/3` -- replace the first occurrence of Pattern with Replacement.
+#[dreamvm_bif_macro::bif(module = "binary", name = "replace", arity = 3, cost = 1)]
+pub fn bif_binary_replace_3(
+    subject: Term,
+    pattern: Term,
+    replacement: Term,
+) -> Result<Term, Exception> {
+    replace_inner(&subject, &pattern, &replacement, &Term::nil())
+}
+
+/// `binary:replace/4` -- replace with options (`global`, `{scope, _}`).
+#[dreamvm_bif_macro::bif(module = "binary", name = "replace", arity = 4, cost = 1)]
+pub fn bif_binary_replace_4(
+    subject: Term,
+    pattern: Term,
+    replacement: Term,
+    options: Term,
+) -> Result<Term, Exception> {
+    replace_inner(&subject, &pattern, &replacement, &options)
+}
+
+fn replace_inner(
+    subject: &Term,
+    pattern: &Term,
+    replacement: &Term,
+    options: &Term,
+) -> Result<Term, Exception> {
+    let bytes = match &subject.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let repl_bytes = match &replacement.0 {
+        Repr::Binary(b) => b.clone(),
+        // Fun-based replacement: not supported at v0.6. Surface the gap.
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let patterns = extract_patterns(pattern).ok_or_else(Exception::badarg_no_interner)?;
+    let global = parse_replace_opts(options)?;
+
+    let matches = find_matches(&bytes, &patterns, global);
+    if matches.is_empty() {
+        return Ok(Term::binary(bytes));
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut last = 0usize;
+    for (s, l) in &matches {
+        out.extend_from_slice(&bytes[last..*s]);
+        out.extend_from_slice(&repl_bytes);
+        last = s + l;
+    }
+    out.extend_from_slice(&bytes[last..]);
+    Ok(Term::binary(out))
+}
+
+fn parse_replace_opts(options: &Term) -> Result<bool, Exception> {
+    let mut global = false;
+    let mut cur = options.clone();
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => return Ok(global),
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match &head.0 {
+                    Repr::Atom(a) => match a.atom().as_str() {
+                        "global" => global = true,
+                        _ => return Err(Exception::badarg_no_interner()),
+                    },
+                    Repr::Tuple(_) => {
+                        // {scope, _} or {insert_replaced, _}: not supported.
+                        return Err(Exception::badarg_no_interner());
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+}
+
 /// `binary:compile_pattern(Pattern) -> cp()`.
 #[dreamvm_bif_macro::bif(module = "binary", name = "compile_pattern", arity = 1, cost = 1)]
 pub fn bif_binary_compile_pattern_1(pattern: Term) -> Result<Term, Exception> {
@@ -429,4 +526,70 @@ pub fn bif_binary_compile_pattern_1(pattern: Term) -> Result<Term, Exception> {
         _ => pattern,
     };
     Ok(Term(Repr::Tuple(vec![atom_named("cp"), inner])))
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bin(s: &[u8]) -> Term {
+        Term::binary(s.to_vec())
+    }
+
+    fn global_opt() -> Term {
+        Term(Repr::Cons(Box::new((atom_named("global"), Term::nil()))))
+    }
+
+    /// OTP: `binary:replace(<<"abcde">>, <<"b">>, <<"X">>) -> <<"aXcde">>`.
+    #[test]
+    fn replace_3_single_match() {
+        let result = bif_binary_replace_3_inner(bin(b"abcde"), bin(b"b"), bin(b"X")).unwrap();
+        assert_eq!(result, bin(b"aXcde"));
+    }
+
+    /// Replace only the first occurrence (no `global`).
+    #[test]
+    fn replace_3_first_only() {
+        let result = bif_binary_replace_3_inner(bin(b"ababab"), bin(b"a"), bin(b"X")).unwrap();
+        assert_eq!(result, bin(b"Xbabab"));
+    }
+
+    /// Replace with `global` replaces all occurrences.
+    #[test]
+    fn replace_4_global() {
+        let result =
+            bif_binary_replace_4_inner(bin(b"ababab"), bin(b"a"), bin(b"X"), global_opt()).unwrap();
+        assert_eq!(result, bin(b"XbXbXb"));
+    }
+
+    /// No match: subject returned unchanged.
+    #[test]
+    fn replace_3_no_match() {
+        let result = bif_binary_replace_3_inner(bin(b"hello"), bin(b"z"), bin(b"X")).unwrap();
+        assert_eq!(result, bin(b"hello"));
+    }
+
+    /// Multi-binary pattern list: matches any of the patterns.
+    /// OTP: `binary:replace(<<"abcde">>, [<<"b">>, <<"d">>], <<"X">>, [global])`.
+    #[test]
+    fn replace_4_global_multi_pattern() {
+        let pat_list = Term(Repr::Cons(Box::new((
+            bin(b"b"),
+            Term(Repr::Cons(Box::new((bin(b"d"), Term::nil())))),
+        ))));
+        let result =
+            bif_binary_replace_4_inner(bin(b"abcde"), pat_list, bin(b"X"), global_opt()).unwrap();
+        assert_eq!(result, bin(b"aXcXe"));
+    }
+
+    /// Non-binary replacement raises badarg.
+    #[test]
+    fn replace_3_non_binary_replacement_is_badarg() {
+        let result = bif_binary_replace_3_inner(bin(b"hello"), bin(b"l"), Term(Repr::Int(42)));
+        assert!(result.is_err(), "non-binary replacement must be badarg");
+    }
 }

@@ -415,6 +415,91 @@ pub fn bif_rand_uniform_1(
 }
 
 // ---------------------------------------------------------------------------
+// State-passing API: seed_s / uniform_s
+// ---------------------------------------------------------------------------
+//
+// OTP's `rand.beam` offers a purely-functional, process-dict-free API:
+//   `rand:seed_s/1,2`      -- produce a new state (no pdict write)
+//   `rand:uniform_s/1`     -- `{Float, NewState}` from a state
+//   `rand:uniform_s/2`     -- `{Int, NewState}` from `(N, State)`
+//
+// These are load-bearing for any code that drives the PRNG from an
+// explicit state rather than via process-implicit `rand:seed/uniform`.
+// OTP source: `lib/stdlib/src/rand.erl` `seed_s/1`, `seed_s/2`,
+// `uniform_s/1`, `uniform_s/2`.
+
+/// `rand:seed_s/1` -- return a fresh state from an alg atom or existing state.
+///
+/// Unlike `rand:seed/1` this does NOT store anything in the process dict.
+/// Returns `State :: state()`.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `seed_s/1`.
+#[bif(module = "rand", name = "seed_s", arity = 1, cost = 5)]
+pub fn bif_rand_seed_s_1(arg: Term) -> Result<Term, Exception> {
+    // Identical logic to seed/1 but we skip the pdict write. The state is
+    // simply returned -- the caller owns it. Auto-seed uses system time only
+    // (no pid mix needed since we are not associating with a process).
+    let state = match &arg.0 {
+        Repr::Atom(_) => {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let seed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0xcafef00d_deadbeef);
+            state_from_seed_u64(seed)
+        }
+        Repr::Tuple(_) => decode_state_tuple(&arg)?,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    Ok(state_tuple(state))
+}
+
+/// `rand:seed_s/2` -- return a fresh state from `(Alg, Seed)` without pdict write.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `seed_s/2`.
+#[bif(module = "rand", name = "seed_s", arity = 2, cost = 5)]
+pub fn bif_rand_seed_s_2(_alg: Term, seed: Term) -> Result<Term, Exception> {
+    let seed_u64 = fold_seed(&seed)?;
+    let state = state_from_seed_u64(seed_u64);
+    Ok(state_tuple(state))
+}
+
+/// `rand:uniform_s/1` -- `{Float, NewState}` from a state.
+///
+/// Returns a float in `[0.0, 1.0)` and the updated state tuple. Does not
+/// touch the process dictionary.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `uniform_s/1`.
+#[bif(module = "rand", name = "uniform_s", arity = 1, cost = 5)]
+pub fn bif_rand_uniform_s_1(s_term: Term) -> Result<Term, Exception> {
+    let mut s = decode_state_tuple(&s_term)?;
+    let f = next_f64(&mut s);
+    Ok(Term(Repr::Tuple(vec![
+        Term(Repr::Float(f)),
+        state_tuple(s),
+    ])))
+}
+
+/// `rand:uniform_s/2` -- `{Int, NewState}` from `(N, State)`.
+///
+/// Returns an integer in `1..=N` and the updated state tuple.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `uniform_s/2`.
+#[bif(module = "rand", name = "uniform_s", arity = 2, cost = 5)]
+pub fn bif_rand_uniform_s_2(n: Term, s_term: Term) -> Result<Term, Exception> {
+    let n = match &n.0 {
+        Repr::Int(i) if *i >= 1 => *i,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let mut s = decode_state_tuple(&s_term)?;
+    let v = next_u64(&mut s);
+    Ok(Term(Repr::Tuple(vec![
+        Term(Repr::Int((v % (n as u64)) as i64 + 1)),
+        state_tuple(s),
+    ])))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -689,6 +774,86 @@ mod tests {
             )
             .collect();
         assert_eq!(p1_draws, p2_draws, "same seed -> same stream per-process");
+    }
+
+    // -----------------------------------------------------------------------
+    // seed_s / uniform_s -- state-passing API
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn seed_s_1_with_atom_returns_valid_state() {
+        let state = bif_rand_seed_s_1_inner(atom_named("default")).unwrap();
+        // Must be a valid state tuple that uniform_s/1 can consume.
+        let result = bif_rand_uniform_s_1_inner(state).unwrap();
+        let Repr::Tuple(parts) = &result.0 else {
+            panic!("uniform_s/1 must return a 2-tuple");
+        };
+        assert_eq!(parts.len(), 2, "uniform_s returns {{Val, NewState}}");
+        assert!(
+            matches!(parts[0].0, Repr::Float(_)),
+            "first element is float"
+        );
+    }
+
+    #[test]
+    fn seed_s_2_with_seed_is_reproducible() {
+        let s0 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(99))).unwrap();
+        let s1 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(99))).unwrap();
+        // Same seed -> same state -> same first draw.
+        let result0 = bif_rand_uniform_s_1_inner(s0).unwrap();
+        let result1 = bif_rand_uniform_s_1_inner(s1).unwrap();
+        let Repr::Tuple(p0) = &result0.0 else {
+            panic!()
+        };
+        let Repr::Tuple(p1) = &result1.0 else {
+            panic!()
+        };
+        assert_eq!(p0[0], p1[0], "same seed must produce same first draw");
+    }
+
+    #[test]
+    fn uniform_s_1_returns_float_in_unit_interval() {
+        let state = bif_rand_seed_s_2_inner(atom_named("default"), Term(Repr::Int(7))).unwrap();
+        let result = bif_rand_uniform_s_1_inner(state).unwrap();
+        let Repr::Tuple(parts) = &result.0 else {
+            panic!()
+        };
+        let Repr::Float(f) = &parts[0].0 else {
+            panic!("expected float, got {:?}", parts[0].0);
+        };
+        assert!((0.0..1.0).contains(f), "uniform_s/1 must be in [0.0, 1.0)");
+    }
+
+    #[test]
+    fn uniform_s_2_returns_int_in_range() {
+        let state = bif_rand_seed_s_2_inner(atom_named("default"), Term(Repr::Int(42))).unwrap();
+        let result = bif_rand_uniform_s_2_inner(Term(Repr::Int(100)), state).unwrap();
+        let Repr::Tuple(parts) = &result.0 else {
+            panic!()
+        };
+        let Repr::Int(n) = &parts[0].0 else {
+            panic!("expected int, got {:?}", parts[0].0);
+        };
+        assert!((1..=100).contains(n), "uniform_s/2(100) must be in 1..=100");
+    }
+
+    #[test]
+    fn uniform_s_state_chain_produces_advancing_stream() {
+        // Chaining uniform_s/1 through successive NewState values produces
+        // an advancing independent stream. Two consecutive draws must differ
+        // (with overwhelming probability).
+        let s0 = bif_rand_seed_s_2_inner(atom_named("default"), Term(Repr::Int(1))).unwrap();
+        let r0 = bif_rand_uniform_s_1_inner(s0).unwrap();
+        let Repr::Tuple(p0) = r0.into_repr() else {
+            panic!()
+        };
+        let (v0, s1) = (p0[0].clone(), p0[1].clone());
+        let r1 = bif_rand_uniform_s_1_inner(s1).unwrap();
+        let Repr::Tuple(p1) = r1.into_repr() else {
+            panic!()
+        };
+        let v1 = p1[0].clone();
+        assert_ne!(v0, v1, "consecutive draws must differ");
     }
 
     #[test]
