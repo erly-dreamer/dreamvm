@@ -389,7 +389,8 @@ produces an empty file. The parser yields an empty
   coverage BIFs (`code:set_coverage_mode/1`,
   `code:get_coverage/2`, `code:reset_coverage/1`,
   `code:coverage_support/0`) live in
-  `crates/erly-cover-blocking/src/_internals/native.rs` and
+  `crates/erly-cover-blocking/src/native.rs` (re-exported via
+  `pub mod _internals::native` in `lib.rs`) and
   are imported by both `erly-cover-blocking` (Status: ready)
   and `erly-cover-tokio` (Status: ready) via
   `erly_cover_blocking::_internals::native::{...}`. ADR 0009
