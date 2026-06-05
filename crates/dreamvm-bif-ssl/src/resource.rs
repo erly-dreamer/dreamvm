@@ -5,15 +5,20 @@
 //! It is stored in a `Repr::Resource` term handed back to Erlang code as the
 //! opaque TLS listener handle.
 //!
-//! `TlsSocketState` wraps a `tokio_rustls::server::TlsStream<TcpStream>` --
-//! the connected, post-handshake TLS socket.  The stream is split into
-//! independent read and write halves via `tokio::io::split` so that `recv` and
-//! `send` on the same socket can proceed concurrently (a parked `recv` does not
-//! block a concurrent `send`).  `tokio::io::split` is used here rather than
-//! `TcpStream::into_split` because a `TlsStream` is a single duplex object (the
-//! rustls record state is shared); `tokio::io::split` wraps it in a `BiLock`
-//! that lets the read and write halves interleave correctly over the one
-//! underlying stream.
+//! `TlsSocketState` wraps a connected TLS socket (either server-side from
+//! `TlsAcceptor::accept` or client-side from `TlsConnector::connect`).  The
+//! stream is split into independent read and write halves via `tokio::io::split`
+//! so that `recv` and `send` on the same socket can proceed concurrently.
+//! `tokio::io::split` wraps the stream in a `BiLock` that lets the read and
+//! write halves interleave correctly over the one underlying stream.
+//!
+//! ## Client vs server sockets
+//!
+//! `tokio_rustls::server::TlsStream` and `tokio_rustls::client::TlsStream` are
+//! distinct Rust types but both implement `AsyncRead + AsyncWrite`.  This crate
+//! wraps both in `TlsStreamWrapper` (a simple two-variant enum) so that
+//! `TlsSocketState` is a single type for both directions.  The session metadata
+//! (`TlsSessionInfo`) and the fd dup (`socket_fd`) are captured before splitting.
 //!
 //! ## Design note: ownership tracking (controlling_process/2)
 //!
@@ -29,32 +34,13 @@
 //! `dreamvm_resources::Resource<T>` and type-erased to `ResourceRef` before
 //! being returned to the Erlang term universe.
 //!
-//! ## Arc-clone pattern (chunk 2 + 3 shape)
+//! ## Socket-option access
 //!
-//! Mirrors the pattern used in `dreamvm-bif-inet::resource` after the
-//! block_on elimination (chunk 1):
-//!
-//! - `tls_listener_close`: sync. The `TcpListener` is stored as
-//!   `Option<Arc<TcpListener>>` behind a `std::sync::Mutex`. Close takes the
-//!   `Option` synchronously; the fd closes when the last `Arc<TcpListener>`
-//!   clone drops. `tls_listener_accept` clones the `Arc` under the brief std
-//!   lock, drops the lock, then awaits `accept()` on the clone -- no std mutex
-//!   held across any `.await`.
-//!
-//! - `tls_socket_close`: async (genuinely async -- `WriteHalf::shutdown().await`
-//!   sends the TLS close_notify alert over the network). BIF body routes via
-//!   `trap_io`; the owner-EOL sweep fires and forgets via `handle.spawn`.
-//!   Mirrors OTP's `ssl:close/1` -> `ssl_gen_statem:close/2` which also drives
-//!   async shutdown of the TLS connection.
-//!
-//! - `tls_socket_peercert`: sync. `peer_cert_der` is stored behind a
-//!   `std::sync::Mutex` (it is written once at handshake time and then only
-//!   read). The BIF body reads it synchronously inside `with_value` -- no
-//!   tokio mutex, no block_on.
-//!
-//! - `spawn_tls_socket_reader`: holds the tokio read-half mutex only once at
-//!   task start, takes the half out of the `Option`, then loops lock-free.
-//!   No mutex held across any `.await` in the loop.
+//! `TlsSocketState` stores a dup of the underlying TCP socket fd in
+//! `socket_fd: Arc<OwnedFd>`.  This dup is captured before the stream is split
+//! (via `AsFd::as_fd().try_clone_to_owned()`).  It is used by `ssl:setopts/2`
+//! and `ssl:getopts/2` to apply and read kernel socket options synchronously via
+//! `socket2::SockRef` without locking the async read/write mutexes.
 //!
 //! ## OTP citations
 //!
@@ -67,6 +53,7 @@
 //! - `ssl:peercert/1`: `lib/ssl/src/ssl.erl:peercert/1`
 
 use std::net::SocketAddr;
+use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
 use dreamvm_term::Pid;
@@ -74,7 +61,113 @@ use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as TokioMutex;
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::server::TlsStream;
+use tokio_rustls::client::TlsStream as ClientTlsStream;
+use tokio_rustls::server::TlsStream as ServerTlsStream;
+
+// ---------------------------------------------------------------------------
+// TlsSessionInfo
+// ---------------------------------------------------------------------------
+
+/// Negotiated TLS session metadata captured at handshake-complete time.
+///
+/// Stored immutably on `TlsSocketState`; read by `ssl:connection_information/1,2`
+/// and `ssl:peercert/1`. Populated for both server-side (accept) and client-side
+/// (connect) sockets.
+#[derive(Clone, Debug)]
+pub(crate) struct TlsSessionInfo {
+    /// TLS protocol version as an OTP atom string, e.g. `"tlsv1.3"`.
+    pub(crate) protocol: &'static str,
+    /// Cipher suite debug string from rustls, e.g. `"TLS13_AES_256_GCM_SHA384"`.
+    pub(crate) cipher: String,
+    /// Peer certificate DER bytes, if the peer presented one.
+    pub(crate) peer_cert_der: Option<Vec<u8>>,
+}
+
+/// Extract negotiated TLS session metadata from a `rustls::CommonState`.
+///
+/// Called at socket construction time (before the stream is split) for both
+/// server-side and client-side connections.
+pub(crate) fn extract_session_info(
+    state: &rustls::CommonState,
+    peer_cert_der: Option<Vec<u8>>,
+) -> TlsSessionInfo {
+    let protocol = match state.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "tlsv1.3",
+        Some(rustls::ProtocolVersion::TLSv1_2) => "tlsv1.2",
+        Some(rustls::ProtocolVersion::TLSv1_1) => "tlsv1.1",
+        Some(rustls::ProtocolVersion::TLSv1_0) => "tlsv1",
+        _ => "unknown",
+    };
+    let cipher = state
+        .negotiated_cipher_suite()
+        .map(|cs| format!("{:?}", cs.suite()))
+        .unwrap_or_else(|| "unknown".to_string());
+    TlsSessionInfo {
+        protocol,
+        cipher,
+        peer_cert_der,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Socket-option helpers via socket2
+// ---------------------------------------------------------------------------
+//
+// `socket2::SockRef::from(fd)` borrows the `OwnedFd` via its `AsFd` impl and
+// gives access to the full POSIX socket option API without unsafe code.
+
+/// Apply `TCP_NODELAY` to a socket via its `OwnedFd` dup.
+///
+/// OTP: `prim_inet:setopts` option `nodelay` -> `IPPROTO_TCP / TCP_NODELAY`.
+pub(crate) fn socket_set_nodelay(fd: &OwnedFd, val: bool) {
+    let _ = socket2::SockRef::from(fd).set_nodelay(val);
+}
+
+/// Read `TCP_NODELAY` from a socket via its `OwnedFd` dup.
+pub(crate) fn socket_get_nodelay(fd: &OwnedFd) -> bool {
+    socket2::SockRef::from(fd).nodelay().unwrap_or(false)
+}
+
+/// Apply `SO_KEEPALIVE` to a socket via its `OwnedFd` dup.
+///
+/// OTP: `prim_inet:setopts` option `keepalive` -> `SOL_SOCKET / SO_KEEPALIVE`.
+pub(crate) fn socket_set_keepalive(fd: &OwnedFd, val: bool) {
+    let _ = socket2::SockRef::from(fd).set_keepalive(val);
+}
+
+/// Read `SO_KEEPALIVE` from a socket via its `OwnedFd` dup.
+pub(crate) fn socket_get_keepalive(fd: &OwnedFd) -> bool {
+    socket2::SockRef::from(fd).keepalive().unwrap_or(false)
+}
+
+/// Apply `SO_RCVBUF` (receive buffer size) to a socket via its `OwnedFd` dup.
+///
+/// OTP: `prim_inet:setopts` option `recbuf` -> `SOL_SOCKET / SO_RCVBUF`.
+pub(crate) fn socket_set_recbuf(fd: &OwnedFd, size: usize) {
+    let _ = socket2::SockRef::from(fd).set_recv_buffer_size(size);
+}
+
+/// Read `SO_RCVBUF` from a socket. Linux doubles the value and clamps to
+/// `net.core.rmem_max`; the returned value reflects what the kernel accepted.
+pub(crate) fn socket_get_recbuf(fd: &OwnedFd) -> usize {
+    socket2::SockRef::from(fd)
+        .recv_buffer_size()
+        .unwrap_or(4096)
+}
+
+/// Apply `SO_SNDBUF` (send buffer size) to a socket via its `OwnedFd` dup.
+///
+/// OTP: `prim_inet:setopts` option `sndbuf` -> `SOL_SOCKET / SO_SNDBUF`.
+pub(crate) fn socket_set_sndbuf(fd: &OwnedFd, size: usize) {
+    let _ = socket2::SockRef::from(fd).set_send_buffer_size(size);
+}
+
+/// Read `SO_SNDBUF` from a socket.
+pub(crate) fn socket_get_sndbuf(fd: &OwnedFd) -> usize {
+    socket2::SockRef::from(fd)
+        .send_buffer_size()
+        .unwrap_or(4096)
+}
 
 // ---------------------------------------------------------------------------
 // TlsListenerState
@@ -166,7 +259,7 @@ impl TlsListenerState {
 pub async fn tls_listener_accept(
     cell: &TlsListenerCell,
     acceptor: &TlsAcceptor,
-) -> Result<(TlsStream<tokio::net::TcpStream>, SocketAddr), std::io::Error> {
+) -> Result<(ServerTlsStream<tokio::net::TcpStream>, SocketAddr), std::io::Error> {
     // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
     let listener_arc: Option<Arc<TcpListener>> =
         cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -219,43 +312,98 @@ pub fn tls_listener_close(cell: &TlsListenerCell) {
 }
 
 // ---------------------------------------------------------------------------
-// TlsSocketState
+// TlsStreamWrapper: unified server + client stream
 // ---------------------------------------------------------------------------
 
-/// The read half of a split TLS stream.
-type TlsReadHalf = ReadHalf<TlsStream<tokio::net::TcpStream>>;
-/// The write half of a split TLS stream.
-type TlsWriteHalf = WriteHalf<TlsStream<tokio::net::TcpStream>>;
+/// Wraps either a server-side or client-side TLS stream, providing uniform
+/// `AsyncRead + AsyncWrite` for the `tokio::io::split` API.
+///
+/// This enum exists solely to allow `tokio::io::split` to work with a single
+/// type that covers both directions. It is consumed at socket construction time;
+/// no enum allocation persists after the constructor returns.
+pub(crate) enum TlsStreamWrapper {
+    Server(ServerTlsStream<tokio::net::TcpStream>),
+    Client(ClientTlsStream<tokio::net::TcpStream>),
+}
+
+impl tokio::io::AsyncRead for TlsStreamWrapper {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            TlsStreamWrapper::Server(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            TlsStreamWrapper::Client(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for TlsStreamWrapper {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            TlsStreamWrapper::Server(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            TlsStreamWrapper::Client(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            TlsStreamWrapper::Server(s) => std::pin::Pin::new(s).poll_flush(cx),
+            TlsStreamWrapper::Client(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            TlsStreamWrapper::Server(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            TlsStreamWrapper::Client(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsSocketState (unified server + client)
+// ---------------------------------------------------------------------------
+
+/// The read half of a split `TlsStreamWrapper`.
+type TlsReadHalf = ReadHalf<TlsStreamWrapper>;
+/// The write half of a split `TlsStreamWrapper`.
+type TlsWriteHalf = WriteHalf<TlsStreamWrapper>;
 
 /// Internal mutable state for a TLS socket.
 ///
-/// The TLS stream is split into independent read/write halves so a parked
-/// `recv` (read half) does not block a concurrent `send` (write half). Each
-/// half is reached through its own `Arc<TokioMutex<...>>`; the two paths share
-/// no lock. `peer_cert_der` lives in its own `Arc<std::sync::Mutex<...>>` so
-/// it remains readable synchronously from inside a `Resource::with_value`
-/// closure, matching the `peercert` BIF's sync access pattern.
+/// Unified for both server-side (accept) and client-side (connect) sockets via
+/// `TlsStreamWrapper`. The stream is split into read/write halves so a parked
+/// `recv` does not block a concurrent `send`. `socket_fd` is a dup of the
+/// underlying TCP socket fd for synchronous socket-option access.
 #[derive(Clone)]
 pub(crate) struct TlsSocketInner {
     pub(crate) read_half: Arc<TokioMutex<Option<TlsReadHalf>>>,
     pub(crate) write_half: Arc<TokioMutex<Option<TlsWriteHalf>>>,
-    /// DER-encoded peer certificate, captured after handshake (if present).
-    /// Uses `std::sync::Mutex` (not tokio's) so `tls_socket_peercert` can read
-    /// it synchronously without block_on or trap_io.
-    pub(crate) peer_cert_der: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
-    /// Signals the active-mode reader to stop, so a `close/1` issued while the
-    /// reader is parked in `read().await` does not deadlock on the read-half
-    /// lock. See the matching field on `dreamvm_bif_inet`'s `SocketInner`.
+    /// Dup of the underlying TCP socket fd for synchronous socket-option
+    /// access via `socket2::SockRef`. Captured before `split`.
+    pub(crate) socket_fd: Arc<OwnedFd>,
+    /// Signals the active-mode reader to stop.
     pub(crate) shutdown: Arc<tokio::sync::Notify>,
 }
 
-/// Resource state for a connected TLS socket.
+/// Resource state for a connected TLS socket (server-side or client-side).
 ///
 /// OTP: `ssl:send/2`, `ssl:recv/2,3`, `ssl:close/1` --
 /// `lib/ssl/src/ssl.erl`.
 pub struct TlsSocketState {
-    /// Shared, async-lockable socket halves. Cheap to clone (clones the inner
-    /// `Arc`s); each half is reached and locked independently.
+    /// Shared, async-lockable socket halves + fd dup. Cheap to clone.
     inner: TlsSocketInner,
     /// Remote address, captured at construction.
     peer_addr: SocketAddr,
@@ -267,6 +415,10 @@ pub struct TlsSocketState {
     /// an ALPN list or no protocol was negotiated. Read by
     /// `ssl:negotiated_protocol/1`.
     alpn_protocol: Option<Vec<u8>>,
+    /// Negotiated TLS session metadata (protocol version, cipher suite, peer cert).
+    /// Captured before the stream is split. Read by
+    /// `ssl:connection_information/1,2` and `ssl:peercert/1`.
+    session_info: TlsSessionInfo,
     /// The controlling process pid (target of active-mode `{ssl, _, _}`
     /// messages). `None` until assigned; `controlling_process/2` sets it.
     /// A `std::sync::Mutex` so it is readable/writable synchronously from
@@ -279,46 +431,106 @@ pub struct TlsSocketState {
 }
 
 impl TlsSocketState {
-    /// Wrap a `TlsStream` in `TlsSocketState`, splitting it into read/write
-    /// halves.
+    /// Wrap a server-side `TlsStream` in `TlsSocketState`.
     ///
-    /// `peer_cert_der` is the DER-encoded peer certificate extracted from the
-    /// handshake state, if the client presented one.
+    /// Called by `ssl:transport_accept/1` / `ssl:accept/1,2` after the TLS
+    /// handshake completes. Captures session metadata and the fd dup before
+    /// splitting.
     ///
-    /// `owner` is the process that created the socket (the accepting/connecting
-    /// process), captured from the scheduler slot at BIF entry. It seeds the
-    /// owner for the owner-EOL sweep; `controlling_process/2` re-targets it
-    /// later. `None` for off-slot construction (unit tests).
+    /// `peer_cert_der` is the DER-encoded client certificate (from
+    /// `peer_certificates()` on the rustls state), if the client presented one.
+    ///
+    /// `owner` is captured from the scheduler slot. `None` for off-slot
+    /// construction (unit tests).
     pub fn new(
-        stream: TlsStream<tokio::net::TcpStream>,
+        stream: ServerTlsStream<tokio::net::TcpStream>,
         peer_addr: SocketAddr,
         peer_cert_der: Option<Vec<u8>>,
         owner: Option<Pid>,
     ) -> Self {
+        use std::os::unix::io::AsFd;
         let local_addr = stream
             .get_ref()
             .0
             .local_addr()
             .expect("TcpStream::local_addr must succeed on a connected socket");
-        // Capture the ALPN-negotiated protocol bytes from the rustls
-        // handshake state before splitting the stream (split halves do
-        // not expose the rustls connection metadata).
         let alpn_protocol = stream
             .get_ref()
             .1
             .alpn_protocol()
             .map(|bytes| bytes.to_vec());
-        let (read_half, write_half) = tokio::io::split(stream);
+        let session_info = extract_session_info(stream.get_ref().1, peer_cert_der);
+        let socket_fd = Arc::new(
+            stream
+                .get_ref()
+                .0
+                .as_fd()
+                .try_clone_to_owned()
+                .expect("fd dup for socket options"),
+        );
+        let (read_half, write_half) = tokio::io::split(TlsStreamWrapper::Server(stream));
         Self {
             inner: TlsSocketInner {
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
-                peer_cert_der: Arc::new(std::sync::Mutex::new(peer_cert_der)),
+                socket_fd,
                 shutdown: Arc::new(tokio::sync::Notify::new()),
             },
             peer_addr,
             local_addr,
             alpn_protocol,
+            session_info,
+            owner: std::sync::Mutex::new(owner),
+            delivery_id: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Wrap a client-side `TlsStream` in `TlsSocketState`.
+    ///
+    /// Called by `ssl:connect/3,4` after the TLS handshake completes.
+    pub fn new_client(
+        stream: ClientTlsStream<tokio::net::TcpStream>,
+        peer_addr: SocketAddr,
+        owner: Option<Pid>,
+    ) -> Self {
+        use std::os::unix::io::AsFd;
+        let local_addr = stream
+            .get_ref()
+            .0
+            .local_addr()
+            .expect("TcpStream::local_addr must succeed on a connected socket");
+        let alpn_protocol = stream
+            .get_ref()
+            .1
+            .alpn_protocol()
+            .map(|bytes| bytes.to_vec());
+        let peer_cert_der = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| cert.to_vec());
+        let session_info = extract_session_info(stream.get_ref().1, peer_cert_der);
+        let socket_fd = Arc::new(
+            stream
+                .get_ref()
+                .0
+                .as_fd()
+                .try_clone_to_owned()
+                .expect("fd dup for socket options"),
+        );
+        let (read_half, write_half) = tokio::io::split(TlsStreamWrapper::Client(stream));
+        Self {
+            inner: TlsSocketInner {
+                read_half: Arc::new(TokioMutex::new(Some(read_half))),
+                write_half: Arc::new(TokioMutex::new(Some(write_half))),
+                socket_fd,
+                shutdown: Arc::new(tokio::sync::Notify::new()),
+            },
+            peer_addr,
+            local_addr,
+            alpn_protocol,
+            session_info,
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
         }
@@ -337,6 +549,11 @@ impl TlsSocketState {
     /// Return the ALPN-negotiated protocol bytes, if any.
     pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
         self.alpn_protocol.clone()
+    }
+
+    /// Return the negotiated TLS session info (protocol, cipher, peer cert).
+    pub(crate) fn session_info(&self) -> &TlsSessionInfo {
+        &self.session_info
     }
 
     /// Clone the inner socket handles for async driving outside a `with_value`
@@ -374,10 +591,9 @@ impl TlsSocketState {
 ///
 /// ## No mutex held across `.await`
 ///
-/// The read half lives behind `Arc<TokioMutex<Option<TlsReadHalf>>>`. At task
-/// start the task acquires the tokio lock *once*, takes the read half out of
-/// the `Option`, and then releases the lock. From that point on the task owns
-/// the half directly and loops with `tokio::select!` over
+/// At task start the task acquires the tokio lock *once*, takes the read half
+/// out of the `Option`, and then releases the lock. From that point on the
+/// task owns the half directly and loops with `tokio::select!` over
 /// `shutdown.notified()` vs `read_half.read()` -- no mutex is held across any
 /// `.await` in the loop. Mirrors `dreamvm-bif-inet::spawn_socket_reader`'s
 /// option (b).
@@ -457,16 +673,8 @@ pub async fn tls_socket_send(inner: &TlsSocketInner, data: Vec<u8>) -> Result<()
 
 /// Receive bytes via a cloned `TlsSocketInner` arc.
 ///
-/// - `length == 0`: block until some data arrives, then return all data the
-///   TLS stream has already decrypted into its internal buffer (draining
-///   across TLS-record boundaries).
+/// - `length == 0`: block until some data arrives, then drain buffered bytes.
 /// - `length > 0`: read exactly `length` bytes.
-///
-/// For `length == 0`, OTP's `ssl_gen_statem:recv` returns all buffered data,
-/// accumulating across multiple TLS records. A single `read()` can return only
-/// the first decrypted record's bytes when data spans several records, leaving
-/// the rest in the rustls plaintext buffer; the drain loop below collects them
-/// without blocking on new network bytes.
 ///
 /// OTP: `ssl:recv/2,3` -- `lib/ssl/src/ssl.erl:recv/2,3`.
 pub async fn tls_socket_recv(
@@ -543,19 +751,4 @@ pub async fn tls_socket_close(inner: &TlsSocketInner) {
         let _ = s.shutdown().await;
     }
     let _ = inner.read_half.lock().await.take();
-}
-
-/// Retrieve the DER-encoded peer certificate synchronously.
-///
-/// `peer_cert_der` is stored behind a `std::sync::Mutex` (written once at
-/// handshake time, never mutated again), so this is a sync lock + clone with no
-/// `.await` or `block_on`.
-///
-/// OTP: `ssl:peercert/1` -- `lib/ssl/src/ssl.erl:peercert/1`.
-pub fn tls_socket_peercert(inner: &TlsSocketInner) -> Option<Vec<u8>> {
-    inner
-        .peer_cert_der
-        .lock()
-        .expect("peercert mutex poisoned")
-        .clone()
 }

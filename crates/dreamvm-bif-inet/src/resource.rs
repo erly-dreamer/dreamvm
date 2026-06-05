@@ -100,6 +100,7 @@
 //!   `ESock_NativeSocketData` (the NIF resource wrapping the OS fd).
 
 use std::net::SocketAddr;
+use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
 use dreamvm_term::Pid;
@@ -242,6 +243,11 @@ pub(crate) struct SocketInner {
     /// against this notify in a `select!` and, on notification, drops the read
     /// future and exits.
     pub(crate) shutdown: Arc<tokio::sync::Notify>,
+    /// Dup of the underlying TCP socket fd, captured before `into_split`.
+    /// Used by `inet:setopts/2` and `inet:getopts/2` to apply and read kernel
+    /// socket options synchronously via `socket2::SockRef` without needing to
+    /// lock the async read/write mutexes.
+    pub(crate) socket_fd: Arc<OwnedFd>,
     /// Remote peer address, cached at connect/accept time.
     ///
     /// `getpeername` on a connected socket returns the same value for its
@@ -302,12 +308,22 @@ impl SocketState {
         // socket. On rare OS error, store None; the BIF will return {error, closed}.
         let peer_addr = stream.peer_addr().ok();
         let local_addr = stream.local_addr().ok();
+        // Dup the underlying fd before splitting so we retain a handle for
+        // synchronous socket-option reads/writes via socket2::SockRef.
+        use std::os::unix::io::AsFd;
+        let socket_fd = Arc::new(
+            stream
+                .as_fd()
+                .try_clone_to_owned()
+                .expect("fd dup for socket options"),
+        );
         let (read_half, write_half) = stream.into_split();
         Self {
             inner: SocketInner {
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
+                socket_fd,
                 peer_addr,
                 local_addr,
             },
@@ -556,4 +572,64 @@ pub fn socket_close(inner: &SocketInner) {
     inner.shutdown.notify_one();
     // The halves drop when the last Arc clone of SocketInner releases after
     // the resource table entry is removed by the caller.
+}
+
+// ---------------------------------------------------------------------------
+// Socket-option helpers via socket2
+// ---------------------------------------------------------------------------
+//
+// `socket2::SockRef::from(fd)` borrows the `OwnedFd` via its `AsFd` impl
+// and gives access to the full POSIX socket option API without unsafe code.
+
+/// Apply `TCP_NODELAY` to the underlying TCP socket.
+///
+/// OTP: `prim_inet:setopts` option `nodelay` -> `IPPROTO_TCP / TCP_NODELAY`.
+pub fn socket_set_nodelay(fd: &OwnedFd, val: bool) {
+    let _ = socket2::SockRef::from(fd).set_nodelay(val);
+}
+
+/// Read `TCP_NODELAY` from the underlying TCP socket.
+pub fn socket_get_nodelay(fd: &OwnedFd) -> bool {
+    socket2::SockRef::from(fd).nodelay().unwrap_or(false)
+}
+
+/// Apply `SO_KEEPALIVE` to the underlying TCP socket.
+///
+/// OTP: `prim_inet:setopts` option `keepalive` -> `SOL_SOCKET / SO_KEEPALIVE`.
+pub fn socket_set_keepalive(fd: &OwnedFd, val: bool) {
+    let _ = socket2::SockRef::from(fd).set_keepalive(val);
+}
+
+/// Read `SO_KEEPALIVE` from the underlying TCP socket.
+pub fn socket_get_keepalive(fd: &OwnedFd) -> bool {
+    socket2::SockRef::from(fd).keepalive().unwrap_or(false)
+}
+
+/// Apply `SO_RCVBUF` (receive buffer size) to the underlying TCP socket.
+///
+/// OTP: `prim_inet:setopts` option `recbuf` -> `SOL_SOCKET / SO_RCVBUF`.
+pub fn socket_set_recbuf(fd: &OwnedFd, size: usize) {
+    let _ = socket2::SockRef::from(fd).set_recv_buffer_size(size);
+}
+
+/// Read `SO_RCVBUF` from the underlying TCP socket.
+/// Note: Linux doubles the value and clamps to `net.core.rmem_max`.
+pub fn socket_get_recbuf(fd: &OwnedFd) -> usize {
+    socket2::SockRef::from(fd)
+        .recv_buffer_size()
+        .unwrap_or(4096)
+}
+
+/// Apply `SO_SNDBUF` (send buffer size) to the underlying TCP socket.
+///
+/// OTP: `prim_inet:setopts` option `sndbuf` -> `SOL_SOCKET / SO_SNDBUF`.
+pub fn socket_set_sndbuf(fd: &OwnedFd, size: usize) {
+    let _ = socket2::SockRef::from(fd).set_send_buffer_size(size);
+}
+
+/// Read `SO_SNDBUF` from the underlying TCP socket.
+pub fn socket_get_sndbuf(fd: &OwnedFd) -> usize {
+    socket2::SockRef::from(fd)
+        .send_buffer_size()
+        .unwrap_or(4096)
 }

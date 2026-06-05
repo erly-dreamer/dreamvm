@@ -5,7 +5,10 @@ Milestone: v0.4 (C2); post-v0.4 audit (iodata send, option-error shapes,
   function_clause guard, buffered recv, oracle reason-checks); v0.5 A6
   follow-ups (controlling_process/2 owner re-target, read/write half split);
   v0.5 K1 (transport_accept/accept/recv/send trap via the shared
-  `dreamvm_bif_inet::trap_io`; global TLS resource tables)
+  `dreamvm_bif_inet::trap_io`; global TLS resource tables);
+  v0.6 Network/TLS surface (ssl:connect/3,4; setopts/getopts real kernel
+  socket options; ssl:cipher_suites/2,3; ssl:filter_cipher_suites/2;
+  ssl:connection_information/1,2; ssl:getstat/{1,2} stub counters)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -245,6 +248,90 @@ idempotent regardless.
 **Performance**: O(n) scan per process exit (n = live TLS sockets +
 listeners); the tables are keyed by `Arc`-pointer, not by owner pid.
 
+## v0.6 Network/TLS surface -- landed
+
+### ssl:connect/3,4 -- client-side TLS
+
+`ssl:connect/3,4` opens an outbound TLS connection. The rustls
+`ClientConfig` is built per-call from the options list. Supported
+options:
+
+- `{verify, verify_none}` -- skip server cert verification (dev/test).
+  Uses a no-op `ServerCertVerifier`. The BEAM-observable contract: DREAM
+  accepts any server cert, matching OTP's `{verify, verify_none}` stance.
+- `{verify, verify_peer}` (default) + `{cacertfile, Path}` -- verify
+  server cert chain against a PEM CA bundle.
+- `{server_name_indication, HostString}` -- SNI override.
+- `{alpn_preferred_protocols, [Binary]}` -- ALPN protocol list.
+
+Mutual TLS (`{certfile, ...}` + `{keyfile, ...}` for client cert) deferred
+(see Deferred section).
+
+The underlying socket is wrapped in `TlsStreamWrapper::Client` and
+registered in `TLS_SOCKET_TABLE`. All post-connect BIFs (send/recv/close/
+setopts/getopts/peercert/connection_information) work on client sockets
+identically to server sockets.
+
+### ssl:setopts/2 and inet:setopts/2 -- real kernel socket options
+
+The following options are now applied to the underlying TCP socket via
+`setsockopt` using `socket2::SockRef` on a dup fd captured at socket
+construction (`AsFd::as_fd().try_clone_to_owned()`):
+
+| Option | syscall | Notes |
+|--------|---------|-------|
+| `{nodelay, Bool}` | `TCP_NODELAY` | Nagle algorithm off/on |
+| `{keepalive, Bool}` | `SO_KEEPALIVE` | TCP keepalive probes |
+| `{recbuf, N}` | `SO_RCVBUF` | Linux doubles and clamps to rmem_max |
+| `{sndbuf, N}` | `SO_SNDBUF` | Linux doubles and clamps to wmem_max |
+
+Options that affect rustls config (`versions`, `ciphers`, `verify`, etc.)
+are accepted and silently ignored post-handshake (config is immutable).
+`{active, _}` continues to arm/disarm the active-mode delivery loop.
+
+### ssl:getopts/2 and inet:getopts/2 -- real socket state reads
+
+`nodelay`, `keepalive`, `recbuf`, and `sndbuf` are now read from the kernel
+socket state via `getsockopt` on the dup fd. `active` continues to report
+the live delivery state. Linux note: `SO_RCVBUF` / `SO_SNDBUF` reads may
+return double the set value (kernel clamps + doubles the buffer).
+
+### ssl:cipher_suites/2,3 and ssl:filter_cipher_suites/2
+
+`ssl:cipher_suites(Description, Version)` returns the rustls ring provider's
+cipher suite list for the given TLS version as OTP-compatible
+`erl_cipher_suite()` maps (`#{cipher => ..., key_exchange => ..., mac => ..., prf => ...}`).
+
+Supported versions: `tlsv1.3` (3 suites), `tlsv1.2` (6 suites).
+Unsupported versions (`tlsv1.1`, `tlsv1`) return `[]`.
+`anonymous` description always returns `[]` (no anonymous suites in rustls).
+
+`ssl:filter_cipher_suites(Suites, Filters)` is a passthrough -- DREAM's list
+is already the crypto-supported subset from the ring provider. Non-empty
+`Filters` are accepted but not applied (v0.6 relaxation, documented below).
+
+### ssl:connection_information/1,2
+
+Returns a proplist of negotiated TLS session metadata:
+
+- `{protocol, Atom}` -- e.g. `tlsv1.3`, `tlsv1.2`
+- `{selected_cipher_suite, Map}` -- OTP `erl_cipher_suite()` map shape;
+  the `cipher` key holds the rustls debug name (e.g. `TLS13_AES_256_GCM_SHA384`)
+- `{sni_hostname, undefined}` -- SNI not captured from ClientHello post-handshake
+  in rustls's server-side API; returns `undefined`
+- `{session_id, <<>>}` -- TLS 1.3 dropped session IDs; TLS 1.2 session IDs
+  not captured from rustls
+
+`connection_information/2` accepts an item name list and filters to those keys.
+
+### Design: TlsStreamWrapper + session info capture
+
+`TlsSocketState` is now unified for server and client sockets via a
+`TlsStreamWrapper` enum that wraps `server::TlsStream` / `client::TlsStream`
+and delegates `AsyncRead + AsyncWrite`. Session metadata (`TlsSessionInfo`:
+protocol, cipher, peer cert DER) and the fd dup (`socket_fd: Arc<OwnedFd>`)
+are captured from the rustls `CommonState` before the stream is split.
+
 ## v0.5 follow-ups -- still deferred
 
 - **PEM temp files in tests are not cleaned up.**
@@ -253,16 +340,62 @@ listeners); the tables are keyed by `Arc`-pointer, not by owner pid.
   accumulate stale files. v0.5 cleanup: use `tempfile` crate or explicit
   `std::fs::remove_file` in test teardown.
 
+## v0.6 Network/TLS surface -- still deferred
+
+- **`ssl:controlling_process/2` mailbox flush + active-message re-delivery.**
+  The owner-pid re-target is done (A6). Flushing already-queued `{ssl, Socket, _}`
+  messages from the old owner's mailbox to the new owner requires cross-process
+  mailbox access, which lives above this crate's layer. Tracked in backlog
+  Network/TLS cluster.
+
+- **`ssl:getstat/{1,2}` real counters.** Currently returns zero for all stats.
+  DREAM has no per-socket byte/packet counters. Bandit/ThousandIsland consume
+  these for telemetry but does not depend on accuracy; zeroes are correct for
+  the BEAM-parity contract. Real counters require instrumenting the write/read
+  paths -- deferred until a production workload measures the telemetry gap.
+
+- **Mutual TLS (client certificate verification, server side).** The server
+  stance is `with_no_client_auth()`. Full mTLS (`{verify, verify_peer}` on
+  the server's `ssl:listen/2`) requires wiring `rustls::ServerConfig::builder()`
+  with a `ClientCertVerifier`. Deferred; no Phoenix/Bandit consumer at v0.6.
+
+- **Mutual TLS (client certificate on the client side).** `ssl:connect/3,4`
+  options `{certfile, Path}` + `{keyfile, Path}` for presenting a client cert
+  are accepted but ignored. Full client-cert support requires loading the cert
+  + key and building `rustls::ClientConfig::with_client_auth_cert(...)`.
+
+- **`ssl:filter_cipher_suites/2` with non-empty filters.** The passthrough
+  is correct for the `filter_cipher_suites(Suites, [])` idiom (most callers).
+  A consumer passing actual key/cipher/mac/prf filter closures will get back
+  the unfiltered list. Tracked in backlog Network/TLS cluster.
+
+- **OCSP stapling.** `{ocsp_stapling, true}` in `ssl:listen/2` opts. Not
+  required for Phoenix. Deferred.
+
+- **SNI server-side dispatch** (`{sni_hosts, ...}` / `{sni_fun, F}` in
+  `ssl:listen/2`). rustls supports SNI via `ResolvesServerCert`. Deferred;
+  the Phoenix HTTPS path uses a single cert and never exercises SNI dispatch.
+
+- **`ssl:connection_information` `sni_hostname` field.** rustls server-side
+  does not expose the SNI value post-handshake without additional config. A
+  `{sni_fun, F}` option could capture it during the handshake and store it
+  on the socket state. Deferred.
+
 ## OTP citations
 
-- `ssl:listen/2`:              `lib/ssl/src/ssl.erl:listen/2`
-- `ssl:transport_accept/1`:    `lib/ssl/src/ssl.erl:transport_accept/1`
-- `ssl:handshake/1,2`:         `lib/ssl/src/ssl.erl:handshake/1,2`
-- `ssl:accept/1,2`:            `lib/ssl/src/ssl.erl:accept/1,2`
-- `ssl:send/2`:                `lib/ssl/src/ssl.erl:send/2`
-- `ssl:recv/2,3`:              `lib/ssl/src/ssl.erl:recv/2,3`
-- `ssl:close/1`:               `lib/ssl/src/ssl.erl:close/1`
-- `ssl:peercert/1`:            `lib/ssl/src/ssl.erl:peercert/1`
-- `ssl:controlling_process/2`: `lib/ssl/src/ssl.erl:controlling_process/2`
-- `ssl:setopts/2`:             `lib/ssl/src/ssl.erl:setopts/2`
-- `ssl:getopts/2`:             `lib/ssl/src/ssl.erl:getopts/2`
+- `ssl:listen/2`:                       `lib/ssl/src/ssl.erl:listen/2`
+- `ssl:transport_accept/1`:             `lib/ssl/src/ssl.erl:transport_accept/1`
+- `ssl:handshake/1,2`:                  `lib/ssl/src/ssl.erl:handshake/1,2`
+- `ssl:accept/1,2`:                     `lib/ssl/src/ssl.erl:accept/1,2`
+- `ssl:connect/3,4`:                    `lib/ssl/src/ssl.erl:connect/3,4`
+- `ssl:send/2`:                         `lib/ssl/src/ssl.erl:send/2`
+- `ssl:recv/2,3`:                       `lib/ssl/src/ssl.erl:recv/2,3`
+- `ssl:close/1`:                        `lib/ssl/src/ssl.erl:close/1`
+- `ssl:peercert/1`:                     `lib/ssl/src/ssl.erl:peercert/1`
+- `ssl:controlling_process/2`:          `lib/ssl/src/ssl.erl:controlling_process/2`
+- `ssl:setopts/2`:                      `lib/ssl/src/ssl.erl:setopts/2`
+- `ssl:getopts/2`:                      `lib/ssl/src/ssl.erl:getopts/2`
+- `ssl:connection_information/1,2`:     `lib/ssl/src/ssl.erl:connection_information/1,2`
+- `ssl:cipher_suites/2,3`:             `lib/ssl/src/ssl.erl:cipher_suites/2,3`
+- `ssl:filter_cipher_suites/2`:         `lib/ssl/src/ssl.erl:filter_cipher_suites/2`
+- `inet:setopts/2` kernel options:      `erts/preloaded/src/prim_inet.erl:setopts/2`

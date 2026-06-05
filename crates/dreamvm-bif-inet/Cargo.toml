@@ -16,6 +16,7 @@ erly-symbols = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
+socket2 = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -529,17 +529,27 @@ Closed in v0.6 Chain D batch:
 
 ## Network / TLS
 
-- `ssl:connect/{3,4}` client-side TLS.
-- Mutual TLS (client certificate verification on the server side).
-- `ssl:setopts/2`, `inet:setopts/2` real options applied to
-  kernel socket (currently silent ignore on `nodelay`,
-  `keepalive`, `recbuf`, `sndbuf`, etc.).
-- `ssl:getopts/2`, `inet:getopts/2` real socket state read
-  (currently hardcoded defaults).
-- `ssl:getstat/{1,2}` real counters (currently zero).
-- `ssl:controlling_process/2` mailbox flush + active-message
-  re-delivery.
-- `inet:controlling_process/2` BEAM-faithful semantics.
+Closed in v0.6 Network/TLS surface batch:
+- `ssl:connect/{3,4}` client-side TLS -- landed; `{verify, verify_none}` +
+  `{verify, verify_peer}` + `{cacertfile}` + SNI + ALPN options; see
+  `docs/crates/dreamvm-bif-ssl.md` v0.6 section.
+- `ssl:setopts/2`, `inet:setopts/2` real kernel socket options -- landed;
+  `nodelay` / `keepalive` / `recbuf` / `sndbuf` applied via `socket2::SockRef`.
+- `ssl:getopts/2`, `inet:getopts/2` real socket state read -- landed; same
+  options returned from kernel via `getsockopt`.
+- `ssl:cipher_suites/2,3` + `ssl:filter_cipher_suites/2` -- landed; rustls
+  ring provider cipher suite list as OTP `erl_cipher_suite()` maps.
+- `ssl:connection_information/1,2` -- landed; protocol, cipher suite, peer cert,
+  session_id.
+
+Still open:
+- Mutual TLS (client certificate verification on the server side). Per
+  `docs/crates/dreamvm-bif-ssl.md` Deferred section.
+- `ssl:getstat/{1,2}` real counters (currently zero). Per scope doc.
+- `ssl:controlling_process/2` mailbox flush + active-message re-delivery.
+  Per scope doc.
+- `inet:controlling_process/2` BEAM-faithful semantics. Per
+  `docs/crates/dreamvm-bif-inet.md` Deferred section.
 - `prim_inet:open/{3,4}` real implementation (currently returns
   `{error, eafnosupport}` stub).
 - `gen_udp:*` -- **LANDED (v0.6)**. `open/1,2`, `close/1`, `send/3,4`,
@@ -556,6 +566,11 @@ Closed in v0.6 Chain D batch:
 - Active mode owner-check (currently silent on no-owner).
 - TLS session resumption (correctness-acceptable today, perf
   CONTINGENT).
+- `ssl:filter_cipher_suites/2` with non-empty filter closures (passthrough
+  is correct for `[]` filters; non-empty filters not yet applied).
+- SNI server-side dispatch (`{sni_hosts, ...}` / `{sni_fun, F}` in `ssl:listen/2`).
+- OCSP stapling.
+- Mutual TLS client cert on the client side in `ssl:connect/3,4`.
 
 ## Crypto
 

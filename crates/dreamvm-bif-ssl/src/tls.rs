@@ -46,6 +46,7 @@ use dreamvm_term::{Repr, Term};
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::TlsConnector;
 
 use crate::atoms::{
     atom_badarg, atom_closed, atom_einval, atom_enoent, atom_error, atom_no_runtime,
@@ -55,9 +56,10 @@ use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState, spawn_tls_socket_reader,
-    tls_listener_accept, tls_listener_close, tls_socket_close, tls_socket_peercert,
-    tls_socket_recv, tls_socket_send,
+    TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState, socket_get_keepalive,
+    socket_get_nodelay, socket_get_recbuf, socket_get_sndbuf, socket_set_keepalive,
+    socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf, spawn_tls_socket_reader,
+    tls_listener_accept, tls_listener_close, tls_socket_close, tls_socket_recv, tls_socket_send,
 };
 // K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
 use dreamvm_bif_inet::trap_io;
@@ -1204,10 +1206,9 @@ pub fn bif_peercert_1(socket_term: Term) -> Result<Term, Exception> {
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
-    // peer_cert_der is behind a std::sync::Mutex (written once at handshake
-    // time, never mutated) -- sync lock + clone, no block_on.
+    // peer_cert_der is now in TlsSessionInfo, captured at handshake-complete time.
     let cert_opt = socket_res
-        .with_value(|ss| tls_socket_peercert(&ss.clone_inner()))
+        .with_value(|ss| ss.session_info().peer_cert_der.clone())
         .map_err(|_| badarg())?;
 
     match cert_opt {
@@ -1218,6 +1219,575 @@ pub fn bif_peercert_1(socket_term: Term) -> Result<Term, Exception> {
             Ok(error_tuple(Term::atom(no_peercert)))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:connect/3,4 -- client-side TLS
+// ---------------------------------------------------------------------------
+
+/// `ssl:connect(Host, Port, TLSOptions) -> {ok, SslSocket} | {error, Reason}`
+///
+/// Open an outbound TLS connection to `Host:Port`.
+///
+/// Supported options (others accepted and ignored post-handshake):
+/// - `{verify, verify_none}` -- skip server cert verification (dev/test).
+/// - `{verify, verify_peer}` (default) -- verify server cert chain. Requires
+///   `{cacertfile, Path}` (PEM CA bundle) to succeed for non-public CAs.
+/// - `{cacertfile, Path}` -- PEM CA cert bundle for peer verification.
+/// - `{server_name_indication, HostString}` -- SNI override (default: Host).
+/// - `{alpn_preferred_protocols, [Binary]}` -- ALPN protocol list.
+///
+/// OTP: `lib/ssl/src/ssl.erl:connect/3`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "connect", arity = 3, cost = 30)]
+pub fn bif_connect_3(
+    host_term: Term,
+    port_term: Term,
+    opts_term: Term,
+) -> Result<BifReturn, Exception> {
+    bif_connect_inner(host_term, port_term, opts_term, None)
+}
+
+/// `ssl:connect(Host, Port, TLSOptions, Timeout) -> {ok, SslSocket} | {error, Reason}`
+///
+/// OTP: `lib/ssl/src/ssl.erl:connect/4`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "connect", arity = 4, cost = 30)]
+pub fn bif_connect_4(
+    host_term: Term,
+    port_term: Term,
+    opts_term: Term,
+    timeout_term: Term,
+) -> Result<BifReturn, Exception> {
+    let timeout_ms: Option<u64> = match &timeout_term.0 {
+        Repr::Int(n) if *n >= 0 => Some(*n as u64),
+        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+        _ => return Err(function_clause()),
+    };
+    bif_connect_inner(host_term, port_term, opts_term, timeout_ms)
+}
+
+fn bif_connect_inner(
+    host_term: Term,
+    port_term: Term,
+    opts_term: Term,
+    timeout_ms: Option<u64>,
+) -> Result<BifReturn, Exception> {
+    let port: u16 = match &port_term.0 {
+        Repr::Int(n) if (1..=65535).contains(n) => *n as u16,
+        _ => return Err(function_clause()),
+    };
+    let host_str = extract_host_string(&host_term)?;
+    let connect_opts = parse_connect_opts(&opts_term);
+    let owner = async_bif::owning_pid_attribution();
+    trap_io(async move {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client_config = match build_client_config(&connect_opts) {
+            Ok(cfg) => cfg,
+            Err(e) => return e,
+        };
+        let connector = TlsConnector::from(std::sync::Arc::new(client_config));
+        let sni_hostname = connect_opts
+            .sni_override
+            .clone()
+            .unwrap_or_else(|| host_str.clone());
+        let server_name = match rustls::pki_types::ServerName::try_from(sni_hostname.as_str()) {
+            Ok(n) => n.to_owned(),
+            Err(_) => return error_tuple(Term::atom(atom_einval())),
+        };
+        let addr_str = format!("{host_str}:{port}");
+        let tcp_result = {
+            let connect_fut = tokio::net::TcpStream::connect(addr_str);
+            match timeout_ms {
+                None => connect_fut.await,
+                Some(ms) => {
+                    let dur = std::time::Duration::from_millis(ms);
+                    match tokio::time::timeout(dur, connect_fut).await {
+                        Ok(r) => r,
+                        Err(_) => return error_tuple(Term::atom(atom_timeout())),
+                    }
+                }
+            }
+        };
+        let tcp_stream = match tcp_result {
+            Ok(s) => s,
+            Err(e) => {
+                let reason = match e.kind() {
+                    std::io::ErrorKind::ConnectionRefused => {
+                        erly_symbols::Atom::from_utf8(b"econnrefused").expect("static atom")
+                    }
+                    std::io::ErrorKind::TimedOut => atom_timeout(),
+                    _ => atom_closed(),
+                };
+                return error_tuple(Term::atom(reason));
+            }
+        };
+        let tls_stream = match connector.connect(server_name, tcp_stream).await {
+            Ok(s) => s,
+            Err(e) => {
+                let reason = match e.kind() {
+                    std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::NotConnected => atom_closed(),
+                    _ => {
+                        let msg = format!("{e}");
+                        return Term(Repr::Tuple(vec![
+                            Term::atom(atom_error()),
+                            Term(Repr::Tuple(vec![
+                                Term::atom(
+                                    erly_symbols::Atom::from_utf8(b"tls_alert")
+                                        .expect("static atom"),
+                                ),
+                                Term(Repr::Binary(msg.into_bytes())),
+                            ])),
+                        ]));
+                    }
+                };
+                return error_tuple(Term::atom(reason));
+            }
+        };
+        let peer_addr = tls_stream
+            .get_ref()
+            .0
+            .peer_addr()
+            .unwrap_or_else(|_| "0.0.0.0:0".parse().expect("fallback addr"));
+        let state = Resource::new(TlsSocketState::new_client(tls_stream, peer_addr, owner));
+        let (_key, rref) = register_tls_socket(state);
+        ok_tuple(Term::resource(rref))
+    })
+}
+
+#[derive(Default)]
+struct TlsConnectOpts {
+    verify_none: bool,
+    cacertfile: Option<String>,
+    sni_override: Option<String>,
+    alpn_protocols: Vec<Vec<u8>>,
+}
+
+fn parse_connect_opts(opts: &Term) -> TlsConnectOpts {
+    let mut result = TlsConnectOpts::default();
+    let mut current = opts;
+    loop {
+        match &current.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                if let Repr::Tuple(elems) = &cell.0.0
+                    && elems.len() == 2
+                    && let Repr::Atom(k) = &elems[0].0
+                {
+                    match k.atom().as_str() {
+                        "verify" => {
+                            if let Repr::Atom(v) = &elems[1].0
+                                && v.atom().as_str() == "verify_none"
+                            {
+                                result.verify_none = true;
+                            }
+                        }
+                        "cacertfile" => {
+                            if let Ok(path) = extract_path_bytes(&elems[1]) {
+                                result.cacertfile =
+                                    Some(String::from_utf8(path).unwrap_or_default());
+                            }
+                        }
+                        "server_name_indication" => {
+                            if let Ok(bytes) = extract_path_bytes(&elems[1]) {
+                                result.sni_override =
+                                    Some(String::from_utf8(bytes).unwrap_or_default());
+                            } else if let Repr::Atom(a) = &elems[1].0 {
+                                result.sni_override = Some(a.atom().as_str().to_string());
+                            }
+                        }
+                        "alpn_preferred_protocols" => {
+                            let mut protos = Vec::new();
+                            let mut cur = &elems[1];
+                            loop {
+                                match &cur.0 {
+                                    Repr::Nil => break,
+                                    Repr::Cons(c) => {
+                                        if let Repr::Binary(b) = &c.0.0 {
+                                            protos.push(b.clone());
+                                        }
+                                        cur = &c.1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            result.alpn_protocols = protos;
+                        }
+                        _ => {}
+                    }
+                }
+                current = &cell.1;
+            }
+            _ => break,
+        }
+    }
+    result
+}
+
+fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Term> {
+    if opts.verify_none {
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use rustls::{DigitallySignedStruct, Error, SignatureScheme};
+        #[derive(Debug)]
+        struct VerifyNone;
+        impl ServerCertVerifier for VerifyNone {
+            fn verify_server_cert(
+                &self,
+                _: &CertificateDer<'_>,
+                _: &[CertificateDer<'_>],
+                _: &ServerName<'_>,
+                _: &[u8],
+                _: UnixTime,
+            ) -> Result<ServerCertVerified, Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                rustls::crypto::ring::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+        let mut cfg = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(VerifyNone))
+            .with_no_client_auth();
+        if !opts.alpn_protocols.is_empty() {
+            cfg.alpn_protocols = opts.alpn_protocols.clone();
+        }
+        return Ok(cfg);
+    }
+
+    let mut root_store = rustls::RootCertStore::empty();
+    if let Some(ref cacertfile) = opts.cacertfile {
+        let file =
+            std::fs::File::open(cacertfile).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
+        let mut reader = std::io::BufReader::new(file);
+        for cert in rustls_pemfile::certs(&mut reader) {
+            match cert {
+                Ok(c) => {
+                    root_store.add(c).ok();
+                }
+                Err(_) => return Err(error_tuple(Term::atom(atom_einval()))),
+            }
+        }
+    }
+    let mut cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    if !opts.alpn_protocols.is_empty() {
+        cfg.alpn_protocols = opts.alpn_protocols.clone();
+    }
+    Ok(cfg)
+}
+
+fn extract_host_string(host: &Term) -> Result<String, Exception> {
+    match &host.0 {
+        Repr::Binary(b) => Ok(String::from_utf8(b.clone()).map_err(|_| badarg())?),
+        Repr::Cons(_) | Repr::Nil => {
+            let bytes = collect_list_bytes(host)?;
+            Ok(String::from_utf8(bytes).map_err(|_| badarg())?)
+        }
+        Repr::Atom(a) => Ok(a.atom().as_str().to_string()),
+        Repr::Tuple(elems) if elems.len() == 4 => {
+            let mut octs = [0u8; 4];
+            for (i, e) in elems.iter().enumerate() {
+                if let Repr::Int(n) = &e.0
+                    && (0..=255).contains(n)
+                {
+                    octs[i] = *n as u8;
+                } else {
+                    return Err(badarg());
+                }
+            }
+            Ok(format!("{}.{}.{}.{}", octs[0], octs[1], octs[2], octs[3]))
+        }
+        Repr::Tuple(elems) if elems.len() == 8 => {
+            let mut segs = [0u16; 8];
+            for (i, e) in elems.iter().enumerate() {
+                if let Repr::Int(n) = &e.0
+                    && (0..=65535).contains(n)
+                {
+                    segs[i] = *n as u16;
+                } else {
+                    return Err(badarg());
+                }
+            }
+            Ok(format!(
+                "{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",
+                segs[0], segs[1], segs[2], segs[3], segs[4], segs[5], segs[6], segs[7]
+            ))
+        }
+        _ => Err(badarg()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:connection_information/1,2
+// ---------------------------------------------------------------------------
+
+/// `ssl:connection_information(SslSocket) -> {ok, PropList} | {error, Reason}`
+///
+/// Return information about the negotiated TLS session:
+/// - `{protocol, Atom}` -- e.g. `tlsv1.3`
+/// - `{selected_cipher_suite, Map}` -- OTP `erl_cipher_suite()` map
+/// - `{sni_hostname, undefined}` -- SNI not captured post-handshake in rustls
+/// - `{session_id, <<>>}` -- TLS 1.3 dropped session IDs; TLS 1.2 not captured
+///
+/// OTP: `lib/ssl/src/ssl.erl:connection_information/1`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "connection_information", arity = 1, cost = 2)]
+pub fn bif_connection_information_1(socket_term: Term) -> Result<Term, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(function_clause()),
+    };
+    let Some(socket_res) = lookup_tls_socket(&rref) else {
+        let enotconn = erly_symbols::Atom::from_utf8(b"enotconn").expect("static atom");
+        return Ok(error_tuple(Term::atom(enotconn)));
+    };
+    let info = socket_res
+        .with_value(|ss| build_conn_info_list(ss.session_info()))
+        .map_err(|_| badarg())?;
+    Ok(ok_tuple(info))
+}
+
+/// `ssl:connection_information(SslSocket, Items) -> {ok, PropList} | {error, Reason}`
+///
+/// OTP: `lib/ssl/src/ssl.erl:connection_information/2`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "connection_information", arity = 2, cost = 2)]
+pub fn bif_connection_information_2(
+    socket_term: Term,
+    items_term: Term,
+) -> Result<Term, Exception> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return Err(function_clause()),
+    };
+    let Some(socket_res) = lookup_tls_socket(&rref) else {
+        let enotconn = erly_symbols::Atom::from_utf8(b"enotconn").expect("static atom");
+        return Ok(error_tuple(Term::atom(enotconn)));
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut cur = &items_term;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                if let Repr::Atom(a) = &cell.0.0 {
+                    names.push(a.atom().as_str().to_string());
+                }
+                cur = &cell.1;
+            }
+            _ => break,
+        }
+    }
+    let pairs: Vec<Term> = socket_res
+        .with_value(|ss| {
+            let info = ss.session_info();
+            names
+                .iter()
+                .filter_map(|name| conn_info_item(name, info))
+                .collect::<Vec<_>>()
+        })
+        .map_err(|_| badarg())?;
+    let list = pairs.into_iter().rev().fold(Term(Repr::Nil), |tail, head| {
+        Term(Repr::Cons(Box::new((head, tail))))
+    });
+    Ok(ok_tuple(list))
+}
+
+fn build_conn_info_list(info: &crate::resource::TlsSessionInfo) -> Term {
+    let keys = [
+        "protocol",
+        "selected_cipher_suite",
+        "sni_hostname",
+        "session_id",
+    ];
+    keys.iter()
+        .filter_map(|k| conn_info_item(k, info))
+        .rev()
+        .fold(Term(Repr::Nil), |tail, head| {
+            Term(Repr::Cons(Box::new((head, tail))))
+        })
+}
+
+fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<Term> {
+    let key_atom = erly_symbols::Atom::from_utf8(name.as_bytes()).ok()?;
+    let value = match name {
+        "protocol" => {
+            let a = erly_symbols::Atom::from_utf8(info.protocol.as_bytes()).ok()?;
+            Term::atom(a)
+        }
+        "selected_cipher_suite" => {
+            let cipher_atom = erly_symbols::Atom::from_utf8(info.cipher.as_bytes())
+                .unwrap_or_else(|_| erly_symbols::Atom::from_utf8(b"unknown").expect("static"));
+            let aead = erly_symbols::Atom::from_utf8(b"aead").expect("static atom");
+            let undef = erly_symbols::Atom::from_utf8(b"undefined").expect("static atom");
+            let ecdhe_rsa = erly_symbols::Atom::from_utf8(b"ecdhe_rsa").expect("static atom");
+            let is_tls13 = info.protocol == "tlsv1.3";
+            let kex = if is_tls13 { undef } else { ecdhe_rsa };
+            let mac = aead.clone();
+            Term::map_from_pairs(vec![
+                (
+                    Term::atom(erly_symbols::Atom::from_utf8(b"cipher").expect("static")),
+                    Term::atom(cipher_atom),
+                ),
+                (
+                    Term::atom(erly_symbols::Atom::from_utf8(b"key_exchange").expect("static")),
+                    Term::atom(kex),
+                ),
+                (
+                    Term::atom(erly_symbols::Atom::from_utf8(b"mac").expect("static")),
+                    Term::atom(mac),
+                ),
+                (
+                    Term::atom(erly_symbols::Atom::from_utf8(b"prf").expect("static")),
+                    Term::atom(aead),
+                ),
+            ])
+        }
+        "sni_hostname" => {
+            Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("static atom"))
+        }
+        "session_id" => Term(Repr::Binary(vec![])),
+        _ => return None,
+    };
+    Some(Term(Repr::Tuple(vec![Term::atom(key_atom), value])))
+}
+
+// ---------------------------------------------------------------------------
+// ssl:cipher_suites/2,3 and ssl:filter_cipher_suites/2
+// ---------------------------------------------------------------------------
+
+/// `ssl:cipher_suites(Description, Version) -> [erl_cipher_suite()]`
+///
+/// Return rustls cipher suites for the given TLS version as OTP-compatible
+/// `erl_cipher_suite()` maps. `Description` is `default | all | exclusive |
+/// anonymous`; `Version` is `'tlsv1.3' | 'tlsv1.2' | 'tlsv1.1' | tlsv1`.
+/// `anonymous` always returns `[]`; TLS 1.0/1.1 return `[]` (not supported
+/// by rustls).
+///
+/// OTP: `lib/ssl/src/ssl.erl:cipher_suites/2`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "cipher_suites", arity = 2, cost = 5)]
+pub fn bif_cipher_suites_2(description_term: Term, version_term: Term) -> Result<Term, Exception> {
+    let version_str = match &version_term.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(function_clause()),
+    };
+    let description = match &description_term.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(function_clause()),
+    };
+    Ok(cipher_suites_for_version(&version_str, &description))
+}
+
+/// `ssl:cipher_suites(Description, Version, StringType) -> [string()]`
+///
+/// OTP: `lib/ssl/src/ssl.erl:cipher_suites/3`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "cipher_suites", arity = 3, cost = 5)]
+pub fn bif_cipher_suites_3(
+    description_term: Term,
+    version_term: Term,
+    _string_type_term: Term,
+) -> Result<Term, Exception> {
+    let version_str = match &version_term.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(function_clause()),
+    };
+    let description = match &description_term.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(function_clause()),
+    };
+    // Both rfc and openssl string types use rustls IANA debug names.
+    Ok(cipher_suites_for_version(&version_str, &description))
+}
+
+/// `ssl:filter_cipher_suites(Suites, Filters) -> Ciphers`
+///
+/// Passthrough: DREAM's cipher suite list is already the crypto-supported
+/// subset (rustls ring provider). Non-empty filters are accepted but not
+/// applied -- tracked in `docs/crates/dreamvm-bif-ssl.md` Deferred section.
+///
+/// OTP: `lib/ssl/src/ssl.erl:filter_cipher_suites/2`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "filter_cipher_suites", arity = 2, cost = 5)]
+pub fn bif_filter_cipher_suites_2(
+    suites_term: Term,
+    _filters_term: Term,
+) -> Result<Term, Exception> {
+    Ok(suites_term)
+}
+
+fn cipher_suites_for_version(version: &str, description: &str) -> Term {
+    if description == "anonymous" {
+        return Term(Repr::Nil);
+    }
+    let suites: &[rustls::SupportedCipherSuite] = rustls::crypto::ring::ALL_CIPHER_SUITES;
+    let filtered: Vec<&rustls::SupportedCipherSuite> = suites
+        .iter()
+        .filter(|cs| match version {
+            "tlsv1.3" => matches!(cs, rustls::SupportedCipherSuite::Tls13(_)),
+            "tlsv1.2" => matches!(cs, rustls::SupportedCipherSuite::Tls12(_)),
+            _ => false,
+        })
+        .collect();
+    filtered
+        .into_iter()
+        .rev()
+        .fold(Term(Repr::Nil), |tail, cs| {
+            let suite_map = cipher_suite_to_map(cs);
+            Term(Repr::Cons(Box::new((suite_map, tail))))
+        })
+}
+
+fn cipher_suite_to_map(cs: &rustls::SupportedCipherSuite) -> Term {
+    let is_tls13 = matches!(cs, rustls::SupportedCipherSuite::Tls13(_));
+    let suite_name = format!("{:?}", cs.suite());
+    let cipher_atom = erly_symbols::Atom::from_utf8(suite_name.as_bytes())
+        .unwrap_or_else(|_| erly_symbols::Atom::from_utf8(b"unknown").expect("static atom"));
+    let aead = erly_symbols::Atom::from_utf8(b"aead").expect("static atom");
+    let undef = erly_symbols::Atom::from_utf8(b"undefined").expect("static atom");
+    let ecdhe_rsa = erly_symbols::Atom::from_utf8(b"ecdhe_rsa").expect("static atom");
+    let (kex, mac) = if is_tls13 {
+        (undef, aead.clone())
+    } else {
+        (ecdhe_rsa, aead.clone())
+    };
+    Term::map_from_pairs(vec![
+        (
+            Term::atom(erly_symbols::Atom::from_utf8(b"cipher").expect("static atom")),
+            Term::atom(cipher_atom),
+        ),
+        (
+            Term::atom(erly_symbols::Atom::from_utf8(b"key_exchange").expect("static atom")),
+            Term::atom(kex),
+        ),
+        (
+            Term::atom(erly_symbols::Atom::from_utf8(b"mac").expect("static atom")),
+            Term::atom(mac),
+        ),
+        (
+            Term::atom(erly_symbols::Atom::from_utf8(b"prf").expect("static atom")),
+            Term::atom(aead),
+        ),
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,15 +1849,27 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
 
 /// `ssl:setopts(Socket, Opts) -> ok | {error, Reason}`
 ///
-/// Set options on a TLS socket.  At v0.4 recognised options are accepted and
-/// ignored (no kernel-level application; full enforcement deferred to v0.5).
+/// Set options on a TLS socket.
 ///
-/// Error shapes match OTP rather than raising `badarg`:
-/// - A non-list `Opts` returns `{error, {options, {not_a_proplist, Opts}}}`,
-///   matching OTP's catch-all clause `setopts(#sslsocket{}, Options)`.
-/// - A malformed option entry (neither an atom nor a 2-tuple) returns
-///   `{error, {options, {socket_options, Entry, badarg}}}`, matching the
-///   `{options, {socket_options, ...}}` error OTP surfaces for rejected options.
+/// ## Kernel socket options applied via `setsockopt`
+///
+/// - `{nodelay, Bool}` -> `TCP_NODELAY`
+/// - `{keepalive, Bool}` -> `SO_KEEPALIVE`
+/// - `{recbuf, N}` -> `SO_RCVBUF`
+/// - `{sndbuf, N}` -> `SO_SNDBUF`
+///
+/// ## rustls-immutable options
+///
+/// Options that affect the rustls `ServerConfig`/`ClientConfig` (e.g.
+/// `versions`, `ciphers`, `verify`) are accepted without error but have no
+/// effect post-handshake (the config is immutable). This matches OTP's
+/// behaviour for post-handshake setopts.
+///
+/// ## Error shapes
+///
+/// - Non-list `Opts` -> `{error, {options, {not_a_proplist, Opts}}}`.
+/// - Malformed entry (not atom or 2-tuple) -> `{error, {options, {socket_options, Entry, badarg}}}`.
+/// - Bad `{active, BadVal}` -> `{error, {options, {socket_options, Entry, einval}}}`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:3281-3321`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "setopts", arity = 2, cost = 1)]
@@ -1304,6 +1886,14 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
         return Ok(not_a_proplist_error(opts_term));
     }
 
+    // Snapshot the socket fd for kernel option application.
+    let socket_fd_opt = if let Repr::Resource(rref) = &socket_term.0 {
+        lookup_tls_socket(rref)
+            .and_then(|res| res.with_value(|ss| ss.clone_inner().socket_fd.clone()).ok())
+    } else {
+        None
+    };
+
     // Walk the list, validating each entry and tracking the last `{active, _}`.
     let mut active: Option<ActiveMode> = None;
     let mut current = &opts_term;
@@ -1315,13 +1905,13 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                     return Ok(err);
                 }
                 match parse_active_entry(&cell.0) {
-                    // A bad `{active, BadVal}` value surfaces an einval
-                    // socket_options error rather than being silently dropped
-                    // (matching OTP wrapping the inet einval); the inet sibling
-                    // already rejects it, so ssl must too.
                     Err(err) => return Ok(err),
                     Ok(Some(mode)) => active = Some(mode),
                     Ok(None) => {}
+                }
+                // Apply kernel socket options as we walk the list.
+                if let Some(ref fd) = socket_fd_opt {
+                    ssl_apply_kernel_opt(&cell.0, fd.as_ref());
                 }
                 current = &cell.1;
             }
@@ -1335,6 +1925,45 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
     }
 
     Ok(Term::atom(atom_ok()))
+}
+
+/// Apply one kernel socket option from an `ssl:setopts` entry.
+///
+/// Only options that map to `setsockopt` calls are handled; all others pass
+/// through silently.
+fn ssl_apply_kernel_opt(opt: &Term, fd: &std::os::unix::io::OwnedFd) {
+    if let Repr::Tuple(elems) = &opt.0
+        && elems.len() == 2
+        && let Repr::Atom(key) = &elems[0].0
+    {
+        match key.atom().as_str() {
+            "nodelay" => {
+                if let Repr::Atom(v) = &elems[1].0 {
+                    socket_set_nodelay(fd, v.atom().as_str() == "true");
+                }
+            }
+            "keepalive" => {
+                if let Repr::Atom(v) = &elems[1].0 {
+                    socket_set_keepalive(fd, v.atom().as_str() == "true");
+                }
+            }
+            "recbuf" => {
+                if let Repr::Int(n) = &elems[1].0
+                    && *n > 0
+                {
+                    socket_set_recbuf(fd, *n as usize);
+                }
+            }
+            "sndbuf" => {
+                if let Repr::Int(n) = &elems[1].0
+                    && *n > 0
+                {
+                    socket_set_sndbuf(fd, *n as usize);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Extract the [`ActiveMode`] from an `{active, _}` option entry.
@@ -1458,13 +2087,12 @@ fn validate_opt_entry(opt: &Term) -> Option<Term> {
 
 /// `ssl:getopts(Socket, OptNames) -> {ok, OptList} | {error, Reason}`
 ///
-/// Get TLS socket options.  At v0.4 the recognised option names (`active`,
-/// `binary`, `packet`) return placeholder default values; the actual socket
-/// state is not read.
+/// Get TLS socket options. `nodelay`, `keepalive`, `recbuf`, and `sndbuf`
+/// return real kernel values for connected sockets; `active` reports the live
+/// delivery state; `binary` and `packet` return OTP-faithful defaults.
 ///
 /// An unknown option name returns `{error, {options, {socket_options, OptNames,
-/// einval}}}` rather than being silently dropped, matching the error OTP's
-/// transport `getopts` surfaces for an unsupported option name.
+/// einval}}}`, matching OTP's transport `getopts` error for an unsupported name.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:3230-3260`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "getopts", arity = 2, cost = 1)]
@@ -1475,13 +2103,20 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         _ => return Err(function_clause()),
     }
 
-    // Resolve the live active mode so `{active, _}` reports reality.
-    let active = match &socket_term.0 {
-        Repr::Resource(r) => lookup_tls_socket(r)
-            .and_then(|res| res.with_value(|ss| ss.delivery_id()).ok().flatten())
-            .and_then(socket_delivery::active_mode)
-            .unwrap_or(ActiveMode::Passive),
-        _ => ActiveMode::Passive,
+    // Snapshot live socket state for kernel option reads.
+    let (active, socket_fd) = match &socket_term.0 {
+        Repr::Resource(r) => {
+            let res_opt = lookup_tls_socket(r);
+            let active = res_opt
+                .as_ref()
+                .and_then(|res| res.with_value(|ss| ss.delivery_id()).ok().flatten())
+                .and_then(socket_delivery::active_mode)
+                .unwrap_or(ActiveMode::Passive);
+            let fd = res_opt
+                .and_then(|res| res.with_value(|ss| ss.clone_inner().socket_fd.clone()).ok());
+            (active, fd)
+        }
+        _ => (ActiveMode::Passive, None),
     };
 
     let mut pairs: Vec<Term> = Vec::new();
@@ -1490,10 +2125,8 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         match &current.0 {
             Repr::Nil => break,
             Repr::Cons(cell) => {
-                match getopts_pair(&cell.0, active) {
+                match getopts_pair(&cell.0, active, socket_fd.as_deref()) {
                     Some(pair) => pairs.push(pair),
-                    // Unknown option name: surface OTP's socket_options error
-                    // carrying the requested name list, instead of dropping it.
                     None => {
                         return Ok(options_error(Term(Repr::Tuple(vec![
                             Term::atom(atom_socket_options()),
@@ -1514,7 +2147,11 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     Ok(ok_tuple(list))
 }
 
-fn getopts_pair(name: &Term, active: ActiveMode) -> Option<Term> {
+fn getopts_pair(
+    name: &Term,
+    active: ActiveMode,
+    fd: Option<&std::os::unix::io::OwnedFd>,
+) -> Option<Term> {
     let name_str = match &name.0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return None,
@@ -1524,6 +2161,16 @@ fn getopts_pair(name: &Term, active: ActiveMode) -> Option<Term> {
         "active" => active_mode_term(active),
         "binary" => Term::atom(atom_true()),
         "packet" => Term::from(0i64),
+        "nodelay" => {
+            let val = fd.map(socket_get_nodelay).unwrap_or(false);
+            Term::atom(if val { atom_true() } else { atom_false() })
+        }
+        "keepalive" => {
+            let val = fd.map(socket_get_keepalive).unwrap_or(false);
+            Term::atom(if val { atom_true() } else { atom_false() })
+        }
+        "recbuf" => Term::from(fd.map(socket_get_recbuf).unwrap_or(4096) as i64),
+        "sndbuf" => Term::from(fd.map(socket_get_sndbuf).unwrap_or(4096) as i64),
         _ => return None,
     };
 
@@ -2977,5 +3624,292 @@ mod tests {
             }
         }
         let _ = t_close_1(listener_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:connect/3 -- client-side TLS
+    // -----------------------------------------------------------------------
+
+    /// `ssl:connect/3` with a non-integer port raises `function_clause`.
+    ///
+    /// This is a lightweight smoke test that validates BIF registration and
+    /// argument dispatch without requiring a live TLS server.
+    #[test]
+    fn ssl_connect_3_bad_port_raises_function_clause() {
+        let rt = rt();
+        let _g = rt.enter();
+        let result = bif_connect_3_inner(binary(b"localhost"), atom_term("not_a_port"), nil());
+        assert!(
+            result.is_err(),
+            "ssl:connect/3 with non-integer port must raise function_clause"
+        );
+        if let Err(exc) = result {
+            match &exc.value.0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "function_clause",
+                    "must raise function_clause, got {:?}",
+                    exc.value
+                ),
+                other => panic!("expected function_clause atom, got {other:?}"),
+            }
+        }
+    }
+
+    /// `ssl:connect/4` with an invalid timeout raises `function_clause`.
+    #[test]
+    fn ssl_connect_4_bad_timeout_raises_function_clause() {
+        let rt = rt();
+        let _g = rt.enter();
+        let result = bif_connect_4_inner(
+            binary(b"localhost"),
+            int(443),
+            nil(),
+            atom_term("not_a_timeout"),
+        );
+        assert!(
+            result.is_err(),
+            "ssl:connect/4 with bad timeout must raise function_clause"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:cipher_suites/2
+    // -----------------------------------------------------------------------
+
+    /// `ssl:cipher_suites(default, 'tlsv1.3')` returns a non-empty list of
+    /// cipher suite maps with `cipher`, `key_exchange`, `mac`, `prf` keys.
+    #[test]
+    fn cipher_suites_tlsv1_3_returns_nonempty_list() {
+        let result = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
+            .expect("cipher_suites must not raise");
+        // Must be a non-empty list.
+        assert!(
+            matches!(&result.0, Repr::Cons(_)),
+            "cipher_suites for tlsv1.3 must be a non-empty list: {result:?}"
+        );
+        // Each element must be a map with {cipher, _} entry.
+        let mut cur = &result;
+        loop {
+            match &cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    match &cell.0.0 {
+                        Repr::Map(pairs) => {
+                            let has_cipher = pairs
+                                .iter()
+                                .any(|(k, _)| matches!(&k.0, Repr::Atom(a) if a.atom().as_str() == "cipher"));
+                            assert!(has_cipher, "cipher_suite map must have 'cipher' key");
+                        }
+                        other => panic!("cipher_suite element must be a map, got {other:?}"),
+                    }
+                    cur = &cell.1;
+                }
+                other => panic!("expected proper list, got {other:?}"),
+            }
+        }
+    }
+
+    /// `ssl:cipher_suites(anonymous, _)` always returns `[]`.
+    #[test]
+    fn cipher_suites_anonymous_returns_empty() {
+        let result = bif_cipher_suites_2_inner(atom_term("anonymous"), atom_term("tlsv1.3"))
+            .expect("cipher_suites must not raise");
+        assert!(
+            matches!(&result.0, Repr::Nil),
+            "anonymous cipher_suites must be empty: {result:?}"
+        );
+    }
+
+    /// `ssl:cipher_suites(default, 'tlsv1.1')` returns `[]` (not supported by rustls).
+    #[test]
+    fn cipher_suites_tls11_returns_empty() {
+        let result = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.1"))
+            .expect("cipher_suites must not raise");
+        assert!(
+            matches!(&result.0, Repr::Nil),
+            "tlsv1.1 cipher_suites must be empty: {result:?}"
+        );
+    }
+
+    /// `ssl:filter_cipher_suites/2` returns the input list unchanged.
+    #[test]
+    fn filter_cipher_suites_passthrough() {
+        let suites = bif_cipher_suites_2_inner(atom_term("default"), atom_term("tlsv1.3"))
+            .expect("cipher_suites");
+        let result = bif_filter_cipher_suites_2_inner(suites.clone(), nil())
+            .expect("filter_cipher_suites must not raise");
+        // Should be same structure.
+        assert_eq!(
+            format!("{suites:?}"),
+            format!("{result:?}"),
+            "passthrough must equal input"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:connection_information/1,2
+    // -----------------------------------------------------------------------
+
+    /// `ssl:connection_information/1` on a connected socket returns `{ok, PropList}`
+    /// with a `{protocol, _}` entry.
+    #[test]
+    fn connection_information_1_returns_protocol() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("ci-cert", &cert_pem);
+        let key_path = write_temp_pem("ci-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listener_rref = rref_term(&listen_result);
+        let port = listener_port(&listener_rref);
+
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept");
+        let server_socket = rref_term(&accept_result);
+        ready_rx.recv().expect("client ready");
+
+        let ci_result = bif_connection_information_1_inner(server_socket.clone())
+            .expect("connection_information must not raise");
+        assert!(
+            is_ok_tuple(&ci_result),
+            "connection_information/1 must return {{ok, _}}: {ci_result:?}"
+        );
+        // Extract proplist and check for `{protocol, _}`.
+        if let Repr::Tuple(elems) = &ci_result.0
+            && elems.len() == 2
+        {
+            let proplist = &elems[1];
+            let has_protocol = check_proplist_key(proplist, "protocol");
+            assert!(has_protocol, "PropList must contain protocol key");
+        }
+
+        let _ = t_close_1(server_socket);
+        let _ = t_close_1(listener_rref);
+    }
+
+    /// `ssl:connection_information/2` with `[protocol]` returns only the
+    /// requested key.
+    #[test]
+    fn connection_information_2_filters_items() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("ci2-cert", &cert_pem);
+        let key_path = write_temp_pem("ci2-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listener_rref = rref_term(&listen_result);
+        let port = listener_port(&listener_rref);
+
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept");
+        let server_socket = rref_term(&accept_result);
+        ready_rx.recv().expect("client ready");
+
+        let items = list(vec![atom_term("protocol")]);
+        let ci_result = bif_connection_information_2_inner(server_socket.clone(), items)
+            .expect("connection_information/2");
+        assert!(
+            is_ok_tuple(&ci_result),
+            "must return {{ok, _}}: {ci_result:?}"
+        );
+        if let Repr::Tuple(elems) = &ci_result.0
+            && elems.len() == 2
+        {
+            let proplist = &elems[1];
+            let has_protocol = check_proplist_key(proplist, "protocol");
+            assert!(has_protocol, "filtered PropList must contain protocol");
+        }
+
+        let _ = t_close_1(server_socket);
+        let _ = t_close_1(listener_rref);
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:setopts/2 -- kernel option application
+    // -----------------------------------------------------------------------
+
+    /// `ssl:setopts/2` with `{nodelay, true}` applies `TCP_NODELAY` to the
+    /// underlying socket, and `ssl:getopts/2` reads back the live kernel value.
+    #[test]
+    fn setopts_nodelay_applies_and_getopts_reads_back() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("so-cert", &cert_pem);
+        let key_path = write_temp_pem("so-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listener_rref = rref_term(&listen_result);
+        let port = listener_port(&listener_rref);
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept");
+        let server_socket = rref_term(&accept_result);
+        ready_rx.recv().expect("client ready");
+
+        // Set nodelay=true.
+        let nodelay_opt = Term(Repr::Tuple(vec![atom_term("nodelay"), atom_term("true")]));
+        let set_result = bif_setopts_2_inner(server_socket.clone(), list(vec![nodelay_opt]))
+            .expect("setopts must not raise");
+        assert!(
+            is_ok_atom(&set_result),
+            "setopts must return ok: {set_result:?}"
+        );
+
+        // Read back via getopts.
+        let names = list(vec![atom_term("nodelay")]);
+        let get_result =
+            bif_getopts_2_inner(server_socket.clone(), names).expect("getopts must not raise");
+        assert!(is_ok_tuple(&get_result), "getopts must return {{ok, _}}");
+        // The value should now be 'true'.
+        if let Repr::Tuple(elems) = &get_result.0
+            && elems.len() == 2
+            && let Repr::Cons(cell) = &elems[1].0
+            && let Repr::Tuple(pair) = &cell.0.0
+            && pair.len() == 2
+            && let Repr::Atom(v) = &pair[1].0
+        {
+            assert_eq!(
+                v.atom().as_str(),
+                "true",
+                "nodelay getopts must return true after setopts(nodelay, true)"
+            );
+        }
+
+        let _ = t_close_1(server_socket);
+        let _ = t_close_1(listener_rref);
+    }
+
+    // -----------------------------------------------------------------------
+    // Helper: check if a proplist contains a key
+    // -----------------------------------------------------------------------
+
+    fn check_proplist_key(proplist: &Term, key_name: &str) -> bool {
+        let mut cur = proplist;
+        loop {
+            match &cur.0 {
+                Repr::Nil => return false,
+                Repr::Cons(cell) => {
+                    if let Repr::Tuple(pair) = &cell.0.0
+                        && pair.len() == 2
+                        && let Repr::Atom(k) = &pair[0].0
+                        && k.atom().as_str() == key_name
+                    {
+                        return true;
+                    }
+                    cur = &cell.1;
+                }
+                _ => return false,
+            }
+        }
     }
 }

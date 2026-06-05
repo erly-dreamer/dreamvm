@@ -14,11 +14,13 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::tls::{
-    bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_controlling_process_2_shim,
-    bif_getopts_2_shim, bif_getstat_1_shim, bif_getstat_2_shim, bif_handshake_1_shim,
-    bif_handshake_2_shim, bif_listen_2_shim, bif_negotiated_protocol_1_shim, bif_peercert_1_shim,
-    bif_peername_1_shim, bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim,
-    bif_sockname_1_shim, bif_transport_accept_1_shim,
+    bif_accept_1_shim, bif_accept_2_shim, bif_cipher_suites_2_shim, bif_cipher_suites_3_shim,
+    bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim, bif_connection_information_1_shim,
+    bif_connection_information_2_shim, bif_controlling_process_2_shim,
+    bif_filter_cipher_suites_2_shim, bif_getopts_2_shim, bif_getstat_1_shim, bif_getstat_2_shim,
+    bif_handshake_1_shim, bif_handshake_2_shim, bif_listen_2_shim, bif_negotiated_protocol_1_shim,
+    bif_peercert_1_shim, bif_peername_1_shim, bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim,
+    bif_setopts_2_shim, bif_sockname_1_shim, bif_transport_accept_1_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -76,6 +78,18 @@ const NEGOTIATED_PROTOCOL_COST: u32 = 3;
 
 /// `ssl:getstat/{1,2}` -- builds a stub stats list; pure term construction.
 const GETSTAT_COST: u32 = 3;
+
+/// `ssl:connect/3,4` -- TCP connect + TLS handshake; high cost (async trap).
+const CONNECT_COST: u32 = 100;
+
+/// `ssl:connection_information/{1,2}` -- memory read from session info.
+const CONNECTION_INFORMATION_COST: u32 = 3;
+
+/// `ssl:cipher_suites/{2,3}` -- build list from static cipher suite table.
+const CIPHER_SUITES_COST: u32 = 10;
+
+/// `ssl:filter_cipher_suites/2` -- passthrough; minimal cost.
+const FILTER_CIPHER_SUITES_COST: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -284,6 +298,59 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: GETSTAT_COST,
         func: bif_getstat_2_shim,
+    },
+    // ssl:connect/3,4 -- client-side TLS outbound connection.
+    BifEntry {
+        module: "ssl",
+        function: "connect",
+        arity: 3,
+        cost: CONNECT_COST,
+        func: bif_connect_3_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "connect",
+        arity: 4,
+        cost: CONNECT_COST,
+        func: bif_connect_4_shim,
+    },
+    // ssl:connection_information/{1,2} -- negotiated TLS session metadata.
+    BifEntry {
+        module: "ssl",
+        function: "connection_information",
+        arity: 1,
+        cost: CONNECTION_INFORMATION_COST,
+        func: bif_connection_information_1_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "connection_information",
+        arity: 2,
+        cost: CONNECTION_INFORMATION_COST,
+        func: bif_connection_information_2_shim,
+    },
+    // ssl:cipher_suites/{2,3} -- rustls-backed cipher suite list.
+    BifEntry {
+        module: "ssl",
+        function: "cipher_suites",
+        arity: 2,
+        cost: CIPHER_SUITES_COST,
+        func: bif_cipher_suites_2_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "cipher_suites",
+        arity: 3,
+        cost: CIPHER_SUITES_COST,
+        func: bif_cipher_suites_3_shim,
+    },
+    // ssl:filter_cipher_suites/2 -- passthrough.
+    BifEntry {
+        module: "ssl",
+        function: "filter_cipher_suites",
+        arity: 2,
+        cost: FILTER_CIPHER_SUITES_COST,
+        func: bif_filter_cipher_suites_2_shim,
     },
 ];
 

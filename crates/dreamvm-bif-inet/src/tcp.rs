@@ -57,8 +57,9 @@ use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
     ListenerCell, ListenerState, SocketInner, SocketState, listener_accept, listener_close,
-    socket_close, socket_local_addr, socket_peer_addr, socket_recv, socket_send,
-    spawn_socket_reader,
+    socket_close, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf, socket_get_sndbuf,
+    socket_local_addr, socket_peer_addr, socket_recv, socket_send, socket_set_keepalive,
+    socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf, spawn_socket_reader,
 };
 use crate::trap::trap_io;
 
@@ -1095,6 +1096,14 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
         return Ok(result);
     }
 
+    // Snapshot the socket fd for kernel option application.
+    let socket_fd_opt = if let Repr::Resource(r) = &socket_term.0 {
+        lookup_socket(r)
+            .and_then(|res| res.with_value(|ss| ss.clone_inner().socket_fd.clone()).ok())
+    } else {
+        None
+    };
+
     // Walk the opts list, validating structure and extracting the last
     // `{active, _}` entry (OTP applies opts in order; the final active wins).
     let mut active: Option<ActiveMode> = None;
@@ -1115,6 +1124,9 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                     Some(BadActiveOrMode::Mode(mode)) => active = Some(mode),
                     None => {}
                 }
+                if let Some(ref fd) = socket_fd_opt {
+                    inet_apply_kernel_opt(&cell.0, fd.as_ref());
+                }
                 current = &cell.1;
             }
             _ => return Err(badarg()),
@@ -1128,6 +1140,45 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
     }
 
     Ok(Term::atom(atom_ok()))
+}
+
+/// Apply one kernel socket option from an `inet:setopts` entry.
+///
+/// Only options that map to `setsockopt` calls are handled; all others pass
+/// through silently. Matches OTP's `prim_inet:setopts` dispatch.
+fn inet_apply_kernel_opt(opt: &Term, fd: &std::os::unix::io::OwnedFd) {
+    if let Repr::Tuple(elems) = &opt.0
+        && elems.len() == 2
+        && let Repr::Atom(key) = &elems[0].0
+    {
+        match key.atom().as_str() {
+            "nodelay" => {
+                if let Repr::Atom(v) = &elems[1].0 {
+                    socket_set_nodelay(fd, v.atom().as_str() == "true");
+                }
+            }
+            "keepalive" => {
+                if let Repr::Atom(v) = &elems[1].0 {
+                    socket_set_keepalive(fd, v.atom().as_str() == "true");
+                }
+            }
+            "recbuf" => {
+                if let Repr::Int(n) = &elems[1].0
+                    && *n > 0
+                {
+                    socket_set_recbuf(fd, *n as usize);
+                }
+            }
+            "sndbuf" => {
+                if let Repr::Int(n) = &elems[1].0
+                    && *n > 0
+                {
+                    socket_set_sndbuf(fd, *n as usize);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The outcome of validating one `setopts` entry for its `active` value.
@@ -1271,8 +1322,9 @@ fn apply_active_mode(
 
 /// `inet:getopts(Socket, OptNames) -> {ok, OptList} | {error, Reason}`
 ///
-/// Get socket options. At v0.4 recognised option names return placeholder
-/// default values; the actual kernel socket state is not read.
+/// Get socket options. `nodelay`, `keepalive`, `recbuf`, and `sndbuf` return
+/// real kernel values for connected sockets; `active` reports the live delivery
+/// state; `binary` and `packet` return OTP-faithful defaults.
 ///
 /// OTP: `lib/kernel/src/inet.erl:getopts/2`
 #[dreamvm_bif_macro::bif(module = "inet", name = "getopts", arity = 2, cost = 5)]
@@ -1282,12 +1334,19 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         _ => return Err(badarg()),
     }
 
-    // Resolve the live active-mode state so `{active, _}` reports reality rather
-    // than a hardcoded default. An unregistered socket (never armed) is passive.
+    // Resolve the live active-mode state so `{active, _}` reports reality.
     let active = lookup_active_socket(&socket_term)
         .and_then(|res| res.with_value(|ss| ss.delivery_id()).ok().flatten())
         .and_then(socket_delivery::active_mode)
         .unwrap_or(ActiveMode::Passive);
+
+    // Snapshot the socket fd for kernel option reads.
+    let socket_fd_opt = if let Repr::Resource(r) = &socket_term.0 {
+        lookup_socket(r)
+            .and_then(|res| res.with_value(|ss| ss.clone_inner().socket_fd.clone()).ok())
+    } else {
+        None
+    };
 
     let mut pairs: Vec<Term> = Vec::new();
     let mut current = &names_term;
@@ -1295,7 +1354,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         match &current.0 {
             Repr::Nil => break,
             Repr::Cons(cell) => {
-                if let Some(pair) = getopts_pair(&cell.0, active) {
+                if let Some(pair) = getopts_pair(&cell.0, active, socket_fd_opt.as_deref()) {
                     pairs.push(pair);
                 }
                 current = &cell.1;
@@ -1310,9 +1369,12 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     Ok(ok_tuple(list))
 }
 
-/// Produce a `{Name, Value}` pair for recognised option names. `active` reports
-/// the live [`ActiveMode`]; the rest return placeholder defaults.
-fn getopts_pair(name: &Term, active: ActiveMode) -> Option<Term> {
+/// Produce a `{Name, Value}` pair for a recognised socket option name.
+fn getopts_pair(
+    name: &Term,
+    active: ActiveMode,
+    fd: Option<&std::os::unix::io::OwnedFd>,
+) -> Option<Term> {
     let name_str = match &name.0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
         _ => return None,
@@ -1321,11 +1383,25 @@ fn getopts_pair(name: &Term, active: ActiveMode) -> Option<Term> {
     let value: Term = match name_str.as_str() {
         "active" => active_mode_term(active),
         "binary" => Term::atom(crate::atoms::atom_true()),
-        "nodelay" => Term::atom(crate::atoms::atom_false()),
-        "keepalive" => Term::atom(crate::atoms::atom_false()),
+        "nodelay" => {
+            let val = fd.map(socket_get_nodelay).unwrap_or(false);
+            if val {
+                Term::atom(crate::atoms::atom_true())
+            } else {
+                Term::atom(crate::atoms::atom_false())
+            }
+        }
+        "keepalive" => {
+            let val = fd.map(socket_get_keepalive).unwrap_or(false);
+            if val {
+                Term::atom(crate::atoms::atom_true())
+            } else {
+                Term::atom(crate::atoms::atom_false())
+            }
+        }
         "packet" => Term::from(0i64),
-        "recbuf" => Term::from(4096i64),
-        "sndbuf" => Term::from(4096i64),
+        "recbuf" => Term::from(fd.map(socket_get_recbuf).unwrap_or(4096) as i64),
+        "sndbuf" => Term::from(fd.map(socket_get_sndbuf).unwrap_or(4096) as i64),
         _ => return None,
     };
 
