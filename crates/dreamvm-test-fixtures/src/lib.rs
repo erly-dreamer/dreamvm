@@ -191,6 +191,13 @@ static BIGNUM_INLINE_BEAM: &[u8] = include_bytes!("../fixtures/bignum_inline.bea
 static BIGNUM_ARITH_BEAM: &[u8] = include_bytes!("../fixtures/bignum_arith.beam");
 static FLOAT_ARITH_BEAM: &[u8] = include_bytes!("../fixtures/float_arith.beam");
 static LOGGER_CALLS_BEAM: &[u8] = include_bytes!("../fixtures/logger_calls.beam");
+// #54 chunk 6: telemetry handler attach+execute probe.
+// The probe calls telemetry:attach/4 from inside a lists:foreach closure to
+// exercise the apply_fun trap+resume path that replaced the no-op intercepts.
+// Telemetry module files (telemetry.beam, telemetry_handler_table.beam, etc.)
+// are loaded from the acceptance phoenix_app _build tree at test time.
+static TELEMETRY_HANDLER_FIRE_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/telemetry_handler_fire_probe.beam");
 
 // ---------------------------------------------------------------------------
 // v0.5 A1: real binary pattern matching.
@@ -345,6 +352,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bignum_arith" => BIGNUM_ARITH_BEAM,
         "float_arith" => FLOAT_ARITH_BEAM,
         "logger_calls" => LOGGER_CALLS_BEAM,
+        // #54 chunk 6: telemetry handler attach+execute probe.
+        "telemetry_handler_fire_probe" => TELEMETRY_HANDLER_FIRE_PROBE_BEAM,
         // v0.4 G3: hot reload polish (code_change/3 callback chain).
         "g3_cc_error_test" => G3_CC_ERROR_TEST_BEAM,
         "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,
@@ -480,6 +489,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "recv_marker_test",
         "ring",
         "select_arity_test",
+        "telemetry_handler_fire_probe",
         "trim_test",
         "try_catch_test",
         "update_record_test",
@@ -679,6 +689,7 @@ mod tests {
             "recv_marker_test",
             "ring",
             "select_arity_test",
+            "telemetry_handler_fire_probe",
             "trim_test",
             "try_catch_test",
             "update_record_test",

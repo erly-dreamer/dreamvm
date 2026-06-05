@@ -57,7 +57,6 @@ pub mod process;
 mod rand_mod;
 mod re;
 pub(crate) mod stdlib;
-mod telemetry;
 mod term_to_binary;
 mod type_tests;
 mod unicode;

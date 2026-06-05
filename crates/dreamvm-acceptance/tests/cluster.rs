@@ -1150,10 +1150,11 @@ fn g1b_rolling_reload_keeps_sessions() {
 //     the next TCP accept. Phase 6.2 fixed the lock-and-handshake
 //     deadlock for accept-time; runtime behaviour under load remains
 //     to be characterised.
-//   - The telemetry intercepts are still no-op (backlog *BEAM-compat
-//     bugs substantial substrate*); a Phoenix handler that needs to
-//     fire (e.g. `:bandit, :request, :stop`) silently does not. Watch
-//     for this in the trace.
+//   - Telemetry intercepts have been dropped (#54 chunk 6): the real
+//     `telemetry.beam` dispatches handlers natively via the apply_fun
+//     trap+resume substrate. Phoenix handlers (e.g. `:bandit, :request,
+//     :stop`) now fire. Watch for unexpected handler-raise noise in the
+//     trace until the error-recovery leg of `do_execute` is exercised.
 //   - Plug pipeline and the LiveView channel mount are entirely
 //     untested today; each will surface its own BIF gap-fill batch.
 //

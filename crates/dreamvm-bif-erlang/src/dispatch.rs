@@ -100,11 +100,6 @@ use crate::stdlib::{
     bif_tl_shim, bif_tuple_size_shim, bif_tuple_to_list_shim, bif_unique_integer_0_shim,
     bif_unique_integer_1_shim, bif_xor_shim, bif_yield_0_shim,
 };
-use crate::telemetry::{
-    TELEMETRY_COST, bif_telemetry_attach_4_shim, bif_telemetry_attach_many_4_shim,
-    bif_telemetry_detach_1_shim, bif_telemetry_execute_2_shim, bif_telemetry_execute_3_shim,
-    bif_telemetry_list_handlers_1_shim,
-};
 use crate::term_to_binary::{
     TERM_TO_BINARY_COST, bif_binary_to_term_1_shim, bif_binary_to_term_2_shim,
     bif_term_to_binary_1_shim, bif_term_to_binary_2_shim,
@@ -1658,53 +1653,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: UNICODE_COST,
         func: bif_characters_to_binary_3_shim,
-    },
-    // --- telemetry:* (v0.5 Phase 5 iter 6 band-aid; see telemetry module
-    // doc-comment). The handler chain is observably a no-op at v0.5; the
-    // intercepts exist so `Phoenix.Logger.install/0`'s `for {key, fun} <-
-    // handlers do :telemetry.attach(...) end` does not hit the apply_fun-
-    // cannot-park gap on the gen_server:call each attach issues.
-    BifEntry {
-        module: "telemetry",
-        function: "attach",
-        arity: 4,
-        cost: TELEMETRY_COST,
-        func: bif_telemetry_attach_4_shim,
-    },
-    BifEntry {
-        module: "telemetry",
-        function: "attach_many",
-        arity: 4,
-        cost: TELEMETRY_COST,
-        func: bif_telemetry_attach_many_4_shim,
-    },
-    BifEntry {
-        module: "telemetry",
-        function: "detach",
-        arity: 1,
-        cost: TELEMETRY_COST,
-        func: bif_telemetry_detach_1_shim,
-    },
-    BifEntry {
-        module: "telemetry",
-        function: "execute",
-        arity: 2,
-        cost: TELEMETRY_COST,
-        func: bif_telemetry_execute_2_shim,
-    },
-    BifEntry {
-        module: "telemetry",
-        function: "execute",
-        arity: 3,
-        cost: TELEMETRY_COST,
-        func: bif_telemetry_execute_3_shim,
-    },
-    BifEntry {
-        module: "telemetry",
-        function: "list_handlers",
-        arity: 1,
-        cost: TELEMETRY_COST,
-        func: bif_telemetry_list_handlers_1_shim,
     },
     // --- math:* (v0.5 Phase 5 substrate). OTP ships math.erl as a NIF
     // module (every entry is `erlang:nif_error(undef)`); DREAM owns the
