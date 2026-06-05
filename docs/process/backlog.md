@@ -296,19 +296,6 @@ a cold pickup sees them.
   so the same data-loss class doesn't apply -- but if the JIT ever
   grows that path, the watermark contract needs porting.
 
-- **Bare-`ProcessTable::new` test paths have `export_lookup = None`.**
-  The per-Scheduler `ExportRegistry` lives on `ProcessTable` via
-  `set_export_lookup`, installed by `Scheduler::new`. Test paths
-  that construct a `ProcessTable` directly (`dreamvm-process`'s own
-  tests, `dreamvm-cli/cluster_cmd.rs`, distribution-side doctests
-  + integration tests) leave `export_lookup` as `None`, so
-  `erlang:function_exported/3` returns `false` for any non-builtin
-  MFA in those tests even if the module is "loaded". Acceptable for
-  now (those paths don't exercise `function_exported/3`), but a
-  future test that does will trip the hidden default and look like
-  a regression. If the spread grows, plumb a default
-  `Arc<ExportRegistry>` into `ProcessTable::new`.
-
 - **In-process dist tests must use `ProcessTable::with_pid_gen` (not
   `::new`) when pairing with a named `DreamNode`.** `ProcessTable::new`
   uses `PidGenerator::local()` which stamps every pid with

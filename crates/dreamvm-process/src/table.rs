@@ -62,6 +62,45 @@ use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
 // ---------------------------------------------------------------------------
+// Default export registry
+// ---------------------------------------------------------------------------
+
+/// A no-op [`ExportLookup`] used as the default in [`ProcessTable::new`].
+///
+/// Returns `false` for every `is_exported` query and ignores
+/// `register_module_exports` calls. The semantic is identical to the old
+/// `None` sentinel (`bif_function_exported` falls through to its built-in
+/// check, then returns `false`) but typed, so test paths that construct a
+/// bare `ProcessTable` never trip on a missing registry.
+///
+/// `dreamvm-bif-erlang::ExportRegistry` is the production impl; it lives in
+/// the same layer 6 as `dreamvm-process`, so a direct dependency would create
+/// a same-layer cycle. `EmptyExportLookup` breaks that: it satisfies the
+/// `Arc<dyn ExportLookup>` field at construction time without any cross-crate
+/// dep, and `Scheduler::new` overwrites it with the live registry via
+/// [`ProcessTable::set_export_lookup`] before any BEAM code runs.
+struct EmptyExportLookup;
+
+impl ExportLookup for EmptyExportLookup {
+    fn is_exported(
+        &self,
+        _module: &erly_symbols::Atom,
+        _function: &erly_symbols::Atom,
+        _arity: u32,
+    ) -> bool {
+        false
+    }
+
+    fn register_module_exports(
+        &self,
+        _module: &erly_symbols::Atom,
+        _exports: &[(erly_symbols::Atom, u32)],
+    ) {
+        // no-op: the empty registry does not track exports
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Name registry error
 // ---------------------------------------------------------------------------
 
@@ -422,6 +461,13 @@ impl ProcessTable {
     /// `atom_table` is an `Arc<AtomTable>` shared with the `Scheduler` so
     /// atom indices interned by either party refer to the same underlying
     /// table and compare correctly.
+    ///
+    /// `export_lookup` is pre-populated with an [`EmptyExportLookup`] so bare
+    /// test paths that never call [`Self::set_export_lookup`] still have a
+    /// working registry to query (returning `false` for every non-builtin MFA,
+    /// the same observable behaviour as the previous `None` sentinel).
+    /// `Scheduler::new` overwrites the default with the live registry before
+    /// any BEAM code runs.
     pub fn new(atom_table: Arc<AtomTable>) -> Self {
         Self {
             processes: HashMap::new(),
@@ -435,7 +481,7 @@ impl ProcessTable {
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             timers: TimerWheel::new(),
-            export_lookup: None,
+            export_lookup: Some(Arc::new(EmptyExportLookup)),
         }
     }
 
@@ -453,7 +499,7 @@ impl ProcessTable {
             name_to_id: HashMap::new(),
             id_to_name: HashMap::new(),
             timers: TimerWheel::new(),
-            export_lookup: None,
+            export_lookup: Some(Arc::new(EmptyExportLookup)),
         }
     }
 
@@ -2542,6 +2588,36 @@ mod tests {
             t.next_timer_deadline(),
             Some(1234),
             "armed receive-after timer must set the next deadline"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Default export registry (EmptyExportLookup)
+    // -----------------------------------------------------------------------
+
+    /// A bare `ProcessTable::new` must provide a working export registry
+    /// (not None) that returns `false` for every non-builtin MFA.
+    ///
+    /// Previously `export_lookup` was `None` on construction, so test paths
+    /// that called `bif_function_exported` on a bare table were relying on
+    /// the `if let Some(...)` fallthrough. The default `EmptyExportLookup`
+    /// makes the invariant explicit and prevents a future test from silently
+    /// panicking on a None unwrap.
+    #[test]
+    fn bare_new_has_empty_export_registry_returning_false() {
+        let t = table();
+
+        // The registry must be installed (Some), not absent.
+        let lookup = t
+            .export_lookup()
+            .expect("ProcessTable::new must install a default export registry");
+
+        // An unregistered MFA must return false without panicking.
+        let m = erly_symbols::Atom::from_utf8(b"my_module").unwrap();
+        let f = erly_symbols::Atom::from_utf8(b"my_fun").unwrap();
+        assert!(
+            !lookup.is_exported(&m, &f, 1),
+            "empty registry must return false for any non-builtin MFA"
         );
     }
 }
