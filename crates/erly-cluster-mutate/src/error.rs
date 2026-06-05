@@ -219,10 +219,8 @@ impl<E: std::error::Error + 'static> std::error::Error for SessionError<E> {
 
 /// Convert a `&Term` reference into a `TermDescription` for error messages.
 ///
-/// Delegates to the canonical implementation in `erly_etf`.
-pub(crate) fn describe_term(t: &erly_etf::Term) -> TermDescription {
-    erly_etf::describe_term(t)
-}
+/// Re-export of the canonical implementation in `erly_etf`.
+pub(crate) use erly_etf::describe_term;
 
 // ---------------------------------------------------------------------------
 // Unit tests
