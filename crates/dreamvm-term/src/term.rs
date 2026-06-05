@@ -283,6 +283,20 @@ pub struct FunClosure {
     /// (`ErlFunEntry.uniq`), but `#Fun<>` Display uses `old_uniq`, not the
     /// MD5, so DREAM does not need to compute the MD5 for faithful display.
     pub old_uniq: u32,
+    /// Module MD5 checksum, used as the `new_uniq` value by `erlang:fun_info/2`.
+    ///
+    /// OTP computes this as `stp->beam.checksum` -- the MD5 of the module's
+    /// significant chunks (AtU8/Atom, Code, StrT, ImpT, ExpT, FunT with
+    /// OldUniq zeroed, LitT, Meta, Recs, DbgB). It is the same 16-byte value
+    /// for all funs in the same compiled module (`beam_file.c:1748-1826`,
+    /// `emu/emu_load.c:643-651`). Stored as `Box<[u8; 16]>` to keep the
+    /// hot-path `FunClosure` size from growing by 16 bytes; `None` for
+    /// closures constructed without a loaded module (tests, make_fun/3,
+    /// ETF-decoded funs), in which case `fun_info/2` returns `undefined`.
+    ///
+    /// OTP source: `erl_bif_info.c` `fun_info_2` case `am_new_uniq`
+    /// (line ~3958): `erts_new_binary_from_data(p, 16, fe->uniq)`.
+    pub new_uniq: Option<Box<[u8; 16]>>,
     /// Whether this is a local closure or an external `fun M:F/A` reference.
     ///
     /// Drives `fun_info/2` `type`, Display, and term ordering / `=:=`. See

@@ -86,16 +86,19 @@ revealed (vs items already on the audit list).
   unlink_ack -- --include-ignored --nocapture` + trace child status
   across slots.
 
-- **`erlang:apply/2` unresolvable at spawn entry.** The BadArityFun
-  arm comment in `dreamvm-sched/src/lib.rs:2937-2939` documents that
-  the OTP-faithful `spawn(F) -> spawn(erlang, apply, [F, []])`
-  lowering cannot be used "without depending on erlang:apply/2 being
-  resolvable at the moment of spawn." This implies `apply/2` errors
-  when reached via the spawn entry path. Investigation: is `apply/2`
-  intercept-only and unreachable from spawn-target lookup? Closing
-  this would let spawn/1 (Fun) optionally go through the
-  OTP-faithful apply path AND fixes supervisor restart of
-  function-spawned children.
+- ~~**`erlang:apply/2` unresolvable at spawn entry.**~~ DECLINED.
+  Confirmed via `dreamvm-interp/src/lib.rs:7605-7621`
+  (`try_intercept_apply2`): `erlang:apply/2` is interpreter-internal
+  only -- caught in `op_call_ext` / `op_call_ext_only` before BIF
+  lookup, never registered as a BIF, never present in any module's
+  `functions` list. The scheduler's `drain_spawn_intents` resolves
+  spawn targets via `module.functions.iter().find(...)` and would
+  never see it. The closure decomposition in `bif_spawn_1` /
+  `bif_spawn_opt_2` IS the right design at the BIF layer -- it
+  matches OTP's observable behaviour (parent gets a pid, child runs
+  the closure body with env loaded) without forcing the scheduler
+  to know about apply intercepts. Adjusted the misleading comment
+  to remove the "apply/2 unresolvable" framing.
 
 - **`logger_formatter:format_msg/4` undef cascade.** Visible across
   phase5/phase6 boot tests as "DEFAULT FORMATTER CRASHED". Boot

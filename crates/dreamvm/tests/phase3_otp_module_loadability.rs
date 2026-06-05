@@ -111,6 +111,20 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     // so a regression is caught loudly; the dispatch-time undef
     // (separately reproduced or not) is a different layer.
     ("error_logger", Expect::Ok),
+    // `io_lib.beam` (stdlib) -- logger_formatter calls io_lib:scan_format/2
+    // and io_lib:build_text/2 to format log events. These are pure Erlang
+    // in io_lib.erl; they must autoload cleanly from the OTP code path.
+    // Pinning here so a lowering regression in the stdlib IO surface fires
+    // loudly before the Phoenix-boot formatter cascade.
+    ("io_lib", Expect::Ok),
+    // `io_lib_format.beam` (stdlib) -- io_lib:scan_format/2 delegates to
+    // io_lib_format:scan/2; io_lib:build_text calls io_lib_format:build.
+    // Pure Erlang; must load alongside io_lib.
+    ("io_lib_format", Expect::Ok),
+    // `logger_formatter.beam` (kernel) -- the default OTP log formatter.
+    // Autoloaded when any log event hits the kernel logger handler.
+    // Pinning here so lowering regressions in the formatter surface loudly.
+    ("logger_formatter", Expect::Ok),
 ];
 
 #[derive(Debug, Clone, Copy)]

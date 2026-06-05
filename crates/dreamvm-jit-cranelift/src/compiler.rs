@@ -1385,6 +1385,7 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::IsPid { .. } => Some("IsPid"),
         Instruction::IsList { .. } => Some("IsList"),
         Instruction::IsNil { .. } => Some("IsNil"),
+        Instruction::IsAnyNativeRecord { .. } => Some("IsAnyNativeRecord"),
         Instruction::IsNonemptyList { .. } => Some("IsNonemptyList"),
         Instruction::IsMap { .. } => Some("IsMap"),
         Instruction::IsTuple { .. } => Some("IsTuple"),

@@ -2933,10 +2933,15 @@ impl Scheduler {
                     // child with `{badarity, {Fun, []}}` here, on its first
                     // scheduling slot. Parent has already observed the pid
                     // synchronously; observers receive EXIT / DOWN through
-                    // the regular propagation path. OTP-faithful via the
-                    // `spawn_opt(F, O) -> spawn_opt(erlang, apply, [F, []],
-                    // O)` lowering rule, without depending on `erlang:apply
-                    // /2` being resolvable at the moment of spawn.
+                    // the regular propagation path. Observable behaviour
+                    // matches OTP's `spawn_opt(F, O) -> spawn_opt(erlang,
+                    // apply, [F, []], O)` lowering. We decompose the closure
+                    // at the BIF layer (see `bif_spawn_1`, `bif_spawn_opt_2`)
+                    // rather than routing through `erlang:apply/2`; that path
+                    // exists only as an interpreter-internal intercept
+                    // (`try_intercept_apply2`) and is intentionally not
+                    // exposed to the scheduler's MFA-based spawn-target
+                    // resolution.
                     let badarity_atom = dreamvm_term::Term::atom(
                         erly_symbols::Atom::from_utf8(b"badarity")
                             .expect("badarity is a valid atom"),

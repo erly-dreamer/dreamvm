@@ -935,6 +935,8 @@ pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term,
         env: Vec::new(),
         index: 0,
         old_uniq: 0,
+        // External funs have no module MD5 checksum; new_uniq is undefined.
+        new_uniq: None,
         // `erlang:make_fun/3` produces an external `fun M:F/A` reference
         // (OTP `bif.c` `make_fun_3` builds an export fun). It dispatches by
         // MFA, carries no env, and has no creator pid.

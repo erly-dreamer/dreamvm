@@ -544,6 +544,26 @@ pub enum Instruction {
         src: Operand,
     },
 
+    /// `is_any_native_record {fail, src}` -- OTP-29 native-record type-test
+    /// guard (opcode 186).
+    ///
+    /// In the OTP-29 JIT, this succeeds if and only if `src` is a native
+    /// record (i.e. a term tagged with the new `RECORD_EXT` tag introduced by
+    /// the typed-records feature). DREAM does not implement native records; no
+    /// DREAM term can satisfy the test, so this instruction **always branches to
+    /// `fail`**. That faithfully degrades: code guarded by `is_any_native_record`
+    /// simply takes the else-branch (the pattern-match arm that handles ordinary
+    /// tuples or non-record terms), which is always the OTP-compatible path.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `is_any_native_record`,
+    /// `lib/compiler/src/genop.tab` opcode 186.
+    IsAnyNativeRecord {
+        /// Branch target on failure (always taken in DREAM).
+        fail: Label,
+        /// The value to test (evaluated but always fails the check).
+        src: Operand,
+    },
+
     /// `swap {a, b}` -- swap the contents of two registers.
     Swap {
         /// First register.

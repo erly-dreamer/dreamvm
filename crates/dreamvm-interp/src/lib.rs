@@ -607,6 +607,7 @@ impl CostModel for StandardCost {
             | Instruction::IsPid { .. }
             | Instruction::IsList { .. }
             | Instruction::IsNil { .. }
+            | Instruction::IsAnyNativeRecord { .. }
             | Instruction::IsTuple { .. }
             | Instruction::IsFloat { .. }
             | Instruction::IsNumber { .. }
@@ -6097,6 +6098,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::IsNil { fail, src } => self.op_is_nil(fail, src, module),
 
+            Instruction::IsAnyNativeRecord { fail, src } => {
+                self.op_is_any_native_record(fail, src, module)
+            }
+
             Instruction::Swap { a, b } => self.op_swap(a, b, module),
 
             Instruction::TestHeap { .. } => self.op_test_heap(module),
@@ -10146,6 +10151,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
+    /// is_any_native_record {fail, src} -- OTP-29 native-record type test.
+    ///
+    /// DREAM has no native records; this always branches to `fail`. Evaluating
+    /// `src` is required for side-effect-free consistency (no exception, just
+    /// a guard branch).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `is_any_native_record`,
+    /// opcode 186. See [`dreamvm_ir::Instruction::IsAnyNativeRecord`].
+    fn op_is_any_native_record(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        // Evaluate src so any register-read errors surface faithfully.
+        let _ = eval_operand(src, self.process)?;
+        // DREAM has no native records: always branch to fail.
+        if *fail == Label::NO_FAIL {
+            return Err(InterpError::GuardFailedNoBranch);
+        }
+        self.process.ip = resolve_label(&self.cur_module, *fail)?;
+        Ok(DispatchStep::Continue)
+    }
+
     /// swap {a, b} -- swap two registers
     /// Opcode helper for [`Instruction::Swap`] (extracted iter 42 Stage 2).
     fn op_swap(
@@ -11159,6 +11189,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // (total FunT arity minus num_free), already adjusted by the
         // lowerer. Store it directly; CallFun/CallFun2 compare against
         // this value to verify argument count.
+        //
+        // Populate `new_uniq` from the module's precomputed MD5 checksum
+        // (`DreamModule::metadata.md5`). OTP does the same: `emu_load.c:648`
+        // passes `stp->beam.checksum` (the module MD5) to `erts_fun_entry_put`,
+        // which stores it in `ErlFunEntry.uniq`. `fun_info(Fun, new_uniq)`
+        // then returns it as a 16-byte binary (`erl_bif_info.c:3958-3961`).
+        // A zero md5 means "not preserved" (hand-synthesised module); map
+        // that to None so fun_info returns `undefined` rather than <<0,0,...>>.
+        let new_uniq = {
+            let md5 = module.metadata.md5;
+            if md5 == [0u8; 16] {
+                None
+            } else {
+                Some(Box::new(md5))
+            }
+        };
         let closure = FunClosure {
             module: mod_idx.clone(),
             function: fun_idx.clone(),
@@ -11167,6 +11213,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             env: captured,
             index: *index,
             old_uniq: *old_uniq,
+            new_uniq,
             // `make_fun3` builds a local closure (NEW_FUN_EXT).
             kind: dreamvm_term::FunKind::Local,
             // OTP stamps the creating self.process's pid into the

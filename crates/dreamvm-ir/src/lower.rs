@@ -153,6 +153,7 @@ fn check_label_refs(
             | Instruction::IsPid { fail, .. }
             | Instruction::IsList { fail, .. }
             | Instruction::IsNil { fail, .. }
+            | Instruction::IsAnyNativeRecord { fail, .. }
             | Instruction::IsTaggedTuple { fail, .. }
             | Instruction::IsMap { fail, .. }
             | Instruction::IsTuple { fail, .. }
@@ -752,6 +753,21 @@ fn lower_instruction_into(
             let fail = require_label(op, args, 0, "fail")?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;
             out.push(Instruction::IsNil { fail, src });
+        }
+
+        // ------------------------------------------------------------------
+        // is_any_native_record/2 -- OTP-29 native-record guard (opcode 186).
+        //
+        // Checks whether `src` is a native record. DREAM has no native
+        // records so this always fails (branches to `fail`). The arm is
+        // needed so that modules compiled with OTP 29+ (e.g. io_lib.beam,
+        // logger_formatter.beam) can be loaded without a lowering error.
+        // ------------------------------------------------------------------
+        "is_any_native_record" => {
+            expect_arg_count(op, args, 2)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let src = lower_operand(op, args, 1, "src", atom_table)?;
+            out.push(Instruction::IsAnyNativeRecord { fail, src });
         }
 
         // ------------------------------------------------------------------
@@ -2755,6 +2771,10 @@ fn lower_operand_val(
                 env: Vec::new(),
                 index: lambda.index,
                 old_uniq: lambda.old_uniq,
+                // new_uniq (module MD5) is not available at IR-literal time;
+                // it is stamped into make_fun3-created closures at runtime
+                // by the interpreter using DreamModule::metadata.md5.
+                new_uniq: None,
                 // A FunT lambda reference is a local closure (NEW_FUN_EXT).
                 kind: dreamvm_term::FunKind::Local,
                 // Creator pid is stamped at make_fun runtime, not here.
@@ -3318,6 +3338,8 @@ fn convert_etf_to_term(
                 env: Vec::new(),
                 index: 0,
                 old_uniq: 0,
+                // External funs return `undefined` for new_uniq (no module checksum).
+                new_uniq: None,
                 kind: dreamvm_term::FunKind::External,
                 creator: None,
             }))
@@ -3356,6 +3378,10 @@ fn convert_etf_to_term(
                 env: env?,
                 index: new_fun.index,
                 old_uniq: u32::try_from(new_fun.old_uniq).unwrap_or(0),
+                // NEW_FUN_EXT carries a `uniq` field (16-byte MD5) on the wire.
+                // Use it directly so a re-encode round-trips faithfully, and so
+                // fun_info/2 returns the correct binary.
+                new_uniq: Some(Box::new(new_fun.uniq)),
                 kind: dreamvm_term::FunKind::Local,
                 // NEW_FUN_EXT carries the creator pid on the wire; thread it
                 // through so a re-encode (term_to_binary) round-trips faithfully.
