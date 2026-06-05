@@ -16,3 +16,6 @@ description = "The NodeSubstrate seam: a sans-io trait the OTP-service host crat
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
 erly-erldist = { path = "../erly-erldist" }
+
+[dev-dependencies]
+erly-erldist = { path = "../erly-erldist", features = ["test-helpers"] }
