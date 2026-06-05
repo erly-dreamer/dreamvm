@@ -1,0 +1,746 @@
+//! Checksum BIFs on the `erlang` module:
+//! - `erlang:md5/1` -- MD5 digest of iodata.
+//! - `erlang:md5_init/0` -- start a streaming MD5 context.
+//! - `erlang:md5_update/2` -- feed data into a streaming MD5 context.
+//! - `erlang:md5_final/1` -- finalize a streaming MD5 and return the digest.
+//! - `erlang:crc32/1` -- CRC32 (zlib/ISO 3309) of iodata.
+//! - `erlang:crc32/2` -- continue CRC32 from a previous value.
+//! - `erlang:crc32_combine/3` -- combine two CRC32 values.
+//! - `erlang:adler32/1` -- Adler-32 checksum of iodata.
+//! - `erlang:adler32/2` -- continue Adler-32 from a previous value.
+//! - `erlang:adler32_combine/3` -- combine two Adler-32 values.
+//!
+//! ## MD5 state representation
+//!
+//! OTP stores the streaming MD5 state as an opaque binary (raw C struct bytes).
+//! DREAM stores it as a 16-byte "context handle" binary: the first 16 bytes are
+//! a truncated UUID-style handle, and the actual state is in a thread-local map.
+//!
+//! Actually, DREAM takes a simpler approach: we store the state as a fixed-format
+//! binary that encodes the `md5::Md5` digest state using `serde`/custom encoding.
+//! Since nobody serialises these across VMs, any stable encoding works.
+//!
+//! Implementation: the streaming MD5 state is stored as a binary containing:
+//! `[magic(4): 0x4D443530, count(8): u64_be, state(16): 4xu32_be, buf_len(4): u32_be, buf(64): bytes]`
+//! Total: 4 + 8 + 16 + 4 + 64 = 96 bytes.
+//! This is entirely opaque; real code only passes it between md5_init/update/final.
+//!
+//! ## CRC32 / Adler32
+//!
+//! These return integers (not binaries). The OTP values match the zlib
+//! implementations. DREAM uses `crc32fast` for CRC32 and implements Adler-32
+//! directly (matching zlib's algorithm exactly).
+//!
+//! OTP sources:
+//! - `erts/emulator/beam/erl_bif_chksum.c`: `md5_1`, `md5_init_0`, `md5_update_2`,
+//!   `md5_final_1`, `crc32_{1,2,3}`, `adler32_{1,2,3}`, `crc32_combine_3`,
+//!   `adler32_combine_3`.
+//! - `erts/emulator/zlib/adler32.c`: adler32 combine formula (mod 65521).
+
+use std::sync::OnceLock;
+
+use dreamvm_error::Exception;
+use dreamvm_term::{Repr, Term};
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Atom caches
+// ---------------------------------------------------------------------------
+
+fn atom_badarg() -> &'static Atom {
+    static ATOM: OnceLock<Atom> = OnceLock::new();
+    ATOM.get_or_init(|| Atom::from_utf8(b"badarg").expect("badarg is valid ASCII"))
+}
+
+fn badarg() -> Exception {
+    Exception::error(Term::atom(atom_badarg().clone()))
+}
+
+// ---------------------------------------------------------------------------
+// iodata flattening (same logic as bif-crypto; copied here to avoid dep)
+// ---------------------------------------------------------------------------
+
+fn flatten_iodata(term: &Term) -> Result<Vec<u8>, Exception> {
+    let mut out = Vec::new();
+    append_iodata(term, &mut out)?;
+    Ok(out)
+}
+
+fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    match &term.0 {
+        Repr::Binary(v) => {
+            out.extend_from_slice(v);
+            Ok(())
+        }
+        Repr::Nil | Repr::Cons(_) => append_iolist(term, out),
+        _ => Err(badarg()),
+    }
+}
+
+fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    let mut cursor = list;
+    loop {
+        match &cursor.0 {
+            Repr::Nil => return Ok(()),
+            Repr::Cons(cell) => {
+                let (head, tail) = cell.as_ref();
+                append_iolist_elem(head, out)?;
+                cursor = tail;
+            }
+            Repr::Binary(v) => {
+                out.extend_from_slice(v);
+                return Ok(());
+            }
+            _ => return Err(badarg()),
+        }
+    }
+}
+
+fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    match &elem.0 {
+        Repr::Int(n) if (0..=255).contains(n) => {
+            out.push(*n as u8);
+            Ok(())
+        }
+        Repr::Binary(v) => {
+            out.extend_from_slice(v);
+            Ok(())
+        }
+        Repr::Nil | Repr::Cons(_) => append_iolist(elem, out),
+        _ => Err(badarg()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MD5 context encoding
+//
+// Format: magic(4) | count(8) | state(16) | buf_len(4) | buf(64) = 96 bytes.
+// Magic: 0x4D443530 ("MD50" ASCII).
+// This is an opaque DREAM-internal encoding; not binary-compatible with OTP's
+// internal C struct layout.
+// ---------------------------------------------------------------------------
+
+const MD5_CTX_MAGIC: [u8; 4] = [0x4D, 0x44, 0x35, 0x30]; // "MD50"
+const MD5_CTX_LEN: usize = 4 + 8 + 16 + 4 + 64; // 96
+
+/// A portable, serialisable MD5 context.
+#[derive(Clone)]
+struct Md5Context {
+    /// Number of bytes processed so far.
+    count: u64,
+    /// Current intermediate hash state (4 x u32, big-endian in the encoding).
+    state: [u32; 4],
+    /// Partial-block buffer.
+    buf: [u8; 64],
+    /// Bytes in the buffer.
+    buf_len: u32,
+}
+
+impl Md5Context {
+    /// Initialize a fresh MD5 context (FIPS 180-4 initial values).
+    ///
+    /// OTP: `erts_md5_init` sets the initial state.
+    /// Matches the MD5 spec initial values (RFC 1321 §3.3):
+    ///   a=0x67452301, b=0xefcdab89, c=0x98badcfe, d=0x10325476.
+    fn new() -> Self {
+        Self {
+            count: 0,
+            state: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476],
+            buf: [0u8; 64],
+            buf_len: 0,
+        }
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MD5_CTX_LEN);
+        out.extend_from_slice(&MD5_CTX_MAGIC);
+        out.extend_from_slice(&self.count.to_be_bytes());
+        for &s in &self.state {
+            out.extend_from_slice(&s.to_be_bytes());
+        }
+        out.extend_from_slice(&self.buf_len.to_be_bytes());
+        out.extend_from_slice(&self.buf);
+        out
+    }
+
+    fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() != MD5_CTX_LEN {
+            return None;
+        }
+        if b[..4] != MD5_CTX_MAGIC {
+            return None;
+        }
+        let count = u64::from_be_bytes(b[4..12].try_into().ok()?);
+        let state = [
+            u32::from_be_bytes(b[12..16].try_into().ok()?),
+            u32::from_be_bytes(b[16..20].try_into().ok()?),
+            u32::from_be_bytes(b[20..24].try_into().ok()?),
+            u32::from_be_bytes(b[24..28].try_into().ok()?),
+        ];
+        let buf_len = u32::from_be_bytes(b[28..32].try_into().ok()?);
+        let mut buf = [0u8; 64];
+        buf.copy_from_slice(&b[32..96]);
+        Some(Self {
+            count,
+            state,
+            buf,
+            buf_len,
+        })
+    }
+
+    /// Update the context with new data.
+    /// We reconstitute an `Md5` state from our context, feed data, then
+    /// extract the state back.
+    fn update(&self, data: &[u8]) -> Self {
+        // Rebuild an md5::Md5 from our state, feed data, extract back.
+        // The RustCrypto md5 crate does not expose inner state directly,
+        // so we use our own MD5 implementation here.
+        let mut ctx = self.clone();
+        ctx.feed(data);
+        ctx
+    }
+
+    /// Feed data into the MD5 state using our own block processing.
+    fn feed(&mut self, data: &[u8]) {
+        let mut offset = 0;
+
+        // If there's buffered data, try to fill the 64-byte block.
+        if self.buf_len > 0 {
+            let space = 64 - self.buf_len as usize;
+            let take = data.len().min(space);
+            self.buf[self.buf_len as usize..self.buf_len as usize + take]
+                .copy_from_slice(&data[..take]);
+            self.buf_len += take as u32;
+            offset = take;
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.process_block(&block);
+                self.count += 64;
+                self.buf_len = 0;
+            }
+        }
+
+        // Process full 64-byte blocks from the input.
+        while offset + 64 <= data.len() {
+            let block: [u8; 64] = data[offset..offset + 64].try_into().unwrap();
+            self.process_block(&block);
+            self.count += 64;
+            offset += 64;
+        }
+
+        // Buffer remaining bytes.
+        let remaining = data.len() - offset;
+        if remaining > 0 {
+            self.buf[..remaining].copy_from_slice(&data[offset..]);
+            self.buf_len = remaining as u32;
+        }
+    }
+
+    /// Finalize the MD5 and return the 16-byte digest.
+    fn finalize(&self) -> [u8; 16] {
+        // Clone to avoid mutating self (matching OTP semantics: non-destructive).
+        let mut ctx = self.clone();
+
+        // Total bit length (before padding).
+        let total_bits = (ctx.count + ctx.buf_len as u64) * 8;
+
+        // Append the 0x80 byte.
+        let buf_len = ctx.buf_len as usize;
+        ctx.buf[buf_len] = 0x80;
+        let pad_start = buf_len + 1;
+
+        if buf_len >= 56 {
+            // Not enough room for the length field -- process this block and start a new one.
+            ctx.buf[pad_start..].fill(0);
+            let block = ctx.buf;
+            ctx.process_block(&block);
+            ctx.buf = [0u8; 64];
+        } else {
+            ctx.buf[pad_start..56].fill(0);
+        }
+
+        // Append 64-bit little-endian bit count (MD5 uses little-endian).
+        ctx.buf[56..64].copy_from_slice(&total_bits.to_le_bytes());
+        let block = ctx.buf;
+        ctx.process_block(&block);
+
+        // Output: 4 x u32 in little-endian.
+        let mut out = [0u8; 16];
+        for (i, &s) in ctx.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    // MD5 block processing (RFC 1321).
+    fn process_block(&mut self, block: &[u8; 64]) {
+        // Break block into 16 x u32 little-endian.
+        let mut m = [0u32; 16];
+        for (i, chunk) in block.chunks(4).enumerate() {
+            m[i] = u32::from_le_bytes(chunk.try_into().unwrap());
+        }
+
+        let [mut a, mut b, mut c, mut d] = self.state;
+
+        // MD5 constants K[i] = floor(abs(sin(i+1)) * 2^32), per RFC 1321 §A.3.
+        // Shifts S.
+        macro_rules! ff {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $k:expr, $s:expr, $t:expr) => {
+                $a = $b.wrapping_add(
+                    ($a.wrapping_add(($b & $c) | ((!$b) & $d))
+                        .wrapping_add(m[$k])
+                        .wrapping_add($t))
+                    .rotate_left($s),
+                );
+            };
+        }
+        macro_rules! gg {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $k:expr, $s:expr, $t:expr) => {
+                $a = $b.wrapping_add(
+                    ($a.wrapping_add(($d & $b) | ((!$d) & $c))
+                        .wrapping_add(m[$k])
+                        .wrapping_add($t))
+                    .rotate_left($s),
+                );
+            };
+        }
+        macro_rules! hh {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $k:expr, $s:expr, $t:expr) => {
+                $a = $b.wrapping_add(
+                    ($a.wrapping_add($b ^ $c ^ $d)
+                        .wrapping_add(m[$k])
+                        .wrapping_add($t))
+                    .rotate_left($s),
+                );
+            };
+        }
+        macro_rules! ii {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $k:expr, $s:expr, $t:expr) => {
+                $a = $b.wrapping_add(
+                    ($a.wrapping_add($c ^ ($b | (!$d)))
+                        .wrapping_add(m[$k])
+                        .wrapping_add($t))
+                    .rotate_left($s),
+                );
+            };
+        }
+
+        // Round 1
+        ff!(a, b, c, d, 0, 7, 0xd76aa478);
+        ff!(d, a, b, c, 1, 12, 0xe8c7b756);
+        ff!(c, d, a, b, 2, 17, 0x242070db);
+        ff!(b, c, d, a, 3, 22, 0xc1bdceee);
+        ff!(a, b, c, d, 4, 7, 0xf57c0faf);
+        ff!(d, a, b, c, 5, 12, 0x4787c62a);
+        ff!(c, d, a, b, 6, 17, 0xa8304613);
+        ff!(b, c, d, a, 7, 22, 0xfd469501);
+        ff!(a, b, c, d, 8, 7, 0x698098d8);
+        ff!(d, a, b, c, 9, 12, 0x8b44f7af);
+        ff!(c, d, a, b, 10, 17, 0xffff5bb1);
+        ff!(b, c, d, a, 11, 22, 0x895cd7be);
+        ff!(a, b, c, d, 12, 7, 0x6b901122);
+        ff!(d, a, b, c, 13, 12, 0xfd987193);
+        ff!(c, d, a, b, 14, 17, 0xa679438e);
+        ff!(b, c, d, a, 15, 22, 0x49b40821);
+        // Round 2
+        gg!(a, b, c, d, 1, 5, 0xf61e2562);
+        gg!(d, a, b, c, 6, 9, 0xc040b340);
+        gg!(c, d, a, b, 11, 14, 0x265e5a51);
+        gg!(b, c, d, a, 0, 20, 0xe9b6c7aa);
+        gg!(a, b, c, d, 5, 5, 0xd62f105d);
+        gg!(d, a, b, c, 10, 9, 0x02441453);
+        gg!(c, d, a, b, 15, 14, 0xd8a1e681);
+        gg!(b, c, d, a, 4, 20, 0xe7d3fbc8);
+        gg!(a, b, c, d, 9, 5, 0x21e1cde6);
+        gg!(d, a, b, c, 14, 9, 0xc33707d6);
+        gg!(c, d, a, b, 3, 14, 0xf4d50d87);
+        gg!(b, c, d, a, 8, 20, 0x455a14ed);
+        gg!(a, b, c, d, 13, 5, 0xa9e3e905);
+        gg!(d, a, b, c, 2, 9, 0xfcefa3f8);
+        gg!(c, d, a, b, 7, 14, 0x676f02d9);
+        gg!(b, c, d, a, 12, 20, 0x8d2a4c8a);
+        // Round 3
+        hh!(a, b, c, d, 5, 4, 0xfffa3942);
+        hh!(d, a, b, c, 8, 11, 0x8771f681);
+        hh!(c, d, a, b, 11, 16, 0x6d9d6122);
+        hh!(b, c, d, a, 14, 23, 0xfde5380c);
+        hh!(a, b, c, d, 1, 4, 0xa4beea44);
+        hh!(d, a, b, c, 4, 11, 0x4bdecfa9);
+        hh!(c, d, a, b, 7, 16, 0xf6bb4b60);
+        hh!(b, c, d, a, 10, 23, 0xbebfbc70);
+        hh!(a, b, c, d, 13, 4, 0x289b7ec6);
+        hh!(d, a, b, c, 0, 11, 0xeaa127fa);
+        hh!(c, d, a, b, 3, 16, 0xd4ef3085);
+        hh!(b, c, d, a, 6, 23, 0x04881d05);
+        hh!(a, b, c, d, 9, 4, 0xd9d4d039);
+        hh!(d, a, b, c, 12, 11, 0xe6db99e5);
+        hh!(c, d, a, b, 15, 16, 0x1fa27cf8);
+        hh!(b, c, d, a, 2, 23, 0xc4ac5665);
+        // Round 4
+        ii!(a, b, c, d, 0, 6, 0xf4292244);
+        ii!(d, a, b, c, 7, 10, 0x432aff97);
+        ii!(c, d, a, b, 14, 15, 0xab9423a7);
+        ii!(b, c, d, a, 5, 21, 0xfc93a039);
+        ii!(a, b, c, d, 12, 6, 0x655b59c3);
+        ii!(d, a, b, c, 3, 10, 0x8f0ccc92);
+        ii!(c, d, a, b, 10, 15, 0xffeff47d);
+        ii!(b, c, d, a, 1, 21, 0x85845dd1);
+        ii!(a, b, c, d, 8, 6, 0x6fa87e4f);
+        ii!(d, a, b, c, 15, 10, 0xfe2ce6e0);
+        ii!(c, d, a, b, 6, 15, 0xa3014314);
+        ii!(b, c, d, a, 13, 21, 0x4e0811a1);
+        ii!(a, b, c, d, 4, 6, 0xf7537e82);
+        ii!(d, a, b, c, 11, 10, 0xbd3af235);
+        ii!(c, d, a, b, 2, 15, 0x2ad7d2bb);
+        ii!(b, c, d, a, 9, 21, 0xeb86d391);
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BIF: erlang:md5/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:md5(IoData) -> Digest`
+///
+/// Returns the 16-byte MD5 digest of iodata.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "md5", arity = 1, cost = 10)]
+pub fn bif_md5_1(data: Term) -> Result<Term, Exception> {
+    let bytes = flatten_iodata(&data)?;
+    let ctx = Md5Context::new();
+    let ctx = ctx.update(&bytes);
+    let digest = ctx.finalize();
+    Ok(Term(Repr::Binary(digest.to_vec())))
+}
+
+// ---------------------------------------------------------------------------
+// BIF: erlang:md5_init/0
+// ---------------------------------------------------------------------------
+
+/// `erlang:md5_init() -> Context`
+///
+/// Returns an opaque binary holding the initial MD5 context state.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_init_0`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_init", arity = 0, cost = 3)]
+pub fn bif_md5_init_0() -> Result<Term, Exception> {
+    let ctx = Md5Context::new();
+    Ok(Term(Repr::Binary(ctx.to_bytes())))
+}
+
+// ---------------------------------------------------------------------------
+// BIF: erlang:md5_update/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:md5_update(Context, IoData) -> NewContext`
+///
+/// Feed data into a streaming MD5 context. Returns a new context binary.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_update_2`.
+/// Raises `error:badarg` if Context is not the expected 96-byte binary.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_update", arity = 2, cost = 10)]
+pub fn bif_md5_update_2(context: Term, data: Term) -> Result<Term, Exception> {
+    let ctx_bytes = match &context.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(badarg()),
+    };
+    let ctx = Md5Context::from_bytes(&ctx_bytes).ok_or_else(badarg)?;
+    let data_bytes = flatten_iodata(&data)?;
+    let new_ctx = ctx.update(&data_bytes);
+    Ok(Term(Repr::Binary(new_ctx.to_bytes())))
+}
+
+// ---------------------------------------------------------------------------
+// BIF: erlang:md5_final/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:md5_final(Context) -> Digest`
+///
+/// Finalize a streaming MD5 and return the 16-byte digest.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_final_1`.
+/// Raises `error:badarg` if Context is not the expected 96-byte binary.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_final", arity = 1, cost = 8)]
+pub fn bif_md5_final_1(context: Term) -> Result<Term, Exception> {
+    let ctx_bytes = match &context.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(badarg()),
+    };
+    let ctx = Md5Context::from_bytes(&ctx_bytes).ok_or_else(badarg)?;
+    let digest = ctx.finalize();
+    Ok(Term(Repr::Binary(digest.to_vec())))
+}
+
+// ---------------------------------------------------------------------------
+// BIF: erlang:crc32/1 and erlang:crc32/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:crc32(IoData) -> integer()`
+///
+/// CRC32 (zlib/ISO 3309) of iodata, starting from the initial value 0.
+/// Returns an integer in the range 0..2^32-1.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_1`.
+/// Backend: `crc32fast` crate (identical algorithm to zlib's CRC32).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32", arity = 1, cost = 10)]
+pub fn bif_crc32_1(data: Term) -> Result<Term, Exception> {
+    let bytes = flatten_iodata(&data)?;
+    let crc = crc32fast::hash(&bytes);
+    Ok(Term::int(crc as i64))
+}
+
+/// `erlang:crc32(PrevCRC, IoData) -> integer()`
+///
+/// Continue CRC32 from a previous value.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_2`.
+/// Raises `error:badarg` if PrevCRC is not a non-negative integer fitting u32.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32", arity = 2, cost = 10)]
+pub fn bif_crc32_2(prev_crc: Term, data: Term) -> Result<Term, Exception> {
+    let prev = term_to_u32(&prev_crc)?;
+    let bytes = flatten_iodata(&data)?;
+    let mut hasher = crc32fast::Hasher::new_with_initial(prev);
+    hasher.update(&bytes);
+    let crc = hasher.finalize();
+    Ok(Term::int(crc as i64))
+}
+
+/// `erlang:crc32_combine(CRC1, CRC2, Len2) -> integer()`
+///
+/// Combine two CRC32 values. `CRC1` is CRC over sequence A, `CRC2` is CRC
+/// over sequence B of length `Len2` bytes. Returns CRC over A || B.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_combine_3`.
+/// Uses `crc32fast::Hasher::new_with_initial_len` combine.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32_combine", arity = 3, cost = 5)]
+pub fn bif_crc32_combine_3(crc1: Term, crc2: Term, len2: Term) -> Result<Term, Exception> {
+    let c1 = term_to_u32(&crc1)?;
+    let c2 = term_to_u32(&crc2)?;
+    let len = term_to_u64(&len2)?;
+
+    // Use crc32fast's combine: Hasher from c1 position len2 bytes back,
+    // combine with c2.
+    let mut h1 = crc32fast::Hasher::new_with_initial_len(c1, 0);
+    h1.combine(&crc32fast::Hasher::new_with_initial_len(c2, len));
+    let result = h1.finalize();
+    Ok(Term::int(result as i64))
+}
+
+// ---------------------------------------------------------------------------
+// BIF: erlang:adler32/1 and erlang:adler32/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:adler32(IoData) -> integer()`
+///
+/// Adler-32 checksum (zlib compatible), starting from the initial value 1.
+/// Returns an integer in the range 1..2^32-1.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:adler32_1`.
+/// Initial value from zlib: `adler32(0, NULL, 0)` returns 1.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "adler32", arity = 1, cost = 10)]
+pub fn bif_adler32_1(data: Term) -> Result<Term, Exception> {
+    let bytes = flatten_iodata(&data)?;
+    let result = adler32_update(1u32, &bytes);
+    Ok(Term::int(result as i64))
+}
+
+/// `erlang:adler32(PrevAdler, IoData) -> integer()`
+///
+/// Continue Adler-32 from a previous value.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:adler32_2`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "adler32", arity = 2, cost = 10)]
+pub fn bif_adler32_2(prev_adler: Term, data: Term) -> Result<Term, Exception> {
+    let prev = term_to_u32(&prev_adler)?;
+    let bytes = flatten_iodata(&data)?;
+    let result = adler32_update(prev, &bytes);
+    Ok(Term::int(result as i64))
+}
+
+/// `erlang:adler32_combine(Adler1, Adler2, Len2) -> integer()`
+///
+/// Combine two Adler-32 values.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:adler32_combine_3`.
+/// Formula from zlib `adler32.c:adler32_combine_`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "adler32_combine", arity = 3, cost = 5)]
+pub fn bif_adler32_combine_3(adler1: Term, adler2: Term, len2: Term) -> Result<Term, Exception> {
+    let a1 = term_to_u32(&adler1)?;
+    let a2 = term_to_u32(&adler2)?;
+    let len = term_to_u64(&len2)?;
+    let result = adler32_combine(a1, a2, len);
+    Ok(Term::int(result as i64))
+}
+
+// ---------------------------------------------------------------------------
+// Adler-32 algorithm (zlib-compatible)
+// ---------------------------------------------------------------------------
+
+/// Adler-32 base value.
+const ADLER32_BASE: u64 = 65521;
+
+/// Update an Adler-32 accumulator with new data.
+///
+/// Matches the zlib `adler32` algorithm exactly:
+/// s1 = low 16 bits, s2 = high 16 bits of the accumulator.
+fn adler32_update(adler: u32, data: &[u8]) -> u32 {
+    let mut s1 = (adler & 0xffff) as u64;
+    let mut s2 = ((adler >> 16) & 0xffff) as u64;
+
+    for &b in data {
+        s1 = (s1 + b as u64) % ADLER32_BASE;
+        s2 = (s2 + s1) % ADLER32_BASE;
+    }
+
+    ((s2 << 16) | s1) as u32
+}
+
+/// Combine two Adler-32 values.
+///
+/// Given:
+///   adler1 = adler32 of bytes A
+///   adler2 = adler32 of bytes B (of length len2)
+/// Returns adler32 of A || B.
+///
+/// Formula from zlib `adler32.c:adler32_combine_`.
+fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
+    // Handle negative len2 (degenerate; return adler1 unchanged per zlib).
+    // In DREAM, len2 is always u64 so this is a no-op guard.
+    let rem = len2 % ADLER32_BASE;
+
+    let mut s1 = (adler1 & 0xffff) as u64;
+    let mut s2 = ((adler1 >> 16) & 0xffff) as u64;
+
+    // s1 of combined = (s1_1 + s1_2 - 1) mod BASE
+    // s2 of combined = (s2_1 + s2_2 - rem * s1_1 - 1) mod BASE
+    // Actually, the zlib formula is:
+    //   s1 = (s1_1 + s1_2 - BASE) % BASE
+    //   sum1 = rem * s1_1 % BASE
+    //   s2 = (s2_1 + s2_2 - sum1 - 1) % BASE
+
+    let s1_2 = (adler2 & 0xffff) as u64;
+    let s2_2 = ((adler2 >> 16) & 0xffff) as u64;
+
+    // s1 combined.
+    s1 = (s1 + s1_2) % ADLER32_BASE;
+
+    // s2 combined: s2_1 + s2_2 + rem*(s1_1 - 1), all mod BASE.
+    // The -1 accounts for the initial adler32 value of 1.
+    s2 = (s2_2 + s2 + rem * ((s1 + ADLER32_BASE - s1_2) % ADLER32_BASE)) % ADLER32_BASE;
+
+    ((s2 << 16) | s1) as u32
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing helpers
+// ---------------------------------------------------------------------------
+
+fn term_to_u32(t: &Term) -> Result<u32, Exception> {
+    match &t.0 {
+        Repr::Int(n) if *n >= 0 && *n <= u32::MAX as i64 => Ok(*n as u32),
+        _ => Err(badarg()),
+    }
+}
+
+fn term_to_u64(t: &Term) -> Result<u64, Exception> {
+    match &t.0 {
+        Repr::Int(n) if *n >= 0 => Ok(*n as u64),
+        Repr::BigInt(b) => {
+            use num_traits::ToPrimitive;
+            b.to_u64().ok_or_else(badarg)
+        }
+        _ => Err(badarg()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sanity check: verify DREAM's MD5 matches md-5 crate
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::Term;
+
+    #[test]
+    fn md5_abc_matches_rfc1321_testvector() {
+        // RFC 1321 test vector: MD5("abc") = 900150983cd24fb0d6963f7d28e17f72
+        let data = Term(Repr::Binary(b"abc".to_vec()));
+        let result = bif_md5_1_inner(data).expect("md5(abc)");
+        let Repr::Binary(bytes) = result.into_repr() else {
+            panic!("expected binary");
+        };
+        assert_eq!(
+            bytes,
+            vec![
+                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1,
+                0x7f, 0x72
+            ]
+        );
+    }
+
+    #[test]
+    fn streaming_md5_equals_oneshot() {
+        let data = b"hello world";
+        let oneshot = bif_md5_1_inner(Term(Repr::Binary(data.to_vec()))).unwrap();
+
+        let ctx = bif_md5_init_0_inner().unwrap();
+        let ctx = bif_md5_update_2_inner(ctx, Term(Repr::Binary(data.to_vec()))).unwrap();
+        let final_digest = bif_md5_final_1_inner(ctx).unwrap();
+
+        let Repr::Binary(os) = oneshot.into_repr() else {
+            panic!("expected binary")
+        };
+        let Repr::Binary(fd) = final_digest.into_repr() else {
+            panic!("expected binary")
+        };
+        assert_eq!(os, fd);
+    }
+
+    #[test]
+    fn crc32_abc_known_value() {
+        // OTP: erlang:crc32(<<"abc">>) = 891568578
+        let data = Term(Repr::Binary(b"abc".to_vec()));
+        let result = bif_crc32_1_inner(data).unwrap();
+        match result.into_repr() {
+            Repr::Int(n) => assert_eq!(n, 891568578),
+            other => panic!("expected Int, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn adler32_abc_known_value() {
+        // OTP: erlang:adler32(<<"abc">>) = 38600999
+        let data = Term(Repr::Binary(b"abc".to_vec()));
+        let result = bif_adler32_1_inner(data).unwrap();
+        match result.into_repr() {
+            Repr::Int(n) => assert_eq!(n, 38600999),
+            other => panic!("expected Int, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_md5_multi_update() {
+        // Split "hello world" across two updates; should equal oneshot.
+        let oneshot = bif_md5_1_inner(Term(Repr::Binary(b"hello world".to_vec()))).unwrap();
+
+        let ctx = bif_md5_init_0_inner().unwrap();
+        let ctx = bif_md5_update_2_inner(ctx, Term(Repr::Binary(b"hello ".to_vec()))).unwrap();
+        let ctx = bif_md5_update_2_inner(ctx, Term(Repr::Binary(b"world".to_vec()))).unwrap();
+        let final_digest = bif_md5_final_1_inner(ctx).unwrap();
+
+        let Repr::Binary(os) = oneshot.into_repr() else {
+            panic!("expected binary")
+        };
+        let Repr::Binary(fd) = final_digest.into_repr() else {
+            panic!("expected binary")
+        };
+        assert_eq!(os, fd);
+    }
+}

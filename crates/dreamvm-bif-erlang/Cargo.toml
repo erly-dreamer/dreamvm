@@ -24,6 +24,9 @@ erly-io-lib = { workspace = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
+md-5 = { workspace = true }
+crc32fast = { workspace = true }
+adler = { workspace = true }
 regex = { workspace = true }
 tracing = { workspace = true }
 

@@ -43,6 +43,7 @@
 mod arith;
 mod binary_mod;
 mod bitwise;
+mod checksum;
 mod cmp;
 mod counters;
 mod decode_packet;
