@@ -362,6 +362,19 @@ pub struct ProcessBifCtx<'a> {
     /// `None` disables the interception (unit-test call paths, or future
     /// setups where the real OTP AC runs without the Rust shim).
     pub ac_query: Option<&'a mut dyn AcDispatch>,
+    /// Pending halt request from `init:stop/{0,1}` or `init:reboot/0`.
+    ///
+    /// When the intercepted `init:stop(N)` / `init:stop()` / `init:reboot()`
+    /// call sets this to `Some(code)`, the scheduler drains it at slot end
+    /// and surfaces `RunResult::HaltRequested(code)`. The daemon maps it to
+    /// the OS exit code.
+    ///
+    /// Convention: `code >= 0` is an `init:stop(N)` exit code (0 for
+    /// `stop/0`); `code < 0` (specifically -1) signals `init:reboot/0`
+    /// (daemon exits with code 1 so heart / systemd restarts the node).
+    ///
+    /// `None` means no halt was requested this slot.
+    pub halt_request: Option<&'a mut Option<i32>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1606,6 +1619,54 @@ fn dispatch_init<P: SchedulingPolicy>(
                 acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
             }
             Some(acc)
+        }
+        // init:stop() -> ok
+        // Signal a clean shutdown with exit code 0. Mirrors
+        // `init.erl::stop/0` which sends `{stop, stop}` to the init
+        // process; we intercept at the dispatch level and set the halt
+        // request directly.
+        ("stop", 0) => {
+            if let Some(req) = ctx.halt_request.as_deref_mut() {
+                *req = Some(0);
+            }
+            Some(Term::atom(
+                erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
+            ))
+        }
+        // init:stop(Status) -> ok
+        // `Status` is a non-negative integer (0-255) or a string/binary
+        // (in OTP used for error-message printing before halt). We handle
+        // the integer case; a non-integer falls through so the real
+        // `init.beam` can try its string path.
+        ("stop", 1) => {
+            let code = match &args[0].0 {
+                Repr::Int(n) if *n >= 0 => Some(*n as i32),
+                _ => None,
+            };
+            if let Some(c) = code {
+                if let Some(req) = ctx.halt_request.as_deref_mut() {
+                    *req = Some(c);
+                }
+                Some(Term::atom(
+                    erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
+                ))
+            } else {
+                // Non-integer Status: fall through to the real init.beam
+                // which handles the string form.
+                None
+            }
+        }
+        // init:reboot() -> ok
+        // Signal a restart. OTP calls `halt()` (exit 0) and relies on
+        // the heart daemon to restart; DREAM exits with code 1 to signal
+        // heart / systemd to restart. Convention: -1 sentinel means reboot.
+        ("reboot", 0) => {
+            if let Some(req) = ctx.halt_request.as_deref_mut() {
+                *req = Some(-1); // -1 sentinel = reboot requested
+            }
+            Some(Term::atom(
+                erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
+            ))
         }
         _ => None,
     }
@@ -13149,6 +13210,113 @@ mod tests {
         );
     }
 
+    // init:stop/{0,1} + init:reboot/0 intercept -- dispatch_init unit tests.
+    //
+    // These call `dispatch_init` (the private module-level function) directly by
+    // constructing a minimal `ProcessImpl` with the required args in x_regs and a
+    // `ProcessBifCtx` whose `halt_request` slot we inspect after the call.
+
+    fn call_dispatch_init_with_halt(func_name: &str, args: &[Term]) -> (Option<Term>, Option<i32>) {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let arity = args.len() as u32;
+        let atom_table = std::sync::Arc::new(make_atom_table());
+
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+
+        let process_bif_table = ProcessBifTable::new();
+        let init_args = InitArgs::new();
+
+        let mut process: ProcessImpl<LatencyPolicy> = ProcessImpl::new(caller_pid);
+        // Write args into x_regs so dispatch_init reads them.
+        for (i, a) in args.iter().enumerate() {
+            process.x_regs[i] = a.clone();
+        }
+
+        let mut halt: Option<i32> = None;
+
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            ets_ho_bif_table: None,
+            module_table: None,
+            code_server: None,
+            code_path: None,
+            loaded_modules: Vec::new(),
+            init_args: Some(&init_args),
+            ac_query: None,
+            halt_request: Some(&mut halt),
+        };
+
+        let result = dispatch_init(&mut process, &mut ctx, func_name, arity);
+        (result, halt)
+    }
+
+    #[test]
+    fn init_stop_0_sets_halt_code_zero_and_returns_ok() {
+        let (result, halt) = call_dispatch_init_with_halt("stop", &[]);
+        assert!(
+            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
+            "init:stop/0 must return ok, got {result:?}"
+        );
+        assert_eq!(halt, Some(0), "init:stop/0 must set halt code 0");
+    }
+
+    #[test]
+    fn init_stop_1_integer_sets_halt_code_and_returns_ok() {
+        let (result, halt) = call_dispatch_init_with_halt("stop", &[Term(Repr::Int(42))]);
+        assert!(
+            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
+            "init:stop/1 integer must return ok, got {result:?}"
+        );
+        assert_eq!(
+            halt,
+            Some(42),
+            "init:stop/1 must set halt code to the supplied integer"
+        );
+    }
+
+    #[test]
+    fn init_stop_1_zero_is_clean_exit() {
+        let (result, halt) = call_dispatch_init_with_halt("stop", &[Term(Repr::Int(0))]);
+        assert!(result.is_some(), "init:stop(0) must return ok");
+        assert_eq!(halt, Some(0), "init:stop(0) halt code = 0");
+    }
+
+    #[test]
+    fn init_stop_1_non_integer_falls_through() {
+        // A non-integer Status (e.g. an atom) must return None so the real
+        // init.beam can handle the string/binary form.
+        let status = Term::atom(erly_symbols::Atom::from_utf8(b"somestring").unwrap());
+        let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
+        assert!(
+            result.is_none(),
+            "init:stop/1 with non-integer must return None (fall through), got {result:?}"
+        );
+        assert_eq!(halt, None, "non-integer stop must not set halt code");
+    }
+
+    #[test]
+    fn init_reboot_sets_halt_code_minus_one_and_returns_ok() {
+        let (result, halt) = call_dispatch_init_with_halt("reboot", &[]);
+        assert!(
+            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
+            "init:reboot/0 must return ok, got {result:?}"
+        );
+        assert_eq!(halt, Some(-1), "init:reboot/0 must set halt sentinel -1");
+    }
+
     fn charlist_to_string(term: Term) -> String {
         let mut chars: Vec<char> = Vec::new();
         let mut cur = term;
@@ -14785,6 +14953,7 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             ac_query: None,
+            halt_request: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -17069,6 +17238,7 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             ac_query: None,
+            halt_request: None,
         };
 
         let result = run(&mut process, &module, &bif_table, Some(&mut ctx))
@@ -17135,6 +17305,7 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             ac_query: None,
+            halt_request: None,
         };
 
         let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
@@ -17276,6 +17447,7 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             ac_query: None,
+            halt_request: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -17362,6 +17534,7 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             ac_query: None,
+            halt_request: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -17456,6 +17629,7 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             ac_query: None,
+            halt_request: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -17606,6 +17780,7 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             ac_query: None,
+            halt_request: None,
         };
 
         // Return value is X(0) -- the first message received.
@@ -17731,6 +17906,7 @@ mod tests {
                 loaded_modules: Vec::new(),
                 init_args: None,
                 ac_query: None,
+                halt_request: None,
             };
 
             dispatch_loop::<LatencyPolicy>(
@@ -17825,6 +18001,7 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             ac_query: None,
+            halt_request: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -18086,6 +18263,7 @@ mod tests {
                 loaded_modules: Vec::new(),
                 init_args: None,
                 ac_query: None,
+                halt_request: None,
             };
 
             let result = dispatch_loop::<LatencyPolicy>(
@@ -18235,6 +18413,7 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             ac_query: None,
+            halt_request: None,
         };
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
     }

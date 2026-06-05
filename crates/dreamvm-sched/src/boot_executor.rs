@@ -463,6 +463,9 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
             RunResult::NodeTerminated(reason) => {
                 return DriveOutcome::Crashed(format!("node terminated: {reason:?}"));
             }
+            RunResult::HaltRequested(code) => {
+                return DriveOutcome::Crashed(format!("halt requested (code={code}) during boot"));
+            }
             RunResult::Drained => return DriveOutcome::Wedged(scheduler.render_process_snapshot()),
             // Yielded / Waiting / other process's Exited|Exception -- keep
             // driving.

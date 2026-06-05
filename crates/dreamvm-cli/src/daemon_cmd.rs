@@ -128,6 +128,15 @@ pub struct DaemonArgs {
     #[arg(long = "epmd-address", value_name = "ADDR")]
     pub epmd_address: Option<String>,
 
+    /// Maximum milliseconds to wait for applications to shut down cleanly when
+    /// `init:stop/1` or `init:reboot/0` is called before force-halting.
+    /// OTP's `-shutdown_time` equivalent. `0` (the default) means no timeout:
+    /// the daemon exits as soon as the init intercept fires without waiting for
+    /// application teardown. A non-zero value is stored and logged; full
+    /// teardown-deadline enforcement is a follow-on v0.6 chunk.
+    #[arg(long = "shutdown-time", value_name = "MS")]
+    pub shutdown_time: Option<u64>,
+
     /// Resolve config, init logging, print the banner, and exit 0 without
     /// binding any socket. The G1 health-check / config-validation hook.
     #[arg(long = "check")]
@@ -549,9 +558,9 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // variable.
     let Some(node_name) = config.node.clone() else {
         eprintln!("note: no node name configured; running non-distributed");
-        drive_scheduler_until_signal(scheduler).await;
+        let exit_code = drive_scheduler_until_signal(scheduler, args.shutdown_time).await;
         println!("dreamvm daemon: shutdown complete");
-        return Ok(EXIT_SUCCESS);
+        return Ok(exit_code);
     };
 
     // Cookie: explicit config wins; absent -> read ~/.erlang.cookie (OTP
@@ -631,14 +640,14 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
 
     // Run the accept + poll + seed-dial loop until a shutdown signal arrives,
     // then tear the node down cleanly (unregister EPMD, drop peer connections).
-    run_until_signal(&mut node, &mut scheduler, &seeds).await;
+    let exit_code = run_until_signal(&mut node, &mut scheduler, &seeds, args.shutdown_time).await;
 
     node.stop_listening();
     for peer in node.nodes_connected() {
         node.disconnect(&peer).await;
     }
     println!("dreamvm daemon: shutdown complete (EPMD unregistered, peers closed)");
-    Ok(EXIT_SUCCESS)
+    Ok(exit_code)
 }
 
 /// Seed `.app` env then `sys.config` into the scheduler's `ac_tab` at boot
@@ -1293,6 +1302,10 @@ fn run_start_apps(
 
 /// Drive a non-distributed scheduler-only loop until shutdown.
 ///
+/// Returns the OS exit code: 0 for clean SIGTERM/SIGINT shutdown or
+/// `init:stop(0)`, N for `init:stop(N)`, 1 for `init:reboot/0` or
+/// `NodeTerminated` (application crash).
+///
 /// Used by the dist-less single-daemon configuration: the Phase 6.3
 /// substrate-gap bisection harness uses this to rule out dist as a
 /// confounder.
@@ -1324,10 +1337,26 @@ fn run_start_apps(
 /// Takes the scheduler by value to side-step the `&mut`-can't-cross-
 /// thread-boundary friction. The caller no longer needs the scheduler
 /// after the run_node lifecycle ends, so move ownership.
-async fn drive_scheduler_until_signal(mut scheduler: Scheduler) {
+async fn drive_scheduler_until_signal(
+    mut scheduler: Scheduler,
+    shutdown_time_ms: Option<u64>,
+) -> u8 {
     use dreamvm_sched::RunResult;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    if let Some(ms) = shutdown_time_ms
+        && ms > 0
+    {
+        tracing::info!(
+            shutdown_time_ms = ms,
+            "-shutdown_time accepted; full teardown-deadline enforcement is a v0.6 follow-on"
+        );
+    }
+
+    // -1 means "no halt requested yet"; i32 because HaltRequested carries i32.
+    let halt_code = Arc::new(AtomicI32::new(i32::MIN));
+    let halt_code_drive = Arc::clone(&halt_code);
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_drive = Arc::clone(&stop);
@@ -1353,6 +1382,15 @@ async fn drive_scheduler_until_signal(mut scheduler: Scheduler) {
                         RunResult::Drained => break,
                         RunResult::NodeTerminated(reason) => {
                             eprintln!("dreamvm daemon: node terminated: {reason:?}");
+                            halt_code_drive.store(1, Ordering::Relaxed);
+                            return;
+                        }
+                        RunResult::HaltRequested(code) => {
+                            let os_code = halt_code_for_exit(code);
+                            eprintln!(
+                                "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
+                            );
+                            halt_code_drive.store(os_code as i32, Ordering::Relaxed);
                             return;
                         }
                         _ => {}
@@ -1368,6 +1406,28 @@ async fn drive_scheduler_until_signal(mut scheduler: Scheduler) {
     // (e.g. a wedged BIF) must not hang shutdown; the process exit
     // reaps the thread cleanly.
     drop(drive_handle);
+
+    // Return the exit code recorded by the drive thread, or 0 for clean signal.
+    let stored = halt_code.load(Ordering::Relaxed);
+    if stored == i32::MIN {
+        EXIT_SUCCESS // clean SIGTERM/SIGINT
+    } else {
+        stored as u8
+    }
+}
+
+/// Map an `init:stop/reboot` code to an OS exit code.
+///
+/// - `>= 0`: use directly as the OS exit code (capped to u8 range by Rust's
+///   `ExitCode::from(u8)` in the caller).
+/// - `-1` (reboot sentinel): exit with code 1 so heart / systemd restarts
+///   the node.
+fn halt_code_for_exit(code: i32) -> u8 {
+    if code < 0 {
+        1 // reboot sentinel -> exit 1 (restart signal for heart/systemd)
+    } else {
+        code as u8
+    }
 }
 
 /// Drive the unified single-scheduler node loop until a shutdown signal fires
@@ -1423,7 +1483,23 @@ async fn drive_scheduler_until_signal(mut scheduler: Scheduler) {
 /// so a SECOND SIGTERM during that drain hard-kills the process mid-drain -- an
 /// accepted operator double-tap (a single signal drains cleanly; insisting twice
 /// means "stop now").
-async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds: &[String]) {
+/// Returns the OS exit code: 0 for clean signal, 1 for application crash or
+/// reboot, N for `init:stop(N)`.
+async fn run_until_signal(
+    node: &mut DreamNode,
+    scheduler: &mut Scheduler,
+    seeds: &[String],
+    shutdown_time_ms: Option<u64>,
+) -> u8 {
+    if let Some(ms) = shutdown_time_ms
+        && ms > 0
+    {
+        tracing::info!(
+            shutdown_time_ms = ms,
+            "-shutdown_time accepted; full teardown-deadline enforcement is a v0.6 follow-on"
+        );
+    }
+
     use dreamvm_node::InboundAcceptor;
     use dreamvm_sched::RunResult;
     use std::time::{Duration, Instant};
@@ -1488,10 +1564,15 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
     // and a handshake is running off the tick budget.
     let mut accept_task: Option<JoinHandle<(InboundAcceptor, AcceptResult)>> = None;
 
+    // Exit code to propagate when the loop exits for a reason other than
+    // clean SIGTERM/SIGINT. `None` = clean signal (exit 0).
+    let mut forced_exit_code: Option<u8> = None;
+
     loop {
         // 1. Drive a bounded batch of BEAM reductions. Stop early on Drained
-        //    (nothing runnable) or NodeTerminated (a permanent/transient app's
-        //    master died -> the start-type policy takes the node down).
+        //    (nothing runnable), NodeTerminated (a permanent/transient app's
+        //    master died -> the start-type policy takes the node down), or
+        //    HaltRequested (init:stop/{0,1} or init:reboot/0 was called).
         //
         // Wrapped in `block_in_place` because the batch is pure synchronous
         // code on a tokio worker thread. Without the hint, the worker hangs
@@ -1500,9 +1581,9 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
         // every other K1 trap that depends on mio readiness firing on time.
         // With the hint, tokio promotes a backup worker, the IO driver keeps
         // ticking, and trap futures complete promptly.
-        let (drained, node_terminated) = tokio::task::block_in_place(|| {
+        let (drained, stop_code) = tokio::task::block_in_place(|| {
             let mut drained = false;
-            let mut node_terminated = false;
+            let mut stop_code: Option<u8> = None;
             for _ in 0..SLOT_BATCH {
                 match scheduler.run_one() {
                     RunResult::Drained => {
@@ -1511,16 +1592,25 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
                     }
                     RunResult::NodeTerminated(reason) => {
                         eprintln!("dreamvm daemon: node terminated: {reason:?}");
-                        node_terminated = true;
+                        stop_code = Some(1); // application crash -> exit 1
+                        break;
+                    }
+                    RunResult::HaltRequested(code) => {
+                        let os_code = halt_code_for_exit(code);
+                        eprintln!(
+                            "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
+                        );
+                        stop_code = Some(os_code);
                         break;
                     }
                     // Exited / Exception / Yielded / Waiting: keep driving the batch.
                     _ => {}
                 }
             }
-            (drained, node_terminated)
+            (drained, stop_code)
         });
-        if node_terminated {
+        if let Some(code) = stop_code {
+            forced_exit_code = Some(code);
             break;
         }
 
@@ -1644,6 +1734,8 @@ async fn run_until_signal(node: &mut DreamNode, scheduler: &mut Scheduler, seeds
     if let Some(task) = accept_task.take() {
         handle_accept_join(node, task.await).await;
     }
+
+    forced_exit_code.unwrap_or(EXIT_SUCCESS)
 }
 
 /// The result an inbound-accept task yields: the established peer, or a

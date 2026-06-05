@@ -350,6 +350,17 @@ pub enum RunResult {
     /// terminates the `application_controller` `gen_server` and thus the node
     /// (`application_controller.erl:1251`).
     NodeTerminated(Term),
+    /// A BEAM process called `init:stop(N)`, `init:stop()`, or `init:reboot()`.
+    ///
+    /// The integer payload is the requested OS exit code:
+    /// - `>= 0`: exit with that code (`init:stop/0` = 0, `init:stop(N)` = N).
+    /// - `-1`: reboot requested (`init:reboot/0`); the daemon should exit with
+    ///   code 1 so heart / systemd restarts the node.
+    ///
+    /// The daemon loop breaks out immediately and propagates the code to the
+    /// OS `exit()`. Application teardown is left to the teardown sweep
+    /// already in place for `NodeTerminated`.
+    HaltRequested(i32),
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +542,15 @@ pub struct Scheduler {
     /// Exposed via [`Self::dist_inbox_notify`]. Lives here (layer 7)
     /// so `dreamvm-resources` (layer 5) stays sans-IO per ADR 0002.
     dist_inbox_notify: Arc<tokio::sync::Notify>,
+    /// Pending halt code from `init:stop/{0,1}` or `init:reboot/0`.
+    ///
+    /// Set by the `dispatch_init` intercept (via `ProcessBifCtx::halt_request`)
+    /// when a BEAM process calls one of the init shutdown functions.
+    /// Drained by `run_one` after each slot; when `Some`, `run_one` returns
+    /// `RunResult::HaltRequested(code)` immediately.
+    ///
+    /// Convention: `>= 0` = exit code; `-1` = reboot requested.
+    pending_halt: Option<i32>,
 }
 
 impl Scheduler {
@@ -676,6 +696,7 @@ impl Scheduler {
             dist_inbox_rx,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             pending_dist_replies: Vec::new(),
+            pending_halt: None,
         }
     }
 
@@ -1122,6 +1143,11 @@ impl Scheduler {
                         "node terminated during on_load: {reason:?}"
                     ));
                 }
+                RunResult::HaltRequested(code) => {
+                    return OnLoadOutcome::Crashed(format!(
+                        "halt requested (code={code}) during on_load"
+                    ));
+                }
                 RunResult::Drained => {
                     // Run queue drained with the on_load runner still alive.
                     // This is a deadlock (the runner is parked on receive with
@@ -1355,6 +1381,7 @@ impl Scheduler {
                 ac_query: Some(
                     &mut self.application_controller as &mut dyn dreamvm_interp::AcDispatch,
                 ),
+                halt_request: Some(&mut self.pending_halt),
             };
             // K1: publish the running pid so a blocking-I/O BIF can attribute
             // newly created socket/TLS resources to their owner process. Set
@@ -1386,6 +1413,18 @@ impl Scheduler {
         };
         for dm in loaded_modules {
             self.register_module(dm);
+        }
+
+        // init:stop/{0,1} / init:reboot/0 intercept: if the slot set a halt
+        // request, surface it immediately. The application teardown sweep in
+        // `apply_app_master_exit_policy` / `deliver_node_teardown` is not
+        // re-run here (a `stop/reboot` call from an OTP app implies the app
+        // already intends to shut down; the daemon caller tears down after
+        // the loop exits via the existing EPMD-unregister / peer-disconnect
+        // path). A future v0.6 chunk can add a teardown drain loop here when
+        // `-shutdown_time` semantics are fully implemented.
+        if let Some(code) = self.pending_halt.take() {
+            return RunResult::HaltRequested(code);
         }
 
         // Process wakeups: re-enqueue any Waiting processes that received a message.
@@ -2940,6 +2979,9 @@ impl Scheduler {
                     }
                     continue;
                 }
+                // init:stop/reboot intercept: propagate immediately; the
+                // calling code (daemon run loop) handles teardown.
+                RunResult::HaltRequested(code) => return RunResult::HaltRequested(code),
             }
         }
     }
@@ -3036,6 +3078,12 @@ impl Scheduler {
                         node_termination = Some(reason);
                     }
                     continue;
+                }
+                // init:stop/reboot intercept: propagate immediately.
+                RunResult::HaltRequested(code) => {
+                    return Err(InterpError::Exception(dreamvm_error::Exception::exit(
+                        dreamvm_term::Term(dreamvm_term::Repr::Int(code as i64)),
+                    )));
                 }
             }
         }
@@ -4148,6 +4196,7 @@ mod tests {
                 RunResult::Exception(_, err) => panic!("unexpected exception: {:?}", err),
                 RunResult::Waiting(_) => {}
                 RunResult::NodeTerminated(r) => panic!("unexpected node termination: {:?}", r),
+                RunResult::HaltRequested(c) => panic!("unexpected halt requested: {c}"),
             }
         }
 
