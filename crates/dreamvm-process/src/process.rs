@@ -216,6 +216,23 @@ pub enum ProcessStatus {
     /// Suspended via `erlang:hibernate/3`. Heap is at minimum footprint;
     /// process wakes when a message matching the MFA arrives.
     Hibernated,
+    /// Explicitly suspended via `erlang:suspend_process/1`.
+    ///
+    /// A `Suspended` process is removed from the run queue and stays off it
+    /// until `erlang:resume_process/1` is called by the suspending process.
+    /// Unlike `Waiting` (which is woken by messages), a `Suspended` process
+    /// does NOT respond to incoming messages or signals by transitioning to
+    /// `Runnable`. Messages still accumulate in the mailbox; they are seen on
+    /// resume.
+    ///
+    /// OTP: `ERTS_PSFLG_SUSPENDED` in `erl_process.h`. The OTP implementation
+    /// supports nested suspend counts (`erts_suspend` / `erts_resume`); DREAM
+    /// stores a boolean-equivalent single level (sufficient for the debugger
+    /// use case). Multi-level nesting is a v0.6-deferred extension.
+    ///
+    /// OTP source: `erts/emulator/beam/bif.c:suspend_process_1`,
+    /// `erts/emulator/beam/erl_process.c:erts_suspend`.
+    Suspended,
     /// Exit has been initiated; cleanup (link/monitor notification) in progress.
     Exiting(ExitStatusReason),
     /// Cleanup complete; PID slot released.

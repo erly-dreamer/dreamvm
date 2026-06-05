@@ -2817,7 +2817,7 @@ fn bif_process_info(
             ProcessStatus::Waiting
             | ProcessStatus::TrapWaiting
             | ProcessStatus::ApplyFunWaiting => cached_atom!("waiting"),
-            ProcessStatus::Hibernated => cached_atom!("suspended"),
+            ProcessStatus::Hibernated | ProcessStatus::Suspended => cached_atom!("suspended"),
             ProcessStatus::Exiting(_) | ProcessStatus::Exited => cached_atom!("exiting"),
         };
         Ok(Term(Repr::Tuple(vec![key, status_atom])))
@@ -4215,6 +4215,112 @@ fn bif_garbage_collect_1(
 }
 
 // ---------------------------------------------------------------------------
+// erlang:suspend_process/1 and erlang:resume_process/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:suspend_process(Pid) -> true`
+///
+/// Places `Pid` in the `Suspended` state, removing it from the scheduler run
+/// queue. The process will not be dispatched again until `resume_process/1`
+/// is called.
+///
+/// OTP semantics (OTP 29, `bif.c`):
+/// - The caller and the target may be different processes.
+/// - A process may be suspended by multiple callers (OTP tracks a suspend
+///   count); DREAM implements a single-level boolean equivalent (the first
+///   `suspend_process` suspends; the first `resume_process` resumes).
+/// - Suspending a dead PID raises `error:badarg`.
+/// - Suspending the calling process itself raises `error:badarg` (OTP raises
+///   `badarg` because the calling process would be suspended and could never
+///   resume itself without another actor calling `resume_process`; the
+///   debugger always calls from a separate process).
+///
+/// OTP source: `erts/emulator/beam/bif.c:suspend_process_1`,
+///             `erts/emulator/beam/erl_process.c:erts_suspend`.
+#[bif(
+    module = "erlang",
+    name = "suspend_process",
+    arity = 1,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_suspend_process_1(
+    caller: &Pid,
+    pid_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let target_erl = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // Suspending self raises badarg (caller would block forever).
+    // OTP: `suspend_process_1` in `bif.c` returns `badarg` for self-suspend.
+    if &target_erl == caller.inner() {
+        return Err(Exception::badarg_no_interner());
+    }
+    // Target must be alive.
+    if !table.is_alive(&target_erl) {
+        return Err(Exception::badarg_no_interner());
+    }
+    if let Some(proc) = table.get_mut(&target_erl) {
+        proc.status = ProcessStatus::Suspended;
+    }
+    Ok(cached_atom!("true"))
+}
+
+/// `erlang:resume_process(Pid) -> true`
+///
+/// Resumes a process previously suspended by `suspend_process/1`. Sets the
+/// target's status to `Runnable` and enqueues it via the scheduler's standard
+/// signal wakeup mechanism (`pending_wakeups`).
+///
+/// OTP semantics (OTP 29, `bif.c`):
+/// - Returns `true` if the target is live (was or was not suspended).
+/// - Returns `badarg` if the target is a dead PID.
+/// - If the process was not suspended (`resume` called without a prior
+///   `suspend`), the call is a no-op but still returns `true` per OTP.
+///
+/// OTP source: `erts/emulator/beam/bif.c:resume_process_1`,
+///             `erts/emulator/beam/erl_process.c:erts_resume`.
+#[bif(
+    module = "erlang",
+    name = "resume_process",
+    arity = 1,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_resume_process_1(
+    _caller: &Pid,
+    pid_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let target_erl = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    if !table.is_alive(&target_erl) {
+        return Err(Exception::badarg_no_interner());
+    }
+    // Only transition to Runnable if the process was Suspended.
+    // If the process was in some other state (e.g. Waiting, Running), leave
+    // the state unchanged -- `resume_process` on a non-suspended process is
+    // a no-op per OTP semantics.
+    let is_suspended = table
+        .get(&target_erl)
+        .map(|p| p.status == ProcessStatus::Suspended)
+        .unwrap_or(false);
+    if is_suspended {
+        if let Some(proc) = table.get_mut(&target_erl) {
+            proc.status = ProcessStatus::Runnable;
+        }
+        // Push into pending_wakeups so the scheduler re-enqueues the process
+        // at the next slot boundary (same path as deliver_external wakeups).
+        table.pending_wakeups.push(target_erl);
+    }
+    Ok(cached_atom!("true"))
+}
+
+// ---------------------------------------------------------------------------
 // Atom comparison helpers
 // ---------------------------------------------------------------------------
 
@@ -4845,6 +4951,20 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: GARBAGE_COLLECT1_COST,
         func: bif_garbage_collect_1_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "suspend_process",
+        arity: 1,
+        cost: 2,
+        func: bif_suspend_process_1_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "resume_process",
+        arity: 1,
+        cost: 2,
+        func: bif_resume_process_1_shim,
     },
     // --- io:setopts / io:getopts (per-process opts storage, v0.5 Phase 4) ---
     //
