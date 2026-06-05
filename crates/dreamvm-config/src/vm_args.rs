@@ -21,7 +21,7 @@
 
 use erly_config::VmArgs;
 
-use crate::CliOverrides;
+use crate::{BreakMode, CliOverrides, DriverWarning, VmFlags};
 
 impl CliOverrides {
     /// Project a parsed `vm.args` into CLI-rung overrides.
@@ -64,6 +64,125 @@ impl CliOverrides {
             cookie: self.cookie.or(lower.cookie),
             log_level: self.log_level.or(lower.log_level),
             epmd_address: self.epmd_address.or(lower.epmd_address),
+        }
+    }
+}
+
+/// Parse the `+`-prefixed VM-capacity flags out of a [`VmArgs`] into a
+/// [`VmFlags`].
+///
+/// Recognised flags and their `VmFlag.name` values (note: `parse_vm_args`
+/// stores the raw token, so `+P` is stored as `"+P"`):
+///
+/// | Name    | VmFlags field         | Expected args            |
+/// |---------|-----------------------|--------------------------|
+/// | `+P`    | `max_processes`       | single integer           |
+/// | `+Q`    | `max_ports`           | single integer           |
+/// | `+S`    | `schedulers`          | `N` or `N:M`             |
+/// | `+t`    | `atom_table_size`     | single integer           |
+/// | `+A`    | `async_threads`       | single integer           |
+/// | `+zdbbl`| `dist_buf_busy_limit` | single integer           |
+/// | `+Bd`   | `break_mode`          | (none)                   |
+/// | `+Bi`   | `break_mode`          | (none)                   |
+/// | `+Bc`   | `break_mode`          | (none)                   |
+/// | `+W`    | `driver_warning`      | `w`, `e`, or `i`         |
+///
+/// Unrecognised `+`-prefixed flags are returned separately so the caller
+/// can warn the operator. Malformed values (non-integer where an integer is
+/// expected) are silently skipped; the field stays `None` and the flag name
+/// is included in the returned unknown list so the operator is notified.
+///
+/// OTP reference: `erts/etc/common/erlexec.c` switch-on-`argv[i][1]` for the
+/// full set of handled `+` flags.
+pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
+    let mut flags = VmFlags::default();
+    let mut unknown: Vec<String> = Vec::new();
+
+    for flag in &args.flags {
+        // Only `+`-prefixed flags are VM-capacity flags; `-` flags are
+        // init-args (node name, code paths, user flags, etc.).
+        if !flag.name.starts_with('+') {
+            continue;
+        }
+
+        match flag.name.as_str() {
+            "+P" => {
+                if let Some(n) = parse_u64_arg(&flag.args, &flag.name, &mut unknown) {
+                    flags.max_processes = Some(n);
+                }
+            }
+            "+Q" => {
+                if let Some(n) = parse_u64_arg(&flag.args, &flag.name, &mut unknown) {
+                    flags.max_ports = Some(n);
+                }
+            }
+            "+S" => {
+                // `+S N` or `+S N:M` -- take the total count only.
+                if let Some(val) = flag.args.first() {
+                    let n_str = val.split(':').next().unwrap_or(val.as_str());
+                    match n_str.parse::<u32>() {
+                        Ok(n) => flags.schedulers = Some(n),
+                        Err(_) => unknown.push(flag.name.clone()),
+                    }
+                } else {
+                    unknown.push(flag.name.clone());
+                }
+            }
+            "+t" => {
+                if let Some(n) = parse_u64_arg(&flag.args, &flag.name, &mut unknown) {
+                    flags.atom_table_size = Some(n);
+                }
+            }
+            "+A" => {
+                if let Some(n) = parse_u32_arg(&flag.args, &flag.name, &mut unknown) {
+                    flags.async_threads = Some(n);
+                }
+            }
+            "+zdbbl" => {
+                if let Some(n) = parse_u64_arg(&flag.args, &flag.name, &mut unknown) {
+                    flags.dist_buf_busy_limit = Some(n);
+                }
+            }
+            "+Bd" => flags.break_mode = Some(BreakMode::Default),
+            "+Bi" => flags.break_mode = Some(BreakMode::Ignore),
+            "+Bc" => flags.break_mode = Some(BreakMode::Cooperative),
+            "+W" => match flag.args.first().map(String::as_str) {
+                Some("w") => flags.driver_warning = Some(DriverWarning::Warn),
+                Some("e") => flags.driver_warning = Some(DriverWarning::Error),
+                Some("i") => flags.driver_warning = Some(DriverWarning::Ignore),
+                _ => unknown.push(flag.name.clone()),
+            },
+            // Other `+` flags that OTP passes through to the emulator
+            // (+K, +R, +T, +M*, +e, +n, +i, +SP, +SDcpu/SDio, +IOt, +IOp,
+            // +B with trailing arg, +Di, +J, etc.).  Accept-and-ignore so a
+            // stock `vm.args` from an OTP release does not error out.
+            _ => unknown.push(flag.name.clone()),
+        }
+    }
+
+    (flags, unknown)
+}
+
+/// Parse the first element of `args` as a `u64`. On failure, pushes `flag_name`
+/// into `unknown` and returns `None`.
+fn parse_u64_arg(args: &[String], flag_name: &str, unknown: &mut Vec<String>) -> Option<u64> {
+    match args.first().and_then(|s| s.parse::<u64>().ok()) {
+        Some(n) => Some(n),
+        None => {
+            unknown.push(flag_name.to_owned());
+            None
+        }
+    }
+}
+
+/// Parse the first element of `args` as a `u32`. On failure, pushes `flag_name`
+/// into `unknown` and returns `None`.
+fn parse_u32_arg(args: &[String], flag_name: &str, unknown: &mut Vec<String>) -> Option<u32> {
+    match args.first().and_then(|s| s.parse::<u32>().ok()) {
+        Some(n) => Some(n),
+        None => {
+            unknown.push(flag_name.to_owned());
+            None
         }
     }
 }
@@ -142,5 +261,115 @@ mod tests {
         // node: explicit flag wins; cookie: falls through to vm.args.
         assert_eq!(merged.node.as_deref(), Some("flag@host"));
         assert_eq!(merged.cookie.as_deref(), Some("c1"));
+    }
+
+    // -- parse_vm_flags --
+
+    #[test]
+    fn plus_p_sets_max_processes() {
+        let args = parse("+P 1048576\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.max_processes, Some(1_048_576));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_q_sets_max_ports() {
+        let args = parse("+Q 65536\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.max_ports, Some(65_536));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_s_n_sets_schedulers_total() {
+        let args = parse("+S 4\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.schedulers, Some(4));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_s_n_colon_m_uses_total_only() {
+        // OTP `+S N:M` -- N = schedulers, M = schedulers online. We take N.
+        let args = parse("+S 8:4\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.schedulers, Some(8));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_t_sets_atom_table_size() {
+        let args = parse("+t 2097152\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.atom_table_size, Some(2_097_152));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_a_sets_async_threads() {
+        let args = parse("+A 10\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.async_threads, Some(10));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_zdbbl_sets_dist_buf_busy_limit() {
+        let args = parse("+zdbbl 8192\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.dist_buf_busy_limit, Some(8_192));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_bd_bi_bc_set_break_mode() {
+        let (f, _) = parse_vm_flags(&parse("+Bd\n"));
+        assert_eq!(f.break_mode, Some(BreakMode::Default));
+
+        let (f, _) = parse_vm_flags(&parse("+Bi\n"));
+        assert_eq!(f.break_mode, Some(BreakMode::Ignore));
+
+        let (f, _) = parse_vm_flags(&parse("+Bc\n"));
+        assert_eq!(f.break_mode, Some(BreakMode::Cooperative));
+    }
+
+    #[test]
+    fn plus_w_modes() {
+        let (f, _) = parse_vm_flags(&parse("+W w\n"));
+        assert_eq!(f.driver_warning, Some(DriverWarning::Warn));
+
+        let (f, _) = parse_vm_flags(&parse("+W e\n"));
+        assert_eq!(f.driver_warning, Some(DriverWarning::Error));
+
+        let (f, _) = parse_vm_flags(&parse("+W i\n"));
+        assert_eq!(f.driver_warning, Some(DriverWarning::Ignore));
+    }
+
+    #[test]
+    fn unrecognised_plus_flag_is_returned() {
+        let args = parse("+K true\n+MHas 128\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        // Neither field is set; both flags come back as unknown.
+        assert_eq!(flags.max_processes, None);
+        assert!(unknown.contains(&"+K".to_string()));
+        assert!(unknown.contains(&"+MHas".to_string()));
+    }
+
+    #[test]
+    fn minus_flags_are_ignored_by_parse_vm_flags() {
+        // `-`-prefixed flags are init-args, not VM-capacity flags.
+        let args = parse("-name n@h\n-noshell\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags, VmFlags::default());
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn malformed_integer_arg_pushes_to_unknown() {
+        let args = parse("+P notanumber\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.max_processes, None);
+        assert!(unknown.contains(&"+P".to_string()));
     }
 }

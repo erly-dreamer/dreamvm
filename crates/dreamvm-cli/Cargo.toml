@@ -52,19 +52,21 @@ erly-cookie = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 clap = { workspace = true }
+# Structured diagnostics for the daemon: tracing::warn!/info! on accepted-but-
+# not-yet-wired VM flags (`+P`, `+Q`, etc.) so the operator sees the flag was
+# received without bringing the node down (warn-and-continue policy).
+tracing = { workspace = true }
 # The daemon needs a tokio runtime to drive the async node (listen / accept /
 # poll) plus SIGTERM/SIGINT handling, so it adds the `signal` feature on top of
 # the workspace set (additive; does not affect other crates).
 tokio = { workspace = true, features = ["signal"] }
-# Structured tracing for substrate diagnostics (e.g. flush_pending_dist_
-# demonitors error attribution).
-tracing = { workspace = true }
-
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
+# args_file chaining tests: create temp vm.args files on disk.
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

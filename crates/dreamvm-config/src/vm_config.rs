@@ -146,6 +146,102 @@ pub struct BootConfig {
     pub start_apps: Vec<String>,
 }
 
+// ---------------------------------------------------------------------------
+// VmFlags -- parsed `+`-prefixed VM-capacity flags from vm.args / erl flags
+// ---------------------------------------------------------------------------
+
+/// VM-capacity flags parsed from `+`-prefixed `erl`/`vm.args` entries.
+///
+/// OTP's `erl` launcher passes these through to the ERTS emulator as
+/// `-P <N>`, `-Q <N>`, etc. (it rewrites `+P` to `-P` before forking
+/// `beam.smp`; see `erlexec.c`). DREAM uses the same flag names at the
+/// CLI surface for operator compatibility. The values wire into the
+/// scheduler and subsystem limits at boot.
+///
+/// All fields are `None` when not supplied; the daemon applies OTP-matching
+/// defaults for any absent field. Future milestones hook each field into the
+/// relevant subsystem; until the subsystem honours a field, the daemon
+/// `tracing::warn!`s the unsupported flag so the operator sees it was
+/// received but not yet applied.
+///
+/// OTP references:
+/// - `erts/etc/common/erlexec.c` -- the flag-to-emulator-arg translation
+/// - `erts/emulator/beam/erl_init.c` -- the emulator-side flag parsing
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VmFlags {
+    /// `+P <N>` -- maximum number of simultaneously existing processes.
+    ///
+    /// OTP default: 1 048 576 (2^20). The OTP range is 1 024 -- 134 217 727
+    /// (2^7 -- 2^27); `erl` rounds up to the next power-of-two minus one.
+    pub max_processes: Option<u64>,
+
+    /// `+Q <N>` -- maximum number of simultaneously existing ports.
+    ///
+    /// OTP default: 65 536. The OTP range is 1 024 -- 134 217 727.
+    pub max_ports: Option<u64>,
+
+    /// `+S <N>` or `+S <N>:<M>` -- number of scheduler threads (total,
+    /// and optionally online). DREAM v0.6 target; wired from `dream.toml
+    /// [scheduler] schedulers` today. `+S` on the command line takes
+    /// highest precedence; absent: falls through to `dream.toml`, then
+    /// `num_cpus`.
+    pub schedulers: Option<u32>,
+
+    /// `+t <N>` -- atom table capacity.
+    ///
+    /// OTP default: 1 048 576. DREAM's `AtomTable` uses a hard cap; this
+    /// field lets the operator raise it (pre-boot only).
+    pub atom_table_size: Option<u64>,
+
+    /// `+A <N>` -- async thread pool size (Tokio blocking threads at v0.6).
+    ///
+    /// OTP default: 1. Exposed here so `vm.args` from existing OTP releases
+    /// is accepted without a warning.
+    pub async_threads: Option<u32>,
+
+    /// `+zdbbl <N>` -- distribution buffer busy limit (KB).
+    ///
+    /// OTP default: 1 024. Governs when the dist sender backs off due to
+    /// buffer pressure. Parsed and stored; not yet wired into the dist layer.
+    pub dist_buf_busy_limit: Option<u64>,
+
+    /// `+Bd` / `+Bi` / `+Bc` -- Ctrl-C / break-handler mode.
+    ///
+    /// `d` = default (Ctrl-C drops to the break-handler); `i` = ignore
+    /// (Ctrl-C ignored, clean SIGTERM still shuts down); `c` = cooperative
+    /// (the VM installs its own handler). DREAM normalises to `BreakMode` so
+    /// future wiring is typesafe.
+    pub break_mode: Option<BreakMode>,
+
+    /// `+W w|e|i` -- driver/port warning mode.
+    ///
+    /// `w` = warn (default), `e` = error (treat warnings as errors),
+    /// `i` = ignore. Parsed and stored; not yet wired into the port layer.
+    pub driver_warning: Option<DriverWarning>,
+}
+
+/// The Ctrl-C / break-handler mode (`+Bd` / `+Bi` / `+Bc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakMode {
+    /// `+Bd` -- default OTP break-handler (Ctrl-C prompts abort/continue).
+    Default,
+    /// `+Bi` -- ignore Ctrl-C; the VM shuts down only on SIGTERM.
+    Ignore,
+    /// `+Bc` -- cooperative: the VM installs its own break handler.
+    Cooperative,
+}
+
+/// Driver/port warning mode (`+W`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverWarning {
+    /// `+W w` -- emit warnings (the OTP default).
+    Warn,
+    /// `+W e` -- treat driver warnings as errors.
+    Error,
+    /// `+W i` -- ignore driver warnings.
+    Ignore,
+}
+
 /// Verify posture for TLS distribution, parsed from `dream.toml`
 /// (`[dist] tls_verify`). Mirrors `dreamvm_distribution::PeerVerifyMode` as
 /// plain config data, without depending on that crate.

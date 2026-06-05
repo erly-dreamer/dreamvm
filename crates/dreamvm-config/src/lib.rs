@@ -86,11 +86,12 @@ mod vm_args;
 mod vm_config;
 
 pub use seed::{LoadAppError, SeedError, seed_app_env, seed_sys_config};
-pub use vm_args::vm_arg_value;
+pub use vm_args::{parse_vm_flags, vm_arg_value};
 pub use vm_config::{
-    BootConfig, BootTable, CliOverrides, CodeTable, ConfigError, CrashdumpConfig, CrashdumpTable,
-    DistConfig, DistTable, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, LoggingConfig,
-    LoggingTable, SchedulerConfig, SchedulerTable, VmConfig, resolve,
+    BootConfig, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CrashdumpConfig,
+    CrashdumpTable, DistConfig, DistTable, DistTlsParams, DistTlsVerify, DreamToml, DriverWarning,
+    EnvOverrides, LoggingConfig, LoggingTable, SchedulerConfig, SchedulerTable, VmConfig, VmFlags,
+    resolve,
 };
 
 #[cfg(test)]
