@@ -7,10 +7,6 @@ use proptest::prelude::*;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    s.parse().expect("valid atom")
-}
-
 // Arbitrary u32 for creation values. Zero is valid per ADR
 // 0012 (OTP emits creation=0 for local-encoding fast paths and
 // non-distributed nodes).
@@ -30,7 +26,7 @@ fn arb_name_part() -> impl Strategy<Value = String> {
 
 #[test]
 fn pid_new_roundtrip() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     let pid = Pid::new(node.clone(), 42, 7, 3);
     assert_eq!(pid.node(), &node);
     assert_eq!(pid.id(), 42);
@@ -44,7 +40,7 @@ fn pid_new_roundtrip() {
 /// corruption.
 #[test]
 fn pid_creation_zero_accepted() {
-    let pid = Pid::new(atom("foo@bar"), 1, 0, 0);
+    let pid = Pid::new(Atom::known("foo@bar"), 1, 0, 0);
     assert_eq!(pid.creation(), 0);
 }
 
@@ -55,7 +51,7 @@ proptest! {
         serial in any::<u32>(),
         creation in arb_creation(),
     ) {
-        let node = atom("test@host");
+        let node = Atom::known("test@host");
         let pid = Pid::new(node.clone(), id, serial, creation);
         prop_assert_eq!(pid.id(), id);
         prop_assert_eq!(pid.serial(), serial);
@@ -68,36 +64,36 @@ proptest! {
 // Verify that the derived Ord is stable and consistent with field comparison.
 #[test]
 fn pid_ord_by_node_first() {
-    let a = Pid::new(atom("aaa@host"), 1, 0, 1);
-    let b = Pid::new(atom("bbb@host"), 0, 0, 1);
+    let a = Pid::new(Atom::known("aaa@host"), 1, 0, 1);
+    let b = Pid::new(Atom::known("bbb@host"), 0, 0, 1);
     assert!(a < b, "node atom dominates ordering");
 }
 
 #[test]
 fn pid_ord_by_id_second() {
-    let a = Pid::new(atom("same@host"), 1, 0, 1);
-    let b = Pid::new(atom("same@host"), 2, 0, 1);
+    let a = Pid::new(Atom::known("same@host"), 1, 0, 1);
+    let b = Pid::new(Atom::known("same@host"), 2, 0, 1);
     assert!(a < b, "id is second ordering key");
 }
 
 #[test]
 fn pid_ord_by_serial_third() {
-    let a = Pid::new(atom("same@host"), 1, 0, 1);
-    let b = Pid::new(atom("same@host"), 1, 1, 1);
+    let a = Pid::new(Atom::known("same@host"), 1, 0, 1);
+    let b = Pid::new(Atom::known("same@host"), 1, 1, 1);
     assert!(a < b, "serial is third ordering key");
 }
 
 #[test]
 fn pid_ord_by_creation_fourth() {
-    let a = Pid::new(atom("same@host"), 1, 0, 1);
-    let b = Pid::new(atom("same@host"), 1, 0, 2);
+    let a = Pid::new(Atom::known("same@host"), 1, 0, 1);
+    let b = Pid::new(Atom::known("same@host"), 1, 0, 2);
     assert!(a < b, "creation is fourth ordering key");
 }
 
 #[test]
 fn pid_ord_equal_fields_equal() {
-    let a = Pid::new(atom("node@host"), 42, 7, 3);
-    let b = Pid::new(atom("node@host"), 42, 7, 3);
+    let a = Pid::new(Atom::known("node@host"), 42, 7, 3);
+    let b = Pid::new(Atom::known("node@host"), 42, 7, 3);
     assert_eq!(a.cmp(&b), std::cmp::Ordering::Equal);
 }
 
@@ -108,7 +104,7 @@ fn pid_ord_equal_fields_equal() {
 #[test]
 fn from_crashdump_text_valid_typical() {
     // Canonical local pid form from erl_crash.dump: <0.42.0>
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     let pid = Pid::from_crashdump_text("<0.42.0>", node.clone()).expect("valid pid text");
     assert_eq!(pid.node(), &node);
     assert_eq!(pid.id(), 42);
@@ -120,7 +116,7 @@ fn from_crashdump_text_valid_typical() {
 #[test]
 fn from_crashdump_text_non_zero_node_index_discarded() {
     // Node index slot is discarded regardless of its value.
-    let node = atom("somenode@host");
+    let node = Atom::known("somenode@host");
     let pid = Pid::from_crashdump_text("<5.100.3>", node.clone()).expect("valid pid text");
     assert_eq!(pid.id(), 100);
     assert_eq!(pid.serial(), 3);
@@ -129,7 +125,7 @@ fn from_crashdump_text_non_zero_node_index_discarded() {
 
 #[test]
 fn from_crashdump_text_max_u32_components() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     let text = format!("<0.{}.{}>", u32::MAX, u32::MAX);
     let pid = Pid::from_crashdump_text(&text, node.clone()).expect("max u32 components accepted");
     assert_eq!(pid.id(), u32::MAX);
@@ -138,58 +134,58 @@ fn from_crashdump_text_max_u32_components() {
 
 #[test]
 fn from_crashdump_text_missing_angle_brackets_rejected() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     assert!(Pid::from_crashdump_text("0.42.0", node).is_none());
 }
 
 #[test]
 fn from_crashdump_text_only_open_bracket_rejected() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     assert!(Pid::from_crashdump_text("<0.42.0", node).is_none());
 }
 
 #[test]
 fn from_crashdump_text_only_close_bracket_rejected() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     assert!(Pid::from_crashdump_text("0.42.0>", node).is_none());
 }
 
 #[test]
 fn from_crashdump_text_wrong_segment_count_two_rejected() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     assert!(Pid::from_crashdump_text("<0.42>", node).is_none());
 }
 
 #[test]
 fn from_crashdump_text_wrong_segment_count_four_rejected() {
     // Four dot-separated components is too many.
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     assert!(Pid::from_crashdump_text("<0.42.0.1>", node).is_none());
 }
 
 #[test]
 fn from_crashdump_text_non_numeric_component_rejected() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     assert!(Pid::from_crashdump_text("<0.abc.0>", node).is_none());
 }
 
 #[test]
 fn from_crashdump_text_with_whitespace_rejected() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     assert!(Pid::from_crashdump_text("<0. 42.0>", node.clone()).is_none());
     assert!(Pid::from_crashdump_text("<0.42.0> ", node).is_none());
 }
 
 #[test]
 fn from_crashdump_text_empty_string_rejected() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     assert!(Pid::from_crashdump_text("", node).is_none());
 }
 
 #[test]
 fn from_crashdump_text_overflow_component_rejected() {
     // Value exceeding u32::MAX should fail.
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     let text = format!("<0.{}.0>", u64::from(u32::MAX) + 1);
     assert!(Pid::from_crashdump_text(&text, node).is_none());
 }
@@ -200,7 +196,7 @@ fn from_crashdump_text_overflow_component_rejected() {
 
 #[test]
 fn port_new_roundtrip() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     let port = Port::new(node.clone(), 99, 5);
     assert_eq!(port.node(), &node);
     assert_eq!(port.id(), 99);
@@ -210,7 +206,7 @@ fn port_new_roundtrip() {
 /// `creation = 0` is accepted per ADR 0012.
 #[test]
 fn port_creation_zero_accepted() {
-    let port = Port::new(atom("foo@bar"), 1, 0);
+    let port = Port::new(Atom::known("foo@bar"), 1, 0);
     assert_eq!(port.creation(), 0);
 }
 
@@ -220,7 +216,7 @@ proptest! {
         id in any::<u64>(),
         creation in arb_creation(),
     ) {
-        let node = atom("test@host");
+        let node = Atom::known("test@host");
         let port = Port::new(node.clone(), id, creation);
         prop_assert_eq!(port.id(), id);
         prop_assert_eq!(port.creation(), creation);
@@ -232,9 +228,9 @@ proptest! {
 /// `BTreeSet` member -- the same pattern `Pid` already supports.
 #[test]
 fn port_is_ord() {
-    let a = Port::new(atom("a@host"), 1, 0);
-    let b = Port::new(atom("a@host"), 2, 0);
-    let c = Port::new(atom("b@host"), 0, 0);
+    let a = Port::new(Atom::known("a@host"), 1, 0);
+    let b = Port::new(Atom::known("a@host"), 2, 0);
+    let c = Port::new(Atom::known("b@host"), 0, 0);
     assert!(a < b);
     assert!(b < c);
     let mut set = std::collections::BTreeSet::new();
@@ -251,7 +247,7 @@ fn port_is_ord() {
 
 #[test]
 fn ref_new_roundtrip_single() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     let r = Ref::new(node.clone(), 1, &[42]).expect("valid ref");
     assert_eq!(r.node(), &node);
     assert_eq!(r.creation(), 1);
@@ -261,27 +257,27 @@ fn ref_new_roundtrip_single() {
 #[test]
 fn ref_new_roundtrip_max_ids() {
     let ids = [1u32, 2, 3, 4, 5];
-    let r = Ref::new(atom("foo@bar"), 2, &ids).expect("valid ref with 5 ids");
+    let r = Ref::new(Atom::known("foo@bar"), 2, &ids).expect("valid ref with 5 ids");
     assert_eq!(r.ids(), &ids[..]);
 }
 
 /// `creation = 0` is accepted per ADR 0012.
 #[test]
 fn ref_creation_zero_accepted() {
-    let r = Ref::new(atom("foo@bar"), 0, &[1]).expect("creation=0 is valid");
+    let r = Ref::new(Atom::known("foo@bar"), 0, &[1]).expect("creation=0 is valid");
     assert_eq!(r.creation(), 0);
 }
 
 #[test]
 fn ref_zero_ids_rejected() {
-    let result = Ref::new(atom("foo@bar"), 1, &[]);
+    let result = Ref::new(Atom::known("foo@bar"), 1, &[]);
     assert_eq!(result, Err(ConstructionError::InvalidRefLen));
 }
 
 #[test]
 fn ref_too_many_ids_rejected() {
     let ids: Vec<u32> = (0..REF_MAX_IDS + 1).map(|i| i as u32).collect();
-    let result = Ref::new(atom("foo@bar"), 1, &ids);
+    let result = Ref::new(Atom::known("foo@bar"), 1, &ids);
     assert_eq!(result, Err(ConstructionError::InvalidRefLen));
 }
 
@@ -292,7 +288,7 @@ fn ref_too_many_ids_rejected() {
 /// discriminator on OTP's side; see `docs/upstream-footguns.md`).
 #[test]
 fn ref_length_preserved_not_stripped() {
-    let node = atom("foo@bar");
+    let node = Atom::known("foo@bar");
     let short = [10u32, 20];
     let padded = [10u32, 20, 0, 0, 0];
 
@@ -310,7 +306,7 @@ proptest! {
         creation in arb_creation(),
         ids in proptest::collection::vec(any::<u32>(), 1..=REF_MAX_IDS),
     ) {
-        let node = atom("test@host");
+        let node = Atom::known("test@host");
         let r = Ref::new(node.clone(), creation, &ids)
             .expect("valid len in 1..=5 must succeed");
         // Length is preserved exactly; ids() returns the input verbatim.
@@ -327,7 +323,7 @@ proptest! {
         creation in arb_creation(),
         sig in proptest::collection::vec(any::<u32>(), 1..=REF_MAX_IDS),
     ) {
-        let node = atom("foo@bar");
+        let node = Atom::known("foo@bar");
         let r1 = Ref::new(node.clone(), creation, &sig).expect("valid");
         let r2 = Ref::new(node.clone(), creation, &sig).expect("valid");
         prop_assert_eq!(&r1, &r2);
@@ -534,7 +530,7 @@ fn nodename_multibyte_both_parts_roundtrip() {
 /// Exercises the `map_or(1, ...)` fallback in the trailing-zero strip logic.
 #[test]
 fn ref_all_zero_single() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     let r = Ref::new(node.clone(), 1, &[0]).expect("single zero id must be valid");
     // All-zero single word: sig_len = 1 (the map_or(1, ...) path).
     assert_eq!(r.ids(), &[0u32]);
@@ -547,7 +543,7 @@ fn ref_all_zero_single() {
 /// `ref_length_preserved_not_stripped` test above.)
 #[test]
 fn ref_all_zero_padded_keeps_length() {
-    let node = atom("nonode@nohost");
+    let node = Atom::known("nonode@nohost");
     let single = Ref::new(node.clone(), 1, &[0]).expect("valid");
     let padded = Ref::new(node.clone(), 1, &[0, 0, 0]).expect("valid");
     assert_eq!(single.ids(), &[0u32]);

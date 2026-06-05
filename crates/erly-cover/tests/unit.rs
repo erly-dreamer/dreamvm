@@ -10,17 +10,11 @@
 //! stay in lockstep with whatever ETF-version compatibility the
 //! workspace pins.
 
-use std::str::FromStr;
-
 use erly_cover::{Bump, CoverData, CoverError, CoverItem};
 use erly_etf::{Term, encode_with_prefix};
 use erly_symbols::Atom;
 
 // ----- helpers --------------------------------------------------------
-
-fn atom(s: &str) -> Atom {
-    Atom::from_str(s).expect("valid atom")
-}
 
 /// Frame an ETF-encoded blob behind a 1-byte size prefix.
 ///
@@ -38,7 +32,7 @@ fn frame_byte_prefix(blob: &[u8]) -> Vec<u8> {
 /// blob. `N` is the byte size of `inner_blob`.
 fn frame_with_size_indirection(inner_blob: &[u8]) -> Vec<u8> {
     let size_term = Term::Tuple(vec![
-        Term::Atom(atom("$size")),
+        Term::Atom(Atom::known("$size")),
         // Use Integer (i32) so we don't need to worry about
         // SmallInteger range; cover writes whatever term_to_binary
         // chooses for the size, which is integer-typed.
@@ -60,8 +54,8 @@ fn frame_with_size_indirection(inner_blob: &[u8]) -> Vec<u8> {
 /// the leading 131 version byte).
 fn file_decl_blob(module: &str, path: &str) -> Vec<u8> {
     let term = Term::Tuple(vec![
-        Term::Atom(atom("file")),
-        Term::Atom(atom(module)),
+        Term::Atom(Atom::known("file")),
+        Term::Atom(Atom::known(module)),
         // Encode path as a list of small integers (Erlang-style
         // string), which is what term_to_binary emits for the BEAM-
         // path strings cover sees in real exports.
@@ -73,9 +67,9 @@ fn file_decl_blob(module: &str, path: &str) -> Vec<u8> {
 /// Build a `{{bump, M, F, A, C, L}, Count}` term encoded as ETF bytes.
 fn bump_blob(m: &str, f: &str, a: u32, c: u32, l: u32, count: u64) -> Vec<u8> {
     let inner = Term::Tuple(vec![
-        Term::Atom(atom("bump")),
-        Term::Atom(atom(m)),
-        Term::Atom(atom(f)),
+        Term::Atom(Atom::known("bump")),
+        Term::Atom(Atom::known(m)),
+        Term::Atom(Atom::known(f)),
         Term::Integer(i32::try_from(a).unwrap()),
         Term::Integer(i32::try_from(c).unwrap()),
         Term::Integer(i32::try_from(l).unwrap()),
@@ -287,7 +281,7 @@ fn iter_first_item_malformed_yields_err_then_none() {
 fn non_tuple_item_yields_invalid_item_shape() {
     // Encode a bare atom; cover never writes this, but the parser
     // must surface InvalidItemShape for it.
-    let blob = encode_with_prefix(&Term::Atom(atom("not_a_cover_item")));
+    let blob = encode_with_prefix(&Term::Atom(Atom::known("not_a_cover_item")));
     let bytes = frame_byte_prefix(&blob);
     let err = erly_cover::parse(&bytes).unwrap_err();
     assert!(matches!(err, CoverError::InvalidItemShape { .. }));
@@ -296,8 +290,8 @@ fn non_tuple_item_yields_invalid_item_shape() {
 #[test]
 fn three_tuple_with_wrong_tag_is_invalid() {
     let term = Term::Tuple(vec![
-        Term::Atom(atom("not_file")),
-        Term::Atom(atom("m")),
+        Term::Atom(Atom::known("not_file")),
+        Term::Atom(Atom::known("m")),
         path_as_list_term("/m.erl"),
     ]);
     let blob = encode_with_prefix(&term);
@@ -314,9 +308,9 @@ fn three_tuple_with_wrong_tag_is_invalid() {
 #[test]
 fn bump_record_wrong_tag_is_invalid() {
     let inner = Term::Tuple(vec![
-        Term::Atom(atom("notbump")),
-        Term::Atom(atom("m")),
-        Term::Atom(atom("f")),
+        Term::Atom(Atom::known("notbump")),
+        Term::Atom(Atom::known("m")),
+        Term::Atom(Atom::known("f")),
         Term::Integer(0),
         Term::Integer(1),
         Term::Integer(1),
@@ -337,9 +331,9 @@ fn bump_record_wrong_tag_is_invalid() {
 fn bump_record_wrong_arity_is_invalid() {
     // 5-tuple instead of 6-tuple inner.
     let inner = Term::Tuple(vec![
-        Term::Atom(atom("bump")),
-        Term::Atom(atom("m")),
-        Term::Atom(atom("f")),
+        Term::Atom(Atom::known("bump")),
+        Term::Atom(Atom::known("m")),
+        Term::Atom(Atom::known("f")),
         Term::Integer(0),
         Term::Integer(1),
     ]);
@@ -354,10 +348,10 @@ fn bump_record_wrong_arity_is_invalid() {
 fn neither_two_nor_three_tuple_is_invalid() {
     // 4-tuple is neither file nor bump shape.
     let term = Term::Tuple(vec![
-        Term::Atom(atom("a")),
-        Term::Atom(atom("b")),
-        Term::Atom(atom("c")),
-        Term::Atom(atom("d")),
+        Term::Atom(Atom::known("a")),
+        Term::Atom(Atom::known("b")),
+        Term::Atom(Atom::known("c")),
+        Term::Atom(Atom::known("d")),
     ]);
     let blob = encode_with_prefix(&term);
     let bytes = frame_byte_prefix(&blob);
@@ -377,14 +371,14 @@ fn classify_item_rejects_otp26_clause_data_shape() {
     // bump-pair whose count failed integer decode.
     let clauses_list = Term::List {
         elements: vec![Term::Tuple(vec![
-            Term::Atom(atom("m")),
-            Term::Atom(atom("f")),
+            Term::Atom(Atom::known("m")),
+            Term::Atom(Atom::known("f")),
             Term::Integer(0),
             Term::Integer(1),
         ])],
         tail: Box::new(Term::Nil),
     };
-    let term = Term::Tuple(vec![Term::Atom(atom("some_module")), clauses_list]);
+    let term = Term::Tuple(vec![Term::Atom(Atom::known("some_module")), clauses_list]);
     let blob = encode_with_prefix(&term);
     let bytes = frame_byte_prefix(&blob);
     let err = erly_cover::parse(&bytes).unwrap_err();
@@ -430,9 +424,9 @@ fn arity_exceeding_u32_max_surfaces_invalid_integer() {
         digits: vec![0, 0, 0, 0, 1],
     };
     let inner = Term::Tuple(vec![
-        Term::Atom(atom("bump")),
-        Term::Atom(atom("m")),
-        Term::Atom(atom("f")),
+        Term::Atom(Atom::known("bump")),
+        Term::Atom(Atom::known("m")),
+        Term::Atom(Atom::known("f")),
         Term::BigInt(bigint), // arity = 2^32 -- exceeds u32::MAX
         Term::Integer(1),
         Term::Integer(1),
@@ -453,9 +447,9 @@ fn arity_exceeding_u32_max_surfaces_invalid_integer() {
 #[test]
 fn negative_count_surfaces_invalid_integer() {
     let inner = Term::Tuple(vec![
-        Term::Atom(atom("bump")),
-        Term::Atom(atom("m")),
-        Term::Atom(atom("f")),
+        Term::Atom(Atom::known("bump")),
+        Term::Atom(Atom::known("m")),
+        Term::Atom(Atom::known("f")),
         Term::Integer(0),
         Term::Integer(1),
         Term::Integer(1),
@@ -481,9 +475,9 @@ fn negative_bigint_arity_surfaces_invalid_integer() {
         digits: vec![1, 0, 0, 0, 1], // value irrelevant; sign is the gate
     };
     let inner = Term::Tuple(vec![
-        Term::Atom(atom("bump")),
-        Term::Atom(atom("m")),
-        Term::Atom(atom("f")),
+        Term::Atom(Atom::known("bump")),
+        Term::Atom(Atom::known("m")),
+        Term::Atom(Atom::known("f")),
         Term::BigInt(bigint),
         Term::Integer(1),
         Term::Integer(1),
@@ -506,8 +500,8 @@ fn size_indirection_with_non_integer_size_yields_framing_error() {
     // bytes; the parser must surface a Framing error attributing the
     // offset to the prefix, not to a fabricated `0`.
     let bogus_wrapper = Term::Tuple(vec![
-        Term::Atom(atom("$size")),
-        Term::Atom(atom("definitely_not_an_integer")),
+        Term::Atom(Atom::known("$size")),
+        Term::Atom(Atom::known("definitely_not_an_integer")),
     ]);
     let outer_blob = encode_with_prefix(&bogus_wrapper);
     assert!(outer_blob.len() <= 255);
@@ -539,7 +533,10 @@ fn dollar_size_lookalike_atom_falls_through_to_classifier() {
     // `Otp26ClauseDataNotSupported`. The point of this test is to
     // pin down that the `$size_*` lookalike does NOT escape as a
     // framing error -- the classifier owns the rejection.
-    let lookalike = Term::Tuple(vec![Term::Atom(atom("$size_other")), Term::Integer(42)]);
+    let lookalike = Term::Tuple(vec![
+        Term::Atom(Atom::known("$size_other")),
+        Term::Integer(42),
+    ]);
     let blob = encode_with_prefix(&lookalike);
     let bytes = frame_byte_prefix(&blob);
 
@@ -590,19 +587,19 @@ fn from_items_empty_has_no_path_and_no_items() {
 fn from_items_preserves_order_and_drives_iterators() {
     let items = vec![
         CoverItem::FileDecl {
-            module: atom("mod_a"),
+            module: Atom::known("mod_a"),
             source_path: "src/mod_a.erl".to_string(),
         },
         CoverItem::Bump(Bump {
-            module: atom("mod_a"),
-            function: atom("f"),
+            module: Atom::known("mod_a"),
+            function: Atom::known("f"),
             arity: 0,
             clause: 1,
             line: 10,
             count: 3,
         }),
         CoverItem::FileDecl {
-            module: atom("mod_b"),
+            module: Atom::known("mod_b"),
             source_path: "src/mod_b.erl".to_string(),
         },
     ];

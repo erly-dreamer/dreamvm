@@ -12,10 +12,6 @@ fn elx() -> Dialect {
     Dialect::Elixir
 }
 
-fn atom(s: &str) -> Atom {
-    s.parse().unwrap()
-}
-
 fn node_name(s: &str) -> NodeName {
     NodeName::parse(s).unwrap()
 }
@@ -26,25 +22,25 @@ fn node_name(s: &str) -> NodeName {
 
 #[test]
 fn elixir_bare_atom_gets_colon() {
-    let a = atom("foo");
+    let a = Atom::known("foo");
     assert_eq!(elx().atom(&a).to_string(), ":foo");
 }
 
 #[test]
 fn elixir_uppercase_atom_gets_colon_and_quotes() {
-    let a = atom("Foo");
+    let a = Atom::known("Foo");
     assert_eq!(elx().atom(&a).to_string(), ":'Foo'");
 }
 
 #[test]
 fn elixir_reserved_keyword_gets_colon_and_quotes() {
-    let a = atom("case");
+    let a = Atom::known("case");
     assert_eq!(elx().atom(&a).to_string(), ":'case'");
 }
 
 #[test]
 fn elixir_empty_atom() {
-    let a = atom("");
+    let a = Atom::known("");
     assert_eq!(elx().atom(&a).to_string(), ":''");
 }
 
@@ -54,7 +50,7 @@ fn elixir_empty_atom() {
 
 #[test]
 fn elixir_erlang_module_is_atom() {
-    let m = ModuleRef::Erlang(atom("lists"));
+    let m = ModuleRef::Erlang(Atom::known("lists"));
     assert_eq!(elx().module(&m).to_string(), ":lists");
 }
 
@@ -117,20 +113,24 @@ fn elixir_gleam_module_uppercase_parts_are_single_quoted() {
 #[test]
 fn elixir_mfa_erlang_module_uses_dot() {
     // Erlang modules rendered as atom: `:lists.reverse/1`.
-    let f = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("reverse"), 1);
+    let f = FunctionRef::new(
+        ModuleRef::Erlang(Atom::known("lists")),
+        Atom::known("reverse"),
+        1,
+    );
     assert_eq!(elx().function(&f).to_string(), ":lists.reverse/1");
 }
 
 #[test]
 fn elixir_mfa_elixir_module_uses_dot() {
-    let f = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
+    let f = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), Atom::known("baz"), 0);
     assert_eq!(elx().function(&f).to_string(), "Foo.Bar.baz/0");
 }
 
 #[test]
 fn elixir_mfa_gleam_module() {
     // `mod@sub` is a bare atom (no quoting needed); Elixir form is `:mod@sub.init/1`.
-    let f = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
+    let f = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), Atom::known("init"), 1);
     assert_eq!(elx().function(&f).to_string(), ":mod@sub.init/1");
 }
 
@@ -138,7 +138,11 @@ fn elixir_mfa_gleam_module() {
 fn elixir_function_quoted_function_name() {
     // Function names that require atom quoting must still get it on the
     // Elixir path; bare `func.name()` would have rendered `lists.odd name/0`.
-    let f = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("odd name"), 0);
+    let f = FunctionRef::new(
+        ModuleRef::Erlang(Atom::known("lists")),
+        Atom::known("odd name"),
+        0,
+    );
     assert_eq!(elx().function(&f).to_string(), ":lists.'odd name'/0");
 }
 
@@ -148,8 +152,8 @@ fn elixir_function_quoted_function_name() {
 
 fn mfa(m: &str, f: &str, a: u32) -> Mfa {
     Mfa {
-        module: atom(m),
-        function: atom(f),
+        module: Atom::known(m),
+        function: Atom::known(f),
         arity: a,
     }
 }
@@ -191,7 +195,11 @@ fn elixir_dialect_mfa_gleam_module() {
 
 #[test]
 fn elixir_function_and_mfa_byte_equal_for_erlang_module() {
-    let fr = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("reverse"), 1);
+    let fr = FunctionRef::new(
+        ModuleRef::Erlang(Atom::known("lists")),
+        Atom::known("reverse"),
+        1,
+    );
     let m = mfa("lists", "reverse", 1);
     assert_eq!(
         elx().function(&fr).to_string(),
@@ -202,7 +210,7 @@ fn elixir_function_and_mfa_byte_equal_for_erlang_module() {
 
 #[test]
 fn elixir_function_and_mfa_byte_equal_for_elixir_module() {
-    let fr = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
+    let fr = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), Atom::known("baz"), 0);
     let m = mfa("Elixir.Foo.Bar", "baz", 0);
     assert_eq!(
         elx().function(&fr).to_string(),
@@ -213,7 +221,7 @@ fn elixir_function_and_mfa_byte_equal_for_elixir_module() {
 
 #[test]
 fn elixir_function_and_mfa_byte_equal_for_gleam_module() {
-    let fr = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
+    let fr = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), Atom::known("init"), 1);
     let m = mfa("mod@sub", "init", 1);
     assert_eq!(
         elx().function(&fr).to_string(),
@@ -226,7 +234,11 @@ fn elixir_function_and_mfa_byte_equal_for_gleam_module() {
 fn elixir_function_and_mfa_byte_equal_for_quoted_function_name() {
     // Pin both Elixir paths against a name requiring quoting to catch
     // a quoting-divergence between the function and mfa rendering paths.
-    let fr = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("odd name"), 0);
+    let fr = FunctionRef::new(
+        ModuleRef::Erlang(Atom::known("lists")),
+        Atom::known("odd name"),
+        0,
+    );
     let m = mfa("lists", "odd name", 0);
     assert_eq!(
         elx().function(&fr).to_string(),
@@ -250,7 +262,7 @@ fn elixir_mfa_quoted_function_name() {
 
 #[test]
 fn elixir_local_pid_nonode() {
-    let pid = Pid::new(atom("nonode@nohost"), 42, 0, 0);
+    let pid = Pid::new(Atom::known("nonode@nohost"), 42, 0, 0);
     assert_eq!(elx().pid(&pid, None).to_string(), "#PID<0.42.0>");
 }
 
@@ -259,14 +271,14 @@ fn elixir_local_pid_matching_node() {
     // Distributed pids carry the full name@host atom (external.c:2967);
     // pid_is_local compares full vs full via NodeName::as_str().
     let local = node_name("mynode@myhost");
-    let pid = Pid::new(atom("mynode@myhost"), 100, 5, 1);
+    let pid = Pid::new(Atom::known("mynode@myhost"), 100, 5, 1);
     assert_eq!(elx().pid(&pid, Some(&local)).to_string(), "#PID<0.100.5>");
 }
 
 #[test]
 fn elixir_remote_pid() {
     let local = node_name("mynode@myhost");
-    let pid = Pid::new(atom("othernode@otherhost"), 10, 0, 1);
+    let pid = Pid::new(Atom::known("othernode@otherhost"), 10, 0, 1);
     assert_eq!(
         elx().pid(&pid, Some(&local)).to_string(),
         "#PID<othernode@otherhost.10.0>"
@@ -278,7 +290,7 @@ fn elixir_pid_short_atom_is_remote() {
     // A pid whose node atom is the short form (name only, no @host) does NOT
     // match a local NodeName -- the full-atom comparison rejects it as remote.
     let local = node_name("mynode@myhost");
-    let pid = Pid::new(atom("mynode"), 7, 3, 1);
+    let pid = Pid::new(Atom::known("mynode"), 7, 3, 1);
     assert_eq!(
         elx().pid(&pid, Some(&local)).to_string(),
         "#PID<mynode.7.3>"
@@ -291,7 +303,7 @@ fn elixir_pid_short_atom_is_remote() {
 
 #[test]
 fn elixir_port_same_as_erlang() {
-    let port = Port::new(atom("mynode"), 12345, 1);
+    let port = Port::new(Atom::known("mynode"), 12345, 1);
     // All dialects: `#Port<node.id>`.
     assert_eq!(elx().port(&port, None).to_string(), "#Port<mynode.12345>");
 }
@@ -305,7 +317,7 @@ fn elixir_reference_uses_reference_prefix() {
     // Elixir's Inspect.Reference strips `#Ref` from Erlang's ref_to_list/1
     // and substitutes `#Reference`.
     // Source: inspect.ex:657-662 (`"#Reference" <> IO.iodata_to_binary(rest)`).
-    let r = Ref::new(atom("mynode"), 1, &[1, 2, 3]).unwrap();
+    let r = Ref::new(Atom::known("mynode"), 1, &[1, 2, 3]).unwrap();
     assert_eq!(
         elx().reference(&r, None).to_string(),
         "#Reference<mynode.1.2.3>"
@@ -320,7 +332,7 @@ fn elixir_reference_uses_reference_prefix() {
 fn elixir_atom_nil_renders_bare() {
     // Elixir renders the atom `nil` as bare `nil`, not `:nil`.
     // Source: macro.ex:2515-2516 -- inspect_atom(:literal, nil) -> "nil".
-    let a = atom("nil");
+    let a = Atom::known("nil");
     assert_eq!(elx().atom(&a).to_string(), "nil");
 }
 
@@ -328,7 +340,7 @@ fn elixir_atom_nil_renders_bare() {
 fn elixir_atom_true_renders_bare() {
     // Elixir renders the atom `true` as bare `true`, not `:true`.
     // Source: macro.ex:2515-2516 -- inspect_atom(:literal, true) -> "true".
-    let a = atom("true");
+    let a = Atom::known("true");
     assert_eq!(elx().atom(&a).to_string(), "true");
 }
 
@@ -336,31 +348,40 @@ fn elixir_atom_true_renders_bare() {
 fn elixir_atom_false_renders_bare() {
     // Elixir renders the atom `false` as bare `false`, not `:false`.
     // Source: macro.ex:2515-2516 -- inspect_atom(:literal, false) -> "false".
-    let a = atom("false");
+    let a = Atom::known("false");
     assert_eq!(elx().atom(&a).to_string(), "false");
 }
 
 #[test]
 fn elixir_atom_truthy_name_still_gets_colon() {
     // The special-case covers exactly nil/true/false; other atoms are unaffected.
-    let a = atom("truthy");
+    let a = Atom::known("truthy");
     assert_eq!(elx().atom(&a).to_string(), ":truthy");
 }
 
 #[test]
 fn elixir_term_atom_nil_renders_bare() {
     // Via term rendering path as well.
-    assert_eq!(elx().term(&Term::Atom(atom("nil"))).to_string(), "nil");
+    assert_eq!(
+        elx().term(&Term::Atom(Atom::known("nil"))).to_string(),
+        "nil"
+    );
 }
 
 #[test]
 fn elixir_term_atom_true_renders_bare() {
-    assert_eq!(elx().term(&Term::Atom(atom("true"))).to_string(), "true");
+    assert_eq!(
+        elx().term(&Term::Atom(Atom::known("true"))).to_string(),
+        "true"
+    );
 }
 
 #[test]
 fn elixir_term_atom_false_renders_bare() {
-    assert_eq!(elx().term(&Term::Atom(atom("false"))).to_string(), "false");
+    assert_eq!(
+        elx().term(&Term::Atom(Atom::known("false"))).to_string(),
+        "false"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +393,7 @@ fn elixir_bare_latin1_atom() {
     // U+00E9 (`é`) is a Latin-1 atom-start char in OTP's erl_scan; it renders
     // bare in Erlang quoting. Elixir dialect prepends `:` but does not add
     // inner quotes.
-    let a = atom("élan");
+    let a = Atom::known("élan");
     assert_eq!(elx().atom(&a).to_string(), ":élan");
 }
 
@@ -380,7 +401,7 @@ fn elixir_bare_latin1_atom() {
 fn elixir_quoted_latin1_uppercase_atom() {
     // U+00C0 (`À`) triggers quoting in push_atom_name (variable-start char).
     // Elixir dialect prepends `:` and wraps with single quotes.
-    let a = atom("Àla");
+    let a = Atom::known("Àla");
     assert_eq!(elx().atom(&a).to_string(), ":'Àla'");
 }
 
@@ -392,21 +413,21 @@ fn elixir_quoted_latin1_uppercase_atom() {
 fn elixir_function_operator_name_div() {
     // `div` is an Erlang reserved keyword; push_atom_name quotes it.
     // Elixir dialect: `Kernel.'div'/2`.
-    let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), atom("div"), 2);
+    let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), Atom::known("div"), 2);
     assert_eq!(elx().function(&f).to_string(), "Kernel.'div'/2");
 }
 
 #[test]
 fn elixir_function_operator_name_rem() {
     // `rem` is an Erlang reserved keyword; push_atom_name quotes it.
-    let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), atom("rem"), 2);
+    let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), Atom::known("rem"), 2);
     assert_eq!(elx().function(&f).to_string(), "Kernel.'rem'/2");
 }
 
 #[test]
 fn elixir_function_operator_name_not() {
     // `not` is an Erlang reserved keyword; push_atom_name quotes it.
-    let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), atom("not"), 1);
+    let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), Atom::known("not"), 1);
     assert_eq!(elx().function(&f).to_string(), "Kernel.'not'/1");
 }
 
@@ -425,13 +446,19 @@ fn elixir_mfa_operator_name_div() {
 
 #[test]
 fn elixir_term_map_uses_percent_brace() {
-    let m = Term::Map(vec![(Term::Atom(atom("key")), Term::SmallInteger(1))]);
+    let m = Term::Map(vec![(
+        Term::Atom(Atom::known("key")),
+        Term::SmallInteger(1),
+    )]);
     assert_eq!(elx().term(&m).to_string(), "%{:key => 1}");
 }
 
 #[test]
 fn elixir_term_atom_colon_prefixed() {
-    assert_eq!(elx().term(&Term::Atom(atom("ok"))).to_string(), ":ok");
+    assert_eq!(
+        elx().term(&Term::Atom(Atom::known("ok"))).to_string(),
+        ":ok"
+    );
 }
 
 #[test]
@@ -445,19 +472,22 @@ fn elixir_term_list() {
 
 #[test]
 fn elixir_term_tuple() {
-    let t = Term::Tuple(vec![Term::Atom(atom("ok")), Term::SmallInteger(42)]);
+    let t = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::SmallInteger(42)]);
     assert_eq!(elx().term(&t).to_string(), "{:ok, 42}");
 }
 
 #[test]
 fn elixir_term_nested() {
     // {:ok, [1, %{:a => :b}]}
-    let inner_map = Term::Map(vec![(Term::Atom(atom("a")), Term::Atom(atom("b")))]);
+    let inner_map = Term::Map(vec![(
+        Term::Atom(Atom::known("a")),
+        Term::Atom(Atom::known("b")),
+    )]);
     let inner_list = Term::List {
         elements: vec![Term::SmallInteger(1), inner_map],
         tail: Box::new(Term::Nil),
     };
-    let outer = Term::Tuple(vec![Term::Atom(atom("ok")), inner_list]);
+    let outer = Term::Tuple(vec![Term::Atom(Atom::known("ok")), inner_list]);
     assert_eq!(elx().term(&outer).to_string(), "{:ok, [1, %{:a => :b}]}");
 }
 

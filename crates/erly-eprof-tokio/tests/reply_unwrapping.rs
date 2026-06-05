@@ -26,12 +26,8 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::{Atom, Pid};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn badrpc(reason: Term) -> Term {
@@ -50,13 +46,13 @@ fn build_failing_live() -> EprofTokioClient<MockAsyncAdapter> {
 
 /// Build an `{ok, Pid}` start reply (fresh gen_server start).
 fn ok_pid_reply() -> Term {
-    let pid = Term::Pid(Pid::new(atom("nonode@nohost"), 1, 0, 1));
+    let pid = Term::Pid(Pid::new(Atom::known("nonode@nohost"), 1, 0, 1));
     Term::Tuple(vec![atom_term("ok"), pid])
 }
 
 /// Build an `{error, {already_started, Pid}}` start reply.
 fn already_started_reply() -> Term {
-    let pid = Term::Pid(Pid::new(atom("nonode@nohost"), 1, 0, 1));
+    let pid = Term::Pid(Pid::new(Atom::known("nonode@nohost"), 1, 0, 1));
     let inner = Term::Tuple(vec![atom_term("already_started"), pid]);
     Term::Tuple(vec![atom_term("error"), inner])
 }
@@ -250,7 +246,7 @@ async fn start_profiling_already_profiling_returns_typed_error() {
 
 #[tokio::test]
 async fn start_profiling_set_process_trace_failed_returns_typed_error() {
-    let failed_pid = Pid::new(atom("nonode@nohost"), 42, 0, 1);
+    let failed_pid = Pid::new(Atom::known("nonode@nohost"), 42, 0, 1);
     let inner = Term::Tuple(vec![
         atom_term("set_process_trace_failed"),
         Term::Pid(failed_pid.clone()),
@@ -498,8 +494,8 @@ async fn start_profiling_all_processes_expands_pid_list_and_starts() {
     //   eprof:start         -> {ok, Pid}
     //   erlang:processes/0  -> [Pid1, Pid2]   (two-step expansion, step 1)
     //   eprof:start_profiling(pids, pattern) -> profiling  (step 2)
-    let pid1 = Term::Pid(Pid::new(atom("nonode@nohost"), 10, 0, 1));
-    let pid2 = Term::Pid(Pid::new(atom("nonode@nohost"), 11, 0, 1));
+    let pid1 = Term::Pid(Pid::new(Atom::known("nonode@nohost"), 10, 0, 1));
+    let pid2 = Term::Pid(Pid::new(Atom::known("nonode@nohost"), 11, 0, 1));
     let pid_list = Term::List {
         elements: vec![pid1, pid2],
         tail: Box::new(Term::Nil),

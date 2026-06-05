@@ -32,10 +32,6 @@ fn rpc_with_spawn() -> Rpc {
     Rpc::new(local_caller(), true)
 }
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
-}
-
 /// Extract the alias `Ref` from a `[alias | Mref]` improper list.
 /// Panics if the term isn't exactly that shape; tests use it to walk
 /// into encoded envelopes.
@@ -58,7 +54,7 @@ fn alias_ref(term: &Term) -> &Ref {
 /// pending alias and reply payload.
 fn reply_event(target: &Pid, alias: &Ref, reply: Term) -> DistEvent {
     let alias_tag = Term::List {
-        elements: vec![Term::Atom(atom("alias"))],
+        elements: vec![Term::Atom(Atom::known("alias"))],
         tail: Box::new(Term::Reference(alias.clone())),
     };
     DistEvent::Message(Box::new(DistMessage::Send {
@@ -124,8 +120,8 @@ fn with_self_pid_keeps_distinct_reference_namespaces() {
     let supplied = Pid::new(Atom::from_utf8(b"erly@host").expect("atom"), 1, 0, 7);
     let mut a = Rpc::with_self_pid(local_caller(), false, supplied.clone());
     let mut b = Rpc::with_self_pid(local_caller(), false, supplied);
-    let (_, ma) = a.call(atom("erlang"), atom("node"), Term::Nil);
-    let (_, mb) = b.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_, ma) = a.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let (_, mb) = b.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     assert_ne!(
         call_alias(&ma),
         call_alias(&mb),
@@ -154,8 +150,8 @@ fn distinct_rpcs_emit_distinct_reference_namespaces() {
 
     let mut a = rpc();
     let mut b = rpc();
-    let (_, msg_a) = a.call(atom("erlang"), atom("node"), Term::Nil);
-    let (_, msg_b) = b.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_, msg_a) = a.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let (_, msg_b) = b.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     assert_ne!(
         call_alias(&msg_a),
         call_alias(&msg_b),
@@ -170,7 +166,7 @@ fn distinct_rpcs_emit_distinct_reference_namespaces() {
 #[test]
 fn call_emits_reg_send_to_rex_with_self_pid_from() {
     let mut r = rpc();
-    let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let DistMessage::RegSend { from, to_name, .. } = msg else {
         panic!("call should emit DistMessage::RegSend, got {msg:?}");
     };
@@ -181,7 +177,7 @@ fn call_emits_reg_send_to_rex_with_self_pid_from() {
 #[test]
 fn call_envelope_is_three_tuple_starting_with_gen_call_atom() {
     let mut r = rpc();
-    let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
@@ -198,7 +194,7 @@ fn call_envelope_is_three_tuple_starting_with_gen_call_atom() {
 #[test]
 fn call_envelope_second_element_is_from_with_alias_tag() {
     let mut r = rpc();
-    let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
@@ -220,8 +216,8 @@ fn call_envelope_second_element_is_from_with_alias_tag() {
 #[test]
 fn call_envelope_third_element_carries_module_function_args_gleader() {
     let mut r = rpc();
-    let module = atom("lists");
-    let function = atom("sum");
+    let module = Atom::known("lists");
+    let function = Atom::known("sum");
     let args = Term::List {
         elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
         tail: Box::new(Term::Nil),
@@ -258,9 +254,9 @@ fn call_with_default_gleader_set_uses_it_in_request_tuple_4() {
     // anything it spawns (eprof gen_server) plus anything that
     // captures group_leader() (fprof) writes IO to a real io server.
     let mut r = rpc();
-    let real_gleader = Pid::new(atom("peer@host"), 42, 0, 1);
+    let real_gleader = Pid::new(Atom::known("peer@host"), 42, 0, 1);
     r.set_default_gleader(Some(real_gleader.clone()));
-    let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
@@ -281,9 +277,9 @@ fn call_with_default_gleader_set_uses_it_in_request_tuple_4() {
 fn call_with_default_gleader_cleared_falls_back_to_self_pid() {
     // set_default_gleader(None) restores the historical default (self_pid).
     let mut r = rpc();
-    r.set_default_gleader(Some(Pid::new(atom("peer@host"), 42, 0, 1)));
+    r.set_default_gleader(Some(Pid::new(Atom::known("peer@host"), 42, 0, 1)));
     r.set_default_gleader(None);
-    let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
@@ -305,13 +301,13 @@ fn call_with_gleader_overrides_the_default_gleader() {
     // so consumers can route a single call's IO to a different process
     // without disturbing the session-wide default.
     let mut r = rpc();
-    let session_default = Pid::new(atom("peer@host"), 42, 0, 1);
-    let per_call_override = Pid::new(atom("peer@host"), 99, 0, 1);
+    let session_default = Pid::new(Atom::known("peer@host"), 42, 0, 1);
+    let per_call_override = Pid::new(Atom::known("peer@host"), 99, 0, 1);
     r.set_default_gleader(Some(session_default.clone()));
     let (_id, msg) = r.call_with_gleader(
         GleaderSlot::Pid(per_call_override.clone()),
-        atom("erlang"),
-        atom("node"),
+        Atom::known("erlang"),
+        Atom::known("node"),
         Term::Nil,
     );
     let DistMessage::RegSend { message, .. } = msg else {
@@ -333,8 +329,8 @@ fn call_with_gleader_overrides_the_default_gleader() {
 #[test]
 fn each_call_synthesises_a_fresh_alias_reference() {
     let mut r = rpc();
-    let (_id_a, msg_a) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    let (_id_b, msg_b) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
+    let (_id_a, msg_a) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let (_id_b, msg_b) = r.call(Atom::known("erlang"), Atom::known("nodes"), Term::Nil);
     let alias_a = extract_alias(&msg_a).clone();
     let alias_b = extract_alias(&msg_b).clone();
     assert_ne!(
@@ -363,7 +359,11 @@ fn extract_alias(msg: &DistMessage) -> &Ref {
 #[test]
 fn cast_emits_reg_send_to_rex_with_two_tuple_envelope() {
     let r = rpc();
-    let msg = r.cast(atom("erlang"), atom("garbage_collect"), Term::Nil);
+    let msg = r.cast(
+        Atom::known("erlang"),
+        Atom::known("garbage_collect"),
+        Term::Nil,
+    );
     let DistMessage::RegSend {
         from,
         to_name,
@@ -389,8 +389,8 @@ fn cast_emits_reg_send_to_rex_with_two_tuple_envelope() {
 #[test]
 fn cast_request_inner_tuple_is_cast_module_function_args_gleader() {
     let r = rpc();
-    let module = atom("erlang");
-    let function = atom("garbage_collect");
+    let module = Atom::known("erlang");
+    let function = Atom::known("garbage_collect");
     let args = Term::Nil;
     let msg = r.cast(module.clone(), function.clone(), args.clone());
     let DistMessage::RegSend { message, .. } = msg else {
@@ -419,10 +419,14 @@ fn cast_request_inner_tuple_is_cast_module_function_args_gleader() {
 #[test]
 fn cast_does_not_register_pending_state() {
     let mut r = rpc();
-    let _ = r.cast(atom("erlang"), atom("garbage_collect"), Term::Nil);
+    let _ = r.cast(
+        Atom::known("erlang"),
+        Atom::known("garbage_collect"),
+        Term::Nil,
+    );
     // No PendingId is returned by `cast`. The next `call` should still
     // see pending_id == 1 since cast did not consume an id slot.
-    let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let after_cast_then_call_status = r.poll(id);
     assert_eq!(after_cast_then_call_status, Status::Pending);
 }
@@ -437,7 +441,7 @@ fn cast_does_not_register_pending_state() {
 /// Wire shape: `{33, FromPid, AliasRef}` + payload `{[alias|AliasRef], Reply}`.
 fn alias_send_reply_event(from: &Pid, alias: &Ref, reply: Term) -> DistEvent {
     let alias_tag = Term::List {
-        elements: vec![Term::Atom(atom("alias"))],
+        elements: vec![Term::Atom(Atom::known("alias"))],
         tail: Box::new(Term::Reference(alias.clone())),
     };
     DistEvent::Message(Box::new(DistMessage::AliasSend {
@@ -451,21 +455,21 @@ fn alias_send_reply_event(from: &Pid, alias: &Ref, reply: Term) -> DistEvent {
 #[test]
 fn on_event_matches_alias_send_reply() {
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     // The remote rex's pid -- arbitrary; on_event ignores AliasSend.from.
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
-    let event = alias_send_reply_event(&rex_pid, &alias, Term::Atom(atom("erly@host")));
+    let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
+    let event = alias_send_reply_event(&rex_pid, &alias, Term::Atom(Atom::known("erly@host")));
     assert_eq!(r.on_event(&event), Some(id));
 }
 
 #[test]
 fn on_event_alias_send_transitions_to_ready_with_reply() {
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
-    let reply = Term::Atom(atom("erly@host"));
+    let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
+    let reply = Term::Atom(Atom::known("erly@host"));
     r.on_event(&alias_send_reply_event(&rex_pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
@@ -476,9 +480,9 @@ fn on_event_alias_send_transitions_to_ready_with_reply() {
 #[test]
 fn on_event_alias_send_ignores_unknown_alias() {
     let mut r = rpc();
-    let (_id, _msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
-    let stranger = Ref::new(atom("erly@host"), 7, &[999, 0, 1]).unwrap();
+    let (_id, _msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
+    let stranger = Ref::new(Atom::known("erly@host"), 7, &[999, 0, 1]).unwrap();
     let event = alias_send_reply_event(&rex_pid, &stranger, Term::Nil);
     assert_eq!(r.on_event(&event), None);
 }
@@ -491,7 +495,7 @@ fn on_event_alias_send_ignores_unknown_alias() {
 /// `{[alias|AliasRef], Reply}`.
 fn altact_alias_reply_event(from: &Pid, alias: &Ref, reply: Term) -> DistEvent {
     let alias_tag = Term::List {
-        elements: vec![Term::Atom(atom("alias"))],
+        elements: vec![Term::Atom(Atom::known("alias"))],
         tail: Box::new(Term::Reference(alias.clone())),
     };
     DistEvent::Message(Box::new(DistMessage::AltactSigSend {
@@ -507,20 +511,20 @@ fn altact_alias_reply_event(from: &Pid, alias: &Ref, reply: Term) -> DistEvent {
 #[test]
 fn on_event_matches_altact_alias_reply() {
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
-    let event = altact_alias_reply_event(&rex_pid, &alias, Term::Atom(atom("erly@host")));
+    let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
+    let event = altact_alias_reply_event(&rex_pid, &alias, Term::Atom(Atom::known("erly@host")));
     assert_eq!(r.on_event(&event), Some(id));
 }
 
 #[test]
 fn on_event_altact_alias_reply_transitions_to_ready_with_reply() {
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
-    let reply = Term::Atom(atom("erly@host"));
+    let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
+    let reply = Term::Atom(Atom::known("erly@host"));
     r.on_event(&altact_alias_reply_event(&rex_pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
@@ -533,18 +537,18 @@ fn on_event_altact_exit_signal_is_not_a_reply() {
     // An ALTACT exit signal (is_exit=true) to our alias is not a call reply;
     // on_event must ignore it and leave the pending call unresolved.
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let alias_tag = Term::List {
-        elements: vec![Term::Atom(atom("alias"))],
+        elements: vec![Term::Atom(Atom::known("alias"))],
         tail: Box::new(Term::Reference(alias.clone())),
     };
     let event = DistEvent::Message(Box::new(DistMessage::AltactSigSend {
-        from: Pid::new(atom("target@host"), 100, 0, 1),
+        from: Pid::new(Atom::known("target@host"), 100, 0, 1),
         to: AltactTarget::Alias(alias),
         is_exit: true,
         prio: false,
-        payload: Term::Tuple(vec![alias_tag, Term::Atom(atom("killed"))]),
+        payload: Term::Tuple(vec![alias_tag, Term::Atom(Atom::known("killed"))]),
         trace_token: None,
     }));
     assert_eq!(r.on_event(&event), None);
@@ -554,12 +558,12 @@ fn on_event_altact_exit_signal_is_not_a_reply() {
 #[test]
 fn on_event_alias_send_ignores_message_with_wrong_alias_atom() {
     let mut r = rpc();
-    let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
+    let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
     // Improper list `[bogus | Mref]` instead of `[alias | Mref]`.
     let bad_tag = Term::List {
-        elements: vec![Term::Atom(atom("bogus"))],
+        elements: vec![Term::Atom(Atom::known("bogus"))],
         tail: Box::new(Term::Reference(alias)),
     };
     let event = DistEvent::Message(Box::new(DistMessage::AliasSend {
@@ -578,20 +582,20 @@ fn on_event_alias_send_rejects_inner_ref_mismatched_with_wire_alias() {
     // gen.erl:549-550 always emits inner-ref == wire-alias, so any
     // mismatch is a peer protocol error and must not match a pending.
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let real_alias = extract_alias(&msg).clone();
-    let other_ref = Ref::new(atom("erly@host"), 7, &[42, 0, 1]).unwrap();
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
+    let other_ref = Ref::new(Atom::known("erly@host"), 7, &[42, 0, 1]).unwrap();
+    let rex_pid = Pid::new(Atom::known("target@host"), 100, 0, 1);
 
     // Wire alias = real_alias, but the [alias|...] envelope wraps other_ref.
     let bad_envelope = Term::List {
-        elements: vec![Term::Atom(atom("alias"))],
+        elements: vec![Term::Atom(Atom::known("alias"))],
         tail: Box::new(Term::Reference(other_ref)),
     };
     let event = DistEvent::Message(Box::new(DistMessage::AliasSend {
         from: rex_pid,
         alias: real_alias,
-        message: Term::Tuple(vec![bad_envelope, Term::Atom(atom("reply"))]),
+        message: Term::Tuple(vec![bad_envelope, Term::Atom(Atom::known("reply"))]),
         trace_token: None,
     }));
     assert_eq!(r.on_event(&event), None);
@@ -606,10 +610,10 @@ fn on_event_alias_send_rejects_inner_ref_mismatched_with_wire_alias() {
 #[test]
 fn on_event_matches_pending_alias_and_returns_the_pending_id() {
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    let event = reply_event(&pid, &alias, Term::Atom(atom("erly@host")));
+    let event = reply_event(&pid, &alias, Term::Atom(Atom::known("erly@host")));
     let matched = r.on_event(&event);
     assert_eq!(matched, Some(id));
 }
@@ -617,10 +621,10 @@ fn on_event_matches_pending_alias_and_returns_the_pending_id() {
 #[test]
 fn on_event_transitions_pending_to_ready_with_reply_term() {
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    let reply = Term::Atom(atom("erly@host"));
+    let reply = Term::Atom(Atom::known("erly@host"));
     r.on_event(&reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
@@ -631,9 +635,9 @@ fn on_event_transitions_pending_to_ready_with_reply_term() {
 #[test]
 fn on_event_ignores_send_to_a_different_pid() {
     let mut r = rpc();
-    let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let other_pid = Pid::new(atom("other@host"), 0, 0, 7);
+    let other_pid = Pid::new(Atom::known("other@host"), 0, 0, 7);
     let event = reply_event(&other_pid, &alias, Term::Nil);
     assert_eq!(r.on_event(&event), None);
 }
@@ -641,12 +645,12 @@ fn on_event_ignores_send_to_a_different_pid() {
 #[test]
 fn on_event_ignores_send_with_proper_list_first_element() {
     let mut r = rpc();
-    let (_id, _msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, _msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let pid = r.self_pid().clone();
     // Build a Send whose message is `{[alias], Reply}` -- proper list,
     // not the improper `[alias | Mref]` shape.
     let proper_list = Term::List {
-        elements: vec![Term::Atom(atom("alias"))],
+        elements: vec![Term::Atom(Atom::known("alias"))],
         tail: Box::new(Term::Nil),
     };
     let event = DistEvent::Message(Box::new(DistMessage::Send {
@@ -660,9 +664,9 @@ fn on_event_ignores_send_with_proper_list_first_element() {
 #[test]
 fn on_event_ignores_send_with_unknown_alias() {
     let mut r = rpc();
-    let (_id, _msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, _msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let pid = r.self_pid().clone();
-    let stranger = Ref::new(atom("erly@host"), 7, &[999, 0, 1]).unwrap();
+    let stranger = Ref::new(Atom::known("erly@host"), 7, &[999, 0, 1]).unwrap();
     let event = reply_event(&pid, &stranger, Term::Nil);
     assert_eq!(r.on_event(&event), None);
 }
@@ -670,7 +674,7 @@ fn on_event_ignores_send_with_unknown_alias() {
 #[test]
 fn on_event_ignores_non_send_dist_event() {
     let mut r = rpc();
-    let _ = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let _ = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let event = DistEvent::Tick;
     assert_eq!(r.on_event(&event), None);
 }
@@ -683,15 +687,19 @@ fn on_event_silently_drops_a_duplicate_reply_for_the_same_alias() {
     // contract is "alias_index removal happens on first match"; this
     // test pins it.
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    let first = r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("first"))));
+    let first = r.on_event(&reply_event(&pid, &alias, Term::Atom(Atom::known("first"))));
     assert_eq!(first, Some(id));
-    let second = r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("second"))));
+    let second = r.on_event(&reply_event(
+        &pid,
+        &alias,
+        Term::Atom(Atom::known("second")),
+    ));
     assert_eq!(second, None);
     match r.poll(id) {
-        Status::Ready(t) => assert_eq!(t, Term::Atom(atom("first"))),
+        Status::Ready(t) => assert_eq!(t, Term::Atom(Atom::known("first"))),
         other => panic!("expected Ready(first), got {other:?}"),
     }
 }
@@ -699,12 +707,12 @@ fn on_event_silently_drops_a_duplicate_reply_for_the_same_alias() {
 #[test]
 fn on_event_ignores_message_whose_first_alias_atom_is_wrong() {
     let mut r = rpc();
-    let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
     // Improper list `[bogus | Mref]` instead of `[alias | Mref]`.
     let bad_tag = Term::List {
-        elements: vec![Term::Atom(atom("bogus"))],
+        elements: vec![Term::Atom(Atom::known("bogus"))],
         tail: Box::new(Term::Reference(alias)),
     };
     let event = DistEvent::Message(Box::new(DistMessage::Send {
@@ -722,17 +730,21 @@ fn on_event_ignores_message_whose_first_alias_atom_is_wrong() {
 #[test]
 fn poll_returns_pending_for_unmatched_call() {
     let mut r = rpc();
-    let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     assert_eq!(r.poll(id), Status::Pending);
 }
 
 #[test]
 fn poll_returns_ready_then_unknown_after_one_read() {
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("erly@host"))));
+    r.on_event(&reply_event(
+        &pid,
+        &alias,
+        Term::Atom(Atom::known("erly@host")),
+    ));
     assert!(matches!(r.poll(id), Status::Ready(_)));
     assert_eq!(r.poll(id), Status::Unknown);
 }
@@ -742,12 +754,12 @@ fn poll_returns_unknown_for_never_issued_id() {
     // Build an Rpc, observe its next id slot, then poll a stale value
     // that would never have been issued by this Rpc.
     let mut r = rpc();
-    let (issued, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (issued, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let _ = issued;
     // We don't have a ctor for arbitrary PendingId; round-trip through
     // a poll-after-clear instead: poll-after-ready clears it, second poll
     // is the never-issued case.
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
     r.on_event(&reply_event(&pid, &alias, Term::Nil));
@@ -762,8 +774,8 @@ fn poll_returns_unknown_for_never_issued_id() {
 #[test]
 fn two_concurrent_calls_match_independently_in_either_order() {
     let mut r = rpc();
-    let (id_a, msg_a) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    let (id_b, msg_b) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
+    let (id_a, msg_a) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let (id_b, msg_b) = r.call(Atom::known("erlang"), Atom::known("nodes"), Term::Nil);
     let alias_a = extract_alias(&msg_a).clone();
     let alias_b = extract_alias(&msg_b).clone();
     let pid = r.self_pid().clone();
@@ -774,9 +786,13 @@ fn two_concurrent_calls_match_independently_in_either_order() {
     assert!(matches!(r.poll(id_b), Status::Ready(_)));
 
     // Then a.
-    r.on_event(&reply_event(&pid, &alias_a, Term::Atom(atom("erly@host"))));
+    r.on_event(&reply_event(
+        &pid,
+        &alias_a,
+        Term::Atom(Atom::known("erly@host")),
+    ));
     match r.poll(id_a) {
-        Status::Ready(t) => assert_eq!(t, Term::Atom(atom("erly@host"))),
+        Status::Ready(t) => assert_eq!(t, Term::Atom(Atom::known("erly@host"))),
         other => panic!("expected Ready, got {other:?}"),
     }
 }
@@ -784,9 +800,9 @@ fn two_concurrent_calls_match_independently_in_either_order() {
 #[test]
 fn pending_ids_do_not_repeat() {
     let mut r = rpc();
-    let (id1, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    let (id2, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    let (id3, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id1, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let (id2, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let (id3, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     assert_ne!(id1, id2);
     assert_ne!(id2, id3);
     assert_ne!(id1, id3);
@@ -799,7 +815,7 @@ fn pending_ids_do_not_repeat() {
 #[test]
 fn block_call_emits_reg_send_to_rex_with_block_call_tag() {
     let mut r = rpc();
-    let (_id, msg) = r.block_call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, msg) = r.block_call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let DistMessage::RegSend {
         from,
         to_name,
@@ -831,8 +847,8 @@ fn block_call_emits_reg_send_to_rex_with_block_call_tag() {
         panic!("request tag must be atom");
     };
     assert_eq!(req_tag.as_str(), "block_call", "block_call request tag");
-    assert_eq!(request[1], Term::Atom(atom("erlang")));
-    assert_eq!(request[2], Term::Atom(atom("node")));
+    assert_eq!(request[1], Term::Atom(Atom::known("erlang")));
+    assert_eq!(request[2], Term::Atom(Atom::known("node")));
     let Term::Pid(gleader) = &request[4] else {
         panic!("Gleader slot must be a Pid");
     };
@@ -842,13 +858,13 @@ fn block_call_emits_reg_send_to_rex_with_block_call_tag() {
 #[test]
 fn block_call_registers_pending_state_and_polls_correctly() {
     let mut r = rpc();
-    let (id, msg) = r.block_call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.block_call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     assert_eq!(r.poll(id), Status::Pending);
 
     // Deliver a reply using the alias from the block_call message.
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    let reply = Term::Atom(atom("reply_value"));
+    let reply = Term::Atom(Atom::known("reply_value"));
     r.on_event(&reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
@@ -863,11 +879,11 @@ fn block_call_registers_pending_state_and_polls_correctly() {
 #[test]
 fn call_with_gleader_places_supplied_pid_in_gleader_slot() {
     let mut r = rpc();
-    let gleader = Pid::new(atom("io@host"), 42, 0, 3);
+    let gleader = Pid::new(Atom::known("io@host"), 42, 0, 3);
     let (_id, msg) = r.call_with_gleader(
         GleaderSlot::Pid(gleader.clone()),
-        atom("lists"),
-        atom("reverse"),
+        Atom::known("lists"),
+        Atom::known("reverse"),
         Term::Nil,
     );
     let DistMessage::RegSend { message, .. } = msg else {
@@ -895,18 +911,18 @@ fn call_with_gleader_places_supplied_pid_in_gleader_slot() {
 #[test]
 fn call_with_gleader_registers_pending_and_polls_correctly() {
     let mut r = rpc();
-    let gleader = Pid::new(atom("io@host"), 1, 0, 1);
+    let gleader = Pid::new(Atom::known("io@host"), 1, 0, 1);
     let (id, msg) = r.call_with_gleader(
         GleaderSlot::Pid(gleader),
-        atom("erlang"),
-        atom("now"),
+        Atom::known("erlang"),
+        Atom::known("now"),
         Term::Nil,
     );
     assert_eq!(r.poll(id), Status::Pending);
 
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    let reply = Term::Atom(atom("ok"));
+    let reply = Term::Atom(Atom::known("ok"));
     r.on_event(&reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
@@ -921,11 +937,11 @@ fn call_with_gleader_registers_pending_and_polls_correctly() {
 #[test]
 fn block_call_with_gleader_places_supplied_pid_in_gleader_slot() {
     let mut r = rpc();
-    let gleader = Pid::new(atom("io@host"), 42, 0, 3);
+    let gleader = Pid::new(Atom::known("io@host"), 42, 0, 3);
     let (_id, msg) = r.block_call_with_gleader(
         GleaderSlot::Pid(gleader.clone()),
-        atom("lists"),
-        atom("reverse"),
+        Atom::known("lists"),
+        Atom::known("reverse"),
         Term::Nil,
     );
     let DistMessage::RegSend { message, .. } = msg else {
@@ -953,18 +969,18 @@ fn block_call_with_gleader_places_supplied_pid_in_gleader_slot() {
 #[test]
 fn block_call_with_gleader_registers_pending_and_polls_correctly() {
     let mut r = rpc();
-    let gleader = Pid::new(atom("io@host"), 1, 0, 1);
+    let gleader = Pid::new(Atom::known("io@host"), 1, 0, 1);
     let (id, msg) = r.block_call_with_gleader(
         GleaderSlot::Pid(gleader),
-        atom("erlang"),
-        atom("now"),
+        Atom::known("erlang"),
+        Atom::known("now"),
         Term::Nil,
     );
     assert_eq!(r.poll(id), Status::Pending);
 
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    let reply = Term::Atom(atom("ok"));
+    let reply = Term::Atom(Atom::known("ok"));
     r.on_event(&reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
@@ -984,11 +1000,11 @@ fn call_with_gleader_send_stdout_to_caller_encodes_two_tuple_in_gleader_slot() {
     // cnode_call_group_leader process that routes stdout to CallerPid.
     // We must put the 2-tuple on the wire, not the bare pid.
     let mut r = rpc();
-    let caller_pid = Pid::new(atom("caller@host"), 99, 0, 2);
+    let caller_pid = Pid::new(Atom::known("caller@host"), 99, 0, 2);
     let (_id, msg) = r.call_with_gleader(
         GleaderSlot::SendStdoutToCaller(caller_pid.clone()),
-        atom("io"),
-        atom("format"),
+        Atom::known("io"),
+        Atom::known("format"),
         Term::Nil,
     );
     let DistMessage::RegSend { message, .. } = msg else {
@@ -1023,11 +1039,11 @@ fn call_with_gleader_send_stdout_to_caller_encodes_two_tuple_in_gleader_slot() {
 fn block_call_with_gleader_send_stdout_to_caller_encodes_two_tuple_in_gleader_slot() {
     // Same shape validation as above but for block_call.
     let mut r = rpc();
-    let caller_pid = Pid::new(atom("caller@host"), 77, 0, 1);
+    let caller_pid = Pid::new(Atom::known("caller@host"), 77, 0, 1);
     let (_id, msg) = r.block_call_with_gleader(
         GleaderSlot::SendStdoutToCaller(caller_pid.clone()),
-        atom("io"),
-        atom("format"),
+        Atom::known("io"),
+        Atom::known("format"),
         Term::Nil,
     );
     let DistMessage::RegSend { message, .. } = msg else {
@@ -1065,11 +1081,11 @@ fn block_call_with_gleader_send_stdout_to_caller_encodes_two_tuple_in_gleader_sl
 fn call_with_gleader_pid_variant_still_encodes_bare_pid() {
     // GleaderSlot::Pid must encode identically to the pre-enum plain-Pid behaviour.
     let mut r = rpc();
-    let gl_pid = Pid::new(atom("io@host"), 42, 0, 3);
+    let gl_pid = Pid::new(Atom::known("io@host"), 42, 0, 3);
     let (_id, msg) = r.call_with_gleader(
         GleaderSlot::Pid(gl_pid.clone()),
-        atom("lists"),
-        atom("reverse"),
+        Atom::known("lists"),
+        Atom::known("reverse"),
         Term::Nil,
     );
     let DistMessage::RegSend { message, .. } = msg else {
@@ -1097,10 +1113,14 @@ fn call_with_gleader_pid_variant_still_encodes_bare_pid() {
 #[test]
 fn on_disconnect_returns_all_pending_ids_and_empties_state() {
     let mut r = rpc();
-    let (id_a, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    let (id_b, _) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
+    let (id_a, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let (id_b, _) = r.call(Atom::known("erlang"), Atom::known("nodes"), Term::Nil);
     // cast registers no pending state; included to confirm it does not interfere.
-    let _ = r.cast(atom("erlang"), atom("garbage_collect"), Term::Nil);
+    let _ = r.cast(
+        Atom::known("erlang"),
+        Atom::known("garbage_collect"),
+        Term::Nil,
+    );
 
     let drained = r.on_disconnect();
     // Two calls registered; cast registered nothing.
@@ -1116,8 +1136,8 @@ fn on_disconnect_returns_all_pending_ids_and_empties_state() {
 #[test]
 fn on_disconnect_drains_awaiting_but_preserves_ready_replies() {
     let mut r = rpc();
-    let (id_awaiting, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    let (id_ready, msg_ready) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
+    let (id_awaiting, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let (id_ready, msg_ready) = r.call(Atom::known("erlang"), Atom::known("nodes"), Term::Nil);
 
     // Deliver a reply for id_ready so it transitions to Ready before the
     // disconnect, WITHOUT polling it (polling would consume it).
@@ -1155,9 +1175,9 @@ fn on_disconnect_on_empty_state_returns_empty_vec() {
 #[test]
 fn on_disconnect_returns_ids_in_ascending_order() {
     let mut r = rpc();
-    let (id_first, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    let (id_second, _) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
-    let (id_third, _) = r.call(atom("erlang"), atom("timestamp"), Term::Nil);
+    let (id_first, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let (id_second, _) = r.call(Atom::known("erlang"), Atom::known("nodes"), Term::Nil);
+    let (id_third, _) = r.call(Atom::known("erlang"), Atom::known("timestamp"), Term::Nil);
     let drained = r.on_disconnect();
     assert_eq!(drained, vec![id_first, id_second, id_third]);
 }
@@ -1169,8 +1189,8 @@ fn on_disconnect_returns_ids_in_ascending_order() {
 #[test]
 fn on_event_closed_drains_pending_state_and_polls_return_unknown() {
     let mut r = rpc();
-    let (id_a, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    let (id_b, _) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
+    let (id_a, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let (id_b, _) = r.call(Atom::known("erlang"), Atom::known("nodes"), Term::Nil);
 
     let pending = r.on_event(&DistEvent::Closed {
         reason: NodeDownReason::ConnectionClosed,
@@ -1233,9 +1253,9 @@ fn close_reason_keeps_first_reason_when_multiple_close_events_observed() {
 #[test]
 fn server_call_emits_reg_send_with_two_tuple_message() {
     let mut r = rpc();
-    let reply_wrapper = Term::Atom(atom("my_tag"));
-    let msg = Term::Atom(atom("ping"));
-    let (_id, dist_msg) = r.server_call(atom("my_server"), reply_wrapper, msg);
+    let reply_wrapper = Term::Atom(Atom::known("my_tag"));
+    let msg = Term::Atom(Atom::known("ping"));
+    let (_id, dist_msg) = r.server_call(Atom::known("my_server"), reply_wrapper, msg);
 
     let DistMessage::RegSend {
         from,
@@ -1260,7 +1280,7 @@ fn server_call_emits_reg_send_with_two_tuple_message() {
     );
     assert_eq!(
         elems[1],
-        Term::Atom(atom("ping")),
+        Term::Atom(Atom::known("ping")),
         "message[1] is the user msg"
     );
 }
@@ -1268,13 +1288,13 @@ fn server_call_emits_reg_send_with_two_tuple_message() {
 #[test]
 fn server_call_reply_matched_by_reply_wrapper_in_three_tuple() {
     let mut r = rpc();
-    let reply_wrapper = Term::Atom(atom("my_tag"));
-    let (id, _dist_msg) = r.server_call(atom("my_server"), reply_wrapper.clone(), Term::Nil);
+    let reply_wrapper = Term::Atom(Atom::known("my_tag"));
+    let (id, _dist_msg) = r.server_call(Atom::known("my_server"), reply_wrapper.clone(), Term::Nil);
     assert_eq!(r.poll(id), Status::Pending);
 
     // Deliver the reply: {reply_wrapper, node, pong}
-    let node = Term::Atom(atom("fake_node@host"));
-    let pong = Term::Atom(atom("pong"));
+    let node = Term::Atom(Atom::known("fake_node@host"));
+    let pong = Term::Atom(Atom::known("pong"));
     let pid = r.self_pid().clone();
     let reply_event = DistEvent::Message(Box::new(DistMessage::Send {
         to: pid,
@@ -1296,11 +1316,11 @@ fn server_call_reply_matched_by_reply_wrapper_in_three_tuple() {
 #[test]
 fn server_call_ignores_reply_with_wrong_wrapper() {
     let mut r = rpc();
-    let reply_wrapper = Term::Atom(atom("my_tag"));
-    let (id, _) = r.server_call(atom("my_server"), reply_wrapper, Term::Nil);
+    let reply_wrapper = Term::Atom(Atom::known("my_tag"));
+    let (id, _) = r.server_call(Atom::known("my_server"), reply_wrapper, Term::Nil);
 
     let pid = r.self_pid().clone();
-    let wrong_wrapper = Term::Atom(atom("wrong_tag"));
+    let wrong_wrapper = Term::Atom(Atom::known("wrong_tag"));
     let event = DistEvent::Message(Box::new(DistMessage::Send {
         to: pid,
         message: Term::Tuple(vec![wrong_wrapper, Term::Nil, Term::Nil]),
@@ -1317,8 +1337,11 @@ fn server_call_ignores_reply_with_wrong_wrapper() {
 #[test]
 fn gen_server_call_named_emits_reg_send_with_gen_call_envelope() {
     let mut r = rpc();
-    let request = Term::Atom(atom("state"));
-    let (_id, msg) = r.gen_server_call(GenServerTarget::Named(atom("my_gs")), request.clone());
+    let request = Term::Atom(Atom::known("state"));
+    let (_id, msg) = r.gen_server_call(
+        GenServerTarget::Named(Atom::known("my_gs")),
+        request.clone(),
+    );
 
     let DistMessage::RegSend {
         from,
@@ -1348,8 +1371,8 @@ fn gen_server_call_named_emits_reg_send_with_gen_call_envelope() {
 #[test]
 fn gen_server_call_pid_emits_send_with_gen_call_envelope() {
     let mut r = rpc();
-    let target_pid = Pid::new(atom("remote@host"), 42, 0, 3);
-    let request = Term::Atom(atom("state"));
+    let target_pid = Pid::new(Atom::known("remote@host"), 42, 0, 3);
+    let request = Term::Atom(Atom::known("state"));
     let (_id, msg) = r.gen_server_call(GenServerTarget::Pid(target_pid.clone()), request.clone());
 
     let DistMessage::Send { to, message, .. } = msg else {
@@ -1371,7 +1394,7 @@ fn gen_server_call_pid_emits_send_with_gen_call_envelope() {
 #[test]
 fn gen_server_call_reply_matched_via_alias_mref() {
     let mut r = rpc();
-    let (id, msg) = r.gen_server_call(GenServerTarget::Named(atom("my_gs")), Term::Nil);
+    let (id, msg) = r.gen_server_call(GenServerTarget::Named(Atom::known("my_gs")), Term::Nil);
     assert_eq!(r.poll(id), Status::Pending);
 
     // Extract the alias from the envelope.
@@ -1387,7 +1410,7 @@ fn gen_server_call_reply_matched_via_alias_mref() {
     let gen_alias = alias_ref(&from_with_alias[1]).clone();
 
     let pid = r.self_pid().clone();
-    let reply = Term::Atom(atom("ok"));
+    let reply = Term::Atom(Atom::known("ok"));
     r.on_event(&reply_event(&pid, &gen_alias, reply.clone()));
     match r.poll(id) {
         Status::Ready(t) => assert_eq!(t, reply),
@@ -1403,7 +1426,7 @@ fn gen_server_call_reply_matched_via_alias_mref() {
 fn erpc_call_requires_spawn_negotiated() {
     let mut r = rpc(); // spawn_negotiated = false
     let err = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect_err("erpc_call must fail without spawn_negotiated");
     assert!(
         matches!(err, SpawnNotNegotiated),
@@ -1415,7 +1438,7 @@ fn erpc_call_requires_spawn_negotiated() {
 fn erpc_call_emits_spawn_request_to_erpc_execute_call() {
     let mut r = rpc_with_spawn();
     let (_id, msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest {
@@ -1439,8 +1462,8 @@ fn erpc_call_emits_spawn_request_to_erpc_execute_call() {
 #[test]
 fn erpc_call_arg_list_has_result_ref_module_function_args() {
     let mut r = rpc_with_spawn();
-    let module = atom("erlang");
-    let function = atom("node");
+    let module = Atom::known("erlang");
+    let function = Atom::known("node");
     let args: Vec<Term> = vec![];
     let (_id, msg) = r
         .erpc_call(module.clone(), function.clone(), args)
@@ -1475,7 +1498,7 @@ fn erpc_call_options_include_only_monitor_on_the_wire() {
     // to what OTP emits.
     let mut r = rpc_with_spawn();
     let (_id, msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest { options, .. } = &msg else {
@@ -1519,14 +1542,14 @@ fn erpc_call_with_group_leader_does_not_add_opts_tuple() {
     // control tuple's dedicated `group_leader` field (filled by OTP from
     // the caller's `group_leader()` at `dist.c:6128-6130`); the opts list
     // never carries it.
-    let gl = Pid::new(atom("peer@host"), 42, 0, 1);
+    let gl = Pid::new(Atom::known("peer@host"), 42, 0, 1);
     let mut r = rpc_with_spawn();
     let options = erly_rpc::ErpcOptions {
         group_leader: Some(gl.clone()),
         ..erly_rpc::ErpcOptions::default()
     };
     let (_id, msg) = r
-        .erpc_call_with_options(atom("erlang"), atom("node"), vec![], &options)
+        .erpc_call_with_options(Atom::known("erlang"), Atom::known("node"), vec![], &options)
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest {
@@ -1565,7 +1588,7 @@ fn erpc_call_with_group_leader_does_not_add_opts_tuple() {
 fn erpc_call_request_id_and_result_ref_are_distinct_refs() {
     let mut r = rpc_with_spawn();
     let (_id, msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest {
@@ -1592,7 +1615,7 @@ fn erpc_call_request_id_and_result_ref_are_distinct_refs() {
 fn erpc_call_registers_pending_in_awaiting_spawn_state() {
     let mut r = rpc_with_spawn();
     let (id, _msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
     assert_eq!(r.poll(id), Status::Pending);
 }
@@ -1601,7 +1624,7 @@ fn erpc_call_registers_pending_in_awaiting_spawn_state() {
 fn erpc_call_monitor_p_exit_with_return_resolves_to_ready() {
     let mut r = rpc_with_spawn();
     let (id, msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest {
@@ -1619,11 +1642,11 @@ fn erpc_call_monitor_p_exit_with_return_resolves_to_ready() {
 
     // Synthesise a MonitorPExit with {result_ref, return, fake_node@host}
     use erly_erldist::MonitorTarget;
-    let worker_pid = Pid::new(atom("fake_node@host"), 42, 0, 1);
+    let worker_pid = Pid::new(Atom::known("fake_node@host"), 42, 0, 1);
     let reason = Term::Tuple(vec![
         result_ref,
-        Term::Atom(atom("return")),
-        Term::Atom(atom("fake_node@host")),
+        Term::Atom(Atom::known("return")),
+        Term::Atom(Atom::known("fake_node@host")),
     ]);
     let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
@@ -1651,7 +1674,7 @@ fn erpc_call_monitor_p_exit_with_return_resolves_to_ready() {
 fn erpc_call_spawn_reply_error_resolves_to_ready() {
     let mut r = rpc_with_spawn();
     let (id, msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest { request_id, .. } = &msg else {
@@ -1663,7 +1686,7 @@ fn erpc_call_spawn_reply_error_resolves_to_ready() {
         request_id: request_id.clone(),
         to: r.self_pid().clone(),
         flags: SpawnReplyFlags::from_raw(0),
-        result: SpawnResult::Error(atom("badarg")),
+        result: SpawnResult::Error(Atom::known("badarg")),
         trace_token: None,
     }));
 
@@ -1680,14 +1703,14 @@ fn erpc_call_spawn_reply_error_resolves_to_ready() {
 fn erpc_call_spawn_reply_spawned_advances_to_awaiting_execute() {
     let mut r = rpc_with_spawn();
     let (id, msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest { request_id, .. } = &msg else {
         panic!("expected SpawnRequest");
     };
 
-    let worker_pid = Pid::new(atom("fake_node@host"), 99, 0, 1);
+    let worker_pid = Pid::new(Atom::known("fake_node@host"), 99, 0, 1);
     use erly_erldist::SpawnReplyFlags;
     let event = DistEvent::Message(Box::new(DistMessage::SpawnReply {
         request_id: request_id.clone(),
@@ -1707,7 +1730,7 @@ fn erpc_call_spawn_reply_spawned_advances_to_awaiting_execute() {
 fn erpc_call_payload_monitor_p_exit_resolves_like_monitor_p_exit() {
     let mut r = rpc_with_spawn();
     let (id, msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest {
@@ -1724,11 +1747,11 @@ fn erpc_call_payload_monitor_p_exit_resolves_like_monitor_p_exit() {
     let result_ref = elements[0].clone();
 
     use erly_erldist::MonitorTarget;
-    let worker_pid = Pid::new(atom("fake_node@host"), 42, 0, 1);
+    let worker_pid = Pid::new(Atom::known("fake_node@host"), 42, 0, 1);
     let reason = Term::Tuple(vec![
         result_ref,
-        Term::Atom(atom("return")),
-        Term::Atom(atom("ok")),
+        Term::Atom(Atom::known("return")),
+        Term::Atom(Atom::known("ok")),
     ]);
     let event = DistEvent::Message(Box::new(DistMessage::PayloadMonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
@@ -1750,7 +1773,11 @@ fn erpc_call_payload_monitor_p_exit_resolves_like_monitor_p_exit() {
 fn erpc_cast_requires_spawn_negotiated() {
     let mut r = rpc(); // spawn_negotiated = false
     let err = r
-        .erpc_cast(atom("erlang"), atom("garbage_collect"), vec![])
+        .erpc_cast(
+            Atom::known("erlang"),
+            Atom::known("garbage_collect"),
+            vec![],
+        )
         .expect_err("erpc_cast must fail without spawn_negotiated");
     assert!(matches!(err, SpawnNotNegotiated));
 }
@@ -1763,7 +1790,11 @@ fn erpc_cast_emits_spawn_request_with_empty_options_matching_otp_wire() {
     // OTP emits has an EMPTY options list. erly-rpc mirrors this exactly.
     let mut r = rpc_with_spawn();
     let msg = r
-        .erpc_cast(atom("erlang"), atom("garbage_collect"), vec![])
+        .erpc_cast(
+            Atom::known("erlang"),
+            Atom::known("garbage_collect"),
+            vec![],
+        )
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest {
@@ -1789,7 +1820,11 @@ fn erpc_cast_emits_spawn_request_with_empty_options_matching_otp_wire() {
 fn erpc_cast_arg_list_has_three_elements_no_result_ref() {
     let mut r = rpc_with_spawn();
     let msg = r
-        .erpc_cast(atom("erlang"), atom("garbage_collect"), vec![])
+        .erpc_cast(
+            Atom::known("erlang"),
+            Atom::known("garbage_collect"),
+            vec![],
+        )
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest { arg_list, .. } = &msg else {
@@ -1803,8 +1838,8 @@ fn erpc_cast_arg_list_has_three_elements_no_result_ref() {
         3,
         "erpc_cast arg_list: [module, function, args]"
     );
-    assert_eq!(elements[0], Term::Atom(atom("erlang")));
-    assert_eq!(elements[1], Term::Atom(atom("garbage_collect")));
+    assert_eq!(elements[0], Term::Atom(Atom::known("erlang")));
+    assert_eq!(elements[1], Term::Atom(Atom::known("garbage_collect")));
 }
 
 // ---------------------------------------------------------------------------
@@ -1814,7 +1849,7 @@ fn erpc_cast_arg_list_has_three_elements_no_result_ref() {
 #[test]
 fn cancel_pending_returns_pending_and_entry_is_gone() {
     let mut r = rpc();
-    let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     assert_eq!(r.cancel(id), Status::Pending);
     // After cancel, the entry is removed; polling returns Unknown.
     assert_eq!(r.poll(id), Status::Unknown);
@@ -1823,10 +1858,10 @@ fn cancel_pending_returns_pending_and_entry_is_gone() {
 #[test]
 fn cancel_ready_returns_ready_and_entry_is_gone() {
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
-    r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("reply"))));
+    r.on_event(&reply_event(&pid, &alias, Term::Atom(Atom::known("reply"))));
     // Reply arrived but not yet polled.
     let status = r.cancel(id);
     assert!(
@@ -1840,7 +1875,7 @@ fn cancel_ready_returns_ready_and_entry_is_gone() {
 #[test]
 fn cancel_unknown_id_returns_unknown() {
     let mut r = rpc();
-    let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     // Cancel once: removes the entry.
     r.cancel(id);
     // Second cancel: no entry; returns Unknown.
@@ -1854,7 +1889,7 @@ fn double_cancel_legacy_then_late_reply_is_dropped_not_resurrected() {
     // `?`-early-return in the correlator. The second cancel is a no-op that
     // returns Unknown because the entry is already gone.
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
 
@@ -1863,7 +1898,7 @@ fn double_cancel_legacy_then_late_reply_is_dropped_not_resurrected() {
     r.cancel(id);
 
     // Late reply must be silently dropped (alias_index has no entry for alias).
-    let matched = r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("reply"))));
+    let matched = r.on_event(&reply_event(&pid, &alias, Term::Atom(Atom::known("reply"))));
     assert_eq!(
         matched, None,
         "late reply after cancel must be dropped (alias index cleaned)"
@@ -1875,7 +1910,7 @@ fn double_cancel_legacy_then_late_reply_is_dropped_not_resurrected() {
 fn double_cancel_erpc_then_late_monitor_exit_is_dropped_not_resurrected() {
     let mut r = rpc_with_spawn();
     let (id, msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest {
@@ -1896,11 +1931,11 @@ fn double_cancel_erpc_then_late_monitor_exit_is_dropped_not_resurrected() {
     r.cancel(id);
 
     use erly_erldist::MonitorTarget;
-    let worker_pid = Pid::new(atom("fake_node@host"), 1, 0, 1);
+    let worker_pid = Pid::new(Atom::known("fake_node@host"), 1, 0, 1);
     let reason = Term::Tuple(vec![
         result_ref,
-        Term::Atom(atom("return")),
-        Term::Atom(atom("ok")),
+        Term::Atom(Atom::known("return")),
+        Term::Atom(Atom::known("ok")),
     ]);
     let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
@@ -1924,7 +1959,7 @@ fn monitor_p_exit_with_mismatched_result_ref_is_dropped_and_pending_intact() {
     // someone else's reply -- drop it without resolving the pending.
     let mut r = rpc_with_spawn();
     let (id, msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest { request_id, .. } = &msg else {
@@ -1932,15 +1967,15 @@ fn monitor_p_exit_with_mismatched_result_ref_is_dropped_and_pending_intact() {
     };
 
     // Build a reason tuple with a *different* Reference in slot 0.
-    let bogus_ref = Ref::new(atom("fake_node@host"), 1, &[42, 0, 1]).unwrap();
+    let bogus_ref = Ref::new(Atom::known("fake_node@host"), 1, &[42, 0, 1]).unwrap();
     let reason = Term::Tuple(vec![
         Term::Reference(bogus_ref),
-        Term::Atom(atom("return")),
-        Term::Atom(atom("ok")),
+        Term::Atom(Atom::known("return")),
+        Term::Atom(Atom::known("ok")),
     ]);
 
     use erly_erldist::MonitorTarget;
-    let worker_pid = Pid::new(atom("fake_node@host"), 1, 0, 1);
+    let worker_pid = Pid::new(Atom::known("fake_node@host"), 1, 0, 1);
     let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
         to: r.self_pid().clone(),
@@ -1962,7 +1997,7 @@ fn cancel_cleans_alias_index_so_inbound_reply_is_silently_dropped() {
     // A late inbound reply for the same alias finds no index mapping and is
     // silently dropped via the `?`-early-return in correlate_alias_reply.
     let mut r = rpc();
-    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     let pid = r.self_pid().clone();
 
@@ -1970,7 +2005,7 @@ fn cancel_cleans_alias_index_so_inbound_reply_is_silently_dropped() {
     r.cancel(id);
 
     // A reply arriving after cancel must be silently dropped (no PendingId returned).
-    let result = r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("reply"))));
+    let result = r.on_event(&reply_event(&pid, &alias, Term::Atom(Atom::known("reply"))));
     assert_eq!(result, None, "reply after cancel must be silently dropped");
 
     // Entry is gone; poll returns Unknown.
@@ -1981,7 +2016,7 @@ fn cancel_cleans_alias_index_so_inbound_reply_is_silently_dropped() {
 fn cancel_erpc_pending_is_silently_dropped_on_monitor_p_exit() {
     let mut r = rpc_with_spawn();
     let (id, msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest {
@@ -2002,11 +2037,11 @@ fn cancel_erpc_pending_is_silently_dropped_on_monitor_p_exit() {
 
     // MonitorPExit arrives after cancel -- must be silently dropped.
     use erly_erldist::MonitorTarget;
-    let worker_pid = Pid::new(atom("fake_node@host"), 1, 0, 1);
+    let worker_pid = Pid::new(Atom::known("fake_node@host"), 1, 0, 1);
     let reason = Term::Tuple(vec![
         result_ref,
-        Term::Atom(atom("return")),
-        Term::Atom(atom("ok")),
+        Term::Atom(Atom::known("return")),
+        Term::Atom(Atom::known("ok")),
     ]);
     let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
@@ -2031,7 +2066,7 @@ fn cancelled_erpc_spawned_and_monitor_exit_are_both_dropped() {
     // on_disconnect does NOT include the id (nothing left to drain).
     let mut r = rpc_with_spawn();
     let (id, msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let DistMessage::SpawnRequest {
@@ -2052,7 +2087,7 @@ fn cancelled_erpc_spawned_and_monitor_exit_are_both_dropped() {
 
     // SpawnResult::Spawned arrives; spawn_index has no entry -> silently dropped.
     use erly_erldist::SpawnReplyFlags;
-    let worker_pid = Pid::new(atom("fake_node@host"), 99, 0, 1);
+    let worker_pid = Pid::new(Atom::known("fake_node@host"), 99, 0, 1);
     let spawned_event = DistEvent::Message(Box::new(DistMessage::SpawnReply {
         request_id: request_id.clone(),
         to: r.self_pid().clone(),
@@ -2070,8 +2105,8 @@ fn cancelled_erpc_spawned_and_monitor_exit_are_both_dropped() {
     use erly_erldist::MonitorTarget;
     let reason = Term::Tuple(vec![
         result_ref,
-        Term::Atom(atom("return")),
-        Term::Atom(atom("ok")),
+        Term::Atom(Atom::known("return")),
+        Term::Atom(Atom::known("ok")),
     ]);
     let monitor_event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
@@ -2117,7 +2152,7 @@ fn cancel_does_not_leak_pending_entries() {
     let n = 20_usize;
     let mut ids = Vec::with_capacity(n);
     for _ in 0..n {
-        let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+        let (id, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
         ids.push(id);
     }
     for id in &ids {
@@ -2138,7 +2173,7 @@ fn cancel_erpc_does_not_leak_pending_entries() {
     let mut ids = Vec::with_capacity(n);
     for _ in 0..n {
         let (id, _) = r
-            .erpc_call(atom("erlang"), atom("node"), vec![])
+            .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
             .expect("spawn negotiated");
         ids.push(id);
     }
@@ -2158,44 +2193,60 @@ fn cancel_erpc_does_not_leak_pending_entries() {
 
 #[test]
 fn erpc_reply_parse_return() {
-    let dummy_ref = Term::Reference(Ref::new(atom("node@host"), 1, &[1, 0, 1]).unwrap());
+    let dummy_ref = Term::Reference(Ref::new(Atom::known("node@host"), 1, &[1, 0, 1]).unwrap());
     let value = Term::SmallInteger(42);
-    let reason = Term::Tuple(vec![dummy_ref, Term::Atom(atom("return")), value.clone()]);
+    let reason = Term::Tuple(vec![
+        dummy_ref,
+        Term::Atom(Atom::known("return")),
+        value.clone(),
+    ]);
     assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Return(v) if v == value));
 }
 
 #[test]
 fn erpc_reply_parse_throw() {
-    let dummy_ref = Term::Reference(Ref::new(atom("node@host"), 1, &[1, 0, 1]).unwrap());
-    let value = Term::Atom(atom("my_throw"));
-    let reason = Term::Tuple(vec![dummy_ref, Term::Atom(atom("throw")), value.clone()]);
+    let dummy_ref = Term::Reference(Ref::new(Atom::known("node@host"), 1, &[1, 0, 1]).unwrap());
+    let value = Term::Atom(Atom::known("my_throw"));
+    let reason = Term::Tuple(vec![
+        dummy_ref,
+        Term::Atom(Atom::known("throw")),
+        value.clone(),
+    ]);
     assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Throw(v) if v == value));
 }
 
 #[test]
 fn erpc_reply_parse_exit() {
-    let dummy_ref = Term::Reference(Ref::new(atom("node@host"), 1, &[1, 0, 1]).unwrap());
-    let value = Term::Atom(atom("shutdown"));
-    let reason = Term::Tuple(vec![dummy_ref, Term::Atom(atom("exit")), value.clone()]);
+    let dummy_ref = Term::Reference(Ref::new(Atom::known("node@host"), 1, &[1, 0, 1]).unwrap());
+    let value = Term::Atom(Atom::known("shutdown"));
+    let reason = Term::Tuple(vec![
+        dummy_ref,
+        Term::Atom(Atom::known("exit")),
+        value.clone(),
+    ]);
     assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Exit(v) if v == value));
 }
 
 #[test]
 fn erpc_reply_parse_error() {
-    let dummy_ref = Term::Reference(Ref::new(atom("node@host"), 1, &[1, 0, 1]).unwrap());
-    let value = Term::Atom(atom("badarg"));
-    let reason = Term::Tuple(vec![dummy_ref, Term::Atom(atom("error")), value.clone()]);
+    let dummy_ref = Term::Reference(Ref::new(Atom::known("node@host"), 1, &[1, 0, 1]).unwrap());
+    let value = Term::Atom(Atom::known("badarg"));
+    let reason = Term::Tuple(vec![
+        dummy_ref,
+        Term::Atom(Atom::known("error")),
+        value.clone(),
+    ]);
     assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Error(v) if v == value));
 }
 
 #[test]
 fn erpc_reply_parse_error4() {
-    let dummy_ref = Term::Reference(Ref::new(atom("node@host"), 1, &[1, 0, 1]).unwrap());
-    let err_reason = Term::Atom(atom("badarg"));
+    let dummy_ref = Term::Reference(Ref::new(Atom::known("node@host"), 1, &[1, 0, 1]).unwrap());
+    let err_reason = Term::Atom(Atom::known("badarg"));
     let stack = Term::Nil;
     let reason = Term::Tuple(vec![
         dummy_ref,
-        Term::Atom(atom("error")),
+        Term::Atom(Atom::known("error")),
         err_reason.clone(),
         stack.clone(),
     ]);
@@ -2213,7 +2264,7 @@ fn erpc_reply_parse_error4() {
 
 #[test]
 fn erpc_reply_parse_noconnection_is_down() {
-    let reason = Term::Atom(atom("noconnection"));
+    let reason = Term::Atom(Atom::known("noconnection"));
     match ErpcReply::parse(&reason) {
         ErpcReply::Down(r) => assert_eq!(r, reason),
         other => panic!("expected Down, got {other:?}"),
@@ -2228,7 +2279,7 @@ fn erpc_reply_parse_noconnection_is_down() {
 fn on_disconnect_drains_erpc_pendings_and_clears_indices() {
     let mut r = rpc_with_spawn();
     let (id, _msg) = r
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn negotiated");
 
     let drained = r.on_disconnect();
@@ -2249,11 +2300,11 @@ fn on_disconnect_drains_erpc_pendings_and_clears_indices() {
 // ---------------------------------------------------------------------------
 
 fn peer_pid(node: &str, id: u32, serial: u32) -> Pid {
-    Pid::new(atom(node), id, serial, 1)
+    Pid::new(Atom::known(node), id, serial, 1)
 }
 
 fn fresh_ref_for(node: &str) -> Ref {
-    Ref::new(atom(node), 1, &[42, 0, 1]).expect("ids slice has length 3")
+    Ref::new(Atom::known(node), 1, &[42, 0, 1]).expect("ids slice has length 3")
 }
 
 #[test]
@@ -2294,7 +2345,7 @@ fn monitor_p_targeting_self_pid_enqueues_monitor_p_exit_noproc() {
             assert_eq!(ref_, mref, "MONITOR_P_EXIT.ref echoes the monitor's ref");
             assert_eq!(
                 reason,
-                Term::Atom(atom("noproc")),
+                Term::Atom(Atom::known("noproc")),
                 "reason must be `noproc` per dist.c:2407 am_noproc"
             );
         }
@@ -2339,7 +2390,7 @@ fn monitor_p_with_atom_target_does_not_enqueue_auto_reply() {
     // target our pid-only synthesised self_pid.
     let event = DistEvent::Message(Box::new(DistMessage::MonitorP {
         from: monitorer,
-        to: MonitorTarget::Name(atom("some_registered_name")),
+        to: MonitorTarget::Name(Atom::known("some_registered_name")),
         ref_: mref,
     }));
 

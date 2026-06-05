@@ -98,11 +98,6 @@ fn make_ref(node: &str, creation: u32, id: u32) -> Ref {
     Ref::new(atom, creation, &[id]).expect("valid ref")
 }
 
-/// Build a test Atom from a string literal.
-fn make_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 // ---------------------------------------------------------------------------
 // Connection constructor access shim
 //
@@ -468,10 +463,10 @@ fn link_encode() {
 #[test]
 fn send_decode() {
     let pid = make_pid("a@host", 1, 0, 1);
-    let message = Term::Atom(make_atom("hello"));
+    let message = Term::Atom(Atom::known("hello"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(2),
-        Term::Atom(make_atom("")), // Unused sentinel: am_Empty (empty atom)
+        Term::Atom(Atom::known("")), // Unused sentinel: am_Empty (empty atom)
         Term::Pid(pid.clone()),
     ]);
     let frame = make_frame(&control, Some(&message));
@@ -523,10 +518,10 @@ fn send_encode() {
 #[test]
 fn send_unused_non_empty_atom_rejected() {
     let pid = make_pid("a@host", 1, 0, 1);
-    let message = Term::Atom(make_atom("hello"));
+    let message = Term::Atom(Atom::known("hello"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(2),
-        Term::Atom(make_atom("some_atom")), // non-empty atom: must be rejected
+        Term::Atom(Atom::known("some_atom")), // non-empty atom: must be rejected
         Term::Pid(pid.clone()),
     ]);
     let frame = make_frame(&control, Some(&message));
@@ -553,10 +548,10 @@ fn send_unused_non_empty_atom_rejected() {
 #[test]
 fn send_unused_empty_atom_accepted() {
     let pid = make_pid("a@host", 1, 0, 1);
-    let message = Term::Atom(make_atom("hello"));
+    let message = Term::Atom(Atom::known("hello"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(2),
-        Term::Atom(make_atom("")), // am_Empty: must be accepted
+        Term::Atom(Atom::known("")), // am_Empty: must be accepted
         Term::Pid(pid.clone()),
     ]);
     let frame = make_frame(&control, Some(&message));
@@ -582,7 +577,7 @@ fn send_unused_empty_atom_accepted() {
 #[test]
 fn send_unused_nil_rejected() {
     let pid = make_pid("a@host", 1, 0, 1);
-    let message = Term::Atom(make_atom("hello"));
+    let message = Term::Atom(Atom::known("hello"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(2),
         Term::Nil, // empty list, NOT am_Empty: must be rejected
@@ -612,7 +607,7 @@ fn send_unused_nil_rejected() {
 fn exit_decode() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("killed"));
+    let reason = Term::Atom(Atom::known("killed"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(3),
         Term::Pid(from.clone()),
@@ -643,7 +638,7 @@ fn exit_decode() {
 fn exit_encode_roundtrip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("normal"));
+    let reason = Term::Atom(Atom::known("normal"));
     let msg = DistMessage::Exit {
         from: from.clone(),
         to: to.clone(),
@@ -679,8 +674,8 @@ fn exit_encode_roundtrip() {
 #[test]
 fn reg_send_decode() {
     let from = make_pid("a@host", 1, 0, 1);
-    let to_name = make_atom("my_server");
-    let message = Term::Atom(make_atom("ping"));
+    let to_name = Atom::known("my_server");
+    let message = Term::Atom(Atom::known("ping"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(6),
         Term::Pid(from.clone()),
@@ -710,7 +705,7 @@ fn reg_send_decode() {
 #[test]
 fn reg_send_encode_roundtrip() {
     let from = make_pid("a@host", 1, 0, 1);
-    let to_name = make_atom("my_server");
+    let to_name = Atom::known("my_server");
     let message = Term::SmallInteger(99);
     let msg = DistMessage::RegSend {
         from: from.clone(),
@@ -799,7 +794,7 @@ fn group_leader_encode_roundtrip() {
 fn exit2_decode() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("shutdown"));
+    let reason = Term::Atom(Atom::known("shutdown"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(8),
         Term::Pid(from.clone()),
@@ -830,7 +825,7 @@ fn exit2_decode() {
 fn exit2_encode_roundtrip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("normal"));
+    let reason = Term::Atom(Atom::known("normal"));
     let msg = DistMessage::Exit2 {
         from: from.clone(),
         to: to.clone(),
@@ -896,7 +891,7 @@ fn monitor_p_pid_target_decode() {
 #[test]
 fn monitor_p_name_target_decode() {
     let from = make_pid("a@host", 1, 0, 1);
-    let name = make_atom("my_gen_server");
+    let name = Atom::known("my_gen_server");
     let ref_ = make_ref("a@host", 1, 42);
     let control = Term::Tuple(vec![
         Term::SmallInteger(19),
@@ -926,7 +921,7 @@ fn monitor_p_name_target_decode() {
 #[test]
 fn monitor_p_encode_roundtrip() {
     let from = make_pid("a@host", 1, 0, 1);
-    let to = MT::Name(make_atom("server"));
+    let to = MT::Name(Atom::known("server"));
     let ref_ = make_ref("a@host", 1, 100);
     let msg = DistMessage::MonitorP {
         from: from.clone(),
@@ -1017,7 +1012,7 @@ fn monitor_p_exit_decode() {
     let from_pid = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
     let ref_ = make_ref("a@host", 1, 77);
-    let reason = Term::Atom(make_atom("noproc"));
+    let reason = Term::Atom(Atom::known("noproc"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(21),
         Term::Pid(from_pid.clone()),
@@ -1051,7 +1046,7 @@ fn monitor_p_exit_encode_roundtrip() {
     let from = MT::Pid(make_pid("a@host", 1, 0, 1));
     let to = make_pid("b@host", 2, 0, 1);
     let ref_ = make_ref("a@host", 1, 77);
-    let reason = Term::Atom(make_atom("noconnection"));
+    let reason = Term::Atom(Atom::known("noconnection"));
     let msg = DistMessage::MonitorPExit {
         from,
         to: to.clone(),
@@ -1114,7 +1109,7 @@ fn send_sender_decode() {
 fn send_sender_encode_roundtrip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let message = Term::Atom(make_atom("payload"));
+    let message = Term::Atom(Atom::known("payload"));
     let msg = DistMessage::SendSender {
         from: from.clone(),
         to: to.clone(),
@@ -1151,7 +1146,7 @@ fn send_sender_encode_roundtrip() {
 fn payload_exit_decode() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("killed"));
+    let reason = Term::Atom(Atom::known("killed"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(24),
         Term::Pid(from.clone()),
@@ -1181,7 +1176,7 @@ fn payload_exit_decode() {
 fn payload_exit_encode_roundtrip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("normal"));
+    let reason = Term::Atom(Atom::known("normal"));
     let msg = DistMessage::PayloadExit {
         from: from.clone(),
         to: to.clone(),
@@ -1218,7 +1213,7 @@ fn payload_exit_encode_roundtrip() {
 fn payload_exit2_decode() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("crash"));
+    let reason = Term::Atom(Atom::known("crash"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(26),
         Term::Pid(from.clone()),
@@ -1248,7 +1243,7 @@ fn payload_exit2_decode() {
 fn payload_exit2_encode_roundtrip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("shutdown"));
+    let reason = Term::Atom(Atom::known("shutdown"));
     let msg = DistMessage::PayloadExit2 {
         from: from.clone(),
         to: to.clone(),
@@ -1277,7 +1272,7 @@ fn payload_monitor_p_exit_decode() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
     let ref_ = make_ref("a@host", 1, 88);
-    let reason = Term::Atom(make_atom("noconnection"));
+    let reason = Term::Atom(Atom::known("noconnection"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(28),
         Term::Pid(from.clone()),
@@ -1310,7 +1305,7 @@ fn payload_monitor_p_exit_encode_roundtrip() {
     let from = MT::Pid(make_pid("a@host", 1, 0, 1));
     let to = make_pid("b@host", 2, 0, 1);
     let ref_ = make_ref("a@host", 1, 88);
-    let reason = Term::Atom(make_atom("killed"));
+    let reason = Term::Atom(Atom::known("killed"));
     let msg = DistMessage::PayloadMonitorPExit {
         from,
         to: to.clone(),
@@ -1526,7 +1521,7 @@ fn bad_op_errors() {
     // Op 255 is not in OTP's enum dop.
     let control = Term::Tuple(vec![
         Term::SmallInteger(255),
-        Term::Atom(make_atom("random")),
+        Term::Atom(Atom::known("random")),
     ]);
     let frame = make_frame(&control, None);
 
@@ -1789,10 +1784,10 @@ fn alias_send_decode() {
     let alias = make_ref("rex@host", 1, 99);
     // Mirror the OTP gen:reply shape: message body is {[alias|AliasRef], Reply}.
     let alias_tag = Term::List {
-        elements: vec![Term::Atom(make_atom("alias"))],
+        elements: vec![Term::Atom(Atom::known("alias"))],
         tail: Box::new(Term::Reference(alias.clone())),
     };
-    let reply = Term::Atom(make_atom("ok"));
+    let reply = Term::Atom(Atom::known("ok"));
     let message = Term::Tuple(vec![alias_tag, reply.clone()]);
 
     let control = Term::Tuple(vec![
@@ -1824,7 +1819,7 @@ fn alias_send_decode() {
 fn alias_send_encode_round_trip() {
     let from = make_pid("rex@host", 100, 0, 1);
     let alias = make_ref("rex@host", 1, 99);
-    let message = Term::Tuple(vec![Term::Atom(make_atom("ok")), Term::SmallInteger(7)]);
+    let message = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::SmallInteger(7)]);
 
     let msg = DistMessage::AliasSend {
         from: from.clone(),
@@ -1861,9 +1856,9 @@ fn alias_send_rejects_non_ref_target() {
     let control = Term::Tuple(vec![
         Term::SmallInteger(33),
         Term::Pid(from),
-        Term::Atom(make_atom("not_a_ref")),
+        Term::Atom(Atom::known("not_a_ref")),
     ]);
-    let frame = make_frame(&control, Some(&Term::Atom(make_atom("payload"))));
+    let frame = make_frame(&control, Some(&Term::Atom(Atom::known("payload"))));
 
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
@@ -1883,13 +1878,13 @@ fn alias_send_rejects_non_ref_target() {
 #[test]
 fn send_tt_round_trip() {
     let pid = make_pid("a@host", 1, 0, 1);
-    let message = Term::Atom(make_atom("hello"));
-    let token = Term::Atom(make_atom("trace_token_val"));
+    let message = Term::Atom(Atom::known("hello"));
+    let token = Term::Atom(Atom::known("trace_token_val"));
 
     // Decode direction: construct a _TT control tuple and feed it.
     let control = Term::Tuple(vec![
         Term::SmallInteger(12),
-        Term::Atom(make_atom("")), // Unused sentinel: am_Empty (empty atom)
+        Term::Atom(Atom::known("")), // Unused sentinel: am_Empty (empty atom)
         Term::Pid(pid.clone()),
         token.clone(),
     ]);
@@ -1947,8 +1942,8 @@ fn send_tt_round_trip() {
 fn exit_tt_round_trip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("killed"));
-    let token = Term::Atom(make_atom("trace_token_val"));
+    let reason = Term::Atom(Atom::known("killed"));
+    let token = Term::Atom(Atom::known("trace_token_val"));
 
     // Decode direction. Per erl_dist_protocol.md EXIT_TT, the trace token
     // precedes the reason on the wire (unlike most _TT opcodes).
@@ -2016,9 +2011,9 @@ fn exit_tt_round_trip() {
 #[test]
 fn reg_send_tt_round_trip() {
     let from = make_pid("a@host", 1, 0, 1);
-    let to_name = make_atom("my_server");
-    let message = Term::Atom(make_atom("ping"));
-    let token = Term::Atom(make_atom("trace_token_val"));
+    let to_name = Atom::known("my_server");
+    let message = Term::Atom(Atom::known("ping"));
+    let token = Term::Atom(Atom::known("trace_token_val"));
 
     // Decode direction.
     let control = Term::Tuple(vec![
@@ -2086,8 +2081,8 @@ fn reg_send_tt_round_trip() {
 fn exit2_tt_round_trip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("shutdown"));
-    let token = Term::Atom(make_atom("trace_token_val"));
+    let reason = Term::Atom(Atom::known("shutdown"));
+    let token = Term::Atom(Atom::known("trace_token_val"));
 
     // Decode direction. Per erl_dist_protocol.md EXIT2_TT, the trace token
     // precedes the reason on the wire (unlike most _TT opcodes).
@@ -2157,7 +2152,7 @@ fn send_sender_tt_round_trip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
     let message = Term::SmallInteger(99);
-    let token = Term::Atom(make_atom("trace_token_val"));
+    let token = Term::Atom(Atom::known("trace_token_val"));
 
     // Decode direction.
     let control = Term::Tuple(vec![
@@ -2224,8 +2219,8 @@ fn send_sender_tt_round_trip() {
 fn payload_exit_tt_round_trip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("killed"));
-    let token = Term::Atom(make_atom("trace_token_val"));
+    let reason = Term::Atom(Atom::known("killed"));
+    let token = Term::Atom(Atom::known("trace_token_val"));
 
     // Decode direction.
     let control = Term::Tuple(vec![
@@ -2292,8 +2287,8 @@ fn payload_exit_tt_round_trip() {
 fn payload_exit2_tt_round_trip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("crash"));
-    let token = Term::Atom(make_atom("trace_token_val"));
+    let reason = Term::Atom(Atom::known("crash"));
+    let token = Term::Atom(Atom::known("trace_token_val"));
 
     // Decode direction.
     let control = Term::Tuple(vec![
@@ -2360,8 +2355,8 @@ fn payload_exit2_tt_round_trip() {
 fn alias_send_tt_round_trip() {
     let from = make_pid("rex@host", 100, 0, 1);
     let alias = make_ref("rex@host", 1, 99);
-    let message = Term::Tuple(vec![Term::Atom(make_atom("ok")), Term::SmallInteger(7)]);
-    let token = Term::Atom(make_atom("trace_token_val"));
+    let message = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::SmallInteger(7)]);
+    let token = Term::Atom(Atom::known("trace_token_val"));
 
     // Decode direction.
     let control = Term::Tuple(vec![
@@ -2439,7 +2434,7 @@ fn unknown_op_is_fatal() {
     let control = Term::Tuple(vec![
         Term::SmallInteger(99),
         Term::Pid(pid),
-        Term::Atom(make_atom("placeholder")),
+        Term::Atom(Atom::known("placeholder")),
     ]);
     let frame = make_frame(&control, None);
 
@@ -2719,8 +2714,8 @@ fn spawn_request_decode_op29() {
     let pid_from = make_pid("a@localhost", 1, 0, 1);
     let pid_gl = make_pid("a@localhost", 2, 0, 1);
     let ref_id = make_ref("a@localhost", 1, 42);
-    let module = make_atom("mymod");
-    let function = make_atom("myfun");
+    let module = Atom::known("mymod");
+    let function = Atom::known("myfun");
     let arity: u32 = 2;
     let arg_list = Term::List {
         elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
@@ -2728,7 +2723,7 @@ fn spawn_request_decode_op29() {
     };
     // Options: [link]
     let opts = Term::List {
-        elements: vec![Term::Atom(make_atom("link"))],
+        elements: vec![Term::Atom(Atom::known("link"))],
         tail: Box::new(Term::Nil),
     };
     let mfa = Term::Tuple(vec![
@@ -2781,9 +2776,9 @@ fn spawn_request_tt_decode_op30() {
     let pid_from = make_pid("a@localhost", 1, 0, 1);
     let pid_gl = make_pid("a@localhost", 2, 0, 1);
     let ref_id = make_ref("a@localhost", 1, 99);
-    let module = make_atom("mod");
-    let function = make_atom("fun");
-    let token = Term::Atom(make_atom("trace_token_val"));
+    let module = Atom::known("mod");
+    let function = Atom::known("fun");
+    let token = Term::Atom(Atom::known("trace_token_val"));
     let arg_list = Term::Nil;
     let opts = Term::Nil;
     let mfa = Term::Tuple(vec![
@@ -2856,7 +2851,7 @@ fn spawn_reply_decode_op31_spawned() {
 fn spawn_reply_decode_op31_error() {
     let ref_id = make_ref("a@localhost", 1, 8);
     let pid_to = make_pid("a@localhost", 3, 0, 1);
-    let err_atom = make_atom("system_limit");
+    let err_atom = Atom::known("system_limit");
     let ctrl = Term::Tuple(vec![
         Term::SmallInteger(31),
         Term::Reference(ref_id.clone()),
@@ -2883,7 +2878,7 @@ fn spawn_reply_tt_decode_op32() {
     let ref_id = make_ref("a@localhost", 1, 9);
     let pid_to = make_pid("a@localhost", 3, 0, 1);
     let pid_result = make_pid("b@localhost", 11, 0, 2);
-    let token = Term::Atom(make_atom("tok"));
+    let token = Term::Atom(Atom::known("tok"));
     let ctrl = Term::Tuple(vec![
         Term::SmallInteger(32),
         Term::Reference(ref_id.clone()),
@@ -2914,11 +2909,11 @@ fn spawn_request_round_trip() {
     let pid_from = make_pid("a@localhost", 1, 0, 1);
     let pid_gl = make_pid("a@localhost", 2, 0, 1);
     let ref_id = make_ref("a@localhost", 1, 55);
-    let module = make_atom("testmod");
-    let function = make_atom("testfun");
+    let module = Atom::known("testmod");
+    let function = Atom::known("testfun");
     let arity: u32 = 1;
     let arg_list = Term::List {
-        elements: vec![Term::Atom(make_atom("hello"))],
+        elements: vec![Term::Atom(Atom::known("hello"))],
         tail: Box::new(Term::Nil),
     };
     let msg = DistMessage::SpawnRequest {
@@ -3078,8 +3073,8 @@ fn spawn_request_encode_rejected_without_dflag_spawn() {
         request_id: ref_id,
         from: pid.clone(),
         group_leader: pid.clone(),
-        module: make_atom("m"),
-        function: make_atom("f"),
+        module: Atom::known("m"),
+        function: Atom::known("f"),
         arity: 0,
         arg_list: Term::Nil,
         options: vec![],
@@ -3105,7 +3100,7 @@ fn spawn_reply_encode_rejected_without_dflag_spawn() {
         request_id: ref_id,
         to: pid,
         flags: SpawnReplyFlags::from_raw(0),
-        result: SpawnResult::Error(make_atom("badarg")),
+        result: SpawnResult::Error(Atom::known("badarg")),
         trace_token: None,
     };
     let result = conn.send(msg);
@@ -3190,7 +3185,7 @@ fn send_sender_encode_rejected_without_dflag_send_sender() {
     let msg = DistMessage::SendSender {
         from,
         to,
-        message: Term::Atom(make_atom("hello")),
+        message: Term::Atom(Atom::known("hello")),
         trace_token: None,
     };
     let result = conn.send(msg);
@@ -3220,7 +3215,7 @@ fn alias_send_encode_rejected_without_dflag_alias() {
     let msg = DistMessage::AliasSend {
         from,
         alias,
-        message: Term::Atom(make_atom("reply")),
+        message: Term::Atom(Atom::known("reply")),
         trace_token: None,
     };
     let result = conn.send(msg);
@@ -3246,10 +3241,10 @@ fn native_record_payload_rejected_without_dflag_native_records() {
         from,
         to,
         message: Term::NativeRecord(NativeRecord {
-            module: make_atom("foo"),
-            name: make_atom("point"),
+            module: Atom::known("foo"),
+            name: Atom::known("point"),
             is_exported: false,
-            fields: vec![(make_atom("x"), Term::SmallInteger(10))],
+            fields: vec![(Atom::known("x"), Term::SmallInteger(10))],
         }),
         trace_token: None,
     };
@@ -3280,7 +3275,7 @@ fn payload_exit_encode_rejected_without_dflag_exit_payload() {
     let msg = DistMessage::PayloadExit {
         from,
         to,
-        reason: Term::Atom(make_atom("killed")),
+        reason: Term::Atom(Atom::known("killed")),
         trace_token: None,
     };
     let result = conn.send(msg);
@@ -3304,7 +3299,7 @@ fn payload_exit2_encode_rejected_without_dflag_exit_payload() {
     let msg = DistMessage::PayloadExit2 {
         from,
         to,
-        reason: Term::Atom(make_atom("normal")),
+        reason: Term::Atom(Atom::known("normal")),
         trace_token: None,
     };
     let result = conn.send(msg);
@@ -3330,7 +3325,7 @@ fn payload_monitor_p_exit_encode_rejected_without_dflag_exit_payload() {
         from,
         to,
         ref_,
-        reason: Term::Atom(make_atom("noconnection")),
+        reason: Term::Atom(Atom::known("noconnection")),
     };
     let result = conn.send(msg);
     match result {
@@ -3351,27 +3346,27 @@ fn spawn_opts_decode_all_variants() {
 
     let opts = Term::List {
         elements: vec![
-            Term::Atom(make_atom("link")),
-            Term::Atom(make_atom("monitor")),
+            Term::Atom(Atom::known("link")),
+            Term::Atom(Atom::known("monitor")),
             Term::Tuple(vec![
-                Term::Atom(make_atom("priority")),
-                Term::Atom(make_atom("high")),
+                Term::Atom(Atom::known("priority")),
+                Term::Atom(Atom::known("high")),
             ]),
             Term::Tuple(vec![
-                Term::Atom(make_atom("group_leader")),
+                Term::Atom(Atom::known("group_leader")),
                 Term::Pid(pid_leader.clone()),
             ]),
             Term::Tuple(vec![
-                Term::Atom(make_atom("max_heap_size")),
+                Term::Atom(Atom::known("max_heap_size")),
                 Term::SmallInteger(100),
             ]),
-            Term::Atom(make_atom("unknown_opt")), // -> Other
+            Term::Atom(Atom::known("unknown_opt")), // -> Other
         ],
         tail: Box::new(Term::Nil),
     };
     let mfa = Term::Tuple(vec![
-        Term::Atom(make_atom("m")),
-        Term::Atom(make_atom("f")),
+        Term::Atom(Atom::known("m")),
+        Term::Atom(Atom::known("f")),
         Term::SmallInteger(0),
     ]);
     let ctrl = Term::Tuple(vec![
@@ -3443,8 +3438,8 @@ fn spawn_request_mfa_bigint_arity_round_trips() {
     let pid_from = make_pid("a@localhost", 1, 0, 1);
     let pid_gl = make_pid("a@localhost", 2, 0, 1);
     let ref_id = make_ref("a@localhost", 1, 99);
-    let module = make_atom("mymod");
-    let function = make_atom("myfun");
+    let module = Atom::known("mymod");
+    let function = Atom::known("myfun");
     // An arity in the BigInt-encoded range (> i32::MAX).
     let arity: u32 = 2_147_483_648; // i32::MAX + 1
 
@@ -3489,7 +3484,7 @@ fn spawn_request_non_atom_module_yields_identity_kind_mismatch() {
     let ref_id = make_ref("a@localhost", 1, 77);
     // Put a Pid where the module Atom should be.
     let bad_module = Term::Pid(make_pid("a@localhost", 9, 0, 1));
-    let function = Term::Atom(make_atom("myfun"));
+    let function = Term::Atom(Atom::known("myfun"));
     let mfa = Term::Tuple(vec![bad_module, function, Term::SmallInteger(0)]);
     let opts = Term::Nil;
     let arg_list = Term::Nil;
@@ -3549,9 +3544,9 @@ fn two_in_flight_calls_replies_arrive_reversed_no_cross_talk() {
     // on an alias-tagged From: a 2-tuple `{[alias|Mref], Reply}` delivered
     // as a SEND (op 22 SEND_SENDER without a payload-only flag) to the
     // caller's pid. See `gen.erl:549-550` and `rpc.erl:191`.
-    let alias_atom = make_atom("alias");
-    let reply_payload_a = Term::Atom(make_atom("reply_for_a"));
-    let reply_payload_b = Term::Atom(make_atom("reply_for_b"));
+    let alias_atom = Atom::known("alias");
+    let reply_payload_a = Term::Atom(Atom::known("reply_for_a"));
+    let reply_payload_b = Term::Atom(Atom::known("reply_for_b"));
 
     let envelope_for = |mref: Ref, reply: Term| -> Term {
         Term::Tuple(vec![
@@ -3803,7 +3798,7 @@ fn reg_send_cookie_field_is_empty_atom_not_nil() {
     let mut conn = initiator.into_connection().expect("handshake complete");
 
     let from = make_pid("a@host", 1, 0, 1);
-    let to_name = make_atom("my_server");
+    let to_name = Atom::known("my_server");
     let msg = DistMessage::RegSend {
         from,
         to_name,
@@ -3879,7 +3874,7 @@ fn make_altact_connection() -> Connection {
 fn altact_sig_send_pid_target_round_trip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to_pid = make_pid("b@host", 2, 0, 1);
-    let message = Term::Atom(make_atom("hello"));
+    let message = Term::Atom(Atom::known("hello"));
 
     let msg = DistMessage::AltactSigSend {
         from: from.clone(),
@@ -3922,8 +3917,11 @@ fn altact_sig_send_pid_target_round_trip() {
 fn altact_sig_send_alias_target_with_token_round_trip() {
     let from = make_pid("a@host", 1, 0, 1);
     let alias = make_ref("a@host", 1, 77);
-    let message = Term::Tuple(vec![Term::Atom(make_atom("reply")), Term::SmallInteger(42)]);
-    let token = Term::Atom(make_atom("trace_token"));
+    let message = Term::Tuple(vec![
+        Term::Atom(Atom::known("reply")),
+        Term::SmallInteger(42),
+    ]);
+    let token = Term::Atom(Atom::known("trace_token"));
 
     let msg = DistMessage::AltactSigSend {
         from: from.clone(),
@@ -3965,8 +3963,8 @@ fn altact_sig_send_alias_target_with_token_round_trip() {
 #[test]
 fn altact_sig_send_name_target_round_trip() {
     let from = make_pid("a@host", 1, 0, 1);
-    let name = make_atom("my_server");
-    let message = Term::Atom(make_atom("ping"));
+    let name = Atom::known("my_server");
+    let message = Term::Atom(Atom::known("ping"));
 
     let msg = DistMessage::AltactSigSend {
         from: from.clone(),
@@ -4008,7 +4006,7 @@ fn altact_sig_send_name_target_round_trip() {
 fn altact_sig_send_exit_signal_round_trip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to_pid = make_pid("b@host", 2, 0, 1);
-    let reason = Term::Atom(make_atom("killed"));
+    let reason = Term::Atom(Atom::known("killed"));
 
     let msg = DistMessage::AltactSigSend {
         from: from.clone(),
@@ -4050,7 +4048,7 @@ fn altact_sig_send_exit_signal_round_trip() {
 fn altact_sig_send_prio_flag_round_trip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to_pid = make_pid("b@host", 2, 0, 1);
-    let message = Term::Atom(make_atom("urgent"));
+    let message = Term::Atom(Atom::known("urgent"));
 
     let msg = DistMessage::AltactSigSend {
         from: from.clone(),
@@ -4092,7 +4090,7 @@ fn altact_sig_send_prio_flag_round_trip() {
 fn altact_sig_send_both_alias_and_name_flags_is_bad_frame() {
     let from = make_pid("a@host", 1, 0, 1);
     let to_pid = make_pid("b@host", 2, 0, 1);
-    let payload = Term::Atom(make_atom("should_not_decode"));
+    let payload = Term::Atom(Atom::known("should_not_decode"));
 
     // flags = 0x04 (ALIAS) | 0x08 (NAME) = 0x0c -- both set, invalid per OTP.
     let control = Term::Tuple(vec![

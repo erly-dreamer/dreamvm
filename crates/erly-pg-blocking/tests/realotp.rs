@@ -76,10 +76,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> PgClient {
         .expect("warmed PgClient within 10s")
 }
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 /// Poll `which_groups` until `my_group` appears, or until the deadline
 /// elapses.
 ///
@@ -137,7 +133,7 @@ fn pg_live_against_real_otp() {
     wait_for_test_group(&mut live, Duration::from_secs(5));
 
     let scope = default_scope();
-    let group = Term::Atom(atom(TEST_GROUP));
+    let group = Term::Atom(Atom::known(TEST_GROUP));
 
     // -- which_groups(default_scope()) -> contains my_group --
     let groups = live.which_groups(scope.clone()).expect("which_groups");
@@ -173,7 +169,7 @@ fn pg_live_against_real_otp() {
     );
 
     // -- unknown group -> Ok(vec![]) --
-    let unknown_group = Term::Atom(atom("erly_no_such_pg_group_xyz"));
+    let unknown_group = Term::Atom(Atom::known("erly_no_such_pg_group_xyz"));
     let empty_members = live
         .get_members(scope.clone(), unknown_group.clone())
         .expect("get_members(unknown)");

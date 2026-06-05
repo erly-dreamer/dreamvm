@@ -16,12 +16,8 @@ use erly_symbols::Atom;
 
 use erly_code_tokio::{CodeTokioClient, CodeTokioClientError};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom fits OTP cap")
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn proper_list(elems: Vec<Term>) -> Term {
@@ -67,7 +63,7 @@ async fn all_loaded_entry_flows_through_drive_loop() {
 #[tokio::test]
 async fn which_non_existing_returns_none() {
     let live = build_live(vec![atom_term("non_existing")]);
-    let result = live.which(&atom("no_such")).await.expect("which");
+    let result = live.which(&Atom::known("no_such")).await.expect("which");
     assert!(result.is_none());
 }
 
@@ -76,7 +72,7 @@ async fn which_non_existing_returns_none() {
 async fn which_file_path_returns_some() {
     let reply = charlist("/usr/lib/erlang/lib/kernel/ebin/net_kernel.beam");
     let live = build_live(vec![reply]);
-    let result = live.which(&atom("net_kernel")).await.expect("which");
+    let result = live.which(&Atom::known("net_kernel")).await.expect("which");
     assert!(result.is_some());
 }
 
@@ -86,7 +82,7 @@ async fn module_status_modified_returns_modified() {
     use erly_code_tokio::ModuleStatus;
     let live = build_live(vec![atom_term("modified")]);
     let result = live
-        .module_status(&atom("mymod"))
+        .module_status(&Atom::known("mymod"))
         .await
         .expect("module_status");
     assert_eq!(result, ModuleStatus::Modified);
@@ -125,7 +121,7 @@ async fn get_path_returns_path_list() {
 async fn purge_true_returns_did_kill_true() {
     use erly_code_tokio::PurgeResult;
     let live = build_live(vec![Term::Atom(Atom::from_utf8(b"true").unwrap())]);
-    let result = live.purge(&atom("oldmod")).await.expect("purge");
+    let result = live.purge(&Atom::known("oldmod")).await.expect("purge");
     assert_eq!(result, PurgeResult { did_kill: true });
 }
 
@@ -134,7 +130,10 @@ async fn purge_true_returns_did_kill_true() {
 async fn soft_purge_true_returns_purged() {
     use erly_code_tokio::SoftPurgeResult;
     let live = build_live(vec![Term::Atom(Atom::from_utf8(b"true").unwrap())]);
-    let result = live.soft_purge(&atom("oldmod")).await.expect("soft_purge");
+    let result = live
+        .soft_purge(&Atom::known("oldmod"))
+        .await
+        .expect("soft_purge");
     assert_eq!(result, SoftPurgeResult::Purged);
 }
 

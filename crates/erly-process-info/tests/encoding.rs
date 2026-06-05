@@ -16,16 +16,12 @@ use erly_symbols::{Atom, Pid};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn synthetic_pid() -> Pid {
-    Pid::new(atom("nonode@nohost"), 42, 0, 1)
+    Pid::new(Atom::known("nonode@nohost"), 42, 0, 1)
 }
 
 fn list_elements(env: &RpcEnvelope) -> &Vec<Term> {

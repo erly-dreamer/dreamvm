@@ -35,13 +35,9 @@ use erly_symbols::{Atom, NodeName, Pid};
 
 use erly_global_host_blocking::GlobalHost;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 /// Wrap an atom as an Erlang term name (the common case).
 fn atom_name(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn test_node_config() -> NodeConfig {
@@ -106,7 +102,7 @@ fn register_duplicate_live_name_fails() {
     let mut global = GlobalHost::new();
 
     let name = atom_name("dup_name");
-    let pid2 = Pid::new(atom("globalhost_test@127.0.0.1"), 2, 0, 1);
+    let pid2 = Pid::new(Atom::known("globalhost_test@127.0.0.1"), 2, 0, 1);
 
     global
         .register_name(name.clone(), pid1, &node)
@@ -144,7 +140,7 @@ fn registered_names_and_count() {
     for (i, n) in names.iter().enumerate() {
         // Each name needs a distinct pid -- OTP rejects the same pid
         // registered under multiple names (check_dupname).
-        let pid = Pid::new(atom("globalhost_test@127.0.0.1"), i as u32 + 1, 0, 1);
+        let pid = Pid::new(Atom::known("globalhost_test@127.0.0.1"), i as u32 + 1, 0, 1);
         global
             .register_name(atom_name(n), pid, &node)
             .expect("register");
@@ -175,7 +171,7 @@ fn send_to_local_pid_delivers_message() {
         .expect("register");
 
     global
-        .send(&mut node, &name, Term::Atom(atom("hello")))
+        .send(&mut node, &name, Term::Atom(Atom::known("hello")))
         .expect("send");
 
     let event = mb.try_recv().expect("recv ok").expect("message present");
@@ -236,8 +232,8 @@ fn register_two_different_pids_under_different_names_succeeds() {
     let node = test_node();
     let mut global = GlobalHost::new();
 
-    let pid1 = Pid::new(atom("globalhost_test@127.0.0.1"), 1, 0, 1);
-    let pid2 = Pid::new(atom("globalhost_test@127.0.0.1"), 2, 0, 1);
+    let pid1 = Pid::new(Atom::known("globalhost_test@127.0.0.1"), 1, 0, 1);
+    let pid2 = Pid::new(Atom::known("globalhost_test@127.0.0.1"), 2, 0, 1);
 
     global
         .register_name(atom_name("name_one"), pid1, &node)
@@ -302,7 +298,7 @@ fn whereis_name_returns_remote_pid_without_liveness_check() {
     let mut global = GlobalHost::new();
 
     let name = atom_name("remote_service");
-    let remote = Pid::new(atom("other@host"), 1, 0, 1);
+    let remote = Pid::new(Atom::known("other@host"), 1, 0, 1);
     global
         .register_name(name.clone(), remote.clone(), &node)
         .expect("register");
@@ -396,7 +392,7 @@ fn send_to_dead_local_pid_fails() {
         .register_name(name.clone(), dead, &node)
         .expect("register");
 
-    let result = global.send(&mut node, &name, Term::Atom(atom("hi")));
+    let result = global.send(&mut node, &name, Term::Atom(Atom::known("hi")));
     assert!(
         matches!(
             result,
@@ -419,7 +415,7 @@ fn tuple_name_round_trips() {
 
     let mut global = GlobalHost::new();
 
-    let name = Term::Tuple(vec![Term::Atom(atom("shard")), Term::Integer(17)]);
+    let name = Term::Tuple(vec![Term::Atom(Atom::known("shard")), Term::Integer(17)]);
     global
         .register_name(name.clone(), pid.clone(), &node)
         .expect("register tuple name");
@@ -450,13 +446,13 @@ fn distinct_term_names_do_not_collide() {
     let node = test_node();
     let mut global = GlobalHost::new();
 
-    let n1 = Term::Tuple(vec![Term::Atom(atom("shard")), Term::Integer(17)]);
-    let n2 = Term::Tuple(vec![Term::Atom(atom("shard")), Term::Integer(18)]);
+    let n1 = Term::Tuple(vec![Term::Atom(Atom::known("shard")), Term::Integer(17)]);
+    let n2 = Term::Tuple(vec![Term::Atom(Atom::known("shard")), Term::Integer(18)]);
     let n3 = Term::Integer(17);
 
-    let p1 = Pid::new(atom("globalhost_test@127.0.0.1"), 1, 0, 1);
-    let p2 = Pid::new(atom("globalhost_test@127.0.0.1"), 2, 0, 1);
-    let p3 = Pid::new(atom("globalhost_test@127.0.0.1"), 3, 0, 1);
+    let p1 = Pid::new(Atom::known("globalhost_test@127.0.0.1"), 1, 0, 1);
+    let p2 = Pid::new(Atom::known("globalhost_test@127.0.0.1"), 2, 0, 1);
+    let p3 = Pid::new(Atom::known("globalhost_test@127.0.0.1"), 3, 0, 1);
 
     global.register_name(n1, p1, &node).expect("n1");
     global.register_name(n2, p2, &node).expect("n2");

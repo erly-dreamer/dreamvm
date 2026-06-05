@@ -15,10 +15,6 @@ use erly_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
 use erly_rpc::{GleaderSlot, Rpc, Status};
 use erly_symbols::{Atom, NodeName};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn fixture_epmd_opts(fixture: &OtpFixture) -> erly_epmd_blocking::ConnectOptions {
     erly_epmd_blocking::ConnectOptions {
         port: fixture.epmd_port(),
@@ -83,13 +79,13 @@ fn tuple(elements: Vec<Term>) -> Term {
 fn io_ansi_fwrite_args() -> Term {
     proper_list(vec![
         proper_list(vec![
-            Term::Atom(atom("red")),
+            Term::Atom(Atom::known("red")),
             Term::Binary(b"otp29-ansi".to_vec()),
         ]),
         Term::Nil,
         proper_list(vec![tuple(vec![
-            Term::Atom(atom("enabled")),
-            Term::Atom(atom("true")),
+            Term::Atom(Atom::known("enabled")),
+            Term::Atom(Atom::known("true")),
         ])]),
     ])
 }
@@ -102,8 +98,8 @@ fn drive_io_ansi_fwrite(
 ) -> Result<Term, String> {
     let (id, msg) = rpc.call_with_gleader(
         GleaderSlot::Pid(io.pid().clone()),
-        atom("io_ansi"),
-        atom("fwrite"),
+        Atom::known("io_ansi"),
+        Atom::known("fwrite"),
         io_ansi_fwrite_args(),
     );
     handle.send(msg).map_err(|e| format!("send: {e}"))?;
@@ -221,9 +217,9 @@ fn io_ansi_fwrite_falls_back_after_error_request() {
     let release = drive_rpc_call(
         &mut handle,
         &mut rpc,
-        atom("erlang"),
-        atom("system_info"),
-        proper_list(vec![Term::Atom(atom("otp_release"))]),
+        Atom::known("erlang"),
+        Atom::known("system_info"),
+        proper_list(vec![Term::Atom(Atom::known("otp_release"))]),
     )
     .expect("erlang:system_info(otp_release) should complete");
     if charlist_to_string(&release).as_deref() != Some("29") {

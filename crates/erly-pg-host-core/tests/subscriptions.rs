@@ -24,16 +24,12 @@ use erly_symbols::{Atom, Pid, Ref};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn scope() -> Atom {
-    atom("test_scope")
+    Atom::known("test_scope")
 }
 
 fn group(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn stub() -> StubSubstrate {
@@ -48,20 +44,20 @@ fn local_pid(sub: &mut StubSubstrate) -> Pid {
 
 /// A fabricated peer scope pid / remote member on a foreign node.
 fn remote_pid(node: &str, id: u32) -> Pid {
-    Pid::new(atom(node), id, 0, 1)
+    Pid::new(Atom::known(node), id, 0, 1)
 }
 
 /// Feed a peer's `discover` + `local_data` snapshot so its members land in the
 /// host's remote overlay (the path that makes a snapshot global).
 fn seed_remote_member(pg: &mut PgHost<()>, sub: &mut StubSubstrate, peer: &Pid, g: &Term, m: &Pid) {
     let discover = Term::Tuple(vec![
-        Term::Atom(atom("discover")),
+        Term::Atom(Atom::known("discover")),
         Term::Pid(peer.clone()),
         Term::SmallInteger(1),
     ]);
     pg.handle_peer_message(sub, &discover).expect("discover");
     let local_data = Term::Tuple(vec![
-        Term::Atom(atom("local_data")),
+        Term::Atom(Atom::known("local_data")),
         Term::Pid(peer.clone()),
         Term::SmallInteger(1),
         Term::Map(vec![(
@@ -339,7 +335,7 @@ fn monitor_down_notifies_subscribers() {
         erly_node_substrate::SubstrateEvent::MonitorDown {
             ref_: mon_ref,
             target: Term::Pid(member.clone()),
-            reason: Term::Atom(atom("crash")),
+            reason: Term::Atom(Atom::known("crash")),
         },
     )
     .expect("handle monitor down");

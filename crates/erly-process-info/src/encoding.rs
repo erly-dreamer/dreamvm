@@ -28,8 +28,8 @@ pub use erly_rpc::RpcEnvelope;
 /// decoders -- no client-side knowledge of the 17-item set is required.
 pub fn encode_process_info_call(pid: &Pid) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("erlang"),
-        function: atom("process_info"),
+        module: Atom::known("erlang"),
+        function: Atom::known("process_info"),
         args: list(vec![Term::Pid(pid.clone())]),
         label: "erlang:process_info",
     }
@@ -46,8 +46,8 @@ pub fn encode_process_info_items_call(pid: &Pid, items: &[Item]) -> RpcEnvelope 
     let item_terms: Vec<Term> = items.iter().map(Item::to_term).collect();
     let item_list = list(item_terms);
     RpcEnvelope {
-        module: atom("erlang"),
-        function: atom("process_info"),
+        module: Atom::known("erlang"),
+        function: Atom::known("process_info"),
         args: list(vec![Term::Pid(pid.clone()), item_list]),
         label: "erlang:process_info",
     }
@@ -58,8 +58,8 @@ pub fn encode_process_info_items_call(pid: &Pid, items: &[Item]) -> RpcEnvelope 
 /// Returns a list of all live process pids on the remote node.
 pub fn encode_processes_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("erlang"),
-        function: atom("processes"),
+        module: Atom::known("erlang"),
+        function: Atom::known("processes"),
         args: Term::Nil,
         label: "erlang:processes",
     }
@@ -68,10 +68,6 @@ pub fn encode_processes_call() -> RpcEnvelope {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
 
 fn list(elements: Vec<Term>) -> Term {
     if elements.is_empty() {

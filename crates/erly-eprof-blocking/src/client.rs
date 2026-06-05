@@ -15,7 +15,7 @@ use erly_symbols::{Atom, NodeName, Pid};
 use crate::error::EprofClientError;
 use crate::scope::{EprofPattern, EprofScope};
 use crate::wire::{
-    self, RpcEnvelope, encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
+    RpcEnvelope, encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
     encode_eprof_start_call, encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call,
     encode_sleep_call, encode_start_profiling_call, encode_start_profiling_pids_call,
     encode_stop_profiling_call,
@@ -213,8 +213,8 @@ impl<A: Adapter> EprofClient<A> {
     /// Returns the peer's `node()` atom on success.
     pub fn probe(&mut self) -> Result<Atom, EprofClientError> {
         let env = RpcEnvelope {
-            module: wire::atom("erlang"),
-            function: wire::atom("node"),
+            module: Atom::known("erlang"),
+            function: Atom::known("node"),
             args: Term::Nil,
             label: "erlang:node/0",
         };
@@ -599,10 +599,10 @@ fn bootstrap_default_gleader<A: Adapter>(
 ) -> Result<(), EprofClientError> {
     const WHEREIS_LABEL: &str = "erlang:whereis(user)";
     let reply = inner.run_rpc(RpcEnvelope {
-        module: wire::atom("erlang"),
-        function: wire::atom("whereis"),
+        module: Atom::known("erlang"),
+        function: Atom::known("whereis"),
         args: Term::List {
-            elements: vec![Term::Atom(wire::atom("user"))],
+            elements: vec![Term::Atom(Atom::known("user"))],
             tail: Box::new(Term::Nil),
         },
         label: WHEREIS_LABEL,

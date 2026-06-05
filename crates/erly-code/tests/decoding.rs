@@ -18,12 +18,8 @@ use erly_symbols::Atom;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 /// Build a charlist `Term` from a Rust string.
@@ -727,7 +723,7 @@ fn get_mode_non_atom_is_unexpected_reply() {
 #[test]
 fn module_entry_derives_clone_and_eq() {
     let entry = ModuleEntry {
-        module: atom("kernel"),
+        module: Atom::known("kernel"),
         source: ModuleSource::Preloaded,
     };
     let cloned = entry.clone();

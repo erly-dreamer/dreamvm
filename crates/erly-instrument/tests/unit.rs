@@ -1,17 +1,11 @@
 //! Unit tests for erly-instrument.
 
-use std::str::FromStr;
-
 use erly_etf::{Term, encode_with_prefix};
 use erly_instrument::{AllocationOrigin, InstrumentError};
 use erly_symbols::{Atom, Pid, Port};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_str(s).expect("valid atom")
-}
-
 fn ok_envelope(inner: Term) -> Term {
-    Term::Tuple(vec![Term::Atom(atom("ok")), inner])
+    Term::Tuple(vec![Term::Atom(Atom::known("ok")), inner])
 }
 
 fn proper_list(elements: Vec<Term>) -> Term {
@@ -48,10 +42,16 @@ fn allocations_named_origin_decodes() {
         small_int(128),
         small_int(0),
         Term::Map(vec![(
-            Term::Atom(atom("system")),
+            Term::Atom(Atom::known("system")),
             Term::Map(vec![
-                (Term::Atom(atom("heap")), histogram_tuple(vec![1, 2, 3])),
-                (Term::Atom(atom("binary")), histogram_tuple(vec![0, 5])),
+                (
+                    Term::Atom(Atom::known("heap")),
+                    histogram_tuple(vec![1, 2, 3]),
+                ),
+                (
+                    Term::Atom(Atom::known("binary")),
+                    histogram_tuple(vec![0, 5]),
+                ),
             ]),
         )]),
     ]));
@@ -75,8 +75,8 @@ fn allocations_named_origin_decodes() {
 #[test]
 fn allocations_mfa_origin_decodes() {
     let mfa = Term::Tuple(vec![
-        Term::Atom(atom("my_module")),
-        Term::Atom(atom("my_fun")),
+        Term::Atom(Atom::known("my_module")),
+        Term::Atom(Atom::known("my_fun")),
         small_int(2),
     ]);
     let term = ok_envelope(Term::Tuple(vec![
@@ -106,7 +106,7 @@ fn allocations_pid_origin_decodes() {
     // `flags => [per_process]` produces unregistered pids as map
     // keys (registered pids are substituted upstream). Hand-built
     // since the default fixtures stay simple.
-    let pid = Pid::new(atom("erly@host"), 42, 0, 0);
+    let pid = Pid::new(Atom::known("erly@host"), 42, 0, 0);
     let term = ok_envelope(Term::Tuple(vec![
         small_int(128),
         small_int(0),
@@ -122,7 +122,7 @@ fn allocations_pid_origin_decodes() {
 
 #[test]
 fn allocations_port_origin_decodes() {
-    let port = Port::new(atom("erly@host"), 7, 0);
+    let port = Port::new(Atom::known("erly@host"), 7, 0);
     let term = ok_envelope(Term::Tuple(vec![
         small_int(128),
         small_int(0),
@@ -153,9 +153,9 @@ fn allocations_round_trip_through_etf_bytes() {
         small_int(512),
         small_int(4096),
         Term::Map(vec![(
-            Term::Atom(atom("prim_file")),
+            Term::Atom(Atom::known("prim_file")),
             Term::Map(vec![(
-                Term::Atom(atom("driver_event_state")),
+                Term::Atom(Atom::known("driver_event_state")),
                 histogram_tuple(vec![10, 20, 0, 0]),
             )]),
         )]),
@@ -174,8 +174,8 @@ fn allocations_round_trip_through_etf_bytes() {
 #[test]
 fn allocations_not_enabled_envelope() {
     let term = Term::Tuple(vec![
-        Term::Atom(atom("error")),
-        Term::Atom(atom("not_enabled")),
+        Term::Atom(Atom::known("error")),
+        Term::Atom(Atom::known("not_enabled")),
     ]);
     let err = erly_instrument::parse_allocations_term(term).unwrap_err();
     assert!(matches!(err, InstrumentError::NotEnabled));
@@ -183,7 +183,10 @@ fn allocations_not_enabled_envelope() {
 
 #[test]
 fn allocations_bad_envelope_tag() {
-    let term = Term::Tuple(vec![Term::Atom(atom("oops")), Term::Atom(atom("whatever"))]);
+    let term = Term::Tuple(vec![
+        Term::Atom(Atom::known("oops")),
+        Term::Atom(Atom::known("whatever")),
+    ]);
     let err = erly_instrument::parse_allocations_term(term).unwrap_err();
     assert!(matches!(err, InstrumentError::InvalidShape { .. }));
 }
@@ -191,8 +194,8 @@ fn allocations_bad_envelope_tag() {
 #[test]
 fn allocations_unknown_error_reason() {
     let term = Term::Tuple(vec![
-        Term::Atom(atom("error")),
-        Term::Atom(atom("something_else")),
+        Term::Atom(Atom::known("error")),
+        Term::Atom(Atom::known("something_else")),
     ]);
     let err = erly_instrument::parse_allocations_term(term).unwrap_err();
     assert!(matches!(err, InstrumentError::InvalidShape { .. }));
@@ -253,9 +256,9 @@ fn allocations_histogram_bucket_negative_rejected() {
         small_int(128),
         small_int(0),
         Term::Map(vec![(
-            Term::Atom(atom("system")),
+            Term::Atom(Atom::known("system")),
             Term::Map(vec![(
-                Term::Atom(atom("heap")),
+                Term::Atom(Atom::known("heap")),
                 Term::Tuple(vec![small_int(1), small_int(-3)]),
             )]),
         )]),
@@ -276,8 +279,8 @@ fn allocations_histogram_not_tuple_rejected() {
         small_int(128),
         small_int(0),
         Term::Map(vec![(
-            Term::Atom(atom("system")),
-            Term::Map(vec![(Term::Atom(atom("heap")), Term::Nil)]),
+            Term::Atom(Atom::known("system")),
+            Term::Map(vec![(Term::Atom(Atom::known("heap")), Term::Nil)]),
         )]),
     ]));
     let err = erly_instrument::parse_allocations_term(term).unwrap_err();
@@ -290,7 +293,7 @@ fn allocations_block_type_key_not_atom() {
         small_int(128),
         small_int(0),
         Term::Map(vec![(
-            Term::Atom(atom("system")),
+            Term::Atom(Atom::known("system")),
             Term::Map(vec![(small_int(42), histogram_tuple(vec![0]))]),
         )]),
     ]));
@@ -305,12 +308,12 @@ fn allocations_block_type_key_not_atom() {
 #[test]
 fn carriers_decode_one_entry() {
     let carrier = Term::Tuple(vec![
-        Term::Atom(atom("binary_alloc")),
-        Term::Atom(atom("false")),
+        Term::Atom(Atom::known("binary_alloc")),
+        Term::Atom(Atom::known("false")),
         small_int(32768),
         small_int(0),
         proper_list(vec![Term::Tuple(vec![
-            Term::Atom(atom("binary_alloc")),
+            Term::Atom(Atom::known("binary_alloc")),
             small_int(15),
             small_int(4304),
         ])]),
@@ -340,8 +343,8 @@ fn carriers_decode_one_entry() {
 #[test]
 fn carriers_empty_allocations_list_accepted() {
     let carrier = Term::Tuple(vec![
-        Term::Atom(atom("eheap_alloc")),
-        Term::Atom(atom("true")),
+        Term::Atom(Atom::known("eheap_alloc")),
+        Term::Atom(Atom::known("true")),
         small_int(8192),
         small_int(0),
         Term::Nil,
@@ -360,12 +363,12 @@ fn carriers_empty_allocations_list_accepted() {
 #[test]
 fn carriers_round_trip_through_etf_bytes() {
     let carrier = Term::Tuple(vec![
-        Term::Atom(atom("driver_alloc")),
-        Term::Atom(atom("false")),
+        Term::Atom(Atom::known("driver_alloc")),
+        Term::Atom(Atom::known("false")),
         small_int(262144),
         small_int(0),
         proper_list(vec![Term::Tuple(vec![
-            Term::Atom(atom("driver_alloc")),
+            Term::Atom(Atom::known("driver_alloc")),
             small_int(1),
             small_int(32784),
         ])]),
@@ -387,8 +390,8 @@ fn carriers_round_trip_through_etf_bytes() {
 #[test]
 fn carriers_not_enabled_envelope() {
     let term = Term::Tuple(vec![
-        Term::Atom(atom("error")),
-        Term::Atom(atom("not_enabled")),
+        Term::Atom(Atom::known("error")),
+        Term::Atom(Atom::known("not_enabled")),
     ]);
     let err = erly_instrument::parse_carriers_term(term).unwrap_err();
     assert!(matches!(err, InstrumentError::NotEnabled));
@@ -403,7 +406,7 @@ fn carriers_inner_not_2_tuple() {
 
 #[test]
 fn carriers_carrier_not_6_tuple() {
-    let bad = Term::Tuple(vec![Term::Atom(atom("foo")); 5]);
+    let bad = Term::Tuple(vec![Term::Atom(Atom::known("foo")); 5]);
     let term = ok_envelope(Term::Tuple(vec![small_int(512), proper_list(vec![bad])]));
     let err = erly_instrument::parse_carriers_term(term).unwrap_err();
     assert!(matches!(err, InstrumentError::InvalidShape { .. }));
@@ -412,8 +415,8 @@ fn carriers_carrier_not_6_tuple() {
 #[test]
 fn carriers_in_pool_not_boolean() {
     let carrier = Term::Tuple(vec![
-        Term::Atom(atom("eheap_alloc")),
-        Term::Atom(atom("maybe")),
+        Term::Atom(Atom::known("eheap_alloc")),
+        Term::Atom(Atom::known("maybe")),
         small_int(0),
         small_int(0),
         Term::Nil,
@@ -430,7 +433,7 @@ fn carriers_in_pool_not_boolean() {
 #[test]
 fn carriers_in_pool_not_atom() {
     let carrier = Term::Tuple(vec![
-        Term::Atom(atom("eheap_alloc")),
+        Term::Atom(Atom::known("eheap_alloc")),
         small_int(1),
         small_int(0),
         small_int(0),
@@ -448,12 +451,12 @@ fn carriers_in_pool_not_atom() {
 #[test]
 fn carriers_allocation_3tuple_size_negative_rejected() {
     let carrier = Term::Tuple(vec![
-        Term::Atom(atom("eheap_alloc")),
-        Term::Atom(atom("false")),
+        Term::Atom(Atom::known("eheap_alloc")),
+        Term::Atom(Atom::known("false")),
         small_int(0),
         small_int(0),
         proper_list(vec![Term::Tuple(vec![
-            Term::Atom(atom("heap")),
+            Term::Atom(Atom::known("heap")),
             small_int(1),
             small_int(-1),
         ])]),
@@ -475,7 +478,10 @@ fn carriers_allocation_3tuple_size_negative_rejected() {
 
 #[test]
 fn carriers_top_list_not_list() {
-    let term = ok_envelope(Term::Tuple(vec![small_int(512), Term::Atom(atom("nope"))]));
+    let term = ok_envelope(Term::Tuple(vec![
+        small_int(512),
+        Term::Atom(Atom::known("nope")),
+    ]));
     let err = erly_instrument::parse_carriers_term(term).unwrap_err();
     assert!(matches!(err, InstrumentError::InvalidShape { .. }));
 }
@@ -535,8 +541,8 @@ fn histogram_tuple_arity_33_rejected() {
     // OTP cannot emit a histogram with more than 32 slots (HistWidth <= 32 at
     // BIF input). A 33-element tuple is structurally invalid output.
     let carrier = Term::Tuple(vec![
-        Term::Atom(atom("erts_alloc")),
-        Term::Atom(atom("false")),
+        Term::Atom(Atom::known("erts_alloc")),
+        Term::Atom(Atom::known("false")),
         small_int(4096),
         small_int(0),
         Term::Nil,

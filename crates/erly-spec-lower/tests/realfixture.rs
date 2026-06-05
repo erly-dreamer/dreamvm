@@ -31,10 +31,6 @@ use erly_types::{TypeCtx, is_subtype};
 const GEN_SERVER_BEAM: &[u8] =
     include_bytes!("../../erly-behaviours/tests/fixtures/gen_server.beam");
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom")
-}
-
 /// Mutual subtyping = set equality in the lattice.
 fn same(ctx: &TypeCtx, a: erly_types::Type, b: erly_types::Type) -> bool {
     is_subtype(ctx, a, b) && is_subtype(ctx, b, a)
@@ -83,7 +79,7 @@ fn gen_server_specs_lower_from_real_dbgi() {
     let spec = |name: &str, arity: u8| -> &LoweredSpec {
         lowered
             .specs
-            .get(&FunctionRef::new(home.clone(), atom(name), arity))
+            .get(&FunctionRef::new(home.clone(), Atom::known(name), arity))
             .unwrap_or_else(|| panic!("missing lowered spec for {name}/{arity}"))
     };
 
@@ -106,7 +102,7 @@ fn gen_server_specs_lower_from_real_dbgi() {
         same(&ctx, reply.args[1], ctx.any()),
         "reply/2 second arg term() lowers to any()"
     );
-    let ok = ctx.atom_lit(atom("ok"));
+    let ok = ctx.atom_lit(Atom::known("ok"));
     assert!(
         same(&ctx, reply.ret, ok),
         "reply/2 must return the singleton atom `ok`"
@@ -120,14 +116,14 @@ fn gen_server_specs_lower_from_real_dbgi() {
         same(&ctx, abcast.args[0], ctx.atom_any()),
         "abcast/2 first arg is atom()"
     );
-    let abcast_atom = ctx.atom_lit(atom("abcast"));
+    let abcast_atom = ctx.atom_lit(Atom::known("abcast"));
     assert!(
         same(&ctx, abcast.ret, abcast_atom),
         "abcast/2 must return the singleton atom `abcast`"
     );
     // Sanity: a different atom is not a member of the abcast/2 return.
     assert!(
-        !is_subtype(&ctx, ctx.atom_lit(atom("ok")), abcast.ret),
+        !is_subtype(&ctx, ctx.atom_lit(Atom::known("ok")), abcast.ret),
         "`ok` is not the abcast return"
     );
 }

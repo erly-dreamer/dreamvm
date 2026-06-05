@@ -13,12 +13,8 @@ use erly_symbols::Atom;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn make_atom(s: &str) -> Atom {
-    Atom::from_latin1(s.as_bytes()).expect("static atom is valid latin1")
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(make_atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn nil() -> Term {

@@ -24,7 +24,7 @@ use crate::form_patch::{
     FormPatchModuleState, fp_instrument_modules, fp_reset, fp_snapshot, fp_uncover_all,
 };
 use crate::native::{
-    args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode, atom,
+    args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
     is_stdlib_module, parse_coverage_support, parse_get_coverage, parse_reset_coverage,
     parse_set_coverage_mode,
 };
@@ -358,8 +358,8 @@ fn begin_peer<A: Adapter>(
         CoverPath::FormPatch
     } else {
         let (pending_id, msg) = rpc.call(
-            atom("code"),
-            atom("coverage_support"),
+            Atom::known("code"),
+            Atom::known("coverage_support"),
             args_coverage_support(),
         );
         send_msg(adapter, msg)?;
@@ -369,7 +369,7 @@ fn begin_peer<A: Adapter>(
     };
 
     // Step 2: query loaded modules and apply filter.
-    let (pending_id, msg) = rpc.call(atom("erlang"), atom("loaded"), Term::Nil);
+    let (pending_id, msg) = rpc.call(Atom::known("erlang"), Atom::known("loaded"), Term::Nil);
     send_msg(adapter, msg)?;
     let loaded_reply = drive_pending(adapter, rpc, pending_id, timeout, "erlang:loaded/0")?;
     let loaded = parse_loaded_atoms(loaded_reply)?;
@@ -415,8 +415,8 @@ fn begin_peer<A: Adapter>(
     let form_patch_states = match resolved_path {
         CoverPath::Native => {
             let (pending_id, msg) = rpc.call(
-                atom("code"),
-                atom("set_coverage_mode"),
+                Atom::known("code"),
+                Atom::known("set_coverage_mode"),
                 args_set_coverage_mode(config.mode),
             );
             send_msg(adapter, msg)?;
@@ -475,8 +475,8 @@ fn update_anchor_actions_peer<A: Adapter>(
 ) -> Result<(), CoverClientError> {
     use erly_anchor::args_update_anchor;
     let (pending_id, msg) = rpc.call(
-        atom("erly_companion"),
-        atom("update_anchor"),
+        Atom::known("erly_companion"),
+        Atom::known("update_anchor"),
         args_update_anchor(pid, actions),
     );
     send_msg(adapter, msg)?;
@@ -544,8 +544,8 @@ fn native_snapshot<A: Adapter>(
     };
     for module in &cs.instrumented {
         let (pending_id, msg) = rpc.call(
-            atom("code"),
-            atom("get_coverage"),
+            Atom::known("code"),
+            Atom::known("get_coverage"),
             args_get_coverage(cs.mode, module),
         );
         send_msg(adapter, msg)?;
@@ -567,8 +567,8 @@ fn native_reset<A: Adapter>(
 ) -> Result<(), CoverClientError> {
     for module in &cs.instrumented {
         let (pending_id, msg) = rpc.call(
-            atom("code"),
-            atom("reset_coverage"),
+            Atom::known("code"),
+            Atom::known("reset_coverage"),
             args_reset_coverage(module),
         );
         send_msg(adapter, msg)?;
@@ -586,7 +586,11 @@ fn cleanup_anchor<A: Adapter>(
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
     let args = erly_anchor::args_cleanup_anchor(pid, action_count)?;
-    let (pending_id, msg) = rpc.call(atom("erly_companion"), atom("cleanup_anchor"), args);
+    let (pending_id, msg) = rpc.call(
+        Atom::known("erly_companion"),
+        Atom::known("cleanup_anchor"),
+        args,
+    );
     send_msg(adapter, msg)?;
     let reply = drive_pending(
         adapter,

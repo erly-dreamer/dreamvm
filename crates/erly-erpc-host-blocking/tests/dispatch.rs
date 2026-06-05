@@ -58,24 +58,20 @@ impl Drop for SilentPanicHook {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 /// The SPAWN_REQUEST's own ref (the `ReqId`) -- the key the host replies by.
 fn test_ref() -> Ref {
-    Ref::new(atom("test@127.0.0.1"), 1, &[1, 0, 0]).expect("valid ref")
+    Ref::new(Atom::known("test@127.0.0.1"), 1, &[1, 0, 0]).expect("valid ref")
 }
 
 /// The erpc correlation ref (`Res`), embedded in the spawn args as element 0.
 /// OTP generates this with a *separate* `make_ref()` from the spawn ReqId
 /// (`erpc.erl` lines 304-305), so it is deliberately distinct from [`test_ref`].
 fn test_correlation_ref() -> Ref {
-    Ref::new(atom("test@127.0.0.1"), 1, &[2, 0, 0]).expect("valid ref")
+    Ref::new(Atom::known("test@127.0.0.1"), 1, &[2, 0, 0]).expect("valid ref")
 }
 
 fn test_pid() -> Pid {
-    Pid::new(atom("peer@127.0.0.1"), 1, 0, 1)
+    Pid::new(Atom::known("peer@127.0.0.1"), 1, 0, 1)
 }
 
 fn erpc_spawn_request() -> SpawnRequest {
@@ -83,8 +79,8 @@ fn erpc_spawn_request() -> SpawnRequest {
     let args = Term::List {
         elements: vec![
             Term::Reference(test_correlation_ref()),
-            Term::Atom(atom("mymod")),
-            Term::Atom(atom("my_func")),
+            Term::Atom(Atom::known("mymod")),
+            Term::Atom(Atom::known("my_func")),
             Term::Nil,
         ],
         tail: Box::new(Term::Nil),
@@ -93,8 +89,8 @@ fn erpc_spawn_request() -> SpawnRequest {
         from: test_pid(),
         ref_: test_ref(),
         mfa: SpawnMfa {
-            module: atom("erpc"),
-            function: atom("execute_call"),
+            module: Atom::known("erpc"),
+            function: Atom::known("execute_call"),
             arity: 4,
         },
         args,
@@ -113,8 +109,8 @@ fn non_erpc_spawn_request() -> SpawnRequest {
         from: test_pid(),
         ref_: test_ref(),
         mfa: SpawnMfa {
-            module: atom("some_module"),
-            function: atom("some_func"),
+            module: Atom::known("some_module"),
+            function: Atom::known("some_func"),
             arity: 0,
         },
         args: Term::Nil,
@@ -133,7 +129,7 @@ fn non_erpc_spawn_request() -> SpawnRequest {
 /// (`Some(false)`), or absent (`None`).
 fn reply_for(request: SpawnRequest) -> Option<bool> {
     let mut stub = StubSubstrate::new("erpchost@stub");
-    let mut host = ErpcHost::build(|_call: ErpcCall| Term::Atom(atom("ok")), 1);
+    let mut host = ErpcHost::build(|_call: ErpcCall| Term::Atom(Atom::known("ok")), 1);
     host.handle_event(&mut stub, SubstrateEvent::SpawnRequest { request })
         .expect("handle_event");
     stub.ops().into_iter().find_map(|op| match op {
@@ -169,7 +165,7 @@ fn wrong_arity_is_refused() {
 #[test]
 fn wrong_module_is_refused() {
     let mut req = erpc_spawn_request();
-    req.mfa.module = atom("rpc");
+    req.mfa.module = Atom::known("rpc");
     assert_eq!(reply_for(req), Some(false));
 }
 
@@ -180,8 +176,8 @@ fn malformed_args_list_is_refused() {
     req.args = Term::List {
         elements: vec![
             Term::Reference(test_ref()),
-            Term::Atom(atom("m")),
-            Term::Atom(atom("f")),
+            Term::Atom(Atom::known("m")),
+            Term::Atom(Atom::known("f")),
         ],
         tail: Box::new(Term::Nil),
     };
@@ -197,7 +193,7 @@ fn malformed_args_list_is_refused() {
 #[test]
 fn erpc_request_dispatches_and_drains() {
     let mut stub = StubSubstrate::new("erpchost@stub");
-    let mut host = ErpcHost::build(|_call: ErpcCall| Term::Atom(atom("handler_ran")), 1);
+    let mut host = ErpcHost::build(|_call: ErpcCall| Term::Atom(Atom::known("handler_ran")), 1);
 
     let events = host
         .handle_event(
@@ -251,7 +247,7 @@ fn panicking_handler_still_drains_error_result() {
 #[test]
 fn handle_node_events_bridges_node_event() {
     let mut node = Node::start_no_epmd(test_node_config()).expect("node starts");
-    let mut host = ErpcHost::build(|_call: ErpcCall| Term::Atom(atom("ok")), 1);
+    let mut host = ErpcHost::build(|_call: ErpcCall| Term::Atom(Atom::known("ok")), 1);
 
     let events = host
         .handle_node_events(

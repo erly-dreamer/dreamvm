@@ -26,13 +26,9 @@ use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use crate::{ConformanceSubject, DownTarget, Observed};
 
-pub(crate) fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 /// An atom reason term, the common exit / down reason shape.
 fn reason(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 /// `SpawnOptions` for a process that traps exits (`process_flag(trap_exit,
@@ -81,7 +77,7 @@ fn fresh_spawn_classifies_local_and_alive<C: ConformanceSubject>(subject: &mut C
 fn remote_pid_classifies_not_local_but_alive<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let own_creation = own_creation_of(s);
-    let remote = Pid::new(atom("remote_peer@elsewhere"), 1, 0, own_creation);
+    let remote = Pid::new(Atom::known("remote_peer@elsewhere"), 1, 0, own_creation);
     assert!(
         !s.is_local_pid(&remote),
         "a different-node pid must not be local"
@@ -110,7 +106,7 @@ fn stale_incarnation_classifies_not_local<C: ConformanceSubject>(subject: &mut C
 fn register_whereis_unregister_round_trip<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn_local");
-    let reg = atom("conformance_registered");
+    let reg = Atom::known("conformance_registered");
     s.register(reg.clone(), pid.clone())
         .expect("register the live pid");
     assert_eq!(
@@ -140,7 +136,7 @@ fn terminate_local_marks_pid_dead<C: ConformanceSubject>(subject: &mut C) {
 /// An atomic named spawn registers the name, resolvable via whereis.
 fn spawn_local_named_atomically_registers<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
-    let named = atom("conformance_named");
+    let named = Atom::known("conformance_named");
     let (named_pid, _mb) = s
         .spawn_local_named(named.clone(), SpawnOptions::default())
         .expect("spawn_local_named");
@@ -158,7 +154,7 @@ fn register_undefined_name_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn_local");
     assert!(
-        s.register(atom("undefined"), pid).is_err(),
+        s.register(Atom::known("undefined"), pid).is_err(),
         "register(undefined, _) must fail (OTP register/2 rejects this atom)"
     );
 }
@@ -173,7 +169,7 @@ fn register_dead_pid_fails<C: ConformanceSubject>(subject: &mut C) {
     drop(dead_mb);
     s.terminate_local(&dead);
     assert!(
-        s.register(atom("conformance_dead"), dead).is_err(),
+        s.register(Atom::known("conformance_dead"), dead).is_err(),
         "register(name, dead_pid) must fail"
     );
 }
@@ -185,10 +181,11 @@ fn register_pid_with_existing_name_fails<C: ConformanceSubject>(subject: &mut C)
     let (one_pid, _one_mb) = s
         .spawn_local(SpawnOptions::default())
         .expect("spawn one-name pid");
-    s.register(atom("conformance_first"), one_pid.clone())
+    s.register(Atom::known("conformance_first"), one_pid.clone())
         .expect("first name");
     assert!(
-        s.register(atom("conformance_second"), one_pid).is_err(),
+        s.register(Atom::known("conformance_second"), one_pid)
+            .is_err(),
         "register(second, pid_that_already_has_first) must fail"
     );
 }
@@ -198,9 +195,10 @@ fn register_pid_with_existing_name_fails<C: ConformanceSubject>(subject: &mut C)
 fn register_non_local_pid_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let own_creation = own_creation_of(s);
-    let foreign = Pid::new(atom("foreign@host"), 1, 0, own_creation);
+    let foreign = Pid::new(Atom::known("foreign@host"), 1, 0, own_creation);
     assert!(
-        s.register(atom("conformance_foreign"), foreign).is_err(),
+        s.register(Atom::known("conformance_foreign"), foreign)
+            .is_err(),
         "register(name, foreign_pid) must fail"
     );
 }
@@ -510,7 +508,7 @@ fn monitor_by_unregistered_name_fires_noproc<C: ConformanceSubject>(subject: &mu
     let (watcher, mut wb) = s
         .spawn_local(SpawnOptions::default())
         .expect("spawn watcher");
-    let unregistered = atom("conformance_no_such_name");
+    let unregistered = Atom::known("conformance_no_such_name");
     s.monitor(watcher, MonitorTarget::Name(unregistered.clone()))
         .expect("monitor unregistered name");
     assert_eq!(
@@ -538,7 +536,7 @@ fn monitor_by_registered_name_fires_down_on_target_exit<C: ConformanceSubject>(s
     let (watcher, mut wb) = s
         .spawn_local(SpawnOptions::default())
         .expect("spawn watcher");
-    let name = atom("conformance_by_name_target");
+    let name = Atom::known("conformance_by_name_target");
     s.register(name.clone(), target.clone())
         .expect("register target name");
     s.monitor(watcher, MonitorTarget::Name(name.clone()))
@@ -566,7 +564,7 @@ fn demonitor_by_name_stops_down<C: ConformanceSubject>(subject: &mut C) {
     let (watcher, mut wb) = s
         .spawn_local(SpawnOptions::default())
         .expect("spawn watcher");
-    let name = atom("conformance_by_name_demonitor");
+    let name = Atom::known("conformance_by_name_demonitor");
     s.register(name.clone(), target.clone())
         .expect("register target name");
     let mref = s
@@ -610,7 +608,7 @@ fn send_to_local_pid_delivers_message<C: ConformanceSubject>(subject: &mut C) {
     let (target, mut tb) = s
         .spawn_local(SpawnOptions::default())
         .expect("spawn target");
-    let msg = Term::Atom(atom("hello"));
+    let msg = Term::Atom(Atom::known("hello"));
     s.send(SendTarget::LocalPid(target), msg.clone())
         .expect("send to local pid succeeds");
     assert_eq!(
@@ -628,9 +626,9 @@ fn send_to_registered_name_delivers_to_pid<C: ConformanceSubject>(subject: &mut 
     let (target, mut tb) = s
         .spawn_local(SpawnOptions::default())
         .expect("spawn target");
-    let name = atom("conformance_send_target");
+    let name = Atom::known("conformance_send_target");
     s.register(name.clone(), target).expect("register target");
-    let msg = Term::Atom(atom("ping"));
+    let msg = Term::Atom(Atom::known("ping"));
     s.send(SendTarget::LocalName(name), msg.clone())
         .expect("send by name succeeds");
     assert_eq!(
@@ -648,8 +646,8 @@ fn send_to_registered_name_delivers_to_pid<C: ConformanceSubject>(subject: &mut 
 fn send_to_unregistered_name_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let result = s.send(
-        SendTarget::LocalName(atom("conformance_no_such_name")),
-        Term::Atom(atom("ping")),
+        SendTarget::LocalName(Atom::known("conformance_no_such_name")),
+        Term::Atom(Atom::known("ping")),
     );
     assert!(
         result.is_err(),
@@ -673,7 +671,7 @@ fn send_to_unregistered_name_fails<C: ConformanceSubject>(subject: &mut C) {
 /// connected.
 fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
-    let caller_node = atom("caller@127.0.0.1");
+    let caller_node = Atom::known("caller@127.0.0.1");
     let from_pid = Pid::new(caller_node.clone(), 7, 0, 1);
 
     // Bare monitor-ref path (local gen_call, `gen.erl:240-282`).
@@ -681,10 +679,10 @@ fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let mref_envelope = GenCallEnvelope {
         from_pid: from_pid.clone(),
         tag: GenCallTag::Mref(mref),
-        request: Term::Atom(atom("conformance_request")),
+        request: Term::Atom(Atom::known("conformance_request")),
     };
     assert!(
-        s.reply_gen_call(&mref_envelope, Term::Atom(atom("conformance_reply")))
+        s.reply_gen_call(&mref_envelope, Term::Atom(Atom::known("conformance_reply")))
             .is_ok(),
         "reply_gen_call(Mref path) must return Ok; \
          replying to an absent caller is a fire-and-forget no-op"
@@ -695,11 +693,14 @@ fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let alias_envelope = GenCallEnvelope {
         from_pid,
         tag: GenCallTag::Alias(alias_ref),
-        request: Term::Atom(atom("conformance_request_alias")),
+        request: Term::Atom(Atom::known("conformance_request_alias")),
     };
     assert!(
-        s.reply_gen_call(&alias_envelope, Term::Atom(atom("conformance_reply_alias")))
-            .is_ok(),
+        s.reply_gen_call(
+            &alias_envelope,
+            Term::Atom(Atom::known("conformance_reply_alias"))
+        )
+        .is_ok(),
         "reply_gen_call(Alias path) must return Ok; \
          replying via DOP_ALIAS_SEND to an absent caller is a no-op"
     );
@@ -736,7 +737,7 @@ fn reply_spawn_request_returns_ok<C: ConformanceSubject>(subject: &mut C) {
 
     // Refused path: same contract, different decision.
     let request_ref2 = s.local_ref();
-    let reason = atom("system_limit");
+    let reason = Atom::known("system_limit");
     assert!(
         s.reply_spawn_request(&request_ref2, SpawnResponse::Refused { reason })
             .is_ok(),

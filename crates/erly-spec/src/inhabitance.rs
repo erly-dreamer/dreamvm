@@ -262,20 +262,16 @@ mod tests {
 
     use crate::types::{SpecDb, TypeDecl, TypeDeclKind};
 
-    fn atom(s: &str) -> Atom {
-        s.parse().unwrap()
-    }
-
     fn module() -> ModuleRef {
-        ModuleRef::Erlang(atom("m"))
+        ModuleRef::Erlang(Atom::known("m"))
     }
 
     fn tref(name: &str) -> TypeRef {
-        TypeRef::new(module(), atom(name), 0)
+        TypeRef::new(module(), Atom::known(name), 0)
     }
 
     fn tref_arity(name: &str, arity: u8) -> TypeRef {
-        TypeRef::new(module(), atom(name), arity)
+        TypeRef::new(module(), Atom::known(name), arity)
     }
 
     /// Make a SpecDb that contains only the given type declarations.
@@ -306,10 +302,10 @@ mod tests {
     fn local_call(name: &str, arity: usize) -> TypeExpr {
         TypeExpr::Call {
             module: None,
-            name: atom(name),
+            name: Atom::known(name),
             args: vec![
                 TypeExpr::Var {
-                    name: atom("_"),
+                    name: Atom::known("_"),
                     anno: Anno::default()
                 };
                 arity
@@ -321,7 +317,7 @@ mod tests {
     fn builtin(name: &str) -> TypeExpr {
         TypeExpr::Call {
             module: None,
-            name: atom(name),
+            name: Atom::known(name),
             args: Vec::new(),
             anno: Anno::default(),
         }
@@ -329,8 +325,8 @@ mod tests {
 
     fn remote_call(module_name: &str, name: &str) -> TypeExpr {
         TypeExpr::Call {
-            module: Some(atom(module_name)),
-            name: atom(name),
+            module: Some(Atom::known(module_name)),
+            name: Atom::known(name),
             args: Vec::new(),
             anno: Anno::default(),
         }
@@ -446,7 +442,7 @@ mod tests {
         let body = TypeExpr::Union {
             variants: vec![
                 TypeExpr::Atom {
-                    value: atom("leaf"),
+                    value: Atom::known("leaf"),
                     anno: Anno::default(),
                 },
                 TypeExpr::Tuple {
@@ -489,10 +485,10 @@ mod tests {
         let decl = TypeDecl {
             kind: TypeDeclKind::Type,
             type_ref: tr.clone(),
-            params: vec![atom("A")],
+            params: vec![Atom::known("A")],
             body: TypeExpr::Tuple {
                 elements: vec![TypeExpr::Var {
-                    name: atom("A"),
+                    name: Atom::known("A"),
                     anno: Anno::default(),
                 }],
                 anno: Anno::default(),

@@ -15,12 +15,8 @@ use erly_cprof_blocking::CprofScope;
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 // ---------------------------------------------------------------------------
@@ -42,7 +38,7 @@ fn start_all_encodes_cprof_start_no_args() {
 
 #[test]
 fn start_module_encodes_single_atom_arg() {
-    let m = atom("lists");
+    let m = Atom::known("lists");
     let env = encode_start_call(&CprofScope::Module(m.clone())).unwrap();
     assert_eq!(env.module.as_str(), "cprof");
     assert_eq!(env.function.as_str(), "start");
@@ -63,8 +59,8 @@ fn start_module_encodes_single_atom_arg() {
 
 #[test]
 fn start_function_encodes_two_atom_args() {
-    let m = atom("lists");
-    let f = atom("sort");
+    let m = Atom::known("lists");
+    let f = Atom::known("sort");
     let env = encode_start_call(&CprofScope::Function(m.clone(), f.clone())).unwrap();
     assert_eq!(env.label, "cprof:start/2");
     match &env.args {
@@ -84,8 +80,8 @@ fn start_function_encodes_two_atom_args() {
 
 #[test]
 fn start_mfa_encodes_module_function_arity() {
-    let m = atom("lists");
-    let f = atom("sort");
+    let m = Atom::known("lists");
+    let f = Atom::known("sort");
     let env = encode_start_call(&CprofScope::Mfa(m.clone(), f.clone(), 1)).unwrap();
     assert_eq!(env.label, "cprof:start/3");
     match &env.args {
@@ -102,7 +98,7 @@ fn start_mfa_encodes_module_function_arity() {
 
 #[test]
 fn start_mfa_arity_zero_encodes_small_integer_zero() {
-    let env = encode_start_call(&CprofScope::Mfa(atom("m"), atom("f"), 0)).unwrap();
+    let env = encode_start_call(&CprofScope::Mfa(Atom::known("m"), Atom::known("f"), 0)).unwrap();
     match &env.args {
         Term::List { elements, .. } => {
             assert_eq!(elements[2], Term::SmallInteger(0));
@@ -114,7 +110,7 @@ fn start_mfa_arity_zero_encodes_small_integer_zero() {
 #[test]
 fn start_mfa_arity_255_encodes_small_integer_255() {
     // 255 is the maximum arity that encodes without truncation.
-    let env = encode_start_call(&CprofScope::Mfa(atom("m"), atom("f"), 255)).unwrap();
+    let env = encode_start_call(&CprofScope::Mfa(Atom::known("m"), Atom::known("f"), 255)).unwrap();
     match &env.args {
         Term::List { elements, .. } => {
             assert_eq!(elements[2], Term::SmallInteger(255));
@@ -129,12 +125,16 @@ fn start_mfa_arity_over_255_returns_typed_error() {
     // beyond 255 surface a typed `WireEncodeError::ArityOutOfRange`
     // instead of silently truncating via `as u8`.
     use erly_cprof_blocking::WireEncodeError;
-    let err = encode_start_call(&CprofScope::Mfa(atom("m"), atom("f"), 256))
+    let err = encode_start_call(&CprofScope::Mfa(Atom::known("m"), Atom::known("f"), 256))
         .expect_err("arity 256 must error");
     assert_eq!(err, WireEncodeError::ArityOutOfRange { arity: 256 });
 
-    let err = encode_start_call(&CprofScope::Mfa(atom("m"), atom("f"), u32::MAX))
-        .expect_err("u32::MAX arity must error");
+    let err = encode_start_call(&CprofScope::Mfa(
+        Atom::known("m"),
+        Atom::known("f"),
+        u32::MAX,
+    ))
+    .expect_err("u32::MAX arity must error");
     assert_eq!(err, WireEncodeError::ArityOutOfRange { arity: u32::MAX });
 }
 
@@ -243,7 +243,7 @@ fn analyse1_large_limit_encodes_integer() {
 
 #[test]
 fn analyse2_encodes_module_atom_and_limit() {
-    let m = atom("lists");
+    let m = Atom::known("lists");
     let env = encode_analyse2_call(&m, 1);
     assert_eq!(env.label, "cprof:analyse/2");
     match &env.args {
@@ -294,7 +294,7 @@ fn analyse1_limit_above_i32_max_encodes_as_bigint() {
 #[test]
 fn analyse2_limit_above_i32_max_encodes_as_bigint() {
     let limit: u32 = 3_000_000_000;
-    let m = atom("my_app");
+    let m = Atom::known("my_app");
     let env = encode_analyse2_call(&m, limit);
     match &env.args {
         Term::List { elements, .. } => match &elements[1] {

@@ -12,12 +12,8 @@ use erly_symbols::Atom;
 // Construction helpers
 // ---------------------------------------------------------------------------
 
-fn atom_val(s: &str) -> Atom {
-    s.parse().expect("atom")
-}
-
 fn term_atom(s: &str) -> Term {
-    Term::Atom(atom_val(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn small_int(n: u8) -> Term {
@@ -119,7 +115,7 @@ fn function_form_one_clause() {
             clauses,
             anno: a,
         } => {
-            assert_eq!(name, atom_val("foo"));
+            assert_eq!(name, Atom::known("foo"));
             assert_eq!(arity, 0);
             assert_eq!(clauses.len(), 1);
             assert_eq!(a, Anno::new(1));
@@ -173,7 +169,7 @@ fn export_record_form() {
     let form = parse_form(term).unwrap();
     match form {
         Form::ExportRecord { entries, anno: a } => {
-            assert_eq!(entries, vec![atom_val("point")]);
+            assert_eq!(entries, vec![Atom::known("point")]);
             assert_eq!(a, Anno::new(1));
         }
         other => panic!("expected ExportRecord, got {other:?}"),
@@ -192,7 +188,7 @@ fn record_form_no_fields() {
             fields,
             anno: a,
         } => {
-            assert_eq!(name, atom_val("point"));
+            assert_eq!(name, Atom::known("point"));
             assert!(fields.is_empty());
             assert_eq!(a, Anno::new(1));
         }
@@ -214,9 +210,9 @@ fn record_form_field_with_default() {
     let form = parse_form(term).unwrap();
     match form {
         Form::Record { name, fields, .. } => {
-            assert_eq!(name, atom_val("point"));
+            assert_eq!(name, Atom::known("point"));
             assert_eq!(fields.len(), 1);
-            assert_eq!(fields[0].name, atom_val("x"));
+            assert_eq!(fields[0].name, Atom::known("x"));
             assert!(fields[0].default.is_some());
             assert!(fields[0].field_type.is_none());
         }
@@ -351,7 +347,7 @@ fn type_form_no_params() {
             anno: a,
         } => {
             assert_eq!(kind, TypeKind::Type);
-            assert_eq!(name, atom_val("mytype"));
+            assert_eq!(name, Atom::known("mytype"));
             assert!(params.is_empty());
             assert_eq!(a, Anno::new(1));
             // body is TypeExpr::Call { name: "any", args: [] }
@@ -362,7 +358,7 @@ fn type_form_no_params() {
                     args,
                     ..
                 } => {
-                    assert_eq!(n, atom_val("any"));
+                    assert_eq!(n, Atom::known("any"));
                     assert!(args.is_empty());
                 }
                 other => panic!("expected TypeExpr::Call(any), got {other:?}"),
@@ -384,7 +380,7 @@ fn opaque_form_with_param() {
         Form::Type { kind, params, .. } => {
             assert_eq!(kind, TypeKind::Opaque);
             assert_eq!(params.len(), 1);
-            assert_eq!(params[0].name, atom_val("T"));
+            assert_eq!(params[0].name, Atom::known("T"));
         }
         other => panic!("expected Type(Opaque), got {other:?}"),
     }
@@ -405,9 +401,9 @@ fn nominal_form_with_param() {
             kind, name, params, ..
         } => {
             assert_eq!(kind, TypeKind::Nominal);
-            assert_eq!(name, atom_val("mynominal"));
+            assert_eq!(name, Atom::known("mynominal"));
             assert_eq!(params.len(), 1);
-            assert_eq!(params[0].name, atom_val("T"));
+            assert_eq!(params[0].name, Atom::known("T"));
         }
         other => panic!("expected Type(Nominal), got {other:?}"),
     }
@@ -435,7 +431,7 @@ fn local_spec_form() {
             ..
         } => {
             assert_eq!(target, SpecTarget::Local);
-            assert_eq!(name, atom_val("foo"));
+            assert_eq!(name, Atom::known("foo"));
             assert_eq!(arity, 0);
             assert_eq!(clauses.len(), 1);
         }
@@ -513,10 +509,10 @@ fn remote_spec_form() {
             assert_eq!(
                 target,
                 SpecTarget::Remote {
-                    module: atom_val("mymod")
+                    module: Atom::known("mymod")
                 }
             );
-            assert_eq!(name, atom_val("foo"));
+            assert_eq!(name, Atom::known("foo"));
             assert_eq!(arity, 0);
         }
         other => panic!("expected Spec(Remote), got {other:?}"),
@@ -539,7 +535,7 @@ fn callback_form() {
             ..
         } => {
             assert_eq!(target, SpecTarget::Callback);
-            assert_eq!(name, atom_val("init"));
+            assert_eq!(name, Atom::known("init"));
             assert_eq!(arity, 1);
         }
         other => panic!("expected Spec(Callback), got {other:?}"),
@@ -626,7 +622,7 @@ fn parse_forms_with_complex_forms() {
     ]);
 
     let module = parse_forms(forms).unwrap();
-    assert_eq!(module.name, atom_val("testmod"));
+    assert_eq!(module.name, Atom::known("testmod"));
     assert_eq!(module.forms.len(), 6);
     assert!(matches!(module.forms[1], Form::Record { .. }));
     assert!(matches!(module.forms[2], Form::Type { .. }));

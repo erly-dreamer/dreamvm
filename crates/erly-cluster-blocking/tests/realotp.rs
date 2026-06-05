@@ -26,10 +26,6 @@ use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
-}
-
 /// Establish a warmed [`ClusterClient`] against `fixture` using `probe` as the
 /// readiness sentinel.
 ///
@@ -112,7 +108,7 @@ fn cluster_live_verbs_against_real_otp() {
     );
 
     eprintln!("--- whereis ---");
-    let init_target = live.whereis(atom("init")).expect("whereis init");
+    let init_target = live.whereis(Atom::known("init")).expect("whereis init");
     assert!(init_target.is_some(), "init should be a registered process");
 
     eprintln!("--- is_alive ---");
@@ -137,7 +133,7 @@ fn cluster_live_verbs_against_real_otp() {
 
     eprintln!("--- supervision_tree ---");
     let tree = live
-        .supervision_tree(SupervisorRef::Name(atom("kernel_sup")))
+        .supervision_tree(SupervisorRef::Name(Atom::known("kernel_sup")))
         .expect("supervision_tree kernel_sup");
     assert!(
         !tree.children.is_empty(),
@@ -146,7 +142,7 @@ fn cluster_live_verbs_against_real_otp() {
 
     eprintln!("--- application_master ---");
     let _master = live
-        .application_master(atom("kernel"))
+        .application_master(Atom::known("kernel"))
         .expect("application_master kernel");
 
     eprintln!("--- ets_all ---");
@@ -164,7 +160,7 @@ fn cluster_live_verbs_against_real_otp() {
     assert!(ets_info.memory.is_some(), "ets:info should return memory");
 
     eprintln!("--- ets_fixed ---");
-    let ac_tab = EtsTableId::Name(atom("ac_tab"));
+    let ac_tab = EtsTableId::Name(Atom::known("ac_tab"));
     let fixed = live.ets_fixed(ac_tab.clone()).expect("ets_fixed");
     assert_eq!(fixed, Some(false), "ac_tab should not be fixed");
 
@@ -274,7 +270,7 @@ fn cluster_live_verbs_against_real_otp() {
 
     eprintln!("--- whereis_globally ---");
     let _pid = live
-        .whereis_globally(Term::Atom(atom("init")))
+        .whereis_globally(Term::Atom(Atom::known("init")))
         .expect("whereis_globally init");
 
     live.close();
@@ -300,7 +296,7 @@ fn ets_first_keys_returns_companion_required_without_anchor() {
 
     let mut live = connect_to_fixture(&fixture, "clivcmpanion");
 
-    let table = EtsTableId::Name(atom("ac_tab"));
+    let table = EtsTableId::Name(Atom::known("ac_tab"));
     let result = live.ets_first_keys(table, 5);
 
     // Without `erly_companion` loaded, probe_companion returns

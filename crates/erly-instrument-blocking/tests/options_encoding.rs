@@ -16,12 +16,8 @@ use erly_instrument_blocking::_internals::{encode_allocations_call, encode_carri
 use erly_instrument_blocking::{AllocationFlags, AllocationsOptions, CarriersOptions};
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn list(elements: Vec<Term>) -> Term {
@@ -73,7 +69,10 @@ fn allocations_scheduler_ids_only() {
 #[test]
 fn allocations_allocator_types_only() {
     let env = encode_allocations_call(&AllocationsOptions {
-        allocator_types: Some(vec![atom("binary_alloc"), atom("eheap_alloc")]),
+        allocator_types: Some(vec![
+            Atom::known("binary_alloc"),
+            Atom::known("eheap_alloc"),
+        ]),
         ..Default::default()
     });
     let pairs = extract_map(&env.args);
@@ -198,7 +197,7 @@ fn allocations_flags_all_three() {
 fn allocations_all_fields_key_order() {
     let env = encode_allocations_call(&AllocationsOptions {
         scheduler_ids: Some(vec![1]),
-        allocator_types: Some(vec![atom("eheap_alloc")]),
+        allocator_types: Some(vec![Atom::known("eheap_alloc")]),
         histogram_start: Some(128),
         histogram_width: Some(18),
         flags: AllocationFlags {
@@ -270,7 +269,7 @@ fn carriers_scheduler_ids_only() {
 #[test]
 fn carriers_allocator_types_only() {
     let env = encode_carriers_call(&CarriersOptions {
-        allocator_types: Some(vec![atom("ll_alloc")]),
+        allocator_types: Some(vec![Atom::known("ll_alloc")]),
         ..Default::default()
     });
     let pairs = extract_map(&env.args);
@@ -308,7 +307,7 @@ fn carriers_histogram_width_only() {
 fn carriers_all_fields_key_order() {
     let env = encode_carriers_call(&CarriersOptions {
         scheduler_ids: Some(vec![0]),
-        allocator_types: Some(vec![atom("sl_alloc")]),
+        allocator_types: Some(vec![Atom::known("sl_alloc")]),
         histogram_start: Some(512),
         histogram_width: Some(14),
     });

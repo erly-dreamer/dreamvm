@@ -39,10 +39,6 @@ use erly_code_host_blocking::{CodeHost, CodeHostError, ModuleEntry, handle_mailb
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn test_node_config() -> NodeConfig {
     NodeConfig {
         name: NodeName::parse("codehost_blocking_test@127.0.0.1").expect("valid name"),
@@ -72,7 +68,7 @@ fn beam_bytes() -> Vec<u8> {
 
 fn test_module() -> ModuleEntry {
     ModuleEntry {
-        module: atom("mymod"),
+        module: Atom::known("mymod"),
         object_code: beam_bytes(),
         source_path: PathBuf::from("/usr/lib/erlang/mymod.beam"),
     }
@@ -115,10 +111,10 @@ fn get_object_code_known_module_returns_tuple() {
     let mut node = test_node();
     let host = CodeHost::with_substrate(&mut node, vec![test_module()]).expect("creates ok");
 
-    let result = host.get_object_code(&atom("mymod"));
+    let result = host.get_object_code(&Atom::known("mymod"));
     match result {
         Term::Tuple(ref fields) if fields.len() == 3 => {
-            assert_eq!(fields[0], Term::Atom(atom("mymod")));
+            assert_eq!(fields[0], Term::Atom(Atom::known("mymod")));
             assert!(matches!(fields[1], Term::Binary(_)));
         }
         other => panic!("expected 3-tuple, got {other:?}"),
@@ -130,8 +126,8 @@ fn get_object_code_unknown_module_returns_error_atom() {
     let mut node = test_node();
     let host = CodeHost::with_substrate(&mut node, vec![test_module()]).expect("creates ok");
 
-    let result = host.get_object_code(&atom("unknown_mod"));
-    assert_eq!(result, Term::Atom(atom("error")));
+    let result = host.get_object_code(&Atom::known("unknown_mod"));
+    assert_eq!(result, Term::Atom(Atom::known("error")));
 }
 
 // ---------------------------------------------------------------------------
@@ -143,10 +139,10 @@ fn is_loaded_known_module_returns_file_tuple() {
     let mut node = test_node();
     let host = CodeHost::with_substrate(&mut node, vec![test_module()]).expect("creates ok");
 
-    let result = host.is_loaded(&atom("mymod"));
+    let result = host.is_loaded(&Atom::known("mymod"));
     match result {
         Term::Tuple(ref fields) if fields.len() == 2 => {
-            assert_eq!(fields[0], Term::Atom(atom("file")));
+            assert_eq!(fields[0], Term::Atom(Atom::known("file")));
         }
         other => panic!("expected 2-tuple {{file, Filename}}, got {other:?}"),
     }
@@ -157,8 +153,8 @@ fn is_loaded_unknown_module_returns_false_atom() {
     let mut node = test_node();
     let host = CodeHost::with_substrate(&mut node, vec![test_module()]).expect("creates ok");
 
-    let result = host.is_loaded(&atom("not_loaded"));
-    assert_eq!(result, Term::Atom(atom("false")));
+    let result = host.is_loaded(&Atom::known("not_loaded"));
+    assert_eq!(result, Term::Atom(Atom::known("false")));
 }
 
 // ---------------------------------------------------------------------------
@@ -182,9 +178,9 @@ fn spawn_caller(node: &mut Node) -> (erly_symbols::Pid, Mailbox) {
 
 fn code_call_message(node: &mut Node, op: &str, module: Atom) -> MailboxEvent {
     let caller_pid = node.local_pid();
-    let request = Term::Tuple(vec![Term::Atom(atom(op)), Term::Atom(module)]);
+    let request = Term::Tuple(vec![Term::Atom(Atom::known(op)), Term::Atom(module)]);
     let msg = Term::Tuple(vec![
-        Term::Atom(atom("code_call")),
+        Term::Atom(Atom::known("code_call")),
         Term::Pid(caller_pid),
         request,
     ]);
@@ -198,7 +194,7 @@ fn handle_mailbox_event_get_object_code_dispatches() {
 
     // The host tries to send the reply to the caller pid. The pid has no
     // subscribed mailbox so the send dead-letters silently.
-    let event = code_call_message(&mut node, "get_object_code", atom("mymod"));
+    let event = code_call_message(&mut node, "get_object_code", Atom::known("mymod"));
     let result = handle_mailbox_event(&mut host, &mut node, event);
     assert!(result.is_ok(), "handle should not error: {result:?}");
 }
@@ -221,11 +217,11 @@ fn handle_mailbox_event_is_loaded_over_code_call_sends_no_reply() {
     let (caller_pid, mut caller_mailbox) = spawn_caller(&mut node);
 
     let request = Term::Tuple(vec![
-        Term::Atom(atom("is_loaded")),
-        Term::Atom(atom("mymod")),
+        Term::Atom(Atom::known("is_loaded")),
+        Term::Atom(Atom::known("mymod")),
     ]);
     let msg = Term::Tuple(vec![
-        Term::Atom(atom("code_call")),
+        Term::Atom(Atom::known("code_call")),
         Term::Pid(caller_pid),
         request,
     ]);
@@ -251,11 +247,11 @@ fn handle_mailbox_event_unrecognised_request_sends_no_reply() {
     let (caller_pid, mut caller_mailbox) = spawn_caller(&mut node);
 
     let request = Term::Tuple(vec![
-        Term::Atom(atom("unknown_op")),
-        Term::Atom(atom("mymod")),
+        Term::Atom(Atom::known("unknown_op")),
+        Term::Atom(Atom::known("mymod")),
     ]);
     let msg = Term::Tuple(vec![
-        Term::Atom(atom("code_call")),
+        Term::Atom(Atom::known("code_call")),
         Term::Pid(caller_pid),
         request,
     ]);
@@ -274,7 +270,7 @@ fn handle_mailbox_event_ignores_unrecognised_message() {
     let mut node = test_node();
     let mut host = CodeHost::with_substrate(&mut node, vec![]).expect("creates ok");
 
-    let event = MailboxEvent::Message(Term::Atom(atom("some_other_message")));
+    let event = MailboxEvent::Message(Term::Atom(Atom::known("some_other_message")));
     let result = handle_mailbox_event(&mut host, &mut node, event);
     assert!(result.is_ok(), "unrecognised message should not error");
 }
@@ -285,8 +281,11 @@ fn empty_module_table_returns_error_for_any_module() {
     let host = CodeHost::with_substrate(&mut node, vec![]).expect("creates ok");
 
     assert_eq!(
-        host.get_object_code(&atom("erlang")),
-        Term::Atom(atom("error"))
+        host.get_object_code(&Atom::known("erlang")),
+        Term::Atom(Atom::known("error"))
     );
-    assert_eq!(host.is_loaded(&atom("kernel")), Term::Atom(atom("false")));
+    assert_eq!(
+        host.is_loaded(&Atom::known("kernel")),
+        Term::Atom(Atom::known("false"))
+    );
 }

@@ -46,10 +46,6 @@ use erly_file_host_blocking::{
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn test_node_config() -> NodeConfig {
     NodeConfig {
         name: NodeName::parse("filehost_blocking_test@127.0.0.1").expect("valid name"),
@@ -93,7 +89,7 @@ fn make_envelope(node: &mut Node, request: Term) -> erly_node_blocking::GenCallE
 /// `dispatch_reg_send` decodes this shape and delivers `MailboxEvent::GenCall`
 /// to the named process's mailbox.
 fn gen_call_term(from_pid: Pid, tag_ref: Ref, request: Term) -> Term {
-    let gen_call_atom = Term::Atom(atom("$gen_call"));
+    let gen_call_atom = Term::Atom(Atom::known("$gen_call"));
     let from_tuple = Term::Tuple(vec![Term::Pid(from_pid), Term::Reference(tag_ref)]);
     Term::Tuple(vec![gen_call_atom, from_tuple, request])
 }
@@ -163,7 +159,7 @@ fn handle_mailbox_event_read_file_ok_returns_ok() {
     .expect("host");
 
     let request = Term::Tuple(vec![
-        Term::Atom(atom("read_file")),
+        Term::Atom(Atom::known("read_file")),
         Term::Binary(b"data.bin".to_vec()),
     ]);
     let envelope = make_envelope(&mut node, request);
@@ -190,7 +186,7 @@ fn handle_mailbox_event_read_file_enoent_returns_ok() {
     .expect("host");
 
     let request = Term::Tuple(vec![
-        Term::Atom(atom("read_file")),
+        Term::Atom(Atom::known("read_file")),
         Term::Binary(b"no_such_file.txt".to_vec()),
     ]);
     let envelope = make_envelope(&mut node, request);
@@ -215,7 +211,7 @@ fn handle_mailbox_event_non_gencall_is_noop() {
     )
     .expect("host");
 
-    let event = MailboxEvent::Message(Term::Atom(atom("some_unrelated_message")));
+    let event = MailboxEvent::Message(Term::Atom(Atom::known("some_unrelated_message")));
     let result = handle_mailbox_event(&mut host, &mut node, event);
     assert!(
         result.is_ok(),
@@ -253,12 +249,12 @@ fn send_to_named_host_delivers_message_event_locally() {
     let caller_ref = node.local_ref();
 
     let request = Term::Tuple(vec![
-        Term::Atom(atom("read_file")),
+        Term::Atom(Atom::known("read_file")),
         Term::Binary(b"test.txt".to_vec()),
     ]);
     let msg = gen_call_term(caller_pid, caller_ref, request);
 
-    node.send(SendTarget::LocalName(atom("file_server_2")), msg)
+    node.send(SendTarget::LocalName(Atom::known("file_server_2")), msg)
         .expect("send to registered name");
 
     // Local `send` bypasses dispatch_reg_send; the host receives a raw Message.
@@ -297,7 +293,7 @@ fn handle_mailbox_event_list_dir_returns_ok() {
     .expect("host");
 
     let request = Term::Tuple(vec![
-        Term::Atom(atom("list_dir")),
+        Term::Atom(Atom::known("list_dir")),
         Term::Binary(b".".to_vec()),
     ]);
     let envelope = make_envelope(&mut node, request);
@@ -322,7 +318,7 @@ fn handle_mailbox_event_get_cwd_returns_ok() {
     .expect("host");
 
     // OTP supports both `get_cwd` (bare atom) and `{get_cwd}` (1-tuple).
-    let request = Term::Atom(atom("get_cwd"));
+    let request = Term::Atom(Atom::known("get_cwd"));
     let envelope = make_envelope(&mut node, request);
     let event = MailboxEvent::GenCall { envelope };
     let result = handle_mailbox_event(&mut host, &mut node, event);

@@ -465,18 +465,14 @@ mod tests {
     use erly_symbols::{Atom, ModuleRef};
     use erly_types::{is_subtype, is_subtype_in};
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("test atom")
-    }
-
     fn module() -> ModuleRef {
-        ModuleRef::Erlang(atom("m"))
+        ModuleRef::Erlang(Atom::known("m"))
     }
 
     fn builtin(name: &str) -> TypeExpr {
         TypeExpr::Call {
             module: None,
-            name: atom(name),
+            name: Atom::known(name),
             args: Vec::new(),
             anno: Anno::default(),
         }
@@ -485,7 +481,7 @@ mod tests {
     fn local_call(name: &str, args: Vec<TypeExpr>) -> TypeExpr {
         TypeExpr::Call {
             module: None,
-            name: atom(name),
+            name: Atom::known(name),
             args,
             anno: Anno::default(),
         }
@@ -493,7 +489,7 @@ mod tests {
 
     fn atom_lit(value: &str) -> TypeExpr {
         TypeExpr::Atom {
-            value: atom(value),
+            value: Atom::known(value),
             anno: Anno::default(),
         }
     }
@@ -514,7 +510,7 @@ mod tests {
 
     fn var(name: &str) -> TypeExpr {
         TypeExpr::Var {
-            name: atom(name),
+            name: Atom::known(name),
             anno: Anno::default(),
         }
     }
@@ -536,7 +532,7 @@ mod tests {
     ) -> Form {
         Form::Spec {
             target: SpecTarget::Local,
-            name: atom(name),
+            name: Atom::known(name),
             arity: args.len() as u32,
             clauses: vec![FunctionType {
                 args,
@@ -551,7 +547,7 @@ mod tests {
     /// A `V :: Bound` (`is_subtype`) constraint.
     fn constraint(v: &str, bound: TypeExpr) -> TypeConstraint {
         TypeConstraint {
-            name: atom("is_subtype"),
+            name: Atom::known("is_subtype"),
             args: vec![var(v), bound],
             anno: Anno::default(),
         }
@@ -561,8 +557,13 @@ mod tests {
     fn type_form(kind: AstTypeKind, name: &str, params: &[&str], body: TypeExpr) -> Form {
         Form::Type {
             kind,
-            name: atom(name),
-            params: params.iter().map(|p| TypeVar { name: atom(p) }).collect(),
+            name: Atom::known(name),
+            params: params
+                .iter()
+                .map(|p| TypeVar {
+                    name: Atom::known(p),
+                })
+                .collect(),
             body,
             anno: Anno::default(),
         }
@@ -572,7 +573,7 @@ mod tests {
     fn spec_form(name: &str, args: Vec<TypeExpr>, ret: TypeExpr) -> Form {
         Form::Spec {
             target: SpecTarget::Local,
-            name: atom(name),
+            name: Atom::known(name),
             arity: args.len() as u32,
             clauses: vec![FunctionType {
                 args,
@@ -589,7 +590,7 @@ mod tests {
     }
 
     fn only_spec<'a>(specs: &'a LoweredSpecs, name: &str, arity: u8) -> &'a LoweredSpec {
-        let fref = FunctionRef::new(module(), atom(name), arity);
+        let fref = FunctionRef::new(module(), Atom::known(name), arity);
         specs.specs.get(&fref).expect("spec present")
     }
 
@@ -618,7 +619,7 @@ mod tests {
         let ctx = TypeCtx::new();
         let db = build(vec![Form::Spec {
             target: SpecTarget::Local,
-            name: atom("g"),
+            name: Atom::known("g"),
             arity: 1,
             clauses: vec![
                 FunctionType {
@@ -820,9 +821,9 @@ mod tests {
         // The body is registered: a `leaf` atom is a member of tree(),
         // and the subtype check terminates (expand limits) rather than
         // diverging.
-        let leaf = ctx.atom_lit(atom("leaf"));
+        let leaf = ctx.atom_lit(Atom::known("leaf"));
         assert!(is_subtype(&ctx, leaf, ret), "leaf must inhabit tree()");
-        let node = ctx.tuple(vec![ctx.atom_lit(atom("node")), ret, ret]);
+        let node = ctx.tuple(vec![ctx.atom_lit(Atom::known("node")), ret, ret]);
         assert!(
             is_subtype(&ctx, node, ret),
             "a node tuple must inhabit tree()"
@@ -844,7 +845,7 @@ mod tests {
         let lowered = lower_spec_db(&ctx, &db);
         let ret = only_spec(&lowered, "mk", 0).clauses[0].ret;
         // box(integer()) resolves to {boxed, integer()}.
-        let expected = ctx.tuple(vec![ctx.atom_lit(atom("boxed")), ctx.integer()]);
+        let expected = ctx.tuple(vec![ctx.atom_lit(Atom::known("boxed")), ctx.integer()]);
         assert!(is_subtype(&ctx, expected, ret));
         assert!(is_subtype(&ctx, ret, expected));
     }
@@ -943,7 +944,7 @@ mod tests {
         let ret = only_spec(&lowered, "f", 0).clauses[0].ret;
 
         // Resolves to the user body {listish, integer()}.
-        let expected = ctx.tuple(vec![ctx.atom_lit(atom("listish")), ctx.integer()]);
+        let expected = ctx.tuple(vec![ctx.atom_lit(Atom::known("listish")), ctx.integer()]);
         assert!(is_subtype(&ctx, expected, ret));
         assert!(is_subtype(&ctx, ret, expected));
         // And NOT to the builtin proper_list(integer()): the empty list
@@ -1108,7 +1109,7 @@ mod tests {
         let ret = only_spec(&lowered, "f", 0).clauses[0].ret;
 
         // Resolves to the user body {listish, integer()}, NOT the builtin.
-        let expected = ctx.tuple(vec![ctx.atom_lit(atom("listish")), ctx.integer()]);
+        let expected = ctx.tuple(vec![ctx.atom_lit(Atom::known("listish")), ctx.integer()]);
         assert!(
             is_subtype(&ctx, expected, ret),
             "non-self-ref redefinition: user body must win"
@@ -1131,7 +1132,7 @@ mod tests {
         let ctx = TypeCtx::new();
         let db = build(vec![Form::Spec {
             target: SpecTarget::Callback,
-            name: atom("handle"),
+            name: Atom::known("handle"),
             arity: 1,
             clauses: vec![FunctionType {
                 args: vec![builtin("integer")],
@@ -1143,7 +1144,7 @@ mod tests {
         }]);
         let lowered = lower_spec_db(&ctx, &db);
         assert!(lowered.specs.is_empty());
-        let fref = FunctionRef::new(module(), atom("handle"), 1);
+        let fref = FunctionRef::new(module(), Atom::known("handle"), 1);
         let cb = lowered.callbacks.get(&fref).expect("callback present");
         assert_eq!(cb.clauses.len(), 1);
     }

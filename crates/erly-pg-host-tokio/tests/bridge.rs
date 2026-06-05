@@ -28,16 +28,12 @@ use erly_symbols::{Atom, NodeName, Pid};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn scope() -> Atom {
-    atom("test_scope")
+    Atom::known("test_scope")
 }
 
 fn group(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn test_node_config() -> NodeConfig {
@@ -66,13 +62,13 @@ fn member_opts() -> MailboxOptions {
 
 /// A fabricated remote peer scope pid on the given node.
 fn peer_pid(node_str: &str, id: u32) -> Pid {
-    Pid::new(atom(node_str), id, 0, 1)
+    Pid::new(Atom::known(node_str), id, 0, 1)
 }
 
 /// Build the bare `{discover, Peer, 1}` term.
 fn discover_term(peer: &Pid) -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("discover")),
+        Term::Atom(Atom::known("discover")),
         Term::Pid(peer.clone()),
         Term::SmallInteger(1),
     ])
@@ -81,7 +77,7 @@ fn discover_term(peer: &Pid) -> Term {
 /// Build a `{local_data, Peer, 1, #{group => [Member]}}` term (v1 wire shape).
 fn local_data_term(peer: &Pid, group_name: &str, member: &Pid) -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("local_data")),
+        Term::Atom(Atom::known("local_data")),
         Term::Pid(peer.clone()),
         Term::SmallInteger(1),
         Term::Map(vec![(
@@ -166,7 +162,7 @@ async fn handle_mailbox_event_monitor_down_removes_local_member() {
     );
 
     // Exit the member: fires MonitorDown to the host's mailbox.
-    node.exit(member.clone(), Term::Atom(atom("crash")))
+    node.exit(member.clone(), Term::Atom(Atom::known("crash")))
         .await
         .expect("exit ok");
 

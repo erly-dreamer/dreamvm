@@ -65,10 +65,6 @@ const TABLE_OWNER_EVAL3: &str = "Owner = spawn(fun() -> \
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn proper_list(elems: Vec<Term>) -> Term {
     if elems.is_empty() {
         Term::Nil
@@ -136,7 +132,7 @@ fn ets_table_exists(fixture: &OtpFixture, table_name: Atom) -> bool {
                 LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
             let mut rpc = Rpc::new(local_caller, false);
             let args = proper_list(vec![Term::Atom(table_name.clone())]);
-            let (id, msg) = rpc.call(atom("ets"), atom("info"), args);
+            let (id, msg) = rpc.call(Atom::known("ets"), Atom::known("info"), args);
             erly_erldist_blocking::DistConnection::send(&mut conn, msg)
                 .map_err(|e| format!("send: {e}"))?;
             let deadline = std::time::Instant::now() + TIMEOUT;
@@ -187,7 +183,7 @@ async fn delete_ets_table_fires_on_async_disconnect() {
         None => return,
     };
 
-    let table_name = atom("erly_anchor_tokio_tbl1");
+    let table_name = Atom::known("erly_anchor_tokio_tbl1");
 
     assert!(
         fixture.wait_for_registered_name("erly_anchor_tokio_owner1", Duration::from_secs(10)),
@@ -245,7 +241,7 @@ async fn cleanup_now_runs_actions_synchronously() {
         None => return,
     };
 
-    let table_name = atom("erly_anchor_tokio_tbl2");
+    let table_name = Atom::known("erly_anchor_tokio_tbl2");
 
     assert!(
         fixture.wait_for_registered_name("erly_anchor_tokio_owner2", Duration::from_secs(10)),
@@ -292,7 +288,7 @@ async fn dismiss_keeps_table_intact() {
         None => return,
     };
 
-    let table_name = atom("erly_anchor_tokio_tbl3");
+    let table_name = Atom::known("erly_anchor_tokio_tbl3");
 
     assert!(
         fixture.wait_for_registered_name("erly_anchor_tokio_owner3", Duration::from_secs(10)),

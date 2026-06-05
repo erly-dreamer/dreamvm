@@ -16,16 +16,12 @@ use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateE
 use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, Pid, Ref};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn caller_pid() -> Pid {
-    Pid::new(atom("caller@stub"), 9, 0, 1)
+    Pid::new(Atom::known("caller@stub"), 9, 0, 1)
 }
 
 fn tag_ref() -> Ref {
-    Ref::new(atom("caller@stub"), 1, &[42, 0, 0]).expect("valid ref")
+    Ref::new(Atom::known("caller@stub"), 1, &[42, 0, 0]).expect("valid ref")
 }
 
 /// A minimal counting gen_server: `handle_call({add, N})` adds `N`, replies the
@@ -106,7 +102,7 @@ fn counter_runs_on_foreign_stub_substrate() {
     let mut captured: Option<(i64, Pid)> = None;
     let pid = spawn_genserver::<Counter, StubSubstrate>(
         &mut stub,
-        atom("counter"),
+        Atom::known("counter"),
         Term::Nil,
         |_mailbox, state, pid| captured = Some((state, pid)),
     )
@@ -119,7 +115,7 @@ fn counter_runs_on_foreign_stub_substrate() {
     state = step(&mut stub, gen_call(add(5)), state);
     state = step(&mut stub, gen_call(add(3)), state);
     // A cast (reset) -- delivered as a {'$gen_cast', reset} Message.
-    state = step(&mut stub, cast(Term::Atom(atom("reset"))), state);
+    state = step(&mut stub, cast(Term::Atom(Atom::known("reset"))), state);
     state = step(&mut stub, gen_call(add(7)), state);
 
     assert_eq!(state, 7, "state threads through the foreign substrate run");
@@ -162,7 +158,7 @@ fn failing_init_frees_slot_on_foreign_substrate() {
     impl GenServer for Doomed {
         type State = ();
         fn init(_args: Term) -> Result<Self::State, Term> {
-            Err(Term::Atom(atom("no_config")))
+            Err(Term::Atom(Atom::known("no_config")))
         }
         fn handle_call(state: Self::State, _e: GenCallEnvelope) -> CallReply<Self::State> {
             CallReply::Reply {
@@ -183,13 +179,13 @@ fn failing_init_frees_slot_on_foreign_substrate() {
 
     let result = spawn_genserver::<Doomed, StubSubstrate>(
         &mut stub,
-        atom("doomed"),
+        Atom::known("doomed"),
         Term::Nil,
         |_mailbox, _state, _pid| panic!("thread_fn must not run when init fails"),
     );
 
     assert!(
-        matches!(&result, Err(GenServerError::InitFailed { reason }) if *reason == Term::Atom(atom("no_config"))),
+        matches!(&result, Err(GenServerError::InitFailed { reason }) if *reason == Term::Atom(Atom::known("no_config"))),
         "init failure surfaces as InitFailed; got {result:?}"
     );
     assert_eq!(
@@ -198,7 +194,7 @@ fn failing_init_frees_slot_on_foreign_substrate() {
         "spawn_genserver freed the foreign substrate's process slot on init failure"
     );
     assert_eq!(
-        stub.whereis(&atom("doomed")),
+        stub.whereis(&Atom::known("doomed")),
         None,
         "spawn_genserver left the name unregistered on the foreign substrate"
     );
@@ -221,18 +217,18 @@ fn stop_with_reply_outcome_does_not_send_reply_inside_apply_outcome() {
 
     let mut stub = StubSubstrate::new("host@stub");
 
-    let caller = Pid::new(atom("caller@stub"), 9, 0, 1);
-    let ref_ = Ref::new(atom("caller@stub"), 1, &[42, 0, 0]).expect("valid ref");
+    let caller = Pid::new(Atom::known("caller@stub"), 9, 0, 1);
+    let ref_ = Ref::new(Atom::known("caller@stub"), 1, &[42, 0, 0]).expect("valid ref");
     let envelope = GenCallEnvelope {
         from_pid: caller.clone(),
         tag: GenCallTag::Mref(ref_),
-        request: Term::Atom(atom("stop")),
+        request: Term::Atom(Atom::known("stop")),
     };
 
     let outcome = Outcome::<()>::StopWithReply {
         envelope,
-        reply_term: Term::Atom(atom("ok")),
-        reason: Term::Atom(atom("normal")),
+        reply_term: Term::Atom(Atom::known("ok")),
+        reason: Term::Atom(Atom::known("normal")),
         state: (),
     };
 
@@ -295,8 +291,8 @@ fn stop_with_reply_drive_loop_terminate_before_reply() {
 
         fn handle_call(state: Self::State, _env: GenCallEnvelope) -> CallReply<Self::State> {
             CallReply::Stop {
-                reply_term: Term::Atom(atom("ok")),
-                reason: Term::Atom(atom("normal")),
+                reply_term: Term::Atom(Atom::known("ok")),
+                reason: Term::Atom(Atom::known("normal")),
                 state,
             }
         }
@@ -419,12 +415,12 @@ fn stop_with_reply_drive_loop_terminate_before_reply() {
     let inner = StubSubstrate::new("host@stub");
     let mut substrate = OrderingSubstrate { inner };
 
-    let caller = Pid::new(atom("caller@stub"), 9, 0, 1);
-    let ref_ = Ref::new(atom("caller@stub"), 1, &[99, 0, 0]).expect("valid ref");
+    let caller = Pid::new(Atom::known("caller@stub"), 9, 0, 1);
+    let ref_ = Ref::new(Atom::known("caller@stub"), 1, &[99, 0, 0]).expect("valid ref");
     let envelope = GenCallEnvelope {
         from_pid: caller,
         tag: GenCallTag::Mref(ref_),
-        request: Term::Atom(atom("go")),
+        request: Term::Atom(Atom::known("go")),
     };
     let event = SubstrateEvent::GenCall { envelope };
 
@@ -460,10 +456,10 @@ fn stop_with_reply_drive_loop_terminate_before_reply() {
 
 /// `{add, N}` request term.
 fn add(n: u8) -> Term {
-    Term::Tuple(vec![Term::Atom(atom("add")), Term::SmallInteger(n)])
+    Term::Tuple(vec![Term::Atom(Atom::known("add")), Term::SmallInteger(n)])
 }
 
 /// A `{'$gen_cast', Msg}` envelope wrapped as a `Message` event.
 fn cast(msg: Term) -> SubstrateEvent {
-    SubstrateEvent::Message(Term::Tuple(vec![Term::Atom(atom("$gen_cast")), msg]))
+    SubstrateEvent::Message(Term::Tuple(vec![Term::Atom(Atom::known("$gen_cast")), msg]))
 }

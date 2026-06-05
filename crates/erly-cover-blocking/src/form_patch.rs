@@ -1284,10 +1284,6 @@ mod tests {
 
     use super::*;
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     // Build a minimal site table for testing snapshot mapping (function/line modes).
     // branch_kind is None; use make_branch_sites for branch-mode tests.
     fn make_sites(entries: &[(&str, u32, u32, u32)]) -> Vec<SiteInfo> {
@@ -1296,7 +1292,7 @@ mod tests {
             .enumerate()
             .map(|(i, (func, arity, clause_idx, line))| SiteInfo {
                 index: i as u32,
-                function: atom(func),
+                function: Atom::known(func),
                 arity: *arity,
                 clause_index: *clause_idx,
                 line: *line,
@@ -1318,7 +1314,7 @@ mod tests {
                 |(i, (func, arity, clause_idx, line, arm_total, branch_node_line, kind))| {
                     SiteInfo {
                         index: i as u32,
-                        function: atom(func),
+                        function: Atom::known(func),
                         arity: *arity,
                         clause_index: *clause_idx,
                         line: *line,
@@ -1337,15 +1333,15 @@ mod tests {
     fn build_one_function_module(module_name: &str, func_name: &str) -> erly_erl_ast::Module {
         use erly_erl_ast::{Anno, Clause, Expr, Form, Module};
         Module {
-            name: atom(module_name),
+            name: Atom::known(module_name),
             forms: vec![Form::Function {
-                name: atom(func_name),
+                name: Atom::known(func_name),
                 arity: 0,
                 clauses: vec![Clause {
                     patterns: vec![],
                     guards: vec![],
                     body: vec![Expr::Atom {
-                        value: atom("ok"),
+                        value: Atom::known("ok"),
                         anno: Anno::new(3),
                     }],
                     anno: Anno::new(3),
@@ -1358,31 +1354,31 @@ mod tests {
     fn build_two_clause_module(module_name: &str, func_name: &str) -> erly_erl_ast::Module {
         use erly_erl_ast::{Anno, Clause, Expr, Form, Module};
         Module {
-            name: atom(module_name),
+            name: Atom::known(module_name),
             forms: vec![Form::Function {
-                name: atom(func_name),
+                name: Atom::known(func_name),
                 arity: 1,
                 clauses: vec![
                     Clause {
                         patterns: vec![Expr::Atom {
-                            value: atom("a"),
+                            value: Atom::known("a"),
                             anno: Anno::new(3),
                         }],
                         guards: vec![],
                         body: vec![Expr::Atom {
-                            value: atom("one"),
+                            value: Atom::known("one"),
                             anno: Anno::new(3),
                         }],
                         anno: Anno::new(3),
                     },
                     Clause {
                         patterns: vec![Expr::Atom {
-                            value: atom("_"),
+                            value: Atom::known("_"),
                             anno: Anno::new(4),
                         }],
                         guards: vec![],
                         body: vec![Expr::Atom {
-                            value: atom("two"),
+                            value: Atom::known("two"),
                             anno: Anno::new(4),
                         }],
                         anno: Anno::new(4),
@@ -1396,16 +1392,16 @@ mod tests {
     fn build_two_function_module() -> erly_erl_ast::Module {
         use erly_erl_ast::{Anno, Clause, Expr, Form, Module};
         Module {
-            name: atom("tabmod"),
+            name: Atom::known("tabmod"),
             forms: vec![
                 Form::Function {
-                    name: atom("go"),
+                    name: Atom::known("go"),
                     arity: 0,
                     clauses: vec![Clause {
                         patterns: vec![],
                         guards: vec![],
                         body: vec![Expr::Atom {
-                            value: atom("ok"),
+                            value: Atom::known("ok"),
                             anno: Anno::new(3),
                         }],
                         anno: Anno::new(3),
@@ -1413,16 +1409,16 @@ mod tests {
                     anno: Anno::new(2),
                 },
                 Form::Function {
-                    name: atom("helper"),
+                    name: Atom::known("helper"),
                     arity: 1,
                     clauses: vec![Clause {
                         patterns: vec![Expr::Atom {
-                            value: atom("x"),
+                            value: Atom::known("x"),
                             anno: Anno::new(4),
                         }],
                         guards: vec![],
                         body: vec![Expr::Atom {
-                            value: atom("ok"),
+                            value: Atom::known("ok"),
                             anno: Anno::new(4),
                         }],
                         anno: Anno::new(4),
@@ -1485,7 +1481,7 @@ mod tests {
     /// `persistent_term:get({cover, Module})`, `Index+1` (1-based), `1`.
     #[test]
     fn custom_bump_closure_emits_correct_three_args() {
-        let module = atom("mymod");
+        let module = Atom::known("mymod");
         let (pass, site_table_ref) =
             build_instrument_pass(CoverageMode::Function, module.clone()).unwrap();
         let erl_module = build_one_function_module("mymod", "f");
@@ -1529,7 +1525,7 @@ mod tests {
     /// Second site gets index 1 -> arg[1] = 2 (1-based).
     #[test]
     fn custom_bump_second_site_gets_index_two() {
-        let module = atom("twoclause");
+        let module = Atom::known("twoclause");
         let (pass, _) = build_instrument_pass(CoverageMode::Function, module.clone()).unwrap();
         let erl_module = build_two_clause_module("twoclause", "f");
         let instrumented = pass.run(erl_module).unwrap();
@@ -1552,7 +1548,7 @@ mod tests {
 
     #[test]
     fn site_table_captures_function_arity_clause_index() {
-        let module = atom("tabmod");
+        let module = Atom::known("tabmod");
         let (pass, site_table_ref) =
             build_instrument_pass(CoverageMode::Function, module.clone()).unwrap();
         let erl_module = build_two_function_module();
@@ -1577,7 +1573,12 @@ mod tests {
         let sites = make_sites(&[("go", 0, 0, 3), ("helper", 1, 0, 4)]);
         let counts = vec![5u64, 0u64];
 
-        let mc = map_snapshot(atom("mymod"), &counts, &sites, CoverageMode::Function);
+        let mc = map_snapshot(
+            Atom::known("mymod"),
+            &counts,
+            &sites,
+            CoverageMode::Function,
+        );
         assert_eq!(mc.functions.len(), 2);
 
         let go = mc
@@ -1604,7 +1605,7 @@ mod tests {
         let sites = make_sites(&[("go", 0, 0, 3)]);
         let counts = vec![7u64];
         let mc = map_snapshot(
-            atom("mymod"),
+            Atom::known("mymod"),
             &counts,
             &sites,
             CoverageMode::FunctionCounters,
@@ -1616,7 +1617,12 @@ mod tests {
     fn map_snapshot_zero_counts_mean_not_hit() {
         let sites = make_sites(&[("go", 0, 0, 3)]);
         let counts = vec![0u64];
-        let mc = map_snapshot(atom("mymod"), &counts, &sites, CoverageMode::Function);
+        let mc = map_snapshot(
+            Atom::known("mymod"),
+            &counts,
+            &sites,
+            CoverageMode::Function,
+        );
         assert!(!mc.functions[0].clauses[0].hit);
     }
 
@@ -1628,7 +1634,12 @@ mod tests {
             ("f", 1, 1, 6, 2, 4, BranchKind::Case),
         ]);
         let counts = vec![3u64, 0u64];
-        let mc = map_snapshot(atom("branchmod"), &counts, &sites, CoverageMode::Branch);
+        let mc = map_snapshot(
+            Atom::known("branchmod"),
+            &counts,
+            &sites,
+            CoverageMode::Branch,
+        );
         assert_eq!(mc.functions.len(), 1);
         let fc = &mc.functions[0];
         assert_eq!(fc.branch_coverage.len(), 2);
@@ -1658,13 +1669,13 @@ mod tests {
     #[test]
     fn line_mode_on_form_patch_builds_pass() {
         // Line mode now succeeds; the pass uses InstrumentSite::EveryLine.
-        let result = build_instrument_pass(CoverageMode::Line, atom("m"));
+        let result = build_instrument_pass(CoverageMode::Line, Atom::known("m"));
         assert!(result.is_ok(), "Line mode on FormPatch must succeed");
     }
 
     #[test]
     fn line_counters_mode_on_form_patch_builds_pass() {
-        let result = build_instrument_pass(CoverageMode::LineCounters, atom("m"));
+        let result = build_instrument_pass(CoverageMode::LineCounters, Atom::known("m"));
         assert!(
             result.is_ok(),
             "LineCounters mode on FormPatch must succeed"
@@ -1679,7 +1690,7 @@ mod tests {
         // site: (function, arity, clause_index, line)
         let sites = make_sites(&[("go", 0, 0, 3), ("go", 0, 0, 4)]);
         let counts = vec![2u64, 0u64];
-        let mc = map_snapshot(atom("linemod"), &counts, &sites, CoverageMode::Line);
+        let mc = map_snapshot(Atom::known("linemod"), &counts, &sites, CoverageMode::Line);
         assert_eq!(mc.functions.len(), 1);
         let fc = &mc.functions[0];
         assert_eq!(
@@ -1700,7 +1711,7 @@ mod tests {
         let sites = make_sites(&[("go", 0, 0, 3)]);
         let counts = vec![5u64];
         let mc = map_snapshot(
-            atom("linecmod"),
+            Atom::known("linecmod"),
             &counts,
             &sites,
             CoverageMode::LineCounters,
@@ -1716,7 +1727,7 @@ mod tests {
         // Sites spanning two functions; each function gets its own line_coverage.
         let sites = make_sites(&[("go", 0, 0, 3), ("helper", 1, 0, 4)]);
         let counts = vec![1u64, 1u64];
-        let mc = map_snapshot(atom("twomod"), &counts, &sites, CoverageMode::Line);
+        let mc = map_snapshot(Atom::known("twomod"), &counts, &sites, CoverageMode::Line);
         assert_eq!(mc.functions.len(), 2);
         let go_fc = mc
             .functions

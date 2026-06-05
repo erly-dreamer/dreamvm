@@ -8,10 +8,6 @@
 use erly_appup::{Appup, AppupError, Instruction, from_source_bytes};
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 #[test]
 fn parses_minimal_otp_style_appup() {
     // OTP's own kernel.appup-style restart-only entries.
@@ -45,7 +41,7 @@ fn parses_handcrafted_high_level_appup_source() {
     let up0 = &appup.upgrades[0].instructions;
     assert_eq!(up0.len(), 3);
     if let Instruction::Update(u) = &up0[0] {
-        assert_eq!(u.module, atom("gen_server_mod"));
+        assert_eq!(u.module, Atom::known("gen_server_mod"));
     } else {
         panic!("expected Update, got {:?}", up0[0]);
     }

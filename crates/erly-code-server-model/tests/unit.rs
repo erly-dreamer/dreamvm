@@ -20,16 +20,12 @@ use erly_code_server_model::{
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn ver(s: &str) -> ModuleVersion {
     ModuleVersion(std::borrow::Cow::Owned(s.to_owned()))
 }
 
 fn pid(node: &str, id: u32, serial: u32) -> Pid {
-    Pid::new(atom(node), id, serial, 1)
+    Pid::new(Atom::known(node), id, serial, 1)
 }
 
 fn snap_with(module: Atom, state: ModuleState) -> Snapshot {
@@ -72,7 +68,7 @@ fn state_current_old_with_holders(cur: &str, old: &str, holders: BTreeSet<Pid>) 
 
 #[test]
 fn load_initial_load() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap = empty_snap();
     let (new_snap, outcome) = would_load(&snap, &module, ver("1.0.0"));
     assert_eq!(outcome, LoadOutcome::InitialLoad);
@@ -85,7 +81,7 @@ fn load_initial_load() {
 
 #[test]
 fn load_after_shift() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap = snap_with(module.clone(), state_current_only("1.0.0"));
     let (new_snap, outcome) = would_load(&snap, &module, ver("2.0.0"));
     assert_eq!(outcome, LoadOutcome::LoadedAfterShift);
@@ -98,7 +94,7 @@ fn load_after_shift() {
 
 #[test]
 fn load_with_auto_purge_no_holders() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
     let (new_snap, outcome) = would_load(&snap, &module, ver("3.0.0"));
     assert_eq!(
@@ -116,7 +112,7 @@ fn load_with_auto_purge_no_holders() {
 
 #[test]
 fn load_with_auto_purge_with_holders() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let holder1 = pid("node@host", 42, 0);
     let holder2 = pid("node@host", 43, 0);
     let mut holders = BTreeSet::new();
@@ -142,7 +138,7 @@ fn load_with_auto_purge_with_holders() {
 
 #[test]
 fn load_already_current() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let original = snap_with(module.clone(), state_current_only("1.0.0"));
     let (new_snap, outcome) = would_load(&original, &module, ver("1.0.0"));
     assert_eq!(outcome, LoadOutcome::AlreadyCurrent);
@@ -157,7 +153,7 @@ fn load_already_current() {
 fn load_deleted_state_same_label_is_already_current() {
     // current=None, old=Some("1.0.0"), load "1.0.0".
     // Model simplification: same label in old slot treated as AlreadyCurrent.
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let state = ModuleState {
         current: None,
         old: Some(ver("1.0.0")),
@@ -186,7 +182,7 @@ fn would_load_in_deleted_state_with_holders_succeeds_and_preserves_old() {
     // Correct post-state: current=Some("2.0.0"), old=Some("1.0.0"),
     // holders_of_old preserved. (An earlier model wrongly called this state
     // "forbidden"; the otp_fidelity Group C property now asserts it directly.)
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let pid_a = pid("node@host", 7, 0);
     let mut holders = BTreeSet::new();
     holders.insert(pid_a.clone());
@@ -235,7 +231,7 @@ fn would_load_in_deleted_state_without_holders_preserves_old() {
     // (wrongly) returned InitialLoad with old=None here, dropping the old slot.
     // Expected: LoadedIntoDeletedSlot, current=Some("2.0.0"), old=Some("1.0.0"),
     // holders empty.
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let state = ModuleState {
         current: None,
         old: Some(ver("1.0.0")),
@@ -263,7 +259,7 @@ fn would_load_in_deleted_state_without_holders_preserves_old() {
 
 #[test]
 fn purge_with_old_and_holders() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let holder = pid("node@host", 10, 0);
     let mut holders = BTreeSet::new();
     holders.insert(holder.clone());
@@ -281,7 +277,7 @@ fn purge_with_old_and_holders() {
 
 #[test]
 fn purge_with_old_no_holders() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
     let (new_snap, outcome) = would_purge(&snap, &module);
     assert_eq!(
@@ -297,7 +293,7 @@ fn purge_with_old_no_holders() {
 
 #[test]
 fn purge_no_old() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let original = snap_with(module.clone(), state_current_only("1.0.0"));
     let (new_snap, outcome) = would_purge(&original, &module);
     assert_eq!(outcome, PurgeOutcome::NoOld);
@@ -306,8 +302,8 @@ fn purge_no_old() {
 
 #[test]
 fn purge_not_loaded() {
-    let module = atom("myapp");
-    let other = atom("other");
+    let module = Atom::known("myapp");
+    let other = Atom::known("other");
     let original = snap_with(other, state_current_only("1.0.0"));
     let (new_snap, outcome) = would_purge(&original, &module);
     assert_eq!(outcome, PurgeOutcome::NotLoaded);
@@ -320,7 +316,7 @@ fn purge_not_loaded() {
 
 #[test]
 fn soft_purge_blocked_by_holders() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let holder = pid("node@host", 7, 0);
     let mut holders = BTreeSet::new();
     holders.insert(holder.clone());
@@ -335,7 +331,7 @@ fn soft_purge_blocked_by_holders() {
 
 #[test]
 fn soft_purge_succeeds_no_holders() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
     let (new_snap, outcome) = would_soft_purge(&snap, &module);
     assert_eq!(outcome, SoftPurgeOutcome::Purged);
@@ -347,7 +343,7 @@ fn soft_purge_succeeds_no_holders() {
 
 #[test]
 fn soft_purge_no_old() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let original = snap_with(module.clone(), state_current_only("1.0.0"));
     let (new_snap, outcome) = would_soft_purge(&original, &module);
     assert_eq!(outcome, SoftPurgeOutcome::NoOld);
@@ -356,7 +352,7 @@ fn soft_purge_no_old() {
 
 #[test]
 fn soft_purge_not_loaded() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let original = empty_snap();
     let (new_snap, outcome) = would_soft_purge(&original, &module);
     assert_eq!(outcome, SoftPurgeOutcome::NotLoaded);
@@ -369,7 +365,7 @@ fn soft_purge_not_loaded() {
 
 #[test]
 fn delete_current_to_old() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap = snap_with(module.clone(), state_current_only("1.0.0"));
     let (new_snap, outcome) = would_delete(&snap, &module);
     assert_eq!(outcome, DeleteOutcome::Deleted);
@@ -382,7 +378,7 @@ fn delete_current_to_old() {
 
 #[test]
 fn delete_blocked_by_existing_old() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let original = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
     let (new_snap, outcome) = would_delete(&original, &module);
     assert_eq!(outcome, DeleteOutcome::BlockedByExistingOld);
@@ -391,7 +387,7 @@ fn delete_blocked_by_existing_old() {
 
 #[test]
 fn delete_no_current_module_absent() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let original = empty_snap();
     let (new_snap, outcome) = would_delete(&original, &module);
     assert_eq!(outcome, DeleteOutcome::NoCurrent);
@@ -400,7 +396,7 @@ fn delete_no_current_module_absent() {
 
 #[test]
 fn delete_no_current_current_is_none() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let state = ModuleState {
         current: None,
         old: Some(ver("1.0.0")),
@@ -418,7 +414,7 @@ fn delete_no_current_current_is_none() {
 
 #[test]
 fn validate_holders_without_old() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let holder = pid("node@host", 99, 0);
     let mut holders = BTreeSet::new();
     holders.insert(holder);
@@ -438,7 +434,7 @@ fn validate_holders_without_old() {
 
 #[test]
 fn validate_current_equals_old() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let state = ModuleState {
         current: Some(ver("1.0.0")),
         old: Some(ver("1.0.0")),
@@ -465,26 +461,26 @@ fn validate_empty_snap_is_ok() {
 #[test]
 fn is_safe_to_load_not_loaded() {
     let snap = empty_snap();
-    assert!(is_safe_to_load(&snap, &atom("myapp")));
+    assert!(is_safe_to_load(&snap, &Atom::known("myapp")));
 }
 
 #[test]
 fn is_safe_to_load_current_only() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap = snap_with(module.clone(), state_current_only("1.0.0"));
     assert!(is_safe_to_load(&snap, &module));
 }
 
 #[test]
 fn is_safe_to_load_old_no_holders() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
     assert!(is_safe_to_load(&snap, &module));
 }
 
 #[test]
 fn is_safe_to_load_old_with_holders() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let holder = pid("node@host", 5, 0);
     let mut holders = BTreeSet::new();
     holders.insert(holder);
@@ -498,12 +494,12 @@ fn is_safe_to_load_old_with_holders() {
 #[test]
 fn processes_holding_old_not_loaded() {
     let snap = empty_snap();
-    assert!(processes_holding_old(&snap, &atom("myapp")).is_empty());
+    assert!(processes_holding_old(&snap, &Atom::known("myapp")).is_empty());
 }
 
 #[test]
 fn processes_holding_old_with_holders() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let holder = pid("node@host", 11, 0);
     let mut holders = BTreeSet::new();
     holders.insert(holder.clone());
@@ -521,7 +517,7 @@ fn versions_present_empty() {
 
 #[test]
 fn versions_present_current_and_old() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
     let vp = versions_present(&snap);
     assert!(vp.contains(&(module.clone(), ver("2.0.0"))));
@@ -533,12 +529,12 @@ fn versions_present_current_and_old() {
 fn is_holding_old_not_loaded() {
     let p = pid("node@host", 1, 0);
     let snap = empty_snap();
-    assert!(!is_holding_old(&snap, &p, &atom("myapp")));
+    assert!(!is_holding_old(&snap, &p, &Atom::known("myapp")));
 }
 
 #[test]
 fn is_holding_old_true() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let holder = pid("node@host", 20, 0);
     let mut holders = BTreeSet::new();
     holders.insert(holder.clone());
@@ -551,7 +547,7 @@ fn is_holding_old_true() {
 
 #[test]
 fn is_holding_old_false_not_in_set() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let holder = pid("node@host", 20, 0);
     let other_pid = pid("node@host", 99, 0);
     let mut holders = BTreeSet::new();
@@ -569,7 +565,7 @@ fn is_holding_old_false_not_in_set() {
 
 #[test]
 fn delete_then_purge_workflow() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap0 = snap_with(module.clone(), state_current_only("1.0.0"));
 
     let (snap1, del_outcome) = would_delete(&snap0, &module);
@@ -595,7 +591,7 @@ fn delete_then_purge_workflow() {
 
 #[test]
 fn already_current_snapshot_unchanged_with_old_present() {
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let original = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
     let (new_snap, outcome) = would_load(&original, &module, ver("2.0.0"));
     assert_eq!(outcome, LoadOutcome::AlreadyCurrent);
@@ -614,7 +610,7 @@ fn is_safe_to_load_deleted_state_with_holders_is_safe() {
     // its contract is "would this load kill running processes via auto-purge?"
     // -- the answer is no. The load itself succeeds (LoadedIntoDeletedSlot,
     // old preserved, no processes killed); safety is a distinct concern.
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let holder = pid("node@host", 7, 0);
     let mut holders = BTreeSet::new();
     holders.insert(holder);
@@ -640,7 +636,7 @@ fn load_zombie_entry_treated_as_initial_load() {
     // Zombie state: current=None, old=None. Arises after delete+purge leaves
     // the map entry behind. would_load must treat this as InitialLoad and
     // produce a valid snapshot with current=Some(new_version), old=None.
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let state = ModuleState {
         current: None,
         old: None,
@@ -664,8 +660,8 @@ fn load_zombie_entry_treated_as_initial_load() {
 
 #[test]
 fn atomic_load_fresh_modules_all_load() {
-    let a = atom("mod_a");
-    let b = atom("mod_b");
+    let a = Atom::known("mod_a");
+    let b = Atom::known("mod_b");
     let (new_snap, outcome) = would_atomic_load(
         &empty_snap(),
         &[(a.clone(), ver("1.0.0")), (b.clone(), ver("1.0.0"))],
@@ -689,8 +685,8 @@ fn atomic_load_aborts_when_a_module_has_old_code() {
     // mod_b already has both slots full; loading a new version would need a
     // purge, which atomic_load refuses. The whole batch (including the
     // otherwise-loadable mod_a) is rejected and the snapshot is unchanged.
-    let a = atom("mod_a");
-    let b = atom("mod_b");
+    let a = Atom::known("mod_a");
+    let b = Atom::known("mod_b");
     let mut modules = BTreeMap::new();
     modules.insert(b.clone(), state_current_and_old("2.0.0", "1.0.0"));
     let original = Snapshot { modules };
@@ -715,8 +711,8 @@ fn atomic_load_aborts_when_a_module_has_old_code() {
 
 #[test]
 fn atomic_load_collects_every_not_purged_module() {
-    let a = atom("mod_a");
-    let b = atom("mod_b");
+    let a = Atom::known("mod_a");
+    let b = Atom::known("mod_b");
     let mut modules = BTreeMap::new();
     modules.insert(a.clone(), state_current_and_old("2.0.0", "1.0.0"));
     modules.insert(b.clone(), state_current_and_old("2.0.0", "1.0.0"));
@@ -740,7 +736,7 @@ fn atomic_load_collects_every_not_purged_module() {
 fn atomic_load_shift_into_empty_old_slot_succeeds() {
     // current-only module: loading a new version shifts current->old (the old
     // slot was empty), no purge needed, so atomic load succeeds.
-    let a = atom("mod_a");
+    let a = Atom::known("mod_a");
     let original = snap_with(a.clone(), state_current_only("1.0.0"));
 
     let (new_snap, outcome) = would_atomic_load(&original, &[(a.clone(), ver("2.0.0"))]);
@@ -758,7 +754,7 @@ fn atomic_load_shift_into_empty_old_slot_succeeds() {
 #[test]
 fn atomic_load_already_current_is_not_a_failure() {
     // Loading the version already current is a no-op, not a not_purged abort.
-    let a = atom("mod_a");
+    let a = Atom::known("mod_a");
     let original = snap_with(a.clone(), state_current_only("1.0.0"));
 
     let (new_snap, outcome) = would_atomic_load(&original, &[(a.clone(), ver("1.0.0"))]);
@@ -782,13 +778,13 @@ fn atomic_load_already_current_is_not_a_failure() {
 #[test]
 fn is_safe_to_load_file_not_loaded() {
     // Module absent: no slots occupied, safe to load.
-    assert!(is_safe_to_load_file(&empty_snap(), &atom("myapp")));
+    assert!(is_safe_to_load_file(&empty_snap(), &Atom::known("myapp")));
 }
 
 #[test]
 fn is_safe_to_load_file_current_only() {
     // Only current slot filled: old slot empty, safe to load.
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap = snap_with(module.clone(), state_current_only("1.0.0"));
     assert!(is_safe_to_load_file(&snap, &module));
 }
@@ -801,7 +797,7 @@ fn is_safe_to_load_file_both_slots_no_holders_is_unsafe() {
     // old.code_hdr` (beam_bif_load.c:446), slot-occupancy only, and returns
     // not_purged. is_safe_to_load_file must return false here regardless of
     // holders.
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
     assert!(
         !is_safe_to_load_file(&snap, &module),
@@ -813,7 +809,7 @@ fn is_safe_to_load_file_both_slots_no_holders_is_unsafe() {
 fn is_safe_to_load_file_both_slots_with_holders_is_unsafe() {
     // Both slots occupied, holders present. Unsafe under both semantics; must
     // stay false.
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let holder = pid("node@host", 5, 0);
     let mut holders = BTreeSet::new();
     holders.insert(holder);
@@ -829,7 +825,7 @@ fn is_safe_to_load_file_deleted_state_with_holders_is_safe() {
     // current=None, old=Some, holders present. curr.code_hdr is NULL so
     // finish_loading_1's guard short-circuits: load_file/1 SUCCEEDS regardless
     // of holder count. is_safe_to_load_file returns true.
-    let module = atom("myapp");
+    let module = Atom::known("myapp");
     let holder = pid("node@host", 7, 0);
     let mut holders = BTreeSet::new();
     holders.insert(holder);
@@ -853,8 +849,8 @@ fn atomic_load_rejects_duplicate_module() {
     // {error, [{M, duplicated}]} on any duplicate module. The model must do the
     // same: the first time a module appears is fine; the second occurrence
     // triggers Duplicated for that atom and the whole batch is rejected.
-    let a = atom("mod_a");
-    let b = atom("mod_b");
+    let a = Atom::known("mod_a");
+    let b = Atom::known("mod_b");
     let snap = empty_snap();
 
     let (_new_snap, outcome) = would_atomic_load(
@@ -879,7 +875,7 @@ fn atomic_load_rejects_duplicate_module() {
 #[test]
 fn atomic_load_duplicate_does_not_apply_any_loads() {
     // Atomicity: a Duplicated result must leave the snapshot unchanged.
-    let a = atom("mod_a");
+    let a = Atom::known("mod_a");
     let original = empty_snap();
 
     let (new_snap, outcome) = would_atomic_load(
@@ -901,7 +897,7 @@ fn atomic_load_duplicate_does_not_apply_any_loads() {
 fn atomic_load_duplicate_reported_once_even_if_appears_three_times() {
     // The Duplicated set contains the module atom once regardless of how many
     // times it appears beyond the first.
-    let a = atom("mod_a");
+    let a = Atom::known("mod_a");
     let snap = empty_snap();
 
     let (_snap, outcome) = would_atomic_load(

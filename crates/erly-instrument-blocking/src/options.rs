@@ -99,8 +99,8 @@ pub fn encode_allocations_call(opts: &AllocationsOptions) -> RpcEnvelope {
     }
 
     RpcEnvelope {
-        module: atom("instrument"),
-        function: atom("allocations"),
+        module: Atom::known("instrument"),
+        function: Atom::known("allocations"),
         args: list_or_nil(vec![Term::Map(pairs)]),
         label: "instrument:allocations",
     }
@@ -124,8 +124,8 @@ pub fn encode_carriers_call(opts: &CarriersOptions) -> RpcEnvelope {
     }
 
     RpcEnvelope {
-        module: atom("instrument"),
-        function: atom("carriers"),
+        module: Atom::known("instrument"),
+        function: Atom::known("carriers"),
         args: list_or_nil(vec![Term::Map(pairs)]),
         label: "instrument:carriers",
     }
@@ -150,11 +150,7 @@ fn encode_allocation_flags(flags: &AllocationFlags) -> Vec<Term> {
 }
 
 pub(crate) fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
-}
-
-pub(crate) fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+    Term::Atom(Atom::known(s))
 }
 
 fn list_or_nil(elements: Vec<Term>) -> Term {
@@ -379,7 +375,7 @@ mod tests {
     fn allocations_all_fields_set() {
         let opts = AllocationsOptions {
             scheduler_ids: Some(vec![0]),
-            allocator_types: Some(vec![atom("binary_alloc")]),
+            allocator_types: Some(vec![Atom::known("binary_alloc")]),
             histogram_start: Some(128),
             histogram_width: Some(18),
             flags: AllocationFlags {
@@ -401,7 +397,10 @@ mod tests {
     #[test]
     fn allocations_allocator_types_encoded() {
         let opts = AllocationsOptions {
-            allocator_types: Some(vec![atom("eheap_alloc"), atom("binary_alloc")]),
+            allocator_types: Some(vec![
+                Atom::known("eheap_alloc"),
+                Atom::known("binary_alloc"),
+            ]),
             ..Default::default()
         };
         let env = encode_allocations_call(&opts);
@@ -444,7 +443,7 @@ mod tests {
     fn carriers_all_fields_set() {
         let opts = CarriersOptions {
             scheduler_ids: Some(vec![1]),
-            allocator_types: Some(vec![atom("ll_alloc")]),
+            allocator_types: Some(vec![Atom::known("ll_alloc")]),
             histogram_start: Some(512),
             histogram_width: Some(14),
         };

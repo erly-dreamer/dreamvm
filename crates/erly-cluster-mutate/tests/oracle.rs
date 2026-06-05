@@ -91,10 +91,6 @@ fn dummy_pid() -> Pid {
     Pid::new(Atom::from_utf8(b"nonode@nohost").unwrap(), 0, 0, 1)
 }
 
-fn atom_for(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom valid")
-}
-
 // ---------------------------------------------------------------------------
 // Oracle test
 // ---------------------------------------------------------------------------
@@ -140,7 +136,7 @@ fn cluster_mutate_decoders_match_otp() {
 fn assert_exit_true(entry: &Entry, reply: Term) {
     let mut rpc = test_rpc();
     let (_id, _msg, parser) =
-        erly_cluster_mutate::process::exit(&mut rpc, dummy_pid(), Term::Atom(atom_for("kill")))
+        erly_cluster_mutate::process::exit(&mut rpc, dummy_pid(), Term::Atom(Atom::known("kill")))
             .expect("exit verb builds");
     // parse returns Ok(()) for true; just assert it does not error.
     parser
@@ -231,7 +227,7 @@ fn assert_resume_true(entry: &Entry, reply: Term) {
 fn assert_register_ok(entry: &Entry, reply: Term) {
     let mut rpc = test_rpc();
     let (_id, _msg, parser) =
-        erly_cluster_mutate::name::register(&mut rpc, atom_for("cm_oracle_looper"), dummy_pid())
+        erly_cluster_mutate::name::register(&mut rpc, Atom::known("cm_oracle_looper"), dummy_pid())
             .expect("register verb builds");
     parser
         .parse(reply)
@@ -242,7 +238,7 @@ fn assert_register_ok(entry: &Entry, reply: Term) {
 fn assert_register_badarg(entry: &Entry, reply: Term) {
     let mut rpc = test_rpc();
     let (_id, _msg, parser) =
-        erly_cluster_mutate::name::register(&mut rpc, atom_for("cm_oracle_looper"), dummy_pid())
+        erly_cluster_mutate::name::register(&mut rpc, Atom::known("cm_oracle_looper"), dummy_pid())
             .expect("register verb builds");
     let err = parser.parse(reply).unwrap_err();
     assert!(
@@ -263,7 +259,7 @@ fn assert_register_badarg(entry: &Entry, reply: Term) {
 fn assert_unregister_ok(entry: &Entry, reply: Term) {
     let mut rpc = test_rpc();
     let (_id, _msg, parser) =
-        erly_cluster_mutate::name::unregister(&mut rpc, atom_for("cm_oracle_looper"))
+        erly_cluster_mutate::name::unregister(&mut rpc, Atom::known("cm_oracle_looper"))
             .expect("unregister verb builds");
     parser
         .parse(reply)
@@ -274,7 +270,7 @@ fn assert_unregister_ok(entry: &Entry, reply: Term) {
 fn assert_unregister_badarg(entry: &Entry, reply: Term) {
     let mut rpc = test_rpc();
     let (_id, _msg, parser) =
-        erly_cluster_mutate::name::unregister(&mut rpc, atom_for("cm_oracle_looper"))
+        erly_cluster_mutate::name::unregister(&mut rpc, Atom::known("cm_oracle_looper"))
             .expect("unregister verb builds");
     let err = parser.parse(reply).unwrap_err();
     assert!(
@@ -294,7 +290,7 @@ fn assert_unregister_badarg(entry: &Entry, reply: Term) {
 /// application:start/1 returns AppStartResult::Started on success.
 fn assert_app_start_ok(entry: &Entry, reply: Term) {
     let mut rpc = test_rpc();
-    let (_id, _msg, parser) = erly_cluster_mutate::app::start(&mut rpc, atom_for("oracle_app"))
+    let (_id, _msg, parser) = erly_cluster_mutate::app::start(&mut rpc, Atom::known("oracle_app"))
         .expect("app start verb builds");
     let result = parser
         .parse(reply)
@@ -310,7 +306,7 @@ fn assert_app_start_ok(entry: &Entry, reply: Term) {
 /// application:start/1 when already started returns AppStartResult::AlreadyStarted.
 fn assert_app_already_started(entry: &Entry, reply: Term) {
     let mut rpc = test_rpc();
-    let (_id, _msg, parser) = erly_cluster_mutate::app::start(&mut rpc, atom_for("oracle_app"))
+    let (_id, _msg, parser) = erly_cluster_mutate::app::start(&mut rpc, Atom::known("oracle_app"))
         .expect("app start verb builds");
     let result = parser.parse(reply).unwrap_or_else(|e| {
         panic!(
@@ -329,7 +325,7 @@ fn assert_app_already_started(entry: &Entry, reply: Term) {
 /// application:stop/1 returns AppStopResult::Stopped on success.
 fn assert_app_stop_ok(entry: &Entry, reply: Term) {
     let mut rpc = test_rpc();
-    let (_id, _msg, parser) = erly_cluster_mutate::app::stop(&mut rpc, atom_for("oracle_app"))
+    let (_id, _msg, parser) = erly_cluster_mutate::app::stop(&mut rpc, Atom::known("oracle_app"))
         .expect("app stop verb builds");
     let result = parser
         .parse(reply)
@@ -345,7 +341,7 @@ fn assert_app_stop_ok(entry: &Entry, reply: Term) {
 /// application:stop/1 when not started returns AppStopResult::NotStarted.
 fn assert_app_stop_not_started(entry: &Entry, reply: Term) {
     let mut rpc = test_rpc();
-    let (_id, _msg, parser) = erly_cluster_mutate::app::stop(&mut rpc, atom_for("oracle_app"))
+    let (_id, _msg, parser) = erly_cluster_mutate::app::stop(&mut rpc, Atom::known("oracle_app"))
         .expect("app stop verb builds");
     let result = parser.parse(reply).unwrap_or_else(|e| {
         panic!(

@@ -17,12 +17,8 @@ use erly_node_substrate::{NodeSubstrate, SpawnOptions};
 use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, Pid};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn name(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn spawn_live(stub: &mut StubSubstrate) -> Pid {
@@ -103,7 +99,7 @@ fn remote_pid_skips_liveness_gate_over_foreign_substrate() {
     let mut global = GlobalHost::new();
 
     // A pid on a different node -- never spawned in this stub's process table.
-    let remote = Pid::new(atom("other@stub"), 99, 0, 1);
+    let remote = Pid::new(Atom::known("other@stub"), 99, 0, 1);
     global
         .register_name(name("remote_svc"), remote.clone(), &stub)
         .expect("register a remote pid");

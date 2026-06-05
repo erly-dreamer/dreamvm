@@ -11,23 +11,19 @@ use erly_symbols::{Atom, Pid, Ref};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn test_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn test_pid() -> Pid {
-    Pid::new(test_atom("test@host"), 1, 0, 1)
+    Pid::new(Atom::known("test@host"), 1, 0, 1)
 }
 
 fn test_ref() -> Ref {
-    Ref::new(test_atom("test@host"), 1, &[1, 0, 0]).expect("valid ref")
+    Ref::new(Atom::known("test@host"), 1, &[1, 0, 0]).expect("valid ref")
 }
 
 fn ping_envelope() -> GenCallEnvelope {
     GenCallEnvelope {
         from_pid: test_pid(),
         tag: GenCallTag::Mref(test_ref()),
-        request: Term::Atom(test_atom("ping")),
+        request: Term::Atom(Atom::known("ping")),
     }
 }
 
@@ -164,7 +160,7 @@ fn echo_server_call_echoes_request() {
     let reply = EchoServer::handle_call(state, envelope);
     match reply {
         CallReply::Reply { reply_term, state } => {
-            assert_eq!(reply_term, Term::Atom(test_atom("ping")));
+            assert_eq!(reply_term, Term::Atom(Atom::known("ping")));
             assert_eq!(state.cast_count, 0);
         }
         _ => panic!("expected Reply variant"),
@@ -202,15 +198,15 @@ fn stop_server_call_stop_returns_stop_variant() {
     let stop_envelope = GenCallEnvelope {
         from_pid: test_pid(),
         tag: GenCallTag::Mref(test_ref()),
-        request: Term::Atom(test_atom("stop")),
+        request: Term::Atom(Atom::known("stop")),
     };
     let reply = StopServer::handle_call(state, stop_envelope);
     match reply {
         CallReply::Stop {
             reply_term, reason, ..
         } => {
-            assert_eq!(reply_term, Term::Atom(test_atom("ok")));
-            assert_eq!(reason, Term::Atom(test_atom("normal")));
+            assert_eq!(reply_term, Term::Atom(Atom::known("ok")));
+            assert_eq!(reason, Term::Atom(Atom::known("normal")));
         }
         _ => panic!("expected Stop variant"),
     }
@@ -231,7 +227,7 @@ fn init_failure_propagates_reason() {
     impl GenServer for FailingServer {
         type State = ();
         fn init(_args: Term) -> Result<(), Term> {
-            Err(Term::Atom(test_atom("nope")))
+            Err(Term::Atom(Atom::known("nope")))
         }
         fn handle_call(state: (), _: GenCallEnvelope) -> CallReply<()> {
             CallReply::Reply {

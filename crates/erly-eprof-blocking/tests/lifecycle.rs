@@ -22,10 +22,6 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn build_live(replies: Vec<Term>) -> (EprofClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
     let live = EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
@@ -55,7 +51,7 @@ fn valid_analysis_text() -> String {
 /// valid eprof log file.
 fn read_file_ok_reply() -> Term {
     let text = valid_analysis_text();
-    let ok_atom = Term::Atom(atom("ok"));
+    let ok_atom = Term::Atom(Atom::known("ok"));
     Term::Tuple(vec![ok_atom, Term::Binary(text.into_bytes())])
 }
 
@@ -304,7 +300,7 @@ fn peer_returns_constructed_peer_info() {
 /// so two envelopes are produced: [0] eprof:start, [1] eprof:start_profiling.
 #[test]
 fn named_scope_sends_correct_call_target() {
-    let names = vec![atom("my_app"), atom("my_server")];
+    let names = vec![Atom::known("my_app"), Atom::known("my_server")];
     let replies = vec![
         Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // self-heal start
         atom_term("profiling"),                              // start_profiling

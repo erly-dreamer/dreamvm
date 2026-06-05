@@ -412,12 +412,8 @@ mod tests {
     use erly_etf::Term;
     use erly_symbols::{Atom, ModuleRef};
 
-    fn atom(s: &str) -> Atom {
-        s.parse().unwrap()
-    }
-
     fn module() -> ModuleRef {
-        ModuleRef::Erlang(atom("m"))
+        ModuleRef::Erlang(Atom::known("m"))
     }
 
     fn empty_module() -> CompiledModule {
@@ -436,7 +432,7 @@ mod tests {
 
     fn export(name: &str, arity: u32) -> erly_beam_format::Export {
         erly_beam_format::Export {
-            name: atom(name),
+            name: Atom::known(name),
             arity,
             label: 1,
         }
@@ -444,14 +440,14 @@ mod tests {
 
     fn import(m: &str, name: &str, arity: u32) -> erly_beam_format::Import {
         erly_beam_format::Import {
-            module: atom(m),
-            name: atom(name),
+            module: Atom::known(m),
+            name: Atom::known(name),
             arity,
         }
     }
 
     fn fref(home: ModuleRef, name: &str, arity: u8) -> FunctionRef {
-        FunctionRef::new(home, atom(name), arity)
+        FunctionRef::new(home, Atom::known(name), arity)
     }
 
     // -----------------------------------------------------------------
@@ -478,13 +474,13 @@ mod tests {
     fn module_name_changed_when_different() {
         let mut left = empty_module();
         let mut right = empty_module();
-        left.module = ModuleRef::Erlang(atom("m1"));
-        right.module = ModuleRef::Erlang(atom("m2"));
+        left.module = ModuleRef::Erlang(Atom::known("m1"));
+        right.module = ModuleRef::Erlang(Atom::known("m2"));
         let d = diff_modules(&left, &right);
         match d.module_name {
             ModuleNameDiff::Changed { left: l, right: r } => {
-                assert_eq!(l, ModuleRef::Erlang(atom("m1")));
-                assert_eq!(r, ModuleRef::Erlang(atom("m2")));
+                assert_eq!(l, ModuleRef::Erlang(Atom::known("m1")));
+                assert_eq!(r, ModuleRef::Erlang(Atom::known("m2")));
             }
             other => panic!("expected Changed, got {other:?}"),
         }
@@ -544,16 +540,16 @@ mod tests {
         let mut right = empty_module();
         right.imports = vec![import("lists", "append", 2)];
         let d = diff_modules(&left, &right);
-        assert!(
-            d.imports
-                .added
-                .contains(&fref(ModuleRef::Erlang(atom("lists")), "append", 2))
-        );
-        assert!(
-            d.imports
-                .removed
-                .contains(&fref(ModuleRef::Erlang(atom("lists")), "reverse", 1))
-        );
+        assert!(d.imports.added.contains(&fref(
+            ModuleRef::Erlang(Atom::known("lists")),
+            "append",
+            2
+        )));
+        assert!(d.imports.removed.contains(&fref(
+            ModuleRef::Erlang(Atom::known("lists")),
+            "reverse",
+            1
+        )));
     }
 
     // -----------------------------------------------------------------
@@ -563,9 +559,9 @@ mod tests {
     #[test]
     fn attribute_added_only() {
         let mut right = empty_module();
-        right.attributes = vec![(atom("vsn"), Term::SmallInteger(1))];
+        right.attributes = vec![(Atom::known("vsn"), Term::SmallInteger(1))];
         let d = diff_modules(&empty_module(), &right);
-        assert!(d.attributes.added.contains_key(&atom("vsn")));
+        assert!(d.attributes.added.contains_key(&Atom::known("vsn")));
         assert!(d.attributes.removed.is_empty());
         assert!(d.attributes.changed.is_empty());
     }
@@ -573,20 +569,20 @@ mod tests {
     #[test]
     fn attribute_removed_only() {
         let mut left = empty_module();
-        left.attributes = vec![(atom("vsn"), Term::SmallInteger(1))];
+        left.attributes = vec![(Atom::known("vsn"), Term::SmallInteger(1))];
         let d = diff_modules(&left, &empty_module());
-        assert!(d.attributes.removed.contains_key(&atom("vsn")));
+        assert!(d.attributes.removed.contains_key(&Atom::known("vsn")));
     }
 
     #[test]
     fn attribute_value_changed() {
         let mut left = empty_module();
-        left.attributes = vec![(atom("vsn"), Term::SmallInteger(1))];
+        left.attributes = vec![(Atom::known("vsn"), Term::SmallInteger(1))];
         let mut right = empty_module();
-        right.attributes = vec![(atom("vsn"), Term::SmallInteger(2))];
+        right.attributes = vec![(Atom::known("vsn"), Term::SmallInteger(2))];
         let d = diff_modules(&left, &right);
-        assert!(d.attributes.changed.contains_key(&atom("vsn")));
-        let avd = &d.attributes.changed[&atom("vsn")];
+        assert!(d.attributes.changed.contains_key(&Atom::known("vsn")));
+        let avd = &d.attributes.changed[&Atom::known("vsn")];
         assert_eq!(avd.left, vec![Term::SmallInteger(1)]);
         assert_eq!(avd.right, vec![Term::SmallInteger(2)]);
     }
@@ -597,16 +593,16 @@ mod tests {
         // sequences. This test pins the current behaviour.
         let mut left = empty_module();
         left.attributes = vec![
-            (atom("k"), Term::SmallInteger(1)),
-            (atom("k"), Term::SmallInteger(2)),
+            (Atom::known("k"), Term::SmallInteger(1)),
+            (Atom::known("k"), Term::SmallInteger(2)),
         ];
         let mut right = empty_module();
         right.attributes = vec![
-            (atom("k"), Term::SmallInteger(2)),
-            (atom("k"), Term::SmallInteger(1)),
+            (Atom::known("k"), Term::SmallInteger(2)),
+            (Atom::known("k"), Term::SmallInteger(1)),
         ];
         let d = diff_modules(&left, &right);
-        assert!(d.attributes.changed.contains_key(&atom("k")));
+        assert!(d.attributes.changed.contains_key(&Atom::known("k")));
     }
 
     // -----------------------------------------------------------------
@@ -614,16 +610,19 @@ mod tests {
     // -----------------------------------------------------------------
 
     fn behaviour_set(names: &[&str]) -> BTreeSet<Atom> {
-        names.iter().map(|n| atom(n)).collect()
+        names.iter().map(|n| Atom::known(n)).collect()
     }
 
     #[test]
     fn behaviours_added_via_either_spelling() {
         let mut right = empty_module();
-        right.attributes = vec![(atom("behaviour"), Term::Atom(atom("gen_server")))];
+        right.attributes = vec![(
+            Atom::known("behaviour"),
+            Term::Atom(Atom::known("gen_server")),
+        )];
         right.behaviours = behaviour_set(&["gen_server"]);
         let d = diff_modules(&empty_module(), &right);
-        assert!(d.behaviours.added.contains(&atom("gen_server")));
+        assert!(d.behaviours.added.contains(&Atom::known("gen_server")));
     }
 
     #[test]
@@ -632,10 +631,16 @@ mod tests {
         // collapsing happens at build time; here we just exercise the
         // diff over the already-collapsed sets.
         let mut left = empty_module();
-        left.attributes = vec![(atom("behaviour"), Term::Atom(atom("gen_server")))];
+        left.attributes = vec![(
+            Atom::known("behaviour"),
+            Term::Atom(Atom::known("gen_server")),
+        )];
         left.behaviours = behaviour_set(&["gen_server"]);
         let mut right = empty_module();
-        right.attributes = vec![(atom("behavior"), Term::Atom(atom("gen_server")))];
+        right.attributes = vec![(
+            Atom::known("behavior"),
+            Term::Atom(Atom::known("gen_server")),
+        )];
         right.behaviours = behaviour_set(&["gen_server"]);
         let d = diff_modules(&left, &right);
         assert!(d.behaviours.is_empty());
@@ -644,20 +649,45 @@ mod tests {
     #[test]
     fn behaviours_per_side_membership_tracks_both_sides() {
         let mut left = empty_module();
-        left.attributes = vec![(atom("behaviour"), Term::Atom(atom("gen_server")))];
+        left.attributes = vec![(
+            Atom::known("behaviour"),
+            Term::Atom(Atom::known("gen_server")),
+        )];
         left.behaviours = behaviour_set(&["gen_server"]);
         let mut right = empty_module();
         right.attributes = vec![
-            (atom("behaviour"), Term::Atom(atom("gen_server"))),
-            (atom("behaviour"), Term::Atom(atom("supervisor"))),
+            (
+                Atom::known("behaviour"),
+                Term::Atom(Atom::known("gen_server")),
+            ),
+            (
+                Atom::known("behaviour"),
+                Term::Atom(Atom::known("supervisor")),
+            ),
         ];
         right.behaviours = behaviour_set(&["gen_server", "supervisor"]);
         let d = diff_modules(&left, &right);
-        assert!(d.behaviours.old_members.contains(&atom("gen_server")));
-        assert!(!d.behaviours.old_members.contains(&atom("supervisor")));
-        assert!(d.behaviours.new_members.contains(&atom("gen_server")));
-        assert!(d.behaviours.new_members.contains(&atom("supervisor")));
-        assert!(d.behaviours.added.contains(&atom("supervisor")));
+        assert!(
+            d.behaviours
+                .old_members
+                .contains(&Atom::known("gen_server"))
+        );
+        assert!(
+            !d.behaviours
+                .old_members
+                .contains(&Atom::known("supervisor"))
+        );
+        assert!(
+            d.behaviours
+                .new_members
+                .contains(&Atom::known("gen_server"))
+        );
+        assert!(
+            d.behaviours
+                .new_members
+                .contains(&Atom::known("supervisor"))
+        );
+        assert!(d.behaviours.added.contains(&Atom::known("supervisor")));
         assert!(d.behaviours.removed.is_empty());
     }
 
@@ -666,11 +696,14 @@ mod tests {
         // The scope doc routes -behaviour both ways: into the named
         // BehavioursDiff and as a regular AttributesDiff entry.
         let mut right = empty_module();
-        right.attributes = vec![(atom("behaviour"), Term::Atom(atom("gen_server")))];
+        right.attributes = vec![(
+            Atom::known("behaviour"),
+            Term::Atom(Atom::known("gen_server")),
+        )];
         right.behaviours = behaviour_set(&["gen_server"]);
         let d = diff_modules(&empty_module(), &right);
-        assert!(d.behaviours.added.contains(&atom("gen_server")));
-        assert!(d.attributes.added.contains_key(&atom("behaviour")));
+        assert!(d.behaviours.added.contains(&Atom::known("gen_server")));
+        assert!(d.attributes.added.contains_key(&Atom::known("behaviour")));
     }
 
     // -----------------------------------------------------------------
@@ -695,10 +728,10 @@ mod tests {
     #[test]
     fn compile_info_compiler_version_changed() {
         let mut left = empty_module();
-        left.compile_info = vec![(atom("version"), charlist("8.4"))];
+        left.compile_info = vec![(Atom::known("version"), charlist("8.4"))];
         left.compiler_version = Some("8.4".to_string());
         let mut right = empty_module();
-        right.compile_info = vec![(atom("version"), charlist("8.5"))];
+        right.compile_info = vec![(Atom::known("version"), charlist("8.5"))];
         right.compiler_version = Some("8.5".to_string());
         let d = diff_modules(&left, &right);
         assert_eq!(
@@ -713,19 +746,23 @@ mod tests {
     #[test]
     fn compile_info_other_collects_unknown_keys() {
         let mut left = empty_module();
-        left.compile_info = vec![(atom("debug_info"), Term::SmallInteger(1))];
+        left.compile_info = vec![(Atom::known("debug_info"), Term::SmallInteger(1))];
         let mut right = empty_module();
-        right.compile_info = vec![(atom("debug_info"), Term::SmallInteger(2))];
+        right.compile_info = vec![(Atom::known("debug_info"), Term::SmallInteger(2))];
         let d = diff_modules(&left, &right);
-        assert!(d.compile_info.other.contains_key(&atom("debug_info")));
+        assert!(
+            d.compile_info
+                .other
+                .contains_key(&Atom::known("debug_info"))
+        );
     }
 
     #[test]
     fn compile_info_options_changed() {
         let mut left = empty_module();
-        left.compile_info = vec![(atom("options"), Term::Nil)];
+        left.compile_info = vec![(Atom::known("options"), Term::Nil)];
         let mut right = empty_module();
-        right.compile_info = vec![(atom("options"), Term::SmallInteger(99))];
+        right.compile_info = vec![(Atom::known("options"), Term::SmallInteger(99))];
         let d = diff_modules(&left, &right);
         assert!(d.compile_info.options_changed.is_some());
     }
@@ -735,10 +772,10 @@ mod tests {
         // Pin source_changed independently of fixture bytes: dedicated unit
         // test paralleling compiler_version_changed.
         let mut left = empty_module();
-        left.compile_info = vec![(atom("source"), charlist("/old/path.erl"))];
+        left.compile_info = vec![(Atom::known("source"), charlist("/old/path.erl"))];
         left.source = Some("/old/path.erl".to_string());
         let mut right = empty_module();
-        right.compile_info = vec![(atom("source"), charlist("/new/path.erl"))];
+        right.compile_info = vec![(Atom::known("source"), charlist("/new/path.erl"))];
         right.source = Some("/new/path.erl".to_string());
         let d = diff_modules(&left, &right);
         assert_eq!(
@@ -756,7 +793,7 @@ mod tests {
         // disappearance is visible. The typed `*_changed` slot stays None
         // because only one side carries the named value.
         let mut left = empty_module();
-        left.compile_info = vec![(atom("version"), charlist("8.4"))];
+        left.compile_info = vec![(Atom::known("version"), charlist("8.4"))];
         left.compiler_version = Some("8.4".to_string());
         let right = empty_module();
         let d = diff_modules(&left, &right);
@@ -764,7 +801,7 @@ mod tests {
         let other = d
             .compile_info
             .other
-            .get(&atom("version"))
+            .get(&Atom::known("version"))
             .expect("version should appear in other when one-sided");
         assert!(
             !other.left.is_empty(),
@@ -783,19 +820,19 @@ mod tests {
         // multiset, not just the first entry.
         let mut left = empty_module();
         left.compile_info = vec![
-            (atom("debug_info"), Term::SmallInteger(1)),
-            (atom("debug_info"), Term::SmallInteger(2)),
+            (Atom::known("debug_info"), Term::SmallInteger(1)),
+            (Atom::known("debug_info"), Term::SmallInteger(2)),
         ];
         let mut right = empty_module();
         right.compile_info = vec![
-            (atom("debug_info"), Term::SmallInteger(1)),
-            (atom("debug_info"), Term::SmallInteger(3)),
+            (Atom::known("debug_info"), Term::SmallInteger(1)),
+            (Atom::known("debug_info"), Term::SmallInteger(3)),
         ];
         let d = diff_modules(&left, &right);
         let entry = d
             .compile_info
             .other
-            .get(&atom("debug_info"))
+            .get(&Atom::known("debug_info"))
             .expect("multi-value key should appear in other");
         assert_eq!(entry.left.len(), 2, "all left values preserved");
         assert_eq!(entry.right.len(), 2, "all right values preserved");
@@ -807,11 +844,11 @@ mod tests {
 
     fn rec_form(name: &str, fields: &[&str]) -> Form {
         Form::Record {
-            name: atom(name),
+            name: Atom::known(name),
             fields: fields
                 .iter()
                 .map(|f| RecordFieldDecl {
-                    name: atom(f),
+                    name: Atom::known(f),
                     default: None,
                     field_type: None,
                     anno: Anno::default(),
@@ -829,10 +866,10 @@ mod tests {
         right.abstract_form = Some(vec![rec_form("a", &["x", "y", "z"]), rec_form("b", &["q"])]);
         let d = diff_modules(&left, &right);
         let abs = d.absform.as_ref().expect("absform diff");
-        assert!(abs.records.added.contains(&atom("b")));
-        assert!(abs.records.removed.contains(&atom("c")));
-        let a_diff = &abs.records.changed[&atom("a")];
-        assert_eq!(a_diff.added, BTreeSet::from([atom("z")]));
+        assert!(abs.records.added.contains(&Atom::known("b")));
+        assert!(abs.records.removed.contains(&Atom::known("c")));
+        let a_diff = &abs.records.changed[&Atom::known("a")];
+        assert_eq!(a_diff.added, BTreeSet::from([Atom::known("z")]));
         assert!(a_diff.removed.is_empty());
         assert!(!a_diff.reordered);
     }
@@ -844,7 +881,7 @@ mod tests {
         let mut right = empty_module();
         right.abstract_form = Some(vec![rec_form("p", &["y", "x"])]);
         let d = diff_modules(&left, &right);
-        let p_diff = &d.absform.as_ref().unwrap().records.changed[&atom("p")];
+        let p_diff = &d.absform.as_ref().unwrap().records.changed[&Atom::known("p")];
         assert!(p_diff.reordered);
         assert!(p_diff.added.is_empty());
         assert!(p_diff.removed.is_empty());
@@ -852,11 +889,11 @@ mod tests {
 
     fn native_rec_form(name: &str, fields: &[&str]) -> Form {
         Form::NativeRecord {
-            name: atom(name),
+            name: Atom::known(name),
             fields: fields
                 .iter()
                 .map(|f| RecordFieldDecl {
-                    name: atom(f),
+                    name: Atom::known(f),
                     default: None,
                     field_type: None,
                     anno: Anno::default(),
@@ -879,7 +916,7 @@ mod tests {
         let d = diff_modules(&left, &right);
         let abs = d.absform.as_ref().expect("absform diff present");
         assert!(
-            abs.records.added.contains(&atom("coords")),
+            abs.records.added.contains(&Atom::known("coords")),
             "NativeRecord must appear in records.added"
         );
         assert!(abs.records.removed.is_empty());
@@ -901,9 +938,9 @@ mod tests {
         let diff = abs
             .records
             .changed
-            .get(&atom("coords"))
+            .get(&Atom::known("coords"))
             .expect("coords must be in changed");
-        assert!(diff.added.contains(&atom("z")));
+        assert!(diff.added.contains(&Atom::known("z")));
         assert!(diff.removed.is_empty());
     }
 
@@ -914,7 +951,7 @@ mod tests {
     fn callback_form(name: &str, arity: u32) -> Form {
         Form::Spec {
             target: SpecTarget::Callback,
-            name: atom(name),
+            name: Atom::known(name),
             arity,
             clauses: Vec::new(),
             anno: Anno::default(),
@@ -923,7 +960,7 @@ mod tests {
 
     fn function_form(name: &str, arity: u32) -> Form {
         Form::Function {
-            name: atom(name),
+            name: Atom::known(name),
             arity,
             clauses: Vec::new(),
             anno: Anno::default(),

@@ -7,16 +7,12 @@ use erly_dialect::{Dialect, MAX_TERM_DEPTH};
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    s.parse().unwrap()
-}
-
 /// Build a nested tuple `{a, {a, {a, ...}}}` of `depth` levels.
 fn nested_tuple(depth: usize) -> Term {
     if depth == 0 {
-        Term::Atom(atom("a"))
+        Term::Atom(Atom::known("a"))
     } else {
-        Term::Tuple(vec![Term::Atom(atom("a")), nested_tuple(depth - 1)])
+        Term::Tuple(vec![Term::Atom(Atom::known("a")), nested_tuple(depth - 1)])
     }
 }
 
@@ -68,7 +64,7 @@ fn depth_cap_applies_to_list_children() {
 fn depth_cap_applies_to_map_children() {
     // Build a map whose value is nested MAX_TERM_DEPTH levels deep.
     let inner = nested_tuple(MAX_TERM_DEPTH);
-    let map = Term::Map(vec![(Term::Atom(atom("k")), inner)]);
+    let map = Term::Map(vec![(Term::Atom(Atom::known("k")), inner)]);
     let rendered = Dialect::Erlang.term(&map).to_string();
     assert!(
         rendered.contains("..."),
@@ -93,7 +89,7 @@ fn depth_cap_applies_to_improper_list_tail() {
     // must be truncated to `...` just like an oversized list element.
     let deep_tail = nested_tuple(MAX_TERM_DEPTH);
     let list = Term::List {
-        elements: vec![Term::Atom(atom("head"))],
+        elements: vec![Term::Atom(Atom::known("head"))],
         tail: Box::new(deep_tail),
     };
     let rendered = Dialect::Erlang.term(&list).to_string();

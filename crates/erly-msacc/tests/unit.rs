@@ -1,14 +1,8 @@
 //! Unit tests for erly-msacc.
 
-use std::str::FromStr;
-
 use erly_etf::{BigInt, EtfFloat, Sign, Term, encode_with_prefix};
 use erly_msacc::{MsaccCounter, MsaccData, MsaccError, MsaccKind, MsaccState, MsaccThreadType};
 use erly_symbols::Atom;
-
-fn atom(s: &str) -> Atom {
-    Atom::from_str(s).expect("valid atom")
-}
 
 fn map(pairs: Vec<(Term, Term)>) -> Term {
     Term::Map(pairs)
@@ -17,13 +11,19 @@ fn map(pairs: Vec<(Term, Term)>) -> Term {
 fn data_thread_term(thread_type: &str, id: i32, counters: Vec<(&str, i32)>) -> Term {
     let counter_pairs: Vec<(Term, Term)> = counters
         .into_iter()
-        .map(|(k, v)| (Term::Atom(atom(k)), Term::Integer(v)))
+        .map(|(k, v)| (Term::Atom(Atom::known(k)), Term::Integer(v)))
         .collect();
     map(vec![
-        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
-        (Term::Atom(atom("type")), Term::Atom(atom(thread_type))),
-        (Term::Atom(atom("id")), Term::Integer(id)),
-        (Term::Atom(atom("counters")), map(counter_pairs)),
+        (
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_data")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known(thread_type)),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(id)),
+        (Term::Atom(Atom::known("counters")), map(counter_pairs)),
     ])
 }
 
@@ -33,24 +33,36 @@ fn data_thread_term(thread_type: &str, id: i32, counters: Vec<(&str, i32)>) -> T
 fn data_thread_term_no_id(thread_type: &str, counters: Vec<(&str, i32)>) -> Term {
     let counter_pairs: Vec<(Term, Term)> = counters
         .into_iter()
-        .map(|(k, v)| (Term::Atom(atom(k)), Term::Integer(v)))
+        .map(|(k, v)| (Term::Atom(Atom::known(k)), Term::Integer(v)))
         .collect();
     map(vec![
-        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
-        (Term::Atom(atom("type")), Term::Atom(atom(thread_type))),
-        (Term::Atom(atom("counters")), map(counter_pairs)),
+        (
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_data")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known(thread_type)),
+        ),
+        (Term::Atom(Atom::known("counters")), map(counter_pairs)),
     ])
 }
 
 /// Like `data_thread_term` but accepts a raw `Term` for the single counter
 /// value, letting callers pass `Term::BigInt` or other shapes.
 fn data_thread_term_raw_counter(thread_type: &str, id: i32, state: &str, counter: Term) -> Term {
-    let counter_pairs = vec![(Term::Atom(atom(state)), counter)];
+    let counter_pairs = vec![(Term::Atom(Atom::known(state)), counter)];
     map(vec![
-        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
-        (Term::Atom(atom("type")), Term::Atom(atom(thread_type))),
-        (Term::Atom(atom("id")), Term::Integer(id)),
-        (Term::Atom(atom("counters")), map(counter_pairs)),
+        (
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_data")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known(thread_type)),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(id)),
+        (Term::Atom(Atom::known("counters")), map(counter_pairs)),
     ])
 }
 
@@ -64,14 +76,14 @@ fn stats_thread_term(
         .into_iter()
         .map(|(k, t, s)| {
             (
-                Term::Atom(atom(k)),
+                Term::Atom(Atom::known(k)),
                 map(vec![
                     (
-                        Term::Atom(atom("thread")),
+                        Term::Atom(Atom::known("thread")),
                         Term::Float(EtfFloat::try_from(t).unwrap()),
                     ),
                     (
-                        Term::Atom(atom("system")),
+                        Term::Atom(Atom::known("system")),
                         Term::Float(EtfFloat::try_from(s).unwrap()),
                     ),
                 ]),
@@ -79,14 +91,20 @@ fn stats_thread_term(
         })
         .collect();
     map(vec![
-        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_stats"))),
-        (Term::Atom(atom("type")), Term::Atom(atom(thread_type))),
-        (Term::Atom(atom("id")), Term::Integer(id)),
         (
-            Term::Atom(atom("system")),
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_stats")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known(thread_type)),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(id)),
+        (
+            Term::Atom(Atom::known("system")),
             Term::Float(EtfFloat::try_from(system_pct).unwrap()),
         ),
-        (Term::Atom(atom("counters")), map(counter_pairs)),
+        (Term::Atom(Atom::known("counters")), map(counter_pairs)),
     ])
 }
 
@@ -262,14 +280,20 @@ fn data_thread_with_system_field_tolerated() {
     // OTP never produces a `system` key on msacc_data threads, but the
     // parser is documented to tolerate it for forward-compat.
     let term = proper_list(vec![map(vec![
-        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
-        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
-        (Term::Atom(atom("id")), Term::Integer(0)),
         (
-            Term::Atom(atom("system")),
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_data")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known("scheduler")),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(0)),
+        (
+            Term::Atom(Atom::known("system")),
             Term::Float(EtfFloat::try_from(50.0).unwrap()),
         ),
-        (Term::Atom(atom("counters")), Term::Map(vec![])),
+        (Term::Atom(Atom::known("counters")), Term::Map(vec![])),
     ])]);
     let data = erly_msacc::parse_term(term).unwrap();
     assert_eq!(data.kind(), MsaccKind::Data);
@@ -296,9 +320,12 @@ fn unknown_thread_type_rejected() {
 #[test]
 fn missing_dollar_type_key_rejected() {
     let term = proper_list(vec![map(vec![
-        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
-        (Term::Atom(atom("id")), Term::Integer(0)),
-        (Term::Atom(atom("counters")), Term::Map(vec![])),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known("scheduler")),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(0)),
+        (Term::Atom(Atom::known("counters")), Term::Map(vec![])),
     ])]);
     let err = erly_msacc::parse_term(term).unwrap_err();
     assert!(matches!(err, MsaccError::InvalidShape { .. }));
@@ -308,10 +335,16 @@ fn missing_dollar_type_key_rejected() {
 fn stats_missing_system_key_rejected() {
     // msacc_stats thread without the top-level `system` key.
     let term = proper_list(vec![map(vec![
-        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_stats"))),
-        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
-        (Term::Atom(atom("id")), Term::Integer(0)),
-        (Term::Atom(atom("counters")), Term::Map(vec![])),
+        (
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_stats")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known("scheduler")),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(0)),
+        (Term::Atom(Atom::known("counters")), Term::Map(vec![])),
     ])]);
     let err = erly_msacc::parse_term(term).unwrap_err();
     match err {
@@ -325,10 +358,16 @@ fn stats_missing_system_key_rejected() {
 #[test]
 fn negative_id_rejected() {
     let term = proper_list(vec![map(vec![
-        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
-        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
-        (Term::Atom(atom("id")), Term::Integer(-1)),
-        (Term::Atom(atom("counters")), Term::Map(vec![])),
+        (
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_data")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known("scheduler")),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(-1)),
+        (Term::Atom(Atom::known("counters")), Term::Map(vec![])),
     ])]);
     let err = erly_msacc::parse_term(term).unwrap_err();
     assert!(matches!(
@@ -364,7 +403,7 @@ fn parse_bytes_etf_error_surfaces_typed() {
 fn improper_top_list_rejected() {
     let term = Term::List {
         elements: vec![data_thread_term("scheduler", 0, vec![])],
-        tail: Box::new(Term::Atom(atom("not_nil"))),
+        tail: Box::new(Term::Atom(Atom::known("not_nil"))),
     };
     let err = erly_msacc::parse_term(term).unwrap_err();
     assert!(matches!(err, MsaccError::InvalidShape { .. }));
@@ -380,12 +419,21 @@ fn improper_top_list_rejected() {
 fn data_counter_perf_counter_tuple_decodes() {
     // {12345, 67} -- microseconds and state-transition count.
     let tuple_term = Term::Tuple(vec![Term::Integer(12345), Term::Integer(67)]);
-    let counter_pairs = vec![(Term::Atom(atom("emulator")), tuple_term)];
+    let counter_pairs = vec![(Term::Atom(Atom::known("emulator")), tuple_term)];
     let term = proper_list(vec![map(vec![
-        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
-        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
-        (Term::Atom(atom("id")), Term::Integer(0)),
-        (Term::Atom(atom("counters")), Term::Map(counter_pairs)),
+        (
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_data")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known("scheduler")),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(0)),
+        (
+            Term::Atom(Atom::known("counters")),
+            Term::Map(counter_pairs),
+        ),
     ])]);
     let data = erly_msacc::parse_term(term).unwrap();
     let t = &data.threads()[0];
@@ -405,25 +453,34 @@ fn data_counter_perf_counter_tuple_decodes() {
 fn stats_counter_cnt_key_decodes() {
     let counter_map = map(vec![
         (
-            Term::Atom(atom("thread")),
+            Term::Atom(Atom::known("thread")),
             Term::Float(EtfFloat::try_from(50.0).unwrap()),
         ),
         (
-            Term::Atom(atom("system")),
+            Term::Atom(Atom::known("system")),
             Term::Float(EtfFloat::try_from(25.0).unwrap()),
         ),
-        (Term::Atom(atom("cnt")), Term::Integer(42)),
+        (Term::Atom(Atom::known("cnt")), Term::Integer(42)),
     ]);
-    let counter_pairs = vec![(Term::Atom(atom("emulator")), counter_map)];
+    let counter_pairs = vec![(Term::Atom(Atom::known("emulator")), counter_map)];
     let term = proper_list(vec![map(vec![
-        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_stats"))),
-        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
-        (Term::Atom(atom("id")), Term::Integer(0)),
         (
-            Term::Atom(atom("system")),
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_stats")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known("scheduler")),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(0)),
+        (
+            Term::Atom(Atom::known("system")),
             Term::Float(EtfFloat::try_from(25.0).unwrap()),
         ),
-        (Term::Atom(atom("counters")), Term::Map(counter_pairs)),
+        (
+            Term::Atom(Atom::known("counters")),
+            Term::Map(counter_pairs),
+        ),
     ])]);
     let data = erly_msacc::parse_term(term).unwrap();
     let t = &data.threads()[0];
@@ -447,25 +504,34 @@ fn stats_counter_cnt_key_decodes() {
 fn stats_counter_unknown_key_returns_error() {
     let counter_map = map(vec![
         (
-            Term::Atom(atom("thread")),
+            Term::Atom(Atom::known("thread")),
             Term::Float(EtfFloat::try_from(50.0).unwrap()),
         ),
         (
-            Term::Atom(atom("system")),
+            Term::Atom(Atom::known("system")),
             Term::Float(EtfFloat::try_from(25.0).unwrap()),
         ),
-        (Term::Atom(atom("future_key_xyz")), Term::Integer(99)),
+        (Term::Atom(Atom::known("future_key_xyz")), Term::Integer(99)),
     ]);
-    let counter_pairs = vec![(Term::Atom(atom("emulator")), counter_map)];
+    let counter_pairs = vec![(Term::Atom(Atom::known("emulator")), counter_map)];
     let term = proper_list(vec![map(vec![
-        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_stats"))),
-        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
-        (Term::Atom(atom("id")), Term::Integer(0)),
         (
-            Term::Atom(atom("system")),
+            Term::Atom(Atom::known("$type")),
+            Term::Atom(Atom::known("msacc_stats")),
+        ),
+        (
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known("scheduler")),
+        ),
+        (Term::Atom(Atom::known("id")), Term::Integer(0)),
+        (
+            Term::Atom(Atom::known("system")),
             Term::Float(EtfFloat::try_from(25.0).unwrap()),
         ),
-        (Term::Atom(atom("counters")), Term::Map(counter_pairs)),
+        (
+            Term::Atom(Atom::known("counters")),
+            Term::Map(counter_pairs),
+        ),
     ])]);
     let err = erly_msacc::parse_term(term).unwrap_err();
     match err {

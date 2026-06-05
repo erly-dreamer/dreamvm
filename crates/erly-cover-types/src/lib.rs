@@ -157,14 +157,10 @@ pub struct BranchCoverage {
 mod tests {
     use super::*;
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     #[test]
     fn function_coverage_with_hit_and_call_count_fields() {
         let fc = FunctionCoverage {
-            function: atom("go"),
+            function: Atom::known("go"),
             arity: 0,
             hit: Some(true),
             call_count: Some(42),
@@ -183,7 +179,7 @@ mod tests {
     #[test]
     fn module_coverage_with_file_field() {
         let mc = ModuleCoverage {
-            module: atom("foo"),
+            module: Atom::known("foo"),
             file: Some("src/foo.erl".to_string()),
             functions: vec![],
         };
@@ -193,7 +189,7 @@ mod tests {
     #[test]
     fn module_coverage_file_none_by_default() {
         let mc = ModuleCoverage {
-            module: atom("bar"),
+            module: Atom::known("bar"),
             file: None,
             functions: vec![],
         };

@@ -20,10 +20,6 @@ use erly_symbols::{Atom, Pid, Port, Ref};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    s.parse().expect("atom")
-}
-
 /// Wrap a tag + data with the ETF version prefix byte (131).
 fn with_prefix(mut v: Vec<u8>) -> Vec<u8> {
     let mut out = vec![131];
@@ -232,7 +228,7 @@ fn atom_utf8_ext() {
     v.extend_from_slice(name.as_bytes());
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
-        Term::Atom(atom("hello"))
+        Term::Atom(Atom::known("hello"))
     );
 }
 
@@ -244,7 +240,7 @@ fn small_atom_utf8_ext() {
     v.extend_from_slice(name.as_bytes());
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
-        Term::Atom(atom("ok"))
+        Term::Atom(Atom::known("ok"))
     );
 }
 
@@ -257,7 +253,7 @@ fn atom_ext_latin1() {
     v.extend_from_slice(name);
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
-        Term::Atom(atom("nonode@nohost"))
+        Term::Atom(Atom::known("nonode@nohost"))
     );
 }
 
@@ -269,7 +265,7 @@ fn small_atom_ext_latin1() {
     v.extend_from_slice(name);
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
-        Term::Atom(atom("foo"))
+        Term::Atom(Atom::known("foo"))
     );
 }
 
@@ -292,7 +288,7 @@ fn small_tuple_two_elements() {
     v.extend_from_slice(&[97, 42]); // small_int 42
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
-        Term::Tuple(vec![Term::Atom(atom("ok")), Term::SmallInteger(42)])
+        Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::SmallInteger(42)])
     );
 }
 
@@ -416,7 +412,7 @@ fn map_ext_one_pair() {
     v.extend_from_slice(&[97, 1]); // value: small_int 1
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
-        Term::Map(vec![(Term::Atom(atom("ok")), Term::SmallInteger(1))])
+        Term::Map(vec![(Term::Atom(Atom::known("ok")), Term::SmallInteger(1))])
     );
 }
 
@@ -453,7 +449,7 @@ fn new_pid_ext() {
     v.extend_from_slice(&100u32.to_be_bytes()); // id
     v.extend_from_slice(&0u32.to_be_bytes()); // serial
     v.extend_from_slice(&1u32.to_be_bytes()); // creation (non-zero)
-    let pid = Pid::new(atom("nonode@nohost"), 100, 0, 1);
+    let pid = Pid::new(Atom::known("nonode@nohost"), 100, 0, 1);
     assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), Term::Pid(pid));
 }
 
@@ -466,7 +462,7 @@ fn pid_ext_creation_in_range() {
     v.extend_from_slice(&5u32.to_be_bytes()); // id
     v.extend_from_slice(&0u32.to_be_bytes()); // serial
     v.push(3u8); // creation byte = 3 (maximum valid tiny creation)
-    let pid = Pid::new(atom("nonode@nohost"), 5, 0, 3);
+    let pid = Pid::new(Atom::known("nonode@nohost"), 5, 0, 3);
     assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), Term::Pid(pid));
 }
 
@@ -533,7 +529,7 @@ fn pid_creation_zero_accepted() {
     v.extend_from_slice(&7u32.to_be_bytes()); // id
     v.extend_from_slice(&0u32.to_be_bytes()); // serial
     v.extend_from_slice(&0u32.to_be_bytes()); // creation = 0
-    let pid = Pid::new(atom("nonode@nohost"), 7, 0, 0);
+    let pid = Pid::new(Atom::known("nonode@nohost"), 7, 0, 0);
     assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), Term::Pid(pid));
 }
 
@@ -544,7 +540,7 @@ fn v4_port_ext() {
     v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
     v.extend_from_slice(&999u64.to_be_bytes()); // id
     v.extend_from_slice(&2u32.to_be_bytes()); // creation
-    let port = Port::new(atom("nonode@nohost"), 999, 2);
+    let port = Port::new(Atom::known("nonode@nohost"), 999, 2);
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Port(port)
@@ -558,7 +554,7 @@ fn new_port_ext_widens_to_v4() {
     v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
     v.extend_from_slice(&42u32.to_be_bytes()); // id (widens to u64)
     v.extend_from_slice(&3u32.to_be_bytes()); // creation
-    let port = Port::new(atom("nonode@nohost"), 42u64, 3);
+    let port = Port::new(Atom::known("nonode@nohost"), 42u64, 3);
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Port(port)
@@ -574,7 +570,7 @@ fn newer_reference_ext() {
     v.extend_from_slice(&1u32.to_be_bytes()); // creation
     v.extend_from_slice(&100u32.to_be_bytes());
     v.extend_from_slice(&200u32.to_be_bytes());
-    let r = Ref::new(atom("nonode@nohost"), 1, &[100, 200]).unwrap();
+    let r = Ref::new(Atom::known("nonode@nohost"), 1, &[100, 200]).unwrap();
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Reference(r)
@@ -604,7 +600,7 @@ fn new_reference_ext_widens() {
     v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
     v.push(2u8); // creation (u8, widens to u32)
     v.extend_from_slice(&77u32.to_be_bytes()); // id word
-    let r = Ref::new(atom("nonode@nohost"), 2, &[77]).unwrap();
+    let r = Ref::new(Atom::known("nonode@nohost"), 2, &[77]).unwrap();
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Reference(r)
@@ -618,7 +614,7 @@ fn reference_ext_single_id() {
     v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
     v.extend_from_slice(&55u32.to_be_bytes()); // id
     v.push(3u8); // creation
-    let r = Ref::new(atom("nonode@nohost"), 3, &[55]).unwrap();
+    let r = Ref::new(Atom::known("nonode@nohost"), 3, &[55]).unwrap();
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Reference(r)
@@ -639,8 +635,8 @@ fn export_ext() {
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Export(Export {
-            module: atom("erlang"),
-            function: atom("self"),
+            module: Atom::known("erlang"),
+            function: Atom::known("self"),
             arity: 0,
         })
     );
@@ -659,8 +655,8 @@ fn export_ext_integer_ext_arity() {
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Export(Export {
-            module: atom("erlang"),
-            function: atom("abs"),
+            module: Atom::known("erlang"),
+            function: Atom::known("abs"),
             arity: 3,
         })
     );
@@ -682,8 +678,8 @@ fn export_ext_small_big_arity_is_accepted() {
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Export(Export {
-            module: atom("erlang"),
-            function: atom("abs"),
+            module: Atom::known("erlang"),
+            function: Atom::known("abs"),
             arity: 5,
         })
     );
@@ -717,7 +713,7 @@ fn new_fun_ext_small_big_old_fields_accepted_when_in_range() {
     v.extend_from_slice(&size.to_be_bytes());
     v.extend_from_slice(&payload);
 
-    let expected_pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
+    let expected_pid = Pid::new(Atom::known("nonode@nohost"), 0, 0, 1);
     let decoded = decode_with_prefix(&with_prefix(v)).unwrap();
     match decoded {
         Term::NewFun(nf) => {
@@ -822,13 +818,13 @@ fn new_fun_ext_basic() {
     v.extend_from_slice(&size.to_be_bytes());
     v.extend_from_slice(&payload);
 
-    let expected_pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
+    let expected_pid = Pid::new(Atom::known("nonode@nohost"), 0, 0, 1);
     let expected = Term::NewFun(NewFun {
         size,
         arity: 2,
         uniq,
         index: 0,
-        module: atom("mymod"),
+        module: Atom::known("mymod"),
         old_index: 0,
         old_uniq: 0,
         pid: expected_pid,
@@ -885,7 +881,7 @@ fn compressed_wrapper() {
 
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
-        Term::Atom(atom("hello"))
+        Term::Atom(Atom::known("hello"))
     );
 }
 
@@ -1327,12 +1323,12 @@ fn record_ext_decodes_private_record() {
     assert_eq!(
         decode_with_prefix(&bytes).unwrap(),
         Term::NativeRecord(NativeRecord {
-            module: atom("foo"),
-            name: atom("point"),
+            module: Atom::known("foo"),
+            name: Atom::known("point"),
             is_exported: false,
             fields: vec![
-                (atom("x"), Term::SmallInteger(10)),
-                (atom("y"), Term::SmallInteger(20)),
+                (Atom::known("x"), Term::SmallInteger(10)),
+                (Atom::known("y"), Term::SmallInteger(20)),
             ],
         })
     );
@@ -1350,8 +1346,8 @@ fn record_ext_decodes_exported_empty_record() {
     assert_eq!(
         decode_with_prefix(&bytes).unwrap(),
         Term::NativeRecord(NativeRecord {
-            module: atom("foo"),
-            name: atom("empty"),
+            module: Atom::known("foo"),
+            name: Atom::known("empty"),
             is_exported: true,
             fields: vec![],
         })
@@ -1419,13 +1415,13 @@ fn bit_binary_ext_rejects_nonzero_bits_for_empty_payload() {
 fn encode_new_fun_old_index_above_255_round_trips_via_integer_ext() {
     use erly_etf::{NewFun, decode_with_prefix, encode_with_prefix};
     use erly_symbols::Pid;
-    let pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
+    let pid = Pid::new(Atom::known("nonode@nohost"), 0, 0, 1);
     let fun = NewFun {
         size: 0,
         arity: 0,
         uniq: [0u8; 16],
         index: 0,
-        module: atom("m"),
+        module: Atom::known("m"),
         old_index: 256, // exceeds SMALL_INTEGER_EXT range -> INTEGER_EXT
         old_uniq: 41_838_893,
         pid,

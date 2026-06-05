@@ -68,10 +68,6 @@ const TABLE_OWNER_EVAL3: &str = "Owner = spawn(fun() -> \
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 /// Connect to the fixture and return a warmed `(DistConnection, Rpc)` pair.
 ///
 /// Uses the harness retry-through-NodeDown helper with a no-op
@@ -90,7 +86,7 @@ fn connect_to_fixture(fixture: &OtpFixture, local_short_name: &str) -> (DistConn
                 Some((conn, rpc))
             },
             |(conn, rpc)| {
-                let (id, msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+                let (id, msg) = rpc.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
                 if conn.send(msg).is_err() {
                     return SentinelStep::Transient;
                 }
@@ -182,7 +178,13 @@ fn ets_table_exists(fixture: &OtpFixture, table_name: Atom) -> bool {
         || {
             let (mut conn, mut rpc) = connect_to_fixture(fixture, &probe_short_name);
             let args = proper_list(vec![Term::Atom(table_name.clone())]);
-            run_rpc_call(&mut conn, &mut rpc, atom("ets"), atom("info"), args)
+            run_rpc_call(
+                &mut conn,
+                &mut rpc,
+                Atom::known("ets"),
+                Atom::known("info"),
+                args,
+            )
         },
     )
     .unwrap_or_else(|e| panic!("ets probe failed after retries: {e}"));
@@ -223,7 +225,7 @@ fn delete_ets_table_fires_on_disconnect() {
         None => return,
     };
 
-    let table_name = atom("erly_anchor_test_tbl");
+    let table_name = Atom::known("erly_anchor_test_tbl");
 
     // Wait for the eval to complete: the -eval registers the table owner
     // process as `erly_anchor_table_owner`, which is a deterministic
@@ -309,7 +311,7 @@ fn explicit_cleanup_now_runs_synchronously() {
         None => return,
     };
 
-    let table_name = atom("erly_anchor_test_tbl2");
+    let table_name = Atom::known("erly_anchor_test_tbl2");
 
     // Wait for the eval to complete: the -eval registers the table owner
     // process as `erly_anchor_table_owner2`. Polling replaces the fixed
@@ -385,7 +387,7 @@ fn dismiss_does_not_run_actions() {
         None => return,
     };
 
-    let table_name = atom("erly_anchor_test_tbl3");
+    let table_name = Atom::known("erly_anchor_test_tbl3");
 
     // Wait for the eval to complete: the -eval registers the table owner
     // process as `erly_anchor_table_owner3`.

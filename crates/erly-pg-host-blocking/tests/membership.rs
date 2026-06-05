@@ -31,17 +31,13 @@ use erly_symbols::{Atom, NodeName, Pid};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn group(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 /// A fabricated remote pid (peer scope process or member) on a foreign node.
 fn remote_pid(node: &str, id: u32) -> Pid {
-    Pid::new(atom(node), id, 0, 1)
+    Pid::new(Atom::known(node), id, 0, 1)
 }
 
 fn test_node_config() -> NodeConfig {
@@ -76,7 +72,7 @@ fn test_node() -> Node {
 #[test]
 fn join_adds_pid_to_group() {
     let mut node = test_node();
-    let mut pg = PgHost::with_substrate(&mut node, atom("test_scope")).expect("host spawns");
+    let mut pg = PgHost::with_substrate(&mut node, Atom::known("test_scope")).expect("host spawns");
 
     let pid = node.local_pid();
     pg.join(&mut node, group("workers"), pid.clone())
@@ -99,7 +95,7 @@ fn join_adds_pid_to_group() {
 #[test]
 fn monitor_down_auto_removes_member_from_all_groups() {
     let mut node = test_node();
-    let mut pg = PgHost::with_substrate(&mut node, atom("test_scope")).expect("host spawns");
+    let mut pg = PgHost::with_substrate(&mut node, Atom::known("test_scope")).expect("host spawns");
 
     // Subscribe a mailbox for the member pid so that `node.exit()` goes
     // through the full dispatch path (dispatch_exit_to_local checks
@@ -115,7 +111,7 @@ fn monitor_down_auto_removes_member_from_all_groups() {
 
     // Exit the local pid: kills the slot and fires MonitorDown to the
     // host's mailbox.
-    node.exit(pid.clone(), Term::Atom(atom("crash")))
+    node.exit(pid.clone(), Term::Atom(Atom::known("crash")))
         .expect("exit sends");
 
     // Drain and process events from the host's mailbox.
@@ -150,7 +146,7 @@ fn monitor_down_auto_removes_member_from_all_groups() {
 #[test]
 fn peer_disconnect_via_node_event_removes_its_members() {
     let mut node = test_node();
-    let mut pg = PgHost::with_substrate(&mut node, atom("test_scope")).expect("host spawns");
+    let mut pg = PgHost::with_substrate(&mut node, Atom::known("test_scope")).expect("host spawns");
 
     let peer = remote_pid("peer@127.0.0.1", 1);
     let member = remote_pid("peer@127.0.0.1", 2);
@@ -158,7 +154,7 @@ fn peer_disconnect_via_node_event_removes_its_members() {
     // Inbound {local_data, Peer, 1, #{g => [Member]}} registers the peer and
     // its members in the remote overlay (no outbound send on this path).
     let local_data = Term::Tuple(vec![
-        Term::Atom(atom("local_data")),
+        Term::Atom(Atom::known("local_data")),
         Term::Pid(peer.clone()),
         Term::SmallInteger(1),
         Term::Map(vec![(

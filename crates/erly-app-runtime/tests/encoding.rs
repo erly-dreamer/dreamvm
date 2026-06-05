@@ -11,12 +11,8 @@ use erly_app_runtime::{
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn extract_list_elements(t: &Term) -> &[Term] {
@@ -28,7 +24,7 @@ fn extract_list_elements(t: &Term) -> &[Term] {
 }
 
 fn make_pid() -> Pid {
-    Pid::new(atom("nonode@nohost"), 42, 0, 1)
+    Pid::new(Atom::known("nonode@nohost"), 42, 0, 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -136,14 +132,14 @@ fn loaded_applications_label() {
 
 #[test]
 fn get_all_env_module_and_function() {
-    let env = encode_get_all_env_call(atom("kernel"));
+    let env = encode_get_all_env_call(Atom::known("kernel"));
     assert_eq!(env.module.as_str(), "application");
     assert_eq!(env.function.as_str(), "get_all_env");
 }
 
 #[test]
 fn get_all_env_args_is_list_with_app_atom() {
-    let env = encode_get_all_env_call(atom("kernel"));
+    let env = encode_get_all_env_call(Atom::known("kernel"));
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1);
     assert_eq!(elems[0], atom_term("kernel"));
@@ -151,7 +147,7 @@ fn get_all_env_args_is_list_with_app_atom() {
 
 #[test]
 fn get_all_env_label() {
-    let env = encode_get_all_env_call(atom("stdlib"));
+    let env = encode_get_all_env_call(Atom::known("stdlib"));
     assert_eq!(env.label, "application:get_all_env");
 }
 
@@ -161,14 +157,14 @@ fn get_all_env_label() {
 
 #[test]
 fn get_all_key_module_and_function() {
-    let env = encode_get_all_key_call(atom("kernel"));
+    let env = encode_get_all_key_call(Atom::known("kernel"));
     assert_eq!(env.module.as_str(), "application");
     assert_eq!(env.function.as_str(), "get_all_key");
 }
 
 #[test]
 fn get_all_key_args_is_list_with_app_atom() {
-    let env = encode_get_all_key_call(atom("sasl"));
+    let env = encode_get_all_key_call(Atom::known("sasl"));
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1);
     assert_eq!(elems[0], atom_term("sasl"));
@@ -205,14 +201,14 @@ fn get_application_pid_args_contains_pid() {
 
 #[test]
 fn get_application_module_atom_module_and_function() {
-    let env = encode_get_application_call(PidOrModule::Module(atom("gen_server")));
+    let env = encode_get_application_call(PidOrModule::Module(Atom::known("gen_server")));
     assert_eq!(env.module.as_str(), "application");
     assert_eq!(env.function.as_str(), "get_application");
 }
 
 #[test]
 fn get_application_module_atom_args_contains_atom() {
-    let env = encode_get_application_call(PidOrModule::Module(atom("gen_server")));
+    let env = encode_get_application_call(PidOrModule::Module(Atom::known("gen_server")));
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1);
     assert_eq!(
@@ -225,7 +221,7 @@ fn get_application_module_atom_args_contains_atom() {
 
 #[test]
 fn get_application_module_atom_label() {
-    let env = encode_get_application_call(PidOrModule::Module(atom("lists")));
+    let env = encode_get_application_call(PidOrModule::Module(Atom::known("lists")));
     assert_eq!(env.label, "application:get_application");
 }
 
@@ -234,7 +230,7 @@ fn get_application_module_atom_label() {
 // ---------------------------------------------------------------------------
 
 fn check_get_key(key: ApplicationKey, expected_wire_atom: &str) {
-    let env = encode_get_key_call(atom("kernel"), key);
+    let env = encode_get_key_call(Atom::known("kernel"), key);
     assert_eq!(env.module.as_str(), "application");
     assert_eq!(env.function.as_str(), "get_key");
     let elems = extract_list_elements(&env.args);

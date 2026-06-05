@@ -18,12 +18,8 @@ use erly_system_info_tokio::{
     StatisticsKey, SystemInfoKey, SystemInfoTokioClient, SystemInfoTokioClientError,
 };
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom fits OTP cap")
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn proper_list(elems: Vec<Term>) -> Term {

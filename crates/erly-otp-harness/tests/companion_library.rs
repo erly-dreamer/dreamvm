@@ -19,10 +19,6 @@ use erly_symbols::Atom;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 /// Open a dist connection to the fixture and issue one RPC call.
 /// Returns the reply `Term` or panics on timeout.
 fn rpc_call(
@@ -76,10 +72,10 @@ fn companion_loaded_on_code_path_at_boot() {
     let reply = rpc_call(
         &fixture,
         "companion_probe",
-        atom("code"),
-        atom("which"),
+        Atom::known("code"),
+        Atom::known("which"),
         Term::List {
-            elements: vec![Term::Atom(atom("erly_companion"))],
+            elements: vec![Term::Atom(Atom::known("erly_companion"))],
             tail: Box::new(Term::Nil),
         },
     );

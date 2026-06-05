@@ -52,8 +52,8 @@ pub use erly_rpc::RpcEnvelope;
 /// Reference: `eprof.erl` `start/0` (line 93).
 pub fn encode_eprof_start_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("eprof"),
-        function: atom("start"),
+        module: Atom::known("eprof"),
+        function: Atom::known("start"),
         args: Term::Nil,
         label: "eprof:start/0",
     }
@@ -70,8 +70,8 @@ pub fn encode_eprof_start_call() -> RpcEnvelope {
 /// Reference: `eprof.erl` `stop/0` (line 98).
 pub fn encode_eprof_stop_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("eprof"),
-        function: atom("stop"),
+        module: Atom::known("eprof"),
+        function: Atom::known("stop"),
         args: Term::Nil,
         label: "eprof:stop/0",
     }
@@ -90,8 +90,8 @@ pub fn encode_eprof_stop_call() -> RpcEnvelope {
 /// Reference: `eprof.erl` `log/1` (line 323): `File :: atom() | file:filename()`.
 pub fn encode_log_call(file_path: &[u8]) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("eprof"),
-        function: atom("log"),
+        module: Atom::known("eprof"),
+        function: Atom::known("log"),
         args: one_arg(Term::Binary(file_path.to_vec())),
         label: "eprof:log/1",
     }
@@ -127,8 +127,8 @@ pub fn encode_start_profiling_call(scope: &EprofScope, pattern: &EprofPattern) -
     };
     let pattern_term = encode_pattern(pattern);
     RpcEnvelope {
-        module: atom("eprof"),
-        function: atom("start_profiling"),
+        module: Atom::known("eprof"),
+        function: Atom::known("start_profiling"),
         args: two_args(rootset, pattern_term),
         label: "eprof:start_profiling/2",
     }
@@ -149,8 +149,8 @@ pub fn encode_start_profiling_pids_call(pids: &[Pid], pattern: &EprofPattern) ->
     };
     let pattern_term = encode_pattern(pattern);
     RpcEnvelope {
-        module: atom("eprof"),
-        function: atom("start_profiling"),
+        module: Atom::known("eprof"),
+        function: Atom::known("start_profiling"),
         args: two_args(rootset, pattern_term),
         label: "eprof:start_profiling/2",
     }
@@ -169,8 +169,8 @@ pub fn encode_start_profiling_pids_call(pids: &[Pid], pattern: &EprofPattern) ->
 /// Reference: OTP `erlang:processes/0`.
 pub fn encode_erlang_processes_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("erlang"),
-        function: atom("processes"),
+        module: Atom::known("erlang"),
+        function: Atom::known("processes"),
         args: Term::Nil,
         label: "erlang:processes/0",
     }
@@ -187,8 +187,8 @@ pub fn encode_erlang_processes_call() -> RpcEnvelope {
 /// Reference: `eprof.erl` `stop_profiling/0` (line 379).
 pub fn encode_stop_profiling_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("eprof"),
-        function: atom("stop_profiling"),
+        module: Atom::known("eprof"),
+        function: Atom::known("stop_profiling"),
         args: Term::Nil,
         label: "eprof:stop_profiling/0",
     }
@@ -210,9 +210,9 @@ pub fn encode_stop_profiling_call() -> RpcEnvelope {
 /// Reference: `eprof.erl` `analyze/2` (line 145).
 pub fn encode_analyze_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("eprof"),
-        function: atom("analyze"),
-        args: two_args(Term::Atom(atom("total")), Term::Nil),
+        module: Atom::known("eprof"),
+        function: Atom::known("analyze"),
+        args: two_args(Term::Atom(Atom::known("total")), Term::Nil),
         label: "eprof:analyze/2",
     }
 }
@@ -230,9 +230,9 @@ pub fn encode_analyze_call() -> RpcEnvelope {
 /// Reference: `eprof.erl` `analyze/2` (line 145).
 pub fn encode_analyze_procs_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("eprof"),
-        function: atom("analyze"),
-        args: two_args(Term::Atom(atom("procs")), Term::Nil),
+        module: Atom::known("eprof"),
+        function: Atom::known("analyze"),
+        args: two_args(Term::Atom(Atom::known("procs")), Term::Nil),
         label: "eprof:analyze/2",
     }
 }
@@ -246,8 +246,8 @@ pub fn encode_analyze_procs_call() -> RpcEnvelope {
 /// Removes the temp file after parsing. Errors are ignored (best-effort).
 pub fn encode_delete_file_call(file_path: &[u8]) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("file"),
-        function: atom("delete"),
+        module: Atom::known("file"),
+        function: Atom::known("delete"),
         args: one_arg(Term::Binary(file_path.to_vec())),
         label: "file:delete/1",
     }
@@ -265,8 +265,8 @@ pub fn encode_delete_file_call(file_path: &[u8]) -> RpcEnvelope {
 /// call-time data against the active traces.
 pub fn encode_sleep_call(duration_ms: u64) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("timer"),
-        function: atom("sleep"),
+        module: Atom::known("timer"),
+        function: Atom::known("sleep"),
         args: one_arg(u64_ms_term(duration_ms)),
         label: "timer:sleep/1",
     }
@@ -275,10 +275,6 @@ pub fn encode_sleep_call(duration_ms: u64) -> RpcEnvelope {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-pub(crate) fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
 
 fn one_arg(t: Term) -> Term {
     Term::List {
@@ -302,15 +298,15 @@ fn two_args(a: Term, b: Term) -> Term {
 /// Reference: `eprof.erl` `?default_pattern` (line 66): `{'_','_','_'}`.
 fn encode_pattern(pattern: &EprofPattern) -> Term {
     let module_term = match &pattern.module {
-        PatternPart::Any => Term::Atom(atom("_")),
+        PatternPart::Any => Term::Atom(Atom::known("_")),
         PatternPart::Atom(a) => Term::Atom(a.clone()),
     };
     let function_term = match &pattern.function {
-        PatternPart::Any => Term::Atom(atom("_")),
+        PatternPart::Any => Term::Atom(Atom::known("_")),
         PatternPart::Atom(a) => Term::Atom(a.clone()),
     };
     let arity_term = match &pattern.arity {
-        PatternArity::Any => Term::Atom(atom("_")),
+        PatternArity::Any => Term::Atom(Atom::known("_")),
         // u8 is always 0..=255, so SMALL_INTEGER_EXT is always sufficient.
         PatternArity::Exact(n) => Term::SmallInteger(*n),
     };

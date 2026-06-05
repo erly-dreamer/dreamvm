@@ -210,15 +210,11 @@ pub(crate) fn parse_node_name(
 mod tests {
     use super::*;
 
-    fn atom(s: &str) -> Atom {
-        s.parse().unwrap()
-    }
-
     #[test]
     fn is_badrpc_extracts_reason_atom() {
         let t = Term::Tuple(vec![
-            Term::Atom(atom("badrpc")),
-            Term::Atom(atom("nodedown")),
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
         ]);
         let reason = is_badrpc(&t).expect("badrpc tuple should match");
         assert!(matches!(reason, Term::Atom(a) if a.as_str() == "nodedown"));
@@ -227,36 +223,46 @@ mod tests {
     #[test]
     fn is_badrpc_extracts_reason_tuple() {
         // {badrpc, {EXIT, normal}} -- the reason can be any term.
-        let inner = Term::Tuple(vec![Term::Atom(atom("EXIT")), Term::Atom(atom("normal"))]);
-        let t = Term::Tuple(vec![Term::Atom(atom("badrpc")), inner.clone()]);
+        let inner = Term::Tuple(vec![
+            Term::Atom(Atom::known("EXIT")),
+            Term::Atom(Atom::known("normal")),
+        ]);
+        let t = Term::Tuple(vec![Term::Atom(Atom::known("badrpc")), inner.clone()]);
         let reason = is_badrpc(&t).expect("badrpc with tuple reason should match");
         assert_eq!(reason, &inner);
     }
 
     #[test]
     fn is_badrpc_rejects_non_tuple() {
-        assert!(is_badrpc(&Term::Atom(atom("badrpc"))).is_none());
+        assert!(is_badrpc(&Term::Atom(Atom::known("badrpc"))).is_none());
         assert!(is_badrpc(&Term::SmallInteger(7)).is_none());
         assert!(is_badrpc(&Term::Nil).is_none());
     }
 
     #[test]
     fn is_badrpc_rejects_wrong_arity() {
-        let single = Term::Tuple(vec![Term::Atom(atom("badrpc"))]);
+        let single = Term::Tuple(vec![Term::Atom(Atom::known("badrpc"))]);
         assert!(is_badrpc(&single).is_none());
-        let triple = Term::Tuple(vec![Term::Atom(atom("badrpc")), Term::Nil, Term::Nil]);
+        let triple = Term::Tuple(vec![
+            Term::Atom(Atom::known("badrpc")),
+            Term::Nil,
+            Term::Nil,
+        ]);
         assert!(is_badrpc(&triple).is_none());
     }
 
     #[test]
     fn is_badrpc_rejects_wrong_tag() {
-        let t = Term::Tuple(vec![Term::Atom(atom("ok")), Term::Atom(atom("done"))]);
+        let t = Term::Tuple(vec![
+            Term::Atom(Atom::known("ok")),
+            Term::Atom(Atom::known("done")),
+        ]);
         assert!(is_badrpc(&t).is_none());
     }
 
     #[test]
     fn is_badrpc_rejects_non_atom_tag() {
-        let t = Term::Tuple(vec![Term::SmallInteger(7), Term::Atom(atom("done"))]);
+        let t = Term::Tuple(vec![Term::SmallInteger(7), Term::Atom(Atom::known("done"))]);
         assert!(is_badrpc(&t).is_none());
     }
 
@@ -316,6 +322,6 @@ mod tests {
 
     #[test]
     fn expect_integer_rejects_non_integer() {
-        assert!(expect_integer(&Term::Atom(atom("nope")), "ctx").is_err());
+        assert!(expect_integer(&Term::Atom(Atom::known("nope")), "ctx").is_err());
     }
 }

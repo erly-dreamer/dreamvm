@@ -43,22 +43,18 @@ use erly_trace_events::Timestamp;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn pid() -> Pid {
-    Pid::new(atom("nonode@nohost"), 1, 0, 1)
+    Pid::new(Atom::known("nonode@nohost"), 1, 0, 1)
 }
 
 fn pid2() -> Pid {
-    Pid::new(atom("nonode@nohost"), 2, 0, 1)
+    Pid::new(Atom::known("nonode@nohost"), 2, 0, 1)
 }
 
 fn mfa(m: &str, f: &str, a: u32) -> FprofMfa {
     FprofMfa {
-        module: atom(m),
-        function: atom(f),
+        module: Atom::known(m),
+        function: Atom::known(f),
         arity: a,
     }
 }

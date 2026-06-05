@@ -30,16 +30,12 @@ use erly_symbols::{Atom, NodeName, Pid};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn scope() -> Atom {
-    atom("test_scope")
+    Atom::known("test_scope")
 }
 
 fn group(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn stub() -> StubSubstrate {
@@ -48,12 +44,12 @@ fn stub() -> StubSubstrate {
 
 /// A fabricated peer scope pid on a foreign node.
 fn peer_pid(node: &str, id: u32) -> Pid {
-    Pid::new(atom(node), id, 0, 1)
+    Pid::new(Atom::known(node), id, 0, 1)
 }
 
 /// A fabricated remote member pid.
 fn remote_member(node: &str, id: u32) -> Pid {
-    Pid::new(atom(node), id, 0, 1)
+    Pid::new(Atom::known(node), id, 0, 1)
 }
 
 fn members_sorted(mut pids: Vec<Pid>) -> Vec<Pid> {
@@ -69,7 +65,7 @@ fn members_sorted(mut pids: Vec<Pid>) -> Vec<Pid> {
 fn discover_decodes_with_version() {
     let self_pid = peer_pid("a@h", 1);
     let term = Term::Tuple(vec![
-        Term::Atom(atom("discover")),
+        Term::Atom(Atom::known("discover")),
         Term::Pid(self_pid.clone()),
         Term::SmallInteger(1),
     ]);
@@ -82,7 +78,7 @@ fn discover_decodes_with_version() {
     }
     // A v0 peer's discover carries version 0.
     let v0 = Term::Tuple(vec![
-        Term::Atom(atom("discover")),
+        Term::Atom(Atom::known("discover")),
         Term::Pid(self_pid),
         Term::SmallInteger(0),
     ]);
@@ -98,7 +94,7 @@ fn legacy_sync_decodes_as_v0_local_data() {
     let peer = peer_pid("b@h", 2);
     let m = remote_member("b@h", 3);
     let term = Term::Tuple(vec![
-        Term::Atom(atom("sync")),
+        Term::Atom(Atom::known("sync")),
         Term::Pid(peer.clone()),
         Term::List {
             elements: vec![Term::Tuple(vec![
@@ -131,7 +127,7 @@ fn legacy_join_and_leave_decode_as_update() {
     let m = remote_member("c@h", 5);
     // {join, Peer, g, Pid}  (single pid widens to a one-element list)
     let join = Term::Tuple(vec![
-        Term::Atom(atom("join")),
+        Term::Atom(Atom::known("join")),
         Term::Pid(peer.clone()),
         group("g"),
         Term::Pid(m.clone()),
@@ -152,7 +148,7 @@ fn legacy_join_and_leave_decode_as_update() {
     }
     // {leave, Peer, Pid, [g]}
     let leave = Term::Tuple(vec![
-        Term::Atom(atom("leave")),
+        Term::Atom(Atom::known("leave")),
         Term::Pid(peer.clone()),
         Term::Pid(m.clone()),
         Term::List {
@@ -177,8 +173,8 @@ fn legacy_join_and_leave_decode_as_update() {
 
 #[test]
 fn non_protocol_term_decodes_to_none() {
-    assert!(decode_peer_message(&Term::Atom(atom("hello"))).is_none());
-    assert!(decode_peer_message(&Term::Tuple(vec![Term::Atom(atom("noise"))])).is_none());
+    assert!(decode_peer_message(&Term::Atom(Atom::known("hello"))).is_none());
+    assert!(decode_peer_message(&Term::Tuple(vec![Term::Atom(Atom::known("noise"))])).is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -196,14 +192,14 @@ fn local_data_populates_remote_view() {
 
     // Peer announces itself, then sends its full local snapshot.
     let discover = Term::Tuple(vec![
-        Term::Atom(atom("discover")),
+        Term::Atom(Atom::known("discover")),
         Term::Pid(peer.clone()),
         Term::SmallInteger(1),
     ]);
     pg.handle_peer_message(&mut sub, &discover).unwrap();
 
     let local_data = Term::Tuple(vec![
-        Term::Atom(atom("local_data")),
+        Term::Atom(Atom::known("local_data")),
         Term::Pid(peer.clone()),
         Term::SmallInteger(1),
         Term::Map(vec![(
@@ -239,7 +235,7 @@ fn update_applies_incremental_delta() {
     pg.handle_peer_message(
         &mut sub,
         &Term::Tuple(vec![
-            Term::Atom(atom("discover")),
+            Term::Atom(Atom::known("discover")),
             Term::Pid(peer.clone()),
             Term::SmallInteger(1),
         ]),
@@ -248,7 +244,7 @@ fn update_applies_incremental_delta() {
 
     // Peer joins m1, m2 then leaves m1.
     let join = Term::Tuple(vec![
-        Term::Atom(atom("update")),
+        Term::Atom(Atom::known("update")),
         Term::Pid(peer.clone()),
         Term::List {
             elements: vec![Term::Tuple(vec![
@@ -269,7 +265,7 @@ fn update_applies_incremental_delta() {
     );
 
     let leave = Term::Tuple(vec![
-        Term::Atom(atom("update")),
+        Term::Atom(Atom::known("update")),
         Term::Pid(peer.clone()),
         Term::List {
             elements: vec![Term::Tuple(vec![
@@ -299,7 +295,7 @@ fn update_from_unknown_peer_is_dropped() {
         .handle_peer_message(
             &mut sub,
             &Term::Tuple(vec![
-                Term::Atom(atom("update")),
+                Term::Atom(Atom::known("update")),
                 Term::Pid(stranger),
                 Term::List {
                     elements: vec![Term::Tuple(vec![
@@ -333,7 +329,7 @@ fn two_peers_merge_into_overlay_view() {
         pg.handle_peer_message(
             &mut sub,
             &Term::Tuple(vec![
-                Term::Atom(atom("discover")),
+                Term::Atom(Atom::known("discover")),
                 Term::Pid(peer.clone()),
                 Term::SmallInteger(1),
             ]),
@@ -342,7 +338,7 @@ fn two_peers_merge_into_overlay_view() {
         pg.handle_peer_message(
             &mut sub,
             &Term::Tuple(vec![
-                Term::Atom(atom("local_data")),
+                Term::Atom(Atom::known("local_data")),
                 Term::Pid(peer.clone()),
                 Term::SmallInteger(1),
                 Term::Map(vec![(
@@ -377,7 +373,7 @@ fn peer_disconnect_removes_its_members_only_via_nodedown() {
         pg.handle_peer_message(
             &mut sub,
             &Term::Tuple(vec![
-                Term::Atom(atom("discover")),
+                Term::Atom(Atom::known("discover")),
                 Term::Pid(peer.clone()),
                 Term::SmallInteger(1),
             ]),
@@ -386,7 +382,7 @@ fn peer_disconnect_removes_its_members_only_via_nodedown() {
         pg.handle_peer_message(
             &mut sub,
             &Term::Tuple(vec![
-                Term::Atom(atom("local_data")),
+                Term::Atom(Atom::known("local_data")),
                 Term::Pid(peer.clone()),
                 Term::SmallInteger(1),
                 Term::Map(vec![(
@@ -406,7 +402,7 @@ fn peer_disconnect_removes_its_members_only_via_nodedown() {
         &mut sub,
         SubstrateEvent::NodeDown {
             node: NodeName::parse("n1@h").unwrap(),
-            reason: Term::Atom(atom("connection_closed")),
+            reason: Term::Atom(Atom::known("connection_closed")),
         },
     )
     .unwrap();
@@ -425,7 +421,7 @@ fn which_groups_includes_remote_only_group() {
     pg.handle_peer_message(
         &mut sub,
         &Term::Tuple(vec![
-            Term::Atom(atom("discover")),
+            Term::Atom(Atom::known("discover")),
             Term::Pid(peer.clone()),
             Term::SmallInteger(1),
         ]),
@@ -434,7 +430,7 @@ fn which_groups_includes_remote_only_group() {
     pg.handle_peer_message(
         &mut sub,
         &Term::Tuple(vec![
-            Term::Atom(atom("local_data")),
+            Term::Atom(Atom::known("local_data")),
             Term::Pid(peer.clone()),
             Term::SmallInteger(1),
             Term::Map(vec![(
@@ -469,7 +465,7 @@ fn handle_event_message_routes_through_state_machine() {
     pg.handle_event(
         &mut sub,
         SubstrateEvent::Message(Term::Tuple(vec![
-            Term::Atom(atom("discover")),
+            Term::Atom(Atom::known("discover")),
             Term::Pid(peer.clone()),
             Term::SmallInteger(1),
         ])),
@@ -478,7 +474,7 @@ fn handle_event_message_routes_through_state_machine() {
     pg.handle_event(
         &mut sub,
         SubstrateEvent::Message(Term::Tuple(vec![
-            Term::Atom(atom("local_data")),
+            Term::Atom(Atom::known("local_data")),
             Term::Pid(peer.clone()),
             Term::SmallInteger(1),
             Term::Map(vec![(

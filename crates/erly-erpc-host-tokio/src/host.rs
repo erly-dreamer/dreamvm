@@ -61,7 +61,7 @@ pub const DEFAULT_REPLY_CHANNEL_CAPACITY: usize = 1024;
 ///
 /// ```ignore
 /// let mut host = ErpcHost::build(|call| async move {
-///     Term::Atom(atom("ok"))
+///     Term::Atom(Atom::known("ok"))
 /// });
 ///
 /// loop {
@@ -402,25 +402,21 @@ mod tests {
     use erly_node_substrate::{SpawnMfa, SpawnOpts};
     use erly_symbols::Pid;
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("valid atom")
-    }
-
     fn test_ref() -> Ref {
-        let node_atom = atom("test@127.0.0.1");
+        let node_atom = Atom::known("test@127.0.0.1");
         Ref::new(node_atom, 1, &[1, 0, 0]).expect("valid ref")
     }
 
     fn test_pid() -> Pid {
-        let node_atom = atom("peer@127.0.0.1");
+        let node_atom = Atom::known("peer@127.0.0.1");
         Pid::new(node_atom, 1, 0, 1)
     }
 
     fn test_call(module: &str, function: &str, args: Term) -> ErpcCall {
         ErpcCall {
             ref_: test_ref(),
-            module: atom(module),
-            function: atom(function),
+            module: Atom::known(module),
+            function: Atom::known(function),
             args,
             from: test_pid(),
         }
@@ -489,7 +485,7 @@ mod tests {
     #[test]
     fn build_error_term_has_one_frame_stack_with_called_mfa() {
         let call = test_call("mymod", "my_func", Term::Nil);
-        let reason = atom("some_error");
+        let reason = Atom::known("some_error");
         let term = build_error_term(&call, reason);
         assert_error_stack_is_one_frame_mfa(&term, "mymod", "my_func");
     }
@@ -519,11 +515,14 @@ mod tests {
     #[test]
     fn build_error_term_frame_carries_args() {
         let args = Term::List {
-            elements: vec![Term::Atom(atom("arg1")), Term::Atom(atom("arg2"))],
+            elements: vec![
+                Term::Atom(Atom::known("arg1")),
+                Term::Atom(Atom::known("arg2")),
+            ],
             tail: Box::new(Term::Nil),
         };
         let call = test_call("mymod", "my_func", args.clone());
-        let reason = atom("badarg");
+        let reason = Atom::known("badarg");
         let term = build_error_term(&call, reason);
 
         let elements = match &term {
@@ -550,10 +549,10 @@ mod tests {
         let args = Term::List {
             elements: vec![
                 Term::Reference(
-                    Ref::new(atom("test@127.0.0.1"), 1, &[2, 0, 0]).expect("valid ref"),
+                    Ref::new(Atom::known("test@127.0.0.1"), 1, &[2, 0, 0]).expect("valid ref"),
                 ),
-                Term::Atom(atom("mymod")),
-                Term::Atom(atom("my_func")),
+                Term::Atom(Atom::known("mymod")),
+                Term::Atom(Atom::known("my_func")),
                 Term::Nil,
             ],
             tail: Box::new(Term::Nil),
@@ -562,8 +561,8 @@ mod tests {
             from: test_pid(),
             ref_: test_ref(),
             mfa: SpawnMfa {
-                module: atom("erpc"),
-                function: atom("execute_call"),
+                module: Atom::known("erpc"),
+                function: Atom::known("execute_call"),
                 arity: 4,
             },
             args,
@@ -581,7 +580,7 @@ mod tests {
     #[test]
     fn non_erpc_mfa_refuses_with_system_limit() {
         let mut req = erpc_spawn_request_for_decode();
-        req.mfa.module = atom("rpc");
+        req.mfa.module = Atom::known("rpc");
         let err = decode_erpc_call(&req).expect_err("non-erpc MFA must be Err");
         assert_eq!(err.as_str(), "system_limit");
     }
@@ -602,8 +601,8 @@ mod tests {
         req.args = Term::List {
             elements: vec![
                 Term::Reference(test_ref()),
-                Term::Atom(atom("m")),
-                Term::Atom(atom("f")),
+                Term::Atom(Atom::known("m")),
+                Term::Atom(Atom::known("f")),
             ],
             tail: Box::new(Term::Nil),
         };
@@ -620,7 +619,7 @@ mod tests {
     #[test]
     fn non_list_args_refuses_with_argument_list_decode_failure() {
         let mut req = erpc_spawn_request_for_decode();
-        req.args = Term::Atom(atom("not_a_list"));
+        req.args = Term::Atom(Atom::known("not_a_list"));
         let err = decode_erpc_call(&req).expect_err("non-list args must be Err");
         assert_eq!(
             err.as_str(),
@@ -636,9 +635,9 @@ mod tests {
         let mut req = erpc_spawn_request_for_decode();
         req.args = Term::List {
             elements: vec![
-                Term::Atom(atom("not_a_ref")),
-                Term::Atom(atom("m")),
-                Term::Atom(atom("f")),
+                Term::Atom(Atom::known("not_a_ref")),
+                Term::Atom(Atom::known("m")),
+                Term::Atom(Atom::known("f")),
                 Term::Nil,
             ],
             tail: Box::new(Term::Nil),

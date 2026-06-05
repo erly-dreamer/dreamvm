@@ -21,21 +21,21 @@ use erly_symbols::{Atom, Mfa, ModuleRef, TypeRef};
 use erly_types::{IntBound, IntRange, Type, TypeCtx, is_subtype};
 use erly_types_stdlib::{build_signature, register_stdlib_types, signature};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom")
-}
-
 fn mfa(module: &str, function: &str, arity: u32) -> Mfa {
     Mfa {
-        module: atom(module),
-        function: atom(function),
+        module: Atom::known(module),
+        function: Atom::known(function),
         arity,
     }
 }
 
 /// Build a TypeRef for a known-good corpus type.
 fn tr(module: &str, name: &str, arity: u8) -> TypeRef {
-    TypeRef::new(ModuleRef::Erlang(atom(module)), atom(name), arity)
+    TypeRef::new(
+        ModuleRef::Erlang(Atom::known(module)),
+        Atom::known(name),
+        arity,
+    )
 }
 
 /// Build the single clause of a signature, asserting there is exactly
@@ -207,7 +207,8 @@ fn lists_reverse_2_tail_is_an_input_only_param() {
     // It is input-only: the return (a proper list over the element param)
     // does not contain Tail's param, so substituting Tail does not touch
     // the return.
-    let sub_tail = std::collections::HashMap::from([(ParamId(tail_pid), ctx.atom_lit(atom("z")))]);
+    let sub_tail =
+        std::collections::HashMap::from([(ParamId(tail_pid), ctx.atom_lit(Atom::known("z")))]);
     assert!(
         same(
             &ctx,
@@ -325,7 +326,7 @@ fn os_getenv_1_returns_string_or_false() {
     assert_eq!(clause.args.len(), 1, "os:getenv/1 is unary");
     // The return includes false -- it must be a subtype of any() and
     // the atom false must be a subtype of the return.
-    let false_atom = ctx.atom_lit(atom("false"));
+    let false_atom = ctx.atom_lit(Atom::known("false"));
     assert!(
         is_subtype(&ctx, false_atom, clause.ret),
         "os:getenv/1 return must include the atom false"

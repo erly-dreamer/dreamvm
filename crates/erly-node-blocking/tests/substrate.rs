@@ -19,10 +19,6 @@ use erly_node_blocking::{
 use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnOptions};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom in test")
-}
-
 fn make_config(creation: u32) -> NodeConfig {
     NodeConfig {
         name: NodeName::parse("substrate-test@127.0.0.1").expect("valid node name"),
@@ -46,7 +42,7 @@ fn make_config(creation: u32) -> NodeConfig {
 fn spawn_local_named_via_trait_registers_and_yields_live_mailbox() {
     let mut node = Node::start_no_epmd(make_config(1)).unwrap();
 
-    let name = atom("echo_server");
+    let name = Atom::known("echo_server");
     let (pid, mut mailbox) =
         NodeSubstrate::spawn_local_named(&mut node, name.clone(), SpawnOptions::default())
             .expect("spawn_local_named should succeed for a free name");
@@ -55,7 +51,7 @@ fn spawn_local_named_via_trait_registers_and_yields_live_mailbox() {
     assert_eq!(NodeSubstrate::whereis(&node, &name), Some(pid.clone()));
 
     // A send through the trait lands in the spawned mailbox.
-    let msg = Term::Atom(atom("ping"));
+    let msg = Term::Atom(Atom::known("ping"));
     NodeSubstrate::send(&mut node, SendTarget::LocalName(name.clone()), msg.clone())
         .expect("send to a registered local name should succeed");
     let event = mailbox
@@ -74,7 +70,7 @@ fn spawn_local_named_via_trait_registers_and_yields_live_mailbox() {
 #[test]
 fn spawn_local_named_via_trait_rejects_duplicate_name() {
     let mut node = Node::start_no_epmd(make_config(1)).unwrap();
-    let name = atom("only_once");
+    let name = Atom::known("only_once");
 
     let _first = NodeSubstrate::spawn_local_named(&mut node, name.clone(), SpawnOptions::default())
         .expect("first registration succeeds");
@@ -100,7 +96,7 @@ fn spawn_local_named_rejects_undefined_name_without_leak() {
     let mut node = Node::start_no_epmd(make_config(1)).unwrap();
 
     let before = node._test_subscribed_pid_count();
-    let undefined = atom("undefined");
+    let undefined = Atom::known("undefined");
     let result = node.spawn_local_named(undefined.clone(), mb_opts());
     assert!(
         matches!(result, Err(NodeError::InvalidName)),
@@ -123,7 +119,7 @@ fn spawn_local_named_rejects_undefined_name_without_leak() {
 fn spawn_local_named_duplicate_rejection_does_not_leak() {
     use erly_node_blocking::NodeError;
     let mut node = Node::start_no_epmd(make_config(1)).unwrap();
-    let name = atom("singleton");
+    let name = Atom::known("singleton");
 
     node.spawn_local_named(name.clone(), mb_opts())
         .expect("first spawn succeeds");
@@ -150,7 +146,7 @@ fn spawn_local_via_trait_yields_unnamed_subscribable_pid() {
     let (pid, mut mailbox) = NodeSubstrate::spawn_local(&mut node, SpawnOptions::default())
         .expect("spawn_local cannot fail");
 
-    let msg = Term::Atom(atom("hello"));
+    let msg = Term::Atom(Atom::known("hello"));
     NodeSubstrate::send(&mut node, SendTarget::LocalPid(pid), msg.clone())
         .expect("send to a local pid should succeed");
     let event = mailbox
@@ -186,15 +182,15 @@ fn reply_gen_call_via_trait_accepts_envelope() {
     // connected peer. The point of this assertion is that the trait method is
     // wired to `Node::reply_gen_call` and surfaces its result, not that a reply
     // is delivered (peer delivery is exercised in realotp / the spike).
-    let from_pid = Pid::new(atom("peer@127.0.0.1"), 7, 0, 1);
-    let mref = Ref::new(atom("peer@127.0.0.1"), 1, &[1, 0, 0]).unwrap();
+    let from_pid = Pid::new(Atom::known("peer@127.0.0.1"), 7, 0, 1);
+    let mref = Ref::new(Atom::known("peer@127.0.0.1"), 1, &[1, 0, 0]).unwrap();
     let envelope = GenCallEnvelope {
         from_pid,
         tag: GenCallTag::Mref(mref),
-        request: Term::Atom(atom("status")),
+        request: Term::Atom(Atom::known("status")),
     };
 
-    NodeSubstrate::reply_gen_call(&mut node, &envelope, Term::Atom(atom("ok")))
+    NodeSubstrate::reply_gen_call(&mut node, &envelope, Term::Atom(Atom::known("ok")))
         .expect("reply to a disconnected peer drops silently and returns Ok");
 
     node.shutdown().unwrap();

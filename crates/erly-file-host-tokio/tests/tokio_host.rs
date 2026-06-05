@@ -60,10 +60,6 @@ use erly_file_host_tokio::{
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn test_node_config() -> NodeConfig {
     NodeConfig {
         name: NodeName::parse("filehost_tokio_test@127.0.0.1").expect("valid name"),
@@ -90,7 +86,7 @@ async fn test_node() -> Node {
 /// `MailboxEvent::GenCall { envelope }` before mailbox delivery (mirroring
 /// `erly-node-blocking`). Direct tests construct the variant here.
 fn gen_call_event(from_pid: Pid, tag_ref: Ref, request: Term) -> MailboxEvent {
-    let gen_call_atom = Term::Atom(atom("$gen_call"));
+    let gen_call_atom = Term::Atom(Atom::known("$gen_call"));
     let from_tuple = Term::Tuple(vec![Term::Pid(from_pid), Term::Reference(tag_ref)]);
     let term = Term::Tuple(vec![gen_call_atom, from_tuple, request]);
     let envelope = GenCallEnvelope::try_from_term(&term).expect("valid gen_call term");
@@ -176,7 +172,7 @@ async fn handle_mailbox_event_read_file_ok_returns_ok() {
     let from_pid = node.local_pid().await;
     let tag_ref = node.local_ref().await;
     let request = Term::Tuple(vec![
-        Term::Atom(atom("read_file")),
+        Term::Atom(Atom::known("read_file")),
         Term::Binary(b"data.bin".to_vec()),
     ]);
     let event = gen_call_event(from_pid, tag_ref, request);
@@ -207,7 +203,7 @@ async fn handle_mailbox_event_read_file_enoent_returns_ok() {
     let from_pid = node.local_pid().await;
     let tag_ref = node.local_ref().await;
     let request = Term::Tuple(vec![
-        Term::Atom(atom("read_file")),
+        Term::Atom(Atom::known("read_file")),
         Term::Binary(b"no_such_file.txt".to_vec()),
     ]);
     let event = gen_call_event(from_pid, tag_ref, request);
@@ -235,7 +231,7 @@ async fn handle_mailbox_event_non_gen_call_message_is_noop() {
     };
 
     // A non-gen_call event (e.g. a plain Message or Exit) is silently ignored.
-    let event = MailboxEvent::Message(Term::Atom(atom("some_unrelated_message")));
+    let event = MailboxEvent::Message(Term::Atom(Atom::known("some_unrelated_message")));
     let result = handle_mailbox_event(&mut host, &node, event).await;
     assert!(
         result.is_ok(),
@@ -275,17 +271,20 @@ async fn send_to_named_host_delivers_message_to_host_mailbox() {
     let tag_ref = node.local_ref().await;
 
     let request = Term::Tuple(vec![
-        Term::Atom(atom("read_file")),
+        Term::Atom(Atom::known("read_file")),
         Term::Binary(b"route.txt".to_vec()),
     ]);
-    let gen_call_atom = Term::Atom(atom("$gen_call"));
+    let gen_call_atom = Term::Atom(Atom::known("$gen_call"));
     let from_tuple = Term::Tuple(vec![Term::Pid(from_pid), Term::Reference(tag_ref)]);
     let gen_call_term = Term::Tuple(vec![gen_call_atom, from_tuple, request]);
 
     // A local send bypasses the dist decode hook.
-    node.send(SendTarget::LocalName(atom("file_server_2")), gen_call_term)
-        .await
-        .expect("send to registered name");
+    node.send(
+        SendTarget::LocalName(Atom::known("file_server_2")),
+        gen_call_term,
+    )
+    .await
+    .expect("send to registered name");
 
     // The tokio node delivers it as MailboxEvent::Message (raw term) --
     // not GenCall, because local sends bypass the dist decode hook.
@@ -329,7 +328,7 @@ async fn handle_mailbox_event_list_dir_returns_ok() {
     let from_pid = node.local_pid().await;
     let tag_ref = node.local_ref().await;
     let request = Term::Tuple(vec![
-        Term::Atom(atom("list_dir")),
+        Term::Atom(Atom::known("list_dir")),
         Term::Binary(b".".to_vec()),
     ]);
     let event = gen_call_event(from_pid, tag_ref, request);
@@ -358,7 +357,7 @@ async fn handle_mailbox_event_get_cwd_returns_ok() {
     let from_pid = node.local_pid().await;
     let tag_ref = node.local_ref().await;
     // get_cwd as bare atom (also works as {get_cwd} 1-tuple per -core decode_request)
-    let request = Term::Atom(atom("get_cwd"));
+    let request = Term::Atom(Atom::known("get_cwd"));
     let event = gen_call_event(from_pid, tag_ref, request);
     let result = handle_mailbox_event(&mut host, &node, event).await;
     assert!(

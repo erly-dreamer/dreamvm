@@ -13,10 +13,6 @@ fn gleam() -> Dialect {
     Dialect::Gleam
 }
 
-fn atom(s: &str) -> Atom {
-    s.parse().unwrap()
-}
-
 fn node_name(s: &str) -> NodeName {
     NodeName::parse(s).unwrap()
 }
@@ -27,13 +23,13 @@ fn node_name(s: &str) -> NodeName {
 
 #[test]
 fn gleam_bare_atom_erlang_form() {
-    let a = atom("foo");
+    let a = Atom::known("foo");
     assert_eq!(gleam().atom(&a).to_string(), "foo");
 }
 
 #[test]
 fn gleam_uppercase_atom_erlang_form_quoted() {
-    let a = atom("Foo");
+    let a = Atom::known("Foo");
     assert_eq!(gleam().atom(&a).to_string(), "'Foo'");
 }
 
@@ -56,7 +52,7 @@ fn gleam_module_gleam_single_segment() {
 
 #[test]
 fn gleam_module_erlang_is_beam_atom_fallback() {
-    let m = ModuleRef::Erlang(atom("lists"));
+    let m = ModuleRef::Erlang(Atom::known("lists"));
     assert_eq!(gleam().module(&m).to_string(), "lists");
 }
 
@@ -76,19 +72,23 @@ fn gleam_module_elixir_is_beam_atom_fallback() {
 #[test]
 fn gleam_mfa_gleam_module_uses_dot_slash() {
     // mod/sub.function/arity
-    let f = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
+    let f = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), Atom::known("init"), 1);
     assert_eq!(gleam().function(&f).to_string(), "mod/sub.init/1");
 }
 
 #[test]
 fn gleam_mfa_gleam_module_single_segment() {
-    let f = FunctionRef::new(ModuleRef::gleam(&["gleam_stdlib"]), atom("new"), 0);
+    let f = FunctionRef::new(ModuleRef::gleam(&["gleam_stdlib"]), Atom::known("new"), 0);
     assert_eq!(gleam().function(&f).to_string(), "gleam_stdlib.new/0");
 }
 
 #[test]
 fn gleam_mfa_erlang_module_erlang_form() {
-    let f = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("reverse"), 1);
+    let f = FunctionRef::new(
+        ModuleRef::Erlang(Atom::known("lists")),
+        Atom::known("reverse"),
+        1,
+    );
     assert_eq!(gleam().function(&f).to_string(), "lists:reverse/1");
 }
 
@@ -96,7 +96,7 @@ fn gleam_mfa_erlang_module_erlang_form() {
 fn gleam_mfa_elixir_module_erlang_form() {
     // Erlang-form fallback (non-Gleam module) delegates to the Erlang dialect's
     // module rendering, which canonical-quotes the dotted Elixir atom.
-    let f = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
+    let f = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), Atom::known("baz"), 0);
     assert_eq!(gleam().function(&f).to_string(), "'Elixir.Foo.Bar':baz/0");
 }
 
@@ -104,14 +104,18 @@ fn gleam_mfa_elixir_module_erlang_form() {
 fn gleam_function_quoted_function_name_gleam_module() {
     // Gleam-module branch must canonical-quote the function atom; bare
     // `func.name()` would render `mod.odd name/0`.
-    let f = FunctionRef::new(ModuleRef::gleam(&["mod"]), atom("odd name"), 0);
+    let f = FunctionRef::new(ModuleRef::gleam(&["mod"]), Atom::known("odd name"), 0);
     assert_eq!(gleam().function(&f).to_string(), "mod.'odd name'/0");
 }
 
 #[test]
 fn gleam_function_quoted_function_name_erlang_fallback() {
     // Erlang-form fallback branch must also canonical-quote.
-    let f = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("odd name"), 0);
+    let f = FunctionRef::new(
+        ModuleRef::Erlang(Atom::known("lists")),
+        Atom::known("odd name"),
+        0,
+    );
     assert_eq!(gleam().function(&f).to_string(), "lists:'odd name'/0");
 }
 
@@ -121,8 +125,8 @@ fn gleam_function_quoted_function_name_erlang_fallback() {
 
 fn mfa(m: &str, f: &str, a: u32) -> Mfa {
     Mfa {
-        module: atom(m),
-        function: atom(f),
+        module: Atom::known(m),
+        function: Atom::known(f),
         arity: a,
     }
 }
@@ -165,7 +169,11 @@ fn gleam_mfa_gleam_module() {
 
 #[test]
 fn gleam_function_and_mfa_byte_equal_for_erlang_module() {
-    let fr = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("reverse"), 1);
+    let fr = FunctionRef::new(
+        ModuleRef::Erlang(Atom::known("lists")),
+        Atom::known("reverse"),
+        1,
+    );
     let m = mfa("lists", "reverse", 1);
     assert_eq!(
         gleam().function(&fr).to_string(),
@@ -176,7 +184,7 @@ fn gleam_function_and_mfa_byte_equal_for_erlang_module() {
 
 #[test]
 fn gleam_function_and_mfa_byte_equal_for_elixir_module() {
-    let fr = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
+    let fr = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), Atom::known("baz"), 0);
     let m = mfa("Elixir.Foo.Bar", "baz", 0);
     assert_eq!(
         gleam().function(&fr).to_string(),
@@ -187,7 +195,7 @@ fn gleam_function_and_mfa_byte_equal_for_elixir_module() {
 
 #[test]
 fn gleam_function_and_mfa_byte_equal_for_gleam_module() {
-    let fr = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
+    let fr = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), Atom::known("init"), 1);
     let m = mfa("mod@sub", "init", 1);
     assert_eq!(
         gleam().function(&fr).to_string(),
@@ -202,7 +210,11 @@ fn gleam_function_and_mfa_byte_equal_for_quoted_function_name() {
     // Gleam module is the one Mfa atom-shape (`mod@sub`) that unambiguously
     // round-trips through both rendering paths; pin the quoted-function
     // case against it so a regression on either path fires the test.
-    let fr = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("odd name"), 0);
+    let fr = FunctionRef::new(
+        ModuleRef::gleam(&["mod", "sub"]),
+        Atom::known("odd name"),
+        0,
+    );
     let m = mfa("mod@sub", "odd name", 0);
     assert_eq!(
         gleam().function(&fr).to_string(),
@@ -227,14 +239,14 @@ fn gleam_mfa_quoted_function_name() {
 
 #[test]
 fn gleam_pid_local_erlang_form() {
-    let pid = Pid::new(atom("nonode@nohost"), 42, 0, 0);
+    let pid = Pid::new(Atom::known("nonode@nohost"), 42, 0, 0);
     assert_eq!(gleam().pid(&pid, None).to_string(), "<0.42.0>");
 }
 
 #[test]
 fn gleam_pid_remote_erlang_form() {
     let local = node_name("mynode@myhost");
-    let pid = Pid::new(atom("othernode"), 10, 0, 1);
+    let pid = Pid::new(Atom::known("othernode"), 10, 0, 1);
     assert_eq!(
         gleam().pid(&pid, Some(&local)).to_string(),
         "<othernode.10.0>"
@@ -243,13 +255,13 @@ fn gleam_pid_remote_erlang_form() {
 
 #[test]
 fn gleam_port_erlang_form() {
-    let port = Port::new(atom("mynode"), 12345, 1);
+    let port = Port::new(Atom::known("mynode"), 12345, 1);
     assert_eq!(gleam().port(&port, None).to_string(), "#Port<mynode.12345>");
 }
 
 #[test]
 fn gleam_reference_erlang_form() {
-    let r = Ref::new(atom("mynode"), 1, &[1, 2]).unwrap();
+    let r = Ref::new(Atom::known("mynode"), 1, &[1, 2]).unwrap();
     assert_eq!(gleam().reference(&r, None).to_string(), "#Ref<mynode.1.2>");
 }
 
@@ -259,14 +271,20 @@ fn gleam_reference_erlang_form() {
 
 #[test]
 fn gleam_term_map_uses_hash_brace() {
-    let m = Term::Map(vec![(Term::Atom(atom("key")), Term::SmallInteger(1))]);
+    let m = Term::Map(vec![(
+        Term::Atom(Atom::known("key")),
+        Term::SmallInteger(1),
+    )]);
     // Gleam falls back to Erlang form for maps.
     assert_eq!(gleam().term(&m).to_string(), "#{key => 1}");
 }
 
 #[test]
 fn gleam_term_atom_erlang_form() {
-    assert_eq!(gleam().term(&Term::Atom(atom("ok"))).to_string(), "ok");
+    assert_eq!(
+        gleam().term(&Term::Atom(Atom::known("ok"))).to_string(),
+        "ok"
+    );
 }
 
 #[test]

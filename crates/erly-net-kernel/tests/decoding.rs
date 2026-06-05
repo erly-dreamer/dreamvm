@@ -41,10 +41,6 @@ const GET_NET_TICKTIME: &str = "net_kernel:get_net_ticktime";
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 /// Build a `#{started => Started, name => Name, name_type => NT,
 /// name_domain => ND}` map term.
 fn full_state_map(started: &str, name: &str, name_type: &str, name_domain: &str) -> Term {
@@ -79,7 +75,7 @@ fn nodename_atom_reply_returns_named() {
 fn nodename_ignored_atom_returns_ignored() {
     // OTP's retry_request_maybe/1 returns the bare atom `ignored` when the
     // gen_server is unavailable (net_kernel.erl:760-771). This must map to
-    // NodeName::Ignored, not NodeName::Named(atom("ignored")).
+    // NodeName::Ignored, not NodeName::Named(Atom::known("ignored")).
     let reply = atom_term("ignored");
     let result = parse_nodename_reply(reply, NODENAME).expect("nodename ignored");
     assert!(
@@ -123,7 +119,7 @@ fn get_state_full_static_shortnames() {
     let reply = full_state_map("static", "peer@host", "static", "shortnames");
     let state = parse_get_state_reply(reply, GET_STATE).expect("get_state");
     assert_eq!(state.started, StartedKind::Static);
-    assert_eq!(state.name, Some(atom("peer@host")));
+    assert_eq!(state.name, Some(Atom::known("peer@host")));
     assert_eq!(state.name_type, Some(NameType::Static));
     assert_eq!(state.name_domain, Some(NameDomain::Shortnames));
 }
@@ -252,7 +248,7 @@ fn get_state_dynamic_name_undefined_preserved() {
     ]);
     let state = parse_get_state_reply(reply, GET_STATE).expect("get_state");
     assert_eq!(state.started, StartedKind::Dynamic);
-    assert_eq!(state.name, Some(atom("undefined")));
+    assert_eq!(state.name, Some(Atom::known("undefined")));
 }
 
 #[test]

@@ -88,12 +88,8 @@ mod tests {
     use super::*;
     use erly_symbols::Atom;
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     fn atom_term(s: &str) -> Term {
-        Term::Atom(atom(s))
+        Term::Atom(Atom::known(s))
     }
 
     #[test]

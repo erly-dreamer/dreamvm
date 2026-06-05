@@ -23,18 +23,14 @@ use erly_node_substrate::{GenCallEnvelope, GenCallTag, NodeSubstrate, SubstrateE
 use erly_node_substrate_conformance::{EchoHost, StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 /// Build a synthetic `{echo, X}` gen_call from a (non-local) caller.
 fn echo_gen_call(caller_node: &str, payload: Term) -> GenCallEnvelope {
-    let from_pid = Pid::new(atom(caller_node), 7, 0, 1);
-    let mref = Ref::new(atom(caller_node), 1, &[1, 0, 0]).expect("valid ref");
+    let from_pid = Pid::new(Atom::known(caller_node), 7, 0, 1);
+    let mref = Ref::new(Atom::known(caller_node), 1, &[1, 0, 0]).expect("valid ref");
     GenCallEnvelope {
         from_pid,
         tag: GenCallTag::Mref(mref),
-        request: Term::Tuple(vec![Term::Atom(atom("echo")), payload]),
+        request: Term::Tuple(vec![Term::Atom(Atom::known("echo")), payload]),
     }
 }
 
@@ -55,14 +51,14 @@ fn drive_echo<S: NodeSubstrate>(
 #[test]
 fn echo_host_runs_against_stub_substrate() {
     let mut stub = StubSubstrate::new("stub@127.0.0.1");
-    let envelope = echo_gen_call("caller@127.0.0.1", Term::Atom(atom("hi")));
+    let envelope = echo_gen_call("caller@127.0.0.1", Term::Atom(Atom::known("hi")));
     let caller = envelope.from_pid.clone();
 
-    let pid = drive_echo(&mut stub, atom("echo_server"), envelope)
+    let pid = drive_echo(&mut stub, Atom::known("echo_server"), envelope)
         .expect("the host code path must succeed on the stub substrate");
 
     // init landed: the name resolves to the host's own pid.
-    assert_eq!(stub.whereis(&atom("echo_server")), Some(pid));
+    assert_eq!(stub.whereis(&Atom::known("echo_server")), Some(pid));
 
     // The reply was produced: the stub recorded a GenCallReply carrying the
     // echoed payload, addressed to the caller.
@@ -77,7 +73,7 @@ fn echo_host_runs_against_stub_substrate() {
     assert_eq!(reply.0, caller, "reply addressed to the caller");
     assert_eq!(
         reply.1,
-        Term::Atom(atom("hi")),
+        Term::Atom(Atom::known("hi")),
         "reply echoes the request payload"
     );
 }
@@ -101,15 +97,15 @@ fn echo_host_runs_against_real_node() {
         spawn_defer_timeout: None,
     };
     let mut node = Node::start_no_epmd(config).expect("node starts");
-    let envelope = echo_gen_call("caller@127.0.0.1", Term::Atom(atom("hi")));
+    let envelope = echo_gen_call("caller@127.0.0.1", Term::Atom(Atom::known("hi")));
 
     // Same host code path, unchanged: it succeeds end-to-end on the real Node.
     // The reply to a non-connected caller drops silently (Ok) -- the assertion
     // is that the identical host code runs and the reply op is wired through.
-    let pid = drive_echo(&mut node, atom("echo_server"), envelope)
+    let pid = drive_echo(&mut node, Atom::known("echo_server"), envelope)
         .expect("the host code path must succeed on the real Node");
 
-    assert_eq!(node.whereis(&atom("echo_server")), Some(pid));
+    assert_eq!(node.whereis(&Atom::known("echo_server")), Some(pid));
 
     node.shutdown().unwrap();
 }

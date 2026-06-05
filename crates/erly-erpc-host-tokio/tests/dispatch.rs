@@ -54,24 +54,20 @@ impl Drop for SilentPanicHook {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 /// The SPAWN_REQUEST's own ref (the `ReqId`) -- the key the host replies by.
 fn test_ref() -> Ref {
-    Ref::new(atom("test@127.0.0.1"), 1, &[1, 0, 0]).expect("valid ref")
+    Ref::new(Atom::known("test@127.0.0.1"), 1, &[1, 0, 0]).expect("valid ref")
 }
 
 /// The erpc correlation ref (`Res`), embedded in the spawn args as element 0.
 /// OTP generates this with a *separate* `make_ref()` from the spawn ReqId
 /// (`erpc.erl` lines 304-305), so it is deliberately distinct from [`test_ref`].
 fn test_correlation_ref() -> Ref {
-    Ref::new(atom("test@127.0.0.1"), 1, &[2, 0, 0]).expect("valid ref")
+    Ref::new(Atom::known("test@127.0.0.1"), 1, &[2, 0, 0]).expect("valid ref")
 }
 
 fn test_pid() -> Pid {
-    Pid::new(atom("peer@127.0.0.1"), 1, 0, 1)
+    Pid::new(Atom::known("peer@127.0.0.1"), 1, 0, 1)
 }
 
 fn erpc_spawn_request() -> SpawnRequest {
@@ -79,8 +75,8 @@ fn erpc_spawn_request() -> SpawnRequest {
     let args = Term::List {
         elements: vec![
             Term::Reference(test_correlation_ref()),
-            Term::Atom(atom("mymod")),
-            Term::Atom(atom("my_func")),
+            Term::Atom(Atom::known("mymod")),
+            Term::Atom(Atom::known("my_func")),
             Term::Nil,
         ],
         tail: Box::new(Term::Nil),
@@ -89,8 +85,8 @@ fn erpc_spawn_request() -> SpawnRequest {
         from: test_pid(),
         ref_: test_ref(),
         mfa: SpawnMfa {
-            module: atom("erpc"),
-            function: atom("execute_call"),
+            module: Atom::known("erpc"),
+            function: Atom::known("execute_call"),
             arity: 4,
         },
         args,
@@ -109,8 +105,8 @@ fn non_erpc_spawn_request() -> SpawnRequest {
         from: test_pid(),
         ref_: test_ref(),
         mfa: SpawnMfa {
-            module: atom("some_module"),
-            function: atom("some_func"),
+            module: Atom::known("some_module"),
+            function: Atom::known("some_func"),
             arity: 0,
         },
         args: Term::Nil,
@@ -194,7 +190,7 @@ async fn wrong_module_is_refused() {
     let mut stub = StubSubstrate::new("erpchost@stub");
     let mut host = ErpcHost::build(|_call: ErpcCall| async { Term::Nil });
     let mut req = erpc_spawn_request();
-    req.mfa.module = atom("rpc");
+    req.mfa.module = Atom::known("rpc");
     host.handle_event(&mut stub, SubstrateEvent::SpawnRequest { request: req })
         .expect("handle_event");
     assert_eq!(
@@ -213,7 +209,8 @@ async fn wrong_module_is_refused() {
 #[tokio::test]
 async fn erpc_request_dispatches_and_drains() {
     let mut stub = StubSubstrate::new("erpchost@stub");
-    let mut host = ErpcHost::build(|_call: ErpcCall| async { Term::Atom(atom("handler_ran")) });
+    let mut host =
+        ErpcHost::build(|_call: ErpcCall| async { Term::Atom(Atom::known("handler_ran")) });
 
     host.handle_event(
         &mut stub,
@@ -269,7 +266,7 @@ async fn panicking_handler_still_drains_error_result() {
 #[tokio::test]
 async fn handle_node_events_bridges_node_event() {
     let mut stub = StubSubstrate::new("erpchost@stub");
-    let mut host = ErpcHost::build(|_call: ErpcCall| async { Term::Atom(atom("ok")) });
+    let mut host = ErpcHost::build(|_call: ErpcCall| async { Term::Atom(Atom::known("ok")) });
 
     host.handle_node_events(
         &[NodeEvent::SpawnRequest {
@@ -304,7 +301,7 @@ async fn drain_results_is_noop_when_empty() {
 async fn custom_reply_channel_capacity_accepts_and_drains() {
     let mut stub = StubSubstrate::new("erpchost@stub");
     let mut host = ErpcHost::build_with_reply_channel_capacity(
-        |_call: ErpcCall| async { Term::Atom(atom("ok")) },
+        |_call: ErpcCall| async { Term::Atom(Atom::known("ok")) },
         4,
     );
 

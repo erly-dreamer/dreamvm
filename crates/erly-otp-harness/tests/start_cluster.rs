@@ -20,10 +20,6 @@ use erly_symbols::Atom;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 /// Call `erlang:nodes()` on `fixture` and return the list of visible
 /// node name strings. Panics on RPC failure or unexpected reply shape.
 fn erlang_nodes(fixture: &OtpFixture) -> Vec<String> {
@@ -38,7 +34,7 @@ fn erlang_nodes(fixture: &OtpFixture) -> Vec<String> {
     let mut rpc = Rpc::new(caller, false);
 
     // erlang:nodes() with no arguments.
-    let (pending_id, msg) = rpc.call(atom("erlang"), atom("nodes"), Term::Nil);
+    let (pending_id, msg) = rpc.call(Atom::known("erlang"), Atom::known("nodes"), Term::Nil);
     erly_erldist_blocking::DistConnection::send(&mut conn, msg).expect("send erlang:nodes() RPC");
 
     let deadline = Instant::now() + TIMEOUT;

@@ -52,10 +52,6 @@ const TICK: Duration = Duration::from_millis(20);
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom in test")
-}
-
 fn node_name(s: &str) -> NodeName {
     NodeName::parse(s).expect("valid node name in test")
 }
@@ -111,7 +107,7 @@ fn connect_to_fixture(
                 Some((conn, Rpc::new(lc, false)))
             },
             |(conn, rpc)| {
-                let (id, msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+                let (id, msg) = rpc.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
                 if conn.send(msg).is_err() {
                     return SentinelStep::Transient;
                 }
@@ -193,16 +189,22 @@ fn trigger_otp_connect_to_node_async(
     // spawn(net_kernel, connect_node, [NodeName])
     let spawn_args = Term::List {
         elements: vec![
-            Term::Atom(atom("net_kernel")),
-            Term::Atom(atom("connect_node")),
+            Term::Atom(Atom::known("net_kernel")),
+            Term::Atom(Atom::known("connect_node")),
             Term::List {
-                elements: vec![Term::Atom(atom(&node_atom_str))],
+                elements: vec![Term::Atom(Atom::known(&node_atom_str))],
                 tail: Box::new(Term::Nil),
             },
         ],
         tail: Box::new(Term::Nil),
     };
-    rpc_call(conn, rpc, atom("erlang"), atom("spawn"), spawn_args)
+    rpc_call(
+        conn,
+        rpc,
+        Atom::known("erlang"),
+        Atom::known("spawn"),
+        spawn_args,
+    )
 }
 
 /// Poll `node.poll` until `PeerConnected { direction: Inbound }` appears,
@@ -299,8 +301,8 @@ fn mode_b_not_visible_in_nodes() {
     let reply = rpc_call(
         &mut conn,
         &mut rpc,
-        atom("erlang"),
-        atom("nodes"),
+        Atom::known("erlang"),
+        Atom::known("nodes"),
         Term::Nil,
     )
     .expect("erlang:nodes/0 RPC failed");
@@ -351,8 +353,8 @@ fn mode_c_visible_in_nodes() {
             let reply = rpc_call(
                 &mut conn,
                 &mut rpc,
-                atom("erlang"),
-                atom("nodes"),
+                Atom::known("erlang"),
+                Atom::known("nodes"),
                 Term::Nil,
             )?;
             let peers = nodes_from_term(reply);
@@ -395,7 +397,7 @@ fn inbound_reg_send_delivers_to_mailbox() {
     let mut mailbox = node
         .subscribe(local_pid.clone())
         .expect("subscribe returned None");
-    let service_name = atom("erly_rs_svc");
+    let service_name = Atom::known("erly_rs_svc");
     node.register_name(service_name.clone(), local_pid)
         .expect("register_name failed");
 
@@ -433,8 +435,8 @@ send_it() ->
     // Spawn the sender on the fixture.
     let spawn_args = Term::List {
         elements: vec![
-            Term::Atom(atom("erly_rs_sender")),
-            Term::Atom(atom("send_it")),
+            Term::Atom(Atom::known("erly_rs_sender")),
+            Term::Atom(Atom::known("send_it")),
             Term::Nil,
         ],
         tail: Box::new(Term::Nil),
@@ -442,8 +444,8 @@ send_it() ->
     rpc_call(
         &mut conn,
         &mut rpc,
-        atom("erlang"),
-        atom("spawn"),
+        Atom::known("erlang"),
+        Atom::known("spawn"),
         spawn_args,
     )
     .expect("spawn RPC failed");
@@ -521,9 +523,9 @@ fn outbound_reg_send_delivers_to_otp() {
 
             let target = SendTarget::RemoteName {
                 node: fixture_peer.clone(),
-                name: atom(sentinel),
+                name: Atom::known(sentinel),
             };
-            let msg = Term::Atom(atom("erly_node_out_probe"));
+            let msg = Term::Atom(Atom::known("erly_node_out_probe"));
             node.send(target, msg)
                 .map_err(|e| format!("node.send failed: {e}"))?;
 
@@ -618,8 +620,8 @@ run() ->
     // Run the spawn probe on the fixture.
     let spawn_args = Term::List {
         elements: vec![
-            Term::Atom(atom("erly_sp_probe")),
-            Term::Atom(atom("run")),
+            Term::Atom(Atom::known("erly_sp_probe")),
+            Term::Atom(Atom::known("run")),
             Term::Nil,
         ],
         tail: Box::new(Term::Nil),
@@ -627,8 +629,8 @@ run() ->
     rpc_call(
         &mut conn,
         &mut rpc,
-        atom("erlang"),
-        atom("spawn"),
+        Atom::known("erlang"),
+        Atom::known("spawn"),
         spawn_args,
     )
     .expect("spawn RPC failed");
@@ -763,14 +765,14 @@ fn mailbox_exit_noconnection_on_fixture_kill() {
             // Get the sentinel pid and link to it.
             let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_mbd_client");
             let whereis_args = Term::List {
-                elements: vec![Term::Atom(atom(sentinel))],
+                elements: vec![Term::Atom(Atom::known(sentinel))],
                 tail: Box::new(Term::Nil),
             };
             let sentinel_term = rpc_call(
                 &mut conn,
                 &mut rpc,
-                atom("erlang"),
-                atom("whereis"),
+                Atom::known("erlang"),
+                Atom::known("whereis"),
                 whereis_args,
             )
             .map_err(|e| format!("whereis RPC failed: {e}"))?;
@@ -864,7 +866,11 @@ fn monitor_named_remote_delivers_down_with_name_node_tuple() {
             // (name, target_node) so peer disconnect can fire DOWN with
             // the OTP-canonical 2-tuple.
             let monitor_ref = node
-                .monitor_named(local_pid.clone(), atom(sentinel), fixture_peer.clone())
+                .monitor_named(
+                    local_pid.clone(),
+                    Atom::known(sentinel),
+                    fixture_peer.clone(),
+                )
                 .map_err(|e| format!("monitor_named failed: {e}"))?;
 
             // Kill the fixture; named-monitor cleanup fires noconnection.
@@ -884,7 +890,7 @@ fn monitor_named_remote_delivers_down_with_name_node_tuple() {
                                 continue;
                             }
                             let expected_target = Term::Tuple(vec![
-                                Term::Atom(atom(sentinel)),
+                                Term::Atom(Atom::known(sentinel)),
                                 Term::Atom(
                                     Atom::from_utf8(fixture_peer.as_str().as_bytes())
                                         .expect("node name is valid UTF-8"),
@@ -977,14 +983,14 @@ fn link_across_nodes_delivers_exit() {
             drain_node(&mut node, Duration::from_millis(300));
 
             let whereis_args = Term::List {
-                elements: vec![Term::Atom(atom(sentinel_name))],
+                elements: vec![Term::Atom(Atom::known(sentinel_name))],
                 tail: Box::new(Term::Nil),
             };
             let sentinel_term = rpc_call(
                 &mut conn,
                 &mut rpc,
-                atom("erlang"),
-                atom("whereis"),
+                Atom::known("erlang"),
+                Atom::known("whereis"),
                 whereis_args,
             )
             .map_err(|e| format!("whereis RPC failed: {e}"))?;
@@ -1003,11 +1009,20 @@ fn link_across_nodes_delivers_exit() {
 
             // Kill the sentinel by sending 'die' to it.
             let die_args = Term::List {
-                elements: vec![Term::Atom(atom(sentinel_name)), Term::Atom(atom("die"))],
+                elements: vec![
+                    Term::Atom(Atom::known(sentinel_name)),
+                    Term::Atom(Atom::known("die")),
+                ],
                 tail: Box::new(Term::Nil),
             };
-            rpc_call(&mut conn, &mut rpc, atom("erlang"), atom("send"), die_args)
-                .map_err(|e| format!("send die RPC failed: {e}"))?;
+            rpc_call(
+                &mut conn,
+                &mut rpc,
+                Atom::known("erlang"),
+                Atom::known("send"),
+                die_args,
+            )
+            .map_err(|e| format!("send die RPC failed: {e}"))?;
 
             let deadline = Instant::now() + TIMEOUT;
             while Instant::now() < deadline {
@@ -1130,8 +1145,8 @@ wait(ErlyPid, Ref, GotExit0, GotDown0) ->
             // RPC. `erlang:spawn/4` returns the probe pid.
             let spawn_args = Term::List {
                 elements: vec![
-                    Term::Atom(atom("erly_hd_probe")),
-                    Term::Atom(atom("start")),
+                    Term::Atom(Atom::known("erly_hd_probe")),
+                    Term::Atom(Atom::known("start")),
                     Term::List {
                         elements: vec![Term::Pid(client_pid.clone())],
                         tail: Box::new(Term::Nil),
@@ -1142,8 +1157,8 @@ wait(ErlyPid, Ref, GotExit0, GotDown0) ->
             match drive_handle_rpc(
                 &mut handle,
                 &mut rpc,
-                atom("erlang"),
-                atom("spawn"),
+                Atom::known("erlang"),
+                Atom::known("spawn"),
                 spawn_args,
             )? {
                 Term::Pid(_) => {}
@@ -1215,7 +1230,7 @@ fn inbound_gen_call_decode_and_reply() {
 
     let our_short = "erly_gc";
     let our_name = node_name(&format!("{our_short}@127.0.0.1"));
-    let service_name = atom("erly_gc_svc");
+    let service_name = Atom::known("erly_gc_svc");
 
     let config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
     let mut node = Node::start(config).expect("Node::start failed");
@@ -1263,8 +1278,8 @@ run() ->
     // Spawn the caller on the fixture.
     let spawn_args = Term::List {
         elements: vec![
-            Term::Atom(atom("erly_gc_caller")),
-            Term::Atom(atom("run")),
+            Term::Atom(Atom::known("erly_gc_caller")),
+            Term::Atom(Atom::known("run")),
             Term::Nil,
         ],
         tail: Box::new(Term::Nil),
@@ -1272,8 +1287,8 @@ run() ->
     rpc_call(
         &mut conn,
         &mut rpc,
-        atom("erlang"),
-        atom("spawn"),
+        Atom::known("erlang"),
+        Atom::known("spawn"),
         spawn_args,
     )
     .expect("spawn RPC failed");
@@ -1299,11 +1314,11 @@ run() ->
     };
     assert_eq!(
         envelope.request,
-        Term::Atom(atom("ping")),
+        Term::Atom(Atom::known("ping")),
         "gen_call request should be 'ping'"
     );
 
-    node.reply_gen_call(&envelope, Term::Atom(atom("pong")))
+    node.reply_gen_call(&envelope, Term::Atom(Atom::known("pong")))
         .expect("reply_gen_call failed");
 
     // Drive the node while polling for the sentinel.
@@ -1348,7 +1363,7 @@ fn spawn_request_accepted_path() {
     let our_name = node_name(&format!("{our_short}@127.0.0.1"));
 
     // The fixed local pid every accepted SPAWN_REQUEST is answered with.
-    let accepted_pid = Pid::new(atom(&format!("{our_short}@127.0.0.1")), 100, 0, 4);
+    let accepted_pid = Pid::new(Atom::known(&format!("{our_short}@127.0.0.1")), 100, 0, 4);
 
     let config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
 
@@ -1390,8 +1405,8 @@ run() ->
 
     let probe_args = Term::List {
         elements: vec![
-            Term::Atom(atom("erly_spacc_probe")),
-            Term::Atom(atom("run")),
+            Term::Atom(Atom::known("erly_spacc_probe")),
+            Term::Atom(Atom::known("run")),
             Term::Nil,
         ],
         tail: Box::new(Term::Nil),
@@ -1399,8 +1414,8 @@ run() ->
     rpc_call(
         &mut conn,
         &mut rpc,
-        atom("erlang"),
-        atom("spawn"),
+        Atom::known("erlang"),
+        Atom::known("spawn"),
         probe_args,
     )
     .expect("spawn RPC failed");
@@ -1486,7 +1501,7 @@ fn process_info_responder_supported_key() {
     let _mailbox = node
         .subscribe(local_pid.clone())
         .expect("subscribe returned None");
-    node.register_name(atom(service_name_str), local_pid.clone())
+    node.register_name(Atom::known(service_name_str), local_pid.clone())
         .expect("register_name failed");
 
     // Load a fixture module that takes ErlyPid as a spawn arg, calls
@@ -1534,8 +1549,8 @@ fn process_info_responder_supported_key() {
     // REG_SEND working before the rex call.
     let probe_args = Term::List {
         elements: vec![
-            Term::Atom(atom("erly_pinfo_probe")),
-            Term::Atom(atom("start")),
+            Term::Atom(Atom::known("erly_pinfo_probe")),
+            Term::Atom(Atom::known("start")),
             Term::List {
                 elements: vec![Term::Pid(local_pid)],
                 tail: Box::new(Term::Nil),
@@ -1546,8 +1561,8 @@ fn process_info_responder_supported_key() {
     rpc_call(
         &mut conn,
         &mut rpc,
-        atom("erlang"),
-        atom("spawn"),
+        Atom::known("erlang"),
+        Atom::known("spawn"),
         probe_args,
     )
     .expect("spawn RPC failed");
@@ -1647,14 +1662,14 @@ fn trap_exit_delivers_exit_event() {
             drain_node(&mut node, Duration::from_millis(300));
 
             let whereis_args = Term::List {
-                elements: vec![Term::Atom(atom(sentinel))],
+                elements: vec![Term::Atom(Atom::known(sentinel))],
                 tail: Box::new(Term::Nil),
             };
             let sentinel_term = rpc_call(
                 &mut conn,
                 &mut rpc,
-                atom("erlang"),
-                atom("whereis"),
+                Atom::known("erlang"),
+                Atom::known("whereis"),
                 whereis_args,
             )
             .map_err(|e| format!("whereis RPC failed: {e}"))?;
@@ -1672,11 +1687,20 @@ fn trap_exit_delivers_exit_event() {
 
             // Tell the fixture process to exit with reason 'whatever'.
             let die_args = Term::List {
-                elements: vec![Term::Atom(atom(sentinel)), Term::Atom(atom("die"))],
+                elements: vec![
+                    Term::Atom(Atom::known(sentinel)),
+                    Term::Atom(Atom::known("die")),
+                ],
                 tail: Box::new(Term::Nil),
             };
-            rpc_call(&mut conn, &mut rpc, atom("erlang"), atom("send"), die_args)
-                .map_err(|e| format!("send die RPC failed: {e}"))?;
+            rpc_call(
+                &mut conn,
+                &mut rpc,
+                Atom::known("erlang"),
+                Atom::known("send"),
+                die_args,
+            )
+            .map_err(|e| format!("send die RPC failed: {e}"))?;
 
             let deadline = Instant::now() + TIMEOUT;
             while Instant::now() < deadline {
@@ -1737,7 +1761,7 @@ fn block_call_reaches_process_info_responder() {
     let _mailbox = node
         .subscribe(local_pid.clone())
         .expect("subscribe returned None");
-    node.register_name(atom(service_name_str), local_pid.clone())
+    node.register_name(Atom::known(service_name_str), local_pid.clone())
         .expect("register_name failed");
 
     let result_sentinel = "erly_bc_result_ok";
@@ -1779,8 +1803,8 @@ fn block_call_reaches_process_info_responder() {
 
     let probe_args = Term::List {
         elements: vec![
-            Term::Atom(atom("erly_bc_probe")),
-            Term::Atom(atom("start")),
+            Term::Atom(Atom::known("erly_bc_probe")),
+            Term::Atom(Atom::known("start")),
             Term::List {
                 elements: vec![Term::Pid(local_pid)],
                 tail: Box::new(Term::Nil),
@@ -1791,8 +1815,8 @@ fn block_call_reaches_process_info_responder() {
     rpc_call(
         &mut conn,
         &mut rpc,
-        atom("erlang"),
-        atom("spawn"),
+        Atom::known("erlang"),
+        Atom::known("spawn"),
         probe_args,
     )
     .expect("spawn RPC failed");
@@ -1887,9 +1911,9 @@ fn outbound_reg_send_over_inbound_connection() {
     let fixture_peer = fixture.peer_node_name();
     let target = SendTarget::RemoteName {
         node: fixture_peer.clone(),
-        name: atom(target_sentinel),
+        name: Atom::known(target_sentinel),
     };
-    let msg = Term::Atom(atom("erly_node_inbound_probe"));
+    let msg = Term::Atom(Atom::known("erly_node_inbound_probe"));
     node.send(target, msg).expect("node.send failed");
 
     // Drain so the send is flushed to the TCP layer.
@@ -1993,8 +2017,8 @@ fn start_rpc_drives_node_hosted_call() {
             let reply = drive_handle_rpc(
                 &mut handle,
                 &mut rpc,
-                atom("erlang"),
-                atom("node"),
+                Atom::known("erlang"),
+                Atom::known("node"),
                 Term::Nil,
             )?;
             match reply {
@@ -2061,8 +2085,8 @@ fn start_rpc_routes_self_pid_send_to_mailbox() {
             let reply = drive_handle_rpc(
                 &mut handle,
                 &mut rpc,
-                atom("erly_glsend"),
-                atom("ping_gl"),
+                Atom::known("erly_glsend"),
+                Atom::known("ping_gl"),
                 Term::Nil,
             )?;
             if !matches!(&reply, Term::Atom(a) if a.as_str() == "done") {
@@ -2142,11 +2166,16 @@ fn start_process_info_blocking_queries_real_otp() {
                     .start_rpc(&fixture_peer, false)
                     .map_err(|e| format!("start_rpc: {e}"))?;
                 let args = Term::List {
-                    elements: vec![Term::Atom(atom("init"))],
+                    elements: vec![Term::Atom(Atom::known("init"))],
                     tail: Box::new(Term::Nil),
                 };
-                let reply =
-                    drive_handle_rpc(&mut handle, &mut rpc, atom("erlang"), atom("whereis"), args)?;
+                let reply = drive_handle_rpc(
+                    &mut handle,
+                    &mut rpc,
+                    Atom::known("erlang"),
+                    Atom::known("whereis"),
+                    args,
+                )?;
                 match reply {
                     Term::Pid(p) => p,
                     other => return Err(format!("whereis(init) returned {other:?}, expected pid")),

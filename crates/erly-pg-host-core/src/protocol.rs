@@ -541,16 +541,12 @@ fn term_to_i64(term: &Term) -> Option<i64> {
 mod tests {
     use super::*;
 
-    fn atom_of(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("valid atom")
-    }
-
     fn pid(node: &str, id: u32) -> Pid {
-        Pid::new(atom_of(node), id, 0, 1)
+        Pid::new(Atom::known(node), id, 0, 1)
     }
 
     fn group(s: &str) -> Term {
-        Term::Atom(atom_of(s))
+        Term::Atom(Atom::known(s))
     }
 
     /// Assert a term is the `{'$gen_cast', Inner}` envelope and return `Inner`.

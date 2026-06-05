@@ -20,12 +20,8 @@ use erly_symbols::{Atom, NodeName, Pid, Ref};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn term_atom(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn test_node_config() -> NodeConfig {
@@ -54,20 +50,20 @@ fn test_pid(node: &Node) -> Pid {
 }
 
 fn test_ref() -> Ref {
-    Ref::new(atom("testgs@127.0.0.1"), 1, &[1, 0, 0]).expect("valid ref")
+    Ref::new(Atom::known("testgs@127.0.0.1"), 1, &[1, 0, 0]).expect("valid ref")
 }
 
 fn gen_call_term(request: Term, from_pid: Pid, tag_ref: Ref) -> Term {
     // {'$gen_call', {FromPid, Ref}, Request}
     Term::Tuple(vec![
-        Term::Atom(atom("$gen_call")),
+        Term::Atom(Atom::known("$gen_call")),
         Term::Tuple(vec![Term::Pid(from_pid), Term::Reference(tag_ref)]),
         request,
     ])
 }
 
 fn gen_cast_term(msg: Term) -> Term {
-    Term::Tuple(vec![Term::Atom(atom("$gen_cast")), msg])
+    Term::Tuple(vec![Term::Atom(Atom::known("$gen_cast")), msg])
 }
 
 // ---------------------------------------------------------------------------
@@ -120,8 +116,8 @@ impl AsyncGenServer for StopServer {
     async fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
         if matches!(&envelope.request, Term::Atom(a) if a.as_str() == "stop") {
             CallReply::Stop {
-                reply_term: Term::Atom(atom("ok")),
-                reason: Term::Atom(atom("normal")),
+                reply_term: Term::Atom(Atom::known("ok")),
+                reason: Term::Atom(Atom::known("normal")),
                 state,
             }
         } else {
@@ -151,12 +147,12 @@ impl AsyncGenServer for FailInitServer {
     type State = ();
 
     async fn init(_args: Term) -> Result<Self::State, Term> {
-        Err(Term::Atom(atom("init_failed")))
+        Err(Term::Atom(Atom::known("init_failed")))
     }
 
     async fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
         CallReply::Reply {
-            reply_term: Term::Atom(atom("ok")),
+            reply_term: Term::Atom(Atom::known("ok")),
             state,
         }
     }
@@ -246,7 +242,7 @@ impl AsyncGenServer for SysIgnoreServer {
 #[tokio::test]
 async fn spawn_genserver_registers_pid_under_name() {
     let node = test_node();
-    let name = atom("echo_server");
+    let name = Atom::known("echo_server");
 
     let pid = erly_genserver_tokio::spawn_genserver::<EchoServer>(&node, name.clone(), Term::Nil)
         .await
@@ -260,7 +256,7 @@ async fn spawn_genserver_registers_pid_under_name() {
 #[tokio::test]
 async fn spawn_genserver_init_failure_returns_error() {
     let node = test_node();
-    let name = atom("fail_server");
+    let name = Atom::known("fail_server");
 
     let result =
         erly_genserver_tokio::spawn_genserver::<FailInitServer>(&node, name.clone(), Term::Nil)
@@ -278,7 +274,7 @@ async fn spawn_genserver_init_failure_returns_error() {
 #[tokio::test]
 async fn spawn_genserver_duplicate_name_returns_error() {
     let node = test_node();
-    let name = atom("dup_server");
+    let name = Atom::known("dup_server");
 
     // First spawn succeeds.
     erly_genserver_tokio::spawn_genserver::<EchoServer>(&node, name.clone(), Term::Nil)
@@ -299,7 +295,7 @@ async fn spawn_genserver_duplicate_name_returns_error() {
 #[tokio::test]
 async fn drive_loop_routes_gen_call_to_handle_call() {
     let node = test_node();
-    let name = atom("echo_call");
+    let name = Atom::known("echo_call");
 
     let server_pid =
         erly_genserver_tokio::spawn_genserver::<EchoServer>(&node, name.clone(), Term::Nil)
@@ -309,7 +305,7 @@ async fn drive_loop_routes_gen_call_to_handle_call() {
     // Send a gen_call message directly to the server's mailbox.
     let caller_pid = test_pid(&node);
     let tag_ref = test_ref();
-    let request = Term::Atom(atom("ping"));
+    let request = Term::Atom(Atom::known("ping"));
     let msg = gen_call_term(request.clone(), caller_pid.clone(), tag_ref.clone());
 
     node.send(SendTarget::LocalPid(server_pid.clone()), msg)
@@ -326,7 +322,7 @@ async fn drive_loop_routes_gen_call_to_handle_call() {
 #[tokio::test]
 async fn drive_loop_routes_gen_cast_to_handle_cast() {
     let node = test_node();
-    let name = atom("echo_cast");
+    let name = Atom::known("echo_cast");
 
     let server_pid =
         erly_genserver_tokio::spawn_genserver::<EchoServer>(&node, name.clone(), Term::Nil)
@@ -334,7 +330,7 @@ async fn drive_loop_routes_gen_cast_to_handle_cast() {
             .expect("spawn succeeds");
 
     // Send a gen_cast message.
-    let cast_msg = gen_cast_term(Term::Atom(atom("hello")));
+    let cast_msg = gen_cast_term(Term::Atom(Atom::known("hello")));
     node.send(SendTarget::LocalPid(server_pid.clone()), cast_msg)
         .await
         .expect("send succeeds");
@@ -348,7 +344,7 @@ async fn drive_loop_routes_gen_cast_to_handle_cast() {
 #[tokio::test]
 async fn drive_loop_routes_plain_message_to_handle_info() {
     let node = test_node();
-    let name = atom("echo_info");
+    let name = Atom::known("echo_info");
 
     let server_pid =
         erly_genserver_tokio::spawn_genserver::<EchoServer>(&node, name.clone(), Term::Nil)
@@ -356,7 +352,7 @@ async fn drive_loop_routes_plain_message_to_handle_info() {
             .expect("spawn succeeds");
 
     // Send a plain message (not gen_call, not gen_cast).
-    let plain = Term::Atom(atom("hello_info"));
+    let plain = Term::Atom(Atom::known("hello_info"));
     node.send(SendTarget::LocalPid(server_pid.clone()), plain)
         .await
         .expect("send succeeds");
@@ -370,7 +366,7 @@ async fn drive_loop_routes_plain_message_to_handle_info() {
 #[tokio::test]
 async fn stop_server_exits_on_stop_reply() {
     let node = test_node();
-    let name = atom("stop_server");
+    let name = Atom::known("stop_server");
 
     let server_pid =
         erly_genserver_tokio::spawn_genserver::<StopServer>(&node, name.clone(), Term::Nil)
@@ -382,7 +378,7 @@ async fn stop_server_exits_on_stop_reply() {
     // and route to handle_call. After Stop, the task exits.
     let caller_pid = test_pid(&node);
     let tag_ref = test_ref();
-    let msg = gen_call_term(Term::Atom(atom("stop")), caller_pid, tag_ref);
+    let msg = gen_call_term(Term::Atom(Atom::known("stop")), caller_pid, tag_ref);
     node.send(SendTarget::LocalPid(server_pid), msg)
         .await
         .expect("send succeeds");
@@ -398,9 +394,9 @@ async fn stop_server_exits_on_stop_reply() {
 
 #[tokio::test]
 async fn decode_gen_call_recognises_legacy_ref_shape() {
-    let caller_pid = Pid::new(atom("nonode@nohost"), 1, 0, 0);
+    let caller_pid = Pid::new(Atom::known("nonode@nohost"), 1, 0, 0);
     let tag_ref = test_ref();
-    let request = Term::Atom(atom("ping"));
+    let request = Term::Atom(Atom::known("ping"));
     let term = gen_call_term(request.clone(), caller_pid.clone(), tag_ref);
 
     let envelope = decode_gen_call(&term).expect("decodes successfully");
@@ -423,8 +419,8 @@ async fn handle_sys_default_ignores_sys_messages() {
     // Exercise the async dispatch path directly via classify + dispatch_async.
     // We build a SubstrateEvent::SysCall and verify it dispatches to
     // handle_sys (default: Ignore) and produces Outcome::Continue.
-    let from_pid = Pid::new(atom("caller@host"), 1, 0, 1);
-    let tag_ref = Ref::new(atom("caller@host"), 1, &[42, 0, 0]).expect("valid ref");
+    let from_pid = Pid::new(Atom::known("caller@host"), 1, 0, 1);
+    let tag_ref = Ref::new(Atom::known("caller@host"), 1, &[42, 0, 0]).expect("valid ref");
     let tag = GenCallTag::Mref(tag_ref);
 
     let sys_event = SubstrateEvent::SysCall {
@@ -451,8 +447,8 @@ async fn handle_sys_default_ignores_sys_messages() {
 
     // Confirm the outcome_from_sys_reply mapper is consistent:
     // SysReply::Ignore maps to Outcome::Continue.
-    let from_pid2 = Pid::new(atom("caller@host"), 1, 0, 1);
-    let tag_ref2 = Ref::new(atom("caller@host"), 1, &[43, 0, 0]).expect("valid ref");
+    let from_pid2 = Pid::new(Atom::known("caller@host"), 1, 0, 1);
+    let tag_ref2 = Ref::new(Atom::known("caller@host"), 1, &[43, 0, 0]).expect("valid ref");
     let tag2 = GenCallTag::Mref(tag_ref2);
     let outcome2 = erly_genserver_tokio::outcome_from_sys_reply(
         SysReply::Ignore { state: () },
@@ -489,8 +485,8 @@ async fn handle_sys_override_returns_reply() {
 async fn classify_routes_sys_call_to_dispatch_sys() {
     use erly_node_substrate::{GenCallTag, SubstrateEvent, SystemMessage};
 
-    let from_pid = Pid::new(atom("caller@host"), 2, 0, 1);
-    let tag_ref = Ref::new(atom("caller@host"), 2, &[10, 0, 0]).expect("valid ref");
+    let from_pid = Pid::new(Atom::known("caller@host"), 2, 0, 1);
+    let tag_ref = Ref::new(Atom::known("caller@host"), 2, &[10, 0, 0]).expect("valid ref");
     let tag = GenCallTag::Mref(tag_ref.clone());
 
     let sys_event = SubstrateEvent::SysCall {
@@ -519,8 +515,8 @@ async fn classify_routes_sys_call_to_dispatch_sys() {
 async fn classify_routes_gen_call_to_dispatch_call() {
     use erly_node_substrate::{GenCallEnvelope, SubstrateEvent};
 
-    let from_pid = Pid::new(atom("caller@host"), 3, 0, 1);
-    let tag_ref = Ref::new(atom("caller@host"), 3, &[20, 0, 0]).expect("valid ref");
+    let from_pid = Pid::new(Atom::known("caller@host"), 3, 0, 1);
+    let tag_ref = Ref::new(Atom::known("caller@host"), 3, &[20, 0, 0]).expect("valid ref");
     let raw = Term::Tuple(vec![
         term_atom("$gen_call"),
         Term::Tuple(vec![Term::Pid(from_pid.clone()), Term::Reference(tag_ref)]),
@@ -554,7 +550,7 @@ async fn drive_loop_survives_plain_message_to_sys_echo_server() {
     // handle_sys_override_returns_reply) cover that path without a live node.
     // This test confirms the drive loop itself does not panic on SysEchoServer.
     let node = test_node();
-    let name = atom("sys_echo_server");
+    let name = Atom::known("sys_echo_server");
 
     let server_pid =
         erly_genserver_tokio::spawn_genserver::<SysEchoServer>(&node, name.clone(), Term::Nil)
@@ -645,7 +641,7 @@ async fn killed_mailbox_forwards_real_reason_to_terminate() {
     });
 
     let node = test_node();
-    let name = atom("killing_server");
+    let name = Atom::known("killing_server");
 
     let server_pid = erly_genserver_tokio::spawn_genserver::<TerminateCapturingServer>(
         &node,
@@ -657,7 +653,7 @@ async fn killed_mailbox_forwards_real_reason_to_terminate() {
 
     // Send a non-normal exit to the server pid. For a non-trapping process,
     // `Node::exit` delivers `MailboxEvent::Killed` with the supplied reason.
-    let shutdown = Term::Atom(atom("shutdown"));
+    let shutdown = Term::Atom(Atom::known("shutdown"));
     node.exit(server_pid.clone(), shutdown.clone())
         .await
         .expect("exit succeeds");

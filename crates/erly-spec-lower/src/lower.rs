@@ -604,7 +604,7 @@ fn lower_builtin(
             }),
         ]),
         ("timeout", 0) => {
-            let inf = ctx.atom_lit(static_atom("infinity"));
+            let inf = ctx.atom_lit(Atom::known("infinity"));
             ctx.union(vec![inf, ctx.non_neg_integer()])
         }
 
@@ -677,8 +677,8 @@ fn clamp_arity(arity: usize) -> u8 {
 /// A `TypeRef` in the `erlang` prelude module.
 fn erlang_type_ref(name: &str, arity: u8) -> TypeRef {
     TypeRef::new(
-        ModuleRef::Erlang(static_atom("erlang")),
-        static_atom(name),
+        ModuleRef::Erlang(Atom::known("erlang")),
+        Atom::known(name),
         arity,
     )
 }
@@ -686,10 +686,6 @@ fn erlang_type_ref(name: &str, arity: u8) -> TypeRef {
 /// Build an `Atom` from a known-good static `&str`. The names passed here
 /// are compile-time constants well within OTP's atom-length cap, so the
 /// construction cannot fail.
-fn static_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("static atom within length cap")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,15 +696,11 @@ mod tests {
 
     // ---- TypeExpr construction helpers ------------------------------
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("test atom")
-    }
-
     /// A built-in / local / remote type call.
     fn call(module: Option<&str>, name: &str, args: Vec<TypeExpr>) -> TypeExpr {
         TypeExpr::Call {
-            module: module.map(atom),
-            name: atom(name),
+            module: module.map(Atom::known),
+            name: Atom::known(name),
             args,
             anno: Anno::default(),
         }
@@ -721,7 +713,7 @@ mod tests {
 
     fn var(name: &str) -> TypeExpr {
         TypeExpr::Var {
-            name: atom(name),
+            name: Atom::known(name),
             anno: Anno::default(),
         }
     }
@@ -735,7 +727,7 @@ mod tests {
 
     fn atom_lit(value: &str) -> TypeExpr {
         TypeExpr::Atom {
-            value: atom(value),
+            value: Atom::known(value),
             anno: Anno::default(),
         }
     }
@@ -856,10 +848,10 @@ mod tests {
     fn atom_literal_lowers_to_singleton_atom() {
         let ctx = TypeCtx::new();
         let got = lower_type_expr(&ctx, &atom_lit("ok"), &empty_scope());
-        let expected = ctx.atom_lit(atom("ok"));
+        let expected = ctx.atom_lit(Atom::known("ok"));
         assert!(same(&ctx, got, expected));
         assert!(is_subtype(&ctx, got, ctx.atom_any()));
-        let other = ctx.atom_lit(atom("error"));
+        let other = ctx.atom_lit(Atom::known("error"));
         assert!(!is_subtype(&ctx, other, got));
     }
 
@@ -874,11 +866,11 @@ mod tests {
         };
         let got = lower_type_expr(&ctx, &u, &empty_scope());
         let expected = ctx.union(vec![
-            ctx.atom_lit(atom("ok")),
+            ctx.atom_lit(Atom::known("ok")),
             ctx.int_range(IntRange::singleton(1)),
         ]);
         assert!(same(&ctx, got, expected));
-        assert!(is_subtype(&ctx, ctx.atom_lit(atom("ok")), got));
+        assert!(is_subtype(&ctx, ctx.atom_lit(Atom::known("ok")), got));
         assert!(is_subtype(&ctx, ctx.int_range(IntRange::singleton(1)), got));
     }
 
@@ -940,14 +932,14 @@ mod tests {
     fn cons_1_2_atom(ctx: &TypeCtx) -> Type {
         let one = ctx.int_range(IntRange::singleton(1));
         let two = ctx.int_range(IntRange::singleton(2));
-        let tail = ctx.cons(two, ctx.atom_lit(atom("undefined")));
+        let tail = ctx.cons(two, ctx.atom_lit(Atom::known("undefined")));
         ctx.cons(one, tail)
     }
 
     /// `[1 | atom]` -- a single-cell improper list terminated by an atom.
     fn cons_1_atom(ctx: &TypeCtx) -> Type {
         let one = ctx.int_range(IntRange::singleton(1));
-        ctx.cons(one, ctx.atom_lit(atom("undefined")))
+        ctx.cons(one, ctx.atom_lit(Atom::known("undefined")))
     }
 
     /// `[1]` -- a proper, nil-terminated single-element list.
@@ -1035,7 +1027,7 @@ mod tests {
             anno: Anno::default(),
         };
         let got = lower_type_expr(&ctx, &t, &empty_scope());
-        let expected = ctx.tuple(vec![ctx.atom_lit(atom("ok")), ctx.integer()]);
+        let expected = ctx.tuple(vec![ctx.atom_lit(Atom::known("ok")), ctx.integer()]);
         assert!(same(&ctx, got, expected));
         // A fixed tuple is a subtype of tuple().
         assert!(is_subtype(&ctx, got, ctx.tuple_any()));
@@ -1074,8 +1066,8 @@ mod tests {
         };
         let got = lower_type_expr(&ctx, &m, &empty_scope());
         let expected = ctx.map_with_shape(MapShape {
-            required: vec![(ctx.atom_lit(atom("name")), ctx.binary())],
-            optional: vec![(ctx.atom_lit(atom("age")), ctx.integer())],
+            required: vec![(ctx.atom_lit(Atom::known("name")), ctx.binary())],
+            optional: vec![(ctx.atom_lit(Atom::known("age")), ctx.integer())],
             rest: None,
         });
         assert!(same(&ctx, got, expected));
@@ -1137,11 +1129,11 @@ mod tests {
             entries: vec![MapTypeEntry {
                 kind: MapEntryKind::Assoc,
                 key: TypeExpr::Var {
-                    name: atom("Key"),
+                    name: Atom::known("Key"),
                     anno: Anno::default(),
                 },
                 value: TypeExpr::Var {
-                    name: atom("Value"),
+                    name: Atom::known("Value"),
                     anno: Anno::default(),
                 },
                 anno: Anno::default(),
@@ -1238,7 +1230,7 @@ mod tests {
     fn annotated_type_discards_annotation_keeps_body() {
         let ctx = TypeCtx::new();
         let a = TypeExpr::Annotated {
-            name: atom("X"),
+            name: Atom::known("X"),
             body: Box::new(builtin("integer")),
             anno: Anno::default(),
         };
@@ -1303,7 +1295,11 @@ mod tests {
             &call(Some("queue"), "queue", vec![builtin("integer")]),
             &empty_scope(),
         );
-        let r = TypeRef::new(ModuleRef::Erlang(atom("queue")), atom("queue"), 1);
+        let r = TypeRef::new(
+            ModuleRef::Erlang(Atom::known("queue")),
+            Atom::known("queue"),
+            1,
+        );
         let expected = ctx.user_type(r, vec![ctx.integer()]);
         // Unresolved (no body registered), so it is its own reference node.
         assert_eq!(got, expected);
@@ -1315,20 +1311,20 @@ mod tests {
         use erly_types::{AtomKind, TypeKind, is_subtype};
 
         let ctx = TypeCtx::new();
-        let m = ModuleRef::Erlang(atom("m"));
+        let m = ModuleRef::Erlang(Atom::known("m"));
 
         // An unresolved local call lowers to a nominal user_type ref into
         // the enclosing module -- NOT any() (the bug this fixes).
         let got =
             lower_type_expr_in_module(&ctx, &call(None, "my_type", Vec::new()), &empty_scope(), &m);
-        let expected_ref = TypeRef::new(m.clone(), atom("my_type"), 0);
+        let expected_ref = TypeRef::new(m.clone(), Atom::known("my_type"), 0);
         let expected = ctx.user_type(expected_ref, Vec::new());
         assert_eq!(got, expected, "unresolved local type must stay nominal");
 
         // Confirm via the structural view it is a UserType atom, not any().
         match ctx.kind(got) {
             TypeKind::Atom(AtomKind::UserType(r, args)) => {
-                assert_eq!(r, TypeRef::new(m.clone(), atom("my_type"), 0));
+                assert_eq!(r, TypeRef::new(m.clone(), Atom::known("my_type"), 0));
                 assert!(args.is_empty());
             }
             other => panic!("expected UserType atom, got {other:?}"),
@@ -1382,7 +1378,7 @@ mod tests {
     fn record_lowers_to_tuple_any_approximation() {
         let ctx = TypeCtx::new();
         let rec = TypeExpr::Record {
-            name: erly_erl_ast::TypeRecordName::local(atom("state")),
+            name: erly_erl_ast::TypeRecordName::local(Atom::known("state")),
             field_overrides: vec![],
             anno: Anno::default(),
         };
@@ -1390,7 +1386,7 @@ mod tests {
         // v0.1: any-arity tuple (no record field table is threadable from
         // SpecDb). A concrete tagged tuple is a subtype of this.
         assert!(same(&ctx, got, ctx.tuple_any()));
-        let concrete = ctx.tuple(vec![ctx.atom_lit(atom("state")), ctx.integer()]);
+        let concrete = ctx.tuple(vec![ctx.atom_lit(Atom::known("state")), ctx.integer()]);
         assert!(is_subtype(&ctx, concrete, got));
     }
 
@@ -1409,7 +1405,7 @@ mod tests {
             let args: Vec<TypeExpr> = (0..arity)
                 .map(|_| TypeExpr::Call {
                     module: None,
-                    name: atom("any"),
+                    name: Atom::known("any"),
                     args: vec![],
                     anno: Anno::default(),
                 })

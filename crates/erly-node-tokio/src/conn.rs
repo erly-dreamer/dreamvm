@@ -419,20 +419,16 @@ mod decode_hook_tests {
 
     use super::route_pid_message;
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("valid atom")
-    }
-
     fn term_atom(s: &str) -> Term {
-        Term::Atom(atom(s))
+        Term::Atom(Atom::known(s))
     }
 
     fn pid(id: u32) -> Pid {
-        Pid::new(atom("test@host"), id, 0, 1)
+        Pid::new(Atom::known("test@host"), id, 0, 1)
     }
 
     fn make_ref(id: u32) -> Ref {
-        Ref::new(atom("test@host"), id, &[id, 0, 0]).expect("valid ref")
+        Ref::new(Atom::known("test@host"), id, &[id, 0, 0]).expect("valid ref")
     }
 
     fn open_mailbox(core: &mut NodeCore, p: Pid) -> crate::mailbox::AsyncMailbox {
@@ -447,7 +443,7 @@ mod decode_hook_tests {
 
     fn gen_call_term(from: Pid, tag: Ref, request: Term) -> Term {
         Term::Tuple(vec![
-            Term::Atom(atom("$gen_call")),
+            Term::Atom(Atom::known("$gen_call")),
             Term::Tuple(vec![Term::Pid(from), Term::Reference(tag)]),
             request,
         ])
@@ -455,7 +451,7 @@ mod decode_hook_tests {
 
     fn sys_term(from: Pid, tag: Ref, request: Term) -> Term {
         Term::Tuple(vec![
-            Term::Atom(atom("system")),
+            Term::Atom(Atom::known("system")),
             Term::Tuple(vec![Term::Pid(from), Term::Reference(tag)]),
             request,
         ])

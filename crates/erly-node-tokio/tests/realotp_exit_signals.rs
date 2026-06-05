@@ -39,10 +39,6 @@ use erly_symbols::{Atom, NodeName, Pid};
 // test, do NOT acquire this lock.
 static TEST_SERIAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom in test")
-}
-
 fn test_config(name: &str) -> NodeConfig {
     NodeConfig {
         name: NodeName::parse(name).expect("valid node name"),
@@ -56,7 +52,7 @@ fn test_config(name: &str) -> NodeConfig {
 }
 
 fn test_pid(node: &str, id: u32) -> Pid {
-    Pid::new(atom(node), id, 0, 1)
+    Pid::new(Atom::known(node), id, 0, 1)
 }
 
 /// Wait for a peer to appear in the node's peer list.
@@ -125,7 +121,7 @@ async fn payload_monitor_p_exit_reaches_watcher_tokio() {
             from: MonitorTarget::Pid(monitored_pid),
             to: watcher_pid.clone(),
             ref_: monitor_ref.clone(),
-            reason: Term::Atom(atom("killed")),
+            reason: Term::Atom(Atom::known("killed")),
         })
         .expect("send PayloadMonitorPExit");
 
@@ -182,7 +178,7 @@ async fn payload_exit_reaches_linked_pid_tokio() {
         .send_raw(DistMessage::PayloadExit {
             from: from_pid.clone(),
             to: local_pid.clone(),
-            reason: Term::Atom(atom("crash")),
+            reason: Term::Atom(Atom::known("crash")),
             trace_token: None,
         })
         .expect("send PayloadExit");
@@ -297,7 +293,7 @@ async fn payload_exit2_reaches_local_tokio() {
                 Some((c, Rpc::new(lc, false)))
             },
             |(conn, rpc)| {
-                let (id, msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+                let (id, msg) = rpc.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
                 if conn.send(msg).is_err() {
                     return SentinelStep::Transient;
                 }
@@ -327,10 +323,13 @@ async fn payload_exit2_reaches_local_tokio() {
     // OTP calls `erlang:exit(LocalPid, shutdown)` which emits
     // DOP_PAYLOAD_EXIT2 (op 26) addressed to our local_pid.
     let exit_args = Term::List {
-        elements: vec![Term::Pid(local_pid.clone()), Term::Atom(atom("shutdown"))],
+        elements: vec![
+            Term::Pid(local_pid.clone()),
+            Term::Atom(Atom::known("shutdown")),
+        ],
         tail: Box::new(Term::Nil),
     };
-    let (id, msg) = rpc.call(atom("erlang"), atom("exit"), exit_args);
+    let (id, msg) = rpc.call(Atom::known("erlang"), Atom::known("exit"), exit_args);
     conn.send(msg).expect("send exit RPC");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

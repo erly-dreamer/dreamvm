@@ -37,20 +37,20 @@ use erly_symbols::{Atom, Mfa, ModuleRef, TypeRef};
 use erly_types::{TypeCtx, is_subtype};
 use erly_types_stdlib::{build_signature, register_stdlib_types, signature};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom")
-}
-
 fn mfa(module: &str, function: &str, arity: u32) -> Mfa {
     Mfa {
-        module: atom(module),
-        function: atom(function),
+        module: Atom::known(module),
+        function: Atom::known(function),
         arity,
     }
 }
 
 fn tr(module: &str, name: &str, arity: u8) -> TypeRef {
-    TypeRef::new(ModuleRef::Erlang(atom(module)), atom(name), arity)
+    TypeRef::new(
+        ModuleRef::Erlang(Atom::known(module)),
+        Atom::known(name),
+        arity,
+    )
 }
 
 /// Build the single clause of a signature; panics if missing or multi-clause.
@@ -113,9 +113,9 @@ fn maps_iterator_2_order_arg_resolves_through_transparent_alias() {
     // Build user_type(maps:iterator_order/1, [any()]) in this ctx.
     let order_type = ctx.user_type(tr("maps", "iterator_order", 1), vec![ctx.any()]);
 
-    let ordered = ctx.atom_lit(atom("ordered"));
-    let reversed = ctx.atom_lit(atom("reversed"));
-    let undefined = ctx.atom_lit(atom("undefined"));
+    let ordered = ctx.atom_lit(Atom::known("ordered"));
+    let reversed = ctx.atom_lit(Atom::known("reversed"));
+    let undefined = ctx.atom_lit(Atom::known("undefined"));
 
     // Each concrete member of iterator_order must be a subtype of the
     // resolved user_type node.
@@ -155,7 +155,7 @@ fn transparent_alias_body_not_registered_before_call() {
     // Do NOT call register_stdlib_types.
 
     let order_type = ctx.user_type(tr("maps", "iterator_order", 1), vec![ctx.any()]);
-    let ordered = ctx.atom_lit(atom("ordered"));
+    let ordered = ctx.atom_lit(Atom::known("ordered"));
 
     assert!(
         !is_subtype(&ctx, ordered, order_type),
@@ -199,7 +199,7 @@ fn maps_iterator_return_is_nominal_opaque() {
     );
 
     // A concrete atom is not a subtype of the opaque return.
-    let none_atom = ctx.atom_lit(atom("none"));
+    let none_atom = ctx.atom_lit(Atom::known("none"));
     assert!(
         !is_subtype(&ctx, none_atom, ret),
         "atom_lit(none) must not be a subtype of opaque iterator() -- \

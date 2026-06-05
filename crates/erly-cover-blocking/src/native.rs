@@ -63,10 +63,6 @@ pub fn is_stdlib_module(module: &Atom) -> bool {
 // Atom helpers
 // ---------------------------------------------------------------------------
 
-pub fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits OTP cap")
-}
-
 fn proper_list(elems: Vec<Term>) -> Term {
     if elems.is_empty() {
         Term::Nil
@@ -142,10 +138,10 @@ fn is_exit_undef(reason: &Term) -> bool {
 /// encode it via this path.
 pub fn mode_to_atom(mode: CoverageMode) -> Atom {
     match mode {
-        CoverageMode::Function => atom("function"),
-        CoverageMode::FunctionCounters => atom("function_counters"),
-        CoverageMode::Line => atom("line"),
-        CoverageMode::LineCounters => atom("line_counters"),
+        CoverageMode::Function => Atom::known("function"),
+        CoverageMode::FunctionCounters => Atom::known("function_counters"),
+        CoverageMode::Line => Atom::known("line"),
+        CoverageMode::LineCounters => Atom::known("line_counters"),
         CoverageMode::Branch => {
             unreachable!(
                 "Branch mode has no native coverage atom; path selection gates it \
@@ -164,8 +160,8 @@ pub fn mode_to_atom(mode: CoverageMode) -> Atom {
 /// granularity.
 pub fn level_atom(mode: CoverageMode) -> Atom {
     match mode {
-        CoverageMode::Function | CoverageMode::FunctionCounters => atom("function"),
-        CoverageMode::Line | CoverageMode::LineCounters => atom("line"),
+        CoverageMode::Function | CoverageMode::FunctionCounters => Atom::known("function"),
+        CoverageMode::Line | CoverageMode::LineCounters => Atom::known("line"),
         CoverageMode::Branch => {
             unreachable!(
                 "Branch mode has no native level atom; path selection gates it \

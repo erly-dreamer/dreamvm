@@ -13,10 +13,6 @@ static TEST_SERIAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom in test")
-}
-
 fn node_name(s: &str) -> NodeName {
     NodeName::parse(s).expect("valid node name in test")
 }
@@ -49,7 +45,7 @@ fn connect_to_fixture(
                 Some((conn, Rpc::new(caller, false)))
             },
             |(conn, rpc)| {
-                let (id, msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+                let (id, msg) = rpc.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
                 if conn.send(msg).is_err() {
                     return SentinelStep::Transient;
                 }
@@ -117,16 +113,22 @@ fn trigger_otp_connect_to_node_async(
 ) -> Result<Term, String> {
     let spawn_args = Term::List {
         elements: vec![
-            Term::Atom(atom("net_kernel")),
-            Term::Atom(atom("connect_node")),
+            Term::Atom(Atom::known("net_kernel")),
+            Term::Atom(Atom::known("connect_node")),
             Term::List {
-                elements: vec![Term::Atom(atom(target_node_name.as_str()))],
+                elements: vec![Term::Atom(Atom::known(target_node_name.as_str()))],
                 tail: Box::new(Term::Nil),
             },
         ],
         tail: Box::new(Term::Nil),
     };
-    rpc_call(conn, rpc, atom("erlang"), atom("spawn"), spawn_args)
+    rpc_call(
+        conn,
+        rpc,
+        Atom::known("erlang"),
+        Atom::known("spawn"),
+        spawn_args,
+    )
 }
 
 async fn drive_host_until_registered(
@@ -201,10 +203,10 @@ run(Target) ->
 
     let spawn_args = Term::List {
         elements: vec![
-            Term::Atom(atom("erly_erpc_tokio_probe")),
-            Term::Atom(atom("run")),
+            Term::Atom(Atom::known("erly_erpc_tokio_probe")),
+            Term::Atom(Atom::known("run")),
             Term::List {
-                elements: vec![Term::Atom(atom(our_name.as_str()))],
+                elements: vec![Term::Atom(Atom::known(our_name.as_str()))],
                 tail: Box::new(Term::Nil),
             },
         ],
@@ -213,8 +215,8 @@ run(Target) ->
     rpc_call(
         &mut conn,
         &mut rpc,
-        atom("erlang"),
-        atom("spawn"),
+        Atom::known("erlang"),
+        Atom::known("spawn"),
         spawn_args,
     )
     .expect("spawn probe");

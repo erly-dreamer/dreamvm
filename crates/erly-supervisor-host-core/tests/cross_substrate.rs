@@ -29,12 +29,8 @@ type StartFn = Arc<
         + Sync,
 >;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
@@ -46,7 +42,7 @@ fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
 
 fn spec(id: &str, shutdown: Shutdown) -> ChildSpec {
     ChildSpec {
-        id: atom(id),
+        id: Atom::known(id),
         restart_type: RestartType::Permanent,
         shutdown,
         child_type: ChildType::Worker,
@@ -196,7 +192,7 @@ fn group_restart_runs_over_foreign_substrate() {
 
     let events = sup.take_events();
     assert!(
-        matches!(&events[0], SupervisorEvent::ChildTerminated { id, .. } if *id == atom("a")),
+        matches!(&events[0], SupervisorEvent::ChildTerminated { id, .. } if *id == Atom::known("a")),
         "first event is ChildTerminated for the failed child, got {:?}",
         events.first()
     );
@@ -207,7 +203,10 @@ fn group_restart_runs_over_foreign_substrate() {
             _ => None,
         })
         .collect();
-    assert_eq!(restarted, vec![atom("a"), atom("b"), atom("c")]);
+    assert_eq!(
+        restarted,
+        vec![Atom::known("a"), Atom::known("b"), Atom::known("c")]
+    );
 }
 
 #[test]
@@ -228,7 +227,7 @@ fn terminate_child_escalation_over_foreign_substrate() {
     .expect("start w");
     let _ = sup.take_events();
 
-    sup.request_terminate_child(&mut stub, &atom("w"))
+    sup.request_terminate_child(&mut stub, &Atom::known("w"))
         .expect("request terminate");
     let await_info = sup.pending_await().expect("awaited");
     assert!(!await_info.escalated);
@@ -268,7 +267,7 @@ fn terminate_child_escalation_over_foreign_substrate() {
         events.iter().any(|e| matches!(
             e,
             SupervisorEvent::ShutdownError { id, reason: Term::Atom(r), .. }
-            if *id == atom("w") && r.as_str() == "killed"
+            if *id == Atom::known("w") && r.as_str() == "killed"
         )),
         "events: {events:?}"
     );
@@ -394,7 +393,7 @@ fn mutating_ops_rejected_mid_termination_over_foreign_substrate() {
         Err(SupervisorHostError::TerminationInProgress)
     ));
     assert!(matches!(
-        sup.request_terminate_child(&mut stub, &atom("a")),
+        sup.request_terminate_child(&mut stub, &Atom::known("a")),
         Err(SupervisorHostError::TerminationInProgress)
     ));
     assert!(matches!(
@@ -454,7 +453,7 @@ fn terminate_permanent_child_retains_spec_as_not_running() {
     let _ = sup.take_events();
 
     // Request termination of a running permanent child.
-    sup.request_terminate_child(&mut stub, &atom("a"))
+    sup.request_terminate_child(&mut stub, &Atom::known("a"))
         .expect("request terminate a");
     assert!(sup.has_pending_termination(), "awaiting A's DOWN");
 
@@ -480,7 +479,7 @@ fn terminate_permanent_child_retains_spec_as_not_running() {
     let which = sup.which_children();
     let wa = which
         .iter()
-        .find(|c| c.id == atom("a"))
+        .find(|c| c.id == Atom::known("a"))
         .expect("a retained");
     assert_eq!(
         wa.status,
@@ -544,7 +543,7 @@ fn terminate_non_running_permanent_child_retains_spec_and_cancels_restart() {
     );
 
     // User explicitly terminates A while it is not running (pid=None).
-    sup.request_terminate_child(&mut stub, &atom("a"))
+    sup.request_terminate_child(&mut stub, &Atom::known("a"))
         .expect("terminate non-running a");
 
     // Permanent spec retained: both entries still present.
@@ -556,7 +555,7 @@ fn terminate_non_running_permanent_child_retains_spec_and_cancels_restart() {
     let which = sup.which_children();
     let wa = which
         .iter()
-        .find(|c| c.id == atom("a"))
+        .find(|c| c.id == Atom::known("a"))
         .expect("a retained");
     assert_eq!(
         wa.status,
@@ -588,7 +587,7 @@ fn register_ignored_child_retains_spec_for_non_temporary() {
         Sup::with_substrate(&mut stub, RestartStrategy::OneForOne, 5, 60).expect("supervisor");
 
     let s = ChildSpec {
-        id: atom("ignorable"),
+        id: Atom::known("ignorable"),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::BrutalKill,
         child_type: ChildType::Worker,
@@ -624,7 +623,7 @@ fn register_ignored_child_drops_temporary_spec() {
         Sup::with_substrate(&mut stub, RestartStrategy::OneForOne, 5, 60).expect("supervisor");
 
     let s = ChildSpec {
-        id: atom("ephemeral"),
+        id: Atom::known("ephemeral"),
         restart_type: RestartType::Temporary,
         shutdown: Shutdown::BrutalKill,
         child_type: ChildType::Worker,
@@ -663,7 +662,7 @@ fn apply_start_outcome_ignored_retains_non_temporary_spec_on_restart() {
         &mut starters,
         &mut stub,
         ChildSpec {
-            id: atom("a"),
+            id: Atom::known("a"),
             restart_type: RestartType::Permanent,
             shutdown: Shutdown::BrutalKill,
             child_type: ChildType::Worker,
@@ -724,7 +723,7 @@ fn apply_start_outcome_ignored_retains_transient_spec_on_restart() {
     // Temporary branch at host.rs:597-598.
     let _ = starts; // not used in this path
     let spec = ChildSpec {
-        id: atom("transient_child"),
+        id: Atom::known("transient_child"),
         restart_type: RestartType::Transient,
         shutdown: Shutdown::BrutalKill,
         child_type: ChildType::Worker,

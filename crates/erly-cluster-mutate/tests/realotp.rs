@@ -21,10 +21,6 @@ use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use erly_rpc::{LocalCaller, Rpc};
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
-}
-
 // ---------------------------------------------------------------------------
 // Connection helper
 // ---------------------------------------------------------------------------
@@ -80,7 +76,7 @@ fn ensure_started_stdlib_returns_already_started() {
 
     use erly_cluster_mutate::app::AppStartResult;
     let result = session
-        .ensure_started_app(atom("stdlib"), Duration::from_secs(5))
+        .ensure_started_app(Atom::known("stdlib"), Duration::from_secs(5))
         .expect("ensure_started_app(stdlib)");
 
     // OTP's ensure_started/1 returns `ok` (maps to Started) when the application
@@ -150,7 +146,7 @@ fn exit_kill_process_then_verify_dead() {
     session
         .exit(
             pid.clone(),
-            erly_etf::Term::Atom(atom("kill")),
+            erly_etf::Term::Atom(Atom::known("kill")),
             Duration::from_secs(5),
         )
         .expect("exit(Pid, kill)");
@@ -214,7 +210,7 @@ fn register_and_unregister_name() {
     let rex_pid = fresh_pid;
 
     // Pick a name unlikely to collide.
-    let test_name = atom("erly_cluster_mutate_test_name_12345");
+    let test_name = Atom::known("erly_cluster_mutate_test_name_12345");
 
     // Unregister just in case a previous run left it registered.
     let mut session = MutateSession::new(&mut rpc, &mut conn);

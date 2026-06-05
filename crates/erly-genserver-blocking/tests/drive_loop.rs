@@ -29,10 +29,6 @@ use erly_symbols::{Atom, NodeName, Pid, Ref};
 // Harness
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn node_name(s: &str) -> NodeName {
     NodeName::parse(s).expect("valid node name")
 }
@@ -125,17 +121,17 @@ fn poll_for_reply(node: &mut Node, peer_conn: &mut DistConnection, max_ms: u64) 
 }
 
 fn pid_for_peer(peer_name: &str, id: u32) -> Pid {
-    Pid::new(atom(peer_name), id, 0, 1)
+    Pid::new(Atom::known(peer_name), id, 0, 1)
 }
 
 fn ref_for_peer(peer_name: &str) -> Ref {
-    Ref::new(atom(peer_name), 3, &[7, 0, 0]).expect("valid ref")
+    Ref::new(Atom::known(peer_name), 3, &[7, 0, 0]).expect("valid ref")
 }
 
 /// A `{system, {FromPid, TagRef}, Request}` wire term targeting a hosted pid.
 fn system_msg(from_pid: Pid, tag: Ref, request: Term) -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("system")),
+        Term::Atom(Atom::known("system")),
         Term::Tuple(vec![Term::Pid(from_pid), Term::Reference(tag)]),
         request,
     ])
@@ -199,12 +195,12 @@ fn killed_mailbox_forwards_real_reason_to_terminate() {
     let mut node =
         Node::start_no_epmd(make_config("kill@127.0.0.1", "kill_cookie")).expect("start");
 
-    let name = atom("kill_server");
+    let name = Atom::known("kill_server");
     let options = MailboxOptions {
         // max=1 means the slot is dead-lettered once len exceeds 1.
         policy: MailboxOverflowPolicy::KillSubscription {
             max: 1,
-            reason: Term::Atom(atom("shutdown")),
+            reason: Term::Atom(Atom::known("shutdown")),
         },
         trap_exit: false,
     };
@@ -215,10 +211,16 @@ fn killed_mailbox_forwards_real_reason_to_terminate() {
     let _ = pid;
 
     // Trip the kill: send 2 messages to the local name so the slot overflows.
-    node.send(SendTarget::LocalName(name.clone()), Term::Atom(atom("m1")))
-        .expect("send 1");
-    node.send(SendTarget::LocalName(name.clone()), Term::Atom(atom("m2")))
-        .expect("send 2");
+    node.send(
+        SendTarget::LocalName(name.clone()),
+        Term::Atom(Atom::known("m1")),
+    )
+    .expect("send 1");
+    node.send(
+        SendTarget::LocalName(name.clone()),
+        Term::Atom(Atom::known("m2")),
+    )
+    .expect("send 2");
 
     let mut mailbox = mailbox;
     run_drive_loop::<ReasonCapturingServer>(&mut node, &mut mailbox, ());
@@ -226,7 +228,7 @@ fn killed_mailbox_forwards_real_reason_to_terminate() {
     let captured = TERMINATE_REASON.with(|slot| slot.borrow().clone());
     assert_eq!(
         captured,
-        Some(Term::Atom(atom("shutdown"))),
+        Some(Term::Atom(Atom::known("shutdown"))),
         "terminate must receive the killed mailbox's real reason (shutdown), \
          not a synthesised normal; got {captured:?}"
     );
@@ -266,7 +268,7 @@ impl GenServer for SysServer {
     fn handle_info(state: Self::State, msg: Term) -> InfoReply<Self::State> {
         if matches!(&msg, Term::Atom(a) if a.as_str() == "stop") {
             InfoReply::Stop {
-                reason: Term::Atom(atom("normal")),
+                reason: Term::Atom(Atom::known("normal")),
                 state,
             }
         } else {
@@ -279,19 +281,20 @@ impl GenServer for SysServer {
             // suspend / resume / {terminate,_} -> bare `ok` (sys.erl do_cmd
             // lines 931, 933, 946).
             SystemMessage::Suspend | SystemMessage::Resume | SystemMessage::Terminate { .. } => {
-                Term::Atom(atom("ok"))
+                Term::Atom(Atom::known("ok"))
             }
             // get_status -> the status term verbatim, no {ok,_} (sys.erl
             // do_cmd line 940 + get_status helper line 1005).
             SystemMessage::GetStatus => Term::Tuple(vec![
-                Term::Atom(atom("status")),
-                Term::Atom(atom("a_pid_placeholder")),
+                Term::Atom(Atom::known("status")),
+                Term::Atom(Atom::known("a_pid_placeholder")),
             ]),
             // get_state / replace_state -> {ok, State} (sys.erl do_cmd lines
             // 935, 937 + do_get_state / do_replace_state).
-            SystemMessage::GetState | SystemMessage::ReplaceState(_) => {
-                Term::Tuple(vec![Term::Atom(atom("ok")), Term::Atom(atom("the_state"))])
-            }
+            SystemMessage::GetState | SystemMessage::ReplaceState(_) => Term::Tuple(vec![
+                Term::Atom(Atom::known("ok")),
+                Term::Atom(Atom::known("the_state")),
+            ]),
             _ => return SysReply::Ignore { state },
         };
         SysReply::Reply { reply_term, state }
@@ -310,7 +313,7 @@ fn drive_one_sys_command(request: Term) -> Term {
     let mut node = Node::start_no_epmd(make_config(node_name_str, cookie)).expect("start");
     let mut peer_conn = connect_peer(&mut node, peer_name_str, node_name_str, cookie);
 
-    let name = atom("sys_server");
+    let name = Atom::known("sys_server");
     let options = MailboxOptions {
         policy: MailboxOverflowPolicy::Unbounded,
         trap_exit: false,
@@ -345,7 +348,7 @@ fn drive_one_sys_command(request: Term) -> Term {
     }
     node.send(
         SendTarget::LocalName(name.clone()),
-        Term::Atom(atom("stop")),
+        Term::Atom(Atom::known("stop")),
     )
     .expect("send stop");
 
@@ -361,10 +364,10 @@ fn drive_one_sys_command(request: Term) -> Term {
 /// loop wrapped every sys reply in `{ok, _}`, producing `{ok, ok}`.
 #[test]
 fn sys_suspend_replies_bare_ok() {
-    let reply = drive_one_sys_command(Term::Atom(atom("suspend")));
+    let reply = drive_one_sys_command(Term::Atom(Atom::known("suspend")));
     assert_eq!(
         reply,
-        Term::Atom(atom("ok")),
+        Term::Atom(Atom::known("ok")),
         "suspend must reply bare `ok`, not `{{ok, ok}}`; got {reply:?}"
     );
 }
@@ -372,12 +375,12 @@ fn sys_suspend_replies_bare_ok() {
 /// `get_status` replies the status term verbatim -- not `{ok, status_term}`.
 #[test]
 fn sys_get_status_replies_status_term_unwrapped() {
-    let reply = drive_one_sys_command(Term::Atom(atom("get_status")));
+    let reply = drive_one_sys_command(Term::Atom(Atom::known("get_status")));
     assert_eq!(
         reply,
         Term::Tuple(vec![
-            Term::Atom(atom("status")),
-            Term::Atom(atom("a_pid_placeholder")),
+            Term::Atom(Atom::known("status")),
+            Term::Atom(Atom::known("a_pid_placeholder")),
         ]),
         "get_status must reply the status term verbatim, not wrapped in {{ok, _}}; got {reply:?}"
     );
@@ -388,10 +391,13 @@ fn sys_get_status_replies_status_term_unwrapped() {
 /// `{ok, {ok, _}}`).
 #[test]
 fn sys_get_state_replies_single_ok_wrap() {
-    let reply = drive_one_sys_command(Term::Atom(atom("get_state")));
+    let reply = drive_one_sys_command(Term::Atom(Atom::known("get_state")));
     assert_eq!(
         reply,
-        Term::Tuple(vec![Term::Atom(atom("ok")), Term::Atom(atom("the_state"))]),
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("ok")),
+            Term::Atom(Atom::known("the_state"))
+        ]),
         "get_state must reply {{ok, State}} once, not doubly wrapped; got {reply:?}"
     );
 }
@@ -407,7 +413,7 @@ impl GenServer for FailingInitServer {
     type State = ();
 
     fn init(_args: Term) -> Result<Self::State, Term> {
-        Err(Term::Atom(atom("no_config")))
+        Err(Term::Atom(Atom::known("no_config")))
     }
 
     fn handle_call(
@@ -446,19 +452,19 @@ fn failed_init_frees_mailbox_slot() {
         Node::start_no_epmd(make_config("init_fail@127.0.0.1", "init_fail_cookie")).expect("start");
 
     let baseline = node._test_subscribed_pid_count();
-    let name = atom("doomed_server");
+    let name = Atom::known("doomed_server");
 
     let result = spawn_genserver::<FailingInitServer, Node>(
         &mut node,
         name.clone(),
-        Term::Atom(atom("ignored_args")),
+        Term::Atom(Atom::known("ignored_args")),
         |_mailbox, _state, _pid| {
             panic!("thread_fn must not run when init fails");
         },
     );
 
     assert!(
-        matches!(&result, Err(GenServerError::InitFailed { reason }) if *reason == Term::Atom(atom("no_config"))),
+        matches!(&result, Err(GenServerError::InitFailed { reason }) if *reason == Term::Atom(Atom::known("no_config"))),
         "init failure must surface as InitFailed with the server's reason; got {result:?}"
     );
     assert_eq!(
@@ -521,7 +527,7 @@ impl GenServer for NodeLifecycleServer {
     fn handle_info(state: Self::State, msg: Term) -> InfoReply<Self::State> {
         if matches!(&msg, Term::Atom(a) if a.as_str() == "stop") {
             InfoReply::Stop {
-                reason: Term::Atom(atom("normal")),
+                reason: Term::Atom(Atom::known("normal")),
                 state,
             }
         } else {
@@ -557,7 +563,7 @@ fn handle_node_event_peer_connected_dispatches_nodeup_to_handle_info() {
     let msgs = INFO_MSGS.with(|v| v.borrow().clone());
     assert_eq!(msgs.len(), 1, "exactly one handle_info call expected");
     let peer_atom = Term::Atom(Atom::from_utf8(peer.as_str().as_bytes()).unwrap());
-    let expected = Term::Tuple(vec![Term::Atom(atom("nodeup")), peer_atom]);
+    let expected = Term::Tuple(vec![Term::Atom(Atom::known("nodeup")), peer_atom]);
     assert_eq!(
         msgs[0], expected,
         "handle_info must receive {{nodeup, PeerNodeName}}"
@@ -592,7 +598,7 @@ fn handle_node_event_peer_disconnected_dispatches_nodedown_to_handle_info() {
     let msgs = INFO_MSGS.with(|v| v.borrow().clone());
     assert_eq!(msgs.len(), 1, "exactly one handle_info call expected");
     let peer_atom = Term::Atom(Atom::from_utf8(peer.as_str().as_bytes()).unwrap());
-    let expected = Term::Tuple(vec![Term::Atom(atom("nodedown")), peer_atom]);
+    let expected = Term::Tuple(vec![Term::Atom(Atom::known("nodedown")), peer_atom]);
     assert_eq!(
         msgs[0], expected,
         "handle_info must receive {{nodedown, PeerNodeName}}"

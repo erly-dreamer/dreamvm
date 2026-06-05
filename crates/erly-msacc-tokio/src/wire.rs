@@ -20,8 +20,8 @@ pub use erly_rpc::RpcEnvelope;
 /// `available/0` takes no arguments; the args list is `[]`.
 pub fn encode_available_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("msacc"),
-        function: atom("available"),
+        module: Atom::known("msacc"),
+        function: Atom::known("available"),
         args: Term::Nil,
         label: "msacc:available",
     }
@@ -55,8 +55,8 @@ pub fn encode_start_call(duration_ms: u64) -> RpcEnvelope {
         })
     };
     RpcEnvelope {
-        module: atom("msacc"),
-        function: atom("start"),
+        module: Atom::known("msacc"),
+        function: Atom::known("start"),
         args: Term::List {
             elements: vec![tmo_term],
             tail: Box::new(Term::Nil),
@@ -70,8 +70,8 @@ pub fn encode_start_call(duration_ms: u64) -> RpcEnvelope {
 /// `stats/0` takes no arguments; the args list is `[]`.
 pub fn encode_stats_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("msacc"),
-        function: atom("stats"),
+        module: Atom::known("msacc"),
+        function: Atom::known("stats"),
         args: Term::Nil,
         label: "msacc:stats",
     }
@@ -80,7 +80,3 @@ pub fn encode_stats_call() -> RpcEnvelope {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-pub(crate) fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}

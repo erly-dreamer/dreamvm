@@ -16,12 +16,8 @@ use erly_symbols::{Atom, Pid};
 
 use erly_process_info_tokio::{ProcessInfoTokioClient, ProcessInfoTokioClientError};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom fits OTP cap")
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn proper_list(elems: Vec<Term>) -> Term {
@@ -36,7 +32,7 @@ fn proper_list(elems: Vec<Term>) -> Term {
 }
 
 fn make_pid() -> Pid {
-    Pid::new(atom("peer@host"), 0, 0, 1)
+    Pid::new(Atom::known("peer@host"), 0, 0, 1)
 }
 
 fn build_live(replies: Vec<Term>) -> ProcessInfoTokioClient<MockAsyncAdapter> {

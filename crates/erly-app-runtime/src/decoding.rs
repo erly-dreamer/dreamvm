@@ -610,12 +610,8 @@ mod tests {
     use super::*;
     use erly_symbols::Atom;
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     fn atom_term(s: &str) -> Term {
-        Term::Atom(atom(s))
+        Term::Atom(Atom::known(s))
     }
 
     fn badrpc(reason: Term) -> Term {
@@ -795,7 +791,7 @@ mod tests {
         // Wire shape is [{name, "desc", "1.0"}] -- identical to
         // which_applications.
         use erly_etf::Term;
-        let name = atom("myapp");
+        let name = Atom::known("myapp");
         let desc = Term::Binary(b"My application".to_vec());
         let vsn = Term::Binary(b"1.0.0".to_vec());
         let entry = Term::Tuple(vec![Term::Atom(name.clone()), desc, vsn]);
@@ -814,7 +810,7 @@ mod tests {
     fn loaded_applications_error_label_is_loaded_applications() {
         // A decode error must carry the loaded_applications call label, not
         // which_applications -- mislabelling makes debugging harder.
-        let bad = Term::Atom(atom("not_a_list"));
+        let bad = Term::Atom(Atom::known("not_a_list"));
         let err = parse_loaded_applications_reply(bad).unwrap_err();
         let msg = err.to_string();
         assert!(

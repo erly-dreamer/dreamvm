@@ -36,10 +36,6 @@ use erly_io_host_blocking::{IoHost, IoRequest, IoSink, handle_mailbox_event};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn test_node_config() -> NodeConfig {
     NodeConfig {
         name: NodeName::parse("iohost_test@127.0.0.1").expect("valid node name"),
@@ -64,7 +60,7 @@ fn test_node() -> Node {
 }
 
 fn fake_pid() -> Pid {
-    Pid::new(atom("peer@127.0.0.1"), 1, 0, 1)
+    Pid::new(Atom::known("peer@127.0.0.1"), 1, 0, 1)
 }
 
 fn fake_ref(node_atom: Atom) -> Ref {
@@ -73,7 +69,7 @@ fn fake_ref(node_atom: Atom) -> Ref {
 
 fn io_request_msg_from(from: Pid, mref: Ref, request: Term) -> MailboxEvent {
     let envelope = Term::Tuple(vec![
-        Term::Atom(atom("io_request")),
+        Term::Atom(Atom::known("io_request")),
         Term::Pid(from),
         Term::Reference(mref),
         request,
@@ -83,7 +79,7 @@ fn io_request_msg_from(from: Pid, mref: Ref, request: Term) -> MailboxEvent {
 
 fn io_request_msg(request: Term) -> MailboxEvent {
     let from = fake_pid();
-    let node_atom = atom("iohost_test@127.0.0.1");
+    let node_atom = Atom::known("iohost_test@127.0.0.1");
     let mref = fake_ref(node_atom);
     io_request_msg_from(from, mref, request)
 }
@@ -114,26 +110,26 @@ fn put_chars_request_unicode(text: &str) -> Term {
         }
     };
     Term::Tuple(vec![
-        Term::Atom(atom("put_chars")),
-        Term::Atom(atom("unicode")),
+        Term::Atom(Atom::known("put_chars")),
+        Term::Atom(Atom::known("unicode")),
         charlist,
     ])
 }
 
 fn put_chars_request_binary(text: &str) -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("put_chars")),
-        Term::Atom(atom("unicode")),
+        Term::Atom(Atom::known("put_chars")),
+        Term::Atom(Atom::known("unicode")),
         Term::Binary(text.as_bytes().to_vec()),
     ])
 }
 
 fn put_chars_request_format(text: &str) -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("put_chars")),
-        Term::Atom(atom("unicode")),
-        Term::Atom(atom("io_lib")),
-        Term::Atom(atom("format")),
+        Term::Atom(Atom::known("put_chars")),
+        Term::Atom(Atom::known("unicode")),
+        Term::Atom(Atom::known("io_lib")),
+        Term::Atom(Atom::known("format")),
         Term::List {
             elements: vec![
                 Term::Binary(b"~s".to_vec()),
@@ -151,15 +147,15 @@ fn put_chars_request_format(text: &str) -> Term {
 /// control-sequence set is now rendered via erly_io_lib (~p prints the atom).
 fn put_chars_request_p_format() -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("put_chars")),
-        Term::Atom(atom("unicode")),
-        Term::Atom(atom("io_lib")),
-        Term::Atom(atom("format")),
+        Term::Atom(Atom::known("put_chars")),
+        Term::Atom(Atom::known("unicode")),
+        Term::Atom(Atom::known("io_lib")),
+        Term::Atom(Atom::known("format")),
         Term::List {
             elements: vec![
                 Term::Binary(b"~p".to_vec()),
                 Term::List {
-                    elements: vec![Term::Atom(atom("rendered_atom"))],
+                    elements: vec![Term::Atom(Atom::known("rendered_atom"))],
                     tail: Box::new(Term::Nil),
                 },
             ],
@@ -171,14 +167,14 @@ fn put_chars_request_p_format() -> Term {
 /// `{put_chars, unicode, io_lib, write, [Term]}` -- rendered via io_lib:write.
 fn put_chars_request_write_mfa() -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("put_chars")),
-        Term::Atom(atom("unicode")),
-        Term::Atom(atom("io_lib")),
-        Term::Atom(atom("write")),
+        Term::Atom(Atom::known("put_chars")),
+        Term::Atom(Atom::known("unicode")),
+        Term::Atom(Atom::known("io_lib")),
+        Term::Atom(Atom::known("write")),
         Term::List {
             elements: vec![Term::Tuple(vec![
                 Term::SmallInteger(1),
-                Term::Atom(atom("two")),
+                Term::Atom(Atom::known("two")),
             ])],
             tail: Box::new(Term::Nil),
         },
@@ -187,15 +183,15 @@ fn put_chars_request_write_mfa() -> Term {
 
 fn put_ansi_request() -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("put_ansi")),
+        Term::Atom(Atom::known("put_ansi")),
         Term::Nil,
-        Term::Atom(atom("red")),
+        Term::Atom(Atom::known("red")),
     ])
 }
 
 fn requests_batch(requests: Vec<Term>) -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("requests")),
+        Term::Atom(Atom::known("requests")),
         Term::List {
             elements: requests,
             tail: Box::new(Term::Nil),
@@ -205,17 +201,20 @@ fn requests_batch(requests: Vec<Term>) -> Term {
 
 fn malformed_requests_batch() -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("requests")),
-        Term::Atom(atom("not_a_list")),
+        Term::Atom(Atom::known("requests")),
+        Term::Atom(Atom::known("not_a_list")),
     ])
 }
 
 fn ok_term() -> Term {
-    Term::Atom(atom("ok"))
+    Term::Atom(Atom::known("ok"))
 }
 
 fn error_request_term() -> Term {
-    Term::Tuple(vec![Term::Atom(atom("error")), Term::Atom(atom("request"))])
+    Term::Tuple(vec![
+        Term::Atom(Atom::known("error")),
+        Term::Atom(Atom::known("request")),
+    ])
 }
 
 fn assert_reply(mailbox: &mut Mailbox, mref: &Ref, expected: Term) {
@@ -420,7 +419,7 @@ fn non_io_request_message_is_no_op() {
     let texts = Arc::clone(&sink.texts);
     let mut io = IoHost::with_substrate(&mut node, sink).expect("host start");
 
-    let event = MailboxEvent::Message(Term::Atom(atom("not_an_io_request")));
+    let event = MailboxEvent::Message(Term::Atom(Atom::known("not_an_io_request")));
     handle_mailbox_event(&mut io, &mut node, event).expect("handle");
 
     let received = texts.lock().unwrap();
@@ -446,7 +445,7 @@ fn requests_batch_dispatches_each() {
     let mut io = IoHost::with_substrate(&mut node, sink).expect("host start");
 
     let batch = Term::Tuple(vec![
-        Term::Atom(atom("requests")),
+        Term::Atom(Atom::known("requests")),
         Term::List {
             elements: vec![
                 put_chars_request_unicode("line1\n"),
@@ -487,8 +486,8 @@ fn nested_charlist_put_chars() -> Term {
         }
     }
     Term::Tuple(vec![
-        Term::Atom(atom("put_chars")),
-        Term::Atom(atom("unicode")),
+        Term::Atom(Atom::known("put_chars")),
+        Term::Atom(Atom::known("unicode")),
         Term::List {
             elements: vec![char_list("hello "), char_list("world")],
             tail: Box::new(Term::Nil),
@@ -509,8 +508,8 @@ fn deeply_nested_charlist_put_chars() -> Term {
         tail: Box::new(Term::Nil),
     };
     Term::Tuple(vec![
-        Term::Atom(atom("put_chars")),
-        Term::Atom(atom("unicode")),
+        Term::Atom(Atom::known("put_chars")),
+        Term::Atom(Atom::known("unicode")),
         Term::List {
             elements: vec![char_list("line1\n"), inner],
             tail: Box::new(Term::Nil),
@@ -558,7 +557,7 @@ fn bc_put_chars_latin1() -> Term {
     // 0xFC is latin1 codepoint 252 = u-diaeresis; invalid as UTF-8
     // (would need 0xC3 0xBC)
     Term::Tuple(vec![
-        Term::Atom(atom("put_chars")),
+        Term::Atom(Atom::known("put_chars")),
         Term::Binary(vec![0x68, 0x65, 0x6C, 0x6C, 0x6F, 0xFC]),
     ])
 }
@@ -587,7 +586,7 @@ fn bc_latin1_binary_decoded_as_latin1() {
 /// well-formed envelope but the inner Req is something group.erl would also
 /// not understand (a fake atom).
 fn unrecognized_req_term() -> Term {
-    Term::Atom(atom("something_totally_unknown"))
+    Term::Atom(Atom::known("something_totally_unknown"))
 }
 
 #[test]
@@ -639,7 +638,7 @@ fn shutdown_deregisters_and_allows_second_host() {
 /// After fix, sink sees the first two individually; the third is never reached.
 fn requests_three_items_ok_fail_ok() -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("requests")),
+        Term::Atom(Atom::known("requests")),
         Term::List {
             elements: vec![
                 put_chars_request_binary("first"),
@@ -680,9 +679,9 @@ fn batch_short_circuits_on_first_error() {
 /// `{put_chars, latin1, io_lib, format, [...]}`.
 fn bc_mfa_put_chars() -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("put_chars")),
-        Term::Atom(atom("io_lib")),
-        Term::Atom(atom("format")),
+        Term::Atom(Atom::known("put_chars")),
+        Term::Atom(Atom::known("io_lib")),
+        Term::Atom(Atom::known("format")),
         Term::List {
             elements: vec![
                 Term::Binary(b"~s".to_vec()),
@@ -721,10 +720,10 @@ fn bc_mfa_four_tuple_decoded_and_dispatched() {
 /// two format positions but one argument list; format render fails.
 fn mfa_format_bad_args() -> Term {
     Term::Tuple(vec![
-        Term::Atom(atom("put_chars")),
-        Term::Atom(atom("unicode")),
-        Term::Atom(atom("io_lib")),
-        Term::Atom(atom("format")),
+        Term::Atom(Atom::known("put_chars")),
+        Term::Atom(Atom::known("unicode")),
+        Term::Atom(Atom::known("io_lib")),
+        Term::Atom(Atom::known("format")),
         Term::List {
             elements: vec![
                 // Format string has two ~s positions
@@ -753,7 +752,10 @@ fn mfa_format_failure_replies_error_function_atom() {
 
     // OTP group.erl:637: failure replies {error, F} where F is the function
     // atom, not the generic {error, request}.
-    let expected_reply = Term::Tuple(vec![Term::Atom(atom("error")), Term::Atom(atom("format"))]);
+    let expected_reply = Term::Tuple(vec![
+        Term::Atom(Atom::known("error")),
+        Term::Atom(Atom::known("format")),
+    ]);
     assert_reply(&mut mailbox, &mref, expected_reply);
     assert_eq!(seen.lock().unwrap().as_slice(), &["put_chars_failed"]);
 }
@@ -773,8 +775,8 @@ fn put_chars_bad_chardata() -> Term {
         tail: Box::new(Term::Nil),
     };
     Term::Tuple(vec![
-        Term::Atom(atom("put_chars")),
-        Term::Atom(atom("unicode")),
+        Term::Atom(Atom::known("put_chars")),
+        Term::Atom(Atom::known("unicode")),
         bad_chars,
     ])
 }
@@ -797,10 +799,10 @@ fn chardata_failure_replies_error_put_chars_tuple() {
         tail: Box::new(Term::Nil),
     };
     let expected_reply = Term::Tuple(vec![
-        Term::Atom(atom("error")),
+        Term::Atom(Atom::known("error")),
         Term::Tuple(vec![
-            Term::Atom(atom("put_chars")),
-            Term::Atom(atom("unicode")),
+            Term::Atom(Atom::known("put_chars")),
+            Term::Atom(Atom::known("unicode")),
             bad_chars,
         ]),
     ]);

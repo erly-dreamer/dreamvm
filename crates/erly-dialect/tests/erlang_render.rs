@@ -13,10 +13,6 @@ fn erl() -> Dialect {
     Dialect::Erlang
 }
 
-fn atom(s: &str) -> Atom {
-    s.parse().unwrap()
-}
-
 fn node_name(s: &str) -> NodeName {
     NodeName::parse(s).unwrap()
 }
@@ -27,38 +23,38 @@ fn node_name(s: &str) -> NodeName {
 
 #[test]
 fn erlang_bare_atom() {
-    let a = atom("foo");
+    let a = Atom::known("foo");
     assert_eq!(erl().atom(&a).to_string(), "foo");
 }
 
 #[test]
 fn erlang_bare_atom_with_at() {
     // Atoms containing `@` are valid bare atoms in Erlang (e.g. node names).
-    let a = atom("foo@bar");
+    let a = Atom::known("foo@bar");
     assert_eq!(erl().atom(&a).to_string(), "foo@bar");
 }
 
 #[test]
 fn erlang_quoted_atom_uppercase_first() {
-    let a = atom("Foo");
+    let a = Atom::known("Foo");
     assert_eq!(erl().atom(&a).to_string(), "'Foo'");
 }
 
 #[test]
 fn erlang_quoted_atom_reserved_keyword() {
-    let a = atom("case");
+    let a = Atom::known("case");
     assert_eq!(erl().atom(&a).to_string(), "'case'");
 }
 
 #[test]
 fn erlang_quoted_atom_with_space() {
-    let a = atom("hello world");
+    let a = Atom::known("hello world");
     assert_eq!(erl().atom(&a).to_string(), "'hello world'");
 }
 
 #[test]
 fn erlang_empty_atom_is_quoted() {
-    let a = atom("");
+    let a = Atom::known("");
     assert_eq!(erl().atom(&a).to_string(), "''");
 }
 
@@ -68,7 +64,7 @@ fn erlang_empty_atom_is_quoted() {
 
 #[test]
 fn erlang_erlang_module() {
-    let m = ModuleRef::Erlang(atom("lists"));
+    let m = ModuleRef::Erlang(Atom::known("lists"));
     assert_eq!(erl().module(&m).to_string(), "lists");
 }
 
@@ -88,9 +84,9 @@ fn erlang_module_erlang_atom_needs_quoting() {
     // uppercase) must be quoted by `fmt_module`. The Erlang-atom arm routes
     // through `push_atom_name` so atoms like `'odd module'` and `'1.2.3'`
     // render as valid Erlang atoms; the bare `lists` form remains unquoted.
-    let m = ModuleRef::Erlang(atom("odd module"));
+    let m = ModuleRef::Erlang(Atom::known("odd module"));
     assert_eq!(erl().module(&m).to_string(), "'odd module'");
-    let m = ModuleRef::Erlang(atom("1.2.3"));
+    let m = ModuleRef::Erlang(Atom::known("1.2.3"));
     assert_eq!(erl().module(&m).to_string(), "'1.2.3'");
 }
 
@@ -115,7 +111,11 @@ fn erlang_gleam_module_is_beam_atom_verbatim() {
 
 #[test]
 fn erlang_mfa_erlang_module() {
-    let f = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("reverse"), 1);
+    let f = FunctionRef::new(
+        ModuleRef::Erlang(Atom::known("lists")),
+        Atom::known("reverse"),
+        1,
+    );
     assert_eq!(erl().function(&f).to_string(), "lists:reverse/1");
 }
 
@@ -123,13 +123,13 @@ fn erlang_mfa_erlang_module() {
 fn erlang_mfa_elixir_module() {
     // Elixir module atoms start with uppercase so `push_atom_name` single-quotes
     // them: `'Elixir.Foo.Bar':baz/0`.  Matches OTP-shell quoting convention.
-    let f = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
+    let f = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), Atom::known("baz"), 0);
     assert_eq!(erl().function(&f).to_string(), "'Elixir.Foo.Bar':baz/0");
 }
 
 #[test]
 fn erlang_mfa_gleam_module() {
-    let f = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
+    let f = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), Atom::known("init"), 1);
     assert_eq!(erl().function(&f).to_string(), "mod@sub:init/1");
 }
 
@@ -139,8 +139,8 @@ fn erlang_mfa_gleam_module() {
 
 fn mfa(m: &str, f: &str, a: u32) -> Mfa {
     Mfa {
-        module: atom(m),
-        function: atom(f),
+        module: Atom::known(m),
+        function: Atom::known(f),
         arity: a,
     }
 }
@@ -207,7 +207,11 @@ fn erlang_mfa_byte_equal_to_mfa_display() {
 fn erlang_function_and_mfa_byte_equal_for_erlang_module() {
     // For Erlang modules, dialect.function and dialect.mfa must produce
     // identical output so callers can use either interchangeably.
-    let fr = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("reverse"), 1);
+    let fr = FunctionRef::new(
+        ModuleRef::Erlang(Atom::known("lists")),
+        Atom::known("reverse"),
+        1,
+    );
     let m = mfa("lists", "reverse", 1);
     assert_eq!(
         erl().function(&fr).to_string(),
@@ -221,7 +225,7 @@ fn erlang_function_and_mfa_byte_equal_for_elixir_module() {
     // For Elixir modules, dialect.function (via FunctionRef) and dialect.mfa
     // (via Mfa with the BEAM atom) must produce identical output.
     // Both should yield `'Elixir.Foo.Bar':baz/0`.
-    let fr = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
+    let fr = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), Atom::known("baz"), 0);
     let m = mfa("Elixir.Foo.Bar", "baz", 0);
     assert_eq!(
         erl().function(&fr).to_string(),
@@ -234,7 +238,7 @@ fn erlang_function_and_mfa_byte_equal_for_elixir_module() {
 fn erlang_function_and_mfa_byte_equal_for_gleam_module() {
     // `mod@sub` is a valid bare atom (`@` is a continuation character per
     // erl_scan rules) so no quoting is added; both paths yield `mod@sub:init/1`.
-    let fr = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
+    let fr = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), Atom::known("init"), 1);
     let m = mfa("mod@sub", "init", 1);
     assert_eq!(
         erl().function(&fr).to_string(),
@@ -250,7 +254,7 @@ fn erlang_function_and_mfa_byte_equal_for_gleam_module() {
 #[test]
 fn erlang_local_pid_nonode() {
     // nonode@nohost is the standard name for non-distributed nodes; always local.
-    let pid = Pid::new(atom("nonode@nohost"), 42, 0, 0);
+    let pid = Pid::new(Atom::known("nonode@nohost"), 42, 0, 0);
     assert_eq!(erl().pid(&pid, None).to_string(), "<0.42.0>");
 }
 
@@ -259,14 +263,14 @@ fn erlang_local_pid_matching_node() {
     // Distributed pids carry the full name@host atom (external.c:2967);
     // pid_is_local compares full vs full via NodeName::as_str().
     let local = node_name("mynode@myhost");
-    let pid = Pid::new(atom("mynode@myhost"), 100, 5, 1);
+    let pid = Pid::new(Atom::known("mynode@myhost"), 100, 5, 1);
     assert_eq!(erl().pid(&pid, Some(&local)).to_string(), "<0.100.5>");
 }
 
 #[test]
 fn erlang_remote_pid() {
     let local = node_name("mynode@myhost");
-    let pid = Pid::new(atom("othernode@otherhost"), 10, 0, 1);
+    let pid = Pid::new(Atom::known("othernode@otherhost"), 10, 0, 1);
     assert_eq!(
         erl().pid(&pid, Some(&local)).to_string(),
         "<othernode@otherhost.10.0>"
@@ -278,14 +282,14 @@ fn erlang_pid_short_atom_is_remote() {
     // A pid whose node atom is the short form (name only, no @host) does NOT
     // match a local NodeName -- the full-atom comparison rejects it as remote.
     let local = node_name("mynode@myhost");
-    let pid = Pid::new(atom("mynode"), 7, 3, 1);
+    let pid = Pid::new(Atom::known("mynode"), 7, 3, 1);
     assert_eq!(erl().pid(&pid, Some(&local)).to_string(), "<mynode.7.3>");
 }
 
 #[test]
 fn erlang_pid_no_local_node() {
     // Without local_node context, pid.node() != "nonode@nohost" -> remote.
-    let pid = Pid::new(atom("somenode"), 7, 3, 1);
+    let pid = Pid::new(Atom::known("somenode"), 7, 3, 1);
     assert_eq!(erl().pid(&pid, None).to_string(), "<somenode.7.3>");
 }
 
@@ -295,7 +299,7 @@ fn erlang_pid_no_local_node() {
 
 #[test]
 fn erlang_port() {
-    let port = Port::new(atom("mynode"), 12345, 1);
+    let port = Port::new(Atom::known("mynode"), 12345, 1);
     assert_eq!(erl().port(&port, None).to_string(), "#Port<mynode.12345>");
 }
 
@@ -305,13 +309,13 @@ fn erlang_port() {
 
 #[test]
 fn erlang_reference_single_id() {
-    let r = Ref::new(atom("mynode"), 1, &[42]).unwrap();
+    let r = Ref::new(Atom::known("mynode"), 1, &[42]).unwrap();
     assert_eq!(erl().reference(&r, None).to_string(), "#Ref<mynode.42>");
 }
 
 #[test]
 fn erlang_reference_multi_id() {
-    let r = Ref::new(atom("mynode"), 1, &[1, 2, 3]).unwrap();
+    let r = Ref::new(Atom::known("mynode"), 1, &[1, 2, 3]).unwrap();
     assert_eq!(erl().reference(&r, None).to_string(), "#Ref<mynode.1.2.3>");
 }
 
@@ -334,12 +338,15 @@ fn erlang_term_float() {
 
 #[test]
 fn erlang_term_atom() {
-    assert_eq!(erl().term(&Term::Atom(atom("ok"))).to_string(), "ok");
+    assert_eq!(erl().term(&Term::Atom(Atom::known("ok"))).to_string(), "ok");
 }
 
 #[test]
 fn erlang_term_quoted_atom() {
-    assert_eq!(erl().term(&Term::Atom(atom("Foo"))).to_string(), "'Foo'");
+    assert_eq!(
+        erl().term(&Term::Atom(Atom::known("Foo"))).to_string(),
+        "'Foo'"
+    );
 }
 
 #[test]
@@ -367,13 +374,16 @@ fn erlang_term_improper_list() {
 
 #[test]
 fn erlang_term_tuple() {
-    let t = Term::Tuple(vec![Term::Atom(atom("ok")), Term::SmallInteger(42)]);
+    let t = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::SmallInteger(42)]);
     assert_eq!(erl().term(&t).to_string(), "{ok, 42}");
 }
 
 #[test]
 fn erlang_term_map_uses_hash_brace() {
-    let m = Term::Map(vec![(Term::Atom(atom("key")), Term::SmallInteger(1))]);
+    let m = Term::Map(vec![(
+        Term::Atom(Atom::known("key")),
+        Term::SmallInteger(1),
+    )]);
     assert_eq!(erl().term(&m).to_string(), "#{key => 1}");
 }
 
@@ -404,8 +414,8 @@ fn erlang_term_export_uses_canonical_atom_quoting() {
     // `fun M:F/A` must canonical-quote both atoms; bare `Atom` Display would
     // emit `fun lists:odd name/0` for a name that needs quoting.
     let e = Term::Export(Export {
-        module: atom("lists"),
-        function: atom("odd name"),
+        module: Atom::known("lists"),
+        function: Atom::known("odd name"),
         arity: 0,
     });
     assert_eq!(erl().term(&e).to_string(), "fun lists:'odd name'/0");
@@ -414,12 +424,15 @@ fn erlang_term_export_uses_canonical_atom_quoting() {
 #[test]
 fn erlang_term_nested() {
     // {ok, [1, 2, #{a => b}]}
-    let inner_map = Term::Map(vec![(Term::Atom(atom("a")), Term::Atom(atom("b")))]);
+    let inner_map = Term::Map(vec![(
+        Term::Atom(Atom::known("a")),
+        Term::Atom(Atom::known("b")),
+    )]);
     let inner_list = Term::List {
         elements: vec![Term::SmallInteger(1), Term::SmallInteger(2), inner_map],
         tail: Box::new(Term::Nil),
     };
-    let outer = Term::Tuple(vec![Term::Atom(atom("ok")), inner_list]);
+    let outer = Term::Tuple(vec![Term::Atom(Atom::known("ok")), inner_list]);
     assert_eq!(erl().term(&outer).to_string(), "{ok, [1, 2, #{a => b}]}");
 }
 
@@ -468,7 +481,7 @@ fn erlang_bare_latin1_atom() {
     // U+00E9 (`é`) is in the Latin-1 atom-start range (U+00DF..=U+00FF minus
     // U+00F7); `erl_scan` accepts it as a bare-atom start character.
     // `push_atom_name` must emit it unquoted.
-    let a = atom("élan");
+    let a = Atom::known("élan");
     assert_eq!(erl().atom(&a).to_string(), "élan");
 }
 
@@ -477,7 +490,7 @@ fn erlang_quoted_latin1_uppercase_atom() {
     // U+00C0 (`À`) is in the Latin-1 uppercase supplement range; `erl_scan`
     // treats it as a variable-start character, not an atom-start character.
     // `push_atom_name` must single-quote it.
-    let a = atom("Àla");
+    let a = Atom::known("Àla");
     assert_eq!(erl().atom(&a).to_string(), "'Àla'");
 }
 
@@ -532,13 +545,13 @@ fn erlang_term_new_fun_uses_old_index_and_old_uniq() {
     // Distinguishing values (index != old_index, arity != old_uniq) expose
     // any regression that reads the wrong struct fields.
     // Source: erl_printf_term.c:682-690 (PRINT_BUF for module, old_index, old_uniq).
-    let pid = Pid::new(atom("nonode@nohost"), 0, 0, 0);
+    let pid = Pid::new(Atom::known("nonode@nohost"), 0, 0, 0);
     let nf = NewFun {
         size: 0,
         arity: 2, // arity differs from old_uniq; wrong if arity used in U slot
         uniq: [0u8; 16],
         index: 5, // index differs from old_index; wrong if index used in I slot
-        module: atom("Elixir.Foo"),
+        module: Atom::known("Elixir.Foo"),
         old_index: 3, // printed in I position by OTP
         old_uniq: 7,  // printed in U position by OTP
         pid,
@@ -556,13 +569,13 @@ fn erlang_term_new_fun_module_atom_is_not_quoted() {
     // print_atom_name. An Elixir-style atom like `Elixir.Foo` must appear
     // unquoted: `#Fun<Elixir.Foo.1.2>`, never `#Fun<'Elixir.Foo'.1.2>`.
     // Source: erl_printf_term.c:683 uses erts_atom_get_name + PRINT_BUF.
-    let pid = Pid::new(atom("nonode@nohost"), 0, 0, 0);
+    let pid = Pid::new(Atom::known("nonode@nohost"), 0, 0, 0);
     let nf = NewFun {
         size: 0,
         arity: 0,
         uniq: [0u8; 16],
         index: 0,
-        module: atom("Elixir.Foo"),
+        module: Atom::known("Elixir.Foo"),
         old_index: 1,
         old_uniq: 2,
         pid,
@@ -593,7 +606,7 @@ fn erlang_function_long_elixir_module_renders_without_error() {
     // each 10 chars: 7 + (30*10) + 29 = 336 chars > 255.
     let parts: Vec<&str> = (0..30).map(|_| "LongPart00").collect();
     let module = ModuleRef::elixir(&parts);
-    let func = FunctionRef::new(module, atom("action"), 1);
+    let func = FunctionRef::new(module, Atom::known("action"), 1);
     // The formatter must succeed -- to_string() must not panic and must not
     // produce an empty string. The exact form depends on the fix strategy
     // (best-effort join), but the key invariant is it does not blow up.

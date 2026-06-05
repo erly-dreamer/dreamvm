@@ -132,10 +132,6 @@ fn find_handshake_complete(events: &[HandshakeEvent]) -> Option<usize> {
 }
 
 /// Build an `Atom` from a static string. Panics if the string is not valid.
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 /// Find the DistMessage::RegSend to "rex" whose message is a gen_call or
 /// gen_cast envelope (i.e. a tuple starting with '$gen_call' or '$gen_cast').
 ///
@@ -684,12 +680,12 @@ fn check_entry(entry: &Entry) {
             );
             assert_eq!(
                 elements[1],
-                Term::Atom(atom("erlang")),
+                Term::Atom(Atom::known("erlang")),
                 "erpc_call arg_list[1] is module"
             );
             assert_eq!(
                 elements[2],
-                Term::Atom(atom("node")),
+                Term::Atom(Atom::known("node")),
                 "erpc_call arg_list[2] is function"
             );
         }
@@ -777,8 +773,8 @@ fn check_entry(entry: &Entry) {
                 3,
                 "erpc_cast arg_list must have exactly 3 elements (no result_ref)"
             );
-            assert_eq!(elements[0], Term::Atom(atom("erlang")));
-            assert_eq!(elements[1], Term::Atom(atom("garbage_collect")));
+            assert_eq!(elements[0], Term::Atom(Atom::known("erlang")));
+            assert_eq!(elements[1], Term::Atom(Atom::known("garbage_collect")));
 
             // Wire-shape pin: OTP's spawn_request/4 BIF strips the
             // `{reply, no}` source-level option locally (`dist.c:5959`)
@@ -866,7 +862,8 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
     let mut rpc = Rpc::new(local, false);
 
     // Our Rpc::call produces a DistMessage::RegSend with the gen_call shape.
-    let (_pending_id, our_call_msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_pending_id, our_call_msg) =
+        rpc.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
 
     // Decode the oracle's captured gen_call to extract its structural shape.
     let from_peer = hex_decode(&call_entry.wire_from_peer_hex);
@@ -888,7 +885,11 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
         .find(|e| e.description == "rpc_cast_basic")
         .expect("rpc_cast_basic entry must exist");
 
-    let our_cast_msg = rpc.cast(atom("erlang"), atom("garbage_collect"), Term::Nil);
+    let our_cast_msg = rpc.cast(
+        Atom::known("erlang"),
+        Atom::known("garbage_collect"),
+        Term::Nil,
+    );
 
     let from_peer_cast = hex_decode(&cast_entry.wire_from_peer_hex);
     let mut hs2 = build_acceptor();
@@ -920,7 +921,7 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
     let mut rpc_spawn = Rpc::new(local_spawn, true);
 
     let (_erpc_id, our_erpc_msg) = rpc_spawn
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn_negotiated=true");
 
     // Decode OTP's captured erpc_call oracle frame.
@@ -968,12 +969,12 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
         );
         assert_eq!(
             elements[1],
-            Term::Atom(atom("erlang")),
+            Term::Atom(Atom::known("erlang")),
             "{label}: arg_list[1] is module"
         );
         assert_eq!(
             elements[2],
-            Term::Atom(atom("node")),
+            Term::Atom(Atom::known("node")),
             "{label}: arg_list[2] is function"
         );
         // Wire options must be exactly [Monitor].
@@ -1009,13 +1010,13 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
     )
     .expect("nonzero literal");
     let mut rpc_spawn_gl = Rpc::new(local_spawn_gl, true);
-    let alt_gl = Pid::new(atom("alt_gl@local"), 99, 0, 1);
+    let alt_gl = Pid::new(Atom::known("alt_gl@local"), 99, 0, 1);
     let opts = erly_rpc::ErpcOptions {
         group_leader: Some(alt_gl.clone()),
         ..erly_rpc::ErpcOptions::default()
     };
     let (_id, our_erpc_gl_msg) = rpc_spawn_gl
-        .erpc_call_with_options(atom("erlang"), atom("node"), vec![], &opts)
+        .erpc_call_with_options(Atom::known("erlang"), Atom::known("node"), vec![], &opts)
         .expect("spawn_negotiated=true");
 
     let from_peer_erpc_gl = hex_decode(&erpc_gl_entry.wire_from_peer_hex);
@@ -1064,9 +1065,9 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
         .find(|e| e.description == "rpc_server_call")
         .expect("rpc_server_call entry must exist");
 
-    let reply_wrapper = Term::Atom(atom("reply_wrapper"));
-    let payload = Term::Atom(atom("hello"));
-    let (_sc_id, our_sc_msg) = rpc.server_call(atom("my_server"), reply_wrapper, payload);
+    let reply_wrapper = Term::Atom(Atom::known("reply_wrapper"));
+    let payload = Term::Atom(Atom::known("hello"));
+    let (_sc_id, our_sc_msg) = rpc.server_call(Atom::known("my_server"), reply_wrapper, payload);
 
     // Decode OTP's captured server_call oracle frame.
     let from_peer_sc = hex_decode(&sc_entry.wire_from_peer_hex);
@@ -1138,7 +1139,7 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
 /// envelopes that differ only in caller identity (different node names,
 /// ids, serials, creations) collapse to the same bytes.
 fn canon_node() -> Atom {
-    atom("canon@canon")
+    Atom::known("canon@canon")
 }
 
 /// Identity canonicaliser: rewrites every Pid to one fixed canonical Pid and
@@ -1320,12 +1321,16 @@ fn our_rpc_envelope_matches_otp_wire_bytes() {
     let mut rpc = Rpc::new(local, false);
 
     // call
-    let (_id, our_call) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, our_call) = rpc.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let otp_call = decode_envelope("rpc_call_node", &|ev| find_rex_gen_envelope(ev).cloned());
     assert_envelope_bytes_match("rpc_call", &mut conn, &our_call, &otp_call);
 
     // cast
-    let our_cast = rpc.cast(atom("erlang"), atom("garbage_collect"), Term::Nil);
+    let our_cast = rpc.cast(
+        Atom::known("erlang"),
+        Atom::known("garbage_collect"),
+        Term::Nil,
+    );
     let otp_cast = decode_envelope("rpc_cast_basic", &|ev| find_rex_gen_envelope(ev).cloned());
     assert_envelope_bytes_match("rpc_cast", &mut conn, &our_cast, &otp_cast);
 
@@ -1334,9 +1339,12 @@ fn our_rpc_envelope_matches_otp_wire_bytes() {
     // reply wrapper is `my_tag` (used locally, not on the wire) and the
     // payload is the 2-tuple `{hello, 1}`.
     let (_sc, our_sc) = rpc.server_call(
-        atom("my_server"),
-        Term::Atom(atom("my_tag")),
-        Term::Tuple(vec![Term::Atom(atom("hello")), Term::SmallInteger(1)]),
+        Atom::known("my_server"),
+        Term::Atom(Atom::known("my_tag")),
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("hello")),
+            Term::SmallInteger(1),
+        ]),
     );
     let otp_sc = decode_envelope("rpc_server_call", &|ev| {
         find_server_call_envelope(ev, "my_server").cloned()
@@ -1351,7 +1359,7 @@ fn our_rpc_envelope_matches_otp_wire_bytes() {
     .expect("nonzero literal");
     let mut rpc_spawn = Rpc::new(local_spawn, true);
     let (_eid, our_erpc) = rpc_spawn
-        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
         .expect("spawn_negotiated=true");
     let otp_erpc = decode_envelope("erpc_call", &|ev| find_spawn_request(ev).cloned());
     assert_envelope_bytes_match("erpc_call", &mut conn, &our_erpc, &otp_erpc);
@@ -1419,7 +1427,7 @@ fn rpc_alias_ref_shape_divergence_is_pinned() {
     )
     .expect("nonzero literal");
     let mut rpc = Rpc::new(local, false);
-    let (_id, our_msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_id, our_msg) = rpc.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let our_ref = call_alias_ref(&our_msg);
     assert_eq!(
         our_ref.ids().len(),

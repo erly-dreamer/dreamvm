@@ -29,10 +29,6 @@ use erly_trace_blocking::{
 };
 use erly_trace_events::TraceEvent;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 /// `-eval` workload for the spawned node: drive `lists:seq/2` every
 /// 20ms so the trace pattern has steady traffic.
 const TRACE_WORKLOAD: &str = "spawn(fun Loop() -> _ = lists:seq(1, 5), \
@@ -110,10 +106,10 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
         };
         let mut rpc = Rpc::new(local_caller.clone(), false);
         let args = Term::List {
-            elements: vec![Term::Atom(atom("dbg"))],
+            elements: vec![Term::Atom(Atom::known("dbg"))],
             tail: Box::new(Term::Nil),
         };
-        let (pending_id, msg) = rpc.call(atom("erlang"), atom("whereis"), args);
+        let (pending_id, msg) = rpc.call(Atom::known("erlang"), Atom::known("whereis"), args);
         if DistConnection::send(&mut conn, msg).is_err() {
             // Send failed; drop the connection and retry.
             if Instant::now() >= deadline {
@@ -191,8 +187,8 @@ fn iterate_to_completion_clears_trace_state() {
                 let mut trace_live = try_connect_to_fixture(&fixture)?;
                 let recipe = Recipe {
                     patterns: vec![Pattern::Mfa {
-                        module: atom("lists"),
-                        function: atom("seq"),
+                        module: Atom::known("lists"),
+                        function: Atom::known("seq"),
                         arity: 2,
                         action: PatternAction::ReturnTrace,
                         scope: PatternScope::Exported,
@@ -271,8 +267,8 @@ fn trace_returns_remote_refused_when_tracer_already_running() {
 
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
-            module: atom("lists"),
-            function: atom("seq"),
+            module: Atom::known("lists"),
+            function: Atom::known("seq"),
             arity: 2,
             action: PatternAction::Default,
             scope: PatternScope::Exported,
@@ -328,8 +324,8 @@ fn explicit_stop_clears_trace_state() {
             let mut trace_live = try_connect_to_fixture(&fixture)?;
             let recipe = Recipe {
                 patterns: vec![Pattern::Mfa {
-                    module: atom("lists"),
-                    function: atom("seq"),
+                    module: Atom::known("lists"),
+                    function: Atom::known("seq"),
                     arity: 2,
                     action: PatternAction::Default,
                     scope: PatternScope::Exported,

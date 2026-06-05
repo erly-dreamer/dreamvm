@@ -40,17 +40,13 @@ fn test_rpc() -> Rpc {
     Rpc::new(caller, false)
 }
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
-}
-
 fn test_pid() -> Pid {
-    let node = atom("erly@host");
+    let node = Atom::known("erly@host");
     Pid::new(node, 1, 0, 1)
 }
 
 fn test_ref() -> Ref {
-    let node = atom("erly@host");
+    let node = Atom::known("erly@host");
     Ref::new(node, 1, &[42, 1]).expect("valid ref")
 }
 
@@ -194,7 +190,7 @@ fn process_list_rejects_non_list() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::process::list(&mut rpc).expect("list");
     let err = parser
-        .parse(Term::Atom(atom("not_a_list")))
+        .parse(Term::Atom(Atom::known("not_a_list")))
         .expect_err("should fail");
     assert!(
         matches!(err, ReplyParseError::UnexpectedShape { .. }),
@@ -213,7 +209,7 @@ fn process_info_parses_undefined_for_dead_process() {
     let (_, _, parser) =
         erly_cluster::process::info(&mut rpc, pid, ProcessInfoKeys::default_set()).expect("info");
     let result = parser
-        .parse(Term::Atom(atom("undefined")))
+        .parse(Term::Atom(Atom::known("undefined")))
         .expect("parse undefined");
     assert!(result.is_none(), "dead process should decode to Ok(None)");
 }
@@ -225,8 +221,8 @@ fn process_info_parses_status_waiting() {
     let keys = ProcessInfoKeys(vec![Item::Status]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("status")),
-        Term::Atom(atom("waiting")),
+        Term::Atom(Atom::known("status")),
+        Term::Atom(Atom::known("waiting")),
     )]);
     let result = parser.parse(reply).expect("parse status").expect("alive");
     assert_eq!(result.status, Some(ProcessStatus::Waiting));
@@ -239,8 +235,8 @@ fn process_info_parses_priority_normal() {
     let keys = ProcessInfoKeys(vec![Item::Priority]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("priority")),
-        Term::Atom(atom("normal")),
+        Term::Atom(Atom::known("priority")),
+        Term::Atom(Atom::known("normal")),
     )]);
     let result = parser.parse(reply).expect("parse priority").expect("alive");
     assert_eq!(result.priority, Some(ProcessPriority::Normal));
@@ -253,8 +249,8 @@ fn process_info_parses_trap_exit_false() {
     let keys = ProcessInfoKeys(vec![Item::TrapExit]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("trap_exit")),
-        Term::Atom(atom("false")),
+        Term::Atom(Atom::known("trap_exit")),
+        Term::Atom(Atom::known("false")),
     )]);
     let result = parser
         .parse(reply)
@@ -269,7 +265,10 @@ fn process_info_parses_message_queue_len() {
     let pid = test_pid();
     let keys = ProcessInfoKeys(vec![Item::MessageQueueLen]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid, keys).expect("info");
-    let reply = make_list(vec![tuple2(Term::Atom(atom("message_queue_len")), int(42))]);
+    let reply = make_list(vec![tuple2(
+        Term::Atom(Atom::known("message_queue_len")),
+        int(42),
+    )]);
     let result = parser
         .parse(reply)
         .expect("parse message_queue_len")
@@ -283,7 +282,10 @@ fn process_info_parses_reductions() {
     let pid = test_pid();
     let keys = ProcessInfoKeys(vec![Item::Reductions]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid, keys).expect("info");
-    let reply = make_list(vec![tuple2(Term::Atom(atom("reductions")), int(1000))]);
+    let reply = make_list(vec![tuple2(
+        Term::Atom(Atom::known("reductions")),
+        int(1000),
+    )]);
     let result = parser
         .parse(reply)
         .expect("parse reductions")
@@ -298,7 +300,10 @@ fn process_info_parses_registered_name_empty_list() {
     let pid = test_pid();
     let keys = ProcessInfoKeys(vec![Item::RegisteredName]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid, keys).expect("info");
-    let reply = make_list(vec![tuple2(Term::Atom(atom("registered_name")), Term::Nil)]);
+    let reply = make_list(vec![tuple2(
+        Term::Atom(Atom::known("registered_name")),
+        Term::Nil,
+    )]);
     let result = parser
         .parse(reply)
         .expect("parse registered_name nil")
@@ -313,14 +318,14 @@ fn process_info_parses_registered_name_atom() {
     let keys = ProcessInfoKeys(vec![Item::RegisteredName]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("registered_name")),
-        Term::Atom(atom("my_server")),
+        Term::Atom(Atom::known("registered_name")),
+        Term::Atom(Atom::known("my_server")),
     )]);
     let result = parser
         .parse(reply)
         .expect("parse registered_name atom")
         .expect("alive");
-    assert_eq!(result.registered_name, Some(atom("my_server")));
+    assert_eq!(result.registered_name, Some(Atom::known("my_server")));
 }
 
 #[test]
@@ -330,7 +335,7 @@ fn process_info_parses_group_leader() {
     let keys = ProcessInfoKeys(vec![Item::GroupLeader]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("group_leader")),
+        Term::Atom(Atom::known("group_leader")),
         Term::Pid(pid.clone()),
     )]);
     let result = parser
@@ -349,8 +354,8 @@ fn process_info_undefined_key_becomes_none() {
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid, keys).expect("info");
     // status returns `undefined` for some reason, reductions returns 0.
     let reply = make_list(vec![
-        Term::Atom(atom("undefined")),
-        tuple2(Term::Atom(atom("reductions")), int(0)),
+        Term::Atom(Atom::known("undefined")),
+        tuple2(Term::Atom(Atom::known("reductions")), int(0)),
     ]);
     let result = parser
         .parse(reply)
@@ -370,7 +375,7 @@ fn process_info_parses_links() {
     let keys = ProcessInfoKeys(vec![Item::Links]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("links")),
+        Term::Atom(Atom::known("links")),
         make_list(vec![Term::Pid(pid.clone())]),
     )]);
     let result = parser.parse(reply).expect("parse links").expect("alive");
@@ -384,9 +389,9 @@ fn process_info_parses_monitors_pid() {
     let keys = ProcessInfoKeys(vec![Item::Monitors]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("monitors")),
+        Term::Atom(Atom::known("monitors")),
         make_list(vec![tuple2(
-            Term::Atom(atom("process")),
+            Term::Atom(Atom::known("process")),
             Term::Pid(pid.clone()),
         )]),
     )]);
@@ -401,11 +406,14 @@ fn process_info_parses_current_function() {
     let keys = ProcessInfoKeys(vec![Item::CurrentFunction]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let mfa = tuple3(
-        Term::Atom(atom("erlang")),
-        Term::Atom(atom("hibernate")),
+        Term::Atom(Atom::known("erlang")),
+        Term::Atom(Atom::known("hibernate")),
         int(3),
     );
-    let reply = make_list(vec![tuple2(Term::Atom(atom("current_function")), mfa)]);
+    let reply = make_list(vec![tuple2(
+        Term::Atom(Atom::known("current_function")),
+        mfa,
+    )]);
     let result = parser
         .parse(reply)
         .expect("parse current_function")
@@ -425,8 +433,8 @@ fn process_info_bad_status_atom_returns_unexpected_shape() {
     let keys = ProcessInfoKeys(vec![Item::Status]);
     let (_, _, parser) = erly_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("status")),
-        Term::Atom(atom("not_a_real_status")),
+        Term::Atom(Atom::known("status")),
+        Term::Atom(Atom::known("not_a_real_status")),
     )]);
     let err = parser.parse(reply).expect_err("bad status should fail");
     // Post-ADR-0017, the decoder lives in erly-process-info; the
@@ -446,7 +454,8 @@ fn process_info_bad_status_atom_returns_unexpected_shape() {
 fn whereis_parses_pid() {
     use erly_cluster::process::WhereisTarget;
     let mut rpc = test_rpc();
-    let (_, _, parser) = erly_cluster::process::whereis(&mut rpc, atom("init")).expect("whereis");
+    let (_, _, parser) =
+        erly_cluster::process::whereis(&mut rpc, Atom::known("init")).expect("whereis");
     let pid = test_pid();
     let result = parser.parse(Term::Pid(pid.clone())).expect("parse pid");
     assert_eq!(result, Some(WhereisTarget::Pid(pid)));
@@ -456,9 +465,9 @@ fn whereis_parses_pid() {
 fn whereis_parses_undefined() {
     let mut rpc = test_rpc();
     let (_, _, parser) =
-        erly_cluster::process::whereis(&mut rpc, atom("no_such_process")).expect("whereis");
+        erly_cluster::process::whereis(&mut rpc, Atom::known("no_such_process")).expect("whereis");
     let result = parser
-        .parse(Term::Atom(atom("undefined")))
+        .parse(Term::Atom(Atom::known("undefined")))
         .expect("parse undefined");
     assert_eq!(result, None);
 }
@@ -466,7 +475,8 @@ fn whereis_parses_undefined() {
 #[test]
 fn whereis_rejects_bad_reply() {
     let mut rpc = test_rpc();
-    let (_, _, parser) = erly_cluster::process::whereis(&mut rpc, atom("init")).expect("whereis");
+    let (_, _, parser) =
+        erly_cluster::process::whereis(&mut rpc, Atom::known("init")).expect("whereis");
     let err = parser.parse(int(42)).expect_err("bad reply should fail");
     assert!(matches!(err, ReplyParseError::UnexpectedShape { .. }));
 }
@@ -483,8 +493,8 @@ fn whereis_parses_port() {
 
     let mut rpc = test_rpc();
     let (_, _, parser) =
-        erly_cluster::process::whereis(&mut rpc, atom("my_port")).expect("whereis");
-    let port = Port::new(atom("erly@host"), 7, 1);
+        erly_cluster::process::whereis(&mut rpc, Atom::known("my_port")).expect("whereis");
+    let port = Port::new(Atom::known("erly@host"), 7, 1);
     let result = parser
         .parse(Term::Port(port.clone()))
         .expect("parse port reply");
@@ -500,7 +510,9 @@ fn is_alive_parses_true() {
     let mut rpc = test_rpc();
     let pid = test_pid();
     let (_, _, parser) = erly_cluster::process::is_alive(&mut rpc, pid).expect("is_alive");
-    let result = parser.parse(Term::Atom(atom("true"))).expect("parse true");
+    let result = parser
+        .parse(Term::Atom(Atom::known("true")))
+        .expect("parse true");
     assert!(result);
 }
 
@@ -510,7 +522,7 @@ fn is_alive_parses_false() {
     let pid = test_pid();
     let (_, _, parser) = erly_cluster::process::is_alive(&mut rpc, pid).expect("is_alive");
     let result = parser
-        .parse(Term::Atom(atom("false")))
+        .parse(Term::Atom(Atom::known("false")))
         .expect("parse false");
     assert!(!result);
 }
@@ -533,8 +545,8 @@ fn registered_parses_atom_list() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::process::registered(&mut rpc).expect("registered");
     let reply = make_list(vec![
-        Term::Atom(atom("init")),
-        Term::Atom(atom("kernel_sup")),
+        Term::Atom(Atom::known("init")),
+        Term::Atom(Atom::known("kernel_sup")),
     ]);
     let result = parser.parse(reply).expect("parse registered");
     assert_eq!(result.len(), 2);
@@ -551,7 +563,7 @@ fn which_applications_parses_3_tuple_list() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::app::which_applications(&mut rpc).expect("which_apps");
     let entry = tuple3(
-        Term::Atom(atom("kernel")),
+        Term::Atom(Atom::known("kernel")),
         Term::Binary(b"ERTS  CXC 138 10".to_vec()),
         Term::Binary(b"9.0".to_vec()),
     );
@@ -570,7 +582,7 @@ fn which_applications_charlist_description() {
     let (_, _, parser) = erly_cluster::app::which_applications(&mut rpc).expect("which_apps");
     let desc_chars: Vec<Term> = "hi".bytes().map(Term::SmallInteger).collect();
     let entry = tuple3(
-        Term::Atom(atom("stdlib")),
+        Term::Atom(Atom::known("stdlib")),
         make_list(desc_chars),
         Term::Binary(b"5.0".to_vec()),
     );
@@ -600,7 +612,7 @@ fn which_applications_accepts_unicode_codepoints_above_latin1() {
         Term::Integer(0x4E2D),
     ];
     let entry = tuple3(
-        Term::Atom(atom("kernel")),
+        Term::Atom(Atom::known("kernel")),
         Term::List {
             elements: desc_chars,
             tail: Box::new(Term::Nil),
@@ -616,7 +628,10 @@ fn which_applications_accepts_unicode_codepoints_above_latin1() {
 fn which_applications_rejects_wrong_tuple_arity() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::app::which_applications(&mut rpc).expect("which_apps");
-    let bad_entry = tuple2(Term::Atom(atom("kernel")), Term::Atom(atom("bad")));
+    let bad_entry = tuple2(
+        Term::Atom(Atom::known("kernel")),
+        Term::Atom(Atom::known("bad")),
+    );
     let reply = make_list(vec![bad_entry]);
     let err = parser.parse(reply).expect_err("wrong arity should fail");
     assert!(matches!(err, ReplyParseError::UnexpectedShape { .. }));
@@ -630,14 +645,14 @@ fn which_applications_rejects_wrong_tuple_arity() {
 fn supervision_tree_parses_children() {
     use erly_cluster::app::ChildModules;
     let mut rpc = test_rpc();
-    let root = SupervisorRef::Name(atom("kernel_sup"));
+    let root = SupervisorRef::Name(Atom::known("kernel_sup"));
     let (_, _, parser) = erly_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
     let pid = test_pid();
     let child = tuple4(
-        int(1),                                           // id
-        Term::Pid(pid.clone()),                           // child pid
-        Term::Atom(atom("worker")),                       // type
-        make_list(vec![Term::Atom(atom("some_module"))]), // modules
+        int(1),                                                  // id
+        Term::Pid(pid.clone()),                                  // child pid
+        Term::Atom(Atom::known("worker")),                       // type
+        make_list(vec![Term::Atom(Atom::known("some_module"))]), // modules
     );
     let reply = make_list(vec![child]);
     let result = parser.parse(reply).expect("parse supervision_tree");
@@ -657,10 +672,10 @@ fn supervision_tree_child_restarting() {
     let root = SupervisorRef::Pid(test_pid());
     let (_, _, parser) = erly_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
     let child = tuple4(
-        Term::Atom(atom("worker_id")),
-        Term::Atom(atom("restarting")),
-        Term::Atom(atom("worker")),
-        Term::Atom(atom("dynamic")),
+        Term::Atom(Atom::known("worker_id")),
+        Term::Atom(Atom::known("restarting")),
+        Term::Atom(Atom::known("worker")),
+        Term::Atom(Atom::known("dynamic")),
     );
     let reply = make_list(vec![child]);
     let result = parser.parse(reply).expect("parse restarting child");
@@ -684,15 +699,15 @@ fn supervision_tree_child_restarting() {
 fn supervision_tree_simple_one_for_one_dynamic_modules() {
     use erly_cluster::app::ChildModules;
     let mut rpc = test_rpc();
-    let root = SupervisorRef::Name(atom("simple_sup"));
+    let root = SupervisorRef::Name(Atom::known("simple_sup"));
     let (_, _, parser) = erly_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
     let pid = test_pid();
     // simple_one_for_one shape: Modules = 'dynamic'.
     let child = tuple4(
-        Term::Atom(atom("worker_id")),
+        Term::Atom(Atom::known("worker_id")),
         Term::Pid(pid),
-        Term::Atom(atom("worker")),
-        Term::Atom(atom("dynamic")),
+        Term::Atom(Atom::known("worker")),
+        Term::Atom(Atom::known("dynamic")),
     );
     let reply = make_list(vec![child]);
     let result = parser.parse(reply).expect("parse simple_one_for_one child");
@@ -710,26 +725,26 @@ fn supervision_tree_simple_one_for_one_dynamic_modules() {
 fn supervision_tree_child_pid_state_all_three_shapes() {
     use erly_cluster::app::ChildModules;
     let mut rpc = test_rpc();
-    let root = SupervisorRef::Name(atom("kernel_sup"));
+    let root = SupervisorRef::Name(Atom::known("kernel_sup"));
     let (_, _, parser) = erly_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
     let pid = test_pid();
     let running_child = tuple4(
-        Term::Atom(atom("running_id")),
+        Term::Atom(Atom::known("running_id")),
         Term::Pid(pid.clone()),
-        Term::Atom(atom("worker")),
-        make_list(vec![Term::Atom(atom("mod_a"))]),
+        Term::Atom(Atom::known("worker")),
+        make_list(vec![Term::Atom(Atom::known("mod_a"))]),
     );
     let restarting_child = tuple4(
-        Term::Atom(atom("restarting_id")),
-        Term::Atom(atom("restarting")),
-        Term::Atom(atom("worker")),
-        Term::Atom(atom("dynamic")),
+        Term::Atom(Atom::known("restarting_id")),
+        Term::Atom(Atom::known("restarting")),
+        Term::Atom(Atom::known("worker")),
+        Term::Atom(Atom::known("dynamic")),
     );
     let undefined_child = tuple4(
-        Term::Atom(atom("undefined_id")),
-        Term::Atom(atom("undefined")),
-        Term::Atom(atom("supervisor")),
-        make_list(vec![Term::Atom(atom("mod_b"))]),
+        Term::Atom(Atom::known("undefined_id")),
+        Term::Atom(Atom::known("undefined")),
+        Term::Atom(Atom::known("supervisor")),
+        make_list(vec![Term::Atom(Atom::known("mod_b"))]),
     );
     let reply = make_list(vec![running_child, restarting_child, undefined_child]);
     let result = parser
@@ -746,12 +761,12 @@ fn supervision_tree_child_pid_state_all_three_shapes() {
 #[test]
 fn supervision_tree_child_bad_type_returns_error() {
     let mut rpc = test_rpc();
-    let root = SupervisorRef::Name(atom("sup"));
+    let root = SupervisorRef::Name(Atom::known("sup"));
     let (_, _, parser) = erly_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
     let child = tuple4(
         int(1),
-        Term::Atom(atom("undefined")),
-        Term::Atom(atom("not_a_type")),
+        Term::Atom(Atom::known("undefined")),
+        Term::Atom(Atom::known("not_a_type")),
         Term::Nil,
     );
     let reply = make_list(vec![child]);
@@ -772,15 +787,15 @@ fn supervision_tree_child_bad_type_returns_error() {
 #[test]
 fn count_children_parses_counters() {
     let mut rpc = test_rpc();
-    let root = SupervisorRef::Name(atom("kernel_sup"));
+    let root = SupervisorRef::Name(Atom::known("kernel_sup"));
     let (_, _, parser) = erly_cluster::app::count_children(&mut rpc, root).expect("count_children");
     // Include an extra unknown key to confirm it is silently ignored.
     let reply = make_list(vec![
-        tuple2(Term::Atom(atom("specs")), int(4)),
-        tuple2(Term::Atom(atom("active")), int(3)),
-        tuple2(Term::Atom(atom("supervisors")), int(1)),
-        tuple2(Term::Atom(atom("workers")), int(2)),
-        tuple2(Term::Atom(atom("ignored")), int(99)),
+        tuple2(Term::Atom(Atom::known("specs")), int(4)),
+        tuple2(Term::Atom(Atom::known("active")), int(3)),
+        tuple2(Term::Atom(Atom::known("supervisors")), int(1)),
+        tuple2(Term::Atom(Atom::known("workers")), int(2)),
+        tuple2(Term::Atom(Atom::known("ignored")), int(99)),
     ]);
     let counts = parser.parse(reply).expect("parse count_children");
     assert_eq!(counts.specs, 4);
@@ -792,13 +807,13 @@ fn count_children_parses_counters() {
 #[test]
 fn count_children_missing_counter_returns_error() {
     let mut rpc = test_rpc();
-    let root = SupervisorRef::Name(atom("kernel_sup"));
+    let root = SupervisorRef::Name(Atom::known("kernel_sup"));
     let (_, _, parser) = erly_cluster::app::count_children(&mut rpc, root).expect("count_children");
     // workers key is absent -- must fail.
     let reply = make_list(vec![
-        tuple2(Term::Atom(atom("specs")), int(4)),
-        tuple2(Term::Atom(atom("active")), int(3)),
-        tuple2(Term::Atom(atom("supervisors")), int(1)),
+        tuple2(Term::Atom(Atom::known("specs")), int(4)),
+        tuple2(Term::Atom(Atom::known("active")), int(3)),
+        tuple2(Term::Atom(Atom::known("supervisors")), int(1)),
     ]);
     let err = parser
         .parse(reply)
@@ -820,7 +835,7 @@ fn count_children_missing_counter_returns_error() {
 fn application_master_parses_pid() {
     let mut rpc = test_rpc();
     let (_, _, parser) =
-        erly_cluster::app::application_master(&mut rpc, atom("kernel")).expect("get_master");
+        erly_cluster::app::application_master(&mut rpc, Atom::known("kernel")).expect("get_master");
     let pid = test_pid();
     let result = parser.parse(Term::Pid(pid.clone())).expect("parse pid");
     assert_eq!(result, Some(pid));
@@ -830,9 +845,9 @@ fn application_master_parses_pid() {
 fn application_master_parses_undefined() {
     let mut rpc = test_rpc();
     let (_, _, parser) =
-        erly_cluster::app::application_master(&mut rpc, atom("noapp")).expect("get_master");
+        erly_cluster::app::application_master(&mut rpc, Atom::known("noapp")).expect("get_master");
     let result = parser
-        .parse(Term::Atom(atom("undefined")))
+        .parse(Term::Atom(Atom::known("undefined")))
         .expect("parse undefined");
     assert_eq!(result, None);
 }
@@ -849,7 +864,7 @@ fn application_master_child_parses_root_pid() {
         erly_cluster::app::application_master_child(&mut rpc, master).expect("get_child");
     let root = test_pid();
     // Reply shape: {RootSupervisorPid, AppCallbackModule}
-    let reply = tuple2(Term::Pid(root.clone()), Term::Atom(atom("app_mod")));
+    let reply = tuple2(Term::Pid(root.clone()), Term::Atom(Atom::known("app_mod")));
     let result = parser.parse(reply).expect("parse get_child root pid");
     assert_eq!(result, Some(root));
 }
@@ -861,7 +876,7 @@ fn application_master_child_parses_error() {
     let (_, _, parser) =
         erly_cluster::app::application_master_child(&mut rpc, master).expect("get_child");
     let result = parser
-        .parse(Term::Atom(atom("error")))
+        .parse(Term::Atom(Atom::known("error")))
         .expect("parse get_child error atom");
     assert_eq!(result, None);
 }
@@ -885,7 +900,7 @@ fn ets_all_parses_reference_ids() {
 fn ets_all_parses_named_tables() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::ets::all(&mut rpc).expect("ets:all");
-    let reply = make_list(vec![Term::Atom(atom("my_table"))]);
+    let reply = make_list(vec![Term::Atom(Atom::known("my_table"))]);
     let result = parser.parse(reply).expect("parse ets all names");
     assert_eq!(result.len(), 1);
     assert!(matches!(&result[0], EtsTableId::Name(a) if a.as_str() == "my_table"));
@@ -913,30 +928,45 @@ fn ets_all_rejects_pid_in_list() {
 #[test]
 fn ets_info_parses_full_proplist() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("ac_tab"));
+    let table = EtsTableId::Name(Atom::known("ac_tab"));
     let keys = EtsInfoKeys::all();
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let reply = make_list(vec![
-        tuple2(Term::Atom(atom("name")), Term::Atom(atom("ac_tab"))),
-        tuple2(Term::Atom(atom("type")), Term::Atom(atom("set"))),
-        tuple2(Term::Atom(atom("size")), int(100)),
-        tuple2(Term::Atom(atom("memory")), int(2048)),
-        tuple2(Term::Atom(atom("owner")), Term::Pid(test_pid())),
-        tuple2(Term::Atom(atom("protection")), Term::Atom(atom("public"))),
-        tuple2(Term::Atom(atom("keypos")), int(1)),
-        tuple2(Term::Atom(atom("heir")), Term::Atom(atom("none"))),
         tuple2(
-            Term::Atom(atom("read_concurrency")),
-            Term::Atom(atom("false")),
+            Term::Atom(Atom::known("name")),
+            Term::Atom(Atom::known("ac_tab")),
         ),
         tuple2(
-            Term::Atom(atom("write_concurrency")),
-            Term::Atom(atom("auto")),
+            Term::Atom(Atom::known("type")),
+            Term::Atom(Atom::known("set")),
         ),
-        tuple2(Term::Atom(atom("compressed")), Term::Atom(atom("false"))),
+        tuple2(Term::Atom(Atom::known("size")), int(100)),
+        tuple2(Term::Atom(Atom::known("memory")), int(2048)),
+        tuple2(Term::Atom(Atom::known("owner")), Term::Pid(test_pid())),
+        tuple2(
+            Term::Atom(Atom::known("protection")),
+            Term::Atom(Atom::known("public")),
+        ),
+        tuple2(Term::Atom(Atom::known("keypos")), int(1)),
+        tuple2(
+            Term::Atom(Atom::known("heir")),
+            Term::Atom(Atom::known("none")),
+        ),
+        tuple2(
+            Term::Atom(Atom::known("read_concurrency")),
+            Term::Atom(Atom::known("false")),
+        ),
+        tuple2(
+            Term::Atom(Atom::known("write_concurrency")),
+            Term::Atom(Atom::known("auto")),
+        ),
+        tuple2(
+            Term::Atom(Atom::known("compressed")),
+            Term::Atom(Atom::known("false")),
+        ),
     ]);
     let result = parser.parse(reply).expect("parse ets info");
-    assert_eq!(result.name, Some(atom("ac_tab")));
+    assert_eq!(result.name, Some(Atom::known("ac_tab")));
     assert_eq!(result.size, Some(100));
     assert_eq!(result.memory, Some(2048));
     assert_eq!(result.keypos, Some(1));
@@ -946,11 +976,11 @@ fn ets_info_parses_full_proplist() {
 #[test]
 fn ets_info_undefined_returns_default() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("no_such_table"));
+    let table = EtsTableId::Name(Atom::known("no_such_table"));
     let keys = EtsInfoKeys::all();
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let result = parser
-        .parse(Term::Atom(atom("undefined")))
+        .parse(Term::Atom(Atom::known("undefined")))
         .expect("parse undefined");
     assert_eq!(result.name, None);
     assert_eq!(result.size, None);
@@ -959,12 +989,12 @@ fn ets_info_undefined_returns_default() {
 #[test]
 fn ets_info_bad_type_atom_returns_error() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("t"));
+    let table = EtsTableId::Name(Atom::known("t"));
     let keys = EtsInfoKeys(vec![EtsInfoKey::Type]);
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("type")),
-        Term::Atom(atom("not_a_type")),
+        Term::Atom(Atom::known("type")),
+        Term::Atom(Atom::known("not_a_type")),
     )]);
     let err = parser.parse(reply).expect_err("bad type should fail");
     assert!(matches!(
@@ -983,12 +1013,12 @@ fn ets_info_bad_type_atom_returns_error() {
 #[test]
 fn ets_info_id_reference() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("t"));
+    let table = EtsTableId::Name(Atom::known("t"));
     let keys = EtsInfoKeys(vec![EtsInfoKey::Id]);
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let r = test_ref();
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("id")),
+        Term::Atom(Atom::known("id")),
         Term::Reference(r.clone()),
     )]);
     let result = parser.parse(reply).expect("parse ets id (ref)");
@@ -1001,10 +1031,13 @@ fn ets_info_id_reference() {
 #[test]
 fn ets_info_id_named_atom() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("t"));
+    let table = EtsTableId::Name(Atom::known("t"));
     let keys = EtsInfoKeys(vec![EtsInfoKey::Id]);
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
-    let reply = make_list(vec![tuple2(Term::Atom(atom("id")), Term::Atom(atom("t")))]);
+    let reply = make_list(vec![tuple2(
+        Term::Atom(Atom::known("id")),
+        Term::Atom(Atom::known("t")),
+    )]);
     let result = parser.parse(reply).expect("parse ets id (atom)");
     assert!(
         matches!(&result.id, Some(EtsTableId::Name(a)) if a.as_str() == "t"),
@@ -1015,10 +1048,13 @@ fn ets_info_id_named_atom() {
 #[test]
 fn ets_info_id_malformed() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("t"));
+    let table = EtsTableId::Name(Atom::known("t"));
     let keys = EtsInfoKeys(vec![EtsInfoKey::Id]);
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
-    let reply = make_list(vec![tuple2(Term::Atom(atom("id")), Term::Integer(42))]);
+    let reply = make_list(vec![tuple2(
+        Term::Atom(Atom::known("id")),
+        Term::Integer(42),
+    )]);
     let err = parser.parse(reply).expect_err("integer id should fail");
     assert!(matches!(
         err,
@@ -1032,12 +1068,12 @@ fn ets_info_id_malformed() {
 #[test]
 fn ets_info_named_table_true() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("t"));
+    let table = EtsTableId::Name(Atom::known("t"));
     let keys = EtsInfoKeys(vec![EtsInfoKey::NamedTable]);
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("named_table")),
-        Term::Atom(atom("true")),
+        Term::Atom(Atom::known("named_table")),
+        Term::Atom(Atom::known("true")),
     )]);
     let result = parser.parse(reply).expect("parse ets named_table");
     assert_eq!(result.named_table, Some(true));
@@ -1046,12 +1082,12 @@ fn ets_info_named_table_true() {
 #[test]
 fn ets_info_named_table_false() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("t"));
+    let table = EtsTableId::Name(Atom::known("t"));
     let keys = EtsInfoKeys(vec![EtsInfoKey::NamedTable]);
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("named_table")),
-        Term::Atom(atom("false")),
+        Term::Atom(Atom::known("named_table")),
+        Term::Atom(Atom::known("false")),
     )]);
     let result = parser.parse(reply).expect("parse ets named_table false");
     assert_eq!(result.named_table, Some(false));
@@ -1060,12 +1096,12 @@ fn ets_info_named_table_false() {
 #[test]
 fn ets_info_node_atom() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("t"));
+    let table = EtsTableId::Name(Atom::known("t"));
     let keys = EtsInfoKeys(vec![EtsInfoKey::Node]);
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("node")),
-        Term::Atom(atom("mynode@host")),
+        Term::Atom(Atom::known("node")),
+        Term::Atom(Atom::known("mynode@host")),
     )]);
     let result = parser.parse(reply).expect("parse ets node");
     assert!(
@@ -1077,12 +1113,12 @@ fn ets_info_node_atom() {
 #[test]
 fn ets_info_decentralized_counters_true() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("t"));
+    let table = EtsTableId::Name(Atom::known("t"));
     let keys = EtsInfoKeys(vec![EtsInfoKey::DecentralizedCounters]);
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let reply = make_list(vec![tuple2(
-        Term::Atom(atom("decentralized_counters")),
-        Term::Atom(atom("true")),
+        Term::Atom(Atom::known("decentralized_counters")),
+        Term::Atom(Atom::known("true")),
     )]);
     let result = parser
         .parse(reply)
@@ -1100,10 +1136,10 @@ fn ets_info_absent_key_leaves_field_none() {
     // The missing `memory` key must silently be skipped (continue path in
     // parse_info), leaving EtsInfo::memory as None.
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("t"));
+    let table = EtsTableId::Name(Atom::known("t"));
     let keys = EtsInfoKeys(vec![EtsInfoKey::Size, EtsInfoKey::Memory]);
     let (_, _, parser) = erly_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
-    let reply = make_list(vec![tuple2(Term::Atom(atom("size")), int(42))]);
+    let reply = make_list(vec![tuple2(Term::Atom(Atom::known("size")), int(42))]);
     let result = parser.parse(reply).expect("absent key should not error");
     assert_eq!(result.size, Some(42));
     assert_eq!(result.memory, None);
@@ -1117,8 +1153,10 @@ fn ets_info_absent_key_leaves_field_none() {
 fn ets_fixed_true() {
     let mut rpc = test_rpc();
     let (_, _, parser) =
-        erly_cluster::ets::fixed(&mut rpc, EtsTableId::Name(atom("t"))).expect("ets:fixed");
-    let result = parser.parse(Term::Atom(atom("true"))).expect("parse fixed");
+        erly_cluster::ets::fixed(&mut rpc, EtsTableId::Name(Atom::known("t"))).expect("ets:fixed");
+    let result = parser
+        .parse(Term::Atom(Atom::known("true")))
+        .expect("parse fixed");
     assert_eq!(result, Some(true));
 }
 
@@ -1126,9 +1164,9 @@ fn ets_fixed_true() {
 fn ets_fixed_false() {
     let mut rpc = test_rpc();
     let (_, _, parser) =
-        erly_cluster::ets::fixed(&mut rpc, EtsTableId::Name(atom("t"))).expect("ets:fixed");
+        erly_cluster::ets::fixed(&mut rpc, EtsTableId::Name(Atom::known("t"))).expect("ets:fixed");
     let result = parser
-        .parse(Term::Atom(atom("false")))
+        .parse(Term::Atom(Atom::known("false")))
         .expect("parse fixed");
     assert_eq!(result, Some(false));
 }
@@ -1138,10 +1176,10 @@ fn ets_fixed_undefined_is_none() {
     // `undefined` (table does not exist) maps to Ok(None), distinct from an
     // unfixed table (Some(false)).
     let mut rpc = test_rpc();
-    let (_, _, parser) =
-        erly_cluster::ets::fixed(&mut rpc, EtsTableId::Name(atom("gone"))).expect("ets:fixed");
+    let (_, _, parser) = erly_cluster::ets::fixed(&mut rpc, EtsTableId::Name(Atom::known("gone")))
+        .expect("ets:fixed");
     let result = parser
-        .parse(Term::Atom(atom("undefined")))
+        .parse(Term::Atom(Atom::known("undefined")))
         .expect("parse undefined");
     assert_eq!(result, None);
 }
@@ -1149,10 +1187,10 @@ fn ets_fixed_undefined_is_none() {
 #[test]
 fn ets_fixation_not_fixed() {
     let mut rpc = test_rpc();
-    let (_, _, parser) =
-        erly_cluster::ets::fixation(&mut rpc, EtsTableId::Name(atom("t"))).expect("ets:fixation");
+    let (_, _, parser) = erly_cluster::ets::fixation(&mut rpc, EtsTableId::Name(Atom::known("t")))
+        .expect("ets:fixation");
     let result = parser
-        .parse(Term::Atom(atom("false")))
+        .parse(Term::Atom(Atom::known("false")))
         .expect("parse fixation");
     assert_eq!(result, Some(EtsFixation::NotFixed));
 }
@@ -1160,10 +1198,11 @@ fn ets_fixation_not_fixed() {
 #[test]
 fn ets_fixation_undefined_is_none() {
     let mut rpc = test_rpc();
-    let (_, _, parser) = erly_cluster::ets::fixation(&mut rpc, EtsTableId::Name(atom("gone")))
-        .expect("ets:fixation");
+    let (_, _, parser) =
+        erly_cluster::ets::fixation(&mut rpc, EtsTableId::Name(Atom::known("gone")))
+            .expect("ets:fixation");
     let result = parser
-        .parse(Term::Atom(atom("undefined")))
+        .parse(Term::Atom(Atom::known("undefined")))
         .expect("parse undefined");
     assert_eq!(result, None);
 }
@@ -1171,8 +1210,8 @@ fn ets_fixation_undefined_is_none() {
 #[test]
 fn ets_fixation_fixed_with_holders() {
     let mut rpc = test_rpc();
-    let (_, _, parser) =
-        erly_cluster::ets::fixation(&mut rpc, EtsTableId::Name(atom("t"))).expect("ets:fixation");
+    let (_, _, parser) = erly_cluster::ets::fixation(&mut rpc, EtsTableId::Name(Atom::known("t")))
+        .expect("ets:fixation");
     // {FixationTime, [{Pid, RefCount}]} -- monotonic time is large, so a BigInt
     // exercises the signed-integer path.
     let reply = tuple2(
@@ -1196,10 +1235,10 @@ fn ets_fixation_fixed_with_holders() {
 #[test]
 fn ets_fixation_malformed_holder_errors() {
     let mut rpc = test_rpc();
-    let (_, _, parser) =
-        erly_cluster::ets::fixation(&mut rpc, EtsTableId::Name(atom("t"))).expect("ets:fixation");
+    let (_, _, parser) = erly_cluster::ets::fixation(&mut rpc, EtsTableId::Name(Atom::known("t")))
+        .expect("ets:fixation");
     // Holder entry is not a {Pid, RefCount} 2-tuple.
-    let reply = tuple2(int(0), make_list(vec![Term::Atom(atom("bogus"))]));
+    let reply = tuple2(int(0), make_list(vec![Term::Atom(Atom::known("bogus"))]));
     let err = parser
         .parse(reply)
         .expect_err("malformed holder should fail");
@@ -1223,10 +1262,13 @@ fn code_all_loaded_parses_modules() {
     // Mix of a file-backed module (charlist path) and a preloaded module.
     let reply = make_list(vec![
         tuple2(
-            Term::Atom(atom("kernel")),
+            Term::Atom(Atom::known("kernel")),
             charlist("/otp/lib/kernel/ebin/kernel.beam"),
         ),
-        tuple2(Term::Atom(atom("erlang")), Term::Atom(atom("preloaded"))),
+        tuple2(
+            Term::Atom(Atom::known("erlang")),
+            Term::Atom(Atom::known("preloaded")),
+        ),
     ]);
     let result = parser.parse(reply).expect("parse all_loaded");
     assert_eq!(result.len(), 2);
@@ -1245,9 +1287,18 @@ fn code_module_status_all_parses_statuses() {
     let (_, _, parser) =
         erly_cluster::code::module_status_all(&mut rpc).expect("module_status_all");
     let reply = make_list(vec![
-        tuple2(Term::Atom(atom("kernel")), Term::Atom(atom("loaded"))),
-        tuple2(Term::Atom(atom("my_app")), Term::Atom(atom("modified"))),
-        tuple2(Term::Atom(atom("old_app")), Term::Atom(atom("removed"))),
+        tuple2(
+            Term::Atom(Atom::known("kernel")),
+            Term::Atom(Atom::known("loaded")),
+        ),
+        tuple2(
+            Term::Atom(Atom::known("my_app")),
+            Term::Atom(Atom::known("modified")),
+        ),
+        tuple2(
+            Term::Atom(Atom::known("old_app")),
+            Term::Atom(Atom::known("removed")),
+        ),
     ]);
     let result = parser.parse(reply).expect("parse module_status_all");
     assert_eq!(result.len(), 3);
@@ -1292,9 +1343,9 @@ fn memory_parses_proplist() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::system::memory(&mut rpc).expect("memory");
     let reply = make_list(vec![
-        tuple2(Term::Atom(atom("total")), int(100_000)),
-        tuple2(Term::Atom(atom("processes")), int(10_000)),
-        tuple2(Term::Atom(atom("ets")), int(5_000)),
+        tuple2(Term::Atom(Atom::known("total")), int(100_000)),
+        tuple2(Term::Atom(Atom::known("processes")), int(10_000)),
+        tuple2(Term::Atom(Atom::known("ets")), int(5_000)),
     ]);
     let result = parser.parse(reply).expect("parse memory");
     assert_eq!(result.total, Some(100_000));
@@ -1308,7 +1359,7 @@ fn memory_rejects_non_list() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::system::memory(&mut rpc).expect("memory");
     let err = parser
-        .parse(Term::Atom(atom("oops")))
+        .parse(Term::Atom(Atom::known("oops")))
         .expect_err("bad reply");
     assert!(matches!(err, ReplyParseError::UnexpectedShape { .. }));
 }
@@ -1359,8 +1410,8 @@ fn statistics_io_parses_nested_tuples() {
     let (_, _, parser) =
         erly_cluster::system::statistics(&mut rpc, StatisticsKey::Io).expect("statistics");
     let reply = tuple2(
-        tuple2(Term::Atom(atom("input")), int(1024)),
-        tuple2(Term::Atom(atom("output")), int(2048)),
+        tuple2(Term::Atom(Atom::known("input")), int(1024)),
+        tuple2(Term::Atom(Atom::known("output")), int(2048)),
     );
     let result = parser.parse(reply).expect("parse io stats");
     assert_eq!(
@@ -1384,7 +1435,7 @@ fn system_flag_scheduler_wall_time_parses_previous_boolean() {
             .expect("system_flag");
     // OTP returns the previous boolean value as an atom.
     let result = parser
-        .parse(Term::Atom(atom("false")))
+        .parse(Term::Atom(Atom::known("false")))
         .expect("parse system_flag previous");
     assert_eq!(result, SystemFlagPrevious::Boolean(false));
 }
@@ -1436,7 +1487,7 @@ fn nodes_parses_empty_list() {
 fn nodes_parses_node_name_atoms() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::system::nodes(&mut rpc).expect("nodes");
-    let reply = make_list(vec![Term::Atom(atom("peer@127.0.0.1"))]);
+    let reply = make_list(vec![Term::Atom(Atom::known("peer@127.0.0.1"))]);
     let result = parser.parse(reply).expect("parse nodes");
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].as_str(), "peer@127.0.0.1");
@@ -1483,7 +1534,7 @@ fn nodes_connected_reuses_nodes_parser() {
     // parser is shared. Pin the contract to keep them in lock-step.
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::system::nodes_connected(&mut rpc).expect("nodes_connected");
-    let reply = make_list(vec![Term::Atom(atom("hidden_client@127.0.0.1"))]);
+    let reply = make_list(vec![Term::Atom(Atom::known("hidden_client@127.0.0.1"))]);
     let result = parser.parse(reply).expect("parse nodes_connected");
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].as_str(), "hidden_client@127.0.0.1");
@@ -1494,7 +1545,7 @@ fn nodes_rejects_invalid_node_name() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::system::nodes(&mut rpc).expect("nodes");
     // Atom "noat" doesn't contain "@" so it's not a valid node name.
-    let reply = make_list(vec![Term::Atom(atom("not_a_nodename"))]);
+    let reply = make_list(vec![Term::Atom(Atom::known("not_a_nodename"))]);
     let err = parser.parse(reply).expect_err("bad node name should fail");
     assert!(matches!(
         err,
@@ -1514,7 +1565,7 @@ fn nodes_filtered_visible_parses_node_list() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::system::nodes_filtered(&mut rpc, NodeFilter::Visible)
         .expect("nodes_filtered");
-    let reply = make_list(vec![Term::Atom(atom("peer@127.0.0.1"))]);
+    let reply = make_list(vec![Term::Atom(Atom::known("peer@127.0.0.1"))]);
     let result = parser.parse(reply).expect("parse nodes_filtered");
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].as_str(), "peer@127.0.0.1");
@@ -1530,7 +1581,7 @@ fn decode_string_handles_binary() {
     // which_applications uses decode_string; use it as proxy.
     let (_, _, parser) = erly_cluster::app::which_applications(&mut rpc).expect("which_apps");
     let entry = tuple3(
-        Term::Atom(atom("k")),
+        Term::Atom(Atom::known("k")),
         Term::Binary(b"hello".to_vec()),
         Term::Binary(b"1.0".to_vec()),
     );
@@ -1542,7 +1593,7 @@ fn decode_string_handles_binary() {
 fn decode_string_handles_empty_nil() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_cluster::app::which_applications(&mut rpc).expect("which_apps");
-    let entry = tuple3(Term::Atom(atom("k")), Term::Nil, Term::Nil);
+    let entry = tuple3(Term::Atom(Atom::known("k")), Term::Nil, Term::Nil);
     let result = parser.parse(make_list(vec![entry])).expect("nil strings");
     assert_eq!(result[0].description, "");
     assert_eq!(result[0].version, "");
@@ -1605,13 +1656,16 @@ mod drive_loop_routing {
 #[test]
 fn ets_first_keys_parser_happy_path() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("my_table"));
+    let table = EtsTableId::Name(Atom::known("my_table"));
     let (_, _, parser) = erly_cluster::ets::first_keys(&mut rpc, table, 3).expect("first_keys");
 
     // {ok, [key1, key2]}
     let reply = Term::Tuple(vec![
-        Term::Atom(atom("ok")),
-        make_list(vec![Term::Atom(atom("key1")), Term::Atom(atom("key2"))]),
+        Term::Atom(Atom::known("ok")),
+        make_list(vec![
+            Term::Atom(Atom::known("key1")),
+            Term::Atom(Atom::known("key2")),
+        ]),
     ]);
     let keys = parser.parse(reply).expect("parse ok");
     assert_eq!(keys.len(), 2);
@@ -1622,11 +1676,11 @@ fn ets_first_keys_parser_happy_path() {
 #[test]
 fn ets_first_keys_parser_empty_list() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("empty"));
+    let table = EtsTableId::Name(Atom::known("empty"));
     let (_, _, parser) = erly_cluster::ets::first_keys(&mut rpc, table, 10).expect("first_keys");
 
     // {ok, []}
-    let reply = Term::Tuple(vec![Term::Atom(atom("ok")), Term::Nil]);
+    let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::Nil]);
     let keys = parser.parse(reply).expect("parse empty");
     assert!(keys.is_empty());
 }
@@ -1634,13 +1688,16 @@ fn ets_first_keys_parser_empty_list() {
 #[test]
 fn ets_first_keys_parser_error_tuple() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("gone"));
+    let table = EtsTableId::Name(Atom::known("gone"));
     let (_, _, parser) = erly_cluster::ets::first_keys(&mut rpc, table, 5).expect("first_keys");
 
     // {error, badarg}: companion returned a documented failure; must surface
     // as RemoteError (not UnexpectedShape) so callers can distinguish remote
     // protocol failures from malformed wire shapes.
-    let reply = Term::Tuple(vec![Term::Atom(atom("error")), Term::Atom(atom("badarg"))]);
+    let reply = Term::Tuple(vec![
+        Term::Atom(Atom::known("error")),
+        Term::Atom(Atom::known("badarg")),
+    ]);
     let err = parser.parse(reply).expect_err("error tuple should fail");
     assert!(
         matches!(
@@ -1657,11 +1714,11 @@ fn ets_first_keys_parser_error_tuple() {
 #[test]
 fn ets_first_keys_parser_malformed_shape() {
     let mut rpc = test_rpc();
-    let table = EtsTableId::Name(atom("tab"));
+    let table = EtsTableId::Name(Atom::known("tab"));
     let (_, _, parser) = erly_cluster::ets::first_keys(&mut rpc, table, 2).expect("first_keys");
 
     // Just an atom (not a tuple)
-    let reply = Term::Atom(atom("weird"));
+    let reply = Term::Atom(Atom::known("weird"));
     let err = parser
         .parse(reply)
         .expect_err("malformed reply should fail");
@@ -1697,10 +1754,6 @@ mod session_codec_delegation {
         Rpc::new(caller, false)
     }
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("test atom")
-    }
-
     fn make_list(items: Vec<Term>) -> Term {
         if items.is_empty() {
             Term::Nil
@@ -1713,7 +1766,7 @@ mod session_codec_delegation {
     }
 
     fn make_pid() -> Pid {
-        Pid::new(atom("erly@host"), 1, 0, 1)
+        Pid::new(Atom::known("erly@host"), 1, 0, 1)
     }
 
     // -----------------------------------------------------------------------
@@ -1745,7 +1798,7 @@ mod session_codec_delegation {
     fn net_kernel_state_malformed_surfaces_as_bad_reply_net_kernel_error() {
         let mut rpc = test_rpc();
         // Return a non-map term -- should surface as BadReply with NetKernel inner.
-        let reply = Term::Atom(atom("not_a_map"));
+        let reply = Term::Atom(Atom::known("not_a_map"));
         let (mut adapter, _sent) = MockAdapter::new(vec![reply]);
         let mut session = Session::new(&mut rpc, &mut adapter);
 
@@ -1899,10 +1952,6 @@ mod session_companion_tests {
         Rpc::new(caller, false)
     }
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("test atom")
-    }
-
     fn make_list(items: Vec<Term>) -> Term {
         if items.is_empty() {
             Term::Nil
@@ -1923,7 +1972,7 @@ mod session_companion_tests {
         let (mut adapter, _sent) = MockAdapter::new(vec![atom_term("non_existing")]);
         let mut session = Session::new(&mut rpc, &mut adapter);
 
-        let table = EtsTableId::Name(atom("my_table"));
+        let table = EtsTableId::Name(Atom::known("my_table"));
         let err = session
             .ets_first_keys(table, 10, Duration::from_secs(1))
             .expect_err("should fail with CompanionRequired");
@@ -1956,7 +2005,7 @@ mod session_companion_tests {
         let (mut adapter, _sent) = MockAdapter::new(vec![probe_reply, ets_reply]);
         let mut session = Session::new(&mut rpc, &mut adapter);
 
-        let table = EtsTableId::Name(atom("my_table"));
+        let table = EtsTableId::Name(Atom::known("my_table"));
         let keys = session
             .ets_first_keys(table, 10, Duration::from_secs(1))
             .expect("ets_first_keys");
@@ -1974,7 +2023,7 @@ mod session_companion_tests {
         let (mut adapter, _sent) = MockAdapter::new(vec![probe_reply, ets_reply]);
         let mut session = Session::new(&mut rpc, &mut adapter);
 
-        let table = EtsTableId::Name(atom("my_table"));
+        let table = EtsTableId::Name(Atom::known("my_table"));
         let keys = session
             .ets_first_keys(table, 5, Duration::from_secs(1))
             .expect("cover_compiled companion should be accepted");
@@ -1996,7 +2045,7 @@ mod session_companion_tests {
         let (mut adapter, _sent) = MockAdapter::new(vec![badrpc]);
         let mut session = Session::new(&mut rpc, &mut adapter);
 
-        let table = EtsTableId::Name(atom("my_table"));
+        let table = EtsTableId::Name(Atom::known("my_table"));
         let err = session
             .ets_first_keys(table, 10, Duration::from_secs(1))
             .expect_err("badrpc on probe should surface");
@@ -2078,7 +2127,7 @@ mod session_companion_tests {
                     return Ok(vec![]);
                 };
                 let tag = ETerm::List {
-                    elements: vec![ETerm::Atom(atom("alias"))],
+                    elements: vec![ETerm::Atom(Atom::known("alias"))],
                     tail: Box::new(ETerm::Reference(alias_ref.clone())),
                 };
                 let message = ETerm::Tuple(vec![tag, reply_term]);
@@ -2110,7 +2159,7 @@ mod session_companion_tests {
 
         let mut rpc = test_rpc();
         let mut session = Session::new(&mut rpc, &mut adapter);
-        let table = EtsTableId::Name(atom("my_table"));
+        let table = EtsTableId::Name(Atom::known("my_table"));
 
         let started = Instant::now();
         let result = session.ets_first_keys(table, 10, total_timeout);

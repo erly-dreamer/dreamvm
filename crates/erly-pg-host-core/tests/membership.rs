@@ -35,16 +35,12 @@ use erly_symbols::{Atom, Pid, Ref};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn scope() -> Atom {
-    atom("test_scope")
+    Atom::known("test_scope")
 }
 
 fn group(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn stub() -> StubSubstrate {
@@ -61,7 +57,7 @@ fn monitor_down_event(ref_: Ref, pid: Pid) -> SubstrateEvent {
     SubstrateEvent::MonitorDown {
         ref_,
         target: Term::Pid(pid),
-        reason: Term::Atom(atom("normal")),
+        reason: Term::Atom(Atom::known("normal")),
     }
 }
 
@@ -266,7 +262,7 @@ fn leave_many_mixed_local_remote_is_atomic() {
         .expect("join ok");
 
     // Fabricate a remote pid that will fail ensure_local.
-    let remote_pid = Pid::new(atom("other@127.0.0.1"), 42, 0, 1);
+    let remote_pid = Pid::new(Atom::known("other@127.0.0.1"), 42, 0, 1);
 
     let result = pg.leave_many(
         &mut sub,
@@ -331,7 +327,7 @@ fn stale_monitor_down_ref_is_silently_ignored() {
 
     // Allocate a ref that was never used as a monitor.
     let stale = erly_node_substrate::NodeSubstrate::local_ref(&mut sub);
-    let stale_pid = Pid::new(atom("testnode@127.0.0.1"), 99, 0, 1);
+    let stale_pid = Pid::new(Atom::known("testnode@127.0.0.1"), 99, 0, 1);
     let event = monitor_down_event(stale, stale_pid);
 
     // Should not panic or return an error.
@@ -349,7 +345,7 @@ fn join_rejects_non_local_pid() {
     let mut pg = PgHost::with_substrate(&mut sub, scope()).expect("host spawns");
 
     // Fabricate a pid with a different node name.
-    let remote_pid = Pid::new(atom("other@127.0.0.1"), 42, 0, 1);
+    let remote_pid = Pid::new(Atom::known("other@127.0.0.1"), 42, 0, 1);
 
     let result = pg.join(&mut sub, group("workers"), remote_pid);
     assert!(
@@ -365,6 +361,6 @@ fn join_rejects_non_local_pid() {
 #[test]
 fn scope_name_accessor() {
     let mut sub = stub();
-    let pg = PgHost::with_substrate(&mut sub, atom("my_scope")).expect("host spawns");
+    let pg = PgHost::with_substrate(&mut sub, Atom::known("my_scope")).expect("host spawns");
     assert_eq!(pg.scope().as_str(), "my_scope");
 }

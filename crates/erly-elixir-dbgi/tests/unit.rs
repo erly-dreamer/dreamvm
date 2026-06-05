@@ -18,10 +18,6 @@ fn atom(s: &str) -> Term {
     Term::Atom(Atom::from_str(s).unwrap())
 }
 
-fn atom_sym(s: &str) -> Atom {
-    Atom::from_str(s).unwrap()
-}
-
 fn u32_term(n: u32) -> Term {
     Term::SmallInteger(n as u8)
 }
@@ -110,7 +106,7 @@ fn unknown_definition_kind_returns_error() {
         vec![],
         atom("nil"),
     );
-    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
     assert!(
         matches!(result, Err(DbgiError::UnexpectedShape { reason, .. }) if reason.contains("kind")),
         "expected UnexpectedShape for unknown kind, got {result:?}"
@@ -126,7 +122,7 @@ fn all_four_definition_kinds_decode_correctly() {
             vec![],
             atom("nil"),
         );
-        let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+        let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
         assert!(
             result.is_ok(),
             "parse_module failed for kind={kind}: {result:?}"
@@ -153,7 +149,7 @@ fn all_four_definition_kinds_decode_correctly() {
 #[test]
 fn unknown_version_returns_unknown_version_error() {
     let raw_meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let result = parse_module(raw_meta.clone(), nil_term(), atom_sym("elixir_v2"));
+    let result = parse_module(raw_meta.clone(), nil_term(), Atom::known("elixir_v2"));
     match result {
         Err(DbgiError::UnknownVersion { version, .. }) => {
             assert_eq!(version.as_str(), "elixir_v2");
@@ -165,14 +161,14 @@ fn unknown_version_returns_unknown_version_error() {
 #[test]
 fn elixir_v1_succeeds() {
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
     assert!(result.is_ok(), "elixir_v1 should succeed: {result:?}");
 }
 
 #[test]
 fn completely_unknown_version_preserves_raw_payload() {
     let raw_meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    match parse_module(raw_meta, nil_term(), atom_sym("some_future_version")) {
+    match parse_module(raw_meta, nil_term(), Atom::known("some_future_version")) {
         Err(DbgiError::UnknownVersion { version, raw }) => {
             assert_eq!(version.as_str(), "some_future_version");
             // raw is the metadata map; it should be a map term (boxed for size).
@@ -189,7 +185,7 @@ fn completely_unknown_version_preserves_raw_payload() {
 #[test]
 fn module_name_is_verbatim_beam_atom() {
     let meta = minimal_metadata("Elixir.MyApp.Server", vec![], vec![], atom("nil"));
-    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.module.as_str(), "Elixir.MyApp.Server");
 }
 
@@ -213,7 +209,7 @@ fn clause_body_is_raw_term() {
         list(vec![clause]),
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![def_entry], vec![], atom("nil"));
-    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.definitions.len(), 1);
     let def = &dbgi.definitions[0];
     assert_eq!(def.clauses.len(), 1);
@@ -263,7 +259,7 @@ fn missing_module_key_returns_missing_key_error() {
         kv_pair("struct", atom("nil")),
         kv_pair("compile_opts", nil_term()),
     ]);
-    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
     assert!(
         matches!(result, Err(DbgiError::MissingKey { key: "module" })),
         "expected MissingKey(module), got {result:?}"
@@ -295,7 +291,7 @@ fn attributes_decoded_as_keyword_pairs() {
         },
         atom("nil"),
     );
-    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.attributes.len(), 2);
     assert_eq!(dbgi.attributes[0].name.as_str(), "vsn");
     assert_eq!(dbgi.attributes[1].name.as_str(), "behaviour");
@@ -318,7 +314,7 @@ fn spec_form_decoded_correctly() {
         ]),
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let dbgi = parse_module(meta, list(vec![spec_form]), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, list(vec![spec_form]), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.specs.len(), 1);
     assert_eq!(dbgi.specs[0].name.as_str(), "foo");
     assert_eq!(dbgi.specs[0].arity, 1);
@@ -346,7 +342,7 @@ fn type_form_decoded_correctly() {
     let dbgi = parse_module(
         meta,
         list(vec![type_form, export_type_form]),
-        atom_sym("elixir_v1"),
+        Atom::known("elixir_v1"),
     )
     .unwrap();
     assert_eq!(dbgi.types.len(), 1);
@@ -383,7 +379,7 @@ fn type_form_preserves_declaration_order_vars() {
         ]),
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let dbgi = parse_module(meta, list(vec![type_form]), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, list(vec![type_form]), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.types.len(), 1);
     assert_eq!(dbgi.types[0].arity, 2);
     let vars: Vec<&str> = dbgi.types[0].vars.iter().map(|v| v.as_str()).collect();
@@ -410,7 +406,7 @@ fn type_form_preserves_phantom_var() {
         ]),
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let dbgi = parse_module(meta, list(vec![type_form]), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, list(vec![type_form]), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.types.len(), 1);
     assert_eq!(dbgi.types[0].arity, 1);
     let vars: Vec<&str> = dbgi.types[0].vars.iter().map(|v| v.as_str()).collect();
@@ -440,7 +436,7 @@ fn opaque_form_preserves_declaration_order_vars() {
     let dbgi = parse_module(
         meta,
         list(vec![opaque_form, export_type_form]),
-        atom_sym("elixir_v1"),
+        Atom::known("elixir_v1"),
     )
     .unwrap();
     assert_eq!(dbgi.types.len(), 1);
@@ -458,7 +454,7 @@ fn typep_form_without_export_decoded_as_typep() {
         tuple(vec![atom("priv_type"), atom("integer"), nil_term()]),
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let dbgi = parse_module(meta, list(vec![type_form]), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, list(vec![type_form]), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.types.len(), 1);
     assert_eq!(dbgi.types[0].name.as_str(), "priv_type");
     assert!(matches!(
@@ -480,7 +476,7 @@ fn callback_form_decoded_correctly() {
         ]),
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let dbgi = parse_module(meta, list(vec![cb_form]), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, list(vec![cb_form]), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.callbacks.len(), 1);
     assert_eq!(dbgi.callbacks[0].name.as_str(), "do_something");
     assert_eq!(dbgi.callbacks[0].arity, 2);
@@ -496,14 +492,14 @@ fn callback_form_decoded_correctly() {
 fn definition_line_extracted_from_meta() {
     let def = simple_def("run", 0, "def", 42);
     let meta = minimal_metadata("Elixir.Test", vec![def], vec![], atom("nil"));
-    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.definitions[0].line, Some(42));
 }
 
 #[test]
 fn definition_with_no_definitions_list() {
     let meta = minimal_metadata("Elixir.Empty", vec![], vec![], atom("nil"));
-    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
     assert!(dbgi.definitions.is_empty());
     assert_eq!(dbgi.module.as_str(), "Elixir.Empty");
 }
@@ -522,7 +518,7 @@ fn malformed_spec_payload_returns_unexpected_shape() {
         atom("not_a_tuple"), // malformed
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let result = parse_module(meta, list(vec![bad_spec]), atom_sym("elixir_v1"));
+    let result = parse_module(meta, list(vec![bad_spec]), Atom::known("elixir_v1"));
     assert!(
         matches!(result, Err(DbgiError::UnexpectedShape { .. })),
         "malformed spec payload should return UnexpectedShape, got {result:?}"
@@ -539,7 +535,7 @@ fn malformed_type_payload_returns_unexpected_shape() {
         atom("not_a_tuple"), // malformed
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let result = parse_module(meta, list(vec![bad_type]), atom_sym("elixir_v1"));
+    let result = parse_module(meta, list(vec![bad_type]), Atom::known("elixir_v1"));
     assert!(
         matches!(result, Err(DbgiError::UnexpectedShape { .. })),
         "malformed type payload should return UnexpectedShape, got {result:?}"
@@ -556,7 +552,7 @@ fn malformed_callback_payload_returns_unexpected_shape() {
         atom("not_a_tuple"), // malformed
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let result = parse_module(meta, list(vec![bad_cb]), atom_sym("elixir_v1"));
+    let result = parse_module(meta, list(vec![bad_cb]), Atom::known("elixir_v1"));
     assert!(
         matches!(result, Err(DbgiError::UnexpectedShape { .. })),
         "malformed callback payload should return UnexpectedShape, got {result:?}"
@@ -577,7 +573,7 @@ fn malformed_absform_line_returns_unexpected_shape() {
         tuple(vec![tuple(vec![atom("foo"), u32_term(0)]), nil_term()]),
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let result = parse_module(meta, list(vec![bad_line_form]), atom_sym("elixir_v1"));
+    let result = parse_module(meta, list(vec![bad_line_form]), Atom::known("elixir_v1"));
     assert!(
         matches!(result, Err(DbgiError::UnexpectedShape { reason, .. }) if reason.contains("line")),
         "malformed absform line should return UnexpectedShape with 'line' in reason, got {result:?}"
@@ -598,7 +594,7 @@ fn struct_field_missing_default_returns_missing_key() {
     ]);
     let struct_val = list(vec![field_no_default]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
-    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
     assert!(
         matches!(result, Err(DbgiError::MissingKey { key: "default" })),
         "missing :default key should return MissingKey(default), got {result:?}"
@@ -625,7 +621,7 @@ fn callback_with_macro_prefix_has_is_macro_true() {
         ]),
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let dbgi = parse_module(meta, list(vec![maccb_form]), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, list(vec![maccb_form]), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.callbacks.len(), 1);
     let cb = &dbgi.callbacks[0];
     // Name and arity surfaced verbatim -- no demangling at this tier.
@@ -648,7 +644,7 @@ fn callback_without_macro_prefix_has_is_macro_false() {
         tuple(vec![tuple(vec![atom("handle"), u32_term(2)]), nil_term()]),
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let dbgi = parse_module(meta, list(vec![cb_form]), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, list(vec![cb_form]), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.callbacks.len(), 1);
     assert!(
         !dbgi.callbacks[0].is_macro,
@@ -673,7 +669,7 @@ fn struct_missing_field_key_reports_correct_key_name() {
     ]);
     let struct_val = list(vec![field_no_field_key]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
-    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
     assert!(
         matches!(result, Err(DbgiError::MissingKey { key: "field" })),
         "missing :field key should report key='field', got {result:?}"
@@ -701,7 +697,7 @@ fn definition_with_no_line_in_meta_has_none_line() {
         ])]),
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![def_no_line], vec![], atom("nil"));
-    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.definitions.len(), 1);
     assert_eq!(
         dbgi.definitions[0].line, None,
@@ -740,7 +736,7 @@ fn optional_callbacks_form_marks_callback_as_optional() {
     let dbgi = parse_module(
         meta,
         list(vec![cb_form, optional_form]),
-        atom_sym("elixir_v1"),
+        Atom::known("elixir_v1"),
     )
     .unwrap();
     assert_eq!(dbgi.callbacks.len(), 1);
@@ -776,7 +772,7 @@ fn callback_not_in_optional_callbacks_has_is_optional_false() {
     let dbgi = parse_module(
         meta,
         list(vec![cb_form, optional_form]),
-        atom_sym("elixir_v1"),
+        Atom::known("elixir_v1"),
     )
     .unwrap();
     assert_eq!(dbgi.callbacks.len(), 1);
@@ -798,7 +794,7 @@ fn no_optional_callbacks_form_leaves_all_callbacks_non_optional() {
         tuple(vec![tuple(vec![atom("do_thing"), u32_term(0)]), nil_term()]),
     ]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    let dbgi = parse_module(meta, list(vec![cb_form]), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, list(vec![cb_form]), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.callbacks.len(), 1);
     assert!(
         !dbgi.callbacks[0].is_optional,
@@ -822,7 +818,7 @@ fn struct_field_with_non_boolean_required_returns_unexpected_shape() {
     ]);
     let struct_val = list(vec![field_bad_required]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
-    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
     assert!(
         matches!(result, Err(DbgiError::UnexpectedShape { .. })),
         "non-boolean :required value should return UnexpectedShape, got {result:?}"
@@ -839,7 +835,7 @@ fn struct_field_with_required_true_is_enforce_key() {
     ]);
     let struct_val = list(vec![field_required_true]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
-    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
     let s = dbgi.struct_def.as_ref().expect("struct should be present");
     assert!(
         s.enforce_keys.iter().any(|k| k.as_str() == "important"),
@@ -857,7 +853,7 @@ fn struct_field_with_required_false_is_not_enforce_key() {
     ]);
     let struct_val = list(vec![field_required_false]);
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
-    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
     let s = dbgi.struct_def.as_ref().expect("struct should be present");
     assert!(
         !s.enforce_keys

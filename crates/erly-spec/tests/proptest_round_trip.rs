@@ -21,10 +21,6 @@ use erly_spec::print_type_expr;
 use erly_symbols::Atom;
 use proptest::prelude::*;
 
-fn atom(s: &str) -> Atom {
-    s.parse().expect("test atom")
-}
-
 /// Build a small generator over `TypeExpr` shapes. Bounded by `depth`
 /// so generation terminates and so the printer's per-call cost stays
 /// well within the proptest default budget.
@@ -32,28 +28,28 @@ fn type_expr_strategy() -> impl Strategy<Value = TypeExpr> {
     let leaf = prop_oneof![
         Just(TypeExpr::Call {
             module: None,
-            name: atom("integer"),
+            name: Atom::known("integer"),
             args: Vec::new(),
             anno: Anno::default(),
         }),
         Just(TypeExpr::Call {
             module: None,
-            name: atom("atom"),
+            name: Atom::known("atom"),
             args: Vec::new(),
             anno: Anno::default(),
         }),
         Just(TypeExpr::Call {
             module: None,
-            name: atom("any"),
+            name: Atom::known("any"),
             args: Vec::new(),
             anno: Anno::default(),
         }),
         Just(TypeExpr::Atom {
-            value: atom("ok"),
+            value: Atom::known("ok"),
             anno: Anno::default(),
         }),
         Just(TypeExpr::Atom {
-            value: atom("error"),
+            value: Atom::known("error"),
             anno: Anno::default(),
         }),
         (0i64..1000).prop_map(|v| TypeExpr::Integer {

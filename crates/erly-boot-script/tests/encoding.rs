@@ -7,12 +7,8 @@ use erly_boot_script::{ApplyMfa, BootScript, Instruction, to_term};
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 /// Build a script with a single instruction for to_term shape assertions.
@@ -77,7 +73,7 @@ fn to_term_preloaded() {
     let script = script_with(
         "t",
         "1",
-        Instruction::PreLoaded(vec![atom("erlang"), atom("erts_internal")]),
+        Instruction::PreLoaded(vec![Atom::known("erlang"), Atom::known("erts_internal")]),
     );
     let term = to_term(&script);
     let insts = extract_instructions(term);
@@ -132,7 +128,7 @@ fn to_term_prim_load() {
     let script = script_with(
         "t",
         "1",
-        Instruction::PrimLoad(vec![atom("kernel"), atom("stdlib")]),
+        Instruction::PrimLoad(vec![Atom::known("kernel"), Atom::known("stdlib")]),
     );
     let term = to_term(&script);
     let insts = extract_instructions(term);
@@ -167,10 +163,10 @@ fn to_term_kernel_process() {
         "t",
         "1",
         Instruction::KernelProcess {
-            server: atom("application_controller"),
+            server: Atom::known("application_controller"),
             mfa: ApplyMfa {
-                module: atom("kernel"),
-                function: atom("start"),
+                module: Atom::known("kernel"),
+                function: Atom::known("start"),
                 args: vec![atom_term("normal"), Term::Nil],
             },
         },
@@ -196,8 +192,8 @@ fn to_term_apply() {
         "t",
         "1",
         Instruction::Apply(ApplyMfa {
-            module: atom("application"),
-            function: atom("start_boot"),
+            module: Atom::known("application"),
+            function: Atom::known("start_boot"),
             args: vec![atom_term("kernel"), atom_term("permanent")],
         }),
     );

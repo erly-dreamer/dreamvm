@@ -18,12 +18,8 @@ use erly_symbols::Atom;
 // Construction helpers
 // ---------------------------------------------------------------------------
 
-fn atom_val(s: &str) -> Atom {
-    s.parse().expect("atom")
-}
-
 fn term_atom(s: &str) -> Term {
-    Term::Atom(atom_val(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn small_int(n: u8) -> Term {
@@ -83,7 +79,7 @@ fn anno_line_column_tuple() {
     assert_eq!(
         form,
         Form::Module {
-            name: atom_val("foo"),
+            name: Atom::known("foo"),
             anno: expected_anno
         }
     );
@@ -97,7 +93,7 @@ fn anno_proplist_location_bare_line() {
     assert_eq!(
         form,
         Form::Module {
-            name: atom_val("m"),
+            name: Atom::known("m"),
             anno: Anno::new(7)
         }
     );
@@ -112,7 +108,7 @@ fn anno_proplist_location_line_col() {
     assert_eq!(
         form,
         Form::Module {
-            name: atom_val("m"),
+            name: Atom::known("m"),
             anno: Anno::new(3).with_column(10),
         }
     );
@@ -131,7 +127,7 @@ fn anno_proplist_generated_and_record() {
     assert_eq!(
         form,
         Form::Module {
-            name: atom_val("m"),
+            name: Atom::known("m"),
             anno: expected
         }
     );
@@ -155,7 +151,7 @@ fn anno_proplist_file_and_text() {
     assert_eq!(
         form,
         Form::Module {
-            name: atom_val("m"),
+            name: Atom::known("m"),
             anno: expected
         }
     );
@@ -175,7 +171,7 @@ fn anno_proplist_end_location_bare_line() {
     assert_eq!(
         form,
         Form::Module {
-            name: atom_val("m"),
+            name: Atom::known("m"),
             anno: expected
         }
     );
@@ -196,7 +192,7 @@ fn anno_proplist_end_location_line_col() {
     assert_eq!(
         form,
         Form::Module {
-            name: atom_val("m"),
+            name: Atom::known("m"),
             anno: expected
         }
     );
@@ -227,7 +223,7 @@ fn anno_proplist_unknown_key_ignored() {
     assert_eq!(
         form,
         Form::Module {
-            name: atom_val("m"),
+            name: Atom::known("m"),
             anno: Anno::new(2)
         }
     );
@@ -245,7 +241,7 @@ fn module_attribute_form() {
     assert_eq!(
         form,
         Form::Module {
-            name: atom_val("foo"),
+            name: Atom::known("foo"),
             anno: Anno::new(1),
         }
     );
@@ -299,11 +295,11 @@ fn export_form() {
         Form::Export {
             entries: vec![
                 FunRef {
-                    name: atom_val("f"),
+                    name: Atom::known("f"),
                     arity: 0
                 },
                 FunRef {
-                    name: atom_val("g"),
+                    name: Atom::known("g"),
                     arity: 1
                 },
             ],
@@ -338,9 +334,9 @@ fn import_form() {
     assert_eq!(
         form,
         Form::Import {
-            module: atom_val("lists"),
+            module: Atom::known("lists"),
             entries: vec![FunRef {
-                name: atom_val("map"),
+                name: Atom::known("map"),
                 arity: 2
             }],
             anno: Anno::new(1),
@@ -360,8 +356,8 @@ fn import_record_form() {
     assert_eq!(
         form,
         Form::ImportRecord {
-            module: atom_val("m"),
-            entries: vec![atom_val("r"), atom_val("s")],
+            module: Atom::known("m"),
+            entries: vec![Atom::known("r"), Atom::known("s")],
             anno: Anno::new(1),
         }
     );
@@ -400,8 +396,8 @@ fn behaviour_form_british_spelling() {
     assert_eq!(
         form,
         Form::Behaviour {
-            name: atom_val("gen_server"),
-            attribute_atom: atom_val("behaviour"),
+            name: Atom::known("gen_server"),
+            attribute_atom: Atom::known("behaviour"),
             anno: Anno::new(1),
         }
     );
@@ -415,8 +411,8 @@ fn behavior_form_american_spelling() {
     assert_eq!(
         form,
         Form::Behaviour {
-            name: atom_val("gen_server"),
-            attribute_atom: atom_val("behavior"),
+            name: Atom::known("gen_server"),
+            attribute_atom: Atom::known("behavior"),
             anno: Anno::new(1),
         }
     );
@@ -454,7 +450,7 @@ fn wild_attribute_form() {
     assert_eq!(
         form,
         Form::WildAttribute {
-            name: atom_val("vsn"),
+            name: Atom::known("vsn"),
             value,
             anno: Anno::new(1),
         }
@@ -516,7 +512,7 @@ fn parse_forms_simple_module() {
     let forms = list(vec![mod_form, exp_form, eof_form]);
 
     let module = parse_forms(forms).unwrap();
-    assert_eq!(module.name, atom_val("foo"));
+    assert_eq!(module.name, Atom::known("foo"));
     assert_eq!(module.forms.len(), 3);
     assert!(matches!(module.forms[0], Form::Module { .. }));
     assert!(matches!(module.forms[1], Form::Export { .. }));

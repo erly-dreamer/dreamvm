@@ -27,12 +27,8 @@ use erly_symbols::{Atom, NodeName, Pid};
 
 use erly_global_host_tokio::{GlobalHost, GlobalHostError};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn atom_name(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn test_node() -> Node {
@@ -110,7 +106,7 @@ async fn whereis_returns_remote_pid_without_liveness_check() {
     let node = test_node();
     let mut global = GlobalHost::new();
     let name = atom_name("remote_service");
-    let remote = Pid::new(atom("other@host"), 1, 0, 1);
+    let remote = Pid::new(Atom::known("other@host"), 1, 0, 1);
     global
         .register_name(&node, name.clone(), remote.clone())
         .await
@@ -130,7 +126,7 @@ async fn register_duplicate_live_name_fails() {
     let (pid1, _mb) = node.spawn_local(unbounded_opts()).await;
     let mut global = GlobalHost::new();
     let name = atom_name("dup_name");
-    let pid2 = Pid::new(atom("globalhost_tokio_test@127.0.0.1"), 99, 0, 1);
+    let pid2 = Pid::new(Atom::known("globalhost_tokio_test@127.0.0.1"), 99, 0, 1);
     global
         .register_name(&node, name.clone(), pid1)
         .await
@@ -190,7 +186,12 @@ async fn registered_names_and_count() {
     // Each name needs a distinct pid: OTP rejects the same pid under
     // multiple names by default (check_dupname).
     for (i, n) in ["alpha", "beta", "gamma"].iter().enumerate() {
-        let pid = Pid::new(atom("globalhost_tokio_test@127.0.0.1"), i as u32 + 1, 0, 1);
+        let pid = Pid::new(
+            Atom::known("globalhost_tokio_test@127.0.0.1"),
+            i as u32 + 1,
+            0,
+            1,
+        );
         global
             .register_name(&node, atom_name(n), pid)
             .await
@@ -220,7 +221,7 @@ async fn send_to_local_pid_delivers_message() {
         .await
         .expect("register");
     global
-        .send(&node, &name, Term::Atom(atom("hello")))
+        .send(&node, &name, Term::Atom(Atom::known("hello")))
         .await
         .expect("send");
     let event = mb.try_recv().expect("message present");
@@ -247,7 +248,9 @@ async fn send_to_dead_local_pid_fails() {
         .register_name(&node, name.clone(), dead)
         .await
         .expect("register");
-    let r = global.send(&node, &name, Term::Atom(atom("hi"))).await;
+    let r = global
+        .send(&node, &name, Term::Atom(Atom::known("hi")))
+        .await;
     assert!(
         matches!(r, Err(GlobalHostError::NotRegistered { .. })),
         "send to a dead local pid must not silently route; got {r:?}"
@@ -304,7 +307,7 @@ async fn tuple_name_round_trips() {
     let node = test_node();
     let (pid, _mb) = node.spawn_local(unbounded_opts()).await;
     let mut global = GlobalHost::new();
-    let name = Term::Tuple(vec![Term::Atom(atom("shard")), Term::Integer(17)]);
+    let name = Term::Tuple(vec![Term::Atom(Atom::known("shard")), Term::Integer(17)]);
     global
         .register_name(&node, name.clone(), pid.clone())
         .await

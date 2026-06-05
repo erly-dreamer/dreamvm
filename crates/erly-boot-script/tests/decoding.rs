@@ -7,12 +7,8 @@ use erly_boot_script::{ApplyMfa, BootScript, BootScriptError, Instruction, from_
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 /// Build a proper list Term from a Vec<Term>.
@@ -78,8 +74,8 @@ fn decode_preloaded() {
     assert_eq!(
         script.instructions,
         vec![Instruction::PreLoaded(vec![
-            atom("erlang"),
-            atom("erts_internal")
+            Atom::known("erlang"),
+            Atom::known("erts_internal")
         ])]
     );
 }
@@ -95,7 +91,7 @@ fn decode_progress() {
 
     assert_eq!(
         script.instructions,
-        vec![Instruction::Progress(Term::Atom(atom("preloaded")))]
+        vec![Instruction::Progress(Term::Atom(Atom::known("preloaded")))]
     );
 }
 
@@ -149,7 +145,10 @@ fn decode_prim_load() {
 
     assert_eq!(
         script.instructions,
-        vec![Instruction::PrimLoad(vec![atom("kernel"), atom("stdlib")])]
+        vec![Instruction::PrimLoad(vec![
+            Atom::known("kernel"),
+            Atom::known("stdlib")
+        ])]
     );
 }
 
@@ -180,10 +179,10 @@ fn decode_kernel_process() {
     assert_eq!(
         script.instructions,
         vec![Instruction::KernelProcess {
-            server: atom("application_controller"),
+            server: Atom::known("application_controller"),
             mfa: ApplyMfa {
-                module: atom("kernel"),
-                function: atom("start"),
+                module: Atom::known("kernel"),
+                function: Atom::known("start"),
                 args: vec![atom_term("normal"), Term::Nil],
             }
         }]
@@ -204,8 +203,8 @@ fn decode_apply() {
     assert_eq!(
         script.instructions,
         vec![Instruction::Apply(ApplyMfa {
-            module: atom("application"),
-            function: atom("start_boot"),
+            module: Atom::known("application"),
+            function: Atom::known("start_boot"),
             args: vec![atom_term("kernel"), atom_term("permanent")],
         })]
     );

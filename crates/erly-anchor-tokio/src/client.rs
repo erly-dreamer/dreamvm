@@ -449,10 +449,6 @@ enum ProbeOutcome {
 // RpcEnvelope builders (inline -- encoding module not pub in erly-anchor)
 // ---------------------------------------------------------------------------
 
-fn atom_sym(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("static atom fits OTP cap")
-}
-
 fn proper_list(elems: Vec<Term>) -> Term {
     if elems.is_empty() {
         Term::Nil
@@ -483,14 +479,15 @@ fn charlist(s: &str) -> Term {
 fn encode_action(action: CleanupAction) -> Term {
     match action {
         CleanupAction::UncoverModule(m) => {
-            Term::Tuple(vec![Term::Atom(atom_sym("uncover")), Term::Atom(m)])
+            Term::Tuple(vec![Term::Atom(Atom::known("uncover")), Term::Atom(m)])
         }
-        CleanupAction::StopTracer => Term::Atom(atom_sym("stop_tracer")),
-        CleanupAction::UnregisterName(n) => {
-            Term::Tuple(vec![Term::Atom(atom_sym("unregister_name")), Term::Atom(n)])
-        }
+        CleanupAction::StopTracer => Term::Atom(Atom::known("stop_tracer")),
+        CleanupAction::UnregisterName(n) => Term::Tuple(vec![
+            Term::Atom(Atom::known("unregister_name")),
+            Term::Atom(n),
+        ]),
         CleanupAction::DeleteEtsTable(t) => {
-            Term::Tuple(vec![Term::Atom(atom_sym("delete_ets")), Term::Atom(t)])
+            Term::Tuple(vec![Term::Atom(Atom::known("delete_ets")), Term::Atom(t)])
         }
         CleanupAction::Apply {
             module,
@@ -499,7 +496,7 @@ fn encode_action(action: CleanupAction) -> Term {
         } => {
             let args_list = proper_list(args);
             Term::Tuple(vec![
-                Term::Atom(atom_sym("apply")),
+                Term::Atom(Atom::known("apply")),
                 Term::Atom(module),
                 Term::Atom(function),
                 args_list,
@@ -515,20 +512,20 @@ fn encode_actions(actions: Vec<CleanupAction>) -> Term {
 
 fn make_system_info_otp_release() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom_sym("erlang"),
-        function: atom_sym("system_info"),
-        args: proper_list(vec![Term::Atom(atom_sym("otp_release"))]),
+        module: Atom::known("erlang"),
+        function: Atom::known("system_info"),
+        args: proper_list(vec![Term::Atom(Atom::known("otp_release"))]),
         label: "erlang:system_info(otp_release)",
     }
 }
 
 fn make_load_binary(bytes: &'static [u8]) -> RpcEnvelope {
-    let module = Term::Atom(atom_sym("erly_companion"));
+    let module = Term::Atom(Atom::known("erly_companion"));
     let filename = charlist("erly_companion.beam");
     let binary = Term::Binary(bytes.to_vec());
     RpcEnvelope {
-        module: atom_sym("code"),
-        function: atom_sym("load_binary"),
+        module: Atom::known("code"),
+        function: Atom::known("load_binary"),
         args: proper_list(vec![module, filename, binary]),
         label: "code:load_binary",
     }
@@ -536,8 +533,8 @@ fn make_load_binary(bytes: &'static [u8]) -> RpcEnvelope {
 
 fn make_version() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom_sym("erly_companion"),
-        function: atom_sym("version"),
+        module: Atom::known("erly_companion"),
+        function: Atom::known("version"),
         args: Term::Nil,
         label: "erly_companion:version",
     }
@@ -547,8 +544,8 @@ fn make_install_anchor(local_node: &NodeName, actions: Vec<CleanupAction>) -> Rp
     let node_atom = node_name_atom(local_node);
     let actions_list = encode_actions(actions);
     RpcEnvelope {
-        module: atom_sym("erly_companion"),
-        function: atom_sym("install_anchor"),
+        module: Atom::known("erly_companion"),
+        function: Atom::known("install_anchor"),
         args: proper_list(vec![node_atom, actions_list]),
         label: "erly_companion:install_anchor",
     }
@@ -561,8 +558,8 @@ fn make_install_anchor(local_node: &NodeName, actions: Vec<CleanupAction>) -> Rp
 /// calling here.
 fn make_update_anchor_env(args: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom_sym("erly_companion"),
-        function: atom_sym("update_anchor"),
+        module: Atom::known("erly_companion"),
+        function: Atom::known("update_anchor"),
         args,
         label: "erly_companion:update_anchor",
     }
@@ -570,8 +567,8 @@ fn make_update_anchor_env(args: Term) -> RpcEnvelope {
 
 fn make_ping_anchor(anchor_pid: &Pid) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom_sym("erly_companion"),
-        function: atom_sym("ping_anchor"),
+        module: Atom::known("erly_companion"),
+        function: Atom::known("ping_anchor"),
         args: proper_list(vec![Term::Pid(anchor_pid.clone())]),
         label: "erly_companion:ping_anchor",
     }
@@ -583,8 +580,8 @@ fn make_ping_anchor(anchor_pid: &Pid) -> RpcEnvelope {
 /// pid + action_count before calling here.
 fn make_cleanup_anchor_env(args: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom_sym("erly_companion"),
-        function: atom_sym("cleanup_anchor"),
+        module: Atom::known("erly_companion"),
+        function: Atom::known("cleanup_anchor"),
         args,
         label: "erly_companion:cleanup_anchor",
     }
@@ -592,8 +589,8 @@ fn make_cleanup_anchor_env(args: Term) -> RpcEnvelope {
 
 fn make_dismiss_anchor(anchor_pid: &Pid) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom_sym("erly_companion"),
-        function: atom_sym("dismiss_anchor"),
+        module: Atom::known("erly_companion"),
+        function: Atom::known("dismiss_anchor"),
         args: proper_list(vec![Term::Pid(anchor_pid.clone())]),
         label: "erly_companion:dismiss_anchor",
     }

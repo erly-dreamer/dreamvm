@@ -9,12 +9,8 @@ use erly_boot_script::{
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn script(insts: Vec<Instruction>) -> BootScript {
@@ -51,9 +47,9 @@ fn round_trip(s: &BootScript) {
 #[test]
 fn preloaded_round_trip() {
     let s = script(vec![Instruction::PreLoaded(vec![
-        atom("erlang"),
-        atom("erts_internal"),
-        atom("prim_inet"),
+        Atom::known("erlang"),
+        Atom::known("erts_internal"),
+        Atom::known("prim_inet"),
     ])]);
     round_trip(&s);
 }
@@ -66,7 +62,9 @@ fn preloaded_empty_round_trip() {
 
 #[test]
 fn progress_round_trip() {
-    let s = script(vec![Instruction::Progress(Term::Atom(atom("preloaded")))]);
+    let s = script(vec![Instruction::Progress(Term::Atom(Atom::known(
+        "preloaded",
+    )))]);
     round_trip(&s);
 }
 
@@ -88,9 +86,9 @@ fn path_empty_round_trip() {
 #[test]
 fn prim_load_round_trip() {
     let s = script(vec![Instruction::PrimLoad(vec![
-        atom("kernel"),
-        atom("stdlib"),
-        atom("sasl"),
+        Atom::known("kernel"),
+        Atom::known("stdlib"),
+        Atom::known("sasl"),
     ])]);
     round_trip(&s);
 }
@@ -104,10 +102,10 @@ fn kernel_load_completed_round_trip() {
 #[test]
 fn kernel_process_round_trip() {
     let s = script(vec![Instruction::KernelProcess {
-        server: atom("application_controller"),
+        server: Atom::known("application_controller"),
         mfa: ApplyMfa {
-            module: atom("kernel"),
-            function: atom("start"),
+            module: Atom::known("kernel"),
+            function: Atom::known("start"),
             args: vec![atom_term("normal"), Term::Nil],
         },
     }]);
@@ -117,8 +115,8 @@ fn kernel_process_round_trip() {
 #[test]
 fn apply_round_trip() {
     let s = script(vec![Instruction::Apply(ApplyMfa {
-        module: atom("application"),
-        function: atom("start_boot"),
+        module: Atom::known("application"),
+        function: Atom::known("start_boot"),
         args: vec![atom_term("kernel"), atom_term("permanent")],
     })]);
     round_trip(&s);
@@ -131,8 +129,8 @@ fn apply_round_trip() {
 #[test]
 fn apply_multi_arg_round_trip() {
     let s = script(vec![Instruction::Apply(ApplyMfa {
-        module: atom("user_drv"),
-        function: atom("start"),
+        module: Atom::known("user_drv"),
+        function: Atom::known("start"),
         args: vec![
             Term::Tuple(vec![atom_term("tty_sl -c -e"), atom_term("shell")]),
             Term::SmallInteger(0),
@@ -163,22 +161,22 @@ fn utf8_name_vsn_round_trip() {
 #[test]
 fn all_instructions_round_trip() {
     let s = script(vec![
-        Instruction::PreLoaded(vec![atom("erlang")]),
-        Instruction::Progress(Term::Atom(atom("preloaded"))),
+        Instruction::PreLoaded(vec![Atom::known("erlang")]),
+        Instruction::Progress(Term::Atom(Atom::known("preloaded"))),
         Instruction::Path(vec!["$ROOT/lib".to_string()]),
-        Instruction::PrimLoad(vec![atom("kernel")]),
+        Instruction::PrimLoad(vec![Atom::known("kernel")]),
         Instruction::KernelLoadCompleted,
         Instruction::KernelProcess {
-            server: atom("application_controller"),
+            server: Atom::known("application_controller"),
             mfa: ApplyMfa {
-                module: atom("kernel"),
-                function: atom("start"),
+                module: Atom::known("kernel"),
+                function: Atom::known("start"),
                 args: vec![atom_term("normal"), Term::Nil],
             },
         },
         Instruction::Apply(ApplyMfa {
-            module: atom("application"),
-            function: atom("start_boot"),
+            module: Atom::known("application"),
+            function: Atom::known("start_boot"),
             args: vec![atom_term("kernel"), atom_term("permanent")],
         }),
     ]);

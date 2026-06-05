@@ -30,12 +30,8 @@ use erly_symbols::Atom;
 // Construction helpers
 // ---------------------------------------------------------------------------
 
-fn atom_val(s: &str) -> Atom {
-    s.parse().expect("atom")
-}
-
 fn term_atom(s: &str) -> Term {
-    Term::Atom(atom_val(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn small_int(n: u8) -> Term {
@@ -221,7 +217,7 @@ fn unknown_form_tag_via_parse_form() {
 #[test]
 fn unknown_form_tag_display() {
     let e = ParseError::UnknownFormTag {
-        tag: atom_val("quux"),
+        tag: Atom::known("quux"),
     };
     let msg = e.to_string();
     assert!(

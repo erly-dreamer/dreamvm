@@ -47,10 +47,6 @@ use erly_symbols::{Atom, NodeName, Pid};
 /// Serialize tests: at most one OTP fixture runs at a time.
 static TEST_SERIAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom in test")
-}
-
 fn node_config(short: &str, cookie: &str, epmd_port: u16) -> NodeConfig {
     NodeConfig {
         name: NodeName::parse(&format!("{short}@127.0.0.1")).expect("valid node name"),
@@ -93,7 +89,7 @@ fn connect_live(
                 Some((conn, Rpc::new(lc, false)))
             },
             |(conn, rpc)| {
-                let (id, msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+                let (id, msg) = rpc.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
                 if conn.send(msg).is_err() {
                     return SentinelStep::Transient;
                 }
@@ -160,10 +156,10 @@ fn send_to_registered(
     let result = rpc_call(
         conn,
         rpc,
-        atom("erlang"),
-        atom("send"),
+        Atom::known("erlang"),
+        Atom::known("send"),
         Term::List {
-            elements: vec![Term::Atom(atom(name)), msg],
+            elements: vec![Term::Atom(Atom::known(name)), msg],
             tail: Box::new(Term::Nil),
         },
     );
@@ -195,8 +191,8 @@ fn wait_until_dead(
         let alive = rpc_call(
             conn,
             rpc,
-            atom("erlang"),
-            atom("is_process_alive"),
+            Atom::known("erlang"),
+            Atom::known("is_process_alive"),
             Term::List {
                 elements: vec![Term::Pid(pid.clone())],
                 tail: Box::new(Term::Nil),
@@ -224,17 +220,17 @@ fn assert_persistent_term_outcome(
 ) {
     // Key is the tuple {test_outcome, key_atom}.
     let key = Term::Tuple(vec![
-        Term::Atom(atom("test_outcome")),
-        Term::Atom(atom(key_atom)),
+        Term::Atom(Atom::known("test_outcome")),
+        Term::Atom(Atom::known(key_atom)),
     ]);
     // Default is `undefined` so a never-set key returns that rather than
     // crashing with badarg.
-    let default = Term::Atom(atom("undefined"));
+    let default = Term::Atom(Atom::known("undefined"));
     let outcome = rpc_call(
         conn,
         rpc,
-        atom("persistent_term"),
-        atom("get"),
+        Atom::known("persistent_term"),
+        Atom::known("get"),
         Term::List {
             elements: vec![key, default],
             tail: Box::new(Term::Nil),
@@ -330,10 +326,10 @@ async fn inbound_monitor_p_pid_fires_down_on_local_exit_tokio() {
     let helper_pid = match rpc_call(
         &mut conn,
         &mut rpc,
-        atom("erlang"),
-        atom("whereis"),
+        Atom::known("erlang"),
+        Atom::known("whereis"),
         Term::List {
-            elements: vec![Term::Atom(atom("erly_tkimp_helper"))],
+            elements: vec![Term::Atom(Atom::known("erly_tkimp_helper"))],
             tail: Box::new(Term::Nil),
         },
     ) {
@@ -347,7 +343,7 @@ async fn inbound_monitor_p_pid_fires_down_on_local_exit_tokio() {
         &mut rpc,
         "erly_tkimp_helper",
         Term::Tuple(vec![
-            Term::Atom(atom("monitor_pid")),
+            Term::Atom(Atom::known("monitor_pid")),
             Term::Pid(local_pid.clone()),
         ]),
     );
@@ -434,7 +430,7 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
     let config = node_config(our_short, fixture.cookie(), fixture.epmd_port());
     let node = Node::start(config).await.expect("Node::start");
 
-    let our_name = atom(our_name_str);
+    let our_name = Atom::known(our_name_str);
     let (local_pid, _mbox) = node
         .spawn_local(MailboxOptions {
             policy: MailboxOverflowPolicy::Unbounded,
@@ -455,10 +451,10 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
     let helper_pid = match rpc_call(
         &mut conn,
         &mut rpc,
-        atom("erlang"),
-        atom("whereis"),
+        Atom::known("erlang"),
+        Atom::known("whereis"),
         Term::List {
-            elements: vec![Term::Atom(atom("erly_tkimn_helper"))],
+            elements: vec![Term::Atom(Atom::known("erly_tkimn_helper"))],
             tail: Box::new(Term::Nil),
         },
     ) {
@@ -467,13 +463,13 @@ async fn inbound_monitor_p_name_fires_down_on_local_exit_tokio() {
     };
 
     // Tell the helper to monitor {our_name, our_node}.
-    let our_node_atom = atom(&our_node_str);
+    let our_node_atom = Atom::known(&our_node_str);
     send_to_registered(
         &mut conn,
         &mut rpc,
         "erly_tkimn_helper",
         Term::Tuple(vec![
-            Term::Atom(atom("monitor_name")),
+            Term::Atom(Atom::known("monitor_name")),
             Term::Atom(our_name.clone()),
             Term::Atom(our_node_atom),
         ]),
@@ -574,10 +570,10 @@ async fn link_remote_receives_exit_on_local_death_tokio() {
     let helper_pid = match rpc_call(
         &mut conn,
         &mut rpc,
-        atom("erlang"),
-        atom("whereis"),
+        Atom::known("erlang"),
+        Atom::known("whereis"),
         Term::List {
-            elements: vec![Term::Atom(atom("erly_tklde_helper"))],
+            elements: vec![Term::Atom(Atom::known("erly_tklde_helper"))],
             tail: Box::new(Term::Nil),
         },
     ) {
@@ -591,7 +587,7 @@ async fn link_remote_receives_exit_on_local_death_tokio() {
         &mut rpc,
         "erly_tklde_helper",
         Term::Tuple(vec![
-            Term::Atom(atom("link_pid")),
+            Term::Atom(Atom::known("link_pid")),
             Term::Pid(local_pid.clone()),
         ]),
     );

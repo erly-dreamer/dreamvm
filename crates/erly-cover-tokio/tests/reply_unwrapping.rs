@@ -24,12 +24,8 @@ use erly_symbols::Atom;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn badrpc(reason: Term) -> Term {
@@ -90,7 +86,7 @@ fn native_config_include(module: &str) -> CoverConfig {
     CoverConfig {
         path: CoverPath::Native,
         mode: CoverageMode::Function,
-        module_filter: erly_cover_tokio::ModuleFilter::Include(vec![atom(module)]),
+        module_filter: erly_cover_tokio::ModuleFilter::Include(vec![Atom::known(module)]),
         ..Default::default()
     }
 }
@@ -427,7 +423,7 @@ async fn snapshot_line_mode_returns_line_entries() {
     let config = CoverConfig {
         path: CoverPath::Native,
         mode: CoverageMode::Line,
-        module_filter: erly_cover_tokio::ModuleFilter::Include(vec![atom("my_mod")]),
+        module_filter: erly_cover_tokio::ModuleFilter::Include(vec![Atom::known("my_mod")]),
         ..Default::default()
     };
     client.begin(config).await.unwrap();

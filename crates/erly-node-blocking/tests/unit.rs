@@ -107,10 +107,6 @@ fn node_name(s: &str) -> NodeName {
     NodeName::parse(s).expect("valid node name in test")
 }
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom in test")
-}
-
 fn bind_addr() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
@@ -154,7 +150,7 @@ fn make_config_named(name: &str, creation: u32, cookie: &str) -> NodeConfig {
 }
 
 fn make_pid(node: &str, id: u32) -> Pid {
-    Pid::new(atom(node), id, 0, 1)
+    Pid::new(Atom::known(node), id, 0, 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -200,7 +196,7 @@ fn config_missing_cookie_not_rejected() {
 
 #[test]
 fn pid_allocation_monotonic() {
-    let node = atom("test@127.0.0.1");
+    let node = Atom::known("test@127.0.0.1");
     let mut reg = ProcessRegistry::new(node, 1);
 
     let p0 = reg.allocate_pid();
@@ -217,7 +213,7 @@ fn pid_allocation_monotonic() {
 
 #[test]
 fn pid_serial_increments_on_id_wrap() {
-    let node = atom("test@127.0.0.1");
+    let node = Atom::known("test@127.0.0.1");
     let mut reg = ProcessRegistry::new(node, 1);
 
     // Wind next_id up to u32::MAX - 1.
@@ -247,7 +243,7 @@ fn pid_serial_increments_on_id_wrap() {
 
 #[test]
 fn ref_allocation_produces_distinct_refs() {
-    let node = atom("test@127.0.0.1");
+    let node = Atom::known("test@127.0.0.1");
     let mut reg = ProcessRegistry::new(node, 1);
 
     let r0 = reg.allocate_ref();
@@ -261,7 +257,7 @@ fn ref_allocation_produces_distinct_refs() {
 
 #[test]
 fn ref_allocation_low_word_increments_first() {
-    let node = atom("test@127.0.0.1");
+    let node = Atom::known("test@127.0.0.1");
     let mut reg = ProcessRegistry::new(node, 1);
 
     let r0 = reg.allocate_ref();
@@ -280,7 +276,7 @@ fn ref_allocation_low_word_increments_first() {
 #[test]
 fn named_registry_register_whereis_unregister() {
     let mut reg = NamedProcessRegistry::new();
-    let name = atom("foo");
+    let name = Atom::known("foo");
     let pid = make_pid("test@127.0.0.1", 1);
 
     reg.register_name(name.clone(), pid.clone())
@@ -296,7 +292,7 @@ fn named_registry_register_whereis_unregister() {
 #[test]
 fn named_registry_duplicate_registration_errors_with_existing_pid() {
     let mut reg = NamedProcessRegistry::new();
-    let name = atom("bar");
+    let name = Atom::known("bar");
     let pid1 = make_pid("test@127.0.0.1", 1);
     let pid2 = make_pid("test@127.0.0.1", 2);
 
@@ -315,7 +311,7 @@ fn named_registry_duplicate_registration_errors_with_existing_pid() {
 #[test]
 fn named_registry_unregister_absent_errors() {
     let mut reg = NamedProcessRegistry::new();
-    let name = atom("ghost");
+    let name = Atom::known("ghost");
 
     let err = reg.unregister_name(name.clone()).unwrap_err();
     match err {
@@ -327,11 +323,11 @@ fn named_registry_unregister_absent_errors() {
 #[test]
 fn named_registry_registered_names_sorted() {
     let mut reg = NamedProcessRegistry::new();
-    reg.register_name(atom("zebra"), make_pid("test@127.0.0.1", 3))
+    reg.register_name(Atom::known("zebra"), make_pid("test@127.0.0.1", 3))
         .unwrap();
-    reg.register_name(atom("alpha"), make_pid("test@127.0.0.1", 1))
+    reg.register_name(Atom::known("alpha"), make_pid("test@127.0.0.1", 1))
         .unwrap();
-    reg.register_name(atom("mango"), make_pid("test@127.0.0.1", 2))
+    reg.register_name(Atom::known("mango"), make_pid("test@127.0.0.1", 2))
         .unwrap();
 
     let names = reg.registered_names();
@@ -402,7 +398,7 @@ fn node_start_no_epmd_composes_registries() {
     // Subscribe before register: OTP `erlang:register/2` rejects a dead pid
     // with `badarg`; in erly, "alive" = "has a subscribed mailbox."
     let _mb = node.subscribe(p.clone()).expect("subscribe");
-    let name = atom("svc");
+    let name = Atom::known("svc");
     node.register_name(name.clone(), p.clone()).unwrap();
     assert_eq!(node.whereis(&name), Some(p));
     node.shutdown().unwrap();
@@ -845,7 +841,7 @@ fn mailbox_try_recv_returns_enqueued_message() {
     let pid = node.local_pid();
     let mut mailbox = node.subscribe(pid.clone()).unwrap();
 
-    let msg = Term::Atom(atom("hello"));
+    let msg = Term::Atom(Atom::known("hello"));
     node.send(SendTarget::LocalPid(pid), msg.clone()).unwrap();
 
     let event = mailbox.try_recv().unwrap().expect("should have a message");
@@ -885,7 +881,7 @@ fn send_to_local_name_delivers_message() {
     let mut node = Node::start_no_epmd(make_config(1)).unwrap();
     let pid = node.local_pid();
     let mut mailbox = node.subscribe(pid.clone()).unwrap();
-    let name = atom("myservice");
+    let name = Atom::known("myservice");
     node.register_name(name.clone(), pid.clone()).unwrap();
 
     let msg = Term::SmallInteger(99);
@@ -899,7 +895,7 @@ fn send_to_local_name_delivers_message() {
 #[test]
 fn send_to_unregistered_name_returns_error() {
     let mut node = Node::start_no_epmd(make_config(1)).unwrap();
-    let name = atom("ghost_service");
+    let name = Atom::known("ghost_service");
     let err = node
         .send(SendTarget::LocalName(name.clone()), Term::Nil)
         .unwrap_err();
@@ -969,7 +965,7 @@ fn gen_call_try_from_term_alias_path() {
         elements: vec![Term::Atom(alias_atom_val)],
         tail: Box::new(Term::Reference(mref.clone())),
     };
-    let request = Term::Atom(atom("get_state"));
+    let request = Term::Atom(Atom::known("get_state"));
     let term = make_gen_call_term(pid.clone(), alias_tag, request.clone());
 
     let env = GenCallEnvelope::try_from_term(&term).expect("should decode");
@@ -999,7 +995,7 @@ fn gen_call_try_from_term_wrong_atom_returns_none() {
 fn kill_subscription_dead_letters_after_max_exceeded() {
     let mut node = Node::start_no_epmd(make_config(1)).unwrap();
     let pid = node.local_pid();
-    let kill_reason = Term::Atom(atom("killed"));
+    let kill_reason = Term::Atom(Atom::known("killed"));
     let policy = MailboxOverflowPolicy::KillSubscription {
         max: 1,
         reason: kill_reason.clone(),
@@ -1195,7 +1191,7 @@ fn system_message_suspend_replies_bare_ok() {
     impl SystemMessageHandler for SuspendHandler {
         fn handle(&self, _from_pid: Pid, message: SystemMessage) -> Option<Term> {
             match message {
-                SystemMessage::Suspend => Some(Term::Atom(atom("ok"))),
+                SystemMessage::Suspend => Some(Term::Atom(Atom::known("ok"))),
                 _ => None,
             }
         }
@@ -1223,12 +1219,12 @@ fn system_message_suspend_replies_bare_ok() {
     let from_pid = make_pid_for_peer(peer_name_str, 1);
     let tag_ref = make_ref_for_peer(peer_name_str);
     let msg = Term::Tuple(vec![
-        Term::Atom(atom("system")),
+        Term::Atom(Atom::known("system")),
         Term::Tuple(vec![
             Term::Pid(from_pid.clone()),
             Term::Reference(tag_ref.clone()),
         ]),
-        Term::Atom(atom("suspend")),
+        Term::Atom(Atom::known("suspend")),
     ]);
 
     peer_conn
@@ -1265,7 +1261,7 @@ fn system_message_suspend_replies_bare_ok() {
     let payload = reply_payload.expect("peer should receive a {Tag, reply} sys reply");
     assert_eq!(
         payload,
-        Term::Atom(atom("ok")),
+        Term::Atom(Atom::known("ok")),
         "sys:suspend must reply the bare atom `ok`, not `{{ok, ok}}`; got {payload:?}"
     );
 }
@@ -1949,7 +1945,7 @@ fn kill_signal_is_not_trappable() {
     mailbox.set_trap_exit(true);
 
     // Send kill -- must not appear in the mailbox; subscription must die.
-    let kill = Term::Atom(atom("kill"));
+    let kill = Term::Atom(Atom::known("kill"));
     node.exit(pid, kill).expect("exit should not error");
 
     // Subscription must be dead after kill.
@@ -1984,7 +1980,7 @@ fn kill_reason_is_translated_to_killed_for_linked_processes() {
         .expect("link");
 
     // Kill victim with reason `kill`.
-    let kill = Term::Atom(atom("kill"));
+    let kill = Term::Atom(Atom::known("kill"));
     node.exit(victim, kill).expect("exit should not error");
 
     // Observer should receive EXIT with reason `killed`, not `kill`.
@@ -1993,7 +1989,7 @@ fn kill_reason_is_translated_to_killed_for_linked_processes() {
         Some(MailboxEvent::Exit { reason, .. }) => {
             assert_eq!(
                 reason,
-                Term::Atom(atom("killed")),
+                Term::Atom(Atom::known("killed")),
                 "linked process must see reason `killed`, not `kill`; got {reason:?}"
             );
         }
@@ -2021,7 +2017,7 @@ fn normal_link_exit_does_not_kill_non_trapping_process() {
         .expect("link");
 
     // `exiter` exits with `normal` -- survivor should survive (ignore).
-    let normal = Term::Atom(atom("normal"));
+    let normal = Term::Atom(Atom::known("normal"));
     node.exit(exiter, normal).expect("exit should not error");
 
     // Survivor mailbox should be alive and empty.
@@ -2066,8 +2062,8 @@ fn unanswered_spawn_request_is_pruned_on_peer_disconnect() {
             request_id: make_ref_for_peer(peer_name_str),
             from: make_pid_for_peer(peer_name_str, 1),
             group_leader: make_pid_for_peer(peer_name_str, 2),
-            module: atom("some_module"),
-            function: atom("some_fun"),
+            module: Atom::known("some_module"),
+            function: Atom::known("some_fun"),
             arity: 0,
             options: vec![SpawnOption::Monitor],
             arg_list: Term::Nil,
@@ -2133,8 +2129,8 @@ fn inbound_spawn_request_event_reply_carries_flags() {
             request_id: req_ref.clone(),
             from: spawner_pid.clone(),
             group_leader,
-            module: atom("some_module"),
-            function: atom("some_fun"),
+            module: Atom::known("some_module"),
+            function: Atom::known("some_fun"),
             arity: 0,
             options: vec![SpawnOption::Link, SpawnOption::Monitor],
             arg_list: Term::Nil,
@@ -2255,8 +2251,8 @@ fn accepted_spawn_monitor_fires_remote_monitor_p_exit_on_exit() {
             request_id: req_ref.clone(),
             from: spawner_pid.clone(),
             group_leader,
-            module: atom("erpc"),
-            function: atom("execute_call"),
+            module: Atom::known("erpc"),
+            function: Atom::known("execute_call"),
             arity: 0,
             options: vec![SpawnOption::Monitor],
             arg_list: Term::Nil,
@@ -2304,8 +2300,8 @@ fn accepted_spawn_monitor_fires_remote_monitor_p_exit_on_exit() {
     // The accepted local pid exits with the erpc-style result reason.
     let result_reason = Term::Tuple(vec![
         Term::Reference(req_ref.clone()),
-        Term::Atom(atom("return")),
-        Term::Atom(atom("blocking_ok")),
+        Term::Atom(Atom::known("return")),
+        Term::Atom(Atom::known("blocking_ok")),
     ]);
     node.exit(spawned_pid.clone(), result_reason.clone())
         .expect("exit accepted-spawn pid");
@@ -2389,9 +2385,9 @@ fn spawn_request_args_is_single_term() {
     );
 
     // Build arg list [a, b, c] as a Term::List.
-    let a = Term::Atom(atom("a"));
-    let b = Term::Atom(atom("b"));
-    let c = Term::Atom(atom("c"));
+    let a = Term::Atom(Atom::known("a"));
+    let b = Term::Atom(Atom::known("b"));
+    let c = Term::Atom(Atom::known("c"));
     let arg_list = Term::List {
         elements: vec![a.clone(), b.clone(), c.clone()],
         tail: Box::new(Term::Nil),
@@ -2406,8 +2402,8 @@ fn spawn_request_args_is_single_term() {
             request_id: req_ref.clone(),
             from: spawner.clone(),
             group_leader: gl,
-            module: atom("my_mod"),
-            function: atom("my_fun"),
+            module: Atom::known("my_mod"),
+            function: Atom::known("my_fun"),
             arity: 3,
             options: vec![SpawnOption::Link],
             arg_list: arg_list.clone(),
@@ -2450,7 +2446,7 @@ fn process_info_registered_name_unnamed_returns_bare_list() {
     let pid = node.local_pid();
     let _ = node.subscribe(pid.clone()).expect("subscribe fresh pid");
 
-    let key = Term::Atom(atom("registered_name"));
+    let key = Term::Atom(Atom::known("registered_name"));
     let reply = node._test_process_info_reply(&pid, &key);
 
     let empty_list = Term::List {
@@ -2482,26 +2478,26 @@ fn process_info_monitors_named_target_includes_node() {
     // Name)` fires an immediate noproc DOWN (and records nothing) when the
     // name is unregistered, so the monitor must point at a registered pid
     // for `process_info(Pid, monitors)` to surface it at all.
-    let target_name = atom("some_service");
+    let target_name = Atom::known("some_service");
     node.register_name(target_name.clone(), watcher.clone())
         .expect("register target name");
     node.monitor(watcher.clone(), MonitorTarget::Name(target_name.clone()))
         .expect("monitor");
 
-    let key = Term::Atom(atom("monitors"));
+    let key = Term::Atom(Atom::known("monitors"));
     let reply = node._test_process_info_reply(&watcher, &key);
 
     // Single-item form returns {monitors, [{process, {some_service, node_name}}]}.
     let node_name_atom = Term::Atom(Atom::from_utf8(b"test@127.0.0.1").expect("valid atom"));
     let expected_entry = Term::Tuple(vec![
-        Term::Atom(atom("process")),
+        Term::Atom(Atom::known("process")),
         Term::Tuple(vec![Term::Atom(target_name), node_name_atom]),
     ]);
     let monitors_list = Term::List {
         elements: vec![expected_entry],
         tail: Box::new(Term::Nil),
     };
-    let expected = Term::Tuple(vec![Term::Atom(atom("monitors")), monitors_list]);
+    let expected = Term::Tuple(vec![Term::Atom(Atom::known("monitors")), monitors_list]);
 
     assert_eq!(
         reply, expected,
@@ -2529,24 +2525,24 @@ fn process_info_monitors_remote_named_target_uses_remote_node() {
 
     // Monitor a registered name on a remote peer. The peer need not be
     // connected for the monitor registry to record the target node.
-    let target_name = atom("some_service");
+    let target_name = Atom::known("some_service");
     let remote = node_name("other@127.0.0.1");
     node.monitor_named(watcher.clone(), target_name.clone(), remote.clone())
         .expect("monitor_named");
 
-    let key = Term::Atom(atom("monitors"));
+    let key = Term::Atom(Atom::known("monitors"));
     let reply = node._test_process_info_reply(&watcher, &key);
 
     let remote_atom = Term::Atom(Atom::from_utf8(remote.as_str().as_bytes()).expect("valid atom"));
     let expected_entry = Term::Tuple(vec![
-        Term::Atom(atom("process")),
+        Term::Atom(Atom::known("process")),
         Term::Tuple(vec![Term::Atom(target_name), remote_atom]),
     ]);
     let monitors_list = Term::List {
         elements: vec![expected_entry],
         tail: Box::new(Term::Nil),
     };
-    let expected = Term::Tuple(vec![Term::Atom(atom("monitors")), monitors_list]);
+    let expected = Term::Tuple(vec![Term::Atom(Atom::known("monitors")), monitors_list]);
 
     assert_eq!(
         reply, expected,
@@ -2595,7 +2591,7 @@ fn exit_normal_to_non_trapping_is_ignored() {
         .expect("monitor");
 
     // Send normal exit to non-trapping target -- must be a no-op.
-    let normal = Term::Atom(atom("normal"));
+    let normal = Term::Atom(Atom::known("normal"));
     node.exit(target.clone(), normal)
         .expect("exit should not error");
 
@@ -2635,7 +2631,7 @@ fn exit_normal_to_trapping_delivers_exit_message() {
     let mut mailbox = node.subscribe(pid.clone()).expect("subscribe");
     mailbox.set_trap_exit(true);
 
-    let normal = Term::Atom(atom("normal"));
+    let normal = Term::Atom(Atom::known("normal"));
     node.exit(pid.clone(), normal.clone())
         .expect("exit should not error");
 
@@ -2677,7 +2673,7 @@ fn exit_kill_to_non_trapping_propagates_as_killed() {
     node.monitor(watcher.clone(), MonitorTarget::Pid(target.clone()))
         .expect("monitor");
 
-    let kill = Term::Atom(atom("kill"));
+    let kill = Term::Atom(Atom::known("kill"));
     node.exit(target.clone(), kill)
         .expect("exit should not error");
 
@@ -2697,7 +2693,7 @@ fn exit_kill_to_non_trapping_propagates_as_killed() {
         MailboxEvent::MonitorDown { reason, .. } => {
             assert_eq!(
                 reason,
-                Term::Atom(atom("killed")),
+                Term::Atom(Atom::known("killed")),
                 "MonitorDown reason must be `killed` after kill signal; got {reason:?}"
             );
         }
@@ -2716,7 +2712,7 @@ fn exit_kill_to_trapping_bypasses_trap() {
     let mut mailbox = node.subscribe(pid.clone()).expect("subscribe");
     mailbox.set_trap_exit(true);
 
-    let kill = Term::Atom(atom("kill"));
+    let kill = Term::Atom(Atom::known("kill"));
     node.exit(pid.clone(), kill).expect("exit should not error");
 
     // Must be dead (Killed), NOT an Exit message in the mailbox.
@@ -2750,7 +2746,10 @@ fn exit_arbitrary_reason_kills_non_trapping_and_monitor_down_carries_reason() {
         .expect("monitor");
 
     // Build `{shutdown, foo}`.
-    let reason = Term::Tuple(vec![Term::Atom(atom("shutdown")), Term::Atom(atom("foo"))]);
+    let reason = Term::Tuple(vec![
+        Term::Atom(Atom::known("shutdown")),
+        Term::Atom(Atom::known("foo")),
+    ]);
     node.exit(target.clone(), reason.clone())
         .expect("exit should not error");
 
@@ -2814,7 +2813,7 @@ fn inbound_exit2_normal_to_non_trapping_local_pid_is_ignored() {
         .send(DistMessage::Exit2 {
             from: from_pid,
             to: local_pid.clone(),
-            reason: Term::Atom(atom("normal")),
+            reason: Term::Atom(Atom::known("normal")),
             trace_token: None,
         })
         .expect("send Exit2 normal");
@@ -2966,7 +2965,7 @@ fn disconnect_fires_monitor_down_for_remote_named_process() {
             );
             assert_eq!(
                 reason,
-                &Term::Atom(atom("noconnection")),
+                &Term::Atom(Atom::known("noconnection")),
                 "MonitorDown reason must be noconnection; got {reason:?}"
             );
         }
@@ -3496,7 +3495,7 @@ fn altact_sig_send_name_target_delivers_to_named_process() {
     let mut mailbox = node
         .subscribe(local_pid.clone())
         .expect("subscribe local pid");
-    let service_name = atom("my_altact_service");
+    let service_name = Atom::known("my_altact_service");
     node.register_name(service_name.clone(), local_pid.clone())
         .expect("register name");
 
@@ -3571,7 +3570,7 @@ fn altact_sig_send_pid_target_exit_delivers_exit_signal() {
     mailbox.set_trap_exit(true);
 
     let from_pid = make_pid_for_peer(peer_name_str, 1);
-    let reason = Term::Atom(atom("remote_crash"));
+    let reason = Term::Atom(Atom::known("remote_crash"));
 
     peer_conn
         .send(DistMessage::AltactSigSend {
@@ -3655,7 +3654,7 @@ fn monitored_by_lists_name_targeted_inbound_monitor() {
     let _mailbox = node
         .subscribe(local_pid.clone())
         .expect("subscribe local pid");
-    let service_name = atom("my_monitored_service");
+    let service_name = Atom::known("my_monitored_service");
     node.register_name(service_name.clone(), local_pid.clone())
         .expect("register name");
 
@@ -3673,9 +3672,9 @@ fn monitored_by_lists_name_targeted_inbound_monitor() {
     // Drive both sides so the MonitorP reaches and routes through the node.
     let deadline = std::time::Instant::now() + Duration::from_millis(500);
     let mut found = false;
-    let key = Term::Atom(atom("monitored_by"));
+    let key = Term::Atom(Atom::known("monitored_by"));
     let expected = Term::Tuple(vec![
-        Term::Atom(atom("monitored_by")),
+        Term::Atom(Atom::known("monitored_by")),
         Term::List {
             elements: vec![Term::Pid(watcher.clone())],
             tail: Box::new(Term::Nil),
@@ -3737,7 +3736,7 @@ fn inbound_monitor_p_unresolvable_name_records_nothing() {
 
     let watcher = make_pid_for_peer(peer_name_str, 11);
     let mref = make_ref_for_peer(peer_name_str);
-    let unregistered = atom("no_such_name");
+    let unregistered = Atom::known("no_such_name");
 
     peer_conn
         .send(DistMessage::MonitorP {
@@ -3795,20 +3794,20 @@ fn honest_stub_sends_init_connect_ack_then_in_sync() {
     );
 
     // Build a known HisTag for the init_connect message.
-    let his_tag = Term::Atom(atom("his_tag_12345"));
+    let his_tag = Term::Atom(Atom::known("his_tag_12345"));
     // Wire: {$gen_cast, {init_connect, {5, HisTag}, peer_node, {locker, [], [], self}}}
-    let gen_cast_atom = atom("$gen_cast");
-    let global_ns_atom = atom("global_name_server");
+    let gen_cast_atom = Atom::known("$gen_cast");
+    let global_ns_atom = Atom::known("global_name_server");
     let peer_pid = make_pid_for_peer(peer_name_str, 1);
     let init_connect_inner = Term::Tuple(vec![
-        Term::Atom(atom("init_connect")),
+        Term::Atom(Atom::known("init_connect")),
         // {5, HisTag} -- {Vsn, HisTag}
         Term::Tuple(vec![Term::Integer(5), his_tag.clone()]),
         // node() = peer node name
-        Term::Atom(atom(peer_name_str)),
+        Term::Atom(Atom::known(peer_name_str)),
         // {locker, _, [], self} -- simplified locker term
         Term::Tuple(vec![
-            Term::Atom(atom("locker")),
+            Term::Atom(Atom::known("locker")),
             Term::Nil,
             Term::Nil,
             Term::Pid(peer_pid.clone()),
@@ -3877,7 +3876,7 @@ fn honest_stub_sends_init_connect_ack_then_in_sync() {
     };
     assert_eq!(
         ack_inner[0],
-        Term::Atom(atom("init_connect_ack")),
+        Term::Atom(Atom::known("init_connect_ack")),
         "first message [0] must be init_connect_ack; got {:?}",
         ack_inner[0]
     );
@@ -3904,7 +3903,7 @@ fn honest_stub_sends_init_connect_ack_then_in_sync() {
     };
     assert_eq!(
         in_sync_inner[0],
-        Term::Atom(atom("in_sync")),
+        Term::Atom(Atom::known("in_sync")),
         "second message inner[0] must be in_sync; got {:?}",
         in_sync_inner[0]
     );
@@ -3948,25 +3947,28 @@ fn custom_strategy_in_sync_on_init_connect_sends_ack_first() {
         500,
     );
 
-    let his_tag = Term::Atom(atom("custom_his_tag_98765"));
+    let his_tag = Term::Atom(Atom::known("custom_his_tag_98765"));
     let peer_pid = make_pid_for_peer(peer_name_str, 1);
     let init_connect_inner = Term::Tuple(vec![
-        Term::Atom(atom("init_connect")),
+        Term::Atom(Atom::known("init_connect")),
         Term::Tuple(vec![Term::Integer(5), his_tag.clone()]),
-        Term::Atom(atom(peer_name_str)),
+        Term::Atom(Atom::known(peer_name_str)),
         Term::Tuple(vec![
-            Term::Atom(atom("locker")),
+            Term::Atom(Atom::known("locker")),
             Term::Nil,
             Term::Nil,
             Term::Pid(peer_pid.clone()),
         ]),
     ]);
-    let init_connect_msg = Term::Tuple(vec![Term::Atom(atom("$gen_cast")), init_connect_inner]);
+    let init_connect_msg = Term::Tuple(vec![
+        Term::Atom(Atom::known("$gen_cast")),
+        init_connect_inner,
+    ]);
 
     peer_conn
         .send(DistMessage::RegSend {
             from: peer_pid,
-            to_name: atom("global_name_server"),
+            to_name: Atom::known("global_name_server"),
             message: init_connect_msg,
             trace_token: None,
         })
@@ -4011,7 +4013,7 @@ fn custom_strategy_in_sync_on_init_connect_sends_ack_first() {
     };
     assert_eq!(
         ack_inner[0],
-        Term::Atom(atom("init_connect_ack")),
+        Term::Atom(Atom::known("init_connect_ack")),
         "first message must be init_connect_ack; got {:?}",
         ack_inner[0]
     );
@@ -4059,17 +4061,17 @@ fn rex_unsupported_mfa_replies_badrpc_undef() {
     let peer_pid = make_pid_for_peer(peer_name_str, 1);
     let mref = make_ref_for_peer(peer_name_str);
     let request = Term::Tuple(vec![
-        Term::Atom(atom("call")),
-        Term::Atom(atom("code")),
-        Term::Atom(atom("which")),
+        Term::Atom(Atom::known("call")),
+        Term::Atom(Atom::known("code")),
+        Term::Atom(Atom::known("which")),
         Term::List {
-            elements: vec![Term::Atom(atom("foo"))],
+            elements: vec![Term::Atom(Atom::known("foo"))],
             tail: Box::new(Term::Nil),
         },
         Term::Pid(peer_pid.clone()),
     ]);
     let gen_call = Term::Tuple(vec![
-        Term::Atom(atom("$gen_call")),
+        Term::Atom(Atom::known("$gen_call")),
         Term::Tuple(vec![
             Term::Pid(peer_pid.clone()),
             Term::Reference(mref.clone()),
@@ -4080,7 +4082,7 @@ fn rex_unsupported_mfa_replies_badrpc_undef() {
     peer_conn
         .send(DistMessage::RegSend {
             from: peer_pid.clone(),
-            to_name: atom("rex"),
+            to_name: Atom::known("rex"),
             message: gen_call,
             trace_token: None,
         })
@@ -4115,20 +4117,20 @@ fn rex_unsupported_mfa_replies_badrpc_undef() {
 
     // Expected: {badrpc, {'EXIT', {undef, [{code, which, [foo], []}]}}}
     let frame = Term::Tuple(vec![
-        Term::Atom(atom("code")),
-        Term::Atom(atom("which")),
+        Term::Atom(Atom::known("code")),
+        Term::Atom(Atom::known("which")),
         Term::List {
-            elements: vec![Term::Atom(atom("foo"))],
+            elements: vec![Term::Atom(Atom::known("foo"))],
             tail: Box::new(Term::Nil),
         },
         Term::Nil,
     ]);
     let expected = Term::Tuple(vec![
-        Term::Atom(atom("badrpc")),
+        Term::Atom(Atom::known("badrpc")),
         Term::Tuple(vec![
-            Term::Atom(atom("EXIT")),
+            Term::Atom(Atom::known("EXIT")),
             Term::Tuple(vec![
-                Term::Atom(atom("undef")),
+                Term::Atom(Atom::known("undef")),
                 Term::List {
                     elements: vec![frame],
                     tail: Box::new(Term::Nil),
@@ -4511,17 +4513,17 @@ fn net_kernel_get_state_classifies_as_get_state() {
     let from_pid = make_pid_for_peer(peer_name_str, 1);
     let tag_ref = make_ref_for_peer(peer_name_str);
     let gen_call = Term::Tuple(vec![
-        Term::Atom(atom("$gen_call")),
+        Term::Atom(Atom::known("$gen_call")),
         Term::Tuple(vec![
             Term::Pid(from_pid.clone()),
             Term::Reference(tag_ref.clone()),
         ]),
-        Term::Atom(atom("get_state")),
+        Term::Atom(Atom::known("get_state")),
     ]);
     peer_conn
         .send(DistMessage::RegSend {
             from: from_pid.clone(),
-            to_name: atom("net_kernel"),
+            to_name: Atom::known("net_kernel"),
             message: gen_call,
             trace_token: None,
         })
@@ -4576,17 +4578,17 @@ fn net_kernel_get_state_reply_shape_shortnames() {
     let from_pid = make_pid_for_peer(peer_name_str, 1);
     let tag_ref = make_ref_for_peer(peer_name_str);
     let gen_call = Term::Tuple(vec![
-        Term::Atom(atom("$gen_call")),
+        Term::Atom(Atom::known("$gen_call")),
         Term::Tuple(vec![
             Term::Pid(from_pid.clone()),
             Term::Reference(tag_ref.clone()),
         ]),
-        Term::Atom(atom("get_state")),
+        Term::Atom(Atom::known("get_state")),
     ]);
     peer_conn
         .send(DistMessage::RegSend {
             from: from_pid.clone(),
-            to_name: atom("net_kernel"),
+            to_name: Atom::known("net_kernel"),
             message: gen_call,
             trace_token: None,
         })
@@ -4664,17 +4666,17 @@ fn net_kernel_get_state_reply_shape_longnames() {
     let from_pid = make_pid_for_peer(peer_name_str, 1);
     let tag_ref = make_ref_for_peer(peer_name_str);
     let gen_call = Term::Tuple(vec![
-        Term::Atom(atom("$gen_call")),
+        Term::Atom(Atom::known("$gen_call")),
         Term::Tuple(vec![
             Term::Pid(from_pid.clone()),
             Term::Reference(tag_ref.clone()),
         ]),
-        Term::Atom(atom("get_state")),
+        Term::Atom(Atom::known("get_state")),
     ]);
     peer_conn
         .send(DistMessage::RegSend {
             from: from_pid.clone(),
-            to_name: atom("net_kernel"),
+            to_name: Atom::known("net_kernel"),
             message: gen_call,
             trace_token: None,
         })
@@ -4843,7 +4845,7 @@ fn inbound_gen_call_reply_round_trips_through_node() {
     let cookie = "gencall_rt_cookie";
     let node_name_str = "gencall_rt_node@127.0.0.1";
     let peer_name_str = "gencall_rt_peer@127.0.0.1";
-    let service_name = atom("erly_rt_svc");
+    let service_name = Atom::known("erly_rt_svc");
 
     let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
 
@@ -4870,15 +4872,15 @@ fn inbound_gen_call_reply_round_trips_through_node() {
     // This matches what MockAdapter::with_inbound_call fabricates (alias path,
     // not the bare-mref local path), so the node's reply will use AliasSend.
     let caller_pid = make_pid_for_peer(peer_name_str, 1);
-    let alias_ref = Ref::new(atom(peer_name_str), 1, &[10, 20, 30]).expect("valid ref");
+    let alias_ref = Ref::new(Atom::known(peer_name_str), 1, &[10, 20, 30]).expect("valid ref");
     let alias_tag = Term::List {
-        elements: vec![Term::Atom(atom("alias"))],
+        elements: vec![Term::Atom(Atom::known("alias"))],
         tail: Box::new(Term::Reference(alias_ref.clone())),
     };
     let gen_call_term = Term::Tuple(vec![
-        Term::Atom(atom("$gen_call")),
+        Term::Atom(Atom::known("$gen_call")),
         Term::Tuple(vec![Term::Pid(caller_pid.clone()), alias_tag]),
-        Term::Atom(atom("ping")),
+        Term::Atom(Atom::known("ping")),
     ]);
 
     peer_conn
@@ -4911,7 +4913,7 @@ fn inbound_gen_call_reply_round_trips_through_node() {
     };
     assert_eq!(
         envelope.request,
-        Term::Atom(atom("ping")),
+        Term::Atom(Atom::known("ping")),
         "envelope request must be 'ping'"
     );
     assert!(
@@ -4921,7 +4923,7 @@ fn inbound_gen_call_reply_round_trips_through_node() {
     );
 
     // Reply via Node::reply_gen_call. The alias path routes as AliasSend.
-    node.reply_gen_call(&envelope, Term::Atom(atom("pong")))
+    node.reply_gen_call(&envelope, Term::Atom(Atom::known("pong")))
         .expect("reply_gen_call ok");
 
     // Drive both sides until the peer's connection receives the AliasSend.
@@ -4956,7 +4958,7 @@ fn inbound_gen_call_reply_round_trips_through_node() {
         Term::Tuple(ref parts) if parts.len() == 2 => {
             assert_eq!(
                 parts[1],
-                Term::Atom(atom("pong")),
+                Term::Atom(Atom::known("pong")),
                 "reply payload must be 'pong'; got {:?}",
                 parts[1]
             );
@@ -5031,8 +5033,8 @@ fn inbound_exit2_to_unsubscribed_pid_fires_down_to_watcher() {
 
     // Peer sends Exit2 with a non-normal reason to the unsubscribed target.
     let reason = Term::Tuple(vec![
-        Term::Atom(atom("shutdown")),
-        Term::Atom(atom("peer_exit")),
+        Term::Atom(Atom::known("shutdown")),
+        Term::Atom(Atom::known("peer_exit")),
     ]);
     let from_pid = make_pid_for_peer(peer_name_str, 1);
     peer_conn
@@ -5122,7 +5124,7 @@ fn reply_gen_call_emits_aliassend_for_inbound_call() {
     // by name via RegSend.
     let service = node.local_pid();
     let mut svc_mb = node.subscribe(service.clone()).expect("subscribe service");
-    let svc_name = atom("reply_alias_svc");
+    let svc_name = Atom::known("reply_alias_svc");
     node.register_name(svc_name.clone(), service.clone())
         .expect("register_name should succeed");
 
@@ -5131,13 +5133,13 @@ fn reply_gen_call_emits_aliassend_for_inbound_call() {
     // The peer pid and alias ref are peer-side identities.
     let from_pid = make_pid_for_peer(peer_name_str, 1);
     let alias_ref = make_ref_for_peer(peer_name_str);
-    let alias_atom_val = atom("alias");
+    let alias_atom_val = Atom::known("alias");
     let alias_tag = Term::List {
         elements: vec![Term::Atom(alias_atom_val)],
         tail: Box::new(Term::Reference(alias_ref.clone())),
     };
-    let gen_call_atom = atom("$gen_call");
-    let request = Term::Atom(atom("ping"));
+    let gen_call_atom = Atom::known("$gen_call");
+    let request = Term::Atom(Atom::known("ping"));
     let envelope_term = Term::Tuple(vec![
         Term::Atom(gen_call_atom),
         Term::Tuple(vec![Term::Pid(from_pid.clone()), alias_tag]),
@@ -5186,7 +5188,7 @@ fn reply_gen_call_emits_aliassend_for_inbound_call() {
     );
 
     // Host replies via reply_gen_call.
-    let reply_term = Term::Atom(atom("pong"));
+    let reply_term = Term::Atom(Atom::known("pong"));
     node.reply_gen_call(&gen_call_envelope, reply_term.clone())
         .expect("reply_gen_call must succeed");
 
@@ -5266,8 +5268,8 @@ fn spawn_defer_timeout_unset_preserves_stash() {
             request_id: make_ref_for_peer(peer_name_str),
             from: make_pid_for_peer(peer_name_str, 1),
             group_leader: make_pid_for_peer(peer_name_str, 2),
-            module: atom("some_module"),
-            function: atom("some_fun"),
+            module: Atom::known("some_module"),
+            function: Atom::known("some_fun"),
             arity: 0,
             options: vec![SpawnOption::Monitor],
             arg_list: erly_etf::Term::Nil,
@@ -5346,8 +5348,8 @@ fn spawn_defer_timeout_expires_stale_stash() {
             request_id: req_ref.clone(),
             from: make_pid_for_peer(peer_name_str, 1),
             group_leader: make_pid_for_peer(peer_name_str, 2),
-            module: atom("some_module"),
-            function: atom("some_fun"),
+            module: Atom::known("some_module"),
+            function: Atom::known("some_fun"),
             arity: 0,
             options: vec![SpawnOption::Monitor],
             arg_list: erly_etf::Term::Nil,
@@ -5449,8 +5451,8 @@ fn spawn_defer_timeout_fresh_stash_not_swept() {
             request_id: req_ref.clone(),
             from: make_pid_for_peer(peer_name_str, 1),
             group_leader: make_pid_for_peer(peer_name_str, 2),
-            module: atom("some_module"),
-            function: atom("some_fun"),
+            module: Atom::known("some_module"),
+            function: Atom::known("some_fun"),
             arity: 0,
             options: vec![SpawnOption::Monitor],
             arg_list: erly_etf::Term::Nil,

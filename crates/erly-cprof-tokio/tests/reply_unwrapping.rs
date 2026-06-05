@@ -25,12 +25,8 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn build_live(replies: Vec<Term>) -> CprofTokioClient<MockAsyncAdapter> {
@@ -81,7 +77,7 @@ async fn start_small_integer_reply_returns_count() {
 #[tokio::test]
 async fn start_integer_reply_returns_count() {
     let live = build_live(vec![Term::Integer(1000)]);
-    let result = live.start(&CprofScope::Module(atom("lists"))).await;
+    let result = live.start(&CprofScope::Module(Atom::known("lists"))).await;
     assert!(
         matches!(result, Ok(1000)),
         "expected Ok(1000), got {result:?}"
@@ -203,7 +199,7 @@ async fn analyse_module_valid_reply_returns_analysis() {
     };
     let mod_reply = Term::Tuple(vec![atom_term("lists"), Term::SmallInteger(1), func_list]);
     let live = build_live(vec![mod_reply]);
-    let result = live.analyse_module(&atom("lists"), 1).await;
+    let result = live.analyse_module(&Atom::known("lists"), 1).await;
     assert!(result.is_ok(), "expected Ok(CprofAnalysis), got {result:?}");
 }
 

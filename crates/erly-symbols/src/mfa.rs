@@ -58,14 +58,10 @@ impl fmt::Display for Mfa {
 mod tests {
     use super::*;
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
-
     fn mfa(m: &str, f: &str, a: u32) -> Mfa {
         Mfa {
-            module: atom(m),
-            function: atom(f),
+            module: Atom::known(m),
+            function: Atom::known(f),
             arity: a,
         }
     }
@@ -89,8 +85,8 @@ mod tests {
     fn display_atom_requiring_quotes() {
         // Atom with a space needs single-quoting.
         let m = Mfa {
-            module: atom("hello world"),
-            function: atom("foo"),
+            module: Atom::known("hello world"),
+            function: Atom::known("foo"),
             arity: 1,
         };
         assert_eq!(m.to_string(), "'hello world':foo/1");
@@ -99,8 +95,8 @@ mod tests {
     #[test]
     fn display_function_requiring_quotes() {
         let m = Mfa {
-            module: atom("mod"),
-            function: atom("is-ok?"),
+            module: Atom::known("mod"),
+            function: Atom::known("is-ok?"),
             arity: 0,
         };
         assert_eq!(m.to_string(), "mod:'is-ok?'/0");

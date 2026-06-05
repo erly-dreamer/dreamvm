@@ -635,10 +635,6 @@ fn term_kind(term: &Term) -> &'static str {
 mod tests {
     use super::*;
 
-    fn atom(s: &str) -> Atom {
-        s.parse().unwrap()
-    }
-
     fn layout(
         ram: Vec<Atom>,
         disc: Vec<Atom>,
@@ -660,8 +656,13 @@ mod tests {
     #[test]
     fn dominant_storage_disc_copies_beats_ram_copies() {
         let result = dominant_storage(
-            &atom("t"),
-            &layout(vec![atom("b@host")], vec![atom("a@host")], vec![], vec![]),
+            &Atom::known("t"),
+            &layout(
+                vec![Atom::known("b@host")],
+                vec![Atom::known("a@host")],
+                vec![],
+                vec![],
+            ),
         )
         .expect("should pick a storage");
         assert!(
@@ -674,8 +675,13 @@ mod tests {
     #[test]
     fn dominant_storage_disc_copies_beats_disc_only_copies() {
         let result = dominant_storage(
-            &atom("t"),
-            &layout(vec![], vec![atom("a@host")], vec![atom("b@host")], vec![]),
+            &Atom::known("t"),
+            &layout(
+                vec![],
+                vec![Atom::known("a@host")],
+                vec![Atom::known("b@host")],
+                vec![],
+            ),
         )
         .expect("should pick a storage");
         assert!(
@@ -688,8 +694,13 @@ mod tests {
     #[test]
     fn dominant_storage_ram_copies_beats_disc_only_copies() {
         let result = dominant_storage(
-            &atom("t"),
-            &layout(vec![atom("a@host")], vec![], vec![atom("b@host")], vec![]),
+            &Atom::known("t"),
+            &layout(
+                vec![Atom::known("a@host")],
+                vec![],
+                vec![Atom::known("b@host")],
+                vec![],
+            ),
         )
         .expect("should pick a storage");
         assert!(
@@ -702,12 +713,12 @@ mod tests {
     #[test]
     fn dominant_storage_disc_copies_beats_external() {
         let result = dominant_storage(
-            &atom("t"),
+            &Atom::known("t"),
             &layout(
                 vec![],
-                vec![atom("a@host")],
+                vec![Atom::known("a@host")],
                 vec![],
-                vec![(atom("my_backend"), vec![atom("b@host")])],
+                vec![(Atom::known("my_backend"), vec![Atom::known("b@host")])],
             ),
         )
         .expect("should pick a storage");
@@ -722,15 +733,15 @@ mod tests {
     fn cstruct_with_layout(layout: StorageLayout) -> Cstruct {
         // Storage (dominant) is required to be non-empty for construction;
         // it is irrelevant to storage_for_node, which reads the layout.
-        let storage = dominant_storage(&atom("t"), &layout).expect("non-empty layout");
+        let storage = dominant_storage(&Atom::known("t"), &layout).expect("non-empty layout");
         Cstruct {
-            name: atom("t"),
+            name: Atom::known("t"),
             table_type: TableType::Set,
             storage,
             storage_layout: layout,
             keypos: 2,
-            attributes: vec![atom("key"), atom("val")],
-            record_name: atom("t"),
+            attributes: vec![Atom::known("key"), Atom::known("val")],
+            record_name: Atom::known("t"),
             index: vec![],
             load_order: 0,
             access_mode: AccessMode::ReadWrite,
@@ -741,7 +752,7 @@ mod tests {
             frag_properties: Term::Nil,
             storage_properties: Term::Nil,
             version: Term::Nil,
-            cookie: Term::Atom(atom("undefined")),
+            cookie: Term::Atom(Atom::known("undefined")),
             extras: vec![],
         }
     }
@@ -755,8 +766,8 @@ mod tests {
     #[test]
     fn storage_for_node_classifies_heterogeneous_cluster() {
         let cs = cstruct_with_layout(layout(
-            vec![atom("a@host")],
-            vec![atom("b@host")],
+            vec![Atom::known("a@host")],
+            vec![Atom::known("b@host")],
             vec![],
             vec![],
         ));
@@ -764,14 +775,14 @@ mod tests {
         // The faithful per-node answer.
         assert!(
             matches!(
-                cs.storage_for_node(&atom("b@host")),
+                cs.storage_for_node(&Atom::known("b@host")),
                 Some(Storage::DiscCopies { .. })
             ),
             "b@host should classify as disc_copies"
         );
         assert!(
             matches!(
-                cs.storage_for_node(&atom("a@host")),
+                cs.storage_for_node(&Atom::known("a@host")),
                 Some(Storage::RamCopies { .. })
             ),
             "a@host should classify as ram_copies"
@@ -789,8 +800,8 @@ mod tests {
     // A node holding no replica yields None (OTP's `unknown`).
     #[test]
     fn storage_for_node_unknown_node_is_none() {
-        let cs = cstruct_with_layout(layout(vec![atom("a@host")], vec![], vec![], vec![]));
-        assert_eq!(cs.storage_for_node(&atom("ghost@host")), None);
+        let cs = cstruct_with_layout(layout(vec![Atom::known("a@host")], vec![], vec![], vec![]));
+        assert_eq!(cs.storage_for_node(&Atom::known("ghost@host")), None);
     }
 
     // F-0001: a table may declare more than one external backend.
@@ -803,23 +814,29 @@ mod tests {
             vec![],
             vec![],
             vec![
-                (atom("leveldb_copies"), vec![atom("a@host")]),
-                (atom("rocksdb_copies"), vec![atom("b@host")]),
+                (Atom::known("leveldb_copies"), vec![Atom::known("a@host")]),
+                (Atom::known("rocksdb_copies"), vec![Atom::known("b@host")]),
             ],
         ));
 
-        match cs.storage_for_node(&atom("a@host")) {
-            Some(Storage::External { backend, .. }) => assert_eq!(backend, atom("leveldb_copies")),
+        match cs.storage_for_node(&Atom::known("a@host")) {
+            Some(Storage::External { backend, .. }) => {
+                assert_eq!(backend, Atom::known("leveldb_copies"))
+            }
             other => panic!("expected leveldb_copies External for a@host, got {other:?}"),
         }
-        match cs.storage_for_node(&atom("b@host")) {
-            Some(Storage::External { backend, .. }) => assert_eq!(backend, atom("rocksdb_copies")),
+        match cs.storage_for_node(&Atom::known("b@host")) {
+            Some(Storage::External { backend, .. }) => {
+                assert_eq!(backend, Atom::known("rocksdb_copies"))
+            }
             other => panic!("expected rocksdb_copies External for b@host, got {other:?}"),
         }
 
         // dominant_storage only ever surfaces the first backend.
         match &cs.storage {
-            Storage::External { backend, .. } => assert_eq!(backend, &atom("leveldb_copies")),
+            Storage::External { backend, .. } => {
+                assert_eq!(backend, &Atom::known("leveldb_copies"))
+            }
             other => panic!("expected first External backend as dominant, got {other:?}"),
         }
     }
@@ -849,7 +866,7 @@ mod tests {
     fn decode_index_list_accepts_2_tuple() {
         let input = list_of(vec![Term::Tuple(vec![
             Term::SmallInteger(3),
-            Term::Atom(atom("ordered")),
+            Term::Atom(Atom::known("ordered")),
         ])]);
         let result = decode_index_list(&input).expect("2-tuple is valid");
         assert_eq!(result.len(), 1);
@@ -866,20 +883,20 @@ mod tests {
 
     #[test]
     fn decode_index_list_accepts_bare_atom() {
-        let input = list_of(vec![Term::Atom(atom("email"))]);
+        let input = list_of(vec![Term::Atom(Atom::known("email"))]);
         let result = decode_index_list(&input).expect("bare atom is valid");
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].attribute, Term::Atom(atom("email")));
+        assert_eq!(result[0].attribute, Term::Atom(Atom::known("email")));
     }
 
     #[test]
     fn decode_index_list_accepts_single_atom_tuple() {
-        let input = list_of(vec![Term::Tuple(vec![Term::Atom(atom("email"))])]);
+        let input = list_of(vec![Term::Tuple(vec![Term::Atom(Atom::known("email"))])]);
         let result = decode_index_list(&input).expect("single-atom tuple is valid");
         assert_eq!(result.len(), 1);
         assert_eq!(
             result[0].attribute,
-            Term::Tuple(vec![Term::Atom(atom("email"))])
+            Term::Tuple(vec![Term::Atom(Atom::known("email"))])
         );
     }
 
@@ -888,8 +905,8 @@ mod tests {
     fn decode_index_list_rejects_3_tuple() {
         let input = list_of(vec![Term::Tuple(vec![
             Term::SmallInteger(3),
-            Term::Atom(atom("ordered")),
-            Term::Atom(atom("extra")),
+            Term::Atom(Atom::known("ordered")),
+            Term::Atom(Atom::known("extra")),
         ])]);
         let err = decode_index_list(&input).expect_err("3-tuple must fail");
         assert!(
@@ -927,11 +944,11 @@ mod tests {
     /// (version, attributes, cookie) are deliberately omitted.
     fn minimal_proplist() -> Vec<(Atom, Term)> {
         vec![
-            (atom("type"), Term::Atom(atom("set"))),
+            (Atom::known("type"), Term::Atom(Atom::known("set"))),
             (
-                atom("ram_copies"),
+                Atom::known("ram_copies"),
                 Term::List {
-                    elements: vec![Term::Atom(atom("nonode@nohost"))],
+                    elements: vec![Term::Atom(Atom::known("nonode@nohost"))],
                     tail: Box::new(Term::Nil),
                 },
             ),
@@ -942,7 +959,7 @@ mod tests {
     // {{2,0},[]} when the key is absent from the proplist.
     #[test]
     fn cstruct_absent_version_defaults_to_otp_version_tuple() {
-        let cs = cstruct_from_proplist(atom("t"), &minimal_proplist())
+        let cs = cstruct_from_proplist(Atom::known("t"), &minimal_proplist())
             .expect("minimal proplist is valid");
         let expected = Term::Tuple(vec![
             Term::Tuple(vec![Term::SmallInteger(2), Term::SmallInteger(0)]),
@@ -958,11 +975,11 @@ mod tests {
     // [key, val] when the key is absent from the proplist.
     #[test]
     fn cstruct_absent_attributes_defaults_to_key_val() {
-        let cs = cstruct_from_proplist(atom("t"), &minimal_proplist())
+        let cs = cstruct_from_proplist(Atom::known("t"), &minimal_proplist())
             .expect("minimal proplist is valid");
         assert_eq!(
             cs.attributes,
-            vec![atom("key"), atom("val")],
+            vec![Atom::known("key"), Atom::known("val")],
             "absent attributes must default to [key, val] per OTP list2cs/2"
         );
     }
@@ -985,26 +1002,37 @@ mod tests {
     // `_ => extras.push(...)`.
     #[test]
     fn cstruct_surfaces_well_known_fields_typed() {
-        let snmp = list_of_pairs(vec![(Term::Atom(atom("key")), Term::Atom(atom("integer")))]);
-        let user_props =
-            list_of_pairs(vec![(Term::Atom(atom("owner")), Term::Atom(atom("alice")))]);
+        let snmp = list_of_pairs(vec![(
+            Term::Atom(Atom::known("key")),
+            Term::Atom(Atom::known("integer")),
+        )]);
+        let user_props = list_of_pairs(vec![(
+            Term::Atom(Atom::known("owner")),
+            Term::Atom(Atom::known("alice")),
+        )]);
         let frag = list_of_pairs(vec![(
-            Term::Atom(atom("n_fragments")),
+            Term::Atom(Atom::known("n_fragments")),
             Term::SmallInteger(4),
         )]);
-        let storage = list_of_pairs(vec![(Term::Atom(atom("ets")), Term::Nil)]);
+        let storage = list_of_pairs(vec![(Term::Atom(Atom::known("ets")), Term::Nil)]);
 
         let mut props = minimal_proplist();
-        props.push((atom("load_order"), Term::SmallInteger(7)));
-        props.push((atom("access_mode"), Term::Atom(atom("read_only"))));
-        props.push((atom("majority"), Term::Atom(atom("true"))));
-        props.push((atom("local_content"), Term::Atom(atom("true"))));
-        props.push((atom("snmp"), snmp.clone()));
-        props.push((atom("user_properties"), user_props.clone()));
-        props.push((atom("frag_properties"), frag.clone()));
-        props.push((atom("storage_properties"), storage.clone()));
+        props.push((Atom::known("load_order"), Term::SmallInteger(7)));
+        props.push((
+            Atom::known("access_mode"),
+            Term::Atom(Atom::known("read_only")),
+        ));
+        props.push((Atom::known("majority"), Term::Atom(Atom::known("true"))));
+        props.push((
+            Atom::known("local_content"),
+            Term::Atom(Atom::known("true")),
+        ));
+        props.push((Atom::known("snmp"), snmp.clone()));
+        props.push((Atom::known("user_properties"), user_props.clone()));
+        props.push((Atom::known("frag_properties"), frag.clone()));
+        props.push((Atom::known("storage_properties"), storage.clone()));
 
-        let cs = cstruct_from_proplist(atom("t"), &props).expect("valid proplist");
+        let cs = cstruct_from_proplist(Atom::known("t"), &props).expect("valid proplist");
 
         assert_eq!(cs.load_order, 7);
         assert_eq!(cs.access_mode, AccessMode::ReadOnly);
@@ -1039,7 +1067,7 @@ mod tests {
     // majority=false, local_content=false, snmp/user/frag/storage=[].
     #[test]
     fn cstruct_well_known_fields_default_when_absent() {
-        let cs = cstruct_from_proplist(atom("t"), &minimal_proplist()).expect("valid");
+        let cs = cstruct_from_proplist(Atom::known("t"), &minimal_proplist()).expect("valid");
         assert_eq!(cs.load_order, 0);
         assert_eq!(cs.access_mode, AccessMode::ReadWrite);
         assert!(!cs.majority);
@@ -1055,8 +1083,11 @@ mod tests {
     #[test]
     fn cstruct_rejects_unknown_access_mode() {
         let mut props = minimal_proplist();
-        props.push((atom("access_mode"), Term::Atom(atom("sideways"))));
-        let err = cstruct_from_proplist(atom("t"), &props).expect_err("must fail");
+        props.push((
+            Atom::known("access_mode"),
+            Term::Atom(Atom::known("sideways")),
+        ));
+        let err = cstruct_from_proplist(Atom::known("t"), &props).expect_err("must fail");
         assert!(
             matches!(
                 err,
@@ -1073,8 +1104,8 @@ mod tests {
     #[test]
     fn cstruct_rejects_non_boolean_majority() {
         let mut props = minimal_proplist();
-        props.push((atom("majority"), Term::SmallInteger(1)));
-        let err = cstruct_from_proplist(atom("t"), &props).expect_err("must fail");
+        props.push((Atom::known("majority"), Term::SmallInteger(1)));
+        let err = cstruct_from_proplist(Atom::known("t"), &props).expect_err("must fail");
         assert!(
             matches!(
                 err,
@@ -1091,8 +1122,8 @@ mod tests {
     #[test]
     fn cstruct_rejects_non_integer_load_order() {
         let mut props = minimal_proplist();
-        props.push((atom("load_order"), Term::Atom(atom("first"))));
-        let err = cstruct_from_proplist(atom("t"), &props).expect_err("must fail");
+        props.push((Atom::known("load_order"), Term::Atom(Atom::known("first"))));
+        let err = cstruct_from_proplist(Atom::known("t"), &props).expect_err("must fail");
         assert!(
             matches!(
                 err,
@@ -1110,11 +1141,11 @@ mod tests {
     // absent in proplist." Pin it so future changes are deliberate.
     #[test]
     fn cstruct_absent_cookie_is_undefined_sentinel() {
-        let cs = cstruct_from_proplist(atom("t"), &minimal_proplist())
+        let cs = cstruct_from_proplist(Atom::known("t"), &minimal_proplist())
             .expect("minimal proplist is valid");
         assert_eq!(
             cs.cookie,
-            Term::Atom(atom("undefined")),
+            Term::Atom(Atom::known("undefined")),
             "absent cookie must be the Atom(undefined) sentinel; \
              see Cstruct::cookie doc for why"
         );

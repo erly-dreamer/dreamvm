@@ -45,8 +45,8 @@ pub use erly_rpc::RpcEnvelope;
 pub fn encode_trace_start_call(filename: &str, procs: &FprofProcs) -> RpcEnvelope {
     // Arg list: `[[ start, {file, Filename} [, {procs, PidSpec}] ]]`
     // trace/1 takes a single argument which is a list of options.
-    let start_atom = atom("start");
-    let file_atom = atom("file");
+    let start_atom = Atom::known("start");
+    let file_atom = Atom::known("file");
     let filename_term = binary_or_list_term(filename);
     let file_tuple = Term::Tuple(vec![Term::Atom(file_atom), filename_term]);
 
@@ -62,8 +62,8 @@ pub fn encode_trace_start_call(filename: &str, procs: &FprofProcs) -> RpcEnvelop
         tail: Box::new(Term::Nil),
     };
     RpcEnvelope {
-        module: atom("fprof"),
-        function: atom("trace"),
+        module: Atom::known("fprof"),
+        function: Atom::known("trace"),
         args: one_arg(options_list),
         label: "fprof:trace/1 start",
     }
@@ -74,9 +74,9 @@ pub fn encode_trace_start_call(filename: &str, procs: &FprofProcs) -> RpcEnvelop
 fn encode_procs_option(procs: &FprofProcs) -> Option<Term> {
     let pid_spec: Term = match procs {
         FprofProcs::CallerSpawned => return None,
-        FprofProcs::All => Term::Atom(atom("all")),
-        FprofProcs::Existing => Term::Atom(atom("existing")),
-        FprofProcs::New => Term::Atom(atom("new")),
+        FprofProcs::All => Term::Atom(Atom::known("all")),
+        FprofProcs::Existing => Term::Atom(Atom::known("existing")),
+        FprofProcs::New => Term::Atom(Atom::known("new")),
         FprofProcs::Listed(pids) => {
             if pids.is_empty() {
                 Term::Nil
@@ -88,7 +88,10 @@ fn encode_procs_option(procs: &FprofProcs) -> Option<Term> {
             }
         }
     };
-    Some(Term::Tuple(vec![Term::Atom(atom("procs")), pid_spec]))
+    Some(Term::Tuple(vec![
+        Term::Atom(Atom::known("procs")),
+        pid_spec,
+    ]))
 }
 
 // ---------------------------------------------------------------------------
@@ -103,9 +106,9 @@ fn encode_procs_option(procs: &FprofProcs) -> Option<Term> {
 /// Reference: `fprof.erl` `trace/1` (line 882).
 pub fn encode_trace_stop_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("fprof"),
-        function: atom("trace"),
-        args: one_arg(Term::Atom(atom("stop"))),
+        module: Atom::known("fprof"),
+        function: Atom::known("trace"),
+        args: one_arg(Term::Atom(Atom::known("stop"))),
         label: "fprof:trace/1 stop",
     }
 }
@@ -123,8 +126,8 @@ pub fn encode_trace_stop_call() -> RpcEnvelope {
 /// Reference: `fprof.erl` `profile/0` (line 958).
 pub fn encode_profile0_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("fprof"),
-        function: atom("profile"),
+        module: Atom::known("fprof"),
+        function: Atom::known("profile"),
         args: Term::Nil,
         label: "fprof:profile/0",
     }
@@ -141,7 +144,7 @@ pub fn encode_profile0_call() -> RpcEnvelope {
 ///
 /// Reference: `fprof.erl` `profile/1` (line 1056), option `{file, F}`.
 pub fn encode_profile1_call(filename: &str) -> RpcEnvelope {
-    let file_atom = atom("file");
+    let file_atom = Atom::known("file");
     let filename_term = binary_or_list_term(filename);
     let file_tuple = Term::Tuple(vec![Term::Atom(file_atom), filename_term]);
     let options_list = Term::List {
@@ -149,8 +152,8 @@ pub fn encode_profile1_call(filename: &str) -> RpcEnvelope {
         tail: Box::new(Term::Nil),
     };
     RpcEnvelope {
-        module: atom("fprof"),
-        function: atom("profile"),
+        module: Atom::known("fprof"),
+        function: Atom::known("profile"),
         args: one_arg(options_list),
         label: "fprof:profile/1",
     }
@@ -167,8 +170,8 @@ pub fn encode_profile1_call(filename: &str) -> RpcEnvelope {
 /// `trace/1 start` and `trace/1 stop`.
 pub fn encode_sleep_call(duration_ms: u64) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("timer"),
-        function: atom("sleep"),
+        module: Atom::known("timer"),
+        function: Atom::known("sleep"),
         args: one_arg(u64_ms_term(duration_ms)),
         label: "timer:sleep/1",
     }
@@ -177,10 +180,6 @@ pub fn encode_sleep_call(duration_ms: u64) -> RpcEnvelope {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-pub(crate) fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
 
 fn one_arg(t: Term) -> Term {
     Term::List {

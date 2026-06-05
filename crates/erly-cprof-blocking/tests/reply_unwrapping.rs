@@ -37,10 +37,6 @@ fn build_live(replies: Vec<Term>) -> (CprofClient<MockAdapter>, Arc<Mutex<Vec<Di
     (live, sent)
 }
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 /// Build a minimal valid `{AllCallCount, ModList}` analyse reply.
 fn valid_analyse_reply_all() -> Term {
     let mfa = Term::Tuple(vec![
@@ -90,7 +86,7 @@ fn start_small_integer_reply_returns_count() {
 #[test]
 fn start_integer_reply_returns_count() {
     let (mut live, _sent) = build_live(vec![Term::Integer(1000)]);
-    let result = live.start(&CprofScope::Module(atom("lists")));
+    let result = live.start(&CprofScope::Module(Atom::known("lists")));
     assert!(
         matches!(result, Ok(1000)),
         "expected Ok(1000), got {result:?}"
@@ -242,7 +238,7 @@ fn analyse_limit_happy_path() {
 #[test]
 fn analyse_module_happy_path() {
     let (mut live, _sent) = build_live(vec![valid_analyse_reply_mod()]);
-    let m = atom("lists");
+    let m = Atom::known("lists");
     let result = live.analyse_module(&m, 1);
     assert!(result.is_ok(), "expected Ok, got {result:?}");
 }

@@ -56,8 +56,8 @@ pub enum WireEncodeError {
 pub fn encode_start_call(scope: &CprofScope) -> Result<RpcEnvelope, WireEncodeError> {
     Ok(match scope {
         CprofScope::All => RpcEnvelope {
-            module: atom("cprof"),
-            function: atom("start"),
+            module: Atom::known("cprof"),
+            function: Atom::known("start"),
             args: Term::Nil,
             label: "cprof:start/0",
         },
@@ -66,20 +66,20 @@ pub fn encode_start_call(scope: &CprofScope) -> Result<RpcEnvelope, WireEncodeEr
         // is `[{on_load}]`, i.e. a 1-element list whose element is a
         // 1-tuple containing the atom `on_load`.
         CprofScope::OnLoad => RpcEnvelope {
-            module: atom("cprof"),
-            function: atom("start"),
-            args: one_arg(Term::Tuple(vec![Term::Atom(atom("on_load"))])),
+            module: Atom::known("cprof"),
+            function: Atom::known("start"),
+            args: one_arg(Term::Tuple(vec![Term::Atom(Atom::known("on_load"))])),
             label: "cprof:start/1",
         },
         CprofScope::Module(m) => RpcEnvelope {
-            module: atom("cprof"),
-            function: atom("start"),
+            module: Atom::known("cprof"),
+            function: Atom::known("start"),
             args: one_arg(Term::Atom(m.clone())),
             label: "cprof:start/1",
         },
         CprofScope::Function(m, f) => RpcEnvelope {
-            module: atom("cprof"),
-            function: atom("start"),
+            module: Atom::known("cprof"),
+            function: Atom::known("start"),
             args: two_args(Term::Atom(m.clone()), Term::Atom(f.clone())),
             label: "cprof:start/2",
         },
@@ -91,8 +91,8 @@ pub fn encode_start_call(scope: &CprofScope) -> Result<RpcEnvelope, WireEncodeEr
             let arity_u8: u8 =
                 u8::try_from(*a).map_err(|_| WireEncodeError::ArityOutOfRange { arity: *a })?;
             RpcEnvelope {
-                module: atom("cprof"),
-                function: atom("start"),
+                module: Atom::known("cprof"),
+                function: Atom::known("start"),
                 args: three_args(
                     Term::Atom(m.clone()),
                     Term::Atom(f.clone()),
@@ -114,8 +114,8 @@ pub fn encode_start_call(scope: &CprofScope) -> Result<RpcEnvelope, WireEncodeEr
 /// that had breakpoints.
 pub fn encode_stop_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("cprof"),
-        function: atom("stop"),
+        module: Atom::known("cprof"),
+        function: Atom::known("stop"),
         args: Term::Nil,
         label: "cprof:stop/0",
     }
@@ -130,8 +130,8 @@ pub fn encode_stop_call() -> RpcEnvelope {
 /// Zeroes all running call-count counters without disabling breakpoints.
 pub fn encode_restart_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("cprof"),
-        function: atom("restart"),
+        module: Atom::known("cprof"),
+        function: Atom::known("restart"),
         args: Term::Nil,
         label: "cprof:restart/0",
     }
@@ -147,8 +147,8 @@ pub fn encode_restart_call() -> RpcEnvelope {
 /// least one call, sorted by descending call count.
 pub fn encode_analyse0_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("cprof"),
-        function: atom("analyse"),
+        module: Atom::known("cprof"),
+        function: Atom::known("analyse"),
         args: Term::Nil,
         label: "cprof:analyse/0",
     }
@@ -160,8 +160,8 @@ pub fn encode_analyse0_call() -> RpcEnvelope {
 /// functions with fewer than `Limit` calls from the function list.
 pub fn encode_analyse1_call(limit: u32) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("cprof"),
-        function: atom("analyse"),
+        module: Atom::known("cprof"),
+        function: Atom::known("analyse"),
         args: one_arg(u32_term(limit)),
         label: "cprof:analyse/1",
     }
@@ -174,8 +174,8 @@ pub fn encode_analyse1_call(limit: u32) -> RpcEnvelope {
 /// `mod_call_count`.
 pub fn encode_analyse2_call(module: &Atom, limit: u32) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("cprof"),
-        function: atom("analyse"),
+        module: Atom::known("cprof"),
+        function: Atom::known("analyse"),
         args: two_args(Term::Atom(module.clone()), u32_term(limit)),
         label: "cprof:analyse/2",
     }
@@ -193,8 +193,8 @@ pub fn encode_analyse2_call(module: &Atom, limit: u32) -> RpcEnvelope {
 /// call counts against the active breakpoints.
 pub fn encode_sleep_call(duration_ms: u64) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("timer"),
-        function: atom("sleep"),
+        module: Atom::known("timer"),
+        function: Atom::known("sleep"),
         args: one_arg(u64_ms_term(duration_ms)),
         label: "timer:sleep/1",
     }
@@ -203,10 +203,6 @@ pub fn encode_sleep_call(duration_ms: u64) -> RpcEnvelope {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-pub(crate) fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
 
 fn one_arg(t: Term) -> Term {
     Term::List {

@@ -13,6 +13,7 @@ use erly_erl_ast::{
     UnaryOpKind,
 };
 use erly_etf::Term;
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -22,12 +23,8 @@ mod common {
     use erly_etf::Term;
     use erly_symbols::Atom;
 
-    pub fn atom_val(s: &str) -> Atom {
-        s.parse().expect("atom")
-    }
-
     pub fn term_atom(s: &str) -> Term {
-        Term::Atom(atom_val(s))
+        Term::Atom(Atom::known(s))
     }
 
     pub fn small_int(n: u8) -> Term {
@@ -471,7 +468,7 @@ fn expr_record_construction() {
             base, name, fields, ..
         } => {
             assert!(base.is_none());
-            assert_eq!(name, RecordName::local(atom_val("point")));
+            assert_eq!(name, RecordName::local(Atom::known("point")));
             assert_eq!(fields.len(), 1);
         }
         other => panic!("expected Record, got {other:?}"),
@@ -495,7 +492,10 @@ fn expr_remote_record_construction() {
     let expr = parse_expr(term).unwrap();
     match expr {
         Expr::Record { name, fields, .. } => {
-            assert_eq!(name, RecordName::remote(atom_val("m"), atom_val("point")));
+            assert_eq!(
+                name,
+                RecordName::remote(Atom::known("m"), Atom::known("point"))
+            );
             assert_eq!(fields.len(), 1);
         }
         other => panic!("expected Record, got {other:?}"),
@@ -547,7 +547,7 @@ fn expr_record_field_init_wildcard_var() {
     let expr = parse_expr(term).unwrap();
     match expr {
         Expr::Record { name, fields, .. } => {
-            assert_eq!(name, RecordName::local(atom_val("r")));
+            assert_eq!(name, RecordName::local(Atom::known("r")));
             assert_eq!(fields.len(), 1);
             assert_eq!(fields[0].name.as_str(), "_");
         }
@@ -576,7 +576,7 @@ fn expr_record_update() {
     match expr {
         Expr::Record { base, name, .. } => {
             assert!(base.is_some());
-            assert_eq!(name, RecordName::local(atom_val("point")));
+            assert_eq!(name, RecordName::local(Atom::known("point")));
         }
         other => panic!("expected Record with base, got {other:?}"),
     }
@@ -596,7 +596,7 @@ fn expr_record_field_access() {
     let expr = parse_expr(term).unwrap();
     match expr {
         Expr::RecordFieldAccess { name, field, .. } => {
-            assert_eq!(name, RecordName::local(atom_val("point")));
+            assert_eq!(name, RecordName::local(Atom::known("point")));
             assert_eq!(field.as_str(), "x");
         }
         other => panic!("expected RecordFieldAccess, got {other:?}"),
@@ -615,7 +615,10 @@ fn expr_remote_record_field_access() {
     let expr = parse_expr(term).unwrap();
     match expr {
         Expr::RecordFieldAccess { name, field, .. } => {
-            assert_eq!(name, RecordName::remote(atom_val("m"), atom_val("point")));
+            assert_eq!(
+                name,
+                RecordName::remote(Atom::known("m"), Atom::known("point"))
+            );
             assert_eq!(field.as_str(), "x");
         }
         other => panic!("expected RecordFieldAccess, got {other:?}"),

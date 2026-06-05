@@ -265,10 +265,6 @@ mod tests {
     use super::*;
 
     // Helper: build the Atom from &str.
-    fn atom(s: &str) -> Atom {
-        s.parse().expect("valid atom")
-    }
-
     fn anno_int(line: u8) -> Term {
         Term::SmallInteger(line)
     }
@@ -276,9 +272,9 @@ mod tests {
     // {type, Anno, integer, []}
     fn term_integer_type(anno: Term) -> Term {
         Term::Tuple(vec![
-            Term::Atom(atom("type")),
+            Term::Atom(Atom::known("type")),
             anno,
-            Term::Atom(atom("integer")),
+            Term::Atom(Atom::known("integer")),
             Term::Nil,
         ])
     }
@@ -286,24 +282,28 @@ mod tests {
     // {type, Anno, atom, []}
     fn term_atom_type(anno: Term) -> Term {
         Term::Tuple(vec![
-            Term::Atom(atom("type")),
+            Term::Atom(Atom::known("type")),
             anno,
-            Term::Atom(atom("atom")),
+            Term::Atom(Atom::known("atom")),
             Term::Nil,
         ])
     }
 
     // {var, Anno, Name}
     fn term_var(anno: Term, name: &str) -> Term {
-        Term::Tuple(vec![Term::Atom(atom("var")), anno, Term::Atom(atom(name))])
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("var")),
+            anno,
+            Term::Atom(Atom::known(name)),
+        ])
     }
 
     // {type, Anno, boolean, []}
     fn term_boolean_type(anno: Term) -> Term {
         Term::Tuple(vec![
-            Term::Atom(atom("type")),
+            Term::Atom(Atom::known("type")),
             anno,
-            Term::Atom(atom("boolean")),
+            Term::Atom(Atom::known("boolean")),
             Term::Nil,
         ])
     }
@@ -311,9 +311,9 @@ mod tests {
     // {type, Anno, product, [Args...]}
     fn term_product(anno: Term, args: Vec<Term>) -> Term {
         Term::Tuple(vec![
-            Term::Atom(atom("type")),
+            Term::Atom(Atom::known("type")),
             anno,
-            Term::Atom(atom("product")),
+            Term::Atom(Atom::known("product")),
             Term::List {
                 elements: args,
                 tail: Box::new(Term::Nil),
@@ -324,9 +324,9 @@ mod tests {
     // {type, Anno, 'fun', [Product, Result]}
     fn term_fun_type(anno: Term, args: Vec<Term>, result: Term) -> Term {
         Term::Tuple(vec![
-            Term::Atom(atom("type")),
+            Term::Atom(Atom::known("type")),
             anno.clone(),
-            Term::Atom(atom("fun")),
+            Term::Atom(Atom::known("fun")),
             Term::List {
                 elements: vec![term_product(anno, args), result],
                 tail: Box::new(Term::Nil),
@@ -349,9 +349,9 @@ mod tests {
     // {type, Anno, binary, []}
     fn term_binary_type(anno: Term) -> Term {
         Term::Tuple(vec![
-            Term::Atom(atom("type")),
+            Term::Atom(Atom::known("type")),
             anno,
-            Term::Atom(atom("binary")),
+            Term::Atom(Atom::known("binary")),
             Term::Nil,
         ])
     }
@@ -359,9 +359,9 @@ mod tests {
     // {type, Anno, term, []}
     fn term_term_type(anno: Term) -> Term {
         Term::Tuple(vec![
-            Term::Atom(atom("type")),
+            Term::Atom(Atom::known("type")),
             anno,
-            Term::Atom(atom("term")),
+            Term::Atom(Atom::known("term")),
             Term::Nil,
         ])
     }
@@ -369,9 +369,9 @@ mod tests {
     // {type, Anno, tuple, [Elements...]}
     fn term_tuple_type(anno: Term, elements: Vec<Term>) -> Term {
         Term::Tuple(vec![
-            Term::Atom(atom("type")),
+            Term::Atom(Atom::known("type")),
             anno,
-            Term::Atom(atom("tuple")),
+            Term::Atom(Atom::known("tuple")),
             proper_list(elements),
         ])
     }
@@ -381,18 +381,18 @@ mod tests {
     fn term_remote_type(anno: Term, module: &str, name: &str, args: Vec<Term>) -> Term {
         let a = anno.clone();
         Term::Tuple(vec![
-            Term::Atom(atom("remote_type")),
+            Term::Atom(Atom::known("remote_type")),
             anno.clone(),
             proper_list(vec![
                 Term::Tuple(vec![
-                    Term::Atom(atom("atom")),
+                    Term::Atom(Atom::known("atom")),
                     a.clone(),
-                    Term::Atom(atom(module)),
+                    Term::Atom(Atom::known(module)),
                 ]),
                 Term::Tuple(vec![
-                    Term::Atom(atom("atom")),
+                    Term::Atom(Atom::known("atom")),
                     a.clone(),
-                    Term::Atom(atom(name)),
+                    Term::Atom(Atom::known(name)),
                 ]),
                 proper_list(args),
             ]),
@@ -402,9 +402,9 @@ mod tests {
     // {user_type, Anno, Name, [Args...]}
     fn term_user_type(anno: Term, name: &str, args: Vec<Term>) -> Term {
         Term::Tuple(vec![
-            Term::Atom(atom("user_type")),
+            Term::Atom(Atom::known("user_type")),
             anno,
-            Term::Atom(atom(name)),
+            Term::Atom(Atom::known(name)),
             proper_list(args),
         ])
     }
@@ -412,7 +412,7 @@ mod tests {
     // Build a dbgi Spec from a function name, arity, and Exprs list Term.
     fn dbgi_spec(name: &str, arity: u32, exprs: Term) -> erly_elixir_dbgi::Spec {
         erly_elixir_dbgi::Spec {
-            name: atom(name),
+            name: Atom::known(name),
             arity,
             spec: exprs,
             line: 1,
@@ -424,9 +424,9 @@ mod tests {
     // invariant `vars.len() == arity`.
     fn dbgi_typedef(name: &str, vars: &[&str], vis: TypeVisibility, body: Term) -> TypeDef {
         TypeDef {
-            name: atom(name),
+            name: Atom::known(name),
             arity: vars.len() as u32,
-            vars: vars.iter().map(|v| atom(v)).collect(),
+            vars: vars.iter().map(|v| Atom::known(v)).collect(),
             visibility: vis,
             definition: body,
             line: 1,
@@ -441,7 +441,7 @@ mod tests {
         exprs: Term,
     ) -> erly_elixir_dbgi::Callback {
         erly_elixir_dbgi::Callback {
-            name: atom(name),
+            name: Atom::known(name),
             arity,
             spec: exprs,
             is_macro,
@@ -466,7 +466,7 @@ mod tests {
         let exprs = proper_list(vec![fun_term]);
         let spec = dbgi_spec("my_fun", 1, exprs);
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let (fref, entry) = parse_spec(&spec, &module).expect("parse_spec must succeed");
 
         assert_eq!(fref.name().as_str(), "my_fun");
@@ -483,7 +483,7 @@ mod tests {
         let body = term_integer_type(anno_int(2));
         let td = dbgi_typedef("my_type", &[], TypeVisibility::Type, body);
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let (type_ref, decl, is_exported) =
             parse_type_def(&td, &module).expect("parse_type_def must succeed");
 
@@ -500,7 +500,7 @@ mod tests {
         let body = term_atom_type(anno_int(3));
         let td = dbgi_typedef("priv_type", &[], TypeVisibility::Typep, body);
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let (_, decl, is_exported) =
             parse_type_def(&td, &module).expect("parse_type_def must succeed");
 
@@ -514,7 +514,7 @@ mod tests {
         let body = term_binary_type(anno_int(4));
         let td = dbgi_typedef("token", &[], TypeVisibility::Opaque, body);
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let (_, decl, is_exported) =
             parse_type_def(&td, &module).expect("parse_type_def must succeed");
 
@@ -533,7 +533,7 @@ mod tests {
         );
         let td = dbgi_typedef("wrapper", &["a"], TypeVisibility::Type, body);
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let (type_ref, decl, _) =
             parse_type_def(&td, &module).expect("parse_type_def must succeed");
 
@@ -552,7 +552,7 @@ mod tests {
         let body = term_integer_type(anno_int(2));
         let td = dbgi_typedef("foo", &["_ignored"], TypeVisibility::Type, body);
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let (type_ref, decl, _) =
             parse_type_def(&td, &module).expect("parse_type_def must succeed");
 
@@ -568,13 +568,13 @@ mod tests {
         // dbgi var list carries it regardless.
         let a = anno_int(3);
         let ann_body = Term::Tuple(vec![
-            Term::Atom(atom("ann_type")),
+            Term::Atom(Atom::known("ann_type")),
             a.clone(),
             proper_list(vec![term_var(a.clone(), "x"), term_integer_type(a)]),
         ]);
         let td = dbgi_typedef("t", &["x"], TypeVisibility::Type, ann_body);
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let (type_ref, decl, _) =
             parse_type_def(&td, &module).expect("parse_type_def must succeed");
 
@@ -592,7 +592,7 @@ mod tests {
         let body = term_tuple_type(a.clone(), vec![term_var(a.clone(), "b"), term_var(a, "a")]);
         let td = dbgi_typedef("m", &["a", "b"], TypeVisibility::Type, body);
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let (type_ref, decl, _) =
             parse_type_def(&td, &module).expect("parse_type_def must succeed");
 
@@ -612,7 +612,7 @@ mod tests {
         let exprs = proper_list(vec![fun_term]);
         let cb = dbgi_callback("cb_fun", 1, false, exprs);
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyBehaviour"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyBehaviour"));
         let (fref, entry) = parse_callback(&cb, &module).expect("parse_callback must succeed");
 
         assert_eq!(fref.name().as_str(), "cb_fun");
@@ -632,7 +632,7 @@ mod tests {
         let exprs = proper_list(vec![fun_term]);
         let cb = dbgi_callback("MACRO-mc_fun", 2, true, exprs);
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyBehaviour"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyBehaviour"));
         let (fref, entry) = parse_callback(&cb, &module).expect("macrocallback parse must succeed");
 
         assert_eq!(fref.name().as_str(), "MACRO-mc_fun");
@@ -657,28 +657,28 @@ mod tests {
             term_var(a.clone(), "x"),
         );
         let constraint = Term::Tuple(vec![
-            Term::Atom(atom("type")),
+            Term::Atom(Atom::known("type")),
             a.clone(),
-            Term::Atom(atom("constraint")),
+            Term::Atom(Atom::known("constraint")),
             proper_list(vec![
                 Term::Tuple(vec![
-                    Term::Atom(atom("atom")),
+                    Term::Atom(Atom::known("atom")),
                     a.clone(),
-                    Term::Atom(atom("is_subtype")),
+                    Term::Atom(Atom::known("is_subtype")),
                 ]),
                 proper_list(vec![term_var(a.clone(), "x"), term_integer_type(a.clone())]),
             ]),
         ]);
         let bounded_fun = Term::Tuple(vec![
-            Term::Atom(atom("type")),
+            Term::Atom(Atom::known("type")),
             a.clone(),
-            Term::Atom(atom("bounded_fun")),
+            Term::Atom(Atom::known("bounded_fun")),
             proper_list(vec![inner_fun, proper_list(vec![constraint])]),
         ]);
         let exprs = proper_list(vec![bounded_fun]);
         let spec = dbgi_spec("bounded", 1, exprs);
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let (_, entry) = parse_spec(&spec, &module).expect("bounded spec parse must succeed");
 
         assert_eq!(entry.clauses.len(), 1);
@@ -775,7 +775,7 @@ mod tests {
         // Spec.spec must be a list; passing a bare tuple should fail.
         let not_a_list = term_fun_type(anno_int(1), vec![], term_integer_type(anno_int(1)));
         let spec = dbgi_spec("bad_spec", 0, not_a_list);
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let result = parse_spec(&spec, &module);
         assert!(result.is_err(), "non-list Exprs should fail");
         assert!(
@@ -788,7 +788,7 @@ mod tests {
     fn spec_with_empty_exprs_is_error() {
         // Empty clause list is unexpected.
         let spec = dbgi_spec("empty_spec", 0, Term::Nil);
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let result = parse_spec(&spec, &module);
         assert!(result.is_err(), "empty Exprs should fail");
         assert!(
@@ -800,10 +800,10 @@ mod tests {
     #[test]
     fn spec_with_malformed_function_type_is_error() {
         // A list element that is not a valid function-type term.
-        let garbage = Term::Atom(atom("not_a_function_type"));
+        let garbage = Term::Atom(Atom::known("not_a_function_type"));
         let exprs = proper_list(vec![garbage]);
         let spec = dbgi_spec("bad_spec", 0, exprs);
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let result = parse_spec(&spec, &module);
         assert!(result.is_err(), "malformed FunctionType should fail");
         assert!(
@@ -818,9 +818,9 @@ mod tests {
     #[test]
     fn type_with_malformed_body_is_error() {
         // A body that is not a valid type-expression term.
-        let garbage = Term::Atom(atom("not_a_type_expr"));
+        let garbage = Term::Atom(Atom::known("not_a_type_expr"));
         let td = dbgi_typedef("bad_type", &[], TypeVisibility::Type, garbage);
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let result = parse_type_def(&td, &module);
         assert!(result.is_err(), "malformed type body should fail");
         assert!(
@@ -834,9 +834,9 @@ mod tests {
 
     #[test]
     fn opaque_with_malformed_body_is_error() {
-        let garbage = Term::Atom(atom("not_a_type_expr"));
+        let garbage = Term::Atom(Atom::known("not_a_type_expr"));
         let td = dbgi_typedef("bad_opaque", &[], TypeVisibility::Opaque, garbage);
-        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
         let result = parse_type_def(&td, &module);
         assert!(result.is_err(), "malformed opaque body should fail");
         assert!(
@@ -850,10 +850,10 @@ mod tests {
 
     #[test]
     fn callback_with_malformed_exprs_is_error() {
-        let garbage = Term::Atom(atom("not_a_function_type"));
+        let garbage = Term::Atom(Atom::known("not_a_function_type"));
         let exprs = proper_list(vec![garbage]);
         let cb = dbgi_callback("bad_cb", 0, false, exprs);
-        let module = ModuleRef::from_atom(&atom("Elixir.MyBehaviour"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyBehaviour"));
         let result = parse_callback(&cb, &module);
         assert!(result.is_err(), "malformed callback Exprs should fail");
         assert!(
@@ -870,10 +870,10 @@ mod tests {
 
     #[test]
     fn macrocallback_with_malformed_exprs_is_error() {
-        let garbage = Term::Atom(atom("not_a_function_type"));
+        let garbage = Term::Atom(Atom::known("not_a_function_type"));
         let exprs = proper_list(vec![garbage]);
         let cb = dbgi_callback("MACRO-bad_cb", 0, true, exprs);
-        let module = ModuleRef::from_atom(&atom("Elixir.MyBehaviour"));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyBehaviour"));
         let result = parse_callback(&cb, &module);
         assert!(result.is_err(), "malformed macrocallback Exprs should fail");
         assert!(
@@ -901,7 +901,7 @@ mod tests {
         exprs: Term,
     ) -> erly_elixir_dbgi::Callback {
         erly_elixir_dbgi::Callback {
-            name: atom(name),
+            name: Atom::known(name),
             arity,
             spec: exprs,
             is_macro,
@@ -917,8 +917,8 @@ mod tests {
         callbacks: Vec<erly_elixir_dbgi::Callback>,
     ) -> erly_elixir_dbgi::ElixirDbgi {
         erly_elixir_dbgi::ElixirDbgi {
-            module: atom(module_name),
-            version: atom("elixir_v1"),
+            module: Atom::known(module_name),
+            version: Atom::known("elixir_v1"),
             definitions: vec![],
             attributes: vec![],
             struct_def: None,
@@ -955,9 +955,9 @@ mod tests {
         let dbgi = minimal_dbgi("Elixir.MyOptBehaviour", vec![cb_optional, cb_required]);
         let db = parse(&dbgi).expect("parse must succeed");
 
-        let module = ModuleRef::from_atom(&atom("Elixir.MyOptBehaviour"));
-        let opt_ref = FunctionRef::new(module.clone(), atom("opt_cb"), 1);
-        let req_ref = FunctionRef::new(module, atom("req_cb"), 0);
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyOptBehaviour"));
+        let opt_ref = FunctionRef::new(module.clone(), Atom::known("opt_cb"), 1);
+        let req_ref = FunctionRef::new(module, Atom::known("req_cb"), 0);
 
         assert!(
             db.optional_callbacks.contains(&opt_ref),

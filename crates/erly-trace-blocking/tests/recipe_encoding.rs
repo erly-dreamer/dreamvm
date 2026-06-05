@@ -22,12 +22,8 @@ use erly_trace_blocking::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
 };
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn list(elements: Vec<Term>) -> Term {
@@ -54,15 +50,15 @@ fn match_spec_with_body(body: Vec<Term>) -> Term {
 
 fn dummy_pid() -> Pid {
     // `creation` non-zero per ADR 0012; `id`/`serial` arbitrary.
-    Pid::new(atom("dist@127.0.0.1"), 1, 0, 1)
+    Pid::new(Atom::known("dist@127.0.0.1"), 1, 0, 1)
 }
 
 #[test]
 fn encodes_mfa_pattern_default_action_exported() {
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
-            module: atom("lists"),
-            function: atom("seq"),
+            module: Atom::known("lists"),
+            function: Atom::known("seq"),
             arity: 2,
             action: PatternAction::Default,
             scope: PatternScope::Exported,
@@ -109,8 +105,8 @@ fn encodes_mfa_pattern_default_action_exported() {
 fn encodes_return_trace_action() {
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
-            module: atom("m"),
-            function: atom("f"),
+            module: Atom::known("m"),
+            function: Atom::known("f"),
             arity: 1,
             action: PatternAction::ReturnTrace,
             scope: PatternScope::Exported,
@@ -139,8 +135,8 @@ fn encodes_return_trace_action() {
 fn encodes_exception_trace_action() {
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
-            module: atom("m"),
-            function: atom("f"),
+            module: Atom::known("m"),
+            function: Atom::known("f"),
             arity: 0,
             action: PatternAction::ExceptionTrace,
             scope: PatternScope::Exported,
@@ -169,8 +165,8 @@ fn encodes_exception_trace_action() {
 fn encodes_local_scope_uses_tpl() {
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
-            module: atom("m"),
-            function: atom("f"),
+            module: Atom::known("m"),
+            function: Atom::known("f"),
             arity: 1,
             action: PatternAction::Default,
             scope: PatternScope::Local,
@@ -192,7 +188,7 @@ fn encodes_local_scope_uses_tpl() {
 fn encodes_module_wildcard_pattern() {
     let recipe = Recipe {
         patterns: vec![Pattern::ModuleWildcard {
-            module: atom("foo"),
+            module: Atom::known("foo"),
             action: PatternAction::Default,
             scope: PatternScope::Exported,
         }],
@@ -221,8 +217,8 @@ fn encodes_module_wildcard_pattern() {
 fn encodes_function_wildcard_pattern() {
     let recipe = Recipe {
         patterns: vec![Pattern::FunctionWildcard {
-            module: atom("foo"),
-            function: atom("bar"),
+            module: Atom::known("foo"),
+            function: Atom::known("bar"),
             action: PatternAction::ReturnTrace,
             scope: PatternScope::Exported,
         }],
@@ -251,8 +247,8 @@ fn encodes_function_wildcard_pattern() {
 fn function_wildcard_local_scope_uses_tpl() {
     let recipe = Recipe {
         patterns: vec![Pattern::FunctionWildcard {
-            module: atom("foo"),
-            function: atom("bar"),
+            module: Atom::known("foo"),
+            function: Atom::known("bar"),
             action: PatternAction::Default,
             scope: PatternScope::Local,
         }],
@@ -277,8 +273,8 @@ fn encodes_raw_action_verbatim() {
     ])]);
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
-            module: atom("m"),
-            function: atom("f"),
+            module: Atom::known("m"),
+            function: Atom::known("f"),
             arity: 1,
             action: PatternAction::Raw(raw.clone()),
             scope: PatternScope::Exported,
@@ -304,8 +300,8 @@ fn rejects_raw_action_with_non_list_body() {
     let raw = Term::SmallInteger(42); // bare integer is not a match spec
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
-            module: atom("m"),
-            function: atom("f"),
+            module: Atom::known("m"),
+            function: Atom::known("f"),
             arity: 1,
             action: PatternAction::Raw(raw),
             scope: PatternScope::Exported,
@@ -335,8 +331,8 @@ fn rejects_mfa_arity_above_otp_limit() {
     for invalid_arity in [256u32, 1000, u32::MAX] {
         let recipe = Recipe {
             patterns: vec![Pattern::Mfa {
-                module: atom("m"),
-                function: atom("f"),
+                module: Atom::known("m"),
+                function: Atom::known("f"),
                 arity: invalid_arity,
                 action: PatternAction::Default,
                 scope: PatternScope::Exported,
@@ -365,8 +361,8 @@ fn encodes_existing_and_new_process_selectors() {
     ] {
         let recipe = Recipe {
             patterns: vec![Pattern::Mfa {
-                module: atom("m"),
-                function: atom("f"),
+                module: Atom::known("m"),
+                function: Atom::known("f"),
                 arity: 0,
                 action: PatternAction::Default,
                 scope: PatternScope::Exported,
@@ -393,11 +389,11 @@ fn encodes_existing_and_new_process_selectors() {
 #[test]
 fn encodes_pid_selector_as_one_p_call_per_pid() {
     let pid_a = dummy_pid();
-    let pid_b = Pid::new(atom("dist@127.0.0.1"), 2, 0, 1);
+    let pid_b = Pid::new(Atom::known("dist@127.0.0.1"), 2, 0, 1);
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
-            module: atom("m"),
-            function: atom("f"),
+            module: Atom::known("m"),
+            function: Atom::known("f"),
             arity: 0,
             action: PatternAction::Default,
             scope: PatternScope::Exported,
@@ -497,7 +493,7 @@ fn encodes_trace_port_spec_call() {
 
 #[test]
 fn encodes_trace_port_control_call() {
-    let env = encode_trace_port_control_call(atom("target@host"));
+    let env = encode_trace_port_control_call(Atom::known("target@host"));
     assert_eq!(env.function.as_str(), "trace_port_control");
     assert_eq!(
         env.args,
@@ -651,8 +647,8 @@ fn arity_255_encodes_as_small_integer() {
     // boundary and must encode as SMALL_INTEGER_EXT, not INTEGER_EXT.
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
-            module: atom("m"),
-            function: atom("f"),
+            module: Atom::known("m"),
+            function: Atom::known("f"),
             arity: 255,
             action: PatternAction::Default,
             scope: PatternScope::Exported,

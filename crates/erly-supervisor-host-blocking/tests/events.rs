@@ -26,10 +26,6 @@ use erly_symbols::{Atom, NodeName};
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn test_node_config() -> NodeConfig {
     NodeConfig {
         name: erly_symbols::NodeName::parse("evttest@127.0.0.1").expect("valid node name"),
@@ -75,12 +71,12 @@ fn subscribed_start_fn(node: &mut Node) -> Result<StartOutcome, SupervisorHostEr
 }
 
 fn test_modules() -> Modules {
-    Modules::List(vec![atom("test_worker")])
+    Modules::List(vec![Atom::known("test_worker")])
 }
 
 fn permanent_subscribed_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
-        id: atom(id),
+        id: Atom::known(id),
         start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
@@ -92,7 +88,7 @@ fn permanent_subscribed_spec(id: &str) -> ChildSpec<Node> {
 
 fn transient_subscribed_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
-        id: atom(id),
+        id: Atom::known(id),
         start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Transient,
         shutdown: Shutdown::Timeout(5_000),
@@ -104,7 +100,7 @@ fn transient_subscribed_spec(id: &str) -> ChildSpec<Node> {
 
 fn significant_transient_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
-        id: atom(id),
+        id: Atom::known(id),
         start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Transient,
         shutdown: Shutdown::Timeout(5_000),
@@ -149,7 +145,7 @@ fn start_child_produces_child_started_event() {
     );
     match &events[0] {
         SupervisorEvent::ChildStarted { id, pid: ep } => {
-            assert_eq!(*id, atom("worker"), "id must match the spec id");
+            assert_eq!(*id, Atom::known("worker"), "id must match the spec id");
             assert_eq!(*ep, pid, "pid must match the returned pid");
         }
         other => panic!("expected ChildStarted, got {other:?}"),
@@ -161,7 +157,7 @@ fn start_child_produces_child_started_event() {
 fn start_dynamic_child_produces_child_started_event() {
     let mut node = test_node();
     let shared = ChildSpec {
-        id: atom("dyn"),
+        id: Atom::known("dyn"),
         start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
@@ -180,7 +176,7 @@ fn start_dynamic_child_produces_child_started_event() {
     assert_eq!(events.len(), 1);
     match &events[0] {
         SupervisorEvent::ChildStarted { id, pid: ep } => {
-            assert_eq!(*id, atom("dyn"));
+            assert_eq!(*id, Atom::known("dyn"));
             assert_eq!(*ep, pid);
         }
         other => panic!("expected ChildStarted, got {other:?}"),
@@ -224,7 +220,8 @@ fn child_crash_produces_terminated_then_restarted() {
     sup.take_events();
 
     // Kill the child; the supervisor sees the DOWN and restarts it.
-    node.exit(pid.clone(), Term::Atom(atom("crash"))).unwrap();
+    node.exit(pid.clone(), Term::Atom(Atom::known("crash")))
+        .unwrap();
     let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     sup.handle_mailbox_event(down, &mut node).unwrap();
 
@@ -237,7 +234,7 @@ fn child_crash_produces_terminated_then_restarted() {
             pid: dp,
             reason,
         } => {
-            assert_eq!(*id, atom("worker"));
+            assert_eq!(*id, Atom::known("worker"));
             assert_eq!(*dp, pid);
             assert!(
                 matches!(reason, Term::Atom(a) if a.as_str() == "crash"),
@@ -249,7 +246,7 @@ fn child_crash_produces_terminated_then_restarted() {
 
     match &events[1] {
         SupervisorEvent::ChildRestarted { id, pid: rp } => {
-            assert_eq!(*id, atom("worker"));
+            assert_eq!(*id, Atom::known("worker"));
             assert_ne!(*rp, pid, "fresh pid after restart");
         }
         other => panic!("expected ChildRestarted second, got {other:?}"),
@@ -306,8 +303,10 @@ fn once_failing_start_fn() -> StartFn<Node> {
         // Second call (first restart): fail.
         if nth == 2 {
             return Err(SupervisorHostError::ChildStartFailed {
-                id: atom("flaky"),
-                source: Box::new(SupervisorHostError::ChildNotFound { id: atom("flaky") }),
+                id: Atom::known("flaky"),
+                source: Box::new(SupervisorHostError::ChildNotFound {
+                    id: Atom::known("flaky"),
+                }),
             });
         }
         // Subsequent calls: succeed.
@@ -326,7 +325,7 @@ fn start_failure_during_restart_produces_start_error_and_retry_scheduled() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
 
     let spec = ChildSpec {
-        id: atom("flaky"),
+        id: Atom::known("flaky"),
         start_fn: once_failing_start_fn(),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
@@ -341,7 +340,7 @@ fn start_failure_during_restart_produces_start_error_and_retry_scheduled() {
     sup.take_events(); // clear ChildStarted
 
     // Kill the child; the restart attempt fails once.
-    node.exit(pid, Term::Atom(atom("crash"))).unwrap();
+    node.exit(pid, Term::Atom(Atom::known("crash"))).unwrap();
     let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     sup.handle_mailbox_event(down, &mut node)
         .expect("start failure must not collapse supervisor");
@@ -353,13 +352,13 @@ fn start_failure_during_restart_produces_start_error_and_retry_scheduled() {
         "expected at least ChildTerminated, ChildStartError, RestartRetryScheduled; got {events:?}"
     );
 
-    let has_start_error = events
-        .iter()
-        .any(|e| matches!(e, SupervisorEvent::ChildStartError { id } if *id == atom("flaky")));
+    let has_start_error = events.iter().any(
+        |e| matches!(e, SupervisorEvent::ChildStartError { id } if *id == Atom::known("flaky")),
+    );
     assert!(has_start_error, "expected ChildStartError for 'flaky'");
 
     let has_retry = events.iter().any(
-        |e| matches!(e, SupervisorEvent::RestartRetryScheduled { id } if *id == atom("flaky")),
+        |e| matches!(e, SupervisorEvent::RestartRetryScheduled { id } if *id == Atom::known("flaky")),
     );
     assert!(has_retry, "expected RestartRetryScheduled for 'flaky'");
 }
@@ -371,7 +370,7 @@ fn successful_drive_retries_produces_child_restarted() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
 
     let spec = ChildSpec {
-        id: atom("flaky"),
+        id: Atom::known("flaky"),
         start_fn: once_failing_start_fn(),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
@@ -385,7 +384,7 @@ fn successful_drive_retries_produces_child_restarted() {
         .expect("start succeeded");
     sup.take_events();
 
-    node.exit(pid, Term::Atom(atom("crash"))).unwrap();
+    node.exit(pid, Term::Atom(Atom::known("crash"))).unwrap();
     let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     sup.handle_mailbox_event(down, &mut node).unwrap();
     sup.take_events(); // clear crash events
@@ -394,9 +393,9 @@ fn successful_drive_retries_produces_child_restarted() {
     sup.drive_retries(&mut node).unwrap();
 
     let events = sup.take_events();
-    let has_restarted = events
-        .iter()
-        .any(|e| matches!(e, SupervisorEvent::ChildRestarted { id, .. } if *id == atom("flaky")));
+    let has_restarted = events.iter().any(
+        |e| matches!(e, SupervisorEvent::ChildRestarted { id, .. } if *id == Atom::known("flaky")),
+    );
     assert!(
         has_restarted,
         "successful drive_retries must produce ChildRestarted"
@@ -429,7 +428,7 @@ fn do_terminate_one_unexpected_exit_reason_produces_shutdown_error() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
-        id: atom("worker"),
+        id: Atom::known("worker"),
         start_fn: Arc::new(subscribed_start_fn), // non-trapping: exit(pid, bang) kills it
         restart_type: RestartType::Permanent,
         // Long timeout: test should complete well within this.
@@ -447,13 +446,14 @@ fn do_terminate_one_unexpected_exit_reason_produces_shutdown_error() {
     // Kill the child directly with an abnormal reason. Since the child is
     // non-trapping, it dies immediately with reason `bang`. The supervisor's
     // monitor fires a DOWN{reason=bang} into the supervisor mailbox.
-    node.exit(child_pid.clone(), Term::Atom(atom("bang")))
+    node.exit(child_pid.clone(), Term::Atom(Atom::known("bang")))
         .unwrap();
 
     // terminate_child -> do_terminate_one: sends exit(child, shutdown), then
     // wait_for_target_down reads the already-queued DOWN{reason=bang}. `bang`
     // is not shutdown/killed/normal, so ShutdownError is emitted.
-    sup.terminate_child(&mut node, &atom("worker")).unwrap();
+    sup.terminate_child(&mut node, &Atom::known("worker"))
+        .unwrap();
 
     let events = sup.take_events();
     let has_shutdown_error = events.iter().any(|e| {
@@ -464,7 +464,7 @@ fn do_terminate_one_unexpected_exit_reason_produces_shutdown_error() {
                 pid: ep,
                 reason: Term::Atom(r),
             }
-            if *id == atom("worker") && *ep == child_pid && r.as_str() == "bang"
+            if *id == Atom::known("worker") && *ep == child_pid && r.as_str() == "bang"
         )
     });
     assert!(
@@ -505,7 +505,7 @@ fn any_significant_exit_produces_auto_shutdown_triggered_event() {
 
     let events = sup.take_events();
     let has_event = events.iter().any(|e| {
-        matches!(e, SupervisorEvent::AutoShutdownTriggered { trigger_id } if *trigger_id == atom("sig"))
+        matches!(e, SupervisorEvent::AutoShutdownTriggered { trigger_id } if *trigger_id == Atom::known("sig"))
     });
     assert!(
         has_event,
@@ -529,7 +529,7 @@ fn intensity_exceeded_produces_max_restart_intensity_reached_event() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 1, 60);
 
     let spec = ChildSpec {
-        id: atom("crashy"),
+        id: Atom::known("crashy"),
         start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
@@ -542,14 +542,14 @@ fn intensity_exceeded_produces_max_restart_intensity_reached_event() {
 
     // First crash: restart is within the limit (max_restarts=1 allows 1 restart).
     let pid = sup.which_children()[0].pid().unwrap().clone();
-    node.exit(pid, Term::Atom(atom("crash"))).unwrap();
+    node.exit(pid, Term::Atom(Atom::known("crash"))).unwrap();
     let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     sup.handle_mailbox_event(down, &mut node).unwrap();
     sup.take_events(); // clear first-crash events
 
     // Second crash: trips intensity (history already holds max_restarts=1 restart).
     let pid2 = sup.which_children()[0].pid().unwrap().clone();
-    node.exit(pid2, Term::Atom(atom("crash"))).unwrap();
+    node.exit(pid2, Term::Atom(Atom::known("crash"))).unwrap();
     let down2 = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     let result = sup.handle_mailbox_event(down2, &mut node);
     assert!(
@@ -585,9 +585,9 @@ fn drive_retries_intensity_exceeded_produces_event() {
             return subscribed_start_fn(node);
         }
         Err(SupervisorHostError::ChildStartFailed {
-            id: atom("always_fails"),
+            id: Atom::known("always_fails"),
             source: Box::new(SupervisorHostError::ChildNotFound {
-                id: atom("always_fails"),
+                id: Atom::known("always_fails"),
             }),
         })
     });
@@ -596,7 +596,7 @@ fn drive_retries_intensity_exceeded_produces_event() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 1, 60);
 
     let spec = ChildSpec {
-        id: atom("always_fails"),
+        id: Atom::known("always_fails"),
         start_fn,
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
@@ -611,7 +611,7 @@ fn drive_retries_intensity_exceeded_produces_event() {
     sup.take_events();
 
     // First crash: restart fails -> Restarting, records 1 restart (within limit).
-    node.exit(pid, Term::Atom(atom("crash"))).unwrap();
+    node.exit(pid, Term::Atom(Atom::known("crash"))).unwrap();
     let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     sup.handle_mailbox_event(down, &mut node).unwrap();
     sup.take_events();

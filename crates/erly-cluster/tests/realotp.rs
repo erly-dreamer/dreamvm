@@ -30,10 +30,6 @@ use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use erly_rpc::{LocalCaller, Rpc, Status};
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
-}
-
 /// Establish a warmed `(DistConnection, Rpc)` against `fixture` using
 /// `Session::probe` as the readiness sentinel.
 ///
@@ -89,9 +85,9 @@ fn load_companion_on_peer(
         .find(|b| b.otp_major == otp_major)
         .unwrap_or_else(|| panic!("no companion beam for OTP {otp_major}"));
 
-    let module = atom("code");
-    let func = atom("load_binary");
-    let companion_module = atom("erly_companion");
+    let module = Atom::known("code");
+    let func = Atom::known("load_binary");
+    let companion_module = Atom::known("erly_companion");
     let filename = Term::List {
         elements: b"erly_companion.beam"
             .iter()
@@ -198,7 +194,7 @@ fn cluster_verbs_against_real_otp() {
     // process::whereis -- `init` is always registered.
     // -----------------------------------------------------------------------
     let init_target = session
-        .whereis(atom("init"), timeout)
+        .whereis(Atom::known("init"), timeout)
         .expect("whereis init");
     assert!(init_target.is_some(), "init should be a registered process");
 
@@ -308,7 +304,7 @@ fn cluster_verbs_against_real_otp() {
     // app::supervision_tree -- kernel_sup should have at least one child.
     // -----------------------------------------------------------------------
     let tree = session
-        .supervision_tree(SupervisorRef::Name(atom("kernel_sup")), timeout)
+        .supervision_tree(SupervisorRef::Name(Atom::known("kernel_sup")), timeout)
         .expect("supervision_tree kernel_sup");
     assert!(
         !tree.children.is_empty(),
@@ -371,7 +367,7 @@ fn codec_delegated_session_verbs_against_real_otp() {
     // global:whereis_name(init) -- `init` is not a globally-registered name
     // in a vanilla OTP node; should return None.
     let pid = session
-        .whereis_globally(Term::Atom(atom("init")), timeout)
+        .whereis_globally(Term::Atom(Atom::known("init")), timeout)
         .expect("whereis_globally");
     // We don't assert the specific value (None vs Some) because `init` might
     // be registered globally in some fixture configurations. Just assert the
@@ -396,12 +392,12 @@ fn ets_first_keys_against_real_otp_with_companion() {
 
     // Determine the peer OTP major via system_info(otp_release).
     let otp_major = {
-        let otp_release_atom = atom("otp_release");
+        let otp_release_atom = Atom::known("otp_release");
         let args = Term::List {
             elements: vec![Term::Atom(otp_release_atom)],
             tail: Box::new(Term::Nil),
         };
-        let (id, msg) = rpc.call(atom("erlang"), atom("system_info"), args);
+        let (id, msg) = rpc.call(Atom::known("erlang"), Atom::known("system_info"), args);
         conn.send(msg).expect("send");
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -446,7 +442,7 @@ fn ets_first_keys_against_real_otp_with_companion() {
 
     // Now use Session to call ets_first_keys on `ac_tab` (always present).
     let mut session = Session::new(&mut rpc, &mut conn);
-    let table = EtsTableId::Name(atom("ac_tab"));
+    let table = EtsTableId::Name(Atom::known("ac_tab"));
     let keys = session
         .ets_first_keys(table, 5, timeout)
         .expect("ets_first_keys");
@@ -490,7 +486,7 @@ fn ets_fixation_against_real_otp() {
     let mut session = Session::new(&mut rpc, &mut conn);
 
     // The fixed table: ets_fixed -> true, ets_fixation -> Fixed with one holder.
-    let fixed_tab = EtsTableId::Name(atom("erly_fix_tab"));
+    let fixed_tab = EtsTableId::Name(Atom::known("erly_fix_tab"));
     let fixed = session
         .ets_fixed(fixed_tab.clone(), timeout)
         .expect("ets_fixed");
@@ -512,7 +508,7 @@ fn ets_fixation_against_real_otp() {
 
     // An unfixed table (`ac_tab` is always present, never fixed): false /
     // NotFixed.
-    let ac_tab = EtsTableId::Name(atom("ac_tab"));
+    let ac_tab = EtsTableId::Name(Atom::known("ac_tab"));
     assert_eq!(
         session
             .ets_fixed(ac_tab.clone(), timeout)
@@ -526,7 +522,7 @@ fn ets_fixation_against_real_otp() {
     );
 
     // A non-existent table returns `undefined` -> None for both verbs.
-    let gone = EtsTableId::Name(atom("erly_no_such_table"));
+    let gone = EtsTableId::Name(Atom::known("erly_no_such_table"));
     assert_eq!(
         session.ets_fixed(gone.clone(), timeout).expect("ets_fixed"),
         None,
@@ -570,7 +566,7 @@ fn whereis_resolves_a_registered_port() {
     let mut session = Session::new(&mut rpc, &mut conn);
 
     let target = session
-        .whereis(atom("erly_whereis_port"), timeout)
+        .whereis(Atom::known("erly_whereis_port"), timeout)
         .expect("whereis registered port");
     match target {
         Some(WhereisTarget::Port(_)) => {} // success

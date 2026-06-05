@@ -4326,14 +4326,11 @@ mod client_split_tests {
     //! messages a Node-hosted client's `Rpc` claims vs which route to the Node.
     use super::*;
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("test atom")
-    }
     fn pid(id: u32) -> Pid {
-        Pid::new(atom("n@h"), id, 0, 4)
+        Pid::new(Atom::known("n@h"), id, 0, 4)
     }
     fn aref() -> Ref {
-        Ref::new(atom("n@h"), 4, &[1, 2, 3]).expect("test ref")
+        Ref::new(Atom::known("n@h"), 4, &[1, 2, 3]).expect("test ref")
     }
 
     /// Convenience: accept all aliases (the NodePeerHandle adapter's default
@@ -4366,7 +4363,7 @@ mod client_split_tests {
         // return false so the message routes to the normal Node path rather than
         // being silently consumed by the Rpc layer.
         let r = aref();
-        let other_ref = Ref::new(atom("n@h"), 4, &[9, 9, 9]).expect("other ref");
+        let other_ref = Ref::new(Atom::known("n@h"), 4, &[9, 9, 9]).expect("other ref");
         let m = DistMessage::AliasSend {
             from: pid(9),
             alias: other_ref,
@@ -4413,7 +4410,7 @@ mod client_split_tests {
             to: AltactTarget::Alias(aref()),
             is_exit: true,
             prio: false,
-            payload: Term::Atom(atom("killed")),
+            payload: Term::Atom(Atom::known("killed")),
             trace_token: None,
         };
         assert!(!NodeCore::is_rpc_reply(&exit, &pid(1), &any_alias));
@@ -4469,7 +4466,7 @@ mod client_split_tests {
         // RegSend (incoming named send / call) -> the Node.
         let reg = DistMessage::RegSend {
             from: pid(9),
-            to_name: atom("svc"),
+            to_name: Atom::known("svc"),
             message: Term::Nil,
             trace_token: None,
         };
@@ -4483,12 +4480,8 @@ mod global_phase_decode_tests {
     //! shape (global.erl:1192 for lock_is_set; global.erl:1256 for resolved).
     use super::*;
 
-    fn atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("test atom")
-    }
-
     fn atom_term(s: &str) -> Term {
-        Term::Atom(atom(s))
+        Term::Atom(Atom::known(s))
     }
 
     fn make_tuple(els: Vec<Term>) -> Term {

@@ -15,14 +15,10 @@ use std::str::FromStr;
 use erly_cover::{Bump, CoverItem};
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    Atom::from_str(s).expect("atom should parse")
-}
-
 fn sample_bump() -> Bump {
     Bump {
-        module: atom("my_mod"),
-        function: atom("handle"),
+        module: Atom::known("my_mod"),
+        function: Atom::known("handle"),
         arity: 2,
         clause: 1,
         line: 42,
@@ -41,7 +37,7 @@ fn bump_roundtrip_json() {
 #[test]
 fn cover_item_filedecl_roundtrip_json() {
     let item = CoverItem::FileDecl {
-        module: atom("my_mod"),
+        module: Atom::known("my_mod"),
         source_path: "src/my_mod.erl".to_string(),
     };
     let json = serde_json::to_string(&item).unwrap();

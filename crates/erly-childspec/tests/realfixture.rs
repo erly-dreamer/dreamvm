@@ -59,14 +59,10 @@ fn load_module(name: &str) -> Option<Module> {
     Some(from_term(&term).unwrap_or_else(|e| panic!("from_term failed for {name}: {e}")))
 }
 
-fn atom(s: &str) -> Atom {
-    s.parse().expect("atom")
-}
-
 fn start_mfa(module: &str, function: &str, arity: usize) -> Resolved<StartMfa> {
     Resolved::Known(StartMfa {
-        module: atom(module),
-        function: atom(function),
+        module: Atom::known(module),
+        function: Atom::known(function),
         arity,
     })
 }
@@ -101,14 +97,17 @@ fn sup_map_form_worker_a_fields() {
     let specs = extract_child_specs(&module).expect("Some");
     let worker_a = &specs.children[0];
 
-    assert_eq!(worker_a.id, Resolved::Known(Term::Atom(atom("worker_a"))));
+    assert_eq!(
+        worker_a.id,
+        Resolved::Known(Term::Atom(Atom::known("worker_a")))
+    );
     assert_eq!(worker_a.start, start_mfa("my_worker", "start_link", 0));
     assert_eq!(worker_a.restart, Resolved::Known(RestartType::Permanent));
     assert_eq!(worker_a.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
     assert_eq!(worker_a.child_type, Resolved::Known(ChildType::Worker));
     assert_eq!(
         worker_a.modules,
-        Resolved::Known(Modules::List(vec![atom("my_worker")]))
+        Resolved::Known(Modules::List(vec![Atom::known("my_worker")]))
     );
     // `significant` is absent from the source: OTP default is false.
     assert_eq!(worker_a.significant, Resolved::Known(false));
@@ -122,14 +121,17 @@ fn sup_map_form_worker_b_fields() {
     let specs = extract_child_specs(&module).expect("Some");
     let worker_b = &specs.children[1];
 
-    assert_eq!(worker_b.id, Resolved::Known(Term::Atom(atom("worker_b"))));
+    assert_eq!(
+        worker_b.id,
+        Resolved::Known(Term::Atom(Atom::known("worker_b")))
+    );
     assert_eq!(worker_b.start, start_mfa("other_worker", "start_link", 1));
     assert_eq!(worker_b.restart, Resolved::Known(RestartType::Transient));
     assert_eq!(worker_b.shutdown, Resolved::Known(Shutdown::BrutalKill));
     assert_eq!(worker_b.child_type, Resolved::Known(ChildType::Worker));
     assert_eq!(
         worker_b.modules,
-        Resolved::Known(Modules::List(vec![atom("other_worker")]))
+        Resolved::Known(Modules::List(vec![Atom::known("other_worker")]))
     );
 }
 
@@ -161,14 +163,17 @@ fn sup_tuple_form_worker_a_fields() {
     let specs = extract_child_specs(&module).expect("Some");
     let worker_a = &specs.children[0];
 
-    assert_eq!(worker_a.id, Resolved::Known(Term::Atom(atom("worker_a"))));
+    assert_eq!(
+        worker_a.id,
+        Resolved::Known(Term::Atom(Atom::known("worker_a")))
+    );
     assert_eq!(worker_a.start, start_mfa("my_worker", "start_link", 0));
     assert_eq!(worker_a.restart, Resolved::Known(RestartType::Permanent));
     assert_eq!(worker_a.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
     assert_eq!(worker_a.child_type, Resolved::Known(ChildType::Worker));
     assert_eq!(
         worker_a.modules,
-        Resolved::Known(Modules::List(vec![atom("my_worker")]))
+        Resolved::Known(Modules::List(vec![Atom::known("my_worker")]))
     );
 }
 
@@ -180,7 +185,10 @@ fn sup_tuple_form_worker_b_dynamic_modules() {
     let specs = extract_child_specs(&module).expect("Some");
     let worker_b = &specs.children[1];
 
-    assert_eq!(worker_b.id, Resolved::Known(Term::Atom(atom("worker_b"))));
+    assert_eq!(
+        worker_b.id,
+        Resolved::Known(Term::Atom(Atom::known("worker_b")))
+    );
     assert_eq!(worker_b.start, start_mfa("another_worker", "start_link", 1));
     assert_eq!(worker_b.restart, Resolved::Known(RestartType::Transient));
     assert_eq!(worker_b.shutdown, Resolved::Known(Shutdown::BrutalKill));
@@ -215,7 +223,10 @@ fn sup_simple_one_for_one_modules_dynamic() {
     let specs = extract_child_specs(&module).expect("Some");
     let child = &specs.children[0];
 
-    assert_eq!(child.id, Resolved::Known(Term::Atom(atom("dynamic_child"))));
+    assert_eq!(
+        child.id,
+        Resolved::Known(Term::Atom(Atom::known("dynamic_child")))
+    );
     assert_eq!(child.start, start_mfa("my_worker", "start_link", 0));
     // `modules => dynamic` explicitly set.
     assert_eq!(child.modules, Resolved::Known(Modules::Dynamic));
@@ -259,7 +270,10 @@ fn sup_partial_static_branch_child_fields() {
     let specs = extract_child_specs(&module).expect("Some");
     let child = &specs.children[0];
 
-    assert_eq!(child.id, Resolved::Known(Term::Atom(atom("worker_a"))));
+    assert_eq!(
+        child.id,
+        Resolved::Known(Term::Atom(Atom::known("worker_a")))
+    );
     assert_eq!(child.start, start_mfa("my_worker", "start_link", 0));
     // Optional fields absent in map form -> OTP defaults.
     assert_eq!(child.restart, Resolved::Known(RestartType::Permanent));
@@ -268,7 +282,7 @@ fn sup_partial_static_branch_child_fields() {
     // modules absent, start is known -> default [start_module]
     assert_eq!(
         child.modules,
-        Resolved::Known(Modules::List(vec![atom("my_worker")]))
+        Resolved::Known(Modules::List(vec![Atom::known("my_worker")]))
     );
 }
 
@@ -326,14 +340,17 @@ fn sup_seq_body_worker_a_fields() {
     let specs = extract_child_specs(&module).expect("Some");
     let child = &specs.children[0];
 
-    assert_eq!(child.id, Resolved::Known(Term::Atom(atom("worker_a"))));
+    assert_eq!(
+        child.id,
+        Resolved::Known(Term::Atom(Atom::known("worker_a")))
+    );
     assert_eq!(child.start, start_mfa("my_worker", "start_link", 0));
     assert_eq!(child.restart, Resolved::Known(RestartType::Permanent));
     assert_eq!(child.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
     assert_eq!(child.child_type, Resolved::Known(ChildType::Worker));
     assert_eq!(
         child.modules,
-        Resolved::Known(Modules::List(vec![atom("my_worker")]))
+        Resolved::Known(Modules::List(vec![Atom::known("my_worker")]))
     );
     assert_eq!(child.significant, Resolved::Known(false));
 }
@@ -491,14 +508,17 @@ fn sup_mixed_literal_dynamic_worker_a_fields() {
     };
     let specs = extract_child_specs(&module).expect("Some");
     let worker_a = &specs.children[0];
-    assert_eq!(worker_a.id, Resolved::Known(Term::Atom(atom("worker_a"))));
+    assert_eq!(
+        worker_a.id,
+        Resolved::Known(Term::Atom(Atom::known("worker_a")))
+    );
     assert_eq!(worker_a.start, start_mfa("my_worker", "start_link", 0));
     assert_eq!(worker_a.restart, Resolved::Known(RestartType::Permanent));
     assert_eq!(worker_a.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
     assert_eq!(worker_a.child_type, Resolved::Known(ChildType::Worker));
     assert_eq!(
         worker_a.modules,
-        Resolved::Known(Modules::List(vec![atom("my_worker")]))
+        Resolved::Known(Modules::List(vec![Atom::known("my_worker")]))
     );
 }
 
@@ -509,14 +529,17 @@ fn sup_mixed_literal_dynamic_worker_b_fields() {
     };
     let specs = extract_child_specs(&module).expect("Some");
     let worker_b = &specs.children[1];
-    assert_eq!(worker_b.id, Resolved::Known(Term::Atom(atom("worker_b"))));
+    assert_eq!(
+        worker_b.id,
+        Resolved::Known(Term::Atom(Atom::known("worker_b")))
+    );
     assert_eq!(worker_b.start, start_mfa("other_worker", "start_link", 1));
     assert_eq!(worker_b.restart, Resolved::Known(RestartType::Transient));
     assert_eq!(worker_b.shutdown, Resolved::Known(Shutdown::BrutalKill));
     assert_eq!(worker_b.child_type, Resolved::Known(ChildType::Worker));
     assert_eq!(
         worker_b.modules,
-        Resolved::Known(Modules::List(vec![atom("other_worker")]))
+        Resolved::Known(Modules::List(vec![Atom::known("other_worker")]))
     );
 }
 
@@ -536,17 +559,23 @@ fn sup_significant_three_children_resolved() {
     assert_eq!(specs.completeness, Completeness::Complete);
 
     let sig_true = &specs.children[0];
-    assert_eq!(sig_true.id, Resolved::Known(Term::Atom(atom("sig_true"))));
+    assert_eq!(
+        sig_true.id,
+        Resolved::Known(Term::Atom(Atom::known("sig_true")))
+    );
     assert_eq!(sig_true.significant, Resolved::Known(true));
 
     let sig_false = &specs.children[1];
-    assert_eq!(sig_false.id, Resolved::Known(Term::Atom(atom("sig_false"))));
+    assert_eq!(
+        sig_false.id,
+        Resolved::Known(Term::Atom(Atom::known("sig_false")))
+    );
     assert_eq!(sig_false.significant, Resolved::Known(false));
 
     let sig_default = &specs.children[2];
     assert_eq!(
         sig_default.id,
-        Resolved::Known(Term::Atom(atom("sig_default")))
+        Resolved::Known(Term::Atom(Atom::known("sig_default")))
     );
     // Absent `significant` key takes the OTP default of `false`.
     assert_eq!(sig_default.significant, Resolved::Known(false));
@@ -557,12 +586,12 @@ fn sup_significant_three_children_resolved() {
 #[test]
 fn types_implement_debug_and_clone() {
     let spec = ChildSpec {
-        id: Resolved::Known(Term::Atom(atom("test"))),
+        id: Resolved::Known(Term::Atom(Atom::known("test"))),
         start: start_mfa("mod", "start_link", 0),
         restart: Resolved::Known(RestartType::Permanent),
         shutdown: Resolved::Known(Shutdown::Timeout(5000)),
         child_type: Resolved::Known(ChildType::Worker),
-        modules: Resolved::Known(Modules::List(vec![atom("mod")])),
+        modules: Resolved::Known(Modules::List(vec![Atom::known("mod")])),
         significant: Resolved::Known(false),
     };
     let container = SupervisorChildSpecs {

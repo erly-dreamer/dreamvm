@@ -8,16 +8,12 @@
 use erly_symbols::{Atom, ModuleRef, TypeRef};
 use erly_types::{TypeCtx, ops};
 
-fn atom(s: &str) -> Atom {
-    s.parse().unwrap()
-}
-
 fn erlang_module(name: &str) -> ModuleRef {
-    ModuleRef::Erlang(atom(name))
+    ModuleRef::Erlang(Atom::known(name))
 }
 
 fn type_ref(module: &str, name: &str, arity: u8) -> TypeRef {
-    TypeRef::new(erlang_module(module), atom(name), arity)
+    TypeRef::new(erlang_module(module), Atom::known(name), arity)
 }
 
 #[test]
@@ -88,7 +84,7 @@ fn parametric_user_type_substitutes_argument() {
     // -type box(X) :: {box, X}.  box(integer()) & {box, atom()} is empty.
     let r = type_ref("m", "box", 1);
     let param = ctx.param(0);
-    let tag = ctx.atom_lit(atom("box"));
+    let tag = ctx.atom_lit(Atom::known("box"));
     let body = ctx.tuple(vec![tag, param]);
     ctx.define_body(&r, 1, body);
 
@@ -100,7 +96,7 @@ fn parametric_user_type_substitutes_argument() {
 
     // box(integer()) intersected with {box, atom()} is empty: the second
     // component integer() & atom() is empty.
-    let tag2 = ctx.atom_lit(atom("box"));
+    let tag2 = ctx.atom_lit(Atom::known("box"));
     let atom_any = ctx.atom_any();
     let other = ctx.tuple(vec![tag2, atom_any]);
     let inter = ops::inf(&ctx, box_int, other);

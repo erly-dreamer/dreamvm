@@ -22,23 +22,19 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use erly_etf::{BigInt, EtfFloat, Export, Sign, Term, decode_with_prefix, encode_with_prefix};
 use erly_symbols::Atom;
 
-fn atom(s: &str) -> Atom {
-    s.parse().unwrap()
-}
-
 // ---------------------------------------------------------------------------
 // Term builders
 // ---------------------------------------------------------------------------
 
 fn small_term() -> Term {
     // {ok, 42}
-    Term::Tuple(vec![Term::Atom(atom("ok")), Term::SmallInteger(42)])
+    Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::SmallInteger(42)])
 }
 
 fn medium_term() -> Term {
     // Synthetic record-like tuple with various field types, targeting ~1 KB.
     Term::Tuple(vec![
-        Term::Atom(atom("record")),
+        Term::Atom(Atom::known("record")),
         // name: a string (STRING_EXT of small ints)
         Term::List {
             elements: "Alice Wonderland".bytes().map(Term::SmallInteger).collect(),
@@ -49,9 +45,9 @@ fn medium_term() -> Term {
         // tags: list of atoms
         Term::List {
             elements: vec![
-                Term::Atom(atom("admin")),
-                Term::Atom(atom("user")),
-                Term::Atom(atom("moderator")),
+                Term::Atom(Atom::known("admin")),
+                Term::Atom(Atom::known("user")),
+                Term::Atom(Atom::known("moderator")),
             ],
             tail: Box::new(Term::Nil),
         },
@@ -59,9 +55,12 @@ fn medium_term() -> Term {
         Term::Binary(b"some binary payload data here, longer than a few bytes".to_vec()),
         // map
         Term::Map(vec![
-            (Term::Atom(atom("status")), Term::Atom(atom("active"))),
-            (Term::Atom(atom("level")), Term::SmallInteger(7)),
-            (Term::Atom(atom("score")), Term::Integer(12345)),
+            (
+                Term::Atom(Atom::known("status")),
+                Term::Atom(Atom::known("active")),
+            ),
+            (Term::Atom(Atom::known("level")), Term::SmallInteger(7)),
+            (Term::Atom(Atom::known("score")), Term::Integer(12345)),
         ]),
         // big integer
         Term::BigInt(BigInt {
@@ -70,8 +69,8 @@ fn medium_term() -> Term {
         }),
         // export
         Term::Export(Export {
-            module: atom("erlang"),
-            function: atom("apply"),
+            module: Atom::known("erlang"),
+            function: Atom::known("apply"),
             arity: 2,
         }),
         // nested tuple

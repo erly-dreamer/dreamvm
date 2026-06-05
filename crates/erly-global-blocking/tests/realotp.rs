@@ -57,10 +57,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> GlobalClient {
         .expect("warmed GlobalClient within 10s")
 }
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 /// Poll `registered_names` until `my_global_name` appears, or until the
 /// deadline elapses.
 ///
@@ -113,8 +109,8 @@ fn global_live_against_real_otp() {
     // Wait for the boot eval to finish registering the name globally.
     wait_for_test_name(&mut live, Duration::from_secs(5));
 
-    let name_term = Term::Atom(atom(TEST_NAME));
-    let unknown_name = Term::Atom(atom("erly_no_such_global_name_xyz"));
+    let name_term = Term::Atom(Atom::known(TEST_NAME));
+    let unknown_name = Term::Atom(Atom::known("erly_no_such_global_name_xyz"));
 
     // -- whereis_name(my_global_name) -> Some(pid) --
     let pid = live

@@ -375,18 +375,14 @@ mod tests {
     use erly_etf::Term;
     use erly_symbols::{FunctionRef, ModuleRef, TypeRef};
 
-    fn atom(s: &str) -> Atom {
-        s.parse().unwrap()
-    }
-
     fn module() -> ModuleRef {
-        ModuleRef::Erlang(atom("m"))
+        ModuleRef::Erlang(Atom::known("m"))
     }
 
     fn integer_call() -> TypeExpr {
         TypeExpr::Call {
             module: None,
-            name: atom("integer"),
+            name: Atom::known("integer"),
             args: Vec::new(),
             anno: Anno::default(),
         }
@@ -395,7 +391,7 @@ mod tests {
     fn atom_call() -> TypeExpr {
         TypeExpr::Call {
             module: None,
-            name: atom("atom"),
+            name: Atom::known("atom"),
             args: Vec::new(),
             anno: Anno::default(),
         }
@@ -418,13 +414,13 @@ mod tests {
     fn type_decl_kind_type() {
         let forms = vec![Form::Type {
             kind: TypeKind::Type,
-            name: atom("t"),
+            name: Atom::known("t"),
             params: Vec::new(),
             body: integer_call(),
             anno: Anno::new(1),
         }];
         let db = from_forms(module(), &forms).unwrap();
-        let key = TypeRef::new(module(), atom("t"), 0);
+        let key = TypeRef::new(module(), Atom::known("t"), 0);
         assert_eq!(db.types[&key].kind, TypeDeclKind::Type);
     }
 
@@ -432,13 +428,13 @@ mod tests {
     fn type_decl_kind_opaque() {
         let forms = vec![Form::Type {
             kind: TypeKind::Opaque,
-            name: atom("h"),
+            name: Atom::known("h"),
             params: Vec::new(),
             body: integer_call(),
             anno: Anno::new(1),
         }];
         let db = from_forms(module(), &forms).unwrap();
-        let key = TypeRef::new(module(), atom("h"), 0);
+        let key = TypeRef::new(module(), Atom::known("h"), 0);
         assert_eq!(db.types[&key].kind, TypeDeclKind::Opaque);
     }
 
@@ -446,13 +442,13 @@ mod tests {
     fn type_decl_kind_nominal() {
         let forms = vec![Form::Type {
             kind: TypeKind::Nominal,
-            name: atom("n"),
+            name: Atom::known("n"),
             params: Vec::new(),
             body: integer_call(),
             anno: Anno::new(1),
         }];
         let db = from_forms(module(), &forms).unwrap();
-        let key = TypeRef::new(module(), atom("n"), 0);
+        let key = TypeRef::new(module(), Atom::known("n"), 0);
         assert_eq!(db.types[&key].kind, TypeDeclKind::Nominal);
     }
 
@@ -464,13 +460,13 @@ mod tests {
     fn callback_target_routes_to_callbacks_table() {
         let forms = vec![Form::Spec {
             target: SpecTarget::Callback,
-            name: atom("init"),
+            name: Atom::known("init"),
             arity: 0,
             clauses: vec![ft_zero_arg(atom_call())],
             anno: Anno::new(1),
         }];
         let db = from_forms(module(), &forms).unwrap();
-        let key = FunctionRef::new(module(), atom("init"), 0);
+        let key = FunctionRef::new(module(), Atom::known("init"), 0);
         assert!(db.callbacks.contains_key(&key));
         assert!(db.specs.is_empty());
     }
@@ -483,15 +479,16 @@ mod tests {
     fn remote_spec_keys_under_remote_module() {
         let forms = vec![Form::Spec {
             target: SpecTarget::Remote {
-                module: atom("other"),
+                module: Atom::known("other"),
             },
-            name: atom("f"),
+            name: Atom::known("f"),
             arity: 0,
             clauses: vec![ft_zero_arg(atom_call())],
             anno: Anno::new(1),
         }];
         let db = from_forms(module(), &forms).unwrap();
-        let remote_key = FunctionRef::new(ModuleRef::Erlang(atom("other")), atom("f"), 0);
+        let remote_key =
+            FunctionRef::new(ModuleRef::Erlang(Atom::known("other")), Atom::known("f"), 0);
         assert!(db.specs.contains_key(&remote_key));
     }
 
@@ -502,7 +499,7 @@ mod tests {
     fn wild_fa_list(name: &'static str, pairs: &[(&str, u8)]) -> Form {
         let elements: Vec<Term> = pairs
             .iter()
-            .map(|(n, a)| Term::Tuple(vec![Term::Atom(atom(n)), Term::SmallInteger(*a)]))
+            .map(|(n, a)| Term::Tuple(vec![Term::Atom(Atom::known(n)), Term::SmallInteger(*a)]))
             .collect();
         let value = if elements.is_empty() {
             Term::Nil
@@ -513,7 +510,7 @@ mod tests {
             }
         };
         Form::WildAttribute {
-            name: atom(name),
+            name: Atom::known(name),
             value,
             anno: Anno::new(1),
         }
@@ -525,11 +522,11 @@ mod tests {
         let db = from_forms(module(), &forms).unwrap();
         assert!(
             db.exported_types
-                .contains(&TypeRef::new(module(), atom("t1"), 0))
+                .contains(&TypeRef::new(module(), Atom::known("t1"), 0))
         );
         assert!(
             db.exported_types
-                .contains(&TypeRef::new(module(), atom("t2"), 1))
+                .contains(&TypeRef::new(module(), Atom::known("t2"), 1))
         );
     }
 
@@ -538,7 +535,7 @@ mod tests {
         let forms = vec![
             Form::Spec {
                 target: SpecTarget::Callback,
-                name: atom("opt"),
+                name: Atom::known("opt"),
                 arity: 1,
                 clauses: vec![ft_zero_arg(atom_call())],
                 anno: Anno::new(1),
@@ -546,7 +543,7 @@ mod tests {
             wild_fa_list("optional_callbacks", &[("opt", 1)]),
         ];
         let db = from_forms(module(), &forms).unwrap();
-        let key = FunctionRef::new(module(), atom("opt"), 1);
+        let key = FunctionRef::new(module(), Atom::known("opt"), 1);
         assert!(db.optional_callbacks.contains(&key));
     }
 
@@ -558,8 +555,8 @@ mod tests {
     fn unsupported_form_variant_fires_on_malformed_export_type() {
         // Value is an atom, not a list of {atom, arity}.
         let forms = vec![Form::WildAttribute {
-            name: atom("export_type"),
-            value: Term::Atom(atom("oops")),
+            name: Atom::known("export_type"),
+            value: Term::Atom(Atom::known("oops")),
             anno: Anno::new(7),
         }];
         let err = from_forms(module(), &forms).unwrap_err();
@@ -576,7 +573,7 @@ mod tests {
     fn duplicate_spec_fires_with_both_annos() {
         let make = |line: u32| Form::Spec {
             target: SpecTarget::Local,
-            name: atom("f"),
+            name: Atom::known("f"),
             arity: 0,
             clauses: vec![ft_zero_arg(atom_call())],
             anno: Anno::new(line),
@@ -596,7 +593,7 @@ mod tests {
     fn duplicate_type_fires_with_both_annos() {
         let make = |line: u32| Form::Type {
             kind: TypeKind::Type,
-            name: atom("t"),
+            name: Atom::known("t"),
             params: Vec::new(),
             body: integer_call(),
             anno: Anno::new(line),
@@ -616,7 +613,7 @@ mod tests {
     fn duplicate_callback_fires_with_both_annos() {
         let make = |line: u32| Form::Spec {
             target: SpecTarget::Callback,
-            name: atom("cb"),
+            name: Atom::known("cb"),
             arity: 0,
             clauses: vec![ft_zero_arg(atom_call())],
             anno: Anno::new(line),
@@ -636,7 +633,7 @@ mod tests {
     fn invalid_arity_fires_when_spec_arity_overflows_u8() {
         let forms = vec![Form::Spec {
             target: SpecTarget::Local,
-            name: atom("f"),
+            name: Atom::known("f"),
             arity: 256,
             clauses: vec![ft_zero_arg(atom_call())],
             anno: Anno::new(5),
@@ -662,10 +659,10 @@ mod tests {
         // -type t() :: X.  X is not in the params list; OTP accepts this.
         let forms = vec![Form::Type {
             kind: TypeKind::Type,
-            name: atom("t"),
+            name: Atom::known("t"),
             params: Vec::new(),
             body: TypeExpr::Var {
-                name: atom("X"),
+                name: Atom::known("X"),
                 anno: Anno::default(),
             },
             anno: Anno::new(6),
@@ -679,17 +676,19 @@ mod tests {
         // -type t(A) :: {A, B, B}.  B is free (appears multiple times) but
         // OTP accepts this; erl_lint only warns on singletons.
         let a_var = TypeExpr::Var {
-            name: atom("A"),
+            name: Atom::known("A"),
             anno: Anno::default(),
         };
         let b_var = || TypeExpr::Var {
-            name: atom("B"),
+            name: Atom::known("B"),
             anno: Anno::default(),
         };
         let forms = vec![Form::Type {
             kind: TypeKind::Type,
-            name: atom("t"),
-            params: vec![TypeVar { name: atom("A") }],
+            name: Atom::known("t"),
+            params: vec![TypeVar {
+                name: Atom::known("A"),
+            }],
             body: TypeExpr::Tuple {
                 elements: vec![a_var, b_var(), b_var()],
                 anno: Anno::default(),
@@ -707,10 +706,17 @@ mod tests {
         // repeated `_` name.
         let forms = vec![Form::Type {
             kind: TypeKind::Opaque,
-            name: atom("tree"),
-            params: vec![TypeVar { name: atom("_") }, TypeVar { name: atom("_") }],
+            name: Atom::known("tree"),
+            params: vec![
+                TypeVar {
+                    name: Atom::known("_"),
+                },
+                TypeVar {
+                    name: Atom::known("_"),
+                },
+            ],
             body: TypeExpr::Atom {
-                value: atom("undefined"),
+                value: Atom::known("undefined"),
                 anno: Anno::default(),
             },
             anno: Anno::new(8),
@@ -729,21 +735,21 @@ mod tests {
         // emits warn_redefined_builtin_type but does NOT error.
         let make = |line: u32, body: TypeExpr| Form::Type {
             kind: TypeKind::Type,
-            name: atom("boolean"),
+            name: Atom::known("boolean"),
             params: Vec::new(),
             body,
             anno: Anno::new(line),
         };
         let true_atom = TypeExpr::Atom {
-            value: atom("true"),
+            value: Atom::known("true"),
             anno: Anno::default(),
         };
         let false_atom = TypeExpr::Atom {
-            value: atom("false"),
+            value: Atom::known("false"),
             anno: Anno::default(),
         };
         let second_body = TypeExpr::Atom {
-            value: atom("second"),
+            value: Atom::known("second"),
             anno: Anno::default(),
         };
         let first_body = TypeExpr::Union {
@@ -753,7 +759,7 @@ mod tests {
         let forms = vec![make(1, first_body), make(2, second_body)];
         let db = from_forms(module(), &forms).expect("builtin type redefinition must be accepted");
         // Second declaration wins (OTP's map:put traversal order).
-        let key = TypeRef::new(module(), atom("boolean"), 0);
+        let key = TypeRef::new(module(), Atom::known("boolean"), 0);
         assert_eq!(db.types[&key].anno.line, 2, "second declaration should win");
     }
 
@@ -763,7 +769,7 @@ mod tests {
         // Non-builtin duplicates must still surface DuplicateType.
         let make = |line: u32, body: TypeExpr| Form::Type {
             kind: TypeKind::Type,
-            name: atom("my_type"),
+            name: Atom::known("my_type"),
             params: Vec::new(),
             body,
             anno: Anno::new(line),
@@ -793,7 +799,7 @@ mod tests {
         let forms = vec![wild_fa_list("optional_callbacks", &[("absent", 0)])];
         let db = from_forms(module(), &forms)
             .expect("optional_callback without callback must be accepted");
-        let key = FunctionRef::new(module(), atom("absent"), 0);
+        let key = FunctionRef::new(module(), Atom::known("absent"), 0);
         assert!(
             db.optional_callbacks.contains(&key),
             "entry should be recorded in optional_callbacks"
@@ -807,7 +813,7 @@ mod tests {
         let forms = vec![wild_fa_list("optional_callbacks", &[("absent", 0)])];
         let db = from_forms(module(), &forms).unwrap();
         let orphans = db.orphaned_optional_callbacks();
-        let key = FunctionRef::new(module(), atom("absent"), 0);
+        let key = FunctionRef::new(module(), Atom::known("absent"), 0);
         assert_eq!(orphans, vec![key], "orphaned entry must be surfaced");
     }
 
@@ -818,7 +824,7 @@ mod tests {
         let forms = vec![
             Form::Spec {
                 target: SpecTarget::Callback,
-                name: atom("present"),
+                name: Atom::known("present"),
                 arity: 1,
                 clauses: vec![ft_zero_arg(atom_call())],
                 anno: Anno::new(1),
@@ -840,7 +846,7 @@ mod tests {
     fn unrelated_forms_are_silently_skipped() {
         let forms = vec![
             Form::Module {
-                name: atom("m"),
+                name: Atom::known("m"),
                 anno: Anno::new(1),
             },
             Form::Export {
@@ -848,7 +854,7 @@ mod tests {
                 anno: Anno::new(2),
             },
             Form::Function {
-                name: atom("f"),
+                name: Atom::known("f"),
                 arity: 0,
                 clauses: Vec::new(),
                 anno: Anno::new(3),
@@ -887,13 +893,13 @@ mod tests {
     fn decode_fa_list_rejects_improper_list_tail() {
         // A list whose tail is not nil (improper list) is malformed.
         let forms = vec![Form::WildAttribute {
-            name: atom("export_type"),
+            name: Atom::known("export_type"),
             value: Term::List {
                 elements: vec![Term::Tuple(vec![
-                    Term::Atom(atom("t")),
+                    Term::Atom(Atom::known("t")),
                     Term::SmallInteger(0),
                 ])],
-                tail: Box::new(Term::Atom(atom("not_nil"))),
+                tail: Box::new(Term::Atom(Atom::known("not_nil"))),
             },
             anno: Anno::new(1),
         }];
@@ -908,9 +914,12 @@ mod tests {
     fn decode_fa_list_rejects_negative_integer_arity() {
         // Term::Integer with a negative value should surface as UnsupportedFormVariant.
         let forms = vec![Form::WildAttribute {
-            name: atom("export_type"),
+            name: Atom::known("export_type"),
             value: Term::List {
-                elements: vec![Term::Tuple(vec![Term::Atom(atom("t")), Term::Integer(-1)])],
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(Atom::known("t")),
+                    Term::Integer(-1),
+                ])],
                 tail: Box::new(Term::Nil),
             },
             anno: Anno::new(1),

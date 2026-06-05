@@ -459,24 +459,20 @@ fn module_entry_not_tuple_rejected() {
 // CprofModule::hidden_call_count
 // ---------------------------------------------------------------------------
 
-fn make_atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn make_module(module: &str, mod_call_count: u64, funcs: &[(&str, &str, u32, u64)]) -> CprofModule {
     let functions = funcs
         .iter()
         .map(|(m, f, a, c)| CprofFunction {
             mfa: CprofMfa {
-                module: make_atom(m),
-                function: make_atom(f),
+                module: Atom::known(m),
+                function: Atom::known(f),
                 arity: *a,
             },
             call_count: *c,
         })
         .collect();
     CprofModule {
-        module: make_atom(module),
+        module: Atom::known(module),
         mod_call_count,
         functions,
     }

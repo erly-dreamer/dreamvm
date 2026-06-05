@@ -38,10 +38,6 @@ use erly_symbols::{Atom, MonitorTarget, Ref};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 /// Build a minimal `NodeConfig` that does not bind EPMD.
 fn test_node_config() -> NodeConfig {
     NodeConfig {
@@ -134,13 +130,13 @@ fn trap_exit_start_fn(node: &mut Node) -> Result<StartOutcome, SupervisorHostErr
 
 /// Modules list used by the test specs (single placeholder module).
 fn test_modules() -> Modules {
-    Modules::List(vec![atom("test_worker")])
+    Modules::List(vec![Atom::known("test_worker")])
 }
 
 /// Construct a basic `ChildSpec` with `Permanent` restart and a simple start_fn.
 fn permanent_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
-        id: atom(id),
+        id: Atom::known(id),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
@@ -153,7 +149,7 @@ fn permanent_spec(id: &str) -> ChildSpec<Node> {
 /// Construct a `ChildSpec` with `Temporary` restart.
 fn temporary_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
-        id: atom(id),
+        id: Atom::known(id),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Temporary,
         shutdown: Shutdown::Timeout(5_000),
@@ -173,15 +169,15 @@ fn monitor_down_event(ref_: Ref, reason: Term) -> MailboxEvent {
 }
 
 fn abnormal_reason() -> Term {
-    Term::Atom(atom("crash"))
+    Term::Atom(Atom::known("crash"))
 }
 
 fn normal_reason() -> Term {
-    Term::Atom(atom("normal"))
+    Term::Atom(Atom::known("normal"))
 }
 
 fn shutdown_reason() -> Term {
-    Term::Atom(atom("shutdown"))
+    Term::Atom(Atom::known("shutdown"))
 }
 
 // ---------------------------------------------------------------------------
@@ -234,7 +230,7 @@ fn one_for_one_permanent_restarts_on_abnormal() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
-        id: atom("worker"),
+        id: Atom::known("worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
@@ -276,7 +272,7 @@ fn one_for_one_permanent_restarts_on_normal() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
-        id: atom("worker"),
+        id: Atom::known("worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
@@ -308,7 +304,7 @@ fn transient_restarts_on_abnormal() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
-        id: atom("transient_worker"),
+        id: Atom::known("transient_worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Transient,
         shutdown: Shutdown::Timeout(0),
@@ -337,7 +333,7 @@ fn transient_not_restarted_on_normal() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
-        id: atom("transient_worker"),
+        id: Atom::known("transient_worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Transient,
         shutdown: Shutdown::Timeout(0),
@@ -369,7 +365,7 @@ fn transient_not_restarted_on_shutdown() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
-        id: atom("transient_worker"),
+        id: Atom::known("transient_worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Transient,
         shutdown: Shutdown::Timeout(0),
@@ -402,7 +398,7 @@ fn temporary_never_restarted_spec_removed() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
-        id: atom("temp_worker"),
+        id: Atom::known("temp_worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Temporary,
         shutdown: Shutdown::Timeout(0),
@@ -438,7 +434,7 @@ fn one_for_all_restarts_all_on_failure() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForAll, 5, 60);
 
     let spec_a = ChildSpec {
-        id: atom("worker_a"),
+        id: Atom::known("worker_a"),
         start_fn: counting_start_fn(Arc::clone(&counter_a)),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
@@ -447,7 +443,7 @@ fn one_for_all_restarts_all_on_failure() {
         significant: false,
     };
     let spec_b = ChildSpec {
-        id: atom("worker_b"),
+        id: Atom::known("worker_b"),
         start_fn: counting_start_fn(Arc::clone(&counter_b)),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
@@ -463,7 +459,7 @@ fn one_for_all_restarts_all_on_failure() {
     let which = sup.which_children();
     let pid_a = which
         .iter()
-        .find(|c| c.id == atom("worker_a"))
+        .find(|c| c.id == Atom::known("worker_a"))
         .unwrap()
         .pid()
         .unwrap()
@@ -496,7 +492,7 @@ fn rest_for_one_restarts_rest() {
     let mut sup = with_node(&mut node, RestartStrategy::RestForOne, 5, 60);
 
     let make_spec = |id: &str, counter: Arc<Mutex<u32>>| ChildSpec {
-        id: atom(id),
+        id: Atom::known(id),
         start_fn: counting_start_fn(counter),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
@@ -521,7 +517,7 @@ fn rest_for_one_restarts_rest() {
     let which = sup.which_children();
     let pid_b = which
         .iter()
-        .find(|c| c.id == atom("b"))
+        .find(|c| c.id == Atom::known("b"))
         .unwrap()
         .pid()
         .unwrap()
@@ -584,7 +580,7 @@ fn simple_one_for_one_dynamic_child_restarts() {
     let counter = Arc::new(Mutex::new(0u32));
     let mut node = test_node();
     let shared = ChildSpec {
-        id: atom("dyn_worker"),
+        id: Atom::known("dyn_worker"),
         start_fn: counting_start_fn(Arc::clone(&counter)),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
@@ -620,7 +616,7 @@ fn intensity_exceeded_stops_supervisor() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 2, 60);
 
     let spec = ChildSpec {
-        id: atom("crashy"),
+        id: Atom::known("crashy"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
@@ -671,7 +667,8 @@ fn terminate_child_retains_spec_for_permanent_child() {
     sup.start_child(&mut node, permanent_spec("worker_b"))
         .unwrap();
 
-    sup.terminate_child(&mut node, &atom("worker_a")).unwrap();
+    sup.terminate_child(&mut node, &Atom::known("worker_a"))
+        .unwrap();
 
     // Non-temporary spec retained: both entries still present.
     let counts = sup.count_children();
@@ -684,7 +681,7 @@ fn terminate_child_retains_spec_for_permanent_child() {
     let which = sup.which_children();
     let wa = which
         .iter()
-        .find(|c| c.id == atom("worker_a"))
+        .find(|c| c.id == Atom::known("worker_a"))
         .expect("worker_a spec retained");
     assert_eq!(
         wa.status,
@@ -699,7 +696,7 @@ fn terminate_child_removes_temporary_spec() {
     let mut node = test_node();
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
     let tmp_spec = ChildSpec {
-        id: atom("tmp"),
+        id: Atom::known("tmp"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Temporary,
         shutdown: Shutdown::BrutalKill,
@@ -711,7 +708,7 @@ fn terminate_child_removes_temporary_spec() {
     sup.start_child(&mut node, permanent_spec("perm")).unwrap();
 
     // Terminate the temporary child -- spec must be dropped.
-    sup.terminate_child(&mut node, &atom("tmp")).unwrap();
+    sup.terminate_child(&mut node, &Atom::known("tmp")).unwrap();
 
     let counts = sup.count_children();
     assert_eq!(
@@ -719,7 +716,7 @@ fn terminate_child_removes_temporary_spec() {
         "temporary spec dropped after terminate_child"
     );
     let which = sup.which_children();
-    assert_eq!(which[0].id, atom("perm"));
+    assert_eq!(which[0].id, Atom::known("perm"));
 }
 
 /// `terminate_child` for unknown id returns `ChildNotFound`.
@@ -727,7 +724,9 @@ fn terminate_child_removes_temporary_spec() {
 fn terminate_child_not_found() {
     let mut node = test_node();
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
-    let err = sup.terminate_child(&mut node, &atom("ghost")).unwrap_err();
+    let err = sup
+        .terminate_child(&mut node, &Atom::known("ghost"))
+        .unwrap_err();
     assert!(
         matches!(err, SupervisorHostError::ChildNotFound { .. }),
         "expected ChildNotFound, got {err:?}"
@@ -745,12 +744,12 @@ fn which_children_returns_full_snapshot() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
 
     let sup_spec = ChildSpec {
-        id: atom("nested_sup"),
+        id: Atom::known("nested_sup"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Transient,
         shutdown: Shutdown::Infinity,
         child_type: ChildType::Supervisor,
-        modules: Modules::List(vec![atom("nested_sup_mod")]),
+        modules: Modules::List(vec![Atom::known("nested_sup_mod")]),
         significant: false,
     };
     sup.start_child(&mut node, sup_spec).unwrap();
@@ -760,13 +759,22 @@ fn which_children_returns_full_snapshot() {
     let which = sup.which_children();
     assert_eq!(which.len(), 2);
 
-    let nested = which.iter().find(|c| c.id == atom("nested_sup")).unwrap();
+    let nested = which
+        .iter()
+        .find(|c| c.id == Atom::known("nested_sup"))
+        .unwrap();
     assert_eq!(nested.child_type, ChildType::Supervisor);
     // OTP's which_children 4th element is the modules list, not restart_type.
-    assert_eq!(nested.modules, Modules::List(vec![atom("nested_sup_mod")]));
+    assert_eq!(
+        nested.modules,
+        Modules::List(vec![Atom::known("nested_sup_mod")])
+    );
     assert!(nested.pid().is_some());
 
-    let tmp = which.iter().find(|c| c.id == atom("temp_worker")).unwrap();
+    let tmp = which
+        .iter()
+        .find(|c| c.id == Atom::known("temp_worker"))
+        .unwrap();
     assert_eq!(tmp.child_type, ChildType::Worker);
     assert_eq!(tmp.modules, test_modules());
 }
@@ -778,12 +786,12 @@ fn count_children_distinguishes_types() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
 
     let sup_spec = ChildSpec {
-        id: atom("nested_sup"),
+        id: Atom::known("nested_sup"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Infinity,
         child_type: ChildType::Supervisor,
-        modules: Modules::List(vec![atom("nested_sup_mod")]),
+        modules: Modules::List(vec![Atom::known("nested_sup_mod")]),
         significant: false,
     };
     sup.start_child(&mut node, sup_spec).unwrap();
@@ -824,7 +832,7 @@ fn stale_monitor_down_ignored() {
 /// Build a counting spec with a given restart type.
 fn counting_spec(id: &str, restart: RestartType, counter: Arc<Mutex<u32>>) -> ChildSpec<Node> {
     ChildSpec {
-        id: atom(id),
+        id: Atom::known(id),
         start_fn: counting_start_fn(counter),
         restart_type: restart,
         shutdown: Shutdown::Timeout(0),
@@ -861,7 +869,7 @@ fn one_for_all_temporary_sibling_removed_not_restarted() {
     let which = sup.which_children();
     let pid_perm = which
         .iter()
-        .find(|c| c.id == atom("perm"))
+        .find(|c| c.id == Atom::known("perm"))
         .unwrap()
         .pid()
         .unwrap()
@@ -884,7 +892,11 @@ fn one_for_all_temporary_sibling_removed_not_restarted() {
     );
     let counts = sup.count_children();
     assert_eq!(counts.specs, 1, "temporary spec must be removed");
-    assert!(sup.which_children().iter().all(|c| c.id != atom("temp")));
+    assert!(
+        sup.which_children()
+            .iter()
+            .all(|c| c.id != Atom::known("temp"))
+    );
 }
 
 /// `rest_for_one`: a temporary child started after the failed child is
@@ -919,7 +931,7 @@ fn rest_for_one_temporary_after_failed_removed_not_restarted() {
     let pid_b = sup
         .which_children()
         .iter()
-        .find(|c| c.id == atom("b"))
+        .find(|c| c.id == Atom::known("b"))
         .unwrap()
         .pid()
         .unwrap()
@@ -942,7 +954,11 @@ fn rest_for_one_temporary_after_failed_removed_not_restarted() {
     );
     let counts = sup.count_children();
     assert_eq!(counts.specs, 2, "temporary C removed");
-    assert!(sup.which_children().iter().all(|c| c.id != atom("c")));
+    assert!(
+        sup.which_children()
+            .iter()
+            .all(|c| c.id != Atom::known("c"))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -955,7 +971,7 @@ fn rest_for_one_temporary_after_failed_removed_not_restarted() {
 fn simple_one_for_one_terminate_child_by_id_rejected() {
     let mut node = test_node();
     let shared = ChildSpec {
-        id: atom("dyn_worker"),
+        id: Atom::known("dyn_worker"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
@@ -967,7 +983,7 @@ fn simple_one_for_one_terminate_child_by_id_rejected() {
     sup.start_dynamic_child(&mut node).unwrap();
 
     let err = sup
-        .terminate_child(&mut node, &atom("dyn_worker"))
+        .terminate_child(&mut node, &Atom::known("dyn_worker"))
         .unwrap_err();
     assert!(
         matches!(err, SupervisorHostError::SimpleOneForOneTerminateByPid),
@@ -988,7 +1004,7 @@ fn which_children_reports_modules() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
 
     let dyn_mods_spec = ChildSpec {
-        id: atom("evt_mgr"),
+        id: Atom::known("evt_mgr"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Infinity,
@@ -999,7 +1015,10 @@ fn which_children_reports_modules() {
     sup.start_child(&mut node, dyn_mods_spec).unwrap();
 
     let which = sup.which_children();
-    let evt = which.iter().find(|c| c.id == atom("evt_mgr")).unwrap();
+    let evt = which
+        .iter()
+        .find(|c| c.id == Atom::known("evt_mgr"))
+        .unwrap();
     assert_eq!(evt.modules, Modules::Dynamic);
 }
 
@@ -1023,7 +1042,7 @@ fn closure_child_without_static_modules_reports_dynamic() {
 
     // Closure child: no MFA -> Dynamic is the OTP-faithful modules sentinel.
     let spec = ChildSpec {
-        id: atom("closure_worker"),
+        id: Atom::known("closure_worker"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
@@ -1036,7 +1055,7 @@ fn closure_child_without_static_modules_reports_dynamic() {
     let which = sup.which_children();
     let entry = which
         .iter()
-        .find(|c| c.id == atom("closure_worker"))
+        .find(|c| c.id == Atom::known("closure_worker"))
         .expect("child present");
     assert_eq!(
         entry.modules,
@@ -1051,7 +1070,7 @@ fn closure_child_without_static_modules_reports_dynamic() {
 fn simple_one_for_one_which_children_id_is_undefined() {
     let mut node = test_node();
     let shared = ChildSpec {
-        id: atom("dyn_worker"),
+        id: Atom::known("dyn_worker"),
         start_fn: Arc::new(simple_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(0),
@@ -1066,7 +1085,7 @@ fn simple_one_for_one_which_children_id_is_undefined() {
     assert_eq!(which.len(), 1);
     assert_eq!(
         which[0].id,
-        atom("undefined"),
+        Atom::known("undefined"),
         "simple_one_for_one which_children id must be the atom undefined"
     );
 }
@@ -1086,7 +1105,7 @@ fn terminate_child_waits_for_down_and_consumes_it() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
-        id: atom("worker"),
+        id: Atom::known("worker"),
         start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
@@ -1097,7 +1116,8 @@ fn terminate_child_waits_for_down_and_consumes_it() {
     sup.start_child(&mut node, spec).unwrap();
     assert_eq!(sup.count_children().active, 1);
 
-    sup.terminate_child(&mut node, &atom("worker")).unwrap();
+    sup.terminate_child(&mut node, &Atom::known("worker"))
+        .unwrap();
 
     // Permanent spec retained (pid=undefined), and no leftover DOWN sits in
     // the supervisor mailbox: the synchronous wait consumed it. Under
@@ -1128,7 +1148,7 @@ fn shutdown_timeout_escalates_to_kill_for_trapping_child() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
-        id: atom("trapper"),
+        id: Atom::known("trapper"),
         start_fn: Arc::new(trap_exit_start_fn),
         restart_type: RestartType::Permanent,
         // Short grace period: shutdown is trapped (ignored), so the deadline
@@ -1153,7 +1173,8 @@ fn shutdown_timeout_escalates_to_kill_for_trapping_child() {
         .monitor(observer.clone(), MonitorTarget::Pid(trapper_pid.clone()))
         .unwrap();
 
-    sup.terminate_child(&mut node, &atom("trapper")).unwrap();
+    sup.terminate_child(&mut node, &Atom::known("trapper"))
+        .unwrap();
     // Permanent spec retained as NotRunning (OTP del_child/2 semantics).
     let which = sup.which_children();
     assert_eq!(which.len(), 1);
@@ -1178,7 +1199,7 @@ fn brutal_kill_terminates_trapping_child() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
 
     let spec = ChildSpec {
-        id: atom("trapper"),
+        id: Atom::known("trapper"),
         start_fn: Arc::new(trap_exit_start_fn),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::BrutalKill,
@@ -1197,7 +1218,8 @@ fn brutal_kill_terminates_trapping_child() {
         .monitor(observer.clone(), MonitorTarget::Pid(pid.clone()))
         .unwrap();
 
-    sup.terminate_child(&mut node, &atom("trapper")).unwrap();
+    sup.terminate_child(&mut node, &Atom::known("trapper"))
+        .unwrap();
     // Permanent spec retained as NotRunning (OTP del_child/2 semantics).
     let which = sup.which_children();
     assert_eq!(which.len(), 1);
@@ -1234,7 +1256,7 @@ fn one_for_all_group_restart_waits_for_each_death() {
         sup.start_child(
             &mut node,
             ChildSpec {
-                id: atom(id),
+                id: Atom::known(id),
                 start_fn: Arc::clone(&start),
                 restart_type: RestartType::Permanent,
                 shutdown: Shutdown::Timeout(5_000),
@@ -1249,7 +1271,7 @@ fn one_for_all_group_restart_waits_for_each_death() {
 
     // Kill child `a` directly; the supervisor sees its DOWN and restarts all.
     let a_pid = sup.which_children()[0].pid().unwrap().clone();
-    node.exit(a_pid, Term::Atom(atom("crash"))).unwrap();
+    node.exit(a_pid, Term::Atom(Atom::known("crash"))).unwrap();
     let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     sup.handle_mailbox_event(down, &mut node).unwrap();
 
@@ -1285,8 +1307,10 @@ fn flaky_start_fn(fail_window: Arc<Mutex<u32>>) -> StartFn<Node> {
         if *remaining > 0 {
             *remaining -= 1;
             return Err(SupervisorHostError::ChildStartFailed {
-                id: atom("flaky"),
-                source: Box::new(SupervisorHostError::ChildNotFound { id: atom("flaky") }),
+                id: Atom::known("flaky"),
+                source: Box::new(SupervisorHostError::ChildNotFound {
+                    id: Atom::known("flaky"),
+                }),
             });
         }
         drop(remaining);
@@ -1304,7 +1328,7 @@ fn start_failure_defers_retry_instead_of_collapsing() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 10, 60);
 
     let spec = ChildSpec {
-        id: atom("flaky"),
+        id: Atom::known("flaky"),
         start_fn: flaky_start_fn(Arc::clone(&fail_window)),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
@@ -1319,7 +1343,7 @@ fn start_failure_defers_retry_instead_of_collapsing() {
 
     // Crash the child: the restart attempt fails once. The supervisor must NOT
     // return Err (no collapse); the child enters Restarting.
-    node.exit(pid, Term::Atom(atom("crash"))).unwrap();
+    node.exit(pid, Term::Atom(Atom::known("crash"))).unwrap();
     let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     sup.handle_mailbox_event(down, &mut node)
         .expect("a transient start failure must not collapse the supervisor");
@@ -1355,7 +1379,7 @@ fn repeated_retry_failures_trip_intensity() {
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 1, 60);
 
     let spec = ChildSpec {
-        id: atom("flaky"),
+        id: Atom::known("flaky"),
         start_fn: flaky_start_fn(Arc::clone(&fail_window)),
         restart_type: RestartType::Permanent,
         shutdown: Shutdown::Timeout(5_000),
@@ -1368,7 +1392,7 @@ fn repeated_retry_failures_trip_intensity() {
         .unwrap()
         .expect("start succeeded");
 
-    node.exit(pid, Term::Atom(atom("crash"))).unwrap();
+    node.exit(pid, Term::Atom(Atom::known("crash"))).unwrap();
     let down = sup.mailbox().recv(Duration::from_secs(1)).unwrap().unwrap();
     // First restart attempt (records 1 restart) fails -> Restarting, no error.
     sup.handle_mailbox_event(down, &mut node).unwrap();
@@ -1391,7 +1415,7 @@ fn repeated_retry_failures_trip_intensity() {
 /// subscribed so `Node::exit` fires a real DOWN.
 fn significant_spec(id: &str) -> ChildSpec<Node> {
     ChildSpec {
-        id: atom(id),
+        id: Atom::known(id),
         start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Transient,
         shutdown: Shutdown::Timeout(5_000),
@@ -1463,7 +1487,7 @@ fn never_policy_does_not_trigger_shutdown() {
     let mut node = test_node();
     let mut sup = with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
     let spec = ChildSpec {
-        id: atom("plain"),
+        id: Atom::known("plain"),
         start_fn: Arc::new(subscribed_start_fn),
         restart_type: RestartType::Transient,
         shutdown: Shutdown::Timeout(5_000),

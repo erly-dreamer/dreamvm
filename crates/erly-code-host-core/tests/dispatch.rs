@@ -44,10 +44,6 @@ use erly_code_host_core::{CodeHost, CodeHostError, ModuleEntry};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn beam_bytes() -> Vec<u8> {
     // Minimal bytes -- the host does not parse them.
     b"FOR1\x00\x00\x00\x00BEAM".to_vec()
@@ -55,7 +51,7 @@ fn beam_bytes() -> Vec<u8> {
 
 fn test_module() -> ModuleEntry {
     ModuleEntry {
-        module: atom("mymod"),
+        module: Atom::known("mymod"),
         object_code: beam_bytes(),
         source_path: PathBuf::from("/usr/lib/erlang/mymod.beam"),
     }
@@ -67,9 +63,9 @@ fn test_stub() -> StubSubstrate {
 
 /// Build a `{code_call, CallerPid, {Op, Module}}` term.
 fn code_call_term(caller_pid: Pid, op: &str, module: Atom) -> Term {
-    let request = Term::Tuple(vec![Term::Atom(atom(op)), Term::Atom(module)]);
+    let request = Term::Tuple(vec![Term::Atom(Atom::known(op)), Term::Atom(module)]);
     Term::Tuple(vec![
-        Term::Atom(atom("code_call")),
+        Term::Atom(Atom::known("code_call")),
         Term::Pid(caller_pid),
         request,
     ])
@@ -80,7 +76,7 @@ fn code_call_term(caller_pid: Pid, op: &str, module: Atom) -> Term {
 /// The `from_pid` must be a valid pid (from the stub or constructed
 /// appropriately). The request is `{Op, Module}` in the code-server shape.
 fn gen_call_envelope(from_pid: Pid, tag_ref: Ref, op: &str, module: Atom) -> GenCallEnvelope {
-    let request = Term::Tuple(vec![Term::Atom(atom(op)), Term::Atom(module)]);
+    let request = Term::Tuple(vec![Term::Atom(Atom::known(op)), Term::Atom(module)]);
     GenCallEnvelope {
         from_pid,
         tag: GenCallTag::Mref(tag_ref),
@@ -98,12 +94,12 @@ fn with_substrate_registers_code_server_name() {
     let host = CodeHost::with_substrate(&mut stub, vec![test_module()]).expect("creates ok");
     // The stub records the name in its internal table; whereis should resolve.
     assert!(
-        stub.whereis(&atom("code_server")).is_some(),
+        stub.whereis(&Atom::known("code_server")).is_some(),
         "expected code_server to be registered"
     );
     // The returned pid is the allocated one.
     assert_eq!(
-        stub.whereis(&atom("code_server")).as_ref(),
+        stub.whereis(&Atom::known("code_server")).as_ref(),
         Some(host.pid())
     );
 }
@@ -129,10 +125,10 @@ fn get_object_code_known_module_returns_tuple() {
     let mut stub = test_stub();
     let host = CodeHost::with_substrate(&mut stub, vec![test_module()]).expect("creates ok");
 
-    let result = host.get_object_code(&atom("mymod"));
+    let result = host.get_object_code(&Atom::known("mymod"));
     match result {
         Term::Tuple(ref fields) if fields.len() == 3 => {
-            assert_eq!(fields[0], Term::Atom(atom("mymod")));
+            assert_eq!(fields[0], Term::Atom(Atom::known("mymod")));
             assert!(matches!(fields[1], Term::Binary(_)));
         }
         other => panic!("expected 3-tuple, got {other:?}"),
@@ -144,8 +140,8 @@ fn get_object_code_unknown_module_returns_error_atom() {
     let mut stub = test_stub();
     let host = CodeHost::with_substrate(&mut stub, vec![test_module()]).expect("creates ok");
 
-    let result = host.get_object_code(&atom("unknown_mod"));
-    assert_eq!(result, Term::Atom(atom("error")));
+    let result = host.get_object_code(&Atom::known("unknown_mod"));
+    assert_eq!(result, Term::Atom(Atom::known("error")));
 }
 
 // ---------------------------------------------------------------------------
@@ -157,10 +153,10 @@ fn is_loaded_known_module_returns_file_tuple() {
     let mut stub = test_stub();
     let host = CodeHost::with_substrate(&mut stub, vec![test_module()]).expect("creates ok");
 
-    let result = host.is_loaded(&atom("mymod"));
+    let result = host.is_loaded(&Atom::known("mymod"));
     match result {
         Term::Tuple(ref fields) if fields.len() == 2 => {
-            assert_eq!(fields[0], Term::Atom(atom("file")));
+            assert_eq!(fields[0], Term::Atom(Atom::known("file")));
         }
         other => panic!("expected 2-tuple {{file, Filename}}, got {other:?}"),
     }
@@ -171,8 +167,8 @@ fn is_loaded_unknown_module_returns_false_atom() {
     let mut stub = test_stub();
     let host = CodeHost::with_substrate(&mut stub, vec![test_module()]).expect("creates ok");
 
-    let result = host.is_loaded(&atom("not_loaded"));
-    assert_eq!(result, Term::Atom(atom("false")));
+    let result = host.is_loaded(&Atom::known("not_loaded"));
+    assert_eq!(result, Term::Atom(Atom::known("false")));
 }
 
 #[test]
@@ -181,10 +177,13 @@ fn empty_module_table_returns_error_and_false() {
     let host = CodeHost::with_substrate(&mut stub, vec![]).expect("creates ok");
 
     assert_eq!(
-        host.get_object_code(&atom("erlang")),
-        Term::Atom(atom("error"))
+        host.get_object_code(&Atom::known("erlang")),
+        Term::Atom(Atom::known("error"))
     );
-    assert_eq!(host.is_loaded(&atom("kernel")), Term::Atom(atom("false")));
+    assert_eq!(
+        host.is_loaded(&Atom::known("kernel")),
+        Term::Atom(Atom::known("false"))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -198,8 +197,11 @@ fn handle_event_code_call_get_object_code_records_send() {
 
     // Allocate a caller pid in the stub's process table.
     let caller_pid = stub.local_pid();
-    let event =
-        SubstrateEvent::Message(code_call_term(caller_pid, "get_object_code", atom("mymod")));
+    let event = SubstrateEvent::Message(code_call_term(
+        caller_pid,
+        "get_object_code",
+        Atom::known("mymod"),
+    ));
     let result = host.handle_event(&mut stub, event);
     assert!(result.is_ok(), "dispatch should not error: {result:?}");
 
@@ -215,7 +217,7 @@ fn handle_event_code_call_get_object_code_records_send() {
     if let StubSubstrateOp::Send { message, .. } = &sends[0] {
         match message {
             Term::Tuple(fields) if fields.len() == 2 => {
-                assert_eq!(fields[0], Term::Atom(atom("code_server")));
+                assert_eq!(fields[0], Term::Atom(Atom::known("code_server")));
                 assert!(
                     matches!(&fields[1], Term::Tuple(inner) if inner.len() == 3),
                     "expected {{Module, Binary, Filename}}; got {:?}",
@@ -243,7 +245,11 @@ fn handle_event_code_call_is_loaded_sends_no_reply() {
     let mut host = CodeHost::with_substrate(&mut stub, vec![test_module()]).expect("creates ok");
 
     let caller_pid = stub.local_pid();
-    let event = SubstrateEvent::Message(code_call_term(caller_pid, "is_loaded", atom("mymod")));
+    let event = SubstrateEvent::Message(code_call_term(
+        caller_pid,
+        "is_loaded",
+        Atom::known("mymod"),
+    ));
     host.handle_event(&mut stub, event)
         .expect("dispatch should not error");
 
@@ -268,7 +274,11 @@ fn handle_event_code_call_unrecognised_request_sends_no_reply() {
     let mut host = CodeHost::with_substrate(&mut stub, vec![]).expect("creates ok");
 
     let caller_pid = stub.local_pid();
-    let event = SubstrateEvent::Message(code_call_term(caller_pid, "unknown_op", atom("mymod")));
+    let event = SubstrateEvent::Message(code_call_term(
+        caller_pid,
+        "unknown_op",
+        Atom::known("mymod"),
+    ));
     host.handle_event(&mut stub, event)
         .expect("dispatch should not error");
 
@@ -288,7 +298,7 @@ fn handle_event_ignores_unrecognised_message_shapes() {
     let mut stub = test_stub();
     let mut host = CodeHost::with_substrate(&mut stub, vec![]).expect("creates ok");
 
-    let event = SubstrateEvent::Message(Term::Atom(atom("some_other_message")));
+    let event = SubstrateEvent::Message(Term::Atom(Atom::known("some_other_message")));
     let result = host.handle_event(&mut stub, event);
     assert!(result.is_ok(), "unrecognised message should not error");
     // No ops recorded (other than spawn from construction).
@@ -315,7 +325,7 @@ fn handle_event_gen_call_get_object_code_records_gen_call_reply() {
         caller_pid.clone(),
         tag_ref,
         "get_object_code",
-        atom("mymod"),
+        Atom::known("mymod"),
     );
     let event = SubstrateEvent::GenCall { envelope };
     host.handle_event(&mut stub, event)
@@ -348,7 +358,7 @@ fn handle_event_gen_call_is_loaded_sends_no_reply() {
 
     let caller_pid = stub.local_pid();
     let tag_ref = stub.local_ref();
-    let envelope = gen_call_envelope(caller_pid, tag_ref, "is_loaded", atom("mymod"));
+    let envelope = gen_call_envelope(caller_pid, tag_ref, "is_loaded", Atom::known("mymod"));
     let event = SubstrateEvent::GenCall { envelope };
     host.handle_event(&mut stub, event)
         .expect("dispatch should not error");

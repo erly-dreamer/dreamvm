@@ -46,10 +46,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeClient {
         .expect("warmed AppRuntimeClient within 10s")
 }
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 /// Connect, exercise every public method per the DoD.
 #[test]
 fn app_runtime_live_against_real_otp() {
@@ -115,7 +111,7 @@ fn app_runtime_live_against_real_otp() {
 
     // -- get_all_env(kernel) -> non-empty --
     let kernel_env = live
-        .get_all_env(atom("kernel"))
+        .get_all_env(Atom::known("kernel"))
         .expect("get_all_env(kernel)");
     eprintln!(
         "kernel env keys: {:?}",
@@ -131,7 +127,7 @@ fn app_runtime_live_against_real_otp() {
 
     // -- get_all_key(kernel) -> Some(keys), vsn starts with a digit --
     let all_keys = live
-        .get_all_key(atom("kernel"))
+        .get_all_key(Atom::known("kernel"))
         .expect("get_all_key(kernel)");
     let keys = all_keys.expect("kernel should be loaded");
     eprintln!("kernel vsn: {:?}", keys.vsn);
@@ -170,13 +166,13 @@ fn app_runtime_live_against_real_otp() {
 
     // -- get_all_key(no_such_app) -> Ok(None) --
     let missing = live
-        .get_all_key(atom("erly_no_such_app_xyz"))
+        .get_all_key(Atom::known("erly_no_such_app_xyz"))
         .expect("get_all_key(no_such_app)");
     assert!(missing.is_none(), "non-existent app should return None");
 
     // -- get_key(kernel, Vsn) -> Some(String(_)) --
     let vsn_val = live
-        .get_key(atom("kernel"), ApplicationKey::Vsn)
+        .get_key(Atom::known("kernel"), ApplicationKey::Vsn)
         .expect("get_key(kernel, Vsn)");
     let vsn_val = vsn_val.expect("Vsn should be present for kernel");
     eprintln!("get_key kernel vsn: {vsn_val:?}");
@@ -192,7 +188,7 @@ fn app_runtime_live_against_real_otp() {
     // querying kernel would return an empty list and provide no shape signal.
     // stdlib gives both: the AtomList arm and a known-membership check.
     let apps_val = live
-        .get_key(atom("stdlib"), ApplicationKey::Applications)
+        .get_key(Atom::known("stdlib"), ApplicationKey::Applications)
         .expect("get_key(stdlib, Applications)");
     let apps_val = apps_val.expect("Applications should be present for stdlib");
     eprintln!("get_key stdlib applications: {apps_val:?}");
@@ -208,7 +204,7 @@ fn app_runtime_live_against_real_otp() {
 
     // -- get_key(no_such_app, Vsn) -> Ok(None) --
     let missing_key = live
-        .get_key(atom("erly_no_such_app_xyz"), ApplicationKey::Vsn)
+        .get_key(Atom::known("erly_no_such_app_xyz"), ApplicationKey::Vsn)
         .expect("get_key(no_such_app, Vsn)");
     assert!(missing_key.is_none(), "non-existent app key should be None");
 

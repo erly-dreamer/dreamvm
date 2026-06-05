@@ -245,18 +245,14 @@ mod tests {
     use erly_erl_ast::{FunctionType, FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
     use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
 
-    fn atom(s: &str) -> Atom {
-        s.parse().unwrap()
-    }
-
     fn erlang_module(s: &str) -> ModuleRef {
-        ModuleRef::Erlang(atom(s))
+        ModuleRef::Erlang(Atom::known(s))
     }
 
     fn integer_call() -> TypeExpr {
         TypeExpr::Call {
             module: None,
-            name: atom("integer"),
+            name: Atom::known("integer"),
             args: Vec::new(),
             anno: Anno::default(),
         }
@@ -265,7 +261,7 @@ mod tests {
     fn atom_call() -> TypeExpr {
         TypeExpr::Call {
             module: None,
-            name: atom("atom"),
+            name: Atom::known("atom"),
             args: Vec::new(),
             anno: Anno::default(),
         }
@@ -313,7 +309,7 @@ mod tests {
     fn print_type_decl_renders_alias() {
         let decl = TypeDecl {
             kind: TypeDeclKind::Type,
-            type_ref: TypeRef::new(erlang_module("m"), atom("ints"), 0),
+            type_ref: TypeRef::new(erlang_module("m"), Atom::known("ints"), 0),
             params: Vec::new(),
             body: TypeExpr::List {
                 element: Box::new(integer_call()),
@@ -329,7 +325,7 @@ mod tests {
     fn print_type_decl_renders_opaque() {
         let decl = TypeDecl {
             kind: TypeDeclKind::Opaque,
-            type_ref: TypeRef::new(erlang_module("m"), atom("h"), 0),
+            type_ref: TypeRef::new(erlang_module("m"), Atom::known("h"), 0),
             params: Vec::new(),
             body: integer_call(),
             anno: Anno::default(),
@@ -341,7 +337,7 @@ mod tests {
     fn print_type_decl_renders_nominal() {
         let decl = TypeDecl {
             kind: TypeDeclKind::Nominal,
-            type_ref: TypeRef::new(erlang_module("m"), atom("n"), 0),
+            type_ref: TypeRef::new(erlang_module("m"), Atom::known("n"), 0),
             params: Vec::new(),
             body: integer_call(),
             anno: Anno::default(),
@@ -352,7 +348,7 @@ mod tests {
     #[test]
     fn print_spec_renders_local() {
         let spec = Spec {
-            function: FunctionRef::new(erlang_module("m"), atom("f"), 1),
+            function: FunctionRef::new(erlang_module("m"), Atom::known("f"), 1),
             clauses: vec![FunctionType {
                 args: vec![integer_call()],
                 result: atom_call(),
@@ -367,7 +363,7 @@ mod tests {
     #[test]
     fn print_callback_renders() {
         let cb = Callback {
-            function: FunctionRef::new(erlang_module("m"), atom("init"), 0),
+            function: FunctionRef::new(erlang_module("m"), Atom::known("init"), 0),
             clauses: vec![FunctionType {
                 args: Vec::new(),
                 result: atom_call(),
@@ -391,7 +387,7 @@ mod tests {
                 anno: Anno::default(),
             }],
             result: TypeExpr::Atom {
-                value: atom("ok"),
+                value: Atom::known("ok"),
                 anno: Anno::default(),
             },
             constraints: Vec::new(),
@@ -407,9 +403,9 @@ mod tests {
     #[test]
     fn print_function_type_with_constraints() {
         // Represents: (X) -> X when X :: integer()
-        let x = atom("X");
+        let x = Atom::known("X");
         let constraint = TypeConstraint {
-            name: atom("is_subtype"),
+            name: Atom::known("is_subtype"),
             args: vec![
                 TypeExpr::Var {
                     name: x.clone(),
@@ -450,11 +446,11 @@ mod tests {
     #[test]
     fn print_type_decl_with_params() {
         // -type pair(A, B) :: {A, B}.
-        let a = atom("A");
-        let b = atom("B");
+        let a = Atom::known("A");
+        let b = Atom::known("B");
         let decl = TypeDecl {
             kind: TypeDeclKind::Type,
-            type_ref: TypeRef::new(erlang_module("m"), atom("pair"), 2),
+            type_ref: TypeRef::new(erlang_module("m"), Atom::known("pair"), 2),
             params: vec![a.clone(), b.clone()],
             body: TypeExpr::Tuple {
                 elements: vec![
@@ -487,7 +483,7 @@ mod tests {
 
         let m = erlang_module("m");
         let mut specs = BTreeMap::new();
-        let fref = FunctionRef::new(m.clone(), atom("f"), 0);
+        let fref = FunctionRef::new(m.clone(), Atom::known("f"), 0);
         specs.insert(
             fref.clone(),
             Spec {
@@ -503,7 +499,7 @@ mod tests {
         );
 
         let mut types = BTreeMap::new();
-        let tref = TypeRef::new(m.clone(), atom("t"), 0);
+        let tref = TypeRef::new(m.clone(), Atom::known("t"), 0);
         types.insert(
             tref.clone(),
             TypeDecl {
@@ -553,8 +549,8 @@ mod tests {
         let home = erlang_module("my_app");
         let other = erlang_module("lists");
 
-        let local_fref = FunctionRef::new(home.clone(), atom("local_fn"), 1);
-        let remote_fref = FunctionRef::new(other, atom("foldl"), 3);
+        let local_fref = FunctionRef::new(home.clone(), Atom::known("local_fn"), 1);
+        let remote_fref = FunctionRef::new(other, Atom::known("foldl"), 3);
 
         let mut specs = BTreeMap::new();
         specs.insert(
@@ -618,7 +614,7 @@ mod tests {
 
     fn simple_spec(module: ModuleRef, name: &str) -> Spec {
         Spec {
-            function: FunctionRef::new(module, atom(name), 1),
+            function: FunctionRef::new(module, Atom::known(name), 1),
             clauses: vec![FunctionType {
                 args: vec![integer_call()],
                 result: atom_call(),

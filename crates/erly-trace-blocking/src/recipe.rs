@@ -258,7 +258,7 @@ pub fn encode_recipe_envelopes(recipe: &Recipe) -> Result<Vec<RpcEnvelope>, Trac
     recipe.limits.validate()?;
     let mut out = Vec::with_capacity(recipe.patterns.len() + 1);
 
-    let dbg = atom("dbg");
+    let dbg = Atom::known("dbg");
     for pat in &recipe.patterns {
         out.push(encode_pattern(dbg.clone(), pat)?);
     }
@@ -288,8 +288,8 @@ pub fn encode_recipe_envelopes(recipe: &Recipe) -> Result<Vec<RpcEnvelope>, Trac
 /// listening.
 pub fn encode_tracer_call(port_fun: Term) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("dbg"),
-        function: atom("tracer"),
+        module: Atom::known("dbg"),
+        function: Atom::known("tracer"),
         args: list_or_nil(vec![atom_term("port"), port_fun]),
         label: "dbg:tracer",
     }
@@ -302,8 +302,8 @@ pub fn encode_tracer_call(port_fun: Term) -> RpcEnvelope {
 /// can call to open a fresh trace-ip-driver port.
 pub fn encode_trace_port_spec_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("dbg"),
-        function: atom("trace_port"),
+        module: Atom::known("dbg"),
+        function: Atom::known("trace_port"),
         args: list_or_nil(vec![atom_term("ip"), Term::SmallInteger(0)]),
         label: "dbg:trace_port",
     }
@@ -319,8 +319,8 @@ pub fn encode_trace_port_spec_call() -> RpcEnvelope {
 /// trace port lives.
 pub fn encode_trace_port_control_call(node: Atom) -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("dbg"),
-        function: atom("trace_port_control"),
+        module: Atom::known("dbg"),
+        function: Atom::known("trace_port_control"),
         args: list_or_nil(vec![Term::Atom(node), atom_term("get_listen_port")]),
         label: "dbg:trace_port_control",
     }
@@ -329,8 +329,8 @@ pub fn encode_trace_port_control_call(node: Atom) -> RpcEnvelope {
 /// Encode the `dbg:stop_clear()` cleanup call.
 pub fn encode_stop_clear_call() -> RpcEnvelope {
     RpcEnvelope {
-        module: atom("dbg"),
-        function: atom("stop_clear"),
+        module: Atom::known("dbg"),
+        function: Atom::known("stop_clear"),
         args: Term::Nil,
         label: "dbg:stop_clear",
     }
@@ -389,8 +389,8 @@ pub fn encode_receive_match_spec_call() -> RpcEnvelope {
     let flags = Term::Nil;
 
     RpcEnvelope {
-        module: atom("erlang"),
-        function: atom("trace_pattern"),
+        module: Atom::known("erlang"),
+        function: Atom::known("trace_pattern"),
         args: list_or_nil(vec![atom_term("receive"), match_spec, flags]),
         label: "erlang:trace_pattern",
     }
@@ -416,8 +416,8 @@ fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceClientEr
             }
             let action_term = encode_action(action)?;
             let func_atom = match scope {
-                PatternScope::Exported => atom("tp"),
-                PatternScope::Local => atom("tpl"),
+                PatternScope::Exported => Atom::known("tp"),
+                PatternScope::Local => Atom::known("tpl"),
             };
             let label: &'static str = match scope {
                 PatternScope::Exported => "dbg:tp",
@@ -441,8 +441,8 @@ fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceClientEr
         } => {
             let action_term = encode_action(action)?;
             let func_atom = match scope {
-                PatternScope::Exported => atom("tp"),
-                PatternScope::Local => atom("tpl"),
+                PatternScope::Exported => Atom::known("tp"),
+                PatternScope::Local => Atom::known("tpl"),
             };
             let label: &'static str = match scope {
                 PatternScope::Exported => "dbg:tp",
@@ -467,8 +467,8 @@ fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceClientEr
         } => {
             let action_term = encode_action(action)?;
             let func_atom = match scope {
-                PatternScope::Exported => atom("tp"),
-                PatternScope::Local => atom("tpl"),
+                PatternScope::Exported => Atom::known("tp"),
+                PatternScope::Local => Atom::known("tpl"),
             };
             let label: &'static str = match scope {
                 PatternScope::Exported => "dbg:tp",
@@ -497,7 +497,7 @@ fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceClientEr
 fn p_envelope(dbg: Atom, selector: Term, flags: &Term) -> RpcEnvelope {
     RpcEnvelope {
         module: dbg,
-        function: atom("p"),
+        function: Atom::known("p"),
         args: list_or_nil(vec![selector, flags.clone()]),
         label: "dbg:p",
     }
@@ -561,15 +561,11 @@ fn is_proper_list_or_nil_or_atom(t: &Term) -> bool {
 /// Build a small atom term (panics only if the static string fails
 /// `Atom::from_utf8` -- impossible for the literals we use here).
 pub(crate) fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 /// Build an `Atom` from a static string; panics only on the
 /// statically-impossible failure of `Atom::from_utf8`.
-pub(crate) fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
-}
-
 /// Build either `Term::Nil` or a proper list with `Term::Nil` tail.
 pub(crate) fn list_or_nil(elements: Vec<Term>) -> Term {
     if elements.is_empty() {

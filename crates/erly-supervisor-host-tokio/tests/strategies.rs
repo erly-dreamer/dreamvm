@@ -30,10 +30,6 @@ use erly_symbols::{Atom, NodeName};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
 fn test_node_config() -> NodeConfig {
     NodeConfig {
         name: NodeName::parse("testsup@127.0.0.1").expect("valid node name"),
@@ -82,12 +78,12 @@ fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
 }
 
 fn abnormal_reason() -> Term {
-    Term::Atom(atom("crash"))
+    Term::Atom(Atom::known("crash"))
 }
 
 fn child_spec(id: &str, start_fn: StartFn, restart_type: RestartType) -> ChildSpec {
     ChildSpec {
-        id: atom(id),
+        id: Atom::known(id),
         start_fn,
         restart_type,
         shutdown: Shutdown::Timeout(5_000),
@@ -129,7 +125,7 @@ async fn start_child_registers_and_returns_pid() {
 
     let children = sup.which_children();
     assert_eq!(children.len(), 1);
-    assert_eq!(children[0].id, atom("worker"));
+    assert_eq!(children[0].id, Atom::known("worker"));
     assert_eq!(children[0].pid().cloned(), Some(pid));
 }
 
@@ -251,7 +247,7 @@ async fn one_for_one_restarts_on_async_down() {
     let new_pid_a = sup
         .which_children()
         .into_iter()
-        .find(|c| c.id == atom("a"))
+        .find(|c| c.id == Atom::known("a"))
         .and_then(|c| c.pid().cloned())
         .expect("A has pid");
     assert_ne!(new_pid_a, pid_a, "A has a fresh pid after async restart");
@@ -259,7 +255,7 @@ async fn one_for_one_restarts_on_async_down() {
     let current_pid_b = sup
         .which_children()
         .into_iter()
-        .find(|c| c.id == atom("b"))
+        .find(|c| c.id == Atom::known("b"))
         .and_then(|c| c.pid().cloned())
         .expect("B has pid");
     assert_eq!(current_pid_b, pid_b);
@@ -267,15 +263,15 @@ async fn one_for_one_restarts_on_async_down() {
     // Events: ChildTerminated{a}, then ChildRestarted{a}.
     let events = sup.take_events();
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, SupervisorEvent::ChildTerminated { id, .. } if *id == atom("a"))),
+        events.iter().any(
+            |e| matches!(e, SupervisorEvent::ChildTerminated { id, .. } if *id == Atom::known("a"))
+        ),
         "events: {events:?}"
     );
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, SupervisorEvent::ChildRestarted { id, .. } if *id == atom("a"))),
+        events.iter().any(
+            |e| matches!(e, SupervisorEvent::ChildRestarted { id, .. } if *id == Atom::known("a"))
+        ),
         "events: {events:?}"
     );
 }
@@ -346,7 +342,7 @@ async fn killed_event_intercepted_not_routed_as_exit() {
     // Synthesise a Killed event (the supervisor's own mailbox going down).
     let killed = erly_node_tokio::MailboxEvent::Killed {
         from: sup.self_pid().clone(),
-        reason: Term::Atom(atom("killed")),
+        reason: Term::Atom(Atom::known("killed")),
     };
     let result = sup.handle_mailbox_event(killed, &node).await;
     assert!(
@@ -440,7 +436,7 @@ async fn killed_during_one_for_all_group_restart_drains_cleanly() {
     // Without the loop, B's buffered DOWN would re-buffer indefinitely.
     let killed = erly_node_tokio::MailboxEvent::Killed {
         from: sup.self_pid().clone(),
-        reason: Term::Atom(atom("killed")),
+        reason: Term::Atom(Atom::known("killed")),
     };
     let result = sup.handle_mailbox_event(killed, &node).await;
     assert!(
@@ -479,7 +475,7 @@ async fn terminate_child_completes_synchronously_via_drive_pending() {
     .expect("start");
     let _ = sup.take_events();
 
-    sup.terminate_child(&node, &atom("w"))
+    sup.terminate_child(&node, &Atom::known("w"))
         .await
         .expect("terminate completes");
 
@@ -547,7 +543,7 @@ async fn auto_shutdown_any_significant_triggers_on_significant_down() {
     assert!(
         events.iter().any(|e| matches!(
             e,
-            SupervisorEvent::AutoShutdownTriggered { trigger_id } if *trigger_id == atom("sig")
+            SupervisorEvent::AutoShutdownTriggered { trigger_id } if *trigger_id == Atom::known("sig")
         )),
         "events: {events:?}"
     );
@@ -714,7 +710,7 @@ async fn simple_one_for_one_dynamic_children_share_starter() {
     let which = sup.which_children();
     // simple_one_for_one reports the id as `undefined` for every entry.
     assert!(
-        which.iter().all(|c| c.id == atom("undefined")),
+        which.iter().all(|c| c.id == Atom::known("undefined")),
         "expected all ids 'undefined' in simple_one_for_one, got {:?}",
         which.iter().map(|c| c.id.clone()).collect::<Vec<_>>()
     );
@@ -728,7 +724,7 @@ async fn simple_one_for_one_terminate_child_by_id_rejected() {
         .await
         .expect("with_node_dynamic");
     sup.start_dynamic_child(&node).await.expect("start dynamic");
-    let result = sup.request_terminate_child(&node, &atom("x")).await;
+    let result = sup.request_terminate_child(&node, &Atom::known("x")).await;
     assert!(matches!(
         result,
         Err(SupervisorHostError::SimpleOneForOneTerminateByPid)

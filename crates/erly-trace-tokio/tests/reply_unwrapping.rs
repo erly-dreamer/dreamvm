@@ -19,12 +19,8 @@ use erly_trace_tokio::{
     Limits, ProcessFlags, ProcessSelector, Recipe, TraceTokioClient, TraceTokioClientError,
 };
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn badrpc(reason: Term) -> Term {

@@ -59,10 +59,6 @@ static TEST_SERIAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("valid atom in test")
-}
-
 fn node_name(s: &str) -> NodeName {
     NodeName::parse(s).expect("valid node name in test")
 }
@@ -95,7 +91,7 @@ fn connect_to_fixture(
                 Some((conn, Rpc::new(caller, false)))
             },
             |(conn, rpc)| {
-                let (id, msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+                let (id, msg) = rpc.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
                 if conn.send(msg).is_err() {
                     return SentinelStep::Transient;
                 }
@@ -198,8 +194,8 @@ async fn real_otp_io_format_via_gleader_rpc_reaches_tokio_io_host() {
     // ["tokio_io~n", []]}} to the tokio io host pid.
     let (id, msg) = rpc.call_with_gleader(
         GleaderSlot::Pid(io.pid().clone()),
-        atom("io"),
-        atom("format"),
+        Atom::known("io"),
+        Atom::known("format"),
         Term::List {
             elements: vec![Term::Binary(b"tokio_io~n".to_vec()), Term::Nil],
             tail: Box::new(Term::Nil),

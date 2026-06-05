@@ -15,12 +15,8 @@ use erly_symbols::Atom;
 
 use erly_app_runtime_tokio::{AppRuntimeClient, AppRuntimeClientError};
 
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).expect("test atom fits OTP cap")
-}
-
 fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+    Term::Atom(Atom::known(s))
 }
 
 fn charlist(s: &str) -> Term {
@@ -89,7 +85,7 @@ async fn loaded_applications_entry_flows_through_drive_loop() {
 async fn get_all_key_undefined_returns_none() {
     let live = build_live(vec![atom_term("undefined")]);
     let result = live
-        .get_all_key(atom("no_such_app"))
+        .get_all_key(Atom::known("no_such_app"))
         .await
         .expect("get_all_key");
     assert!(result.is_none());
@@ -104,7 +100,10 @@ async fn get_all_key_ok_returns_some_app_keys() {
     ]);
     let reply = ok_reply(kv_list);
     let live = build_live(vec![reply]);
-    let result = live.get_all_key(atom("myapp")).await.expect("get_all_key");
+    let result = live
+        .get_all_key(Atom::known("myapp"))
+        .await
+        .expect("get_all_key");
     let keys = result.expect("should be Some");
     assert_eq!(keys.vsn.as_deref(), Some("1.0.0"));
 }
@@ -115,7 +114,7 @@ async fn get_application_undefined_returns_none() {
     use erly_app_runtime_tokio::PidOrModule;
     let live = build_live(vec![atom_term("undefined")]);
     let result = live
-        .get_application(PidOrModule::Module(atom("no_such_module")))
+        .get_application(PidOrModule::Module(Atom::known("no_such_module")))
         .await
         .expect("get_application");
     assert!(result.is_none());
@@ -128,7 +127,7 @@ async fn get_application_ok_returns_some_name() {
     let reply = ok_reply(atom_term("kernel"));
     let live = build_live(vec![reply]);
     let result = live
-        .get_application(PidOrModule::Module(atom("net_kernel")))
+        .get_application(PidOrModule::Module(Atom::known("net_kernel")))
         .await
         .expect("get_application");
     let name = result.expect("should be Some");

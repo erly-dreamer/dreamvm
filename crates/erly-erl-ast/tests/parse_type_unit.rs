@@ -12,6 +12,7 @@ use erly_erl_ast::{
     Anno, FunctionTypeShape, ListKind, MapEntryKind, ParseError, TypeExpr, TypeRecordName,
 };
 use erly_etf::Term;
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Test helpers  (mirrors parse_expr_unit.rs common module)
@@ -21,12 +22,8 @@ mod common {
     use erly_etf::Term;
     use erly_symbols::Atom;
 
-    pub fn atom_val(s: &str) -> Atom {
-        s.parse().expect("atom")
-    }
-
     pub fn term_atom(s: &str) -> Term {
-        Term::Atom(atom_val(s))
+        Term::Atom(Atom::known(s))
     }
 
     pub fn small_int(n: u8) -> Term {
@@ -182,7 +179,7 @@ fn type_var_basic() {
     assert_eq!(
         got,
         TypeExpr::Var {
-            name: atom_val("T"),
+            name: Atom::known("T"),
             anno: Anno::new(3),
         }
     );
@@ -196,7 +193,7 @@ fn type_var_underscore() {
     assert_eq!(
         got,
         TypeExpr::Var {
-            name: atom_val("_"),
+            name: Atom::known("_"),
             anno: Anno::new(1),
         }
     );
@@ -213,7 +210,7 @@ fn type_atom_basic() {
     assert_eq!(
         got,
         TypeExpr::Atom {
-            value: atom_val("ok"),
+            value: Atom::known("ok"),
             anno: Anno::new(2),
         }
     );
@@ -226,7 +223,7 @@ fn type_atom_true() {
     assert_eq!(
         got,
         TypeExpr::Atom {
-            value: atom_val("true"),
+            value: Atom::known("true"),
             anno: Anno::new(5),
         }
     );
@@ -394,11 +391,11 @@ fn type_union_two_variants() {
         TypeExpr::Union {
             variants: vec![
                 TypeExpr::Atom {
-                    value: atom_val("ok"),
+                    value: Atom::known("ok"),
                     anno: Anno::new(1),
                 },
                 TypeExpr::Atom {
-                    value: atom_val("error"),
+                    value: Atom::known("error"),
                     anno: Anno::new(1),
                 },
             ],
@@ -436,10 +433,10 @@ fn type_annotated_basic() {
     assert_eq!(
         got,
         TypeExpr::Annotated {
-            name: atom_val("T"),
+            name: Atom::known("T"),
             body: Box::new(TypeExpr::Call {
                 module: None,
-                name: atom_val("integer"),
+                name: Atom::known("integer"),
                 args: vec![],
                 anno: Anno::new(3),
             }),
@@ -490,7 +487,7 @@ fn type_tuple_any() {
         got,
         TypeExpr::Call {
             module: None,
-            name: atom_val("tuple"),
+            name: Atom::known("tuple"),
             args: vec![],
             anno: Anno::new(1),
         }
@@ -510,7 +507,7 @@ fn type_map_any() {
         got,
         TypeExpr::Call {
             module: None,
-            name: atom_val("map"),
+            name: Atom::known("map"),
             args: vec![],
             anno: Anno::new(1),
         }
@@ -580,7 +577,7 @@ fn type_record_no_overrides() {
     assert_eq!(
         got,
         TypeExpr::Record {
-            name: TypeRecordName::local(atom_val("my_record")),
+            name: TypeRecordName::local(Atom::known("my_record")),
             field_overrides: vec![],
             anno: Anno::new(1),
         }
@@ -600,7 +597,7 @@ fn type_record_empty_parts_is_otp29_builtin_record_type() {
         got,
         TypeExpr::Call {
             module: None,
-            name: atom_val("record"),
+            name: Atom::known("record"),
             args: vec![],
             anno: Anno::new(1),
         }
@@ -630,7 +627,7 @@ fn type_record_with_field_override() {
             field_overrides,
             anno,
         } => {
-            assert_eq!(name, TypeRecordName::local(atom_val("my_record")));
+            assert_eq!(name, TypeRecordName::local(Atom::known("my_record")));
             assert_eq!(field_overrides.len(), 1);
             assert_eq!(field_overrides[0].kind, MapEntryKind::Assoc);
             assert_eq!(anno, Anno::new(1));
@@ -656,7 +653,7 @@ fn type_record_remote_name() {
     assert_eq!(
         got,
         TypeExpr::Record {
-            name: TypeRecordName::remote(atom_val("m"), atom_val("r")),
+            name: TypeRecordName::remote(Atom::known("m"), Atom::known("r")),
             field_overrides: vec![],
             anno: Anno::new(1),
         }
@@ -770,7 +767,7 @@ fn type_nil() {
         got,
         TypeExpr::Call {
             module: None,
-            name: atom_val("nil"),
+            name: Atom::known("nil"),
             args: vec![],
             anno: Anno::new(1),
         }
@@ -789,7 +786,7 @@ fn type_call_pid() {
         got,
         TypeExpr::Call {
             module: None,
-            name: atom_val("pid"),
+            name: Atom::known("pid"),
             args: vec![],
             anno: Anno::new(1),
         }
@@ -804,7 +801,7 @@ fn type_call_builtin_any() {
         got,
         TypeExpr::Call {
             module: None,
-            name: atom_val("any"),
+            name: Atom::known("any"),
             args: vec![],
             anno: Anno::new(1),
         }
@@ -826,7 +823,7 @@ fn type_call_with_args() {
             anno,
         } => {
             assert!(module.is_none());
-            assert_eq!(name, atom_val("my_dict"));
+            assert_eq!(name, Atom::known("my_dict"));
             assert_eq!(args.len(), 2);
             assert_eq!(anno, Anno::new(1));
         }
@@ -842,7 +839,7 @@ fn type_call_user_type_no_args() {
         got,
         TypeExpr::Call {
             module: None,
-            name: atom_val("my_type"),
+            name: Atom::known("my_type"),
             args: vec![],
             anno: Anno::new(4),
         }
@@ -866,8 +863,8 @@ fn type_remote_basic() {
             args,
             anno,
         } => {
-            assert_eq!(module, Some(atom_val("lists")));
-            assert_eq!(name, atom_val("list"));
+            assert_eq!(module, Some(Atom::known("lists")));
+            assert_eq!(name, Atom::known("list"));
             assert_eq!(args.len(), 1);
             assert_eq!(anno, Anno::new(1));
         }
@@ -881,8 +878,8 @@ fn type_remote_no_args() {
     let got = parse_type_expr(term).unwrap();
     match got {
         TypeExpr::Call { module, name, .. } => {
-            assert_eq!(module, Some(atom_val("erlang")));
-            assert_eq!(name, atom_val("timestamp"));
+            assert_eq!(module, Some(Atom::known("erlang")));
+            assert_eq!(name, Atom::known("timestamp"));
         }
         other => panic!("expected Call (remote), got {other:?}"),
     }
@@ -1034,7 +1031,7 @@ fn function_type_bounded_one_constraint() {
     let ft = parse_function_type(term).unwrap();
     assert_eq!(ft.args.len(), 1);
     assert_eq!(ft.constraints.len(), 1);
-    assert_eq!(ft.constraints[0].name, atom_val("is_subtype"));
+    assert_eq!(ft.constraints[0].name, Atom::known("is_subtype"));
 }
 
 #[test]
@@ -1065,7 +1062,7 @@ fn type_constraint_is_subtype() {
     let ty = type_call(1, "integer", vec![]);
     let term = constraint(1, v, ty);
     let tc = parse_type_constraint(term).unwrap();
-    assert_eq!(tc.name, atom_val("is_subtype"));
+    assert_eq!(tc.name, Atom::known("is_subtype"));
     assert_eq!(tc.args.len(), 2);
     assert!(matches!(&tc.args[0], TypeExpr::Var { .. }));
     assert!(matches!(&tc.args[1], TypeExpr::Call { .. }));
@@ -1079,10 +1076,10 @@ fn type_constraint_var_is_atom() {
     let ty = type_call(2, "atom", vec![]);
     let term = constraint(2, v, ty);
     let tc = parse_type_constraint(term).unwrap();
-    assert_eq!(tc.name, atom_val("is_subtype"));
+    assert_eq!(tc.name, Atom::known("is_subtype"));
     assert_eq!(tc.anno, Anno::new(2));
     match &tc.args[0] {
-        TypeExpr::Var { name, .. } => assert_eq!(name, &atom_val("T")),
+        TypeExpr::Var { name, .. } => assert_eq!(name, &Atom::known("T")),
         other => panic!("expected Var, got {other:?}"),
     }
 }
@@ -1289,7 +1286,7 @@ fn type_record_two_field_overrides() {
             field_overrides,
             ..
         } => {
-            assert_eq!(name, TypeRecordName::local(atom_val("person")));
+            assert_eq!(name, TypeRecordName::local(Atom::known("person")));
             assert_eq!(field_overrides.len(), 2);
         }
         other => panic!("expected Record, got {other:?}"),
