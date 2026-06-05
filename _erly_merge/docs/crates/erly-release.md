@@ -300,35 +300,38 @@ but semantically invalid per OTP.
 
 ### Deferred (with engineering reason)
 
-- **Typed `.script` and `.boot` parsing.** Tool-builder test:
-  a consumer wants to inspect what the boot sequence does
-  (which kernel processes, which `apply` calls, etc.).
-  Engineering reason: the boot-script instruction set is
-  not exhaustively documented (the `.script` doc lists
-  examples; canonical instruction set lives in
-  `lib/kernel/src/init.erl` and `lib/sasl/src/systools_make
-  .erl`). Cataloguing every instruction takes a focused
-  pass against OTP source. Lands in a sibling crate
-  (`erly-bootscript`, anticipated) once a consumer needs
-  it. v0.1 ships the bytes.
-- **Typed `relup` walking inside the release (`Release::relup`
-  accessor).** Tool-builder test: a release tarball with a
-  `relup` should expose the parsed `Relup` directly via
+- **Typed `.script` and `.boot` accessor on `Release`.**
+  Tool-builder test: a consumer wants to inspect what the
+  boot sequence does (which kernel processes, which `apply`
+  calls, etc.) directly off the release rather than fetching
+  raw bytes and re-parsing. The typed parser ships in
+  `erly-boot-script` (Status: ready); what is missing is the
+  accessor wiring on `Release`. Engineering reason: this is
+  the same shape as the `Release::relup` and `Release::app`
+  deferrals -- mechanical follow-up wiring rather than fresh
+  design. v0.1 ships the raw bytes via the boot-script slot;
+  the typed accessor lands as a follow-up.
+- **Typed `relup` accessor on `Release` (`Release::relup`).**
+  Tool-builder test: a release tarball with a `relup` should
+  expose the parsed `Relup` directly via
   `Release::relup -> Option<Result<Relup, RelupError>>`.
-  Engineering reason: deferred until `erly-relup` ships;
-  dependency already in place. Once `erly-relup` is ready,
-  wiring the two together is mechanical (decode the raw bytes
-  via `erly-etf::decode_term`, then `erly-relup::from_term`).
-  Skipping at v0.1 keeps the crate boundaries clean.
+  The codec lives in `erly-relup` (Status: ready);
+  dependency already in place. Engineering reason: accessor-
+  wiring follow-up. Once landed, the wiring is mechanical
+  (decode the raw bytes via `erly-etf::decode_term`, then
+  `erly-relup::from_term`). Skipping at v0.1 kept the crate
+  boundaries clean while the sibling stabilised.
 - **Typed `sys.config` and `vm.args`.** Tool-builder test:
   a consumer wants to know which Erlang nodes the release
   configures, which kernel parameters, etc. Engineering
   reason: `sys.config` is an Erlang term file
   (`[{App, [{Key, Val}, ...]}]` proplist of proplists);
   `vm.args` is line-based shell-style args, not Erlang
-  terms. Each is a separate parser. Lands in `erly-app-
-  resource` (anticipated) plus a future `erly-vm-args`
-  crate.
+  terms. Each is a separate parser. `sys.config` parsing
+  lands in a focused sibling (separate from `erly-app-
+  resource`, which models `.app` resource files); `vm.args`
+  lands in a future `erly-vm-args` crate. Neither has
+  surfaced a consumer yet.
 - **erts directory introspection.** Tool-builder test: a
   self-contained tarball ships `erts-<Vsn>/` with the
   runtime binaries. Engineering reason: ERTS contents are
@@ -483,12 +486,14 @@ parse our `beams.values()` further), `erly-appup`
    and using indices instead of slices) lands later if
    consumers surface ergonomics complaints. v0.1 ships
    borrowed; the same trade-off `erly-beam-format` made.
-2. **Typed `.app` file parsing.** Each `ApplicationDir`
-   exposes `app_file_bytes`. Parsing it into a typed
-   `AppResource` value belongs in `erly-app-resource`
-   (anticipated, deferred). When that crate ships, this
-   crate adds an `app() -> Option<Result<AppResource,
-   ReleaseError>>` accessor.
+2. **Typed `.app` file accessor on `ApplicationDir`.** Each
+   `ApplicationDir` exposes `app_file_bytes`. The typed
+   parser lives in `erly-app-resource` (Status: ready);
+   what is missing is the accessor wiring on
+   `ApplicationDir`. Mechanical follow-up: add
+   `app() -> Option<Result<AppResource, ReleaseError>>`,
+   same shape as the `Release::relup` and
+   `Release::boot_script` accessor follow-ups.
 3. **Path-canonicalisation policy.** v0.1 stores tarball
    paths as the strings the tar headers carried, with
    `../` and absolute paths rejected. Policy questions
