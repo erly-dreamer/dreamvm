@@ -138,8 +138,10 @@ Documented gaps still open (and queued in backlog/tasks):
   parent's receive times the scheduler-drain test out. Needs a deeper
   look at the closure-entry / captured-env initial-register
   convention. Ignored with the new boundary in its reason.
-- `phase6_3_liveview_mount` -- LiveView mount hangs (probably
-  WebSocket substrate gap). Phase 6.3 in-flight.
+- ~~`phase6_3_liveview_mount`~~ -- CLOSED. In-process GET / returns
+  200 with LiveView markup; `#[ignore]` dropped. The 3-daemon cluster
+  path (G1b) still has a Tracker.Shard noproc race on first request;
+  tracked in `cluster.rs` comment and backlog.
 
 Pre-this: **wakeup-loss fix details collapsed into item 1 above.**
 **v0.6 sweep -- ~75 commits across nearly every v0.6-IN cluster

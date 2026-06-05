@@ -1,20 +1,16 @@
-//! v0.5 Phase 6.3 in-process empirical probe: HTTP request through the
-//! Phoenix endpoint.
+//! Phase 6.3 in-process probe: HTTP GET / through the Phoenix endpoint.
 //!
-//! Phase 6.2 closed the TLS handshake against the bound endpoint; this
-//! probe is the next step in the boot-substrate program: drive a real
-//! HTTP GET / request through Bandit + Plug + Phoenix.Router and assert
-//! a 200 with the LiveView mount markup comes back.
+//! Phase 6.2 closed the TLS handshake against the bound endpoint; Phase 6.3
+//! closes the full request path: HTTP GET / through Bandit + Plug +
+//! Phoenix.Router, asserting a 200 with the LiveView mount markup (`id=
+//! "counter"`). PASSING as of the Phase 6.3 substrate work.
 //!
-//! This runs in-process (no daemon spawn) so the empirical iter loop is
-//! fast: a single `cargo test` per round. Failures here drive Phase 6.3's
-//! substrate-gap discovery (the daemon side rides the same boot, so a
-//! fix here translates directly to a green G1b assertion).
-//!
-//! The probe is gated by the acceptance Phoenix build tree being present
-//! (`just acceptance-fixtures`) -- same skip shape as `phase6_endpoint_
-//! bind_https.rs`. Marked `#[ignore]` so the regular preflight gate stays
-//! green; flip the ignore when the request path works.
+//! This runs in-process (no daemon spawn). The test auto-skips when the
+//! acceptance Phoenix build tree is absent (`just acceptance-fixtures` builds
+//! it) -- same skip shape as `phase6_endpoint_bind_https.rs`. The daemon
+//! cluster path (G1b in `dreamvm-acceptance/tests/cluster.rs`) still has a
+//! Tracker.Shard registration race that this in-process probe avoids by
+//! mounting after `ensure_all_started` settles.
 
 #![allow(clippy::too_many_lines)]
 
@@ -249,8 +245,6 @@ async fn http_get(port: u16, leaf_der: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 #[test]
-#[ignore = "phase 6.3 in-flight: empirical probe for HTTP request handling. \
-            Run with `--ignored --nocapture` for the empirical loop."]
 fn phase6_3_get_root_returns_liveview_html() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase6.3 probe: mise OTP 29.0.1 not installed");
