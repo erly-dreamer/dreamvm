@@ -19,10 +19,9 @@ as DREAM's, leaves room for parallel ecosystems to coexist, and
 matches the workspace name and the brand (DREAM is rendered as
 "DREAM" in branding, "dreamvm" in code).
 
-The `~/projects/dreamvm-docs/naming.md` exploration considered
-`dream-` and `drm-` and settled on `dreamvm-` -- `dream-` is too
-common a word and risks confusion; `drm-` is awkward and easily
-misread as DRM (Digital Rights Management).
+The naming exploration considered `dream-` and `drm-` and settled
+on `dreamvm-` -- `dream-` is too common a word and risks confusion;
+`drm-` is awkward and easily misread as DRM (Digital Rights Management).
 
 ## Decision
 

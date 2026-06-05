@@ -146,11 +146,10 @@ The socket reader tasks (A7) and trap driver tasks (K1) run on the tokio
 reactor; the ~1ms active yield and the idle tick both give the reactor
 time to drive them, and the next `run_one` batch drains their results.
 
-This loop is deliberately localized to the daemon. C8/C9/#53 are queued
-daemon-loop siblings; this is the deep version they build on. The
-`dreamvm-node` accept/poll surface is consumed unchanged (no edits to
-`node.rs`), so the ERLY-4 pg-re-emit work touching `dreamvm-node` does
-not collide here.
+This loop is deliberately localized to the daemon. DREAM's K1
+trap-and-resume is the substrate that further daemon-loop work builds on.
+The `dreamvm-node` accept/poll surface is consumed unchanged (no edits to
+`node.rs`).
 
 ## Reduction-accounting model (K3)
 
@@ -191,9 +190,8 @@ The pacing that makes preemption fair:
   `JitFrame::fcalls` field but deliberately does not decrement it in
   every shim call -- the crate documents this as a per-shim overhead
   decision. The JIT is Tier-1-only at v0.5 and off the functional
-  acceptance path (perf is Z4's gate, not the tag gate). Wiring the
-  decrement is a Z4/perf concern, not a correctness one, and is left to
-  that pass.
+  acceptance path. Wiring the decrement is a v0.6 perf concern, not a
+  correctness one, and is deferred to that pass.
 
 ## What the tests prove
 

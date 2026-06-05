@@ -32,9 +32,8 @@ when an axis is in play.
   BEAM-compatible means, how deviations are surfaced, when
   extensions are allowed (additive only), and the discipline of
   citing OTP source rather than inferring behaviour.
-- `trust-model.md` -- per-tier trust posture. v0.1-v0.4
-  single-tenant; v0.5+ multi-tenant hardening per the
-  `~/projects/dreamvm-docs/multi-tenant-security/` roadmap.
+- `trust-model.md` -- per-tier trust posture for the current
+  single-tenant deployment shape.
 - `resilience.md` -- how DREAM's runtime behaves when things go
   wrong (errors as values, the interpreter staying in defined
   states, fail-fast on invariant violations).

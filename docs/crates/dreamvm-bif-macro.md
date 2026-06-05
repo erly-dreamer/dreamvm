@@ -253,52 +253,17 @@ are deps of the *consumer crate*, not this crate.
 
 ## Open questions
 
-- **`set_exception` and `charge_reductions` method signatures** (B3
-  integration point). The generated wrapper calls these methods on
-  `::dreamvm_interp::ProcessImpl<P>`. B3 must add them with the signatures
-  the generated code expects:
-  - `fn set_exception(&mut self, exc: dreamvm_error::Exception)`
-  - `fn charge_reductions(&mut self, cost: u32)` -- or equivalent direct
-    `fcalls` manipulation.
-  At A3, the compile-pass trybuild tests are deferred for this reason.
+Resolved at B3 (shipped): `set_exception`/`charge_reductions` method
+signatures, `inventory` registration type path, `Term::NON_VALUE` constant
+path (lives at `::dreamvm_term::Term::NON_VALUE`), `Atom::from_static`
+(replaced by per-wrapper `OnceLock<Atom>`), `Term::as_list_len()` (confirmed
+at `fn(&self) -> Option<usize>` on `dreamvm_term::Term`).
 
-- **Inventory registration type path** (B3 integration point). At B3, the
-  macro should be extended to emit `inventory::submit!` with a
-  `BifRegistration` type. The type needs to live in a non-proc-macro crate
-  (proc-macro crates cannot export runtime types). Current plan: type lives
-  in `dreamvm-bif-erlang`, referenced as `::dreamvm_bif_erlang::BifRegistration`.
-  B3 confirms or adjusts this path.
-
-- **`Term::NON_VALUE` constant path** -- *resolved at B3a*. The
-  constant lives at `::dreamvm_term::Term::NON_VALUE`, backed by the
-  `Repr::NonValue` variant added to `dreamvm-term` at B3a. The
-  sentinel value is DREAM's equivalent of BEAM's `THE_NON_VALUE`
-  (`0xFFFFFFFFFFFFFFC0` on 64-bit BEAM); DREAM uses an enum variant
-  rather than a raw bit pattern because `Term` is not pointer-sized.
-
-- **`Atom::from_static` stability** -- *resolved at B3a*. Replaced by
-  a per-wrapper `OnceLock<Atom>` initialized via
-  `Atom::from_utf8(b"rust_panic")` on first use. `Atom::from_static`
-  does not exist in `erly_symbols`; the OnceLock pattern avoids the
-  dependency on a non-existent API. Note: N BIFs allocate N copies of
-  the `rust_panic` atom (one per OnceLock); see the new note below.
-
-- **Per-wrapper OnceLock rust_panic atom copies** (v0.5 candidate).
-  Each `#[bif]`-annotated function gets its own `OnceLock<Atom>` for
-  the `rust_panic` reason atom, meaning N BIFs allocate N copies of
-  the string. At v0.2 BIF counts are small (tens, not hundreds), so
-  the overhead is negligible. If BIF count meaningfully exceeds the
-  hundreds, v0.5 trust-model review may want to hoist this to a single
-  `pub static RUST_PANIC_ATOM: OnceLock<Atom>` in a shared location
-  (e.g., `dreamvm-bif-erlang` or `dreamvm-error`) and reference it by
-  path from the generated wrapper.
-
-- **`Term::as_list_len()` method** (B3 integration point). The macro's
-  `len(argN)` cost DSL expansion calls `as_list_len()` on `&Term` and falls
-  back to 1 on `None`. Confirm at B3 that `dreamvm_term::Term::as_list_len`
-  exists with signature `fn(&self) -> Option<usize>` and returns the proper
-  length for `Repr::Cons` chains and `Repr::Binary`, consistent with the cost
-  model in `bif-integration/discussion.md`.
+- **Per-wrapper OnceLock rust_panic atom copies** (v0.6 cleanup candidate).
+  N `#[bif]`-annotated functions allocate N copies of the `rust_panic` atom
+  string (one `OnceLock<Atom>` each). Negligible at current BIF counts; could
+  be hoisted to a single `pub static RUST_PANIC_ATOM` in `dreamvm-error` if
+  BIF count grows into the thousands.
 
 ### v0.3 post-mortem follow-ups (v0.4 pickup)
 
@@ -318,12 +283,12 @@ release but need v0.4 attention.
   capture the panic message in the exception reason (a `{rust_panic, Msg}`
   tuple) to aid debugging.
 
-- **`debug_assert_eq!` arity check** (v0.5+ hardening). The generated wrapper
-  uses `debug_assert_eq!` to verify `args.len() == arity`. In the v0.2
-  single-tenant trust model this is sufficient (the interpreter is trusted
-  to pass the right arity). At v0.5+ with multi-tenant hardening, this should
-  be upgraded to a hard `assert_eq!` or a proper checked rejection path so
-  that malicious or buggy bytecode cannot underindex `args` and panic.
+- **`debug_assert_eq!` arity check** (production-hardening). The generated
+  wrapper uses `debug_assert_eq!` to verify `args.len() == arity`. The
+  interpreter is trusted to pass the right arity, and this is sufficient for
+  correct bytecode. A hard `assert_eq!` or checked rejection path would catch
+  interpreter bugs faster; deferred as a hardening item (trigger: production
+  hardening sweep or a real interpreter mis-dispatch surfaces).
 
 - **`is_result_return` is a name-only heuristic**. The macro recognises
   `Result<Term, _>` returns by matching the outermost path segment `Result`.

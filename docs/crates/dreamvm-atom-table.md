@@ -13,8 +13,8 @@ lookup paths, an index-recycling allocator with 16-bit generation
 counter for ABA prevention, and an atom GC root walker that the GC
 subsystem will call at v0.2+. Also owns the atom-creation rate limiter
 (configurable cap; default matches OTP's `+t` 1M-atom limit) and the
-`TenantId` newtype hook for per-tenant partitioning (tenant=0 sentinel
-at v0.1; full multi-tenant machinery lands v0.5+). Sits at layer 5,
+`TenantId` newtype hook for per-tenant partitioning (tenant=0 sentinel;
+per-tenant dispatch is OUT of scope for DREAM). Sits at layer 5,
 above `dreamvm-term` (layer 4), which owns the `AtomIndex` packed
 in-VM shape; the split resolves the circular dep that would arise if
 `Repr::Atom(AtomIndex)` in `dreamvm-term` depended on the table.
@@ -95,9 +95,9 @@ in-VM shape; the split resolves the circular dep that would arise if
 - **`pub struct TenantId(u32)` newtype** -- per-tenant partitioning
   hook. At v0.1 the only valid value is `TenantId(0)` (the sentinel).
   `AtomTable::new()` accepts a `TenantId`; calls with `TenantId(0)`
-  give the single global table. The multi-tenant dispatch machinery
-  (per-process tenant tag, per-tenant cap enforcement, cross-tenant
-  atom scoping) lands at v0.5+ when the TenantId infrastructure ships.
+  give the single global table. Per-tenant atom partitioning is OUT of
+  scope for DREAM; the sentinel exists for future flexibility but no
+  per-tenant dispatch is planned.
 
 ## Out of scope
 
@@ -124,13 +124,10 @@ in-VM shape; the split resolves the circular dep that would arise if
 
 ### Deferred (with engineering reason)
 
-- **Full multi-tenant atom partitioning.** `TenantId` newtype ships
-  at v0.1 as a `(0)` sentinel; per-tenant table dispatch, per-tenant
-  cap enforcement, and cross-tenant atom scoping land at v0.5+.
-  *Engineering reason:* multi-tenant partitioning requires the v0.5
-  TenantId infrastructure (per-process tenant tag in `dreamvm-process`,
-  sandbox policy hooks in `dreamvm-sandbox`); neither exists before
-  v0.5. The sentinel reserves the API surface without blocking v0.1.
+- **Per-tenant atom partitioning.** The `TenantId(0)` sentinel
+  reserves the API surface; per-tenant dispatch is OUT of scope for
+  DREAM. No per-tenant cap enforcement or cross-tenant atom scoping is
+  planned.
 - **Lock-free read path for `by_name`.** v0.1 uses per-shard rwlocks
   for both reads and writes. A true lock-free read path (RCU or
   epoch-based reclamation) lands at v0.2 alongside the sharded
@@ -140,9 +137,9 @@ in-VM shape; the split resolves the circular dep that would arise if
   bottlenecked on the atom table).
 - **Concurrent / incremental GC marking.** The root walker API ships
   at v0.1; concurrent marking (spreading GC cost across mutator
-  threads) is a v0.3 refinement. *Engineering reason:* concurrent
-  marking requires the v0.2 process model and v0.3 GC scheduler;
-  the stop-the-world walk is sufficient and correct for v0.1-v0.2.
+  threads) is a v0.6 multi-scheduler concern. *Engineering reason:*
+  concurrent marking requires the GC scheduler; the stop-the-world
+  walk is sufficient and correct for the current substrate.
 - **Bulk-create fast path for module load.** Loading a large module
   creates many atoms in a burst. An optimized batch-insert path
   (lock the shard once, insert all module atoms, release) lands at
@@ -150,17 +147,12 @@ in-VM shape; the split resolves the circular dep that would arise if
   exercised until the full loader + interpreter pipeline exists at
   v0.2+; optimizing it before it appears in a profile is premature.
 - **Differential oracle (xtask gen-atom-oracle + committed expected
-  file).** Deferred to v0.2. *Engineering reason:* the C2 oracle pass
-  (landed) covers dreamvm-bif-erlang and dreamvm-interp; those oracles
-  transitively exercise atom interning correctness via real `.beam`
-  execution. A standalone atom-table oracle (Latin-1 / UTF-8 canonical
-  form vs OTP) requires driving `erl -noshell` with multi-byte atom
-  names and comparing them against DREAM's intern output -- testable
-  once `dreamvm-term` has a term `Display` impl and `parse_term_notation`
-  handles atoms. The Latin-1 correctness is covered by the
-  constructed-input tests at v0.1. *Trigger:* v0.2 term notation parser
-  lands and `intern_latin1` has at least one consumer exercising
-  non-ASCII atom names in a `.beam` fixture.
+  file).** The v0.2 term notation parser shipped; a standalone
+  atom-table oracle (Latin-1 / UTF-8 canonical form vs OTP) can now be
+  wired. The Latin-1 correctness is covered by the constructed-input
+  tests; the full oracle is a v0.6 BEAM-parity sweep item. *Trigger:*
+  `intern_latin1` has at least one consumer exercising non-ASCII atom
+  names in a `.beam` fixture.
 
 ## Definition of done (v0.1)
 
@@ -270,8 +262,7 @@ release but need v0.4 attention.
   multi-scheduler. v0.4 multi-pool landing will surface this. Fix
   options: sharded interior `Mutex<HashMap>`; `DashMap`; lock-free
   string-intern table.
-- **Atom rate-limiter not present** (post-mortem K). A malicious
-  `.beam` with 100k unique atoms exhausts the table. Multi-tenant
-  doc (`~/projects/dreamvm-docs/multi-tenant-security/`) names per-
-  tenant atom creation budget; v0.7+ primary landing. Cross-ref
-  here because the table is where the rate-limit would live.
+- **Atom rate-limiter not present** (post-mortem K). A pathological
+  `.beam` with 100k unique atoms exhausts the table. The cap at
+  `intern` time is the primary defence; a per-caller creation budget
+  is deferred hardening with no specific milestone trigger.

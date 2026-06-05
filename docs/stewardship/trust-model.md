@@ -3,10 +3,9 @@
 What DREAM's crates protect, what they do not protect against, and
 how those choices shape design and triage.
 
-The trust model is per-tier and per-milestone. v0.1-v0.4 target the
-single-tenant deployment shape (a user running their own bytecode
-on their own machine); v0.5+ adds multi-tenant hardening per
-`~/projects/dreamvm-docs/multi-tenant-security/`.
+The trust model is per-tier. DREAM targets the single-tenant
+deployment shape: a user running their own bytecode on their own
+machine (or as part of a trusted cluster).
 
 ## Format and loader crates
 
@@ -28,15 +27,13 @@ In scope:
   the chunk; the loader does not "best-effort" load partial
   modules.
 
-Out of scope (pre-v0.5):
+Out of scope:
 
 - **Adversarial-bytecode hardening.** Caps tuned to defeat an
-  attacker constructing malicious `.beam` files are not the v0.1-
-  v0.4 bar. v0.5+ multi-tenant work adds this.
+  attacker constructing malicious `.beam` files are not in scope.
+  DREAM trusts bytecode that passed the loader's validation.
 - **Cryptographic verification of `.beam` files.** BEAM files
-  carry no signature; DREAM does not invent one. Module signing
-  for hot reload provenance lands per
-  `~/projects/dreamvm-docs/code-server/` at v0.3+.
+  carry no signature; DREAM does not invent one.
 
 ## Runtime crates
 
@@ -57,17 +54,16 @@ In scope:
   cooperatively at reduction boundaries. The interpreter does not
   starve other processes on a single long-running expression.
 
-Out of scope (pre-v0.5):
+Out of scope:
 
 - **Resource limits per process.** Memory caps, reduction quotas,
-  and message-rate limits are multi-tenant primitives that land
-  v0.5+. v0.1-v0.4 trust the operator to size the workload.
+  and message-rate limits are not in scope. The operator sizes the
+  workload.
 - **Sandbox primitives.** Module-loading capabilities, BIF
-  filtering, and ETS quotas are v0.5+.
+  filtering, and ETS quotas are not in scope.
 - **DoS resistance against adversarial reduction-cost gaming.**
-  A v0.1 process running a hand-crafted loop that exploits a
-  reduction-accounting bug is not a v0.1 threat model. v0.5+
-  hardens this; v0.1-v0.4 assume cooperative bytecode.
+  DREAM assumes cooperative bytecode from the operator's own
+  toolchain.
 
 ## Distribution crates (v0.3+)
 
@@ -89,25 +85,9 @@ In scope (when these crates ship):
 
 Out of scope:
 
-- **Adversarial dist peer hardening pre-v0.5.** A malicious peer
-  with a valid cookie can do bad things to the local node; that
-  is the OTP threat model too, and DREAM does not deviate.
-
-## Multi-tenant deployment (v0.5+)
-
-Out of scope for v0.1-v0.4. The full multi-tenant model lives in
-`~/projects/dreamvm-docs/multi-tenant-security/`. The v0.5+ work
-includes:
-
-- Per-tenant atom partitioning.
-- ETS quotas per tenant.
-- Reduction budgets per tenant.
-- Audit log integration.
-- Sandbox policies (BIF filtering, module-load capabilities).
-- SOC2 / HIPAA / GDPR compliance posture.
-
-Until v0.5 lands, deployments with adversarial workloads should
-deploy DREAM in single-tenant mode (one tenant per VM instance).
+- **Adversarial dist peer hardening.** A malicious peer with a
+  valid cookie can do bad things to the local node; that is the
+  OTP threat model too, and DREAM does not deviate.
 
 ## Same-access caveat
 

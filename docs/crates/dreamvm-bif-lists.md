@@ -51,22 +51,22 @@ appears in practice but is correct by construction.
 - **Full `lists` module surface beyond the OTP-behaviour requirement.** v0.3
   ships the load-bearing subset; remaining `lists` BIFs land when they are
   exercised.
-- **`sort/2`, `usort/2`** (Fun-comparator forms). Engineering reason: same as
-  `merge/3`/`umerge/3` -- the Fun must be called back into the interpreter.
-  `HoBifFn` handles 1-arg funs; the sort Fun comparator takes 2 args and
-  integrates with Rust's sort comparator, which requires a separate adaptor.
-  Deferred to v0.4+.
-- **`merge/3` and `umerge/3`** (Fun-comparator forms). The Fun comparator must
-  be called at every comparison point inside the merge loop; the current
-  `HoBifFn` model makes this awkward. NOT registered; the interpreter returns
-  `undef` on attempted call. Deferred to v0.4+.
-- **`filtermap/2`, `zipwith/3`, `zipwith3/4`** -- `filtermap` requires a
-  fun returning `false | {true, Val}`; deferred to a v0.4 follow-up alongside
-  the extended oracle entries. `zipwith` variants not yet in load-bearing set.
+- **`sort/2`, `usort/2`** (Fun-comparator forms). v0.6-IN (BEAM parity).
+  The sort Fun comparator takes 2 args and integrates with Rust's sort
+  comparator, which requires a separate adaptor. Engineering reason: the
+  `HoBifFn` model handles 1-arg funs; the 2-arg sort comparator needs
+  dedicated scaffolding.
+- **`merge/3` and `umerge/3`** (Fun-comparator forms). v0.6-IN (BEAM parity).
+  The Fun comparator must be called at every comparison point inside the merge
+  loop; the current `HoBifFn` model makes this awkward. NOT registered;
+  the interpreter returns `undef` on attempted call.
+- **`filtermap/2`, `zipwith/3`, `zipwith3/4`** -- v0.6-IN (BEAM parity).
+  `filtermap` requires a fun returning `false | {true, Val}`; `zipwith`
+  variants not yet in the load-bearing set.
 - **Higher-order oracle entries** -- the 11 HO BIFs ship with unit tests using
   a `StubProcess`; differential oracle entries (`lists_oracle.toml`) for HO
-  BIFs require `.beam` fixtures with real funs, deferred to a v0.4 follow-up
-  once `.beam`-level fun construction (make_fun3/closure lowering) is exercised.
+  BIFs require `.beam` fixtures with real funs. v0.6-IN (BEAM parity;
+  `.beam`-level fun construction is exercised as of v0.4+).
 
 ## Definition of done
 
@@ -90,7 +90,7 @@ appears in practice but is correct by construction.
       `==`; `subtract/2` matches under `=:=`.
 - [x] v0.4 A4: interpreter dispatch wired (interp checks HO BIF tables as
       third fallback in `CallExt` / `CallExtOnly`).
-- [ ] HO BIF oracle entries (deferred; need `.beam` fixtures with real funs).
+- [ ] HO BIF oracle entries (v0.6-IN; `.beam` fixture fun construction is now available).
 
 ## Performance budget
 
@@ -112,12 +112,11 @@ appears in practice but is correct by construction.
   common cases. Cross-type numeric `==`/`=:=` is additionally pinned by the
   `cross_type_numeric` integration test, since the oracle TOML parser does not
   yet accept float literals.
-- **Oracle gap (v0.3 scope boundary)**: higher-order BIFs (`foldl/3`, `foldr/3`,
+- **Oracle gap (HO BIFs)**: higher-order BIFs (`foldl/3`, `foldr/3`,
   `map/2`, `filter/2`, `filtermap/2`, `foreach/2`, `all/2`, `any/2`, `partition/2`,
-  `zipwith*/3-4`), `merge/3`, and `umerge/3` have no oracle entries because they
-  are not shipped at v0.3 (engineering reason: `Dispatcher::apply_fun` surface
-  needed at layer 7 is not present; deferred to v0.4). Oracle entries land
-  alongside the implementation.
+  `zipwith*/3-4`), `merge/3`, and `umerge/3` have no oracle entries; they are
+  shipped with unit tests but `.beam`-fixture-backed oracle entries are v0.6-IN
+  (BEAM parity). Oracle entries land alongside the fun-comparator implementations.
 - **Constructed-input tests**: type-error paths (`badarg`) for each BIF.
 - **Real fixtures**: integration via `ring.beam` and OTP-behaviour `.beam` files
   (these exercise `lists` indirectly).
@@ -158,5 +157,5 @@ Verified against live OTP 28.3.
 
 ## Open questions
 
-- Which exact BIF subset does gen_server require? Enumerate at B-chunk start
-  from OTP source (`lib/stdlib/src/gen_server.erl`).
+- **gen_server BIF subset** -- resolved; gen_server has been running under
+  DREAM since v0.3. The shipped BIF set covers the full observed requirement.

@@ -34,43 +34,33 @@ pointer resets to 0 (BEAM semantics: the next receive re-scans from the head).
 
 ### Mailbox shapes (v0.2 through v0.5 progression)
 
-The design exploration in `~/projects/dreamvm-docs/mailbox-shape/discussion.md`
-evaluated six mailbox shapes (untyped Term, typed enum, hybrid tagged-at-recv,
-dynamic conversion, per-process policy, per-message channels) against BEAM
-compatibility, Rust ergonomics, type safety, performance, and migration cost.
-
-The conclusion: support three spawn shapes via Option E (per-process policy)
-with hybrid as the strongly-recommended default for any Rust process that might
-receive cross-language messages.
+The mailbox shape was explored across six options (untyped Term, typed enum,
+hybrid tagged-at-recv, dynamic conversion, per-process policy, per-message
+channels). The conclusion: support three spawn shapes via Option E (per-process
+policy) -- untyped BEAM-faithful for v0.2; hybrid (`spawn_hybrid::<T>`) for
+Rust senders (v0.6+); typed-only for pure-Rust closed subsystems (v0.6+).
 
 Progression:
 
 - **v0.2** (this chunk): untyped only. `Mailbox<Term>` -- faithful BEAM.
   No Rust-typing machinery yet.
-- **v0.3**: hybrid. `spawn_hybrid::<T>` adds typed arm for Rust senders;
-  Term arm for Erlang senders. Typed arm is zero-copy (just enqueue the
-  enum value); Term arm is zero-copy for Erlang senders. Both arms reach
-  the recipient; recipient pattern matches on the tag. Requires the
-  distribution wire format (v0.3 `dreamvm-distribution`) to define stable
-  message-type tags.
-- **v0.4**: typed-only (pure Rust, closed subsystems). Adds auto-injected
+- **v0.6**: hybrid. `spawn_hybrid::<T>` adds typed arm for Rust senders;
+  Term arm for Erlang senders. Both arms reach the recipient. Requires
+  stable message-type tags from the distribution layer.
+- **v0.6**: typed-only (pure Rust, closed subsystems). Adds auto-injected
   `System` variant for VM signals (EXIT, DOWN, etc.).
-- **v0.5**: cross-node typed sends with schema registry and versioned
-  message types.
 
-The untyped shape (this crate, v0.2) is complete and correct for all v0.2
-process BIFs. It does not constrain the v0.3+ shapes: the typed and hybrid
-shapes enqueue into the same underlying queue data structure; the `Mailbox`
-type at v0.3 becomes the `UntypedMailbox` component of a wider
-`HybridMailbox<T>`.
+The untyped shape is complete and correct for all current process BIFs. It
+does not constrain the v0.6 shapes: the typed and hybrid shapes enqueue into
+the same underlying queue data structure; the `Mailbox` type becomes the
+`UntypedMailbox` component of a wider `HybridMailbox<T>` when that lands.
 
 ### Cross-process delivery and wakeup (not in this crate)
 
-The design doc `~/projects/dreamvm-docs/mailbox-shape/wakeup-interface.md`
-describes the full cross-crate send chain:
+The cross-crate send chain:
 
 1. `dreamvm-mailbox`: owns the queue; signals "first message since parked"
-   via `EnqueueResult` (deferred to v0.3 when multi-producer concurrency is
+   via `EnqueueResult` (deferred to v0.6 when multi-scheduler concurrency is
    live -- see Open questions).
 2. `dreamvm-process`: owns lifecycle state; CAS-transitions Suspended ->
    Runnable.
@@ -116,24 +106,21 @@ delivery and multi-producer safety live in `dreamvm-process` (B1).
 
 ### Deferred (with engineering reason)
 
-- **Typed and hybrid mailbox shapes.** v0.3+. Engineering reason: typed
-  routing requires stable message-type tags that the distribution wire format
-  (v0.3 `dreamvm-distribution`) will define; building the routing machinery
-  before the wire format exists produces an abstraction with no real consumer
-  to validate it. The v0.2 untyped shape is complete and correct for all v0.2
-  process BIFs.
-- **Multi-producer `EnqueueResult` + wakeup hint.** v0.3+. Engineering
-  reason: multi-producer safety (`was_waiting` hint, `Mutex<VecDeque>`
-  or lock-free MPSC) is not needed at v0.2 because the interpreter is
-  single-threaded and there is no cross-process sender. The wakeup interface
-  (`EnqueueResult::WakeRecipient` signalling to `dreamvm-process`) is designed
-  in `~/projects/dreamvm-docs/mailbox-shape/wakeup-interface.md`; it will land
-  with B1 (`dreamvm-process`) where the ProcessState CAS can be co-located.
-- **Per-mailbox capacity limits / back-pressure.** v0.3+. Engineering
-  reason: capacity policy depends on the scheduler's credit model, which is
-  not fully specified until the multi-pool scheduler work (v0.3+
-  `dreamvm-sched` growth). v0.2 delivers unbounded mailboxes; the bound lands
-  with the policy that defines what "overloaded" means.
+- **Typed and hybrid mailbox shapes.** v0.6-IN. Engineering reason: typed
+  routing requires stable message-type tags that the distribution layer defines;
+  building the routing machinery before the wire format is stable produces an
+  abstraction with no real consumer. The v0.2 untyped shape is complete and
+  correct for all process BIFs.
+- **Multi-producer `EnqueueResult` + wakeup hint.** v0.6-IN. Engineering
+  reason: multi-producer safety (`was_waiting` hint, `Mutex<VecDeque>` or
+  lock-free MPSC) is not needed until multi-scheduler. The wakeup interface
+  (`EnqueueResult::WakeRecipient` signalling to `dreamvm-process`): the hint
+  comes from `dreamvm-process`; the signal lands with B1's ProcessState CAS.
+- **Per-mailbox capacity limits / back-pressure.** v0.6-IN (BEAM-compat --
+  standard BEAM `max_heap_size` per-process). Engineering reason: capacity
+  policy depends on the scheduler's credit model. The untyped shape delivers
+  unbounded mailboxes; the bound lands with the policy that defines what
+  "overloaded" means.
 - **Differential oracle for mailbox ordering.** v0.2 C3 chunk. Engineering
   reason: the oracle generator requires the term-notation parser extension
   (C2 chunk) to express atom and tuple message payloads in oracle entries;
@@ -216,7 +203,7 @@ release but need v0.4 attention.
 - **Unbounded mailbox** (post-mortem D). `VecDeque<Term>` -- no
   bound. A flood of messages can OOM. OTP has
   `{message_queue_data, off_heap}` + `max_heap_size` per-process.
-  v0.4-5 hardening item before the multi-tenant primary landing.
+  v0.6-IN BEAM-compat item.
 - **Binary cloning on send** (post-mortem B). Every send of a
   `Repr::Binary(Vec<u8>)` deep-clones the bytes. OTP uses refc-
   binaries (atomic refcount, shared bytes) for binaries > 64 bytes.

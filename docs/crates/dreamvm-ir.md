@@ -246,35 +246,27 @@ directly.
   needs an interpreter implementation in `dreamvm-interp`; lowering an
   opcode ahead of its interpreter arm produces dead IR that cannot be
   tested for correctness. Coverage grows in lockstep with the interpreter.
-- **`RegisterFile` type.** Decision-deck #4 defines
-  `RegisterFile { x: [Term; 1024], y: SmallVec<[Term; 16]> }` as a
-  process-level structure. `dreamvm-ir` names `Register` variants but
-  does not own or allocate the register file; that lives in
-  `dreamvm-interp`'s `Process` type, which has the process-lifetime
-  context. *Engineering reason:* `RegisterFile` allocation requires the
-  heap and process model introduced in `dreamvm-interp` at v0.1 and
-  `dreamvm-gc` at v0.2; a dependency here would invert the layer order.
+- **`RegisterFile` type.** RESOLVED differently: `dreamvm-ir` names
+  `Register` variants but does not own or allocate the register file.
+  The `x_regs`/`y_stack` fields live in `dreamvm-interp`'s
+  `ProcessImpl<P>`, which has the process-lifetime context. The decision-
+  deck #4 `RegisterFile` struct was never extracted as a separate type;
+  the fields live inline on `ProcessImpl<P>`.
 - **`SelectVal` case table as `Box<[(Term, Label)]>`.** Currently uses
   `Vec<(Term, Label)>` because the case count is variable. The
   fixed-size constraint is bent here: `SelectVal` carries a heap
   allocation. *Engineering reason:* picking between inline storage,
-  boxed slice, or a separately-stored case table requires
-  representative workloads to measure dispatch cost; the v0.1 fixtures
-  exercise `SelectVal` only at trivial case counts. The decision lands
-  at v0.2 alongside the criterion harness and the broader opcode
-  coverage that brings realistic case-table sizes into the picture.
+  boxed slice, or a separately-stored case table requires representative
+  workloads to measure dispatch cost. v0.6-IN (simplicity / perf).
 - **`deallocate` / `call_*_last` reduction cost.** OTP charges a single
   reduction for `i_call_last` (`DISPATCH_REL` decrements `FCALLS` once;
   `instrs.tab` `deallocate` adjusts only the stack pointer and never
   dispatches). DREAM splits `call_last` / `call_ext_last` into a
   `Deallocate` plus a `CallOnly` IR instruction, and `StandardCost`
   charges one reduction per IR instruction -- so the split currently
-  costs two reductions where OTP costs one. *Engineering reason:* the
-  fix (making `Deallocate` zero-cost in the cost model) belongs to the
-  reduction-accounting / BIF-trapping sub-project, which is being landed
-  as one coherent piece rather than piecemeal. Threading a per-instruction
-  cost adjustment now -- ahead of that work -- would be an isolated tweak
-  to a model that the sub-project will revisit wholesale. Tracked there.
+  costs two reductions where OTP costs one. v0.6-IN (BEAM-compat direct
+  divergence). *Engineering reason:* the fix (making `Deallocate` zero-
+  cost) belongs to the K3 reduction-accounting sub-project.
   OTP source: `erts/emulator/beam/emu/instrs.tab` (deallocate) +
   `macros.tab` (`DISPATCH` decrements `FCALLS`).
 - **`allocate_heap` heap_need.** The `allocate_heap` opcode carries a

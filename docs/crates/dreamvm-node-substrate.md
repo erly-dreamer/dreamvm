@@ -1,8 +1,8 @@
 # dreamvm-node-substrate
 
-Status: documented / sequenced post-v0.5 (scope doc precedes the crate per
-  ADR 0005; this is the north-star seam, not v0.5 critical-path work)
-Milestone: post-v0.5 (the Rust-native application-controller convergence; ADR
+Status: documented / erly-side ready (scope doc precedes the crate per
+  ADR 0005; erly's `erly-node-substrate` seam exists; DREAM impl is the gap)
+Milestone: v0.6 (the Rust-native application-controller convergence; ADR
   0011 north star)
 Layer: projected 7+ (it adapts DREAM's scheduler/process-table, both layer 7,
   to erly's host-tier trait; finalized against the `layer_map` when it lands)
@@ -121,18 +121,15 @@ later -- not omissions:
   alongside interpreted BEAM processes). This seam is the substrate that makes a
   Rust OTP service a first-class scheduled DREAM process.
 
-## Why post-v0.5
+## Why v0.6
 
-The v0.5 headline boots on the **OTP path** (the real
-`application_controller.erl` via the `.boot` executor, ADR 0011), which needs no
-`NodeSubstrate` seam -- it runs interpreted BEAM. The seam is the convergence
-mechanism for the *Rust* path, which is the selectable benchmark alternative
-today and the pure-Rust binary tomorrow. Building it is a coordinated
-erly + DREAM effort (erly lands the trait + makes its hosts generic; DREAM lands
-this impl). It is the right design and is recorded so the erly-side host work is
-written generic from the start -- but it is not on the v0.5 critical path, and
-the no-backcompat posture (pre-1.0) means it can land cleanly when sequenced
-rather than retrofitted.
+v0.5 boots on the **OTP path** (the real `application_controller.erl` via the
+`.boot` executor, ADR 0011), which needs no `NodeSubstrate` seam -- it runs
+interpreted BEAM. The seam is the convergence mechanism for the *Rust* path.
+Building it is a coordinated erly + DREAM effort: erly's `erly-node-substrate`
+seam now exists and host logic is generic over it; DREAM's impl is the
+remaining gap. This is a v0.6 deliverable. The pre-1.0 no-backcompat posture
+means it can land cleanly when sequenced rather than retrofitted.
 
 ## Dependencies (projected)
 

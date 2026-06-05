@@ -130,60 +130,39 @@ is deferred.
 
 ### Deferred (with engineering reason)
 
-- **Full match-spec guard language.** v0.3/v0.4 implement the subset used by
-  `ets:select` in Phoenix.PubSub tables. The full OTP guard language (arithmetic
-  guards `+/2`, `element/2` inside guards, `orelse`/`andalso` with side
-  effects) defers to v0.5 alongside the full DMC opcode set. Engineering reason:
-  implement what the acceptance test exercises; validate the design before
-  building out the full evaluator.
+- **Full match-spec guard language.** The shipped subset covers Phoenix.PubSub.
+  The full OTP guard language (arithmetic guards `+/2`, `element/2` inside
+  guards, `orelse`/`andalso` with side effects) and the full DMC opcode set are
+  v0.6-IN (BEAM parity).
 - **`Guard::IsBinary` vs OTP bitstring semantics.** `IsBinary` currently tests
   `Repr::Binary`, which is byte-granular. OTP's `is_binary/1` returns `false`
-  for non-byte-aligned bitstrings; `is_bitstring/1` is the superset. Both the
-  ETS guard and `Term::is_binary()` agree today because DREAM has no sub-byte
-  `Repr` for bitstrings yet. When the bitstring / sub-binary repr lands (v0.5+
-  GC binary rework), both `Guard::IsBinary` and `Guard::IsBitstring` (new) need
-  separate handling against the byte-alignment flag. Deferred -- no sub-byte
-  bitstring repr exists yet.
+  for non-byte-aligned bitstrings; `is_bitstring/1` is the superset. v0.6-IN
+  (BEAM parity; trigger: sub-byte bitstring repr landing in GC binary rework).
 - **`eval_expr` error model: Var and Element both default to Nil on miss.**
   `eval_expr` defaults `Expr::Var(n)` to `Nil` when `n` is out of bounds
   (unbound `$N`), and defaults `Expr::Element(n, _)` to `Nil` when the tuple
-  index is out of range or the inner value is not a tuple. Both paths silently
-  yield `Nil` instead of propagating a guard failure. Affected sites: `Var`,
-  `Element` (index out of range), and `Element` (inner not-a-tuple). The OTP
-  match-spec evaluator raises a guard exception at these sites
-  (`erl_db_util.c::db_prog_match` error handling). Deferred: the v0.4 guard
-  subset never produces out-of-bounds `$N` in correct specs, and the Phoenix.PubSub
-  acceptance test does not exercise this path. Fix when the full DMC opcode set
-  lands at v0.5.
+  index is out of range or the inner value is not a tuple. OTP fails the guard
+  clause at these sites (`erl_db_util.c::db_prog_match`). v0.6-IN (BEAM parity;
+  trigger: full DMC opcode set landing).
 - **`eval_guard` ordering comparators (Lt/Gt/Le/Ge) clone per side per row.**
-  Each of `Lt`, `Gt`, `Le`, `Ge` calls `eval_expr` which returns an owned `Term`
-  clone for each operand. On a large `select` over a table with many rows this
-  is O(rows) allocations per comparator per row. Profile when select is
-  benchmarked at Z4 (the criterion perf chunk); optimise if hot.
-- **CATree backend**: requires per-key sharding + lock-free reads; v0.5
-  optimisation once the concurrent scheduler and benchmarks surface contention.
-  Decision at A3 chunk start: neither `crossbeam-skiplist` nor `parking_lot`
-  is in workspace deps; the existing `std::sync::RwLock` over `BTreeMap` is
-  functionally equivalent for `ordered_set` at v0.4 single-scheduler scale.
-  The `read_concurrency`/`write_concurrency` flags are accepted and stored but
-  have no structural shard effect until the concurrent scheduler lands.
-- **Match-spec compiled-to-native**: v0.5 alongside Cranelift JIT.
-- **`read_concurrency`/`write_concurrency` sharding**: accepted and stored;
-  no shard split at v0.4. Engineering reason: shard implementation requires
-  the v0.5 concurrent scheduler; shard-free is correct and sufficient for
-  single-scheduler operation.
+  O(rows) allocations per comparator per row. Profile when select is benchmarked;
+  optimise if hot. v0.6-CONTINGENT (perf trigger).
+- **CATree backend**: requires per-key sharding + lock-free reads. v0.6-CONTINGENT
+  (perf trigger; concurrent scheduler benchmarks must show contention to justify).
+  The existing `std::sync::RwLock` over `BTreeMap` is correct and sufficient.
+  `read_concurrency`/`write_concurrency` flags are accepted and stored but have
+  no structural shard effect.
+- **Match-spec compiled-to-native**: v0.6-CONTINGENT (trigger: Cranelift JIT
+  landing + perf benchmarks showing interpreter match-spec cost is a bottleneck).
 - **`decentralized_counters`**: counters scoped to multi-scheduler concurrency;
-  v0.5+.
-- **ETS-to-dets sync.** Not required until Mnesia support is targeted (v0.5+).
-- **Multi-tenant ETS quotas (per-tenant table limits, reduction budgets).** v0.5+
-  per the multi-tenant security roadmap; single-tenant trust model at v0.4.
+  v0.6-CONTINGENT (trigger: multi-scheduler benchmark shows contention).
+- **ETS-to-dets sync.** Not required until Mnesia support is targeted.
 - **Full `#[bif]` macro decoration for `ets:*/N`**: the A5 fix-pass wired the
   regular + 2 HO ETS BIFs via `EtsBifTable` / `EtsHoBifTable` in the
-  `ProcessBifCtx` fallback chain (not via the `#[bif]` macro); B5 added 4 more
-  regular BIFs (`select/3`, `select/1`, `select_delete/2`, `match_delete/2`)
-  the same way, for 26 regular + 2 HO. Full `#[bif]` macro rewrite deferred to
-  v0.5 alongside the macro extension for context-bearing BIFs
-  (`#[bif(wants_ets = true)]`). The wired dispatch is sufficient for acceptance.
+  `ProcessBifCtx` fallback chain; B5 added 4 more regular BIFs. Full `#[bif]`
+  macro rewrite is v0.6-IN (cleanup; trigger: macro extension for
+  context-bearing BIFs `#[bif(wants_ets = true)]`). The wired dispatch is
+  sufficient for acceptance.
 - **Guard expression error model (fail-the-clause vs nil-substitute).**
   `eval_expr` returns `Repr::Nil` for an out-of-range or non-tuple `{element,
   N, E}` instead of failing the guard clause. OTP fails the clause and so
@@ -192,12 +171,9 @@ is deferred.
   flow through `wrapping_sub(1)` into a huge `usize`, again yielding `Nil`
   rather than OTP's `badarg`. The matching latent trap is in `eval_guard`: its
   signature is `Option<bool>` but every arm returns `Some`, so the `None`
-  (clause-fails) path is dead today. Both gaps need real error propagation
-  (`Result` threaded through `eval_expr`/`eval_guard`) and land together with
-  the deferred full-guard-language work; they only bite once fallible guard
-  BIFs exist. Engineering reason: the Tracker/PubSub specs never hit these
-  edges, and adding speculative error plumbing before the guard evaluator is
-  built out is premature.
+  (clause-fails) path is dead today. v0.6-IN (BEAM parity); both gaps need
+  real error propagation (`Result` threaded through `eval_expr`/`eval_guard`)
+  and land together with the full-guard-language work.
 - **`is_map`/`is_map_key`/`map_size` guards absent from the `Guard` IR.**
   `ms_transform` allows them, but Phoenix.Tracker / Phoenix.PubSub do not emit
   them, so they are not in the `Guard` enum. Land them with the full
@@ -208,10 +184,10 @@ is deferred.
   (G1 de-risk).** OTP caps match-spec variable indices at `$255`; DREAM allocates
   a per-object `Vec` sized to the largest `$N` seen, so a pathological spec with
   a huge index would allocate unbounded memory in a single match-spec compile.
-  Engineering reason: a single-tenant node only receives match-specs from its own
-  BEAM code; the Tracker/PubSub specs are small and well-formed. Multi-tenant
-  hardening (per-tenant quotas, match-spec size caps) is the v0.5+ roadmap item
-  that addresses this class of per-object allocation risk.
+  Engineering reason: DREAM only receives match-specs from its own BEAM code;
+  the Tracker/PubSub specs are small and well-formed. Deferred hardening with no
+  specific milestone trigger (fix when a caller emits out-of-bound `$N` indices
+  or a size cap is warranted by a concrete workload).
 
 ## Definition of done
 

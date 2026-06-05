@@ -51,9 +51,9 @@ and Phoenix Channels WebSocket upgrades.
 
 ### Deferred from v0.4 scope
 
-- **UDP sockets (`gen_udp:`).** Not required for Phoenix HTTP/WS.
-  Deferred to v0.5.
-- **SCTP (`gen_sctp:`).** Out of domain for v0.4.
+- **UDP sockets (`gen_udp:`).** Not required for the v0.5 acceptance path.
+  v0.6-IN (BEAM parity).
+- **SCTP (`gen_sctp:`).** Out of domain.
 
 ## Out of scope
 
@@ -209,22 +209,10 @@ Arming requires a recorded owner. The owner is set by `controlling_process/2`
   uses always records the owner first.
 
 - **Thread-local resource tables keyed by `ResourceRef::as_ptr()`.**
-  `LISTENER_TABLE` and `SOCKET_TABLE` in `tcp.rs` are `thread_local!`
-  `HashMap<usize, Resource<T>>`. The key is the raw pointer address of the
-  underlying `ResourceInner<T>`. At v0.5 these will be replaced by a
-  typed-downcast `ResourceTable` API in `dreamvm-resources`, which provides
-  safe cross-thread access for multi-threaded scheduling. This table also pins
-  a `Resource` clone until `gen_tcp:close/1` removes it, which is why an
-  implicit GC drop does not yet fire on its own.
-
-- **`Handle::block_on` caller-honored contract.**
-  All async I/O in `tcp.rs` uses `Handle::current().block_on(...)`. Per the
-  tokio contract, `block_on` panics if called from within an existing tokio
-  worker thread. At v0.4 this is enforced by the single-threaded scheduler
-  running BIFs outside any tokio worker context. v0.5's multi-threaded
-  scheduler integration must ensure BIF calls that use `block_on` are
-  dispatched onto a dedicated blocking thread (tokio's `spawn_blocking` or a
-  dedicated OS thread pool).
+  `LISTENER_TABLE` and `SOCKET_TABLE` in `tcp.rs` are `OnceLock<Mutex<HashMap>>`
+  (migrated from `thread_local!` at K1 for the trap driver tasks). A typed
+  `ResourceTable` API in `dreamvm-resources` remains the future cleanup that
+  would also dissolve the `Resource` clone kept alive until `gen_tcp:close/1`.
 
 ## Owner-EOL sweep -- `close_owned_sockets_for_owner` (task #63)
 

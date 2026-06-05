@@ -1,8 +1,7 @@
 # Architecture
 
 DREAM's structural shape: the layer map, the crate tiers, and the
-v0.1 dependency graph. Per `~/projects/dreamvm-docs/crate-map/`,
-adapted for the workspace.
+v0.1 dependency graph.
 
 ## Layer map
 
@@ -35,7 +34,7 @@ Test-infrastructure crates (`dreamvm-test-harness`,
 `dreamvm-test-fixtures`) and the build-time crate (`xtask`) are
 exempt from the layer rule per ADR 0001.
 
-### v0.2 (projected; lands when v0.2 work begins)
+### v0.2 (shipped)
 
 Adds layers for the process model:
 
@@ -61,18 +60,16 @@ The curated NIF crates (`dreamvm-bif-crypto`, `dreamvm-bif-jiffy`, etc.)
 sit at layer 6 or 7 depending on their deps (see `layer_map` in
 `crates/xtask/src/main.rs`).
 
-### v0.5 (planned; boot-substrate program)
+### v0.5 (shipped; boot-substrate program)
 
-The v0.5 boot-substrate program (`docs/process/plan.md`) adds, when
-implemented:
+The v0.5 boot-substrate program added:
 
 - Layer 6: `dreamvm-bif-file` -- the `file:` / `prim_file:` BIF surface +
   `file_server_2` wiring; a thin wrapper over erly's `erly-file-host`
   (erly-first per `docs/stewardship/erly-boundary.md`).
 - `dreamvm-node-substrate` -- DREAM's scheduler / process-table as an
-  impl of erly's `NodeSubstrate` trait (the post-v0.5 Rust-path
-  substrate; the ADR 0011 north star). Layer set when built (above the
-  process tier).
+  impl of erly's `NodeSubstrate` trait (the post-v0.5 north star for
+  the Rust-path substrate; ADR 0011). Layer set above the process tier.
 
 The dual application-controller (ADR 0011) adds no crate: the OTP-path
 `.boot` executor lives in `dreamvm-code-server`, and the selector is
@@ -163,8 +160,6 @@ The BIF inventory is built per-instance at startup; `BifRef` (a
 
 ## Term representation
 
-Per `~/projects/dreamvm-docs/term-representation/discussion.md`:
-
 - v0.1: `Term(Repr)` newtype with a boxed-tagged variant. The
   `Repr` discriminant carries the tag; the payload is per-variant.
 - v0.2-v0.3: stays the same. The shape is observable from BIFs
@@ -202,9 +197,8 @@ interpreter:
 - Reduction counting present but not yet driving fairness
   (single-process v0.1).
 
-v0.2+ grows the interpreter to per-pool monomorphized dispatchers
-(per `~/projects/dreamvm-docs/dispatcher-internals/`); v0.4+ adds
-the JIT integration via patchpoints and stack maps.
+v0.2+ grew the interpreter to per-pool monomorphized dispatchers;
+v0.4+ adds the JIT integration via patchpoints and stack maps.
 
 ## Top-level library
 
@@ -217,9 +211,7 @@ let result = vm.call("factorial", "fact", &[Term::Int(20)])?;
 ```
 
 The `Vm::call` shape is non-generic; per-pool / per-policy
-machinery sits behind an opaque handle for v0.2+ growth (per
-`~/projects/dreamvm-docs/crate-map/`'s `Vm` opaque
-`ProcessHandle`).
+machinery sits behind an opaque `ProcessHandle` for v0.2+ growth.
 
 ## CLI
 
@@ -229,10 +221,10 @@ machinery sits behind an opaque handle for v0.2+ growth (per
 dreamvm-cli run factorial.beam fact 20
 ```
 
-The CLI surface (subcommands, flags, exit codes) is specified in
-`~/projects/dreamvm-docs/cli-and-config/discussion.md`. v0.1 ships
-the `run` subcommand; later milestones add `inspect`, `daemon`,
-`run-release`, `reload`, `migrate`.
+The CLI surface (subcommands, flags, exit codes) is documented in
+`docs/crates/dreamvm-cli.md`. v0.1 shipped the `run` subcommand;
+later milestones added `inspect`, `daemon`, `run-release`, `reload`,
+`migrate`.
 
 ## Test infrastructure
 
@@ -249,16 +241,12 @@ crates' perspective; the layer rule excludes them.
 ## What this document does not cover
 
 - **Distribution wire format** (v0.3+): covered by erly's
-  `erly-erldist` plus `~/projects/dreamvm-docs/distribution/`.
+  `erly-erldist` and `docs/crates/dreamvm-distribution.md`.
 - **JIT integration** (v0.4+): covered by
-  `~/projects/dreamvm-docs/jit-cranelift/`.
+  `docs/crates/dreamvm-jit-cranelift.md`.
 - **Hot reload protocol** (v0.3+): covered by
-  `~/projects/dreamvm-docs/hot-reload-protocol/`.
-- **GC strategy** (v0.2+): covered by
-  `~/projects/dreamvm-docs/gc-strategy/`.
-- **Multi-tenant primitives** (v0.5+): covered by
-  `~/projects/dreamvm-docs/multi-tenant-security/`.
+  `docs/crates/dreamvm-code-server.md`.
+- **GC strategy** (v0.2+): covered by `docs/crates/dreamvm-gc.md`.
 
-When implementation reaches a milestone, the relevant topic doc
-gets read end-to-end and the milestone-specific architecture
-notes land here as an appendix or a separate doc.
+When implementation reaches a milestone, the milestone-specific
+architecture notes land here as an appendix or a separate doc.

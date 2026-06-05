@@ -19,19 +19,19 @@ The bar at each milestone:
   of C BEAM on the headline benchmarks (factorial, prime sieve,
   gen_server ping-pong). Tightening as the substrate matures.
 - **v0.4 (Cranelift JIT)**: competitive with C BEAM on hot loops
-  (1-2x). Type-specialized dispatch is the headline lever per
-  `~/projects/dreamvm-docs/jit-cranelift/`.
+  (1-2x). JIT first landed at v0.4 via Cranelift; type-specialized
+  dispatch is the headline lever.
 - **v0.5 (Phoenix LiveView)**: G1a + G1b cluster acceptance green
-  end-to-end against three real OS processes over mTLS. The
-  v0.5-original throughput target ("within 1.5x of C BEAM") and
-  cold-start target ("<100ms") are restated as **v0.6 bars**: the
-  cluster-acceptance gate is the v0.5 headline, the perf bars
-  land with the Tier 2 JIT in v0.6.
-
-  Trajectory measurement at v0.5 *is* a v0.5 deliverable
-  (`docs/process/v0.5-readiness-walk.md` records the baseline so
-  v0.6 has a starting number).  See also the *Re-baseline rationale*
+  end-to-end against three real OS processes over mTLS (shipped).
+  The throughput target ("within 1.5x of C BEAM") and cold-start
+  target ("<100ms") are **v0.6 bars**. Trajectory measurement at
+  v0.5 recorded the baseline (`docs/process/v0.5-readiness-walk.md`)
+  so v0.6 has a starting number. See also the *Re-baseline rationale*
   section below.
+- **v0.6 (production-grade perf gate)**: the perf bars land here --
+  within 1.5x of C BEAM on the Phoenix throughput workload, <100ms
+  cold start, Tier 2 JIT. v0.6 is the production-grade gate; 1.0
+  follows v0.6 per ADR 0007.
 
 These are bars, not targets. A crate that ships within the bar is
 fine; one that beats it doesn't get extra credit.
@@ -115,13 +115,10 @@ finds:
   v0.6 scope: the C BEAM oracle needs `mix phx.server` running
   side-by-side with `dreamvm-cli`.
 
-Per ADR 0007, v0.5 is the **first 1.0-eligible** milestone, not the
-**production-ready** milestone.  The 1.0 trigger names "external
-consumer + ~3 months API soak" as the gate -- which means v0.5 is
-allowed to ship without the perf-bar numbers closed if (a) the
-cluster-acceptance gate is green, (b) the trajectory toward those
-numbers is *measured* and recorded so v0.6 knows the starting
-position, (c) the docs are honest about what is shipped.
+v0.5 was the cluster-acceptance milestone, not the production-ready
+milestone. Per ADR 0007, the 1.0 trigger names "external consumer +
+~3 months API soak" as the gate -- v0.6 closes the perf bars and the
+external-adopter UX gaps first, then 1.0 follows the soak.
 
 This re-baseline does (a) + (b) + (c).  The v0.5 tag commits to:
 "the Phoenix headline runs on a 3-node DREAM cluster with TLS,
@@ -137,8 +134,8 @@ in `backlog.md` *Post-v0.5 doc gaps from G2 personas*).
   competitive numbers.
 - **Sub-millisecond GC pauses at v0.1.** The v0.1 heap shape is
   the BEAM-default per-process heap; GC pauses are bounded but
-  not engineered for hard-realtime. Realtime per-pool GC lands
-  per `~/projects/dreamvm-docs/gc-strategy/` at v0.2+.
+  not engineered for hard-realtime. Realtime per-pool GC is v0.2+
+  work.
 - **Startup latency under 1ms.** Sub-millisecond is post-v0.5
   work. v0.1 targets <50ms cold; v0.5 targets <100ms cold for the
   Phoenix application shape.
@@ -148,16 +145,15 @@ in `backlog.md` *Post-v0.5 doc gaps from G2 personas*).
 
 ## Regression discipline
 
-Per-PR microbenchmarks are not a v0.1 commitment. The per-milestone
-benchmark suite (per `~/projects/dreamvm-docs/benchmarking/`)
-runs at release-readiness time, not per-PR. Regression detection
-matters when the absolute numbers matter; for v0.1-v0.3, the
-absolute numbers are bounded by "don't be embarrassing" and the
-correctness bar is doing the heavy lifting.
+Per-PR microbenchmarks are not a v0.1-v0.3 commitment. The
+per-milestone benchmark suite runs at release-readiness time, not
+per-PR. Regression detection matters when the absolute numbers
+matter; for v0.1-v0.3, the absolute numbers are bounded by "don't
+be embarrassing" and the correctness bar does the heavy lifting.
 
-Once v0.4 JIT lands, the per-release benchmark sweep becomes a
-gate. The discipline shape is per
-`~/projects/dreamvm-docs/benchmarking/discussion.md`.
+From v0.4 onward, the per-release benchmark sweep is a gate. Each
+release-readiness walk includes a run of the criterion suite and a
+comparison against the previous baseline.
 
 ## Honesty
 

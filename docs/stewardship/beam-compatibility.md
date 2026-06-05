@@ -31,10 +31,10 @@ means:
   loading.
 
 Where DREAM extends BEAM (typed mailboxes, native Rust processes,
-pluggable scheduling policies, JIT, multi-tenant primitives), the
-extensions are **additive**: pure-BEAM code observes BEAM semantics
-unchanged. A `.beam` file that does not opt into a DREAM extension
-sees no difference between DREAM and C BEAM beyond performance.
+pluggable scheduling policies, JIT), the extensions are **additive**:
+pure-BEAM code observes BEAM semantics unchanged. A `.beam` file that
+does not opt into a DREAM extension sees no difference between DREAM
+and C BEAM beyond performance.
 
 ## What this rules out
 

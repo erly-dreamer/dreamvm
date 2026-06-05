@@ -247,17 +247,18 @@ canonical identity remains in erly.
   its own heap allocation via `Vec<u32>` internally. The prior engineering
   reason (needs v0.2 allocator) was resolved by choosing a pure-Rust bignum
   library rather than coupling to the GC heap. Closed.
-- **Map and binary representations.** v0.1 placeholder variants
-  exist on `Repr` but the in-memory representation is minimal;
-  the full small-map / large-map / heap-binary / refc-binary /
-  sub-binary representation lands at v0.2 with `dreamvm-gc`.
-  The v0.1 map ordering function (`compare_maps`) is provisional
-  and NOT OTP-faithful; it compares by size then insertion order.
-  OTP-faithful key-sorted map comparison lands at v0.2 with the
-  full HAMT representation. v0.1 programs do not exercise maps.
-  *Engineering reason:* full representations require the heap
-  layout that v0.2 ships; v0.1 factorial does not exercise maps
-  or binaries.
+- **Map and binary representations.** The current `compare_maps`
+  function is provisional and NOT OTP-faithful; it compares by size
+  then insertion order. OTP-faithful key-sorted map comparison requires
+  the full HAMT representation. This is a v0.6-IN BEAM-compat item:
+  Phoenix exercises map comparison and Phoenix.PubSub exercises maps
+  in ETS; the divergence is a live known issue. `Repr::Map` is currently
+  a sorted `Vec` by construction; `compare_maps` still does not produce
+  OTP's key-sorted total order on all edge cases.
+  *Engineering reason:* full HAMT representation requires heap layout
+  changes; the sorted-Vec shape is an interim that is correct for most
+  practical maps. The `dreamvm-bif-maps.md` scope doc tracks the full
+  plan.
 
 - **Bit-level binaries (bitstrings / non-byte-aligned *results*).**
   `Repr::Binary` is still byte-granular (`Vec<u8>`). Both the match side
@@ -390,29 +391,23 @@ layer-5 dreamvm-resources). Key decisions:
 ## Open questions
 
 - **`Term::atom(Atom)` index-0 collision.** The constructor packs
-  `index=0, generation=0`, safe today because no v0.2 caller reads
-  `.index()` on reason atoms. The v0.5 multi-tenant trust review
-  should audit all `.index()` call sites against this potential
-  collision (table index 0 belongs to whatever atom was interned
-  first, usually the module name or `nonode@nohost`).
+  `index=0, generation=0`, safe today because no caller reads `.index()`
+  on reason atoms. A correctness audit of all `.index()` call sites is
+  needed (table index 0 belongs to whatever atom was interned first,
+  usually the module name or `nonode@nohost`). v0.6-IN correctness audit.
 
-- **Map representation choice for v0.2.** Small-map (sorted
-  array) vs hash-array-mapped-trie threshold. The design trade-offs
-  are captured in `docs/design/00-overview.md` and `docs/crates/dreamvm-bif-maps.md`.
-  Defer to v0.2 with the heap layout work.
-- **Binary representation choice for v0.2.** Heap-binary vs
-  refc-binary threshold. Defer to v0.2 with the GC work.
-- **`Term` `Display` impl.** LANDED at v0.4 W0. Implements
-  `io_lib:format("~p", [T])` output shape for all `Repr` variants.
-  Atom quoting and control-char escaping match OTP's
-  `erl_printf_term.c` `write_string1` loop (G2-prep fix-pass).
-- **ETF round-trip real-fixture tests** (`binary_to_term/1` on
-  pinned OTP, decode via `erly-etf`, encode back, compare bytes).
-  v0.1 has no `erly-etf` dependency in `dreamvm-term` (the conversion
-  trait surface lands as a v0.2 ETF I/O follow-on per the
-  Out-of-domain note above). Trigger: when a v0.2 consumer needs
-  `Term <-> erly_etf::Term` conversion, wire it up and add the
-  round-trip fixture under `dreamvm-test-fixtures`.
+- **Map representation choice.** RESOLVED: sorted `Vec<(Term, Term)>` for
+  all maps at v0.2; the HAMT threshold decision is deferred to v0.6 when
+  performance data under realistic map workloads is available.
+  See `docs/crates/dreamvm-bif-maps.md` for the full plan.
+- **Binary representation choice.** RESOLVED: `Repr::Binary(Vec<u8>)` for
+  all binaries. Heap-binary / refc-binary threshold deferred to v0.6;
+  the sorted-Vec binary shape is correct and safe. The binary-cloning
+  perf issue is tracked in the post-mortem items below.
+- **`Term` `Display` impl.** RESOLVED at v0.4 W0.
+- **ETF round-trip real-fixture tests.** v0.6-IN. Trigger: when a
+  `Term <-> erly_etf::Term` conversion consumer exists, wire it up and
+  add the round-trip fixture under `dreamvm-test-fixtures`.
 
 ### Post-mortem follow-ups (v0.5 pickup)
 
@@ -421,14 +416,13 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
 - **Per-process memory floor: 32KB/process for X-register file
   alone** (post-mortem A). `Vec<Term>` length 1024 × ~32-byte Term.
   At 10k procs that's 320MB just for register files. OTP packs
-  far tighter via NaN-boxing / tagged-pointer rep. Forcing
-  consumer: v0.5 LiveView cluster acceptance. The Tier 1 JIT
-  landed at v0.4 but NaN-boxing / tagged-pointer term representation
-  did not; deferred to v0.5 term-representation revisit.
+  far tighter via NaN-boxing / tagged-pointer rep. v0.6-IN
+  performance-parity gap (required for comparable-or-better perf vs
+  C BEAM on LiveView-scale workloads).
 - **Binary cloning on send** (post-mortem B). `Repr::Binary(Vec<u8>)`
   is owned; send-to-N = N copies. OTP uses refc-binaries (atomic
   refcount, shared bytes) for binaries > 64 bytes. Phoenix HTML
-  broadcast = 10MB+ churn per send. v0.5 perf-hardening item.
+  broadcast = 10MB+ churn per send. v0.6-IN performance-parity gap.
 - **No bigint** (post-mortem C). RESOLVED at v0.4 P2. `Repr::BigInt(BigInt)`
   added; arith BIFs auto-promote on `i64` overflow and demote back when result
   fits. `factorial(21+)` now works. `dreamvm-bif-jiffy` decode of out-of-range

@@ -7,10 +7,10 @@ Date: 2026-05-26
 
 DREAM consumes erly's sans-io protocol crates (`erly-erldist`,
 `erly-epmd`, `erly-rpc`) and adds its own foundation-tier crates
-(`dreamvm-term`, `dreamvm-loader`, `dreamvm-ir`). At v0.3+, DREAM
-will ship distribution-tier crates that wrap erly's sans-io state
-machines with DREAM-specific concerns (signal dispatch to processes,
-link / monitor propagation across nodes).
+(`dreamvm-term`, `dreamvm-loader`, `dreamvm-ir`). DREAM ships
+distribution-tier crates that wrap erly's sans-io state machines
+with DREAM-specific concerns (signal dispatch to processes, link /
+monitor propagation across nodes).
 
 The sans-io discipline (no tokio / async-std / socket dependencies
 in foundation, protocol, and capability codec crates) keeps these

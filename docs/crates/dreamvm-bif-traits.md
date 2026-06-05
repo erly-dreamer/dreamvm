@@ -197,10 +197,11 @@ at its single call site where the concrete `P` is known.
     check and reschedule); `erts/emulator/beam/bif.h` (`ERTS_BIF_YIELD*`
     trap macros).
 
-  When the sub-project lands, these become the acceptance target for this
-  crate's cost API. Until then the trait keeps the coarse single-charge
-  surface, which is honest about being approximate rather than silently
-  wrong on a per-path basis.
+  This is the v0.6 substrate work item for scheduler fairness. When the
+  sub-project lands, these become the acceptance target for this crate's
+  cost API. Until then the trait keeps the coarse single-charge surface,
+  which is honest about being approximate rather than silently wrong on a
+  per-path basis.
 
 ## Dependencies
 
@@ -230,12 +231,11 @@ hooks; the impls are runtime crates that have their own I/O posture.
 
 ## Open questions
 
-- **Trait surface evolution.** When B3c lands the process BIFs, the
-  surface `BifProcess` exposes will likely need to grow (mailbox
-  push, signal delivery, link/monitor mutations). The growth path:
-  add methods to `BifProcess` here (additive, no breaking impact),
-  then `dreamvm-interp::ProcessImpl<P>` impls the new methods. The
-  shape decisions land per-method when the consumer surfaces.
+- **Trait surface evolution** -- B3c shipped; `BifProcess` grew the
+  `apply_fun` surface at P3 (v0.4). Further growth (e.g. `charge_bif_call_base`
+  for the deferred reduction-cost model) lands per-method when a consumer
+  surfaces. See the reduction-cost deferred section above for the v0.6
+  sub-project target.
 
 ## Definition of done
 

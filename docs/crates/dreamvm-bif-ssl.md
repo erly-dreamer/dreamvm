@@ -53,14 +53,14 @@ built from these with the ring crypto backend and `with_no_client_auth`
 
 ## Deferred from v0.4 scope
 
-- **`ssl:connect/3,4`** (client-side TLS). Phoenix HTTPS at v0.4
-  only requires server-side TLS; client-side connect deferred to v0.5
-  when Phoenix reverse-proxy upstream connections need it.
+- **`ssl:connect/3,4`** (client-side TLS). v0.6-IN (BEAM parity). Not
+  required for the v0.5 Phoenix acceptance path (server-side TLS only);
+  lands when a reverse-proxy or upstream TLS consumer surfaces.
 - **Mutual TLS (client certificate verification)**. `with_no_client_auth`
-  is the server stance. Server-side mTLS not required for Phoenix's
-  standard deployment; deferred to v0.5.
+  is the server stance at v0.5. v0.6-IN (BEAM parity) for full server-side
+  mTLS enforcement.
 - **Full `ssl:setopts/2` enforcement**. Actual kernel socket options
-  (`SO_NODELAY`, etc.) deferred to v0.5, same reasoning as
+  (`SO_NODELAY`, etc.) v0.6-IN (BEAM parity); same reasoning as
   `dreamvm-bif-inet`.
 - **`ssl:controlling_process/2` owner-check + mailbox flush**. The owner
   re-target and `{ssl, Socket, _}` active-mode delivery now work (A7, below).

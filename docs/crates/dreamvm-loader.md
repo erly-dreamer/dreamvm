@@ -122,15 +122,11 @@ once the bytes are read the rest is pure transformation.
   and no consumer of abstract code forms; carrying the (potentially
   large) `DebugInfo` payload in every `ModuleRepr` would waste memory
   on a field that nothing reads.
-- **`CInf` (compile info) chunk.** Lifted to `ModuleRepr::compile_info`
-  during v0.5 Phase 3 once `erlang:get_module_info(M, compile)`
-  surfaced as a real consumer. Carries the raw ETF `Term` from
-  the chunk; `dreamvm-ir` lowering converts to `dreamvm_term::Term`
-  at load time. The version-predicate concern from the original
-  deferral was resolved by leaving the wire shape unmodelled --
-  the field just carries the OTP proplist verbatim, and the
-  compile-version predicate (if it ever lands) reads structured
-  values out of the same Term.
+- **`CInf` (compile info) chunk.** RESOLVED at v0.5 Phase 3. Lifted to
+  `ModuleRepr::compile_info` once `erlang:get_module_info(M, compile)`
+  surfaced as a real consumer. Carries the raw ETF `Term` from the
+  chunk; `dreamvm-ir` lowering converts to `dreamvm_term::Term` at load
+  time. The field carries the OTP proplist verbatim.
 - **`FunT` (lambda / fun table) chunk.** Higher-order functions and
   `fun` literals require the lambda table for closure construction.
   The v0.1 acceptance test (`factorial(20)`) has no `fun` literals.
@@ -159,17 +155,12 @@ once the bytes are read the rest is pure transformation.
 - **Differential oracle vs `beam_disasm:file/1`.** Comparing
   `ModuleRepr::functions` shape (name, arity, instruction count per
   function) against the term produced by `beam_disasm:file/1` on each
-  fixture. *Engineering reason:* the C2 oracle infrastructure has
-  landed (dreamvm-bif-erlang and dreamvm-interp), but the loader oracle
-  requires a different comparison shape: `beam_disasm:file/1` output is
-  an Erlang term tree, not a scalar integer or boolean. Parsing and
-  comparing that tree requires a TOML oracle entry format that can encode
-  arbitrary Erlang terms -- beyond v0.1's `parse_term_notation` which
-  handles only integers. Additionally, the `.beam` files themselves ARE
-  the OTP reference (compiled by the pinned `erlc`); any drift in
-  `ModuleRepr` would surface as a load or execution failure in the
-  dreamvm-interp oracle tests. *Trigger:* v0.2 term notation parser
-  supports atoms and tuples, enabling `beam_disasm` output comparison.
+  fixture. *Engineering reason:* the loader oracle requires a TOML oracle
+  format that can encode arbitrary Erlang terms. The `.beam` files
+  themselves ARE the OTP reference (compiled by the pinned `erlc`); any
+  drift in `ModuleRepr` surfaces as a load or execution failure in the
+  dreamvm-interp oracle tests. The v0.2 term notation parser now supports
+  atoms and tuples, enabling `beam_disasm` output comparison. v0.6-IN.
 
 ## Definition of done (v0.1)
 
@@ -281,8 +272,7 @@ No DREAM-crate dependencies; this is a layer 4 foundation crate.
   instruction data. Defer to v0.2 when the full dependency graph
   (loader -> IR -> interpreter) is in place and memory layout
   measurements are possible.
-- **Registry concurrency model.** v0.1 `ModuleRegistry` is a plain
-  `BTreeMap` behind `&mut self` -- single-threaded access. When the
-  scheduler (v0.2) needs concurrent module lookup, the registry needs
-  either a `RwLock` or a persistent/immutable structure (similar to
-  OTP's code server). Defer to v0.2 with `dreamvm-sched`.
+- **Registry concurrency model.** `ModuleRegistry` is a plain `BTreeMap`
+  behind `&mut self` -- single-threaded access. The multi-scheduler shape
+  needs either a `RwLock` or a persistent/immutable structure (similar to
+  OTP's code server). v0.6-IN (multi-scheduler).

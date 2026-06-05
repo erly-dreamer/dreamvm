@@ -79,11 +79,10 @@ recent maintained LTS at the time the crate ships.
 
 ## DREAM as a good neighbour
 
-- **Phoenix LiveView is the v0.5 acceptance test, not a stretch
-  goal.** DREAM positions itself as ready to run Phoenix
-  applications, so DREAM does the work of making Phoenix
-  applications run. Application-level workarounds for DREAM's
-  limitations are the explicit anti-pattern; DREAM fixes the
+- **Phoenix LiveView shipped at v0.5.** DREAM positions itself as
+  ready to run Phoenix applications, so DREAM does the work of
+  making Phoenix applications run. Application-level workarounds for
+  DREAM's limitations are the explicit anti-pattern; DREAM fixes the
   limitations.
 - **Bug-compatible where users depend on it.** If an OTP quirk
   has shipped behaviour for years, real applications depend on

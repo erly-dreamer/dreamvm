@@ -334,9 +334,8 @@ said `nonode@nohost` / `0` and a real OTP peer mis-routed replies/monitors/links
 
 - **`net_kernel` Erlang process.** OTP's `net_kernel` is an Erlang-level
   process that manages the distribution. DREAM's `dreamvm-node` replaces it at
-  the Rust level for v0.3; running the actual OTP `net_kernel` module is a
-  v0.4+ concern once the code server and OTP boot sequence are robust enough to
-  start it.
+  the Rust level; running the actual OTP `net_kernel` module requires the code
+  server and full OTP boot sequence to be robust enough to start it. v0.6-IN.
 - **Cluster topology management.** Which nodes are connected, how the mesh
   forms, whether the cluster is fully connected. This is OTP-level logic in
   `net_kernel` and `global`; not a v0.3 concern.
@@ -363,12 +362,11 @@ said `nonode@nohost` / `0` and a real OTP peer mis-routed replies/monitors/links
   and `{nodedown, Node}` to `monitor_nodes` subscribers. The symmetric twin of
   the `exit_local_process` reverse-exit hook. See "Added at v0.5 C4" above.
 - **Cross-node monitor `{alias, demonitor}` semantics.** Engineering reason:
-  needs the alias table from F1's deferred `monitor/3 alias` work; lands
-  together at v0.4.
-- **`erlang:node/0`, `erlang:nodes/0-1` BIFs.** Engineering reason: these
-  require the BIF surface to be wired to `DreamNode`; deferred to B-chunk when
-  the full BIF rewrite connects the coordinator to the interpreter.
-- **`erlang:set_cookie/1-2`, `erlang:get_cookie/0-1` BIFs.** Same reason.
+  needs the alias table from F1's deferred `monitor/3 alias` work. v0.6-IN.
+- **`erlang:node/0`, `erlang:nodes/0-1` BIFs.** Still gaps. These require
+  the BIF surface to be wired to `DreamNode`. v0.6-IN (BEAM-compat).
+- **`erlang:set_cookie/1-2`, `erlang:get_cookie/0-1` BIFs.** Still gaps.
+  Same wiring requirement. v0.6-IN (BEAM-compat).
 
 ## Differential oracle (ADR 0008)
 

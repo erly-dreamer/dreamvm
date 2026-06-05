@@ -180,7 +180,11 @@ OTP defers atom-dest resolution to fire time, including re-resolving if a
 registered name is re-pointed at a different pid between `start_timer` and
 expiry. DREAM also resolves at fire time, so this matches. The one place DREAM
 is simpler than OTP: refs are single-node (`nonode@nohost`), so cross-node
-timer refs are out of scope until distribution-aware timers (v0.5+).
+timer refs are out of scope until distribution-aware timers. v0.6-IN.
+
+Also v0.6-IN: port idle-poll gap (the A4 park loop bounds its sleep on the
+timer deadline only, not on port readiness -- folding port/socket readiness
+into the bound is a follow-up against the scheduler/port subsystems).
 
 ## Tests
 

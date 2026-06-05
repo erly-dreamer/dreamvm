@@ -19,31 +19,12 @@ common pitfalls.
 
 ## Current state
 
-v0.4.0 is tagged and the post-v0.4 cleanup (the Phase 1 tracker plus
-the independent Phase 2 audit, ~50 commits) is complete; `main` is
-green. v0.1 through v0.4 shipped: the loader/IR/interpreter path, the
-process model + GC + scheduler, distribution (initiator-client), ETS,
-code server, the Cranelift JIT (Tier 1), and the OTP behaviour modules
-(`gen_server`/`supervisor`) running end-to-end from real `.beam`
-fixtures.
-
-**v0.5 (Phoenix LiveView clustered -- the headline acceptance test) is
-now in progress.** A 3-node DREAM cluster running Phoenix LiveView with
-PubSub + Presence cross-node, TLS, and hot code reload. The BEAM-node
-half is built and green (the cluster, code loading, the run-loop, the
-controllers, pg convergence, the G1a cluster acceptance). What remains
-is the **boot-substrate program**: booting a real Elixir/Phoenix OTP
-application turned out to be "the rest of being a real BEAM node," so the
-plan was rebuilt around it -- prereqs-first Phases 0-7 (dispatch
-foundation -> file I/O -> dual-impl scaffolding -> the empirical
-OTP/Elixir/Phoenix boot loop -> the G1b assertions -> close-out). The
-canonical *Now* item, the phase detail, and the `#1-72` task-list
-reconciliation live in `docs/process/plan.md`; the milestone arc, the
-dual application-controller (ADR 0011), and the post-v0.5 north star are
-in `docs/design/02-roadmap.md`. This program assumes erly-side prep (the
-`NodeSubstrate` seam, `erly-file-host`, and `erly-io-lib` consumption):
-Phase 0 is DREAM-only, but Phase 1+ consume it, so verify the erly-prep
-landed (erly `main` / erly plan *Last completed*) before those phases.
+v0.5 shipped: a 3-node DREAM cluster running Phoenix LiveView with
+PubSub + Presence cross-node, TLS, and hot code reload. v0.6 is the
+current target -- drop-in BEAM replacement, full OTP parity, no known
+incompatibilities, comparable-or-better performance vs C BEAM. The
+current *Now* item and phase detail live in `docs/process/plan.md`;
+the milestone arc is in `docs/design/02-roadmap.md`.
 
 ## Environment setup
 
@@ -76,7 +57,7 @@ A fresh agent needs the following before driving implementation:
    done.
 5. Read the relevant per-crate scope doc(s) in `docs/crates/`.
 6. Implement, test, commit per the loop.
-7. After each chunk, dispatch a fresh-eyes review per loop Q9.
+7. After each chunk, dispatch a fresh-eyes review per loop Q10.
 
 ## Reading order
 
@@ -106,15 +87,6 @@ When designing or implementing a specific crate:
   tiering.
 - `docs/design/02-roadmap.md` -- the milestone-by-milestone arc.
 
-For the deep design rationale that led to the workspace shape:
-
-- `~/projects/dreamvm-docs/CLAUDE.md` -- the design-exploration
-  agent bootstrap with the topic inventory.
-- The specific topic dir in `~/projects/dreamvm-docs/` that
-  matches the area you are touching (e.g., `dispatcher-internals/`
-  for the interpreter, `gc-strategy/` for GC, `jit-cranelift/`
-  for JIT).
-
 For recent activity:
 
 - `git log --oneline -50`.
@@ -124,7 +96,4 @@ For recent activity:
 Context fades during long sessions or after compaction. When you
 catch yourself unsure about a type signature, a convention, or why
 a decision was made, re-read the relevant doc rather than guessing.
-The design-exploration directory (`~/projects/dreamvm-docs/`) is
-the deepest reference when a stewardship doc or ADR points at an
-axis but does not have the full reasoning. A few seconds of
-re-reading prevents expensive mistakes.
+A few seconds of re-reading prevents expensive mistakes.

@@ -126,12 +126,10 @@ later `run-release` / `migrate` surface is still future work.
     `--name`/`--cookie` flag wins over a `-name`/`-setcookie` in the trailing
     flags (`CliOverrides::merge_over`).
 
-  What `daemon` does **not** do at v0.5: load + start OTP applications
-  (`.boot` execution, supervisor trees, `application:start`). Running real
-  BEAM apps on the booted scheduler -- and the full 3-node Phoenix-LiveView
-  assertion -- is G1's acceptance-harness work. Z1 delivers the node-runner
-  lifecycle, the B2 consumer path, TLS-dist wiring, and the cluster pool the
-  apps will run over. See "Deferred" below.
+  The `daemon` command delivers the node-runner lifecycle, the B2 consumer
+  path, TLS-dist wiring, and the cluster pool. OTP application startup
+  (`.boot` execution, supervisor trees, `application:start`) runs via the
+  G1 acceptance harness over this substrate; see "Deferred" below.
 
 - **`dreamvm-cli cluster <SUBCOMMAND>` (v0.5 Z1).** Operator probe surface.
   DREAM has no node-local control-plane socket yet, so `cluster` cannot
@@ -201,17 +199,16 @@ later `run-release` / `migrate` surface is still future work.
   `Repr` variant in `dreamvm-term`. That variant is a placeholder at
   v0.1; full representation lands at v0.2 with `dreamvm-gc`. Coupling
   the CLI parser to an unstable layout is avoided.
-- **Feature-bearing `run` flags (`--pool`, `--reductions`, `--tenant`,
+- **Feature-bearing `run` flags (`--pool`, `--reductions`,
   `--jit`, `--arg-format`, `--print-format`, `--format`, `--log-format`,
-  `--crashdump-path`)** -- the underlying features (multi-pool, multi-
-  tenancy, JIT-selection, structured JSON errors) are not surfaced as
-  `run` knobs yet. Parsing dead flags would mislead users about current
-  capabilities; they land when the features they configure do. (The
-  code-path flags `--pa` / `--pz` landed at v0.5 D1; the *OTP `erl`-style*
-  forward-compat flags -- `-name`/`-setcookie`/`-pa`/`-proto_dist`/`-boot`/
-  ... -- landed at v0.5 Z1 on the `daemon` subcommand, accepted-and-routed
-  via B2's `vm.args` projection so a stock release boot script does not
-  choke. See the `daemon` scope above.)
+  `--crashdump-path`)** -- the underlying features (multi-pool, JIT-selection,
+  structured JSON errors) are not surfaced as `run` knobs yet. Parsing dead
+  flags would mislead users about current capabilities; they land when the
+  features they configure do. (The code-path flags `--pa` / `--pz` landed at
+  v0.5 D1; the *OTP `erl`-style* forward-compat flags -- `-name`/`-setcookie`/
+  `-pa`/`-proto_dist`/`-boot`/ ... -- landed at v0.5 Z1 on the `daemon`
+  subcommand, accepted-and-routed via B2's `vm.args` projection so a stock
+  release boot script does not choke. See the `daemon` scope above.)
 - **Startup banner (`run`)** -- the `daemon` subcommand prints a banner
   (node name, version, OTP-compat line) at v0.5 Z1. A banner on the
   single-shot `run` path is intentionally omitted (it would noise up the
@@ -265,12 +262,8 @@ later `run-release` / `migrate` surface is still future work.
   scanning to the next available port in a range. Engineering reason: cosmetic UX
   gap with no correctness impact; the acceptance cluster uses a fixed, known port
   allocation. Fix when a port-range config knob has a real consumer.
-- **ring.beam end-to-end correctness (v0.3 D1).** `ring.beam` runs via
-  `dreamvm-cli run` but returns a Pid instead of the integer hop count.
-  Root cause is a register-convention or receive-resume issue in the
-  interpreter; tracked as the first v0.3 debug chunk. The v0.1 factorial
-  success criterion is unaffected and verified correct via the v0.2
-  scheduled path.
+- **ring.beam end-to-end correctness** -- resolved at v0.3 D1. `ring.beam`
+  runs via `dreamvm-cli run` and returns the correct integer hop count.
 
 ## Definition of done (v0.1)
 
@@ -379,9 +372,9 @@ async choice lives here at the binary (L9), the correct place for it.
 - `dreamvm-sched` (path dep, v0.5 Z1) -- `Scheduler`: the VM substrate the
   `daemon` boots (owns the `ProcessTable` the node routes into + the `ac_tab`
   the seeders write). Layer 7, downward.
-- `dreamvm-application`, `dreamvm-ets`, `dreamvm-process` (path deps, v0.5
-  Z1) -- `ApplicationController` / `EtsRegistry` / `ProcessTable` types the
-  daemon + cluster probes thread through. Layer 6-7, downward.
+- `dreamvm-ets`, `dreamvm-process` (path deps, v0.5 Z1) -- `EtsRegistry` /
+  `ProcessTable` types the daemon + cluster probes thread through. Layer 6-7,
+  downward.
 - `dreamvm-node` (path dep, v0.5 Z1) -- `DreamNode`: EPMD registration +
   the multi-peer cluster pool the daemon runs and `cluster` probes. Layer 9
   (a same-layer cli->node DAG edge per ADR 0001).

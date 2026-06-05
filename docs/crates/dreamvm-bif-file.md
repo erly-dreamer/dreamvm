@@ -46,8 +46,9 @@ reads a `.app` via `file:consult/1` -> `file_server_2` ->
   as pub modules, not through the `FileHost` gen-server routing -- the boot
   path's whole-file reads do not need the gen-call envelope machinery. erly
   owns the semantics (posix taxonomy, encoding-on-read, link semantics);
-  DREAM owns none of them. `fs_ops::cwd_raw()` is the no-sandbox escape hatch
-  for callers (like DREAM's daemon) that have no configured `FileRoot`.
+  DREAM owns none of them. `fs_ops::cwd_raw()` is for callers (like
+  DREAM's daemon) that have no configured `FileRoot` (no path restriction
+  imposed; not related to multi-tenant sandboxing).
 - **DREAM (this crate):** register the `prim_file:*` BIFs the interpreter
   dispatches at the NIF boundary (matching how OTP's `prim_file.erl` wraps
   `read_file_nif` etc.) plus `erl_prim_loader:read_file/1` (the gen_server's
@@ -131,23 +132,21 @@ The reply-encoding (atom() error name) lives in `erly_file::PosixError`'s
 
 - **`file_server_2` registered process + the streaming `file:open` surface
   + lazy-loading `file.beam` / `file_server.beam` / `prim_file.beam` /
-  `erl_prim_loader.beam`.** Deferred to Phase 3-5 (the empirical boot
-  loop): the Phase 1 DoD (`application:load/1`) does not exercise any of
-  these. They land when a real consumer surfaces in iterative OTP /
-  Elixir / Phoenix boot.
+  `erl_prim_loader.beam`.** v0.6-IN (BEAM parity). Land when a real
+  consumer surfaces in iterative OTP / Elixir / Phoenix boot.
 - **`FileHost` + `NodeSubstrate` consumption.** The eventual model for
   `file_server_2`'s gen-call routing once DREAM impls `NodeSubstrate` on
-  its scheduler/process table (ADR 0034 + post-v0.5 north star). Not on
-  Phase 1's critical path.
+  its scheduler/process table (ADR 0034). v0.6 architectural item.
 - **Async file I/O off the scheduler thread.** Blocking `std::fs` on the
-  calling slot is acceptable at v0.x; the boot-path reads are small
-  (`.app`, `sys.config`, certs). The K1 BIF trap/resume convention can
-  later move long reads off the scheduler the same way socket I/O traps;
-  not on the Phase 1 critical path. Engineering reason: no large-file
-  boot read to justify trap wiring yet.
+  calling slot is acceptable at current scale; the boot-path reads are
+  small (`.app`, `sys.config`, certs). The K1 BIF trap/resume convention
+  can later move long reads off the scheduler the same way socket I/O
+  traps. Engineering reason: no large-file boot read to justify trap
+  wiring yet. v0.6-IN (trigger: performance profile shows scheduler
+  blocking on file I/O).
 - **Full `prim_file` surface (raw file handles, sendfile, advise,
-  datasync, symlinks, write verbs).** Register on demand as the empirical
-  boot loop surfaces each `undef`; the Phase 1 set is the boot-path
+  datasync, symlinks, write verbs).** v0.6-IN (BEAM parity). Register
+  on demand as each `undef` surfaces; the Phase 1 set is the boot-path
   must-haves, not the whole module.
 
 ## Dependencies

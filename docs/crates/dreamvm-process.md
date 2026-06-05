@@ -180,24 +180,20 @@ Exit signal semantics cited from OTP source:
   receive boundaries). LANDED at v0.3 E2: `Process::signal_queue`
   (`SignalQueue`), `push_signal`, `next_signal`, `has_pending_signals`.
   Drain at `LoopRec` boundaries in `dreamvm-interp`. Remaining deferred
-  items: cross-node EXIT/DOWN (C2 dist), signal priority ordering
-  beyond FIFO, async multi-scheduler outer queue (v0.5+).
-- **Priority scheduling with effect.** v0.3+. Engineering reason:
-  the multi-queue scheduler that runs high/low/normal/max queues
-  separately is a v0.3 `dreamvm-sched` concern.
-- **Remote process operations.** v0.3. Engineering reason:
-  `dreamvm-distribution` defines the wire format and node reference
-  model; remote spawn / link / monitor cannot be implemented
-  faithfully before that.
+  items: signal priority ordering beyond FIFO (v0.6-IN), async
+  multi-scheduler outer queue (v0.6-IN).
+- **Priority scheduling with effect.** LANDED at v0.2 B2 (four-level
+  priority queue). The multi-queue scheduler runs high/low/normal/max
+  queues separately via `PriorityQueue` in `dreamvm-sched`.
+- **Remote process operations.** LANDED at v0.3 (dist work) and v0.5
+  (cross-node send routing, monitor/link over distribution). Remote
+  spawn is v0.6-IN (no `spawn/4` over distribution yet).
 - **Multi-ref-per-observer monitor tracking** (multiple monitors
-  from the same observer, each with a distinct ref). v0.3 signal
-  queue defers this. Engineering reason: full tracking requires the
-  signal queue to distinguish which ref a DOWN corresponds to on
-  delivery; the synchronous v0.2 path uses a one-ref-per-observer
-  simplification that is correct when signals are not reordered.
-- **Differential oracle for exit / DOWN signal ordering.** C3
-  chunk. Engineering reason: oracle entries for signal delivery
-  require atom/tuple term notation (C2 chunk).
+  from the same observer, each with a distinct ref). LANDED: `monitors_in`
+  is keyed by ref, supporting multiple monitors from the same observer.
+- **Differential oracle for exit / DOWN signal ordering.** v0.6-IN.
+  Engineering reason: oracle entries for signal delivery require the
+  full oracle harness extended to cover signal ordering.
 - **`set_exception` / `charge_reductions` on Process.** Lives in
   `dreamvm_interp::ProcessImpl<P>`. Engineering reason: those fields
   (the interpreter exception state and `fcalls`) live in the
@@ -280,24 +276,21 @@ crates.
 
 ## BEAM-compat deviations
 
-- **Signal drain only at `LoopRec` boundaries** (E2, v0.3). DREAM drains the
-  per-process signal queue exclusively at `Instruction::LoopRec` dispatch
-  boundaries, before the mailbox scan. A CPU-bound process with no receive
-  expression will not see incoming signals (Exit, Monitor, Link, Unlink, Down)
-  until it enters a receive. C BEAM checks signals at multiple boundaries:
-  `erts_proc_sig_receive_helper` is called at the `loop_rec__` label when the
-  inner queue is empty (`msg_instrs.tab:88`), and a separate signal-fetch
-  (`erts_proc_sig_fetch`) runs in the `do_schedule` preemption path when
-  `FCALLS <= neg_o_reds` (`msg_instrs.tab:69-71`). In C BEAM, reduction-budget
-  exhaustion therefore triggers a signal check even without a receive; DREAM
-  does not yet do this. The deviation is bounded: v0.3 processes either finish
-  within one slot (factorial, ring workers) or are blocked in a receive (the
-  common concurrent case). The gap narrows when `dreamvm-interp`'s preemption
-  hook gains additional signal-check boundaries, which is a v0.4+ growth item.
-  OTP citations: `msg_instrs.tab:69-71` (`do_schedule` branch on budget
-  exhaustion), `msg_instrs.tab:88` (`erts_proc_sig_receive_helper` call at
-  `loop_rec__`), `beam_common.c:1587` (`erts_proc_sig_fetch` in the hibernate
-  path).
+- **Signal drain only at `LoopRec` boundaries** (E2, v0.3). v0.6-IN.
+  DREAM drains the per-process signal queue exclusively at
+  `Instruction::LoopRec` dispatch boundaries, before the mailbox scan. A
+  CPU-bound process with no receive expression will not see incoming signals
+  (Exit, Monitor, Link, Unlink, Down) until it enters a receive. C BEAM
+  checks signals at multiple boundaries: `erts_proc_sig_receive_helper` is
+  called at the `loop_rec__` label when the inner queue is empty
+  (`msg_instrs.tab:88`), and a separate signal-fetch (`erts_proc_sig_fetch`)
+  runs in the `do_schedule` preemption path when `FCALLS <= neg_o_reds`
+  (`msg_instrs.tab:69-71`). In C BEAM, reduction-budget exhaustion therefore
+  triggers a signal check even without a receive; DREAM does not yet do this.
+  The gap narrows when `dreamvm-interp`'s preemption hook gains additional
+  signal-check boundaries, tied to the K3 reduction-accounting work.
+  OTP citations: `msg_instrs.tab:69-71`, `msg_instrs.tab:88`,
+  `beam_common.c:1587` (`erts_proc_sig_fetch` in the hibernate path).
 
 ## Open questions
 
@@ -347,8 +340,7 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
 
 - **Unbounded signal queue** (post-mortem D). `VecDeque<Signal>` --
   malicious peer or buggy supervisor can flood -> OOM. OTP has
-  `max_heap_size` per-process to bound this. v0.4-5 hardening item
-  alongside the multi-tenant primary landing.
+  `max_heap_size` per-process to bound this. v0.6-IN (BEAM-compat).
 - **`pending_signal_wakeups` renamed to `pending_wakeups`** (post-mortem #6,
   resolved). C2 fix-pass reused the field for message-arrival wakeups;
   the name was misleading so it was renamed to `pending_wakeups`
@@ -356,9 +348,9 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
 - **`erly_symbols::Pid` allocation atomicity under multi-scheduler
   spawn pressure** (post-mortem H). Whether `Pid::new` uses
   `AtomicU64::fetch_add` vs a Mutex is untested. ABA semantics on
-  creation-counter rollover also not exercised. Owned by the erly
-  project (`~/projects/erly/crates/erly-symbols/`); cross-ref here
-  because multi-scheduler spawn pressure is the forcing consumer.
+  creation-counter rollover also not exercised. **ERLY-OWNED**: routes
+  to `~/projects/erly/crates/erly-symbols/`; cross-ref here because
+  multi-scheduler spawn pressure is the forcing consumer. v0.6-IN.
 - **`Signal::Down` has no producer** (E.9 residual). DOWN messages are
   delivered straight to the observer mailbox rather than routed through
   the signal queue. Correct at v0.4 single-scheduler; at v0.5

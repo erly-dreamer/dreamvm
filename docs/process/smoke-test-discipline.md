@@ -7,11 +7,6 @@ to chunky implementation milestones (where the doc set is the v0.2
 crate scope, the implementation handoff, or the external-adopter
 walkthrough rather than the design exploration).
 
-The canonical reference is
-`~/projects/dreamvm-docs/process/smoke-test-discipline.md`. This
-doc summarises the discipline for the workspace; reach for the
-canonical reference for the full history.
-
 ## The discipline in one sentence
 
 **Simulate the consumer of a doc set; let the consumer's stuck

@@ -64,7 +64,11 @@ to its BEAM mailbox term (`{Port, {data, Bytes}}` / `{Port, eof}` /
 > `dreamvm-sched/tests/async_io_delivery.rs`.
 
 Stdin writes: synchronous via `Handle::block_on` at v0.3 (single-threaded
-scheduler; full async write path defers to v0.4 with multi-pool scheduling).
+scheduler). This violates the scheduler-thread blocking decline rule (ADR 0011
+amendment / ADR 0012); the full async write path is a v0.6-IN fix. Current
+single-threaded workloads are not affected in practice because port stdin
+writes are short and infrequent, but this is a known decline-rule violation
+that must be addressed before multi-scheduler launch.
 
 ## Scope
 
@@ -95,8 +99,7 @@ scheduler; full async write path defers to v0.4 with multi-pool scheduling).
 - **`#[bif]` dispatch integration.** Port BIFs require mutable `PortTable` +
   tokio handle -- not available through the standard `BifFn` signature. The
   BIF registry is present for introspection; real dispatch is out-of-band from
-  the scheduler. Wiring via `#[bif(wants_context = true)]` defers to v0.4 when
-  a concrete integration consumer (Phoenix port usage) surfaces.
+  the scheduler. Wiring via `#[bif(wants_context = true)]` is v0.6-IN.
 - **`{packet, N}` framing.** Deferred to v0.4. Engineering reason: not required
   by any v0.3 consumer.
 - **Port ownership transfer (`{connect, Pid}`).** Deferred to v0.4. Engineering
@@ -187,21 +190,22 @@ release but need v0.4 attention.
 Known divergences from C BEAM semantics at v0.3. Each entry records the
 deviation, the engineering reason for deferral, and the milestone target.
 
-- **Port owner-exit doesn't auto-close ports.** OTP closes all ports owned by
-  an exiting process as part of `erts_exit_process`. `close_ports_for_owner`
-  implements the API but no scheduler calls it at v0.3 (no production lifecycle
-  consumer yet). Scheduler wiring lands at G1 when `application:boot/1` surfaces
-  a real process-exit + port-cleanup integration test.
+- **Port owner-exit doesn't auto-close ports.** v0.6-IN. OTP closes all ports
+  owned by an exiting process as part of `erts_exit_process`.
+  `close_ports_for_owner` implements the API but the scheduler wiring for
+  non-inet/ssl ports in the process-exit sweep is not yet fully exercised for
+  all lifecycle paths.
 
-- **`{Port, eof}` only delivered when `eof` option is set.** Correct per OTP:
-  without the `eof` option, EOF sends a port-exit signal to the owner instead.
-  The exit-signal delivery path (scheduler wiring) defers to G1; at v0.3 the
-  reader task simply emits no message when neither `eof` nor `exit_status` is set.
+- **`{Port, eof}` only delivered when `eof` option is set.** v0.6-IN.
+  Correct per OTP: without the `eof` option, EOF sends a port-exit signal to
+  the owner instead. The exit-signal delivery path (scheduler wiring) is not
+  yet fully closed; the reader task emits no message when neither `eof` nor
+  `exit_status` is set.
 
-- **`port_info/1` omits `connected` key.** OTP's `port_info/1` includes
-  `{connected, Pid}`. At v0.3 the owner is stored as a raw `u64` and cannot
+- **`port_info/1` omits `connected` key.** v0.6-IN. OTP's `port_info/1`
+  includes `{connected, Pid}`. The owner is stored as a raw `u64` and cannot
   be reconstructed into a full `Pid` term without scheduler context. The key is
-  omitted rather than emitting a malformed value. Wiring defers to G1.
+  omitted rather than emitting a malformed value.
 
 ## Release-readiness checklist (ADR 0005 7-item walk)
 

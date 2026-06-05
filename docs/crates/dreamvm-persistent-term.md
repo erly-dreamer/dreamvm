@@ -43,8 +43,8 @@ unless marked **DREAM extension**):
   `dreamvm-term::Term::clone()` shape (verified at
   `crates/dreamvm-term/src/term.rs`) deep-copies every `Repr` variant,
   so no process holds a reference into the store's allocation. The
-  full coordination hook defers to v0.5+ alongside the multi-tenant
-  primitives that share-by-reference (per Out-of-scope > Deferred).
+  full coordination hook defers to v0.6 alongside the shared-reference
+  Repr variants (per Out-of-scope > Deferred).
 - `persistent_term:erase/1` -- removes `Key`; returns `true` on hit,
   `false` on miss. Matches OTP `persistent_term:erase/1`.
 - `persistent_term:erase/0` -- **DREAM extension** (not in OTP).
@@ -80,23 +80,21 @@ unless marked **DREAM extension**):
   process heap to mark retired values for delayed reclamation when
   a `put/2` displaces an existing value. v0.3 ships deep-copy-on-get
   with no heap-scan hook -- safe because `Term::clone()` is a true
-  deep copy (verified). The full coordination lands at v0.5+ with
-  the multi-tenant primitives that introduce shared-by-reference
-  semantics for binaries / maps. Engineering reason: implementing
-  heap-scan-on-write ahead of a shared-reference Repr variant
-  produces dead coordination code that gets rewritten when the
-  shared-reference shape lands.
+  deep copy (verified). The full coordination is required for `put/2`
+  semantics and lands at v0.6 when a shared-reference `Repr` variant
+  (refc-binary, shared map) is introduced. Engineering reason:
+  implementing heap-scan-on-write ahead of a shared-reference Repr
+  variant produces dead coordination code. v0.6-IN (BEAM-compat for
+  OTP's heap-scan-on-write `put/2` contract).
 - **Lock-free read path** (atomic-snapshot HashMap a la OTP's
-  hazard-pointer scheme). v0.3 ships `RwLock<HashMap<Term, Term>>`
-  -- writer blocks all readers. Engineering reason: at v0.3 process
-  counts (low tens) the RwLock contention is invisible; the
-  hazard-pointer rewrite is a v0.4+ optimisation once benchmarks
-  show contention. Behaviour is BEAM-equivalent on every observable
-  property today.
+  hazard-pointer scheme). Ships `RwLock<HashMap<Term, Term>>`
+  -- writer blocks all readers. Engineering reason: at current process
+  counts the RwLock contention is invisible; the hazard-pointer rewrite
+  is a v0.6-IN optimisation once benchmarks show contention. Behaviour
+  is BEAM-equivalent on every observable property today.
 - **`persistent_term:put_new/2`.** OTP exports it; DREAM does not
-  yet. Engineering reason: no v0.3 acceptance test consumer
-  (`code_server`, the canonical consumer, uses `put/2` not
-  `put_new/2`). Adds at v0.4 when a Phoenix-side caller surfaces.
+  yet. Engineering reason: no current acceptance test consumer
+  (`code_server` uses `put/2` not `put_new/2`). v0.6-IN.
 
 ## Definition of done
 

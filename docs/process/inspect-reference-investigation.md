@@ -1,7 +1,7 @@
 # Inspect.Reference ArgumentError -- investigation brief
 
 **Date**: 2026-06-05  
-**Status**: Root cause identified; production trigger eliminated by prim_tty fix; non-ASCII-node-name codepath remains a latent risk.  
+**Status**: Production trigger eliminated by prim_tty fix; `ref_to_list` format divergence is v0.6-IN (no known incompatibilities goal); promote to a real backlog item.  
 **Origin**: Backlog *Known issues (latent)*; task #129 (formerly #34 follow-on).
 
 ## Production trigger eliminated by 07cae2d
@@ -140,5 +140,5 @@ is closed by the prim_tty intercept. But:
 - Elixir `Inspect.Reference`: `lib/elixir/lib/inspect.ex:657-661`
 - OTP C ref formatter: `erts/emulator/beam/erl_printf_term.c:498-506`
 - OTP ID count constant: `erts/emulator/beam/erl_term.h:773` (`ERTS_REF_NUMBERS = 3`)
-- Diagnostic trace: `DREAM_LOG=dreamvm_bif_erlang::ref_to_list=trace` (commit `4408960`, migrated to `tracing` in chunk 4 of #73)
+- Diagnostic trace: `DREAM_LOG=dreamvm_bif_erlang::ref_to_list=trace` (target migrated to `tracing` in chunk 4 of #73)
 - prim_tty cascade silence: commit `07cae2d`

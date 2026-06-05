@@ -19,9 +19,8 @@ crate and is consumed by every other erly crate as-is.
 
 DREAM has a slightly different shape: in-VM term representation
 needs a packed layout (a 24-bit atom index + 16-bit generation in
-the atom case, per `~/projects/dreamvm-docs/atom-table/`). The
-packed layout is DREAM-specific; the identity is canonical in
-erly.
+the atom case, per `dreamvm-atom-table`'s scope doc). The packed
+layout is DREAM-specific; the identity is canonical in erly.
 
 ## Decision
 
@@ -78,7 +77,6 @@ If DREAM needs a new identity primitive, it goes upstream to
   `dreamvm-atom-table` (in-VM atom GC, table sharding, generation-
   counter ABA detection) lives in DREAM; the `Atom` identity it
   partitions lives in erly.
-- This ADR does not preclude type-state extensions on the wrapper
-  (a phantom-typed `AtomIndex<Tenant>` for the v0.5+ multi-tenant
-  partitioning). Extensions on the wrapper that do not break the
-  canonical identity contract are welcome.
+- This ADR does not preclude type-state extensions on the wrapper.
+  Extensions on the wrapper that do not break the canonical identity
+  contract are welcome.

@@ -54,13 +54,13 @@ the trigger does not make the primitive DREAM's to own.
   two-version / purge model. These are decisions about how *this* VM is
   built; another consumer would make them differently.
 
-- **OTP-service runtimes -> erly long-term, DREAM-native for now.** The
+- **OTP-service runtimes -> erly long-term, OTP `.beam` for now.** The
   supervisor / gen_server / `application_controller` *logic*. These are
-  reusable (a non-DREAM Rust server wants a supervisor), so their home
-  is erly -- but only once erly's host-tier crates are generic over the
-  process substrate rather than bound to a concrete erly node. Until
-  that seam lands, DREAM ships its own (`dreamvm-application`), with the
-  understanding (ADR 0011) that it is temporary-pending-convergence.
+  reusable (a non-DREAM Rust server wants a supervisor), so their long-
+  term home is erly -- but only once erly's host-tier crates are generic
+  over the process substrate rather than bound to a concrete erly node.
+  The canonical OTP path is used until that seam lands (ADR 0012);
+  the Rust application controller (`dreamvm-application`) was superseded.
 
 ## The policy: erly-first for generic primitives
 
@@ -116,7 +116,7 @@ discipline.
   consumer today" -> the boundary test asks about the essence, not the
   current consumer count; if a non-DREAM consumer would want it, its
   home is erly.
-- "Keep `dreamvm-application` as a permanent Rust controller" ->
-  permitted now (the OTP-service-host seam is not built yet), but it is
-  temporary-pending-convergence per ADR 0011, not a permanent fork; the
-  disposition is recorded so it does not entrench.
+- "Revive `dreamvm-application` as a permanent Rust controller" ->
+  decline; superseded by ADR 0012 in favour of the canonical OTP path.
+  The Rust-AC shape is preserved on the `rust-ac` branch; revival needs
+  a fresh ADR with a real trigger.

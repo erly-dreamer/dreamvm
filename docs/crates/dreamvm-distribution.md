@@ -492,16 +492,14 @@ boundary:
       (incl. `DFLAG_V4_NC`) is also asserted directly in the `client` unit
       tests, which run everywhere.
 
-### C3 deferred to v0.4
+### C3 RPC (v0.6-IN)
 
 - [ ] RPC call/reply working (`rpc:call/4` from DREAM -> OTP node) via `erly-rpc-tokio`.
-  Engineering reason: `rpc:call/4` requires a registered-name receiver on the
-  remote node and a blocking wait for the reply term; implementing this safely
-  requires the full code-server BIF surface (G1) so the remote module is
-  locatable, plus a scheduler-level blocking-call primitive (v0.4 dirty-scheduler
-  or async-blocking path). Building it without those consumers produces dead code.
-  Deferred to v0.4 when G1 lands and `dreamvm-bif-ssl` drives a concrete RPC
-  consumer.
+  v0.6-IN (BEAM parity). Engineering reason: `rpc:call/4` requires a registered-name
+  receiver on the remote node and a blocking wait for the reply term; implementing
+  this safely requires the code-server BIF surface (wired at v0.5 D1b) plus a
+  scheduler-level blocking-call primitive. Build when a concrete RPC consumer
+  surfaces.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean (Z3 walk).
 
 ## Performance budget
@@ -573,9 +571,10 @@ the tokio runtime context. Per ADR 0002.
 
 ## Open questions
 
-- Does `dreamvm-distribution` hold the tokio runtime, or does it receive a handle
-  from `dreamvm-sched`? Coordinate with `dreamvm-sched` at B-chunk start; sharing
-  the sched's tokio runtime is preferred over a separate executor.
+- **Tokio runtime sharing** -- v0.6 architectural item. `dreamvm-distribution`
+  currently receives a handle from the caller; sharing the sched's tokio runtime
+  vs. a separate executor is a v0.6 architectural decision. No divergence in
+  current behaviour; resolve during v0.6 scheduler hardening.
 
 ### Post-v0.4 deferrals (v0.5 pickup)
 
@@ -584,23 +583,20 @@ the tokio runtime context. Per ADR 0002.
   `term_conv` doesn't validate the shape. A malformed peer could
   ship junk that propagates through DOWN messages to the local
   process. Engineering reason for deferral: a peer is
-  cookie-authenticated (partially trusted) at v0.3-v0.4; full
-  validation is a trust/resilience hardening item for v0.5 multi-tenant
-  scope. The fix shape (validate against atom / `{atom, [stack entries]}`
-  / binary; substitute `{error, malformed_reason}`) is documented here
-  for the v0.5 implementor.
+  cookie-authenticated (partially trusted); full validation is a
+  resilience hardening item. The fix shape (validate against atom /
+  `{atom, [stack entries]}` / binary; substitute `{error, malformed_reason}`)
+  is documented here for the v0.6 implementor.
 
 ### v0.5 G1 de-risk audit deferrals
 
-- **Distribution message fragmentation (`DOP_*_FRAG`, `DFLAG_FRAGMENTS`).** erly
-  declares `DFLAG_FRAGMENTS` rejected and refuses `'E'`/`'F'` fragment headers;
-  OTP only fragments when the flag is negotiated, so with DREAM not advertising
-  it, peers send unfragmented frames. Engineering reason: the acceptance payloads
-  (a counter int + small presence roster tuples) are kilobytes, far under any
-  fragmentation threshold. NOT a 3-node-small-roster blocker. Latent scale gap --
-  a large-cluster Presence state exceeding one frame would be silently dropped.
-  v0.6 scale. Verify during G1b that the negotiated dflags exclude FRAGMENTS on
-  both legs.
+- **Distribution message fragmentation (`DOP_*_FRAG`, `DFLAG_FRAGMENTS`).**
+  erly declares `DFLAG_FRAGMENTS` rejected and refuses `'E'`/`'F'` fragment
+  headers; OTP only fragments when the flag is negotiated, so DREAM receives
+  unfragmented frames. v0.6-IN (BEAM parity + scale): a large-cluster Presence
+  state exceeding one frame would be silently dropped without fragmentation
+  support. Verify that the negotiated dflags exclude FRAGMENTS on both legs
+  before shipping.
 - **C5 TLS `poll_with_timeout` full-tick fallback -- RESOLVED (G1b blocker 2).**
   The TLS arm of `DistTransport::poll_with_timeout` originally ignored the
   caller's `read_timeout` and fell back to the full-tick `AsyncAdapter::poll`,

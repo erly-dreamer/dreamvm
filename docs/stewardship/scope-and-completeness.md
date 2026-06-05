@@ -12,19 +12,15 @@ declared scope** before the next milestone begins.
 
 The milestone deliverables are non-negotiable once committed; per-
 crate scope within a milestone is where the in-vs-out decisions
-get made. See `docs/design/02-roadmap.md` for the milestone arc
-and `~/projects/dreamvm-docs/roadmap/discussion.md` for the
-exploration that informed it.
+get made. See `docs/design/02-roadmap.md` for the milestone arc.
 
 ## What "ready" means
 
 A DREAM milestone is ready when:
 
-- **The milestone's success criterion runs end-to-end.** v0.1:
-  `dreamvm-cli run factorial.beam fact 20` prints
-  `2432902008176640000`, matching C BEAM. v0.5: the Phoenix
-  LiveView clustered acceptance test passes against a 3-node
-  DREAM cluster.
+- **The milestone's success criterion runs end-to-end.** v0.6:
+  DREAM passes the BEAM-parity gate on the named workloads with
+  no known incompatibilities.
 - **Every crate involved has a scope doc with `Status: ready`.**
   Per ADR 0005's release-readiness checklist; the walk is not
   skippable.
@@ -61,8 +57,7 @@ Examples:
   interpreter is the interpreter; JIT lives in
   `dreamvm-jit-cranelift` at v0.4.
 - "C NIF ABI compatibility" is out of domain for DREAM v0.x --
-  the strategy is curated Rust reimplementation per
-  `~/projects/dreamvm-docs/c-nif-compat/`.
+  the strategy is curated Rust reimplementation.
 
 Out-of-domain entries do not carry an engineering reason because
 they are not engineering-deferred; they are scope-defining. The

@@ -177,51 +177,42 @@ dependencies]` only; ships no production code.
 ### Deferred (with engineering reason)
 
 - **Process-model harness helpers.** `spawn_process`, mailbox
-  inspection, link / monitor assertion helpers. Deferred to v0.2/v0.3.
-  *Engineering reason:* process spawn and mailbox require
-  `dreamvm-process` (v0.2) and `dreamvm-sched` (v0.2). The harness
-  adds helpers once those crates are stable and the C3 oracle pass
-  exercises process-BIF entries.
+  inspection, link / monitor assertion helpers. v0.6-IN. *Engineering
+  reason:* process spawn and mailbox require the full process model and
+  scheduler. The harness adds helpers once those crates are stable.
 
 - **Improper cons in list notation.** `[H | T]` where `T` is not a
-  list (e.g. `[1 | 2]`).  *Engineering reason:* no BIF in the v0.2
-  oracle set returns an improper list; the `|` separator would require
-  a look-ahead change in the list parser.  Lands when the first oracle
+  list (e.g. `[1 | 2]`). v0.6-IN. *Engineering reason:* no BIF in the
+  current oracle set returns an improper list; the `|` separator requires
+  a look-ahead change in the list parser. Lands when the first oracle
   entry needs it.
 
-- **Float notation.** `1.0`, `-3.14`.  *Engineering reason:* no BIF
-  oracle entry in v0.2 requires a float literal; the parser frame for
-  negative integers is already present and float parsing can slot in
-  alongside it.  Lands when the first BIF oracle entry needs a float
-  value.
+- **Float notation.** `1.0`, `-3.14`. v0.6-IN. *Engineering reason:* no
+  BIF oracle entry currently requires a float literal. Lands when the
+  first BIF oracle entry needs a float value.
 
-- **Binary notation.** `<<1, 2, 3>>` or `<<"hello">>`.
-  *Engineering reason:* binary BIFs land at v0.3; the notation lands
-  with the C3 oracle pass for that milestone.
+- **Binary notation.** `<<1, 2, 3>>` or `<<"hello">>`. v0.6-IN.
+  *Engineering reason:* binary oracle entries need structured notation;
+  lands with the binary-oracle pass.
 
-- **Map notation.** `#{key => value}`.  *Engineering reason:* map
-  operations are not in the v0.2 BIF set; HAMT map representation
-  lands at v0.2 with `dreamvm-gc` but map-returning BIFs land later.
-  Notation lands when the first oracle entry needs it.
-- **Cluster harness helpers.** Multi-node setup, cross-node call
-  helpers, EPMD fixture support. *Engineering reason:* distribution
-  requires `dreamvm-distribution` (v0.3+) and tokio-backed adapter
-  crates from erly's concurrency direction (`erly-erldist-tokio`,
-  `erly-rpc-tokio`, `erly-epmd-tokio`, Wave 2). Until those land,
-  there is no node to test against. Trigger: erly-concurrency
-  Wave 2 + dreamvm-distribution v0.3.
+- **Map notation.** `#{key => value}`. v0.6-IN. *Engineering reason:*
+  map-returning BIFs are present but no oracle entry currently needs map
+  notation. Notation lands when the first oracle entry needs it.
+- **Cluster harness helpers.** Multi-node setup, cross-node call helpers,
+  EPMD fixture support. v0.6-IN. *Engineering reason:* requires full
+  distribution substrate (now landed); the harness helpers land with the
+  cluster acceptance oracle pass.
 - **Mode 3b property-differential support.** Predicate-based
-  non-deterministic trace assertions (for concurrent / scheduler-
-  dependent behaviour). Deferred to v0.2. *Engineering reason:*
-  requires `ExecutionTrace` from the process model; no trace type
-  exists at v0.1.
+  non-deterministic trace assertions (for concurrent / scheduler-dependent
+  behaviour). v0.6-IN. *Engineering reason:* requires `ExecutionTrace`
+  from the process model.
 - **Higher-order BIF oracle-driver support** (C.2, post-v0.4 residual).
-  The oracle test driver cannot dispatch through the `HO_BIF_REGISTRY`,
-  so oracle entries for `maps:map/filter/fold/foreach` and the 16 HO BIFs
-  are documentation-only (the OTP-verified values are recorded but no
-  assertion runs). *Engineering reason:* extending the driver to thread a
-  fun-value through HO dispatch is meaty oracle-infra work; queued for a
-  fresh context window. Real coverage is missing until then.
+  v0.6-IN. The oracle test driver cannot dispatch through the
+  `HO_BIF_REGISTRY`, so oracle entries for `maps:map/filter/fold/foreach`
+  and the 16 HO BIFs are documentation-only (OTP-verified values recorded
+  but no assertion runs). *Engineering reason:* extending the driver to
+  thread a fun-value through HO dispatch is meaty oracle-infra work.
+  Real coverage is missing until then.
 
 ## Definition of done (v0.1)
 

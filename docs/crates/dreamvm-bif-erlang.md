@@ -116,11 +116,11 @@ the interpreter's dispatch loop for unwinding.
 
 ### Forward compatibility
 
-Each BIF body is a standalone `fn(&[Term]) -> Result<Term, Exception>`
-with no dispatch logic inside it; cost values are named constants
-co-located with each body; the `V0_1_BIFS` entry shape (module, name,
-arity, cost, fn) matches the fields the `#[bif]` attribute takes at
-v0.2. The rewrite is mechanical.
+The v0.1 hand-written BIFs were a stepping stone to the `#[bif]`-macro
+surface (ADR 0003), which shipped at v0.2-v0.5. The hand-rolled
+dispatcher and entry shape are retained as the static baseline; the
+current surface is the `#[bif]`-annotated BIF set described in the
+sections below.
 
 ## Out of scope
 
@@ -281,9 +281,6 @@ in `ProcessBifTable` bridge the interp dispatch path.
   `{info, Bool}` accepted and ignored. `{async, false}` accepted.
   `{async, true}` raises `badarg` (timer wheel required to deliver the
   result message; v0.4+). OTP `erl_hl_timer.c:2649` `cancel_timer_2`.
-- `erlang:link/1` -- dead target delivers an immediate `noproc` exit signal
-  to the *caller's* signal queue (`Signal::Exit { from: target, reason:
-  noproc, link_exit: true }`). OTP `bif.c:424` `link_1`.
 
 ### Signal-queue integration points (F1)
 
@@ -687,23 +684,16 @@ the surface without grepping the registry.
 
 ### iter 49 (commit `b723be7`)
 
-- `io:setopts/{1,2}` -- always returns `ok`. **Stub**: DREAM has no
-  real `standard_io` io_server, so the user-module path would hang
-  in `gen_server:call`. Documented as a "lies on read-back" stub
-  pending the `dreamvm_standard_io` substrate; see `backlog.md`
-  *io-server architecture (v0.5 substrate, queued)*. Source:
-  `src/io_format.rs`.
+- `io:setopts/{1,2}` -- always returns `ok`. **v0.6 BEAM-compat gap**:
+  DREAM has no real `standard_io` io_server, so the user-module path
+  would hang in `gen_server:call`. Trigger: parity sweep (io-server
+  architecture). Source: `src/io_format.rs`.
 - `erlang:process_flag(monitor_nodes, Bool)` -- returns `0` (integer)
-  instead of `false` (atom). **Critical fix**: the iter-45a stub
-  returned `false`, which tripped `is_integer(N)` in
-  `net_kernel:monitor_nodes/1`'s guard, raised `badarg`, and tore
-  down the calling process. Under `rpc:start_nodes_observer`'s
-  spawn-monitor-on-DOWN restart loop this consumed 25+ GiB in
-  seconds. Real OTP tracks the prior subscription count in
-  `MONITOR_NODES(c_p)`; DREAM returns `0` ("no prior subscriptions")
-  pending a per-process counter. See `backlog.md`
-  *Known bugs (latent)* `Spawn-restart loop class`. Source:
-  `src/process.rs`.
+  instead of `false` (atom). **v0.6 BEAM-compat gap**: Real OTP tracks
+  the prior subscription count in `MONITOR_NODES(c_p)`; DREAM returns
+  `0` ("no prior subscriptions") pending a per-process counter.
+  Trigger: parity sweep. See `backlog.md` *Known bugs (latent)*
+  `Spawn-restart loop class`. Source: `src/process.rs`.
 
 ### iter 50 (commit `d80afae`)
 

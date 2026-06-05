@@ -83,11 +83,12 @@ L6/L7) and the consumer (the scheduler, L7) both reach down to this L5 registry,
 neither up to the other. Stays sans-IO -- holds a `std::sync::mpsc::Receiver`
 and two thread-locals (the trap-intent flag and the current-process pid the
 scheduler publishes via `set_current_pid` so a BIF can recover its own pid);
-the tokio driver task lives in the BIF crate. `TrapResult` is a plain `Term`
-(blocking socket BIFs return `{ok|error, _}`, never an async Erlang exception),
-so resume is a single `X[0]` write with no exception-injection path. A disconnected
-channel (driver task dropped without sending) resumes the process with
-`{error, closed}` rather than leaking a permanently-parked process. Full
+the tokio driver task lives in the BIF crate. `TrapFuture` (the type stored
+in `Process::pending_trap`) resolves to `Result<Term, Exception>`, allowing an
+async BIF to inject an exception at resume -- the old `TrapResult = Term` shape
+only handled the success path. A disconnected channel (driver task dropped
+without sending) resumes the process with `{error, closed}` rather than leaking
+a permanently-parked process. Full
 convention: `docs/design/03-concurrency-run-loop.md`. (This module adds the
 `dreamvm-error`-free `erly-symbols` dependency for the `{error, closed}` atom;
 it does not depend on `dreamvm-error`.)
@@ -267,18 +268,14 @@ crates, not here.
 - **Re-entrant deadlock in `with_value`.** `with_value` acquires the
   `Mutex` guard. If a caller calls `with_value` from within the closure
   passed to `with_value` (re-entrant call on the same `Resource<T>`),
-  the Mutex deadlocks. At v0.2 this cannot occur: BIF bodies are
-  short and do not re-enter the resource they are borrowing. Revisit
-  at v0.5 multi-tenant hardening when user-supplied BIF code may
-  introduce re-entrant patterns. The re-entrant case is a programming
-  error detectable by a `try_lock` + explicit error, but the API
-  change is non-trivial. Severity: low at v0.2 single-tenant scope.
+  the Mutex deadlocks. BIF bodies are short and do not re-enter the
+  resource they are borrowing, so this cannot occur today. The re-entrant
+  case is a programming error detectable by a `try_lock` + explicit error,
+  but the API change is non-trivial. v0.6-IN hardening.
 
 - **Mutex poisoning is treated as closed.** If a thread panics while
   holding the `ResourceInner` lock, the Mutex becomes poisoned. The
   current impl treats a poisoned lock as "closed" in `is_closed` and
   silently skips `force_close`. This is conservative (no double-drop)
   but may silently leak the resource if the panic didn't actually
-  drop the value. Real-world impact: zero for v0.2 (single-tenant,
-  no user-supplied BIF code). Revisit at v0.5 multi-tenant hardening.
-  Severity: low for v0.2, tracked here for v0.5.
+  drop the value. v0.6-IN hardening.

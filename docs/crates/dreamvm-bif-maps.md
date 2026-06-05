@@ -34,12 +34,13 @@ preserving the `Hash` impl. This is documented as a v0.3 decision;
 ### HAMT transition
 
 C BEAM transitions from flatmap to HAMT (hashmap) at `MAP_SMALL_MAP_LIMIT` = 32
-entries. DREAM v0.3 uses the sorted Vec for all maps regardless of size.
-Maps larger than 32 entries will work correctly but will not match C BEAM's
+entries. DREAM uses the sorted Vec for all maps regardless of size.
+Maps larger than 32 entries work correctly but do not match C BEAM's
 HAMT internal layout, which only matters for iteration order observability
-(HAMT iteration order is undefined in the BEAM spec; `maps:next/1` observability
-is a v0.4 deferral). OTP gen_server and Phoenix-facing state maps are typically
-well under 32 keys.
+(HAMT iteration order is undefined in the BEAM spec; `maps:next/1`
+observability is a v0.6-CONTINGENT item -- triggered if perf benchmarks show
+the sorted-Vec path is a bottleneck on large maps). OTP gen_server and
+Phoenix-facing state maps are typically well under 32 keys.
 
 ## Scope
 
@@ -123,8 +124,7 @@ matching the pattern established in `dreamvm-bif-erlang`.
 - **Iterator BIFs** (`iterator/1`, `iterator/2`, `next/1`). These require the
   `erts_internal:map_next` protocol (an improper list `[Path | Map]` as the
   iterator state). Implementing faithfully requires either a BEAM improper-list
-  repr in `dreamvm-term` or an opaque resource type. Deferred to v0.4+ with
-  the HAMT transition.
+  repr in `dreamvm-term` or an opaque resource type. v0.6-IN (BEAM parity).
 - **`maps:groups_from_list/2` and `/3`**. Pure-Erlang in OTP; internally calls
   `fold/3`. Once `fold/3` is wired (now shipped), these can run. No layer-6
   work needed; they execute via the interpreter.
@@ -136,10 +136,10 @@ matching the pattern established in `dreamvm-bif-erlang`.
 
 - **HO BIF oracle entries** -- the 5 HO BIFs ship with unit tests using a
   `StubProcess`; differential oracle entries require `.beam` fixtures with
-  real funs. Deferred to a v0.4 follow-up.
+  real funs. v0.6-IN (BEAM parity; `.beam` fun construction is now available).
 - **`maps:filter/2` spec alignment** -- OTP's `filter/2` also accepts iterator
   args; DREAM's implementation accepts only maps. Aligns with the iterator
-  deferral above.
+  BIFs below (v0.6-IN).
 
 ## Definition of done
 
@@ -157,7 +157,7 @@ v0.4 A4:
 - [x] All 9 HO unit tests pass.
 - [x] Interpreter dispatch wired (interp checks HO BIF tables as third fallback).
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
-- [ ] HO BIF oracle entries (deferred; need `.beam` fixtures with real funs).
+- [ ] HO BIF oracle entries (v0.6-IN; `.beam` fixture fun construction is now available).
 
 ## Test strategy
 
@@ -166,12 +166,11 @@ v0.4 A4:
   `maps:new/0`, `maps:size/1`, `maps:get/2`). Coverage: all 18 shipped BIFs
   have at least one happy-path entry; the 3 main error shapes (badmap, badkey,
   badarg) are covered.
-- **Oracle gap (v0.3 scope boundary)**: higher-order BIFs (`fold/3`, `map/2`,
+- **Oracle gap (HO + iterator BIFs)**: higher-order BIFs (`fold/3`, `map/2`,
   `filter/2`, `filtermap/2`, `merge_with/3`, `intersect_with/3`) and iterator
-  BIFs (`iterator/1-2`, `next/1`) have no oracle entries because they are not
-  shipped at v0.3 (engineering reason: `Dispatcher::apply_fun` surface at layer 7
-  not yet available; HAMT iterator state shape deferred to v0.4). Oracle entries
-  land alongside the implementation.
+  BIFs (`iterator/1-2`, `next/1`) have no oracle entries. HO oracle entries are
+  v0.6-IN (`.beam` fun construction is now available); iterator BIFs are
+  not yet implemented. Oracle entries land alongside each implementation.
 - **Oracle-driven unit tests** via `tests/oracle.rs`: 34 entries covering all
   18 BIFs (happy paths + exception paths). Map arguments are constructed
   directly as `Term(Repr::Map(...))`; no `.beam` fixture needed for pure-BIF

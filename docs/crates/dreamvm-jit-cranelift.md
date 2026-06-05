@@ -1,7 +1,7 @@
 # dreamvm-jit-cranelift
 
 Status: ready
-Milestone: v0.4 (C1)
+Milestone: v0.4 (C1); v0.6-CONTINGENT (perf bar -- Tier 2 type specialisation)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -12,7 +12,9 @@ non-specialised, dynamically typed, shim-based dispatch. No guard-tree
 or type-specialisation at Tier 1.
 
 Tier 2 (type-guarded, polymorphic inline caches, consuming
-`dreamvm-types`) defers to v0.5+ pending Tier 1 measurements.
+`dreamvm-types`) is v0.6-CONTINGENT (perf bar) -- it lands when Tier 1
+measurements demonstrate >=20% improvement on a realistic workload per
+ADR 0009.
 
 ## Scope (v0.4 deliverable -- shipped)
 
@@ -80,10 +82,11 @@ exercised and correct without the feature gate.
 - **`unsafe-jit` CI enablement.** Requires criterion benchmark evidence
   (>=20% improvement on a realistic workload) per ADR 0009. Benchmark
   infrastructure is in place; evidence collection deferred to CI integration.
+  v0.6-CONTINGENT (perf bar).
 - **Tier 2 type specialisation.** Type-guarded code paths with
-  `dreamvm-types` defer to v0.5+.
+  `dreamvm-types`. v0.6-CONTINGENT (perf bar).
 
-### Deferred: JIT reduction accounting (part of the workspace reduction-cost sub-project)
+### Deferred: JIT reduction accounting (v0.6-IN -- correctness gap for backward-branch loops)
 
 The JIT does not decrement a reduction budget while executing compiled code,
 and the BIF dispatch shims do not charge per-BIF cost. This is deliberate and
@@ -118,13 +121,14 @@ What is deferred, concretely:
   reductions without a process pointer. Wiring a `cost`-returning dispatch path
   is part of the same sub-project.
 
-Why deferred at Tier 1: leaf functions return fast enough that preemption
-during a single JIT'd call is not a correctness concern, and threading unused
-`fcalls` plumbing now would add overhead and dead code without a consumer. The
-wiring lands at Tier 2 (v0.5), where call depth, latency, and the
-backward-branch case make reduction accounting a real correctness requirement,
-and where it is sequenced with the workspace reduction-cost sub-project so the
-interpreter, BIF, and JIT tiers charge reductions consistently.
+v0.6-IN classification: the backward-branch case (a JIT'd function with a
+backward conditional branch can spin without ever yielding, because the loop
+never decrements reductions) is a **correctness issue** even at Tier 1 -- not
+just a fairness concern -- once non-leaf functions are JIT'd. Leaf functions
+that return fast are not a concern; but any function with a loop body must
+decrement and check the reduction budget. This wiring lands as part of the K3
+reduction-accounting sub-project, sequenced so the interpreter, BIF, and JIT
+tiers charge reductions consistently.
 
 ## Out of scope
 

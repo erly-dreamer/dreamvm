@@ -6,14 +6,12 @@ Date: 2026-05-26
 ## Context
 
 DREAM ships ~250 BIFs by v0.5 (the subset needed for Phoenix
-LiveView clustered, per
-`~/projects/dreamvm-docs/phoenix-readiness-survey/`). Hand-rolling
-each BIF as a Rust function with manual dispatch wiring is repetitive
-and error-prone; the design exploration converged on a procedural
-macro that handles the dispatch glue, the reduction-cost
-annotations, and the trap-and-resume integration uniformly.
+LiveView clustered). Hand-rolling each BIF as a Rust function with
+manual dispatch wiring is repetitive and error-prone; the design
+exploration converged on a procedural macro that handles the
+dispatch glue, the reduction-cost annotations, and the
+trap-and-resume integration uniformly.
 
-The macro design lives in `~/projects/dreamvm-docs/bif-integration/`.
 The headline shape:
 
 ```rust
@@ -67,7 +65,7 @@ trait surface it generates against lives in `dreamvm-term` (the
   compile, not at first call.
 - The macro is one of DREAM's load-bearing pieces of compile-time
   machinery; changes to it ripple. The macro itself ships with a
-  full test suite per `~/projects/dreamvm-docs/bif-integration/`.
+  full test suite.
 - The macro is opt-in for native Rust extension BIFs too: external
   crates can use `#[bif]` to register BIFs against a running
   DREAM instance.

@@ -33,8 +33,8 @@ Consumed by `dreamvm-jit-cranelift` (C1).
 ### Deferred from v0.4 scope
 
 - **Tier 2 type specialisation.** Type-guarded specialised code paths
-  (polymorphic inline caches, guard-tree generation) defer to v0.5+
-  per the Tier 2 timing decision at C1.
+  (polymorphic inline caches, guard-tree generation) are v0.6-CONTINGENT
+  (perf bar) per the Tier 2 timing decision at C1.
 
 ## Out of scope
 

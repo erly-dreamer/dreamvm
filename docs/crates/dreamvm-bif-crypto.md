@@ -25,17 +25,15 @@ to the same digest.
 ### ADR 0003 disposition (hand-rolled dispatch)
 
 This crate uses the same hand-rolled `BifFn`/`BifEntry`/shim dispatch pattern
-as `dreamvm-bif-lists` and `dreamvm-bif-maps`. The `#[bif]` macro (ADR 0003)
-is the long-term target; the macro sweep for v0.4 BIF crates lands as a
-coordinated chunk. Engineering reason on record.
+as `dreamvm-bif-lists` and `dreamvm-bif-maps`. A full `#[bif]` macro rewrite
+is deferred to a v0.6 cleanup sweep; the hand-rolled dispatch is correct and
+sufficient.
 
-### ErasedResource::as_any (A2 addition)
+### ErasedResource::as_any (shipped at A2)
 
-A2 adds `as_any(&self) -> &dyn Any` to `ErasedResource` in `dreamvm-term`.
-This enables typed downcast from `ResourceRef` in `hash_update`/`hash_final`
-(OTP analog: `enif_get_resource` in `erl_nif.c`). The change is additive and
-confined to three files: `dreamvm-term/src/resource.rs`,
-`dreamvm-resources/src/resource.rs`, and `dreamvm-term/src/term.rs` (test).
+`as_any(&self) -> &dyn Any` was added to `ErasedResource` in `dreamvm-term`
+to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
+(OTP analog: `enif_get_resource` in `erl_nif.c`).
 
 ## Scope (v0.4 A2 -- seven BIF groups shipped)
 

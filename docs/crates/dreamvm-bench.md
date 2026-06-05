@@ -1,7 +1,7 @@
 # dreamvm-bench (layout reference)
 
-Status: in progress
-Milestone: v0.2 (C4)
+Status: ready
+Milestone: v0.2 (C4 harness landed; baselines pending first full run)
 
 ## Layout decision
 
@@ -89,11 +89,13 @@ primary data source for `unsafe-dispatch`.
 
 ## Open questions
 
-1. **v0.2 baseline numbers not yet committed.** The bench harness compiles
+1. **Baseline numbers not yet committed.** The bench harness compiles
    and passes gates but has not been run to completion on a quiet machine.
-   Run `cargo bench -p dreamvm-interp -p dreamvm-bif-erlang -p dreamvm-mailbox
-   -p dreamvm-gc` and commit the `Criterion.toml` baseline snapshots (or a
-   summary table here) before C5.
+   Collecting and committing baselines is a v0.6 forcing function: the
+   perf bar ("comparable-or-better vs C BEAM") requires measured reference
+   points. Run `cargo bench -p dreamvm-interp -p dreamvm-bif-erlang
+   -p dreamvm-mailbox -p dreamvm-gc` and commit the `Criterion.toml`
+   baseline snapshots (or a summary table here) before v0.6 ships.
 
 2. **Criterion HTML report storage.** `target/criterion/` is gitignored.
    If persistent baseline tracking beyond criterion's built-in comparison

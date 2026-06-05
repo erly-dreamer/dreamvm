@@ -6,8 +6,7 @@ Date: 2026-05-26
 ## Context
 
 DREAM is a multi-crate workspace. At v0.1 the crate count is small
-(11); by v0.5 it grows to ~30 (per
-`~/projects/dreamvm-docs/crate-map/`). Without a structural rule,
+(11); the crate map grew to ~40 by v0.5. Without a structural rule,
 multi-crate workspaces accrete cycles and accidental upward
 dependencies that compound into "everything depends on everything"
 within a year.

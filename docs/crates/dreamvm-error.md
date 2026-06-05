@@ -138,8 +138,7 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
   the data shape and the push-based construction path used by the
   interpreter; runtime capture from raw code pointers
   (`StackTrace::capture(depth)`) and lazy materialization through a
-  `ModuleMeta` trait are deferred to v0.2 with `dreamvm-interp`'s
-  try/catch and stack-frame work. Until then, `to_beam_tuple` emits
+  `ModuleMeta` trait are v0.6-IN BEAM-compat gaps. `to_beam_tuple` emits
   `[]` for the stacktrace element, which is BEAM-compatible for code
   that does not inspect the trace.
 
@@ -185,11 +184,9 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
 
 - **Full BEAM stack trace with JIT-emitted debug info.** The JIT
   emits PC-to-source mappings that the stack trace materializer
-  needs to resolve JIT'd frames. JIT lands at v0.4; the
-  materializer extension point is present in v0.1 but the JIT
-  path is a no-op. *Engineering reason:* the JIT is not in scope
-  before v0.4; the interpreter path covers v0.1's full test
-  surface.
+  needs to resolve JIT'd frames. The materializer extension point
+  is present but the JIT path is a no-op. v0.6-IN (BEAM parity;
+  trigger: JIT landing).
 - **Improved diagnostic messages with type context.** Type-enriched
   error messages ("argument 1: expected list(), got binary()") per
   the beam-improvements design require the type lattice from
@@ -202,12 +199,6 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
   v0.1 but the argument-list capture logic is deferred. *Engineering
   reason:* no v0.1 BIF uses the two-argument `error/2` form; the
   factorial path does not exercise this flag.
-- **Asynchronous exception delivery.** `exit(Pid, kill)` and the
-  signal-queue processing that injects an async exception into a
-  running process require the process model and signal queue from
-  v0.2+. *Engineering reason:* v0.1 has no process model; async
-  exceptions are physically impossible before `dreamvm-process`
-  ships.
 - **`StackTrace::capture(depth)` runtime collection.** v0.1 ships the
   push-based construction path (`StackTrace::new()` +
   `::push(frame)`) used by the interpreter when assembling a trace
@@ -353,7 +344,7 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   `function_at_ip` for frame resolution; `ExceptionFlags` flag-mask
   fix shipped. `erlang:get_stacktrace/0` still returns `[]` at
   runtime -- the materialisation integration with OTP error_logger /
-  SASL is a v0.5 item.
+  SASL is a v0.6-IN BEAM-compat gap.
 - **Exception class shape audit** (post-mortem J). `Exception::class`
   covers error / exit / throw, but the `freason` bit layout match
   against OTP's `EXC_PRIMARY_BITS` is unaudited for the full flag set.

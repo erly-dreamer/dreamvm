@@ -1,7 +1,7 @@
 # dreamvm-gc
 
 Status: ready
-Milestone: v0.2
+Milestone: v0.6 (K3 reduction-accounting cluster)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -102,8 +102,8 @@ Contract:
   GC pass.
 - The hook must not allocate into the `ProcessHeap` being collected.
 - The hook must not panic.
-- At v0.2 the hook slot is `None`; the trait (`ResourceDropHook`) is
-  defined here for `dreamvm-resources` (A5) to implement and B1 to wire.
+- The production hook is `ForceCloseResourceDropHook`, installed at B2.
+  See the `ForceCloseResourceDropHook` section below for details.
 
 ### Resource lifecycle
 
@@ -177,89 +177,68 @@ the `ResourceInner` destructor for the leftover allocation.
 
 ### Deferred (with engineering reason)
 
-- **Per-pool GC variation (throughput vs. latency).** v0.4+.
-  Engineering reason: the multi-pool scheduler (v0.4+
-  `dreamvm-sched` growth) defines what pools exist and what their
-  GC requirements are; building per-pool GC strategies before the
-  pool taxonomy is stable produces dead variants.
-- **Concurrent / incremental collection.** v0.5+. Engineering
+- **Per-pool GC variation (throughput vs. latency).** v0.6-IN.
+  Engineering reason: the multi-pool scheduler defines what pools exist
+  and what their GC requirements are; building per-pool GC strategies
+  before the pool taxonomy is stable produces dead variants.
+- **Concurrent / incremental collection.** v0.6-IN. Engineering
   reason: concurrent GC requires write barriers woven into the
-  interpreter fast path, which in turn requires the Cranelift JIT
-  (v0.4) to understand the barrier sites. Stop-the-world is correct
-  at v0.2 and matches BEAM's per-process model.
-- **Atom GC.** v0.5+ (large mark phase at atom table growth
+  interpreter fast path, which the Cranelift JIT must understand.
+  Stop-the-world matches BEAM's per-process model and is correct today.
+- **Atom GC.** v0.6-IN (large mark phase at atom table growth
   threshold). Engineering reason: atom GC requires a global mark
-  phase across all process heaps, which in turn requires the full
-  multi-pool scheduler and concurrent collection infrastructure.
-- **JIT stack-map integration.** v0.4+ with `dreamvm-jit-cranelift`.
+  phase across all process heaps and the full multi-pool scheduler.
+- **JIT stack-map integration.** v0.6-IN with `dreamvm-jit-cranelift`.
   Engineering reason: JIT-aware GC requires stack maps that the JIT
-  generates; the JIT lands at v0.4.
-- **Differential oracle for GC pause distribution.** C4 chunk
-  (criterion benchmarks). Engineering reason: GC pause is a
-  performance observable, not a correctness observable; it belongs
-  with the benchmark harness rather than the correctness oracle.
-  Correctness is verified by the C3 differential oracle on the GC-
-  stress `.beam` workload.
-- **Stress-level correctness validation.** C3 chunk. Engineering
-  reason: stress validation requires a `dreamvm-process` consumer
-  (B1) to construct realistic root sets and exercise promotion
-  under a GC-intensive `.beam` fixture. The oracle generator lands
-  at C3.
+  generates.
+- **Differential oracle for GC pause distribution.** Criterion
+  benchmarks. Engineering reason: GC pause is a performance observable,
+  not a correctness observable; it belongs with the benchmark harness.
+  Correctness is verified by the differential oracle on the GC-stress
+  `.beam` workload.
+- **Stress-level correctness validation.** Engineering reason: stress
+  validation requires realistic root sets and a GC-intensive `.beam`
+  fixture. The oracle generator and GC-stress fixture are wired via
+  `crates/dreamvm-sched/tests/oracle_gc.rs`.
 - **`unsafe` raw-pointer copying.** Open question (see below).
   Engineering reason: safe-Rust `Clone`-based promotion is correct
-  at v0.2 scale; the criterion harness (C4) will quantify the cost
-  before committing to an unsafe implementation.
+  today; the criterion harness will quantify the cost before committing
+  to an unsafe implementation.
 - **GC reduction-cost charging into the scheduler.** The
-  reduction-accounting sub-project (K3). C BEAM charges GC work
-  against the process reduction budget: `gc_moved_live_words / 10`
+  reduction-accounting sub-project (K3). v0.6-IN. C BEAM charges GC
+  work against the process reduction budget: `gc_moved_live_words / 10`
   per collection plus hibernate's full-sweep cost, applied via
   `BUMP_REDS` (`erl_gc.c:219-230`, `erl_gc.c:961-962`,
   `erl_gc.c:1098-1102`). DREAM's `gc_minor`/`gc_major`/`hibernate`
   do not yet return a reduction cost for the scheduler to debit from
   `Task.interp.fcalls`. Engineering reason: GC reduction charging is
   one half of a single mechanism whose other half is the scheduler's
-  fcalls carry-forward across slots (`dreamvm-sched` F-0003, also
-  deferred to K3). Charging GC cost while fcalls still resets every
-  slot would produce a half-built accounting model that diverges from
-  C BEAM in a *different* way than today's zero-cost GC. The two land
-  together so the reduction-count oracle can validate the whole path
-  at once. Until then GC is zero-cost, which is a known, documented
-  fairness divergence -- not a wrong-answer bug for any single-process
-  `.beam` result.
-- **Allocation-pressure GC trigger + `need` parameter.** The
-  reduction-accounting sub-project (K3). C BEAM triggers GC from
-  `test_heap`/`allocate` opcodes only when the heap lacks room for the
-  requested `need` words (`beam_emu.c OpCase(test_heap)`,
-  `erl_gc.c:728`, `erl_gc.c:1398,1462`). DREAM at v0.3 runs `gc_minor`
-  at every slot boundary instead, and `gc_minor`/`gc_major` take no
-  `need` parameter (Open question #4). Engineering reason: the
-  per-slot trigger is conservative-correct (it over-collects but never
-  loses live data); replacing it with a need-driven trigger is a
-  substantial scheduler/interp rework that is only *observable* once
-  GC charges reductions (the previous item). Building the trigger
-  rework before reduction charging lands would change GC frequency
-  with no oracle able to detect the difference. Deferred as a unit
-  with reduction charging so the change is validated end-to-end.
-- **Live-tagged root subset vs full x_regs.** The GC-precision
-  sub-project (K3-adjacent). C BEAM scans only the `live`-tagged
-  prefix of the register file as GC roots (`beam_common.c:1325,1386,
-  1654`: `objv = reg, nobj = live`). DREAM passes the full 1024-slot
-  `x_regs` plus the full `y_stack` because `dreamvm-interp` does not
-  yet thread the `live` operand through the dispatch loop to the
-  scheduler GC call site. Engineering reason: the full-register root
-  set is *conservative-correct* -- it can retain a term C BEAM would
-  collect (higher heap occupancy), but it never frees a live term, so
-  it is not a wrong-answer bug. Narrowing to the live subset requires
-  threading the `live` operand through the interp dispatch loop, which
-  is interp-side plumbing best done with the other reduction/trigger
-  work rather than as an isolated GC change.
-- **GC reduction-count oracle.** The reduction-accounting
-  sub-project (K3). Per ADR 0008 the GC-stress oracle should pin the
-  reduction count, not just the final return value, so drift in the
-  three items above is detectable. Engineering reason: there is no
-  reduction cost to assert against until GC charging lands; the oracle
-  field is added with the charging work so the first commit that
-  introduces a reduction cost also introduces its guard.
+  fcalls carry-forward across slots (`dreamvm-sched` F-0003, also K3).
+  Charging GC cost while fcalls still resets every slot would produce a
+  half-built accounting model. The two land together so the
+  reduction-count oracle can validate the whole path at once. Until then
+  GC is zero-cost, a known documented fairness divergence.
+- **Allocation-pressure GC trigger + `need` parameter.** K3. v0.6-IN.
+  C BEAM triggers GC from `test_heap`/`allocate` opcodes only when the
+  heap lacks room for the requested `need` words (`beam_emu.c
+  OpCase(test_heap)`, `erl_gc.c:728`, `erl_gc.c:1398,1462`). DREAM
+  runs `gc_minor` at every slot boundary instead, and
+  `gc_minor`/`gc_major` take no `need` parameter (Open question #4).
+  Engineering reason: the per-slot trigger is conservative-correct;
+  replacing it with a need-driven trigger is only *observable* once GC
+  charges reductions. Deferred as a unit with reduction charging.
+- **Live-tagged root subset vs full x_regs.** K3-adjacent. v0.6-IN.
+  C BEAM scans only the `live`-tagged prefix of the register file as GC
+  roots (`beam_common.c:1325,1386,1654`). DREAM passes the full
+  1024-slot `x_regs` plus the full `y_stack`. Engineering reason: the
+  full-register root set is conservative-correct; narrowing requires
+  threading the `live` operand through the interp dispatch loop, best
+  done with the other reduction/trigger work.
+- **GC reduction-count oracle.** K3. v0.6-IN. Per ADR 0008 the
+  GC-stress oracle should pin the reduction count, not just the final
+  return value. Engineering reason: no reduction cost to assert against
+  until GC charging lands; the oracle field is added with the charging
+  work.
 
 ## Definition of done
 
@@ -380,7 +359,9 @@ are not the scheduler may be sans-io.
    slots). BEAM's old heap starts at zero and grows on demand; DREAM
    pre-allocates for performance. The C4 benchmark will tell whether this
    matters. Candidate: defer old-gen allocation entirely until the first
-   minor GC triggers promotion.
+   minor GC triggers promotion. This is a v0.6-IN BEAM-compat item:
+   `process_info(P, heap_size)` observable diverges from C BEAM when the
+   initial old-gen pre-allocation differs from OTP's zero-start.
 
 4. **`need`-driven escalation parity with BEAM.** OTP forces full sweeps
    via `F_NEED_FULLSWEEP` on heap pressure or allocation failure

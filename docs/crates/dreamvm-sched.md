@@ -39,10 +39,11 @@ process). The scheduler resets `task.interp.fcalls` to
 `LatencyPolicy::SLOT_BUDGET` at the start of each slot.
 
 True mid-execution preemption (the scheduler-return in `dispatch_loop`)
-lands when the JIT generates yield-safe suspension points (v0.3+). The
-hook site in `dispatch_loop` (`// v0.2: replace this stub...`) is the
-integration target; adding it there without modifying B2 is
-straightforward once the JIT machinery lands.
+is STILL ABSENT. Tier 1 JIT (v0.4) does not generate yield-safe suspension
+points; the hook site exists in `dispatch_loop` but is not wired. This is
+a v0.6-IN item: a JIT'd function with a backward branch can spin without
+yielding, which is a scheduler-fairness and, for the JIT, a correctness
+concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
 
 ## Scope
 
@@ -103,47 +104,39 @@ straightforward once the JIT machinery lands.
 #### Deferred (with engineering reason)
 
 - **Multi-pool scheduling (ThroughputPolicy, CooperativePolicy,
-  OsThreadPolicy).** v0.3+. Engineering reason: monomorphizing a second
-  pool before a second consumer exists (per ADR 0009's safe-by-default
-  discipline) produces dead generic code with no correctness signal.
-  `Pool<ThroughputPolicy>` lands when Phoenix LiveView's WebSocket
-  workloads (v0.5 acceptance target) force the design; `Pool<Cooperative
-  Policy>` lands when LiveBook's notebook-execution workload demands it.
+  OsThreadPolicy).** v0.6-IN -- **this is the v0.6 performance-parity
+  gate**. Multi-scheduler execution is required for comparable-or-better
+  perf vs C BEAM on multi-core. Engineering reason: monomorphizing a
+  second pool before a second consumer exists produces dead generic code.
   The `Pool<P>` generic is infrastructure-ready; the concrete
-  instantiations wait for forcing consumers.
-- **Multi-scheduler / threaded execution.** v0.3+. Engineering reason:
-  multi-threaded scheduler coordination requires `erly-concurrency`
-  Wave-2 primitives (`erly-erldist-tokio`, `erly-rpc-tokio`) which are
-  not yet landed. The single-threaded v0.2 scheduler has no concurrency
-  bugs to fix once Wave-2 lands; the change is additive.
-- **Cross-pool migration.** v0.5+. Engineering reason: migration requires
-  both the source and target pools to co-exist and be reachable. Until
-  v0.3+ pools land, migration is definitionally impossible. The v0.5
-  cross-pool BIF (`process_flag(scheduler_pool, latency)`) requires pool
-  affinity data on `Process` (a B1 field gap) and a safe migration-at-
-  slot-boundary protocol that cannot be designed until real multi-pool
-  scheduling is in place.
-- **Pool-aware spawn defaults (child inherits parent's pool).** v0.5+.
-  Engineering reason: the pool-affinity rule ("child inherits parent's
-  pool by default") requires `Process.pool_affinity` to be populated at
-  spawn and consulted at `spawn_impl`; this field does not exist on
-  `dreamvm-process::Process` at v0.2. The rule can be added atomically
-  when the second pool ships without retroactive design debt.
-- **Dirty schedulers (dirty CPU + dirty I/O pools).** v0.4+. Engineering
-  reason: dirty schedulers exist to run blocking NIFs without starving
-  the latency pool; DREAM has no NIF ABI until v0.4. The slot-budget
-  model at v0.2 is correct for pure BEAM code.
-- **Differential oracle for scheduling fairness.** C3 chunk. Engineering
+  instantiations wait for forcing consumers. `Pool<ThroughputPolicy>`
+  lands when the performance bar requires it.
+- **Multi-scheduler / threaded execution.** v0.6-IN. Engineering reason:
+  multi-threaded scheduler coordination requires wave-2 erly concurrency
+  primitives. The single-threaded scheduler has no concurrency bugs to
+  fix once those land; the change is additive.
+- **Cross-pool migration.** v0.6-IN. Engineering reason: migration
+  requires both the source and target pools to co-exist and be reachable.
+  The cross-pool BIF (`process_flag(scheduler_pool, latency)`) requires
+  pool affinity data on `Process` and a safe migration-at-slot-boundary
+  protocol.
+- **Pool-aware spawn defaults (child inherits parent's pool).** v0.6-IN.
+  Engineering reason: the pool-affinity rule requires `Process.pool_affinity`
+  to be populated at spawn; this field does not exist yet. Added atomically
+  when the second pool ships.
+- **Dirty schedulers (dirty CPU + dirty I/O pools).** v0.6-IN. Engineering
+  reason: dirty schedulers run blocking NIFs without starving the latency
+  pool; needed once NIF ABI lands. The slot-budget model is correct for
+  pure BEAM code today.
+- **Differential oracle for scheduling fairness.** v0.6-IN. Engineering
   reason: scheduling fairness (interleaving of multiple processes across
-  reduction boundaries) requires the `ring.beam` or `ping-pong.beam`
-  fixture from C1 and the term-notation parser from C2 to express multi-
-  process outputs in oracle form. Neither exists at B2 time.
-- **Mid-run preemption (true yield from dispatch_loop).** v0.3+. Engineering
-  reason: the hook site in `dispatch_loop` is a comment stub at v0.2
-  (`// v0.2: replace this stub...`). Wiring it requires the JIT or a
-  cooperative yield BIF; both are v0.3+ concerns. The scheduler's
-  `Yielded` result variant is present so the API is stable when
-  preemption lands.
+  reduction boundaries) requires the `ring.beam` fixture and an oracle
+  harness that can express multi-process outputs and reduction counts.
+- **Mid-run preemption (true yield from dispatch_loop).** v0.6-IN.
+  Engineering reason: the hook site in `dispatch_loop` is present but not
+  wired. Wiring requires the JIT to generate yield-safe suspension points;
+  Tier 1 JIT does not. The scheduler's `Yielded` result variant is present;
+  the API is stable when preemption lands.
 
 ## Public API
 
@@ -411,33 +404,25 @@ process correctness fixture with C BEAM differential).
   now implemented.
 
 - **GC trigger fires every slot regardless of heap pressure** (D2
-  v0.3 interim shape). C BEAM triggers GC from allocation-pressure
+  interim shape). v0.6-IN. C BEAM triggers GC from allocation-pressure
   sites (`test_heap`, list cons, map alloc, etc. via
-  `HeapWordsLeft(p) < sz` checks at the call-sites named in
-  `~/github/erlang/otp/erts/emulator/beam/beam_common.c` around
-  lines 1325, 1386, 1654; the entry point is `erts_garbage_collect`
-  at `erl_gc.c:953`), plus `erlang:garbage_collect/0,1` and
-  hibernate. D2 ships an interim slot-boundary trigger so the GC
-  path is actually exercised; the need-driven trigger lands when
-  `dreamvm-gc.md` Open Q #4 (`gc_with_need(roots, hook, need: usize)`
-  API) resolves and dispatch threads through allocation sites.
-  Observable: more GC work than BEAM on a comparable workload, plus
+  `HeapWordsLeft(p) < sz` checks at `beam_common.c` lines 1325, 1386,
+  1654; entry point `erts_garbage_collect` at `erl_gc.c:953`), plus
+  `erlang:garbage_collect/0,1` and hibernate. The slot-boundary trigger
+  is an interim shape; the need-driven trigger lands when
+  `dreamvm-gc.md` Open Q #4 (`gc_with_need(roots, hook, need: usize)`)
+  resolves. Observable: more GC work than BEAM, plus
   `process_info(P, garbage_collection)` minor-GC counters that will
-  not match BEAM until the migration. v0.3 single-process oracles
-  (factorial, ring, gc_stress) return integer values that are
-  unaffected.
+  not match BEAM until the K3 migration. Single-process oracles
+  (factorial, ring, gc_stress) return integer values that are unaffected.
 
-- **Root set passes the full `x_regs` array** (D2 v0.3 interim
-  shape). The trigger collects all 1024 X-register slots into the
-  GC root set, plus the full Y-stack. C BEAM passes only the
-  `live`-tagged subset (the `live` operand from the next bytecode
-  op; `objv = reg, nobj = live` at the call sites cited above).
-  Observable: more clones + more old-gen survival pressure than
-  BEAM. v0.3 oracles return integer values that are unaffected;
-  the root set narrows to the live-tagged subset when
-  `dreamvm-interp` threads the `live` operand through (a v0.3+
-  interp grow item; see TODO at `crates/dreamvm-sched/src/lib.rs`
-  in the GC trigger block).
+- **Root set passes the full `x_regs` array** (D2 interim shape).
+  v0.6-IN. The trigger collects all 1024 X-register slots into the GC
+  root set, plus the full Y-stack. C BEAM passes only the `live`-tagged
+  subset (`objv = reg, nobj = live` at the call sites cited above).
+  Observable: more clones + more old-gen survival pressure than BEAM.
+  The root set narrows to the live-tagged subset when `dreamvm-interp`
+  threads the `live` operand through (K3 work).
 
 - **Idle-process timer wakeup (park/unpark) -- RESOLVED at A4.** `run()` /
   `run_entry()` no longer return `Drained` the moment the run queue empties:
@@ -563,39 +548,32 @@ process correctness fixture with C BEAM differential).
   `ProcessBifCtx` enables the signal drain loop in `dispatch_loop` to
   construct EXIT/DOWN message terms without a separate parameter.
 
-- **`fcalls` reset every slot instead of carried forward** (deferred to
-  the reduction-accounting sub-project). `Scheduler::run_one` resets
-  `task.interp.fcalls = SLOT_BUDGET` at the top of every slot. C BEAM
-  sets `c_p->fcalls = CONTEXT_REDS` once at process init
-  (`beam_common.c:196-198`) and carries the remaining count forward on
-  scheduler re-entry; it does not refill the budget each slot. Engineering
-  reason: this is one half of the same reduction-accounting mechanism as
-  GC reduction charging (`dreamvm-gc` reduction-cost defer). With the
-  current run-to-yield slot model the difference is only observable once
-  GC and BIF work actually debit `fcalls` mid-slot and the budget is
-  carried across a preemption; charging cost while still refilling the
-  budget each slot would diverge from C BEAM in a different way than
-  today. Both land together so the reduction-count oracle validates the
-  whole path at once. OTP ref: `erl_vm.h:53` (`CONTEXT_REDS 4000`),
-  `beam_common.c:196-198`.
+- **`fcalls` reset every slot instead of carried forward** (K3). v0.6-IN.
+  `Scheduler::run_one` resets `task.interp.fcalls = SLOT_BUDGET` at the
+  top of every slot. C BEAM sets `c_p->fcalls = CONTEXT_REDS` once at
+  process init (`beam_common.c:196-198`) and carries the remaining count
+  forward on scheduler re-entry; it does not refill the budget each slot.
+  Engineering reason: this is one half of the same reduction-accounting
+  mechanism as GC reduction charging (`dreamvm-gc` reduction-cost defer).
+  Both land together as the K3 cluster so the reduction-count oracle
+  validates the whole path at once. OTP ref: `erl_vm.h:53`
+  (`CONTEXT_REDS 4000`), `beam_common.c:196-198`.
 
-- **No differential oracle for signal propagation** (deferred to the
-  oracle chunk). `signal_drain.rs` now asserts on the exit-reason term
-  (not just `Exception(pid, _)`), so the F-0004 "hardcoded killed" class
-  of bug is caught at the unit level. A full ADR-0008 differential oracle
-  -- `exit(Pid, die)` / `exit(Pid, kill)` / `exit(Pid, normal)` against
-  `erl -noshell`, checking the reason reaching monitors -- needs a new
-  `cargo xtask gen-signal-oracle` subcommand plus a committed
-  `signal_oracle.toml` and `.beam` fixture. That is oracle-chunk scope
-  (the same chunk that adds reduction-count coverage), not a cheap
-  add-on to this fix pass. OTP ref: `erl_proc_sig_queue.c:4768-4779`,
-  `erl_process.c:14265`.
+- **No differential oracle for signal propagation.** v0.6-IN.
+  `signal_drain.rs` asserts on the exit-reason term (not just
+  `Exception(pid, _)`), catching the F-0004 class of bug at unit level. A
+  full ADR-0008 differential oracle -- `exit(Pid, die)` / `exit(Pid,
+  kill)` / `exit(Pid, normal)` against `erl -noshell`, checking the
+  reason reaching monitors -- needs `cargo xtask gen-signal-oracle` plus
+  a committed `signal_oracle.toml` and `.beam` fixture. K3 oracle chunk.
+  OTP ref: `erl_proc_sig_queue.c:4768-4779`, `erl_process.c:14265`.
 
 ## Definition of done
 
 - `Pool<LatencyPolicy>` and `Scheduler` types defined and building.
 - Run queue: enqueue, dequeue, reenqueue, park, wake.
-- Reduction-budget reset: `fcalls` set to `SLOT_BUDGET` at slot start.
+- Reduction-budget reset: `fcalls` set to `SLOT_BUDGET` at slot start
+  (interim shape; K3 will replace with carry-forward + reduction-oracle).
 - Status updated in `ProcessTable` after each slot; GC trigger wired at
   v0.3 D2 (per Open Q #2 above: slot-boundary call to
   `proc.heap.gc_minor(&roots, None)` with auto-escalation to major).

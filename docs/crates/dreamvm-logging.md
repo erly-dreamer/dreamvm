@@ -165,11 +165,12 @@ registry entries) are removed.
 
 ### Ring-buffer capacity / `VmConfig`
 
-The scope sources capacity from `dreamvm-config`'s `VmConfig`. That crate is
-still a W0 stub at B3 (B2 not landed), so the backend initialises with
-`ring::DEFAULT_CAPACITY` (1024) and exposes `backend::configure(capacity,
-primary)` as the seam B2 calls at VM start once `VmConfig` exists. This avoids
-a build-order coupling to an unbuilt crate.
+The scope sources capacity from `dreamvm-config`'s `VmConfig`. The backend
+initialises with `ring::DEFAULT_CAPACITY` (1024) and exposes
+`backend::configure(capacity, primary)` as the seam the daemon calls at VM
+start when `VmConfig` is available. The capacity knob is not yet wired through
+`VmConfig` at runtime -- it remains configurable via `backend::configure` but
+is not parsed from `dream.toml`. v0.6-IN.
 
 ### CBOR crashdump (Z2): schema, captured-vs-deferred, CLI seam
 

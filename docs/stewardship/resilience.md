@@ -66,8 +66,8 @@ not as performance targets:
 
 These caps exist so that pathological behaviour terminates the
 offending unit (process, module load) cleanly rather than
-destabilizing the VM. They are not the multi-tenant resource
-limits; that work is v0.5+.
+destabilizing the VM. They are correctness bounds, not resource-
+quota primitives.
 
 ## Fail-fast at framework invariants
 
@@ -174,12 +174,11 @@ acceptance.
 
 ## Single-scheduler assumptions accrete silently
 
-v0.5 ships a single-scheduler VM with K1 trapping; multi-scheduler
-is deferred to v0.6+. Each substrate decision today (a global
-trap registry, a thread-local `pending_trap`, a single
-`current_pid`) bakes in a single-scheduler invariant. By v0.6 the
-cost of unwinding them is larger than the cost of designing for
-multi-scheduler from the start.
+DREAM ships a single-scheduler VM with K1 trapping; multi-scheduler
+is active v0.6 work. Each substrate decision (a global trap registry,
+a thread-local `pending_trap`, a single `current_pid`) bakes in a
+single-scheduler invariant. The cost of unwinding them grows with
+each release; designing for multi-scheduler now is cheaper.
 
 Bias the simpler refactor that way. "Would this be different if I
 knew multi-scheduler was coming v0.6?" is a real question at every

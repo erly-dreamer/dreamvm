@@ -114,9 +114,10 @@ The four BIFs are thin option-parsers over this crate:
 - `binary_to_term/1` -> the decoded term; malformed / truncated bytes (including
   a bad version prefix) raise `badarg`.
 - `binary_to_term/2` -> accepts `[safe]` (and `[]`); any other option is
-  `badarg`. The `safe` restriction is **parsed but not enforced** at v0.4
-  (single-tenant trust); rejecting terms that create new atoms or external
-  funs/refs is multi-tenant-hardening work (v0.5+).
+  `badarg`. The `safe` restriction is **parsed but not enforced** (BEAM-parity
+  gap); rejecting terms that create new atoms or external funs/refs is a v0.6-IN
+  BEAM-compat item (the `[safe]` flag is a BEAM correctness feature, not
+  multi-tenant infrastructure).
 
 OTP source of truth: `erts/emulator/beam/external.c` `term_to_binary_1` /
 `term_to_binary_2` (option loop) and `binary_to_term_1` / `binary_to_term_2`
@@ -137,16 +138,15 @@ crate's conversion through the delegating wrapper.
 
 - Wire encode/decode of `erly_etf::Term` -> owned by `erly-etf`, not duplicated
   here.
-- Real zlib compression for `term_to_binary/2 [compressed]` -> deferred
-  follow-up (documented above); the BIF accepts the option and emits
-  uncompressed.
-- `safe` enforcement for `binary_to_term/2` -> multi-tenant hardening, v0.5+.
+- Real zlib compression for `term_to_binary/2 [compressed]` -> v0.6-IN
+  (BEAM parity); the BIF accepts the option and emits uncompressed.
+- `safe` enforcement for `binary_to_term/2` -> v0.6-IN (BEAM parity);
+  see the BIF semantics section above.
 - Shapes with no DREAM analogue (`BitBinary`, `Export`, `NewFun`,
   `AtomCacheRef`, inbound `Port`, `NativeRecord`) -> `UnsupportedTermShape`.
 - **Port serialization** (post-v0.4 residual). `Repr::Port` returns
   `UnsupportedTermShape` from `conv.rs`; `term_to_binary` cannot emit the
   OTP `V4_PORT_EXT` (tag 120) form. The Pid+Ref roundtrip is wired and
   tested (NEW_PID_EXT / NEWER_REFERENCE_EXT); the Port roundtrip test is
-  `#[ignore]`'d. *Engineering reason:* deferred until `dreamvm-port` wire
-  integration; ports are rarely serialized and DREAM port support is
-  limited. v0.5.
+  `#[ignore]`'d. v0.6-IN (BEAM parity; trigger: `dreamvm-port` wire
+  integration).

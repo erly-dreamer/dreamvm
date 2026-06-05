@@ -312,26 +312,18 @@ no catch point and the exception propagates. At v0.1 there is no
 
 ### Deferred (with engineering reason)
 
-- **Reduction-count oracle** (v0.2 C2) -- the exact reduction delta for each
-  fixture vs C BEAM is not yet pinned; only the direction is asserted.
-  *Engineering reason:* exact count assertions would be brittle until the full
-  per-instruction cost model and `ThroughputPolicy` land at v0.2. The return-value
-  and exception oracle entries are live.
-- **Full per-instruction cost model** (v0.2 A3) -- v0.1 uses uniform cost=1 via
-  `StandardCost`. The per-BIF cost annotation and per-instruction table land with
-  the `#[bif]` macro at A3. *Engineering reason:* cost model complexity is not
-  needed before a second policy exists to exercise it.
-- **`HeapExhausted` error variant** (v0.2 A6) -- the v0.1 stub heap does not
-  allocate or fail; `HeapExhausted` has no reachable trigger path until
-  `dreamvm-gc` integration. *Engineering reason:* unreachable variant adds noise.
-- **Trap-and-resume scheduler interaction** (v0.2 B2) -- the yield-check site is
-  present in `dispatch_loop` but the scheduler that handles it is a v0.2
-  deliverable. *Engineering reason:* the full path cannot be correctness-tested
-  without a scheduler.
-- **Full BEAM opcode coverage** (v0.2-v0.5) -- v0.1 implements ~16 opcodes for
-  the factorial and test-fixture path. Remaining BEAM core opcodes land
-  incrementally with `dreamvm-ir` lowering. *Engineering reason:* each opcode
-  needs an IR variant, a fixture, and a differential oracle.
+- **Reduction-count oracle** -- RESOLVED at v0.2 C2. Exact reduction delta
+  assertions are live in `interp_oracle.toml`.
+- **Full per-instruction cost model** -- RESOLVED at K1. Per-BIF cost annotation
+  landed with the `#[bif]` macro; ETS-scan charging is proportional to table size.
+- **`HeapExhausted` error variant** -- RESOLVED at v0.2 A6. `dreamvm-gc`
+  integration makes the heap failure path reachable.
+- **Trap-and-resume scheduler interaction** -- RESOLVED at K1. `InterpError::Trapped`
+  + `ProcessStatus::TrapWaiting` are the shipped shape; see v0.5 K1 section above.
+- **Full BEAM opcode coverage** -- v0.6-IN. v0.1 implemented ~16 opcodes; the
+  core opcode set grew through v0.5. Remaining BEAM opcodes (UTF match segments,
+  `bs_get_float2`, etc.) land when a fixture forces them; each needs an IR
+  variant, a fixture, and a differential oracle.
 - **Y-stack snapshot in `CatchFrame`** -- shipped: `CatchFrame { y_stack_depth }`
   records the `y_top` watermark at catch-push time. `raise_exception` restores
   `y_top` to that value rather than truncating `y_stack`, so data above the
@@ -546,30 +538,27 @@ Opcodes implemented:
 - `bs_get_position` / `bs_set_position` -- save/restore the bit offset as a
   small integer (backtracking / cross-function resume).
 
-**Deferred (with engineering reason):**
+**Deferred (with engineering reason) -- v0.6-IN:**
 - **Non-byte-aligned binary/tail results.** DREAM's `Repr::Binary` is
   byte-granular (`Vec<u8>`); it cannot represent a bitstring whose length is
   not a whole number of bytes or a sub-binary starting at a non-byte-aligned
   bit offset. The bit-extraction *math* is exact (sub-byte integer fields
   work), but a `binary`/`get_tail` command that would produce a
   non-byte-aligned result raises `UnsupportedInstruction` rather than
-  returning wrong bytes. *Engineering reason:* the bit-level
+  returning wrong bytes. v0.6-IN. *Engineering reason:* the bit-level
   heap-binary/sub-binary representation is owned by the GC binary rework;
   the common HTTP/header/proc_lib/logger shape
   (`<<Len:16, Type:8, Rest/binary>>`) is byte-aligned and fully supported.
 - **`utf8`/`utf16`/`utf32` match segments.** These do *not* appear in the
   OTP 28 `bs_match` command set -- the compiler emits separate
   `bs_get_utf8`/`bs_get_utf16`/`bs_get_utf32` opcodes for them. Those
-  opcodes are not yet lowered or dispatched. *Engineering reason:* they are
-  distinct opcodes with their own decode/dispatch, not part of the
-  `bs_match` command list this chunk owns; they land when a fixture forces
-  them (no proc_lib/logger/HTTP-header path observed needs UTF extraction in
-  a match). `test_tail` / `test_unit` are likewise folded by the compiler
-  into `ensure_exactly` / `ensure_at_least` before bytecode emission, so
-  they never appear as standalone `bs_match` commands in OTP 28 output.
+  opcodes are not yet lowered or dispatched. v0.6-IN. *Engineering reason:*
+  they are distinct opcodes with their own decode/dispatch; they land when a
+  fixture forces them (no proc_lib/logger/HTTP-header path observed needs
+  UTF extraction in a match).
 - **Float-in-match (`bs_get_float2`).** Separate opcode, not a `bs_match`
-  command; deferred with the UTF segments. *Engineering reason:* no current
-  blocker path extracts a float from a binary match.
+  command; deferred with the UTF segments. v0.6-IN. *Engineering reason:*
+  no current blocker path extracts a float from a binary match.
 
 ### v0.5 A2: real binary construction (construct/produce side)
 
@@ -600,18 +589,15 @@ The builder accumulates **bit-granularly**, so a sub-byte WebSocket frame
 header (`<<Fin:1, 0:3, Op:4, 0:1, Len:7>>` = 16 bits) packs correctly across
 byte boundaries and yields a normal byte-aligned binary.
 
-**Deferred (with engineering reason):**
+**Deferred (with engineering reason) -- v0.6-IN:**
 - **Non-byte-aligned construction *result*.** When the accumulated segments
   do not sum to a whole number of bytes (a genuine sub-byte bitstring like
   `<<1:1>>` as a standalone value), `BinaryBuilder::finish` returns
   `BuildError::Unaligned` and the handler raises `UnsupportedInstruction`
-  rather than fabricating bytes. *Engineering reason:* same as the match
-  side -- the bit-level bitstring `Repr` is owned by the GC binary rework.
-  The v0.5 acceptance path (HTTP responses, JSON via jason, WS frame
-  encoding) is byte-aligned: WS headers and full frames sum to byte
-  boundaries, so no acceptance-path build needs a sub-byte *result*.
-  Verified by `erlc -S`: a true sub-byte build (`<<A:1,B:1,C:1>>`) is the
-  only shape that hits this, and it is not on the acceptance path.
+  rather than fabricating bytes. v0.6-IN. *Engineering reason:* same as
+  the match side -- the bit-level bitstring `Repr` is owned by the GC
+  binary rework. The acceptance path (HTTP responses, JSON via jason, WS
+  frame encoding) is byte-aligned and fully supported.
 
 ### v0.5 A3: float-arithmetic opcode family
 
@@ -790,18 +776,10 @@ Companion landings:
   `(module, function, arity)` into the call frame for stack-trace generation in
   `dreamvm-error`. The frame shape needs agreement with `dreamvm-error`'s scope
   before v0.2 starts.
-- **`ProcessBifCtx` / `#[bif(wants_process = true)]` macro extension** (v0.3
-  open question). At v0.2 process BIFs are hand-written in `dreamvm-bif-erlang`
-  and dispatched via `ProcessBifTable` rather than the main `BifTable`. The
-  `#[bif]` macro does not yet support a `wants_process = true` attribute that
-  would generate the extended signature. The hand-written form is the explicit
-  v0.2 shape; the macro extension and process-BIF unification into a single
-  registry land at v0.3 when the multi-scheduler redesign revisits the signature.
-  *Engineering reason for v0.2 hand-written form*: extending the `#[bif]` macro
-  for process access would require changing the `ProcessBifCtx` type,
-  `BifProcess` trait, and macro expansion in a coordinated way that overlaps with
-  the v0.3 multi-threaded scheduler redesign. The hand-written shims are a
-  containable, well-documented exception.
+- **`ProcessBifCtx` / `#[bif(wants_process = true)]` macro extension** --
+  RESOLVED. `wants_process = true` shipped at v0.3 B3c / E2. Process BIFs
+  are dispatched via `ProcessBifTable` alongside the main `BifTable`; the
+  dispatch loop checks both registries at `CallExt`/`CallExtOnly` sites.
 - **`GcStrategy` trait methods.** Currently a marker-only trait; the hook
   methods (allocation trigger, minor/major collection entry points, root-walk
   callback) need to be settled with `dreamvm-gc` before v0.2 A6. The
@@ -818,23 +796,21 @@ Companion landings:
   forcing-function discipline: the right time to extract is when the
   second consumer exists.
 
-### Post-mortem follow-ups (v0.5 pickup)
+### Post-mortem follow-ups (v0.6 pickup)
 
-Items deferred from v0.3/v0.4 that need v0.5 attention.
+Items deferred from v0.3-v0.5 that need v0.6 attention.
 
 - **`ProcessImpl<P>` generic leakage in tests** (post-mortem G). The
-  public alias `Process = ProcessImpl<LatencyPolicy>` works at v0.3-v0.4
+  public alias `Process = ProcessImpl<LatencyPolicy>` works today
   because only LatencyPolicy exists. Many test sites + some BIF
-  call sites write `ProcessImpl<LatencyPolicy>` explicitly. v0.5
-  ThroughputPolicy lands -> wide update unless cleaned up. Cheap
-  find/replace; do as v0.5 W0-style cleanup.
+  call sites write `ProcessImpl<LatencyPolicy>` explicitly.
+  ThroughputPolicy landing -> wide update unless cleaned up. Cheap
+  find/replace. v0.6 cleanup.
 - **`InterpError::UnsupportedInstruction(String)` carries Debug-
   formatted opcode name** (post-mortem V). Debug format may change
   between Rust versions; downstream tools can't programmatically inspect
   "which opcode is missing". Fix: change to
-  `UnsupportedInstruction { name: &'static str }` -- mechanical edit
-  across the dispatch loop and every test that matches on the
-  variant. Deferred to v0.5.
+  `UnsupportedInstruction { name: &'static str }`. v0.6-IN.
 - **X-register file scale** (cross-ref post-mortem A). `x_regs:
   Vec<Term>` length 1024 per process. At Phoenix-LiveView scale
   (10k procs) that's ~320MB just for register files. NaN-boxing /
@@ -865,14 +841,14 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   `apply_fun`/`apply/2` hits `system_limit` at 256, far shallower than
   OTP's heap recursion (normal `Call`/`CallOnly` recursion is uncapped).
   Real fix is the full `apply_fun` trampoline + BIF reduction-trapping
-  (ties to the K3 reduction-accounting sub-project). v0.5.
+  (ties to the K3 reduction-accounting sub-project). v0.6-IN.
 - **Supervisor `max_restarts` cascade logic unverified** (C.4 residual).
   `g1d_supervisor_restart_end_to_end` covers one restart; whether DREAM's
   supervisor self-terminates when `{intensity, period}` is exceeded is
   untested for a core OTP behaviour. The `c4_supervisor_max_restarts_
   exceeded` test is `#[ignore]`'d, blocked on the timed-`receive`
   wall-clock substrate gap (see `dreamvm-sched.md`); the ignore masks the
-  unverified cascade correctness. v0.5.
+  unverified cascade correctness. v0.6-IN (BEAM-compat).
 - **`dispatch_loop` modularization remainder** (F.1 residual). Guards /
   guards / maps / data / binary opcode groups are extracted into
   submodules (`dispatch::{guards,maps,data,binary}`; the binary group
@@ -882,13 +858,13 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   reason:* no forcing function; finishing the split for its own sake is
   net-negative per simplicity.md. Continue when a v0.5 opcode addition
   forces it.
-- **f16 `bs_get_float2` decode direction unmodelled (G1 de-risk).** Binary
+- **f16 `bs_get_float2` decode direction unmodelled.** Binary
   *construction* of 16-bit floats (`bs_create_bin` float segment, 16-bit)
-  is implemented (RNE rounding pending H1); the *match* side -- `bs_get_float2`
-  extracting a 16-bit float from a binary -- is a separate opcode not yet
-  dispatched. Engineering reason: no Phoenix/Bandit/Tracker path matches a 16-bit
-  float segment; the WebSocket frame header parse uses integer/binary sub-byte
-  fields, not floats. A-tier feature work, not a G1 blocker.
+  is implemented (RNE rounding resolved at H1); the *match* side --
+  `bs_get_float2` extracting a 16-bit float from a binary -- is a separate
+  opcode not yet dispatched. v0.6-IN. Engineering reason: no
+  Phoenix/Bandit/Tracker path matches a 16-bit float segment; the WS frame
+  header parse uses integer/binary sub-byte fields, not floats.
 
 ## v0.5 Phase 4 opcode + dispatch additions (iters 47-52)
 

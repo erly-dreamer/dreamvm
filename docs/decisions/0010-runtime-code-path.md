@@ -48,13 +48,13 @@ Two mechanisms are kept separate:
    dependencies from a `mix`-compiled build tree -- all loaded on
    demand, none committed.
 
-`dreamvm-code-server` grows a real path resolver implementing
+`dreamvm-code-server` grew a real path resolver implementing
 `code:get_path/0`, `code:add_path/1`, `code:add_paths/1`,
 `code:ensure_loaded/1`, and `code:which/1`: it resolves a module name
 to a `.beam` on disk and loads it lazily, mirroring `code_server.erl`.
-This turns the v0.3 "informational" `{path, [Dir]}` handling into real
-resolution. The `.app` / `sys.config` / `vm.args` parsers deferred at
-v0.3 land alongside it.
+This turned the v0.3 "informational" `{path, [Dir]}` handling into real
+resolution. The `.app` / `sys.config` / `vm.args` parsers landed
+alongside it.
 
 **Path-source precedence (highest wins), BEAM-faithful:**
 

@@ -107,7 +107,7 @@ A feature-gated unsafe path lands only after C-tier (criterion)
 benchmarks demonstrate a meaningful win on a real workload:
 
 - **Threshold**: >=20% improvement on a representative benchmark
-  that maps to a v0.5 acceptance-test workload (Phoenix LiveView,
+  that maps to a named v0.6 production workload (Phoenix LiveView,
   process churn, distribution round-trips, etc.).
 - **Workload realism**: the benchmark must reflect what consumers
   actually do, not a synthetic microbenchmark that exercises the
@@ -189,22 +189,17 @@ match C BEAM.
 
 ## First applicants
 
-The following are v0.2-v0.4 candidates for the feature-gated
-unsafe pattern, in priority order based on expected impact:
+The following were identified as v0.2-v0.4 candidates for the
+feature-gated unsafe pattern. None cleared the measurement gate
+through v0.5; the safe path remains canonical in each case. If
+the v0.6 performance bar requires it, the criterion-evidence gate
+applies to each:
 
 1. **`dreamvm-gc/unsafe-arena`** -- raw-pointer arena copy phase.
-   First instance; the open question raised at A6's safe ship.
-   Evaluation: C4 benchmarks (v0.2 end) measure the safe path
-   against representative process-churn workloads; the unsafe
-   arena lands as a v0.3 chunk if the threshold is cleared.
 2. **`dreamvm-interp/unsafe-threaded-dispatch`** -- raw-pointer
-   instruction-pointer walking. Evaluation: C4 benchmarks
-   measure the safe `match` path; threaded dispatch is the
-   classic BEAM perf win.
+   instruction-pointer walking.
 3. **`dreamvm-mailbox/unsafe-linked-list`** -- O(1) selective-
-   receive removal via raw-pointer linked list. Evaluation:
-   v0.3 benchmark of pathological selective-receive workloads
-   (gen_server scattered messages, OTP supervisor floods).
+   receive removal via raw-pointer linked list.
 
 Each lands as a separate chunk with its own measurement evidence
 and the per-crate feature gate. Until then, the safe path is

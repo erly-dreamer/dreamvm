@@ -69,8 +69,8 @@ because it answers a specific behavioural question:
 - For `dreamvm-loader`: per-fixture entries comparing DREAM's
   in-memory module representation against `beam_disasm:file/1`
   output for the same `.beam` bytes.
-- For v0.3+ `dreamvm-distribution`: captured EPMD / dist byte
-  streams from a real OTP node handshake.
+- For `dreamvm-distribution` (v0.3+, shipped): captured EPMD / dist
+  byte streams from a real OTP node handshake.
 
 ## What gets a differential oracle
 

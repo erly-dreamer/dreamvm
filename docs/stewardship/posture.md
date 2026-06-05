@@ -20,36 +20,33 @@ pure-BEAM code observes BEAM semantics unchanged.
 
 ## Who DREAM is for
 
-Three notional consumer profiles, each with a representative worked
-example at `~/projects/dreamvm-docs/worked-examples/`:
+Two notional consumer profiles:
 
-1. **Multi-tenant serverless platforms.** Function-execution
-   platforms running untrusted user code. Want sandbox primitives,
-   per-tenant resource limits, observability, compliance. Headline
-   profile post-v0.5.
-2. **Rust-first low-latency services.** Trading engines, embedded
+1. **Rust-first low-latency services.** Trading engines, embedded
    systems, hardware adjacency. Want Rust as the primary language
    with BEAM semantics on top for supervision, hot reload, and
    distribution.
-3. **Single-binary CLIs.** Elixir-flavoured utilities that want to
+2. **Single-binary CLIs.** Elixir-flavoured utilities that want to
    ship without bundling the C BEAM. Want startup latency, static
    linking, cross-compilation.
 
 The v0.5 acceptance test (Phoenix LiveView clustered with PubSub +
-Presence, TLS, hot code reload) covers the OTP-application shape
-that all three profiles depend on.
+Presence, TLS, hot code reload) shipped and covers the OTP-application
+shape both profiles depend on.
 
 ## Project stage
 
-Pre-1.0. Design exploration complete (recorded in
-`~/projects/dreamvm-docs/`); implementation now in progress. Right
-design wins; no backcompat shims; dead variants get deleted; a
+Pre-1.0. Design exploration complete; implementation in progress.
+Right design wins; no backcompat shims; dead variants get deleted; a
 single 1.0 sweep eventually hardens the surface (ADR 0007).
 
-The roadmap is milestone-shaped, not crate-shaped. v0.1 ships
-factorial end-to-end; v0.2 adds spawn / scheduler / GC; v0.3 adds
-OTP behaviours + distribution; v0.4 adds JIT + Rust processes; v0.5
-ships the Phoenix LiveView acceptance test. Each milestone is
+The roadmap is milestone-shaped, not crate-shaped. v0.1 shipped
+factorial end-to-end; v0.2 added spawn / scheduler / GC; v0.3 added
+OTP behaviours + distribution; v0.4 added JIT + Rust processes; v0.5
+shipped the Phoenix LiveView clustered acceptance test. v0.6 is now
+in progress: production-grade BEAM replacement -- full OTP parity,
+comparable-or-better performance vs C BEAM, empty BEAM-shaped backlog.
+1.0 follows v0.6 after the API soak per ADR 0007. Each milestone is
 **complete and fit for purpose within its declared scope** before
 the next one starts; partial milestones are not a thing DREAM does.
 
