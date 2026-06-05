@@ -483,3 +483,39 @@ name `NodeCore`.
 `start_X` (consistent with this ADR's existing exclusion of
 `Session`). The `start_X` sweep covers `erly-rpc` and the
 owned-adapter `-live` families only.
+
+## Implementation status
+
+**Phase 1 (pilot pair, LANDED).** The Node-bound construction
+primitive (`NodePeerHandle` in
+`crates/erly-node-blocking/src/client_host.rs`) and its shared
+helper (`Node::start_client_parts` at
+`crates/erly-node-blocking/src/node.rs:2002`) are shipped. Two
+families ride that primitive today:
+
+- `Node::start_rpc` (`crates/erly-node-blocking/src/node.rs:1962`)
+  -- the canonical entry point for the multi-family adapter-
+  sharing case named in ADR 0024.
+- `Node::start_process_info_blocking`
+  (`crates/erly-node-blocking/src/node.rs:1985`) -- the
+  representative phase-9.5 `-blocking` family, demonstrating the
+  `with_adapter`-wrapping pattern (`(Client, Pid, Mailbox)` return
+  shape) every remaining family inherits.
+
+The pilot pair pins the shape: allocate a local pid via
+`NodeCore::allocate_client_pid`, bind the `NodePeerHandle` to the
+peer entry, wrap with the family's `with_adapter`, return
+`(Client, Pid, Mailbox)` (or, for `start_rpc`,
+`(Rpc, NodePeerHandle, Pid, Mailbox)` -- the bare-`Rpc` case
+returns the handle so the consumer can drive it).
+
+**Phase 2 (cross-family sweep, queued).** The remaining
+`-blocking` capability families enumerated in this ADR's *Scope*
+section above each take one `Node::start_X_blocking` method per
+the pilot shape. The sweep is queued in
+`docs/process/backlog.md` as the cross-cutting
+`Node::start_X_blocking sweep (ADR 0025)` entry. The engineering
+deferral is the coherent-chunk argument: ~13 families with the
+same mechanical shape are landed as one sweep, not per-family.
+The decision was made here; the queueing is scheduling, not a
+re-open of the design.
