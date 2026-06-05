@@ -911,8 +911,26 @@ Closed in v0.6 Chain D batch:
 - **HO BIF differential oracle** for `lists` + `maps`
   `fold`/`map`/`filter`/`foreach` + 16 others. Currently
   documentation-only; no assertions run.
-- **HO BIFs yieldable on long lists.** Today
-  `lists:foreach`/`foldl` over huge lists stalls scheduler.
+- **Native HO BIFs yieldable on long inputs (#72 investigation).**
+  `lists:map/2`, `foldl/3`, `filter/2`, `foreach/2`, `maps:map/2`,
+  `filter/2`, `fold/3` are NOT native intercepts -- they run via the
+  `lists.beam`/`maps.beam` Erlang body and yield naturally at every
+  fun call via the `fcalls` preemption path. The non-yielding path is
+  the native HO BIFs registered in `HoBifTable` (`lists:sort/2`,
+  `usort/2`, `merge/3`, `umerge/3`, `filtermap/2`, `zipwith/3`,
+  `zipwith3/4`; `maps:merge_with/3`, `intersect_with/3`,
+  `iterator/2` fun-order) which use sync `apply_fun` throughout.
+  Converting these to trap+resume requires: (a) changing
+  `HoBifTable::dispatch` return type from `Result<Term, Exception>` to
+  `Result<BifReturn, Exception>`; (b) adding multi-item
+  `ApplyFunContinuation` variants (list-tail + acc); (c) adding resume
+  handlers in `handle_sentinel_with_pending_apply_fun`. This IS the
+  "multi-item apply_fun trap+resume" substrate piece named in the plan.md
+  landmines. The `EtsFold` continuation is the template; the same
+  pattern applies to list/map iteration. Blocked on the
+  `HoBifTable::dispatch` signature change (multi-crate refactor touching
+  `dreamvm-bif-lists`, `dreamvm-bif-maps`, `dreamvm-interp`, and
+  `dreamvm-error`).
 - `re:` PCRE2 engine (currently RE2; no lookahead /
   lookbehind / backreferences).
 - `re:compile/2` options actually honored (`anchored`,
