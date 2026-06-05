@@ -53,10 +53,10 @@ tokio = { workspace = true }
 # real tokio runtime context. No BIF fires Trap yet; the polling loop is
 # dead in production until chunk 5 wires trap_io. Already a workspace dep.
 futures-util = { workspace = true }
+dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 
 [dev-dependencies]
 dreamvm-loader = { path = "../dreamvm-loader" }
-dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 serde = { workspace = true }

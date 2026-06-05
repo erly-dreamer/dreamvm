@@ -31,6 +31,7 @@ dreamvm-ir = { path = "../dreamvm-ir" }
 # `ets_registry` shape: a `&mut PortTable` threaded from the scheduler so the
 # `erlang:open_port/2`, `port_command/2`, `port_close/1`, `port_connect/2`,
 # and `port_info/1,2` intercepts can reach the authoritative port state.
+dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-process = { path = "../dreamvm-process" }

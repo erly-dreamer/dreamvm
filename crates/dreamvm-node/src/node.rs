@@ -1358,6 +1358,8 @@ impl DreamNode {
     /// avoids adding `dreamvm-logging` as a dep on `dreamvm-node` (which would
     /// be an upward violation: node is L9, logging is L7, and the layer map
     /// does not allow a downward dep from a lower layer to a higher one).
+    /// Return a tuple of `(node_name, creation, [(peer_name, peer_node_name, peer_creation)])` for crash dump.
+    #[allow(clippy::type_complexity)]
     pub fn node_crashdump_info(&self) -> (String, Option<u32>, Vec<(String, String, Option<u32>)>) {
         let name = self.local_name.as_str().to_owned();
         let creation = Some(self.node_creation());

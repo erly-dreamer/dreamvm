@@ -94,17 +94,30 @@ Cross-cutting clusters. Per-crate detail in scope docs.
   registry + atom table + BIF tables. Decompose into `Scheduler`
   (run loop) + `Environment` (code/atoms/modules/ets) +
   `ControllerSet` (OTP services). See `dreamvm-sched.md`.
-- **Per-VM isolation of global state.** `persistent_term::STORE`
-  and `socket_delivery::REGISTRY` are process-wide statics;
-  `async_bif::CURRENT_PID` is `thread_local`. Multi-VM tests share
-  these. Per-VM handles needed.
+- **Per-VM isolation of global state (Chain S Phase 1 -- partial).**
+  `persistent_term::STORE` is now per-VM (`Arc<PersistentTermTable>` on
+  `Scheduler`; threaded via `ProcessBifCtx`; interpreter intercepts
+  before BifTable). `erlang:system_info(schedulers/smp_support/
+  scheduler_id)` now reads from `ProcessBifCtx::scheduler_info` (also
+  landed in Phase 1). Remaining items needing Phase 2+:
+  - `socket_delivery::REGISTRY` -- process-wide `OnceLock<Mutex<Registry>>`.
+    Threading into socket BIFs requires per-VM handle in BIF call path;
+    deferred (30+ call sites in L6/L7 socket BIFs; requires threaded
+    `SocketDeliveryRegistry` in `ProcessBifCtx` and socket resource
+    constructors; Phase 2+).
+  - `async_bif::CURRENT_PID` -- `thread_local`. TLS is per-OS-thread;
+    each scheduler thread already has isolation. Observable issue only
+    if two schedulers run on the same thread (test isolation). Full
+    migration requires threading an attribution handle through socket BIF
+    constructors (same scope as socket_delivery migration). Deferred Phase 2+.
 - **`PortTable` Send+Sync** for multi-scheduler safety.
 - **Signal queue MPSC** instead of single-threaded `VecDeque` for
   multi-scheduler delivery.
 - **`DistInboxRouter` pid-affinity sharding** instead of single
   shard (`shards[0]`).
-- **`erlang:system_info(schedulers/smp_support/scheduler_id)`
-  dynamic** -- currently hardcoded `1` / `false` / `1`.
+- ~~**`erlang:system_info(schedulers/smp_support/scheduler_id)` dynamic**~~
+  -- DONE in Chain S Phase 1. Now reads from `ProcessBifCtx::scheduler_info`
+  threaded from the `Scheduler`.
 
 ## GC + reduction model (K3 cluster)
 

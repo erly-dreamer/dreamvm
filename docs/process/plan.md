@@ -52,9 +52,8 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**In flight:** Chain B keystone -- `erlang:trace/3` substrate. Landing in this
-session; see `docs/crates/dreamvm-bif-erlang.md` Chain B section for what
-landed and what remains deferred.
+**In flight:** Chain S Phase 1 -- per-VM isolation of global state (done).
+See commit for what landed.
 
 **Immediately next:** to be selected from `backlog.md` v0.6-IN
 clusters. The agent picking up should:

@@ -123,8 +123,9 @@ use dreamvm_code_server::{CodePath, CodeServer};
 use dreamvm_error::Class as ExceptionClass;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_gc::ForceCloseResourceDropHook;
-use dreamvm_interp::{Dispatcher, ProcessBifCtx, ProcessImpl, SchedulingPolicy};
+use dreamvm_interp::{Dispatcher, ProcessBifCtx, ProcessImpl, SchedulerInfo, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
+use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::{PortMessage, PortTable};
 use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, ProcessTable};
 use dreamvm_resources::{
@@ -551,6 +552,8 @@ pub struct Scheduler {
     ///
     /// Convention: `>= 0` = exit code; `-1` = reboot requested.
     pending_halt: Option<i32>,
+    /// Per-VM persistent-term store (Chain S Phase 1).
+    persistent_term_table: Arc<PtTable>,
 }
 
 impl Scheduler {
@@ -697,6 +700,7 @@ impl Scheduler {
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             pending_dist_replies: Vec::new(),
             pending_halt: None,
+            persistent_term_table: Arc::new(PtTable::new()),
         }
     }
 
@@ -708,6 +712,14 @@ impl Scheduler {
     /// `ProcessBifCtx` snapshot.
     pub fn set_init_args(&mut self, init_args: dreamvm_interp::InitArgs) {
         self.init_args = init_args;
+    }
+
+    /// Access the per-VM persistent-term store.
+    ///
+    /// Test code uses this to call `dreamvm_persistent_term::diag_get` and
+    /// `dreamvm_persistent_term::reset_for_test` without going through the interpreter.
+    pub fn persistent_term_table(&self) -> &PtTable {
+        &self.persistent_term_table
     }
 
     /// Access the runtime code search path (D1b).
@@ -1386,6 +1398,12 @@ impl Scheduler {
                     &mut self.application_controller as &mut dyn dreamvm_interp::AcDispatch,
                 ),
                 halt_request: Some(&mut self.pending_halt),
+                persistent_term_table: Some(Arc::clone(&self.persistent_term_table)),
+                scheduler_info: Some(SchedulerInfo {
+                    scheduler_count: 1,
+                    scheduler_id: 1,
+                    smp_support: false,
+                }),
             };
             // K1: publish the running pid so a blocking-I/O BIF can attribute
             // newly created socket/TLS resources to their owner process. Set

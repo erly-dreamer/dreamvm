@@ -25,6 +25,7 @@ use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg, Instruction,
     Label, Operand, Register,
 };
+use dreamvm_persistent_term::PersistentTermTable;
 use dreamvm_process::{DebugFuture, ProcessTable, Signal, SignalDispatch};
 use dreamvm_term::{AtomIndex, BifRef, FunClosure, Pid, Repr, Term};
 use thiserror::Error;
@@ -444,6 +445,31 @@ pub struct ProcessBifCtx<'a> {
     ///
     /// `None` means no halt was requested this slot.
     pub halt_request: Option<&'a mut Option<i32>>,
+    /// Per-VM persistent-term store (Chain S Phase 1).
+    pub persistent_term_table: Option<Arc<PersistentTermTable>>,
+    /// Per-VM scheduler configuration (Chain S Phase 1).
+    pub scheduler_info: Option<SchedulerInfo>,
+}
+
+/// Per-VM scheduler info for `erlang:system_info/1` (Chain S Phase 1).
+#[derive(Debug, Clone, Copy)]
+pub struct SchedulerInfo {
+    /// Total scheduler count (`schedulers` / `schedulers_online`). Currently 1.
+    pub scheduler_count: u32,
+    /// ID of the scheduler driving this slot (`scheduler_id`). Currently 1.
+    pub scheduler_id: u32,
+    /// Whether SMP is enabled (`smp_support`). Currently false.
+    pub smp_support: bool,
+}
+
+impl Default for SchedulerInfo {
+    fn default() -> Self {
+        Self {
+            scheduler_count: 1,
+            scheduler_id: 1,
+            smp_support: false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3891,8 +3917,20 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
             Some(Term::from(count))
         }
         "process_limit" => Some(Term::from(262_144_i64)),
-        "schedulers" | "schedulers_online" => Some(Term::from(1_i64)),
-        "scheduler_id" => Some(Term::from(1_i64)),
+        "schedulers" | "schedulers_online" => {
+            let n = ctx
+                .scheduler_info
+                .map(|s| s.scheduler_count as i64)
+                .unwrap_or(1);
+            Some(Term::from(n))
+        }
+        "scheduler_id" => {
+            let id = ctx
+                .scheduler_info
+                .map(|s| s.scheduler_id as i64)
+                .unwrap_or(1);
+            Some(Term::from(id))
+        }
         "logical_processors" | "logical_processors_available" | "logical_processors_online" => {
             let n = std::thread::available_parallelism()
                 .map(|p| p.get() as i64)
@@ -3921,7 +3959,13 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
             Some(tuple(vec![atom("unix"), family]))
         }
         "thread_pool_size" => Some(Term::from(0_i64)),
-        "smp_support" => Some(atom("false")),
+        "smp_support" => {
+            let smp = ctx
+                .scheduler_info
+                .map(|s| if s.smp_support { "true" } else { "false" })
+                .unwrap_or("false");
+            Some(atom(smp))
+        }
         // `endian` -- host endianness as a code-point-stream atom `little` |
         // `big`. Elixir's `System.endianness/0` exposes this (`lib/elixir/
         // lib/system.ex` `def endianness do :erlang.system_info(:endian) end`)
@@ -7057,6 +7101,57 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
     }
 
+    /// Try the `persistent_term:*` intercept (Chain S Phase 1).
+    ///
+    /// Routes all `persistent_term:*` calls through the per-VM PersistentTermTable.
+    fn try_intercept_persistent_term(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "persistent_term" {
+            return None;
+        }
+        let table = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.persistent_term_table.clone())?;
+
+        let args: Vec<Term> = (0..arity as usize)
+            .map(|i| self.process.x_regs[i].clone())
+            .collect();
+
+        let result = dreamvm_persistent_term::dispatch::dispatch(
+            module_name,
+            func_name,
+            arity,
+            &args,
+            &table,
+        )?;
+
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+
+        Some(match result {
+            Ok(dreamvm_error::BifReturn::Term(v)) => self.finish_intercept_value(v, is_tail),
+            Ok(dreamvm_error::BifReturn::Trap(_)) => {
+                unreachable!("persistent_term BIFs do not trap")
+            }
+            Ok(dreamvm_error::BifReturn::ApplyFunCall { .. }) => {
+                unreachable!("persistent_term BIFs are not HO BIFs")
+            }
+            Err(exc) => Err(InterpError::Exception(exc)),
+        })
+    }
+
     /// Try the `erlang:apply/3` intercept. Returns `None` for non-apply MFAs;
     /// `Some(Ok(step))` when handled (caller returns the step); `Some(Err(_))`
     /// on badarg / undef / BIF failure.
@@ -7788,6 +7883,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_port(module_name, func_name, dest_arity, dest.arity, false)
         {
             return res;
+        } else if let Some(res) = self.try_intercept_persistent_term(
+            module_name,
+            func_name,
+            dest_arity,
+            dest.arity,
+            false,
+        ) {
+            return res;
         } else {
             match self.bif_table.lookup(module_name, func_name, dest_arity) {
                 Some(bif_ref) => {
@@ -8435,6 +8538,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return res;
         } else if let Some(res) =
             self.try_intercept_port(module_name, func_name, dest_arity, dest.arity, true)
+        {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_persistent_term(module_name, func_name, dest_arity, dest.arity, true)
         {
             return res;
         } else {
@@ -13705,6 +13812,8 @@ mod tests {
             init_args: Some(&init_args),
             ac_query: None,
             halt_request: Some(&mut halt),
+            persistent_term_table: None,
+            scheduler_info: None,
         };
 
         let result = dispatch_init(&mut process, &mut ctx, func_name, arity);
@@ -15403,6 +15512,8 @@ mod tests {
             port_table: None,
             ac_query: None,
             halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -17689,6 +17800,8 @@ mod tests {
             port_table: None,
             ac_query: None,
             halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
         };
 
         let result = run(&mut process, &module, &bif_table, Some(&mut ctx))
@@ -17757,6 +17870,8 @@ mod tests {
             port_table: None,
             ac_query: None,
             halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
         };
 
         let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
@@ -17900,6 +18015,8 @@ mod tests {
             port_table: None,
             ac_query: None,
             halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -17988,6 +18105,8 @@ mod tests {
             port_table: None,
             ac_query: None,
             halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -18084,6 +18203,8 @@ mod tests {
             port_table: None,
             ac_query: None,
             halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -18236,6 +18357,8 @@ mod tests {
             port_table: None,
             ac_query: None,
             halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
         };
 
         // Return value is X(0) -- the first message received.
@@ -18363,6 +18486,8 @@ mod tests {
                 port_table: None,
                 ac_query: None,
                 halt_request: None,
+                persistent_term_table: None,
+                scheduler_info: None,
             };
 
             dispatch_loop::<LatencyPolicy>(
@@ -18459,6 +18584,8 @@ mod tests {
             port_table: None,
             ac_query: None,
             halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
         };
 
         let result = dispatch_loop::<LatencyPolicy>(
@@ -18722,6 +18849,8 @@ mod tests {
                 port_table: None,
                 ac_query: None,
                 halt_request: None,
+                persistent_term_table: None,
+                scheduler_info: None,
             };
 
             let result = dispatch_loop::<LatencyPolicy>(
@@ -18873,6 +19002,8 @@ mod tests {
             port_table: None,
             ac_query: None,
             halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
         };
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
     }
