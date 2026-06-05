@@ -53,8 +53,8 @@ compose against that crate directly.
 
 This crate is the blocking client half of the `erly-pg` capability
 triplet (ADR 0029). The sans-io codec is `erly-pg`; the tokio sibling
-is `erly-pg-tokio` (Wave 4 work). All three share the same wire shape
-and method names.
+is `erly-pg-tokio` (Status: ready). All three share the same wire
+shape and method names.
 
 See `docs/stewardship/capability-family-shape.md` for the cross-crate
 shape conventions (entry points, BadRpc lifting, group-leader handling,
@@ -79,18 +79,20 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   with no `erly-node-blocking` use this path. This is the only
   constructor shipping today.
 
-- **Node-bound** (`Node::start_pg_blocking`, anticipated;
-  hosted on `erly-node-blocking` per ADR 0025). When a
-  consumer is running a `erly_node_blocking::Node`, the Node-bound
-  constructor borrows a real local pid from the Node's
-  `ProcessRegistry`, binds this client to it, and returns the
-  pid to the consumer so they can `recv` on the mailbox.
-  Reply routing lands in a real mailbox; `group_leader:
-  self_pid` becomes meaningful (IO arrives as messages, not
-  silent drops); peer-side `process_info(Pid, ...)` sees a
-  real live pid. Lands when the first Node-hosted consumer
-  materialises (likely Wave-4 alongside `erly-node-blocking`'s
-  buildout).
+- **Node-bound** (`Node::start_pg_blocking`, queued; hosted on
+  `erly-node-blocking` per ADR 0025). When a consumer is running
+  a `erly_node_blocking::Node`, the Node-bound constructor
+  borrows a real local pid from the Node's `ProcessRegistry`,
+  binds this client to it, and returns the pid to the consumer
+  so they can `recv` on the mailbox. Reply routing lands in a
+  real mailbox; `group_leader: self_pid` becomes meaningful (IO
+  arrives as messages, not silent drops); peer-side
+  `process_info(Pid, ...)` sees a real live pid. The
+  `NodePeerHandle` adapter-borrow primitive is shipped and
+  driving the pilot pair (`Node::start_rpc` /
+  `Node::start_process_info_blocking`); the per-family methods
+  land via the `Node::start_X_blocking sweep` entry in
+  `docs/process/backlog.md`.
 
 The two constructors share the rest of the public surface; the
 typed BIF methods and the error type are identical on either
@@ -137,7 +139,7 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
   model: this crate trusts its peer is cookie-authenticated.
   Adversarial-input handling is not a goal.
 - **Tokio / async drive loop.** Out of domain for this crate;
-  the tokio sibling `erly-pg-tokio` is planned Wave 4 work per
+  the tokio sibling `erly-pg-tokio` is `Status: ready` per
   ADR 0028 / ADR 0029. The blocking `Adapter` trait covers
   this crate; the `AsyncAdapter` sibling (ADR 0030) backs the
   tokio variant.
@@ -145,15 +147,16 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
 ### Deferred (with engineering reason)
 
 - **`Node::start_pg_blocking` constructor.** Per ADR 0025, the
-  Node-bound entry point lives on `erly-node-blocking` rather than
-  `PgClient`. The adapter-borrow primitive (`NodePeerHandle`,
-  `crates/erly-node-blocking/src/client_host.rs`) is shipped, and
-  `Node::start_rpc` / `Node::start_process_info_blocking` already
-  use it. Engineering reason: no consumer has surfaced for a
-  pg-specific Node-bound shim, so the wiring sits as a
-  consumer-triggered follow-up rather than landing speculatively.
-  The scope doc section above documents the constructor shape;
-  adding the entry point is mechanical when a consumer arrives.
+  Node-bound entry point lives on `erly-node-blocking` rather
+  than `PgClient`. The adapter-borrow primitive
+  (`NodePeerHandle`, `crates/erly-node-blocking/src/client_host.rs`)
+  is shipped and `Node::start_rpc` /
+  `Node::start_process_info_blocking` already ride it as the
+  pilot pair. Engineering reason: the remaining ~17 families
+  land as one coherent sweep, not per-family -- queued as the
+  `Node::start_X_blocking sweep (ADR 0025)` entry in
+  `docs/process/backlog.md`. **Trigger:** the focused sweep
+  pass scheduled on that backlog entry.
 
 ## Definition of done for v0.1
 

@@ -35,8 +35,9 @@ crate directly.
 
 This crate is the blocking client half of the `erly-file` capability
 triplet (ADR 0029). The sans-io codec is `erly-file`; the tokio sibling
-is `erly-file-tokio` (Wave 4 work). All three share the same wire shape
-and method names.
+`erly-file-tokio` is queued (no scope doc yet). The blocking and
+sans-io halves share their wire shape and method names with the future
+tokio sibling.
 
 See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
 conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
@@ -64,8 +65,11 @@ Per ADR 0024, three constructors serve three distinct consumer profiles:
    `-blocking` clients from different BIF families share one dist
    connection through the Node; identity is real. The entry point
    cannot live on `FileClient` itself without violating the layer rule
-   (`erly-node-blocking` is layer 7, this crate is layer 5). Lands when the
-   first Node-hosted consumer materialises.
+   (`erly-node-blocking` is layer 7, this crate is layer 5). The
+   `NodePeerHandle` adapter-borrow primitive is shipped and driving the
+   pilot pair (`Node::start_rpc` / `Node::start_process_info_blocking`);
+   the per-family methods land via the `Node::start_X_blocking sweep`
+   entry in `docs/process/backlog.md`.
 
 ## Scope
 
@@ -139,15 +143,16 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 
 ### Deferred (with engineering reason)
 
-- **`Node::start_file_blocking` constructor.** Per ADR 0025, the Node-bound
-  entry point lives on `erly-node-blocking` rather than `FileClient`. The
-  adapter-borrow primitive (`NodePeerHandle`,
-  `crates/erly-node-blocking/src/client_host.rs`) is shipped, and
-  `Node::start_rpc` / `Node::start_process_info_blocking` already use it.
-  Engineering reason: no consumer has surfaced for a file-specific
-  Node-bound shim, so the wiring sits as a consumer-triggered
-  follow-up. The entry-point shape is documented above; adding the
-  constructor is mechanical when a consumer arrives.
+- **`Node::start_file_blocking` constructor.** Per ADR 0025, the
+  Node-bound entry point lives on `erly-node-blocking` rather than
+  `FileClient`. The adapter-borrow primitive (`NodePeerHandle`,
+  `crates/erly-node-blocking/src/client_host.rs`) is shipped and
+  `Node::start_rpc` / `Node::start_process_info_blocking` already
+  ride it as the pilot pair. Engineering reason: the remaining ~17
+  families land as one coherent sweep, not per-family -- queued as
+  the `Node::start_X_blocking sweep (ADR 0025)` entry in
+  `docs/process/backlog.md`. **Trigger:** the focused sweep pass
+  scheduled on that backlog entry.
 - **`+fnu` binary filename mode for `list_dir`.** Blocked on the codec
   sibling's strategy for detecting the OTP flag; see `erly-file.md`.
 
