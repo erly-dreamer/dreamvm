@@ -33,3 +33,8 @@ cached_atom!(atom_einval, "einval");
 cached_atom!(atom_nxdomain, "nxdomain");
 cached_atom!(atom_once, "once");
 cached_atom!(atom_eafnosupport, "eafnosupport");
+cached_atom!(atom_emfile, "emfile");
+cached_atom!(atom_etimedout, "etimedout");
+cached_atom!(atom_enotconn, "enotconn");
+cached_atom!(atom_eacces, "eacces");
+cached_atom!(atom_infinity, "infinity");

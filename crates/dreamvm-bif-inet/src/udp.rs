@@ -195,9 +195,18 @@ fn io_error_term(e: &std::io::Error) -> Term {
     let atom = match e.kind() {
         ErrorKind::AddrInUse => crate::atoms::atom_eaddrinuse(),
         ErrorKind::ConnectionRefused => crate::atoms::atom_econnrefused(),
-        ErrorKind::TimedOut => atom_timeout(),
-        ErrorKind::UnexpectedEof | ErrorKind::NotConnected => atom_closed(),
-        _ => atom_closed(),
+        ErrorKind::TimedOut => crate::atoms::atom_etimedout(),
+        ErrorKind::NotConnected => crate::atoms::atom_enotconn(),
+        ErrorKind::PermissionDenied => crate::atoms::atom_eacces(),
+        ErrorKind::UnexpectedEof => atom_closed(),
+        _ => {
+            // POSIX EMFILE = 24. See tcp.rs `io_error_term` for rationale.
+            #[cfg(unix)]
+            if let Some(24) = e.raw_os_error() {
+                return Term::atom(crate::atoms::atom_emfile());
+            }
+            atom_closed()
+        }
     };
     Term::atom(atom)
 }

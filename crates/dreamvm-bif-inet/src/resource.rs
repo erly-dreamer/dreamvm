@@ -290,6 +290,31 @@ pub struct SocketState {
     /// `controlling_process/2` re-targets the owner by id. A `std::sync::Mutex`
     /// so it is mutable from inside a `Resource::with_value` closure.
     delivery_id: std::sync::Mutex<Option<u64>>,
+    /// Write timeout for `gen_tcp:send/2`, set by `inet:setopts({send_timeout, N})`.
+    ///
+    /// `None` means no timeout (indefinite, the default). `Some(ms)` races the
+    /// write against a tokio timeout; on expiry the BIF returns `{error, timeout}`.
+    /// If `send_timeout_close` is also set the socket is closed on timeout.
+    ///
+    /// OTP: `inet_drv.c` `tcp_inet_ctl(INET_REQ_SETOPTS)` stores `send_timeout`
+    /// in `tcp_descriptor.send_timeout`; `tcp_send_or_shutdown` checks it before
+    /// each write syscall.
+    pub(crate) send_timeout_ms: std::sync::Mutex<Option<u64>>,
+    /// Whether to close the socket on `send_timeout` expiry.
+    ///
+    /// OTP: `inet:setopts({send_timeout_close, true})`. When true, the socket
+    /// is closed (not just the BIF returning `{error, timeout}`) so the
+    /// connection is definitively torn down after a send stall.
+    pub(crate) send_timeout_close: std::sync::Mutex<bool>,
+    /// Per-socket `active_count` for `{active, N}` mode.
+    ///
+    /// Tracks the current Multi-mode delivery count so that a negative-delta
+    /// `setopts({active, -N})` can decrement it. The delivery registry
+    /// (`socket_delivery`) is the authoritative state for an armed reader; this
+    /// field is the shadow copy accessible synchronously from `with_value`.
+    ///
+    /// OTP: `inet_drv.c` `inet_descriptor.active_count` (Sint16).
+    pub(crate) active_count: std::sync::Mutex<i32>,
 }
 
 impl SocketState {
@@ -329,6 +354,9 @@ impl SocketState {
             },
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
+            send_timeout_ms: std::sync::Mutex::new(None),
+            send_timeout_close: std::sync::Mutex::new(false),
+            active_count: std::sync::Mutex::new(0),
         }
     }
 
@@ -359,6 +387,54 @@ impl SocketState {
     /// Record the active-mode delivery registration id (first arming only).
     pub(crate) fn set_delivery_id(&self, id: u64) {
         *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
+    }
+
+    /// Return the send timeout in milliseconds, if set.
+    pub(crate) fn send_timeout_ms(&self) -> Option<u64> {
+        *self
+            .send_timeout_ms
+            .lock()
+            .expect("send_timeout_ms mutex poisoned")
+    }
+
+    /// Set the send timeout in milliseconds. `None` clears it (no timeout).
+    pub(crate) fn set_send_timeout_ms(&self, ms: Option<u64>) {
+        *self
+            .send_timeout_ms
+            .lock()
+            .expect("send_timeout_ms mutex poisoned") = ms;
+    }
+
+    /// Return whether the socket should be closed on send timeout.
+    pub(crate) fn send_timeout_close(&self) -> bool {
+        *self
+            .send_timeout_close
+            .lock()
+            .expect("send_timeout_close mutex poisoned")
+    }
+
+    /// Set the send_timeout_close flag.
+    pub(crate) fn set_send_timeout_close(&self, val: bool) {
+        *self
+            .send_timeout_close
+            .lock()
+            .expect("send_timeout_close mutex poisoned") = val;
+    }
+
+    /// Return the current active_count (the shadow copy).
+    pub(crate) fn active_count(&self) -> i32 {
+        *self
+            .active_count
+            .lock()
+            .expect("active_count mutex poisoned")
+    }
+
+    /// Set the active_count shadow copy.
+    pub(crate) fn set_active_count(&self, n: i32) {
+        *self
+            .active_count
+            .lock()
+            .expect("active_count mutex poisoned") = n;
     }
 }
 
@@ -440,13 +516,28 @@ pub fn spawn_socket_reader(
 
 /// Map a read-side `std::io::Error` to an OTP POSIX reason atom name for the
 /// `{tcp_error, S, Reason}` / `{ssl_error, S, Reason}` message.
+///
+/// Mirrors `io_error_term` in `tcp.rs` / `udp.rs` but returns a `String`
+/// (used by the active-mode reader task which cannot reach Term constructors
+/// directly). The atom names match `erl_errno_id` in OTP's
+/// `erts/emulator/beam/erl_errno_str.c`.
 fn io_error_reason(e: &std::io::Error) -> String {
     match e.kind() {
         std::io::ErrorKind::ConnectionReset => "econnreset",
         std::io::ErrorKind::ConnectionAborted => "econnaborted",
         std::io::ErrorKind::TimedOut => "etimedout",
-        std::io::ErrorKind::NotConnected | std::io::ErrorKind::UnexpectedEof => "closed",
-        _ => "closed",
+        std::io::ErrorKind::NotConnected => "enotconn",
+        std::io::ErrorKind::PermissionDenied => "eacces",
+        std::io::ErrorKind::UnexpectedEof => "closed",
+        _ => {
+            // POSIX EMFILE = 24. Rare on read path but possible if accept
+            // runs into fd-table exhaustion on the reader task.
+            #[cfg(unix)]
+            if let Some(24) = e.raw_os_error() {
+                return "emfile".to_string();
+            }
+            "closed"
+        }
     }
     .to_string()
 }
