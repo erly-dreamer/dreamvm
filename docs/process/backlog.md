@@ -112,13 +112,6 @@ Each names the trigger that promotes it.
   repr in `dreamvm-term` (scope-doc Open Question) or a buffer-
   coalescing fast path in `BinaryBuilder`.
 
-- **`cached_module_repr` uses `Mutex<HashMap>` keyed on
-  byte-pointer.** Brief lookup hold, but every concurrent
-  `Scheduler::new` serialises on it. Trigger: adding a third
-  embedded fixture, or a profile showing contention in `cargo
-  test`'s parallel harness. Fix: per-fixture `OnceLock<Arc<
-  ModuleRepr>>`.
-
 - **Iter-30's refresh does `Arc::clone(ctx.module_table)` on every
   dispatch entry.** O(1) atomic increment but per-slot. If slot
   count dominates over a long daemon (~10^9 slots), the atomic ops

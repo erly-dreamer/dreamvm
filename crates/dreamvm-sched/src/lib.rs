@@ -132,6 +132,51 @@ impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Per-fixture parse caches (OnceLock<Arc<ModuleRepr>>)
+//
+// Parsing is a pure function of the embedded bytes.  Each fixture has its
+// own `OnceLock` so concurrent `Scheduler::new` calls never serialise on a
+// shared lock: the first caller for a given fixture pays the parse cost;
+// every subsequent caller gets the cached `Arc` with a single atomic load.
+// The lowering step still runs per-`Scheduler` because it folds in the
+// caller's `atom_table` + `bif_table` references.
+// ---------------------------------------------------------------------------
+
+static APP_MASTER_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
+    std::sync::OnceLock::new();
+static BOOT_DRIVER_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
+    std::sync::OnceLock::new();
+static DREAM_LOG_HANDLER_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
+    std::sync::OnceLock::new();
+
+fn app_master_repr() -> Arc<dreamvm_loader::ModuleRepr> {
+    Arc::clone(APP_MASTER_REPR.get_or_init(|| {
+        Arc::new(
+            dreamvm_loader::parse_beam(APP_MASTER_BEAM)
+                .expect("dreamvm_app_master.beam: committed fixture failed to parse"),
+        )
+    }))
+}
+
+fn boot_driver_repr() -> Arc<dreamvm_loader::ModuleRepr> {
+    Arc::clone(BOOT_DRIVER_REPR.get_or_init(|| {
+        Arc::new(
+            dreamvm_loader::parse_beam(BOOT_DRIVER_BEAM)
+                .expect("dreamvm_boot_driver.beam: committed fixture failed to parse"),
+        )
+    }))
+}
+
+fn dream_log_handler_repr() -> Arc<dreamvm_loader::ModuleRepr> {
+    Arc::clone(DREAM_LOG_HANDLER_REPR.get_or_init(|| {
+        Arc::new(
+            dreamvm_loader::parse_beam(dreamvm_logging::DREAM_LOG_HANDLER_BEAM)
+                .expect("dream_log_handler.beam: committed fixture failed to parse"),
+        )
+    }))
+}
+
 /// Lower + register every DREAM-shipped boot fixture into a fresh module table.
 ///
 /// Called once by [`Scheduler::new`]; an error is an unrecoverable wiring fault
@@ -144,21 +189,20 @@ impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
 /// **Parse cache.** `Scheduler::new` is called repeatedly across the test
 /// suite (every `Vm::run_scheduled` builds a fresh Scheduler), and beam
 /// binary decoding (atom-table / literal / chunk parsing) is the dominant
-/// cost of preload. Parsing is a pure function of the embedded bytes, so
-/// each fixture's `ModuleRepr` is cached behind a process-wide `OnceLock`
-/// keyed by the byte pointer. The lowering step still runs per-Scheduler
-/// because it embeds the caller's `atom_table` + `bif_table` references in
-/// the resulting `DreamModule`.
+/// cost of preload. Each fixture's `ModuleRepr` is cached in its own
+/// `OnceLock<Arc<ModuleRepr>>`; concurrent `Scheduler::new` calls never
+/// serialise. The lowering step still runs per-Scheduler because it embeds
+/// the caller's `atom_table` + `bif_table` references in the resulting
+/// `DreamModule`.
 fn preload_embedded_modules(
-    modules: &[(&'static str, &[u8])],
+    modules: &[(&'static str, Arc<dreamvm_loader::ModuleRepr>)],
     atom_table: &AtomTable,
     bif_table: &BifTable,
     export_registry: &ExportRegistry,
 ) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
     let mut map: HashMap<AtomIndex, Arc<DreamModule>> = HashMap::new();
-    for (label, bytes) in modules {
-        let repr = cached_module_repr(label, bytes);
-        let module = dreamvm_ir::lower(&repr, &SchedAtomLowerer(atom_table), bif_table)
+    for (label, repr) in modules {
+        let module = dreamvm_ir::lower(repr, &SchedAtomLowerer(atom_table), bif_table)
             .unwrap_or_else(|e| panic!("{label}.beam: committed fixture failed to lower: {e:?}"));
         let name_idx = atom_table
             .intern(repr.name.as_str())
@@ -178,33 +222,6 @@ fn preload_embedded_modules(
         map.insert(name_idx, Arc::new(module));
     }
     Arc::new(map)
-}
-
-/// Return the parsed `ModuleRepr` for a DREAM-shipped fixture, parsing on
-/// first call and caching the result for the rest of the process lifetime.
-///
-/// Uses the byte-slice pointer identity as the cache key (each fixture is a
-/// distinct `&'static [u8]` produced by `include_bytes!`, so the address is
-/// stable). The cache lives in a process-wide map; the first
-/// `Scheduler::new` for a given fixture pays the parse cost, every
-/// subsequent `Scheduler::new` reuses the cached `Arc<ModuleRepr>` and only
-/// pays the IR lowering cost.
-fn cached_module_repr(label: &'static str, bytes: &[u8]) -> Arc<dreamvm_loader::ModuleRepr> {
-    use std::sync::Mutex;
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<usize, Arc<dreamvm_loader::ModuleRepr>>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = bytes.as_ptr() as usize;
-    let mut guard = cache.lock().expect("preload-repr cache poisoned");
-    if let Some(repr) = guard.get(&key) {
-        return Arc::clone(repr);
-    }
-    let repr = Arc::new(
-        dreamvm_loader::parse_beam(bytes)
-            .unwrap_or_else(|e| panic!("{label}.beam: committed fixture failed to parse: {e:?}")),
-    );
-    guard.insert(key, Arc::clone(&repr));
-    repr
 }
 
 // ---------------------------------------------------------------------------
@@ -563,13 +580,13 @@ impl Scheduler {
         // application:start.
         let module_table = preload_embedded_modules(
             &[
-                ("dreamvm_app_master", APP_MASTER_BEAM),
-                ("dreamvm_boot_driver", BOOT_DRIVER_BEAM),
+                ("dreamvm_app_master", app_master_repr()),
+                ("dreamvm_boot_driver", boot_driver_repr()),
                 // The DREAM OTP logger handler: `dream_log_handler:log/2` is
                 // called by `logger_backend` for every event that passes the
                 // handler-chain filters. Preloaded so it is available immediately
                 // after `logger_server` starts (before any `ensure_all_started`).
-                ("dream_log_handler", dreamvm_logging::DREAM_LOG_HANDLER_BEAM),
+                ("dream_log_handler", dream_log_handler_repr()),
             ],
             &atom_table,
             &bif_table,
