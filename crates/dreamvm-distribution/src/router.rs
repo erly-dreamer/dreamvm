@@ -816,7 +816,11 @@ pub fn apply_events_to_table(
 
             DistEvent::Unlink { to, from, id } => {
                 // `Signal::Unlink.from` is `dreamvm_term::Pid`.
-                let signal = Signal::Unlink { from: from.clone() };
+                // Pass the distribution id so the drain loop replies correctly.
+                let signal = Signal::Unlink {
+                    from: from.clone(),
+                    id,
+                };
                 // Already stripped at collect time; unwrap wrapper only.
                 let key = to.clone().into_inner();
                 if let Some(proc) = table.get_mut(&key) {
@@ -1690,6 +1694,7 @@ pub fn route_message(
         DistMessage::UnlinkId { id, from, to } => {
             let signal = Signal::Unlink {
                 from: DreamPid::new(from.clone()),
+                id,
             };
             match push_signal_to(table, &to, signal) {
                 RouteOutcome::SignalPushed { to: pushed_to } if id != 0 => {

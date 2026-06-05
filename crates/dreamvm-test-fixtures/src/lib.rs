@@ -290,6 +290,23 @@ static G3_CODE_CHANGE_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_code_cha
 // OTP: gen_server.erl:2668 (catch), sys.erl:do_change_code/5 (error wrapping).
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// v0.6 process-model fixtures: async unlink protocol, error_handler flag,
+// max_heap_size flag.
+// ---------------------------------------------------------------------------
+
+/// Async unlink protocol: link/unlink with concurrent exit; verifies ack semantics.
+/// OTP `bif.c::unlink_1` + `erl_proc_sig_queue.c` UNLINK / UNLINK_ACK drain.
+static UNLINK_ACK_PROTOCOL_BEAM: &[u8] = include_bytes!("../fixtures/unlink_ack_protocol.beam");
+
+/// error_handler flag: set process_flag(error_handler, M); call undefined function.
+/// OTP `bif.c::process_flag_2` am_error_handler arm; `beam_common.c::call_error_handler`.
+static ERROR_HANDLER_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/error_handler_flag.beam");
+
+/// max_heap_size flag: set max_heap_size; allocate beyond it; assert kill.
+/// OTP `bif.c::process_flag_2` am_max_heap_size arm; `erl_gc.c` kill path.
+static MAX_HEAP_SIZE_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/max_heap_size_flag.beam");
+
 static G3_CC_ERROR_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_error_test.beam");
 static G3_CC_EXCEPTION_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_exception_test.beam");
 static G3_CC_UNDEF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_undef_test.beam");
@@ -418,6 +435,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "logger_calls" => LOGGER_CALLS_BEAM,
         // #54 chunk 6: telemetry handler attach+execute probe.
         "telemetry_handler_fire_probe" => TELEMETRY_HANDLER_FIRE_PROBE_BEAM,
+        // v0.6 process-model fixtures.
+        "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
+        "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
+        "max_heap_size_flag" => MAX_HEAP_SIZE_FLAG_BEAM,
         // v0.4 G3: hot reload polish (code_change/3 callback chain).
         "g3_cc_error_test" => G3_CC_ERROR_TEST_BEAM,
         "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,

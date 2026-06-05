@@ -8336,20 +8336,94 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         can_autoload,
                                     );
                                 }
-                                trace_dispatch(
-                                    "CallExt",
-                                    module_name,
-                                    func_name,
-                                    dest_arity,
-                                    DispatchOutcome::Undef,
-                                );
-                                return Err(InterpError::Exception(
-                                    Exception::undef_with_mfa_no_interner(
-                                        Term(Repr::Atom(target_module)),
-                                        Term(Repr::Atom(target_function)),
-                                        self.args_list_for_undef(dest_arity),
-                                    ),
-                                ));
+                                // Check process_flag(error_handler, M) before raising undef.
+                                //
+                                // OTP: `call_error_handler` in `beam_emu.c` / `beam_common.c`
+                                // reads `c_p->u.error_handler` (set by `process_flag_2`
+                                // `am_error_handler` arm) and dispatches to
+                                // `ErrorHandler:undefined_function(Mod, Fun, Args)`.
+                                // If that dispatch also fails (the handler is not loaded),
+                                // fall through to the ordinary undef exception.
+                                let error_handler_module: Option<AtomIndex> = self
+                                    .proc_ctx
+                                    .as_ref()
+                                    .and_then(|c| c.table.get(self.process.pid.inner()))
+                                    .and_then(|proc| proc.flags.error_handler.clone());
+
+                                let undef_fn_idx: AtomIndex = {
+                                    use std::sync::OnceLock;
+                                    static UF_IDX: OnceLock<AtomIndex> = OnceLock::new();
+                                    UF_IDX
+                                        .get_or_init(|| {
+                                            let atom = erly_symbols::Atom::from_utf8(
+                                                b"undefined_function",
+                                            )
+                                            .expect("static");
+                                            AtomIndex::pack(atom, 0, 0)
+                                        })
+                                        .clone()
+                                };
+
+                                let handler_mod_arc: Option<Arc<DreamModule>> =
+                                    error_handler_module.as_ref().and_then(|h| {
+                                        self.proc_ctx
+                                            .as_ref()
+                                            .and_then(|c| c.module_table.as_ref())
+                                            .and_then(|mt| mt.get(h).cloned())
+                                    });
+
+                                let dispatched_to_handler =
+                                    if let Some(handler_mod) = handler_mod_arc {
+                                        // Find `undefined_function/3` entry in the handler module.
+                                        let entry_ip = handler_mod
+                                            .functions
+                                            .iter()
+                                            .find(|f| f.name == undef_fn_idx && f.arity == 3)
+                                            .and_then(|f| handler_mod.label_offsets.get(&f.entry))
+                                            .copied();
+                                        if let Some(ip) = entry_ip {
+                                            // Build Args list for undefined_function(Mod, Fun, Args).
+                                            let args_list = self.args_list_for_undef(dest_arity);
+                                            // Push return frame, switch to handler module.
+                                            self.process.call_stack.push(ReturnFrame {
+                                                return_ip: self.process.ip + 1,
+                                                return_module: Some(Arc::clone(&self.cur_module)),
+                                            });
+                                            self.cur_module = handler_mod;
+                                            self.process.ip = ip;
+                                            // X[0] = Module, X[1] = Function, X[2] = Args.
+                                            self.process.x_regs[0] =
+                                                Term(Repr::Atom(target_module.clone()));
+                                            self.process.x_regs[1] =
+                                                Term(Repr::Atom(target_function.clone()));
+                                            self.process.x_regs[2] = args_list;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+
+                                if dispatched_to_handler {
+                                    // error_handler dispatch succeeded; continue the dispatch loop.
+                                    // The handler will be called on the next iteration.
+                                } else {
+                                    trace_dispatch(
+                                        "CallExt",
+                                        module_name,
+                                        func_name,
+                                        dest_arity,
+                                        DispatchOutcome::Undef,
+                                    );
+                                    return Err(InterpError::Exception(
+                                        Exception::undef_with_mfa_no_interner(
+                                            Term(Repr::Atom(target_module)),
+                                            Term(Repr::Atom(target_function)),
+                                            self.args_list_for_undef(dest_arity),
+                                        ),
+                                    ));
+                                }
                             }
                         }
                     } else {
@@ -12684,10 +12758,65 @@ fn drain_signals(
                     proc.links.insert(from_erl_pid);
                 }
             }
-            Some(Signal::Unlink { from }) => {
+            Some(Signal::Unlink { from, id }) => {
+                // OTP async unlink protocol: the target receives a
+                // `Signal::Unlink { id, from }` and must:
+                // 1. Remove `from` from its link set (if present and not
+                //    already in a pending-unlink state from this process).
+                //    OTP `erl_proc_sig_queue.c:6693`: `if (llnk && !ilnk->unlinking)`.
+                // 2. Send `Signal::UnlinkAck { id, from: self }` back to `from`.
+                //    OTP `erl_proc_sig_queue.c:6701`:
+                //    `erts_proc_sig_send_unlink_ack(&c_p->common, c_p->common.id, sulnk)`.
+                //
+                // The `from` process keeps the link live on its side until the ack
+                // arrives; an exit during the window still propagates.
+                let from_erl_pid = from.inner().clone();
+                let self_pid_for_ack: Option<dreamvm_term::Pid> =
+                    ctx.table.get(caller_erl_pid).map(|p| p.pid.clone());
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    let from_erl_pid = from.inner().clone();
-                    proc.links.remove(&from_erl_pid);
+                    // Only remove if not itself in a pending-unlink state toward
+                    // `from` (an in-flight unlink in the opposite direction should
+                    // not be cancelled by the target's unlink signal).
+                    // OTP: `if (llnk && !((ErtsILink *) llnk)->unlinking)`.
+                    let initiator_unlinking_back = proc.links_unlinking.contains_key(&from_erl_pid);
+                    if !initiator_unlinking_back {
+                        proc.links.remove(&from_erl_pid);
+                    }
+                }
+                // Send the ack back to `from` (the original unlink initiator).
+                // The ack carries the same `id` so the initiator can correlate.
+                // Skip if `from` is no longer alive (no stale enqueue on a corpse).
+                if let Some(self_pid) = self_pid_for_ack
+                    && ctx.table.is_alive(&from_erl_pid)
+                    && let Some(from_proc) = ctx.table.get_mut(&from_erl_pid)
+                {
+                    from_proc.push_signal(Signal::UnlinkAck { from: self_pid, id });
+                    // Wake the ack receiver if it is parked on a receive.
+                    if from_proc.status == dreamvm_process::ProcessStatus::Waiting {
+                        from_proc.status = dreamvm_process::ProcessStatus::Runnable;
+                    }
+                }
+            }
+            Some(Signal::UnlinkAck { from, id }) => {
+                // OTP async unlink protocol: the initiator receives the ack and
+                // removes the target from its own link set.
+                //
+                // OTP `erl_proc_sig_queue.c:6752`:
+                //   `if (ilnk && ilnk->unlinking == sulnk->id) {
+                //       erts_link_tree_delete(...); erts_link_internal_release; }`
+                //
+                // The ack is only acted on if `links_unlinking[from] == id`.
+                // A stale ack (id mismatch or no pending entry) is silently discarded.
+                // This guards against replays: e.g. the unlinker linked again after
+                // receiving the ack, so the old ack must not remove the new link.
+                let from_erl_pid = from.inner().clone();
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    let pending_id = proc.links_unlinking.get(&from_erl_pid).copied();
+                    if pending_id == Some(id) {
+                        proc.links.remove(&from_erl_pid);
+                        proc.links_unlinking.remove(&from_erl_pid);
+                    }
+                    // Else: stale ack (id mismatch or no pending entry); discard.
                 }
             }
             Some(Signal::SetGroupLeader { new_leader }) => {

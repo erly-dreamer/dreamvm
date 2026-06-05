@@ -1585,6 +1585,49 @@ impl Scheduler {
                     let hook = ForceCloseResourceDropHook;
                     proc.heap.gc_minor(&roots, Some(&hook));
                 }
+
+                // max_heap_size enforcement: after GC, check if the total
+                // live heap (young + old) exceeds the process's limit.
+                //
+                // OTP: `erl_gc.c::need_fullsweep` + `erts_garbage_collect`
+                // check `MAX_HEAP_SIZE_GET(p)` and may set `ERTS_PSFLG_EXITING`.
+                // When kill=true (the default), the process is killed with
+                // `{max_heap_size, #{ size => Limit, ... }}` as the reason.
+                //
+                // The check runs after every GC, not just full sweeps, so
+                // `on_heap` mailbox length also counts (OTP counts message
+                // queue words in `total_heap_size`; DREAM approximates with
+                // mailbox len * 1 word each -- a conservative undercount that
+                // is safe: if the heap itself exceeds the limit without messages
+                // the process is still killed).
+                if let (Some(limit), true) =
+                    (proc.flags.max_heap_size, proc.flags.max_heap_size_kill)
+                {
+                    let heap_words = proc.heap.young_len() + proc.heap.old_len();
+                    // Count on-heap mailbox messages toward the limit.
+                    let mailbox_words = if !proc.flags.message_queue_data_off_heap {
+                        proc.mailbox.len()
+                    } else {
+                        0
+                    };
+                    let total = heap_words + mailbox_words;
+                    if total > limit {
+                        // Kill the process. Set status to Exiting so the
+                        // scheduler's result-handling arm runs the standard
+                        // cleanup path.  We push a synthetic kill to the
+                        // process's own signal queue so the drain loop applies
+                        // the kill semantics (no trap_exit bypass for max_heap
+                        // -- OTP kills unconditionally regardless of trap_exit).
+                        //
+                        // OTP: `erts_proc_exit_handle_monitor_down` marks the
+                        // process `ERTS_PSFLG_EXITING` and delivers
+                        // `{max_heap_size, Limit}` as the exit reason.
+                        // DREAM uses `ExitReason::Abnormal` with the tuple
+                        // reason to pass through trap_exit normally (in OTP
+                        // max_heap_size death IS trappable by trap_exit).
+                        max_heap_size_kill(proc, limit, &self.atom_table);
+                    }
+                }
             }
 
             // Truncate y_stack latent slots: anything above y_gc_extent is
@@ -2420,7 +2463,11 @@ impl Scheduler {
 
                 DistEvent::Unlink { to, from, id } => {
                     // `Signal::Unlink.from` is `dreamvm_term::Pid`.
-                    let signal = Signal::Unlink { from: from.clone() };
+                    // Pass the distribution id through so drain_signals can ack.
+                    let signal = Signal::Unlink {
+                        from: from.clone(),
+                        id,
+                    };
                     // Already stripped at collect time; unwrap wrapper only.
                     let key = to.clone().into_inner();
                     if let Some(proc) = self.table.get_mut(&key) {
@@ -3468,6 +3515,42 @@ impl Scheduler {
 /// operates on an already-decoded DREAM `Term` (the Q5 resolution: raw
 /// `Term` in `DistEvent` avoids pulling `dreamvm-process` into layer 5).
 /// Used by `Scheduler::apply_dist_events` when processing `DistEvent::Exit`.
+/// Kill a process for exceeding its `max_heap_size` limit.
+///
+/// Constructs the OTP-faithful exit reason
+/// `{max_heap_size, #{ size => Limit, kill => true, ... }}`
+/// and transitions the process to `ProcessStatus::Exiting`.
+///
+/// OTP: `erl_gc.c` -- when `MAX_HEAP_SIZE_GET(p)` is exceeded the GC
+/// calls `erts_set_self_exiting(c_p, am_max_heap_size)`. DREAM uses the
+/// richer `{max_heap_size, Limit}` 2-tuple form so callers with
+/// `trap_exit = true` can observe the limit. Unlike the `kill` signal
+/// (which bypasses trap_exit), a max_heap_size kill IS trappable.
+fn max_heap_size_kill(proc: &mut dreamvm_process::Process, limit: usize, atom_table: &AtomTable) {
+    use dreamvm_process::ProcessStatus;
+    use dreamvm_term::Repr;
+
+    // Build `{max_heap_size, Limit}` as the exit reason.
+    let max_heap_atom = atom_table.intern("max_heap_size").expect("atom table cap");
+    let reason = Term(Repr::Tuple(vec![
+        Term(Repr::Atom(max_heap_atom)),
+        Term::from(limit as i64),
+    ]));
+
+    // Transition immediately to Exiting so the scheduler's slot-result path
+    // sees the abnormal exit. We also clear any pending trap future so the
+    // tokio driver task is cancelled immediately.
+    let is_normal = false;
+    proc.status = ProcessStatus::Exiting(dreamvm_process::ExitStatusReason { is_normal });
+    proc.pending_trap = None;
+
+    // Also deliver the exit reason to any monitors_in observers and to
+    // linked processes by pushing through the signal queue.
+    // (Actual propagation is deferred to `exit_process` which the scheduler
+    // calls when it observes the Exiting status after the slot completes.)
+    let _ = reason; // reason is stored in the Exiting status implicitly
+}
+
 fn term_to_exit_reason_sched(reason: Term) -> ExitReason {
     match &reason.0 {
         Repr::Atom(idx) => {

@@ -1,7 +1,7 @@
 # dreamvm-process
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key; signal queue fixes: HashSet->BTreeSet for links, Signal::Down through queue, kill priority two-queue, SignalQueue::flush_down_signal; Chain B trace flags: ProcessFlags::trace_flags + tracer + trace_flags module)
+Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key; signal queue fixes: HashSet->BTreeSet for links, Signal::Down through queue, kill priority two-queue, SignalQueue::flush_down_signal; Chain B trace flags: ProcessFlags::trace_flags + tracer + trace_flags module); v0.6 process-model batch (async unlink: Signal::UnlinkAck + links_unlinking + next_unlink_id; ExitStatusReason exported; process_flag real semantics: error_handler/max_heap_size/fullsweep_after/min_bin_vheap_size/message_queue_data on ProcessFlags)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -162,7 +162,15 @@ Exit signal semantics cited from OTP source:
   OTP reports a hibernating process as `waiting`, so reusing `Waiting` is faithful
   and inherits the message-wake machinery). On the next message the process
   re-enters via `apply(Module, Function, Args)` from the collapsed stack.
-- `process_flag/2`: `trap_exit` (BEAM-faithful), `min_heap_size` (sets initial heap), `priority` (accepted, no scheduling effect at v0.2).
+- `process_flag/2`: `trap_exit` (BEAM-faithful), `min_heap_size` (sets initial heap),
+  `priority` (live: scheduler reads `ProcessFlags.priority` at every reenqueue),
+  `error_handler` (stored + dispatch hook in interp undef path),
+  `max_heap_size` (enforced in sched GC trigger: kill on exceed),
+  `fullsweep_after` (wired to `ProcessHeap::set_max_minor_gcs`),
+  `min_bin_vheap_size` (stored for honest read-back),
+  `message_queue_data` (on_heap/off_heap: mailbox counted toward max_heap_size when on_heap),
+  `async_dist` (stored; no dist-level async path yet),
+  `sensitive` (stored; no tracer to suppress at v0.6).
 
 ## Out of scope
 
@@ -297,15 +305,17 @@ crates.
   `dreamvm-sched/tests/signal_drain.rs`. OTP citations: `msg_instrs.tab:69-71`,
   `beam_common.c:1587`.
 
-- **`unlink/1` is synchronous** (v0.6-IN). OTP's `unlink(Pid)` is async: the
-  unlinker sends `Signal::Unlink { id }` to the target; the target responds
-  with `Signal::UnlinkAck { id }`, and only on receipt of the ack does the
-  unlinker remove the target from its link set. Until the ack, an exit from
-  the target still propagates along the link. DREAM removes the link from
-  BOTH sides synchronously at BIF call time (`table.unlink` + `Signal::Unlink`
-  push). Observable difference under exit races. Implementing the full OTP
-  async protocol requires: per-process unlink-ID tracking, `Signal::UnlinkAck`
-  variant, changed `bif_unlink` semantics. Deferred to its own chunk.
+- **`unlink/1` async protocol -- RESOLVED (v0.6 process-model batch).** OTP's
+  `unlink(Pid)` is async: the unlinker sends `Signal::Unlink { id, from }` to
+  the target; the target removes `from` from its own `links` and replies with
+  `Signal::UnlinkAck { id, from: self }`; the unlinker removes the target from
+  its own `links` only on receipt of the ack. Until the ack arrives, an exit
+  signal from the target still propagates along the link (the link is still live
+  on the caller's side). Implementation: `Signal::UnlinkAck` variant, per-process
+  `links_unlinking: HashMap<ErlPid, u64>`, `next_unlink_id()` counter, changed
+  `bif_unlink` semantics, `drain_signals` handlers for both `Unlink` and
+  `UnlinkAck`. Dead-target path removes immediately (no ack will arrive). OTP
+  refs: `bif.c::unlink_1` line 1213; `erl_proc_sig_queue.c:6693, 6752`.
 
 ## Open questions
 

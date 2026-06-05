@@ -1390,15 +1390,31 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
 // erlang:unlink/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:unlink/1` -- remove the link between caller and `target`.
+/// `erlang:unlink/1` -- initiate an async unlink between caller and `target`.
 ///
-/// Idempotent: unlink of a non-linked process is a no-op.
-/// Returns `true`. Raises `badarg` if `target` is not a Pid.
+/// Implements the OTP async unlink protocol (OTP 24+):
 ///
-/// Pushes `Signal::Unlink` into the target's signal queue.
+/// 1. If the caller is not linked to `target` (or `target` is not alive),
+///    return `true` immediately (no-op).
+/// 2. If there is already a pending unlink to `target` (the `links_unlinking`
+///    map has an entry), return `true` immediately (idempotent).
+/// 3. Otherwise: generate a unique `id`, record `links_unlinking[target] = id`,
+///    push `Signal::Unlink { id, from: caller }` into the target's signal queue,
+///    and return `true`. The caller does NOT remove the target from its own link
+///    set yet -- that happens when the `Signal::UnlinkAck` arrives.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `unlink_1`.
-/// `erl_proc_sig_queue.h:182` -- `ERTS_SIG_Q_OP_UNLINK (6)`.
+/// Until the ack arrives, an exit signal from `target` still propagates along
+/// the link (the link is still live on the caller's side). The target removes
+/// the link from its own side when it drains the `Signal::Unlink`.
+///
+/// If `target` is not alive (Exiting/Exited) at the time of the call, OTP
+/// removes the link immediately on both sides (no ack will arrive from a dead
+/// process). DREAM follows the same rule: if `table.is_alive(target)` is false,
+/// call `table.unlink` directly and skip the signal.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `unlink_1` (line 1213).
+/// `erl_proc_sig_queue.h:182` -- `ERTS_SIG_Q_OP_UNLINK (6)` (id 17 for ack).
+/// `erts_proc_sig_send_unlink` in `erl_proc_sig_queue.c:2629`.
 #[bif(
     module = "erlang",
     name = "unlink",
@@ -1413,22 +1429,73 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
     };
     let caller_erl = caller.inner().clone();
 
-    // Remove from the process table's link sets.
-    table.unlink(&caller_erl, &target_erl);
+    // Short-circuit: if caller is not linked to target, return true (no-op).
+    // OTP `bif.c::unlink_1` line 1223: `ilnk = erts_link_tree_lookup(...)`
+    // and proceeds only if `ilnk && !ilnk->unlinking`.
+    let is_linked = table
+        .get(&caller_erl)
+        .map(|p| p.links.contains(&target_erl))
+        .unwrap_or(false);
+    if !is_linked {
+        return Ok(cached_atom!("true"));
+    }
 
-    // Push Signal::Unlink into the target's signal queue. Skip on a
-    // target that is not observably alive: OTP treats unlink-of-dead
-    // as a silent no-op (the unlink signal never reaches the corpse
-    // and never affects the caller's behaviour), so queueing onto an
-    // Exiting process would be a stale enqueue. See
-    // `ProcessTable::is_alive`.
+    // Idempotency: a pending unlink to the same target is a no-op.
+    // OTP `bif.c::unlink_1` line 1227: `if (ilnk && !ilnk->unlinking) { ... }`.
+    let already_unlinking = table
+        .get(&caller_erl)
+        .map(|p| p.links_unlinking.contains_key(&target_erl))
+        .unwrap_or(false);
+    if already_unlinking {
+        return Ok(cached_atom!("true"));
+    }
+
+    // Dead target: the ack will never come, so remove the link immediately on
+    // the caller's side. OTP `bif.c::unlink_1` line 1232-1237: when
+    // `erts_proc_sig_send_unlink` returns 0 (signal delivery failed because
+    // the target is dead), the caller deletes the link tree entry without
+    // setting `unlinking`.
     //
-    // OTP: `erts_proc_sig_send_unlink` in `erl_proc_sig_queue.c`.
-    if table.is_alive(&target_erl)
-        && let Some(target_proc) = table.get_mut(&target_erl)
-    {
+    // We cannot use `table.unlink` here because it requires BOTH processes
+    // to be present in the table; a fully-exited process is removed from the
+    // table in `exit_process`. We directly remove the target from the caller's
+    // link set instead.
+    if !table.is_alive(&target_erl) {
+        if let Some(caller_proc) = table.get_mut(&caller_erl) {
+            caller_proc.links.remove(&target_erl);
+            // Cleanup `links_unlinking` too in case a previous unlink was pending.
+            caller_proc.links_unlinking.remove(&target_erl);
+        }
+        return Ok(cached_atom!("true"));
+    }
+
+    // Generate a unique unlink-operation ID from the caller's per-process
+    // counter. OTP: `erts_proc_sig_new_unlink_id` in `erl_proc_sig_queue.c`.
+    let id = {
+        let caller_proc = table
+            .get(&caller_erl)
+            .ok_or_else(Exception::badarg_no_interner)?;
+        caller_proc.next_unlink_id()
+    };
+
+    // Record the pending unlink on the caller's process. The link stays in
+    // `Process.links` until the ack arrives; `links_unlinking` tracks the
+    // in-flight ID so we can match the ack.
+    if let Some(caller_proc) = table.get_mut(&caller_erl) {
+        caller_proc.links_unlinking.insert(target_erl.clone(), id);
+    }
+
+    // Send the unlink signal to the target. The target will:
+    // 1. Remove `caller` from its own `links` set.
+    // 2. Reply with `Signal::UnlinkAck { id, from: target }` back to `caller`.
+    //
+    // The target is alive (checked above) so the signal reaches it; no stale
+    // enqueue on a dead process. OTP: `erts_proc_sig_send_unlink` queues the
+    // signal into the target's outer signal queue.
+    if let Some(target_proc) = table.get_mut(&target_erl) {
         target_proc.push_signal(Signal::Unlink {
             from: caller.clone(),
+            id,
         });
     }
 
@@ -2123,23 +2190,140 @@ fn bif_process_flag(
             );
         }
         result
-    } else if is_atom_named(&flag, "message_queue_data") {
-        // Iter 46: silent-accept `message_queue_data`.
+    } else if is_atom_named(&flag, "error_handler") {
+        // `process_flag(error_handler, Module)` -- set the error handler module.
         //
-        // OTP 19+: `message_queue_data` controls whether the message queue
-        // for a process is stored on the heap (`on_heap`) or off the heap
-        // (`off_heap`). `logger_olp:init/1` sets this to `off_heap` for
-        // throughput; DREAM's GC does not yet differentiate storage
-        // strategies. Accepting it silently keeps the logger stack bootable.
-        // Return `on_heap` (the C BEAM default) as the previous value.
+        // OTP: `bif.c::process_flag_2` `am_error_handler` arm. The prior value
+        // is the current `error_handler` (default: the atom `error_handler`).
+        // When an undefined function is called, the interpreter routes to
+        // `Module:undefined_function(Mod, Fun, Args)`.
+        //
+        // Only atom values are valid (a module name must be an atom).
+        // OTP raises badarg for non-atoms.
+        let new_module_idx = match &value.0 {
+            Repr::Atom(a) => a.clone(),
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        let prev_idx = proc.flags.error_handler.take();
+        proc.flags.error_handler = Some(new_module_idx);
+        // Return the previous value as an atom term.
+        let prev_atom = prev_idx
+            .map(|idx| Term(Repr::Atom(idx)))
+            .unwrap_or_else(|| cached_atom!("error_handler"));
+        Ok(prev_atom)
+    } else if is_atom_named(&flag, "max_heap_size") {
+        // `process_flag(max_heap_size, Size)` -- enforce a per-process heap limit.
+        //
+        // OTP: `bif.c::process_flag_2` `am_max_heap_size` arm. Accepts either
+        // a non-negative integer (word count) or a map
+        // `#{ size => N, kill => bool, error_logger => bool }`.
+        // DREAM accepts the integer form; the map form stores size + kill flag.
+        // The `error_logger` option is accepted but not acted on (logging is
+        // the OTP stdlib's responsibility; the key concern is the kill).
+        //
+        // When the GC observes total heap > max_heap_size after a collection,
+        // it kills the process with reason
+        //   `{max_heap_size, #{ size => N, kill => Kill, ... }}`.
+        //
+        // OTP source: `erl_gc.c::need_fullsweep` + `erts_set_gc_state`.
+        let prev_size = proc.flags.max_heap_size.unwrap_or(0);
+        let prev_kill = proc.flags.max_heap_size_kill;
         match &value.0 {
-            Repr::Atom(a)
-                if is_atom_named_idx(a, "on_heap") || is_atom_named_idx(a, "off_heap") =>
-            {
-                Ok(cached_atom!("on_heap"))
+            Repr::Int(n) if *n >= 0 => {
+                proc.flags.max_heap_size = if *n == 0 {
+                    None // 0 = disable limit
+                } else {
+                    Some(*n as usize)
+                };
+                proc.flags.max_heap_size_kill = true; // default: kill
             }
-            _ => Err(Exception::badarg_no_interner()),
+            Repr::Map(map) => {
+                // Parse `#{ size => N, kill => Bool, error_logger => Bool }`.
+                // OTP `bif.c::process_flag_2` parses the map with
+                // `erts_check_max_heap_size_map`.
+                let mut size: Option<usize> = None;
+                let mut kill = true;
+                for (k, v) in map {
+                    if is_atom_named(k, "size") {
+                        if let Repr::Int(n) = &v.0 {
+                            size = if *n == 0 { None } else { Some(*n as usize) };
+                        }
+                    } else if is_atom_named(k, "kill") {
+                        kill = is_atom_named(v, "true");
+                    }
+                    // `error_logger` accepted but not acted on.
+                }
+                proc.flags.max_heap_size = size;
+                proc.flags.max_heap_size_kill = kill;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
         }
+        // Return the previous value as an integer (or 0 for "no limit").
+        // OTP returns the previous integer value; DREAM follows the same rule.
+        let _ = prev_kill; // kill flag read-back is in map form only; skip for now
+        Ok(Term::from(prev_size as i64))
+    } else if is_atom_named(&flag, "fullsweep_after") {
+        // `process_flag(fullsweep_after, N)` -- major GC after N minor GCs.
+        //
+        // OTP: `bif.c::process_flag_2` `am_fullsweep_after` arm.
+        // The `fullsweep_after` process option controls when the GC escalates
+        // from a minor (generational) to a full (major) collection.
+        // Setting N=0 forces every collection to be a full sweep.
+        //
+        // DREAM wires this directly to `ProcessHeap::set_max_minor_gcs`.
+        // The GC crate uses `u16`; clamp to `u16::MAX` for values > 65535.
+        //
+        // OTP source: `erl_gc.c::MAX_GEN_GCS`; stored in `c_p->max_gen_gcs`.
+        let n = match &value.0 {
+            Repr::Int(n) if *n >= 0 => *n as u32,
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        // Default (OTP): `u16::MAX` (effectively "never forced unless heap pressure").
+        // OTP source: `erl_init.c:839` -- `MAX_GEN_GCS = (erts_aint32_t)((Uint16)-1)`.
+        let prev = proc.flags.fullsweep_after.unwrap_or(u16::MAX as u32);
+        proc.flags.fullsweep_after = Some(n);
+        // Wire immediately to the GC heap.
+        proc.heap.set_max_minor_gcs(n.min(u16::MAX as u32) as u16);
+        Ok(Term::from(prev as i64))
+    } else if is_atom_named(&flag, "min_bin_vheap_size") {
+        // `process_flag(min_bin_vheap_size, N)` -- minimum binary virtual heap size.
+        //
+        // OTP: `bif.c::process_flag_2` `am_min_bin_vheap_size` arm.
+        // In BEAM the binary vheap is separate from the process heap; DREAM has
+        // no separate vheap at v0.6 (binaries live on the process heap).
+        // Stored for honest read-back and as a spawn hint for future vheap support.
+        //
+        // OTP source: `erl_process.h::min_vheap_size`.
+        let n = match &value.0 {
+            Repr::Int(n) if *n >= 0 => *n as usize,
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        let prev = proc.flags.min_bin_vheap_size;
+        proc.flags.min_bin_vheap_size = n;
+        Ok(Term::from(prev as i64))
+    } else if is_atom_named(&flag, "message_queue_data") {
+        // `message_queue_data` controls whether mailbox messages are counted
+        // against `max_heap_size` (`on_heap`) or not (`off_heap`).
+        //
+        // OTP 19+: `logger_olp:init/1` sets this to `off_heap` for throughput.
+        // DREAM stores the flag on `ProcessFlags` for honest read-back and for
+        // the `max_heap_size` enforcement path: when `off_heap`, mailbox
+        // length is NOT counted toward the heap limit.
+        //
+        // OTP source: `bif.c::process_flag_2` `am_message_queue_data` arm;
+        // `erl_process.h::F_OFF_HEAP_MSGQ`.
+        let off_heap = match &value.0 {
+            Repr::Atom(a) if is_atom_named_idx(a, "on_heap") => false,
+            Repr::Atom(a) if is_atom_named_idx(a, "off_heap") => true,
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        let prev = if proc.flags.message_queue_data_off_heap {
+            cached_atom!("off_heap")
+        } else {
+            cached_atom!("on_heap")
+        };
+        proc.flags.message_queue_data_off_heap = off_heap;
+        Ok(prev)
     } else if let Repr::Tuple(elems) = &flag.0 {
         // Tuple-form process_flag, e.g. `{monitor_nodes, MapOpts}`.
         //
@@ -2469,11 +2653,13 @@ fn bif_process_info(
         // Phoenix.Tracker.Shard heartbeat storm at G1b boot was the
         // most visible symptom.
         //
-        // DREAM has no per-process `error_handler` flag at v0.5
-        // (no consumer needs it -- DREAM doesn't host a Mix compiler
-        // server). When that need arises post-v0.5, plumb the value
-        // through `dreamvm-process::Process::flags`.
-        Ok(Term(Repr::Tuple(vec![key, cached_atom!("error_handler")])))
+        // Return the process's actual error_handler value (default: `error_handler`).
+        // The flag is now stored on `Process::flags.error_handler`.
+        let handler_term = match &proc.flags.error_handler {
+            Some(idx) => Term(Repr::Atom(idx.clone())),
+            None => cached_atom!("error_handler"),
+        };
+        Ok(Term(Repr::Tuple(vec![key, handler_term])))
     } else if is_atom_named(&key, "initial_call") {
         // OTP: `{initial_call, {M, F, A}}` -- the MFA the process was spawned
         // with.  Persisted as `Process::initial_call` at spawn time by
@@ -4824,23 +5010,48 @@ mod tests {
     }
 
     #[test]
-    fn unlink_then_relink_restores_link() {
-        // B.10: unlink removes both sides; a subsequent link re-establishes
-        // bidirectionally. Guards against an unlink that only clears one side.
+    fn unlink_async_protocol_initiator_keeps_link_until_ack() {
+        // OTP async unlink protocol: the initiator does NOT remove the link from
+        // its own side immediately. It records the pending unlink in
+        // `links_unlinking` and pushes `Signal::Unlink { id, from }` to the
+        // target. The caller's link is removed only on receipt of the ack.
+        //
+        // OTP `bif.c::unlink_1` line 1227-1233:
+        //   `if (ilnk && !ilnk->unlinking) { id = erts_proc_sig_send_unlink(...);
+        //    if (id) ilnk->unlinking = id; else { /* remove immediately */ } }`
         let mut pt = make_table();
         let a_erl = pt.spawn(SpawnOpts::default());
         let b_erl = pt.spawn(SpawnOpts::default());
         let a = Pid::new(a_erl.clone());
         let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
 
-        bif_link_inner(&a, b_term.clone(), &mut pt).unwrap();
-        bif_unlink_inner(&a, b_term.clone(), &mut pt).unwrap();
-        assert!(pt.get(&a_erl).unwrap().links.is_empty());
-        assert!(pt.get(&b_erl).unwrap().links.is_empty());
+        pt.link(&a_erl, &b_erl);
+        let result = bif_unlink_inner(&a, b_term.clone(), &mut pt).unwrap();
 
-        bif_link_inner(&a, b_term, &mut pt).unwrap();
-        assert!(pt.get(&a_erl).unwrap().links.contains(&b_erl));
-        assert!(pt.get(&b_erl).unwrap().links.contains(&a_erl));
+        assert!(
+            is_atom_named(&result, "true"),
+            "unlink/1 always returns true"
+        );
+        // Initiator (a) still has the link -- waiting for ack.
+        assert!(
+            pt.get(&a_erl).unwrap().links.contains(&b_erl),
+            "initiator must keep link until ack arrives"
+        );
+        // Initiator has a pending unlink entry.
+        assert!(
+            pt.get(&a_erl).unwrap().links_unlinking.contains_key(&b_erl),
+            "initiator must have links_unlinking entry for target"
+        );
+        // Target has a queued Signal::Unlink.
+        assert!(
+            pt.get(&b_erl).unwrap().has_pending_signals(),
+            "target must have a queued Signal::Unlink"
+        );
+        // Target's link is not yet removed (still set from its side).
+        assert!(
+            pt.get(&b_erl).unwrap().links.contains(&a_erl),
+            "target link still present until Signal::Unlink is drained"
+        );
     }
 
     #[test]
@@ -4855,23 +5066,74 @@ mod tests {
 
         let result = bif_unlink_inner(&a, b_term, &mut pt).unwrap();
         assert!(is_atom_named(&result, "true"));
+        // Neither linked, so both sets are empty and no pending signal.
         assert!(pt.get(&a_erl).unwrap().links.is_empty());
         assert!(pt.get(&b_erl).unwrap().links.is_empty());
+        assert!(
+            !pt.get(&a_erl).unwrap().has_pending_signals(),
+            "no signal queued for a non-linked unlink"
+        );
     }
 
     #[test]
-    fn unlink_removes_bidirectional_link() {
+    fn unlink_async_protocol_idempotent_while_pending() {
+        // OTP `bif.c::unlink_1` line 1227: `if (ilnk && !ilnk->unlinking)` --
+        // a second unlink while one is in flight is a no-op (idempotent).
+        // DREAM: if `links_unlinking[target]` is already set, return true without
+        // queuing a second signal.
         let mut pt = make_table();
         let a_erl = pt.spawn(SpawnOpts::default());
         let b_erl = pt.spawn(SpawnOpts::default());
         let a = Pid::new(a_erl.clone());
         let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
+
         pt.link(&a_erl, &b_erl);
+        bif_unlink_inner(&a, b_term.clone(), &mut pt).unwrap();
+        // First call queued one signal. Drain the target's queue length.
+        let sig_count_after_first = {
+            let tgt = pt.get(&b_erl).unwrap();
+            tgt.signal_queue.len()
+        };
 
+        // Second unlink while first is pending: must not queue another signal.
         bif_unlink_inner(&a, b_term, &mut pt).unwrap();
+        let sig_count_after_second = {
+            let tgt = pt.get(&b_erl).unwrap();
+            tgt.signal_queue.len()
+        };
+        assert_eq!(
+            sig_count_after_first, sig_count_after_second,
+            "second unlink while first is pending must not queue additional signal"
+        );
+    }
 
-        assert!(pt.get(&a_erl).unwrap().links.is_empty());
-        assert!(pt.get(&b_erl).unwrap().links.is_empty());
+    #[test]
+    fn unlink_dead_target_removes_link_immediately() {
+        // A dead target will never send an ack, so the link is removed on both
+        // sides immediately (OTP `bif.c::unlink_1`: the `else` branch when
+        // `erts_proc_sig_send_unlink` returns 0 / failure).
+        let mut pt = make_table();
+        let a_erl = pt.spawn(SpawnOpts::default());
+        let b_erl = pt.spawn(SpawnOpts::default());
+        let a = Pid::new(a_erl.clone());
+        let b_term = Term(Repr::Pid(Pid::new(b_erl.clone())));
+
+        pt.link(&a_erl, &b_erl);
+        // Kill b so it is no longer alive.
+        pt.exit_process(&b_erl, dreamvm_process::ExitReason::Kill);
+
+        let result = bif_unlink_inner(&a, b_term, &mut pt).unwrap();
+        assert!(is_atom_named(&result, "true"));
+        // Link must be removed immediately on the caller's side.
+        assert!(
+            pt.get(&a_erl).unwrap().links.is_empty(),
+            "caller link must be removed immediately for dead target"
+        );
+        // No pending unlink entry.
+        assert!(
+            pt.get(&a_erl).unwrap().links_unlinking.is_empty(),
+            "no links_unlinking entry for dead-target unlink"
+        );
     }
 
     #[test]

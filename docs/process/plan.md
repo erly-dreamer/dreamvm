@@ -175,12 +175,9 @@ Genuinely-undecided items only. Decided-but-not-done is
 - **`erly-file-host` host-loop shape** (driver-supplied waiting)
   vs DREAM's trap/resume convention -- confirm seam matches the
   K1 async-BIF trap model when a v0.6 chunk drives `file_server_2`.
-- **OTP `unlink/1` is async; DREAM is sync.** OTP queues a
-  `Signal::Unlink + UnlinkAck` pair; DREAM removes the link
-  synchronously. v0.6 decision: align with OTP for BEAM-compat
-  (v0.6-IN per the backlog), or document as an explicit
-  divergence. The v0.6-IN call has been made; the
-  implementation chunk decides the protocol shape.
+- ~~**OTP `unlink/1` is async; DREAM is sync.**~~ RESOLVED: async unlink
+  protocol implemented. `Signal::UnlinkAck`, `links_unlinking`, `next_unlink_id`
+  all landed. v0.6 process-model batch.
 - **JIT Tier 2 trigger condition.** "Perf bar measurement says
   Tier 1 doesn't meet it" is the trigger; the exact bar shape
   for each workload class is named in

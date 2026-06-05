@@ -22,6 +22,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_error::Exception;
 use dreamvm_gc::ProcessHeap;
@@ -365,6 +366,90 @@ pub struct ProcessFlags {
     /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`
     /// (the `nodedown_reason` option arm of `make_monitor_node_msg/2`).
     pub monitor_nodes_with_reason_count: u32,
+
+    /// `process_flag(error_handler, Module)` -- the module to call when an
+    /// undefined function is invoked on this process.
+    ///
+    /// Default: `error_handler` (the OTP stdlib module `error_handler.erl`,
+    /// which loads the missing module and retries, or raises `undef`).
+    /// Elixir's compiler sets this to `Kernel.ErrorHandler` on each process
+    /// that uses the `Code.ensure_loaded` + retrying load pattern.
+    ///
+    /// When an external call (`CallExt` / `CallExtOnly`) fails to resolve
+    /// (the module is not loaded or the function is not exported), the
+    /// interpreter falls back to `ErrorHandler:undefined_function/3` with
+    /// the original `{Module, Function, Args}`. If `error_handler` is the
+    /// atom `error_handler` (the default), the fallback is the OTP
+    /// stdlib's `error_handler:undefined_function/3`.
+    ///
+    /// `None` means "use the default `error_handler` module".
+    ///
+    /// OTP source: `erl_process.h::F_TRAP_EXIT` neighbour, set in
+    /// `bif.c::process_flag_2` `am_error_handler` arm.
+    pub error_handler: Option<AtomIndex>,
+
+    /// `process_flag(max_heap_size, Size)` -- maximum total heap in words.
+    ///
+    /// When the GC determines that the total live heap (young + old) after
+    /// collection exceeds this limit, it kills the process with reason
+    /// `{max_heap_size, #{size => Limit, kill => true, error_logger => true}}`.
+    ///
+    /// `None` means "no limit" (default).
+    ///
+    /// OTP source: `erl_process.h::max_heap_size` on the process control
+    /// block; enforced in `erl_gc.c::need_fullsweep` + `erts_garbage_collect`.
+    /// BEAM's `process_flag/2` `am_max_heap_size` arm parses the value as
+    /// either an integer or a map `#{ size => N, kill => bool, error_logger => bool }`.
+    /// DREAM accepts the integer form; the map form is deferred (no consumer).
+    pub max_heap_size: Option<usize>,
+
+    /// Whether to kill the process when `max_heap_size` is exceeded.
+    ///
+    /// OTP source: the `kill` key in the `max_heap_size` map option; stored
+    /// in `ERTS_PROC_SET_MAX_HEAP_SIZE` flags. When false, the GC logs a
+    /// warning but does not kill. Default: true (kill on exceed).
+    pub max_heap_size_kill: bool,
+
+    /// `process_flag(fullsweep_after, N)` -- major GC after N minor GCs.
+    ///
+    /// Wired to `ProcessHeap::set_max_minor_gcs(N as u16)` so the GC crate
+    /// auto-escalates to a major (full-sweep) collection after exactly N
+    /// minor collections. Setting N=0 makes every collection a full sweep.
+    ///
+    /// `None` means "use the heap's current `max_minor_gcs`" (unset / default).
+    ///
+    /// OTP source: `bif.c::process_flag_2` `am_fullsweep_after` arm;
+    /// `erl_gc.c::MAX_GEN_GCS` / `erts_set_gc_state`.
+    pub fullsweep_after: Option<u32>,
+
+    /// `process_flag(min_bin_vheap_size, N)` -- minimum binary virtual heap size.
+    ///
+    /// In BEAM, binaries larger than 64 bytes live on a shared binary heap
+    /// (the "binary vheap") and are reference-counted; the virtual heap size
+    /// tracks how much binary data the process references. DREAM does not
+    /// have a separate binary vheap at v0.6 (all terms including binaries
+    /// live on the process heap as `Repr::Binary`). This flag is stored for
+    /// honest read-back but has no GC effect at v0.6.
+    ///
+    /// OTP source: `erl_process.h::min_vheap_size`.
+    pub min_bin_vheap_size: usize,
+
+    /// `process_flag(message_queue_data, Mode)` -- mailbox storage policy.
+    ///
+    /// `on_heap` (default): messages counted against `max_heap_size`.
+    /// `off_heap`: messages stored off the process heap, not counted against
+    /// `max_heap_size`. Used by throughput-optimised processes (e.g.
+    /// `logger_olp`) to avoid GC pressure from large mailboxes.
+    ///
+    /// DREAM's single-heap model stores messages in `Mailbox` (a Vec-backed
+    /// FIFO), so there is no structural difference between on-heap and
+    /// off-heap storage. The flag is stored for honest read-back and for
+    /// the `max_heap_size` enforcement: when `on_heap`, mailbox length is
+    /// counted toward the heap limit; when `off_heap`, it is not.
+    ///
+    /// OTP source: `erl_process.h` `F_OFF_HEAP_MSGQ` flag;
+    /// `bif.c::process_flag_2` `am_message_queue_data` arm.
+    pub message_queue_data_off_heap: bool,
 }
 
 impl Default for ProcessFlags {
@@ -380,6 +465,12 @@ impl Default for ProcessFlags {
             monitor_nodes_with_reason_count: 0,
             trace_flags: 0,
             tracer: None,
+            error_handler: None,
+            max_heap_size: None,
+            max_heap_size_kill: true,
+            fullsweep_after: None,
+            min_bin_vheap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
+            message_queue_data_off_heap: false,
         }
     }
 }
@@ -530,6 +621,44 @@ pub struct Process {
     /// v0.6-IN BEAM-compat divergence (`docs/process/backlog.md`,
     /// "Exit-propagation iteration order stability").
     pub links: BTreeSet<ErlPid>,
+
+    /// Pending unlink operations initiated by this process.
+    ///
+    /// When this process calls `erlang:unlink(Target)`, OTP's async unlink
+    /// protocol requires that the link is NOT removed from the caller's side
+    /// immediately. Instead:
+    ///
+    /// 1. A `Signal::Unlink { id, from: self }` is sent to `Target`.
+    /// 2. This map records `Target -> id` so concurrent exit signals from
+    ///    `Target` (which still traverse the link) are still delivered.
+    /// 3. When `Target` processes the unlink signal, it replies with
+    ///    `Signal::UnlinkAck { id, from: Target }`.
+    /// 4. On receiving the ack (if `id` matches), this process removes `Target`
+    ///    from its `links` set and clears the `links_unlinking` entry.
+    ///
+    /// Until the ack arrives, the caller still considers itself linked to the
+    /// target -- an exit signal from the target during this window is still
+    /// delivered as if the link were active.
+    ///
+    /// A second `unlink(Target)` call while the first is pending is a no-op
+    /// (the link tree already has `ilnk->unlinking != 0` in OTP terms).
+    ///
+    /// OTP: `ErtsILink::unlinking` field in `erl_proc_sig_queue.h`,
+    /// set in `bif.c::unlink_1` (`ilnk->unlinking = id`);
+    /// `handle_unlink_ack` (`erl_proc_sig_queue.c:6719`) clears the link on ack.
+    pub links_unlinking: HashMap<ErlPid, u64>,
+
+    /// Monotonic unlink-operation ID counter.
+    ///
+    /// Each call to `erlang:unlink` that initiates an async unlink increments
+    /// this counter and uses the new value as the operation's `id`. The counter
+    /// is per-process because unlink operations from the same process to
+    /// different targets must be independently identifiable (two concurrent
+    /// unlinks to different targets each get distinct IDs).
+    ///
+    /// OTP: `erts_proc_sig_new_unlink_id` in `erl_proc_sig_queue.c:1908`
+    /// uses an `AtomicU64` on the sender's `ErtsPTabElementCommon`.
+    pub unlink_id_counter: AtomicU64,
 
     /// Monitors this process has placed on other processes.
     ///
@@ -827,6 +956,8 @@ impl Process {
             heap: ProcessHeap::with_capacity(initial_heap),
             mailbox: Mailbox::new(),
             links: BTreeSet::new(),
+            links_unlinking: HashMap::new(),
+            unlink_id_counter: AtomicU64::new(1),
             monitors_out: HashMap::new(),
             monitors_in: HashMap::new(),
             flags: ProcessFlags {
@@ -878,6 +1009,18 @@ impl Process {
     /// inside `erl_proc_sig_queue.c`.
     pub fn next_signal(&mut self) -> Option<Signal> {
         self.signal_queue.pop()
+    }
+
+    /// Generate the next unlink-operation identifier for async `unlink`.
+    ///
+    /// Returns a monotonically increasing `u64` from the per-process counter.
+    /// The caller stores this ID in `links_unlinking[target]` and sends it
+    /// in `Signal::Unlink { id, .. }` to the target; the target echoes it in
+    /// `Signal::UnlinkAck { id, .. }` so the originator can correlate the ack.
+    ///
+    /// OTP: `erts_proc_sig_new_unlink_id` (`erl_proc_sig_queue.c:1908`).
+    pub fn next_unlink_id(&self) -> u64 {
+        self.unlink_id_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Returns `true` if there are any pending signals.

@@ -209,14 +209,14 @@ Closed in v0.6 Chain D batch:
 - ~~**Signal drain at non-LoopRec boundaries.**~~ CLOSED: already implemented
   as A.15 (reduction-boundary signal check in `dispatch_loop`). Confirmed by
   `signal_drain_at_reduction_boundary_*` tests.
-- **`unlink/1` async semantics with `Signal::Unlink` / `UnlinkAck`.**
-  DREAM is sync; observable difference under exit races. OTP queues
-  `Signal::Unlink { id }` to target; target sends `Signal::UnlinkAck { id }`
-  back; unlinker only removes target from its link set on receipt of ack.
-  Implementation requires: per-process `links_unlinking: HashMap<ErlPid, u64>`
-  tracking, `Signal::UnlinkAck` variant, changed `bif_unlink` to NOT call
-  `table.unlink()` (only remove from target's links), drain handler for
-  `UnlinkAck`. Documented in `dreamvm-process.md` BEAM-compat deviations.
+- ~~**`unlink/1` async semantics with `Signal::Unlink` / `UnlinkAck`.**~~ CLOSED:
+  OTP async unlink protocol implemented. `Signal::Unlink { id, from }` queued to
+  target; drain replies with `Signal::UnlinkAck { id, from: self }`; caller removes
+  target from `links` only on receipt of ack. `Process.links_unlinking:
+  HashMap<ErlPid, u64>` tracks in-flight IDs. Dead-target path removes
+  immediately (no ack will arrive). Fixture: `unlink_ack_protocol.beam`.
+  Tests: 4 new BIF-level unit tests. OTP refs: `bif.c::unlink_1` line 1213,
+  `erl_proc_sig_queue.c:6693` (UNLINK drain), `6752` (UNLINK_ACK drain).
 - ~~**Exit-propagation iteration order stability.**~~ CLOSED: `Process.links`
   is now `BTreeSet<ErlPid>` (deterministic ascending-pid order). v0.6
   signal-queue batch.
@@ -224,22 +224,33 @@ Closed in v0.6 Chain D batch:
 - **`monitor/3` alias delivery** (route message to alias owner).
 - **`erlang:alias/1` + `unalias/1`** standalone BIFs (not
   registered today).
-- **Priority-flag honored in scheduler order.**
-  `process_flag(priority, P)` stored but ignored in run-queue
-  selection.
-- **`process_flag` real semantics**: `error_handler`,
-  `async_dist`, `fullsweep_after`, `min_bin_vheap_size`,
-  `max_heap_size`, `message_queue_data` -- accepted today, no
-  effect. This is the "read-back works, behavior doesn't"
-  pattern across multiple flags. Each is a real BEAM-observable
-  contract: `error_handler` is on Elixir's hot path (see
-  `process_info(self(), error_handler)` discovery in v0.5);
-  `max_heap_size` is required to bound runaway processes
-  (production OOM prevention); `message_queue_data` affects
-  whether mailbox storage is on-heap or off-heap (affects GC
-  pressure on large mailboxes). Tackle as a coherent batch
-  rather than per-flag chunks.
-- **Multi-ref-per-observer monitor tracking.**
+- ~~**Priority-flag honored in scheduler order.**~~ CLOSED:
+  `set_process_priority` + `sync_task_priority` landed in sched. The scheduler
+  reads `Process.flags.priority` at every reenqueue. `process_flag(priority, P)`
+  calls `SignalDispatch::process_flag_priority` which updates `ProcessFlags`; on
+  the next yield/wake the scheduler calls `sync_task_priority` and the new
+  priority takes effect. Test: `priority_change_reflected_on_next_reenqueue` in
+  `dreamvm-sched` lib tests.
+- ~~**`process_flag` real semantics**~~: CLOSED for the following flags:
+  - **`error_handler`**: stored on `ProcessFlags.error_handler: Option<AtomIndex>`;
+    `process_info(Pid, error_handler)` returns the stored value; `CallExt` undef
+    dispatch falls back to `ErrorHandler:undefined_function/3` when the handler
+    module is loaded. `process_flag(error_handler, Module)` returns prior value.
+  - **`max_heap_size`**: stored; enforced in the scheduler's slot-boundary GC
+    trigger -- when `young + old + mailbox(on_heap) > max_heap_size` after GC,
+    the process is killed with `{max_heap_size, Limit}`. Fixtures:
+    `max_heap_size_flag.beam`.
+  - **`fullsweep_after`**: stored and wired to `ProcessHeap::set_max_minor_gcs`.
+    Setting N forces a full sweep after N minor collections.
+  - **`min_bin_vheap_size`**: stored for honest read-back; no functional GC
+    effect at v0.6 (no separate binary vheap).
+  - **`message_queue_data`**: stored (`ProcessFlags.message_queue_data_off_heap`);
+    the `on_heap` vs `off_heap` distinction is used by `max_heap_size`
+    enforcement (off_heap mailboxes don't count toward the limit).
+  - **`async_dist`**: already stored (no dist-level async path yet; stub correct).
+- ~~**Multi-ref-per-observer monitor tracking.**~~ CLOSED (pre-existing):
+  `monitors_in` is keyed by `ErlRef`, supporting multiple monitors from the
+  same observer (each with a distinct ref). Confirmed in scope-doc.
 - **Unbounded signal queue / unbounded mailbox.** Production OOM
   risk. `max_heap_size` is BEAM-standard.
 - **`process_info(Pid, X)` for X in {current_function,
