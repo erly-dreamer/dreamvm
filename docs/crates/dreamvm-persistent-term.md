@@ -92,14 +92,14 @@ unless marked **DREAM extension**):
   counts the RwLock contention is invisible; the hazard-pointer rewrite
   is a v0.6-IN optimisation once benchmarks show contention. Behaviour
   is BEAM-equivalent on every observable property today.
-- **`persistent_term:put_new/2`.** OTP exports it; DREAM does not
-  yet. Engineering reason: no current acceptance test consumer
-  (`code_server` uses `put/2` not `put_new/2`). v0.6-IN.
+- ~~**`persistent_term:put_new/2`.**~~ LANDED (v0.6 cross-cluster batch).
+  Atomic put-if-absent. Returns `true` on success (key absent), `false` if
+  key already exists. Thread-safe via the existing write lock.
 
 ## Definition of done
 
-- [x] `persistent_term:get/0-2`, `put/2`, `erase/0-1`, `info/0`
-      implemented (7 BIFs in `BIF_REGISTRY`).
+- [x] `persistent_term:get/0-2`, `put/2`, `put_new/2`, `erase/0-1`, `info/0`
+      implemented (8 BIFs in `BIF_REGISTRY`).
 - [x] BEAM-faithful exception shapes: `badarg` (not `{badkey, K}`)
       on missing key per OTP `erl_bif_persistent.c:384`.
 - [x] Differential oracle entries committed (14 entries against

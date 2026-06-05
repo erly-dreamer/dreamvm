@@ -37,6 +37,19 @@ impl PersistentTermTable {
         self.write().insert(key, value)
     }
 
+    /// Atomically insert `key -> value` only if `key` is absent. Returns
+    /// `true` on success, `false` if the key already exists. Mirrors OTP
+    /// 28.4's `persistent_term:put_new/2` semantics.
+    pub fn put_new(&self, key: Term, value: Term) -> bool {
+        let mut guard = self.write();
+        if guard.contains_key(&key) {
+            false
+        } else {
+            guard.insert(key, value);
+            true
+        }
+    }
+
     /// Look up `key`, returning a deep copy of the stored value or `None`.
     pub fn get(&self, key: &Term) -> Option<Term> {
         self.read().get(key).cloned()

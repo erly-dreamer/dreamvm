@@ -77,6 +77,31 @@ pub fn persistent_term_get_0_inner(table: &PersistentTermTable) -> Result<Term, 
     Ok(result)
 }
 
+/// `persistent_term:put_new/2` (OTP 28.4+) -- atomic insert-if-absent.
+///
+/// Returns `true` on success (key was absent, stored), `false` if the key
+/// already exists. Race-free vs concurrent `put/2`/`erase/1` because the
+/// read + write happen under the same write lock.
+pub fn persistent_term_put_new_2_inner(
+    key: Term,
+    value: Term,
+    table: &PersistentTermTable,
+) -> Result<Term, Exception> {
+    let inserted = table.put_new(key, value);
+    static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    static FALSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    let atom = if inserted {
+        TRUE_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("atom"))
+            .clone()
+    } else {
+        FALSE_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"false").expect("atom"))
+            .clone()
+    };
+    Ok(Term::atom(atom))
+}
+
 pub fn persistent_term_info_0_inner(table: &PersistentTermTable) -> Result<Term, Exception> {
     let (count, memory) = table.info();
     static COUNT_KEY: OnceLock<erly_symbols::Atom> = OnceLock::new();

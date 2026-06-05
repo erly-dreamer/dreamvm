@@ -13,7 +13,7 @@ use erly_symbols::Atom;
 use crate::bifs::{
     persistent_term_erase_0_inner, persistent_term_erase_1_inner, persistent_term_get_0_inner,
     persistent_term_get_1_inner, persistent_term_get_2_inner, persistent_term_info_0_inner,
-    persistent_term_put_inner,
+    persistent_term_put_inner, persistent_term_put_new_2_inner,
 };
 use crate::store::PersistentTermTable;
 
@@ -33,6 +33,9 @@ pub fn dispatch(
     }
     let result = match (function, arity) {
         ("put", 2) => persistent_term_put_inner(args[0].clone(), args[1].clone(), table),
+        ("put_new", 2) => {
+            persistent_term_put_new_2_inner(args[0].clone(), args[1].clone(), table)
+        }
         ("get", 0) => persistent_term_get_0_inner(table),
         ("get", 1) => persistent_term_get_1_inner(args[0].clone(), table),
         ("get", 2) => persistent_term_get_2_inner(args[0].clone(), args[1].clone(), table),
@@ -117,6 +120,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "persistent_term",
         function: "put",
+        arity: 2,
+        cost: 2,
+        func: stub_shim,
+    },
+    // --- put_new/2 (OTP 28.4+) -- atomic put-if-absent ---
+    BifEntry {
+        module: "persistent_term",
+        function: "put_new",
         arity: 2,
         cost: 2,
         func: stub_shim,
