@@ -56,7 +56,7 @@
 //!
 //! OTP source: `erts/emulator/beam/erl_trace.c` + `erl_bif_trace.c`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{OnceLock, RwLock};
 
 use dreamvm_error::Exception;
@@ -108,6 +108,23 @@ pub struct TraceRegistry {
     pub new_process_flags: u32,
     /// Tracer PID assigned to newly-spawned processes when `new_process_flags != 0`.
     pub new_process_tracer: Option<ErlPid>,
+    /// MFAs for which call-count tracking is enabled.
+    ///
+    /// Set by `trace_pattern(MFA, MatchSpec, [call_count])`. Cleared when
+    /// `trace_pattern(MFA, false, [call_count])` or `trace_pattern(MFA, false, [])`
+    /// disables the pattern.
+    ///
+    /// OTP: `ERTS_PAT_META_FLAGS` + `erts_smp_atomic_t call_count` per-function
+    /// on the BEAM code pointer's `ErtsCodeInfo`. DREAM stores a registry-level
+    /// set to avoid embedding counters in the code layout.
+    pub call_count_enabled: HashSet<MfaKey>,
+    /// Per-MFA call-count accumulators.
+    ///
+    /// Incremented in `emit_call_event` when the MFA is in `call_count_enabled`.
+    /// Reset to 0 when `trace_pattern(MFA, restart, [call_count])` is called.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_trace.c:call_count_get_and_reset`.
+    pub call_counts: HashMap<MfaKey, u64>,
 }
 
 impl TraceRegistry {
@@ -432,10 +449,41 @@ fn parse_match_spec(ms: &Term) -> Result<MatchSpecValue, Exception> {
     }
 }
 
+/// Parse the flag list for `trace_pattern/3`'s third argument.
+///
+/// Returns `(call_count_flag)`. Currently only `call_count` is extracted;
+/// other flags (e.g. `call_time`, `call_memory`) are accepted and ignored.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_trace.c::erts_trace_flags` for
+/// the full flag set; `ERTS_TPFLG_CALL_COUNT` is the `call_count` bit.
+fn parse_pattern_flag_list(flag_list: &Term) -> (bool, bool) {
+    let mut call_count = false;
+    let mut reset = false;
+    let mut cur = flag_list;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = cell.as_ref();
+                if let Repr::Atom(a) = &head.0 {
+                    match a.atom().as_str() {
+                        "call_count" => call_count = true,
+                        "reset" => reset = true,
+                        _ => {} // call_time, call_memory, etc. -- accepted/ignored
+                    }
+                }
+                cur = tail;
+            }
+            _ => break,
+        }
+    }
+    (call_count, reset)
+}
+
 fn apply_trace_pattern_body(
     mfa: &Term,
     match_spec: &Term,
-    _flag_list: &Term,
+    flag_list: &Term,
 ) -> Result<Term, Exception> {
     let (m_opt, f_opt, a_opt) = parse_mfa_spec(mfa)?;
     let msv = parse_match_spec(match_spec)?;
@@ -443,6 +491,8 @@ fn apply_trace_pattern_body(
     if m_opt.as_deref() == Some("$event$") {
         return Ok(Term(Repr::Int(0)));
     }
+
+    let (call_count_flag, reset_flag) = parse_pattern_flag_list(flag_list);
 
     let mut reg = registry().write().unwrap();
     let key = match (m_opt, f_opt, a_opt) {
@@ -468,7 +518,46 @@ fn apply_trace_pattern_body(
         },
     };
 
-    reg.patterns.insert(key, msv);
+    reg.patterns.insert(key.clone(), msv.clone());
+
+    // call_count tracking: enable, disable, or reset.
+    //
+    // OTP semantics (`erl_bif_trace.c`):
+    //   trace_pattern(MFA, MatchSpec, [call_count]) -- enable counting.
+    //   trace_pattern(MFA, false, [call_count])     -- disable counting.
+    //   trace_pattern(MFA, restart, [call_count])   -- reset counter to 0, re-enable.
+    //   trace_pattern(MFA, pause, [call_count])     -- stop counting; preserve counter.
+    if call_count_flag {
+        match &msv {
+            MatchSpecValue::Disable => {
+                // false + call_count: disable and clear.
+                reg.call_count_enabled.remove(&key);
+                reg.call_counts.remove(&key);
+            }
+            MatchSpecValue::Enable => {
+                if reset_flag {
+                    // restart + call_count: reset counter and re-enable.
+                    reg.call_counts.insert(key.clone(), 0);
+                }
+                reg.call_count_enabled.insert(key.clone());
+            }
+            MatchSpecValue::MatchSpec(_) => {
+                // A real match-spec with call_count: enable counting.
+                reg.call_count_enabled.insert(key.clone());
+            }
+        }
+    } else if matches!(msv, MatchSpecValue::Disable) {
+        // trace_pattern(MFA, false, []) also clears call_count state.
+        reg.call_count_enabled.remove(&key);
+        reg.call_counts.remove(&key);
+    }
+
+    // restart atom: reset the counter (clear to 0) even without call_count flag.
+    // OTP: `trace_pattern(MFA, restart, ...)` resets the call_count accumulator.
+    if reset_flag && !call_count_flag {
+        reg.call_counts.insert(key, 0);
+    }
+
     Ok(Term(Repr::Int(1)))
 }
 
@@ -537,7 +626,28 @@ fn trace_info_body(
             Ok(Term(Repr::Tuple(vec![item.clone(), atom_undefined()])))
         }
 
-        Repr::Tuple(elems) if elems.len() == 3 => trace_info_mfa_item(&item_name),
+        Repr::Tuple(elems) if elems.len() == 3 => {
+            // Extract the MFA key so call_count lookups are accurate.
+            let m = match &elems[0].0 {
+                Repr::Atom(a) => a.atom().as_str().to_string(),
+                _ => "$unknown$".to_string(),
+            };
+            let f = match &elems[1].0 {
+                Repr::Atom(a) => a.atom().as_str().to_string(),
+                _ => "$unknown$".to_string(),
+            };
+            let a = match &elems[2].0 {
+                Repr::Int(n) if *n >= 0 => *n as u32,
+                Repr::Atom(a) if a.atom().as_str() == "_" => u32::MAX,
+                _ => 0,
+            };
+            let key = MfaKey {
+                module: m,
+                function: f,
+                arity: a,
+            };
+            trace_info_mfa_item_with_key(&item_name, &key)
+        }
 
         Repr::Atom(a) if matches!(a.atom().as_str(), "new" | "new_processes") => {
             let reg = registry().read().unwrap();
@@ -577,9 +687,28 @@ fn trace_info_pid_item(item: &str, flags: u32, tracer: Option<ErlPid>) -> Result
     Ok(Term(Repr::Tuple(vec![atom_named(item), value])))
 }
 
-fn trace_info_mfa_item(item: &str) -> Result<Term, Exception> {
+fn trace_info_mfa_item_with_key(item: &str, key: &MfaKey) -> Result<Term, Exception> {
     let value = match item {
-        "traced" | "call_count" | "call_time" | "call_memory" => atom_named("false"),
+        "call_count" => {
+            // Return the current call-count accumulator for the given MFA.
+            //
+            // OTP semantics (`trace_info({M,F,A}, call_count)`):
+            //   - Returns `{call_count, N}` when call_count tracking is enabled
+            //     and N calls have been observed.
+            //   - Returns `{call_count, false}` when call_count is not enabled
+            //     for this MFA.
+            //
+            // OTP source: `erl_bif_trace.c::trace_info_func` case
+            // `am_call_count` -- reads `erts_smp_atomic_read_nob(&ci->call_count)`.
+            let reg = registry().read().unwrap();
+            if reg.call_count_enabled.contains(key) {
+                let count = reg.call_counts.get(key).copied().unwrap_or(0);
+                Term(Repr::Int(count as i64))
+            } else {
+                atom_named("false")
+            }
+        }
+        "traced" | "call_time" | "call_memory" => atom_named("false"),
         "match_spec" | "meta" | "meta_match_spec" => atom_named("false"),
         _ => atom_undefined(),
     };
@@ -904,6 +1033,12 @@ pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Ex
 /// `process.flags.trace_flags & TRACE_CALLS != 0` and the MFA matches
 /// the trace pattern.
 ///
+/// Also increments the `call_count` accumulator for the MFA when
+/// `call_count` tracking is enabled for that pattern.  The counter is
+/// incremented before the trace message is delivered, matching OTP's
+/// ordering (`erl_bif_trace.c::call_count_inc` happens at the same
+/// dispatch point as `erts_trace_call`).
+///
 /// OTP: `erts_trace_call` in `erl_trace.c`.
 pub fn emit_call_event(
     table: &mut ProcessTable,
@@ -913,6 +1048,56 @@ pub fn emit_call_event(
     function: &str,
     args_list: Term,
 ) {
+    // --- call_count increment ---
+    //
+    // Check whether call_count is enabled for the exact MFA or any
+    // wildcard that covers it. The lookup mirrors `call_trace_active`:
+    // exact key first, then arity-wildcard, then function-wildcard,
+    // then catch-all. We stop at the first matching enabled key.
+    //
+    // OTP: `call_count_inc` at `erts/emulator/beam/erl_bif_trace.c`.
+    {
+        // Determine the arity from the args_list length.
+        let arity = {
+            let mut n = 0u32;
+            let mut cur = &args_list;
+            while let Repr::Cons(cell) = &cur.0 {
+                n += 1;
+                cur = &cell.1;
+            }
+            n
+        };
+        let keys: [MfaKey; 4] = [
+            MfaKey {
+                module: module.to_string(),
+                function: function.to_string(),
+                arity,
+            },
+            MfaKey {
+                module: module.to_string(),
+                function: function.to_string(),
+                arity: u32::MAX,
+            },
+            MfaKey {
+                module: module.to_string(),
+                function: "$all$".to_string(),
+                arity: u32::MAX,
+            },
+            MfaKey {
+                module: "$all$".to_string(),
+                function: "$all$".to_string(),
+                arity: u32::MAX,
+            },
+        ];
+        let mut reg = registry().write().unwrap();
+        for key in &keys {
+            if reg.call_count_enabled.contains(key) {
+                *reg.call_counts.entry(key.clone()).or_insert(0) += 1;
+                break;
+            }
+        }
+    }
+
     let mfa_tuple = Term(Repr::Tuple(vec![
         atom_named(module),
         atom_named(function),
@@ -1426,5 +1611,105 @@ mod tests {
         } else {
             panic!("expected tuple");
         }
+    }
+
+    // ---------------------------------------------------------------------------
+    // call_count tests
+    // ---------------------------------------------------------------------------
+
+    fn mfa_tuple(m: &str, f: &str, a: i64) -> Term {
+        Term(Repr::Tuple(vec![atom(m), atom(f), Term(Repr::Int(a))]))
+    }
+
+    fn call_count_list() -> Term {
+        list1(atom("call_count"))
+    }
+
+    /// Helper: extract the second element of a `{Key, Value}` 2-tuple.
+    fn tuple_value(t: &Term) -> Term {
+        match &t.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            other => panic!("expected 2-tuple, got {other:?}"),
+        }
+    }
+
+    /// `trace_pattern(M:F/A, true, [call_count])` followed by
+    /// `trace_info({M, F, A}, call_count)` returns `{call_count, 0}`.
+    ///
+    /// Before any calls have been counted the counter is 0 (just enabled).
+    #[test]
+    fn call_count_starts_at_zero_after_enable() {
+        // Use unique function names to avoid cross-test state pollution
+        // (tests share a global registry).
+        let mfa = mfa_tuple("cc_mod_zero", "fun_zero", 1);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list()).unwrap();
+
+        let info_target = Term(Repr::Tuple(vec![
+            atom("cc_mod_zero"),
+            atom("fun_zero"),
+            Term(Repr::Int(1)),
+        ]));
+        let result = trace_info_body(None, &info_target, &atom("call_count")).unwrap();
+        let val = tuple_value(&result);
+        // The counter was just enabled; no calls yet -> 0.
+        assert!(
+            matches!(val.0, Repr::Int(0)),
+            "fresh call_count must be 0, got {val:?}"
+        );
+    }
+
+    /// After disabling with `trace_pattern(MFA, false, [call_count])`,
+    /// `trace_info({M,F,A}, call_count)` returns `{call_count, false}`.
+    #[test]
+    fn call_count_returns_false_when_not_enabled() {
+        let mfa = mfa_tuple("cc_mod_off", "fun_off", 1);
+        // Disable (may not have been enabled, but disable should be safe).
+        apply_trace_pattern_body(&mfa, &atom("false"), &call_count_list()).unwrap();
+
+        let info_target = Term(Repr::Tuple(vec![
+            atom("cc_mod_off"),
+            atom("fun_off"),
+            Term(Repr::Int(1)),
+        ]));
+        let result = trace_info_body(None, &info_target, &atom("call_count")).unwrap();
+        let val = tuple_value(&result);
+        assert!(
+            matches!(&val.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            "call_count must be false when not enabled, got {val:?}"
+        );
+    }
+
+    /// `emit_call_event` increments the counter each time it is called
+    /// for an MFA with call_count enabled.
+    #[test]
+    fn call_count_increments_on_emit_call_event() {
+        let mfa = mfa_tuple("cc_mod_incr", "fun_incr", 1);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list()).unwrap();
+
+        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        // Emit three call events for the MFA.
+        let args = list1(Term(Repr::Int(42)));
+        for _ in 0..3 {
+            emit_call_event(
+                &mut table,
+                &tracee,
+                &tracer,
+                "cc_mod_incr",
+                "fun_incr",
+                args.clone(),
+            );
+        }
+
+        let info_target = Term(Repr::Tuple(vec![
+            atom("cc_mod_incr"),
+            atom("fun_incr"),
+            Term(Repr::Int(1)),
+        ]));
+        let result = trace_info_body(None, &info_target, &atom("call_count")).unwrap();
+        let val = tuple_value(&result);
+        assert!(
+            matches!(val.0, Repr::Int(3)),
+            "call_count must be 3 after three emit_call_events, got {val:?}"
+        );
     }
 }
