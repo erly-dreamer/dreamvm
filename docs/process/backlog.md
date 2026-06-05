@@ -244,13 +244,11 @@ Closed in v0.6 Chain D batch:
 - `erlang:backtrace_depth` flag.
 - `erlang:get/1` + `put/2` BifFn dispatch safety (current stubs
   return wrong values silently if dispatched outside Bif1 override).
-- `term_to_binary(self())` registered node name (not
-  `nonode@nohost`).
-- `term_to_binary/2 [compressed]` real zlib compression.
-- `binary_to_term/2 [safe]` enforce restriction.
 - ETF Port serialization (V4_PORT_EXT tag 120) encoding +
   decoding.
-- `phash2` for Funs / Resources / Refs (currently placeholder).
+- `phash2` for Resources (DREAM-additive extension; stable zero
+  hash preserved for now; promote when a consumer observes a
+  collision gap).
 - `erlang:trace/3` decomposed: (a) trace-flag field on `Process`
   PCB, (b) `trace/3` body (`all` / `new` / `existing` selectors),
   (c) `trace_pattern/3` body with per-MFA match-spec in code
@@ -323,11 +321,7 @@ Closed in v0.6 Chain D batch:
 - `erlang:is_alive/0` -- returns `true` when node has registered
   name. Called by `net_kernel`, `global`.
 - `erlang:is_builtin/3` -- BIF predicate; dialyzer + `erl_eval`.
-- `erlang:bump_reductions/1` -- explicit reduction charge.
-- `erlang:iolist_to_iovec/1` -- iolist -> binary list (iovec);
-  used by `gen_tcp`/`ssl` scatter-gather.
-- `erlang:list_to_port/1`, `erlang:list_to_ref/1` -- inverses
-  of `port_to_list`, `ref_to_list`.
+- `erlang:seq_trace/{1,2}`, `seq_trace_print/{1,2}`,
 - `erlang:seq_trace/{1,2}`, `seq_trace_print/{1,2}`,
   `seq_trace_info/1` -- underlying `seq_trace` kernel module.
   Used by `dbg`, `ttb`, distributed causality tracing.
@@ -419,8 +413,9 @@ Closed in v0.6 Chain D batch:
 - `prim_tty:isatty/1` real check (currently hardcoded `true`).
 - `zlib:*` native NIF surface (`open`, `close`, `deflateInit`,
   `deflate`, `inflate`, `compress`, `uncompress`, `zip`, `unzip`,
-  `crc32`, `adler32`). Blocks `.ez` archive loading,
-  `term_to_binary [compressed]`, HTTP gzip, `prim_zip.beam`.
+  `crc32`, `adler32`). Blocks `.ez` archive loading, HTTP gzip,
+  `prim_zip.beam`. Note: `term_to_binary [compressed]` no longer
+  blocks on this -- DREAM uses flate2 directly for ETF compression.
 - `atomics` module: `erts_internal:atomics_*` family (under the
   BIFs cluster above). The pure-Erlang `atomics.beam` wrapper
   works once the BIFs land.
@@ -586,8 +581,9 @@ Closed in v0.6 Chain D batch:
 - `OTP_VERSION` file at install root for release tooling
   (`mix`, `kerl`, `mise`, `asdf` read it).
 - `erlang:load_nif/2` honest result already covered above; add
-  `erlang:make_fun/3`, `erlang:fun_info/2`, `erlang:fun_to_list/1`
-  full coverage (Phase 8 sweep).
+  `erlang:make_fun/3`, `erlang:fun_info/2` both landed; `fun_to_list/1`
+  landed (Phase 8 sweep). `fun_info/2` gap: `new_uniq` returns `badarg`
+  (16-byte MD5 body digest not computed; deferred). All other keys work.
 
 ## ETS
 
@@ -1003,11 +999,13 @@ these are single-tenant production primitives.
 
 ### Binary_to_term safety (single-tenant, not multi-tenant)
 
-- **`binary_to_term/2 [safe]` actual enforcement.** Currently
-  parsed and ignored. Reject `NEW_ATOM_UTF8_EXT` / `ATOM_UTF8_EXT`
-  tags creating new atoms when `safe` is set. **Highest security
-  priority single-tenant gap** -- Phoenix sessions + Ecto cache
-  deserialization use this on untrusted bytes.
+- **`binary_to_term/2 [safe]` partial enforcement.** Fun terms now
+  trigger `badarg` (landed). Atom creation is not restricted (DREAM's
+  erly-symbols atom table is globally shared; atoms are effectively
+  pre-interned). Full atom-restriction needs dreamvm-etf to expose a
+  tag-scanning pass before decode. Promote when a consumer relies on
+  atom-creation restriction (Phoenix/Ecto [safe] paths don't require it
+  for current workloads -- Fun restriction is the critical one).
 - **`binary_to_term` max-term-depth + max-term-size cap** in
   `erly-etf`. Configurable, OTP-faithful defaults. Process
   receiving ETF from network (HTTP body, DB result, dist peer)

@@ -1059,3 +1059,89 @@ Test coverage: `erlang_system_info_v06_keys_have_correct_shapes`.
 - **`erlang:statistics` delta tracking is not atomic across all three values**:
   under multi-scheduler, the `{total, delta}` pair read is not a snapshot.
   Single-scheduler safe; revisit at multi-scheduler.
+
+## v0.6 misc BIF batch (Phase 8 sweep)
+
+### `erlang:iolist_to_iovec/1` (in `src/stdlib.rs`)
+
+Flattens an iolist into a list of binaries (iovec / scatter-gather vector).
+Reuses `collect_iolist`; emits a one-element `[<<bytes>>]` list for any
+non-empty iolist, `[]` for the empty case. Semantically correct per the
+OTP spec (any partition into non-empty binaries is valid). Used by
+`gen_tcp` / `ssl` scatter-gather send paths.
+
+OTP source: `erts/preloaded/src/erlang.erl` (NIF stub) + `lib/stdlib/src/erl_iovec.erl`.
+
+### `erlang:bump_reductions/1` (in `src/stdlib.rs`)
+
+Explicit reduction charge. Validates the argument is a non-negative integer
+and returns `true`. The preemption effect is delivered by the interpreter's
+existing reduction-budget check at the next yield boundary; the BIF body
+returns immediately. OTP source: `erts/emulator/beam/bif.c` `bump_reductions_1`.
+
+### `erlang:list_to_port/1` and `erlang:list_to_ref/1` (in `src/process.rs`)
+
+Inverse BIFs for `port_to_list/1` and `ref_to_list/1`.
+
+`list_to_port/1` parses `"#Port<N.Num>"` where `N` is `0` (local node) or
+a node-name string. Reconstructs a `Port` term with the resolved node atom.
+
+`list_to_ref/1` parses `"#Ref<N.id0.id1...>"` with 1-5 id words. Reconstructs
+a `Ref` term with the resolved node atom.
+
+Both are `wants_process = true` BIFs (need the local node atom to stamp
+locally-minted terms correctly). Registered in `PROCESS_BIF_REGISTRY`.
+
+OTP source: `erts/emulator/beam/bif.c` `list_to_port_1`, `list_to_ref_1`.
+
+### `erlang:fun_to_list/1` (in `src/stdlib.rs`)
+
+Converts a fun to its OTP shell string representation:
+- Local fun:    `"#Fun<Module.OldIndex.OldUniq>"` (from `FunClosure` fields)
+- External fun: `"fun Module:Function/Arity"` (from `FunClosure::kind::External`)
+
+Returns a charlist. Raises `badarg` on non-fun arguments.
+
+OTP source: `erts/emulator/beam/bif.c` `fun_to_list_1` (delegates to
+`term2list_dsprintf`); display format: `erl_printf_term.c` fun arm (lines ~682-722).
+
+### `erlang:term_to_binary/1,2` -- node-atom fix (in `src/term_to_binary.rs`)
+
+When a distributed node is running, locally-minted Pids carry the
+`nonode@nohost` boot sentinel.  OTP's `enc_term` substitutes `erts_this_node`
+at encode time.  DREAM mirrors this: `lifecycle::seed_live_node()` is called
+by the daemon at boot, and `term_to_binary` rewrites any `nonode@nohost` Pid
+node atom to the live node name before encoding.  Non-distributed nodes
+preserve `nonode@nohost` unchanged.
+
+### `erlang:term_to_binary/2 [compressed]` -- real zlib (in `src/term_to_binary.rs`)
+
+The `[compressed]` and `{compressed, Level}` options now apply real zlib
+deflate via `flate2` (workspace dep). Wire format:
+`131 | 80 (COMPRESSED_EXT) | 4-byte BE uncompressed size | deflated raw ETF`.
+Falls back to uncompressed when the deflated output would not be smaller
+(matching OTP's `erts_term_to_binary_simple` fallback condition).
+`binary_to_term` already handles `COMPRESSED_EXT` via `erly-etf`.
+
+### `erlang:binary_to_term/2 [safe]` -- enforcement (in `src/term_to_binary.rs`)
+
+The `[safe]` option now enforces restrictions post-decode: Fun terms trigger
+`badarg` (Fun dispatch without code-server is the critical restriction).
+Atom creation is not restricted (DREAM's erly-symbols atom table is globally
+shared; all atoms are effectively pre-interned).
+
+OTP source: `external.c` `binary_to_term_2` (`am_safe` flag, `ERTS_DIST_EXT_BTT_SAFE`).
+
+### `erlang:phash2` for Funs (in `src/phash2.rs`)
+
+The `make_hash2` `FUN_SUBTAG` arm is now implemented per OTP 29.0.1's
+`erl_term_hashing.c` (line ~1222):
+
+- Local fun:    `UINT32_HASH_2(num_free, atom_hash(module), HCONST)`;
+  `UINT32_HASH_2(index, old_uniq, HCONST)`; then env elements.
+- External fun: `UINT32_HASH_2(arity, atom_hash(module), HCONST)`;
+  `UINT32_HASH(atom_hash(function), HCONST_14)` where `HCONST_14 = 0xa708a81e`.
+
+Resources retain a stable zero hash (DREAM-additive extension, no OTP
+`make_hash2` equivalent; value preserved for consistency with prior DREAM
+releases).
