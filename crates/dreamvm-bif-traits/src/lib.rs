@@ -148,7 +148,14 @@ pub trait BifProcess {
 pub trait SchedulingPolicy: Send + Sync + 'static {
     /// Cost multiplier numerator (pool-scaled per BIF cost).
     const COST_MULTIPLIER_NUMERATOR: u32;
-    /// Cost multiplier denominator (0 means treat as free BIF via checked_div).
+    /// Cost multiplier denominator. Must be > 0; zero would be a divide-by-zero.
+    ///
+    /// To express a "free BIF" pool (no reduction charges), set
+    /// `COST_MULTIPLIER_NUMERATOR = 0` -- the saturating_mul produces zero
+    /// regardless of the denominator, so no division is needed. The previous
+    /// sentinel design (DENOMINATOR = 0 → checked_div → None → 0) worked but
+    /// conflated "free pool" with "divide-by-zero protection"; NUMERATOR = 0 is
+    /// the correct and unambiguous encoding.
     const COST_MULTIPLIER_DENOMINATOR: u32;
 }
 

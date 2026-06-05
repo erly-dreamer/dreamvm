@@ -161,10 +161,12 @@ impl CostExpr {
                 let l = l.lower(params)?;
                 let r = r.lower(params)?;
                 // Integer division; guard against divide-by-zero.
-                // A zero denominator means "free BIF" (cost 0), consistent
-                // with CooperativePolicy's COST_MULTIPLIER_DENOMINATOR = 0
-                // semantics: the wrapper's outer policy-scaling also yields 0
-                // via checked_div -> unwrap_or(0) when the denominator is 0.
+                // A zero denominator in a cost expression is a BIF author
+                // bug (the cost DSL accepts division; dividing by zero is
+                // nonsensical). Treat it as cost 0 (free) rather than
+                // panicking at runtime. This is separate from the policy-level
+                // COST_MULTIPLIER_DENOMINATOR, which must always be > 0 (use
+                // NUMERATOR = 0 to express a free pool, not DENOMINATOR = 0).
                 Ok(quote! {
                     {
                         let __denom = #r;

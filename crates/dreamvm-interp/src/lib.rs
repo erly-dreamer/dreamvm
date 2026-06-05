@@ -558,12 +558,17 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
     /// BIF cost scaling: numerator of the `raw_cost * NUMER / DENOM` factor
     /// applied in the macro-generated BIF wrapper.
     ///
-    /// - `LatencyPolicy`: 1 (identity).
-    /// - `ThroughputPolicy`: 1 (yields 10x less via denominator = 10).
-    /// - `CooperativePolicy`: 0 (check elided entirely).
+    /// - `LatencyPolicy`: 1 (identity, DENOM = 1).
+    /// - `ThroughputPolicy`: 1 (yields 10x less via DENOM = 10).
+    /// - A free-cost pool: set NUMERATOR = 0 (saturating_mul yields 0;
+    ///   DENOM stays 1 or any nonzero value -- division never fires).
     const COST_MULTIPLIER_NUMERATOR: u32;
 
-    /// BIF cost scaling: denominator. Must be > 0.
+    /// BIF cost scaling: denominator. Must always be > 0.
+    ///
+    /// To express a zero-cost pool, set NUMERATOR = 0 (saturating_mul yields 0
+    /// regardless of denominator). Do NOT use DENOMINATOR = 0 -- that relies on
+    /// checked_div protection and conflates "free pool" with "divide-by-zero."
     const COST_MULTIPLIER_DENOMINATOR: u32;
 
     /// `true` iff processes on this pool run on dedicated OS threads (1:1)
@@ -582,9 +587,45 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
 pub struct StandardCost;
 
 impl CostModel for StandardCost {
+    /// BEAM-faithful per-instruction reduction cost.
+    ///
+    /// Guard-test instructions (`is_integer`, `is_atom`, `is_nil`, etc.) and
+    /// comparison guards (`is_eq_exact`, `is_lt`, `is_ge`, `is_ne_exact`,
+    /// `is_eq`, `is_ne`) are zero-cost in OTP's reduction model.
+    ///
+    /// OTP source: `erts/emulator/beam/beam_emu.c` -- guard-test opcodes are
+    /// not charged in `c_p->fcalls` (they decrement only by the instruction
+    /// overhead which the BEAM ignores for these). The BEAM Compiler Summary
+    /// (beam_emu.h) lists guard BIFs as cost-free instructions. Guard-BIF
+    /// zero-cost is the K3 reduction-cost model cluster backlog item.
     #[inline(always)]
-    fn cost(_op: &Instruction) -> u32 {
-        1
+    fn cost(op: &Instruction) -> u32 {
+        match op {
+            // Type-test guard instructions: zero-cost.
+            Instruction::IsInteger { .. }
+            | Instruction::IsAtom { .. }
+            | Instruction::IsPid { .. }
+            | Instruction::IsList { .. }
+            | Instruction::IsNil { .. }
+            | Instruction::IsTuple { .. }
+            | Instruction::IsFloat { .. }
+            | Instruction::IsNumber { .. }
+            | Instruction::IsReference { .. }
+            | Instruction::IsPort { .. }
+            | Instruction::IsBinary { .. }
+            | Instruction::IsFunction { .. }
+            | Instruction::IsFunction2 { .. }
+            | Instruction::IsBoolean { .. } => 0,
+            // Comparison guard instructions: zero-cost.
+            Instruction::IsEqExact { .. }
+            | Instruction::IsNeExact { .. }
+            | Instruction::IsEq { .. }
+            | Instruction::IsNe { .. }
+            | Instruction::IsGe { .. }
+            | Instruction::IsLt { .. } => 0,
+            // All other instructions: 1 reduction (uniform BEAM model).
+            _ => 1,
+        }
     }
 }
 

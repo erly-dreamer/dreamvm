@@ -100,6 +100,12 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
         "rand",
         Expect::KnownGap("unsupported opcode in v0.1: Opcode { num: 185, name: \"bif3\""),
     ),
+    // `xmerl.beam` -- rebar3 hex.pm manifest parsing. Pure Erlang module
+    // using binary pattern matching. Backlog item: "xmerl auto-load
+    // verification (rebar3 hex.pm manifest parsing). Pure Erlang but uses
+    // binary pattern matching." Pinned here so any opcode regression on
+    // the xmerl surface fires loudly.
+    ("xmerl", Expect::Ok),
     // `error_logger.beam` -- proc_lib:crash_report calls
     // `error_logger:limit_term/1` (via `get_format_depth/0`) when a
     // supervised child crashes. The macro_log option-(a) spike (commit
