@@ -3105,8 +3105,15 @@ impl Scheduler {
                     }
                     // Port/socket idle-poll gap fix: if alive tasks remain but
                     // no timer is pending, sleep briefly to allow async I/O to
-                    // arrive (matching the same fix in `run()`).
-                    if node_termination.is_none() && !self.pool.is_empty() {
+                    // arrive (matching the same fix in `run()`). Only spin
+                    // while the entry hasn't yet exited -- once it has, the
+                    // function's contract is to return its result regardless of
+                    // orphan workers (otherwise `ring(1, 0)` and any flow that
+                    // leaves workers parked on `receive` would hang forever).
+                    if node_termination.is_none()
+                        && entry_result.is_none()
+                        && !self.pool.is_empty()
+                    {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                         continue;
                     }

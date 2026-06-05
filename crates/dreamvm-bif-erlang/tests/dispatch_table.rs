@@ -258,6 +258,10 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     // implemented natively here (atomics.erl uses nif_error;
                     // DREAM owns the surface). See `crate::erts_internal`.
                     | "atomics"
+                    // v0.6 zlib batch: `zlib:*` NIFs implemented natively via
+                    // `flate2` (zlib.erl is a NIF stub module; DREAM owns the
+                    // surface). See `crate::zlib_mod`.
+                    | "zlib"
             ),
             "unexpected module on entry {}:{}/{}",
             entry.module,
