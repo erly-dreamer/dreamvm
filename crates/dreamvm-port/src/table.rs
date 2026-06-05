@@ -26,8 +26,7 @@
 
 use std::collections::HashMap;
 
-use dreamvm_error::Exception;
-use dreamvm_term::Term;
+use dreamvm_error::{BifReturn, Exception};
 use erly_symbols::Port as ErlPort;
 
 use crate::port::{Port, PortConfig, PortMessage};
@@ -95,13 +94,13 @@ impl PortTable {
 
     /// Write data to a port's stdin.
     ///
-    /// Returns `Ok(true_atom)` on success, `Err(badarg)` if the port is not
-    /// open or if the write fails (pipe broken / stdin closed).
+    /// Returns `Ok(BifReturn::Trap(future))` in a scheduler slot (parks the
+    /// caller until the write completes) or `Ok(BifReturn::Term(true_atom))`
+    /// off-slot (synchronous `block_on`). Returns `Err(badarg)` if the port is
+    /// not open or if the write fails (pipe broken / stdin closed).
     ///
-    /// The write is driven via `trap_io` (see [`Port::write`]): in a scheduler
-    /// slot the caller is parked until the write completes; off-slot it blocks
-    /// synchronously.
-    pub fn write(&mut self, port_id: u64, data: &[u8]) -> Result<Term, Exception> {
+    /// Delegates to [`Port::write`] which uses `trap_io` (chunk 5 path).
+    pub fn write(&mut self, port_id: u64, data: &[u8]) -> Result<BifReturn, Exception> {
         let port = self
             .ports
             .get_mut(&port_id)

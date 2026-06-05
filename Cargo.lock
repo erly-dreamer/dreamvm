@@ -1308,6 +1308,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-mailbox",
  "dreamvm-process",
+ "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",

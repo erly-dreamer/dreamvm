@@ -42,7 +42,7 @@
 use std::process::Stdio;
 use std::sync::Arc;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{BifReturn, Exception};
 use dreamvm_term::Term;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -305,13 +305,16 @@ impl Port {
 
     /// Write bytes to the child's stdin.
     ///
-    /// Returns `Ok(true_atom)` on success.  Returns `Err(badarg)` if the port
-    /// stdin is closed or if the write fails (child exited / pipe broken).
+    /// Returns `Ok(BifReturn::Term(true_atom))` on success (sync path) or
+    /// `Ok(BifReturn::Trap(future))` (scheduler slot path, parks the caller
+    /// until the write completes). Returns `Err(badarg)` if the port stdin is
+    /// closed or if the write fails (child exited / pipe broken).
     ///
-    /// The write is driven via `trap_io`: when called during a scheduler slot
-    /// (`async_bif::current_pid()` is set), the write is scheduled as a tokio
-    /// task and the calling BEAM process is parked until completion. When called
-    /// off-slot (unit tests), `trap_io` falls back to synchronous `block_on`.
+    /// The write is driven via `trap_io` (chunk 5 path): when called during a
+    /// scheduler slot (`owning_pid_attribution()` is `Some`), `trap_io` spawns
+    /// a tokio task for the write and returns `BifReturn::Trap(future)`. When
+    /// called off-slot (unit tests), `trap_io` falls back to synchronous
+    /// `block_on` and returns `BifReturn::Term(result)`.
     ///
     /// The stdin handle is shared via `Arc<AsyncMutex<_>>` so it can be moved
     /// into the async future without exclusive ownership of `Port`.
@@ -319,7 +322,7 @@ impl Port {
     /// OTP: `port_command(Port, Data)` -- `erl_port.c` `erts_port_command`.
     /// The BEAM process is suspended until the port accepts the command; the
     /// write is genuinely async (the pipe buffer may be full).
-    pub fn write(&mut self, data: &[u8]) -> Result<Term, Exception> {
+    pub fn write(&mut self, data: &[u8]) -> Result<BifReturn, Exception> {
         let stdin_arc = Arc::clone(&self.stdin);
         let data = data.to_vec();
         let fut = async move {

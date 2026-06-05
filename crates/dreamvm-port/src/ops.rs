@@ -20,7 +20,7 @@
 
 use std::sync::OnceLock;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{BifReturn, Exception};
 use dreamvm_term::{Port, Repr, Term};
 use erly_symbols::Atom;
 use erly_symbols::Port as ErlPort;
@@ -250,26 +250,36 @@ fn parse_one_opt(
 /// `port_term` must be a `Repr::Port(...)` term.
 /// `data` must be a binary or a proper iolist of binaries/bytes.
 ///
-/// Returns `true` on success (via `trap_io`; may be a placeholder if the
-/// write trapped).  Raises `error:badarg` if the port is unknown, closed,
-/// or if the write fails.
+/// Returns `Ok(BifReturn::Trap(future))` on the scheduler hot path (parks the
+/// caller until the write completes). Returns `Ok(BifReturn::Term(true_atom))`
+/// off-slot (unit tests, synchronous `block_on`). Raises `error:badarg` if the
+/// port is unknown, closed, or if the write fails.
 ///
 /// OTP: `erlang:port_command(Port, Data)` --
 /// `erts/preloaded/src/erlang.erl` line 11944;
 /// `erts/emulator/beam/erl_port.c` `erts_port_command`.
-pub fn port_command(port_term: Term, data: Term, table: &mut PortTable) -> Result<Term, Exception> {
+pub fn port_command(
+    port_term: Term,
+    data: Term,
+    table: &mut PortTable,
+) -> Result<BifReturn, Exception> {
     let port_id = extract_port_id(&port_term)?;
     let bytes = flatten_iodata(data)?;
-    // `PortTable::write` uses `trap_io`: on the scheduler hot path this
-    // parks the caller and resumes with the write result. Off-slot (tests)
-    // it falls back to `block_on`. The return value is the `true` atom on
-    // success, or an error atom which the caller treats as `badarg`.
-    let result = table.write(port_id, &bytes)?;
-    // `trap_io` returns `true` atom on success, `error` atom on write failure.
-    // Map the error atom to a badarg exception.
-    match &result.0 {
-        dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "error" => Err(badarg()),
-        _ => Ok(result),
+    // `PortTable::write` uses `trap_io` (chunk 5): on the scheduler hot path
+    // this returns `BifReturn::Trap(future)` which parks the caller until the
+    // write completes. Off-slot (tests) it falls back to `block_on` and
+    // returns `BifReturn::Term(result)`. The inner term is the `true` atom on
+    // success, or `error` atom on write failure.
+    let bif_return = table.write(port_id, &bytes)?;
+    // For the off-slot (BifReturn::Term) path: map `error` atom to badarg.
+    // For the on-slot (BifReturn::Trap) path: the future resolves to the `true`
+    // atom directly; the scheduler writes it into X[0] on resume.
+    match &bif_return {
+        BifReturn::Term(t) => match &t.0 {
+            dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "error" => Err(badarg()),
+            _ => Ok(bif_return),
+        },
+        BifReturn::Trap(_) => Ok(bif_return),
     }
 }
 
@@ -545,7 +555,13 @@ mod tests {
             port_command(port_term, data, &mut table)
         };
         assert!(result.is_ok(), "port_command must succeed");
-        assert_eq!(result.unwrap(), atom_term("true"));
+        // Off-slot path: BifReturn::Term(true_atom).
+        match result.unwrap() {
+            dreamvm_error::BifReturn::Term(t) => assert_eq!(t, atom_term("true")),
+            dreamvm_error::BifReturn::Trap(_) => {
+                panic!("expected BifReturn::Term off-slot, got Trap")
+            }
+        }
     }
 
     #[test]
@@ -783,5 +799,61 @@ mod tests {
         ))));
         let result = flatten_iodata(list).expect("flatten list");
         assert_eq!(result, b"hello");
+    }
+
+    // ------------------------------------------------------------------
+    // BifReturn::Trap path (chunk 5)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn port_command_returns_bif_return_trap_in_slot() {
+        // Verify that `port_command` returns `BifReturn::Trap` when a
+        // scheduler slot is active (simulated via `set_current_pid`).
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        let fake_pid = {
+            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap();
+            dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 88201, 0, 0))
+        };
+        // Simulate a scheduler slot.
+        dreamvm_resources::async_bif::set_current_pid(fake_pid);
+
+        let data = Term(Repr::Binary(b"ping\n".to_vec()));
+        let result = {
+            let _guard = handle.enter();
+            port_command(port_term, data, &mut table)
+        };
+        dreamvm_resources::async_bif::clear_current_pid();
+
+        match result.expect("port_command must not raise in-slot") {
+            dreamvm_error::BifReturn::Trap(_) => {} // correct
+            dreamvm_error::BifReturn::Term(t) => {
+                panic!("expected BifReturn::Trap in-slot, got BifReturn::Term({t:?})")
+            }
+        }
+    }
+
+    #[test]
+    fn port_command_returns_bif_return_term_off_slot() {
+        // Off-slot: `owning_pid_attribution()` returns None, so `trap_io`
+        // drives synchronously and returns `BifReturn::Term`.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        let data = Term(Repr::Binary(b"ping\n".to_vec()));
+        let result = {
+            let _guard = handle.enter();
+            port_command(port_term, data, &mut table)
+        };
+
+        match result.expect("port_command must succeed off-slot") {
+            dreamvm_error::BifReturn::Term(_) => {} // correct
+            dreamvm_error::BifReturn::Trap(_) => {
+                panic!("expected BifReturn::Term off-slot, got BifReturn::Trap")
+            }
+        }
     }
 }

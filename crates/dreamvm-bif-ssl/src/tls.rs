@@ -40,7 +40,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::Resource;
 use dreamvm_term::{Repr, Term};
 use rustls::ServerConfig;
@@ -416,7 +416,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
 
     // Record the owning pid (the `listen/2` caller, from the scheduler
     // slot) for the owner-EOL sweep.
-    let owner = async_bif::current_pid();
+    let owner = async_bif::owning_pid_attribution();
     let state = Resource::new(TlsListenerState::new(listener, acceptor, owner));
     let (_key, rref) = register_tls_listener(state);
     Ok(ok_tuple(Term::resource(rref)))
@@ -677,7 +677,7 @@ fn sockname_term(addr: SocketAddr) -> Term {
 ///
 /// OTP: `lib/ssl/src/ssl.erl:transport_accept/1`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "transport_accept", arity = 1, cost = 5)]
-pub fn bif_transport_accept_1(listener_term: Term) -> Result<Term, Exception> {
+pub fn bif_transport_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
     let rref = match &listener_term.0 {
         Repr::Resource(r) => r.clone(),
         _ => return Err(function_clause()),
@@ -690,11 +690,12 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<Term, Exception> {
 
     // Capture the accepting pid on the scheduler slot before the trap task runs
     // on a tokio worker thread; it seeds the new socket's owner for the sweep.
-    let owner = async_bif::current_pid();
+    let owner = async_bif::owning_pid_attribution();
 
-    // K1: trap (the TCP accept + TLS handshake is the multi-round-trip wait that
-    // would otherwise wedge the scheduler). The driver task registers the new
-    // TLS socket + builds the result on completion. Shares the inet trap helper.
+    // K1: trap via BifReturn::Trap (the TCP accept + TLS handshake is the
+    // multi-round-trip wait that would otherwise wedge the scheduler). The
+    // driver task registers the new TLS socket + builds the result on
+    // completion. Shares the inet trap helper.
     trap_io(async move {
         match tls_listener_accept(&cell, &acceptor).await {
             Ok((tls_stream, peer_addr)) => {
@@ -770,7 +771,7 @@ pub fn bif_handshake_2(socket_term: Term, timeout_term: Term) -> Result<Term, Ex
 ///
 /// OTP: `lib/ssl/src/ssl.erl:accept/1`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 1, cost = 5)]
-pub fn bif_accept_1(listener_term: Term) -> Result<Term, Exception> {
+pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
     bif_transport_accept_1_inner(listener_term)
 }
 
@@ -781,7 +782,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `lib/ssl/src/ssl.erl:accept/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 2, cost = 5)]
-pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<Term, Exception> {
+pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn, Exception> {
     let timeout_ms: Option<u64> = match &timeout_term.0 {
         Repr::Int(n) if *n >= 0 => Some(*n as u64),
         Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
@@ -799,9 +800,9 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<Term, Exc
         .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot (see transport_accept/1).
-    let owner = async_bif::current_pid();
+    let owner = async_bif::owning_pid_attribution();
 
-    // K1: trap (timeout applied inside the driver future).
+    // K1: trap via BifReturn::Trap (timeout applied inside the driver future).
     trap_io(async move {
         let result = match timeout_ms {
             None => tls_listener_accept(&cell, &acceptor).await,
@@ -850,7 +851,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<Term, Exc
 ///
 /// OTP: `lib/ssl/src/ssl.erl:send/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "send", arity = 2, cost = 5)]
-pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<Term, Exception> {
+pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
         _ => return Err(function_clause()),
@@ -885,7 +886,7 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<Term, Exception>
 ///
 /// OTP: `lib/ssl/src/ssl.erl:recv/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "recv", arity = 2, cost = 5)]
-pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<Term, Exception> {
+pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exception> {
     let length: usize = match &length_term.0 {
         Repr::Int(n) if *n >= 0 => *n as usize,
         _ => return Err(function_clause()),
@@ -920,7 +921,7 @@ pub fn bif_recv_3(
     socket_term: Term,
     length_term: Term,
     timeout_term: Term,
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     let length: usize = match &length_term.0 {
         Repr::Int(n) if *n >= 0 => *n as usize,
         _ => return Err(function_clause()),
@@ -981,7 +982,7 @@ pub fn bif_recv_3(
 /// without the gen_statem process model. That replication is a v0.5 deferral;
 /// at v0.4 close always returns `ok`. OTP: `lib/ssl/src/ssl.erl:2596-2604`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "close", arity = 1, cost = 1)]
-pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
+pub fn bif_close_1(socket_term: Term) -> Result<BifReturn, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
         _ => return Err(function_clause()),
@@ -1059,7 +1060,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
     // Unknown / already-closed handles return ok at v0.4 (best-effort close).
     // OTP can return {error, Reason} from the transport/gen_statem close paths;
     // replicating that is a v0.5 deferral (see the doc comment above).
-    Ok(Term::atom(atom_ok()))
+    Ok(BifReturn::Term(Term::atom(atom_ok())))
 }
 
 // ---------------------------------------------------------------------------
@@ -1587,10 +1588,38 @@ mod tests {
     use std::io::Write;
     use std::sync::OnceLock;
 
+    use dreamvm_error::BifReturn;
     use dreamvm_term::Repr;
     use rcgen::generate_simple_self_signed;
 
     use super::*;
+
+    /// Extract the inner `Term` from `BifReturn::Term`.
+    ///
+    /// Off-slot tests get `BifReturn::Term` from `trap_io`'s synchronous
+    /// fallback. Panics on `BifReturn::Trap`.
+    fn term_of(br: BifReturn) -> Term {
+        match br {
+            BifReturn::Term(t) => t,
+            BifReturn::Trap(_) => panic!(
+                "test got BifReturn::Trap on off-slot path -- \
+                 owning_pid_attribution() must be None for off-slot tests"
+            ),
+        }
+    }
+
+    // Off-slot test wrappers for trapping BIF inner functions. These extract
+    // `Term` from `BifReturn::Term` (the synchronous fallback that `trap_io`
+    // takes when no scheduler slot is active, as in unit tests).
+    fn t_accept_1(l: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_accept_1_inner(l).map(term_of)
+    }
+    fn t_recv_2(socket: Term, length: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_recv_2_inner(socket, length).map(term_of)
+    }
+    fn t_close_1(socket: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_close_1_inner(socket).map(term_of)
+    }
 
     fn rt() -> &'static tokio::runtime::Runtime {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -1974,8 +2003,7 @@ mod tests {
         let (ready_rx, data_tx, _done_rx) = spawn_tls_client(port);
 
         // 3. Accept on the server side (TLS handshake included).
-        let accept_result =
-            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must not raise");
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must not raise");
         assert!(
             is_ok_tuple(&accept_result),
             "accept must return {{ok, SslSocket}}: {accept_result:?}"
@@ -1997,16 +2025,14 @@ mod tests {
         data_tx.send(b"hello_tls".to_vec()).expect("data send");
 
         // 7. Recv 9 bytes on the server side.
-        let recv_result =
-            bif_recv_2_inner(server_rref_t.clone(), int(9)).expect("recv must not raise");
+        let recv_result = t_recv_2(server_rref_t.clone(), int(9)).expect("recv must not raise");
         let data = expect_ok_binary(recv_result);
         assert_eq!(data, b"hello_tls", "recv must return sent bytes");
 
         // 8. Close the server socket and listener.
-        let close_server = bif_close_1_inner(server_rref_t).expect("close server must not raise");
+        let close_server = t_close_1(server_rref_t).expect("close server must not raise");
         assert!(is_ok_atom(&close_server), "close server must return ok");
-        let close_listener =
-            bif_close_1_inner(listener_rref_t).expect("close listener must not raise");
+        let close_listener = t_close_1(listener_rref_t).expect("close listener must not raise");
         assert!(is_ok_atom(&close_listener), "close listener must return ok");
     }
 
@@ -2030,8 +2056,7 @@ mod tests {
 
         let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
 
-        let accept_result =
-            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must not raise");
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must not raise");
         let server_rref_t = rref_term(&accept_result);
         ready_rx.recv().expect("client must signal ready");
 
@@ -2047,8 +2072,8 @@ mod tests {
             other => panic!("expected 2-tuple, got {other:?}"),
         }
 
-        let _ = bif_close_1_inner(server_rref_t);
-        let _ = bif_close_1_inner(listener_rref_t);
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
     }
 
     // -----------------------------------------------------------------------
@@ -2071,8 +2096,7 @@ mod tests {
 
         let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
 
-        let accept_result =
-            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must not raise");
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must not raise");
         let server_rref_t = rref_term(&accept_result);
         ready_rx.recv().expect("client must signal ready");
 
@@ -2083,8 +2107,8 @@ mod tests {
             "handshake/2 with infinity must return {{ok, _}}"
         );
 
-        let _ = bif_close_1_inner(server_rref_t);
-        let _ = bif_close_1_inner(listener_rref_t);
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
     }
 
     // -----------------------------------------------------------------------
@@ -2107,8 +2131,7 @@ mod tests {
 
         let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
 
-        let accept_result =
-            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must not raise");
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must not raise");
         let server_rref_t = rref_term(&accept_result);
         ready_rx.recv().expect("client must signal ready");
 
@@ -2126,8 +2149,8 @@ mod tests {
             bif_getopts_2_inner(server_rref_t.clone(), get_names).expect("getopts must not raise");
         assert!(is_ok_tuple(&get_result), "getopts must return {{ok, List}}");
 
-        let _ = bif_close_1_inner(server_rref_t);
-        let _ = bif_close_1_inner(listener_rref_t);
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
     }
 
     // -----------------------------------------------------------------------
@@ -2238,7 +2261,7 @@ mod tests {
             "non-list setopts must return {{error, {{options, {{not_a_proplist, _}}}}}}"
         );
 
-        let _ = bif_close_1_inner(socket_t);
+        let _ = t_close_1(socket_t);
     }
 
     /// `ssl:setopts/2` with a malformed entry (a 3-tuple) returns
@@ -2268,7 +2291,7 @@ mod tests {
         ])));
         assert_eq!(result, expected);
 
-        let _ = bif_close_1_inner(socket_t);
+        let _ = t_close_1(socket_t);
     }
 
     /// `ssl:setopts/2` with a bad `{active, BadVal}` value returns
@@ -2305,7 +2328,7 @@ mod tests {
             "a bad active value must surface an einval socket_options error, not be dropped"
         );
 
-        let _ = bif_close_1_inner(socket_t);
+        let _ = t_close_1(socket_t);
     }
 
     /// `ssl:getopts/2` with an unknown option name returns
@@ -2335,7 +2358,7 @@ mod tests {
         ])));
         assert_eq!(result, expected);
 
-        let _ = bif_close_1_inner(socket_t);
+        let _ = t_close_1(socket_t);
     }
 
     // -----------------------------------------------------------------------
@@ -2402,7 +2425,7 @@ mod tests {
         }
         assert_eq!(count, expected.len(), "must report all 10 default stats");
 
-        let _ = bif_close_1_inner(socket_t);
+        let _ = t_close_1(socket_t);
     }
 
     /// `ssl:getstat/2` returns one zero entry per requested option, in the
@@ -2441,7 +2464,7 @@ mod tests {
         }
         assert_eq!(names, vec!["recv_cnt".to_string(), "send_oct".to_string()]);
 
-        let _ = bif_close_1_inner(socket_t);
+        let _ = t_close_1(socket_t);
     }
 
     /// A non-resource socket argument raises badarg (DREAM extension over
@@ -2522,8 +2545,7 @@ mod tests {
         let port = listener_port(&listener_rref_t);
 
         let (ready_rx, data_tx, _done_rx) = spawn_tls_client(port);
-        let accept_result =
-            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must not raise");
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must not raise");
         let server_rref_t = rref_term(&accept_result);
         ready_rx.recv().expect("client must signal ready");
         (listener_rref_t, server_rref_t, data_tx)
@@ -2549,8 +2571,8 @@ mod tests {
         };
         assert_eq!(&recorded, expected, "recorded owner must be the new pid");
 
-        let _ = bif_close_1_inner(server);
-        let _ = bif_close_1_inner(listener);
+        let _ = t_close_1(server);
+        let _ = t_close_1(listener);
     }
 
     #[test]
@@ -2647,11 +2669,11 @@ mod tests {
         // Now have the client send -- the server can still recv afterwards,
         // proving the read half is intact after the concurrent send.
         data_tx.send(b"data".to_vec()).expect("client data send");
-        let got = expect_ok_binary(bif_recv_2_inner(server.clone(), int(4)).expect("recv"));
+        let got = expect_ok_binary(t_recv_2(server.clone(), int(4)).expect("recv"));
         assert_eq!(got, b"data");
 
-        let _ = bif_close_1_inner(server);
-        let _ = bif_close_1_inner(listener);
+        let _ = t_close_1(server);
+        let _ = t_close_1(listener);
     }
 
     // -----------------------------------------------------------------------
@@ -2729,8 +2751,8 @@ mod tests {
             );
         }
 
-        let _ = bif_close_1_inner(server);
-        let _ = bif_close_1_inner(listener);
+        let _ = t_close_1(server);
+        let _ = t_close_1(listener);
     }
 
     // -----------------------------------------------------------------------
@@ -2858,7 +2880,7 @@ mod tests {
             "TLS socket table entry must be removed on owner exit"
         );
 
-        let _ = bif_close_1_inner(listener);
+        let _ = t_close_1(listener);
     }
 
     #[test]
@@ -2892,7 +2914,7 @@ mod tests {
             "survivor's TLS listen fd must stay open"
         );
 
-        let _ = bif_close_1_inner(survivor_listener);
+        let _ = t_close_1(survivor_listener);
     }
 
     #[test]
@@ -2905,9 +2927,7 @@ mod tests {
         let worker = pid_term(63105);
         let (listener, port) = register_tls_listener_owned(pid_of(&worker));
 
-        assert!(is_ok_atom(
-            &bif_close_1_inner(listener.clone()).expect("close")
-        ));
+        assert!(is_ok_atom(&t_close_1(listener.clone()).expect("close")));
         assert!(
             !tls_listener_in_table(&listener),
             "ssl:close/1 removed the entry"
@@ -2919,5 +2939,37 @@ mod tests {
             closed, 0,
             "nothing left to close after explicit ssl:close/1"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // BifReturn::Trap path (chunk 5)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn transport_accept_returns_bif_return_trap_in_slot() {
+        // Verify that ssl:transport_accept/1 returns BifReturn::Trap when a
+        // scheduler slot is active (simulated via set_current_pid).
+        let rt = rt();
+        let _enter = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("trap-test-cert", &cert_pem);
+        let key_path = write_temp_pem("trap-test-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+
+        // Simulate scheduler slot.
+        let fake_pid = pid_term(88101);
+        dreamvm_resources::async_bif::set_current_pid(pid_of(&fake_pid));
+        let result = bif_transport_accept_1_inner(listener_rref_t.clone());
+        dreamvm_resources::async_bif::clear_current_pid();
+
+        match result.expect("transport_accept must not raise") {
+            BifReturn::Trap(_) => {} // correct: returned a live future
+            BifReturn::Term(t) => {
+                panic!("expected BifReturn::Trap in-slot for transport_accept, got Term({t:?})")
+            }
+        }
+        let _ = t_close_1(listener_rref_t);
     }
 }

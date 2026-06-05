@@ -4,44 +4,62 @@
 //! `block_on` the single scheduler thread -- doing so wedges the entire VM (the
 //! first scheduled Thousand-Island acceptor looping `gen_tcp:accept` at
 //! `infinity` would freeze every other process forever). Instead it *traps*:
-//! [`trap_io`] spawns a tokio task to drive the operation's future, registers
-//! the result channel in `dreamvm_resources::async_bif`, flags the trap, and
-//! returns a placeholder. The scheduler parks the caller and resumes it with the
-//! real result when the task completes.
+//! [`trap_io`] spawns a tokio task to drive the operation's future, wraps the
+//! `JoinHandle` in a `Box<dyn Future>`, and returns `BifReturn::Trap(future)`
+//! so the interpreter installs it on `Process.pending_trap` and parks the
+//! caller. The scheduler polls the per-process future and resumes the process
+//! when it resolves.
 //!
-//! This is shared by both socket BIF crates: `dreamvm-bif-inet` (this crate) and
-//! `dreamvm-bif-ssl` (which re-uses it through the `dreamvm_bif_inet::trap_io`
-//! re-export), so the trapping convention is implemented once.
+//! ## Why JoinHandle wrapping works (Q1 resolution)
+//!
+//! Raw tokio I/O futures need a real waker to make progress; polled with a
+//! noop waker they return `Pending` indefinitely. `trap_io` avoids this by
+//! spawning the actual I/O work as a tokio task (so the tokio reactor drives
+//! it) and wrapping only the resulting `JoinHandle`. A `JoinHandle` completes
+//! atomically when the spawned task finishes -- by the time the scheduler's
+//! `resume_completed_traps` polls it, the handle is already-ready and the
+//! noop-waker poll succeeds immediately.
+//!
+//! ## Off-slot path (unit tests)
+//!
+//! When `owning_pid_attribution()` returns `None` (no scheduler slot is
+//! active), the future is driven synchronously via `block_on` and
+//! `BifReturn::Term(result)` is returned. This preserves the off-slot test
+//! ergonomics without requiring tests to spin up a full scheduler.
+//!
+//! This is shared by both socket BIF crates: `dreamvm-bif-inet` (this crate)
+//! and `dreamvm-bif-ssl` (which re-uses it through the
+//! `dreamvm_bif_inet::trap_io` re-export), so the trapping convention is
+//! implemented once.
 
 use std::future::Future;
+use std::pin::Pin;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::async_bif;
 use dreamvm_term::Term;
 
 /// Drive a blocking-I/O future as an async-BIF trap.
 ///
-/// `fut` resolves to the term the BIF would have returned (`{ok, _}` /
-/// `{error, _}` per OTP convention). On the normal in-scheduler path this:
+/// `fut` resolves to `Term` (the `{ok, _}` / `{error, _}` term the BIF
+/// returns). On the normal in-scheduler path:
 ///
-/// 1. recovers the calling process pid from `async_bif::current_pid` (set by the
-///    scheduler around the slot);
-/// 2. spawns a tokio task that awaits `fut` and pushes the result onto a
-///    one-shot-style channel;
-/// 3. arms the trap (`async_bif::arm`) under the caller pid;
-/// 4. raises the trap-intent flag (`async_bif::set_pending_trap`) so the
-///    interpreter parks the caller;
-/// 5. returns a placeholder `Ok` term that the scheduler discards on resume.
+/// 1. Spawns `fut` as a tokio task (so the reactor drives the I/O work).
+/// 2. Wraps the `JoinHandle` in a pinned `Box<dyn Future<Output =
+///    Result<Term, Exception>>>` (a join error maps to `{error, closed}`).
+/// 3. Returns `Ok(BifReturn::Trap(future))` so the interpreter installs the
+///    future on `Process.pending_trap` and parks the caller. The scheduler's
+///    `resume_completed_traps` polls the future with a noop waker on each
+///    iteration; the handle is already-ready by then because tokio runs the
+///    task between scheduler slots (Q1 from the trap design doc).
 ///
-/// When no current pid is published (a pure-BIF unit test, or a BIF invoked
-/// outside a scheduler slot) there is nothing to park, so the future is driven
-/// synchronously via `block_on` -- the v0.4 stance, retained only for these
-/// off-slot call sites. Production execution always runs under a scheduler slot
-/// and takes the trap path.
+/// When no scheduler slot is active (`owning_pid_attribution()` returns
+/// `None`), drives the future synchronously and returns
+/// `Ok(BifReturn::Term(result))`. This path is only taken in unit tests or
+/// off-slot HO-BIF re-entries; production execution always has a slot.
 ///
-/// Requires a tokio runtime; without one (no async context at all) it returns
-/// `Err(badarg)` -- the same `no_runtime` failure the v0.4 BIFs surfaced.
-pub fn trap_io<F>(fut: F) -> Result<Term, Exception>
+/// Requires a tokio runtime; without one returns `Err(badarg)`.
+pub fn trap_io<F>(fut: F) -> Result<BifReturn, Exception>
 where
     F: Future<Output = Term> + Send + 'static,
 {
@@ -55,34 +73,38 @@ where
         }
     };
 
-    match async_bif::current_pid() {
-        Some(owner) => {
-            // In a scheduler slot: trap. Spawn the driver task, arm the channel,
-            // flag the park.
-            let (tx, rx) = std::sync::mpsc::channel();
-            let owner_for_trace = owner.clone();
-            handle.spawn(async move {
-                let result = fut.await;
-                let send_result = tx.send(result);
-                tracing::trace!(
-                    target: "dreamvm_resources::trap",
-                    owner = ?owner_for_trace,
-                    send_ok = send_result.is_ok(),
-                    "trap_future_send",
-                );
+    if async_bif::owning_pid_attribution().is_some() {
+        // In-scheduler slot: spawn the I/O work as a tokio task and wrap the
+        // JoinHandle. The JoinHandle is already-ready by the time the
+        // scheduler polls the trap future with a noop waker (Q1 closure).
+        let join_handle = handle.spawn(fut);
+        let trap_future: Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>> =
+            Box::pin(async move {
+                match join_handle.await {
+                    Ok(result) => Ok(result),
+                    Err(_join_err) => {
+                        // Spawned task panicked or was cancelled. Resume the
+                        // process with `{error, closed}` -- the same shape a
+                        // real socket close yields, so user code on the
+                        // `{error, _}` clause handles it without a special case.
+                        let atom = |s: &[u8]| {
+                            Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom"))
+                        };
+                        Ok(Term(dreamvm_term::Repr::Tuple(vec![
+                            atom(b"error"),
+                            atom(b"closed"),
+                        ])))
+                    }
+                }
             });
-            async_bif::arm(owner, rx);
-            async_bif::set_pending_trap();
-            // Placeholder: the scheduler overwrites X[0] with the real result on
-            // resume, so this value is never observed by BEAM code.
-            Ok(Term::atom(
-                erly_symbols::Atom::from_utf8(b"trap").expect("static atom"),
-            ))
-        }
-        None => {
-            // Off-slot (unit test / HO-BIF re-entry): no process to park. Drive
-            // synchronously. This path never runs in production execution.
-            Ok(handle.block_on(fut))
-        }
+        tracing::trace!(
+            target: "dreamvm_resources::trap",
+            "trap_io_armed",
+        );
+        Ok(BifReturn::Trap(trap_future))
+    } else {
+        // Off-slot (unit test / HO-BIF re-entry): drive synchronously.
+        // This path never runs in production execution.
+        Ok(BifReturn::Term(handle.block_on(fut)))
     }
 }

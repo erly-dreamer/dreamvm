@@ -17,6 +17,7 @@ erly-symbols = { workspace = true }
 tokio = { version = "1", features = ["process", "io-util", "rt", "sync", "macros"] }
 
 [dev-dependencies]
+dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 serde = { workspace = true }
 toml = { workspace = true }

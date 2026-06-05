@@ -43,7 +43,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_term::{Repr, Term};
@@ -337,7 +337,7 @@ pub fn bif_listen_2(port_term: Term, _opts: Term) -> Result<Term, Exception> {
             // Record the owning pid (the process calling `listen/2`, captured
             // from the scheduler slot) so the owner-EOL sweep can release the
             // listen fd if this process exits without `gen_tcp:close/1`.
-            let owner = async_bif::current_pid();
+            let owner = async_bif::owning_pid_attribution();
             let state = Resource::new(ListenerState::new(listener, owner));
             let (_key, rref) = register_listener(state);
             Ok(ok_tuple(Term::resource(rref)))
@@ -361,7 +361,7 @@ pub fn bif_listen_2(port_term: Term, _opts: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:accept/1`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 1, cost = 50)]
-pub fn bif_accept_1(listener_term: Term) -> Result<Term, Exception> {
+pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
     let rref = match &listener_term.0 {
         Repr::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -374,11 +374,11 @@ pub fn bif_accept_1(listener_term: Term) -> Result<Term, Exception> {
         .map_err(|_| badarg())?;
 
     // Capture the accepting process pid here, on the scheduler slot, before the
-    // trap task runs on a tokio worker thread (where `current_pid()` is not the
-    // caller). It seeds the new socket's owner for the owner-EOL sweep.
-    let owner = async_bif::current_pid();
+    // trap task runs on a tokio worker thread (where `owning_pid_attribution()`
+    // is not the caller). It seeds the new socket's owner for the owner-EOL sweep.
+    let owner = async_bif::owning_pid_attribution();
 
-    // K1: trap instead of `block_on`. The driver task awaits the accept, and on
+    // K1: trap via BifReturn::Trap. The driver task awaits the accept, and on
     // completion registers the new socket resource (the tables are now global)
     // and builds the `{ok, Socket}` / `{error, Reason}` term itself. The
     // scheduler parks the caller and resumes it with this term.
@@ -400,7 +400,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:accept/2`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 2, cost = 50)]
-pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<Term, Exception> {
+pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn, Exception> {
     let timeout_ms: Option<u64> = match &timeout_term.0 {
         Repr::Int(n) if *n >= 0 => Some(*n as u64),
         Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
@@ -418,9 +418,9 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<Term, Exc
         .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot (see accept/1).
-    let owner = async_bif::current_pid();
+    let owner = async_bif::owning_pid_attribution();
 
-    // K1: trap (with the optional timeout applied inside the driver future).
+    // K1: trap via BifReturn::Trap (with the optional timeout inside the driver future).
     trap_io(async move {
         let result = match timeout_ms {
             None => listener_accept(&cell).await,
@@ -464,7 +464,11 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<Term, Exc
 /// `lib/kernel/src/inet.erl` `getaddrs_tm/3` (atom/tuple address handling) and
 /// `inet_res` / `inet_gethost_native` (DNS resolution).
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "connect", arity = 3, cost = 30)]
-pub fn bif_connect_3(host_term: Term, port_term: Term, _opts: Term) -> Result<Term, Exception> {
+pub fn bif_connect_3(
+    host_term: Term,
+    port_term: Term,
+    _opts: Term,
+) -> Result<BifReturn, Exception> {
     let host = parse_connect_host(&host_term)?;
 
     let port: u16 = match &port_term.0 {
@@ -473,10 +477,10 @@ pub fn bif_connect_3(host_term: Term, port_term: Term, _opts: Term) -> Result<Te
     };
 
     // Capture the connecting pid on the scheduler slot (see accept/1).
-    let owner = async_bif::current_pid();
+    let owner = async_bif::owning_pid_attribution();
 
-    // K1: trap. The driver future resolves the host (DNS may block), connects,
-    // and on success registers the socket + builds `{ok, Socket}`.
+    // K1: trap via BifReturn::Trap. The driver future resolves the host (DNS
+    // may block), connects, and on success registers the socket + builds `{ok, Socket}`.
     trap_io(async move {
         let result = match host {
             ConnectHost::Ip(ip) => {
@@ -636,7 +640,7 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:send/2`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "send", arity = 2, cost = 15)]
-pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<Term, Exception> {
+pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Exception> {
     let rref = match &socket_term.0 {
         Repr::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -677,7 +681,7 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<Term, Exception>
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:recv/2`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "recv", arity = 2, cost = 20)]
-pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<Term, Exception> {
+pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exception> {
     let length: usize = match &length_term.0 {
         Repr::Int(n) if *n >= 0 => *n as usize,
         _ => return Err(badarg()),
@@ -713,7 +717,7 @@ pub fn bif_recv_3(
     socket_term: Term,
     length_term: Term,
     timeout_term: Term,
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     let length: usize = match &length_term.0 {
         Repr::Int(n) if *n >= 0 => *n as usize,
         _ => return Err(badarg()),
@@ -1493,10 +1497,13 @@ mod tests {
 
     use std::sync::OnceLock;
 
+    use dreamvm_error::BifReturn;
     use dreamvm_term::Repr;
 
     use super::*;
 
+    /// Extract the inner `Term` from a `BifReturn::Term` result.
+    ///
     /// Shared multi-threaded runtime for all tests.
     fn rt() -> &'static tokio::runtime::Runtime {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -1525,6 +1532,47 @@ mod tests {
             .into_iter()
             .rev()
             .fold(nil(), |t, h| Term(Repr::Cons(Box::new((h, t)))))
+    }
+
+    /// Extract the inner `Term` from a `BifReturn::Term`.
+    ///
+    /// Off-slot tests get `BifReturn::Term(t)` from `trap_io`'s synchronous
+    /// fallback. Panics on `BifReturn::Trap` -- that would indicate the off-slot
+    /// detection failed.
+    fn term_of(br: BifReturn) -> Term {
+        match br {
+            BifReturn::Term(t) => t,
+            BifReturn::Trap(_) => panic!(
+                "test got BifReturn::Trap on off-slot path -- \
+                 owning_pid_attribution() must be None for off-slot tests"
+            ),
+        }
+    }
+
+    // Off-slot test wrappers: call the trapping BIF inner functions and extract
+    // the Term from `BifReturn::Term`. These exist because the inner functions
+    // now return `Result<BifReturn, Exception>` (chunk 5), but the test helpers
+    // (`rref_term`, `is_ok_atom`, etc.) still operate on `Term`. In production
+    // these BIFs return `BifReturn::Trap`; off-slot they return `BifReturn::Term`
+    // via trap_io's synchronous fallback.
+    fn t_accept_1(l: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_accept_1_inner(l).map(term_of)
+    }
+    fn t_connect_3(host: Term, port: Term, opts: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_connect_3_inner(host, port, opts).map(term_of)
+    }
+    fn t_send_2(socket: Term, data: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_send_2_inner(socket, data).map(term_of)
+    }
+    fn t_recv_2(socket: Term, length: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_recv_2_inner(socket, length).map(term_of)
+    }
+    fn t_recv_3(
+        socket: Term,
+        length: Term,
+        timeout: Term,
+    ) -> Result<Term, dreamvm_error::Exception> {
+        bif_recv_3_inner(socket, length, timeout).map(term_of)
     }
 
     fn expect_ok_int(t: Term) -> i64 {
@@ -1662,21 +1710,19 @@ mod tests {
         let client_rref_t = raw_connect_and_register(port);
 
         // 4. Accept the connection on this thread.
-        let accept_result =
-            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must succeed");
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must succeed");
         let server_rref_t = rref_term(&accept_result);
 
         // 5. Send "hello" from client to server.
         let send_result =
-            bif_send_2_inner(client_rref_t.clone(), binary(b"hello")).expect("send must not raise");
+            t_send_2(client_rref_t.clone(), binary(b"hello")).expect("send must not raise");
         assert!(
             is_ok_atom(&send_result),
             "send must return ok, got {send_result:?}"
         );
 
         // 6. Recv on the server side.
-        let recv_result =
-            bif_recv_2_inner(server_rref_t.clone(), int(5)).expect("recv must not raise");
+        let recv_result = t_recv_2(server_rref_t.clone(), int(5)).expect("recv must not raise");
         let data = expect_ok_binary(recv_result);
         assert_eq!(data, b"hello", "recv must return the sent bytes");
 
@@ -1710,7 +1756,7 @@ mod tests {
         // Connect from background thread; stream registered on this thread.
         let client_rref_t = raw_connect_and_register(port);
 
-        let accept_result = bif_accept_1_inner(listener_rref_t).expect("accept must succeed");
+        let accept_result = t_accept_1(listener_rref_t).expect("accept must succeed");
         let server_rref_t = rref_term(&accept_result);
 
         // peername on the server socket should be the client's address.
@@ -1839,17 +1885,16 @@ mod tests {
         // Connect from background thread; stream registered on this thread.
         let client_rref_t = raw_connect_and_register(port);
 
-        let accept_result = bif_accept_1_inner(listener_rref_t).expect("accept must succeed");
+        let accept_result = t_accept_1(listener_rref_t).expect("accept must succeed");
         let server_rref_t = rref_term(&accept_result);
 
         // Send "world" from client.
         let send_result =
-            bif_send_2_inner(client_rref_t.clone(), binary(b"world")).expect("send must not raise");
+            t_send_2(client_rref_t.clone(), binary(b"world")).expect("send must not raise");
         assert!(is_ok_atom(&send_result));
 
         // recv(S, 0) -- read whatever is available.
-        let recv_result =
-            bif_recv_2_inner(server_rref_t.clone(), int(0)).expect("recv must not raise");
+        let recv_result = t_recv_2(server_rref_t.clone(), int(0)).expect("recv must not raise");
         let data = expect_ok_binary(recv_result);
         assert_eq!(data, b"world");
 
@@ -1875,7 +1920,7 @@ mod tests {
                 as u16;
 
         let client_rref_t = raw_connect_and_register(port);
-        let accept_result = bif_accept_1_inner(listener_rref_t).expect("accept must succeed");
+        let accept_result = t_accept_1(listener_rref_t).expect("accept must succeed");
         let server_rref_t = rref_term(&accept_result);
 
         // ["hel", [108], <<"o">>] -> "hello": nested list + binary + integer.
@@ -1884,15 +1929,13 @@ mod tests {
             list(vec![int(b'l' as i64)]),
             binary(b"o"),
         ]);
-        let send_result =
-            bif_send_2_inner(client_rref_t.clone(), iolist).expect("send must not raise");
+        let send_result = t_send_2(client_rref_t.clone(), iolist).expect("send must not raise");
         assert!(
             is_ok_atom(&send_result),
             "send of iolist must return ok, got {send_result:?}"
         );
 
-        let recv_result =
-            bif_recv_2_inner(server_rref_t.clone(), int(5)).expect("recv must not raise");
+        let recv_result = t_recv_2(server_rref_t.clone(), int(5)).expect("recv must not raise");
         assert_eq!(expect_ok_binary(recv_result), b"hello");
 
         let _ = bif_close_1_inner(client_rref_t);
@@ -1913,11 +1956,11 @@ mod tests {
                 as u16;
 
         let client_rref_t = raw_connect_and_register(port);
-        let _accept = bif_accept_1_inner(listener_rref_t).expect("accept must succeed");
+        let _accept = t_accept_1(listener_rref_t).expect("accept must succeed");
 
         // 256 is out of the byte range.
         let bad = list(vec![int(256)]);
-        let r = bif_send_2_inner(client_rref_t.clone(), bad);
+        let r = t_send_2(client_rref_t.clone(), bad);
         assert!(r.is_err(), "out-of-range byte must raise badarg, got {r:?}");
 
         let _ = bif_close_1_inner(client_rref_t);
@@ -1941,7 +1984,7 @@ mod tests {
             expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
                 as u16;
 
-        let result = bif_connect_3_inner(atom_term("loopback"), int(port as i64), nil())
+        let result = t_connect_3(atom_term("loopback"), int(port as i64), nil())
             .expect("connect must not raise on atom host");
         match &result.0 {
             Repr::Tuple(elems) if elems.len() == 2 => {
@@ -1964,7 +2007,7 @@ mod tests {
     fn connect_dns_atom_host_unresolvable_returns_nxdomain() {
         let rt = rt();
         let _g = rt.enter();
-        let r = bif_connect_3_inner(atom_term("no-such-host.invalid"), int(80), nil())
+        let r = t_connect_3(atom_term("no-such-host.invalid"), int(80), nil())
             .expect("connect must not raise");
         match &r.0 {
             Repr::Tuple(elems) if elems.len() == 2 => match &elems[1].0 {
@@ -1992,7 +2035,7 @@ mod tests {
                 as u16;
 
         let ipv4 = Term(Repr::Tuple(vec![int(127), int(0), int(0), int(1)]));
-        let result = bif_connect_3_inner(ipv4, int(port as i64), nil())
+        let result = t_connect_3(ipv4, int(port as i64), nil())
             .expect("connect must not raise on ipv4 tuple host");
         match &result.0 {
             Repr::Tuple(elems) if elems.len() == 2 => {
@@ -2013,7 +2056,7 @@ mod tests {
         let rt = rt();
         let _g = rt.enter();
         let bad = Term(Repr::Tuple(vec![int(127), int(0), int(0), int(256)]));
-        let r = bif_connect_3_inner(bad, int(80), nil());
+        let r = t_connect_3(bad, int(80), nil());
         assert!(r.is_err(), "octet 256 must raise badarg");
     }
 
@@ -2070,12 +2113,11 @@ mod tests {
 
         // Connect a real client to the listener so the server-accepted socket
         // has a genuine kernel peer address.
-        let result = bif_connect_3_inner(atom_term("loopback"), int(listen_port as i64), nil())
+        let result = t_connect_3(atom_term("loopback"), int(listen_port as i64), nil())
             .expect("connect must not raise");
         let client_rref_t = rref_term(&result);
 
-        let accept_result =
-            bif_accept_1_inner(listener_rref_t.clone()).expect("accept must succeed");
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must succeed");
         let server_rref_t = rref_term(&accept_result);
 
         // The server's peername must equal the client's local (sockname) address.
@@ -2110,20 +2152,19 @@ mod tests {
                 as u16;
 
         let client_rref_t = raw_connect_and_register(port);
-        let accept_result = bif_accept_1_inner(listener_rref_t).expect("accept must succeed");
+        let accept_result = t_accept_1(listener_rref_t).expect("accept must succeed");
         let server_rref_t = rref_term(&accept_result);
 
         // Send several distinct writes from the client. They may coalesce in
         // the kernel buffer; recv(_, 0) must return all of them in one shot.
         for chunk in [b"aaaa".as_slice(), b"bbbb", b"cccc"] {
-            let s = bif_send_2_inner(client_rref_t.clone(), binary(chunk)).expect("send");
+            let s = t_send_2(client_rref_t.clone(), binary(chunk)).expect("send");
             assert!(is_ok_atom(&s));
         }
         // Give the bytes time to land in the server's socket buffer.
         std::thread::sleep(std::time::Duration::from_millis(50));
 
-        let recv_result =
-            bif_recv_2_inner(server_rref_t.clone(), int(0)).expect("recv must not raise");
+        let recv_result = t_recv_2(server_rref_t.clone(), int(0)).expect("recv must not raise");
         let data = expect_ok_binary(recv_result);
         assert_eq!(
             data, b"aaaabbbbcccc",
@@ -2201,7 +2242,7 @@ mod tests {
                 as u16;
 
         let _client = raw_connect_and_register(port);
-        let server = rref_term(&bif_accept_1_inner(listener_rref_t).expect("accept must succeed"));
+        let server = rref_term(&t_accept_1(listener_rref_t).expect("accept must succeed"));
 
         // No owner recorded at accept time.
         assert!(owner_of(&server).is_none(), "fresh socket has no owner");
@@ -2296,7 +2337,7 @@ mod tests {
         let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
 
         let client = raw_connect_and_register(port);
-        let server = rref_term(&bif_accept_1_inner(lref).expect("accept"));
+        let server = rref_term(&t_accept_1(lref).expect("accept"));
 
         // Grab the client's split handles and the server's read handle.
         let client_inner = {
@@ -2370,7 +2411,7 @@ mod tests {
         let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
 
         let client = raw_connect_and_register(port);
-        let server = rref_term(&bif_accept_1_inner(lref).expect("accept"));
+        let server = rref_term(&t_accept_1(lref).expect("accept"));
 
         // Drop the server socket WITHOUT calling close/1: remove it from the
         // table so the only remaining clone drops. This is the implicit-drop
@@ -2389,7 +2430,7 @@ mod tests {
         drop(server);
 
         // The client now reads EOF (recv(0) maps EOF -> {error, closed}).
-        let result = bif_recv_3_inner(client, int(0), int(1000)).expect("recv must not raise");
+        let result = t_recv_3(client, int(0), int(1000)).expect("recv must not raise");
         match &result.0 {
             Repr::Tuple(elems) if elems.len() == 2 => match &elems[1].0 {
                 Repr::Atom(a) => assert_eq!(
@@ -2443,8 +2484,8 @@ mod tests {
 
         // Connect using a string hostname (not an IP literal): exercises the
         // tokio::net::lookup_host path on the main thread.
-        let result = bif_connect_3_inner(binary(b"localhost"), int(port), nil())
-            .expect("connect must not raise");
+        let result =
+            t_connect_3(binary(b"localhost"), int(port), nil()).expect("connect must not raise");
         assert!(
             matches!(&result.0, Repr::Tuple(e) if e.len() == 2 && is_ok_atom(&e[0])),
             "connect to localhost hostname must return {{ok, Socket}}, got {result:?}"
@@ -2462,7 +2503,7 @@ mod tests {
         let _g = rt.enter();
         // A syntactically-valid but non-resolving name. `.invalid` is reserved
         // by RFC 6761 to never resolve.
-        let result = bif_connect_3_inner(binary(b"no-such-host.invalid"), int(80), nil())
+        let result = t_connect_3(binary(b"no-such-host.invalid"), int(80), nil())
             .expect("connect must not raise");
         match &result.0 {
             Repr::Tuple(elems) if elems.len() == 2 => match &elems[1].0 {
@@ -2504,7 +2545,7 @@ mod tests {
         let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
         let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
         let client = raw_connect_and_register(port);
-        let server = rref_term(&bif_accept_1_inner(lref.clone()).expect("accept"));
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
 
         // Hand the server socket to a worker pid (the accept -> handler handoff)
         // so active mode has a recorded owner to deliver to.
@@ -2523,7 +2564,7 @@ mod tests {
         assert!(is_ok_atom(&so), "setopts must return ok: {so:?}");
 
         // Peer writes; the reader task reads it and pushes onto the channel.
-        bif_send_2_inner(client.clone(), binary(b"hello")).expect("send");
+        t_send_2(client.clone(), binary(b"hello")).expect("send");
         rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(120)).await });
 
         // Drain the registry: exactly one Data delivery for our worker owner.
@@ -2576,7 +2617,7 @@ mod tests {
         let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
         let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
         let client = raw_connect_and_register(port);
-        let server = rref_term(&bif_accept_1_inner(lref.clone()).expect("accept"));
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
 
         let worker = pid_term(4343);
         bif_controlling_process_2_inner(server.clone(), worker.clone())
@@ -2708,7 +2749,7 @@ mod tests {
         let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
         let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
         let _client = raw_connect_and_register(port);
-        let server = rref_term(&bif_accept_1_inner(lref.clone()).expect("accept"));
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
 
         // Hand the accepted socket to a worker pid (the acceptor -> handler
         // handoff), then the worker dies without close/1.
@@ -2792,5 +2833,71 @@ mod tests {
         // The later owner-EOL sweep is a clean no-op.
         let closed = close_owned_sockets_for_owner(&pid_of(&worker), rt.handle());
         assert_eq!(closed, 0, "nothing left to close after explicit close/1");
+    }
+
+    // -----------------------------------------------------------------------
+    // BifReturn::Trap path (chunk 5)
+    // -----------------------------------------------------------------------
+    //
+    // Verify that trapping BIFs return `BifReturn::Trap` when a scheduler
+    // slot is active (simulated via `set_current_pid`) and `BifReturn::Term`
+    // off-slot.  These are unit-level checks for the `trap_io` migration.
+
+    #[test]
+    fn accept_returns_bif_return_trap_in_slot() {
+        let rt = rt();
+        let _enter = rt.enter();
+
+        // Listen on an OS-assigned port.
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+
+        // Simulate a scheduler slot: set a fake current-pid so
+        // `owning_pid_attribution()` returns `Some(_)`.
+        let fake_pid = pid_term(88001);
+        dreamvm_resources::async_bif::set_current_pid(pid_of(&fake_pid));
+
+        // accept/1 must return BifReturn::Trap (a live future, not a Term).
+        // We cannot drive it without a real connect, so we just assert the
+        // variant.  The scheduler integration test (`async_bif_trap.rs`) covers
+        // full end-to-end park/resume.
+        let result = bif_accept_1_inner(listener_rref_t.clone());
+        dreamvm_resources::async_bif::clear_current_pid();
+
+        match result.expect("accept must not raise") {
+            BifReturn::Trap(_) => {} // correct
+            BifReturn::Term(t) => {
+                panic!("expected BifReturn::Trap in-slot, got BifReturn::Term({t:?})")
+            }
+        }
+
+        // Clean up: the accept task is parked waiting; close the listener to
+        // unblock it and prevent task leaks in the runtime.
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    #[test]
+    fn accept_returns_bif_return_term_off_slot() {
+        // Off-slot: `owning_pid_attribution()` returns None, so `trap_io`
+        // drives synchronously.  We need a real connection to drive the
+        // accept future to completion.
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port = expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port")) as u16;
+
+        // Trigger a real connect so the accept completes synchronously.
+        let _client = raw_connect_and_register(port);
+
+        // No set_current_pid -- off-slot.
+        let result = bif_accept_1_inner(listener_rref_t.clone()).expect("accept must succeed");
+        match result {
+            BifReturn::Term(_) => {} // correct
+            BifReturn::Trap(_) => panic!("expected BifReturn::Term off-slot, got BifReturn::Trap"),
+        }
+
+        let _ = bif_close_1_inner(listener_rref_t);
     }
 }

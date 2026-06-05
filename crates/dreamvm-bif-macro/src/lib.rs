@@ -450,6 +450,11 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     )?;
 
     let is_result = is_result_return(&user_fn.sig.output);
+    // `is_bif_return` is true when the inner function already returns
+    // `Result<BifReturn, Exception>` (chunk 5 of the trap-state-on-process
+    // refactor, task #4). In that case the shim must NOT apply
+    // `.map(BifReturn::Term)` -- the result is already the correct type.
+    let is_bif_return = is_bif_return_result(&user_fn.sig.output);
     let wrapper_fn = if args.wants_process {
         let caller = caller_name
             .as_ref()
@@ -475,6 +480,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             table_type,
             args.arity,
             is_result,
+            is_bif_return,
         )
     } else {
         build_wrapper_fn(
@@ -484,6 +490,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             &erlang_param_names,
             args.arity,
             is_result,
+            is_bif_return,
         )
     };
 
@@ -526,6 +533,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         all_param_types.first().map(|v| &**v),
         args.arity,
         is_result,
+        is_bif_return,
     );
 
     Ok(quote! {
@@ -583,6 +591,7 @@ fn build_shim_fn(
     caller_type: Option<&Type>,
     arity: u32,
     is_result: bool,
+    is_bif_return: bool,
 ) -> TokenStream2 {
     let _ = erlang_param_names; // names only matter inside build_inner_fn's body
     let arg_indices: Vec<usize> = (0..arity as usize).collect();
@@ -603,13 +612,19 @@ fn build_shim_fn(
             )
         }
     };
-    // Inner functions return either `Result<Term, Exception>` or bare `Term`;
-    // the registry shim normalises both into `Result<Term, Exception>` so the
-    // BifFn / ProcessBifFn types stay uniform.
-    let inner_call = if is_result {
+    // Inner functions return either:
+    //   - `Result<BifReturn, Exception>` (is_bif_return = true, chunk 5+): pass
+    //     through directly -- the inner body already carries the trap future.
+    //   - `Result<Term, Exception>` (is_result = true, normal): wrap with
+    //     `.map(BifReturn::Term)` so the shim's return type is uniform.
+    //   - bare `Term` (is_result = false): wrap in `Ok(BifReturn::Term(...))`.
+    let inner_call = if is_bif_return {
+        // Already `Result<BifReturn, Exception>` -- no wrapping needed.
         raw_call
+    } else if is_result {
+        quote! { #raw_call.map(::dreamvm_error::BifReturn::Term) }
     } else {
-        quote! { ::std::result::Result::Ok(#raw_call) }
+        quote! { ::std::result::Result::Ok(::dreamvm_error::BifReturn::Term(#raw_call)) }
     };
 
     if wants_process {
@@ -625,10 +640,11 @@ fn build_shim_fn(
             /// `PROCESS_BIF_REGISTRY` expects. The caller and table types
             /// are taken verbatim from the user's inner function signature.
             ///
-            /// Returns `Result<BifReturn, Exception>`: the `BifReturn::Term`
-            /// wrapper is applied here at the shim layer so the inner function
-            /// body stays `-> Result<Term, Exception>` (chunk 1 of the
-            /// trap-state-on-process refactor, task #4).
+            /// Returns `Result<BifReturn, Exception>`. When the inner function
+            /// returns `Result<Term, Exception>` the `BifReturn::Term` wrapper
+            /// is applied here (chunk 1). When it returns `Result<BifReturn,
+            /// Exception>` directly (chunk 5 trapping BIFs) the result is
+            /// forwarded unchanged.
             #[doc(hidden)]
             pub fn #shim_name(
                 #caller: #caller_ty,
@@ -644,7 +660,7 @@ fn build_shim_fn(
                     "BIF {} called with wrong argument count",
                     stringify!(#shim_name),
                 );
-                #inner_call.map(::dreamvm_error::BifReturn::Term)
+                #inner_call
             }
         }
     } else {
@@ -655,10 +671,11 @@ fn build_shim_fn(
             /// inner function with the `&[Term] -> Result<BifReturn, Exception>`
             /// shape `BIF_REGISTRY` expects.
             ///
-            /// Returns `Result<BifReturn, Exception>`: the `BifReturn::Term`
-            /// wrapper is applied here at the shim layer so the inner function
-            /// body stays `-> Result<Term, Exception>` (chunk 1 of the
-            /// trap-state-on-process refactor, task #4).
+            /// Returns `Result<BifReturn, Exception>`. When the inner function
+            /// returns `Result<Term, Exception>` the `BifReturn::Term` wrapper
+            /// is applied here (chunk 1). When it returns `Result<BifReturn,
+            /// Exception>` directly (chunk 5 trapping BIFs) the result is
+            /// forwarded unchanged.
             #[doc(hidden)]
             pub fn #shim_name(
                 args: &[::dreamvm_term::Term],
@@ -672,7 +689,7 @@ fn build_shim_fn(
                     "BIF {} called with wrong argument count",
                     stringify!(#shim_name),
                 );
-                #inner_call.map(::dreamvm_error::BifReturn::Term)
+                #inner_call
             }
         }
     }
@@ -722,6 +739,7 @@ fn build_wrapper_fn(
     param_names: &[Ident],
     arity: u32,
     is_result: bool,
+    is_bif_return: bool,
 ) -> TokenStream2 {
     // Extract each argument from the `args` slice.
     // Term: !Copy -- must clone out of &[Term].
@@ -763,7 +781,34 @@ fn build_wrapper_fn(
         }
     };
 
-    let call_and_convert = if is_result {
+    let call_and_convert = if is_bif_return {
+        // Inner fn returns `Result<BifReturn, Exception>`. The wrapper returns
+        // `Term` (for the pool/JIT path). `BifReturn::Trap` cannot be surfaced
+        // through this synchronous wrapper -- trapping BIFs must go through the
+        // shim path (via `BIF_REGISTRY`). Panic here to catch mis-routing.
+        quote! {
+            let __result = ::std::panic::catch_unwind(
+                ::std::panic::AssertUnwindSafe(|| #inner_name(#(#param_names),*))
+            );
+            match __result {
+                Ok(Ok(::dreamvm_error::BifReturn::Term(t))) => t,
+                Ok(Ok(::dreamvm_error::BifReturn::Trap(_))) => {
+                    panic!(
+                        "trapping BIF called through pool wrapper -- \
+                         trapping BIFs must be dispatched via BIF_REGISTRY shim"
+                    );
+                }
+                Ok(Err(exc)) => {
+                    process.set_exception(exc);
+                    ::dreamvm_term::Term::NON_VALUE
+                }
+                Err(_payload) => {
+                    process.set_exception(#panic_to_exc);
+                    ::dreamvm_term::Term::NON_VALUE
+                }
+            }
+        }
+    } else if is_result {
         quote! {
             let __result = ::std::panic::catch_unwind(
                 ::std::panic::AssertUnwindSafe(|| #inner_name(#(#param_names),*))
@@ -890,6 +935,7 @@ fn build_process_wrapper_fn(
     table_type: &Type,
     arity: u32,
     is_result: bool,
+    is_bif_return: bool,
 ) -> TokenStream2 {
     // Extract each Erlang argument from the `args` slice.
     let arg_extractions: Vec<TokenStream2> = (0..arity as usize)
@@ -929,7 +975,32 @@ fn build_process_wrapper_fn(
         v
     };
 
-    let call_and_convert = if is_result {
+    let call_and_convert = if is_bif_return {
+        // Inner fn returns `Result<BifReturn, Exception>`. Same as normal wrapper
+        // but `BifReturn::Trap` cannot be surfaced here -- panic to catch mis-routing.
+        quote! {
+            let __result = ::std::panic::catch_unwind(
+                ::std::panic::AssertUnwindSafe(|| #inner_name(#(#inner_call_args),*))
+            );
+            match __result {
+                Ok(Ok(::dreamvm_error::BifReturn::Term(t))) => t,
+                Ok(Ok(::dreamvm_error::BifReturn::Trap(_))) => {
+                    panic!(
+                        "trapping BIF called through pool wrapper -- \
+                         trapping BIFs must be dispatched via BIF_REGISTRY shim"
+                    );
+                }
+                Ok(Err(exc)) => {
+                    process.set_exception(exc);
+                    ::dreamvm_term::Term::NON_VALUE
+                }
+                Err(_payload) => {
+                    process.set_exception(#panic_to_exc);
+                    ::dreamvm_term::Term::NON_VALUE
+                }
+            }
+        }
+    } else if is_result {
         quote! {
             let __result = ::std::panic::catch_unwind(
                 ::std::panic::AssertUnwindSafe(|| #inner_name(#(#inner_call_args),*))
@@ -1027,4 +1098,46 @@ fn is_result_return(ret: &ReturnType) -> bool {
             _ => false,
         },
     }
+}
+
+/// Returns `true` if the return type is `Result<BifReturn, _>`.
+///
+/// Heuristic: checks that the outermost path segment is `Result` and the
+/// first generic argument's path ends with `BifReturn`. Used in chunk 5 of
+/// the trap-state-on-process refactor (task #4) to detect inner functions that
+/// already produce the full `BifReturn` variant (including `Trap`) so the
+/// shim does not double-wrap them with `.map(BifReturn::Term)`.
+fn is_bif_return_result(ret: &ReturnType) -> bool {
+    use syn::PathArguments;
+    let ReturnType::Type(_, ty) = ret else {
+        return false;
+    };
+    let Type::Path(tp) = ty.as_ref() else {
+        return false;
+    };
+    let Some(last_seg) = tp.path.segments.last() else {
+        return false;
+    };
+    if last_seg.ident != "Result" {
+        return false;
+    }
+    let PathArguments::AngleBracketed(ab) = &last_seg.arguments else {
+        return false;
+    };
+    // First generic argument must be a path ending in `BifReturn`.
+    let Some(first_arg) = ab.args.first() else {
+        return false;
+    };
+    let syn::GenericArgument::Type(first_ty) = first_arg else {
+        return false;
+    };
+    let Type::Path(first_tp) = first_ty else {
+        return false;
+    };
+    first_tp
+        .path
+        .segments
+        .last()
+        .map(|seg| seg.ident == "BifReturn")
+        .unwrap_or(false)
 }
