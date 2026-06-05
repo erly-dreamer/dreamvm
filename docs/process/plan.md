@@ -52,9 +52,7 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**In flight:** nothing dispatched. The v0.6 reframe just landed
-(roadmap + ADRs + backlog reshape); the next iteration picks the
-first v0.6 chunk from `backlog.md`.
+**In flight:** nothing dispatched.
 
 **Immediately next:** to be selected from `backlog.md` v0.6-IN
 clusters. The agent picking up should:
@@ -66,9 +64,7 @@ clusters. The agent picking up should:
    regular backlog entries are exhausted, dispatch a research
    thread BEFORE declaring done.
 4. Pick a chunk per the sequencing doc's *High-leverage cheap
-   chunks* list:
-   - **AC proper boot** (unblocks 5 ignored tests + downstream
-     OTP-behaviour items; ~1-2 sessions).
+   chunks* list (Chain A infrastructure landed; move to the next):
    - **`~/.erlang.cookie` auto-read** (tiny chunk; closes a real
      distributed-cluster blocker; ~5-8 lines).
    - **`erlang:halt/{0,1,2}`** (tiny chunk; unblocks escript +
@@ -93,43 +89,21 @@ related categories that the structured audit may have missed.
 ## Last completed
 
 **post-reframe preflight green** (two JIT bugs fixed). Surfaced by
-running `just preflight` during the post-reframe reflection: the JIT
-test `consecutive_gcbif2_with_y_dst_scratch_isolation` had been red
-since the `#[bif]` inventory migration deleted the static
-`BIF_REGISTRY` it hardcoded `BifRef::new(0)` against -- fixed by
-semantic lookup via `bif_table.lookup("erlang", "+", 2)`. The
-`unsafe-jit` feature variant of `shim_bif1` + `shim_bif2` had
-unwrapped `BifReturn::ApplyFunCall { .. }` match arms that did not
-compile against `bif_table.dispatch`'s `Result<BifReturn,
-Exception>` return -- fixed by `Ok(...)` wrapping. Both bugs were
-introduced earlier in v0.5 by the apply_fun + inventory landings;
-the JIT-test red was masked by the project's release-build focus,
-and the unsafe-jit error was only visible behind the feature gate.
-
-**v0.6 reframe sweep** (commits `3243ea1` through `f34ceae`).
-Closes the doc-cleanup arc:
-
-- Phase 1: parallel audit (6 readers across docs + code).
-- Phase 2: classification into v0.6-IN / CONTINGENT / OUT /
-  ERLY-OWNED buckets.
-- Phase 3: 13 dead design + process + tombstone docs deleted;
-  60 docs scrubbed for stale framing, `~/projects/dreamvm-docs/`
-  cross-refs, multi-tenant references.
-- Phase 4: `02-roadmap.md` + `00-overview.md` reshaped around
-  v0.6 = production-grade BEAM replacement; ADR 0007 amended;
-  ADR 0011 fully superseded by 0012.
-- Phase 5: `performance-bar.md` rewritten around v0.6 perf gate
-  (four workload classes, named CONTINGENT items, measurement
-  infrastructure).
-- Phase 6: `backlog.md` rewritten as the v0.6 work queue
-  (clustered v0.6-IN items, CONTINGENT items with named triggers,
-  ERLY-OWNED routing, OUT items named explicitly, 12 research
-  threads for the anti-coast pattern).
-- Phase 7: this plan reset.
-
-Phase 8 (the "what's missing" brainstorm) and Phase 9 (final
-integration) follow this iteration; they are the next items the
-loop picks up.
+**Chain A -- AC-gated test infrastructure** (commit `401e091`).
+The ADR-0012 implementation had moved `dreamvm_boot_driver.beam`
+and `dreamvm_app_master.beam` from the deleted `dreamvm-application`
+crate into `dreamvm-sched/fixtures/`, but the files themselves were
+never committed. The `include_bytes!` references in
+`dreamvm-sched/src/lib.rs` pointed to non-existent paths, breaking
+clean workspace builds silently (target cache masked the failure).
+Fix: copied `.erl` sources from the `rust-ac` branch into
+`dreamvm-sched/sources/`, compiled `.beam` artefacts via OTP 28.3,
+added `.provenance.toml`, wired `dreamvm-sched` as a `FixtureLocation`
+in `cargo xtask gen-fixtures`. Removed `#[ignore]` from the 5
+AC-gated integration tests (phase3, phase4, phase5,
+telemetry_handler_fire, daemon_start_flag); all 5 pass or skip cleanly.
+The Rust-AC intercept remains active; full OTP gen_server as canonical
+AC is the remaining Chain A substrate work.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
@@ -164,9 +138,10 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
 - **`apply_fun` external-fun trap path** still falls back to
   synchronous in `maps:update_with/{3,4}` and `ets:foldl/foldr`.
   Required for `telemetry:*` intercept removal.
-- **AC pre-boot cleanup** blocks 5 ignored integration tests;
-  the path stays `gen_server:call`-wedged today until the
-  controller responds.
+- **Chain A remainder** (full OTP `application_controller.beam`
+  gen_server as canonical AC, removing Rust-AC intercept): the
+  fixture infrastructure landed; the gen_server boot wiring
+  remains.
 - **Multi-scheduler substrate** is the load-bearing v0.6 item:
   fcalls carry-forward + multi-pool + work-stealing + per-VM
   isolation of global state + signal queue MPSC + `PortTable`

@@ -643,9 +643,10 @@ Cross-cutting clusters. Per-crate detail in scope docs.
 
 ## Application / OTP
 
-- **OTP `application_controller` proper boot.** Un-ignore
-  phase3/4/5 probes; AC placeholder responds to `gen_server:call`.
-  Tracking: 5 ignored integration tests.
+- **OTP `application_controller` proper boot (Chain A remainder).**
+  Infrastructure landed (fixtures, 5 tests un-ignored). Remaining:
+  replace Rust-AC intercept with real OTP `application_controller.beam`
+  gen_server started via `kernelProcess` in the boot sequence.
 - **`erlang:disconnect_node/1`** -- operator basics; used by
   `net_adm:disconnect_node/1` + production cluster scripts.
   Currently absent.
@@ -1969,10 +1970,9 @@ not v0.6 backlog entries.
 Ongoing context; each awaits a forcing function.
 
 - **Phase 3-5 empirical loop.** The probes at `crates/dreamvm/
-  tests/phase{3,4,5}_*_boot.rs` are `#[ignore]`d pending the
-  proper `kernelProcess(application_controller)` pre-boot.
-  Un-ignoring is part of the OTP `application_controller` v0.6
-  item.
+  tests/phase{3,4,5}_*_boot.rs` are now on the regular gate
+  (un-ignored by Chain A infrastructure commit). They serve as
+  regression guards for the OTP boot path.
 
 - **Erly drift watch.** `../erly` changes under us; build breaks
   on upstream API drift are expected -- accommodate minimally
