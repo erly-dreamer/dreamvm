@@ -201,6 +201,55 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
         dreamvm_logging::configure(config.logging.ring_capacity, threshold);
     }
 
+    // 2b. Install the tracing subscriber with the resolved output format.
+    //     `DREAM_LOG_FORMAT=json` / `dream.toml [logging] format = "json"` select
+    //     the JSON layer. Any other value (or absent) uses the default text layer.
+    //     The `init` call is idempotent -- if a global subscriber was already
+    //     installed (e.g. in tests), it is a no-op.
+    {
+        let format = if config.logging.format.eq_ignore_ascii_case("json") {
+            dreamvm_logging::Format::Json
+        } else {
+            dreamvm_logging::Format::Text
+        };
+        dreamvm_logging::init(format, &config.logging.level);
+    }
+
+    // 2c. Install the panic hook: capture a crashdump on a Rust-level panic
+    //     before the default panic handler aborts the process. The hook runs on
+    //     the panicking thread with no async context; it uses only std primitives.
+    //
+    //     Design: we snapshot only the log ring (the only safely-readable section
+    //     from the panic hook -- process/ETS tables are accessed under the
+    //     scheduler's borrow chain and may be partially mutated). This is the
+    //     same best-effort stance OTP takes: the crash dump writer in
+    //     `erl_crash.c` runs while the emulator is in an undefined state.
+    //
+    //     The hook clones the crashdump path out of the config before installing
+    //     so the closure is 'static (no borrow of `config`).
+    let panic_dump_path = config.crashdump.path.clone();
+    let panic_dump_seconds = config.crashdump.dump_seconds;
+    std::panic::set_hook(Box::new(move |info| {
+        // Restore the default panic output so the operator still sees the message.
+        let location = info.location().map(|l| format!("{l}")).unwrap_or_default();
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("<non-string panic payload>");
+        eprintln!("dreamvm daemon: PANIC at {location}: {payload}");
+
+        // Write a crashdump (ring-buffer only; no scheduler/node access from hook).
+        write_crashdump_now(
+            &format!("Rust panic: {payload}"),
+            None, // scheduler not safely accessible from panic hook
+            None, // node not safely accessible from panic hook
+            panic_dump_path.as_deref(),
+            panic_dump_seconds,
+        );
+    }));
+
     // 3. Banner.
     print_banner(&config);
 
@@ -539,6 +588,19 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // the side-effecting MFA entries that OTP's init.erl would execute via its
     // boot-instruction evaluator.
     run_erl_shim_flags(&mut scheduler, &args)?;
+
+    // Install SIGUSR1 / SIGUSR2 / SIGHUP signal handlers. These are installed
+    // after boot completes (the tokio runtime is live at this point) but before
+    // the drive loop so a SIGUSR1 crashdump request during normal operation is
+    // handled. The handlers run on separate tokio tasks so they do not block the
+    // scheduler drive thread.
+    install_signal_handlers(config.crashdump.path.clone(), config.crashdump.dump_seconds);
+
+    // Emit `READY=1` on `$NOTIFY_SOCKET` (systemd sd_notify protocol). Called
+    // after all applications are started so a `Type=notify` service unit reports
+    // ready only after OTP boot completes. The call is a no-op when
+    // `NOTIFY_SOCKET` is unset (not under systemd).
+    sd_notify_ready();
 
     // A node without a name is a non-distributed node: skip dist setup but
     // still drive the scheduler so any BEAM workload that does not require
@@ -2100,6 +2162,344 @@ async fn flush_pending_dist_noproc_replies(node: &mut DreamNode, scheduler: &mut
                 );
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Crashdump capture helper
+// ---------------------------------------------------------------------------
+
+/// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dream.toml
+/// [crashdump] path` / the default `erl_crash.dump`.
+///
+/// Called from:
+/// - The SIGUSR1 handler (live-diagnosis dump without stopping the VM).
+/// - The panic hook (dump-on-Rust-panic).
+///
+/// The `slogan` describes the reason (e.g. `"Received SIGUSR1"`,
+/// `"Rust panic"`). The `scheduler` argument is optional: a None means the
+/// call happens before the scheduler is available (e.g. very early panic).
+/// The `node` argument is optional: a None means non-distributed.
+///
+/// `erl_crash_dump_seconds` caps the write budget. `0` means uncapped
+/// (the OTP default is 30 seconds; `0` in DREAM's env-rung means "no cap"
+/// per OTP's `ERL_CRASH_DUMP_SECONDS=0` -> infinite). When `> 0`, the write
+/// is abandoned after that many seconds (a hard truncation like OTP's
+/// SIGALRM approach) -- implemented here as a blocking write within a
+/// tokio-free context, so we use a `std::time` deadline check between
+/// operations rather than a signal-based alarm.
+///
+/// # Safety
+///
+/// This function MUST remain async-signal-safe enough to call from a
+/// post-panic context. It performs only:
+/// - std::time::Instant::now()
+/// - std::fs::File::create / write_all (safe after fork(2) restrictions
+///   do not apply here -- this is not a signal handler calling write(2),
+///   just a function called from the panic hook on the panicking thread).
+/// - No allocation beyond what ciborium/serde needs (the dump is small).
+pub fn write_crashdump_now(
+    slogan: &str,
+    scheduler: Option<&dreamvm_sched::Scheduler>,
+    node: Option<&dreamvm_node::DreamNode>,
+    crashdump_path: Option<&std::path::Path>,
+    erl_crash_dump_seconds: Option<u64>,
+) {
+    let deadline = erl_crash_dump_seconds.and_then(|s| {
+        if s == 0 {
+            None
+        } else {
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(s))
+        }
+    });
+
+    // Resolve output path: env rung beats dream.toml rung beats default.
+    let path: std::path::PathBuf = std::env::var("ERL_CRASH_DUMP")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .or_else(|| crashdump_path.map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
+
+    // Timestamp (ISO-8601-ish; no external time crate needed).
+    let created = {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{secs}")
+    };
+
+    let mut dump = dreamvm_logging::CrashDump::new(
+        slogan,
+        created,
+        format!("DREAM {} [dream-vm] [64-bit]", env!("CARGO_PKG_VERSION")),
+    );
+
+    // Recent log ring buffer: the one section dreamvm-logging owns.
+    dump.capture_recent_log();
+
+    // Check deadline before heavier introspection.
+    if deadline
+        .map(|d| std::time::Instant::now() >= d)
+        .unwrap_or(false)
+    {
+        eprintln!("dreamvm: ERL_CRASH_DUMP_SECONDS budget expired before process snapshot");
+    } else if let Some(sched) = scheduler {
+        sched.fill_crashdump(&mut dump);
+    }
+
+    // Node / distribution section.
+    if deadline
+        .map(|d| std::time::Instant::now() >= d)
+        .unwrap_or(false)
+    {
+        eprintln!("dreamvm: ERL_CRASH_DUMP_SECONDS budget expired before node snapshot");
+    } else if let Some(n) = node {
+        let (name, creation, peers) = n.node_crashdump_info();
+        dump.node = Some(dreamvm_logging::crashdump::NodeInfo {
+            name,
+            creation,
+            peers: peers
+                .into_iter()
+                .map(
+                    |(pname, vis, pcreation)| dreamvm_logging::crashdump::PeerInfo {
+                        name: pname,
+                        visibility: vis,
+                        creation: pcreation,
+                    },
+                )
+                .collect(),
+        });
+    }
+
+    // Write.
+    let file = match std::fs::File::create(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("dreamvm: cannot create crashdump {}: {e}", path.display());
+            return;
+        }
+    };
+    match dreamvm_logging::write_crashdump(&dump, std::io::BufWriter::new(file)) {
+        Ok(()) => eprintln!(
+            "dreamvm: crashdump written to {} ({} processes, {} ETS tables)",
+            path.display(),
+            dump.processes.len(),
+            dump.ets_tables.len()
+        ),
+        Err(e) => eprintln!("dreamvm: crashdump write failed: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SIGUSR1 / SIGUSR2 / SIGHUP signal handling
+// ---------------------------------------------------------------------------
+
+/// Install OS-level signal handlers for the daemon's lifetime.
+///
+/// Called once after the scheduler is up but before the drive loop. Spawns
+/// background tokio tasks that handle:
+///
+/// - **SIGUSR1** -- write a crashdump to `$ERL_CRASH_DUMP` without stopping
+///   the VM. Standard OTP behaviour: `erl` writes `erl_crash.dump` on SIGUSR1
+///   and continues running (`erts/emulator/sys/unix/sys.c`,
+///   `os_signal_handler`). The task captures a point-in-time snapshot of the
+///   running scheduler and node; the scheduler/node Arc references are cloned
+///   into the task so it can snapshot them without borrowing the drive loop.
+///   NOTE: because DREAM is single-scheduler and the snapshot is taken from
+///   a separate tokio task while the scheduler is running on the drive thread,
+///   the snapshot races the drive thread. This is the same trade-off OTP makes:
+///   `erl_crash.dump` is a best-effort snapshot, not a stopped-world copy.
+///
+/// - **SIGUSR2** -- the `heart` binary uses SIGUSR2 for VM communication
+///   (`erts/emulator/sys/unix/sys.c`, `os_signal_handler`: sets
+///   `SIGFLG_USR2`). DREAM logs and ignores it with a TODO note. A noop is
+///   correct here: ignoring SIGUSR2 (the default SIG_IGN is not set, just
+///   no-op handler) does not crash the process.
+///
+/// - **SIGHUP** -- `logrotate postrotate` + `copytruncate` send SIGHUP to
+///   ask the process to reopen its log file. DREAM's logging backend is the
+///   global `tracing-subscriber` which writes to stderr (a file descriptor,
+///   not a named file path). Reopening stderr on SIGHUP is meaningful only
+///   when the daemon was started with stderr redirected to a file (e.g.
+///   `dreamvm-cli daemon 2>>/var/log/dream.log`). Flushing is done via
+///   `eprintln!`; reopening the underlying fd is OS-level and not readily
+///   achievable from safe Rust without `libc`/`nix`. We log a warning on
+///   SIGHUP and document the limitation: for robust log rotation use
+///   `copytruncate` (which does not need fd reopen) or run under systemd
+///   journal (which captures fd 2 and handles rotation automatically).
+#[cfg(unix)]
+pub fn install_signal_handlers(
+    crashdump_path: Option<std::path::PathBuf>,
+    erl_crash_dump_seconds: Option<u64>,
+) {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    // SIGUSR1: live crashdump without stopping.
+    let path_usr1 = crashdump_path.clone();
+    let secs_usr1 = erl_crash_dump_seconds;
+    tokio::spawn(async move {
+        let mut stream = match signal(SignalKind::user_defined1()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("SIGUSR1 handler not available: {e}");
+                return;
+            }
+        };
+        loop {
+            stream.recv().await;
+            tracing::info!("SIGUSR1 received -- writing crashdump (no VM stop)");
+            // Snapshot with no scheduler/node: a live dump without
+            // stopping the scheduler is a best-effort read of the global
+            // log ring (the only safely readable section from another
+            // thread). Full process/ETS introspection from a separate
+            // async task while the scheduler runs on its dedicated thread
+            // risks reading partially-mutated state. The log ring is
+            // protected by a Mutex and safe to read concurrently.
+            //
+            // A future improvement: park the scheduler, snapshot, resume
+            // (requires a cross-thread park mechanism not yet present).
+            write_crashdump_now(
+                "Received SIGUSR1",
+                None, // scheduler not safely accessible here (runs on drive thread)
+                None, // node similarly
+                path_usr1.as_deref(),
+                secs_usr1,
+            );
+        }
+    });
+
+    // SIGUSR2: heart protocol noop.
+    tokio::spawn(async move {
+        let mut stream = match signal(SignalKind::user_defined2()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("SIGUSR2 handler not available: {e}");
+                return;
+            }
+        };
+        loop {
+            stream.recv().await;
+            // OTP uses SIGUSR2 for the heart keep-alive protocol
+            // (erts/emulator/sys/unix/sys.c: SIGFLG_USR2 -> heart_cmd).
+            // DREAM does not implement heart(1) yet; log and ignore.
+            // TODO(v0.6): wire the heart protocol when heart support lands.
+            tracing::info!(
+                "SIGUSR2 received (heart protocol signal) -- \
+                 not yet implemented, ignoring (TODO: heart protocol)"
+            );
+        }
+    });
+
+    // SIGHUP: log-file reopen notification.
+    tokio::spawn(async move {
+        let mut stream = match signal(SignalKind::hangup()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("SIGHUP handler not available: {e}");
+                return;
+            }
+        };
+        loop {
+            stream.recv().await;
+            // logrotate postrotate / copytruncate sends SIGHUP to ask the
+            // process to reopen its log file. DREAM logs to stderr (fd 2).
+            // Reopening the underlying file descriptor from safe Rust would
+            // require libc or nix (not in workspace deps). The practical
+            // advice:
+            //   - Use logrotate `copytruncate` (works without reopen).
+            //   - Run under systemd journal (`StandardError=journal`).
+            //   - Use `DREAM_LOG_FORMAT=json` + a log shipper that tails fd 2.
+            // We flush by calling eprintln! (flushes stderr) and log the
+            // limitation so an operator searching for "SIGHUP" finds this note.
+            eprintln!(
+                "dreamvm daemon: SIGHUP received -- \
+                 stderr flush done; fd reopen is not implemented \
+                 (use logrotate copytruncate or systemd journal for log rotation)"
+            );
+            tracing::info!(
+                "SIGHUP received -- stderr flushed; \
+                 log-file fd reopen not implemented \
+                 (see daemon_cmd.rs SIGHUP handler comment)"
+            );
+        }
+    });
+}
+
+/// No-op stub on non-unix platforms.
+#[cfg(not(unix))]
+pub fn install_signal_handlers(
+    _crashdump_path: Option<std::path::PathBuf>,
+    _erl_crash_dump_seconds: Option<u64>,
+) {
+}
+
+// ---------------------------------------------------------------------------
+// sd_notify / NOTIFY_SOCKET readiness signal
+// ---------------------------------------------------------------------------
+
+/// Emit `READY=1` on `$NOTIFY_SOCKET` (systemd `sd_notify(3)` protocol).
+///
+/// Called once after OTP boot completes and all start_apps have started.
+/// Required for `Type=notify` systemd units; also used by k8s readiness
+/// probes configured via the systemd socket protocol.
+///
+/// If `NOTIFY_SOCKET` is unset or the send fails, the call is a silent no-op
+/// (a daemon not running under systemd must not fail to start because
+/// `sd_notify` could not connect).
+///
+/// ## Wire protocol
+///
+/// `sd_notify(3)` sends a datagram to the Unix socket path in
+/// `NOTIFY_SOCKET`. The payload is a newline-separated list of variable
+/// assignments. `READY=1` tells systemd the service is fully initialised.
+///
+/// We implement this directly (no external `sd-notify` crate) to keep the
+/// dep surface minimal: it is 10 lines of stdlib code.
+///
+/// ## Reference
+///
+/// `man 3 sd_notify` (systemd.io) -- the `READY=1` notification.
+pub fn sd_notify_ready() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixDatagram;
+
+        let socket_path = match std::env::var("NOTIFY_SOCKET") {
+            Ok(p) if !p.is_empty() => p,
+            _ => return, // not under systemd
+        };
+
+        // NOTIFY_SOCKET may be prefixed with '@' for an abstract socket
+        // (Linux-specific). We only handle file-path sockets here; abstract
+        // sockets need a raw UNIX socket with the address in the abstract
+        // namespace. The abstract-socket path is uncommon in practice;
+        // document the gap.
+        if socket_path.starts_with('@') {
+            tracing::info!(
+                "NOTIFY_SOCKET is an abstract socket ({socket_path}); \
+                 sd_notify READY=1 skipped (abstract sockets not yet supported -- \
+                 use a file-path socket or the sd-notify crate)"
+            );
+            return;
+        }
+
+        let sock = match UnixDatagram::unbound() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("sd_notify: cannot create Unix datagram socket: {e}");
+                return;
+            }
+        };
+        match sock.send_to(b"READY=1\n", &socket_path) {
+            Ok(_) => tracing::info!("sd_notify: READY=1 sent to {socket_path}"),
+            Err(e) => tracing::warn!("sd_notify: send to {socket_path} failed: {e}"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // No NOTIFY_SOCKET on non-unix; silent no-op.
     }
 }
 

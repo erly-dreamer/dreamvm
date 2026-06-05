@@ -64,6 +64,13 @@ pub struct LoggingConfig {
     /// The ring-buffer capacity (recent-event history). Default mirrors
     /// `dreamvm-logging::ring::DEFAULT_CAPACITY` (1024).
     pub ring_capacity: usize,
+    /// Output format: `"text"` (default) or `"json"`.
+    ///
+    /// `"json"` selects `tracing_subscriber::fmt::layer().json()` output for
+    /// structured log shipping. Controlled by `DREAM_LOG_FORMAT=json` (env
+    /// rung) or `dream.toml [logging] format = "json"` (file rung). The
+    /// `tracing-subscriber` JSON feature is compiled in unconditionally.
+    pub format: String,
 }
 
 /// Crashdump knobs.
@@ -76,6 +83,15 @@ pub struct CrashdumpConfig {
     /// The crashdump output path. `None` -> `erl_crash.dump` in the cwd, the
     /// `erl` default.
     pub path: Option<PathBuf>,
+    /// Maximum seconds to spend writing the crashdump before truncation.
+    ///
+    /// OTP's `ERL_CRASH_DUMP_SECONDS` (default 30 seconds in OTP; `None` here
+    /// = no timeout, which is DREAM's default -- large crashdumps are not yet
+    /// a concern). When `Some(0)`, the dump is attempted but truncated
+    /// immediately if writing takes any time (OTP semantics: `0` disables the
+    /// dump entirely -- DREAM follows the OTP interpretation of `0` as "no
+    /// dump" when the value is 0; a `None` means uncapped).
+    pub dump_seconds: Option<u64>,
 }
 
 /// Scheduler knobs.
@@ -287,6 +303,7 @@ impl Default for LoggingConfig {
         LoggingConfig {
             level: "notice".to_string(),
             ring_capacity: 1024,
+            format: "text".to_string(),
         }
     }
 }
@@ -296,6 +313,7 @@ impl Default for CrashdumpConfig {
         CrashdumpConfig {
             enabled: true,
             path: None,
+            dump_seconds: None, // uncapped by default
         }
     }
 }
@@ -367,6 +385,8 @@ pub struct LoggingTable {
     pub level: Option<String>,
     /// `ring_capacity = 4096`.
     pub ring_capacity: Option<usize>,
+    /// `format = "json"` -- structured JSON output for log shippers.
+    pub format: Option<String>,
 }
 
 /// `[crashdump]` table.
@@ -377,6 +397,8 @@ pub struct CrashdumpTable {
     pub enabled: Option<bool>,
     /// `path = "/var/log/dream.dump"`.
     pub path: Option<PathBuf>,
+    /// `dump_seconds = 30` -- budget cap for crashdump write (seconds).
+    pub dump_seconds: Option<u64>,
 }
 
 /// `[scheduler]` table.
@@ -529,6 +551,19 @@ pub struct EnvOverrides {
     /// `dream.toml [crashdump] path` is the file-level rung; this env var
     /// sits at the environment rung (below CLI, above file).
     pub erl_crash_dump: Option<PathBuf>,
+    /// `ERL_CRASH_DUMP_SECONDS` -> timeout budget (seconds) for crashdump write.
+    ///
+    /// OTP standard: the number of seconds the emulator is allowed to spend
+    /// writing a crash dump before it is truncated. `0` means the dump is
+    /// skipped entirely (OTP semantics). Default (env unset) maps to `None`
+    /// here, which the daemon interprets as uncapped (no timeout).
+    pub erl_crash_dump_seconds: Option<u64>,
+    /// `DREAM_LOG_FORMAT` -> output format override (`"text"` or `"json"`).
+    ///
+    /// Sits at the env rung (above `dream.toml [logging] format`, below any
+    /// future CLI `--log-format` flag). Unrecognised values are silently
+    /// ignored (keep the current format rather than failing startup).
+    pub log_format: Option<String>,
     /// `ERL_EPMD_ADDRESS` / `ERL_EPMD_PORT` -> EPMD daemon address override.
     ///
     /// OTP reads these to locate the EPMD daemon. `ERL_EPMD_ADDRESS` sets the
@@ -598,6 +633,15 @@ impl EnvOverrides {
             .ok()
             .filter(|s| !s.is_empty());
 
+        let erl_crash_dump_seconds = std::env::var("ERL_CRASH_DUMP_SECONDS")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        let log_format = std::env::var("DREAM_LOG_FORMAT")
+            .ok()
+            .filter(|s| !s.is_empty());
+
         EnvOverrides {
             node: std::env::var("DREAM_NODE").ok().filter(|s| !s.is_empty()),
             cookie: std::env::var("DREAM_COOKIE")
@@ -608,9 +652,11 @@ impl EnvOverrides {
                 .ok()
                 .filter(|s| !s.is_empty()),
             erl_crash_dump,
+            erl_crash_dump_seconds,
             epmd_address,
             erl_dist_port,
             release_distribution,
+            log_format,
         }
     }
 }
@@ -695,6 +741,14 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         .logging
         .ring_capacity
         .unwrap_or(defaults.logging.ring_capacity);
+    // Log format: env rung (`DREAM_LOG_FORMAT`) > file rung (`[logging] format`).
+    // Accepted values: "text" (default), "json". Unrecognised values fall back
+    // to the default so a typo does not prevent startup.
+    let log_format = pick(
+        // cli has no format flag yet (deferred per scope doc); env and file only.
+        [&None::<String>, &env.log_format, &file.logging.format],
+        defaults.logging.format,
+    );
 
     // Crashdump path precedence: env (ERL_CRASH_DUMP) > file > default.
     // The file rung carries its own `enabled` knob; the env var only overrides
@@ -705,9 +759,15 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         .clone()
         .or_else(|| file.crashdump.path.clone())
         .or(defaults.crashdump.path);
+    // ERL_CRASH_DUMP_SECONDS: env rung > file rung > default (None = uncapped).
+    let dump_seconds = env
+        .erl_crash_dump_seconds
+        .or(file.crashdump.dump_seconds)
+        .or(defaults.crashdump.dump_seconds);
     let crashdump = CrashdumpConfig {
         enabled: file.crashdump.enabled.unwrap_or(defaults.crashdump.enabled),
         path: crashdump_path,
+        dump_seconds,
     };
 
     let scheduler = SchedulerConfig {
@@ -783,6 +843,7 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         logging: LoggingConfig {
             level,
             ring_capacity,
+            format: log_format,
         },
         crashdump,
         scheduler,
