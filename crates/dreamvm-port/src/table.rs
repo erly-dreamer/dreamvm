@@ -1,28 +1,29 @@
 //! `PortTable` -- per-scheduler registry of open ports.
 //!
-//! At v0.3 the table is a plain `HashMap<u64, Port>` (single-scheduler;
-//! no concurrent access). The key is the port's numeric `id` field from
-//! `erly_symbols::Port` (`Port::id() -> u64`). This matches the shape of
-//! `ProcessTable` -- a local ID space, no distribution at v0.3.
+//! The table is a plain `HashMap<u64, Port>` (single-scheduler; no concurrent
+//! access). The key is the port's numeric `id` field from `erly_symbols::Port`
+//! (`Port::id() -> u64`). This matches the shape of `ProcessTable` -- a local
+//! ID space, no distribution at v0.3.
 //!
 //! ## Owner-exit handling
 //!
-//! When a process exits, `close_ports_for_owner(owner_id)` must be called.
+//! When a process exits, `close_ports_for_owner(owner)` must be called.
 //! The method iterates the table, collects all ports owned by the given
 //! process, closes them (killing the OS child if still running), and returns
-//! a list of `(ErlPort, closed_message)` pairs for the caller to deposit in
-//! the owner's mailbox -- which the owner can no longer receive, but the
-//! protocol requires the delivery attempt per OTP semantics.
+//! a list of `(ErlPort, ErlPid)` pairs for the caller to deposit `{Port, closed}`
+//! messages into the owner's mailbox -- which the owner can no longer receive,
+//! but the protocol requires the delivery attempt per OTP semantics.
 //!
-//! At v0.3 the `owner_id` is the raw `u64` numeric PID value from
-//! `erly_symbols::Pid::id()`.  Keying by `u64` is simpler than carrying the
-//! full `Pid` everywhere in the table and is sufficient for single-node v0.3.
+//! The port owner is stored as a full `erly_symbols::Pid` (ADR 0004: identity
+//! lives in erly-symbols). This allows `port_info(Port, connected)` to return
+//! a real Pid term without scheduler context, and `{connect, Pid}` ownership
+//! transfer to work by direct field update.
 //!
 //! ## Message delivery
 //!
 //! `PortTable::drain_port_messages` collects pending messages from all open
-//! ports and returns them as `(PortId, PortMessage)` pairs.  The caller
-//! (scheduler) converts each to a mailbox term and delivers to the owner.
+//! ports and returns them as `(ErlPort, ErlPid, PortMessage)` triples. The
+//! caller (scheduler) converts each to a mailbox term and delivers to the owner.
 
 use std::collections::HashMap;
 
