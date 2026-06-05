@@ -46,7 +46,7 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
 
 - `crypto:hash_xof/3` -- extendable-output function hash. Algorithms:
   `shake128`, `shake256`. `OutputLength` is in bits (OTP semantics; verified
-  against OTP 28.3: `byte_size(hash_xof(shake128, Data, N)) == N div 8`).
+  against OTP 29.0.1: `byte_size(hash_xof(shake128, Data, N)) == N div 8`).
   `badarg` on non-binary data or non-integer length; `notsup` on non-XOF algo.
   OTP source: `lib/crypto/src/crypto.erl:hash_xof/3`.
 
@@ -72,7 +72,7 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
 
 - Differential oracle entries for all shipped BIFs (ADR 0008; 50 entries total):
   hash/2, hash_xof/3, mac/4 all have deterministic oracle entries verified
-  against OTP 28.3.
+  against OTP 29.0.1.
 
 ## Out of scope
 
@@ -107,7 +107,7 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
 - [x] `crypto:mac/4` implemented (hmac type; all fixed-length hash algorithms).
 - [x] `crypto:hash_init/1`, `hash_update/2`, `hash_final/1` implemented via `Repr::Resource`.
 - [x] `ErasedResource::as_any` added to `dreamvm-term` to enable typed downcast.
-- [x] Oracle entries expanded to 50 (up from 14 at v0.3); all verified against OTP 28.3.
+- [x] Oracle entries expanded to 50 (up from 14 at v0.3); all verified against OTP 29.0.1.
 - [x] Streaming hash oracle: copy-on-update test (branching) and equals-oneshot test.
 - [x] Scope doc updated; deferred items documented with engineering reasons.
 - [x] All workspace gates green (fmt / clippy / check-layers / cargo test).
@@ -121,7 +121,7 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
 ## Test strategy
 
 - **Differential oracle**: 50 entries in `tests/oracles/crypto_oracle.toml`
-  against OTP 28.3, verified green. Coverage:
+  against OTP 29.0.1, verified green. Coverage:
   - `crypto:hash/2`: 2 vectors (input + empty) for each of sha/sha1/sha256/sha512/
     sha3_256/sha3_512/md5 (v0.3) + sha224/sha384/sha512_224/sha512_256/sha3_224/
     sha3_384/ripemd160/sm3 (v0.4 new). Error entries: blake2b, blake3 (notsup).

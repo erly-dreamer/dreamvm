@@ -260,7 +260,7 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 ## Test strategy
 
 - **Differential oracle**: 16 entries in `tests/oracles/code_server_oracle.toml`
-  against OTP 28.3, verified green by `cargo xtask gen-code-server-oracle`
+  against OTP 29.0.1, verified green by `cargo xtask gen-code-server-oracle`
   (4 spot-checks: `code:ensure_loaded/1`, `code:soft_purge/1` on absent module,
   boot ETF round-trip, `code:is_loaded/1`). Coverage: two-version model (fresh
   load, upgrade, not-purged), all boot-script instruction types (preLoaded,

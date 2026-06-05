@@ -63,7 +63,7 @@ unless marked **DREAM extension**):
   the v0.4+ literal-area work.
 - Differential oracle entries for each BIF (ADR 0008); 14 entries
   in `tests/oracles/persistent_term_oracle.toml` verified against
-  OTP 28.3.
+  OTP 29.0.1.
 
 ## Out of scope
 
@@ -103,7 +103,7 @@ unless marked **DREAM extension**):
 - [x] BEAM-faithful exception shapes: `badarg` (not `{badkey, K}`)
       on missing key per OTP `erl_bif_persistent.c:384`.
 - [x] Differential oracle entries committed (14 entries against
-      OTP 28.3).
+      OTP 29.0.1).
 - [x] All workspace gates green (fmt + clippy -D warnings + build +
       test --workspace + check-layers).
 - [x] Scope doc updated to reflect what shipped; `erase/0` flagged
@@ -127,7 +127,7 @@ as unchecked v0.3 DoD items.
 ## Test strategy
 
 - **Differential oracle**: 15 entries in
-  `tests/oracles/persistent_term_oracle.toml` against OTP 28.3, verified green
+  `tests/oracles/persistent_term_oracle.toml` against OTP 29.0.1, verified green
   by `cargo xtask gen-persistent-term-oracle` (spot-checks `put/2`, `get/1`,
   `erase/1`, `info/0`). Coverage: all 7 shipped BIFs have at least one
   happy-path entry; the `badarg` error shape for `get/1` on a missing key and

@@ -569,10 +569,10 @@ segment list is decoded in `dreamvm-ir` into typed `BsConstructSegment`s
 and appended left-to-right into a `BinaryBuilder`, which is `finish`ed into
 a `Repr::Binary` written to the destination register.
 
-**Verified against OTP 28.3:** binary construction emits *only*
+**Verified against OTP 29.0.1:** binary construction emits *only*
 `bs_create_bin`. The legacy `bs_init*` / `bs_put_integer` / `bs_put_binary`
 / `bs_put_utf*` / `bs_put_float` / `bs_append` family does **not** appear in
-OTP 28 `.beam` output (checked via `erlc -S` across integer/binary/utf/
+OTP 28/29 `.beam` output (checked via `erlc -S` across integer/binary/utf/
 float/string/append/sub-byte shapes), so those opcodes are intentionally
 not implemented -- implementing dead opcodes would be speculative.
 

@@ -113,7 +113,7 @@ BIFs + the daemon `CodePath`), and #68 (TLS-mesh convergence). G1a is now GREEN
 end to end.
 
 The remaining blocker, surfaced empirically by booting the REAL provisioned
-Phoenix tree (OTP 28.3 + Elixir 1.19.4 + Phoenix 1.8.7) on a Scheduler with the
+Phoenix tree (OTP 29.0.1 + Elixir 1.20.0-rc.6 + Phoenix 1.8.7) on a Scheduler with the
 ebins on the code path and driving `application:ensure_all_started/1`, is the
 OS-interface + application-runtime substrate. It is a multi-chunk effort, NOT a
 fixture flip -- escalated per the stop-and-report discipline. The full record is

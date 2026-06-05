@@ -147,7 +147,7 @@ v0.3:
 - [x] All 18 BIFs implemented; dispatch via `BifTable`; each reachable via `BIF_REGISTRY`.
 - [x] Unit tests for all 18 BIFs via the oracle test (38 oracle entries).
 - [x] Differential oracle: `cargo xtask gen-maps-oracle` spot-checks pass against
-      OTP 28.3; `tests/oracle.rs` asserts DREAM's BIF table matches every entry.
+      OTP 29.0.1; `tests/oracle.rs` asserts DREAM's BIF table matches every entry.
 - [x] Scope doc at `Status: ready`.
 - [x] All gates green.
 
@@ -162,7 +162,7 @@ v0.4 A4:
 ## Test strategy
 
 - **Differential oracle**: 34 entries in `tests/oracles/maps_oracle.toml`
-  against OTP 28.3, verified green by `cargo xtask gen-maps-oracle` (spot-checks
+  against OTP 29.0.1, verified green by `cargo xtask gen-maps-oracle` (spot-checks
   `maps:new/0`, `maps:size/1`, `maps:get/2`). Coverage: all 18 shipped BIFs
   have at least one happy-path entry; the 3 main error shapes (badmap, badkey,
   badarg) are covered.

@@ -272,7 +272,7 @@ tests + 1 doctest. **v0.3 D2 wired the runtime trigger**:
 every slot boundary; `gc_minor` auto-escalates to `gc_major` on
 counter saturation or old-gen-full. The GC-stress oracle at
 `crates/dreamvm-sched/tests/oracle_gc.rs` plus the `gc_stress.beam`
-fixture validate the minor path against OTP 28.3 (4 entries:
+fixture validate the minor path against OTP 29.0.1 (4 entries:
 N=0,1,10,500). Major-GC escalation continues to be validated at
 unit level in `dreamvm-gc::heap::tests::minor_gc_escalates_to_major_when_counter_saturates`
 since the slot-boundary trigger with the default `MAX_MINOR_GCS =

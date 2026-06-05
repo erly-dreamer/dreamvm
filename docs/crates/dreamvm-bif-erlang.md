@@ -542,7 +542,7 @@ globally unique. The `ref_counter_words` split is injective across the
 
 `tests/counters_bifs.rs` and `tests/time_bifs.rs` dispatch through the
 real `BifTable` (no mocking; the counters ref is a real `Repr::Resource`
-threaded between calls). Values are pinned to OTP 28.3 for the
+threaded between calls). Values are pinned to OTP 29.0.1 for the
 deterministic cases (counters arithmetic + wrap, `convert_time_unit`
 rounding, `info` map shapes); the inherently-nondeterministic BIFs
 assert *properties* since exact values are nondeterministic:

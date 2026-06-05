@@ -112,12 +112,12 @@ is deferred.
   `select/3` batching + `select/1` continuation, `select_delete/2` count +
   actual deletion (including the body-must-be-`true` rule), `match_delete/2`,
   and the `{rep}` constant-tuple-constructor guard, on ordered_set and
-  duplicate_bag, verified against pinned OTP 28.3. A follow-on correctness
+  duplicate_bag, verified against pinned OTP 29.0.1. A follow-on correctness
   pass added vectors for guard `==` (arithmetic) vs `=:=` (exact)
   (`1 == 1.0` matches, `1 =:= 1.0` does not), cross-type term order in guards
   (number < atom, atom < tuple), and strict expr position (bare tuple body
   rejected with `badarg`, `{{...}}` ctor accepted) -- all live-verified against
-  OTP 28.3 via `gen-ets-oracle` spot-checks 10-12.
+  OTP 29.0.1 via `gen-ets-oracle` spot-checks 10-12.
 
 ## Out of scope
 
@@ -210,7 +210,7 @@ is deferred.
 - [x] `is_integer`/`is_number` guards match stored bignums. Under DREAM's
       eager-demote invariant `Repr::BigInt` only holds out-of-i64-range values,
       so both guard arms include `Repr::BigInt`; previously a stored `1 bsl 65`
-      returned `false` (silent BEAM divergence). Verified live vs OTP 28.3.
+      returned `false` (silent BEAM divergence). Verified live vs OTP 29.0.1.
 - [x] Match-spec expr position is strict like OTP: a bare tuple is rejected
       with `badarg`; only `{{ ... }}` and `{element, N, E}` construct tuples
       (`erl_db_util.c::dmc_expr`).
@@ -238,7 +238,7 @@ is deferred.
 ## Test strategy
 
 - **Differential oracle**: 61 entries in `tests/oracles/ets_oracle.toml` against
-  OTP 28.3 (v0.3 core + v0.4 BIF surface + A3 bigint-counter arithmetic + B5
+  OTP 29.0.1 (v0.3 core + v0.4 BIF surface + A3 bigint-counter arithmetic + B5
   Tracker `select`/`match` family + a match-spec correctness pass covering
   guard `==`/`=:=` arithmetic-vs-exact, cross-type term order, and strict
   expr position). The new correctness vectors are also live-verified by

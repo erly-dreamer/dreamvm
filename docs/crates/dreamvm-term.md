@@ -213,7 +213,7 @@ canonical identity remains in erly.
 - **f16 (half-precision float) construction: single-rounding round-to-nearest-
   even (FIXED in H1; was a Z3 truncation bug, then a rejected double-rounding
   port).** `binary_builder::f64_to_f16_bits` now does a SINGLE f64->f16 rounding,
-  matching the path pinned OTP 28.3 uses on x86-64: `FP16_FROM_FP64(x)` =
+  matching the path pinned OTP 29.0.1 uses on x86-64: `FP16_FROM_FP64(x)` =
   `(_Float16) x` (`erts/emulator/beam/erl_bits.c` lines 45-53, 1404-1411). The
   software fallback `f32_to_f16((float) x)` only runs when `_Float16` is
   unavailable; its f64->f32->f16 *double*-rounding diverges from the hardware
@@ -224,7 +224,7 @@ canonical identity remains in erly.
   hand-rolled one-hop RNE: keep the top 10 mantissa bits, round on the FULL
   dropped f64 tail (guard + sticky), ties-to-even; saturate to +/-inf at f16
   exponent 31 (incl. rounding carry); correct subnormal handling; underflow to
-  signed zero. Differentially verified against LIVE OTP 28.3 over 2000 random
+  signed zero. Differentially verified against LIVE OTP 29.0.1 over 2000 random
   f64 values plus a boundary set (the unit test `f16_bits_matches_live_otp_
   hardware_path`). Pinned by the `dreamvm-interp` `interp_oracle.toml`
   float16(0..4) tie entries (the `known_divergence` marker removed) PLUS three

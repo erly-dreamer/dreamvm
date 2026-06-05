@@ -77,7 +77,7 @@ appears in practice but is correct by construction.
       functions, `function_clause` for the single-head-clause pure-Erlang
       accessors (`last/1`, `nth/2`, `droplast/1`, `min/1`, `max/1`).
 - [x] Per-BIF oracle entries committed (94 entries in
-      `tests/oracles/lists_oracle.toml`; verified against OTP 28.3, including
+      `tests/oracles/lists_oracle.toml`; verified against OTP 29.0.1, including
       exception class+reason and cross-type numeric coverage).
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 - [x] No regressions in existing test suite.
@@ -104,7 +104,7 @@ appears in practice but is correct by construction.
 ## Test strategy
 
 - **Differential oracle**: 94 entries in `tests/oracles/lists_oracle.toml`
-  against OTP 28.3, verified green by `cargo xtask gen-lists-oracle`, which
+  against OTP 29.0.1, verified green by `cargo xtask gen-lists-oracle`, which
   spot-checks representative values, the `function_clause` error class+reason
   (`last([])`, `nth(5, ...)`), and cross-type `==`/`=:=` (`usort`, `umerge`,
   `member`) against live `erl`. Coverage: 38 BIFs shipped; every BIF has at
@@ -148,12 +148,12 @@ explicit is_function guards in their Erlang wrappers.
 ### `lists:reverse/1` error class
 
 `reverse/1` on a non-list argument raises `error:function_clause` (was
-`error:badarg`). Verified against live OTP 28.3.
+`error:badarg`). Verified against live OTP 29.0.1.
 
 ### `lists:sum/1` element error
 
 `sum/1` with a non-number element raises `error:badarith` (was `error:badarg`).
-Verified against live OTP 28.3.
+Verified against live OTP 29.0.1.
 
 ## Open questions
 

@@ -212,7 +212,7 @@ directly.
   in `Integer`/`Binary`/`Float` is kept as an `Operand` (a literal count or
   a register holding one), so a runtime size like `<<Len:16, ...>>` lowers
   cleanly.
-- **Verified against OTP 28.3:** binary construction emits *only*
+- **Verified against OTP 29.0.1:** binary construction emits *only*
   `bs_create_bin`; the legacy `bs_init`/`bs_put*` family is absent, so no
   lowering arms for it exist.
 

@@ -243,7 +243,7 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
   `raise_exit/1`, `divide/2`). The `raise_error/1` path is wired into
   the `dreamvm-interp` oracle (committed under
   `crates/dreamvm-interp/tests/oracles/interp_oracle.toml`), proving
-  end-to-end exception construction + propagation against OTP 28.3.
+  end-to-end exception construction + propagation against OTP 29.0.1.
   Throw / exit / `error(badarith)` oracle entries are deferred to v0.2
   (see Deferred section).
 - Differential oracle: shared through the `dreamvm-interp` oracle
@@ -288,7 +288,7 @@ alongside the `StackTrace::capture` work and the static
   (`raise_error/1`, `raise_throw/1`, `raise_exit/1`, `divide/2`)
   ship under `dreamvm-test-fixtures`. The `raise_error/1` clause is
   driven through the `dreamvm-interp` oracle at v0.1, proving the
-  full construction + propagation path against OTP 28.3.
+  full construction + propagation path against OTP 29.0.1.
 - **Differential oracle**: shared through `dreamvm-interp`'s
   oracle (`crates/dreamvm-interp/tests/oracles/interp_oracle.toml`)
   rather than a standalone `gen-exception-oracle` xtask. Throw /

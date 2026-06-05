@@ -3,7 +3,7 @@
 Status: ready
 Milestone: v0.4 (C3); v0.5 (C7: host-side pg BIFs + cross-node wiring);
   post-v0.4 audit (non-atom Scope error shapes, group() ETF term shape,
-  gen-pg-oracle live against OTP 28.3)
+  gen-pg-oracle live against OTP 29.0.1)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -180,7 +180,7 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 - **v0.5 Z3 coverage + H1: two former DREAM-vs-OTP divergences FIXED.** The
   oracle gained the `join/3` argument-validation error reasons and a
   `demonitor/2` non-divergence entry (`gen-pg-oracle` spot-checks 8-10, live
-  against OTP 28.3). Two genuine divergences surfaced at Z3 and were fixed in H1;
+  against OTP 28.3 / 29.0.1). Two genuine divergences surfaced at Z3 and were fixed in H1;
   the `host_bif_dispatch.rs` reason-checking tests are now active guards (no
   longer `#[ignore]`d):
   - `join(Scope, Group, NonPidNonList)` (e.g. an atom): now

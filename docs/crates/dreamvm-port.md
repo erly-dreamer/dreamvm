@@ -83,7 +83,7 @@ that must be addressed before multi-scheduler launch.
 - Port message shapes: `{Port, {data, Data}}`, `{Port, eof}`, `{Port, closed}`,
   `{Port, {exit_status, N}}`.
 - `PortTable::close_ports_for_owner`: owner-EOL hook.
-- Differential oracle: 5 entries verifying message shapes against OTP 28.3.
+- Differential oracle: 5 entries verifying message shapes against OTP 29.0.1.
 
 ## Out of scope
 
@@ -122,7 +122,7 @@ that must be addressed before multi-scheduler launch.
 - [x] `port_command/2`, `port_close/1`, `port_info/1-2` implemented.
 - [x] Owner-exit API present (`close_ports_for_owner`); scheduler wiring
   defers to G1 (see BEAM-compat deviations).
-- [x] Oracle entries committed (5 entries; message shapes against OTP 28.3).
+- [x] Oracle entries committed (5 entries; message shapes against OTP 29.0.1).
 - [x] Scope doc at `Status: ready`.
 - [x] All workspace gates green.
 
@@ -142,7 +142,7 @@ that must be addressed before multi-scheduler launch.
   `integration_cat_echo` (spawn /bin/cat, write "line\n", read back via
   `drain_port_messages`).
 - **Differential oracle**: 5 entries verifying `{Port, {data, Bin}}` and
-  `{Port, closed}` shapes against OTP 28.3.
+  `{Port, closed}` shapes against OTP 29.0.1.
 
 ## Runtime stance
 
