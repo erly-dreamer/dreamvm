@@ -39,6 +39,29 @@ removed entirely; git log carries the history.
     heuristic strips `//`-prefixed lines but would still inflate on
     block-commented `#[test]` (inside `/* ... */`). No instances
     currently in the tree; revisit if a test file gains one.
+  - *Test boilerplate (`atom_term`, `charlist`, `ok_reply`,
+    `proper_list`) divergence across tests.* The axis-5 sweep flagged
+    locally-divergent test helpers in `erly-app-runtime-tokio/tests/
+    reply_unwrapping.rs` (uses `Term::SmallInteger(b)` for charlist
+    bytes) vs canonical harness `charlist` (uses `Term::Integer(c as
+    i32)`). These encode *differently* on the wire; tests that pass
+    against the local helper would fail against a real OTP peer
+    decoder. Real bug class -- the sweep found ~10 similar test-
+    file-local helpers across `erly-{boot-script,appup,code,
+    app-runtime,cprof-{blocking,tokio},eprof-{blocking,tokio},fprof-
+    {blocking,tokio},instrument-blocking,core-erlang}/tests/`.
+    **Trigger:** a test asserts on a charlist round-trip and the
+    sibling diverges; or a periodic-audit sweep batches the test-
+    helper consolidation. Sweep direction: imports of harness helpers
+    where the file already depends on `erly-otp-harness`; keep local
+    only where the harness genuinely doesn't model what the test
+    needs.
+  - *`erly-cover-blocking::native::atom` visibility audit.* Currently
+    `pub fn`. The variant-named-atom sweep kept it as deliberate
+    public surface; verify whether the cross-crate usage is real
+    (only `erly-cover-tokio` is a candidate consumer) and demote to
+    `pub(crate)` if not. Mechanical 1-line change. Trigger: an
+    opportunistic touch of `erly-cover-blocking/src/native.rs`.
 
 - **`erly-otp-harness` `MockAdapter` modes 5, 7, 8 (design-blocked).**
   Layering rationale recorded in `docs/by-design.md`:
@@ -71,20 +94,25 @@ removed entirely; git log carries the history.
   a single test binary, `FIXTURE_START_LOCK` serialises and the
   `SHARED_EPMD` OnceLock collapses N spawns to 1. Cross-binary spawn
   contention (M binaries each spawning one EPMD, each retried up to 5x)
-  is significantly reduced but not eliminated. Remaining robust-fix
-  design options:
-  - **System EPMD on 4369:** rely on the system's default-port EPMD if
-    present; first test that finds 4369 unreachable spawns one under a
-    file-lock; subsequent binaries block briefly then re-probe. Trade-
-    off: tests depend on a daemon outside the test process; CI
-    sandboxing may not tolerate it.
-  - **Workspace-coordinator process:** a small `erly-test-epmd` binary
-    launched by `xtask preflight` that owns one EPMD on a port written
-    to a file in `target/`; test binaries read the port file. Cleaner
-    cleanup, more orchestration.
+  is significantly reduced but not eliminated. Surfaced again during
+  the 2026-06 sweep when low-`pids.max` environments hit `EAGAIN` on
+  fork/exec mid-preflight (~3600 leaked epmd processes accumulated
+  across sessions ate the cgroup pid budget).
+
+  **Decided direction (workspace-coordinator):** a small
+  `erly-test-epmd` xtask subcommand launched by `xtask preflight`
+  owns one EPMD on a port written to `target/erly-test-epmd.port`;
+  test binaries read the port file via the `SHARED_EPMD` init path,
+  falling back to spawn-own when the file is absent (preserves
+  `cargo test` outside preflight). The system-EPMD-on-4369 alternative
+  was declined: depending on a daemon outside the test process is
+  hostile to CI sandboxing and to environments where 4369 is already
+  bound. Chunk shape: new `xtask test-epmd start/stop`, port-file
+  handshake in `crates/erly-otp-harness/src/lib.rs`'s
+  `SHARED_EPMD` init, Drop-cleanup wiring in `xtask preflight`.
   **Trigger:** the retry budget is exhausted in a preflight run, or
-  cross-binary residual surfaces in CI in a way the current mitigation
-  cannot absorb.
+  cross-binary residual surfaces in CI in a way the current
+  mitigation cannot absorb.
 
 - **`erly-erldist-tls-tokio::TlsConnectOptions::alive_resolution`
   default flipped to `Decline` (was accept-by-default).** The audit fix
