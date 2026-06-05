@@ -2480,8 +2480,10 @@ fn bif_function_exported(
 /// in `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY`.
 ///
 /// Compares `AtomIndex` values by interning BIF entry strings into the same
-/// static `AtomTable` instance used by `is_atom_named`.
-fn is_builtin_by_idx(
+/// static `AtomTable` instance used by `is_atom_named`. Used by both
+/// `erlang:function_exported/3` and `erlang:is_builtin/3` (via the
+/// `time_calendar` module).
+pub(crate) fn is_builtin_by_idx(
     module_atom: &dreamvm_term::AtomIndex,
     function_atom: &dreamvm_term::AtomIndex,
     arity: u32,

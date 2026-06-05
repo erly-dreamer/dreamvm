@@ -1243,18 +1243,18 @@ pub fn bif_erlang_posixtime_to_universaltime_1(seconds: Term) -> Result<Term, Ex
 // any term whose node equals the local node.
 
 /// `erlang:universaltime_to_localtime/1` -- convert a UTC calendar tuple
-/// `{{Y,M,D},{H,Mi,S}}` to local time per the host's timezone offset.
+/// `{{Y,M,D},{H,Mi,S}}` to local time per the host's timezone.
 ///
-/// At v0.5 DREAM treats `local = UTC` (zero timezone offset) -- the
-/// single-tenant headless daemon has no notion of a user timezone, and
-/// every caller on the v0.5 path (logger timestamps, file mtime
-/// formatters) only uses the output for display / equality. A full libc
-/// `localtime_r` integration is a v0.6 concern (multi-tenant nodes that
-/// span timezones).
+/// Previously stubbed as `local == UTC`. Fixed in the v0.6 calendar BIF
+/// sweep: now uses `chrono::DateTime::<Utc>` -> `DateTime::<Local>` for
+/// the conversion (same timezone backend as `dreamvm-bif-file`). A missing
+/// `TZ` env var falls back to UTC -- chrono's documented behaviour.
 ///
-/// OTP exposes this as a NIF stub
-/// (`erts/preloaded/src/erlang.erl:5086`); the real body lives in the C
-/// emulator. Returns the same tuple shape OTP returns: `{Date, Time}`.
+/// Raises `badarg` on a structurally invalid `{{Y,M,D},{H,Mi,S}}` tuple
+/// or on out-of-range field values.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl:5086` (NIF stub);
+/// real body in `erts/emulator/beam/bif.c` `universaltime_to_localtime_1`.
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "universaltime_to_localtime",
@@ -1262,29 +1262,30 @@ pub fn bif_erlang_posixtime_to_universaltime_1(seconds: Term) -> Result<Term, Ex
     cost = 1
 )]
 pub fn bif_erlang_universaltime_to_localtime_1(dt: Term) -> Result<Term, Exception> {
-    // Validate the {{Y,M,D},{H,Mi,S}} shape at the BIF boundary; otherwise
-    // pass through unchanged (local == UTC at v0.5).
-    let Repr::Tuple(top) = &dt.0 else {
-        return Err(Exception::badarg_no_interner());
+    use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
+    // Delegate structure validation + field extraction to time_calendar.
+    let (y, mo, d, h, mi, s) = crate::time_calendar::extract_datetime_pub(&dt)
+        .ok_or_else(Exception::badarg_no_interner)?;
+    // Build a UTC DateTime, then convert to Local.
+    let utc_result = Utc.with_ymd_and_hms(y as i32, mo, d, h, mi, s);
+    let utc_dt: DateTime<Utc> = match utc_result {
+        chrono::LocalResult::Single(dt) => dt,
+        chrono::LocalResult::Ambiguous(dt, _) => dt,
+        chrono::LocalResult::None => return Ok(dt), // non-existent; pass through
     };
-    if top.len() != 2 {
-        return Err(Exception::badarg_no_interner());
-    }
-    let Repr::Tuple(date) = &top[0].0 else {
-        return Err(Exception::badarg_no_interner());
-    };
-    let Repr::Tuple(time) = &top[1].0 else {
-        return Err(Exception::badarg_no_interner());
-    };
-    if date.len() != 3 || time.len() != 3 {
-        return Err(Exception::badarg_no_interner());
-    }
-    for t in date.iter().chain(time.iter()) {
-        if !matches!(&t.0, Repr::Int(_)) {
-            return Err(Exception::badarg_no_interner());
-        }
-    }
-    Ok(dt)
+    let local_dt = utc_dt.with_timezone(&Local);
+    Ok(Term(Repr::Tuple(vec![
+        Term(Repr::Tuple(vec![
+            Term(Repr::Int(local_dt.year() as i64)),
+            Term(Repr::Int(local_dt.month() as i64)),
+            Term(Repr::Int(local_dt.day() as i64)),
+        ])),
+        Term(Repr::Tuple(vec![
+            Term(Repr::Int(local_dt.hour() as i64)),
+            Term(Repr::Int(local_dt.minute() as i64)),
+            Term(Repr::Int(local_dt.second() as i64)),
+        ])),
+    ])))
 }
 
 /// Convert days-since-1970-01-01 to (year, month, day) on the proleptic
@@ -1295,6 +1296,12 @@ pub fn bif_erlang_universaltime_to_localtime_1(dt: Term) -> Result<Term, Excepti
 /// math, defined for all i64 days values. The constant `719468` shifts the
 /// epoch from 1970-03-01 (March is the natural year-start that aligns leap-
 /// year math) to the Unix epoch 1970-01-01.
+/// `pub(crate)` alias so `time_calendar` can use the same algorithm for the
+/// `posix_to_utc_tuple` helper (inverse of `civil_to_days`).
+pub(crate) fn days_to_civil_pub(z: i64) -> (i64, u32, u32) {
+    days_to_civil(z)
+}
+
 fn days_to_civil(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 {
