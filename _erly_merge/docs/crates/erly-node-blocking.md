@@ -2229,36 +2229,6 @@ deferred for concrete engineering reasons.
 - Scope-doc Status set to `ready (v0.1)` and the per-crate
   at-a-glance row in `02-roadmap.md` updated accordingly.
 
-## Required API extensions for host crates (Wave 5+)
-
-Per ADR 0031, host crates (`erly-genserver-blocking`,
-`erly-supervisor-host-blocking`, etc.) need primitives this
-crate does not fully expose today. They surface during the
-Wave 5 host-tier-1-blocking buildout. Specifically:
-
-- **Pluggable gen_call dispatch.** Today the gen_call routing
-  is hardcoded against a fixed module list in
-  `src/node.rs::dispatch_gen_call` (or equivalent). Host crates
-  registering a local pid that should receive gen_calls need
-  a registration API. The recommended shape is enriching
-  `MailboxEvent` with a `GenCall { envelope, reply_handle }`
-  variant; the host (via `erly-genserver-blocking`) drives
-  its callback dispatch from the mailbox loop.
-- **System-message handling.** `sys:get_status` / `sys:get_state`
-  / `sys:trace` etc. route via the same mailbox-enriched
-  path.
-- **Atomic spawn-and-register helper.** `erly-supervisor-
-  host-blocking` requires `Node::spawn_and_register_atomic(
-  pid_allocator, name, ...)` (or similar) so child spawn +
-  name registration happen under a single lock acquisition,
-  preventing peer-call races against the unnamed mailbox.
-  The `erly-genserver-blocking::spawn_genserver` helper uses
-  this internally.
-
-These extensions land in this crate's source before the host
-crates begin. They are NOT in v0.1 of this crate as renamed;
-they are part of the Wave 5 work.
-
 ## Trust model
 
 Per-crate-tier. The node trusts cookie-authenticated peers for
