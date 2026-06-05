@@ -251,6 +251,12 @@ im = "15"
 # OTP reference: init:archive_extension/0 (".ez");
 # erl_prim_loader.erl::archive_split/3, prim_read_file/2.
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
+# x509-parser 0.18.x: X.509 certificate + CRL DER parser.
+# Used by dreamvm-bif-crypto for `public_key:der_decode/2` (Certificate type)
+# and `public_key:pem_entry_decode/2`. Pulls der-parser 10.x + oid-registry 0.8.x.
+# OTP reference: lib/public_key/src/public_key.erl:der_decode/2,
+#                get_asn1_module/1 (Certificate -> 'OTP-PKIX').
+x509-parser = "0.18"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

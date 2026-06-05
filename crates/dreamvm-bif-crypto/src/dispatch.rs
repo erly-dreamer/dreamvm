@@ -21,6 +21,10 @@ use crate::cipher::{
 use crate::hash::{bif_hash_2_shim, bif_hash_xof_3_shim};
 use crate::mac::bif_mac_4_shim;
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
+use crate::pki::{
+    bif_der_decode_2_shim, bif_pem_decode_1_shim, bif_pem_entry_decode_1_shim,
+    bif_pem_entry_decode_2_shim, bif_pk_verify_4_shim,
+};
 use crate::pubkey::{
     bif_mod_pow_3_shim, bif_private_decrypt_4_shim, bif_public_encrypt_4_shim, bif_sign_4_shim,
     bif_verify_5_shim,
@@ -101,6 +105,20 @@ const CRYPTO_SIGN_COST: u32 = 100;
 
 /// Baseline cost for RSA/ECDSA verify (public-key operation).
 const CRYPTO_VERIFY_COST: u32 = 80;
+
+// ---------------------------------------------------------------------------
+// public_key:* BIF costs (#pk-1 / #pk-2 / #pk-3)
+// ---------------------------------------------------------------------------
+
+/// PEM decode: base64 scan + section-kind mapping; cost scales with input size.
+/// Fixed baseline of 20 reductions (proportional cost deferred to perf bar measurement).
+const PK_PEM_DECODE_COST: u32 = 20;
+
+/// DER decode: ASN.1 parse of a single entry; moderate cost.
+const PK_DER_DECODE_COST: u32 = 50;
+
+/// public_key:verify/4: thin wrapper over crypto:verify/5; same cost class.
+const PK_VERIFY_COST: u32 = 80;
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -311,6 +329,53 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 5,
         cost: CRYPTO_VERIFY_COST,
         func: bif_verify_5_shim,
+    },
+    // ---------------------------------------------------------------------------
+    // #pk-1: public_key:pem_decode/1
+    // ---------------------------------------------------------------------------
+    BifEntry {
+        module: "public_key",
+        function: "pem_decode",
+        arity: 1,
+        cost: PK_PEM_DECODE_COST,
+        func: bif_pem_decode_1_shim,
+    },
+    // ---------------------------------------------------------------------------
+    // #pk-1/#pk-2: public_key:pem_entry_decode/1,2
+    // ---------------------------------------------------------------------------
+    BifEntry {
+        module: "public_key",
+        function: "pem_entry_decode",
+        arity: 1,
+        cost: PK_DER_DECODE_COST,
+        func: bif_pem_entry_decode_1_shim,
+    },
+    BifEntry {
+        module: "public_key",
+        function: "pem_entry_decode",
+        arity: 2,
+        cost: PK_DER_DECODE_COST,
+        func: bif_pem_entry_decode_2_shim,
+    },
+    // ---------------------------------------------------------------------------
+    // #pk-2: public_key:der_decode/2
+    // ---------------------------------------------------------------------------
+    BifEntry {
+        module: "public_key",
+        function: "der_decode",
+        arity: 2,
+        cost: PK_DER_DECODE_COST,
+        func: bif_der_decode_2_shim,
+    },
+    // ---------------------------------------------------------------------------
+    // #pk-3: public_key:verify/4
+    // ---------------------------------------------------------------------------
+    BifEntry {
+        module: "public_key",
+        function: "verify",
+        arity: 4,
+        cost: PK_VERIFY_COST,
+        func: bif_pk_verify_4_shim,
     },
 ];
 

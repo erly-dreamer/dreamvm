@@ -985,14 +985,18 @@ Still open:
   or `crypto:compute_key/2`. Documented in `supports.rs` comment and scope doc.
 - Proportional reduction cost (large hash inputs). v0.6-CONTINGENT: land if perf
   bar measurement shows crypto hash is a bottleneck. See `performance-bar.md`.
-- **`:public_key` module surface** (currently mentioned only via
-  crypto cluster but it's a much broader module): X.509 cert
-  parsing, PKCS#7 / PKCS#8, OCSP, CRL handling, cert chain
-  validation. Consumers: ANY HTTPS client doing peer-cert
-  verification against a custom CA (Finch with custom CA, Mint
-  peer verification, hex.pm package downloads with cert pinning),
-  any code parsing JWT signatures, code signing verification. Not
-  "no consumer"; every TLS client outside rustls.
+- **CLOSED (#pk-1, #pk-2, #pk-3).** `:public_key` essential surface
+  for JWT validation, hex.pm cert pinning, Phoenix mutual-auth:
+  `public_key:pem_decode/1`, `public_key:pem_entry_decode/1,2`,
+  `public_key:der_decode/2` (Certificate/RSAPublicKey/RSAPrivateKey/
+  SubjectPublicKeyInfo/ECPrivateKey), `public_key:verify/4`.
+  Native Rust BIFs in `dreamvm-bif-crypto/src/pki.rs`. Backends:
+  `rustls-pemfile` (PEM), `x509-parser` (cert DER), `rsa` (PKCS#1 keys),
+  hand-coded minimal DER parser (SEC1 ECPrivateKey). Returns OTP record
+  shapes matching `public_key.hrl` + `OTP-PKIX.asn1`. 8 unit tests.
+  Deferred: PKCS#7/PKCS#8/OCSP/CRL/chain-validation (no current consumer);
+  encrypted PEM entries (no current consumer).
+  Scope doc: `docs/crates/dreamvm-bif-crypto.md`.
 
 ## File I/O
 

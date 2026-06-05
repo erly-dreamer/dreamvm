@@ -182,6 +182,18 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
   vs destructive distinction is only observable under aliasing, which pure BEAM code
   cannot produce for NIF resources. Documented as a known deviation.
 - **OpenSSL backend.** `ring` + RustCrypto covers the v0.6 target.
+- **`public_key:pem_entry_decode/2` for encrypted PEM.** DES/AES-encrypted private key PEM
+  entries (e.g. `{Cipher, Salt}` third element). Engineering reason: no v0.6 consumer
+  provisions encrypted keys via PEM; TLS cert provisioning uses unencrypted PEM.
+- **`public_key:der_decode/2` for PKCS#7/PKCS#8/OCSP/CRL types.** Engineering reason:
+  no acceptance consumer; TLS cert chain validation runs in rustls.
+- **Typed extension records in OTPCertificate.** Engineering reason: SAN/SubjectKeyId are
+  the only extensions cert-pinning consumers need; raw DER bytes cover that use case.
+  Promote when a consumer pattern-matches on parsed extension records.
+- **`public_key:pkix_path_validation/3`.** Full chain validation against a trust store.
+  Engineering reason: rustls handles chain validation for TLS; no acceptance consumer
+  does manual PKIX path validation in BEAM code. Backlog entry retained under
+  `:public_key` surface section.
 
 ## Definition of done (v0.6 extended surface)
 
@@ -199,6 +211,110 @@ to enable typed downcast from `ResourceRef` in `hash_update`/`hash_final`
 - [x] Oracle entries for blake2b/blake2s added; old "deferred-notsup" entries replaced.
 - [x] All tests green (39 oracle test entries + constructed-input tests).
 - [x] Scope doc updated; deferred items documented with engineering reasons.
+
+## v0.6 `:public_key` essential surface (#pk-1 / #pk-2 / #pk-3)
+
+Native Rust BIFs in `src/pki.rs` covering the v0.6 essential subset for
+JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
+
+### BIF surface
+
+- **`public_key:pem_decode/1`** (#pk-1): parse PEM binary into
+  `[{Tag, DerBin, not_encrypted}]`. Tags: `Certificate`, `RSAPrivateKey`,
+  `SubjectPublicKeyInfo`, `PrivateKeyInfo`, `ECPrivateKey`,
+  `CertificateList`, `CertificationRequest`. Backend: `rustls-pemfile`
+  `read_one_from_slice` (no-std slice API). Skips unknown section kinds.
+  OTP reference: `pubkey_pem:decode/1`.
+
+- **`public_key:pem_entry_decode/1,2`** (#pk-1/#pk-2): decode a single
+  PEM entry tuple `{Tag, DerBin, not_encrypted}` to an OTP record shape.
+  Password arg is accepted for the not_encrypted path and ignored; encrypted
+  entries raise `error:badarg` (no consumer for encrypted PEM in v0.6).
+  OTP reference: `public_key:pem_entry_decode/1,2`.
+
+- **`public_key:der_decode/2`** (#pk-2): decode DER bytes for a named
+  ASN.1 type atom. Supported types:
+  - `'Certificate'`/`'OTPCertificate'`: returns `{'OTPCertificate', OTPTBSCertificate, SigAlg, Sig}`.
+    Backend: `x509-parser` 0.18.x. OTPTBSCertificate fields: version,
+    serialNumber, signature, issuer (rdnSequence), validity (generalTime POSIX
+    timestamps), subject, subjectPublicKeyInfo, extensions.
+  - `'RSAPublicKey'`: returns `{'RSAPublicKey', N, E}` (integers).
+    Backend: `rsa::pkcs1::DecodeRsaPublicKey`.
+  - `'RSAPrivateKey'`: returns `{'RSAPrivateKey', 0, N, E, D, P, Q, Exp1, Exp2, Coeff, asn1_NOVALUE}`.
+    Backend: `rsa::pkcs1::DecodeRsaPrivateKey`.
+  - `'SubjectPublicKeyInfo'`: returns the inner key (RSAPublicKey tuple
+    or `{{'ECPoint', Bytes}, {'namedCurve', OidTuple}}`).
+  - `'ECPrivateKey'`: returns `{'ECPrivateKey', 1, PrivKey, {'namedCurve', OidTuple}, PubKey|asn1_NOVALUE}`.
+    Backend: hand-coded minimal SEC1 DER parser (neither x509-parser nor rsa
+    expose SEC1 private key parsing).
+  - Unknown types: `error:{badarg, {unknown_type, Asn1Type}}`.
+  OTP reference: `public_key:der_decode/2`.
+
+- **`public_key:verify/4`** (#pk-3): verify a digital signature using
+  OTP public key record shapes. Accepted key forms:
+  - `{'RSAPublicKey', N, E}` -> dispatches to `crypto:verify(rsa, DigestType, Msg, Sig, [E, N])`.
+  - `{{'ECPoint', Point}, {'namedCurve', OidTuple}}` -> ECDSA via
+    `crypto:verify(ecdsa, DigestType, Msg, Sig, [Point, CurveAtom])`.
+  - `{'RSAPrivateKey', _, N, E, ...}` -> uses public components (N, E) via RSA path.
+  Recognized curves: secp256r1 (OID 1.2.840.10045.3.1.7), secp384r1 (OID 1.3.132.0.34).
+  Delegates to `crate::pubkey::bif_verify_5_shim` which is already the
+  `crypto:verify/5` native implementation.
+  OTP reference: `public_key:verify/4`, `format_verify_key/1`.
+
+### OTP record shapes
+
+Shapes match OTP's ASN.1-generated records:
+- `public_key.hrl`: RSAPublicKey, RSAPrivateKey record field names.
+- `OTP-PKIX.asn1`: OTPCertificate / OTPTBSCertificate structure.
+- Validity times use POSIX timestamp decimal strings in `{'generalTime', Binary}`
+  form (deviation from OTP's UTCTime/GeneralizedTime DER string format;
+  consumers should parse the decimal integer for comparison).
+
+### Known deviations from OTP for the `:public_key` surface
+
+- **Validity time format.** OTP's OTPTBSCertificate encodes `NotBefore`/`NotAfter`
+  as `{'utcTime', <<"YYMMDDHHMMSSZ">>}` or `{'generalTime', <<"YYYYMMDDHHMMSSZ">>}`
+  strings. DREAM uses `{'generalTime', <<"<POSIX_DECIMAL>">>}` for simplicity.
+  Applications that rely on the string format for display must adapt;
+  applications that compare timestamps numerically should parse the decimal.
+- **Extension value encoding.** OTP decodes extension values into typed records
+  (SAN, KeyUsage, etc.). DREAM returns raw DER bytes in `{'Extension', OidTuple,
+  Critical, DerBytes}`. This is sufficient for cert-pinning and SAN inspection
+  but not for full extension decoding. Promote when a consumer requires typed
+  extension records.
+- **Encrypted PEM entries.** Not implemented. `pem_entry_decode/2` raises
+  `error:badarg` for encrypted entries. Engineering reason: no v0.6 consumer
+  provisions encrypted private keys via PEM.
+- **PKCS#7 / PKCS#8 / OCSP / CRL / cert-chain validation.** Not in v0.6 scope.
+  Engineering reason: no acceptance test consumer; cert verification for TLS
+  runs in rustls, not OTP's `public_key:pkix_path_validation`.
+
+### Tests
+
+8 unit tests in `src/pki.rs` (inside `#[cfg(test)] mod tests`):
+- `pem_decode_empty_returns_nil`
+- `pem_decode_non_binary_is_badarg`
+- `pem_decode_cert_produces_certificate_entry`
+- `der_decode_rsa_pub_key_round_trip`
+- `der_decode_rsa_priv_key_round_trip`
+- `der_decode_cert_returns_otp_cert_record`
+- `der_decode_unknown_type_errors`
+- `verify_rsa_round_trip`
+
+Test fixtures generated in-process via `rcgen` (self-signed ECDSA cert)
+and `rsa::RsaPrivateKey::new` (RSA-2048 key pair). No committed .beam fixtures
+required -- these are pure Rust BIF unit tests.
+
+### New workspace dependencies
+
+- `x509-parser = "0.18"` (workspace dep, `Cargo.toml`): X.509 DER cert parser.
+  Pulls: `der-parser 10.x`, `oid-registry 0.8.x`, `asn1-rs 0.7.x`,
+  `nom 7.x`, `time 0.3.x`.
+- `rustls-pemfile = "2"` (already in workspace): provides `read_one_from_slice`.
+
+New dev-dep in `dreamvm-bif-crypto/Cargo.toml`:
+- `rcgen = "0.13"`: generates test certs in `#[cfg(test)]` without external CA.
+- `sha2 = { workspace = true }`: RSA signing digest in verify test.
 
 ## Known deviations from OTP
 
@@ -251,3 +367,5 @@ Layer-6 crate per ADR 0002.
 - `rand` (workspace dep, `"0.8"`) -- `OsRng` for RSA randomized encrypt/decrypt.
 - `md-5` (workspace dep, `"0.10"`) -- MD5 (kept for v0.4 compat; `bif_hash_2` uses it).
 - `tiny-keccak` (workspace dep, `"2.0"`, feature `sha3`) -- legacy; sha3 crate primary.
+- `rustls-pemfile` (workspace dep, `"2"`) -- PEM section parsing for `public_key:pem_decode/1`.
+- `x509-parser` (workspace dep, `"0.18"`) -- X.509 DER cert parsing for `public_key:der_decode/2`.

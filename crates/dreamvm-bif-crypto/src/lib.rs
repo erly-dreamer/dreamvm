@@ -47,6 +47,7 @@ mod dispatch;
 mod hash;
 mod mac;
 mod pbkdf2;
+mod pki;
 mod pubkey;
 mod rand;
 mod streaming;
