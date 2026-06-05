@@ -1726,20 +1726,29 @@ ships that DREAM is missing.
 
 ## Production monitor hooks (system_monitor + system_profile)
 
-- **`{large_heap, N}` GC instrumentation hook.** Post-sweep heap
-  sampling + monitor message emission. Without it, runaway-process
-  load-shedding has no substrate.
-- **`{long_gc, N}` GC wall-clock instrumentation.** GC has no
-  elapsed-time measurement; monitor message emission absent.
-- **`{long_schedule, N}` scheduler instrumentation.** `fcalls`
-  exists but no wall-clock correlation. Production safety valve
-  for stuck CPU-bound processes.
+- ~~**`{large_heap, N}` GC instrumentation hook.**~~ CLOSED.
+  Post-sweep heap sampling + monitor message emission. Wired in
+  `dreamvm-sched` at the slot-boundary GC trigger site; emits
+  `{monitor, Pid, large_heap, Props}` when `young + old >= N`.
+  Fixtures: `system_monitor_large_heap.beam` + integration test
+  `system_monitor_large_heap_fires` in `system_monitor_hooks.rs`.
+- ~~**`{long_gc, N}` GC wall-clock instrumentation.**~~ CLOSED.
+  Duration-precision timing around `gc_minor`; emits
+  `{monitor, Pid, long_gc, Props}` including `{timeout, T}` when
+  elapsed > threshold (sub-ms comparison via `Duration`).
+  Fixtures: `system_monitor_long_gc.beam` + `system_monitor_long_gc_fires`.
+- ~~**`{long_schedule, N}` scheduler instrumentation.**~~ CLOSED.
+  Wall-clock timing around `Dispatcher::run()` per slot; emits
+  `{monitor, Pid, long_schedule, Props}` with `{in,MFA}/{out,MFA}`.
+  Fixtures: `system_monitor_long_schedule.beam` + `system_monitor_long_schedule_fires`.
+- ~~**`erlang:system_monitor/1` (get-current-settings form).**~~ CLOSED.
+  `bif_system_monitor_0` + `bif_system_monitor_1` + `bif_system_monitor_2`
+  + `erts_internal:system_monitor/1,3` all landed in a prior session.
+  `get_system_monitor_snapshot()` in `trace.rs` parses the stored Term
+  into a typed `SystemMonitorSnapshot` for sched-side consumption.
 - **`{busy_port, true}` + `{busy_dist_port, true}`** -- back-
   pressure signal from port + dist send paths. No instrumentation
   today; absent from the codebase entirely.
-- **`erlang:system_monitor/1` (get-current-settings form).**
-  Returns active monitor pid + options. Both `/1` and `/2` forms
-  unregistered.
 - **`system_profile` event hook points.** `runnable_procs`,
   `scheduler` activity, `exclusive` mode. `ProcessStatus`
   transitions exist; profiling channel hooks don't.

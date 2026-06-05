@@ -728,7 +728,7 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
 }
 
 // ---------------------------------------------------------------------------
-// system_monitor/0,1,2 -- store config, no-op effect
+// system_monitor/0,1,2 -- store config, no-op effect + parsed snapshot
 // ---------------------------------------------------------------------------
 
 static SYSTEM_MONITOR: OnceLock<RwLock<Option<(ErlPid, Term)>>> = OnceLock::new();
@@ -768,6 +768,88 @@ pub fn read_system_monitor() -> Result<Term, Exception> {
             opts.clone(),
         ]))),
     }
+}
+
+/// Parsed snapshot of the active system_monitor settings.
+///
+/// Read by the scheduler after each GC (for `large_heap` and `long_gc`) and
+/// after each dispatch slot (for `long_schedule`). The thresholds are parsed
+/// once from the raw `Term` options list, avoiding per-event list traversal.
+///
+/// OTP: `erts_system_monitor_long_gc`, `erts_system_monitor_large_heap`,
+/// `erts_system_monitor_long_schedule` are the global scalars read by the
+/// GC and scheduler paths in `erl_gc.c` and `beam_common.c`.
+#[derive(Debug, Clone, Default)]
+pub struct SystemMonitorSnapshot {
+    /// Monitor destination PID. `None` when no system monitor is configured.
+    pub pid: Option<ErlPid>,
+    /// `{large_heap, N}` threshold in words. `0` means not configured.
+    ///
+    /// OTP: `erts_system_monitor_large_heap` (`erl_process.c:434`).
+    pub large_heap: usize,
+    /// `{long_gc, N}` threshold in milliseconds. `0` means not configured.
+    ///
+    /// OTP: `erts_system_monitor_long_gc` (`erl_process.c:432`).
+    pub long_gc_ms: u64,
+    /// `{long_schedule, N}` threshold in milliseconds. `0` means not configured.
+    ///
+    /// OTP: `erts_system_monitor_long_schedule` (`erl_process.c:433`).
+    pub long_schedule_ms: u64,
+}
+
+/// Read and parse the active system monitor settings into a typed snapshot.
+///
+/// Called from `dreamvm-sched` at GC trigger time and after each dispatch
+/// slot to check thresholds without repeated Term traversal.
+///
+/// The snapshot is consistent within a read lock: all fields reflect the
+/// same atomic write that `set_system_monitor` last performed.
+///
+/// OTP: the global scalars (`erts_system_monitor_long_gc` etc.) are set by
+/// `erl_bif_trace.c::set_sysmon_global_limit` inside `erts_internal:system_monitor/3`.
+pub fn get_system_monitor_snapshot() -> SystemMonitorSnapshot {
+    let guard = monitor_store().read().unwrap();
+    let (pid, opts) = match guard.as_ref() {
+        None => return SystemMonitorSnapshot::default(),
+        Some((p, o)) => (p.clone(), o.clone()),
+    };
+    drop(guard);
+
+    let mut snap = SystemMonitorSnapshot {
+        pid: Some(pid),
+        ..Default::default()
+    };
+
+    // Walk the options list [{large_heap, N}, {long_gc, N}, {long_schedule, N}, ...].
+    let mut cur = opts;
+    while let Repr::Cons(boxed) = &cur.0 {
+        let (head, tail) = boxed.as_ref();
+        if let Repr::Tuple(elems) = &head.0
+            && elems.len() == 2
+            && let Repr::Atom(tag) = &elems[0].0
+        {
+            let tag_str = tag.atom().as_str();
+            let val: u64 = match &elems[1].0 {
+                Repr::Int(n) if *n >= 0 => *n as u64,
+                Repr::BigInt(b) => {
+                    use num_traits::ToPrimitive;
+                    // Thresholds are always human-scale values
+                    // (ms/words); saturate to u64::MAX if somehow
+                    // out of range so the comparison is safe.
+                    b.to_u64().unwrap_or(u64::MAX)
+                }
+                _ => 0,
+            };
+            match tag_str {
+                "large_heap" => snap.large_heap = val as usize,
+                "long_gc" => snap.long_gc_ms = val,
+                "long_schedule" => snap.long_schedule_ms = val,
+                _ => {}
+            }
+        }
+        cur = tail.clone();
+    }
+    snap
 }
 
 /// `erlang:system_monitor() -> undefined | {MonitorPid, Options}`.

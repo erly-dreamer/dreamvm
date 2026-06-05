@@ -1351,8 +1351,11 @@ No events emitted yet (deferred).
 
 **`system_monitor/0,1,2`.** Store and read config in `SYSTEM_MONITOR` global.
 `erts_internal:system_monitor/1` (called by `erlang:system_monitor/0`) now
-reads from the real store. `erts_internal:system_monitor/3` writes it. No
-events emitted yet (deferred).
+reads from the real store. `erts_internal:system_monitor/3` writes it.
+`get_system_monitor_snapshot()` parses the stored Term into a typed
+`SystemMonitorSnapshot` consumed by `dreamvm-sched` at GC and slot
+boundaries to fire `{large_heap, N}`, `{long_gc, N}`, `{long_schedule, N}`
+monitor messages. See `docs/process/backlog.md` Production monitor hooks.
 
 ### Chain B complete: event hooks landed (#obs-1)
 
@@ -1400,8 +1403,11 @@ using the `trace_events.beam` fixture.
   as `Enable`. Full eval is a separate substantial chunk.
 - **`system_profile` event emission**: hooks at process schedule-in/out and
   message-queue crossing threshold.
-- **`system_monitor` event emission**: hooks at long GC, long schedule, large
-  heap, long msgq.
+- ~~**`system_monitor` event emission** (`large_heap`, `long_gc`, `long_schedule`):~~
+  CLOSED. Hooks wired in `dreamvm-sched` at GC trigger + slot boundary.
+  `long_msgq` still deferred (no msgq watermark instrumentation).
+- **`system_monitor` `long_msgq`**: message-queue size threshold not yet
+  measured after mailbox push. Deferred.
 - **`erts_internal:trace/3` (legacy session-less form without process context)**:
   the legacy `erlang.erl` path in OTP 24 and earlier used `erts_internal:trace/3`
   (no session arg). DREAM maps the 3-arg form to the real implementation.

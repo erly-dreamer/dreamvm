@@ -310,6 +310,21 @@ static MAX_HEAP_SIZE_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/max_heap_siz
 // Chain B trace hooks: emit_return_to, emit_send, emit_recv, emit_spawn, emit_exit, emit_gc.
 static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam");
 
+/// system_monitor large_heap hook: set threshold, grow heap, assert monitor msg.
+/// OTP `erl_gc.c:884-888` + `erl_trace.c::monitor_large_heap_session`.
+static SYSTEM_MONITOR_LARGE_HEAP_BEAM: &[u8] =
+    include_bytes!("../fixtures/system_monitor_large_heap.beam");
+
+/// system_monitor long_gc hook: set 0ms threshold, run GC, assert monitor msg.
+/// OTP `erl_gc.c:873-882` + `erl_trace.c::monitor_long_gc_session`.
+static SYSTEM_MONITOR_LONG_GC_BEAM: &[u8] =
+    include_bytes!("../fixtures/system_monitor_long_gc.beam");
+
+/// system_monitor long_schedule hook: set 0ms threshold, busy-loop, assert msg.
+/// OTP `beam_common.c:347` `check_monitor_long_schedule`.
+static SYSTEM_MONITOR_LONG_SCHEDULE_BEAM: &[u8] =
+    include_bytes!("../fixtures/system_monitor_long_schedule.beam");
+
 static G3_CC_ERROR_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_error_test.beam");
 static G3_CC_EXCEPTION_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_exception_test.beam");
 static G3_CC_UNDEF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_undef_test.beam");
@@ -442,6 +457,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
         "max_heap_size_flag" => MAX_HEAP_SIZE_FLAG_BEAM,
+        // v0.6 system_monitor production hooks.
+        "system_monitor_large_heap" => SYSTEM_MONITOR_LARGE_HEAP_BEAM,
+        "system_monitor_long_gc" => SYSTEM_MONITOR_LONG_GC_BEAM,
+        "system_monitor_long_schedule" => SYSTEM_MONITOR_LONG_SCHEDULE_BEAM,
         // v0.4 G3: hot reload polish (code_change/3 callback chain).
         "g3_cc_error_test" => G3_CC_ERROR_TEST_BEAM,
         "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,

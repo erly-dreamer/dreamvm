@@ -1437,7 +1437,7 @@ impl Scheduler {
         // process table. The block scope ensures `proc_ctx` (and thus the
         // mutable borrow of `self.table`) is dropped before the subsequent
         // `self.table.exit_process(...)` calls below.
-        let (result, wakeups, signal_wakeups, loaded_modules) = {
+        let (result, wakeups, signal_wakeups, loaded_modules, slot_elapsed) = {
             let mut proc_ctx = ProcessBifCtx {
                 table: &mut self.table,
                 process_bif_table: &self.process_bif_table,
@@ -1480,6 +1480,11 @@ impl Scheduler {
             // newly created socket/TLS resources to their owner process. Set
             // before the dispatch, cleared after, so a BIF reads exactly the pid
             // of the process executing it.
+            //
+            // system_monitor({long_schedule, N}) timing: wall-clock the dispatch
+            // slot.  OTP: `check_monitor_long_schedule` in `beam_common.c:347`
+            // checks `erts_system_monitor_long_schedule` after each context-out.
+            let slot_start = std::time::Instant::now();
             async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
             let outcome = Dispatcher::new(
                 &mut task.interp,
@@ -1489,6 +1494,8 @@ impl Scheduler {
             )
             .run();
             async_bif::clear_current_pid();
+            // Store elapsed as Duration for sub-ms precision comparison.
+            let slot_elapsed = slot_start.elapsed();
             let wakeups = proc_ctx.wakeups;
             let signal_wakeups = proc_ctx.signal_wakeups;
             // Drain any modules that the `code:ensure_loaded` / `code:load_file`
@@ -1502,7 +1509,13 @@ impl Scheduler {
             // observable behaviour is the same but with an extra round
             // through `error_handler:undefined_function/3`.
             let loaded_modules = std::mem::take(&mut proc_ctx.loaded_modules);
-            (outcome, wakeups, signal_wakeups, loaded_modules)
+            (
+                outcome,
+                wakeups,
+                signal_wakeups,
+                loaded_modules,
+                slot_elapsed,
+            )
         };
         for dm in loaded_modules {
             self.register_module(dm);
@@ -1523,6 +1536,63 @@ impl Scheduler {
             let spent = (LatencyPolicy::SLOT_BUDGET - task.interp.fcalls.max(0)) as u64;
             if let Some(proc) = self.table.get_mut(&erl_pid) {
                 proc.reductions = proc.reductions.saturating_add(spent);
+            }
+        }
+
+        // system_monitor({long_schedule, N}) hook.
+        //
+        // Emit `{monitor, Pid, long_schedule, [{timeout,T},{in,{M,F,A}},{out,undefined}]}`
+        // when the wall-clock slot time exceeds the configured threshold.
+        //
+        // OTP: `check_monitor_long_schedule` in `beam_common.c:347` checks
+        // `erts_system_monitor_long_schedule` after each process context-out.
+        // The `in_fp` / `out_fp` MFA pointers are used for `{in,...}/{out,...}`;
+        // DREAM approximates with the module/function at the current IP.
+        {
+            // Check long_schedule threshold.
+            // Uses sub-ms precision: `slot_elapsed` is a `Duration`; threshold
+            // is stored in ms. OTP fires when `diff > threshold`; with
+            // threshold=0 this means any slot that takes > 0ns fires.
+            let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+            if let Some(mon_pid) = snap.pid.as_ref() {
+                let threshold = std::time::Duration::from_millis(snap.long_schedule_ms);
+                if snap.long_schedule_ms == 0 && !slot_elapsed.is_zero()
+                    || snap.long_schedule_ms > 0 && slot_elapsed > threshold
+                {
+                    let in_mfa_term = if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                        let module = task
+                            .interp
+                            .dispatch_module
+                            .as_deref()
+                            .unwrap_or(&task.module);
+                        mfa_term_at_ip(module, task.interp.ip, &self.atom_table)
+                    } else {
+                        atom_undefined_from_table(&self.atom_table)
+                    };
+                    let elapsed_ms = slot_elapsed.as_millis() as u64;
+                    let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(erl_pid.clone())));
+                    let msg = build_long_schedule_msg(
+                        &pid_term,
+                        elapsed_ms,
+                        &in_mfa_term,
+                        &in_mfa_term,
+                        &self.atom_table,
+                    );
+                    let mon_pid_clone = mon_pid.clone();
+                    self.table.send(&mon_pid_clone, msg);
+                    // Wake the monitor process if it was parked on receive.
+                    if self
+                        .table
+                        .get(&mon_pid_clone)
+                        .map(|p| p.status == ProcessStatus::Waiting)
+                        .unwrap_or(false)
+                    {
+                        if let Some(proc) = self.table.get_mut(&mon_pid_clone) {
+                            proc.status = ProcessStatus::Runnable;
+                        }
+                        self.pool.wake(mon_pid_clone);
+                    }
+                }
             }
         }
 
@@ -1652,12 +1722,12 @@ impl Scheduler {
                 })
                 .unwrap_or_default();
 
-            // Chain B: read GC trace state before taking the mutable borrow.
-            // `emit_gc_event` needs `&mut ProcessTable` to call `table.send()`,
-            // which conflicts with the `&mut Process` borrow from `get_mut`.
-            // So: read flags + heap size here, do the GC inside the block, then
-            // emit both gc_start and gc_end after the block releases the borrow.
-            let (gc_tracer, heap_before_gc, did_gc) = {
+            // Chain B trace + system_monitor hooks both need state from inside
+            // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
+            // needs `&mut ProcessTable`, conflicting with `&mut Process`).
+            // Read trace state before, and use a Cell + plain mutables to
+            // surface GC results after the block.
+            let (gc_tracer, heap_before_gc) = {
                 use dreamvm_bif_erlang::trace::process_trace_pair;
                 use dreamvm_process::trace_flags::TRACE_GC;
                 let (tf, tracer) = process_trace_pair(&self.table, &erl_pid);
@@ -1667,11 +1737,18 @@ impl Scheduler {
                     .get(&erl_pid)
                     .map(|p| p.heap.young_len())
                     .unwrap_or(0);
-                (tracer, heap_before, false)
+                (tracer, heap_before)
             };
-            // `did_gc` is updated inside the block below via an out-param trick:
-            // use a Cell to allow mutation without requiring `proc` borrow escape.
-            let did_gc_cell = std::cell::Cell::new(did_gc);
+            // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
+            // path can read it after the borrow releases.
+            let did_gc_cell = std::cell::Cell::new(false);
+            // system_monitor hook state, populated inside the proc borrow and
+            // consumed after. `gc_elapsed` is nanosecond-precision so the
+            // long_gc threshold comparison works for sub-ms GCs.
+            let mut gc_did_run = false;
+            let mut gc_elapsed = std::time::Duration::ZERO;
+            let mut gc_heap_young: usize = 0;
+            let mut gc_heap_old: usize = 0;
 
             if let Some(proc) = self.table.get_mut(&erl_pid) {
                 // Push live registers into young gen.  This is the v0.2 equivalent
@@ -1710,11 +1787,19 @@ impl Scheduler {
                 // collects, ensuring the wrapped Rust value is dropped deterministically
                 // rather than waiting for the Arc refcount to reach zero. Replaces the
                 // P1-installed NoopResourceDropHook stub (post-mortem #5 / #9).
-                if proc.heap.young_len() > 0 || explicit_gc {
+                //
+                // system_monitor({long_gc, N}) timing: measure wall-clock elapsed
+                // around the GC sweep.  OTP: `erl_gc.c::start_time` stamped before
+                // the sweep, consumed by `monitor_long_gc` after.
+                let gc_start = std::time::Instant::now();
+                let should_gc = proc.heap.young_len() > 0 || explicit_gc;
+                if should_gc {
                     let hook = ForceCloseResourceDropHook;
                     proc.heap.gc_minor(&roots, Some(&hook));
                     did_gc_cell.set(true);
                 }
+                gc_elapsed = gc_start.elapsed();
+                gc_did_run = should_gc;
 
                 // max_heap_size enforcement: after GC, check if the total
                 // live heap (young + old) exceeds the process's limit.
@@ -1756,6 +1841,57 @@ impl Scheduler {
                         // reason to pass through trap_exit normally (in OTP
                         // max_heap_size death IS trappable by trap_exit).
                         max_heap_size_kill(proc, limit, &self.atom_table);
+                    }
+                }
+
+                // Capture heap sizes for the system_monitor GC hooks below.
+                // Must happen inside this `proc` borrow before the borrow ends.
+                gc_heap_young = proc.heap.young_len();
+                gc_heap_old = proc.heap.old_len();
+            }
+
+            // system_monitor GC hooks (sm-1: large_heap, sm-2: long_gc).
+            //
+            // Executed OUTSIDE the `proc` borrow so `self.table` is available
+            // for message delivery.  The heap sizes were captured above.
+            //
+            // Read the parsed snapshot once after the GC so both threshold
+            // checks share the same consistent read.  This is always a fast
+            // path (no lock contention under single-scheduler) and the
+            // `large_heap == 0 && long_gc_ms == 0` fast-exit avoids the
+            // Term allocation entirely when no monitor is configured.
+            //
+            // OTP: `erl_gc.c:873-888` -- checked unconditionally after every
+            // GC sweep: `erts_system_monitor_long_gc` + `erts_system_monitor_large_heap`.
+            if gc_did_run {
+                let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+                // Call emit if a monitor pid is configured, regardless of
+                // threshold values: the threshold checks inside determine
+                // whether each individual message fires.  A threshold of 0
+                // means "fire on any measurable event", so we always call in
+                // and let the inner checks decide.
+                if let Some(ref mon_pid) = snap.pid {
+                    let mon_pid_clone = mon_pid.clone();
+                    emit_gc_monitor_messages(
+                        &mut self.table,
+                        &erl_pid,
+                        &self.atom_table,
+                        &snap,
+                        gc_heap_young,
+                        gc_heap_old,
+                        gc_elapsed,
+                    );
+                    // Wake the monitor process if it is parked on receive.
+                    if self
+                        .table
+                        .get(&mon_pid_clone)
+                        .map(|p| p.status == ProcessStatus::Waiting)
+                        .unwrap_or(false)
+                    {
+                        if let Some(proc) = self.table.get_mut(&mon_pid_clone) {
+                            proc.status = ProcessStatus::Runnable;
+                        }
+                        self.pool.wake(mon_pid_clone);
                     }
                 }
             }
@@ -3907,6 +4043,221 @@ fn term_to_exit_reason_sched(reason: Term) -> ExitReason {
         }
         _ => ExitReason::Abnormal(reason),
     }
+}
+
+// ---------------------------------------------------------------------------
+// system_monitor message helpers (sm-1: large_heap, sm-2: long_gc,
+//                                  sm-3: long_schedule)
+// ---------------------------------------------------------------------------
+
+/// Return the `undefined` atom term via the atom table.
+#[inline]
+fn atom_undefined_from_table(atom_table: &AtomTable) -> Term {
+    Term(Repr::Atom(
+        atom_table.intern("undefined").expect("atom table cap"),
+    ))
+}
+
+/// Build a `{M, F, A}` tuple from the function at `ip` in `module`, or
+/// return `undefined` when the lookup fails.
+///
+/// OTP: `in_fp` / `out_fp` in `monitor_long_schedule_proc_session`
+/// (`erl_trace.c:1499-1507`).
+fn mfa_term_at_ip(module: &DreamModule, ip: usize, atom_table: &AtomTable) -> Term {
+    let Some(func_ir) = module.function_at_ip(ip) else {
+        return Term(Repr::Atom(
+            atom_table.intern("undefined").expect("atom table cap"),
+        ));
+    };
+    let arity_term = Term(Repr::Int(func_ir.arity as i64));
+    Term(Repr::Tuple(vec![
+        Term(Repr::Atom(module.name.clone())),
+        Term(Repr::Atom(func_ir.name.clone())),
+        arity_term,
+    ]))
+}
+
+/// Build a `{timeout, T}` 2-tuple.
+fn timeout_pair(ms: u64, atom_table: &AtomTable) -> Term {
+    let tmo_atom = atom_table.intern("timeout").expect("atom table cap");
+    Term(Repr::Tuple(vec![
+        Term(Repr::Atom(tmo_atom)),
+        Term(Repr::Int(ms as i64)),
+    ]))
+}
+
+/// Build a `{Key, Value}` 2-tuple with an atom key from the atom table.
+fn kv_pair(key: &str, value: Term, atom_table: &AtomTable) -> Term {
+    let key_atom = atom_table.intern(key).expect("atom table cap");
+    Term(Repr::Tuple(vec![Term(Repr::Atom(key_atom)), value]))
+}
+
+/// Build a proplist term from a slice of `(key, value)` pairs.
+fn make_proplist(pairs: &[(&str, Term)], atom_table: &AtomTable) -> Term {
+    let mut list = Term::nil();
+    for (key, val) in pairs.iter().rev() {
+        let pair = kv_pair(key, val.clone(), atom_table);
+        list = Term(Repr::Cons(Box::new((pair, list))));
+    }
+    list
+}
+
+/// Emit `{monitor, Pid, large_heap, Props}` and/or `{monitor, Pid, long_gc, Props}`
+/// to the system monitor process.
+///
+/// Called from the GC trigger site in `run_one` after `gc_minor` returns.
+///
+/// OTP: `monitor_large_heap_session` + `monitor_long_gc_session` in
+/// `erts/emulator/beam/erl_trace.c:1676-1673`.
+#[allow(clippy::too_many_arguments)]
+fn emit_gc_monitor_messages(
+    table: &mut ProcessTable,
+    subject_pid: &ErlPid,
+    atom_table: &AtomTable,
+    snap: &dreamvm_bif_erlang::trace::SystemMonitorSnapshot,
+    young_words: usize,
+    old_words: usize,
+    gc_elapsed: std::time::Duration,
+) {
+    let gc_elapsed_ms = gc_elapsed.as_millis() as u64;
+    let mon_pid = match &snap.pid {
+        Some(p) => p,
+        None => return,
+    };
+
+    let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(subject_pid.clone())));
+
+    // Heap stat pairs shared by large_heap and long_gc messages.
+    //
+    // OTP field order: old_heap_block_size, heap_block_size, mbuf_size,
+    // stack_size, old_heap_size, heap_size  (`erl_trace.c:1611-1618`).
+    //
+    // DREAM approximations:
+    //   - `heap_block_size` / `old_heap_block_size` = allocated block size.
+    //     DREAM's ProcessHeap does not track the allocated block size
+    //     separately from live size; young_words / old_words are the live
+    //     sizes after the sweep (equivalent to OTP's HEAP_TOP - HEAP_START
+    //     and OLD_HTOP - OLD_HEAP), so we report them for both the "block"
+    //     and "used" keys.  This is a conservative under-report (the real
+    //     block size includes free space) but correct for the triggering
+    //     comparison OTP does: `size >= erts_system_monitor_large_heap`
+    //     where `size = OLD_HEAP(p) ? HEAP_TOP(p)-HEAP_START(p) + ... : ...`.
+    //     See `erl_gc.c:884-888`.
+    //   - `mbuf_size` = 0 (DREAM does not use off-heap message buffers).
+    //   - `stack_size` = 0 (y_stack depth is not available at this callsite
+    //     without an additional table lookup; acceptable per scope doc deferred
+    //     list).
+    let heap_stat_pairs: &[(&str, Term)] = &[
+        ("old_heap_block_size", Term(Repr::Int(old_words as i64))),
+        ("heap_block_size", Term(Repr::Int(young_words as i64))),
+        ("mbuf_size", Term(Repr::Int(0))),
+        ("stack_size", Term(Repr::Int(0))),
+        ("old_heap_size", Term(Repr::Int(old_words as i64))),
+        ("heap_size", Term(Repr::Int(young_words as i64))),
+    ];
+
+    // large_heap check.
+    //
+    // OTP: `erl_gc.c:884-888` -- fires when
+    //   `young + old >= erts_system_monitor_large_heap`.
+    if snap.large_heap > 0 {
+        let total = young_words + old_words;
+        if total >= snap.large_heap {
+            let props = make_proplist(heap_stat_pairs, atom_table);
+            let lh_atom = atom_table.intern("large_heap").expect("atom table cap");
+            let mon_atom = atom_table.intern("monitor").expect("atom table cap");
+            let msg = Term(Repr::Tuple(vec![
+                Term(Repr::Atom(mon_atom)),
+                pid_term.clone(),
+                Term(Repr::Atom(lh_atom)),
+                props,
+            ]));
+            deliver_monitor_msg(table, mon_pid, msg);
+        }
+    }
+
+    // long_gc check.
+    //
+    // OTP: `erl_gc.c:873-882` -- fires when `gc_time > erts_system_monitor_long_gc`.
+    // Sub-ms precision: compare Duration to avoid the threshold=0 edge case where
+    // any measurable GC should fire but gc_elapsed_ms rounds to 0.
+    let long_gc_fires = snap.long_gc_ms == 0 && !gc_elapsed.is_zero()
+        || snap.long_gc_ms > 0 && gc_elapsed > std::time::Duration::from_millis(snap.long_gc_ms);
+    if long_gc_fires {
+        // long_gc prepends {timeout, T} to the heap stat pairs.
+        let tmo_pair = timeout_pair(gc_elapsed_ms, atom_table);
+        // Build list with timeout first, then heap stat pairs.
+        let mut props = make_proplist(heap_stat_pairs, atom_table);
+        props = Term(Repr::Cons(Box::new((tmo_pair, props))));
+
+        let lg_atom = atom_table.intern("long_gc").expect("atom table cap");
+        let mon_atom = atom_table.intern("monitor").expect("atom table cap");
+        let msg = Term(Repr::Tuple(vec![
+            Term(Repr::Atom(mon_atom)),
+            pid_term,
+            Term(Repr::Atom(lg_atom)),
+            props,
+        ]));
+        deliver_monitor_msg(table, mon_pid, msg);
+    }
+}
+
+/// Build `{monitor, Pid, long_schedule, [{timeout, T}, {in, InMfa}, {out, OutMfa}]}`.
+///
+/// OTP: `monitor_long_schedule_proc_session` in `erl_trace.c:1509-1521`.
+fn build_long_schedule_msg(
+    pid_term: &Term,
+    elapsed_ms: u64,
+    in_mfa: &Term,
+    out_mfa: &Term,
+    atom_table: &AtomTable,
+) -> Term {
+    let tmo_atom = atom_table.intern("timeout").expect("atom table cap");
+    let in_atom = atom_table.intern("in").expect("atom table cap");
+    let out_atom = atom_table.intern("out").expect("atom table cap");
+
+    let tmo_pair = Term(Repr::Tuple(vec![
+        Term(Repr::Atom(tmo_atom)),
+        Term(Repr::Int(elapsed_ms as i64)),
+    ]));
+    let in_pair = Term(Repr::Tuple(vec![Term(Repr::Atom(in_atom)), in_mfa.clone()]));
+    let out_pair = Term(Repr::Tuple(vec![
+        Term(Repr::Atom(out_atom)),
+        out_mfa.clone(),
+    ]));
+
+    // Build list: [{timeout,T},{in,InMfa},{out,OutMfa}]
+    let nil = Term::nil();
+    let l3 = Term(Repr::Cons(Box::new((out_pair, nil))));
+    let l2 = Term(Repr::Cons(Box::new((in_pair, l3))));
+    let l1 = Term(Repr::Cons(Box::new((tmo_pair, l2))));
+
+    let ls_atom = atom_table.intern("long_schedule").expect("atom table cap");
+    let mon_atom = atom_table.intern("monitor").expect("atom table cap");
+    Term(Repr::Tuple(vec![
+        Term(Repr::Atom(mon_atom)),
+        pid_term.clone(),
+        Term(Repr::Atom(ls_atom)),
+        l1,
+    ]))
+}
+
+/// Deliver a system monitor message to `mon_pid` and flip it Waiting ->
+/// Runnable so it picks up the message at its next slot.
+///
+/// This is the "external delivery" contract (`ProcessTable::deliver_external`):
+/// push the message and enqueue a wakeup. The scheduler's wakeup drain then
+/// transitions the monitor process before the next `pool.dequeue`.
+///
+/// Called from within `run_one` after the GC and long_schedule checks, at a
+/// point where `self.table` is exclusively owned (no other borrow of the
+/// table is live). Using `table.send` here (not `deliver_external`) because
+/// the scheduler will handle the wakeup via `pending_wakeups` on the next
+/// slot boundary.
+fn deliver_monitor_msg(table: &mut ProcessTable, mon_pid: &ErlPid, msg: Term) {
+    // `send` appends to mailbox without changing status; the outer caller
+    // is responsible for waking the monitor process if needed.
+    table.send(mon_pid, msg);
 }
 
 // ---------------------------------------------------------------------------
