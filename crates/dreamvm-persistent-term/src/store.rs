@@ -41,12 +41,13 @@ impl PersistentTermTable {
     /// `true` on success, `false` if the key already exists. Mirrors OTP
     /// 28.4's `persistent_term:put_new/2` semantics.
     pub fn put_new(&self, key: Term, value: Term) -> bool {
+        use std::collections::hash_map::Entry;
         let mut guard = self.write();
-        if guard.contains_key(&key) {
-            false
-        } else {
-            guard.insert(key, value);
+        if let Entry::Vacant(e) = guard.entry(key) {
+            e.insert(value);
             true
+        } else {
+            false
         }
     }
 

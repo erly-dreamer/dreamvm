@@ -13975,7 +13975,6 @@ mod tests {
             ets_registry: None,
             port_table: None,
             ets_ho_bif_table: None,
-            port_table: None,
             module_table: None,
             code_server: None,
             code_path: None,
