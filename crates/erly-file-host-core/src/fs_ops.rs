@@ -8,8 +8,15 @@
 //! `ctime`) is gated with `#[cfg(unix)]`; a `#[cfg(not(unix))]` fallback
 //! returns zeros so the crate still compiles on non-Unix targets.
 //! The primary supported target is Linux.
+//!
+//! ## No-sandbox escape hatch
+//!
+//! [`cwd_raw`] returns the raw process CWD without sandbox-rooting.
+//! Sandboxed callers should use the `FileHost`/`FileRoot` path; `cwd_raw`
+//! is the escape hatch for callers (e.g. DREAM's boot daemon) that have no
+//! configured sandbox and need an unsandboxed CWD.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
 
@@ -84,6 +91,28 @@ pub fn list_dir(path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
         names.push(os_str_to_bytes(&entry.file_name()));
     }
     Ok(names)
+}
+
+// ---------------------------------------------------------------------------
+// CWD -- no-sandbox helper
+// ---------------------------------------------------------------------------
+
+/// Return the raw process working directory without sandbox-rooting.
+///
+/// This is the escape hatch for callers (e.g. DREAM's boot daemon) that have
+/// no configured [`crate::config::FileRoot`] and therefore cannot go through
+/// the normal `FileHost`/`FileRoot` path. Sandboxed callers should resolve
+/// CWD via their `FileRoot`; this function intentionally bypasses that.
+///
+/// Maps directly to `std::env::current_dir()` -- same semantics as POSIX
+/// `getcwd(3)`, which is what `prim_file_nif.c` calls on the C BEAM side.
+///
+/// # Errors
+///
+/// Returns a `std::io::Error` if the current directory cannot be determined
+/// (e.g. the directory has been deleted, or a permission error on Linux).
+pub fn cwd_raw() -> std::io::Result<PathBuf> {
+    std::env::current_dir()
 }
 
 /// Convert an `OsStr` to its raw byte representation.
