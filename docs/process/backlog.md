@@ -722,16 +722,20 @@ Closed in v0.6 Chain D batch:
   `-start_epmd false`) requires a `DreamNode::listen_without_epmd`
   path; EPMD registration is still attempted in v0.6. Partial
   implementation is useful for container deployments that have EPMD.
-- **Panic hook installation** -- `std::panic::set_hook` in
-  `main` to capture a crashdump snapshot on Rust-level panic
-  before abort. Currently Rust panics kill the process without
-  any dump.
-- **SIGUSR1 handler** -- write a crashdump to
-  `$ERL_CRASH_DUMP` without stopping the VM (standard OTP
-  behaviour for live diagnosis).
-- **SIGUSR2 / `heart` protocol** -- heart binary uses SIGUSR2
-  for VM communication; DREAM ignores. Without it, `heart`-
-  based production restarts do not work.
+- **Panic hook installation -- CLOSED (v0.6).** `std::panic::set_hook`
+  installed in `daemon run_inner`. Writes a CBOR crashdump (ring buffer
+  only; process/ETS tables not safely accessible from panic hook) and
+  emits the panic message to stderr before abort.
+- **SIGUSR1 handler -- CLOSED (v0.6, partial).** tokio signal task
+  installed after OTP boot. Writes a CBOR crashdump (ring buffer only)
+  without stopping the VM. Full process/ETS snapshot deferred pending
+  a cross-thread park-snapshot-resume mechanism; documented in
+  `daemon_cmd.rs`. OTP reference: `erts/emulator/sys/unix/sys.c`.
+- **SIGUSR2 / `heart` protocol -- CLOSED (noop, v0.6).** tokio signal
+  task logs SIGUSR2 and ignores it. TODO in handler comment tracks the
+  heart protocol implementation. A noop is the correct interim posture:
+  SIGUSR2 default (`SIG_DFL`) terminates the process; a logged noop
+  survives a stray SIGUSR2 from a misconfigured heart binary.
 
 ## Port
 
@@ -874,10 +878,14 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
   default handler to run (currently suppressed in `ac_tab`
   seeding). Requires `logger_sup` + `logger_olp` as real
   supervised kernel processes.
-- **DREAM crashdump section population** -- wire introspection
-  snapshot accessors on `ProcessTable`, `dreamvm-sched`,
-  `dreamvm-ets`, `dreamvm-node` for live capture at fault
-  time. The CBOR dump writer exists; the inputs are stubs.
+- **DREAM crashdump section population -- CLOSED (v0.6).** Snapshot
+  accessors landed: `EtsRegistry::ets_snapshot()`, `ProcessTable::
+  process_snapshot()`, `Scheduler::fill_crashdump()`,
+  `DreamNode::node_crashdump_info()`. `daemon_cmd.rs::write_crashdump_now()`
+  is the capture site. Per-process `spawned_as`/`current_function`/
+  `reductions`/`stack_heap_words` remain unpopulated (no task-
+  introspection accessor crosses the sched/interp boundary; deferred).
+  `ModuleInfo` section still empty (code-server snapshot deferred).
 - **OTP-compatible text `erl_crash.dump`** (or explicit
   v0.6-OUT decision) -- `crashdump_viewer` + `:recon` dump
   tools expect the text format; DREAM emits CBOR only.
@@ -938,25 +946,37 @@ person reach for daily that DREAM may not yet provide?
 
 ## Daemon lifecycle + systemd
 
-- **SIGHUP as log-file reopen signal.** `logrotate postrotate` +
-  `copytruncate` expect the process to reopen its stderr/log file on
-  SIGHUP. DREAM ignores SIGHUP. Wire a handler that flushes + reopens
-  the log sink (or document the limitation in deploy-guide).
-- **`sd_notify` / `NOTIFY_SOCKET` readiness signal.** Emit `READY=1`
-  via `sd_notify(3)` after OTP boot completes and all applications
-  are started. Required for `Type=notify` systemd units and k8s
-  readiness probes using systemd protocol.
+- **SIGHUP as log-file reopen signal -- CLOSED (v0.6, partial).**
+  SIGHUP now caught; flushes stderr and logs a diagnostic. Full fd
+  reopen not implemented (requires `libc`/`nix`; not in workspace
+  deps). Engineering reason: `logrotate copytruncate` and `systemd
+  journal` are the standard solutions that do not require fd reopen.
+  If an operator requirement surfaces that copytruncate cannot satisfy,
+  adding `nix` to workspace deps and calling `dup2(2)` is the path.
+- **`sd_notify` / `NOTIFY_SOCKET` readiness signal -- CLOSED (v0.6).**
+  `sd_notify_ready()` emits `READY=1` after OTP boot completes.
+  Implemented via `std::os::unix::net::UnixDatagram` (no external
+  crate). Abstract-socket NOTIFY_SOCKET paths not supported (rare;
+  gap documented in handler comment).
 - **`logger_disk_log_h` file handler** -- OTP's rotating file log
   backend (`max_no_bytes` + `max_no_files`). Required for file-based
   logging (vs stderr-only). Dependency: `disk_log:*` + file write.
-- **`DREAM_LOG_FORMAT=json` env / `dream.toml [logging] format`** --
-  structured JSON output selector. The tracing-subscriber JSON
-  feature is compiled in; the selector is missing.
+- **`DREAM_LOG_FORMAT=json` env / `dream.toml [logging] format` --
+  CLOSED (v0.6).** `LoggingConfig::format` field added (`"text"` |
+  `"json"`). `daemon run_inner` calls `dreamvm_logging::init(Format::
+  Json, level)` when `format == "json"`. `dream.toml [logging] format`
+  and `DREAM_LOG_FORMAT` env var both wired.
 - **HTTP `/healthz` + `/readyz` built-in endpoint** -- lightweight
   liveness (process alive) + readiness (AC started + dist mesh
   connected) probes. Avoids bespoke Phoenix middleware for k8s.
-- **`ERL_CRASH_DUMP_SECONDS` env var** -- timeout budget for crash
-  dump write before truncation. Critical for large production nodes.
+  Not done; substantial. The `sd_notify READY=1` path covers systemd
+  + k8s-via-systemd. A built-in HTTP endpoint is still a v0.6 item
+  for teams that prefer a pure HTTP readiness signal.
+- **`ERL_CRASH_DUMP_SECONDS` env var -- CLOSED (v0.6).**
+  `CrashdumpConfig::dump_seconds` + `EnvOverrides::erl_crash_dump_seconds`
+  added. `write_crashdump_now()` checks a deadline between capture
+  sections (ring, process, ETS, node). `0` is treated as "no dump"
+  per OTP semantics.
 
 ## Cgroup + NUMA + resource awareness
 

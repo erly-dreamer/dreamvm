@@ -140,11 +140,41 @@ later `run-release` / `migrate` surface is still future work.
   | Variable              | Effect |
   |-----------------------|--------|
   | `ERL_CRASH_DUMP`      | Crashdump output path (env rung above dream.toml) |
+  | `ERL_CRASH_DUMP_SECONDS` | Budget cap (seconds) for crashdump write; `0` skips the dump entirely (OTP semantics). Unset = uncapped. |
   | `ERL_EPMD_ADDRESS`    | EPMD host (composed with `ERL_EPMD_PORT`; env rung) |
   | `ERL_EPMD_PORT`       | EPMD port (composed with `ERL_EPMD_ADDRESS`; env rung) |
   | `ERL_DIST_PORT`       | Fixed dist listen port; takes precedence over `--listen-port` / `port_range`. Full EPMD-bypass is a follow-on chunk; EPMD registration still attempted at v0.6. |
+  | `DREAM_LOG_FORMAT`    | `json` -> structured JSON log output (`tracing-subscriber` JSON layer); any other value or unset -> human-readable text (default). |
   | `RELEASE_DISTRIBUTION` | `none` -> non-distributed even if DREAM_NODE set; `name`/`sname` -> preserve node name |
   | `RELEASE_VSN/ROOT/TMP/PROG/COMMAND/NODE` | Forwarded as init_args flags for `init:get_argument/1` readback |
+
+  **Signal handling (v0.6).** Signal handlers are installed after OTP boot
+  completes:
+
+  - **SIGUSR1** -- write a CBOR crashdump to `$ERL_CRASH_DUMP` (or
+    `erl_crash.dump`) without stopping the VM. Captures the log ring buffer.
+    Full process/ETS snapshot is deferred (see *Deferred* below).
+  - **SIGUSR2** -- heart keep-alive protocol signal. Logged and ignored
+    (`heart(1)` support is a follow-on chunk).
+  - **SIGHUP** -- `logrotate postrotate` / `copytruncate` notification.
+    Flushes stderr and logs a diagnostic. Full fd reopen deferred (see
+    *Deferred* below).
+
+  **Panic hook (v0.6).** `std::panic::set_hook` is installed before the tokio
+  runtime starts. On a Rust-level panic the hook logs the panic info to stderr
+  and writes a CBOR crashdump (ring buffer only) before the default handler
+  aborts the process.
+
+  **sd_notify READY=1 (v0.6).** After OTP boot completes (all start_apps
+  started), `READY=1` is emitted on `$NOTIFY_SOCKET` (the `sd_notify(3)`
+  protocol). No-op when `NOTIFY_SOCKET` is unset. Required for `Type=notify`
+  systemd units and k8s readiness probes via the systemd protocol. Abstract-
+  socket `NOTIFY_SOCKET` paths are not yet supported (uncommon in practice).
+
+  **`dream.toml [logging] format` (v0.6).** `format = "json"` selects
+  structured JSON output (overridden at the env rung by `DREAM_LOG_FORMAT`).
+  `format = "text"` (default) keeps human-readable output. Selector wires the
+  `tracing-subscriber` JSON layer that was already compiled in.
 
   **`-mode` flag live (v0.6).** The `-mode interactive|embedded|minimal`
   flag from `vm.args` or the trailing erl_flags is stored in `InitArgs` and
@@ -339,12 +369,36 @@ later `run-release` / `migrate` surface is still future work.
   when daemon/release modes settle the output conventions).
 - **Crashdump *reader*** -- landed in v0.5 Z2 (`crashdump` subcommand;
   CBOR -> JSON). The reader, model, and writer are in
-  `dreamvm-logging::crashdump`. What remains deferred is the *live VM-state
-  capture write path*: populating the process / scheduler / ETS / module /
-  distribution sections needs introspection accessors on the owning crates and
-  a capture site holding the live `Vm`. The recent-log section is captured
-  today; the rest serialises absent/empty rather than fabricated. See the Z2
-  subsection in `docs/crates/dreamvm-logging.md`.
+  `dreamvm-logging::crashdump`. The *live VM-state capture write path* landed
+  in v0.6: `Scheduler::fill_crashdump()` populates process, ETS, atom-count,
+  and scheduler sections; `DreamNode::node_crashdump_info()` populates the
+  distribution section; `write_crashdump_now()` in `daemon_cmd.rs` assembles
+  the full dump and writes it. The `spawned_as`/`current_function`/`reductions`/
+  `stack_heap_words` per-process fields remain unpopulated (no task-introspection
+  accessor crosses the sched/interp boundary yet; deferred as a follow-on).
+  The SIGUSR1 handler and panic hook use the ring-buffer-only path (not full
+  process snapshot) because the scheduler drive thread may be mutating tables
+  concurrently; see the SIGUSR1 handler comment in `daemon_cmd.rs`.
+- **SIGHUP log-file reopen (v0.6).** SIGHUP is now caught (no longer ignored).
+  The handler flushes stderr and logs an explanatory message. Full fd reopen
+  is not implemented: reopening fd 2 from safe Rust requires `libc`/`nix`
+  (not in workspace deps). Engineering reason: `logrotate copytruncate` and
+  `systemd journal` capture are the two standard solutions that do not require
+  fd reopen, and both work without changes to DREAM. Wiring fd reopen would
+  require adding a C-FFI dep or reaching for `nix`; deferred until there is a
+  concrete operator requirement that copytruncate cannot satisfy.
+- **SIGUSR1 full process snapshot.** The current SIGUSR1 handler captures the
+  log ring only (not process/ETS tables). Full snapshot requires parking the
+  scheduler drive thread, capturing state, then resuming -- a cross-thread park
+  mechanism not yet present. Engineering reason: the drive thread owns the
+  scheduler borrow; reading it from a separate async task races partially-
+  mutated state. Deferred until the multi-scheduler substrate lands a safe
+  snapshot API.
+- **HTTP `/healthz` + `/readyz` built-in endpoint (v0.6 optional).** Lightweight
+  k8s liveness/readiness probes. Substantial; not done. The `sd_notify READY=1`
+  path covers systemd + k8s probes via the systemd protocol. A built-in HTTP
+  endpoint is the Phase 8b backlog item; its scope requires a small tokio HTTP
+  listener and a readiness predicate (AC started + dist mesh connected).
 - **Exit-code-4 integration test** -- exit 4 is reachable today only
   via an interpreter fault path that has no stable way to trigger from
   the CLI without a specially crafted corrupt `.beam`. At v0.1 there is

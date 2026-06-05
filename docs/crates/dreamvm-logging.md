@@ -196,16 +196,25 @@ bounded today. Per-process fields mirror OTP's `=proc:<pid>` section
 may not depend upward on the scheduler / process-table / ETS / `dreamvm-node`
 crates. The one section reachable from here without new plumbing is the log
 ring buffer (`CrashDump::capture_recent_log` -> `backend::recent_events`); it is
-populated. Every other section is modelled as optional/empty and is populated by
-whichever crate owns the state once it exposes a snapshot accessor: the
-VM-snapshot surface for processes/schedulers/ETS/modules/dist is not yet
-exposed, and capturing it needs an introspection accessor that belongs to the
-owning crate (process table, `dreamvm-sched`, `dreamvm-ets`, `dreamvm-node`) and
-a capture site that holds the live `Vm`. Fields are never fabricated: an
-unpopulated section serialises absent/empty and the reader renders it as
-`null`/`[]`, so the gap is explicit rather than invented. Wiring a live capture
-path is a follow-up once those accessors land (it does not belong in this
-fatal-fault serializer crate).
+populated.
+
+**Live capture path landed (v0.6).** The v0.6 introspection chunk added
+snapshot accessors on the owning crates:
+- `dreamvm-ets::EtsRegistry::ets_snapshot()` -> `Vec<EtsTableSnapshot>` (per-
+  table name, type, owner-pid, object count).
+- `dreamvm-process::ProcessTable::process_snapshot()` -> `Vec<ProcessSnapshot>`
+  (per-process pid, registered name, lifecycle state, mailbox depth).
+- `dreamvm-sched::Scheduler::fill_crashdump()` converts both into
+  `ProcessInfo`/`EtsTableInfo`/`SchedulerInfo` schema types and populates
+  `atom_count`.
+- `dreamvm-node::DreamNode::node_crashdump_info()` returns plain-data node/peer
+  info that `daemon_cmd.rs` converts to `NodeInfo`/`PeerInfo`.
+The v0.6 capture site is `daemon_cmd.rs::write_crashdump_now()`. Fields still
+unpopulated: `spawned_as`/`current_function`/`reductions`/`stack_heap_words`
+per process (no task-introspection accessor crosses the sched/interp boundary
+yet), `ModuleInfo` (modules section still empty -- code-server snapshot
+accessor deferred). Fields are never fabricated: unpopulated sections serialise
+absent/empty.
 
 **Reader / JSON surface.** `read_crashdump<R: Read>` validates the magic and
 rejects a newer schema version; `crashdump_to_json` renders pretty JSON for
@@ -268,10 +277,10 @@ move. See `docs/crates/dreamvm-cli.md`.
       `dream crashdump` CLI subcommand. Round-trip is the test spine (build ->
       CBOR -> read -> structural equality -> JSON key-field assertions), plus
       bad-magic / future-version / non-crashdump rejection and a real-binary CLI
-      integration test. The ring buffer (`backend::recent_events`) is the one
-      section captured today; the rest is modelled-optional with the
-      engineering reason in the Z2 subsection above. No live cross-crate capture
-      path wired (needs introspection accessors on the owning crates).
+      integration test. The ring buffer (`backend::recent_events`) is populated;
+      process/ETS/scheduler/node sections populated via v0.6 introspection
+      accessors (see Z2 subsection above). `ModuleInfo` still empty (code-server
+      snapshot deferred).
 - [x] All workspace gates green (fmt, clippy -D warnings, build, targeted
       tests `-p dreamvm-logging` + `-p dreamvm-cli`, check-layers). One
       pre-existing flaky TLS socket-timing test in `dreamvm-bif-ssl` is
