@@ -563,6 +563,269 @@ fn shim_repair_continuation_2(
 }
 
 // ---------------------------------------------------------------------------
+// ets:tab2file/2  (v0.6-IN, DREAM-native format)
+// ---------------------------------------------------------------------------
+//
+// OTP's `tab2file/2` writes to a `disk_log` file with a proprietary format.
+// DREAM ships a simplified format: a single ETF-encoded `{tab2file, Info, Objects}`
+// tuple written via `term_to_binary`, prefixed with a 4-byte magic header and
+// a 4-byte length.
+//
+// DREAM format: `<<16#44455453:32, Len:32, ETF/binary>>`
+//   where ETF = `term_to_binary({tab2file_v1, Info, Objects})`.
+//   `Info` is the `ets:info(Table)` keyword list.
+//   `Objects` is `ets:tab2list(Table)` as a list of tuples.
+//
+// This format is NOT compatible with OTP's `tab2file` output. It is a
+// DREAM-only serialisation intended for warm-cache scripts and operator use.
+// Code that depends on OTP's exact disk_log format will not interoperate.
+//
+// OTP source: `lib/stdlib/src/ets.erl` `tab2file/2,3` (pure Erlang using disk_log).
+// DREAM note: OTP's format requires disk_log + complex option handling; v0.6-IN
+// as a simplified but functional alternative.
+
+const TAB2FILE_MAGIC: u32 = 0x44455453; // "DETS" (DREAM ETS)
+
+fn term_to_file_bytes(term: &Term) -> Result<Vec<u8>, Exception> {
+    use dreamvm_etf::term_to_binary;
+    term_to_binary(term).map_err(|_| Exception::badarg_no_interner())
+}
+
+fn file_bytes_to_term(bytes: &[u8]) -> Result<Term, Exception> {
+    use dreamvm_etf::binary_to_term;
+    binary_to_term(bytes).map_err(|_| Exception::badarg_no_interner())
+}
+
+fn flatten_charlist_or_binary(t: &Term) -> Option<String> {
+    match &t.0 {
+        Repr::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
+        Repr::Nil | Repr::Cons(_) => {
+            // Charlist: collect integer chars.
+            let mut chars = Vec::new();
+            let mut cur = t;
+            loop {
+                match &cur.0 {
+                    Repr::Nil => break,
+                    Repr::Cons(cell) => {
+                        let (h, tail) = cell.as_ref();
+                        match &h.0 {
+                            Repr::Int(n) if (0..=127).contains(n) => chars.push(*n as u8),
+                            _ => return None,
+                        }
+                        cur = tail;
+                    }
+                    _ => return None,
+                }
+            }
+            std::str::from_utf8(&chars).ok().map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+fn shim_tab2file_2(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 2);
+
+    // Parse the filename argument.
+    let filename =
+        flatten_charlist_or_binary(&args[1]).ok_or_else(Exception::badarg_no_interner)?;
+
+    // Get table info and objects.
+    let info_term = ets
+        .info_all(&args[0], caller)
+        .map_err(|e| e.into_exception())?;
+    let objects_term = ets
+        .tab2list(&args[0], caller)
+        .map_err(|e| e.into_exception())?;
+
+    // Build {tab2file_v1, Info, Objects}
+    let tag = atom_term("tab2file_v1");
+    let payload = Term(Repr::Tuple(vec![tag, info_term, objects_term]));
+
+    // Encode to ETF bytes.
+    let etf_bytes = term_to_file_bytes(&payload)?;
+
+    // Build the file content: magic(4) + len(4) + etf.
+    let len = etf_bytes.len() as u32;
+    let mut file_content = Vec::with_capacity(8 + etf_bytes.len());
+    file_content.extend_from_slice(&TAB2FILE_MAGIC.to_be_bytes());
+    file_content.extend_from_slice(&len.to_be_bytes());
+    file_content.extend_from_slice(&etf_bytes);
+
+    // Write to disk.
+    std::fs::write(&filename, &file_content).map_err(|e| {
+        static FILE_ERROR: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+        let reason_atom = FILE_ERROR
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(e.to_string().as_bytes())
+                    .unwrap_or_else(|_| erly_symbols::Atom::from_utf8(b"file_error").unwrap())
+            })
+            .clone();
+        // OTP: {error, Reason}
+        let err_pair = Term(Repr::Tuple(vec![
+            atom_term("error"),
+            Term::atom(reason_atom),
+        ]));
+        Exception::error(err_pair)
+    })?;
+
+    Ok(atom_term("ok"))
+}
+
+// ---------------------------------------------------------------------------
+// ets:file2tab/1  (v0.6-IN, DREAM-native format reader)
+// ---------------------------------------------------------------------------
+//
+// Reads a file created by DREAM's `tab2file/2`. Creates a new ETS table,
+// inserts all objects, and returns `{ok, Table}`.
+//
+// Returns `{error, Reason}` if the file is malformed or missing.
+//
+// OTP source: `lib/stdlib/src/ets.erl` `file2tab/1,2` (pure Erlang using disk_log).
+
+fn shim_file2tab_1(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &mut EtsRegistry,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 1);
+
+    let filename =
+        flatten_charlist_or_binary(&args[0]).ok_or_else(Exception::badarg_no_interner)?;
+
+    // Read the file.
+    let file_content = std::fs::read(&filename)
+        .map_err(|_| Term(Repr::Tuple(vec![atom_term("error"), atom_term("enoent")])))
+        .map_err(|_| {
+            let err_pair = Term(Repr::Tuple(vec![atom_term("error"), atom_term("enoent")]));
+            Exception::error(err_pair)
+        })?;
+
+    if file_content.len() < 8 {
+        let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+        return Err(Exception::error(err));
+    }
+
+    // Check magic.
+    let magic = u32::from_be_bytes(file_content[0..4].try_into().unwrap());
+    if magic != TAB2FILE_MAGIC {
+        let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+        return Err(Exception::error(err));
+    }
+
+    let len = u32::from_be_bytes(file_content[4..8].try_into().unwrap()) as usize;
+    if file_content.len() < 8 + len {
+        let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+        return Err(Exception::error(err));
+    }
+
+    // Decode the payload.
+    let payload = file_bytes_to_term(&file_content[8..8 + len]).map_err(|_| {
+        let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+        Exception::error(err)
+    })?;
+
+    // Decode {tab2file_v1, Info, Objects}.
+    let (info_term, objects_term) = match &payload.0 {
+        Repr::Tuple(elems) if elems.len() == 3 => match &elems[0].0 {
+            Repr::Atom(a) if a.atom().as_str() == "tab2file_v1" => {
+                (elems[1].clone(), elems[2].clone())
+            }
+            _ => {
+                let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+                return Err(Exception::error(err));
+            }
+        },
+        _ => {
+            let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+            return Err(Exception::error(err));
+        }
+    };
+
+    // Extract table name and type from info list.
+    let (table_name, table_type) = extract_table_info(&info_term);
+
+    // Create a new table with the same name and type.
+    use crate::registry::parse_table_options;
+    let opts_term = build_opts_term(&table_name, &table_type);
+    let table_opts = parse_table_options(&opts_term).map_err(|e| e.into_exception())?;
+    let tid = ets
+        .new_table(table_name.clone(), table_opts, caller.clone())
+        .map_err(|e| e.into_exception())?;
+    let tid_term = tid.to_term();
+
+    // Insert all objects.
+    let mut cur = &objects_term;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (obj, tail) = cell.as_ref();
+                ets.insert(&tid_term, caller, obj.clone())
+                    .map_err(|e| e.into_exception())?;
+                cur = tail;
+            }
+            _ => {
+                let err = Term(Repr::Tuple(vec![atom_term("error"), atom_term("badfile")]));
+                return Err(Exception::error(err));
+            }
+        }
+    }
+
+    Ok(Term(Repr::Tuple(vec![atom_term("ok"), tid_term])))
+}
+
+/// Extract `name` and `type` from an `ets:info/1` keyword list.
+fn extract_table_info(info: &Term) -> (Term, String) {
+    let mut name = atom_term("ets_table");
+    let mut table_type = "set".to_owned();
+    let mut cur = info;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (item, tail) = cell.as_ref();
+                if let Repr::Tuple(pair) = &item.0
+                    && pair.len() == 2
+                    && let Repr::Atom(key) = &pair[0].0
+                {
+                    match key.atom().as_str() {
+                        "name" => name = pair[1].clone(),
+                        "type" => {
+                            if let Repr::Atom(t) = &pair[1].0 {
+                                table_type = t.atom().as_str().to_owned();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                cur = tail;
+            }
+            _ => break,
+        }
+    }
+    (name, table_type)
+}
+
+/// Build an options list term `[named_table, Type]` for table creation.
+fn build_opts_term(name: &Term, table_type: &str) -> Term {
+    let type_atom = match table_type {
+        "ordered_set" => atom_term("ordered_set"),
+        "bag" => atom_term("bag"),
+        "duplicate_bag" => atom_term("duplicate_bag"),
+        _ => atom_term("set"),
+    };
+    // We deliberately don't add `named_table` here since the caller may already
+    // have a table by that name. A restored table gets a fresh tid.
+    let _ = name;
+    Term(Repr::Cons(Box::new((type_atom, Term(Repr::Nil)))))
+}
+
+// ---------------------------------------------------------------------------
 // ETS_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
@@ -838,6 +1101,25 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
         cost: 5,
         func: shim_repair_continuation_2,
     },
+    // ets:tab2file/2 -- serialize table to disk (DREAM-native ETF format).
+    // OTP: lib/stdlib/src/ets.erl tab2file/2 (uses disk_log). DREAM uses a
+    // simplified ETF-based format; see shim_tab2file_2 for the format spec.
+    EtsBifEntry {
+        module: "ets",
+        function: "tab2file",
+        arity: 2,
+        cost: 50,
+        func: shim_tab2file_2,
+    },
+    // ets:file2tab/1 -- restore table from disk (DREAM-native ETF format).
+    // Pairs with tab2file/2 above. Returns {ok, Tab} or {error, Reason}.
+    EtsBifEntry {
+        module: "ets",
+        function: "file2tab",
+        arity: 1,
+        cost: 50,
+        func: shim_file2tab_1,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1111,11 +1393,12 @@ mod tests {
         // match_object/2, match/2, lookup_element/3, lookup_element/4,
         // give_away/3, update_element/3, update_counter/3, whereis/1,
         // select_count/2, rename/2, take/2, safe_fixtable/2, setopts/2,
-        // match_spec_compile/1, match_spec_run/2, repair_continuation/2.
+        // match_spec_compile/1, match_spec_run/2, repair_continuation/2,
+        // tab2file/2, file2tab/1.
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
-            37,
-            "ETS_BIF_REGISTRY must contain exactly 37 entries"
+            39,
+            "ETS_BIF_REGISTRY must contain exactly 39 entries"
         );
     }
 
