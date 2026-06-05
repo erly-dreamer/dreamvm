@@ -1,0 +1,43 @@
+#!/bin/sh
+# mise-dream/bin/list-all -- list installable DREAM versions.
+#
+# Required by the asdf/mise plugin protocol.  Output: one version per line,
+# oldest first.  Mise uses this list for tab-completion and version resolution.
+#
+# Before GitHub releases are published, this script emits the dev version
+# scraped from the workspace Cargo.toml.  Once releases are tagged on GitHub
+# this script should query the GitHub releases API instead.
+#
+# Protocol variables (set by mise before invoking this script):
+#   MISE_INSTALL_VERSION  -- version being requested (not used here)
+#   ASDF_INSTALL_VERSION  -- same, asdf compat name
+
+set -eu
+
+# If a releases URL is set (future), query it here.
+# RELEASES_URL="${DREAM_RELEASES_URL:-https://api.github.com/repos/TODO/dreamvm/releases}"
+# For now: emit the single dev version.
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+# Try to read the version from the workspace Cargo.toml.
+CARGO_TOML="${REPO_ROOT}/Cargo.toml"
+if [ -f "${CARGO_TOML}" ]; then
+    # Extract the version field from [workspace.package].
+    # Uses a simple awk pass: flip in_section on [workspace.package], grab version.
+    VSN=$(awk '
+        /^\[workspace\.package\]/ { in_section=1; next }
+        /^\[/ { in_section=0 }
+        in_section && /^version[[:space:]]*=/ {
+            gsub(/.*=[[:space:]]*"/, ""); gsub(/".*/, ""); print; exit
+        }
+    ' "${CARGO_TOML}")
+    if [ -n "${VSN}" ]; then
+        echo "${VSN}"
+        exit 0
+    fi
+fi
+
+# Fallback: hard-coded dev version.
+echo "0.4.0"

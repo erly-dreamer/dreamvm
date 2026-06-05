@@ -1,0 +1,98 @@
+#!/bin/sh
+# mise-dream/bin/install -- install DREAM into the mise install tree.
+#
+# Required by the asdf/mise plugin protocol.
+#
+# Protocol variables (set by mise before invoking this script):
+#   ASDF_INSTALL_TYPE     -- "version" or "ref"
+#   ASDF_INSTALL_VERSION  -- the version string being installed
+#   ASDF_INSTALL_PATH     -- destination directory (mise manages this)
+#   ASDF_DOWNLOAD_PATH    -- staging directory (mise manages this)
+#
+# Mise also sets MISE_INSTALL_VERSION / MISE_INSTALL_PATH as canonical names;
+# this script accepts both for forward and backward compat.
+
+set -eu
+
+INSTALL_VERSION="${ASDF_INSTALL_VERSION:-${MISE_INSTALL_VERSION:-}}"
+INSTALL_PATH="${ASDF_INSTALL_PATH:-${MISE_INSTALL_PATH:-}}"
+
+if [ -z "${INSTALL_PATH}" ]; then
+    echo "mise-dream/install: ASDF_INSTALL_PATH / MISE_INSTALL_PATH not set" >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+echo "mise-dream/install: version=${INSTALL_VERSION} prefix=${INSTALL_PATH}"
+
+# ------------------------------------------------------------------
+# Strategy: pre-built release tarball vs install-from-source.
+#
+# Pre-built tarballs are not yet published (GitHub releases are a
+# post-v0.6-ship task).  Install-from-source is the only path today.
+#
+# When releases are published, add a download-and-extract block here:
+#
+#   TARBALL_URL="https://github.com/TODO/dreamvm/releases/download/v${INSTALL_VERSION}/dream-${INSTALL_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+#   curl -fSL "${TARBALL_URL}" -o "${ASDF_DOWNLOAD_PATH}/dream.tar.gz"
+#   tar -C "${INSTALL_PATH}" --strip-components=1 -xf "${ASDF_DOWNLOAD_PATH}/dream.tar.gz"
+#   exit 0
+#
+# Until then, fall through to the source build below.
+# ------------------------------------------------------------------
+
+# Verify we are inside a dreamvm workspace.
+if [ ! -f "${REPO_ROOT}/Cargo.toml" ]; then
+    cat >&2 <<'EOF'
+mise-dream/install: cannot locate the DREAM workspace.
+
+  Pre-built releases are not yet published.  To install DREAM, clone the
+  repository and run the plugin from inside the workspace:
+
+    git clone https://github.com/TODO/dreamvm.git
+    cd dreamvm
+    mise plugin install dream ./mise-dream
+    mise install dream@0.4.0
+
+  The plugin's bin/install script builds DREAM from source using
+  `cargo build --release` and then `cargo xtask install`.
+EOF
+    exit 1
+fi
+
+# Build the dreamvm-cli release binary.
+echo "mise-dream/install: building dreamvm-cli (cargo build --release -p dreamvm-cli)..."
+cd "${REPO_ROOT}"
+cargo build --release -p dreamvm-cli
+
+# Run the xtask installer, targeting the mise-managed prefix.
+# cargo xtask install places the tree under <prefix>/<vsn>/; mise wants the
+# content directly in INSTALL_PATH (no extra version subdirectory).
+# Use a temp staging dir, then move.
+STAGE_DIR="${INSTALL_PATH}.stage.$$"
+mkdir -p "${STAGE_DIR}"
+
+echo "mise-dream/install: running cargo xtask install..."
+cargo xtask install --prefix "${STAGE_DIR}" --vsn "${INSTALL_VERSION}"
+
+# xtask install creates <STAGE_DIR>/<vsn>/; move its contents to INSTALL_PATH.
+SRC="${STAGE_DIR}/${INSTALL_VERSION}"
+if [ ! -d "${SRC}" ]; then
+    echo "mise-dream/install: xtask install did not create expected directory ${SRC}" >&2
+    rm -rf "${STAGE_DIR}"
+    exit 1
+fi
+
+# Move each top-level entry (bin/, erts-*/, releases/, lib/) into INSTALL_PATH.
+mkdir -p "${INSTALL_PATH}"
+for entry in "${SRC}"/*; do
+    name="$(basename "${entry}")"
+    mv "${entry}" "${INSTALL_PATH}/${name}"
+done
+
+rm -rf "${STAGE_DIR}"
+
+echo "mise-dream/install: DREAM ${INSTALL_VERSION} installed at ${INSTALL_PATH}"
+echo "mise-dream/install: to verify: mise exec dream@${INSTALL_VERSION} -- erl --version"

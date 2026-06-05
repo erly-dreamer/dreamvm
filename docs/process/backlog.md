@@ -1260,10 +1260,22 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
   path flags (`-pa`, `-pz`), `-eval` / `-s` / `-run`,
   distribution flags (`-name`, `-sname`, `-setcookie`), VM tuning
   flags (`+P`, `+Q`, `+S`, `+K`, `+M*`).
-- **`erlc`** -- decision: shim system `erlc` (cheap, requires OTP
-  installed alongside), embed the OTP compiler (heavy,
-  self-contained), or document the limitation. Lean shim for
-  v0.6, embed as follow-on.
+  **Gap confirmed by Gleam smoke test (#me-3):** when `bin/erl` is
+  invoked as `erl +B -noshell -boot ...` or `erl -pa ... -eval ...`,
+  DREAM's clap-based CLI treats the OTP-style flags as unknown
+  subcommands and exits 2.  All Gleam, Elixir, and mix invocations
+  go through this path.  Fix shape: argv[0]-aware dispatch -- detect
+  `erl` invocation and route to an OTP-compat parser that handles raw
+  `-flag`/`+flag` positionals without requiring a subcommand.  The
+  daemon subcommand already has the OTP flag parser internals
+  (`run_erl_shim_flags` in `daemon_cmd.rs`); the missing piece is
+  exposing them at the top level when invoked as bare `erl`.
+- ~~**`erlc`**~~ CLOSED (#me-2). Decision: SHIM system erlc.
+  `bin/erlc` in the install tree is a symlink to system erlc
+  (created by `cargo xtask install`).  `tools/erlc_shim.sh` is an
+  opt-in diagnostic replacement with fallback search + remediation
+  message when OTP is absent.  Embed-OTP-compiler deferred to v0.7+.
+  Rationale in `docs/crates/dreamvm-cli.md` "erlc and epmd stance".
 - **`epmd`** -- erly has `erly-epmd-tokio` (client); decision on
   shipping our own daemon vs piggybacking on system epmd.
 - **`heart`** -- heartbeat auto-restart binary.
@@ -1312,11 +1324,19 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
   in `crates/xtask/src/install.rs`; `just install` is the
   one-step entry point. Produces the FHS tree above; idempotent.
   Requires prior `cargo build --release -p dreamvm-cli`.
-- **`mise` plugin** (`bin/install` + `bin/list-all` shell
-  scripts) so `mise install dream@0.6` works alongside
-  `mise install erlang@28.3`.
+- ~~**`mise` plugin**~~ CLOSED (#me-1). `mise-dream/bin/install` +
+  `mise-dream/bin/list-all` landed at the workspace root.
+  `bin/list-all` reads version from `[workspace.package]` in
+  `Cargo.toml`.  `bin/install` builds from source (cargo build +
+  cargo xtask install); download-and-extract stub is a commented
+  TODO for when GitHub releases ship.  Install: `mise plugin install
+  dream ./mise-dream && mise install dream@0.4.0`.
+  See `docs/crates/dreamvm-cli.md` "mise plugin" section.
 - **`asdf-dream` plugin** for the asdf ecosystem (community
-  plugin shape).
+  plugin shape).  Deferred: the `mise-dream/` plugin is
+  asdf-protocol-compatible, so asdf users can install it directly
+  via `asdf plugin-add dream <repo-url>`.  A separate community
+  packaging pass can land post-v0.6.
 - ~~**`epmd` shim binary**~~ CLOSED (#il-2). Implemented as
   `scripts/epmd_shim.sh`: `#!/bin/sh` pass-through that resolves
   system epmd from `$ERL_EPMD_PATH`, then `PATH`, then the
@@ -1324,8 +1344,31 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
 - **`rex` gen_server auto-start** on distributed node boot
   (prerequisite for `erl_call` / `rpc:call` via the legacy
   `rex` path).
-- **Gleam compose-chain smoke test** -- verify `gleam run`
-  against DREAM `erl` shim surfaces no flag or BIF gaps.
+- ~~**Gleam compose-chain smoke test**~~ CLOSED (#me-3, FAIL with
+  findings).  `gleam run` against DREAM `bin/erl` immediately fails.
+  Two invocation forms gleam uses (gleam 1.15.0):
+  (a) `erl +B -noshell -boot $ROOT/no_dot_erlang -run escript start
+      -extra .../gleam@@compile.erl` -- compile phase.
+  (b) `erl -pa <ebin...> -eval testapp@@main:run(testapp) -noshell
+      -extra` -- run phase.
+  Both fail because DREAM's `bin/erl` (the dreamvm-cli binary) uses
+  clap subcommands; `+B` and bare `-pa` are not valid clap subcommands.
+  Root gap: the **`erl` backlog entry** (OTP-style argument parsing
+  for the `erl` binary, no subcommand prefix) is not yet implemented.
+  Specific gaps surfaced:
+  - `+B` (ignore Ctrl-C/break) -- unrecognized by clap, treated as
+    unknown subcommand.  OTP: short for `+Bi`.  Fix: `+B` -> map to
+    `BreakMode::Ignore` in `parse_vm_flags` AND add an OTP-compat `erl`
+    mode that accepts raw OTP flags without a subcommand prefix.
+  - `-pa`, `-noshell`, `-eval`, `-boot`, `-run`, `-extra` -- OTP-style
+    flags without subcommand context; require the `erl` OTP-compat mode
+    to be wired.
+  Verdict: `gleam run` is BLOCKED on the `erl` compat-binary entry.
+  The `erl` entry needs to be promoted to a high-priority v0.6-IN item
+  since Gleam, Elixir, and mix all invoke `erl` directly with OTP-style
+  flags.  The fix shape is: detect invocation-as-erl (argv[0] == "erl"
+  or program_name == "erl") and dispatch to an OTP-compat argument
+  parser instead of clap subcommands.
 
 ## Observability / introspection (BEAM-shaped only)
 

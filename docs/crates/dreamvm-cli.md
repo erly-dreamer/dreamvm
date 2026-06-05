@@ -675,13 +675,46 @@ the `erts-<vsn>/bin/erl` symlink, which re-enters the same `bin/erl`.
   canonical `erlc` is the ecosystem-citizenship position (see
   `docs/stewardship/ecosystem-citizenship.md`). Self-contained embed of
   the OTP compiler would require vendoring several MB of OTP and is
-  deferred.
+  deferred to v0.7+.
+
+  **Decision (#me-2, CLOSED): shim system erlc for v0.6.**
+  Options evaluated: (a) symlink shim (cheap, OTP-faithful, mise layout
+  already has erlc via `mise install erlang`; con: requires OTP alongside);
+  (b) embed OTP compiler (self-contained; heavy, version-churn, several MB);
+  (c) document only.  Verdict: SHIM (option a).  v0.6 is a BEAM-compatible
+  runtime, not a compiler distribution.  Option (b) is a v0.7 concern.
+
+  `tools/erlc_shim.sh` is an opt-in diagnostic script for the case where
+  the symlink target is missing (OTP not yet installed when `cargo xtask
+  install` ran).  It tries `$ERL_COMPILER_PATH`, `PATH`, then the
+  mise/asdf erlang install trees in descending version order, and prints a
+  clear remediation message when none is found.
+
 - `epmd` is shimmed via `scripts/epmd_shim.sh`, a `#!/bin/sh` script
   that `exec`s the system `epmd`. DREAM's erly-epmd-tokio is the client;
   the epmd daemon itself remains the OTP-standard one. The shim resolves
   `epmd` from `$ERL_EPMD_PATH`, then `PATH`, then the mise install tree.
   Running our own epmd daemon vs piggybacking is deferred until a concrete
   use case requires it.
+
+**`mise` plugin (#me-1, CLOSED):**
+
+The `mise-dream/` directory at the workspace root is a self-contained
+asdf/mise plugin.  Install it with:
+
+```sh
+mise plugin install dream ./mise-dream
+mise install dream@0.4.0
+```
+
+`bin/list-all` emits the version from `[workspace.package]` in
+`Cargo.toml` (single version until GitHub releases are tagged).
+`bin/install` builds from source via `cargo build --release -p
+dreamvm-cli` + `cargo xtask install`, staging to a temp dir and then
+moving the tree into the mise-managed `ASDF_INSTALL_PATH`.  Once
+pre-built release tarballs are published on GitHub, `bin/install`
+will download-and-extract instead; the URL stub is a comment in the
+script.
 
 **`cargo xtask install` / `just install`:**
 
