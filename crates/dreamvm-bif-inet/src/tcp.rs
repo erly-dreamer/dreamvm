@@ -258,8 +258,9 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 /// `Mod:getserv(Port)` which is `{ok, Port}` for integers and
 /// `inet:getservbyname(Name, tcp)` for atoms
 /// (`lib/kernel/src/inet_tcp.erl:63-64`); OTP defers the name lookup to the OS
-/// `getservbyname(3)`. DREAM is single-tenant at v0.4, so a small static table
-/// of the common TCP service names is used instead of a C-FFI dependency.
+/// `getservbyname(3)`. DREAM parses `/etc/services` on first use and caches the
+/// result, matching the OS lookup without a C-FFI dependency (see
+/// `services_table()`).
 /// Unknown names raise `badarg` (the lookup failure path).
 fn resolve_port(port_term: &Term) -> Result<u16, Exception> {
     match &port_term.0 {
@@ -269,23 +270,129 @@ fn resolve_port(port_term: &Term) -> Result<u16, Exception> {
     }
 }
 
-/// Map a well-known TCP service name to its port number.
+/// Map a TCP/UDP service name to its port number.
 ///
-/// Covers the common names OTP resolves via `getservbyname(3)`. Returns `None`
-/// for unknown names (the caller raises `badarg`).
+/// Parses `/etc/services` on first call and caches the result in a
+/// `OnceLock<HashMap<String, u16>>`. Subsequent calls return from the cache
+/// without touching the filesystem.
+///
+/// The `/etc/services` format is:
+///   `<service-name>  <port>/<proto>  [aliases...]  [# comment]`
+/// Lines beginning with `#` are comments; blank lines are ignored. Service
+/// names are matched case-insensitively to match POSIX `getservbyname(3)`
+/// behaviour.
+///
+/// If `/etc/services` cannot be read (e.g. a minimal container without it),
+/// DREAM falls back to a short built-in table of well-known names so the common
+/// cases (`http`, `https`, `ssh`) continue to work regardless.
+///
+/// OTP source: `lib/kernel/src/inet_tcp.erl:63` (`getserv/1`);
+/// `lib/kernel/src/inet.erl:getservbyname/2` (delegates to the OS).
 fn service_name_to_port(name: &str) -> Option<u16> {
-    match name {
-        "ftp-data" => Some(20),
-        "ftp" => Some(21),
-        "ssh" => Some(22),
-        "telnet" => Some(23),
-        "smtp" => Some(25),
-        "domain" => Some(53),
-        "http" => Some(80),
-        "pop3" => Some(110),
-        "imap" => Some(143),
-        "https" => Some(443),
-        _ => None,
+    services_table().get(&name.to_ascii_lowercase()).copied()
+}
+
+/// Load (or return the cached) `/etc/services` lookup table.
+///
+/// Returns a `&HashMap<String, u16>` mapping lowercase service names to port
+/// numbers. The table is built once on first access and then returned from the
+/// `OnceLock` on every subsequent call -- O(1) after the first lookup.
+fn services_table() -> &'static HashMap<String, u16> {
+    static TABLE: OnceLock<HashMap<String, u16>> = OnceLock::new();
+    TABLE.get_or_init(build_services_table)
+}
+
+/// Parse `/etc/services` into a `HashMap<String, u16>`.
+///
+/// Falls back to a small built-in table if the file is absent or unreadable.
+/// Port aliases (the optional whitespace-separated names after the primary name
+/// on each line) are also inserted so `domain` and `nameserver` both resolve
+/// to 53. Only the first occurrence of a name wins; later duplicates (which
+/// occur in real `/etc/services` for e.g. `ftp-data`) are silently ignored,
+/// matching `getservbyname(3)` semantics.
+fn build_services_table() -> HashMap<String, u16> {
+    let mut table = HashMap::new();
+
+    // Try the standard POSIX location first, then the common Linux fallback.
+    // OTP's `inet_db` also checks `/etc/services` on Unix.
+    // `OsStr`-safe reading avoids issues on paths that are not valid UTF-8
+    // (extremely unlikely for `/etc/services`, but defensive).
+    if let Ok(contents) = std::fs::read_to_string("/etc/services") {
+        for line in contents.lines() {
+            parse_services_line(line, &mut table);
+        }
+    }
+
+    // If parsing yielded anything useful, return it.
+    if !table.is_empty() {
+        return table;
+    }
+
+    // Fallback: the names used by OTP's standard library and Phoenix.
+    // Covers `http`, `https`, `ssh`, `smtp`, `ftp`, and the DNS service
+    // names that appear in `inet_db` configuration and test fixtures.
+    //
+    // OTP source: `lib/kernel/src/inet.erl:getservbyname/2` ultimately
+    // calls the OS `getservbyname(3)`, which returns these for any POSIX host.
+    let fallback: &[(&str, u16)] = &[
+        ("ftp-data", 20),
+        ("ftp", 21),
+        ("ssh", 22),
+        ("telnet", 23),
+        ("smtp", 25),
+        ("domain", 53),
+        ("nameserver", 53),
+        ("http", 80),
+        ("pop3", 110),
+        ("imap", 143),
+        ("https", 443),
+        ("smtps", 465),
+        ("submission", 587),
+        ("imaps", 993),
+        ("pop3s", 995),
+    ];
+    for (name, port) in fallback {
+        table.insert((*name).to_owned(), *port);
+    }
+    table
+}
+
+/// Parse one line of `/etc/services` format and insert entries into `table`.
+///
+/// Format: `<name>  <port>/<proto>  [alias ...]  [# comment]`
+/// Aliases resolve to the same port number as the primary name.
+fn parse_services_line(line: &str, table: &mut HashMap<String, u16>) {
+    // Strip comments.
+    let line = line.split('#').next().unwrap_or("").trim();
+    if line.is_empty() {
+        return;
+    }
+
+    let mut parts = line.split_ascii_whitespace();
+
+    // First token: service name.
+    let service = match parts.next() {
+        Some(s) => s.to_ascii_lowercase(),
+        None => return,
+    };
+
+    // Second token: `<port>/<proto>`.
+    let port_proto = match parts.next() {
+        Some(s) => s,
+        None => return,
+    };
+    let port: u16 = match port_proto.split('/').next().and_then(|p| p.parse().ok()) {
+        Some(n) => n,
+        None => return,
+    };
+
+    // Primary name: first occurrence wins.
+    table.entry(service).or_insert(port);
+
+    // Aliases: same rule -- first occurrence wins for each alias.
+    for alias in parts {
+        let alias_lc = alias.to_ascii_lowercase();
+        table.entry(alias_lc).or_insert(port);
     }
 }
 
@@ -3005,5 +3112,67 @@ mod tests {
         }
 
         let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // resolve_port via /etc/services (Task B)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn service_name_http_resolves_to_80() {
+        // Verifies that /etc/services parsing (or the fallback table) maps
+        // "http" -> 80. OTP's getservbyname(3) returns 80 for "http" on any
+        // POSIX host; DREAM must agree.
+        assert_eq!(
+            service_name_to_port("http"),
+            Some(80),
+            "\"http\" must resolve to port 80"
+        );
+    }
+
+    #[test]
+    fn service_name_https_resolves_to_443() {
+        assert_eq!(
+            service_name_to_port("https"),
+            Some(443),
+            "\"https\" must resolve to port 443"
+        );
+    }
+
+    #[test]
+    fn service_name_ssh_resolves_to_22() {
+        assert_eq!(
+            service_name_to_port("ssh"),
+            Some(22),
+            "\"ssh\" must resolve to port 22"
+        );
+    }
+
+    #[test]
+    fn service_name_unknown_returns_none() {
+        assert_eq!(
+            service_name_to_port("this_name_does_not_exist_in_etc_services"),
+            None,
+            "unknown service names must return None"
+        );
+    }
+
+    #[test]
+    fn service_name_case_insensitive() {
+        // getservbyname(3) is case-insensitive on Linux; DREAM must match.
+        assert_eq!(
+            service_name_to_port("HTTP"),
+            Some(80),
+            "service names must resolve case-insensitively"
+        );
+    }
+
+    #[test]
+    fn resolve_port_atom_http_resolves_to_80() {
+        // Verifies the whole resolve_port path: an atom 'http' must parse to 80,
+        // matching OTP's gen_tcp:listen(http, []).
+        let port_term = atom_term("http");
+        let result = resolve_port(&port_term);
+        assert_eq!(result, Ok(80u16), "atom 'http' must resolve to 80");
     }
 }

@@ -113,6 +113,30 @@ Resolves via `tokio::net::lookup_host` (OS `getaddrinfo`). Returns
 - **Owner-EOL UDP sweep**: `close_owned_udp_for_owner` is implemented but
   not yet called from the scheduler's process-exit path. Needs wiring in
   `dreamvm-sched` alongside the TCP counterpart.
+- **`inet:controlling_process/2` -- caller-pid check + mailbox flush
+  (partial)**: ownership transfer (`SocketState::set_owner`) and active-mode
+  re-target (`socket_delivery::set_owner`) are done. Missing: (1) OTP's
+  `{error, not_owner}` when the caller is not the current owner -- requires
+  the caller pid, which the BIF dispatch surface (`fn(&[Term]) -> ...`) does
+  not thread down at layer 6; (2) `tcp_sync_input` flush of already-queued
+  `{tcp, S, ...}` messages from the old owner's mailbox -- requires
+  cross-process mailbox access above this crate's layer. Both gaps block on
+  a cross-cutting `BifFn` extension. The acceptance path (`accept` ->
+  `controlling_process/2` before `setopts({active, once})`) works correctly
+  with the current partial implementation.
+
+### `prim_inet:open/{3,4}` -- permanent stub rationale
+
+`prim_inet:open` in OTP calls `erlang:open_port({spawn_driver, Driver}, _)` --
+the port-driver primitive that DREAM does not implement. All actual socket
+creation in DREAM bypasses `prim_inet:open` via native BIFs (`gen_tcp:listen`,
+`gen_tcp:connect`, `gen_udp:open`). No DREAM consumer calls `prim_inet:open`
+directly. The `{error, eafnosupport}` stub lets `inet_config:set_hostname/0`
+fall through to "nohost" at boot (the correct path for DREAM). A real
+implementation would require the full port-driver host -- a distinct,
+multi-crate infrastructure piece with no incremental version.
+
+OTP source: `erts/preloaded/src/prim_inet.erl` `open/6:99-123`.
 
 ## Out of scope
 
@@ -325,10 +349,22 @@ follow-up if exit-time scans appear in profiles.
   to dotted-string binary; matches OTP's `inet_parse:address` shape set.
 - **Service-name port atoms**: port arguments that are atoms (e.g., `http`,
   `https`) are resolved to their numeric port via `getservbyname`; matches OTP
-  `inet:getservbyname/2`.
+  `inet:getservbyname/2`. Updated (v0.6 Task B): resolution now parses
+  `/etc/services` on first call (cached in `OnceLock<HashMap<String, u16>>`),
+  falling back to a built-in table. Case-insensitive. Covers all names in the
+  standard `/etc/services` file rather than the previous 10-name static list.
 - **Live `peername`/`sockname`**: `inet:peername/1` and `inet:sockname/1` now
   query the kernel address from the live socket handle; the v0.4 stubs
   returned placeholder tuples.
 - **`recv(_,0)` drains buffered data**: `gen_tcp:recv(Socket, 0)` drains all
   available bytes (OTP semantics); the v0.4 stub raised badarg on a zero
   length argument.
+
+## Active-mode owner-check (v0.6 Task D -- landed in dreamvm-sched)
+
+`deliver_async_io_messages` in `dreamvm-sched/src/lib.rs` now checks that the
+socket owner is still alive before delivering active-mode messages. A delivery
+to a dead owner is silently dropped (matching OTP's behavior and what the port
+message loop already does). The socket itself is closed by the
+`close_owned_sockets_for_owner` call on the process-exit path; the delivery
+guard prevents spurious mailbox writes after the process has exited.

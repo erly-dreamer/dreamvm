@@ -100,24 +100,21 @@ revealed (vs items already on the audit list).
   to know about apply intercepts. Adjusted the misleading comment
   to remove the "apply/2 unresolvable" framing.
 
-- **`logger_formatter:format_msg/4` undef cascade.** Visible across
-  phase5/phase6 boot tests as "DEFAULT FORMATTER CRASHED". Boot
-  completes (supervisor catches) but production logs are spammed.
-  Likely `logger_formatter.beam` autoloads but `format_msg/4`
-  (OTP 27+) is missing from DREAM's BIF surface, or the autoloaded
-  body is a NIF stub.
+- ~~**`logger_formatter:format_msg/4` undef cascade.**~~ CLOSED.
+  Root cause: `io_lib.beam` failed to load because opcode 186
+  (`is_any_native_record`) was unsupported. Added the opcode as an
+  always-false guard (DREAM has no native records). With io_lib loading,
+  logger_formatter + io_lib_format load cleanly; formatter cascade gone.
 
-- **`io_lib:scan_format/2` undef.** Cascading sub-issue of the
-  formatter crash -- the formatter eventually calls
-  `io_lib:scan_format/2` to parse the format string. Probably blocks
-  proper Phoenix log formatting; closing it + format_msg/4 cleans
-  up boot output considerably.
+- ~~**`io_lib:scan_format/2` undef.**~~ CLOSED with the above. The root
+  cause was the `is_any_native_record` lowering gap that prevented
+  io_lib.beam from loading. Now fixed by opcode 186 support.
 
-- **`erlang:fun_info_1/3` badarg in Elixir Inspect chain.** Visible
-  during Inspect.Function during the formatter cascade:
-  `{error, badarg, [{erlang, fun_info_1, 3, []}, ...]}`. Internal
-  helper backing `erlang:fun_info/2`; either signature is wrong or
-  fun's NewUniq calculation diverges from what Elixir expects.
+- ~~**`erlang:fun_info_1/3` badarg in Elixir Inspect chain.**~~ CLOSED.
+  `erlang:fun_info/2` returned badarg for `new_uniq` key. Fixed: added
+  `new_uniq: Option<Box<[u8; 16]>>` to FunClosure, populated from
+  `DreamModule::metadata.md5` in `op_make_fun3`. fun_info now returns
+  the real 16-byte module MD5 binary for local funs.
 
 - ~~**Defensive wedge sentinel needed.**~~ CLOSED. `#[cfg(debug_assertions)]`
   sentinel in `run_one` scans for Runnable-but-unenqueued processes via
@@ -838,16 +835,48 @@ Closed in v0.6 Network/TLS surface batch:
 - `ssl:connection_information/1,2` -- landed; protocol, cipher suite, peer cert,
   session_id.
 
+Closed in this batch:
+- **`resolve_port` via `/etc/services` parsing** -- CLOSED. Replaced the
+  static 10-name table with `/etc/services` parsing (parse on first call,
+  cache in `OnceLock<HashMap>`). Falls back to a built-in table on containers
+  without the file. Case-insensitive matching. 6 new unit tests. Located in
+  `crates/dreamvm-bif-inet/src/tcp.rs` `build_services_table` /
+  `parse_services_line`.
+- **Active mode owner-check** -- CLOSED. Added the dead-owner skip guard to
+  `deliver_async_io_messages` in `dreamvm-sched/src/lib.rs`: socket deliveries
+  whose controlling process has already exited are dropped (not delivered).
+  The socket itself is already closed by `close_owned_sockets_for_owner` on
+  the process-exit path; the delivery guard prevents a spurious delivery into
+  a dead process's phantom mailbox slot. Matches the ports loop which had the
+  same guard.
+
+Declined (out-of-domain or already correct):
+- **`prim_inet:open/{3,4}` real implementation** -- DECLINED. The stub
+  returning `{error, eafnosupport}` IS the correct permanent behavior. OTP's
+  `prim_inet:open/6` calls `erlang:open_port({spawn_driver, Driver}, _)` --
+  a port-driver primitive DREAM does not implement and has no path to
+  implement as a native BIF. All actual socket creation in DREAM bypasses
+  `prim_inet:open` entirely via native BIFs (`gen_tcp:listen`,
+  `gen_tcp:connect`, `gen_udp:open`). No DREAM consumer ever calls
+  `prim_inet:open` directly. The stub lets `inet_config:set_hostname/0`
+  fall through to "nohost" at boot, which is correct. A real implementation
+  would require the port-driver host (a distinct and much larger piece of
+  infrastructure); there is no incremental "real `prim_inet:open`" that is
+  not a full port-driver host. See `crates/dreamvm-bif-inet/src/dispatch.rs`
+  module-level comment.
+
 Still open:
 - Mutual TLS (client certificate verification on the server side). Per
   `docs/crates/dreamvm-bif-ssl.md` Deferred section.
 - `ssl:getstat/{1,2}` real counters (currently zero). Per scope doc.
 - `ssl:controlling_process/2` mailbox flush + active-message re-delivery.
   Per scope doc.
-- `inet:controlling_process/2` BEAM-faithful semantics. Per
-  `docs/crates/dreamvm-bif-inet.md` Deferred section.
-- `prim_inet:open/{3,4}` real implementation (currently returns
-  `{error, eafnosupport}` stub).
+- `inet:controlling_process/2` BEAM-faithful semantics (partial): ownership
+  transfer is implemented; caller-pid check (`{error, not_owner}`) and
+  mailbox flush (`tcp_sync_input`) require caller-pid threading into the BIF
+  dispatch surface -- a cross-cutting change touching every BIF crate's
+  `BifFn` type. Deferred until the BIF dispatch surface is extended. Per
+  `docs/crates/dreamvm-bif-inet.md` deferred section.
 - `gen_udp:*` -- **LANDED (v0.6)**. `open/1,2`, `close/1`, `send/3,4`,
   `recv/2,3`, `controlling_process/2` implemented in `udp.rs`. Active mode
   delivers `{udp, S, IP, Port, Data}` via `SocketKind::Udp`. Multicast
@@ -858,8 +887,6 @@ Still open:
   needs extending to `UDP_TABLE`); owner-EOL sweep not yet wired in sched;
   `multicast_if` needs `socket2` or raw setsockopt. See
   `docs/crates/dreamvm-bif-inet.md` *Deferred / known gaps*.
-- `resolve_port` via `getservbyname(3)` (currently static table).
-- Active mode owner-check (currently silent on no-owner).
 - TLS session resumption (correctness-acceptable today, perf
   CONTINGENT).
 - `ssl:filter_cipher_suites/2` with non-empty filter closures (passthrough
@@ -929,8 +956,8 @@ Still open:
   (`mix`, `kerl`, `mise`, `asdf` read it).
 - `erlang:load_nif/2` honest result already covered above; add
   `erlang:make_fun/3`, `erlang:fun_info/2` both landed; `fun_to_list/1`
-  landed (Phase 8 sweep). `fun_info/2` gap: `new_uniq` returns `badarg`
-  (16-byte MD5 body digest not computed; deferred). All other keys work.
+  landed (Phase 8 sweep). `fun_info/2` `new_uniq` key now returns the
+  real 16-byte module MD5 (from `DreamModule::metadata.md5`). CLOSED.
 
 ## ETS
 

@@ -2765,6 +2765,22 @@ impl Scheduler {
         // --- Sockets (A7) ---
         for delivery in socket_delivery::drain() {
             let owner: ErlPid = delivery.owner.clone().into_inner();
+            // Task D (active-mode owner-check): if the controlling process has
+            // already exited, drop the delivery. The socket itself was closed by
+            // `close_owned_sockets_for_owner` on the owner's exit path; the
+            // dangling delivery is a race between the reader task queuing a
+            // message and the scheduler's drain running after the exit sweep.
+            // OTP drops messages to dead pids silently (matching the port loop
+            // below). We do NOT attempt to close the socket here again --
+            // the exit path already did it; `close_owned_sockets_for_owner` is
+            // idempotent but the extra O(n) scan on every dead-owner delivery
+            // is not worth it.
+            //
+            // OTP reference: `inet_drv.c` -- the driver's output callback
+            // checks that the port's connected process is alive before sending.
+            if self.table.get(&owner).is_none() {
+                continue;
+            }
             let msg = socket_delivery::message_term(&delivery, |name| self.intern_atom(name));
             self.deliver_to_mailbox(&owner, msg);
             if delivery.emit_passive {
