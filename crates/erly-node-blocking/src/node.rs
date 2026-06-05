@@ -25,6 +25,7 @@ use erly_file_blocking::FileClient;
 use erly_fprof_blocking::FprofClient;
 use erly_global_blocking::GlobalClient;
 use erly_instrument_blocking::InstrumentClient;
+use erly_msacc_blocking::MsaccClient;
 use erly_net_kernel_blocking::NetKernelClient;
 use erly_pg_blocking::PgClient;
 use erly_port_info_blocking::PortInfoClient;
@@ -2133,6 +2134,25 @@ impl Node {
         let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
         Ok((
             InstrumentClient::with_adapter(handle, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Start a Node-bound `erly-msacc-blocking` client targeting `peer` (ADR
+    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`MsaccClient`] via its
+    /// `with_adapter` entry point. `msacc` BIFs use the rex `gen_server:call`
+    /// path (no spawn negotiation), matching `MsaccClient::connect`.
+    ///
+    /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
+    /// connection.
+    pub fn start_msacc_blocking(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<(MsaccClient<NodePeerHandle>, Pid, Mailbox), NodeError> {
+        let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
+        Ok((
+            MsaccClient::with_adapter(handle, rpc, peer_info),
             pid,
             mailbox,
         ))
