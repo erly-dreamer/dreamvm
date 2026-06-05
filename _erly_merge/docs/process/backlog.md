@@ -130,12 +130,15 @@ this doc becomes a graveyard.
     Future ergonomics: per-scenario test methods (macro-based or hand-
     rolled per-substrate `tests/conformance.rs`). Trigger: a chunk
     where a battery failure obscures multiple unrelated regressions.
-  - *Conformance battery as a stewardship-tier spec doc.* The battery
-    pins 24 OTP-cited rules cross-substrate; it is the de facto
-    OTP-fidelity baseline for new `NodeSubstrate` implementors (DREAM
-    post-v0.5). Worth elevating in `docs/stewardship/` as "the
-    conformance battery is the spec; new substrate implementors must
-    pass it." Writing task; forcing function is the DREAM bring-up.
+  - ~~*Conformance battery as a stewardship-tier spec doc.*~~
+    **Closed 2026-06.** `docs/stewardship/substrate-conformance.md`
+    states the discipline: "A `NodeSubstrate` impl is not considered
+    correct -- not just 'new' but 'correct' -- until it passes
+    `run_all`." Covers why the battery is the spec rather than just
+    an extra test, what passing means for an implementor, and the
+    shared-bug-vs-divergence trade-off. The DREAM bring-up forcing
+    function will exercise it directly; the doc no longer needs
+    elevation.
 
 - **Host-fleet `NodeSubstrate` retrofit -- closed.** Every host family
   (`erpc-host`, `genserver`, `supervisor-host`, `file-host`, `code-host`,
@@ -275,12 +278,15 @@ this doc becomes a graveyard.
   until a consumer needs them.
 
   Pilot follow-ups (cosmetic, batch when convenient):
-  - **`with_inbound_call` companion round-trip test in
-    `erly-node-blocking`.** The harness test
-    `with_inbound_call_send_captures_reply` hand-rolls an
-    `AliasSend` rather than driving `Node::reply_gen_call` to
-    produce one. The cross-crate round-trip belongs in
-    `erly-node-blocking::tests`, not the mock crate.
+  - ~~**`with_inbound_call` companion round-trip test in
+    `erly-node-blocking`.**~~ **Shipped 2026-06.** The unit test
+    `reply_gen_call_emits_aliassend_for_inbound_call` in
+    `crates/erly-node-blocking/tests/unit.rs` drives the
+    `Node::reply_gen_call` path: harness fakes an inbound
+    `$gen_call` envelope; the test calls `reply_gen_call(alias,
+    term)` from the host; the recording adapter captures the
+    outbound `AliasSend` carrying the matching alias + reply term.
+    The cross-crate round-trip now lives where it belongs.
 
 - **Multi-toolchain fixture regeneration infrastructure.** The
   workspace pins one OTP version in `mise.toml`; per-row fixture
