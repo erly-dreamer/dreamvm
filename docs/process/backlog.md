@@ -375,11 +375,14 @@ that warrants attention in the next session.
   unit tests added: `process_impl_trace_flags_initialised_to_zero`
   and `process_impl_trace_flags_writable`.
 
-- **`erlang:fun_to_list/1` may diverge for OTP 21+ bytecode.**
-  DREAM emits `#Fun<Mod.Index.OldUniq>`. OTP newer compiler uses
-  `NewUniq` (16-byte MD5 of the fun body). For modules compiled
-  with OTP 21+ the output may not match OTP. Test against OTP +
-  compare; surface as a `fun_to_list` differential oracle.
+- ~~**`erlang:fun_to_list/1` may diverge for OTP 21+ bytecode.**~~
+  DECLINED. Verified against OTP 29.0.1 source
+  (`~/github/erlang/otp/erts/emulator/beam/erl_printf_term.c` +
+  `bif.c::fun_to_list_1`): OTP emits `#Fun<Mod.OldIndex.OldUniq>`
+  with decimal values. The hex-MD5 form is what `fun_info/2`
+  returns for the `new_uniq` key, not what `fun_to_list` emits.
+  DREAM's existing output is BEAM-faithful; the original backlog
+  observation was wrong.
 
 - ~~**`erlang:phash2/1,2` for Resources returns stable zero.**~~
   CLOSED in `22aadf9` -- now hashes the `Arc` pointer.
