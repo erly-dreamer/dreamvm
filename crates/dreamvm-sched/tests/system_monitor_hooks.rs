@@ -30,7 +30,14 @@
 //! - `erl_gc.c:873-882` + `erl_trace.c::monitor_long_gc_session`
 //! - `beam_common.c:347` + `erl_trace.c::monitor_long_schedule_proc_session`
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+// The three system_monitor tests share the global SYSTEM_MONITOR static in
+// `dreamvm-bif-erlang`.  When run in parallel (Rust's default), one test's
+// fixture can overwrite another's monitor setting, causing spurious failures.
+// Serialise them with a per-binary mutex so each test has exclusive use of the
+// global for its duration.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -49,7 +56,12 @@ impl AtomLowerer for TableLowerer<'_> {
 /// Load a `.beam` fixture, spawn `Module:run/0`, drive to completion, and
 /// return the result term.  The scheduler is driven up to 20_000 slots with
 /// up to 50 consecutive Drained cycles (sleeping 5ms each) before panicking.
+///
+/// Acquires [`TEST_LOCK`] for the duration so that concurrent test threads
+/// cannot interfere with the shared `SYSTEM_MONITOR` global in
+/// `dreamvm-bif-erlang`.  All three tests in this file must share the lock.
 fn run_fixture(fixture_name: &str) -> Term {
+    let _guard = TEST_LOCK.lock().expect("TEST_LOCK poisoned");
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture_name);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
 
