@@ -8,44 +8,13 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use erly_erldist::{DistEvent, DistMessage};
+use erly_erldist::DistMessage;
 use erly_etf::Term;
-use erly_otp_harness::mock::{MockError, mock_peer_info, mock_rpc};
-use erly_trace_blocking::{Adapter, Limits, TraceClient};
-
-// The trace-blocking cleanup adapter is fire-and-forget (no reply queue, no alias
-// extraction) and carries a `fail_send` flag. This shape differs from
-// MockAdapter in the harness, so it stays local.
-#[derive(Default, Clone)]
-struct MockAdapter {
-    sent: Arc<Mutex<Vec<DistMessage>>>,
-    fail_send: bool,
-}
-
-impl Adapter for MockAdapter {
-    type Error = MockError;
-    type Waker = erly_otp_harness::mock::MockWaker;
-
-    fn waker(&self) -> Self::Waker {
-        erly_otp_harness::mock::MockWaker
-    }
-
-    fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
-        if self.fail_send {
-            return Err(MockError("send failed"));
-        }
-        self.sent.lock().unwrap().push(msg);
-        Ok(())
-    }
-
-    fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
-        Ok(Vec::new())
-    }
-}
+use erly_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+use erly_trace_blocking::{Limits, TraceClient};
 
 fn build_test_trace_live() -> (TraceClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
-    let adapter = MockAdapter::default();
-    let sent = adapter.sent.clone();
+    let (adapter, sent) = MockAdapter::new(Vec::new());
     let trace_live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (trace_live, sent)
 }
@@ -144,10 +113,7 @@ fn dropping_after_stop_does_not_resend() {
 
 #[test]
 fn drop_swallows_send_errors() {
-    let adapter = MockAdapter {
-        fail_send: true,
-        ..Default::default()
-    };
+    let (adapter, _sent) = MockAdapter::failing();
     let mut trace_live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
 
     // Drop must not panic even when the adapter refuses every send.
