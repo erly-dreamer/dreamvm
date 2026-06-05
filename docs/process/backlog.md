@@ -1803,9 +1803,16 @@ ships that DREAM is missing.
 - **`fullsweep_after` process flag wire to `ProcessHeap::
   set_max_minor_gcs`.** Mechanism exists in GC; wire from flag
   storage is absent.
-- **`erlang:system_flag(fullsweep_after, N)`** + similar for
+- ~~**`erlang:system_flag(fullsweep_after, N)`** + similar for
   `min_heap_size`, `min_bin_vheap_size`, `backtrace_depth` --
-  VM-wide spawn defaults for these flags.
+  VM-wide spawn defaults for these flags.~~ CLOSED (commit 4e3e30c).
+  `SpawnDefaults` struct in `dreamvm-process` backed by a
+  `OnceLock<Mutex<SpawnDefaults>>`; `system_flag/2` writes to it;
+  `Process::new` reads it to seed `ProcessFlags`; `system_info/1`
+  reads it for `min_heap_size`, `fullsweep_after`, `min_bin_vheap_size`,
+  `backtrace_depth`. Also wired: `multi_scheduling` stub,
+  `dirty_cpu_schedulers_online` stub, `error_logger` round-trip.
+  11 new tests (4 unit + 7 integration via `.beam` fixtures).
 - **`max_heap_size` kill path structural gap.** GC has no
   process-table reference to deliver kill signal from post-GC
   heap overflow check. Structural inter-layer signal needed.
