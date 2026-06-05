@@ -1241,15 +1241,17 @@ impl Scheduler {
             //
             // TODO(v0.3+): once `dreamvm-interp` threads `live` through dispatch,
             // narrow this root set to `task.interp.x_regs[..live]` to match BEAM.
-            let roots: Vec<Term> = self
+            // Compute the live extent of y_stack: up to max(y_top,
+            // deepest_catch_depth).  Slots in y_stack[..extent] are live
+            // (either currently addressed by y_top or latent -- preserved
+            // across an inner-catch shrink so a future raise_exception can
+            // lift y_top back over them).  Slots above extent can never be
+            // reached by any active catch frame, so they are safe to
+            // truncate once GC is done.
+            let y_gc_extent: usize = self
                 .pool
                 .get_task_mut(&erl_pid)
                 .map(|task| {
-                    // Scan up to the maximum of y_top and the deepest
-                    // catch frame's y_stack_depth: slots above y_top may
-                    // be latent (preserved across an inner-catch shrink)
-                    // and a future raise_exception can lift y_top back
-                    // over them, so they must remain GC roots.
                     let catch_depth = task
                         .interp
                         .catch_stack
@@ -1258,11 +1260,18 @@ impl Scheduler {
                         .max()
                         .unwrap_or(0);
                     let extent = task.interp.y_top.max(catch_depth);
-                    let y_extent = extent.min(task.interp.y_stack.len());
+                    extent.min(task.interp.y_stack.len())
+                })
+                .unwrap_or(0);
+
+            let roots: Vec<Term> = self
+                .pool
+                .get_task_mut(&erl_pid)
+                .map(|task| {
                     task.interp
                         .x_regs
                         .iter()
-                        .chain(task.interp.y_stack[..y_extent].iter())
+                        .chain(task.interp.y_stack[..y_gc_extent].iter())
                         .cloned()
                         .collect()
                 })
@@ -1290,6 +1299,17 @@ impl Scheduler {
                     let hook = ForceCloseResourceDropHook;
                     proc.heap.gc_minor(&roots, Some(&hook));
                 }
+            }
+
+            // Truncate y_stack latent slots: anything above y_gc_extent is
+            // now unreachable (no active catch frame can restore y_top above
+            // it) and was not a GC root, so dropping it here is safe.
+            // This converts the "max-seen" memory characteristic to
+            // "current" for processes that grow the Y-stack once then
+            // shrink.  The y_stack.len() >= y_top invariant is preserved
+            // because y_gc_extent >= y_top by construction.
+            if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                task.interp.y_stack.truncate(y_gc_extent);
             }
         }
 

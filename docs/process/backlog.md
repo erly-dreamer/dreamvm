@@ -173,19 +173,6 @@ a cold pickup sees them.
   BEAM-compat `ref_to_list` coverage becomes a real audit item.
 
 
-- **`y_stack` latent slots are never freed pre-process-
-  termination.** The y_top watermark refactor keeps slots above
-  `y_top` in the underlying `Vec<Term>` so an inner-catch shrink
-  followed by an outer-catch fire restores the pre-shrink values.
-  GC roots include `y_stack[..max(y_top, max_catch_depth)]`, so
-  latent slots may stay rooted for the life of a covering catch
-  frame; once all such catches pop the slots are eligible but
-  still NOT physically truncated until process termination. For
-  typical processes this is bounded by the high-water Y-stack
-  depth (small); for a long-running process that grows once and
-  shrinks, the memory characteristic is "max-seen" not "current."
-  Acceptable; flag for future cleanup if a profile shows it.
-
 - **JIT y_stack runs on a separate model.** The interp's `y_top`
   watermark applies only to `ProcessImpl::y_stack`. The JIT's
   per-function execution carries its own `y_regs` / `y_len`

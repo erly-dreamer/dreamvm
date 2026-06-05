@@ -35,7 +35,7 @@
 //! file; per ADR 0008, regeneration happens only via
 //! `cargo xtask gen-gc-oracle` when the OTP version is bumped.
 
-use dreamvm_term::Term;
+use dreamvm_term::{Repr, Term};
 use dreamvm_test_harness::{CallResult, OracleEntry, assert_matches_oracle, load_oracle};
 
 // ---------------------------------------------------------------------------
@@ -132,4 +132,53 @@ fn gc_stress_run_500_returns_377250() {
 
     let result = harness.call("gc_stress", "run", &[Term::from(500i64), Term::from(0i64)]);
     result.expect_value(Term::from(377_250i64));
+}
+
+// ---------------------------------------------------------------------------
+// Regression: y_stack latent-slot truncation at GC does not corrupt state
+// ---------------------------------------------------------------------------
+
+/// Verify that the slot-boundary GC's y_stack truncation does not corrupt
+/// a process that allocates Y registers under a try frame and then catches.
+///
+/// `try_catch_test:safe_divide/2` allocates Y slots, enters a try frame,
+/// and on success returns the quotient.  The process runs across multiple
+/// scheduler slots (slot-boundary GC fires at least once), so the truncation
+/// path -- which drops `y_stack[y_gc_extent..]` after GC runs -- is live.
+/// Correct truncation produces the right answer; a bad truncation either
+/// corrupts the return value or panics on a Y-register bounds check.
+#[test]
+fn gc_truncate_y_stack_latent_slots_does_not_corrupt_try_catch() {
+    let mut harness = dreamvm_test_harness::Harness::new();
+    harness
+        .load_fixture("try_catch_test")
+        .expect("try_catch_test fixture must load cleanly");
+
+    // safe_divide(10, 2) -> {ok, 5}
+    let result = harness.call(
+        "try_catch_test",
+        "safe_divide",
+        &[Term::from(10i64), Term::from(2i64)],
+    );
+    // Assert {ok, 5}.  If y_stack truncation corrupts the Y-register frame,
+    // the result will be wrong or the process will fault before reaching here.
+    let value = result.expect_ok();
+    match &value.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            match &elems[0].0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "ok",
+                    "y_stack truncation: first element must be 'ok'"
+                ),
+                other => panic!("y_stack truncation: expected 'ok' atom, got {other:?}"),
+            }
+            assert_eq!(
+                elems[1],
+                Term::from(5i64),
+                "y_stack truncation: 10 div 2 must be 5"
+            );
+        }
+        other => panic!("y_stack truncation: expected {{ok, 5}}, got {other:?}"),
+    }
 }
