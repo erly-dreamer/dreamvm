@@ -44,6 +44,7 @@
 
 mod application_controller;
 mod boot_executor;
+mod module_registry;
 mod pool;
 pub mod queue;
 mod task;
@@ -54,6 +55,7 @@ pub use application_controller::{
     pack_app_descriptor_etf, pack_app_descriptor_term,
 };
 pub use boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
+pub use module_registry::ModuleRegistry;
 pub use pool::Pool;
 pub use queue::{Priority, PriorityQueue};
 pub use task::Task;
@@ -521,22 +523,15 @@ pub struct Scheduler {
     /// Owns all live ETS tables for this scheduler's VM. Each process slot's
     /// `ProcessBifCtx` receives a `&mut EtsRegistry` borrow.
     ets_registry: EtsRegistry,
-    /// Cross-module dispatch table (G1b).
+    /// Per-Scheduler module + export view (Phase 1 of the dreamvm-sched
+    /// god-object decomposition; see `docs/design/sched-decomposition.md`).
     ///
-    /// Maps module-name `AtomIndex` -> lowered `DreamModule`. Used by
-    /// `CallExt`/`CallExtOnly` to dispatch non-BIF inter-module calls
-    /// (e.g. `gen_server` -> `gen` -> `proc_lib`).
-    ///
-    /// Populated by `register_module`; read by `run_one` via `ProcessBifCtx`.
-    /// The `Arc<HashMap>` is cloned into each `ProcessBifCtx` slot so all
-    /// processes on this scheduler share the same module table.
-    module_table: Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
-    /// Per-Scheduler loaded-module export registry. Threaded into
-    /// `ProcessTable::export_lookup` so `erlang:function_exported/3` answers
-    /// against THIS Scheduler's loaded set (the prior process-wide static
-    /// leaked exports across Scheduler instances; only mattered in
-    /// multi-Vm test runs because production has one Scheduler per process).
-    export_registry: Arc<ExportRegistry>,
+    /// Bundles the cross-module dispatch table (used by `CallExt` /
+    /// `CallExtOnly` and by `register_module`) with the per-Scheduler
+    /// `erlang:function_exported/3` answer-set. The `Arc<HashMap>`
+    /// snapshot inside is cloned into each `ProcessBifCtx` slot so all
+    /// processes on this scheduler share the same dispatch view.
+    modules: ModuleRegistry,
     /// Port ownership registry (post-mortem #4).
     ///
     /// Tracks which ports are owned by which process. When a process exits,
@@ -787,7 +782,7 @@ impl Scheduler {
         // (the workspace shipped a broken .beam fixture); fail-fast at
         // construction so the daemon / tests crash loud rather than silently
         // degrading at the first application:start.
-        let module_table = preload_embedded_modules(
+        let dispatch_table = preload_embedded_modules(
             &[
                 ("dreamvm_app_master", app_master_repr()),
                 ("dreamvm_boot_driver", boot_driver_repr()),
@@ -837,8 +832,7 @@ impl Scheduler {
             ets_bif_table: EtsBifTable::new(),
             ets_ho_bif_table: EtsHoBifTable::new(),
             ets_registry,
-            module_table,
-            export_registry,
+            modules: ModuleRegistry::new(dispatch_table, export_registry),
             port_table: PortTable::new(),
             application_controller,
             code_server: CodeServer::new(),
@@ -975,26 +969,7 @@ impl Scheduler {
     /// Replaces the entire `Arc` with a new one containing the added entry so
     /// that in-flight `ProcessBifCtx` copies (if any) keep the old snapshot.
     pub fn register_module(&mut self, module: Arc<DreamModule>) {
-        // Populate the per-Scheduler `function_exported/3` registry so
-        // `erlang:function_exported(M, F, A)` returns `true` for exported
-        // functions in loaded user modules. The BIF cannot access the module
-        // table directly (it lives at a lower layer), so the registry is
-        // threaded into ProcessTable::export_lookup via Scheduler::new and
-        // the BIF reads through &mut ProcessTable.
-        {
-            let mod_name = module.name.atom().as_str();
-            let exports: Vec<(&str, u32)> = module
-                .metadata
-                .exports
-                .iter()
-                .map(|(f, a): &(AtomIndex, u32)| (f.atom().as_str(), *a))
-                .collect();
-            self.export_registry
-                .register_module_exports(mod_name, &exports);
-        }
-        let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.module_table).clone();
-        map.insert(module.name.clone(), module);
-        self.module_table = Arc::new(map);
+        self.modules.register(module);
     }
 
     /// Read-only access to the current cross-module dispatch table.
@@ -1005,7 +980,7 @@ impl Scheduler {
     /// fixture, which `Scheduler::new` registers directly into the dispatch
     /// table (bypassing the code server) so it is reachable without disk I/O.
     pub fn module_table(&self) -> &Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
-        &self.module_table
+        self.modules.dispatch_table()
     }
 
     /// Render a one-line-per-process snapshot of every live process in the
@@ -1163,7 +1138,7 @@ impl Scheduler {
         // Authoritative check: the dispatch table. A module registered via
         // `register_module` (boot preloads) is dispatchable even if it never
         // went through the code server, so short-circuit on it.
-        if self.module_table.contains_key(module) {
+        if self.modules.contains(module) {
             return Ok(true);
         }
 
@@ -1182,7 +1157,7 @@ impl Scheduler {
                 // Already in the code server. Ensure it's also in the dispatch
                 // table (it should be from a prior load, but mirror defensively).
                 if let Some(dm) = self.code_server.lookup_current(&erl_atom)
-                    && !self.module_table.contains_key(module)
+                    && !self.modules.contains(module)
                 {
                     self.register_module(dm);
                 }
@@ -1686,7 +1661,7 @@ impl Scheduler {
                 ets_bif_table: Some(&self.ets_bif_table),
                 ets_registry: Some(&mut self.ets_registry),
                 ets_ho_bif_table: Some(&self.ets_ho_bif_table),
-                module_table: Some(Arc::clone(&self.module_table)),
+                module_table: Some(Arc::clone(self.modules.dispatch_table())),
                 code_server: Some(&mut self.code_server),
                 code_path: Some(&mut self.code_path),
                 loaded_modules: Vec::new(),
@@ -3815,15 +3790,15 @@ impl Scheduler {
                     // 2. `pool.any_module()` -- single-module-test fallback
                     //    (v0.2 legacy).
                     let arity = intent_args.len() as u32;
-                    let module: Arc<DreamModule> =
-                        if let Some(m) = self.module_table.get(&intent_module) {
-                            Arc::clone(m)
-                        } else {
-                            match self.pool.any_module() {
-                                Some(m) => Arc::new(m.clone()),
-                                None => continue, // No tasks yet; will retry.
-                            }
-                        };
+                    let module: Arc<DreamModule> = if let Some(m) = self.modules.get(&intent_module)
+                    {
+                        Arc::clone(m)
+                    } else {
+                        match self.pool.any_module() {
+                            Some(m) => Arc::new(m.clone()),
+                            None => continue, // No tasks yet; will retry.
+                        }
+                    };
 
                     // Resolve the entry IP by function name + arity.
                     let entry_ip = module
@@ -4675,7 +4650,7 @@ impl Scheduler {
 
             // Supplement from the interpreter dispatch table: modules loaded
             // via `register_module` that did not go through `code_server`.
-            for (_, dm) in self.module_table.iter() {
+            for (_, dm) in self.modules.iter() {
                 let name = dm.name.atom().as_str().to_owned();
                 if !covered.contains(&name) {
                     let size_bytes = (dm.instructions.len() * std::mem::size_of::<usize>()) as u64;
@@ -4904,7 +4879,7 @@ impl Scheduler {
         // Resolve the module from the dispatch table.  If it is not loaded we
         // skip the call (mirrors OTP `catch` semantics on an undefined module:
         // the error is swallowed, shutdown proceeds normally).
-        let dm = match self.module_table.get(&mod_idx) {
+        let dm = match self.modules.get(&mod_idx) {
             Some(m) => (**m).clone(),
             None => {
                 tracing::warn!("shutdown_func: module {mod_name} not loaded; skipping hook");
