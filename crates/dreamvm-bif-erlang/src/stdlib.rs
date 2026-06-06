@@ -449,14 +449,20 @@ pub fn bif_external_size_2(term: Term, opts: Term) -> Result<Term, Exception> {
     }
     let len = match compress_level {
         None | Some(0) => base_bytes.len(),
-        Some(_level) => {
-            // For external_size with compression, OTP returns the compressed
-            // size.  Since compression is rare for dets (which never requests
-            // it), and getting the exact compressed size requires actually
-            // compressing, we just return the uncompressed size as a
-            // conservative upper bound.  dets only uses external_size/1 (no
-            // options); external_size/2 is included for completeness.
-            base_bytes.len()
+        Some(level) => {
+            // OTP's `external_size/2` with a compression option runs the actual
+            // compression and returns the resulting byte count.  This is what
+            // callers that size a buffer before `term_to_binary/2` rely on
+            // (`byte_size(term_to_binary(T, Opts)) == external_size(T, Opts)`).
+            //
+            // OTP source: `erl_db_util.c` / `external.c` -- same encode path
+            // as term_to_binary/2.
+            let opts = crate::term_to_binary::T2bOptions {
+                compression: Some(level),
+            };
+            crate::term_to_binary::encode_term(&term, &opts)
+                .map_err(|_| Exception::badarg_no_interner())?
+                .len()
         }
     };
     Ok(Term::from(len as i64))
@@ -6516,5 +6522,79 @@ mod phase4_iter_tests {
             panic!("MegaSecs not Int")
         };
         assert!(*mega >= 1, "os:timestamp/0 MegaSecs must be >= 1 post-2000");
+    }
+
+    // -----------------------------------------------------------------------
+    // external_size/2 -- compressed form (F14)
+    // OTP source: erl_db_util.c / external.c (same path as term_to_binary/2).
+    // -----------------------------------------------------------------------
+
+    /// Build an options term [{compressed, Level}].
+    fn compressed_opts(level: i64) -> Term {
+        let opt = Term(Repr::Tuple(vec![atom("compressed"), Term::int(level)]));
+        Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))))
+    }
+
+    /// Build a large, highly-redundant binary for which zlib compression
+    /// actually reduces the size.  1024 zero bytes compress to ~15 bytes.
+    fn large_redundant_binary() -> Term {
+        Term::binary(vec![0u8; 1024])
+    }
+
+    #[test]
+    fn external_size_compressed_le_uncompressed() {
+        // external_size(T, [{compressed, 9}]) <= external_size(T)
+        // OTP: the compressed form is always <= the uncompressed form because
+        // the encoder falls back to uncompressed when zlib does not reduce size.
+        let t = large_redundant_binary();
+        let uncompressed = bif_external_size_1_inner(t.clone()).expect("external_size/1 ok");
+        let compressed =
+            bif_external_size_2_inner(t, compressed_opts(9)).expect("external_size/2 ok");
+        let Repr::Int(u) = uncompressed.0 else {
+            panic!("uncompressed not Int")
+        };
+        let Repr::Int(c) = compressed.0 else {
+            panic!("compressed not Int")
+        };
+        assert!(
+            c <= u,
+            "external_size(T, [{{compressed,9}}]) must be <= external_size(T); got c={c} u={u}"
+        );
+    }
+
+    #[test]
+    fn external_size_compressed_matches_term_to_binary_length() {
+        // external_size(T, [{compressed, 9}]) == byte_size(term_to_binary(T, [{compressed, 9}]))
+        // OTP invariant; was broken before F14 (returned uncompressed length).
+        use crate::term_to_binary::{T2bOptions, encode_term};
+        let t = large_redundant_binary();
+        let opts = T2bOptions {
+            compression: Some(9),
+        };
+        let encoded = encode_term(&t, &opts).expect("encode_term ok");
+        let expected_len = encoded.len() as i64;
+
+        let result = bif_external_size_2_inner(t, compressed_opts(9)).expect("external_size/2 ok");
+        let Repr::Int(got) = result.0 else {
+            panic!("external_size/2 not Int")
+        };
+        assert_eq!(
+            got, expected_len,
+            "external_size/2 compressed must match term_to_binary length"
+        );
+    }
+
+    #[test]
+    fn external_size_compressed_level_zero_equals_uncompressed() {
+        // Level 0 means no compression; result equals external_size/1.
+        // OTP: compression=0 skips zlib and returns plain ETF.
+        let t = large_redundant_binary();
+        let uncompressed = bif_external_size_1_inner(t.clone()).expect("external_size/1 ok");
+        let level_zero =
+            bif_external_size_2_inner(t, compressed_opts(0)).expect("external_size/2 ok");
+        assert_eq!(
+            uncompressed, level_zero,
+            "external_size/2 with compressed=0 must equal external_size/1"
+        );
     }
 }

@@ -92,10 +92,10 @@ fn as_int(term: &Term) -> Option<i64> {
 
 /// Parsed options from `term_to_binary/2`.
 #[derive(Default)]
-struct T2bOptions {
+pub(crate) struct T2bOptions {
     /// Compression level: `None` means uncompressed; `Some(0)` means no
     /// compression (same as uncompressed); `Some(1..=9)` applies zlib deflate.
-    compression: Option<u8>,
+    pub(crate) compression: Option<u8>,
 }
 
 /// Parse a `term_to_binary/2` option. Returns `Err(badarg)` on anything
@@ -214,7 +214,7 @@ fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symb
 /// ```
 ///
 /// OTP source: `external.c` `erts_term_to_binary_simple`.
-fn encode_term(term: &Term, opts: &T2bOptions) -> Result<Vec<u8>, Exception> {
+pub(crate) fn encode_term(term: &Term, opts: &T2bOptions) -> Result<Vec<u8>, Exception> {
     let rewritten = rewrite_nonode_pids(term);
     let bytes =
         dreamvm_etf::term_to_binary(&rewritten).map_err(|_| Exception::badarg_no_interner())?;
