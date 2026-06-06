@@ -1929,11 +1929,21 @@ Still open:
   returns charlists; previously returned badarg). Smoke tests in
   `dreamvm-sched/tests/port_bif_wiring.rs`.
 - **OPEN: `port_connect/2` {Port, connected} delivery** -- `port_connect`
-  succeeds and transfers ownership; the `{Port, connected}` notification to
-  the old owner is not yet delivered. v0.6-IN; no current test consumer.
-- **OPEN: `{Port, eof}` exit-signal delivery** -- without the eof option,
-  EOF should send a port-exit signal to the owner. Requires
-  Signal::PortExit in the process signal infrastructure. Substrate gap;
+  succeeds and transfers ownership; the `{Port, connected}` notification
+  is not delivered. **OTP-faithful semantics (verified)**: the BIF
+  `port_connect/2` does NOT send any message; the bang-op path
+  `Port ! {Owner, {connect, NewOwner}}` sends `{Port, connected}` to the
+  OLD owner (the original `Owner` who issued the connect). A prior
+  attempted impl (#97 / commit 3d8f9b0, not merged) diverged by
+  delivering to the new owner; declined for BEAM-compat. v0.6-IN; no
+  current test consumer.
+- **OPEN: `{Port, eof}` exit-signal delivery** -- **OTP-faithful semantics
+  (verified)**: by default, port close sends a port-exit signal to the
+  owner. The `eof` open_port option REPLACES that exit with a `{Port, eof}`
+  message instead. A prior attempted impl (#97 / commit 3d8f9b0, not
+  merged) INVERTED the semantics (eof option suppressed the message);
+  declined for BEAM-compat. The default exit-signal path requires
+  Signal::PortExit in the process signal infrastructure; substrate gap;
   deferred until signal model lands.
 - **DEFERRED: `{fd, In, Out}` open_port mode** -- OTP-internal; no v0.6
   consumer. Engineering reason: would require the host process to pass raw
