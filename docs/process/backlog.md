@@ -476,6 +476,127 @@ that warrants attention in the next session.
   wedge regression above may partly be the placeholder failing
   to reply to a specific call shape. Chain A remainder task #36.
 
+  **#36 progress (session N):** Two substrate chunks landed.
+  - `fixtures(#36-chunk1)`: OTP 29.0.1 `application_controller.beam`
+    embedded in `dreamvm-test-fixtures` (`otp/application_controller`
+    fixture name, accessible via `fixture_bytes` / `otp_fixture_bytes`).
+    No more runtime mise-install dependency for AC.beam consumers.
+  - `sched(#36-chunk2)`: `pack_app_descriptor_term(name, &AppKeys,
+    &AtomTable) -> Term` builds the `{application, Name, [{key, val},
+    ...]}` term that `application_controller:start/1` takes as its
+    single argument (per `systools_make:pack_app/1`). Re-exports
+    `AppKeys`, `AppCallback`, `MaxLimit` from `dreamvm-sched`. Used
+    by subsequent chunks to construct the kernel descriptor for the
+    `kernelProcess(application_controller, application_controller,
+    start, [KernelDescriptor])` boot directive.
+
+  **Remaining work (next session pickup):**
+
+  1. **Kernel `AppKeys` from runtime code path.** Read
+     `kernel-VSN/ebin/kernel.app` off the configured code path and
+     convert via the existing `load_app_keys_from_bytes` (currently
+     private in `application_controller.rs`; expose it). Feed into
+     `pack_app_descriptor_term` to produce the descriptor.
+
+  2. **Placeholder registration conflict.** `Scheduler::new`
+     pre-registers an anonymous PID under the atom
+     `application_controller` (lines ~669-675). The real AC's
+     `init/2` (OTP `application_controller.erl:530`) calls
+     `register(?AC, self())` and will `badarg` on `already
+     registered`. Either:
+     (a) skip the placeholder registration entirely (preferred --
+         removes a dead seat), and ensure no caller assumes the name
+         resolves before boot. The Rust-AC intercept currently
+         answers `application_controller:*` calls without needing the
+         registered name; once the intercept is gone (item 4), the
+         name only resolves after the real AC registers, which is
+         the OTP-faithful state; OR
+     (b) `unregister(application_controller)` immediately before the
+         `kernelProcess` directive runs. Less surgical.
+
+  3. **`ac_tab` ownership + pre-creation.** `Scheduler::new` calls
+     `application_controller.ensure_ac_tab(...)` to pre-create
+     `ac_tab` owned by the placeholder PID. The real AC's `init/2`
+     does `ets:new(ac_tab, [set, public, named_table,
+     {read_concurrency, true}])` which would `badarg` on
+     already-present. Options:
+     (a) drop the pre-creation; rewrite `make_logger_preamble` +
+         `seed::seed_sys_config` to write *after* the AC kernelProcess
+         directive runs (must move into the boot script downstream of
+         the AC start);
+     (b) detect the pre-existing table inside the AC at runtime --
+         impossible without forking the OTP source, so out.
+     (a) is the right move; the seeding then becomes an `apply`
+     directive sequence run after `kernelProcess(application_controller)`
+     but before `application:ensure_all_started(kernel)`.
+
+  4. **Retire the `try_intercept_application_controller` intercept.**
+     With the real AC running, `application_controller:*` calls must
+     fall through to the gen_server (via `gen.erl::call(?AC, ...)`),
+     not the Rust state machine. The intercept code lives at
+     `dreamvm-interp/src/lib.rs:1715` (`dispatch_application_controller`)
+     and `:6940` (`try_intercept_application_controller`). Deletion
+     plan: gate by whether an OTP-AC PID is registered (the real AC's
+     `init/2` registers `?AC`; the placeholder either no longer exists
+     per item 2 or is replaced). The `AcQuery` trait users
+     (`scheduler.render_process_snapshot` etc.) still need a way to
+     ask "is X running?"; reroute those internal readers through a
+     direct ETS read against `ac_tab` (`{{loaded, App}, ...}` or
+     OTP's actual key shape -- read `application_controller.erl`'s
+     `is_running/1` for the canonical shape).
+
+  5. **Kernel descriptor source in `daemon_cmd::run_boot_script`.**
+     The current daemon path runs the operator-supplied `.boot`
+     script verbatim. For a real OTP release (`-boot start_sasl`,
+     `-boot start_clean`) the kernel kernelProcess directive is
+     baked into the script and our work is done. For the DREAM
+     synthetic boot (`--start app` without `--boot`), the
+     `run_start_apps` builder needs to prepend a synthesized
+     `kernelProcess(application_controller, ...)` directive before
+     the logger preamble, using `pack_app_descriptor_term` over a
+     kernel AppKeys parsed from the code path.
+
+  6. **Acceptance probe.** Add `phase3_otp_ac_kernelprocess_boot.rs`
+     (or extend `phase3_otp_boot.rs`) to drive a script containing
+     the AC kernelProcess directive + the logger preamble + the
+     `application:ensure_all_started(kernel)` apply, and assert:
+     (a) the AC pid is registered post-boot;
+     (b) `ac_tab` is the real OTP-created table (named_table set,
+         AC-owned);
+     (c) `application_controller:loaded_applications/0` (now going
+         through the real gen_server) returns the kernel spec;
+     (d) `application:get_env(kernel, logger_level)` (or any
+         sys.config-seeded key) returns the seeded value.
+
+  **Risk for the next session:**
+
+  - **Existing tests depending on the Rust-AC intercept break.**
+    Every test that calls `application:ensure_all_started/1` against
+    the placeholder-and-intercept path needs to either swap to the
+    OTP-AC path or remain green via the now-real gen_server. The
+    `b1*` / `b1b*` driver fixtures are the biggest cluster.
+  - **gen.erl substrate readiness.** The real AC uses
+    `gen_server:enter_loop/4` which routes through `gen.erl::call/3`
+    -- if there is any latent BIF gap in that path (monitors,
+    `erlang:demonitor/2`, timer:tc, etc.) the AC's first `call`
+    after registration wedges. The empirical-loop pattern from
+    Phase 3 applies: drive, observe undef/wedge, fix, repeat.
+  - **Boot-script preamble re-ordering.** The seed.rs `seed_sys_config`
+    currently writes BEFORE the AC starts (it has to -- the placeholder
+    owns `ac_tab`). With item (a) of point 3, this moves AFTER the AC.
+    The OTP-faithful ordering is: AC starts -> AC loads `kernel.app`
+    env into `ac_tab` -> sys.config overrides land via
+    `application:set_env/3` per-key -> `application:ensure_all_started`.
+    Translating that to boot-script directives means a sequence of
+    `apply(application, set_env, [App, Key, Val])` directives after
+    the AC kernelProcess and before `ensure_all_started`. Plenty of
+    iteration surface.
+
+  See `docs/decisions/0012-rust-ac-sunset.md` for the architectural
+  decision; ADR 0011 is partially superseded. The `rust-ac` long-
+  lived branch preserves the Rust-AC shape for the post-v0.5
+  `dreamvm-node-substrate` revival path.
+
 - **`-shutdown_time N` is parsed and logged but not enforced.**
   Production deploys with stuck apps hang on shutdown
   indefinitely. Wire the deadline into the daemon teardown path.

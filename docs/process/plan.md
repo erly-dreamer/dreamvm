@@ -75,6 +75,18 @@ based on which surfaces the next failing acceptance probe first.
 
 ## Last completed
 
+**`#36` Chain A keystone -- substrate chunks 1+2 (partial).** OTP
+29.0.1 `application_controller.beam` embedded as a `dreamvm-test-
+fixtures` fixture (`otp/application_controller`); `pack_app_descriptor_term`
+helper added to `dreamvm-sched` (re-exports `AppKeys`, `AppCallback`,
+`MaxLimit`) builds the `{application, Name, [{Key, Val}, ...]}` term
+that `application_controller:start/1` takes per `systools_make:pack_app/1`.
+7 unit tests on the shape; preflight green at every commit. Remaining
+work (kernel `AppKeys` from code path, placeholder dereg, `ac_tab`
+pre-creation removal, AC intercept retirement, boot-script preamble
+re-ordering, acceptance probe) detailed in `backlog.md` under "The
+Rust-AC placeholder still active."
+
 **Phase 8b parallel-agent fan-out -- ~30 backlog items closed in one
 session.** Agents in worktrees closed: Chain B trace hooks beyond
 `call` (return_to / send / recv / spawn / exit / gc -- #obs-1); `+P`
