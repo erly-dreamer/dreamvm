@@ -11,16 +11,22 @@ chrono = { workspace = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-file = { workspace = true }
 erly-file-host-core = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 num-bigint = { workspace = true }
+rustix = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

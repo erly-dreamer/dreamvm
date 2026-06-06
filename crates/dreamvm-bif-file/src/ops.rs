@@ -43,7 +43,7 @@
 
 use std::env;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{BifReturn, Exception};
 use dreamvm_term::{Repr, Term};
 use erly_file_host_core::{fs_ops, posix::io_error_to_posix};
 
@@ -597,4 +597,35 @@ pub fn bif_prim_file_write_2(fd: Term, data: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "close", arity = 1, cost = 5)]
 pub fn bif_prim_file_close_1(fd: Term) -> Result<Term, Exception> {
     handles::close(&fd)
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:sendfile/8
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:sendfile/8` (hand-written to avoid the clippy
+/// `too_many_arguments` lint that the `#[bif]` macro cannot suppress on an
+/// 8-arity function body).
+///
+/// Zero-copy file-to-socket transfer. On Linux uses `sendfile(2)` via
+/// `rustix::fs::sendfile`; falls back to a chunked `pread` + `write` loop on
+/// other platforms. Returns `{ok, BytesSent}` or `{error, Reason}`.
+///
+/// The supported OTP clause (`prim_file.erl:420`) requires `[], []` for
+/// `Headers` and `Trailers`; any other value returns `{error, enotsup}`.
+/// `Bytes = 0` means "send from Offset to EOF" (OTP `sendfile_1/4:767`).
+///
+/// OTP references:
+/// - `erts/preloaded/src/prim_file.erl:420` `sendfile/8`.
+/// - `erts/preloaded/src/prim_inet.erl:735` `sendfile/4`.
+///
+/// The shim signature matches `BifFn` (`fn(&[Term]) -> Result<BifReturn, Exception>`).
+/// `dispatch.rs` registers this directly in `BIF_REGISTRY`.
+pub fn bif_prim_file_sendfile_8_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 8 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::sendfile::sendfile(
+        &args[0], &args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7],
+    )
 }

@@ -18,8 +18,9 @@ use crate::ops::{
     bif_prim_file_read_file_1_shim, bif_prim_file_read_file_info_1_shim,
     bif_prim_file_read_file_info_2_shim, bif_prim_file_read_link_1_shim,
     bif_prim_file_read_link_all_1_shim, bif_prim_file_read_link_info_1_shim,
-    bif_prim_file_read_link_info_2_shim, bif_prim_file_rename_2_shim, bif_prim_file_set_cwd_1_shim,
-    bif_prim_file_write_2_shim, bif_prim_file_write_file_2_shim, bif_prim_file_write_file_3_shim,
+    bif_prim_file_read_link_info_2_shim, bif_prim_file_rename_2_shim,
+    bif_prim_file_sendfile_8_shim, bif_prim_file_set_cwd_1_shim, bif_prim_file_write_2_shim,
+    bif_prim_file_write_file_2_shim, bif_prim_file_write_file_3_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -202,6 +203,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 5,
         func: bif_prim_file_close_1_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "sendfile",
+        arity: 8,
+        cost: 20,
+        func: bif_prim_file_sendfile_8_shim,
     },
     // -----------------------------------------------------------------------
     // erl_prim_loader (v0.5 Phase 1)

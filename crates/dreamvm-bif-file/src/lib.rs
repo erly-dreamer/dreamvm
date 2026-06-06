@@ -74,5 +74,6 @@ mod iolist;
 mod ops;
 mod path;
 mod reply;
+mod sendfile;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry};

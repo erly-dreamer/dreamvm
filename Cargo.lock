@@ -1131,16 +1131,21 @@ version = "0.4.0"
 dependencies = [
  "chrono",
  "dreamvm-atom-table",
+ "dreamvm-bif-inet",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-resources",
  "dreamvm-term",
  "erly-file",
  "erly-file-host-core",
  "erly-symbols",
  "inventory",
  "num-bigint",
+ "rustix",
  "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

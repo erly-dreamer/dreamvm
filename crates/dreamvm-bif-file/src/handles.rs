@@ -81,6 +81,14 @@ impl PrimFileHandle {
         let erased: Arc<dyn ErasedResource> = self;
         ResourceRef::from_erased(erased, std::any::type_name::<PrimFileHandle>())
     }
+
+    /// Borrow the inner `Mutex<Option<File>>`.
+    ///
+    /// Used by `sendfile.rs` to `try_clone()` the `File` for the async
+    /// sendfile task without duplicating the extraction/downcast logic.
+    pub(crate) fn file_ref(&self) -> &Mutex<Option<File>> {
+        &self.file
+    }
 }
 
 impl ErasedResource for PrimFileHandle {
