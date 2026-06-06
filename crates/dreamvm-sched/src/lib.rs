@@ -7699,4 +7699,207 @@ mod tests {
             "slot 3 must be observer_b; got {slot3:?}"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // Regression (fresh-eyes-v2 F3): enqueue_front batch priority-inversion
+    //
+    // When `drain_spawn_intents` fires and there are N pending intents, each
+    // child is pushed to the FRONT of the run queue via `push_front`.  With
+    // N=10 the final queue shape is:
+    //
+    //   [C_last_iterated, ..., C_first_iterated, B]
+    //
+    // where B was already runnable before the drain.  The invariant under
+    // test: B is NOT permanently starved -- it runs after the entire batch
+    // (bounded by N slots) and before any subsequent batch from a different
+    // parent (which can only front-insert relative to whatever is in the
+    // queue AFTER B, since B itself has already run).
+    //
+    // Note: `iter_pids` iterates a HashMap, so the order among C1..C10 is
+    // non-deterministic.  The test therefore asserts set-membership (all 10
+    // children run before B) rather than a specific ordering within the batch.
+    //
+    // Fresh-eyes-v2 F3 observation: "the test pins only one-child /
+    // one-observer; a 10-child batch would push B back 10 slots, and a
+    // second batch from a different parent could compound that."  This test
+    // documents the per-batch bound: B waits at most N slots per batch, never
+    // accumulates across rounds.
+    // -----------------------------------------------------------------------
+
+    /// Verify that a 10-child `enqueue_front` batch does not permanently starve
+    /// a process B that was already in the run queue when the drain fired.
+    ///
+    /// Setup:
+    ///   - `driver` is in the run queue; B is behind it.
+    ///   - C1..C10 each have a `spawn_intent` (not yet in the task pool).
+    ///
+    /// Round 1:
+    ///   - Slot 1: driver runs and exits; `drain_spawn_intents` fires and
+    ///     front-inserts all 10 children ahead of B.
+    ///   - Slots 2-11: all 10 children run (order within the batch is
+    ///     non-deterministic because `iter_pids` walks a HashMap).
+    ///   - Slot 12: B runs -- confirming it is not starved.
+    ///
+    /// Round 2 (cross-batch bound):
+    ///   - D1..D10 are pre-loaded with spawn_intents before B's slot.
+    ///   - `driver2` is enqueued after B.
+    ///   - When B runs (slot 12) and exits, `drain_spawn_intents` fires again
+    ///     and front-inserts D1..D10 ahead of `driver2`.
+    ///   - Slots 13-22: all 10 D children run.
+    ///   - Slot 23: `driver2` runs -- confirming cross-batch starvation also
+    ///     does not occur; each batch is independently bounded.
+    #[test]
+    fn enqueue_front_batch_does_not_starve_pre_queued_process() {
+        let atom_table = AtomTable::default();
+
+        // A module for the "driver" slots -- exits immediately (trivial_module).
+        let (driver_module, _) = trivial_module(&atom_table, "driver_mod", 0);
+
+        // A module for B / driver2 -- same shape, distinct name for clarity.
+        let (observer_module, _) = trivial_module(&atom_table, "observer_mod", 1);
+
+        // A module for the children.
+        let child_mod_name = "child_mod";
+        let (child_module, child_fn_idx) = trivial_module(&atom_table, child_mod_name, 2);
+        let child_mod_name_idx = atom_table.intern(child_mod_name).unwrap();
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // Register child module so drain_spawn_intents can resolve it.
+        sched.register_module(std::sync::Arc::new(child_module));
+
+        // Enqueue `driver` and B via the normal path.
+        let driver = sched.spawn(
+            driver_module.clone(),
+            EntryPoint {
+                function: sched.atom_table.intern("run").unwrap(),
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        let b = sched.spawn(
+            observer_module.clone(),
+            EntryPoint {
+                function: sched.atom_table.intern("run").unwrap(),
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // Create C1..C10 with spawn_intents (not yet in the task pool).
+        let mut child_pids: Vec<ErlPid> = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+            if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
+                proc.spawn_intent = Some(dreamvm_process::SpawnIntent::Mfa {
+                    module: child_mod_name_idx.clone(),
+                    function: child_fn_idx.clone(),
+                    args: vec![],
+                });
+            }
+            child_pids.push(pid);
+        }
+
+        // ---- Round 1 -------------------------------------------------------
+
+        // Slot 1: driver exits; drain fires; C1..C10 are front-inserted ahead
+        // of B.  Queue after drain: [C_?, ..., C_?, B] (order within the
+        // batch is non-deterministic).
+        let slot1 = sched.run_one();
+        assert!(
+            matches!(slot1, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &driver),
+            "slot 1 must be driver; got {slot1:?}"
+        );
+
+        // Slots 2-11: all 10 children must run before B.
+        let mut seen_children: std::collections::HashSet<ErlPid> =
+            std::collections::HashSet::new();
+        for slot_n in 2..=11 {
+            let result = sched.run_one();
+            let ran_pid = match &result {
+                RunResult::Exited(p, ExitReason::Normal, _) => p.clone(),
+                other => panic!("slot {slot_n} expected a normal exit; got {other:?}"),
+            };
+            assert!(
+                child_pids.contains(&ran_pid),
+                "slot {slot_n}: expected one of the 10 children to run, \
+                 but got {ran_pid:?} -- if B ran here the batch is not fully \
+                 draining before B, which would indicate a starvation risk"
+            );
+            seen_children.insert(ran_pid);
+        }
+        assert_eq!(
+            seen_children.len(),
+            10,
+            "all 10 children must have run exactly once before B"
+        );
+
+        // Pre-load D1..D10 spawn intents BEFORE B's slot.  When B exits,
+        // drain fires and these are front-inserted ahead of driver2.
+        let d_mod_name = "d_child_mod";
+        let (d_child_module, d_fn_idx) = trivial_module(&sched.atom_table.clone(), d_mod_name, 3);
+        let d_mod_name_idx = sched.atom_table.intern(d_mod_name).unwrap();
+        sched.register_module(std::sync::Arc::new(d_child_module));
+
+        let mut d_child_pids: Vec<ErlPid> = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+            if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
+                proc.spawn_intent = Some(dreamvm_process::SpawnIntent::Mfa {
+                    module: d_mod_name_idx.clone(),
+                    function: d_fn_idx.clone(),
+                    args: vec![],
+                });
+            }
+            d_child_pids.push(pid);
+        }
+
+        // driver2 is enqueued AFTER B; it will be pushed back by the D batch.
+        let driver2 = sched.spawn(
+            driver_module,
+            EntryPoint {
+                function: sched.atom_table.intern("run").unwrap(),
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // Slot 12: B runs and exits.  drain fires; D1..D10 are front-inserted
+        // ahead of driver2.
+        let slot12 = sched.run_one();
+        assert!(
+            matches!(slot12, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &b),
+            "slot 12 must be B (not starved by the 10-child batch); got {slot12:?}"
+        );
+
+        // ---- Round 2 -------------------------------------------------------
+
+        // Slots 13-22: all 10 D children must run before driver2.
+        let mut seen_d: std::collections::HashSet<ErlPid> = std::collections::HashSet::new();
+        for slot_n in 13..=22 {
+            let result = sched.run_one();
+            let ran_pid = match &result {
+                RunResult::Exited(p, ExitReason::Normal, _) => p.clone(),
+                other => panic!("slot {slot_n} expected a normal exit; got {other:?}"),
+            };
+            assert!(
+                d_child_pids.contains(&ran_pid),
+                "slot {slot_n}: expected one of the 10 D children to run before driver2, \
+                 but got {ran_pid:?}"
+            );
+            seen_d.insert(ran_pid);
+        }
+        assert_eq!(
+            seen_d.len(),
+            10,
+            "all 10 D children must have run before driver2"
+        );
+
+        // Slot 23: driver2 runs -- not permanently starved by the second batch.
+        let slot23 = sched.run_one();
+        assert!(
+            matches!(slot23, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &driver2),
+            "slot 23 must be driver2 (cross-batch starvation must not occur); got {slot23:?}"
+        );
+    }
 }
