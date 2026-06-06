@@ -537,15 +537,47 @@ pub fn bif_erts_internal_term_to_string_1(term: Term) -> Result<Term, Exception>
 
 /// `erts_internal:term_to_string(Term, Limit) -> string()`.
 ///
-/// Two-argument form; `Limit` is a positive integer capping the output length,
-/// or `undefined` for no limit. DREAM ignores the limit but returns the correct
-/// type: a charlist, not a binary.
+/// Two-argument form; `Limit` is a positive integer (> 1) capping the output
+/// length in characters, or `undefined` for no limit.  When the rendered
+/// string exceeds `Limit` characters, it is truncated to `Limit` chars and
+/// `"..."` is appended (matching OTP's `%.*T` precision behaviour in
+/// `erts_dsprintf`).
 ///
-/// OTP source: `erts/emulator/beam/bif.c:4146` (`erts_internal_term_to_string_2`).
+/// OTP source: `erts/emulator/beam/bif.c:4146`
+/// (`erts_internal_term_to_string_2`).  OTP validates:
+///   - integer and `2 < val < INT_MAX` -> use as limit
+///   - atom `undefined` -> no limit (INT_MAX)
+///   - anything else -> badarg
+///
+/// OTP's limit is a depth-printer precision (`%.*T`), not a strict char
+/// count; DREAM approximates this with a simple char-count cap which is
+/// close enough for all callers (`init.erl` uses 32768 as a "don't crash"
+/// guard, not a pixel-precise truncation point).
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "term_to_string", arity = 2, cost = 2)]
-pub fn bif_erts_internal_term_to_string_2(term: Term, _limit: Term) -> Result<Term, Exception> {
+pub fn bif_erts_internal_term_to_string_2(term: Term, limit: Term) -> Result<Term, Exception> {
+    // Decode the limit: integer > 1, or the atom `undefined`.
+    let max_chars: Option<usize> = match &limit.0 {
+        Repr::Int(n) if *n > 1 && *n < i64::MAX => Some(*n as usize),
+        Repr::Atom(a) if a.atom().as_str() == "undefined" => None,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
     let s = format!("{term}");
-    Ok(str_to_charlist(&s))
+    let truncated = match max_chars {
+        None => s,
+        Some(max) => {
+            // Count Unicode chars (not bytes) to match OTP char-level semantics.
+            let char_count = s.chars().count();
+            if char_count <= max {
+                s
+            } else {
+                // Take at most `max` chars and append the truncation marker.
+                let head: String = s.chars().take(max).collect();
+                head + "..."
+            }
+        }
+    };
+    Ok(str_to_charlist(&truncated))
 }
 
 /// Convert a Rust `&str` to an Erlang charlist (proper list of integer codepoints).
@@ -763,34 +795,19 @@ pub fn bif_erts_internal_erase_persistent_terms() -> Result<Term, Exception> {
 // erts_internal:processes_next/1
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:processes_next(IterRef) -> {NewIterRef, [Pid,...]} | none`.
-///
-/// Underlying iterator for `erlang:processes_next/1`. Iterates over the
-/// process table in chunks.
-///
-/// OTP contract (from `erts_internal.erl` spec):
-///   `processes_next(integer()) -> {integer(), [pid()]} | 'none'`
-///
-/// The public `erlang:processes_next/1` wrapper checks for the atom `none` to
-/// detect end-of-table. Returning a tuple here would crash the caller.
-///
-/// DREAM stub: returns `none` (table always empty from this entry point).
-/// The full implementation requires exposing a process-table iterator via a
-/// per-VM handle. Callers (`erlang:processes/0`) use `erlang:processes/0`
-/// directly which is wired via process.rs; this entry point is only needed
-/// when code calls `erlang:processes_next/1` explicitly.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:1176` (NIF stub spec);
-/// `erts/preloaded/src/erlang.erl:5651` (`erlang:processes_next/1` wrapper);
-/// `erts/emulator/beam/erl_bif_info.c` `processes_next_1`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "processes_next", arity = 1, cost = 1)]
-pub fn bif_erts_internal_processes_next(_iter_ref: Term) -> Result<Term, Exception> {
-    // Honest stub: return none so erlang:processes_next/1 wrapper terminates.
-    // Engineering reason for full deferral: process-table iteration requires
-    // a snapshot-stable cursor, which the current single-linked ProcessTable
-    // does not expose. v0.6 deferred.
-    Ok(atom_named("none"))
-}
+// NOTE: `erts_internal:processes_next/1` is implemented in `crate::process`
+// as a process-aware BIF (`wants_process = true`) so it can reach the
+// `ProcessTable` via the standard `ProcessBifTable` dispatch path.  It is
+// registered in `PROCESS_BIF_REGISTRY` under the key
+// `("erts_internal", "processes_next", 1)`.
+//
+// The stub that previously lived here (returning `none` unconditionally) has
+// been replaced by the real implementation that collects a pid snapshot and
+// returns it in one batch.
+//
+// OTP source: `erts/preloaded/src/erts_internal.erl:1176` (NIF stub spec);
+// `erts/preloaded/src/erlang.erl:5651` (`erlang:processes_next/1` wrapper);
+// `erts/emulator/beam/erl_bif_info.c` `processes_next_1`.
 
 // ---------------------------------------------------------------------------
 // erts_internal:dynamic_node_name/0,1
@@ -862,34 +879,73 @@ pub fn bif_erts_internal_no_aux_work_threads() -> Result<Term, Exception> {
 /// `erts_internal:get_dflags() -> {erts_dflags, ...}`.
 ///
 /// Returns the distribution capability flags tuple consumed by `dist_util.erl`
-/// when negotiating connections. DREAM's dist layer (dreamvm-node) sets these
-/// flags; the BIF layer returns a placeholder that matches the tuple shape
-/// `dist_util.erl` expects:
+/// when negotiating connections. Shape:
 ///
-/// `{erts_dflags, Dflt, Mandatory, Addable, Rejectable, Strict}` (5 integers).
+/// `{erts_dflags, Default, Mandatory, Addable, Rejectable, StrictOrder}`
 ///
-/// The flag bits are defined in `erts/emulator/beam/dist.h`. We return zeros
-/// here (no flags enabled from this side) because the real flag values are
-/// negotiated at the dist layer and not visible to the BIF layer without a
-/// per-VM handle. `dist_util.erl` does bitwise-AND with the peer flags, so
-/// zeros here simply means "accept what the peer offers."
+/// The bit values mirror `DFLAG_DIST_DEFAULT`, `DFLAG_DIST_MANDATORY`,
+/// `DFLAG_DIST_ADDABLE`, `DFLAG_DIST_REJECTABLE`, `DFLAG_DIST_STRICT_ORDER`
+/// from `erts/emulator/beam/dist.h`, which are identical to the default flag
+/// set advertised by `erly-erldist::DFlags::default()`.
 ///
-/// Engineering note: wire up to the real dist-flags struct once the multi-
-/// scheduler refactor provides the per-VM handle seam.
+/// These constants are defined here (rather than imported from `erly-erldist`)
+/// because `dreamvm-bif-erlang` does not depend on `erly-erldist` and the
+/// values are stable ABI from the OTP dist.h definitions.
 ///
-/// OTP source: `erts/preloaded/src/dist_util.erl:179` ->
-/// `erts_internal:get_dflags()`.
+/// OTP source: `erts/emulator/beam/dist.c::erts_internal_get_dflags_0`;
+/// `erts/emulator/beam/dist.h` for the `DFLAG_DIST_*` composites;
+/// `erts/preloaded/src/dist_util.erl:179` (the record definition and usage).
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "get_dflags", arity = 0, cost = 1)]
 pub fn bif_erts_internal_get_dflags() -> Result<Term, Exception> {
-    // Shape: {erts_dflags, Dflt, Mandatory, Addable, Rejectable, Strict}
-    // All zeros: no capabilities advertised from BIF layer (dist layer negotiates).
+    // Computed from dist.h OTP 29.0.1:
+    //
+    // DFLAG_DIST_MANDATORY_25 = (EXTENDED_REFERENCES | FUN_TAGS |
+    //   EXTENDED_PIDS_PORTS | UTF8_ATOMS | NEW_FUN_TAGS | BIG_CREATION |
+    //   NEW_FLOATS | MAP_TAG | EXPORT_PTR_TAG | BIT_BINARIES | HANDSHAKE_23)
+    //   = 0x04 | 0x10 | 0x100 | 0x10000 | 0x80 | 0x40000 | 0x800 | 0x20000
+    //     | 0x200 | 0x400 | 0x0100_0000 = 0x0171_F94
+    //
+    // DFLAG_DIST_MANDATORY_26 = (V4_NC | UNLINK_ID)
+    //   = 0x4_0000_0000 | 0x0200_0000 = 0x4_0200_0000
+    //
+    // DFLAG_DIST_MANDATORY = MANDATORY_25 | MANDATORY_26 = 0x4_0371_F94
+    //   (decimal: 17_230_663_572)
+    //
+    // DFLAG_DIST_HOPEFULLY = (DIST_MONITOR | DIST_MONITOR_NAME | SPAWN |
+    //   ALTACT_SIG | ALIAS | NATIVE_RECORDS)
+    //   = 0x08 | 0x20 | 0x1_0000_0000 | 0x20_0000_0000 | 0x8_0000_0000
+    //     | 0x40_0000_0000 = 0x69_0000_0028
+    //
+    // DFLAG_DIST_DEFAULT = MANDATORY | HOPEFULLY | UNICODE_IO |
+    //   DIST_HDR_ATOM_CACHE | SMALL_ATOM_TAGS | SEND_SENDER |
+    //   BIG_SEQTRACE_LABELS | EXIT_PAYLOAD | FRAGMENTS | SPAWN | ALIAS |
+    //   MANDATORY_25_DIGEST
+    //   = 0x6D07_DF7F_BC (decimal: 468_283_523_004)
+    //
+    // DFLAG_DIST_ADDABLE = DFLAG_DIST_DEFAULT (same value)
+    //
+    // DFLAG_DIST_REJECTABLE = (DIST_HDR_ATOM_CACHE | HIDDEN_ATOM_CACHE |
+    //   FRAGMENTS | ATOM_CACHE)
+    //   = 0x2000 | 0x40 | 0x0080_0000 | 0x02 = 0x0082_2042
+    //   (decimal: 8_396_866)
+    //
+    // DFLAG_DIST_STRICT_ORDER = DIST_HDR_ATOM_CACHE = 0x2000
+    //   (decimal: 8_192)
+
+    // These match DREAM's advertised dist flags (erly-erldist DFlags::default()).
+    const DFLT: i64 = 468_283_523_004; // DFLAG_DIST_DEFAULT
+    const MANDATORY: i64 = 17_230_663_572; // DFLAG_DIST_MANDATORY
+    const ADDABLE: i64 = 468_283_523_004; // DFLAG_DIST_ADDABLE = DEFAULT
+    const REJECTABLE: i64 = 8_396_866; // DFLAG_DIST_REJECTABLE
+    const STRICT: i64 = 8_192; // DFLAG_DIST_STRICT_ORDER
+
     Ok(Term(Repr::Tuple(vec![
         atom_named("erts_dflags"),
-        Term(Repr::Int(0)), // Dflt
-        Term(Repr::Int(0)), // Mandatory
-        Term(Repr::Int(0)), // Addable
-        Term(Repr::Int(0)), // Rejectable
-        Term(Repr::Int(0)), // Strict
+        Term(Repr::Int(DFLT)),
+        Term(Repr::Int(MANDATORY)),
+        Term(Repr::Int(ADDABLE)),
+        Term(Repr::Int(REJECTABLE)),
+        Term(Repr::Int(STRICT)),
     ])))
 }
 
@@ -1299,11 +1355,39 @@ mod tests {
     }
 
     #[test]
-    fn term_to_string_2_returns_same_as_1() {
+    fn term_to_string_2_with_undefined_limit_returns_same_as_1() {
         let t = int(7);
         let r1 = bif_erts_internal_term_to_string_1_inner(t.clone()).unwrap();
-        let r2 = bif_erts_internal_term_to_string_2_inner(t, nil()).unwrap();
+        // `undefined` means no limit; should return the same result as /1.
+        let r2 = bif_erts_internal_term_to_string_2_inner(t, atom_named("undefined")).unwrap();
         assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn term_to_string_2_truncates_at_limit() {
+        // A long atom rendered as a string longer than the limit.
+        let long_term = atom_named("abcdefghijklmnopqrstuvwxyz");
+        // "abcdefghijklmnopqrstuvwxyz" is 26 chars; limit = 5 → "abcde..."
+        let r = bif_erts_internal_term_to_string_2_inner(long_term, int(5)).unwrap();
+        // Expected charlist: "abcde..."
+        let expected = charlist("abcde...");
+        assert_eq!(r, expected);
+    }
+
+    #[test]
+    fn term_to_string_2_no_truncation_when_under_limit() {
+        // Term renders as "hello" (5 chars); limit = 10 → no truncation.
+        let t = atom_named("hello");
+        let r = bif_erts_internal_term_to_string_2_inner(t, int(10)).unwrap();
+        assert_eq!(r, charlist("hello"));
+    }
+
+    #[test]
+    fn term_to_string_2_bad_limit_is_badarg() {
+        // limit = 0 is not > 1 -> badarg.
+        assert!(bif_erts_internal_term_to_string_2_inner(int(1), int(0)).is_err());
+        // limit = nil is neither integer nor undefined atom -> badarg.
+        assert!(bif_erts_internal_term_to_string_2_inner(int(1), nil()).is_err());
     }
 
     #[test]
@@ -1396,6 +1480,42 @@ mod tests {
         assert!(matches!(r.0, Repr::Int(n) if n > 0));
     }
 
+    // ---- get_dflags ----
+
+    #[test]
+    fn get_dflags_returns_6_tuple_with_nonzero_default() {
+        let r = bif_erts_internal_get_dflags_inner().unwrap();
+        if let Repr::Tuple(elems) = &r.0 {
+            assert_eq!(elems.len(), 6, "get_dflags must return a 6-tuple");
+            // elems[0] = erts_dflags atom
+            assert_eq!(elems[0], atom_named("erts_dflags"));
+            // elems[1] = Default (must be non-zero; DREAM advertises a full flag set)
+            assert!(
+                matches!(elems[1].0, Repr::Int(n) if n > 0),
+                "get_dflags Default must be non-zero"
+            );
+            // elems[2] = Mandatory (non-zero)
+            assert!(
+                matches!(elems[2].0, Repr::Int(n) if n > 0),
+                "get_dflags Mandatory must be non-zero"
+            );
+            // elems[3] = Addable (== Default)
+            assert_eq!(elems[3], elems[1], "Addable must equal Default");
+            // elems[4] = Rejectable (non-zero; DIST_HDR_ATOM_CACHE | FRAGMENTS | ...)
+            assert!(
+                matches!(elems[4].0, Repr::Int(n) if n > 0),
+                "get_dflags Rejectable must be non-zero"
+            );
+            // elems[5] = StrictOrder (non-zero; DIST_HDR_ATOM_CACHE)
+            assert!(
+                matches!(elems[5].0, Repr::Int(n) if n > 0),
+                "get_dflags StrictOrder must be non-zero"
+            );
+        } else {
+            panic!("get_dflags must return a tuple, got {:?}", r);
+        }
+    }
+
     // ---- is_system_process ----
 
     #[test]
@@ -1452,19 +1572,9 @@ mod tests {
         }
     }
 
-    // ---- processes_next (stub) ----
-    //
-    // The OTP spec: `processes_next(integer()) -> {integer(), [pid()]} | 'none'`.
-    // The erlang:processes_next/1 wrapper checks for the atom `none`; returning
-    // a tuple like `{end_of_table, none}` would crash the wrapper.
-
-    #[test]
-    fn processes_next_returns_none_atom() {
-        let r = bif_erts_internal_processes_next_inner(nil()).unwrap();
-        // Must return the atom `none`, not a tuple, so erlang:processes_next/1
-        // wrapper terminates cleanly.
-        assert_eq!(r, atom_named("none"));
-    }
+    // NOTE: processes_next/1 tests live in `crate::process` (the real
+    // implementation requires a ProcessTable; it was moved there for the
+    // `wants_process = true` dispatch path). Stub tests removed.
 
     // mc_iterator / mc_refill moved to dreamvm-bif-maps -- see the note
     // above the test module.

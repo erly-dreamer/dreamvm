@@ -4134,6 +4134,74 @@ fn bif_processes(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Except
 }
 
 // ---------------------------------------------------------------------------
+// erts_internal:processes_next/1
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:processes_next(IterRef) -> {NewIterRef, [Pid,...]} | none`.
+///
+/// Underlying iterator for `erlang:processes_next/1` (OTP 28+). The
+/// `erlang:processes_next` Erlang wrapper maintains a local `{IterRef, [Pid|Rest]}`
+/// state tuple; when the local list runs dry it calls this BIF to get the next
+/// batch.
+///
+/// Protocol (from `erts/preloaded/src/erlang.erl:5651-5666`):
+/// - `IterRef = 0` (initial, from `processes_iterator/0`) → return the full
+///   snapshot as one batch: `{1, [Pid,...]}`.
+/// - `IterRef != 0` (already delivered a batch) → return `none` (exhausted).
+///
+/// The snapshot is a point-in-time collection of live pids at the moment of
+/// the first call; no cursor state is preserved across BIF calls. This is
+/// correct for the single-scheduler DREAM runtime and consistent with the
+/// OTP contract ("all pids alive when `processes_iterator/0` was called and
+/// still alive at some point during iteration will appear in the results").
+///
+/// Needs `wants_process = true` for `ProcessTable` access; registered in
+/// `PROCESS_BIF_REGISTRY` rather than the stateless `BifTable`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::processes_next_1`;
+/// `erts/preloaded/src/erlang.erl:5651` (wrapper);
+/// `erts/preloaded/src/erts_internal.erl:1176` (spec).
+#[bif(
+    module = "erts_internal",
+    name = "processes_next",
+    arity = 1,
+    cost = 4,
+    wants_process = true
+)]
+fn bif_erts_internal_processes_next(
+    _caller: &Pid,
+    iter_ref: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Validate: input must be an integer (the IterRef from processes_iterator/0
+    // is `{0, []}`, so the IterRef integer is extracted by the Erlang wrapper).
+    let ref_val = match &iter_ref.0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    if ref_val != 0 {
+        // IterRef is non-zero: we already delivered the snapshot; return none.
+        return Ok(Term::atom(
+            erly_symbols::Atom::from_utf8(b"none").expect("static atom"),
+        ));
+    }
+
+    // IterRef == 0: collect the entire live pid snapshot in one batch.
+    // The Erlang wrapper will cache the list and drain it without calling back
+    // into this BIF until the list is exhausted. On exhaustion it calls with
+    // the returned IterRef (1), which hits the `ref_val != 0` branch above.
+    let pids: Vec<Term> = table
+        .iter_pids()
+        .map(|p| Term(Repr::Pid(Pid::new(p))))
+        .collect();
+    let pid_list = terms_to_list(pids);
+
+    // Return {1, [pid1, pid2, ...]} -- IterRef=1 marks "batch delivered".
+    Ok(Term(Repr::Tuple(vec![Term(Repr::Int(1)), pid_list])))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:group_leader/0
 // ---------------------------------------------------------------------------
 
@@ -5368,6 +5436,21 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 0,
         cost: 4,
         func: bif_processes_shim,
+    },
+    // --- erts_internal:processes_next/1 ---
+    //
+    // Underlying iterator for `erlang:processes_next/1` (OTP 28+). Returns a
+    // one-shot snapshot batch on IterRef=0; returns `none` on any other value.
+    // Needs the ProcessTable to enumerate live pids.
+    //
+    // OTP source: `erts/emulator/beam/erl_bif_info.c::processes_next_1`;
+    // `erts/preloaded/src/erlang.erl:5651` (wrapper).
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "processes_next",
+        arity: 1,
+        cost: 4,
+        func: bif_erts_internal_processes_next_shim,
     },
 ];
 
@@ -8378,5 +8461,109 @@ mod tests {
             pt.alias_table.is_empty(),
             "demonitor/2 must remove alias_table entry for a monitor/3 alias ref"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:processes_next/1
+    // -----------------------------------------------------------------------
+
+    /// Collect the pid-list from a `{IterRef, [Pid,...]}` tuple or panic.
+    fn extract_pid_list(t: &Term) -> Vec<Term> {
+        match &t.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                let mut pids = Vec::new();
+                let mut cur = &elems[1];
+                loop {
+                    match &cur.0 {
+                        Repr::Nil => break,
+                        Repr::Cons(cell) => {
+                            pids.push(cell.0.clone());
+                            cur = &cell.1;
+                        }
+                        _ => panic!("improper list in processes_next result"),
+                    }
+                }
+                pids
+            }
+            _ => panic!("expected {{IterRef, [Pids...]}} tuple, got {:?}", t),
+        }
+    }
+
+    #[test]
+    fn processes_next_returns_none_on_nonzero_iter_ref() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        // IterRef = 1 (non-zero) -> already exhausted -> none
+        let result =
+            bif_erts_internal_processes_next_inner(&caller, Term(Repr::Int(1)), &mut pt).unwrap();
+        assert_eq!(
+            result,
+            Term::atom(erly_symbols::Atom::from_utf8(b"none").unwrap()),
+            "processes_next with non-zero IterRef must return none"
+        );
+    }
+
+    #[test]
+    fn processes_next_returns_tuple_on_zero_iter_ref_empty_table() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        // IterRef = 0, table empty -> {1, []}
+        let result =
+            bif_erts_internal_processes_next_inner(&caller, Term(Repr::Int(0)), &mut pt).unwrap();
+        // Must be {1, []}
+        if let Repr::Tuple(elems) = &result.0 {
+            assert_eq!(elems.len(), 2);
+            assert_eq!(elems[0], Term(Repr::Int(1)));
+            assert!(matches!(elems[1].0, Repr::Nil));
+        } else {
+            panic!("expected tuple, got {:?}", result);
+        }
+    }
+
+    #[test]
+    fn processes_next_iterates_through_known_pids() {
+        let atom_table = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(atom_table.clone());
+
+        // Spawn two processes so they appear in the table.
+        pt.spawn(SpawnOpts::default());
+        pt.spawn(SpawnOpts::default());
+
+        let caller = make_pid();
+
+        // First call: IterRef = 0 -> should return all pids in one batch.
+        let batch =
+            bif_erts_internal_processes_next_inner(&caller, Term(Repr::Int(0)), &mut pt).unwrap();
+        let pids = extract_pid_list(&batch);
+        assert_eq!(pids.len(), 2, "first batch must contain all 2 spawned pids");
+        // All returned terms must be Pid variants.
+        for p in &pids {
+            assert!(
+                matches!(p.0, Repr::Pid(_)),
+                "each element must be a pid term"
+            );
+        }
+
+        // Second call: IterRef = 1 (returned by first batch) -> none.
+        let done =
+            bif_erts_internal_processes_next_inner(&caller, Term(Repr::Int(1)), &mut pt).unwrap();
+        assert_eq!(
+            done,
+            Term::atom(erly_symbols::Atom::from_utf8(b"none").unwrap()),
+            "second call must return none (iterator exhausted)"
+        );
+    }
+
+    #[test]
+    fn processes_next_badarg_on_non_integer() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        // Atom input -> badarg
+        let err = bif_erts_internal_processes_next_inner(
+            &caller,
+            Term::atom(erly_symbols::Atom::from_utf8(b"start").unwrap()),
+            &mut pt,
+        );
+        assert!(err.is_err(), "non-integer IterRef must return badarg");
     }
 }
