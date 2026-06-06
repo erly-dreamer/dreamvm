@@ -312,14 +312,24 @@ that warrants attention in the next session.
   + `mc_refill/1` ported from OTP source into dreamvm-bif-maps).
 - ~~**phash2 Resources stable zero.**~~ CLOSED in `22aadf9`.
 
-- **Per-VM isolation Phase 1.5 -- five more globals.** Phase 1
-  migrated `persistent_term::STORE` and threaded `Arc<SchedulerInfo>`.
-  Phase 1.5 must do the same for: `dreamvm-bif-erlang::lifecycle::
-  STORE` (cookie store), `IS_ALIVE_OVERRIDE`, `LIVE_NODE_ATOM`,
-  `dreamvm-bif-erlang::trace::TRACE_REGISTRY`, `dreamvm-resources::
-  socket_delivery::REGISTRY`. Any test that spawns two VMs sees
-  cross-contamination today. (Phase 2 -- documented earlier --
-  covers `async_bif::CURRENT_PID` thread-local.)
+- **Per-VM isolation Phase 1.5 -- four globals LANDED; socket_delivery
+  DEFERRED.** Phase 1 migrated `persistent_term::STORE` and threaded
+  `Arc<SchedulerInfo>`. Phase 1.5 landed cookie store, `IS_ALIVE_OVERRIDE`,
+  `LIVE_NODE_ATOM`, and `trace::TRACE_REGISTRY` as per-VM on the new
+  `dreamvm_bif_erlang::VmRegistries` struct held by the Scheduler and
+  installed via a slot-scoped `CURRENT_VM` thread-local (mirroring the
+  shipped `async_bif::set_current_pid` discipline). Two-VM isolation
+  probe in `dreamvm-bif-erlang/tests/per_vm_isolation.rs`.
+  `dreamvm-resources::socket_delivery::REGISTRY` is intentionally
+  DEFERRED to Phase 2: the registry is read by 30+ free-function call
+  sites in `dreamvm-bif-{inet,ssl}` plus `dreamvm-host-runtime`, and
+  the async reader tasks `tcp.rs::set_active_async` /
+  `udp.rs::set_active_async` / `tls.rs::set_active_async` spawn before
+  any slot context exists -- threading `Arc<Registry>` through those
+  closures touches every socket BIF and is a coherent refactor in its
+  own right. Phase 2 picks it up alongside the `async_bif::CURRENT_PID`
+  deferral. (Phase 2 -- documented earlier -- covers
+  `async_bif::CURRENT_PID` thread-local too.)
 
 ## Term repr / maps
 
@@ -481,7 +491,11 @@ Cross-cutting clusters. Per-crate detail in scope docs.
   `Scheduler`; threaded via `ProcessBifCtx`; interpreter intercepts
   before BifTable). `erlang:system_info(schedulers/smp_support/
   scheduler_id)` now reads from `ProcessBifCtx::scheduler_info` (also
-  landed in Phase 1). Remaining items needing Phase 2+:
+  landed in Phase 1). Phase 1.5 migrated `dreamvm-bif-erlang::
+  {lifecycle::{cookie_store, IS_ALIVE_OVERRIDE, LIVE_NODE_ATOM},
+  trace::TRACE_REGISTRY}` onto a per-VM `VmRegistries` struct held
+  by the Scheduler; installation goes through a slot-scoped
+  `CURRENT_VM` thread-local. Remaining items needing Phase 2+:
   - `socket_delivery::REGISTRY` -- process-wide `OnceLock<Mutex<Registry>>`.
     Threading into socket BIFs requires per-VM handle in BIF call path;
     deferred (30+ call sites in L6/L7 socket BIFs; requires threaded
