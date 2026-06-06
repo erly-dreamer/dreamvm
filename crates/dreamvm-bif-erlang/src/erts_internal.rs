@@ -108,7 +108,7 @@
 //! | `erts_internal:dist_ctrl_put_data/2` | Distribution control; dist-layer |
 //! | `erts_internal:new_connection/1` | WIRED (task #118) -- v0.6 stub: returns `{1, dist_handle_placeholder}` for any remote node; local node raises badarg |
 //! | `erts_internal:abort_pending_connection/2` | WIRED (task #118) -- v0.6 noop stub: returns `ok` |
-//! | `erts_internal:create_dist_channel/3` | Distribution; dist-layer |
+//! | `erts_internal:create_dist_channel/3` | WIRED (task #126) -- v0.6 stub: returns `{ok, dist_channel_placeholder}` for any well-formed call; full impl needs DistEntry state machine |
 //! | `erts_internal:gather_alloc_histograms/1` | WIRED (noop) -- returns 0; instrument:allocations/1 gets {error, not_enabled} |
 //! | `erts_internal:gather_carrier_info/1` | WIRED (noop) -- returns 0; instrument:carriers/1 gets {error, not_enabled} |
 //! | `erts_internal:gather_sched_wall_time_result/1` | Scheduler wall time async gather path deferred; sync path via `scheduler_wall_time/1` (task #120) covers the common case |
@@ -1599,6 +1599,73 @@ pub fn bif_erts_internal_ets_info_binary(_tab: Term) -> Result<Term, Exception> 
     Ok(Term::nil())
 }
 
+// ---------------------------------------------------------------------------
+// erts_internal:create_dist_channel/3  (task #126)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:create_dist_channel(Node, DistCtrlr, {Flags, Creation}) -> Result`.
+///
+/// Called by `erlang:setnode/3` (the Erlang-land entry point for
+/// `erlang:setnode/3`) during distribution channel setup.  The full
+/// implementation allocates a `DistEntry` for the remote node, verifies
+/// mandatory dist flags, and transitions the entry to the connected state,
+/// returning either `{ok, dist_handle()}` (connection up) or
+/// `{message, Ref}` (caller must wait for a completion message).
+///
+/// ## DREAM v0.6 stub
+///
+/// The full implementation requires the dist connection state machine
+/// (`DistEntry` lifecycle: idle -> pending -> connected -> exiting).
+/// This stub exists so that `net_kernel.erl` can call the BIF without
+/// hitting an `undef` error -- the surface is required before the state
+/// machine is built.
+///
+/// Returns `{ok, dist_channel_placeholder}` unconditionally.  The
+/// `setnode/3` caller pattern-matches on `{ok, DHandle}` and treats
+/// `DHandle` as an opaque handle; the placeholder satisfies the shape
+/// requirement without implementing real channel semantics.
+///
+/// Raises `badarg` when:
+/// - `Node` is not an atom.
+/// - `DistCtrlr` is not a pid or port.
+/// - The third argument is not a 2-tuple.
+///
+/// OTP source: `erts/emulator/beam/dist.c:5126`
+///   (`erts_internal_create_dist_channel_3`);
+///   `erts/preloaded/src/erts_internal.erl:867` (spec);
+///   `erts/preloaded/src/erlang.erl:6078` (`setnode/3` caller).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "create_dist_channel",
+    arity = 3,
+    cost = 2
+)]
+pub fn bif_erts_internal_create_dist_channel(
+    node: Term,
+    dist_ctrlr: Term,
+    opts: Term,
+) -> Result<Term, Exception> {
+    // Node must be an atom.
+    if !matches!(&node.0, Repr::Atom(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // DistCtrlr must be a pid or port.
+    if !matches!(&dist_ctrlr.0, Repr::Pid(_) | Repr::Port(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // Third argument must be a 2-tuple {Flags, Creation}.
+    if !matches!(&opts.0, Repr::Tuple(v) if v.len() == 2) {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // v0.6 stub: return {ok, dist_channel_placeholder}.
+    // Full impl: allocate/transition DistEntry, return {ok, real_dhandle}.
+    let placeholder = atom_named("dist_channel_placeholder");
+    Ok(Term(Repr::Tuple(vec![atom_named("ok"), placeholder])))
+}
+
 // NOTE: `erts_internal:ets_raw_first/1` and `erts_internal:ets_raw_next/2`
 // are implemented in `dreamvm-interp::dispatch_erts_internal_bif` (the
 // interp-layer dispatcher) because they need access to `EtsRegistry`, which
@@ -2331,4 +2398,77 @@ mod tests {
     // End-to-end coverage lives in `dreamvm-interp` tests that run with a
     // full ETS setup.  Smoke tests here cannot use the `_inner()` helpers for
     // those two BIFs because they are not registered as plain `#[bif]` functions.
+
+    // ---- erts_internal:create_dist_channel/3 (task #126) ----
+
+    /// create_dist_channel with valid arguments returns {ok, Placeholder}.
+    ///
+    /// The v0.6 stub returns `{ok, dist_channel_placeholder}` for any
+    /// well-formed call.  `erlang:setnode/3` treats the handle opaquely.
+    #[test]
+    fn create_dist_channel_returns_ok_tuple() {
+        // Synthesise a pid for the DistCtrlr argument.
+        let node = atom_named("other_node@host");
+        let ctrlr_pid = {
+            let n: erly_symbols::Atom = "local@host".parse().unwrap();
+            let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
+            Term(Repr::Pid(dreamvm_term::Pid::new(erl_pid)))
+        };
+        let opts = Term(Repr::Tuple(vec![int(0), int(6)]));
+        let r = bif_erts_internal_create_dist_channel_inner(node, ctrlr_pid, opts).unwrap();
+        if let Repr::Tuple(elems) = &r.0 {
+            assert_eq!(elems.len(), 2, "create_dist_channel must return a 2-tuple");
+            assert_eq!(elems[0], atom_named("ok"), "first element must be ok");
+            // The handle must be a non-empty/non-nil value (placeholder atom).
+            assert!(
+                !matches!(elems[1].0, Repr::Nil),
+                "dist handle must not be nil"
+            );
+        } else {
+            panic!("create_dist_channel must return a tuple, got {:?}", r);
+        }
+    }
+
+    /// create_dist_channel with a non-atom node raises badarg.
+    #[test]
+    fn create_dist_channel_non_atom_node_is_badarg() {
+        let ctrlr_pid = {
+            let n: erly_symbols::Atom = "local@host".parse().unwrap();
+            let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
+            Term(Repr::Pid(dreamvm_term::Pid::new(erl_pid)))
+        };
+        let opts = Term(Repr::Tuple(vec![int(0), int(6)]));
+        assert!(
+            bif_erts_internal_create_dist_channel_inner(int(42), ctrlr_pid, opts).is_err(),
+            "non-atom node must raise badarg"
+        );
+    }
+
+    /// create_dist_channel with an integer DistCtrlr raises badarg.
+    #[test]
+    fn create_dist_channel_non_pid_port_ctrlr_is_badarg() {
+        let node = atom_named("other_node@host");
+        let opts = Term(Repr::Tuple(vec![int(0), int(6)]));
+        assert!(
+            bif_erts_internal_create_dist_channel_inner(node, int(99), opts).is_err(),
+            "non-pid/non-port DistCtrlr must raise badarg"
+        );
+    }
+
+    /// create_dist_channel with a non-2-tuple opts raises badarg.
+    #[test]
+    fn create_dist_channel_bad_opts_is_badarg() {
+        let node = atom_named("other_node@host");
+        let ctrlr_pid = {
+            let n: erly_symbols::Atom = "local@host".parse().unwrap();
+            let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
+            Term(Repr::Pid(dreamvm_term::Pid::new(erl_pid)))
+        };
+        // 3-element tuple is not a valid 2-tuple opts.
+        let bad_opts = Term(Repr::Tuple(vec![int(0), int(6), int(1)]));
+        assert!(
+            bif_erts_internal_create_dist_channel_inner(node, ctrlr_pid, bad_opts).is_err(),
+            "non-2-tuple opts must raise badarg"
+        );
+    }
 }

@@ -1616,9 +1616,15 @@ fn bif_spawn_monitor_1(
 /// observable behaviour OTP exposes to callers, modulo the no-trap
 /// short-cut.
 ///
-/// Remote pids (different node) currently return `badarg`; OTP routes
-/// to `erts_internal:is_process_alive/2` for remote pids. v0.5 is
-/// single-node so the divergence is contained.
+/// Remote pids (different node) return `false`.  OTP checks if the
+/// remote node is reachable, then performs a synchronous
+/// monitor+demonitor dance via `erts_internal:is_process_alive/2`.
+/// DREAM is single-node; remote pids are not in the local process
+/// table so `ProcessTable::is_alive` returns `false` for them
+/// directly, which matches OTP's net result when the remote node is
+/// unreachable or the process does not exist.
+///
+/// Non-pid arguments raise `badarg` (OTP: `BIF_ERROR(BADARG)`).
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c:4060`
 /// (`is_process_alive_1`).
@@ -7126,6 +7132,23 @@ mod tests {
         let caller = make_pid();
         let result = bif_is_process_alive_inner(&caller, Term::int(42), &mut pt);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn is_process_alive_returns_false_for_remote_pid() {
+        // A pid on a different node is not in the local process table.
+        // OTP performs a dist probe and returns false when unreachable;
+        // DREAM returns false immediately (local table miss).
+        let mut pt = make_table();
+        let caller = make_pid();
+        let remote_node: erly_symbols::Atom = "other_node@host".parse().unwrap();
+        let remote_erl = erly_symbols::Pid::new(remote_node, 42, 0, 1);
+        let remote_term = Term(Repr::Pid(dreamvm_term::Pid::new(remote_erl)));
+        let result = bif_is_process_alive_inner(&caller, remote_term, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "false"),
+            "remote pid must report not-alive, got {result:?}"
+        );
     }
 
     // -----------------------------------------------------------------------

@@ -139,3 +139,11 @@ fn process_bifs_resolve_after_build_bif_table() {
         assert_resolves(&t, m, f, a);
     }
 }
+
+#[test]
+fn task_126_create_dist_channel_is_registered() {
+    // erts_internal:create_dist_channel/3 must be wired so that
+    // net_kernel can call it without hitting an undef at boot.
+    let t = table();
+    assert_resolves(&t, "erts_internal", "create_dist_channel", 3);
+}
