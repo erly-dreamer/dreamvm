@@ -31,7 +31,7 @@
 //!
 //! | BIF | Status | Notes |
 //! |-----|--------|-------|
-//! | `erts_internal:atomics_new/2` | WIRED | Backs `atomics:new/2` |
+//! | `erts_internal:atomics_new/2` | WIRED | Backs `atomics:new/2`; also registered natively as `atomics:new/2` |
 //! | `erts_internal:binary_to_integer/2` | WIRED | Alias to `erlang:binary_to_integer/2` logic |
 //! | `erts_internal:time_unit/0` | WIRED | Returns native Hz (1_000_000_000) |
 //! | `erts_internal:perf_counter_unit/0` | WIRED | Same as `time_unit/0` on this host |
@@ -227,10 +227,14 @@ fn atom_undefined() -> Term {
 // `EncodedOpts` is a bitmask: bit 0 set means signed (default).
 //
 // From OTP 29 `erl_bif_atomics.c`: `ERTS_AF_SIGNED = (1 << 0)`.
-// All other operations (get, put, add, add_get, exchange, compare_exchange,
-// info) are NIFs directly on the returned reference, so they live in
-// `atomics.erl` with `nif_error(undef)` fallbacks. DREAM implements those
-// as native BIFs registered under `atomics:*` below, bypassing the NIFs.
+// All other operations (get, put, add, add_get, sub, sub_get, exchange,
+// compare_exchange, info) are either NIFs (`nif_error(undef)` fallbacks) or
+// pure Erlang wrappers (sub/3, sub_get/3 delegate to add/3 and add_get/3).
+// DREAM implements all of them as native BIFs registered under `atomics:*`
+// below, bypassing both the NIFs and the Erlang wrappers.
+// `atomics:new/2` is also registered natively (it's a thin Erlang wrapper in
+// OTP that calls `erts_internal:atomics_new/2`; since DREAM bypasses atomics.erl,
+// the native registration is required).
 //
 // The returned opaque `atomics_ref()` is a `Repr::Resource` wrapping an
 // `Arc<AtomicsResource>`. OTP documents it as "a reference()" -- the
@@ -480,6 +484,119 @@ pub fn bif_atomics_info(ref_term: Term) -> Result<Term, Exception> {
             (atom_named("memory"), Term(Repr::Int(memory))),
         ];
         Ok(Term::map_from_pairs(pairs))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// atomics:new/2
+// ---------------------------------------------------------------------------
+
+/// `atomics:new(Arity, Opts) -> atomics_ref()`.
+///
+/// Native bypass for the preloaded `atomics.erl` `new/2` function, which OTP
+/// implements as a thin Erlang wrapper that calls `erts_internal:atomics_new/2`.
+/// Since DREAM bypasses the `atomics` module entirely (all `atomics:*` BIFs are
+/// registered natively here), `atomics:new/2` must be registered directly.
+///
+/// `Opts` is a list of `{signed, boolean()}` tuples. Default is signed (`true`).
+/// Unknown option tuples raise `badarg`.
+///
+/// OTP source: `erts/preloaded/src/atomics.erl` `new/2` + `encode_opts/2`;
+/// `erts/emulator/beam/erl_bif_atomics.c` `erts_internal_atomics_new_2`
+/// (OTP_SIGNED = 1 bsl 0, default = OPT_SIGNED).
+#[dreamvm_bif_macro::bif(module = "atomics", name = "new", arity = 2, cost = 2)]
+pub fn bif_atomics_new(arity: Term, opts: Term) -> Result<Term, Exception> {
+    let size = match &arity.0 {
+        Repr::Int(n) if *n > 0 => *n as usize,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // Decode [{signed, true|false}] into a bitmask. Default is signed (bit 0 set).
+    // OTP atomics.erl: `?OPT_DEFAULT = ?OPT_SIGNED = (1 bsl 0)`.
+    let mut opt_bits: i64 = 1; // default: signed
+    let mut cur = &opts;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                let (head, tail) = pair.as_ref();
+                // Each head must be `{signed, true|false}`.
+                match &head.0 {
+                    Repr::Tuple(elems) if elems.len() == 2 => {
+                        let key = &elems[0];
+                        let val = &elems[1];
+                        let is_signed_key = matches!(&key.0, Repr::Atom(a) if a.atom().as_str() == "signed");
+                        if !is_signed_key {
+                            return Err(Exception::badarg_no_interner());
+                        }
+                        match &val.0 {
+                            Repr::Atom(a) if a.atom().as_str() == "true" => {
+                                opt_bits |= 1;
+                            }
+                            Repr::Atom(a) if a.atom().as_str() == "false" => {
+                                opt_bits &= !1;
+                            }
+                            _ => return Err(Exception::badarg_no_interner()),
+                        }
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    let mode = if opt_bits & 1 != 0 {
+        AtomicsMode::Signed
+    } else {
+        AtomicsMode::Unsigned
+    };
+    let resource = AtomicsResource::new(size, mode).into_resource_ref();
+    Ok(Term(Repr::Resource(resource)))
+}
+
+// ---------------------------------------------------------------------------
+// atomics:sub/3  +  atomics:sub_get/3
+// ---------------------------------------------------------------------------
+
+/// `atomics:sub(Ref, Ix, Decr) -> ok`.
+///
+/// Atomically subtract `Decr` from the atomic at index `Ix`. Equivalent to
+/// `atomics:add(Ref, Ix, -Decr)`.
+///
+/// In OTP `atomics:sub/3` is a pure Erlang wrapper around `atomics:add/3`;
+/// there is no C BIF. DREAM registers it natively because the `atomics` module
+/// is bypassed (all `atomics:*` calls route here, never to the preloaded .beam).
+///
+/// OTP source: `erts/preloaded/src/atomics.erl` `sub/3` ->
+/// `?MODULE:add(Ref, Ix, -Decr)`.
+#[dreamvm_bif_macro::bif(module = "atomics", name = "sub", arity = 3, cost = 1)]
+pub fn bif_atomics_sub(ref_term: Term, index: Term, decr: Term) -> Result<Term, Exception> {
+    with_atomics(&ref_term, |a| {
+        let idx = atomics_cell_index(&index, a.cells.len())?;
+        let delta = int64_arg(&decr)?;
+        a.cells[idx].fetch_add(delta.wrapping_neg(), Ordering::SeqCst);
+        Ok(ok())
+    })
+}
+
+/// `atomics:sub_get(Ref, Ix, Decr) -> integer()`.
+///
+/// Atomically subtract `Decr` from the atomic at index `Ix` and return the
+/// new value. Equivalent to `atomics:add_get(Ref, Ix, -Decr)`.
+///
+/// In OTP `atomics:sub_get/3` is a pure Erlang wrapper around `atomics:add_get/3`;
+/// there is no C BIF. DREAM registers it natively because the `atomics` module
+/// is bypassed.
+///
+/// OTP source: `erts/preloaded/src/atomics.erl` `sub_get/3` ->
+/// `?MODULE:add_get(Ref, Ix, -Decr)`.
+#[dreamvm_bif_macro::bif(module = "atomics", name = "sub_get", arity = 3, cost = 1)]
+pub fn bif_atomics_sub_get(ref_term: Term, index: Term, decr: Term) -> Result<Term, Exception> {
+    with_atomics(&ref_term, |a| {
+        let idx = atomics_cell_index(&index, a.cells.len())?;
+        let delta = int64_arg(&decr)?;
+        let prev = a.cells[idx].fetch_add(delta.wrapping_neg(), Ordering::SeqCst);
+        Ok(Term(Repr::Int(prev.wrapping_add(delta.wrapping_neg()))))
     })
 }
 
@@ -2574,6 +2691,158 @@ mod tests {
     fn atomics_bad_opts() {
         // Bit 1 set -> unknown opt -> badarg.
         assert!(bif_erts_internal_atomics_new_inner(int(1), int(2)).is_err());
+    }
+
+    // ---- atomics:new/2 native bypass ----
+
+    fn list(items: Vec<Term>) -> Term {
+        let mut cur = Term(Repr::Nil);
+        for item in items.into_iter().rev() {
+            cur = Term(Repr::Cons(Box::new((item, cur))));
+        }
+        cur
+    }
+
+    fn tuple(elems: Vec<Term>) -> Term {
+        Term(Repr::Tuple(elems))
+    }
+
+    fn atom_term(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn atomics_new_signed_opts_list() {
+        // atomics:new(2, [{signed, true}]) -> resource, signed mode
+        let opts = list(vec![tuple(vec![atom_term("signed"), atom_term("true")])]);
+        let r = bif_atomics_new_inner(int(2), opts).unwrap();
+        let info = bif_atomics_info_inner(r).unwrap();
+        if let Repr::Map(pairs) = &info.0 {
+            let lookup = |key: &str| {
+                let k = atom_named(key);
+                pairs
+                    .iter()
+                    .find(|(kk, _)| kk == &k)
+                    .map(|(_, v)| v.clone())
+            };
+            assert_eq!(lookup("size"), Some(int(2)));
+            assert_eq!(lookup("min"), Some(int(i64::MIN)), "signed min = i64::MIN");
+        } else {
+            panic!("atomics:info/1 must return a map");
+        }
+    }
+
+    #[test]
+    fn atomics_new_unsigned_opts_list() {
+        // atomics:new(1, [{signed, false}]) -> resource, unsigned mode
+        let opts = list(vec![tuple(vec![atom_term("signed"), atom_term("false")])]);
+        let r = bif_atomics_new_inner(int(1), opts).unwrap();
+        let info = bif_atomics_info_inner(r).unwrap();
+        if let Repr::Map(pairs) = &info.0 {
+            let lookup = |key: &str| {
+                let k = atom_named(key);
+                pairs
+                    .iter()
+                    .find(|(kk, _)| kk == &k)
+                    .map(|(_, v)| v.clone())
+            };
+            assert_eq!(lookup("min"), Some(int(0)), "unsigned min = 0");
+        } else {
+            panic!("atomics:info/1 must return a map");
+        }
+    }
+
+    #[test]
+    fn atomics_new_empty_opts_is_signed_default() {
+        // atomics:new(3, []) -> signed (default)
+        let r = bif_atomics_new_inner(int(3), Term(Repr::Nil)).unwrap();
+        let info = bif_atomics_info_inner(r).unwrap();
+        if let Repr::Map(pairs) = &info.0 {
+            let lookup = |key: &str| {
+                let k = atom_named(key);
+                pairs
+                    .iter()
+                    .find(|(kk, _)| kk == &k)
+                    .map(|(_, v)| v.clone())
+            };
+            // Signed default: min = i64::MIN
+            assert_eq!(lookup("min"), Some(int(i64::MIN)));
+            assert_eq!(lookup("size"), Some(int(3)));
+        } else {
+            panic!("expected map");
+        }
+    }
+
+    #[test]
+    fn atomics_new_unknown_option_key_is_badarg() {
+        // {colour, red} is not a valid option.
+        let opts = list(vec![tuple(vec![atom_term("colour"), atom_term("red")])]);
+        assert!(bif_atomics_new_inner(int(1), opts).is_err());
+    }
+
+    #[test]
+    fn atomics_new_non_list_opts_is_badarg() {
+        assert!(bif_atomics_new_inner(int(1), atom_term("signed")).is_err());
+        assert!(bif_atomics_new_inner(int(1), int(1)).is_err());
+    }
+
+    // ---- atomics:sub/3 ----
+
+    #[test]
+    fn atomics_sub_decrements_and_returns_ok() {
+        // atomics:new(1, []) -> r; put(r,1,100); sub(r,1,30) -> ok; get(r,1) -> 70
+        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        bif_atomics_put_inner(r.clone(), int(1), int(100)).unwrap();
+        let result = bif_atomics_sub_inner(r.clone(), int(1), int(30)).unwrap();
+        assert_eq!(result, atom_named("ok"));
+        let cur = bif_atomics_get_inner(r, int(1)).unwrap();
+        assert_eq!(cur, int(70));
+    }
+
+    #[test]
+    fn atomics_sub_out_of_bounds_is_badarg() {
+        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        assert!(bif_atomics_sub_inner(r.clone(), int(0), int(1)).is_err());
+        assert!(bif_atomics_sub_inner(r, int(2), int(1)).is_err());
+    }
+
+    #[test]
+    fn atomics_sub_wraps_at_i64_min() {
+        // sub(r,1,1) from i64::MIN wraps to i64::MAX (two's-complement).
+        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        bif_atomics_put_inner(r.clone(), int(1), int(i64::MIN)).unwrap();
+        bif_atomics_sub_inner(r.clone(), int(1), int(1)).unwrap();
+        let cur = bif_atomics_get_inner(r, int(1)).unwrap();
+        assert_eq!(cur, int(i64::MAX));
+    }
+
+    // ---- atomics:sub_get/3 ----
+
+    #[test]
+    fn atomics_sub_get_returns_new_value() {
+        // put(r,1,50); sub_get(r,1,8) -> 42; get(r,1) -> 42
+        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        bif_atomics_put_inner(r.clone(), int(1), int(50)).unwrap();
+        let new_val = bif_atomics_sub_get_inner(r.clone(), int(1), int(8)).unwrap();
+        assert_eq!(new_val, int(42));
+        let cur = bif_atomics_get_inner(r, int(1)).unwrap();
+        assert_eq!(cur, int(42));
+    }
+
+    #[test]
+    fn atomics_sub_get_out_of_bounds_is_badarg() {
+        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        assert!(bif_atomics_sub_get_inner(r.clone(), int(0), int(1)).is_err());
+        assert!(bif_atomics_sub_get_inner(r, int(2), int(1)).is_err());
+    }
+
+    #[test]
+    fn atomics_sub_get_wraps_at_i64_min() {
+        // sub_get(r,1,1) from i64::MIN wraps to i64::MAX.
+        let r = bif_atomics_new_inner(int(1), Term(Repr::Nil)).unwrap();
+        bif_atomics_put_inner(r.clone(), int(1), int(i64::MIN)).unwrap();
+        let new_val = bif_atomics_sub_get_inner(r.clone(), int(1), int(1)).unwrap();
+        assert_eq!(new_val, int(i64::MAX));
     }
 
     // ---- binary_to_integer ----
