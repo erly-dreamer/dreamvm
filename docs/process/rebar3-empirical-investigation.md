@@ -1,5 +1,73 @@
 # rebar3 empirical investigation
 
+## Cliff #3: compile:file/2 -- investigation and resolution (2026-06-06)
+
+Both `compile:forms/2` and `compile:file/2` are now green.  Two bugs were
+found and fixed in this session:
+
+### Fix 1: `lists:keyfind/3` raises `badarg` for non-tuple list elements
+
+**Root cause:** DREAM's `lists:keyfind/3` (and `keysearch`, `keymember`) raised
+`badarg` when encountering a non-tuple element in the list.  OTP's C
+implementation silently skips non-tuples (`if (is_tuple(term)) { ... }`
+with no else branch; `erts/emulator/beam/erl_bif_lists.c:1302`).
+
+**Effect:** `compile:outfile/3` calls `lists:keyfind(outdir, 1, Opts)` where
+`Opts` contains the atom `binary` (prepended by `compile:forms/2` via
+`[binary|Opts++env_default_opts()]`).  DREAM's `keyfind` raised `badarg` on
+the atom.  The compiler's `internal_error/3` caught it and returned `error`,
+printing `"*** Internal compiler error ***"`.
+
+**Fix:** `crates/dreamvm-bif-lists/src/search.rs` -- changed `_ => Err(badarg)`
+to `_ => {}` (skip) in all three key BIFs.  Badarg still fires for improper
+lists (via `term_to_vec` returning `None`).
+
+**Probe:** `compile_forms_produces_loadable_beam_binary` -- un-ignored, green.
+
+### Fix 2: `io:setopts/2` and `io:getopts/1` ignored the IoDevice Pid
+
+**Root cause:** Both BIFs stored/read opts on the calling process only, ignoring
+the IoDevice argument entirely.  For non-Pid devices (stdout/stderr/prim_file)
+this is correct.  For a Pid device (file_io_server), the request must be
+forwarded as an `{io_request, Caller, Ref, Request}` message to the io_server,
+which replies with `{io_reply, Ref, Reply}`.
+
+**Effect:** `epp:read_encoding_from_file/2` (in `compile:file/2` path) calls:
+1. `io:setopts(File, [binary, {encoding, latin1}])` -- sets file_io_server to
+   binary mode so `file:read/2` returns binaries.
+2. `io:getopts(File)` -- reads current mode to restore it afterwards.
+With DREAM ignoring the Pid argument, the file_io_server stayed in list mode.
+`file:read/2` returned charlists.  `epp`'s `com/4` matches only binary patterns
+(`<<"\n", B/binary>>` etc.) so the first read raised `function_clause`.
+
+**Fix:** `crates/dreamvm-bif-erlang/src/io_format.rs`:
+- `bif_io_setopts_2`: when `io` arg is a `Repr::Pid`, sends
+  `{io_request, Caller, Ref, {setopts, Opts}}` and traps via `IoReplyFuture`
+  (always returns `ok`; discard the reply body).
+- `bif_io_getopts_1`: when `io` arg is a `Repr::Pid`, sends
+  `{io_request, Caller, Ref, getopts}` and traps via `IoReplyPassthrough`
+  (returns the actual opts list from the file_io_server).
+
+**Helper:** `send_io_request_to_pid` -- shared send + trap registration pattern
+matching `io.erl::execute_request/3` (`lib/stdlib/src/io.erl:1654`).  The
+file_io_server handles `{setopts, Opts}` and `getopts` in `io_request/2`
+(`lib/kernel/src/file_io_server.erl:382,386`).
+
+**OTP sources:**
+- `lib/stdlib/src/io.erl:1654` (`execute_request/3`)
+- `lib/stdlib/src/epp.erl:641` (`read_encoding_from_file/2`)
+- `lib/kernel/src/file_io_server.erl:382,386` (`setopts`/`getopts` handlers)
+
+**Probe:** `compile_file_produces_beam_file` -- green.
+
+**Residual noise:** `{io_reply, ...}` messages arrive in the epp server's mailbox
+after the trap future resolves.  The epp server prints `"Epp: unknown ..."` for
+these.  This is cosmetic: the messages are ignored and do not affect correctness.
+`send_with_token` fires the reply slot AND pushes to mailbox; suppressing the
+mailbox push would eliminate the noise (deferred).
+
+---
+
 ## Re-probe summary (v0.6 snapshot, 2026-06-06)
 
 Live probe added: `crates/dreamvm/tests/rebar3_probe.rs`. Exercises the
@@ -281,8 +349,8 @@ now resolved. Items marked **[CONFIRMED]** were verified by the live probe.
 | 1 | `erl_prim_loader:set_primary_archive/4` not wired: `badarg` | ALL (escript archive startup) | Medium (intercept in dispatch_erl_prim_loader) | **[CLOSED: wired, probe green]** |
 | 2 | `open_port` `use_stdio` option: `badarg` | compile, shell (dep fetch) | Trivial (2 lines in dreamvm-port/ops.rs) | v0.5 #1 |
 | 3 | `file:consult` / `file_io_server` (Chain A `file_server_2`) | init_config, beam_lib | Medium for file:consult (wired); Large for file_io_server (Up Next #2) | **[CLOSED: file:consult wired as Rust BIF]** |
-| 4 | `compile:file/2` + `compile:forms/2` chain (Repr::BitString, HAMT, 57-module auto-load) | compile, eunit, ct, release | Substantial (backlog: compile:forms/2 chain) | v0.5 #3 |
-| 5 | `cover:compile_beam/1` via `compile:forms/2` | eunit --cover, ct | Blocked on #4 | v0.5 #4 |
+| 4 | `compile:file/2` + `compile:forms/2` chain (Repr::BitString, HAMT, 57-module auto-load) | compile, eunit, ct, release | Substantial (backlog: compile:forms/2 chain) | **[CLOSED: both green after keyfind + io:setopts/getopts fixes -- see cliff-3 investigation]** |
+| 5 | `cover:compile_beam/1` via `compile:forms/2` | eunit --cover, ct | Blocked on #4 | Unblocked (compile:forms now green) |
 | 6 | io_server Phases B-D (`io:get_line`, interactive REPL) | shell | Plan Now item | v0.5 #5 |
 | 7 | inets/httpc application boot (dep fetching in online mode) | compile --deps | Unknown; use `REBAR_OFFLINE=1` to skip | v0.5 #6 |
 | 8 | `zip:create` compressed mode (zlib gap: `safeInflate`, deflate dict) | release | Medium (backlog BL-STDLIB-12) | v0.5 #7 |
