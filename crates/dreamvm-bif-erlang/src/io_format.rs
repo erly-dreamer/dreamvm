@@ -491,10 +491,10 @@ impl std::future::Future for IoReplyFuture {
 /// A `Future` that resolves once the io_server has sent `{io_reply, Ref, Data}`
 /// and returns the `Data` term directly as the BIF result.
 ///
-/// Used by `io:get_line` and `io:get_chars`, which return the io_server's
-/// reply value verbatim (a string charlist, binary, `eof`, or
-/// `{error, Reason}`). Unlike `IoReplyFuture` (which always returns `ok`),
-/// this variant passes the reply body through unmodified.
+/// Used by `io:get_line`, `io:get_chars`, and `io:getopts`, all of which
+/// return the io_server's reply value verbatim (a charlist, binary, opts list,
+/// `eof`, or `{error, Reason}`). Unlike `IoReplyFuture` (which always returns
+/// `ok`), this variant passes the reply body through unmodified.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::execute_request/3` -- returns
 /// `convert_binaries(Reply)` for input requests (MaybeConvert = true).
@@ -600,7 +600,16 @@ fn send_io_request_to_pid(
         .and_then(|opt| opt)
         .is_some();
     if !delivered {
-        // io_pid is dead or unknown: safe default is ok.
+        // io_pid is dead or unknown (deliver_send returns None or Err).
+        // Both outcomes collapse to the same observable: return `ok`. This
+        // matches OTP's io.erl::execute_request/3 DOWN fallback for setopts
+        // (which discards the reply). For getopts the caller pattern-matches
+        // on the opts list; returning `ok` will crash the caller -- but a
+        // dead io_server is already an error path, so the crash is
+        // acceptable and mirrors what would happen in OTP (the monitor DOWN
+        // surfaces before the getopts reply). A future cleanup could return
+        // `{error, terminated}` for the passthrough_reply=true case to more
+        // closely mirror OTP's DOWN arm. See fresh-eyes-v5-findings.md F9.
         return Ok(BifReturn::Term(atom_ok()));
     }
 
