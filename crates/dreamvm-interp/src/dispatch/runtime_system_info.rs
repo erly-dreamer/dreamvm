@@ -495,6 +495,39 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // (safe: observer_cli guards on an empty list).
         "alloc_util_allocators" => Some(Term(Repr::Nil)),
 
+        // `cpu_topology` -- detected CPU topology proplist.
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `am_cpu_topology`
+        //   -> `erts_get_cpu_topology_term(BIF_P, am_used)` (from erl_cpu_topology.c).
+        // OTP shape: a list of `{processor, [{core, [{thread, {logical, N}}]}]}` terms.
+        //
+        // DREAM has no hwloc/cpuid integration at v0.6. We report a
+        // single-processor single-NUMA topology with one thread-per-core
+        // using `std::thread::available_parallelism()` as the logical CPU count.
+        // This is an honest approximation sufficient for observer and scheduler
+        // binding tools. The `erlang:system_flag(cpu_topology, ...)` write path
+        // stores the user-supplied value (see stdlib.rs); this read path reflects
+        // the auto-detected default.
+        "cpu_topology" => {
+            let logical_count = std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1);
+            // Build: [{thread, {logical, N}}] for each logical CPU.
+            let mut threads = Term(Repr::Nil);
+            for i in (0..logical_count).rev() {
+                let logical = tuple(vec![atom("logical"), Term::from(i as i64)]);
+                let thread_entry = tuple(vec![atom("thread"), logical]);
+                threads = Term(Repr::Cons(Box::new((thread_entry, threads))));
+            }
+            // Wrap in a single {core, Threads} entry (one virtual core with all threads).
+            let core_entry = tuple(vec![atom("core"), threads]);
+            let core_list = Term(Repr::Cons(Box::new((core_entry, Term(Repr::Nil)))));
+            // Wrap in a single {processor, Cores} entry.
+            let processor = tuple(vec![atom("processor"), core_list]);
+            let topo = Term(Repr::Cons(Box::new((processor, Term(Repr::Nil)))));
+            Some(topo)
+        }
+
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
         // empirical Phase 3 loop will surface specific keys to add.)
