@@ -75,37 +75,36 @@
 //! The flag changes are queued (via the same pattern as `disconnect_node/1`)
 //! for the daemon's event loop to process.
 
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, RwLock};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
+use crate::vm_registries::current_or_fallback;
+
 // ---------------------------------------------------------------------------
-// Cookie store
+// Cookie store (task #39a -- per-VM)
 // ---------------------------------------------------------------------------
+//
+// The cookie store lives on the per-VM [`crate::vm_registries::VmRegistries`]
+// state installed by the Scheduler at slot start. Off-slot daemon seeds and
+// unit tests fall back to a process-wide singleton through
+// [`current_or_fallback`]; cross-VM isolation is preserved because each
+// Scheduler installs its own `Arc<VmRegistries>` per slot.
 
-#[derive(Default)]
-struct CookieStore {
-    default_cookie: String,
-    per_node: HashMap<String, String>,
-}
-
-fn cookie_store() -> &'static RwLock<CookieStore> {
-    static STORE: OnceLock<RwLock<CookieStore>> = OnceLock::new();
-    STORE.get_or_init(|| RwLock::new(CookieStore::default()))
-}
-
-/// Initialise the cookie store's default cookie.
+/// Initialise the cookie store's default cookie on the given per-VM
+/// registry.
 ///
-/// Called by the daemon boot path to seed the cookie from `-setcookie` or
-/// `~/.erlang.cookie` before any BEAM code runs. Silently overwrites any
-/// prior value; the daemon calls this at most once.
+/// Called by the daemon boot path to seed the cookie from `-setcookie`
+/// or `~/.erlang.cookie` before any BEAM code runs. Silently overwrites
+/// any prior value; the daemon calls this at most once per VM.
 ///
-/// Public so `dreamvm-cli::daemon_cmd` can seed it at boot.
-pub fn seed_default_cookie(cookie: &str) {
-    if let Ok(mut store) = cookie_store().write() {
+/// Task #39a: takes an explicit `&Arc<VmRegistries>` so a two-VM test
+/// (or future multi-tenant tooling) can seed each VM independently. The
+/// daemon retrieves the Arc via `Scheduler::vm_registries()`.
+pub fn seed_default_cookie(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>, cookie: &str) {
+    if let Ok(mut store) = vm.cookies.write() {
         store.default_cookie = cookie.to_owned();
     }
 }
@@ -114,7 +113,8 @@ pub fn seed_default_cookie(cookie: &str) {
 ///
 /// Returns an empty string when the store has not been seeded.
 pub fn get_default_cookie() -> String {
-    cookie_store()
+    let vm = current_or_fallback();
+    vm.cookies
         .read()
         .map(|s| s.default_cookie.clone())
         .unwrap_or_default()
@@ -199,8 +199,8 @@ pub(crate) fn read_hidden_peers_with_ids_bif() -> Vec<(String, u64)> {
 /// `nodes(this)` and `nodes(known)` in the BIF layer.
 pub(crate) fn local_node_term() -> dreamvm_term::Term {
     use dreamvm_term::Term;
-    if let Some(a) = LIVE_NODE_ATOM.get() {
-        Term::atom(a.clone())
+    if let Some(a) = live_node_atom() {
+        Term::atom(a)
     } else {
         static NONODE: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
         let a = NONODE
@@ -455,7 +455,7 @@ pub fn bif_is_alive() -> Result<Term, Exception> {
     // and is superseded when this BIF becomes process-aware.
     //
     // See the v0.6 deferred note in the scope doc.
-    let has_node_name = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    let has_node_name = is_alive_override();
     if has_node_name {
         Ok(atom_true())
     } else {
@@ -463,47 +463,77 @@ pub fn bif_is_alive() -> Result<Term, Exception> {
     }
 }
 
-/// Override flag for `is_alive/0`.
+/// Read the per-VM `is_alive` override (task #39b).
 ///
-/// Set to `true` by [`seed_node_alive`] when the daemon boots with a node name.
-/// Defaults to `false` (non-distributed).
-static IS_ALIVE_OVERRIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Replaces the prior `static IS_ALIVE_OVERRIDE: AtomicBool` global. The
+/// flag lives on the slot-scoped `VmRegistries`; off-slot callers (and
+/// unit tests) read through the process-wide fallback.
+pub(crate) fn is_alive_override() -> bool {
+    let vm = current_or_fallback();
+    vm.is_alive.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set the per-VM `is_alive` override (task #39b).
+///
+/// Replaces direct stores into the prior `static IS_ALIVE_OVERRIDE`. Test
+/// code uses this in place of `IS_ALIVE_OVERRIDE.store(...)`.
+#[cfg(test)]
+pub(crate) fn set_is_alive_override(alive: bool) {
+    let vm = current_or_fallback();
+    vm.is_alive
+        .store(alive, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Signal that the VM has a live node name, making `is_alive/0` return `true`.
 ///
 /// Called by `dreamvm-cli::daemon_cmd` when `config.node` is `Some(_)`.
-pub fn seed_node_alive(alive: bool) {
-    IS_ALIVE_OVERRIDE.store(alive, std::sync::atomic::Ordering::Relaxed);
+/// Task #39b: takes an explicit `&Arc<VmRegistries>` so two-VM tests
+/// can drive each VM's alive flag independently.
+pub fn seed_node_alive(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>, alive: bool) {
+    vm.is_alive
+        .store(alive, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The live node atom, seeded by the daemon at boot for distributed nodes.
-///
-/// Used by `term_to_binary` to substitute the actual node name into Pid terms
-/// that carry the `nonode@nohost` boot sentinel. OTP's `enc_term`
-/// (`erts/emulator/beam/external.c`) substitutes `erts_this_node` into any
-/// locally-owned Pid's node field at encode time; DREAM mirrors that at the
-/// BIF layer by reading this store.
-///
-/// `None` (the default) means non-distributed; the sentinel `nonode@nohost`
-/// is preserved verbatim.
-static LIVE_NODE_ATOM: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+// The live node atom, seeded by the daemon at boot for distributed nodes.
+//
+// Used by `term_to_binary` to substitute the actual node name into Pid terms
+// that carry the `nonode@nohost` boot sentinel. OTP's `enc_term`
+// (`erts/emulator/beam/external.c`) substitutes `erts_this_node` into any
+// locally-owned Pid's node field at encode time; DREAM mirrors that at the
+// BIF layer by reading this store.
+//
+// `None` (the default) means non-distributed; the sentinel `nonode@nohost`
+// is preserved verbatim.
+//
+// Task #39c: lives on the per-VM `VmRegistries`; previously was a process-
+// wide `static OnceLock<Atom>`. Off-slot callers (daemon seed, unit tests)
+// route through the fallback Arc.
 
 /// Seed the live node atom for `term_to_binary` pid-rewrite.
 ///
 /// Called by `dreamvm-cli::daemon_cmd` alongside `seed_node_alive`.
 /// After this call, `term_to_binary` substitutes the live node name for
 /// `nonode@nohost` in any Pid terms it encodes.
-pub fn seed_live_node(node_name: &str) {
-    if let Ok(atom) = erly_symbols::Atom::from_utf8(node_name.as_bytes()) {
-        let _ = LIVE_NODE_ATOM.set(atom);
+///
+/// Task #39c: takes an explicit `&Arc<VmRegistries>` so two-VM tests
+/// (and future tooling that holds multiple Schedulers) can seed each
+/// VM's live-node atom independently.
+pub fn seed_live_node(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>, node_name: &str) {
+    if let Ok(atom) = erly_symbols::Atom::from_utf8(node_name.as_bytes())
+        && let Ok(mut slot) = vm.live_node.write()
+    {
+        *slot = Some(atom);
     }
 }
 
 /// Return the live node atom if one has been seeded, otherwise `None`.
 ///
 /// Used by `term_to_binary/1,2` to rewrite `nonode@nohost` Pid node fields.
-pub(crate) fn live_node_atom() -> Option<&'static erly_symbols::Atom> {
-    LIVE_NODE_ATOM.get()
+/// Returns an owned clone since the atom now lives behind a per-VM `RwLock`
+/// rather than a `'static OnceLock`.
+pub(crate) fn live_node_atom() -> Option<erly_symbols::Atom> {
+    let vm = current_or_fallback();
+    vm.live_node.read().ok().and_then(|g| g.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -538,7 +568,7 @@ fn push_disconnect_request(node_name: &str) -> bool {
     // Distribution is "running" when IS_ALIVE_OVERRIDE is set: the daemon
     // has set it just before starting the dist handshake loop. This is the
     // same flag `erlang:is_alive/0` checks.
-    if !IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+    if !is_alive_override() {
         return false;
     }
     if let Ok(mut q) = disconnect_queue().lock() {
@@ -575,14 +605,16 @@ fn is_node_in_pool(node_name: &str) -> bool {
         || read_hidden_peers_bif().iter().any(|n| n == node_name)
 }
 
-/// Return the local node name as a `&str`, falling back to `"nonode@nohost"`.
+/// Return the local node name as an owned `String`, falling back to
+/// `"nonode@nohost"`.
 ///
 /// Used by `bif_disconnect_node` to detect a self-disconnect attempt.
-fn local_node_name_str() -> &'static str {
-    LIVE_NODE_ATOM
-        .get()
-        .map(|a| a.as_str())
-        .unwrap_or("nonode@nohost")
+/// Returns owned rather than `&'static str` because the underlying atom
+/// now lives behind a per-VM `RwLock` (task #39c).
+fn local_node_name_str() -> String {
+    live_node_atom()
+        .map(|a| a.as_str().to_owned())
+        .unwrap_or_else(|| "nonode@nohost".to_owned())
 }
 
 /// `erlang:disconnect_node/1` -- disconnect a dist peer.
@@ -621,7 +653,7 @@ pub fn bif_disconnect_node(node: Term) -> Result<Term, Exception> {
                 return Ok(atom(b"ignored"));
             }
             // Distribution not started.
-            if !IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+            if !is_alive_override() {
                 return Ok(atom(b"ignored"));
             }
             // Distribution running but node is not in the connection pool.
@@ -780,7 +812,8 @@ pub fn bif_set_cookie_1(cookie: Term) -> Result<Term, Exception> {
                      this is a security hazard for distributed nodes"
                 );
             }
-            if let Ok(mut store) = cookie_store().write() {
+            let vm = current_or_fallback();
+            if let Ok(mut store) = vm.cookies.write() {
                 store.default_cookie = s;
             }
             Ok(atom_true())
@@ -818,7 +851,8 @@ pub fn bif_set_cookie_2(node: Term, cookie: Term) -> Result<Term, Exception> {
         Repr::Atom(a) => a.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    if let Ok(mut store) = cookie_store().write() {
+    let vm = current_or_fallback();
+    if let Ok(mut store) = vm.cookies.write() {
         store.per_node.insert(node_str, cookie_str);
     }
     Ok(atom_true())
@@ -863,7 +897,9 @@ pub fn bif_get_cookie_1(node: Term) -> Result<Term, Exception> {
         Repr::Atom(a) => a.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let cookie = cookie_store()
+    let vm = current_or_fallback();
+    let cookie = vm
+        .cookies
         .read()
         .map(|s| {
             s.per_node
@@ -971,8 +1007,10 @@ mod tests {
 
     #[test]
     fn get_cookie_0_returns_nocookie_when_empty() {
-        // Seed with empty so we know the state.
-        seed_default_cookie("");
+        // Seed with empty so we know the state. Uses the fallback Arc
+        // (no slot active in unit-test context).
+        let vm = crate::vm_registries::current_or_fallback();
+        seed_default_cookie(&vm, "");
         let got = bif_get_cookie_0_inner();
         assert!(got.is_ok());
         match &got.unwrap().0 {
@@ -1000,7 +1038,7 @@ mod tests {
     fn disconnect_node_returns_ignored_when_not_alive() {
         with_lifecycle_lock(|| {
             // Ensure distribution is not active.
-            IS_ALIVE_OVERRIDE.store(false, std::sync::atomic::Ordering::Relaxed);
+            set_is_alive_override(false);
             let node = atom_term("some_node@host");
             let result = bif_disconnect_node_inner(node);
             assert!(result.is_ok());
@@ -1015,8 +1053,8 @@ mod tests {
     fn disconnect_node_returns_true_and_queues_when_alive() {
         with_lifecycle_lock(|| {
             // Temporarily set IS_ALIVE_OVERRIDE so the BIF thinks distribution is running.
-            let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-            IS_ALIVE_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let was_alive = is_alive_override();
+            set_is_alive_override(true);
             // Seed the node pool snapshot so the BIF sees "peer@host" as connected.
             update_node_pool(vec![("peer@host".to_owned(), 1)], vec![]);
             // Drain any pre-existing requests so we get a clean count.
@@ -1039,15 +1077,15 @@ mod tests {
 
             // Restore pool and alive flag.
             update_node_pool(vec![], vec![]);
-            IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
+            set_is_alive_override(was_alive);
         });
     }
 
     #[test]
     fn disconnect_node_returns_false_when_node_not_connected() {
         with_lifecycle_lock(|| {
-            let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-            IS_ALIVE_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let was_alive = is_alive_override();
+            set_is_alive_override(true);
             // Pool is empty -- "ghost@host" is not connected.
             update_node_pool(vec![], vec![]);
 
@@ -1067,17 +1105,17 @@ mod tests {
                 "no disconnect request should be queued for an unconnected node"
             );
 
-            IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
+            set_is_alive_override(was_alive);
         });
     }
 
     #[test]
     fn disconnect_node_returns_ignored_for_self() {
         with_lifecycle_lock(|| {
-            let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+            let was_alive = is_alive_override();
             // Self-disconnect is ignored regardless of distribution state.
             for alive in [false, true] {
-                IS_ALIVE_OVERRIDE.store(alive, std::sync::atomic::Ordering::Relaxed);
+                set_is_alive_override(alive);
                 // The local node is "nonode@nohost" when LIVE_NODE_ATOM is unset.
                 let self_node = atom_term("nonode@nohost");
                 let result = bif_disconnect_node_inner(self_node).expect("no exception expected");
@@ -1090,15 +1128,15 @@ mod tests {
                     other => panic!("expected ignored atom, got {other:?}"),
                 }
             }
-            IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
+            set_is_alive_override(was_alive);
         });
     }
 
     #[test]
     fn disconnect_node_returns_false_for_hidden_peer_absent_from_pool() {
         with_lifecycle_lock(|| {
-            let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-            IS_ALIVE_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let was_alive = is_alive_override();
+            set_is_alive_override(true);
             // Seed only a hidden peer; asking about a different node returns false.
             update_node_pool(vec![], vec![("hidden@host".to_owned(), 2)]);
 
@@ -1111,15 +1149,15 @@ mod tests {
 
             // Cleanup.
             update_node_pool(vec![], vec![]);
-            IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
+            set_is_alive_override(was_alive);
         });
     }
 
     #[test]
     fn disconnect_node_returns_true_for_hidden_connected_peer() {
         with_lifecycle_lock(|| {
-            let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-            IS_ALIVE_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let was_alive = is_alive_override();
+            set_is_alive_override(true);
             // Seed as a hidden peer.
             update_node_pool(vec![], vec![("hidden@host".to_owned(), 3)]);
             let _ = drain_disconnect_requests();
@@ -1134,7 +1172,7 @@ mod tests {
             assert_eq!(drained, vec!["hidden@host"]);
 
             update_node_pool(vec![], vec![]);
-            IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
+            set_is_alive_override(was_alive);
         });
     }
 

@@ -201,9 +201,7 @@ fn nonode_atom() -> &'static Atom {
 fn fresh_ref() -> ErlRef {
     let counter = dreamvm_term::next_ref_counter();
     let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-    let node = crate::lifecycle::live_node_atom()
-        .cloned()
-        .unwrap_or_else(|| nonode_atom().clone());
+    let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| nonode_atom().clone());
     ErlRef::new(node, 0, &[lo, hi, 0])
         .expect("fresh_ref: ErlRef::new must succeed with valid inputs")
 }

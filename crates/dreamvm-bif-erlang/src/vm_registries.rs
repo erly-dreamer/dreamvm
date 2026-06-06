@@ -1,0 +1,184 @@
+//! Per-VM mutable state previously held as process-wide `static OnceLock`s
+//! in [`crate::lifecycle`] and [`crate::trace`].
+//!
+//! ## Why this exists (task #39 -- per-VM isolation Phase 1.5)
+//!
+//! Phase 1 migrated `persistent_term::STORE` to per-VM by adding an
+//! `Arc<PersistentTermTable>` field on `Scheduler` and threading it via
+//! `ProcessBifCtx`. Phase 1.5 picks up the four remaining lifecycle + trace
+//! globals (cookie store, `is_alive` override, live-node atom, trace
+//! registry) and gives them the same per-VM ownership.
+//!
+//! ## Cross-VM isolation contract
+//!
+//! Each [`Scheduler`] owns one [`VmRegistries`] inside an `Arc`. The
+//! Scheduler installs that Arc into the slot-scoped thread-local
+//! [`CURRENT_VM`] at the top of every dispatch slot and clears it at the
+//! bottom, mirroring the existing
+//! [`dreamvm_resources::async_bif::set_current_pid`] / `clear_current_pid`
+//! pattern. BIFs that previously called `cookie_store()` etc. now go
+//! through [`with_cookie_store`] / [`with_live_node_atom`] /
+//! [`with_trace_registry`] / [`is_alive_override`] which read the
+//! thread-local; two VMs running in two threads see each their own Arc
+//! and never cross-contaminate.
+//!
+//! ## Why a thread-local access channel rather than `ProcessBifCtx`
+//! threading
+//!
+//! The [`crate::lifecycle`] and [`crate::trace`] BIFs are authored with
+//! the `#[bif]` macro (ADR 0003). That macro's generated wrappers do not
+//! carry a `ProcessBifCtx` reference into the body, and extending it to
+//! do so would invade every BIF crate. The thread-local mirrors the
+//! already-shipped `async_bif::CURRENT_PID` installation discipline and
+//! keeps the migration scoped to the four states without re-shaping the
+//! BIF authoring surface. Cross-VM isolation is achieved by the
+//! `Arc`-not-being-shared invariant: each scheduler thread installs its
+//! own `Arc<VmRegistries>` per slot.
+//!
+//! ## Daemon seed flow
+//!
+//! The daemon's `seed_default_cookie` / `seed_node_alive` /
+//! `seed_live_node` calls take an explicit `&Arc<VmRegistries>` -- the
+//! daemon gets it from `Scheduler::vm_registries()`. This means
+//! pre-slot seeds write into the Scheduler's actual Arc rather than a
+//! thread-local that has not been installed yet. Once the scheduler
+//! starts driving slots and installs the Arc into the thread-local,
+//! BIF read sites see the same data the daemon wrote.
+//!
+//! ## What is NOT in here
+//!
+//! `socket_delivery::REGISTRY` (Phase 2 deferral). That module has 30+
+//! call sites in `dreamvm-bif-{inet,ssl}` and `dreamvm-host-runtime`
+//! plus async closures captured by spawned reader tasks. The Phase 1.5
+//! brief explicitly allowed deferring it; see `docs/process/backlog.md`
+//! Per-VM isolation section.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use crate::trace::TraceRegistry;
+
+/// Cookie store: VM-wide default + per-node overrides.
+///
+/// Mirrors OTP's `auth` gen_server state: one default cookie returned by
+/// `erlang:get_cookie/0` and a `node_name -> cookie` map consulted by
+/// `erlang:get_cookie/1`.
+#[derive(Default)]
+pub struct CookieStore {
+    /// Default cookie returned by `erlang:get_cookie/0`; seeded by the
+    /// daemon at boot from `-setcookie` / `~/.erlang.cookie`.
+    pub default_cookie: String,
+    /// Per-node cookie overrides written by `erlang:set_cookie/2`.
+    pub per_node: HashMap<String, String>,
+}
+
+/// The four per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
+/// to per-Scheduler ownership.
+pub struct VmRegistries {
+    /// Cookie store consulted by `erlang:get_cookie/{0,1}` and written by
+    /// `erlang:set_cookie/{1,2}`. Replaces `lifecycle.rs`'s `cookie_store()`
+    /// `OnceLock<RwLock<CookieStore>>`.
+    pub cookies: RwLock<CookieStore>,
+    /// `true` once the daemon has signalled `seed_node_alive(true)`. Read
+    /// by `erlang:is_alive/0` and by the disconnect-queue gate inside
+    /// `erlang:disconnect_node/1`. Replaces `lifecycle.rs`'s
+    /// `static IS_ALIVE_OVERRIDE: AtomicBool`.
+    pub is_alive: std::sync::atomic::AtomicBool,
+    /// The live node atom assigned by `seed_live_node` at daemon boot.
+    /// `None` for non-distributed VMs (`nonode@nohost` semantics). Read
+    /// by `term_to_binary/{1,2}`, `make_ref/0`, `trace_delivered/1` and
+    /// the local-node helpers in `lifecycle.rs`. Replaces
+    /// `lifecycle.rs`'s `static LIVE_NODE_ATOM: OnceLock<Atom>`.
+    pub live_node: RwLock<Option<erly_symbols::Atom>>,
+    /// Trace pattern registry consulted by the interpreter's call hook
+    /// and written by `erlang:trace_pattern/{3,4}`. Replaces
+    /// `trace.rs`'s `static TRACE_REGISTRY: OnceLock<RwLock<TraceRegistry>>`.
+    pub trace: RwLock<TraceRegistry>,
+}
+
+impl VmRegistries {
+    /// Create an empty per-VM registry set.
+    pub fn new() -> Self {
+        Self {
+            cookies: RwLock::new(CookieStore::default()),
+            is_alive: std::sync::atomic::AtomicBool::new(false),
+            live_node: RwLock::new(None),
+            trace: RwLock::new(TraceRegistry::default()),
+        }
+    }
+}
+
+impl Default for VmRegistries {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+thread_local! {
+    /// The per-VM registries installed by the Scheduler driving the current
+    /// slot. `None` outside a slot (unit tests, off-slot BIF calls); BIFs
+    /// fall back to a process-wide default in that case (see
+    /// [`fallback_registries`]) so legacy unit tests that never set up a
+    /// Scheduler keep working.
+    static CURRENT_VM: RefCell<Option<Arc<VmRegistries>>> = const { RefCell::new(None) };
+}
+
+/// Install `vm` as the per-VM state for the running scheduler slot.
+///
+/// Called by `Scheduler::run_one` right before the dispatch slot starts;
+/// paired with [`clear_current_vm`] at slot end. The `Arc` is cheap to
+/// clone -- each Scheduler holds its own and installs the same `Arc`
+/// every slot.
+pub fn set_current_vm(vm: Arc<VmRegistries>) {
+    CURRENT_VM.with(|c| *c.borrow_mut() = Some(vm));
+}
+
+/// Remove the per-VM state from the slot-scoped thread-local.
+///
+/// Called by `Scheduler::run_one` right after the dispatch slot ends;
+/// paired with [`set_current_vm`] at slot start. After this call
+/// off-slot BIF readers fall back to [`fallback_registries`].
+pub fn clear_current_vm() {
+    CURRENT_VM.with(|c| *c.borrow_mut() = None);
+}
+
+/// The slot-scoped per-VM registries, if a scheduler slot is currently
+/// active on this thread.
+///
+/// Returns `None` for off-slot callers (the daemon's seed paths handle
+/// that by going through [`seed_current_or_fallback`] which writes the
+/// fallback when the slot-scoped Arc is absent).
+pub fn current_vm() -> Option<Arc<VmRegistries>> {
+    CURRENT_VM.with(|c| c.borrow().clone())
+}
+
+/// Process-wide fallback used by:
+///
+/// 1. The daemon's seed paths (`seed_default_cookie`, `seed_node_alive`,
+///    `seed_live_node`) when they run before the first scheduler slot
+///    installs `CURRENT_VM`.
+/// 2. Unit tests that exercise BIFs without spinning up a Scheduler.
+///
+/// The fallback is itself an `Arc<VmRegistries>` so cross-VM isolation
+/// still holds *between schedulers*: schedulers each carry their own
+/// `Arc` and install it; only off-slot legacy paths touch the fallback.
+/// Pre-1.0 we accept that off-slot daemon seeds and the fallback share
+/// state because there is exactly one daemon per process; multi-tenant
+/// is explicitly v0.6-OUT (CLAUDE.md trust model).
+pub fn fallback_registries() -> &'static Arc<VmRegistries> {
+    static FALLBACK: std::sync::OnceLock<Arc<VmRegistries>> = std::sync::OnceLock::new();
+    FALLBACK.get_or_init(|| Arc::new(VmRegistries::new()))
+}
+
+/// Either the slot-scoped current VM (when a scheduler slot is active)
+/// or the process-wide fallback (off-slot daemon seeds + unit tests).
+///
+/// The seed paths and the BIF read paths both go through this helper so
+/// a daemon seed that runs before the first slot still ends up visible
+/// to the slot-scoped reads (the Scheduler installs the daemon's
+/// `Arc<VmRegistries>` -- it shares ownership with the fallback when
+/// the daemon used [`seed_current_or_fallback`] before any slot ran).
+pub fn current_or_fallback() -> Arc<VmRegistries> {
+    current_vm().unwrap_or_else(|| Arc::clone(fallback_registries()))
+}

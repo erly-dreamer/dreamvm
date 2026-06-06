@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{BifTable, seed_live_node};
+use dreamvm_bif_erlang::{BifTable, VmRegistries, lifecycle::seed_live_node, vm_registries};
 use dreamvm_error::BifReturn;
 use dreamvm_process::{PidGenerator, ProcessTable, SpawnOpts};
 use dreamvm_term::{Repr, Term};
@@ -64,7 +64,13 @@ fn invoke_make_ref(t: &BifTable) -> Term {
 /// seeds the live node atom.
 #[test]
 fn make_ref_carries_live_node_after_dist_up() {
-    seed_live_node("testnode@127.0.0.1");
+    // Install a fresh per-VM registry into the slot-scoped thread-local
+    // so the seed lands somewhere `make_ref/0`'s read path will see.
+    // Standalone-test-binary isolation means no other test in this
+    // process touches the same Arc.
+    let vm = Arc::new(VmRegistries::new());
+    vm_registries::set_current_vm(Arc::clone(&vm));
+    seed_live_node(&vm, "testnode@127.0.0.1");
     let t = BifTable::new();
     let term = invoke_make_ref(&t);
     assert_eq!(

@@ -142,12 +142,21 @@ impl TraceRegistry {
     }
 }
 
-/// Global per-VM trace registry.  Populated by `trace_pattern/3`,
-/// consumed by the interpreter's call hook.
-pub static TRACE_REGISTRY: OnceLock<RwLock<TraceRegistry>> = OnceLock::new();
-
-fn registry() -> &'static RwLock<TraceRegistry> {
-    TRACE_REGISTRY.get_or_init(|| RwLock::new(TraceRegistry::default()))
+/// Per-VM trace registry accessor (task #39d).
+///
+/// Previously a `static OnceLock<RwLock<TraceRegistry>>`; now lives on the
+/// per-VM [`crate::vm_registries::VmRegistries`] state installed by the
+/// Scheduler at slot start. Off-slot callers (unit tests, ad-hoc readers)
+/// route through the process-wide fallback Arc so the existing test
+/// surface keeps working.
+///
+/// The helper returns the `Arc<VmRegistries>` and the caller follows up
+/// with `.trace.read()` / `.trace.write()`. Bracketing through the Arc
+/// rather than a `&'static RwLock<TraceRegistry>` keeps cross-VM
+/// isolation: two schedulers running in two threads see two different
+/// `Arc`s, never the same lock.
+fn trace_vm() -> std::sync::Arc<crate::vm_registries::VmRegistries> {
+    crate::vm_registries::current_or_fallback()
 }
 
 // ---------------------------------------------------------------------------
@@ -278,14 +287,16 @@ fn apply_trace_spec(
                 }
             }
             if spec_name == "all" {
-                let mut reg = registry().write().unwrap();
+                let vm = trace_vm();
+                let mut reg = vm.trace.write().unwrap();
                 update_new_process_flags(&mut reg, flags, tracer, caller, how);
             }
             Ok(count)
         }
 
         "new" | "new_processes" => {
-            let mut reg = registry().write().unwrap();
+            let vm = trace_vm();
+            let mut reg = vm.trace.write().unwrap();
             update_new_process_flags(&mut reg, flags, tracer, caller, how);
             Ok(0)
         }
@@ -494,7 +505,8 @@ fn apply_trace_pattern_body(
 
     let (call_count_flag, reset_flag) = parse_pattern_flag_list(flag_list);
 
-    let mut reg = registry().write().unwrap();
+    let vm = trace_vm();
+    let mut reg = vm.trace.write().unwrap();
     let key = match (m_opt, f_opt, a_opt) {
         (Some(m), Some(f), Some(a)) => MfaKey {
             module: m,
@@ -650,7 +662,8 @@ fn trace_info_body(
         }
 
         Repr::Atom(a) if matches!(a.atom().as_str(), "new" | "new_processes") => {
-            let reg = registry().read().unwrap();
+            let vm = trace_vm();
+            let reg = vm.trace.read().unwrap();
             trace_info_pid_item(
                 &item_name,
                 reg.new_process_flags,
@@ -700,7 +713,8 @@ fn trace_info_mfa_item_with_key(item: &str, key: &MfaKey) -> Result<Term, Except
             //
             // OTP source: `erl_bif_trace.c::trace_info_func` case
             // `am_call_count` -- reads `erts_smp_atomic_read_nob(&ci->call_count)`.
-            let reg = registry().read().unwrap();
+            let vm = trace_vm();
+            let reg = vm.trace.read().unwrap();
             if reg.call_count_enabled.contains(key) {
                 let count = reg.call_counts.get(key).copied().unwrap_or(0);
                 Term(Repr::Int(count as i64))
@@ -786,17 +800,15 @@ pub fn bif_trace_delivered(
     let (lo, hi) = ref_counter_words(counter);
     // Use the live node atom when distribution is up, else the nonode@nohost
     // boot sentinel -- same convention as `make_ref/0` and `fresh_ref`.
-    let node = crate::lifecycle::live_node_atom()
-        .cloned()
-        .unwrap_or_else(|| {
-            static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-            NONODE
-                .get_or_init(|| {
-                    erly_symbols::Atom::from_utf8(b"nonode@nohost")
-                        .expect("nonode@nohost is valid atom")
-                })
-                .clone()
-        });
+    let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| {
+        static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        NONODE
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"nonode@nohost")
+                    .expect("nonode@nohost is valid atom")
+            })
+            .clone()
+    });
     let ids = [lo, hi, 0u32];
     let er = ErlRef::new(node, 0, &ids).expect("valid ref");
     let ref_term = Term(Repr::Ref(Ref::new(er)));
@@ -1096,7 +1108,8 @@ pub fn emit_call_event(
                 arity: u32::MAX,
             },
         ];
-        let mut reg = registry().write().unwrap();
+        let vm = trace_vm();
+        let mut reg = vm.trace.write().unwrap();
         for key in &keys {
             if reg.call_count_enabled.contains(key) {
                 *reg.call_counts.entry(key.clone()).or_insert(0) += 1;
@@ -1330,7 +1343,8 @@ pub fn call_trace_active(
     if process_trace_flags & TRACE_CALLS == 0 {
         return false;
     }
-    let reg = registry().read().unwrap();
+    let vm = trace_vm();
+    let reg = vm.trace.read().unwrap();
 
     let exact = MfaKey {
         module: module.to_string(),
@@ -1440,7 +1454,8 @@ mod tests {
         let result = apply_trace_pattern_body(&mfa, &atom("true"), &nil()).unwrap();
         assert!(matches!(result.0, Repr::Int(1)));
 
-        let reg = registry().read().unwrap();
+        let vm = trace_vm();
+        let reg = vm.trace.read().unwrap();
         let key = MfaKey {
             module: "lists".to_string(),
             function: "sort".to_string(),

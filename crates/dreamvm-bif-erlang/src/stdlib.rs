@@ -1094,17 +1094,15 @@ pub fn bif_make_ref_0() -> Result<Term, Exception> {
 
     // Use the live node atom when distribution is up; fall back to the
     // nonode@nohost boot sentinel for a non-distributed node.
-    let node = crate::lifecycle::live_node_atom()
-        .cloned()
-        .unwrap_or_else(|| {
-            static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-            NONODE
-                .get_or_init(|| {
-                    erly_symbols::Atom::from_utf8(b"nonode@nohost")
-                        .expect("nonode@nohost is valid atom")
-                })
-                .clone()
-        });
+    let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| {
+        static NONODE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        NONODE
+            .get_or_init(|| {
+                erly_symbols::Atom::from_utf8(b"nonode@nohost")
+                    .expect("nonode@nohost is valid atom")
+            })
+            .clone()
+    });
 
     // 3-word ref: [lo, hi, 0]. OTP's `NEWER_REFERENCE_EXT` uses 3 words
     // for regular refs since OTP 24 (5 words are for alias-pid-refs only).

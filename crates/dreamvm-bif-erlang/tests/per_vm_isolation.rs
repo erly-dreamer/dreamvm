@@ -1,0 +1,144 @@
+//! Per-VM isolation contract for the lifecycle + trace registries
+//! (task #39 -- Phase 1.5).
+//!
+//! Two `VmRegistries` instances installed alternately into the per-thread
+//! `CURRENT_VM` slot must never see each other's state. This file is the
+//! direct correctness probe the task brief calls for: it spins up two
+//! independent registries, drives writes against each, and verifies the
+//! cookie store, `is_alive` override, live-node atom, and trace registry
+//! all isolate cleanly.
+//!
+//! # Why a standalone test binary
+//!
+//! `vm_registries::CURRENT_VM` is a thread-local. Running this in the
+//! main test binary would interact with whatever other tests left
+//! installed. A standalone binary is the same isolation pattern
+//! `ref_node_atom.rs` already uses.
+
+use std::sync::Arc;
+
+use dreamvm_bif_erlang::{
+    VmRegistries, clear_current_vm,
+    lifecycle::{get_default_cookie, seed_default_cookie, seed_live_node, seed_node_alive},
+    set_current_vm,
+    trace::{MatchSpecValue, MfaKey},
+};
+
+#[test]
+fn cookie_store_isolates_per_vm() {
+    let vm_a = Arc::new(VmRegistries::new());
+    let vm_b = Arc::new(VmRegistries::new());
+
+    seed_default_cookie(&vm_a, "alpha_cookie");
+    seed_default_cookie(&vm_b, "beta_cookie");
+
+    // Install VM A's Arc and read through the slot-scoped path.
+    set_current_vm(Arc::clone(&vm_a));
+    assert_eq!(get_default_cookie(), "alpha_cookie");
+    clear_current_vm();
+
+    // Install VM B's Arc and read through the slot-scoped path.
+    set_current_vm(Arc::clone(&vm_b));
+    assert_eq!(get_default_cookie(), "beta_cookie");
+    clear_current_vm();
+
+    // Direct read via the Arc also isolates.
+    assert_eq!(
+        vm_a.cookies.read().unwrap().default_cookie,
+        "alpha_cookie",
+        "VM A's cookie store retains its own value after switching"
+    );
+    assert_eq!(
+        vm_b.cookies.read().unwrap().default_cookie,
+        "beta_cookie",
+        "VM B's cookie store retains its own value after switching"
+    );
+}
+
+#[test]
+fn is_alive_override_isolates_per_vm() {
+    let vm_a = Arc::new(VmRegistries::new());
+    let vm_b = Arc::new(VmRegistries::new());
+
+    seed_node_alive(&vm_a, true);
+    seed_node_alive(&vm_b, false);
+
+    assert!(
+        vm_a.is_alive.load(std::sync::atomic::Ordering::Relaxed),
+        "VM A is alive after seeding"
+    );
+    assert!(
+        !vm_b.is_alive.load(std::sync::atomic::Ordering::Relaxed),
+        "VM B is not alive -- the other VM's seed does not bleed across"
+    );
+}
+
+#[test]
+fn live_node_atom_isolates_per_vm() {
+    let vm_a = Arc::new(VmRegistries::new());
+    let vm_b = Arc::new(VmRegistries::new());
+
+    seed_live_node(&vm_a, "alpha@host");
+    seed_live_node(&vm_b, "beta@host");
+
+    let a_node = vm_a
+        .live_node
+        .read()
+        .unwrap()
+        .clone()
+        .expect("VM A live node seeded");
+    let b_node = vm_b
+        .live_node
+        .read()
+        .unwrap()
+        .clone()
+        .expect("VM B live node seeded");
+
+    assert_eq!(a_node.as_str(), "alpha@host");
+    assert_eq!(b_node.as_str(), "beta@host");
+}
+
+#[test]
+fn trace_registry_isolates_per_vm() {
+    let vm_a = Arc::new(VmRegistries::new());
+    let vm_b = Arc::new(VmRegistries::new());
+
+    // Write distinct patterns into each VM's trace registry.
+    let key_a = MfaKey {
+        module: "mod_a".to_string(),
+        function: "f".to_string(),
+        arity: 1,
+    };
+    let key_b = MfaKey {
+        module: "mod_b".to_string(),
+        function: "g".to_string(),
+        arity: 2,
+    };
+
+    vm_a.trace
+        .write()
+        .unwrap()
+        .patterns
+        .insert(key_a.clone(), MatchSpecValue::Enable);
+    vm_b.trace
+        .write()
+        .unwrap()
+        .patterns
+        .insert(key_b.clone(), MatchSpecValue::Enable);
+
+    // VM A sees only A's pattern; VM B sees only B's pattern.
+    let a_view = vm_a.trace.read().unwrap();
+    assert!(a_view.patterns.contains_key(&key_a));
+    assert!(
+        !a_view.patterns.contains_key(&key_b),
+        "VM A must not see VM B's trace pattern"
+    );
+    drop(a_view);
+
+    let b_view = vm_b.trace.read().unwrap();
+    assert!(b_view.patterns.contains_key(&key_b));
+    assert!(
+        !b_view.patterns.contains_key(&key_a),
+        "VM B must not see VM A's trace pattern"
+    );
+}

@@ -116,6 +116,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::VmRegistries;
 use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
@@ -575,6 +576,17 @@ pub struct Scheduler {
     pending_halt: Option<i32>,
     /// Per-VM persistent-term store (Chain S Phase 1).
     persistent_term_table: Arc<PtTable>,
+    /// Per-VM lifecycle + trace registries (task #39 -- Phase 1.5).
+    ///
+    /// Holds the cookie store, `is_alive` override, live-node atom, and
+    /// trace pattern registry that previously lived as process-wide
+    /// `OnceLock` statics in `dreamvm_bif_erlang::{lifecycle, trace}`.
+    /// The Scheduler installs this Arc into the per-thread
+    /// `vm_registries::CURRENT_VM` slot around every dispatch step so
+    /// BIFs that previously read the static globals now route through
+    /// the VM-local state. Cross-VM isolation is preserved because each
+    /// Scheduler owns its own `Arc<VmRegistries>`.
+    vm_registries: Arc<VmRegistries>,
     /// Distribution buffer busy limit in bytes, from `+zdbbl`.
     ///
     /// Threaded into `ProcessBifCtx::scheduler_info` each slot so
@@ -728,9 +740,20 @@ impl Scheduler {
             pending_dist_replies: Vec::new(),
             pending_halt: None,
             persistent_term_table: Arc::new(PtTable::new()),
+            vm_registries: Arc::new(VmRegistries::new()),
             // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 (dist.h:213).
             dist_buf_busy_limit: 1_048_576,
         }
+    }
+
+    /// Per-VM lifecycle + trace registries (task #39).
+    ///
+    /// Exposed so the daemon's seed paths (`seed_default_cookie`,
+    /// `seed_node_alive`, `seed_live_node`) can target the Scheduler's
+    /// actual `Arc<VmRegistries>` before the first dispatch slot
+    /// installs it into the per-thread slot.
+    pub fn vm_registries(&self) -> Arc<VmRegistries> {
+        Arc::clone(&self.vm_registries)
     }
 
     /// Set the distribution buffer busy limit (from `+zdbbl`).
@@ -1491,6 +1514,13 @@ impl Scheduler {
             // checks `erts_system_monitor_long_schedule` after each context-out.
             let slot_start = std::time::Instant::now();
             async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
+            // Task #39: install this VM's lifecycle + trace registries for
+            // the slot so `dreamvm_bif_erlang::{lifecycle, trace}` BIFs see
+            // *this* Scheduler's state rather than a process-wide global.
+            // Paired with `clear_current_vm` after dispatch so cross-VM
+            // contamination is impossible when two Schedulers run on the
+            // same thread sequentially.
+            dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.vm_registries));
             let outcome = Dispatcher::new(
                 &mut task.interp,
                 &task.module,
@@ -1498,6 +1528,7 @@ impl Scheduler {
                 Some(&mut proc_ctx),
             )
             .run();
+            dreamvm_bif_erlang::clear_current_vm();
             async_bif::clear_current_pid();
             // Store elapsed as Duration for sub-ms precision comparison.
             let slot_elapsed = slot_start.elapsed();

@@ -919,14 +919,17 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
         },
     };
     // Seed the per-VM cookie store so `erlang:get_cookie/0` returns the right
-    // value even from inside BEAM code.
-    dreamvm_bif_erlang::seed_default_cookie(&cookie);
+    // value even from inside BEAM code. Task #39: the seeds go straight into
+    // the Scheduler's own `Arc<VmRegistries>` so a two-VM test wires each
+    // VM's identity to its own Scheduler.
+    let vm_regs = scheduler.vm_registries();
+    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
     // Signal `erlang:is_alive/0` that distribution is about to start.
-    dreamvm_bif_erlang::seed_node_alive(true);
+    dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
     // Seed the live node atom so `term_to_binary/1,2` rewrites the
     // `nonode@nohost` sentinel in locally-minted Pids to the real node name,
     // matching OTP's `enc_term` `erts_this_node` substitution.
-    dreamvm_bif_erlang::seed_live_node(&node_name);
+    dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
 
     // The EPMD daemon address: the resolved `[dist] epmd` / `--epmd-address`,
     // else the standard 127.0.0.1:4369. A private EPMD on an ephemeral port lets

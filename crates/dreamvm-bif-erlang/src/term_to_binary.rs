@@ -144,7 +144,7 @@ fn rewrite_nonode_pids(term: &Term) -> Term {
     let nonode = NONODE.get_or_init(|| {
         erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is valid")
     });
-    rewrite_pids_inner(term, nonode, live)
+    rewrite_pids_inner(term, nonode, &live)
 }
 
 fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symbols::Atom) -> Term {
