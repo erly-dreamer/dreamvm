@@ -52,28 +52,46 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Next:** `#36` (real OTP `application_controller` boot gen_server)
-is the Chain A keystone. `#47` (-shutdown_time enforcement) is
-blocked on it. `#39` (per-VM isolation Phase 1.5 -- five remaining
-globals) unblocks two-VM test correctness.
+**Next:** `#36` Chain A remaining 6 items (kernel AppKeys at runtime;
+placeholder-PID conflict; ac_tab pre-creation move; retire
+try_intercept_application_controller; synthesize kernelProcess
+directive; acceptance probe). `#47` (-shutdown_time enforcement) is
+blocked on `#36`.
 
-**Immediately next:** Pick up `#36` (Chain A) or `#39` (isolation)
-based on which surfaces the next failing acceptance probe first.
+**Immediately next:** Pick up `#36` substrate continuation (the
+chunks 1-3 landed this session need 4-9 next).
 
 ## Up next
 
-1. **`#36` Real OTP `application_controller`.** Chain A keystone.
-   Fixture infra landed; gen_server boot wiring is the remainder.
-   Unblocks `#47` and removes the placeholder PID intercept.
-2. **`#39` Per-VM isolation Phase 1.5.** Five remaining globals
-   (`lifecycle::STORE`, `IS_ALIVE_OVERRIDE`, `LIVE_NODE_ATOM`,
-   `trace::TRACE_REGISTRY`, `socket_delivery::REGISTRY`). Cross-VM
-   contamination today on any two-VM test.
-3. **Fresh-eyes review on the v0.6 sweep.** The session landed many
-   patches with limited cross-validation; a review pass on the
-   sched / signal / trace surfaces is overdue.
+1. **`#36` Chain A remainder.** 3 chunks landed (fixture, helper,
+   docs). 6 items remaining per backlog. Unblocks `#47`.
+2. **`#39e` socket_delivery::REGISTRY per-VM.** Deferred to Phase 2
+   with async_bif::CURRENT_PID. 30+ call sites; needs threading
+   `Arc<Registry>` through socket BIF call paths + reader-task
+   constructors.
+3. **Fresh-eyes review on the Phase 9 sweep.** This session landed
+   53 commits across many crates with limited cross-validation. A
+   review pass on the sched / signal / trace / per-VM substrate
+   surfaces is overdue.
 
 ## Last completed
+
+**Phase 9 parallel-agent fan-out -- ~37 backlog items + Chain A
+partial.** This session: per-VM isolation Phase 1.5 #39a-d landed
+(lifecycle::STORE, IS_ALIVE_OVERRIDE, LIVE_NODE_ATOM,
+trace::TRACE_REGISTRY -- single VmRegistries struct on Scheduler,
+slot-scoped CURRENT_VM thread-local, four-global two-VM probe);
+Chain A #36 partial (fixture embedded, pack_app_descriptor_term
+helper, docs); erts_internal audit #79 (10 stubbed + 50 missing
+documented) + 3 stub fixes #82 (get_dflags / processes_next /
+term_to_string); ssl cipher_suites + connection_information; DOP_FRAG
+send-side (erly); ref_to_list shape fix; match_spec unbound-Var
+compile error; atom-key map ordering OTP-faithful; strip_creation
+real stale-pid detection; peer module 5-blocker investigation +
+fixes for 3 (open_port hide/env, -progname synth, -user precedence,
+net_kernel:longnames, prim_inet:async_accept); per-VM Phase 1.5
+substrate; ~37 closures total. `#97` declined for BEAM-compat
+divergence; documented in backlog.
 
 **`#36` Chain A keystone -- substrate chunks 1+2 (partial).** OTP
 29.0.1 `application_controller.beam` embedded as a `dreamvm-test-
