@@ -73,7 +73,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
 
 use dreamvm_term::{Pid, Term};
@@ -431,22 +430,27 @@ pub fn current_registry() -> Option<Arc<SocketDeliveryRegistry>> {
     CURRENT_REGISTRY.with(|c| c.borrow().clone())
 }
 
-/// Process-wide fallback for off-slot callers (unit tests, daemon pre-slot
+/// Per-thread fallback for off-slot callers (unit tests, daemon pre-slot
 /// wiring).
 ///
 /// Cross-VM isolation still holds *between schedulers*: each Scheduler carries
 /// its own `Arc<SocketDeliveryRegistry>` and installs it; only off-slot legacy
-/// paths land here. Pre-1.0 we accept that off-slot daemon paths and the
-/// fallback share state because there is exactly one daemon per process and
-/// multi-tenant is explicitly v0.6-OUT (CLAUDE.md trust model).
-pub fn fallback_registry() -> &'static Arc<SocketDeliveryRegistry> {
-    static FALLBACK: OnceLock<Arc<SocketDeliveryRegistry>> = OnceLock::new();
-    FALLBACK.get_or_init(|| Arc::new(SocketDeliveryRegistry::new()))
+/// paths land here.  The fallback is **per OS thread** rather than
+/// process-wide so parallel cargo-test threads don't share registration
+/// state -- preserving the implicit isolation `cargo test` parallelism
+/// requires.  Pre-1.0 we accept that off-slot callers on the *same* thread
+/// share state; multi-tenant is explicitly v0.6-OUT (CLAUDE.md trust model).
+pub fn fallback_registry() -> Arc<SocketDeliveryRegistry> {
+    thread_local! {
+        static THREAD_FALLBACK: Arc<SocketDeliveryRegistry> =
+            Arc::new(SocketDeliveryRegistry::new());
+    }
+    THREAD_FALLBACK.with(Arc::clone)
 }
 
-/// The slot-scoped current registry, or the process-wide fallback when off-slot.
+/// The slot-scoped current registry, or the per-thread fallback when off-slot.
 pub fn current_or_fallback() -> Arc<SocketDeliveryRegistry> {
-    current_registry().unwrap_or_else(|| Arc::clone(fallback_registry()))
+    current_registry().unwrap_or_else(fallback_registry)
 }
 
 /// Register a socket on the currently-installed per-VM registry.

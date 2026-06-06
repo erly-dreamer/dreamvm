@@ -139,6 +139,7 @@ use dreamvm_resources::{
     socket_delivery,
 };
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
+use dreamvm_resources::async_bif::AsyncBifVmState;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
@@ -609,6 +610,18 @@ pub struct Scheduler {
     /// through the thread-local, which keeps the hot path off the
     /// `CURRENT_REGISTRY` lookup.
     socket_delivery_registry: Arc<SocketDeliveryRegistry>,
+    /// Per-VM async-BIF attribution state (task #39e -- Phase 2).
+    ///
+    /// Holds the current-slot pid used by socket/TLS BIFs (`tcp.rs`,
+    /// `tls.rs`) to stamp newly-created resources with their owner via
+    /// `async_bif::owning_pid_attribution`.  Previously the pid lived in a
+    /// bare `thread_local!` on `dreamvm_resources::async_bif`; that gave
+    /// effective per-scheduler isolation because each Scheduler owned its
+    /// OS thread, but the model broke once two Schedulers could share a
+    /// thread.  The `Arc` per Scheduler gives each VM its own backing
+    /// storage; install/clear around the slot mirrors the discipline used
+    /// for `VmRegistries` and `SocketDeliveryRegistry`.
+    async_bif_vm_state: Arc<AsyncBifVmState>,
     /// Distribution buffer busy limit in bytes, from `+zdbbl`.
     ///
     /// Threaded into `ProcessBifCtx::scheduler_info` each slot so
@@ -775,6 +788,7 @@ impl Scheduler {
             persistent_term_table: Arc::new(PtTable::new()),
             vm_registries: Arc::new(VmRegistries::new()),
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
+            async_bif_vm_state: Arc::new(AsyncBifVmState::new()),
             // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 (dist.h:213).
             dist_buf_busy_limit: 1_048_576,
             // OTP default: interactive (on-demand loading enabled).
@@ -1580,6 +1594,7 @@ impl Scheduler {
             // slot.  OTP: `check_monitor_long_schedule` in `beam_common.c:347`
             // checks `erts_system_monitor_long_schedule` after each context-out.
             let slot_start = std::time::Instant::now();
+            async_bif::set_current_vm_state(Arc::clone(&self.async_bif_vm_state));
             async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
             // Task #39: install this VM's lifecycle + trace registries for
             // the slot so `dreamvm_bif_erlang::{lifecycle, trace}` BIFs see
@@ -1598,6 +1613,7 @@ impl Scheduler {
             .run();
             socket_delivery::clear_current_registry();
             dreamvm_bif_erlang::clear_current_vm();
+            async_bif::clear_current_vm_state();
             async_bif::clear_current_pid();
             // Store elapsed as Duration for sub-ms precision comparison.
             let slot_elapsed = slot_start.elapsed();
