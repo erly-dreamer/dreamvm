@@ -15,11 +15,29 @@
 //!   -- --nocapture --ignored
 //! ```
 //!
-//! ## Observed failure (B1)
+//! ## Observed failure (B1) -- root cause: missing `erlang:setelement/3`
 //!
-//! The scheduler drains at ~120 slots (true deadlock -- all processes
-//! simultaneously Waiting) with `mnesia_tm` registered but `mnesia_rpc` (the
-//! next worker in `mnesia_kernel_sup`'s list) never starting.
+//! Root cause: `erlang:setelement/3` was absent from DREAM's BIF table.
+//! `mnesia_schema:do_set_schema/2` calls `wild/2` (line 279 of mnesia_schema.erl)
+//! which calls `setelement(1, Wp0, RecName)`. The missing BIF raised
+//! `error:undefined`, which propagated via `mnesia_sp:init_proc`'s catch ->
+//! `mnesia_monitor:terminate_proc` -> `mnesia_lib:fatal`. `fatal` called
+//! `mnesia_tm:get_info(2000)` (self-send + `receive after 2000`), parking
+//! the scheduler for 2 seconds. Observers saw a "true deadlock" at ~120 slots
+//! because the single-step `run_one` probe loop returned `Drained` before the
+//! 2-second timer fired.
+//!
+//! **Fix**: added `erlang:setelement/3` to `dreamvm-bif-erlang/src/stdlib.rs`.
+//!
+//! **After fix**: `mnesia:start()` completes. The next failure is
+//! `{aborted, {already_exists, {tidstore, 32, [], 1}}}` from
+//! `mnesia:create_table(my_tab, ...)`. `{tidstore, 32, [], 1}` is a
+//! `#tidstore{store=32}` record appearing as the table name in
+//! `verify(false, check_if_exists(Tab), {already_exists, Tab})` inside
+//! `make_create_table/1`. Pinpointing the exact DREAM bug requires Rust-level
+//! tracing of the Y-register state at the `put_tuple2` in `list2cs/2`; see
+//! `docs/process/mnesia-smoke-investigation.md` B1 residue.
+//!
 //! See `docs/process/mnesia-smoke-investigation.md` for the full analysis.
 
 use std::path::{Path, PathBuf};
@@ -295,8 +313,8 @@ run() ->
     );
 
     // Drive with a generous slot budget: mnesia supervisor tree is ~10 processes.
-    // The probe currently deadlocks at ~120 slots (B1); 2M confirms it is a
-    // true drain, not starvation.
+    // The probe currently fails at create_table (B1 residue after setelement fix).
+    // 2M confirms it is a true drain, not starvation.
     let result = drive_entry(&mut sched, &entry, 2_000_000);
 
     use dreamvm_term::Repr;

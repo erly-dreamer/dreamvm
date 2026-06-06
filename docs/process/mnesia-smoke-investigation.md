@@ -54,63 +54,91 @@ checks that all listed apps are running before starting mnesia.
 Probe already does this. stdlib starts cleanly under DREAM (the known prim_tty
 NIF gap causes `standard_error_sup` to restart once but does not block stdlib).
 
-## B1 -- scheduler deadlock during `mnesia_tm:init`
+## B1 -- scheduler deadlock during `mnesia_tm:init` (FIXED + RESIDUE)
 
-**Symptom**: after booting kernel + stdlib and calling `mnesia:start()`, the
-DREAM scheduler drains at ~120 `run_one()` slots. It is a true deadlock (not
-starvation): every process is simultaneously in `Waiting` state with no pending
-messages or runnable processes.
+**Symptom (observed)**: after booting kernel + stdlib and calling `mnesia:start()`,
+the DREAM scheduler drained at ~120 `run_one()` slots. Every process was
+simultaneously in `Waiting` state. `mnesia_tm` was registered but its mailbox
+held one message: `{Ref, info}` (a `#tidstore{store=32}` alias ref sent by
+`mnesia_tm:get_info/1` to itself).
 
-**Registered names at drain**: all mnesia workers through `mnesia_tm` are up
-(`mnesia_event`, `mnesia_ext_sup`, `mnesia_kernel_sup`, `mnesia_monitor`,
-`mnesia_subscr`, `mnesia_locker`, `mnesia_recover`, `mnesia_tm`). Missing:
-`mnesia_rpc`, `mnesia_checkpoint_sup`, `mnesia_controller`, `mnesia_late_loader`.
+**Root cause (confirmed)**: `erlang:setelement/3` was absent from DREAM's BIF
+table. `mnesia_schema:do_set_schema/2` calls `wild/2` at line 279 of
+mnesia_schema.erl: `setelement(1, Wp0, RecName)`. The missing BIF raised
+`error:undefined`, which propagated through `mnesia_sp:init_proc`'s catch
+block to `mnesia_monitor:terminate_proc` (non-shutdown/kill reason) to
+`mnesia_lib:fatal`. `fatal` called `mnesia_tm:get_info(2000)` which sends
+`{Alias, info}` to itself (a registered process sends to its own pid) and
+blocks in `receive ... after 2000`. The single-step `run_one()` probe loop
+returned `Drained` before the 2-second timer fired, making it look like a
+"true deadlock".
 
-**Interpretation**: `mnesia_kernel_sup` starts its nine workers in order
-(`mnesia_kernel_sup.erl:43-51`). `mnesia_rpc` is worker 6, immediately after
-`mnesia_tm`. The kernel_sup is blocked in `proc_lib:start_link` awaiting the
-`proc_lib:init_ack` from `mnesia_tm`. `mnesia_tm` is registered (step 1 of
-its `init`) but has not yet reached the `proc_lib:init_ack` call at line 129.
+Confirming trace from the error report logged by `mnesia_lib:report_fatal`:
+```
+** FATAL ** mnesia_tm crashed: {undefined,
+  [{erlang, setelement, 3, []},
+   {mnesia_schema, do_set_schema, 2, []},
+   ...]}
+```
 
-**Drain trace pattern**: in the final 60 `run_one()` results before drain,
-`mnesia_tm` (the `mnesia_sp` process wrapping it) alternates Yielded/Waiting
-with:
-- `global_name_server` -- for `global:set_lock` + `global:del_lock` multi_calls
-  inside `lock_schema()` / `unlock_schema()` (`mnesia_lib.erl:1376-1381`,
-  `mnesia_schema.erl:495-499`)
-- `mnesia_monitor` -- for `mnesia_monitor:mktab(schema, ...)` and
-  `mnesia_monitor:init()` gen_server calls
-- `mnesia_locker` -- TWO write-lock requests visible, indicating a
-  `schema_transaction` is in progress inside `mnesia_tm:init`
-
-A `schema_transaction` spawns a `schema_coordinator` process that sends
-`start_outer` to `mnesia_tm`, gets a transaction ID, then calls
-`wlock_table(schema)` which sends to the locker
-(`mnesia_schema.erl:680-691`, `mnesia_controller.erl:514-523`,
-`mnesia_locker.erl:845-846`). This is consistent with the locker activity in
-the trace. The exact call site within `mnesia_tm:init` that initiates this
-schema_transaction requires Rust-level message tracing to pin precisely.
+**Fix shipped**: `erlang:setelement/3` added to
+`crates/dreamvm-bif-erlang/src/stdlib.rs`. OTP source: `bif.c setelement_3`
+(line 3072). Returns a new tuple with element at 1-based position `Index`
+replaced by `Value`.
 
 **OTP source refs**:
-- `mnesia_tm.erl:88-130` -- full `init/1` body
-- `mnesia_schema.erl:151-172` -- `init(IgnoreFallback)` -> `read_schema` ->
-  `lock_schema` -> `init_backends`
-- `mnesia_lib.erl:1376-1378` -- `lock_table(Tab)` -> `global:set_lock`
-- `global.erl:632-648` -- `set_lock/3` with infinity retries
+- `mnesia_schema.erl:279` -- `wild/2` calls `setelement(1, Wp0, RecName)`
+- `mnesia_schema.erl:227-228` -- `do_set_schema/2` calls `wild/2`
+- `mnesia_lib.erl:973-979` -- `fatal/2` body
+- `mnesia_tm.erl:2227-2241` -- `get_info/1` self-send pattern
 - `mnesia_kernel_sup.erl:40-53` -- supervisor order; mnesia_rpc is child 6
 
-**Root cause hypothesis**: some interaction in `mnesia_schema:init` (called from
-`mnesia_tm:init`) either triggers a `schema_transaction` directly or via a
-path that sends to `mnesia_tm` before it is ready to receive, causing the
-single-threaded DREAM scheduler to deadlock. The `gen_server:multi_call` +
-alias routing path itself works correctly when exercised from a standalone
-process (verified in the probe: `global:set_lock` and `global:del_lock` both
-return normally from the probe process). The bug manifests specifically when
-the same path runs inside `mnesia_sp:init_proc`.
+**Status after fix**: `mnesia:start()` completes (all 9 `mnesia_kernel_sup`
+workers start). The probe now fails at the NEXT step: `mnesia:create_table`.
 
-**Estimated chunk size**: M (1-2 sessions). Requires adding per-message
-tracing (Rust-level) to identify the exact IPC that causes the deadlock, then
-fixing the scheduling model or the message delivery at that point.
+## B1 residue -- `create_table` fails with wrong Tab name
+
+**Symptom**: after the setelement fix, `mnesia:create_table(my_tab, ...)` returns
+`{aborted, {already_exists, {tidstore, 32, [], 1}}}`. The tuple
+`{tidstore, 32, [], 1}` is a `#tidstore{store=32}` record (ETS table ID 32).
+In `make_create_table/1` (`mnesia_schema.erl:1549-1551`), `Tab = Cs#cstruct.name`
+should be `my_tab` but is returning the `#tidstore` record.
+
+**Analysis**: `verify(false, check_if_exists(Tab), {already_exists, Tab})` fires
+with `Tab = {tidstore, 32, [], 1}`. Since the abort reason includes `Tab`, and
+`Tab = Cs#cstruct.name`, the `Cs` variable at the point of `make_create_table`
+must have a `#tidstore` record at its name-field position. This is inconsistent
+with `list2cs/2` which builds the cstruct correctly (confirmed via BEAM
+disassembly: the `put_tuple2` in list2cs/2 places the Name from Y(21) at
+position 1 of the cstruct tuple, and Y(21) is updated to `lists:sort(UserProps)`
+before the put_tuple2).
+
+**Suspected cause**: Y-register state corruption between `do_create_table_1`
+and `make_create_table` during the single-threaded scheduling of the
+schema_coordinator process. The exact mechanism is not yet pinpointed;
+candidates are:
+1. A DREAM bug in how `{init_yregs, [...]}` interacts with the Y-stack after
+   `{call_last}` tail calls (possibly wrong y_top at the `lists:sort` calls
+   that populate Y(21) in list2cs/2).
+2. A misidentified `Cs` variable at the call site for `make_create_table` --
+   the BEAM register that holds `Cs` may be overwritten by an intermediate
+   result between `do_create_table_1`'s `get_tid_ts_and_lock` return and the
+   `make_create_table` call.
+
+**How to confirm**: add DREAM-level Y-register tracing at the `put_tuple2`
+instruction in list2cs/2 (or a targeted `eprintln!` in `op_put_tuple` gated
+on tuple size == 20 with tag == cstruct) and re-run the probe. The expected
+tuple is `{cstruct, my_tab, set, [nonode@nohost], ...}`. If the name field is
+wrong, it confirms the Y-register state at that instruction.
+
+**Estimated chunk size**: S-M (1 session). The setelement fix is the gate-level
+change; this residue is the next actionable item for B1 green smoke.
+
+**OTP source refs for residue**:
+- `mnesia_schema.erl:1549-1551` -- `make_create_table/1` -> `Tab = Cs#cstruct.name`
+- `mnesia_schema.erl:1534-1541` -- `do_create_table/1` -> `api_list2cs` -> `Cs`
+- `mnesia_schema.erl:793-886` -- `list2cs/2` body; critical put_tuple2 at line 875
+- `mnesia_schema.erl:1544-1547` -- `do_create_table_1/1`
 
 ## B2 -- `file_server_2` gate for disc_copies
 
@@ -159,16 +187,18 @@ first, then dets).
 
 | ID | Blocker | OTP file:line | Chunk | Gate |
 |----|---------|---------------|-------|------|
-| B1 | Scheduler deadlock in `mnesia_tm:init` schema lock path | `mnesia_tm.erl:88-130`, `mnesia_schema.erl:151-172`, `mnesia_lib.erl:1376` | M | Standalone |
+| B1 | Missing `erlang:setelement/3` BIF (FIXED) | `mnesia_schema.erl:279`, `bif.c:3072` | XS | Standalone |
+| B1r | `create_table` wrong Tab name (`#tidstore` instead of `my_tab`) | `mnesia_schema.erl:1549-1551`, `list2cs/2` put_tuple2 | S-M | Standalone |
 | B2 | `file_server_2` absent for `disc_copies` / disk I/O | `mnesia_tm.erl:107-112`, `kernel/file.erl:3024` | XL | Chain A `file_server_2` |
 | B3 | `dets` absent for `disc_only_copies` / schema.DAT | `mnesia_schema.erl:538-560`, `mnesia_lib.erl:1384` | XL | Chain A `file_server_2` |
 
 ## Order of attack
 
-1. **B1 first**: add Rust-level IPC tracing in the scheduler to identify the
-   exact message that creates the deadlock during `mnesia_tm:init`. Once the
-   site is known, the fix is likely small (message ordering or a missing BIF
-   path). All three mnesia smoke steps (start, create_table, transactions)
+1. **B1r next** (setelement fix landed): trace Y-register state at `put_tuple2`
+   in `list2cs/2` to find why `Cs#cstruct.name` returns a `#tidstore` record
+   instead of `my_tab`. Fix the underlying DREAM interpreter bug. Once
+   `create_table` passes, attempt write and read transactions. All three mnesia
+   smoke steps (start, create_table, transactions)
    require B1 to be green.
 
 2. **B2/B3 after Chain A**: both disc storage variants gate on `file_server_2`
@@ -183,7 +213,7 @@ first, then dets).
 - `proc_lib:start_link` with `proc_lib:init_ack` `{ack, Pid, Return}` matching
   (verified)
 - `application:ensure_all_started(stdlib)` boots stdlib cleanly
-- mnesia supervisor tree starts through `mnesia_tm` (9 of 9 workers start up to
-  and including mnesia_tm before the deadlock)
+- mnesia supervisor tree starts through all 9 workers (after setelement fix)
 - `schema_location=ram` avoids disk_log/dets/file_server_2 entirely for the
   `mnesia:start()` path (the ram-only schema branch is correctly taken)
+- `erlang:setelement/3` (fixed: adds `dreamvm-bif-erlang/src/stdlib.rs`)
