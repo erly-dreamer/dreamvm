@@ -411,6 +411,60 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(Term::from(creation as i64))
         }
 
+        // ---------------------------------------------------------------------------
+        // observer_cli unblock keys (B4 -- Phase 10 observer_cli investigation)
+        // ---------------------------------------------------------------------------
+
+        // `port_parallelism` -- whether the emulator enables async port I/O.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_port_parallelism`;
+        // returns `true` when `+A 0` is NOT in effect (ERTS uses async threads).
+        // DREAM uses tokio for async I/O, not the ERTS port-parallelism flag.
+        // Return `false` (the conservative value matching `-port_parallelism false`).
+        "port_parallelism" => Some(atom("false")),
+
+        // `multi_scheduling` -- state of the multi-scheduler flag.
+        // OTP: `enabled` | `disabled` | `blocked` | `blocked_normal`.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_multi_scheduling`.
+        // DREAM is single-scheduler at v0.6; there is nothing to block or enable.
+        "multi_scheduling" => Some(atom("disabled")),
+
+        // `kernel_poll` -- whether ERTS kernel-poll (kqueue/epoll) is active.
+        // OTP: returns `true` when started with `+K true`; the emulator uses
+        // kernel poll for I/O. OTP source: `erl_bif_info.c::system_info_1`
+        // `am_kernel_poll`. DREAM uses tokio (epoll under the hood) but does
+        // not expose an ERTS-style `+K` flag. Return `false` (no ERTS kernel poll).
+        "kernel_poll" => Some(atom("false")),
+
+        // `threads` -- whether the emulator uses async I/O threads.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_threads`;
+        // returns `true` when async thread pool is active (default for the
+        // `+A` flag > 0). Cargo always compiles with Rust std threading;
+        // the Tokio runtime uses threads. Return `true`.
+        "threads" => Some(atom("true")),
+
+        // `system_architecture` -- target triple as a charlist.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_system_architecture`;
+        // returns a null-terminated C string from `erts_sys_info.h` compiled in.
+        // DREAM uses `std::env::consts` for the compile-time triple components.
+        // Format: "<arch>-<vendor>-<os>" mirroring OTP's `$ERTS_BUILD_FLAGS`.
+        "system_architecture" => {
+            let arch = std::env::consts::ARCH;
+            let os = std::env::consts::OS;
+            // Build a string that looks like the OTP triple, e.g.
+            // "x86_64-unknown-linux-gnu" on Linux x86_64.
+            let triple = format!("{arch}-unknown-{os}-gnu");
+            Some(charlist_from_str(&triple))
+        }
+
+        // `alloc_util_allocators` -- list of ERTS allocator names.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_alloc_util_allocators`;
+        // returns a list of atoms naming the active alloc_util allocators
+        // (e.g. `[temp_alloc, sl_alloc, std_alloc, ll_alloc, eheap_alloc, ...]`).
+        // Used by `observer_cli_system:sys_info/1` to populate the allocator
+        // table. DREAM has no ERTS alloc_util allocators; return `[]`
+        // (safe: observer_cli guards on an empty list).
+        "alloc_util_allocators" => Some(Term(Repr::Nil)),
+
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
         // empirical Phase 3 loop will surface specific keys to add.)

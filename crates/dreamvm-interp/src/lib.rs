@@ -3693,8 +3693,26 @@ fn dispatch_erlang_runtime_bif(
     // Remaining arms: system_info, memory, statistics.
     match (func_name, arity) {
         ("system_info", 1) => {
+            // Atom-form key: e.g. erlang:system_info(otp_release).
+            // Tuple-form key: e.g. erlang:system_info({wordsize, internal}).
+            // OTP source: erl_bif_info.c::system_info_1 -- handles both
+            // atom keys and specific tuple keys like {wordsize, internal|external}.
             let key = match &args[0].0 {
                 Repr::Atom(a) => a.atom().as_str().to_string(),
+                Repr::Tuple(elems) if !elems.is_empty() => {
+                    // Synthesise a string key from the tuple shape so
+                    // `system_info_value` can handle it with a single match arm.
+                    // Supported shapes:
+                    //   {wordsize, internal} -> "wordsize_internal"
+                    //   {wordsize, external} -> "wordsize_external"
+                    // Unknown tuple shapes fall through to badarg (OTP-compat).
+                    match (&elems[0].0, elems.get(1).map(|t| &t.0)) {
+                        (Repr::Atom(head), Some(Repr::Atom(tail))) => {
+                            format!("{}_{}", head.atom().as_str(), tail.atom().as_str())
+                        }
+                        _ => return Some(Err(Exception::badarg_no_interner())),
+                    }
+                }
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
             match dispatch::runtime_system_info::system_info_value(&key, ctx) {

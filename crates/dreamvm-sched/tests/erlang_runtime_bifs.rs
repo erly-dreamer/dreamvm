@@ -1831,3 +1831,133 @@ fn scheduler_wall_time_re_enable_resets_accumulators() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `erlang:system_info({wordsize, internal|external})` -- tuple-form key (B3).
+///
+/// OTP source: `erl_bif_info.c::system_info_1` handles `{wordsize, internal}`
+/// and `{wordsize, external}` as two-element tuple keys.  On 64-bit hosts both
+/// return 8.  DREAM's dispatch previously only handled atom-form keys, causing
+/// `badarg` for tuple keys.
+#[test]
+fn erlang_system_info_wordsize_tuple_form_returns_integer() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sysinfo-wordsize-tuple");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_sysinfo_wordsize",
+        "-module(erlang_sysinfo_wordsize).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             WI = erlang:system_info({wordsize, internal}),\n\
+             WE = erlang:system_info({wordsize, external}),\n\
+             {WI, WE}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_sysinfo_wordsize");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2, "expected {{WI, WE}}");
+
+    // Both should be positive integers (4 or 8 on 32/64-bit).
+    for (label, elem) in [
+        ("wordsize_internal", &elems[0]),
+        ("wordsize_external", &elems[1]),
+    ] {
+        match &elem.0 {
+            Repr::Int(n) => {
+                assert!(*n == 4 || *n == 8, "{label} must be 4 or 8, got {n}");
+            }
+            other => panic!("{label} must be an integer, got {other:?}"),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:system_info/1` B4 observer_cli keys: `port_parallelism`,
+/// `multi_scheduling`, `kernel_poll`, `threads`, `system_architecture`,
+/// `alloc_util_allocators`.
+///
+/// These were all previously `badarg`.  OTP sources:
+///   `erl_bif_info.c::system_info_1` `am_port_parallelism`,
+///   `am_multi_scheduling`, `am_kernel_poll`, `am_threads`,
+///   `am_system_architecture`, `am_alloc_util_allocators`.
+#[test]
+fn erlang_system_info_observer_cli_keys_return_correct_shapes() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sysinfo-observer-cli");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_sysinfo_observer_cli",
+        "-module(erlang_sysinfo_observer_cli).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             PP  = erlang:system_info(port_parallelism),\n\
+             MS  = erlang:system_info(multi_scheduling),\n\
+             KP  = erlang:system_info(kernel_poll),\n\
+             TH  = erlang:system_info(threads),\n\
+             SA  = erlang:system_info(system_architecture),\n\
+             AUA = erlang:system_info(alloc_util_allocators),\n\
+             {PP, MS, KP, TH, SA, AUA}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_sysinfo_observer_cli");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 6-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 6, "expected 6-tuple, got {value:?}");
+
+    // port_parallelism: `false` atom.
+    match &elems[0].0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "false", "port_parallelism must be false"),
+        other => panic!("port_parallelism must be atom, got {other:?}"),
+    }
+
+    // multi_scheduling: `disabled` atom (DREAM is single-scheduler).
+    match &elems[1].0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "disabled",
+            "multi_scheduling must be disabled"
+        ),
+        other => panic!("multi_scheduling must be atom, got {other:?}"),
+    }
+
+    // kernel_poll: `false` atom (DREAM uses tokio, not ERTS poll).
+    match &elems[2].0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "false", "kernel_poll must be false"),
+        other => panic!("kernel_poll must be atom, got {other:?}"),
+    }
+
+    // threads: `true` atom (cargo always compiles with Rust std threading).
+    match &elems[3].0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true", "threads must be true"),
+        other => panic!("threads must be atom, got {other:?}"),
+    }
+
+    // system_architecture: a non-empty charlist.
+    match &elems[4].0 {
+        Repr::Cons(_) => {}
+        Repr::Nil => panic!("system_architecture must be a non-empty charlist"),
+        other => panic!("system_architecture must be a charlist, got {other:?}"),
+    }
+
+    // alloc_util_allocators: [] (DREAM has no ERTS alloc_util allocators).
+    match &elems[5].0 {
+        Repr::Nil => {}
+        other => panic!("alloc_util_allocators must be [], got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
