@@ -281,3 +281,66 @@ proptest! {
         prop_assert_eq!(t, t2, "t != t.clone() for the same term");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Regression: deep cons chains must not overflow the Rust thread stack.
+//
+// Before the iterative Hash/Eq/Ord fixes, Term::hash, Term::eq, and Term::cmp
+// all recursed on the cons tail -- one Rust frame per list element. The GC
+// HashSet change (ff533f39) builds a HashSet<&Term> from the root set and
+// calls hash + eq on every heap term; a long list in a root register caused
+// an immediate stack overflow during Phoenix boot (see issue #197).
+//
+// These tests exercise lists of 10_000 elements on the default test-thread
+// stack (~2 MB). That depth previously required >80 MB (debug profile, ~8 KB
+// per recursive hash/eq frame). The iterative impls keep per-iteration cost
+// O(1) in stack space, making the stack budget independent of list length.
+// ---------------------------------------------------------------------------
+
+fn build_cons_chain(n: usize) -> Term {
+    let mut t = Term(Repr::Nil);
+    for i in (0..n as i64).rev() {
+        t = Term(Repr::Cons(Box::new((Term(Repr::Int(i)), t))));
+    }
+    t
+}
+
+#[test]
+fn deep_cons_hash_does_not_overflow() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let list = build_cons_chain(10_000);
+    let mut h = DefaultHasher::new();
+    list.hash(&mut h);
+    let _ = h.finish(); // just ensure it completes without overflow
+}
+
+#[test]
+fn deep_cons_eq_does_not_overflow() {
+    let a = build_cons_chain(10_000);
+    let b = build_cons_chain(10_000);
+    assert!(a == b, "two identical long lists must compare equal");
+}
+
+#[test]
+fn deep_cons_cmp_does_not_overflow() {
+    let a = build_cons_chain(10_000);
+    let b = build_cons_chain(10_000);
+    assert_eq!(
+        a.cmp(&b),
+        std::cmp::Ordering::Equal,
+        "two identical long lists must compare Equal under Ord"
+    );
+}
+
+#[test]
+fn deep_cons_hashset_contains_does_not_overflow() {
+    use std::collections::HashSet;
+    let list = build_cons_chain(10_000);
+    let mut set: HashSet<Term> = HashSet::new();
+    set.insert(list.clone());
+    assert!(
+        set.contains(&list),
+        "HashSet must find the long list it just inserted"
+    );
+}

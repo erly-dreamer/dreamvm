@@ -2562,7 +2562,31 @@ impl PartialEq for Term {
                 sm.as_slice().iter().all(|(k, v)| hamt.get(k) == Some(v))
             }
             (Repr::Nil, Repr::Nil) => true,
-            (Repr::Cons(a), Repr::Cons(b)) => a == b,
+            // Iterative cons equality -- avoids recursive stack overflow on
+            // long lists. The auto-derived Box<(Term,Term)> == would recurse
+            // on the tail up to N frames for an N-element list; the same
+            // class of blow-up the manual Drop impl already handles.
+            //
+            // Walk both spines in lock-step: compare heads, advance to next
+            // tail. A non-Cons tail terminates the list (Nil for proper,
+            // or an improper tail); compare it as a plain Term.
+            (Repr::Cons(_), Repr::Cons(_)) => {
+                let mut la = self;
+                let mut lb = other;
+                loop {
+                    match (&la.0, &lb.0) {
+                        (Repr::Cons(ca), Repr::Cons(cb)) => {
+                            if ca.0 != cb.0 {
+                                return false;
+                            }
+                            la = &ca.1;
+                            lb = &cb.1;
+                        }
+                        // Both tails are non-Cons (proper or improper terminus).
+                        _ => return la == lb,
+                    }
+                }
+            }
             (Repr::Binary(a), Repr::Binary(b)) => a == b,
             // NonValue == NonValue: true, so that `result == Term::NON_VALUE`
             // works in the dispatch loop. NonValue != any valid BEAM term
@@ -2747,7 +2771,31 @@ impl Ord for Term {
                 compare_maps_sorted(&a_pairs, sm.as_slice())
             }
             (Repr::Nil, Repr::Nil) => Ordering::Equal,
-            (Repr::Cons(a), Repr::Cons(b)) => compare_cons(a, b),
+            // Iterative cons comparison -- avoids recursive stack overflow on
+            // long lists. `compare_cons` delegates to `a.1.cmp(&b.1)` which
+            // recurses into the tail up to N frames for an N-element list.
+            //
+            // Walk both spines in lock-step: compare heads, advance to the
+            // next tail. A non-Cons tail terminates the list; compare it
+            // directly (covers Nil-terminated proper lists and improper tails).
+            (Repr::Cons(_), Repr::Cons(_)) => {
+                let mut la: &Term = self;
+                let mut lb: &Term = other;
+                loop {
+                    match (&la.0, &lb.0) {
+                        (Repr::Cons(ca), Repr::Cons(cb)) => {
+                            let head_ord = ca.0.cmp(&cb.0);
+                            if head_ord != Ordering::Equal {
+                                return head_ord;
+                            }
+                            la = &ca.1;
+                            lb = &cb.1;
+                        }
+                        // At least one spine is exhausted or improper.
+                        _ => return la.cmp(lb),
+                    }
+                }
+            }
             (Repr::Binary(a), Repr::Binary(b)) => compare_binaries(a, b),
             // All same-rank pairs should be handled above; this branch
             // is unreachable given the rank assignments in `term_rank`.
@@ -2890,9 +2938,33 @@ impl Hash for Term {
             Repr::Nil => {
                 8u8.hash(state);
             }
-            Repr::Cons(cell) => {
-                9u8.hash(state);
-                cell.hash(state);
+            // Iterative cons hashing -- avoids recursive stack overflow on
+            // long lists. The default Box<(Term,Term)>::hash recurses on the
+            // tail up to N frames for an N-element list (same class of blow-up
+            // the manual Drop impl already handles for destruction).
+            //
+            // Walk the spine, hashing each head, until the tail is not a Cons.
+            // Hash the terminal tail (Nil for proper lists, or the improper
+            // tail value) as the last element. This produces a hash consistent
+            // with Eq: two lists are == iff they have identical heads and
+            // identical tails, so feeding the same sequence of heads + the
+            // same terminal tail into the hasher yields the same hash.
+            Repr::Cons(_) => {
+                let mut cur = self;
+                loop {
+                    match &cur.0 {
+                        Repr::Cons(cell) => {
+                            9u8.hash(state);
+                            cell.0.hash(state);
+                            cur = &cell.1;
+                        }
+                        // Terminal (Nil or improper tail): hash it and stop.
+                        _ => {
+                            cur.hash(state);
+                            break;
+                        }
+                    }
+                }
             }
             Repr::Binary(bytes) => {
                 10u8.hash(state);
@@ -2935,7 +3007,29 @@ impl Clone for Term {
             Repr::Map(sm) => Self(Repr::Map(sm.clone())),
             Repr::HamtMap(hamt) => Self(Repr::HamtMap(hamt.clone())),
             Repr::Nil => Self(Repr::Nil),
-            Repr::Cons(cell) => Self(Repr::Cons(cell.clone())),
+            // Iterative cons clone -- avoids recursive stack overflow on long
+            // lists. The default Box<(Term,Term)>::clone recurses on the tail
+            // up to N frames for an N-element list (same class as Drop/Hash/Eq).
+            //
+            // Walk the original spine, building the clone from the tail end:
+            // collect all (head, &tail) pairs, then fold from the terminus
+            // backwards to produce a properly linked clone spine.
+            Repr::Cons(_) => {
+                // Collect (head_clone, original_tail_ref) pairs along the spine.
+                let mut heads: Vec<Term> = Vec::new();
+                let mut cur: &Term = self;
+                while let Repr::Cons(cell) = &cur.0 {
+                    heads.push(cell.0.clone());
+                    cur = &cell.1;
+                }
+                // `cur` is now the terminal (Nil or improper tail); clone it.
+                let mut tail = cur.clone();
+                // Fold the collected heads back from the end to reconstruct the spine.
+                for head in heads.into_iter().rev() {
+                    tail = Self(Repr::Cons(Box::new((head, tail))));
+                }
+                tail
+            }
             Repr::Binary(bytes) => Self(Repr::Binary(bytes.clone())),
             Repr::NonValue => Self(Repr::NonValue),
             Repr::MatchContext(c) => Self(Repr::MatchContext(c.clone())),
@@ -3377,11 +3471,6 @@ fn compare_hamt_maps(a: &imbl::HashMap<Term, Term>, b: &imbl::HashMap<Term, Term
     let a_pairs = sorted_hamt_pairs(a);
     let b_pairs = sorted_hamt_pairs(b);
     compare_maps_sorted(&a_pairs, &b_pairs)
-}
-
-/// Cons (list) comparison: element-wise, head then tail.
-fn compare_cons(a: &(Term, Term), b: &(Term, Term)) -> Ordering {
-    a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
 }
 
 /// Binary comparison (placeholder for v0.1).
