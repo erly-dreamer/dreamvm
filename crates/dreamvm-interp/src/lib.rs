@@ -7543,23 +7543,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
     }
 
-    /// Try the `erlang:open_port/2`, `port_command/2`, `port_close/1`,
-    /// `port_connect/2`, `port_info/1`, `port_info/2` intercept.
+    /// Try the `erlang:open_port/2`, `port_command/2,3`, `port_close/1`,
+    /// `port_connect/2`, `port_info/1,2` intercept, and the corresponding
+    /// `erts_internal:*` forms that back them.
     ///
     /// Returns `None` for non-port MFAs (fast path: only fires when
-    /// `module_name == "erlang"` and `func_name` is a port BIF). Returns
-    /// `Some(Ok(step))` when handled; `Some(Err(_))` on failure.
+    /// `module_name` is `"erlang"` or `"erts_internal"` and `func_name` is a
+    /// port BIF). Returns `Some(Ok(step))` when handled; `Some(Err(_))` on
+    /// failure.
+    ///
+    /// ## Two-module surface
+    ///
+    /// OTP's `erlang.erl` port wrappers (`erlang:open_port/2`,
+    /// `erlang:port_command/2,3`, etc.) call the corresponding
+    /// `erts_internal:*` NIFs which carry the same names and semantics.
+    /// DREAM routes *both* module names through the same `dreamvm_port::ops`
+    /// implementations so that:
+    ///
+    /// - `erlang.beam` calling `erts_internal:open_port/2` works.
+    /// - Any future call to `erlang:open_port/2` directly still works.
+    ///
+    /// `erts_internal:port_control/3` and `erts_internal:port_call/3` are
+    /// *not* handled here -- DREAM has no loadable port driver substrate and
+    /// their `#[bif]` stubs in `dreamvm-bif-erlang` return `badarg` as an
+    /// honest-error.
     ///
     /// Requires `ctx.port_table` to be `Some`; returns `None` otherwise
     /// (falls through to the BIF table stub which returns badarg, which is the
     /// correct pre-v0.6 behaviour for schedulers that do not wire a port table).
     ///
-    /// `port_command/2` may return `BifReturn::Trap`; in that case this method
+    /// `port_command` may return `BifReturn::Trap`; in that case this method
     /// surfaces it as `InterpError::Trapped` with `resume_ip = ip + 1` (or
     /// tail-return-equivalent).
     ///
-    /// OTP: port BIFs live in `erts/preloaded/src/erlang.erl`; the C BEAM
-    /// dispatches them to `erts/emulator/beam/io.c` / `erl_port.c`.
+    /// OTP: `erlang.erl` line 7986 (`open_port`), 11949/12008 (`port_command`),
+    /// 12065 (`port_connect`), 12109 (`port_close`), 12261/12315 (`port_info`);
+    /// `erts/preloaded/src/erts_internal.erl` lines 183-277 (NIF stubs).
     fn try_intercept_port(
         &mut self,
         module_name: &str,
@@ -7568,7 +7587,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "erlang" {
+        // Accept both "erlang" (direct BIF) and "erts_internal" (wrapper target).
+        if module_name != "erlang" && module_name != "erts_internal" {
             return None;
         }
         let is_port_bif = matches!(
@@ -7576,6 +7596,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ("ports", 0)
                 | ("open_port", 2)
                 | ("port_command", 2)
+                | ("port_command", 3)
                 | ("port_close", 1)
                 | ("port_connect", 2)
                 | ("port_info", 1)
@@ -7600,10 +7621,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             match (func_name, arity) {
                 // erlang:ports/0 -- return a list of all currently-open Port terms.
                 //
+                // Only on the "erlang" surface; erts_internal does not export ports/0.
+                //
                 // OTP source: `erts/emulator/beam/bif.c::ports_0` --
                 //   `erts_ptab_list(BIF_P, &erts_port)`.
                 // The list is unordered (OTP does not guarantee ordering for this BIF).
-                ("ports", 0) => {
+                ("ports", 0) if module_name == "erlang" => {
                     let port_terms: Vec<Term> = port_table
                         .port_erl_ids()
                         .map(|erl_port| Term(Repr::Port(DreamPort::new(erl_port))))
@@ -7614,6 +7637,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     Ok(dreamvm_error::BifReturn::Term(list))
                 }
+                // open_port/2 -- both erlang: and erts_internal: forms.
+                //
+                // OTP: `erlang.erl:7986` -> `erts_internal:open_port/2` (NIF).
+                // `erts_internal.erl:183`.
                 ("open_port", 2) => {
                     let owner_pid = self.process.pid.inner().clone();
                     dreamvm_port::ops::open_port(
@@ -7625,9 +7652,58 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     )
                     .map(dreamvm_error::BifReturn::Term)
                 }
+                // port_command/2 -- erlang: direct form (arity 2 with implicit []).
+                //
+                // OTP: `erlang.erl:11949` -> `erts_internal:port_command(Port, Data, [])`.
                 ("port_command", 2) => {
                     dreamvm_port::ops::port_command(args[0].clone(), args[1].clone(), port_table)
                 }
+                // port_command/3 -- erts_internal: form with explicit Flags list.
+                //
+                // OTP: `erts_internal.erl:186` (NIF stub); flags are `force` and
+                // `nosuspend`. DREAM ignores the flags (the underlying `port_command`
+                // does a synchronous or trapped write; `nosuspend` semantics require
+                // back-pressure plumbing that DREAM does not have). The flags arg is
+                // accepted and silently ignored, matching the "best-effort" contract
+                // that `nosuspend` implies.
+                //
+                // OTP source: `erts/preloaded/src/erts_internal.erl:186`;
+                // `erts/preloaded/src/erlang.erl:12008`.
+                ("port_command", 3) => {
+                    // args[2] is the flags list; validate it is a list but ignore content.
+                    let flags = &args[2];
+                    let _flags_valid = {
+                        let mut cur = flags.clone();
+                        let mut ok = true;
+                        loop {
+                            match cur.into_repr() {
+                                dreamvm_term::Repr::Nil => break,
+                                dreamvm_term::Repr::Cons(cell) => {
+                                    let (_head, tail) = *cell;
+                                    cur = tail;
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        ok
+                    };
+                    if !_flags_valid {
+                        Err(dreamvm_error::Exception::badarg_no_interner())
+                    } else {
+                        dreamvm_port::ops::port_command(
+                            args[0].clone(),
+                            args[1].clone(),
+                            port_table,
+                        )
+                    }
+                }
+                // port_close/1 -- both erlang: and erts_internal: forms.
+                //
+                // OTP: `erlang.erl:12109` -> `erts_internal:port_close/1` (NIF).
+                // `erts_internal.erl:202`.
                 ("port_close", 1) => {
                     match dreamvm_port::ops::port_close(args[0].clone(), port_table, &handle) {
                         Ok((result_term, closed_info)) => {
@@ -7644,6 +7720,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Err(exc) => Err(exc),
                     }
                 }
+                // port_connect/2 -- both erlang: and erts_internal: forms.
+                //
+                // OTP: `erlang.erl:12065` -> `erts_internal:port_connect/2` (NIF).
+                // `erts_internal.erl:195`.
                 ("port_connect", 2) => {
                     match dreamvm_port::ops::port_connect(
                         args[0].clone(),
@@ -7660,8 +7740,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Err(exc) => Err(exc),
                     }
                 }
+                // port_info/1 -- both erlang: and erts_internal: forms.
+                //
+                // OTP: `erlang.erl:12261` -> `erts_internal:port_info/1` (NIF).
+                // `erts_internal.erl:234`.
                 ("port_info", 1) => dreamvm_port::ops::port_info_1(args[0].clone(), port_table)
                     .map(dreamvm_error::BifReturn::Term),
+                // port_info/2 -- both erlang: and erts_internal: forms.
+                //
+                // OTP: `erlang.erl:12315` -> `erts_internal:port_info/2` (NIF).
+                // `erts_internal.erl:271`.
                 ("port_info", 2) => {
                     dreamvm_port::ops::port_info_2(args[0].clone(), args[1].clone(), port_table)
                         .map(dreamvm_error::BifReturn::Term)
