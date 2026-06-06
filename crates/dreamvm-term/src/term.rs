@@ -569,7 +569,35 @@ impl std::fmt::Debug for Repr {
             Self::Map(sm) => write!(f, "Map({:?})", sm.as_slice()),
             Self::HamtMap(m) => write!(f, "HamtMap(size={})", m.len()),
             Self::Nil => write!(f, "Nil"),
-            Self::Cons(cell) => write!(f, "Cons({:?}, {:?})", cell.0, cell.1),
+            Self::Cons(_) => {
+                // Iterative Cons debug -- avoids stack overflow on long lists.
+                // Formats proper lists as `[h1, h2, h3]` and improper lists
+                // as `[h1, h2 | T]`.  The old recursive `Cons({:?}, {:?})`
+                // shape overflowed the stack when a Phoenix routing table or
+                // similar long list hit a panic/trace callsite (F15).
+                write!(f, "[")?;
+                let mut cur: &Repr = self;
+                let mut first = true;
+                loop {
+                    match cur {
+                        Repr::Cons(cell) => {
+                            if !first {
+                                write!(f, ", ")?;
+                            }
+                            first = false;
+                            write!(f, "{:?}", cell.0)?;
+                            cur = &cell.1.0;
+                        }
+                        Repr::Nil => break,
+                        other => {
+                            // Improper list: emit the tail with a pipe separator.
+                            write!(f, " | {:?}", other)?;
+                            break;
+                        }
+                    }
+                }
+                write!(f, "]")
+            }
             Self::Binary(bytes) => write!(f, "Binary({bytes:?})"),
             Self::NonValue => write!(f, "NonValue"),
             Self::MatchContext(c) => write!(f, "MatchContext(pos={}/{})", c.bit_pos(), c.bit_len()),
@@ -4926,6 +4954,59 @@ mod tests {
         let t1 = Term::atom(a1);
         let t2 = Term::atom(a2);
         assert_ne!(t1, t2, "Term::atom() on different atoms must not be equal");
+    }
+
+    // ------------------------------------------------------------------
+    // Debug format: iterative Cons walk (F15)
+    // ------------------------------------------------------------------
+
+    /// Proper list Debug must render as `[h1, h2, h3]`, not the old recursive
+    /// `Cons(h1, Cons(h2, ...))` shape.
+    #[test]
+    fn debug_proper_list_renders_bracket_notation() {
+        let t = cons(int(1), cons(int(2), cons(int(3), nil())));
+        assert_eq!(format!("{t:?}"), "[Int(1), Int(2), Int(3)]");
+    }
+
+    /// Improper list Debug must render as `[h1, h2 | T]`.
+    #[test]
+    fn debug_improper_list_renders_pipe_notation() {
+        // [1, 2 | 3]  -- improper tail is Int(3)
+        let t = cons(int(1), cons(int(2), int(3)));
+        assert_eq!(format!("{t:?}"), "[Int(1), Int(2) | Int(3)]");
+    }
+
+    /// Single-element proper list Debug: bracket notation with one element.
+    #[test]
+    fn debug_single_element_proper_list() {
+        // Use int to avoid depending on the exact Debug output of erly_symbols::Atom.
+        let t = cons(int(7), nil());
+        assert_eq!(format!("{t:?}"), "[Int(7)]");
+    }
+
+    /// A 100_000-element Cons chain must not overflow the stack when
+    /// formatted with Debug.  This is the core correctness guarantee of
+    /// the iterative walk introduced by F15.
+    #[test]
+    fn debug_long_list_does_not_stack_overflow() {
+        // Build from the tail end so cons-ing is O(n).
+        let mut t = nil();
+        for i in (0..100_000_u64).rev() {
+            t = cons(int(i as i64), t);
+        }
+        // Must complete without panicking (stack overflow).
+        let s = format!("{t:?}");
+        // Spot-check the shape rather than comparing 100k elements.
+        assert!(
+            s.starts_with("[Int(0), Int(1),"),
+            "unexpected prefix: {}",
+            &s[..50]
+        );
+        assert!(
+            s.ends_with(", Int(99999)]"),
+            "unexpected suffix: {}",
+            &s[s.len().saturating_sub(20)..]
+        );
     }
 
     /// A table-interned atom at index 0 must NOT equal a `Term::atom()` term
