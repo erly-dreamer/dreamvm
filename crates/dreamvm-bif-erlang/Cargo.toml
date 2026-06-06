@@ -7,6 +7,7 @@ license.workspace = true
 description = "BIFs from the erlang: module -- v0.1 covers the subset needed for factorial; rewritten with the #[bif] macro at v0.2"
 
 [dependencies]
+aho-corasick = { workspace = true }
 chrono = { workspace = true }
 crc32fast = { workspace = true }
 erly-beam-format = { workspace = true }

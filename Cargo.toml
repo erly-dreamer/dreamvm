@@ -268,6 +268,12 @@ x509-parser = "0.18"
 # OTP reference: lib/public_key/src/public_key.erl:der_decode/2 (PrivateKeyInfo arm),
 #                PKCS-FRAME ASN.1 module (AsymmetricKeyPackageModuleV1.asn1).
 pkcs8 = "0.10"
+# Aho-Corasick multi-pattern string matching for binary:compile_pattern/1.
+# BurntSushi's canonical Rust implementation; OTP uses AC for multi-pattern
+# compiled patterns ({ac, ref()}) and Boyer-Moore for single-pattern ({bm, ref()}).
+# DREAM unifies on AC for both arms -- same observable semantics, simpler code.
+# OTP reference: erts/emulator/beam/erl_bif_binary.c do_binary_match_compile().
+aho-corasick = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
