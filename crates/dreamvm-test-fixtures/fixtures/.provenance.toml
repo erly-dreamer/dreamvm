@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-06T18:55:42Z"
-git_commit   = "cf7b453fe80ffc8be1fa879350dfde8926220dbd"
+generated_at = "2026-06-06T20:34:33Z"
+git_commit   = "729ef38731ca1a497f11edc9b9de79a1df8181c6"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -94,6 +94,7 @@ on_load_fail = "40480c88094cf6b265913bb86ef7f4b141a8a9383b57559334947ab8b8859936
 on_load_ok = "e6967f55890daf5273f43fb5635ba2d268282662ee2d356a1de24a1c9b176865"
 ping_pong_bench = "fb52bd404e6c49981dc492cbf0f25d6e6202303df8ede2c2f962d25b6bad9cd8"
 put_record_test = "1d2b21fc431805fe07bef1b809de5a90c3074ecd84bab65438a37813e2ac88b1"
+rand_pdict_drain = "257f085cc98e7fb2f77731d7128b4338f4b243c4485fd3b065e32472dba4ea8f"
 recv_marker_test = "e6e16362a03a981bc22b64cd2ba4f3b8adac1d4146d3cbf163aeca7b8224d4bc"
 ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
 select_arity_test = "761991ac806c14805fef8a977ff4faa722d0f34e257afd6746b81233a78cc6c9"

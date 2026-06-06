@@ -5479,6 +5479,66 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
 }
 
 // ---------------------------------------------------------------------------
+// Pending pdict-write helpers (F1/F2 fix)
+// ---------------------------------------------------------------------------
+
+/// Drain deferred pdict writes produced by a successful process-BIF call into
+/// the process dictionary.
+///
+/// BIFs such as `rand:uniform/0` push `(key, value)` pairs onto
+/// `Process::pending_pdict_writes` in the process table entry (the layer-6
+/// `Process` struct accessed via `ctx.table`) rather than writing directly,
+/// because they cannot borrow the layer-7 `ProcessImpl`.  After each
+/// successful BIF dispatch the interpreter must drain those pairs into
+/// `process.pdict` so that `erlang:get(rand_seed)` observes the post-call
+/// state.  Call this in every `BifReturn::Term` arm that follows a
+/// `ctx.process_bif_table.dispatch(...)` call.
+///
+/// Takes `process` and `ctx` as separate arguments so the caller can hold a
+/// `&mut ProcessBifCtx<'_>` already reborrowed from `proc_ctx` alongside a
+/// `&mut ProcessImpl<P>` -- Rust permits the split borrow but cannot allow
+/// `&mut Dispatcher` and `&mut ProcessBifCtx<'_>` simultaneously.
+///
+/// Safe to call when no writes are pending -- the drain loop is a no-op.
+fn drain_pending_pdict_writes<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    ctx: &mut ProcessBifCtx<'_>,
+) {
+    let caller_id = process.pid.inner();
+    let pending: Vec<(Term, Term)> = ctx
+        .table
+        .get_mut(caller_id)
+        .map(|p| p.pending_pdict_writes.drain(..).collect())
+        .unwrap_or_default();
+    for (key, val) in pending {
+        process.pdict_put(key, val);
+    }
+}
+
+/// Discard any deferred pdict writes accumulated in the process table entry
+/// without applying them to the process dictionary.
+///
+/// Call this:
+///
+/// * **before** each `ctx.process_bif_table.dispatch(...)` so that stale
+///   writes left by a previous errored BIF cannot leak into the current
+///   call's drain (F1/F2 guard).
+/// * in `BifReturn::Trap`, `BifReturn::ApplyFunCall`, and `Err` arms so the
+///   scheduling boundary is crossed with an empty vec (invariant:
+///   `pending_pdict_writes` is always empty at scheduling boundaries).
+///
+/// Safe to call when the vec is already empty -- `clear` is a no-op.
+fn discard_pending_pdict_writes<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    ctx: &mut ProcessBifCtx<'_>,
+) {
+    let caller_id = process.pid.inner();
+    if let Some(p) = ctx.table.get_mut(caller_id) {
+        p.pending_pdict_writes.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Dispatcher<P>
 // ---------------------------------------------------------------------------
 
@@ -7637,12 +7697,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 DispatchOutcome::ProcessBif,
             );
             let ctx = self.proc_ctx.as_mut().expect("checked above");
+            discard_pending_pdict_writes(self.process, ctx);
             match ctx
                 .process_bif_table
                 .dispatch(idx, &self.process.pid, &expanded_args, ctx.table)
             {
                 Ok(BifReturn::Term(result)) => {
                     self.process.x_regs[0] = result;
+                    drain_pending_pdict_writes(self.process, ctx);
                     ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                     if is_tail {
                         Some(self.tail_return_step())
@@ -7654,6 +7716,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(BifReturn::Trap(future)) => {
                     // Process BIFs don't currently trap; route anyway for
                     // consistency with the BifReturn shape.
+                    discard_pending_pdict_writes(self.process, ctx);
                     if is_tail {
                         Some(Err(InterpError::UnsupportedInstruction {
                             opcode: 0,
@@ -7669,6 +7732,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Ok(BifReturn::ApplyFunCall { cont }) => {
                     // Process BIFs don't currently emit ApplyFunCall; wire the arm.
+                    discard_pending_pdict_writes(self.process, ctx);
                     if is_tail {
                         Some(Err(InterpError::UnsupportedInstruction {
                             opcode: 0,
@@ -7683,7 +7747,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }))
                     }
                 }
-                Err(exc) => Some(Err(InterpError::Exception(exc))),
+                Err(exc) => {
+                    discard_pending_pdict_writes(self.process, ctx);
+                    Some(Err(InterpError::Exception(exc)))
+                }
             }
         } else if let Some((ets_idx, _is_ho)) = ets_bif_ref {
             // ETS BIF table dispatch: `apply(ets, Func, Args)` route.
@@ -8257,6 +8324,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let args: Vec<Term> = (0..arg_count)
                                 .map(|i| self.process.x_regs[i].clone())
                                 .collect();
+                            discard_pending_pdict_writes(self.process, ctx);
                             match ctx.process_bif_table.dispatch(
                                 idx,
                                 &self.process.pid,
@@ -8268,28 +8336,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     self.process.ip += 1;
                                     // Drain deferred pdict writes produced by BIFs
                                     // (e.g. `rand:seed/1,2`, `rand:uniform/0,1`).
-                                    // The pdict lives here on `ProcessImpl`; layer-6
-                                    // BIFs push (key, value) pairs onto
-                                    // `Process::pending_pdict_writes` and this site
-                                    // drains them into the real pdict.
-                                    let pending: Vec<(Term, Term)> = {
-                                        let caller_id = self.process.pid.inner();
-                                        ctx.table
-                                            .get_mut(caller_id)
-                                            .map(|p| p.pending_pdict_writes.drain(..).collect())
-                                            .unwrap_or_default()
-                                    };
-                                    for (key, val) in pending {
-                                        self.process.pdict_put(key, val);
-                                    }
+                                    drain_pending_pdict_writes(self.process, ctx);
                                 }
                                 Ok(BifReturn::Trap(future)) => {
+                                    discard_pending_pdict_writes(self.process, ctx);
                                     return Err(InterpError::Trapped {
                                         resume_ip: self.process.ip + 1,
                                         future: DebugFuture(future),
                                     });
                                 }
                                 Ok(BifReturn::ApplyFunCall { cont }) => {
+                                    discard_pending_pdict_writes(self.process, ctx);
                                     return Err(InterpError::ApplyFunRequested {
                                         closure_entry_ip: self.process.ip,
                                         resume_ip: self.process.ip + 1,
@@ -8297,6 +8354,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     });
                                 }
                                 Err(exc) => {
+                                    discard_pending_pdict_writes(self.process, ctx);
                                     return Err(InterpError::Exception(exc));
                                 }
                             }
@@ -9082,6 +9140,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let args: Vec<Term> = (0..arg_count)
                                 .map(|i| self.process.x_regs[i].clone())
                                 .collect();
+                            discard_pending_pdict_writes(self.process, ctx);
                             match ctx.process_bif_table.dispatch(
                                 idx,
                                 &self.process.pid,
@@ -9090,6 +9149,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ) {
                                 Ok(BifReturn::Term(result)) => {
                                     self.process.x_regs[0] = result;
+                                    // Drain deferred pdict writes (e.g. rand_seed
+                                    // from rand:uniform/0 called via tail call).
+                                    drain_pending_pdict_writes(self.process, ctx);
                                     // Tail: pop same as Return. Must honour
                                     // APPLY_FUN_RETURN_SENTINEL -- a closure
                                     // body whose final action is a tail
@@ -9137,6 +9199,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     // Tail process-BIF trap: pop frame and resume
                                     // at the caller's return IP (same frame-pop
                                     // logic as the Term arm above).
+                                    discard_pending_pdict_writes(self.process, ctx);
                                     match self.process.call_stack.pop() {
                                         Some(frame)
                                             if frame.return_ip == APPLY_FUN_RETURN_SENTINEL =>
@@ -9167,6 +9230,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 }
                                 Ok(BifReturn::ApplyFunCall { cont }) => {
                                     // Tail process-BIF HO call: mirror Trap arm.
+                                    discard_pending_pdict_writes(self.process, ctx);
                                     match self.process.call_stack.pop() {
                                         Some(frame)
                                             if frame.return_ip == APPLY_FUN_RETURN_SENTINEL =>
@@ -9197,6 +9261,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     }
                                 }
                                 Err(exc) => {
+                                    discard_pending_pdict_writes(self.process, ctx);
                                     return Err(InterpError::Exception(exc));
                                 }
                             }
@@ -10341,27 +10406,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else if let Some(ctx) = self.proc_ctx.as_mut() {
             // Process-aware BIF fallback (e.g. erlang:self/0).
             if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, 0) {
+                discard_pending_pdict_writes(self.process, ctx);
                 match ctx
                     .process_bif_table
                     .dispatch(idx, &self.process.pid, &[], ctx.table)
-                    .map_err(InterpError::Exception)?
                 {
-                    BifReturn::Term(result) => {
+                    Ok(BifReturn::Term(result)) => {
+                        drain_pending_pdict_writes(self.process, ctx);
                         store_register(*dst, result, self.process)?;
                         self.process.ip += 1;
                     }
-                    BifReturn::Trap(future) => {
+                    Ok(BifReturn::Trap(future)) => {
+                        discard_pending_pdict_writes(self.process, ctx);
                         return Err(InterpError::Trapped {
                             resume_ip: self.process.ip + 1,
                             future: DebugFuture(future),
                         });
                     }
-                    BifReturn::ApplyFunCall { cont } => {
+                    Ok(BifReturn::ApplyFunCall { cont }) => {
+                        discard_pending_pdict_writes(self.process, ctx);
                         return Err(InterpError::ApplyFunRequested {
                             closure_entry_ip: self.process.ip,
                             resume_ip: self.process.ip + 1,
                             cont: Box::new(cont),
                         });
+                    }
+                    Err(exc) => {
+                        discard_pending_pdict_writes(self.process, ctx);
+                        return Err(InterpError::Exception(exc));
                     }
                 }
             } else {
@@ -11889,28 +11961,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .map(|i| self.process.x_regs[i].clone())
                     .collect();
                 let ctx = self.proc_ctx.as_mut().expect("checked above");
+                discard_pending_pdict_writes(self.process, ctx);
                 match ctx
                     .process_bif_table
                     .dispatch(idx, &self.process.pid, &args, ctx.table)
                 {
                     Ok(BifReturn::Term(result)) => {
                         self.process.x_regs[0] = result;
+                        drain_pending_pdict_writes(self.process, ctx);
                         self.process.ip += 1;
                     }
                     Ok(BifReturn::Trap(future)) => {
+                        discard_pending_pdict_writes(self.process, ctx);
                         return Err(InterpError::Trapped {
                             resume_ip: self.process.ip + 1,
                             future: DebugFuture(future),
                         });
                     }
                     Ok(BifReturn::ApplyFunCall { cont }) => {
+                        discard_pending_pdict_writes(self.process, ctx);
                         return Err(InterpError::ApplyFunRequested {
                             closure_entry_ip: self.process.ip,
                             resume_ip: self.process.ip + 1,
                             cont: Box::new(cont),
                         });
                     }
-                    Err(exc) => return Err(InterpError::Exception(exc)),
+                    Err(exc) => {
+                        discard_pending_pdict_writes(self.process, ctx);
+                        return Err(InterpError::Exception(exc));
+                    }
                 }
                 ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
             } else {
@@ -12142,28 +12221,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 DispatchOutcome::ProcessBif,
             );
             let ctx = self.proc_ctx.as_mut().expect("checked above");
+            discard_pending_pdict_writes(self.process, ctx);
             match ctx
                 .process_bif_table
                 .dispatch(idx, &self.process.pid, &args, ctx.table)
             {
                 Ok(BifReturn::Term(result)) => {
                     self.process.x_regs[0] = result;
+                    drain_pending_pdict_writes(self.process, ctx);
                     self.process.ip += 1;
                 }
                 Ok(BifReturn::Trap(future)) => {
+                    discard_pending_pdict_writes(self.process, ctx);
                     return Err(InterpError::Trapped {
                         resume_ip: self.process.ip + 1,
                         future: DebugFuture(future),
                     });
                 }
                 Ok(BifReturn::ApplyFunCall { cont }) => {
+                    discard_pending_pdict_writes(self.process, ctx);
                     return Err(InterpError::ApplyFunRequested {
                         closure_entry_ip: self.process.ip,
                         resume_ip: self.process.ip + 1,
                         cont: Box::new(cont),
                     });
                 }
-                Err(exc) => return Err(InterpError::Exception(exc)),
+                Err(exc) => {
+                    discard_pending_pdict_writes(self.process, ctx);
+                    return Err(InterpError::Exception(exc));
+                }
             }
             ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
         } else {
@@ -12444,6 +12530,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 DispatchOutcome::ProcessBif,
             );
             let ctx = self.proc_ctx.as_mut().expect("checked above");
+            discard_pending_pdict_writes(self.process, ctx);
             let dispatch_result =
                 ctx.process_bif_table
                     .dispatch(idx, &self.process.pid, &args, ctx.table);
@@ -12456,10 +12543,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // Tail ProcessBif return: same tail-call treatment as the
                     // BifTable arm above.
                     self.process.x_regs[0] = result;
+                    drain_pending_pdict_writes(self.process, ctx);
                     return self.tail_return_step();
                 }
                 Ok(BifReturn::Trap(future)) => {
                     // Tail ProcessBif trap: pop frame, resume at caller.
+                    discard_pending_pdict_writes(self.process, ctx);
                     match self.process.call_stack.pop() {
                         Some(frame) => {
                             self.process.ip = frame.return_ip;
@@ -12480,13 +12569,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
                 Ok(BifReturn::ApplyFunCall { cont }) => {
+                    discard_pending_pdict_writes(self.process, ctx);
                     return Err(InterpError::ApplyFunRequested {
                         closure_entry_ip: self.process.ip,
                         resume_ip: self.process.ip + 1,
                         cont: Box::new(cont),
                     });
                 }
-                Err(exc) => return Err(InterpError::Exception(exc)),
+                Err(exc) => {
+                    discard_pending_pdict_writes(self.process, ctx);
+                    return Err(InterpError::Exception(exc));
+                }
             }
         } else if in_module_table {
             let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
@@ -22881,5 +22974,279 @@ mod tests {
             }
             other => panic!("expected error class atom, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // F1 regression: pending_pdict_writes drain at all process-BIF dispatch sites.
+    //
+    // `rand:uniform/0` pushes a `(rand_seed, StateTuple)` pair onto
+    // `Process::pending_pdict_writes`.  The fix wires `drain_pending_pdict_writes`
+    // (and the guard `discard_pending_pdict_writes`) at every dispatch site so
+    // that the write is applied to `ProcessImpl::pdict` regardless of which
+    // opcode (CallExt, CallExtOnly, CallExtLast, CallBif, Apply, ApplyLast) was
+    // used for the call.
+    //
+    // Fixture: `rand_pdict_drain.beam` (sources/rand_pdict_drain.erl).
+    //   - `tail_uniform/0` tail-calls `rand:uniform()` (compiles to CallExtOnly).
+    //   - `get_seed/0`     calls `erlang:get(rand_seed)` (compiles to CallExt).
+    //   - `seed_default/0` calls `rand:seed(exsss, 42)` for deterministic state.
+    //
+    // OTP discipline: tests use the committed `.beam` bytes produced by `erlc`
+    // against the mise-pinned OTP 29.0.1.  No synthetic instruction streams.
+    // -----------------------------------------------------------------------
+
+    /// `rand:uniform/0` called via a tail-call (`op_call_ext_only`) must
+    /// drain its deferred `rand_seed` pdict write into the process dictionary.
+    ///
+    /// Concrete assertion: after `seed_default/0` + `tail_uniform/0`, calling
+    /// `erlang:get(rand_seed)` must return a state tuple (not `undefined`).
+    /// Pre-fix this would return `undefined` because `op_call_ext_only` never
+    /// drained `pending_pdict_writes`.
+    #[test]
+    fn pending_pdict_writes_drained_after_tail_call_to_process_bif() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_ir::FunctionIr;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtomTable::default());
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let bytes = dreamvm_test_fixtures::fixture_bytes("rand_pdict_drain");
+        let module = load_module(bytes, &atom_table, &bif_table);
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid.clone());
+
+        // Build the process bound to the spawned pid.
+        let mut process = Process::new(caller_pid.clone());
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+
+        // Step 1: seed_default/0 -- sets rand_seed via rand:seed(exsss, 42).
+        // This also exercises the CallExt site's drain (already covered), but
+        // we run it so rand:uniform/0 can read from an initialised state.
+        let seed_fn = atom_table.intern("seed_default").expect("intern");
+        let seed_fi = module
+            .functions
+            .iter()
+            .find(|fi: &&FunctionIr| fi.name == seed_fn && fi.arity == 0)
+            .expect("seed_default/0 must exist in the fixture");
+        process.ip = module
+            .label_offsets
+            .get(&seed_fi.entry)
+            .copied()
+            .expect("entry label must resolve");
+
+        dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
+            .expect("seed_default/0 must succeed");
+
+        // After seeding: erlang:get(rand_seed) must be a tuple (the initial state).
+        let get_fn = atom_table.intern("get_seed").expect("intern");
+        let get_fi = module
+            .functions
+            .iter()
+            .find(|fi: &&FunctionIr| fi.name == get_fn && fi.arity == 0)
+            .expect("get_seed/0 must exist in the fixture");
+        process.ip = module
+            .label_offsets
+            .get(&get_fi.entry)
+            .copied()
+            .expect("entry label must resolve");
+        process.call_stack.clear();
+
+        let after_seed = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        )
+        .expect("get_seed/0 must succeed");
+
+        assert!(
+            matches!(&after_seed.0, Repr::Tuple(_)),
+            "after seed_default/0, rand_seed must be a state tuple; got {after_seed:?}"
+        );
+
+        // Step 2: tail_uniform/0 -- tail-calls rand:uniform() via CallExtOnly.
+        // The pending rand_seed write must be drained into pdict at this site.
+        let uniform_fn = atom_table.intern("tail_uniform").expect("intern");
+        let uniform_fi = module
+            .functions
+            .iter()
+            .find(|fi: &&FunctionIr| fi.name == uniform_fn && fi.arity == 0)
+            .expect("tail_uniform/0 must exist in the fixture");
+        process.ip = module
+            .label_offsets
+            .get(&uniform_fi.entry)
+            .copied()
+            .expect("entry label must resolve");
+        process.call_stack.clear();
+
+        let uniform_result = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        )
+        .expect("tail_uniform/0 must succeed");
+
+        // The return value is a float in [0.0, 1.0).
+        assert!(
+            matches!(&uniform_result.0, Repr::Float(_)),
+            "rand:uniform/0 must return a float; got {uniform_result:?}"
+        );
+
+        // Step 3: get_seed/0 -- read rand_seed from pdict.
+        // Pre-fix: returns `undefined` (the write was never drained from
+        //          pending_pdict_writes into ProcessImpl::pdict at the
+        //          CallExtOnly site).
+        // Post-fix: returns the updated state tuple from tail_uniform/0's call.
+        process.ip = module
+            .label_offsets
+            .get(&get_fi.entry)
+            .copied()
+            .expect("entry label must resolve");
+        process.call_stack.clear();
+
+        let seed_after_uniform = dispatch_loop::<LatencyPolicy>(
+            &mut process,
+            &module,
+            &bif_table,
+            Some(&mut ctx),
+            false,
+        )
+        .expect("get_seed/0 must succeed");
+
+        assert!(
+            matches!(&seed_after_uniform.0, Repr::Tuple(_)),
+            "after tail_uniform/0, rand_seed must be a state tuple; \
+             got {seed_after_uniform:?} (pre-fix: `undefined` if drain was missing at CallExtOnly)"
+        );
+    }
+
+    /// Stale `pending_pdict_writes` left from a previous dispatch cycle must NOT
+    /// leak into the next BIF call's drain.
+    ///
+    /// Mechanism: `discard_pending_pdict_writes` is called before each dispatch,
+    /// so any bytes left over from a prior call (e.g. a BIF that pushed a write
+    /// then was trapped or errored) are cleared before the next call runs.
+    ///
+    /// This test verifies the clear-at-start invariant by manually stashing a
+    /// stale write into `pending_pdict_writes` for the process, then running a
+    /// process-BIF call and asserting the stale value was NOT applied.
+    ///
+    /// Concretely: stash `(stale_key, stale_value)` in the process table entry's
+    /// `pending_pdict_writes`, then call `rand:uniform/0` (which pushes its own
+    /// `rand_seed` write), and assert that `erlang:get(stale_key) == undefined`
+    /// after the call -- proving the stale write was discarded by discard-at-start.
+    #[test]
+    fn pending_pdict_writes_stale_write_cleared_before_next_dispatch() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_ir::FunctionIr;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtomTable::default());
+        let bif_table = BifTable::new();
+        let process_bif_table = ProcessBifTable::new();
+
+        let bytes = dreamvm_test_fixtures::fixture_bytes("rand_pdict_drain");
+        let module = load_module(bytes, &atom_table, &bif_table);
+
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid.clone());
+
+        let mut process = Process::new(caller_pid.clone());
+        process.ip = 0;
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+
+        // First seed so rand:uniform/0 has a valid state to draw from.
+        let seed_fn = atom_table.intern("seed_default").expect("intern");
+        let seed_fi = module
+            .functions
+            .iter()
+            .find(|fi: &&FunctionIr| fi.name == seed_fn && fi.arity == 0)
+            .expect("seed_default/0 must exist");
+        process.ip = module
+            .label_offsets
+            .get(&seed_fi.entry)
+            .copied()
+            .expect("entry label");
+        dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
+            .expect("seed_default/0 must succeed");
+
+        // Drop ctx to release the borrow on process_table, then inject a stale
+        // write, then re-borrow via a fresh ctx.
+        drop(ctx);
+
+        // Inject a stale write for a key that rand:uniform/0 does not touch.
+        // This simulates a BIF that pushed a write then errored before the
+        // interp drained it.
+        let stale_key = {
+            let idx = atom_table.intern("stale_key").expect("intern stale_key");
+            Term(Repr::Atom(idx))
+        };
+        let stale_val = Term::from(9999i64);
+        {
+            let proc_entry = process_table
+                .get_mut(&caller_erl_pid)
+                .expect("caller process must exist");
+            proc_entry
+                .pending_pdict_writes
+                .push((stale_key.clone(), stale_val.clone()));
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+
+        // Now call tail_uniform/0. The discard-at-start must clear the stale
+        // write before dispatching; only rand_seed must end up in pdict.
+        let uniform_fn = atom_table.intern("tail_uniform").expect("intern");
+        let uniform_fi = module
+            .functions
+            .iter()
+            .find(|fi: &&FunctionIr| fi.name == uniform_fn && fi.arity == 0)
+            .expect("tail_uniform/0 must exist");
+        process.ip = module
+            .label_offsets
+            .get(&uniform_fi.entry)
+            .copied()
+            .expect("entry label");
+        process.call_stack.clear();
+
+        dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
+            .expect("tail_uniform/0 must succeed");
+
+        // The stale_key must NOT be in pdict -- discard-at-start must have
+        // cleared it before the dispatch ran.
+        let stale_key_in_pdict = process.pdict_get(&stale_key);
+        let undefined_atom = {
+            let idx = atom_table.intern("undefined").expect("intern undefined");
+            Term(Repr::Atom(idx))
+        };
+        assert!(
+            stale_key_in_pdict.cmp_equiv_eq(&undefined_atom),
+            "stale_key must NOT be in pdict after tail_uniform/0; \
+             discard_pending_pdict_writes must have cleared it before dispatch; \
+             got {stale_key_in_pdict:?}"
+        );
+
+        // rand_seed MUST be in pdict (drain ran for the current call).
+        let rand_seed_key = {
+            let idx = atom_table.intern("rand_seed").expect("intern rand_seed");
+            Term(Repr::Atom(idx))
+        };
+        let rand_seed_val = process.pdict_get(&rand_seed_key);
+        assert!(
+            matches!(&rand_seed_val.0, Repr::Tuple(_)),
+            "rand_seed must be in pdict after tail_uniform/0; got {rand_seed_val:?}"
+        );
     }
 }

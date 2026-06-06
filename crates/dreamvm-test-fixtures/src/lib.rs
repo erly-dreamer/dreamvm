@@ -560,6 +560,21 @@ static G3_CC_EXCEPTION_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_exce
 static G3_CC_UNDEF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_undef_test.beam");
 
 // ---------------------------------------------------------------------------
+// pending_pdict_writes drain test fixture (F1 fix).
+//
+// `rand_pdict_drain` exercises the deferred pdict-write drain at the
+// `op_call_ext_only` (tail-call) dispatch site:
+//   - `tail_uniform/0` performs a tail call to `rand:uniform/0`; the interp
+//     must drain the pending `rand_seed` write even on this non-`op_call_ext`
+//     path.
+//   - `get_seed/0` reads `erlang:get(rand_seed)`.
+//   - `seed_default/0` calls `rand:seed(exsss, 42)` for deterministic seeding.
+//
+// Compiled from sources/rand_pdict_drain.erl against OTP 29.0.1.
+// ---------------------------------------------------------------------------
+static RAND_PDICT_DRAIN_BEAM: &[u8] = include_bytes!("../fixtures/rand_pdict_drain.beam");
+
+// ---------------------------------------------------------------------------
 // C.4 supervisor max_restarts fixture.
 // Exercises the exceeded-intensity path in supervisor.erl:add_restart/1.
 // With intensity=2,period=5: three kills within the window exceed the limit;
@@ -746,6 +761,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g3_cc_error_test" => G3_CC_ERROR_TEST_BEAM,
         "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,
         "g3_cc_undef_test" => G3_CC_UNDEF_TEST_BEAM,
+        // pending_pdict_writes drain fixture (F1 fix).
+        "rand_pdict_drain" => RAND_PDICT_DRAIN_BEAM,
         "g3_code_change_test" => G3_CODE_CHANGE_TEST_BEAM,
         // G3 gen_statem code_change/4 fixture.
         "g3_statem_cc_test" => G3_STATEM_CC_TEST_BEAM,
@@ -948,6 +965,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/sys",
         "ping_pong_bench",
         "put_record_test",
+        "rand_pdict_drain",
         "recv_marker_test",
         "ring",
         "select_arity_test",
