@@ -1960,7 +1960,12 @@ fn dispatch_init<P: SchedulingPolicy>(
         // OTP source: `erts/preloaded/src/init.erl:400-403`, `822-823`,
         //             `1292` (boot-script header `{script, Id, _}`).
         ("script_id", 0) => {
-            let name_term = Term::atom(erly_symbols::Atom::from_utf8(b"dream").expect("atom"));
+            // Match C BEAM's live `{"Erlang/OTP", "29"}` shape: ScriptName is a
+            // charlist (the boot-script name from the parsed header), NOT an
+            // atom. Callers like `test_server.erl:69` that only need OtpRelease
+            // worked with the prior `dream` atom, but tools that string-format
+            // the tuple (escript banners, error reports) expect the OTP shape.
+            let name_term = charlist_from_str("Erlang/OTP");
             let rel_term = charlist_from_str("29");
             Some(Ok(Term(Repr::Tuple(vec![name_term, rel_term]))))
         }
@@ -15252,11 +15257,12 @@ mod tests {
             2,
             "init:script_id/0 must return a 2-element tuple"
         );
-        // First element: an atom (the script name -- DREAM uses `dream`).
-        assert!(
-            matches!(&elems[0].0, Repr::Atom(_)),
-            "init:script_id/0 first element must be an atom, got {:?}",
-            elems[0]
+        // First element: a charlist (the script name -- C BEAM uses
+        // "Erlang/OTP" from the boot-script header).
+        let name = charlist_to_string(elems[0].clone());
+        assert_eq!(
+            name, "Erlang/OTP",
+            "init:script_id/0 first element must be \"Erlang/OTP\" charlist"
         );
         // Second element: a charlist containing the OTP release string.
         let release = charlist_to_string(elems[1].clone());
