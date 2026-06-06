@@ -71,15 +71,16 @@
 //! The shape matches `tprof.erl`'s `trace_info()` type:
 //! `{module(), atom(), arity(), [{pid()|all, Count, Measurement}]}`.
 //!
-//! ## Why `#[ignore]`
+//! ## Gap status
 //!
 //! Gap 1 is closed: `parse_mfa_spec` now accepts `on_load` and returns a
 //! `$on_load$` no-op sentinel, so `tprof:profile/4` no longer crashes at the
 //! `trace:function(Session, on_load, true, [call_count])` call.
 //!
-//! Gap 2 remains open: counts stay at zero because the DREAM accumulator is
-//! gated on per-process `TRACE_CALLS`.  Drop `#[ignore]` in the commit that
-//! closes Gap 2.
+//! Gap 2 is closed: `maybe_increment_call_count` now fires unconditionally at
+//! every call dispatch site in `dreamvm-interp`, before any `TRACE_CALLS` check,
+//! mirroring OTP's code-pointer breakpoint (`erts_atomic_inc_nob` in `beam_bp.c`).
+//! Counts accumulate regardless of per-process trace flags.
 //!
 //! ## Reference
 //!
@@ -132,22 +133,17 @@ fn atom(s: &str) -> Atom {
 
 /// tprof end-to-end probe: `tprof:profile(lists, seq, [1, 10], #{type => call_count})`.
 ///
-/// ## Why `#[ignore]`
+/// ## Status
 ///
-/// Gap 1 (`parse_mfa_spec` missing `on_load` arm) is now fixed: `on_load` is
+/// Gap 1 (`parse_mfa_spec` missing `on_load` arm) is fixed: `on_load` is
 /// accepted as a no-op sentinel so `tprof:profile/4` no longer crashes at the
 /// `trace:function(Session, on_load, true, [call_count])` call.
 ///
-/// Gap 2 remains open: DREAM's `call_count` accumulator is gated on
-/// per-process `TRACE_CALLS` in the PCB (via `emit_call_event`) rather than
-/// being a global per-code-pointer counter.  The tprof spawned profiling
-/// process has no `TRACE_CALLS` flag, so counts stay at zero.
-///
-/// Drop `#[ignore]` in the commit that closes Gap 2 and verifies non-empty
-/// TraceInfo with `lists` entries.
+/// Gap 2 is fixed: `maybe_increment_call_count` now increments per-MFA counters
+/// unconditionally at the call dispatch site (before any `TRACE_CALLS` check),
+/// mirroring OTP's code-pointer breakpoint model (`erts_atomic_inc_nob` in
+/// `beam_bp.c`).  Counts accumulate regardless of per-process trace flags.
 #[test]
-#[ignore = "blocked: call_count is process-gated rather than global per-code-pointer \
-            (Gap 2); Gap 1 (on_load badarg) is fixed; see tprof_probe.rs module-level docs"]
 fn tprof_profile_call_count_lists_seq() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(

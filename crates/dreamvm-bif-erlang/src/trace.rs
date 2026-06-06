@@ -280,6 +280,31 @@ fn next_session_id() -> u64 {
 /// tracing active at all?".
 static SESSIONS_WITH_PATTERNS: AtomicU64 = AtomicU64::new(0);
 
+/// Count of sessions that have at least one MFA in `call_count_enabled`.
+///
+/// Zero means no session has any call_count tracking active, so the interpreter
+/// can skip the call_count increment entirely without acquiring the registry lock.
+///
+/// OTP analog: the `call_count` breakpoint bit on `ErtsCodeInfo` -- DREAM uses a
+/// session-level counter because DREAM does not embed counters in the code layout.
+///
+/// OTP source: `erts/emulator/beam/beam_bp.c` -- `erts_atomic_inc_nob(&bp->count->acount)`
+/// is incremented unconditionally at the breakpoint site for every call when the
+/// `call_count` breakpoint flag is set, regardless of per-process trace flags.
+static SESSIONS_WITH_CALL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Notify that a session's `call_count_enabled` set just became non-empty (delta=+1)
+/// or empty (delta=-1).
+fn call_count_session_delta(delta: i64) {
+    if delta > 0 {
+        SESSIONS_WITH_CALL_COUNT.fetch_add(delta as u64, Ordering::Relaxed);
+    } else {
+        let _ = SESSIONS_WITH_CALL_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub((-delta) as u64))
+        });
+    }
+}
+
 /// Notify that a session just got its first pattern (or its last was removed).
 pub fn session_pattern_count_delta(delta: i64) {
     if delta > 0 {
@@ -899,6 +924,11 @@ fn apply_trace_pattern_body(
     //   trace_pattern(MFA, false, [call_count])     -- disable counting.
     //   trace_pattern(MFA, restart, [call_count])   -- reset counter to 0, re-enable.
     //   trace_pattern(MFA, pause, [call_count])     -- stop counting; preserve counter.
+    //
+    // Maintain `SESSIONS_WITH_CALL_COUNT` so `maybe_increment_call_count` can
+    // use a fast-path atomic check.  Track the 0->1 (session gains first
+    // call_count entry) and 1->0 (session loses last call_count entry) transitions.
+    let had_call_count = !reg.call_count_enabled.is_empty();
     if call_count_flag {
         match &msv {
             MatchSpecValue::Disable => {
@@ -922,6 +952,12 @@ fn apply_trace_pattern_body(
         // trace_pattern(MFA, false, []) also clears call_count state.
         reg.call_count_enabled.remove(&key);
         reg.call_counts.remove(&key);
+    }
+    let has_call_count = !reg.call_count_enabled.is_empty();
+    match (had_call_count, has_call_count) {
+        (false, true) => call_count_session_delta(1),
+        (true, false) => call_count_session_delta(-1),
+        _ => {}
     }
 
     // restart atom: reset the counter (clear to 0) even without call_count flag.
@@ -1443,6 +1479,68 @@ pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Ex
 // emit_call_event -- called by the interpreter's call hook
 // ---------------------------------------------------------------------------
 
+/// Unconditionally increment the per-MFA call_count counter for every session
+/// that has call_count tracking enabled for `(module, function, arity)`.
+///
+/// This must be called at every call dispatch site **without** gating on the
+/// process's `TRACE_CALLS` PCB flag.  OTP implements call_count as a code-pointer
+/// breakpoint (`erts_atomic_inc_nob(&bp->count->acount)` in `beam_bp.c:1079`)
+/// that fires for every call when the `call_count` breakpoint is installed,
+/// regardless of per-process trace flags.  `tprof:profile/4` uses only
+/// `trace:function` (pattern-side) and never sets `TRACE_CALLS` on the profiled
+/// process, so the process-gated `emit_call_event` path never runs for it.
+///
+/// **Fast-path:** returns immediately when `SESSIONS_WITH_CALL_COUNT == 0`
+/// (no session has any call_count tracking active) so the interpreter's
+/// hot-path pays only a single relaxed atomic load in the common case.
+///
+/// OTP source: `erts/emulator/beam/beam_bp.c` -- `erts_atomic_inc_nob(&bp->count->acount)`.
+pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
+    // Fast-path: no session has call_count tracking active.
+    if SESSIONS_WITH_CALL_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+
+    // Probe keys in the same order as emit_call_event: exact -> arity-wildcard
+    // -> func-wildcard -> catch-all.
+    let keys: [MfaKey; 4] = [
+        MfaKey {
+            module: module.to_string(),
+            function: function.to_string(),
+            arity,
+        },
+        MfaKey {
+            module: module.to_string(),
+            function: function.to_string(),
+            arity: u32::MAX,
+        },
+        MfaKey {
+            module: module.to_string(),
+            function: "$all$".to_string(),
+            arity: u32::MAX,
+        },
+        MfaKey {
+            module: "$all$".to_string(),
+            function: "$all$".to_string(),
+            arity: u32::MAX,
+        },
+    ];
+
+    let vm = trace_vm();
+    let mut map = vm.trace.write().unwrap();
+    for reg in map.0.values_mut() {
+        if reg.call_count_enabled.is_empty() {
+            continue;
+        }
+        for key in &keys {
+            if reg.call_count_enabled.contains(key) {
+                *reg.call_counts.entry(key.clone()).or_insert(0) += 1;
+                break; // Only the most-specific matching key counts per session.
+            }
+        }
+    }
+}
+
 /// Emit `{trace, Tracee, call, {M, F, Args}}` to every session that is
 /// tracing `tracee` and has an active pattern for this MFA.
 ///
@@ -1487,33 +1585,10 @@ pub fn emit_call_event(
         n
     };
 
-    // MFA key probes (exact -> arity-wildcard -> func-wildcard -> catch-all).
-    let keys: [MfaKey; 4] = [
-        MfaKey {
-            module: module.to_string(),
-            function: function.to_string(),
-            arity,
-        },
-        MfaKey {
-            module: module.to_string(),
-            function: function.to_string(),
-            arity: u32::MAX,
-        },
-        MfaKey {
-            module: module.to_string(),
-            function: "$all$".to_string(),
-            arity: u32::MAX,
-        },
-        MfaKey {
-            module: "$all$".to_string(),
-            function: "$all$".to_string(),
-            arity: u32::MAX,
-        },
-    ];
-
     // Collect (session_id, tracer) pairs that should receive the event.
-    // We do this under a single write lock so call_count increments are
-    // also done in the same critical section.
+    //
+    // call_count is NOT incremented here -- it is handled unconditionally by
+    // `maybe_increment_call_count` at the call dispatch site (OTP beam_bp.c model).
     //
     // OTP: the session walk happens in `erts_call_trace` via the
     // `ErtsTracerRef` chain on the process; DREAM uses the registry's
@@ -1544,16 +1619,6 @@ pub fn emit_call_event(
             // Check whether the MFA is actively traced in this session.
             if !registry_mfa_trace_active(reg, module, function, arity) {
                 continue;
-            }
-
-            // Increment call_count for this session if enabled.
-            //
-            // OTP: `call_count_inc` at `erts/emulator/beam/erl_bif_trace.c`.
-            for key in &keys {
-                if reg.call_count_enabled.contains(key) {
-                    *reg.call_counts.entry(key.clone()).or_insert(0) += 1;
-                    break;
-                }
             }
 
             targets.push(session_tracer);
@@ -2260,38 +2325,126 @@ mod tests {
         );
     }
 
-    /// `emit_call_event` increments the counter each time it is called
-    /// for an MFA with call_count enabled.
+    /// `maybe_increment_call_count` increments the per-MFA counter for every
+    /// call, regardless of whether the calling process has `TRACE_CALLS` set.
+    ///
+    /// This is the primary accumulation path: OTP uses a code-pointer breakpoint
+    /// (`erts_atomic_inc_nob(&bp->count->acount)` in `beam_bp.c:1079`) that fires
+    /// for every call when the `call_count` breakpoint is installed, independent
+    /// of per-process trace flags.
+    ///
+    /// OTP source: `erts/emulator/beam/beam_bp.c`, `erts_generic_breakpoint`.
     #[test]
-    fn call_count_increments_on_emit_call_event() {
-        let mfa = mfa_tuple("cc_mod_incr", "fun_incr", 1);
+    fn call_count_increments_via_maybe_increment_call_count() {
+        // Use unique function names to avoid cross-test state pollution.
+        let mfa = mfa_tuple("cc_mod_incr2", "fun_incr2", 2);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
 
-        let (mut table, tracee, tracer) = make_table_with_two_pids();
-        // Emit three call events for the MFA.
-        let args = list1(Term(Repr::Int(42)));
+        // Call maybe_increment_call_count three times -- no process or TRACE_CALLS needed.
         for _ in 0..3 {
-            emit_call_event(
-                &mut table,
-                &tracee,
-                &tracer,
-                "cc_mod_incr",
-                "fun_incr",
-                args.clone(),
-            );
+            maybe_increment_call_count("cc_mod_incr2", "fun_incr2", 2);
         }
 
         let info_target = Term(Repr::Tuple(vec![
-            atom("cc_mod_incr"),
-            atom("fun_incr"),
-            Term(Repr::Int(1)),
+            atom("cc_mod_incr2"),
+            atom("fun_incr2"),
+            Term(Repr::Int(2)),
         ]));
         let result =
             trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
         assert!(
             matches!(val.0, Repr::Int(3)),
-            "call_count must be 3 after three emit_call_events, got {val:?}"
+            "call_count must be 3 after three maybe_increment_call_counts, got {val:?}"
+        );
+    }
+
+    /// `emit_call_event` alone (without `maybe_increment_call_count`) does NOT
+    /// increment the call_count counter; counting is handled at the dispatch
+    /// site, not inside the event emitter.
+    ///
+    /// This verifies the separation of concerns: event delivery vs. counting.
+    #[test]
+    fn call_count_not_incremented_by_emit_call_event() {
+        let mfa = mfa_tuple("cc_mod_emit_sep", "fun_emit_sep", 1);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
+
+        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        // Call emit_call_event without calling maybe_increment_call_count first.
+        let args = list1(Term(Repr::Int(99)));
+        emit_call_event(
+            &mut table,
+            &tracee,
+            &tracer,
+            "cc_mod_emit_sep",
+            "fun_emit_sep",
+            args,
+        );
+
+        let info_target = Term(Repr::Tuple(vec![
+            atom("cc_mod_emit_sep"),
+            atom("fun_emit_sep"),
+            Term(Repr::Int(1)),
+        ]));
+        let result =
+            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
+        let val = tuple_value(&result);
+        assert!(
+            matches!(val.0, Repr::Int(0)),
+            "emit_call_event alone must NOT increment call_count; got {val:?}"
+        );
+    }
+
+    /// The fast-path: when no session has call_count enabled,
+    /// `maybe_increment_call_count` returns immediately (SESSIONS_WITH_CALL_COUNT == 0)
+    /// and the disabled MFA counter stays absent (no entry, not zero).
+    #[test]
+    fn call_count_fast_path_skips_disabled_mfa() {
+        // Ensure this MFA is never enabled in any session (unique name).
+        maybe_increment_call_count("cc_mod_fast_path", "fun_fast_path", 0);
+        // No assertion needed -- the point is it does not panic and writes nothing.
+        let info_target = Term(Repr::Tuple(vec![
+            atom("cc_mod_fast_path"),
+            atom("fun_fast_path"),
+            Term(Repr::Int(0)),
+        ]));
+        let result =
+            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
+        let val = tuple_value(&result);
+        // Not enabled -> false.
+        assert!(
+            matches!(&val.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            "never-enabled MFA must return false, got {val:?}"
+        );
+    }
+
+    /// Counts accumulate across multiple processes (no TRACE_CALLS on any process).
+    ///
+    /// OTP's call_count is global per-code-pointer, not per-process.  Calls from
+    /// many different processes all increment the same counter.  DREAM mirrors this
+    /// with `maybe_increment_call_count` which is process-agnostic.
+    #[test]
+    fn call_count_accumulates_across_processes() {
+        let mfa = mfa_tuple("cc_mod_multi_proc", "fun_multi_proc", 3);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
+
+        // Simulate calls from 5 different "processes" -- since maybe_increment_call_count
+        // is process-agnostic, we just call it 5 times directly.
+        for _ in 0..5 {
+            maybe_increment_call_count("cc_mod_multi_proc", "fun_multi_proc", 3);
+        }
+
+        let info_target = Term(Repr::Tuple(vec![
+            atom("cc_mod_multi_proc"),
+            atom("fun_multi_proc"),
+            Term(Repr::Int(3)),
+        ]));
+        let result =
+            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
+        let val = tuple_value(&result);
+        assert!(
+            matches!(val.0, Repr::Int(5)),
+            "call_count must be 5 after 5 increments from different processes; got {val:?}"
         );
     }
 

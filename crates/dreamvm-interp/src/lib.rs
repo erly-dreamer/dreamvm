@@ -60,6 +60,10 @@ fn maybe_emit_call_trace(
     use dreamvm_bif_erlang::trace::{call_trace_active, emit_call_event};
     use dreamvm_process::trace_flags::{TRACE_ARITY_ONLY, TRACE_CALLS};
 
+    // NOTE: `maybe_increment_call_count` is called by the caller (at the
+    // dispatch site in op_call_ext) BEFORE this function, unconditionally.
+    // Do not call it here to avoid double-counting.
+
     let (trace_flags, tracer) = {
         let Some(proc) = table.get(current_pid) else {
             return;
@@ -7292,11 +7296,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let args: Vec<Term> = (0..arg_count)
                         .map(|i| self.process.x_regs[i].clone())
                         .collect();
-                    // Chain B (f): emit call trace event if the process has TRACE_CALLS.
-                    // Fast path: skip the ProcessTable HashMap lookup entirely when no
-                    // trace flags are set on this process (the 99% production case).
-                    // OTP keeps flags directly on the PCB; DREAM mirrors this via the
-                    // slot-entry-synced `process.trace_flags` cache.
+                    // Chain B (f): call_count increment + call trace event.
+                    //
+                    // call_count must fire unconditionally (regardless of per-process
+                    // TRACE_CALLS flag) to match OTP's code-pointer breakpoint model.
+                    // `maybe_increment_call_count` has its own fast-path
+                    // (SESSIONS_WITH_CALL_COUNT == 0 -> return) so the overhead in
+                    // the common no-profiling case is a single relaxed atomic load.
+                    //
+                    // The per-process TRACE_CALLS guard remains for the more expensive
+                    // emit_call_event path (ProcessTable lookup + session walk).
+                    //
+                    // OTP: `erts/emulator/beam/beam_bp.c` -- `erts_generic_breakpoint`
+                    // calls the count breakpoint unconditionally before any per-process
+                    // flag check.
+                    {
+                        use dreamvm_bif_erlang::trace::maybe_increment_call_count;
+                        maybe_increment_call_count(module_name, func_name, dest_arity);
+                    }
                     if self.process.trace_flags != 0
                         && let Some(ctx) = self.proc_ctx.as_deref_mut()
                     {
@@ -7670,11 +7687,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                     dest_arity,
                                                     DispatchOutcome::UserModule,
                                                 );
-                                                // Chain B (f): emit call trace for user-module calls.
-                                                // NOTE: ctx is already borrowed in the outer arm;
-                                                // call maybe_emit_call_trace directly on its table.
-                                                // Fast path: skip the HashMap lookup when no trace
-                                                // flags are set (the 99% production case).
+                                                // Chain B (f): call_count + call trace for
+                                                // user-module calls.  call_count fires
+                                                // unconditionally (OTP beam_bp.c model);
+                                                // emit_call_event gated on TRACE_CALLS.
+                                                {
+                                                    use dreamvm_bif_erlang::trace::maybe_increment_call_count;
+                                                    maybe_increment_call_count(
+                                                        module_name,
+                                                        func_name,
+                                                        dest_arity,
+                                                    );
+                                                }
                                                 if self.process.trace_flags != 0 {
                                                     let call_args: Vec<Term> = (0..dest.arity
                                                         as usize)
