@@ -1388,9 +1388,11 @@ pub fn bif_erts_internal_breakpoint(
     _line: Term,
 ) -> Result<Term, Exception> {
     // Real breakpoint substrate (JIT Tier 2 instrumentation + resume delivery)
-    // is not implemented. Return `not_implemented` so callers can distinguish
-    // a successful no-op from the absence of the debugger substrate.
-    Ok(atom_named("not_implemented"))
+    // is not implemented. OTP's `-spec breakpoint/4` promises a return of `ok`,
+    // so we honor the spec (BEAM-compat is non-negotiable). The honest stub
+    // short-circuits the blocking-receive body of the pure-Erlang OTP
+    // implementation in `erts_internal.erl:1188`.
+    Ok(ok())
 }
 
 /// `erts_internal:notify_breakpoint_hit(MFA, Line, ResumeAction) -> ok`.
@@ -4087,7 +4089,7 @@ mod tests {
     ///
     /// OTP source: `erts/preloaded/src/erts_internal.erl:1183`.
     #[test]
-    fn breakpoint_4_returns_not_implemented() {
+    fn breakpoint_4_returns_ok() {
         let m = atom_named("my_module");
         let f = atom_named("my_fun");
         let a = Term(Repr::Int(0));
@@ -4095,8 +4097,8 @@ mod tests {
         let result = bif_erts_internal_breakpoint_inner(m, f, a, line).unwrap();
         assert_eq!(
             result,
-            atom_named("not_implemented"),
-            "breakpoint/4 must return not_implemented (no JIT Tier 2 substrate)"
+            ok(),
+            "breakpoint/4 must return ok per OTP -spec at erts_internal.erl:1183"
         );
     }
 
