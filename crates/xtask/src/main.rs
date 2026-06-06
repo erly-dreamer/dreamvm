@@ -66,6 +66,10 @@
 //!   appears exactly once. Duplicate `#[bif]` annotations (the `crc32` clash
 //!   pattern) are reported with the MFA. Wired into `just gate` for fast-fail
 //!   before commits land.
+//! - `prune-worktrees`      -- remove stale `.claude/worktrees/agent-*`
+//!   worktrees and their `/tmp/dream-wt-*` build caches. Default strategy:
+//!   merged-into-main detection (zero unmerged commits). Optional TTL mode via
+//!   `--ttl-days N`. Always safe to run with `--dry-run` first.
 //! - `install`              -- produce the OTP-compatible DREAM install tree
 //!   under `~/.local/share/dream/<vsn>/` (bin/erl, bin/erlc symlink, bin/epmd
 //!   shim, erts-<vsn>/bin/ symlinks, releases/<vsn>/OTP_VERSION). Requires a
@@ -85,6 +89,7 @@ mod check_bif_duplicates;
 mod fixtures;
 mod install;
 mod oracle;
+mod prune_worktrees;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -116,6 +121,10 @@ fn main() {
         Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
         Some("check-bif-duplicates") => {
             exit_on_err(check_bif_duplicates::cmd_check_bif_duplicates())
+        }
+        Some("prune-worktrees") => {
+            let remaining: Vec<String> = args.collect();
+            exit_on_err(prune_worktrees::cmd_prune_worktrees(&remaining))
         }
         Some("install") => {
             let remaining: Vec<String> = args.collect();
@@ -181,6 +190,11 @@ fn usage() {
     eprintln!(
         "  check-bif-duplicates  detect duplicate (module, name, arity) BIF registrations \
          in the inventory and PROCESS_BIF_REGISTRY; fast-fail gate"
+    );
+    eprintln!(
+        "  prune-worktrees       remove stale .claude/worktrees/agent-* worktrees + \
+         /tmp/dream-wt-* caches. Flags: --dry-run, --strategy merged|ttl|both, \
+         --ttl-days N, --keep-current"
     );
     eprintln!("  verify-fixtures    verify .erl sha256 matches provenance (read-only; CI-safe)");
     eprintln!(

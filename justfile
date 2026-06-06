@@ -85,6 +85,16 @@ install:
     cargo build --release -p dreamvm-cli
     cargo xtask install
 
+# Remove stale agent worktrees whose commits are all in main + their /tmp caches.
+# Prints a per-worktree status line and a final "Pruned N / freed ~K MB" summary.
+# Always run `just prune-worktrees-dry` first to confirm the hit set.
+prune-worktrees:
+    cargo xtask prune-worktrees --keep-current
+
+# Dry-run version: shows what would be pruned without deleting anything.
+prune-worktrees-dry:
+    cargo xtask prune-worktrees --dry-run --keep-current
+
 # v0.5 G1 acceptance harness: spawn a 3-node DREAM cluster (real OS processes)
 # over TLS dist and assert cluster-formation + crash-handling.
 #
