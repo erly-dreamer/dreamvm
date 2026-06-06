@@ -1,5 +1,49 @@
 # rebar3 empirical investigation
 
+## Re-probe summary (v0.6 snapshot, 2026-06-06)
+
+Live probe added: `crates/dreamvm/tests/rebar3_probe.rs`. Exercises the
+`escript:start/1` archive-startup path (steps 1-5) without calling
+`erlang:halt/1`. Run with:
+
+```sh
+cargo test -p dreamvm --test rebar3_probe -- --nocapture
+```
+
+**Live probe result (2026-06-06):**
+
+```
+{error, {step3_set_primary_archive, error, badarg}}
+```
+
+Steps 1 (`file:read_file/1`) and 2 (`file:read_file_info/1`) both pass.
+Step 3 (`erl_prim_loader:set_primary_archive/4`) raises `badarg`.
+
+**Root cause:** `set_primary_archive` calls `erl_prim_loader:request/1`
+which calls `whereis(erl_prim_loader)` and sends a message to the
+registered process. DREAM has no running `erl_prim_loader` process; the
+`whereis/1` call returns `undefined`, and `undefined ! Msg` raises
+`badarg` (OTP `erts/preloaded/src/erl_prim_loader.erl:403-410`).
+
+**Prior blocker closed:** `file:consult/1` is no longer the first blocker.
+DREAM now intercepts it as a Rust BIF (`dispatch_file_consult` in
+`dreamvm-interp`) -- so the `init_config/0` path for reading `rebar.config`
+works. The escript archive path (required before any rebar3 code is even
+accessible) is the new gate.
+
+**What changed since v0.5 static analysis:**
+
+- `file:consult/1` -- wired as Rust BIF intercept (was first blocker).
+- `file:read_file/1`, `file:read_file_info/1` -- pass (were unverified).
+- `init:get_plain_arguments/0`, `init:script_id/0`, `code:objfile_extension/0` -- landed.
+- `list_to_existing_atom/1`, `ensure_modules_loaded/1`, `file:copy/2,3` -- landed.
+- `io:format/3` with prim_file fd -- landed.
+- `file:open/2` returning Pid (file_io_server B3) -- landed.
+
+---
+
+## Original static analysis (v0.5, preserved for diff reference)
+
 Static analysis of the rebar3 / hex build flow against DREAM v0.5
 coverage. Goal: surface every BIF cliff a real rebar3 user would hit.
 
@@ -34,13 +78,9 @@ rebar3 is an OTP escript. Startup sequence:
    - `escript:script_name/0` -- `escript.beam` auto-loads. **Untested**;
      depends on the escript BIF surface being present.
    - `dict:new/0` -- auto-load; works.
-   - `file:consult/1` (for `rebar.config`) -- **first hard blocker**.
-     `file:consult` calls `file:open` then `io:read(Fd, ...)`. In DREAM,
-     `file:open` returns a `prim_file` `#file_descriptor{}`, not a
-     `file_io_server` Pid. `io:read` expects a Pid IoDevice implementing
-     the `io_request` protocol. Without `file_io_server` (gated on Chain
-     A `file_server_2`), `file:consult` hangs or fails. This blocks
-     rebar3 reading `rebar.config` on every command.
+   - `file:consult/1` (for `rebar.config`) -- **first hard blocker in
+     v0.5**. Now wired as Rust BIF; no longer a blocker. See re-probe
+     summary above.
 4. `run_aux/2`:
    - `code:ensure_loaded(prim_tty)` -- DREAM stubs `prim_tty`, returns
      `{module, prim_tty}`; io:setopts not called. OK.
@@ -48,7 +88,8 @@ rebar3 is an OTP escript. Startup sequence:
    - `code:get_path/0` -- wired; works.
    - `erlang:system_info(version)`, `system_info(otp_release)` -- wired.
 
-**Startup verdict: blocked at `file:consult/1` for `rebar.config`.**
+**Startup verdict (v0.5 static analysis): blocked at `file:consult/1` for `rebar.config`.**
+**Startup verdict (v0.6 live probe): blocked at `erl_prim_loader:set_primary_archive/4`.**
 
 ---
 
@@ -222,17 +263,49 @@ compressed mode (zlib gaps) is a secondary cliff.
 
 ---
 
-## Cliff summary and fix order
+## Cliff summary and fix order (updated 2026-06-06 after live probe)
 
-| Priority | Cliff | Commands blocked | Fix size |
-| -------- | ----- | ---------------- | -------- |
-| 1 | `open_port` `use_stdio` option: `badarg` | compile, shell (dep fetch) | Trivial (2 lines in dreamvm-port/ops.rs) |
-| 2 | `file:consult` / `file_io_server` (Chain A `file_server_2`) | all | Large (plan Up Next #2) |
-| 3 | `compile:file/2` + `compile:forms/2` chain (Repr::BitString, HAMT, 57-module auto-load) | compile, eunit, ct, release | Substantial (backlog: compile:forms/2 chain) |
-| 4 | `cover:compile_beam/1` via `compile:forms/2` | eunit --cover, ct | Blocked on #3 |
-| 5 | io_server Phases B-D (`io:get_line`, interactive REPL) | shell | Plan Now item |
-| 6 | inets/httpc application boot (dep fetching in online mode) | compile --deps | Unknown; use `REBAR_OFFLINE=1` to skip |
-| 7 | `zip:create` compressed mode (zlib gap: `safeInflate`, deflate dict) | release | Medium (backlog BL-STDLIB-12) |
+Items marked **[CLOSED]** were blockers in the v0.5 static analysis and are
+now resolved. Items marked **[CONFIRMED]** were verified by the live probe.
+
+| Priority | Cliff | Commands blocked | Fix size | Status |
+| -------- | ----- | ---------------- | -------- | ------ |
+| 1 | `erl_prim_loader:set_primary_archive/4` not wired: `badarg` | ALL (escript archive startup) | Medium (intercept in dispatch_erl_prim_loader) | **[CONFIRMED, new #1]** |
+| 2 | `open_port` `use_stdio` option: `badarg` | compile, shell (dep fetch) | Trivial (2 lines in dreamvm-port/ops.rs) | v0.5 #1 |
+| 3 | `file:consult` / `file_io_server` (Chain A `file_server_2`) | init_config, beam_lib | Medium for file:consult (wired); Large for file_io_server (Up Next #2) | **[CLOSED: file:consult wired as Rust BIF]** |
+| 4 | `compile:file/2` + `compile:forms/2` chain (Repr::BitString, HAMT, 57-module auto-load) | compile, eunit, ct, release | Substantial (backlog: compile:forms/2 chain) | v0.5 #3 |
+| 5 | `cover:compile_beam/1` via `compile:forms/2` | eunit --cover, ct | Blocked on #4 | v0.5 #4 |
+| 6 | io_server Phases B-D (`io:get_line`, interactive REPL) | shell | Plan Now item | v0.5 #5 |
+| 7 | inets/httpc application boot (dep fetching in online mode) | compile --deps | Unknown; use `REBAR_OFFLINE=1` to skip | v0.5 #6 |
+| 8 | `zip:create` compressed mode (zlib gap: `safeInflate`, deflate dict) | release | Medium (backlog BL-STDLIB-12) | v0.5 #7 |
+
+### New priority #1: `erl_prim_loader:set_primary_archive/4`
+
+OTP source: `erts/preloaded/src/erl_prim_loader.erl:403-410`.
+
+`set_primary_archive/4` calls `request({set_primary_archive, ...})` which
+does `whereis(erl_prim_loader)` and sends a message to the registered
+process. DREAM has no running `erl_prim_loader` process, so `whereis`
+returns `undefined`, and `undefined ! Msg` raises `badarg`.
+
+**Fix:** intercept `("set_primary_archive", 4)` in `dispatch_erl_prim_loader`
+(in `dreamvm-interp/src/lib.rs`). The implementation needs to:
+1. Accept the `(File, ArchiveBin, FileInfo, ParserFun)` arguments.
+2. Parse the Zip archive from `ArchiveBin` to enumerate its top-level
+   `*/ebin/` directories (the `prim_zip:open/2` + `prim_zip:foldl/3` path
+   in `erl_prim_loader.erl:1075-1099`).
+3. Register the archive path and binary in the scheduler's code server so
+   `code:load_file/1` can resolve modules from it.
+4. Return `{ok, Ebins}` where `Ebins` is the list of ebin dir names found.
+
+This is "Medium" because DREAM already has zip reading capability
+(`dreamvm-bif-erlang` zlib surface) but the archive-primary-path concept
+(code server knowing to look inside a zip for modules) is new scope.
+Alternatively, a minimal shim can enumerate the Zip directory entries using
+the Rust `zip` crate and register a synthetic code path entry.
+
+**Unblocks:** all rebar3 commands (the escript archive path is required
+before ANY rebar3 code is accessible).
 
 ---
 
@@ -258,10 +331,11 @@ compressed mode (zlib gaps) is a secondary cliff.
 | `erl_scan` | auto-load | config, eunit | No |
 | `erl_syntax` / `erl_syntax_lib` | auto-load | compile dep scan | No |
 | `erlang` | partial/faithful | everywhere | exit/2 gap (BL-STDLIB-01) |
-| `escript` | auto-load; NIF surface untested | startup | **Untested** |
+| `erl_prim_loader` | partial (read_file/1, list_dir/1 wired; set_primary_archive/4 NOT wired) | escript archive startup | **Yes (#1, set_primary_archive)** |
+| `escript` | auto-load; set_primary_archive gate | startup | **Yes (#1)** |
 | `ets` | faithful via erts_internal | rebar state | No |
 | `eunit` | auto-load | rebar3 eunit | Gated on compile chain |
-| `file` | partial | all (rebar.config) | **Yes (#2, file:consult)** |
+| `file` | file:read_file/1 wired; file:consult/1 wired as Rust BIF | all | No for basic ops; gated on file_io_server for streaming reads |
 | `filelib` | auto-load | all | No |
 | `filename` | auto-load | all | No |
 | `gen_event` | auto-load | error_logger | No |
@@ -295,6 +369,9 @@ compressed mode (zlib gaps) is a secondary cliff.
 
 ## Backlog cross-references
 
+- `erl_prim_loader:set_primary_archive/4`: new #1 item (confirmed by live probe
+  2026-06-06); not yet in backlog. Add to backlog as "escript archive primary
+  path" under the "Code loading" cluster.
 - `use_stdio` port option: new item, not yet in backlog.
 - `file_io_server` / Chain A `file_server_2`: plan Up Next #2.
 - `compile:forms/2` chain: backlog "Tools / In-VM compiler".
@@ -307,22 +384,31 @@ compressed mode (zlib gaps) is a secondary cliff.
 
 ---
 
-## Recommended fix sequence (smallest first)
+## Recommended fix sequence (updated 2026-06-06)
 
-1. **`use_stdio` / `nouse_stdio` port option** -- add to the recognised
+1. **`erl_prim_loader:set_primary_archive/4`** -- intercept in
+   `dispatch_erl_prim_loader`. Parse the Zip archive bytes, enumerate
+   `*/ebin/` directories, register the archive as a primary code path
+   entry in the code server. Returns `{ok, EbinDirs}`. This unblocks
+   the entire escript archive startup path -- without it, NO rebar3
+   code is accessible.
+
+2. **`use_stdio` / `nouse_stdio` port option** -- add to the recognised
    set in `dreamvm-port/src/ops.rs::parse_one_port_opt`. No-op on Unix.
    Unblocks every `rebar_utils:sh/2` call, which is the execution
    substrate for all rebar3 shell-out operations.
 
-2. **`file_io_server` + `file_server_2` (Chain A)** -- unblocks
-   `file:consult`, `beam_lib:chunks`, `io:read(Fd)`, `:dets`, and
-   the entire config-read path for every rebar3 command.
+3. **`file_io_server` + `file_server_2` (Chain A)** -- unblocks
+   `beam_lib:chunks`, `io:read(Fd)`, `:dets`, and other streaming
+   file ops. `file:consult` is now wired as a Rust BIF, so the
+   `rebar.config` read path works without this. Still needed for
+   `beam_lib:chunks/2` (compile DAG) and `:xref`.
 
-3. **`compile:file/2` chain** -- `Repr::BitString` first (unblocks
+4. **`compile:file/2` chain** -- `Repr::BitString` first (unblocks
    `beam_asm`), then HAMT map gaps, then the 57-module auto-load chain.
    This is the largest work item.
 
-4. **io_server Phases B-D** -- unblocks interactive `rebar3 shell`.
+5. **io_server Phases B-D** -- unblocks interactive `rebar3 shell`.
 
-5. **inets/httpc scoping pass** -- verify the httpc supervisor tree
+6. **inets/httpc scoping pass** -- verify the httpc supervisor tree
    boots under DREAM; needed for online dep fetching.
