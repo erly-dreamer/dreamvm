@@ -454,7 +454,7 @@ impl BifTable {
                 entry.arity,
             );
             let sentinel = BifRef::new(PROCESS_BIF_SENTINEL_BASE + offset as u32);
-            debug_assert!(
+            assert!(
                 !self.process_resolver.contains_key(&key),
                 "duplicate process BIF resolver entry for {}:{}/{}",
                 entry.module,

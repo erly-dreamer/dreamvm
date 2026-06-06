@@ -2386,7 +2386,7 @@ impl Scheduler {
                 // top of `pending_apply_fun` are active, the trap represents the INNER
                 // (closer-to-running) closure I/O; the top `pending_apply_fun` entry is
                 // the OUTER HO BIF iteration. The scheduler MUST poll the trap first.
-                debug_assert!(
+                assert!(
                     self.table
                         .get(&erl_pid)
                         .map(|p| p.pending_trap.is_none())

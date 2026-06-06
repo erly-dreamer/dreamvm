@@ -4885,7 +4885,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// }
     /// ```
     pub fn set_exception(&mut self, exc: Exception) {
-        debug_assert!(
+        assert!(
             self.exception.is_none(),
             "BIF set_exception called with prior unhandled exception -- \
              dispatch loop forgot to consume it",
@@ -9827,12 +9827,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // and `proc_lib:init_p`-style `put('$ancestors', ...)` becomes
         // a no-op again (the iter-43 bug). Catch the misrouting in
         // debug builds before it silently corrupts a boot.
-        debug_assert!(
+        assert!(
             !self.is_pdict_bif(*bif),
             "GcBif2 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab; \
              see Dispatcher::is_pdict_bif + try_pdict_bif_2 (iter 43)"
         );
-        debug_assert!(
+        assert!(
             self.bif_table.entry_view(*bif).map(|v| v.arity) == Some(2),
             "GcBif2 dispatched a non-2-arity BIF"
         );
@@ -9884,12 +9884,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Defensive: pdict BIFs (`get/1`, `erase/1`, `get_keys/1`) are
         // NOT `gcbif` per OTP's `bif.tab`. See `op_gc_bif2` for the
         // full rationale and the iter-43 bug class this guards against.
-        debug_assert!(
+        assert!(
             !self.is_pdict_bif(*bif),
             "GcBif1 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab; \
              see Dispatcher::is_pdict_bif + try_pdict_bif_1 (iter 43)"
         );
-        debug_assert!(
+        assert!(
             self.bif_table.entry_view(*bif).map(|v| v.arity) == Some(1),
             "GcBif1 dispatched a non-1-arity BIF"
         );
@@ -9936,11 +9936,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        debug_assert!(
+        assert!(
             !self.is_pdict_bif(*bif),
             "GcBif3 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab"
         );
-        debug_assert!(
+        assert!(
             self.bif_table.entry_view(*bif).map(|v| v.arity) == Some(3),
             "GcBif3 dispatched a non-3-arity BIF -- the lowerer must \
              register only arity-3 BIFs as gc_bif3 targets"

@@ -1145,10 +1145,6 @@ specific v0.6 use case + wire-up location.
   policy, SHAs rot on rebase. Sweep: `dreamvm-bif-erlang.md`,
   `dreamvm-interp.md`. Replace with semantic references (chunk name
   + behaviour).
-- **Hardcoded `BifRef::new(<int>)` sweep.** The `#[bif]` inventory
-  migration broke the JIT test that hardcoded `BifRef::new(0)` for
-  `erlang:+/2`; the same pattern may exist in production code or
-  other tests. Grep workspace-wide and reclassify each.
 - **`debug_assert!` masking release-build silent corruption.** The
   `gc_bif2` arity check at `dreamvm-interp::lib.rs:7606` is a
   `debug_assert!`. In release builds it compiles out and the mis-
