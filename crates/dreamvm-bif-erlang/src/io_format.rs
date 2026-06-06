@@ -544,6 +544,86 @@ fn fresh_reply_ref(table: &ProcessTable) -> (erly_symbols::Ref, Term) {
     (erl_ref, term)
 }
 
+// ---------------------------------------------------------------------------
+// io_request_to_pid -- send an io_request to a local Pid and trap for reply
+// ---------------------------------------------------------------------------
+
+/// Send `{io_request, Caller, Ref, Request}` to `io_pid` and return a trap
+/// future that resolves when `{io_reply, Ref, Reply}` arrives.
+///
+/// `caller` is the `dreamvm_term::Pid` of the calling BIF process.
+/// `io_pid_term` must be a `Repr::Pid` term; `Err(badarg)` otherwise.
+/// Returns `Ok(BifReturn::Term(ok))` if the delivery fails (pid is dead).
+///
+/// `passthrough_reply`: when `true`, the future resolves with the actual
+/// reply body from the io_server (for `io:getopts` which returns an opts
+/// list). When `false`, the future always resolves with `ok` (for
+/// `io:setopts` / `io:put_chars` which discard the reply body).
+///
+/// Implements OTP `io.erl::execute_request/3` (`lib/stdlib/src/io.erl:1654`):
+///   `Mref = erlang:monitor(process, Pid); Pid ! {io_request, self(), Mref, Req};
+///    receive {io_reply, Mref, Reply} -> Reply; {'DOWN',...} -> {error,terminated} end`.
+///
+/// DREAM replaces the blocking `receive` with `BifReturn::Trap(future)`
+/// polled by `Scheduler::resume_completed_traps`.
+fn send_io_request_to_pid(
+    caller: &Pid,
+    io_pid_term: &Term,
+    request: Term,
+    passthrough_reply: bool,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    let Repr::Pid(io_pid) = &io_pid_term.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let io_erl_pid = io_pid.inner().clone();
+    let is_local = io_pid.inner().node() == table.local_node();
+
+    let (erl_ref, reply_as_term) = fresh_reply_ref(table);
+    let from_term = Term(Repr::Pid(caller.clone()));
+    let msg = Term(Repr::Tuple(vec![
+        term_atom("io_request"),
+        from_term,
+        reply_as_term,
+        request,
+    ]));
+
+    if !is_local {
+        // Remote pid: best-effort fire-and-forget (no trap needed).
+        let _ = table.deliver_send(caller.inner(), io_pid_term, msg, true);
+        return Ok(BifReturn::Term(atom_ok()));
+    }
+
+    let delivered = table
+        .deliver_send(caller.inner(), io_pid_term, msg, true)
+        .ok()
+        .and_then(|opt| opt)
+        .is_some();
+    if !delivered {
+        // io_pid is dead or unknown: safe default is ok.
+        return Ok(BifReturn::Term(atom_ok()));
+    }
+
+    // Register reply slot keyed by ref; monitor the io_pid for early death.
+    let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+    if let Some(proc) = table.get_mut(caller.inner()) {
+        proc.io_reply_waiters
+            .insert(erl_ref.clone(), Arc::clone(&slot));
+    }
+    table.monitor(caller.inner(), &io_erl_pid, erl_ref);
+
+    let fut: Pin<Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>> =
+        if passthrough_reply {
+            // Return the actual reply body (e.g. for io:getopts which returns an
+            // opts list that the caller pattern-matches against).
+            Box::pin(IoReplyPassthrough { slot })
+        } else {
+            // Always return ok (for io:setopts, io:put_chars; reply body discarded).
+            Box::pin(IoReplyFuture { slot })
+        };
+    Ok(BifReturn::Trap(fut))
+}
+
 /// The empty argument list, used by the arity-1 forms.
 #[inline]
 fn nil() -> Term {
@@ -873,20 +953,21 @@ pub fn bif_io_put_chars_3(device: Term, encoding: Term, chars: Term) -> Result<T
 
 /// `io:setopts/2` -- configure io-server options.
 ///
-/// Parses the proplist into `(Key, Value)` pairs and stores them on the
-/// calling process's `io_opts` dict. The IoDevice argument is accepted
-/// but not used: v0.5 is single-tenant with one effective io_server, so
-/// per-process storage is honest enough for `getopts` round-trips by the
-/// same caller. Returns `ok` on success, `error:badarg` on malformed opts
-/// (OTP returns `{error, enotsup}` for unrecognised keys via the io-server
-/// reply path; we follow OTP-strict badarg here to surface bad usage loud,
-/// matching `proplists:unfold` -> `do_setopts` shape -- OTP itself only
-/// rejects unrecognised KEYS, not bad VALUE shapes; DREAM matches that.)
+/// When the IoDevice is a live local Pid (a `file_io_server` or similar),
+/// forwards the request as `{io_request, Caller, Ref, {setopts, Opts}}` and
+/// traps for the `{io_reply, Ref, ok}` reply.  This is required for
+/// `epp:read_encoding_from_file/2` in `compile:file/2`: epp calls
+/// `io:setopts(File, [binary, {encoding, latin1}])` to configure the file
+/// io_server before reading.
 ///
-/// OTP source: `lib/kernel/src/group.erl::setopts/2` -- parses
-/// `proplists:unfold(proplists:substitute_negations([{list, binary}],
-/// expand_encoding(Opts0)))`, then `check_valid_opts/2`, then
-/// `do_setopts/2`.
+/// For non-Pid devices (standard_io, standard_error, prim_file fds), stores
+/// the opts locally on the caller's process and returns `ok` immediately --
+/// the v0.5 per-process storage behaviour.
+///
+/// OTP source: `lib/stdlib/src/io.erl::setopts/2` -> `request(Io, {setopts, Opts})`
+/// -> `execute_request/3` -> `{io_request, Self, Mref, {setopts, Opts}}` to
+/// the io_server.  The file_io_server handles it in `io_request({setopts, Opts}, State)`
+/// (`lib/kernel/src/file_io_server.erl:382`).
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "setopts",
@@ -896,11 +977,18 @@ pub fn bif_io_put_chars_3(device: Term, encoding: Term, chars: Term) -> Result<T
 )]
 pub fn bif_io_setopts_2(
     caller: &Pid,
-    _io: Term,
+    io: Term,
     opts: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    apply_setopts(caller, &opts, table)
+) -> Result<BifReturn, Exception> {
+    if matches!(&io.0, Repr::Pid(_)) {
+        // Forward to the io_server Pid via io_request round-trip.
+        // setopts always returns ok; use IoReplyFuture (passthrough_reply = false).
+        let request = Term(Repr::Tuple(vec![term_atom("setopts"), opts]));
+        return send_io_request_to_pid(caller, &io, request, false, table);
+    }
+    // Non-Pid device: store locally (stdout/stderr/prim_file fast-path).
+    apply_setopts(caller, &opts, table).map(BifReturn::Term)
 }
 
 /// `io:setopts/1` -- configure the default io-server's options.
@@ -927,18 +1015,19 @@ pub fn bif_io_setopts_1(
 
 /// `io:getopts/1` -- read back the io-server's options.
 ///
-/// Returns a proper list of `{Key, Value}` tuples. Each OTP-documented key
-/// is included: stored values override defaults. The IoDevice argument is
-/// accepted but not used (see the module-level note on per-process
-/// storage).
+/// When the IoDevice is a live local Pid (a `file_io_server` or similar),
+/// forwards `getopts` as `{io_request, Caller, Ref, getopts}` and traps
+/// for the `{io_reply, Ref, Opts}` reply.  This is required for
+/// `epp:read_encoding_from_file/2` in `compile:file/2`: epp reads the
+/// current file mode so it can restore it after switching to binary.
 ///
-/// OTP source: `lib/stdlib/src/io.erl::getopts/1` -> `request(Io, getopts)`,
-/// handled by `lib/kernel/src/group.erl::getopts/1` which projects the
-/// `#state{}` record fields into a proplist. The default key set DREAM
-/// returns -- `expand_fun`, `echo`, `line_history`, `log`, `binary`,
-/// `encoding` -- mirrors the six-field projection in `group.erl::getopts/1`
-/// minus the terminal map (which depends on a live driver DREAM does not
-/// model at v0.5).
+/// For non-Pid devices, returns the caller's stored getopts (per-process
+/// storage, v0.5 fast-path).
+///
+/// OTP source: `lib/stdlib/src/io.erl::getopts/1` -> `request(Io, getopts)`
+/// -> `execute_request/3` -> `{io_request, Self, Mref, getopts}`.  The
+/// file_io_server handles it in `io_request(getopts, State)`
+/// (`lib/kernel/src/file_io_server.erl:386`) returning `[{binary,RM},{encoding,Unic}]`.
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "getopts",
@@ -948,10 +1037,16 @@ pub fn bif_io_setopts_1(
 )]
 pub fn bif_io_getopts_1(
     caller: &Pid,
-    _io: Term,
+    io: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    Ok(build_getopts_reply(caller, table))
+) -> Result<BifReturn, Exception> {
+    if matches!(&io.0, Repr::Pid(_)) {
+        // Forward to the io_server Pid via io_request round-trip.
+        // getopts returns the opts list verbatim; use IoReplyPassthrough (passthrough = true).
+        return send_io_request_to_pid(caller, &io, term_atom("getopts"), true, table);
+    }
+    // Non-Pid device: return caller's stored getopts (fast-path).
+    Ok(BifReturn::Term(build_getopts_reply(caller, table)))
 }
 
 /// `io:getopts/0` -- read back the default io-server's options.
@@ -1836,11 +1931,25 @@ mod phase4_iter_tests {
         None
     }
 
+    /// Unwrap a `Result<BifReturn, Exception>` to the inner `Term` for tests.
+    /// Panics if the result is a trap (which tests for non-Pid devices never produce).
+    fn unwrap_term(r: Result<BifReturn, Exception>) -> Term {
+        match r.expect("BifReturn must be Ok") {
+            BifReturn::Term(t) => t,
+            other => panic!("expected BifReturn::Term but got {other:?}"),
+        }
+    }
+
     #[test]
     fn io_setopts_2_stores_and_returns_ok() {
         let (mut table, caller) = make_table_with_caller();
         let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
-        let r = bif_io_setopts_2_inner(&caller, atom("standard_io"), opts, &mut table).unwrap();
+        let r = unwrap_term(bif_io_setopts_2_inner(
+            &caller,
+            atom("standard_io"),
+            opts,
+            &mut table,
+        ));
         assert_eq!(r, atom("ok"));
     }
 
@@ -1856,7 +1965,11 @@ mod phase4_iter_tests {
         let (mut table, caller) = make_table_with_caller();
         let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
         bif_io_setopts_1_inner(&caller, opts, &mut table).unwrap();
-        let reply = bif_io_getopts_1_inner(&caller, atom("standard_io"), &mut table).unwrap();
+        let reply = unwrap_term(bif_io_getopts_1_inner(
+            &caller,
+            atom("standard_io"),
+            &mut table,
+        ));
         assert_eq!(
             lookup_opt(&reply, "binary"),
             Some(atom("true")),
@@ -1914,16 +2027,23 @@ mod phase4_iter_tests {
 
     #[test]
     fn setopts_2_ignores_device_arg() {
-        // v0.5 single-tenant: the device argument is accepted but ignored;
-        // storage always lands on the caller's per-process dict. A non-self
-        // pid as device still results in `ok` + per-caller storage.
+        // Non-Pid device argument: accepted and opts stored on caller (fast-path).
+        // A non-pid atom device falls through to the per-process storage path.
         let (mut table, caller) = make_table_with_caller();
         let opts = elist(vec![Term(Repr::Tuple(vec![atom("binary"), atom("true")]))]);
-        // A bogus device value: still accepted (no device dispatch at v0.5).
-        let r =
-            bif_io_setopts_2_inner(&caller, atom("not_a_real_device"), opts, &mut table).unwrap();
+        // A bogus atom device: falls through to per-process storage.
+        let r = unwrap_term(bif_io_setopts_2_inner(
+            &caller,
+            atom("not_a_real_device"),
+            opts,
+            &mut table,
+        ));
         assert_eq!(r, atom("ok"));
-        let reply = bif_io_getopts_1_inner(&caller, atom("standard_io"), &mut table).unwrap();
+        let reply = unwrap_term(bif_io_getopts_1_inner(
+            &caller,
+            atom("standard_io"),
+            &mut table,
+        ));
         assert_eq!(lookup_opt(&reply, "binary"), Some(atom("true")));
     }
 

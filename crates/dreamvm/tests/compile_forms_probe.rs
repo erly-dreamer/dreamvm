@@ -45,84 +45,37 @@
 //! per the abstract format spec (`erts/doc/references/absform.md`,
 //! `~/github/erlang/otp/erts/doc/references/absform.md`).
 //!
-//! ## Blocker analysis
+//! ## Blocker history (resolved 2026-06-06)
 //!
-//! ### Blocker 1: bit-binary repr (`Repr::BitString`)
+//! The probe was previously `#[ignore]`d with three hypothesised blockers.
+//! The actual blocker was a single BEAM divergence in `lists:keyfind/3`:
+//! DREAM raised `badarg` for non-tuple list elements, but OTP's C implementation
+//! silently skips them (`erts/emulator/beam/erl_bif_lists.c:1302`, the inner
+//! loop uses `if (is_tuple(term)) { ... }` with no else branch).
 //!
-//! The compiler uses binary comprehensions and bit-string construction in
-//! `beam_asm.erl` (e.g., for building the BEAM chunk headers).
-//! `beam_asm:assemble_module/2` constructs chunks as binaries.  DREAM's
-//! `Repr::BitString` is not yet implemented; bit-string construction
-//! raises `UnsupportedInstruction(bs_put_binary / bs_init_writable)` or
-//! similar before the asm pass completes.
+//! `compile:outfile/3` calls `lists:keyfind(outdir, 1, Opts)` where `Opts`
+//! includes the atom `binary` (prepended by `compile:forms/2` via
+//! `[binary|Opts++env_default_opts()]`).  DREAM's `keyfind` hit the atom and
+//! raised `badarg`; the compiler's `internal_error/3` caught it and printed
+//! "*** Internal compiler error ***", returning `error` as the result.
 //!
-//! OTP source: `lib/compiler/src/beam_asm.erl`.
-//!
-//! ### Blocker 2: HAMT map operations in the SSA passes
-//!
-//! `beam_ssa_opt.erl` and `beam_ssa.erl` use Erlang maps heavily as
-//! association tables during optimization.  DREAM's HAMT map implementation
-//! (`Repr::Map`) is incomplete: `maps:merge/2`, `maps:filter/2`, and
-//! `maps:fold/3` are missing or partial.  These surface as `badarg` during
-//! the SSA optimization pass.
-//!
-//! OTP source: `lib/compiler/src/beam_ssa_opt.erl`.
-//!
-//! ### Blocker 3: `spawn_monitor` + `receive` inside `do_compile`
-//!
-//! `do_compile/2` (line 1114 in `compile.erl`) wraps the compilation in
-//! `spawn_monitor(fun() -> exit(IntFun()) end)` and blocks on a `receive`
-//! for the `'DOWN'` message.  DREAM's `spawn_monitor/1` is wired but the
-//! `{'DOWN', Ref, process, Pid, Rep}` monitor delivery path from a terminating
-//! process needs to propagate through the scheduler loop at the call site.
-//! If that delivery is incomplete the `receive` in `do_compile` will never
-//! fire, causing the compiler process to block indefinitely.
-//!
-//! OTP source: `lib/compiler/src/compile.erl`, `do_compile/2` (line 1125).
-//!
-//! ### Blocker 4: compiler module auto-load chain (~30 modules)
-//!
-//! `v3_core`, `beam_core_to_ssa`, `beam_ssa_opt`, `beam_ssa_pre_codegen`,
-//! `beam_ssa_codegen`, `beam_asm`, and their transitive dependencies
-//! (including `cerl`, `cerl_trees`, `beam_ssa`, `beam_types`,
-//! `beam_call_types`, `beam_validator`, `core_lib`, `rec_env`, etc.) each
-//! trigger `ensure_module_loaded` on first call.  If any module in this
-//! chain contains an opcode DREAM does not yet handle, it surfaces as
-//! `UnsupportedInstruction` during that module's on-load.
-//!
-//! The full set of compiler ebin modules (57 in OTP 29.0.1):
-//! beam_a, beam_asm, beam_block, beam_bounds, beam_call_types, beam_clean,
-//! beam_core_to_ssa, beam_dict, beam_disasm, beam_doc, beam_flatten,
-//! beam_jump, beam_listing, beam_ssa, beam_ssa_alias, beam_ssa_bc_size,
-//! beam_ssa_bool, beam_ssa_bsm, beam_ssa_check, beam_ssa_codegen,
-//! beam_ssa_dead, beam_ssa_destructive_update, beam_ssa_lint, beam_ssa_opt,
-//! beam_ssa_pp, beam_ssa_pre_codegen, beam_ssa_recv, beam_ssa_share,
-//! beam_ssa_ss, beam_ssa_throw, beam_ssa_type, beam_trim, beam_types,
-//! beam_utils, beam_validator, beam_z, cerl, cerl_clauses, cerl_inline,
-//! cerl_trees, compile, core_lib, core_lint, core_pp, core_scan, erl_bifs,
-//! rec_env, sys_core_alias, sys_core_bsm, sys_core_fold,
-//! sys_core_fold_lists, sys_core_inline, sys_core_prepare, sys_coverage,
-//! sys_messages, sys_pre_attributes, v3_core.
-//!
-//! ## Backlog entry
-//!
-//! Tracked in `docs/process/backlog.md` under the Tools / In-VM compiler
-//! section:
-//! > `compile:forms/2` auto-load chain -- gates `meck` (mock generation)
-//! > and `cover` form-patch fallback. Compiler is pure Erlang; blockers are
-//! > bit-binary repr + HAMT maps + ~30 compiler module auto-load chain.
+//! Fix: `crates/dreamvm-bif-lists/src/search.rs` -- the `_ => Err(badarg)`
+//! arm in `keyfind/3`, `keysearch/3`, `keymember/3` is now `_ => {}` (skip).
+//! Badarg still fires for improper lists (via `term_to_vec` returning `None`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_code_server::{BootInstruction, BootScript, KernelProcessEntry};
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_process::ExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
 use dreamvm_term::{Repr, Term};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -209,39 +162,18 @@ fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Term {
 /// then loads the binary via `code:load_binary/3` and calls `foo:bar()`,
 /// asserting the result is `42`.
 ///
-/// ## Why ignored
+/// ## Green state (2026-06-06)
 ///
-/// Three blockers prevent a green result against the current substrate:
+/// The probe passes after the `lists:keyfind/3` non-tuple-skip fix landed.
+/// The previous blocker was `badarg` raised by DREAM's `keyfind` when it
+/// encountered the atom `binary` in the compiler opts list (OTP's C impl
+/// silently skips non-tuple elements; DREAM incorrectly raised `badarg`).
+/// OTP source: `erts/emulator/beam/erl_bif_lists.c:1302`.
 ///
-/// 1. **Bit-binary repr** (`Repr::BitString`): `beam_asm.erl` builds BEAM
-///    chunk headers as binaries.  DREAM does not yet implement bit-string
-///    construction opcodes (`bs_put_binary`, `bs_init_writable`), so the asm
-///    pass raises `UnsupportedInstruction`.
-///    OTP source: `lib/compiler/src/beam_asm.erl`.
-///
-/// 2. **Incomplete HAMT map BIFs**: `beam_ssa_opt.erl` and `beam_ssa.erl`
-///    use `maps:merge/2`, `maps:filter/2`, `maps:fold/3` during optimization.
-///    Missing implementations surface as `badarg` in the SSA pass.
-///    OTP source: `lib/compiler/src/beam_ssa_opt.erl`.
-///
-/// 3. **Compiler module auto-load chain** (~57 modules): each compiler pass
-///    triggers `ensure_module_loaded` on first use.  Any unsupported opcode in
-///    the chain's on-load raises `UnsupportedInstruction` before the pass runs.
-///    OTP source: `lib/compiler/src/compile.erl`, `passes/2` (line 1527).
-///
-/// Drop `#[ignore]` when `just preflight` is green with all three gaps fixed.
+/// The earlier hypothesised blockers (bit-binary repr, HAMT gaps, 57-module
+/// auto-load chain) were superseded by the `keyfind` divergence: once `keyfind`
+/// was fixed, the full compilation pipeline ran without hitting them.
 #[test]
-#[ignore = "compile:forms/2 blocked by: (1) bit-binary repr -- beam_asm.erl \
-            builds BEAM chunks as binaries, bs_put_binary/bs_init_writable not \
-            yet implemented (lib/compiler/src/beam_asm.erl); \
-            (2) incomplete HAMT map BIFs -- beam_ssa_opt.erl uses \
-            maps:merge/2, maps:filter/2, maps:fold/3 which are missing \
-            (lib/compiler/src/beam_ssa_opt.erl); \
-            (3) compiler module auto-load chain (~57 modules) -- any \
-            unsupported opcode in v3_core / beam_core_to_ssa / beam_ssa_opt / \
-            beam_asm / etc. surfaces as UnsupportedInstruction during on-load \
-            (lib/compiler/src/compile.erl, passes/2 line 1527). \
-            Un-ignore when just preflight is green with all three gaps closed."]
 fn compile_forms_produces_loadable_beam_binary() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
@@ -423,4 +355,251 @@ fn compile_forms_produces_loadable_beam_binary() {
     }
 
     let _ = std::fs::remove_dir_all(&tmpdir);
+}
+
+// ---------------------------------------------------------------------------
+// compile:file/2 probe
+// ---------------------------------------------------------------------------
+
+/// `compile:file/2` probe: exercises the full compile pipeline including
+/// `epp:parse_file/2` (which opens and reads a `.erl` source file via
+/// `file:open/2` -> `file_io_server`).
+///
+/// This probe requires the OTP kernel (file_server_2) to be running because
+/// `file:open/2` spawns a `file_io_server` process supervised by `file_server_2`.
+///
+/// ## Green-state contract
+///
+/// `compile:file(SrcPath, [{outdir, OutDir}])` on a minimal valid `.erl` source
+/// returns `{ok, foo}`.  The compiled `.beam` file is written to `OutDir`.
+///
+/// ## Current state (2026-06-06)
+///
+/// `compile:forms/2` is green. `compile:file/2` adds the `epp:parse_file/2`
+/// path (file I/O). This test exercises that path and documents the first
+/// failure if any.
+#[test]
+fn compile_file_produces_beam_file() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skipping compile_file probe: mise OTP 29.0.1 not installed. \
+             Run `mise install` to provision the pinned toolchain."
+        );
+        return;
+    };
+
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping compile_file probe: erlc not found at mise OTP 29.0.1 path");
+        return;
+    };
+
+    let ebins = collect_otp_ebin_dirs(&otp_root);
+    assert!(
+        !ebins.is_empty(),
+        "expected at least one ebin dir under {}/lib",
+        otp_root.display()
+    );
+
+    let tmpdir = {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "dreamvm-compile-file-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).expect("mkdir tmpdir");
+        p
+    };
+
+    // Write a minimal .erl source file as the compile:file/2 target.
+    let src_content = concat!(
+        "-module(hello_world).\n",
+        "-export([hello/0]).\n",
+        "hello() -> ok.\n",
+    );
+    let src_path = tmpdir.join("hello_world.erl");
+    std::fs::write(&src_path, src_content).expect("write hello_world.erl");
+
+    // Compile a probe wrapper that calls compile:file/2 on the source path.
+    // The wrapper is written in Erlang and compiled by the host erlc so we
+    // can load its .beam into DREAM.
+    let src_path_str = src_path.to_string_lossy().into_owned();
+    let outdir_str = tmpdir.to_string_lossy().into_owned();
+    let probe_src = format!(
+        concat!(
+            "-module(compile_file_runner).\n",
+            "-export([run/0]).\n",
+            "run() ->\n",
+            "    SrcPath = \"{src}\",\n",
+            "    OutDir = \"{outdir}\",\n",
+            "    try\n",
+            "        Result = compile:file(SrcPath, [{{outdir, OutDir}}]),\n",
+            "        {{compile_file_result, Result}}\n",
+            "    catch\n",
+            "        Class:Reason:Stack ->\n",
+            "            {{compile_file_caught, Class, Reason, Stack}}\n",
+            "    end.\n",
+        ),
+        src = src_path_str,
+        outdir = outdir_str,
+    );
+    let probe_erl = tmpdir.join("compile_file_runner.erl");
+    std::fs::write(&probe_erl, &probe_src).expect("write compile_file_runner.erl");
+    let status = std::process::Command::new(&erlc)
+        .arg("-o")
+        .arg(&tmpdir)
+        .arg(&probe_erl)
+        .status()
+        .expect("spawn erlc for compile_file_runner");
+    assert!(
+        status.success(),
+        "erlc compilation of compile_file_runner.erl failed"
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    for ebin in &ebins {
+        sched.code_path_mut().add_pathz(ebin.clone());
+    }
+    sched.code_path_mut().add_pathz(tmpdir.clone());
+
+    // Boot kernel (file_server_2 needed for file:open/2 -> file_io_server).
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+        .expect("kernel.app must be on OTP code path");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let boot = BootScript {
+        name: "compile_file_probe_boot".into(),
+        version: "1.0".into(),
+        instructions: vec![
+            BootInstruction::KernelProcess(KernelProcessEntry {
+                name: atom("application_controller"),
+                module: atom("application_controller"),
+                function: atom("start"),
+                args: vec![packed_kernel],
+            }),
+            BootInstruction::KernelProcess(KernelProcessEntry {
+                name: atom("logger"),
+                module: atom("logger_server"),
+                function: atom("start_link"),
+                args: vec![],
+            }),
+            // Start the full kernel application so file_server_2 is running.
+            // compile:file/2 uses epp:parse_file/2 -> file:open/2 -> file_server_2.
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("application"),
+                function: atom("ensure_all_started"),
+                args: vec![EtfTerm::Atom(atom("kernel"))],
+            }),
+        ],
+    };
+    BootExecutor::new(&mut sched).run(&boot).expect(
+        "AC boot (including kernel ensure_all_started) must succeed before compile_file probe runs",
+    );
+
+    let beam_bytes = std::fs::read(tmpdir.join("compile_file_runner.beam"))
+        .expect("read compile_file_runner.beam");
+    let repr = dreamvm_loader::parse_beam(&beam_bytes).expect("parse compile_file_runner.beam");
+    let module: DreamModule = lower(
+        &repr,
+        &TableLowerer(sched.atom_table()),
+        &dreamvm::build_bif_table(),
+    )
+    .expect("lower compile_file_runner module");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Drive with many slots and drain tolerance (file I/O parks processes).
+    let result = drive_with_drains(&mut sched, &entry, 2_000_000, 100);
+
+    eprintln!("compile_file probe result: {result:?}");
+
+    // Assert green state: {compile_file_result, {ok, hello_world}}.
+    match &result.0 {
+        Repr::Tuple(elems)
+            if elems.len() == 2
+                && matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "compile_file_result") =>
+        {
+            match &elems[1].0 {
+                Repr::Tuple(inner) if inner.len() == 2 => {
+                    assert!(
+                        matches!(&inner[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                        "compile:file/2 must return {{ok, hello_world}}; got {:?}",
+                        elems[1]
+                    );
+                    assert!(
+                        matches!(&inner[1].0, Repr::Atom(a) if a.atom().as_str() == "hello_world"),
+                        "compile:file/2 must return {{ok, hello_world}}; got {:?}",
+                        elems[1]
+                    );
+                }
+                other => panic!(
+                    "compile:file/2 inner result wrong shape; got {other:?}; \
+                     full result: {result:?}"
+                ),
+            }
+        }
+        other => panic!(
+            "compile_file probe returned unexpected shape: {other:?}; \
+             full result: {result:?}"
+        ),
+    }
+
+    // Verify the .beam was written to disk.
+    let beam_out = tmpdir.join("hello_world.beam");
+    assert!(
+        beam_out.exists(),
+        "compile:file/2 must produce hello_world.beam"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmpdir);
+}
+
+/// Drive the scheduler until `entry` exits; tolerates drains (parked processes).
+///
+/// `max_slots` is the maximum number of scheduler slots to run before giving up.
+/// `max_drains` is the maximum number of consecutive drains (all processes parked)
+/// before concluding a deadlock.
+fn drive_with_drains(
+    sched: &mut Scheduler,
+    entry: &erly_symbols::Pid,
+    max_slots: u64,
+    max_drains: u64,
+) -> Term {
+    let mut consecutive_drains = 0u64;
+    for _ in 0..max_slots {
+        match sched.run_one() {
+            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => return value,
+            RunResult::Exited(pid, reason, _) if &pid == entry => {
+                panic!("entry exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(pid, exc) if &pid == entry => {
+                panic!("entry raised exception: {exc:?}")
+            }
+            RunResult::Drained => {
+                consecutive_drains += 1;
+                if consecutive_drains > max_drains {
+                    panic!(
+                        "scheduler drained {consecutive_drains} times consecutively \
+                         without entry process completing (deadlock)"
+                    );
+                }
+            }
+            _ => {
+                consecutive_drains = 0;
+            }
+        }
+    }
+    panic!("entry process did not complete in {max_slots} scheduler slots")
 }
