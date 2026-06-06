@@ -1918,6 +1918,43 @@ fn dispatch_init<P: SchedulingPolicy>(
 
 /// Derive the OTP installation root from the current code path.
 ///
+/// Compute `net_kernel:longnames/0`'s answer from the init flags.
+///
+/// OTP semantics (`lib/kernel/src/net_kernel.erl::longnames/0`):
+/// - Returns `true`    when the node started with `-name`  (long names).
+/// - Returns `false`   when the node started with `-sname` (short names).
+/// - Returns `ignored` when dist is not running (neither flag present).
+///
+/// DREAM has no `net_kernel` gen_server on non-distributed nodes; sending
+/// a `gen_server:call` to the `net_kernel` registered name would deadlock.
+/// The intercept reads the init flags directly and never touches the process
+/// registry.
+///
+/// `peer.erl::exec/0` calls `net_kernel:longnames/0` to decide whether to
+/// pass `-name` or `-sname` when spawning the peer node.  Without this
+/// intercept the call falls through to `net_kernel.beam`, which immediately
+/// sends to `net_kernel` (not registered), waits on a `receive`, and blocks
+/// the scheduler thread.
+///
+/// OTP source: `lib/kernel/src/net_kernel.erl` `longnames/0`, `request/1`,
+///             `retry_request_maybe/1`.
+fn dispatch_net_kernel(func_name: &str, arity: u32, init_args: Option<&InitArgs>) -> Option<Term> {
+    match (func_name, arity) {
+        // net_kernel:longnames() -> true | false | ignored
+        ("longnames", 0) => {
+            let answer = match init_args {
+                Some(args) if args.get("name").is_some() => b"true" as &[u8],
+                Some(args) if args.get("sname").is_some() => b"false",
+                _ => b"ignored",
+            };
+            Some(Term::atom(
+                erly_symbols::Atom::from_utf8(answer).expect("static atom"),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// OTP layouts each library as `<root>/lib/<app>-<vsn>/ebin/`; walking up
 /// two levels from such an `ebin` entry yields the lib dir, and one more
 /// yields the root.
@@ -7021,6 +7058,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.finish_intercept_value(init_result, is_tail))
     }
 
+    /// Try the `net_kernel:*` intercept (#87).
+    ///
+    /// DREAM has no `net_kernel` gen_server on non-distributed nodes.  Any
+    /// call that falls through to `net_kernel.beam` would attempt a
+    /// `gen_server:call` to the (unregistered) `net_kernel` atom, block
+    /// on a `receive`, and deadlock the scheduler thread.
+    ///
+    /// Currently intercepts: `longnames/0`.  All other `net_kernel:*` calls
+    /// return `None` (fall through to autoload + undef) so missing coverage
+    /// is loud rather than silent.
+    fn try_intercept_net_kernel(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "net_kernel" {
+            return None;
+        }
+        let init_args = self.proc_ctx.as_ref().and_then(|ctx| ctx.init_args);
+        let result = dispatch_net_kernel(func_name, arity, init_args)?;
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(self.finish_intercept_value(result, is_tail))
+    }
+
     /// Try the `erl_prim_loader:*` intercept (iter 34). The OTP module sends
     /// requests to the named `erl_prim_loader` process spawned during
     /// emulator startup; DREAM doesn't run that process, so calls would
@@ -8109,6 +8179,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_init(module_name, func_name, dest_arity, dest.arity, false)
         {
             return res;
+        } else if let Some(res) =
+            self.try_intercept_net_kernel(module_name, func_name, dest_arity, dest.arity, false)
+        {
+            return res;
         } else if let Some(res) = self.try_intercept_erl_prim_loader(
             module_name,
             func_name,
@@ -8853,6 +8927,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return res;
         } else if let Some(res) =
             self.try_intercept_init(module_name, func_name, dest_arity, dest.arity, true)
+        {
+            return res;
+        } else if let Some(res) =
+            self.try_intercept_net_kernel(module_name, func_name, dest_arity, dest.arity, true)
         {
             return res;
         } else if let Some(res) =
@@ -14511,6 +14589,67 @@ mod tests {
             found_mode.as_deref(),
             Some("interactive"),
             "get_arguments must return the operator-supplied -mode value"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // net_kernel:longnames/0 -- dispatch_net_kernel unit tests.
+    //
+    // OTP semantics:
+    //   -name  present -> true
+    //   -sname present -> false
+    //   neither        -> ignored
+    // -----------------------------------------------------------------------
+
+    fn atom_str(t: &Term) -> &str {
+        match &t.0 {
+            Repr::Atom(a) => a.atom().as_str(),
+            other => panic!("expected Atom, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn net_kernel_longnames_returns_true_when_name_flag_present() {
+        // -name foo@host.example.com -> long names.
+        let init_args = InitArgs::from_pairs(vec![(
+            "-name".to_string(),
+            vec!["foo@host.example.com".to_string()],
+        )]);
+        let result = dispatch_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
+        assert_eq!(atom_str(&result), "true");
+    }
+
+    #[test]
+    fn net_kernel_longnames_returns_false_when_sname_flag_present() {
+        // -sname foo -> short names.
+        let init_args = InitArgs::from_pairs(vec![("-sname".to_string(), vec!["foo".to_string()])]);
+        let result = dispatch_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
+        assert_eq!(atom_str(&result), "false");
+    }
+
+    #[test]
+    fn net_kernel_longnames_returns_ignored_when_neither_flag_present() {
+        // No -name/-sname: non-distributed node.
+        let init_args = InitArgs::new();
+        let result = dispatch_net_kernel("longnames", 0, Some(&init_args)).expect("Some(...)");
+        assert_eq!(atom_str(&result), "ignored");
+    }
+
+    #[test]
+    fn net_kernel_longnames_returns_ignored_when_no_init_args() {
+        // None init_args (unit-test paths with no CLI context).
+        let result = dispatch_net_kernel("longnames", 0, None).expect("Some(...)");
+        assert_eq!(atom_str(&result), "ignored");
+    }
+
+    #[test]
+    fn net_kernel_unknown_function_falls_through() {
+        // Unrecognised function names return None so autoload + undef fires.
+        let init_args = InitArgs::new();
+        let result = dispatch_net_kernel("get_state", 0, Some(&init_args));
+        assert!(
+            result.is_none(),
+            "unrecognised net_kernel call must fall through"
         );
     }
 
