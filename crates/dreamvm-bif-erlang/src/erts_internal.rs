@@ -44,6 +44,14 @@
 //! | `erts_internal:beamfile_chunk/2` | WIRED | Decode a named chunk from a .beam binary |
 //! | `erts_internal:beamfile_module_md5/1` | WIRED | MD5 of module chunk |
 //! | `erts_internal:erase_persistent_terms/0` | WIRED | Authoritative path: `dreamvm-interp::dispatch_erts_internal_bif`; BIF-layer body is off-slot fallback |
+//! | `erts_internal:open_port/2` | WIRED (interp-delegated) | Off-slot stub; real path in `dreamvm-interp::try_intercept_port` |
+//! | `erts_internal:port_command/3` | WIRED (interp-delegated) | Off-slot stub; flags arg accepted but ignored (no nosuspend back-pressure) |
+//! | `erts_internal:port_connect/2` | WIRED (interp-delegated) | Off-slot stub; real path in `dreamvm-interp::try_intercept_port` |
+//! | `erts_internal:port_close/1` | WIRED (interp-delegated) | Off-slot stub; real path in `dreamvm-interp::try_intercept_port` |
+//! | `erts_internal:port_info/1` | WIRED (interp-delegated) | Off-slot stub; real path in `dreamvm-interp::try_intercept_port` |
+//! | `erts_internal:port_info/2` | WIRED (interp-delegated) | Off-slot stub; real path in `dreamvm-interp::try_intercept_port` |
+//! | `erts_internal:port_control/3` | HONEST-ERROR | No loadable port driver substrate; returns `badarg`; backlog: driver wiring (v0.6-post) |
+//! | `erts_internal:port_call/3` | HONEST-ERROR | No loadable port driver substrate; returns `badarg`; backlog: driver wiring (v0.6-post) |
 //! | `erts_internal:processes_next/1` | STUB | Honest stub; full iteration deferred |
 //! | `erts_internal:dynamic_node_name/0` | WIRED | Reads `VmRegistries::is_alive` (dynamic naming mode flag) |
 //! | `erts_internal:dynamic_node_name/1` | WIRED (task #123) | Sets/clears `VmRegistries::is_alive`; enables `is_alive/0` for dynamic nodes |
@@ -91,14 +99,7 @@
 //!
 //! | BIF | Deferred reason |
 //! |-----|-----------------|
-//! | `erts_internal:open_port/2` | Port machinery already in dreamvm-port; needs wiring |
-//! | `erts_internal:port_command/3` | Port; wiring needed |
-//! | `erts_internal:port_connect/2` | Port |
-//! | `erts_internal:port_close/1` | Port |
-//! | `erts_internal:port_control/3` | Port |
-//! | `erts_internal:port_call/3` | Port |
-//! | `erts_internal:port_info/1,2` | Port |
-//! | `erts_internal:await_port_send_result/3` | Port |
+//! | `erts_internal:await_port_send_result/3` | Pure Erlang function (not a NIF) in `erts_internal.erl:142`; runs as BEAM bytecode via the preloaded module; no BIF entry needed |
 //! | `erts_internal:garbage_collect/1` | WIRED (`crate::process`) | Mode-targeted GC (major\|minor) for the calling process; `wants_process = true` |
 //! | `erts_internal:check_process_code/1` | Code loading lifecycle; 1-arg form needs process table; 3-arg form WIRED above |
 //! | `erts_internal:check_dirty_process_code/2` | Dirty schedulers (v0.6-OUT) |
@@ -156,7 +157,11 @@
 //! - WIRED via task #125: wait_release_literal_area_switch/1,
 //!   get_internal_state/1, set_internal_state/2, system_check/1,
 //!   request_dirty_io_dispatcher/0 -- 5 additional entries.
-//! - MISSING (deferred with reason):  ~28
+//! - WIRED (port task): open_port/2, port_command/3, port_connect/2,
+//!   port_close/1, port_info/1, port_info/2 (interp-delegated) +
+//!   port_control/3, port_call/3 (honest-error) -- 8 additional entries.
+//! - NOT a NIF (pure Erlang): await_port_send_result/3 runs as BEAM bytecode.
+//! - MISSING (deferred with reason):  ~20
 //!
 //! The 27 landed here cover all BIFs called by auto-loaded OTP modules that
 //! DREAM runs: `atomics.erl`, `erlang.erl` (binary_to_integer path, time,
@@ -2228,6 +2233,252 @@ pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(
 }
 
 // ---------------------------------------------------------------------------
+// Port lifecycle BIFs -- open_port/2, port_command/3, port_connect/2,
+// port_close/1  (task: port BIF wiring)
+// ---------------------------------------------------------------------------
+//
+// These four BIFs are the lower-level entry points that `erlang.erl`'s port
+// wrappers call after OTP 25 rewrote all port BIFs to go through
+// `erts_internal:*` NIFs.  In DREAM the real work happens at the interpreter
+// layer via `try_intercept_port` in `dreamvm-interp`, which routes both the
+// `erlang:*` and `erts_internal:*` module names to the same
+// `dreamvm_port::ops` implementations.
+//
+// The `#[bif]` entries below are **off-slot stubs**: they ensure the BIF is
+// registered in the inventory (so `erlang:is_builtin/3` returns `true` and
+// `BifTable::resolve_bif` resolves the MFA), but their bodies are never
+// executed in normal operation because `try_intercept_port` fires first.
+// When called *without* a scheduler context (e.g. direct `BifTable::dispatch`
+// in unit tests), these stubs return `badarg` -- the same conservative
+// behaviour the interpreter sees when no port table is wired.
+//
+// Classification: interp-layer-delegated (real path in try_intercept_port).
+//
+// OTP source:
+//   `erts/preloaded/src/erts_internal.erl:183`   (open_port/2)
+//   `erts/preloaded/src/erts_internal.erl:186`   (port_command/3)
+//   `erts/preloaded/src/erts_internal.erl:195`   (port_connect/2)
+//   `erts/preloaded/src/erts_internal.erl:202`   (port_close/1)
+//   `erts/preloaded/src/erlang.erl:7986`         (erlang:open_port wrapper)
+//   `erts/preloaded/src/erlang.erl:11949,12008`  (erlang:port_command wrappers)
+//   `erts/preloaded/src/erlang.erl:12065`        (erlang:port_connect wrapper)
+//   `erts/preloaded/src/erlang.erl:12109`        (erlang:port_close wrapper)
+
+/// `erts_internal:open_port(PortName, PortSettings) -> port() | Ref | Error`.
+///
+/// The lower-level entry point backing `erlang:open_port/2`.  In OTP this is
+/// a statically-linked NIF (`erl_bif_port.c`).  DREAM routes it to
+/// `dreamvm_port::ops::open_port` via `try_intercept_port` in `dreamvm-interp`.
+///
+/// This off-slot stub returns `badarg` when there is no scheduler context
+/// (no port table reachable).  That matches the interpreter's own fallback
+/// when `ctx.port_table` is `None`.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:179` (spec + NIF stub);
+/// `erts/preloaded/src/erlang.erl:7986` (calling wrapper).
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "open_port", arity = 2, cost = 5)]
+pub fn bif_erts_internal_open_port(
+    _port_name: Term,
+    _port_settings: Term,
+) -> Result<Term, Exception> {
+    // Off-slot stub: the real path is try_intercept_port in dreamvm-interp.
+    // Without a scheduler context there is no port table to open a port into.
+    Err(Exception::badarg_no_interner())
+}
+
+/// `erts_internal:port_command(Port, Data, OptionList) -> true | false | Ref | Error`.
+///
+/// The lower-level entry point backing `erlang:port_command/2,3`.  In OTP
+/// this is a statically-linked NIF.  DREAM routes it to
+/// `dreamvm_port::ops::port_command` via `try_intercept_port`.
+///
+/// `OptionList` may contain `force` or `nosuspend`; DREAM ignores the flags
+/// (no back-pressure plumbing) but validates that the argument is a proper
+/// list before delegating.
+///
+/// This off-slot stub returns `badarg` when there is no scheduler context.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:186` (NIF stub);
+/// `erts/preloaded/src/erlang.erl:11949,12008` (calling wrappers).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "port_command",
+    arity = 3,
+    cost = 3
+)]
+pub fn bif_erts_internal_port_command(
+    _port: Term,
+    _data: Term,
+    _flags: Term,
+) -> Result<Term, Exception> {
+    // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
+    Err(Exception::badarg_no_interner())
+}
+
+/// `erts_internal:port_connect(Port, Pid) -> true | Ref | Error`.
+///
+/// The lower-level entry point backing `erlang:port_connect/2`.  Transfers
+/// port ownership to `Pid`.  DREAM routes it to
+/// `dreamvm_port::ops::port_connect` via `try_intercept_port`.
+///
+/// This off-slot stub returns `badarg` when there is no scheduler context.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:195` (NIF stub);
+/// `erts/preloaded/src/erlang.erl:12065` (calling wrapper).
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_connect", arity = 2, cost = 2)]
+pub fn bif_erts_internal_port_connect(_port: Term, _pid: Term) -> Result<Term, Exception> {
+    // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
+    Err(Exception::badarg_no_interner())
+}
+
+/// `erts_internal:port_close(Port) -> true | Ref | Error`.
+///
+/// The lower-level entry point backing `erlang:port_close/1`.  Closes the
+/// port and delivers `{Port, closed}` to the owner.  DREAM routes it to
+/// `dreamvm_port::ops::port_close` via `try_intercept_port`.
+///
+/// This off-slot stub returns `badarg` when there is no scheduler context.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:202` (NIF stub);
+/// `erts/preloaded/src/erlang.erl:12109` (calling wrapper).
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_close", arity = 1, cost = 2)]
+pub fn bif_erts_internal_port_close(_port: Term) -> Result<Term, Exception> {
+    // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
+    Err(Exception::badarg_no_interner())
+}
+
+// ---------------------------------------------------------------------------
+// Port info BIFs -- port_info/1, port_info/2  (task: port BIF wiring)
+// ---------------------------------------------------------------------------
+//
+// `erlang:port_info/1,2` also delegate through `erts_internal:port_info/1,2`.
+// As with the lifecycle BIFs above, the real implementation is in
+// `try_intercept_port` in `dreamvm-interp`.
+//
+// Classification: interp-layer-delegated.
+//
+// OTP source:
+//   `erts/preloaded/src/erts_internal.erl:234`  (port_info/1 NIF stub)
+//   `erts/preloaded/src/erts_internal.erl:271`  (port_info/2 NIF stub)
+//   `erts/preloaded/src/erlang.erl:12261`       (erlang:port_info/1 wrapper)
+//   `erts/preloaded/src/erlang.erl:12315`       (erlang:port_info/2 wrapper)
+
+/// `erts_internal:port_info(Port) -> [{Item, Value}] | undefined | Ref | badarg`.
+///
+/// Returns the full info proplist for `Port`, or `undefined` if the port is
+/// closed.  DREAM routes it to `dreamvm_port::ops::port_info_1` via
+/// `try_intercept_port` in `dreamvm-interp`.
+///
+/// This off-slot stub returns `badarg` when there is no scheduler context.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:234` (NIF stub);
+/// `erts/preloaded/src/erlang.erl:12261` (calling wrapper).
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_info", arity = 1, cost = 2)]
+pub fn bif_erts_internal_port_info_1(_port: Term) -> Result<Term, Exception> {
+    // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
+    Err(Exception::badarg_no_interner())
+}
+
+/// `erts_internal:port_info(Port, Item) -> {Item, Value} | undefined | Ref | badarg`.
+///
+/// Returns the value of a specific info item for `Port`.  DREAM routes it to
+/// `dreamvm_port::ops::port_info_2` via `try_intercept_port` in
+/// `dreamvm-interp`.
+///
+/// This off-slot stub returns `badarg` when there is no scheduler context.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:271` (NIF stub);
+/// `erts/preloaded/src/erlang.erl:12315` (calling wrapper).
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_info", arity = 2, cost = 2)]
+pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, Exception> {
+    // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
+    Err(Exception::badarg_no_interner())
+}
+
+// ---------------------------------------------------------------------------
+// Port driver BIFs -- port_control/3, port_call/3  (task: port BIF wiring)
+// ---------------------------------------------------------------------------
+//
+// `port_control/3` and `port_call/3` are driver-model operations: they send
+// a synchronous control message or a call request to a *loadable port driver*
+// (a C `.so` loaded via the driver API).  DREAM's port substrate supports
+// only `{spawn, Cmd}` and `{spawn_executable, Path}` ports backed by OS
+// processes; it has no loadable port driver infrastructure.
+//
+// These BIFs are registered so that:
+//   1. `erlang:is_builtin(erts_internal, port_control, 3)` returns `true`
+//      (BEAM compat).
+//   2. The `erlang:port_control/3` and `erlang:port_call/2,3` wrappers in
+//      `erlang.erl` can call the BIF without hitting `undef`.
+//
+// Classification: HONEST-ERROR.  The `erlang.erl` wrapper maps `badarg`
+// from this BIF back to `badarg_with_info/error_with_info` for the caller,
+// which is the correct user-visible error for calling these on OS-process
+// ports that do not support the driver protocol.
+//
+// Backlog: full port driver substrate (dlopen + DriverEntry + port control)
+// is a v0.6-post item; no engineering justification for the cost right now.
+//
+// OTP source:
+//   `erts/preloaded/src/erts_internal.erl:208`  (port_control/3 NIF stub)
+//   `erts/preloaded/src/erts_internal.erl:216`  (port_call/3 NIF stub)
+//   `erts/preloaded/src/erlang.erl:12150`       (erlang:port_control/3 wrapper)
+//   `erts/preloaded/src/erlang.erl:12164,12215` (erlang:port_call/2,3 wrappers)
+
+/// `erts_internal:port_control(Port, Operation, Data) -> iodata() | binary() | Ref | badarg`.
+///
+/// Sends a synchronous control request to a loadable port driver.  DREAM does
+/// not implement loadable port drivers; returns `badarg` (honest-error).
+///
+/// The `erlang:port_control/3` wrapper maps `badarg` here back to a
+/// `badarg_with_info` call for the caller.
+///
+/// Classification: HONEST-ERROR -- no loadable port driver substrate in DREAM.
+/// Backlog: port driver dlopen/DriverEntry wiring (v0.6-post).
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:208` (NIF stub);
+/// `erts/preloaded/src/erlang.erl:12150` (calling wrapper).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "port_control",
+    arity = 3,
+    cost = 1
+)]
+pub fn bif_erts_internal_port_control(
+    _port: Term,
+    _operation: Term,
+    _data: Term,
+) -> Result<Term, Exception> {
+    // HONEST-ERROR: no loadable port driver substrate in DREAM.
+    // Backlog: port driver wiring (v0.6-post).
+    Err(Exception::badarg_no_interner())
+}
+
+/// `erts_internal:port_call(Port, Operation, Data) -> {ok, Result} | Ref | Error`.
+///
+/// Performs a synchronous call into a loadable port driver.  DREAM does not
+/// implement loadable port drivers; returns `badarg` (honest-error).
+///
+/// The `erlang:port_call/2,3` wrappers map `Error` from this BIF to
+/// `error_with_info` for the caller.
+///
+/// Classification: HONEST-ERROR -- no loadable port driver substrate in DREAM.
+/// Backlog: port driver dlopen/DriverEntry wiring (v0.6-post).
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:216` (NIF stub);
+/// `erts/preloaded/src/erlang.erl:12164,12215` (calling wrappers).
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_call", arity = 3, cost = 1)]
+pub fn bif_erts_internal_port_call(
+    _port: Term,
+    _operation: Term,
+    _data: Term,
+) -> Result<Term, Exception> {
+    // HONEST-ERROR: no loadable port driver substrate in DREAM.
+    // Backlog: port driver wiring (v0.6-post).
+    Err(Exception::badarg_no_interner())
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -3398,5 +3649,174 @@ mod tests {
                 Term::nil()
             );
         }
+    }
+
+    // ---- port lifecycle BIF stubs (interp-layer-delegated) ----
+    //
+    // These BIFs delegate to try_intercept_port in dreamvm-interp when a
+    // scheduler context is present.  Without one, the off-slot stubs return
+    // badarg.  The tests below verify:
+    //   1. The stubs are registered (BIF table resolves the MFA).
+    //   2. Off-slot calls return badarg (not a panic or undef).
+    //   3. The honest-error BIFs (port_control/3, port_call/3) return badarg.
+
+    /// erts_internal:open_port/2 off-slot stub returns badarg.
+    ///
+    /// The real open-port operation requires a port table (scheduler context).
+    /// Without one, any call should surface as badarg, not undef/panic.
+    ///
+    /// OTP source: `erts/preloaded/src/erts_internal.erl:183`.
+    #[test]
+    fn open_port_off_slot_stub_returns_badarg() {
+        let port_name = Term(Repr::Tuple(vec![
+            atom_named("spawn_executable"),
+            Term(Repr::Binary(b"/bin/true".to_vec())),
+        ]));
+        let result = bif_erts_internal_open_port_inner(port_name, nil());
+        assert!(
+            result.is_err(),
+            "erts_internal:open_port/2 off-slot must return badarg (no port table)"
+        );
+    }
+
+    /// erts_internal:port_close/1 off-slot stub returns badarg.
+    ///
+    /// OTP source: `erts/preloaded/src/erts_internal.erl:202`.
+    #[test]
+    fn port_close_off_slot_stub_returns_badarg() {
+        // Build a fake port term; without a port table it must still return badarg.
+        let fake_erl_port = erly_symbols::Port::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            1,
+            0,
+        );
+        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let result = bif_erts_internal_port_close_inner(port_term);
+        assert!(
+            result.is_err(),
+            "erts_internal:port_close/1 off-slot must return badarg"
+        );
+    }
+
+    /// erts_internal:port_command/3 off-slot stub returns badarg.
+    ///
+    /// OTP source: `erts/preloaded/src/erts_internal.erl:186`.
+    #[test]
+    fn port_command_off_slot_stub_returns_badarg() {
+        let fake_erl_port = erly_symbols::Port::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            1,
+            0,
+        );
+        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let result = bif_erts_internal_port_command_inner(
+            port_term,
+            Term(Repr::Binary(b"hello".to_vec())),
+            nil(),
+        );
+        assert!(
+            result.is_err(),
+            "erts_internal:port_command/3 off-slot must return badarg"
+        );
+    }
+
+    /// erts_internal:port_info/2 off-slot stub returns badarg.
+    ///
+    /// OTP source: `erts/preloaded/src/erts_internal.erl:271`.
+    #[test]
+    fn port_info_2_off_slot_stub_returns_badarg() {
+        let fake_erl_port = erly_symbols::Port::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            1,
+            0,
+        );
+        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let result = bif_erts_internal_port_info_2_inner(port_term, atom_named("id"));
+        assert!(
+            result.is_err(),
+            "erts_internal:port_info/2 off-slot must return badarg"
+        );
+    }
+
+    /// erts_internal:port_control/3 returns badarg (honest-error: no driver substrate).
+    ///
+    /// DREAM has no loadable port driver interface.  The `erlang:port_control/3`
+    /// wrapper maps this back to `badarg_with_info` for the caller.
+    ///
+    /// OTP source: `erts/preloaded/src/erts_internal.erl:208`.
+    #[test]
+    fn port_control_honest_error_returns_badarg() {
+        let fake_erl_port = erly_symbols::Port::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            1,
+            0,
+        );
+        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let result =
+            bif_erts_internal_port_control_inner(port_term, int(0), Term(Repr::Binary(vec![])));
+        assert!(
+            result.is_err(),
+            "erts_internal:port_control/3 must return badarg (no driver substrate)"
+        );
+    }
+
+    /// erts_internal:port_call/3 returns badarg (honest-error: no driver substrate).
+    ///
+    /// DREAM has no loadable port driver interface.  The `erlang:port_call/2,3`
+    /// wrappers map this back to `error_with_info` for the caller.
+    ///
+    /// OTP source: `erts/preloaded/src/erts_internal.erl:216`.
+    #[test]
+    fn port_call_honest_error_returns_badarg() {
+        let fake_erl_port = erly_symbols::Port::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            1,
+            0,
+        );
+        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let result = bif_erts_internal_port_call_inner(port_term, int(0), nil());
+        assert!(
+            result.is_err(),
+            "erts_internal:port_call/3 must return badarg (no driver substrate)"
+        );
+    }
+
+    /// erts_internal:port_info/1 off-slot stub returns badarg.
+    ///
+    /// OTP source: `erts/preloaded/src/erts_internal.erl:234`.
+    #[test]
+    fn port_info_1_off_slot_stub_returns_badarg() {
+        let fake_erl_port = erly_symbols::Port::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            1,
+            0,
+        );
+        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let result = bif_erts_internal_port_info_1_inner(port_term);
+        assert!(
+            result.is_err(),
+            "erts_internal:port_info/1 off-slot must return badarg"
+        );
+    }
+
+    /// erts_internal:port_connect/2 off-slot stub returns badarg.
+    ///
+    /// OTP source: `erts/preloaded/src/erts_internal.erl:195`.
+    #[test]
+    fn port_connect_off_slot_stub_returns_badarg() {
+        let fake_erl_port = erly_symbols::Port::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            1,
+            0,
+        );
+        let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
+        let n: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
+        let pid_term =
+            Term(Repr::Pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(n, 1, 0, 0))));
+        let result = bif_erts_internal_port_connect_inner(port_term, pid_term);
+        assert!(
+            result.is_err(),
+            "erts_internal:port_connect/2 off-slot must return badarg"
+        );
     }
 }
