@@ -754,6 +754,22 @@ fn parse_mfa_spec(mfa: &Term) -> Result<MfaParts, Exception> {
                 Some(0),
             ))
         }
+        Repr::Atom(a) if a.atom().as_str() == "on_load" => {
+            // `on_load` is a valid MFA-spec atom per OTP's `trace_pattern/3`
+            // (documented in `erts/preloaded/src/erlang.erl` and handled in
+            // `erts/emulator/beam/erl_bif_trace.c::erts_bif_trace_pattern_helper`,
+            // `am_on_load` branch).  In OTP it records a per-session deferred
+            // match-spec that gets applied to every function in a module at load
+            // time; `erts_is_on_load_trace_enabled` is then checked during code
+            // loading.
+            //
+            // DREAM v0.6 does not yet wire the on-load hook into the code-server
+            // load path, so this is a sentinel no-op: we accept the call without
+            // badarg so that `tprof:profile/4` does not crash (Gap 1), but no
+            // functions are actually traced at load time.  The limitation is
+            // documented in the tprof_probe.rs module-level gap commentary.
+            Ok((Some("$on_load$".to_string()), None, None))
+        }
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -813,6 +829,15 @@ fn apply_trace_pattern_body(
     let msv = parse_match_spec(match_spec)?;
 
     if m_opt.as_deref() == Some("$event$") {
+        return Ok(Term(Repr::Int(0)));
+    }
+
+    // `on_load` sentinel: accepted without error so that callers such as
+    // `tprof:profile/4` do not crash (Gap 1 in tprof_probe.rs), but DREAM
+    // does not yet apply deferred patterns at module-load time.  Return 0
+    // (no functions matched), which is the OTP convention when the on_load
+    // pattern is set to false / no matching functions exist.
+    if m_opt.as_deref() == Some("$on_load$") {
         return Ok(Term(Repr::Int(0)));
     }
 
@@ -1942,6 +1967,34 @@ mod tests {
     fn parse_match_spec_false_gives_disable() {
         let msv = parse_match_spec(&atom("false")).unwrap();
         assert!(matches!(msv, MatchSpecValue::Disable));
+    }
+
+    /// `parse_mfa_spec(on_load)` must succeed (not badarg) and return the
+    /// internal `$on_load$` sentinel.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_trace.c`, `am_on_load` branch in
+    /// `erts_bif_trace_pattern_helper`; `erts/preloaded/src/erlang.erl` type
+    /// `trace_pattern_mfa()` lists `on_load` as a valid MFA-spec atom.
+    ///
+    /// DREAM v0.6 stub: `on_load` is accepted without badarg so that
+    /// `tprof:profile/4` does not crash (Gap 1 per tprof_probe.rs), but the
+    /// deferred per-module pattern is not yet applied at module-load time.
+    #[test]
+    fn parse_mfa_spec_on_load_returns_sentinel() {
+        let result = parse_mfa_spec(&atom("on_load")).unwrap();
+        assert_eq!(result.0.as_deref(), Some("$on_load$"));
+        assert!(result.1.is_none());
+        assert!(result.2.is_none());
+    }
+
+    /// `apply_trace_pattern_body` with `on_load` must return `Ok(Int(0))`
+    /// without touching the pattern registry (no-op stub).
+    #[test]
+    fn apply_trace_pattern_body_on_load_is_noop() {
+        let result =
+            apply_trace_pattern_body(&atom("on_load"), &atom("true"), &nil(), SESSION_DEFAULT)
+                .unwrap();
+        assert!(matches!(result.0, Repr::Int(0)));
     }
 
     #[test]

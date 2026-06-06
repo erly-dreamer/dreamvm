@@ -73,10 +73,13 @@
 //!
 //! ## Why `#[ignore]`
 //!
-//! Gap 1 causes an immediate badarg crash before any profiling data is
-//! collected.  Gap 2 would produce empty TraceInfo even after Gap 1 is fixed.
-//! Both gaps need to land before the test can turn green.  Drop `#[ignore]`
-//! in the commit that closes Gap 2.
+//! Gap 1 is closed: `parse_mfa_spec` now accepts `on_load` and returns a
+//! `$on_load$` no-op sentinel, so `tprof:profile/4` no longer crashes at the
+//! `trace:function(Session, on_load, true, [call_count])` call.
+//!
+//! Gap 2 remains open: counts stay at zero because the DREAM accumulator is
+//! gated on per-process `TRACE_CALLS`.  Drop `#[ignore]` in the commit that
+//! closes Gap 2.
 //!
 //! ## Reference
 //!
@@ -131,31 +134,20 @@ fn atom(s: &str) -> Atom {
 ///
 /// ## Why `#[ignore]`
 ///
-/// Two substrate gaps block a green result (see module-level docs):
+/// Gap 1 (`parse_mfa_spec` missing `on_load` arm) is now fixed: `on_load` is
+/// accepted as a no-op sentinel so `tprof:profile/4` no longer crashes at the
+/// `trace:function(Session, on_load, true, [call_count])` call.
 ///
-/// 1. `parse_mfa_spec` in `dreamvm-bif-erlang/src/trace.rs` does not handle
-///    the `on_load` atom -> `erts_internal:trace_pattern/4` raises badarg ->
-///    the tprof gen_server dies -> the `after` clause in `do_profile` calls
-///    `gen_server:stop` on the dead server -> `{exit, noproc, ...}` propagates
-///    to the Apply instruction.
-///
-///    Observed failure (confirmed by running with `--ignored`):
-///    ```text
-///    boot script: apply tprof:profile/4 failed:
-///      Tuple([Atom("exit"), Atom("noproc"), [...tprof:do_profile, gen:do_for_proc...]])
-///    ```
-///
-/// 2. DREAM's `call_count` accumulator is gated on per-process `TRACE_CALLS`
-///    in the PCB (via `emit_call_event`) rather than being a global
-///    per-code-pointer counter.  The tprof spawned profiling process has no
-///    `TRACE_CALLS` flag, so counts stay at zero even if Gap 1 is fixed.
+/// Gap 2 remains open: DREAM's `call_count` accumulator is gated on
+/// per-process `TRACE_CALLS` in the PCB (via `emit_call_event`) rather than
+/// being a global per-code-pointer counter.  The tprof spawned profiling
+/// process has no `TRACE_CALLS` flag, so counts stay at zero.
 ///
 /// Drop `#[ignore]` in the commit that closes Gap 2 and verifies non-empty
 /// TraceInfo with `lists` entries.
 #[test]
-#[ignore = "blocked: parse_mfa_spec missing on_load arm (Gap 1) and call_count \
-            is process-gated rather than global per-code-pointer (Gap 2); \
-            see tprof_probe.rs module-level docs"]
+#[ignore = "blocked: call_count is process-gated rather than global per-code-pointer \
+            (Gap 2); Gap 1 (on_load badarg) is fixed; see tprof_probe.rs module-level docs"]
 fn tprof_profile_call_count_lists_seq() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
