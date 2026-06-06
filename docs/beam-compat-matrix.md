@@ -58,7 +58,7 @@ Status key:
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `application` | faithful (via auto-load + AC intercept) | `application:ensure_all_started/1`, `start/1`, `stop/1`, `get_env/2,3`, `set_env/3,4`, `which_applications/0`, `loaded_applications/0` all route through DREAM's Rust application controller intercept (ADR 0012). The real `application.beam` is auto-loaded for the remaining surface. v0.5 acceptance boots a full Phoenix application tree via this path. |
+| `application` | auto-loaded | Real OTP `application.beam` auto-loaded. The underlying `application_controller` gen_server is intercepted by DREAM's Rust AC (ADR 0012), which is what makes `application:ensure_all_started/1`, `start/1`, `stop/1`, `get_env/2,3`, `set_env/3,4`, `which_applications/0`, and `loaded_applications/0` work. The `application` module itself has no native BIFs; it delegates to `application_controller:*` which is fully intercepted. v0.5 acceptance boots a full Phoenix application tree via this path. |
 | `application_controller` | stubbed (Rust intercept) | All `application_controller:*` calls are intercepted and routed into DREAM's Rust AC. The real OTP `application_controller.beam` is never executed. |
 | `gen_server` | auto-loaded | DREAM auto-loads the real OTP `gen_server.beam`. Works for typical gen_server usage. Limitation: closures inside gen_server callbacks cannot park on receive (apply_fun trap+resume not yet implemented). |
 | `supervisor` | auto-loaded | Real OTP `supervisor.beam` auto-loaded. Accepts standard child specs; restarts work. Limitation: same apply_fun restriction for supervisors using `check_startspec` with funs. |
@@ -76,6 +76,7 @@ Status key:
 | `file` | partial | Top-level `file:*` module auto-loaded from OTP. Native `prim_file` BIFs: `read_file/1`, `read_file_info/1`, `list_dir/1`, `set_cwd/1`, `get_cwd/0`, `native_name_encoding/0`. Sufficient for `code:load_file` and basic Phoenix static file serving. Write operations (`file:write/2`, `file:open/2`, `file:close/1`) route through auto-loaded OTP `.beam` backed by `prim_file`. (verify: write path under Phoenix access log) |
 | `prim_file` | partial | BIFs listed above under `file`. `get_cwd/0` calls `std::env::current_dir()` directly (no sandbox). |
 | `prim_tty` | stubbed | `prim_tty:load/0` is intercepted and returns `{error, {reload, ...}}` so the `standard_error_sup` cascade terminates normally under `nouser` mode. Not load-bearing for a headless daemon. |
+| `standard_error` | stubbed | `standard_error:start_link/0` is intercepted by the VM dispatch loop to suppress the stderr supervisor start under `nouser` mode. Only this single entry-point is intercepted; the full `standard_error` module is not implemented. |
 | `os` | partial | `os:system_time/0,1`, `os:perf_counter/0,1`, `os:getenv/1,2` implemented natively. |
 | `erl_prim_loader` | stubbed | All `erl_prim_loader:*` calls are intercepted; `get_file/1` delegates to `prim_file`, `list_dir/1` delegates to `prim_file:list_dir`. Used by `code:load_file` internals. |
 
@@ -86,7 +87,7 @@ Status key:
 | `gen_tcp` | faithful | `gen_tcp:listen/2`, `accept/1,2`, `connect/3,4`, `send/2`, `recv/2,3`, `close/1`, `controlling_process/2`, `setopts/2`, `getopts/2`, `sockname/1`, `peername/1`, `port/1` implemented natively over Tokio + `std::net`. Trap-and-resume for recv/send/accept. |
 | `inet` | faithful | `inet:setopts/2`, `getopts/2`, `sockname/1`, `peername/1`, `close/1`, `controlling_process/2` implemented natively. |
 | `prim_inet` | partial | Some functions delegated from `inet` and `gen_tcp` internals. (verify: full prim_inet surface) |
-| `gen_udp` | unimplemented | No native BIFs. Phoenix does not require UDP at v0.5. |
+| `gen_udp` | partial | `gen_udp:open/1,2`, `close/1`, `send/3,4`, `recv/2,3`, `controlling_process/2` implemented natively in `dreamvm-bif-inet`. Not exercised by the v0.5 Phoenix acceptance path; Phoenix Channels over UDP are not required. |
 | `net_kernel` | partial | `monitor_nodes/1,2`, `connect_node/1`, `disconnect_node/1`, `node/0`, `nodes/0` implemented (via erlang module BIFs + dist substrate). The `net_kernel` gen_server itself is not hosted; calls route through DREAM's native dist layer. |
 | `net_adm` | unimplemented | No native BIFs. Use `dreamvm-cli cluster ping` for reachability probing. |
 
@@ -96,13 +97,13 @@ Status key:
 | ------ | ------ | ----- |
 | `crypto` | partial | `crypto:hash/2`, `crypto:hash_init/1`, `crypto:hash_update/2`, `crypto:hash_final/1`, `crypto:hash_xof/3`, `crypto:mac/3,4`, `crypto:pbkdf2_hmac/5`, `crypto:strong_rand_bytes/1`, `crypto:supports/1` implemented natively (RustCrypto backing). Full AEAD (`crypto_one_time_aead`), key generation (`generate_key`, `compute_key`), and ECDSA are not implemented (see backlog "Deferred crypto surface"). TLS math runs inside rustls; a Phoenix app using only TLS + session tokens does not need the AEAD surface. |
 | `ssl` | faithful (Phoenix path) | `ssl:listen/2`, `ssl:transport_accept/1,2`, `ssl:handshake/1,2`, `ssl:send/2`, `ssl:recv/2,3`, `ssl:close/1`, `ssl:peername/1`, `ssl:sockname/1`, `ssl:setopts/2`, `ssl:getopts/2`, `ssl:controlling_process/2`, `ssl:negotiated_protocol/1`, `ssl:peercert/1` implemented natively over rustls. Covers the Bandit TLS listener + Phoenix HTTPS path. Not implemented: client-side mutual TLS verify in app code (distinct from dist TLS which works). |
-| `public_key` | unimplemented | No native BIFs. Required for X.509 parsing outside of rustls. Not needed for v0.5 Phoenix boot. |
+| `public_key` | partial | `public_key:pem_decode/1`, `pem_entry_decode/1,2`, `der_decode/2`, `verify/4` implemented natively in `dreamvm-bif-crypto::pki`. Covers the X.509 path exercised by the Phoenix HTTPS certificate chain. Full `public_key` module surface (key generation, signing, encryption) is not implemented. |
 
 ### OTP process groups and PubSub
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `pg` | faithful (Phoenix path) | Host-side scope process runs as a DREAM BEAM process (auto-loaded `pg.beam`). `pg:join/3`, `pg:leave/3`, `pg:get_members/2`, `pg:get_local_members/2`, `pg:which_groups/1`, `pg:monitor/2`, `pg:demonitor/2` all work. Cross-node pg sync is fully wired (v0.5 Phase 6.3). Phoenix.PubSub pg-based broadcast is the v0.5 acceptance headline. |
+| `pg` | auto-loaded | Real OTP `pg.beam` auto-loaded. No native `pg:*` BIFs; the host-side scope process runs as a DREAM BEAM process executing the OTP code directly. `pg:join/3`, `pg:leave/3`, `pg:get_members/2`, `pg:get_local_members/2`, `pg:which_groups/1`, `pg:monitor/2`, `pg:demonitor/2` all work. Cross-node pg sync is fully wired (v0.5 Phase 6.3). Phoenix.PubSub pg-based broadcast is the v0.5 acceptance headline. |
 | `global` | auto-loaded | Real OTP `global.beam` auto-loaded. Used by `global_group`; works at the module-load level. (verify: full global registration surface under multi-node) |
 | `global_group` | auto-loaded | Real OTP `global_group.beam`. |
 
@@ -113,7 +114,8 @@ Status key:
 | `ets` | faithful | All standard ETS BIFs: new, insert, insert_new, lookup, lookup_element, delete, delete_object, match, match_object, match_delete, select, select_delete, foldl, foldr, tab2list, update_counter, update_element, first, last, next, prev, member, give_away, info, whereis, all. ETS is an in-memory Rust-backed store; used extensively by Phoenix and pg. The `{const, V}` match-spec op is implemented. |
 | `persistent_term` | faithful | `persistent_term:put/2`, `get/1,2`, `erase/1`, `info/0,1` implemented natively. Used by Phoenix router and telemetry. |
 | `re` | partial | `re:run/2,3`, `re:compile/1,2`, `re:match/2,3`, `re:split/2,3` implemented natively (regex crate backing). Not all OTP regex options are mapped. |
-| `rand` | auto-loaded | Real OTP `rand.beam`. Works for standard usage. |
+| `rand` | partial | `rand:seed/1,2`, `uniform/0,1`, `seed_s/1,2`, `uniform_s/1,2` implemented natively in `dreamvm-bif-erlang::rand_mod` (Xoshiro256++ PRNG). `rand.beam` uses opcode `bs_get_float2` (unimplemented), so native BIFs are required to bypass the Erlang body. Note: DREAM's generator does not produce bit-identical sequences to OTP's `exsss` default; see crate doc for contract details. |
+| `zlib` | partial | `zlib:compress/1`, `uncompress/1`, `zip/1`, `unzip/1`, `gzip/1`, `gunzip/1`, `deflate/2,3`, `inflate/2` implemented natively in `dreamvm-bif-erlang::zlib_mod` (flate2/miniz_oxide backing). Not all OTP zlib options are mapped (e.g. streaming/port-based interface). |
 | `timer` | auto-loaded | Real OTP `timer.beam`. Uses `erlang:send_after` internals which are wired. |
 | `calendar` | auto-loaded | Real OTP `calendar.beam`. |
 | `proplists` | auto-loaded | Real OTP `proplists.beam`. |
@@ -122,9 +124,9 @@ Status key:
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `logger` | partial (faithful for Phoenix path) | `logger:log/3`, `logger_server`, and the primary filter/handler chain auto-loaded from OTP `.beam`. `logger_server` native BIFs (`emit_log_event`, `get_format_depth`, `limit_term`) route through `dreamvm-logging`. The Elixir `Logger` frontend works (Phoenix log output visible). |
-| `error_logger` | auto-loaded | Real OTP `error_logger.beam`. `standard_error_sup` cascade under `nouser` mode is cosmetic (see backlog `prim_tty` entry). |
-| `telemetry` | stubbed | `telemetry:attach/4`, `attach_many/4`, `detach/1`, `execute/2,3`, `list_handlers/1` intercepted as no-ops. Phoenix telemetry events do not fire handlers; request-logging counters and custom metrics are silent. This is a known gap: fix requires `apply_fun` trap+resume substrate (see backlog). |
+| `logger` | auto-loaded | Real OTP `logger.beam` auto-loaded. No native `logger:*` BIFs; the logging pipeline runs via OTP code. The underlying `dream_internal` BIFs (`emit_log_event`, `get_format_depth`, `limit_term`) in `dreamvm-logging` are the native plumbing that `logger_server` routes through. The Elixir `Logger` frontend works (Phoenix log output visible). |
+| `error_logger` | partial | `error_logger:get_format_depth/0`, `limit_term/1` implemented natively in `dreamvm-logging`. Real OTP `error_logger.beam` auto-loaded for the remaining surface. `standard_error_sup` cascade under `nouser` mode is cosmetic (see `prim_tty` entry). |
+| `telemetry` | unimplemented | No native BIFs; not intercepted by the VM dispatch loop. Phoenix telemetry events are silently dropped. Fix requires `apply_fun` trap+resume substrate (see backlog). |
 
 ### Code management
 
