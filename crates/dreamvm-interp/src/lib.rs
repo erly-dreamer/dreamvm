@@ -388,6 +388,48 @@ impl Default for SchedulerInfo {
 }
 
 // ---------------------------------------------------------------------------
+// Test-only ProcessBifCtx constructor
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+impl<'a> ProcessBifCtx<'a> {
+    /// Build a minimal `ProcessBifCtx` for unit tests.
+    ///
+    /// All optional/vector fields are set to `None` / `Vec::new()`. Tests that
+    /// need a non-default field (e.g. `init_args`, `halt_request`,
+    /// `ets_bif_table`) override it with a direct field assignment after
+    /// construction.
+    pub fn for_test(
+        table: &'a mut ProcessTable,
+        process_bif_table: &'a ProcessBifTable,
+        atom_table: &'a AtomTable,
+    ) -> Self {
+        ProcessBifCtx {
+            table,
+            process_bif_table,
+            atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            port_table: None,
+            ets_ho_bif_table: None,
+            module_table: None,
+            code_server: None,
+            code_path: None,
+            loaded_modules: Vec::new(),
+            init_args: None,
+            halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SchedulingPolicy trait family
 //
 // Zero-cost abstraction over per-pool scheduler knobs. The dispatcher and
@@ -14234,28 +14276,9 @@ mod tests {
 
         let mut halt: Option<i32> = None;
 
-        let mut ctx = ProcessBifCtx {
-            table: &mut process_table,
-            process_bif_table: &process_bif_table,
-            atom_table: &atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: None,
-            ets_registry: None,
-            port_table: None,
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: None,
-            code_path: None,
-            loaded_modules: Vec::new(),
-            init_args: Some(&init_args),
-            halt_request: Some(&mut halt),
-            persistent_term_table: None,
-            scheduler_info: None,
-        };
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.init_args = Some(&init_args);
+        ctx.halt_request = Some(&mut halt);
 
         let result = dispatch_init(&mut process, &mut ctx, func_name, arity);
         (result, halt)
@@ -16117,28 +16140,7 @@ mod tests {
         let mut process = Process::new(caller_pid.clone());
         process.ip = 0; // Label(1) is at ip 0
 
-        let mut ctx = ProcessBifCtx {
-            table: &mut process_table,
-            process_bif_table: &process_bif_table,
-            atom_table: &atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: None,
-            ets_registry: None,
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: None,
-            code_path: None,
-            loaded_modules: Vec::new(),
-            init_args: None,
-            port_table: None,
-            halt_request: None,
-            persistent_term_table: None,
-            scheduler_info: None,
-        };
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
 
         let result = dispatch_loop::<LatencyPolicy>(
             &mut process,
@@ -18649,28 +18651,7 @@ mod tests {
         process.x_regs[1] = Term::from(7i64);
         process.ip = 0;
 
-        let mut ctx = ProcessBifCtx {
-            table: &mut process_table,
-            process_bif_table: &process_bif_table,
-            atom_table: &atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: None,
-            ets_registry: None,
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: None,
-            code_path: None,
-            loaded_modules: Vec::new(),
-            init_args: None,
-            port_table: None,
-            halt_request: None,
-            persistent_term_table: None,
-            scheduler_info: None,
-        };
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
 
         let result = run(&mut process, &module, &bif_table, Some(&mut ctx))
             .expect("Name ! Msg to a registered name must succeed");
@@ -18718,28 +18699,7 @@ mod tests {
         process.x_regs[1] = Term::from(1i64);
         process.ip = 0;
 
-        let mut ctx = ProcessBifCtx {
-            table: &mut process_table,
-            process_bif_table: &process_bif_table,
-            atom_table: &atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: None,
-            ets_registry: None,
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: None,
-            code_path: None,
-            loaded_modules: Vec::new(),
-            init_args: None,
-            port_table: None,
-            halt_request: None,
-            persistent_term_table: None,
-            scheduler_info: None,
-        };
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
 
         let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
         match err {
@@ -18862,28 +18822,7 @@ mod tests {
         let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
         process.ip = 0;
 
-        let mut ctx = ProcessBifCtx {
-            table: &mut process_table,
-            process_bif_table: &process_bif_table,
-            atom_table: &atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: None,
-            ets_registry: None,
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: None,
-            code_path: None,
-            loaded_modules: Vec::new(),
-            init_args: None,
-            port_table: None,
-            halt_request: None,
-            persistent_term_table: None,
-            scheduler_info: None,
-        };
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
 
         let result = dispatch_loop::<LatencyPolicy>(
             &mut process,
@@ -18951,28 +18890,7 @@ mod tests {
         let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
         process.ip = 0;
 
-        let mut ctx = ProcessBifCtx {
-            table: &mut process_table,
-            process_bif_table: &process_bif_table,
-            atom_table: &atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: None,
-            ets_registry: None,
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: None,
-            code_path: None,
-            loaded_modules: Vec::new(),
-            init_args: None,
-            port_table: None,
-            halt_request: None,
-            persistent_term_table: None,
-            scheduler_info: None,
-        };
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
 
         let result = dispatch_loop::<LatencyPolicy>(
             &mut process,
@@ -19048,28 +18966,7 @@ mod tests {
         let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
         process.ip = 0;
 
-        let mut ctx = ProcessBifCtx {
-            table: &mut process_table,
-            process_bif_table: &process_bif_table,
-            atom_table: &atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: None,
-            ets_registry: None,
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: None,
-            code_path: None,
-            loaded_modules: Vec::new(),
-            init_args: None,
-            port_table: None,
-            halt_request: None,
-            persistent_term_table: None,
-            scheduler_info: None,
-        };
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
 
         let result = dispatch_loop::<LatencyPolicy>(
             &mut process,
@@ -19201,28 +19098,7 @@ mod tests {
         let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
         process.ip = 0;
 
-        let mut ctx = ProcessBifCtx {
-            table: &mut process_table,
-            process_bif_table: &process_bif_table,
-            atom_table: &atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: None,
-            ets_registry: None,
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: None,
-            code_path: None,
-            loaded_modules: Vec::new(),
-            init_args: None,
-            port_table: None,
-            halt_request: None,
-            persistent_term_table: None,
-            scheduler_info: None,
-        };
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
 
         // Return value is X(0) -- the first message received.
         let first = dispatch_loop::<LatencyPolicy>(
@@ -19329,28 +19205,8 @@ mod tests {
             let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
             process.ip = 0;
 
-            let mut ctx = ProcessBifCtx {
-                table: &mut process_table,
-                process_bif_table: &process_bif_table,
-                atom_table: &atom_table,
-                spawn_requests: Vec::new(),
-                wakeups: Vec::new(),
-                signal_wakeups: Vec::new(),
-                lists_ho_bif_table: None,
-                maps_ho_bif_table: None,
-                ets_bif_table: None,
-                ets_registry: None,
-                ets_ho_bif_table: None,
-                module_table: None,
-                code_server: None,
-                code_path: None,
-                loaded_modules: Vec::new(),
-                init_args: None,
-                port_table: None,
-                halt_request: None,
-                persistent_term_table: None,
-                scheduler_info: None,
-            };
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
 
             dispatch_loop::<LatencyPolicy>(
                 &mut process,
@@ -19426,28 +19282,7 @@ mod tests {
         let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
         process.ip = 0;
 
-        let mut ctx = ProcessBifCtx {
-            table: &mut process_table,
-            process_bif_table: &process_bif_table,
-            atom_table: &atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: None,
-            ets_registry: None,
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: None,
-            code_path: None,
-            loaded_modules: Vec::new(),
-            init_args: None,
-            port_table: None,
-            halt_request: None,
-            persistent_term_table: None,
-            scheduler_info: None,
-        };
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
 
         let result = dispatch_loop::<LatencyPolicy>(
             &mut process,
@@ -19690,28 +19525,8 @@ mod tests {
             let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
             process.ip = 0;
 
-            let mut ctx = ProcessBifCtx {
-                table: &mut process_table,
-                process_bif_table: &process_bif_table,
-                atom_table: &atom_table,
-                spawn_requests: Vec::new(),
-                wakeups: Vec::new(),
-                signal_wakeups: Vec::new(),
-                lists_ho_bif_table: None,
-                maps_ho_bif_table: None,
-                ets_bif_table: None,
-                ets_registry: None,
-                ets_ho_bif_table: None,
-                module_table: None,
-                code_server: None,
-                code_path: None,
-                loaded_modules: Vec::new(),
-                init_args: None,
-                port_table: None,
-                halt_request: None,
-                persistent_term_table: None,
-                scheduler_info: None,
-            };
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
 
             let result = dispatch_loop::<LatencyPolicy>(
                 &mut process,
@@ -19842,28 +19657,7 @@ mod tests {
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
         let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid));
         process.ip = 0;
-        let mut ctx = ProcessBifCtx {
-            table: &mut process_table,
-            process_bif_table: &process_bif_table,
-            atom_table: &atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: None,
-            ets_registry: None,
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: None,
-            code_path: None,
-            loaded_modules: Vec::new(),
-            init_args: None,
-            port_table: None,
-            halt_request: None,
-            persistent_term_table: None,
-            scheduler_info: None,
-        };
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
     }
 
@@ -21107,28 +20901,8 @@ mod tests {
         // Use `Dispatcher::new(...).run()` (preemptible=true by default) rather
         // than `dispatch_loop(..., false)` -- the scheduler uses the same path.
         {
-            let mut ctx = ProcessBifCtx {
-                table: &mut process_table,
-                process_bif_table: &process_bif_table,
-                atom_table: &atom_table,
-                spawn_requests: Vec::new(),
-                wakeups: Vec::new(),
-                signal_wakeups: Vec::new(),
-                lists_ho_bif_table: None,
-                maps_ho_bif_table: None,
-                ets_bif_table: None,
-                ets_registry: None,
-                ets_ho_bif_table: None,
-                module_table: None,
-                code_server: None,
-                code_path: None,
-                loaded_modules: Vec::new(),
-                init_args: None,
-                port_table: None,
-                halt_request: None,
-                persistent_term_table: None,
-                scheduler_info: None,
-            };
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
             let result = Dispatcher::new(&mut process, &module, &bif_table, Some(&mut ctx)).run();
             match result {
                 Err(InterpError::Yielded { resume_ip }) => {
@@ -21161,28 +20935,8 @@ mod tests {
         let go_atom_str = "go";
         for slot in 0..10 {
             process.fcalls = SLOT_BUDGET; // reset budget for each new slot
-            let mut ctx = ProcessBifCtx {
-                table: &mut process_table,
-                process_bif_table: &process_bif_table,
-                atom_table: &atom_table,
-                spawn_requests: Vec::new(),
-                wakeups: Vec::new(),
-                signal_wakeups: Vec::new(),
-                lists_ho_bif_table: None,
-                maps_ho_bif_table: None,
-                ets_bif_table: None,
-                ets_registry: None,
-                ets_ho_bif_table: None,
-                module_table: None,
-                code_server: None,
-                code_path: None,
-                loaded_modules: Vec::new(),
-                init_args: None,
-                port_table: None,
-                halt_request: None,
-                persistent_term_table: None,
-                scheduler_info: None,
-            };
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
             match Dispatcher::new(&mut process, &module, &bif_table, Some(&mut ctx)).run() {
                 Ok(term) => match &term.0 {
                     Repr::Atom(a) if a.atom().as_str() == go_atom_str => return,
@@ -21222,28 +20976,10 @@ mod tests {
         ets_bif_table: &'a EtsBifTable,
         ets_registry: &'a mut EtsRegistry,
     ) -> ProcessBifCtx<'a> {
-        ProcessBifCtx {
-            table,
-            process_bif_table: bif_table,
-            atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: Some(ets_bif_table),
-            ets_registry: Some(ets_registry),
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: None,
-            code_path: None,
-            loaded_modules: Vec::new(),
-            init_args: None,
-            port_table: None,
-            halt_request: None,
-            persistent_term_table: None,
-            scheduler_info: None,
-        }
+        let mut ctx = ProcessBifCtx::for_test(table, bif_table, atom_table);
+        ctx.ets_bif_table = Some(ets_bif_table);
+        ctx.ets_registry = Some(ets_registry);
+        ctx
     }
 
     /// Helper: make a test ERL PID without requiring a ProcessTable.
@@ -21640,28 +21376,10 @@ mod tests {
         let bif_resolver = BifTable::new();
         let init_args = InitArgs::new();
 
-        let mut ctx = ProcessBifCtx {
-            table: &mut process_table,
-            process_bif_table: &process_bif_table,
-            atom_table: &atom_table,
-            spawn_requests: Vec::new(),
-            wakeups: Vec::new(),
-            signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
-            ets_bif_table: None,
-            ets_registry: None,
-            port_table: None,
-            ets_ho_bif_table: None,
-            module_table: None,
-            code_server: Some(&mut code_server),
-            code_path: Some(&mut code_path),
-            loaded_modules: Vec::new(),
-            init_args: Some(&init_args),
-            halt_request: None,
-            persistent_term_table: None,
-            scheduler_info: None,
-        };
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(&mut code_server);
+        ctx.code_path = Some(&mut code_path);
+        ctx.init_args = Some(&init_args);
 
         let result = dispatch_code_bif(
             &mut process,
