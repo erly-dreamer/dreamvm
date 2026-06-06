@@ -765,7 +765,14 @@ exists, these need wiring):
   protocol on the target node. Promote to early v0.6 chunk.
 - **`net_adm:host_file/0`** -- pure Erlang using
   `file:path_consult/2`, which goes through `file_server_2`.
-  Blocked on Chain A.
+  Chain A is complete (AC proper boot lands); the remaining blocker is
+  `file_server_2` itself: `file:path_consult/2` calls `file:path_open/3`
+  which calls `gen_server:call(file_server_2, {open, ...})` -- without a
+  running `file_server_2` process this raises `noproc`. Probe test is in
+  `crates/dreamvm/tests/net_adm_host_file_probe.rs` (`#[ignore]`d with
+  the exact cause). Un-ignore when `file_server_2` is started in the test
+  scheduler. OTP source: `lib/kernel/src/net_adm.erl::host_file/0` +
+  `lib/kernel/src/file.erl:2314::path_consult/2`.
 - **`kernel sync_nodes_optional` / `sync_nodes_mandatory` boot-path
   wiring.** `SyncNodesConfig` extract is in place; the blocking
   wait loop in the daemon is a follow-on chunk once Chain A is
