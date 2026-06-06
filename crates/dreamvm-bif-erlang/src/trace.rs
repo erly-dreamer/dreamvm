@@ -956,7 +956,7 @@ pub fn bif_erts_internal_trace_pattern_4_impl(
 ///
 /// `session_id` identifies which per-session registry to query.
 /// Legacy `/2` callers pass `SESSION_DEFAULT`.
-fn trace_info_body(
+pub(crate) fn trace_info_body(
     table: Option<&mut ProcessTable>,
     target: &Term,
     item: &Term,
@@ -970,6 +970,34 @@ fn trace_info_body(
     match &target.0 {
         Repr::Pid(p) => {
             let pid = p.inner().clone();
+
+            if session_id != SESSION_DEFAULT {
+                // Session-scoped query: read from the session's tracees map,
+                // not the PCB (which carries the union of all sessions' flags).
+                //
+                // OTP: `trace_info_pid` reads the per-session tracer ref chain
+                // on the process (`build_trace_sessions_term`) when a specific
+                // session is given.
+                let vm = trace_vm();
+                let map = vm.trace.read().unwrap();
+                return match map.get(session_id) {
+                    None => {
+                        // Destroyed session -- OTP raises badarg; DREAM returns
+                        // undefined per the task spec (single-tenant; no
+                        // badarg-with-session-info infrastructure yet).
+                        Ok(Term(Repr::Tuple(vec![item.clone(), atom_undefined()])))
+                    }
+                    Some(reg) => {
+                        let (flags, tracer) = match reg.tracees.get(&pid) {
+                            Some((f, t)) => (*f, Some(t.clone())),
+                            None => (0, None),
+                        };
+                        trace_info_pid_item(&item_name, flags, tracer)
+                    }
+                };
+            }
+
+            // Legacy (SESSION_DEFAULT): read from the PCB.
             if let Some(t) = table
                 && let Some(proc) = t.get(&pid)
             {
@@ -2574,5 +2602,163 @@ mod tests {
 
         // Clean up.
         trace_session_free(&session);
+    }
+
+    // ---------------------------------------------------------------------------
+    // trace_info/3 per-session lookup tests (task #119)
+    // ---------------------------------------------------------------------------
+
+    /// `trace_info(SessionRef, Pid, flags)` on a traced process returns
+    /// `{flags, FlagList}` reflecting the session-specific flags, not the
+    /// PCB union.
+    ///
+    /// OTP: `erts_internal:trace_info/3` -> `trace_info_pid` reads the
+    /// per-session tracer ref chain, not the raw PCB flags.
+    #[test]
+    fn trace_info_3_pid_flags_returns_session_specific_flags() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_process::SpawnOpts;
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let tracee = table.spawn(SpawnOpts::default());
+        let tracer = table.spawn(SpawnOpts::default());
+
+        // Allocate a custom session and register the tracee with TRACE_CALLS.
+        let session = trace_session_allocate();
+        let sid = session_id_from_term(&session).expect("valid handle");
+        register_tracee_in_session(&mut table, &tracee, sid, &tracer);
+
+        let target = Term(Repr::Pid(DreamPid::new(tracee.clone())));
+        let result = trace_info_body(Some(&mut table), &target, &atom("flags"), sid).unwrap();
+
+        // Must be {flags, [...]} where the list contains at least `call`.
+        if let Repr::Tuple(elems) = &result.0 {
+            assert_eq!(elems.len(), 2, "result must be a 2-tuple");
+            assert!(
+                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "flags"),
+                "first element must be `flags`"
+            );
+            // The list must be non-empty (TRACE_CALLS is set).
+            assert!(
+                matches!(&elems[1].0, Repr::Cons(_)),
+                "flags list must be non-empty for a traced process, got {:?}",
+                elems[1]
+            );
+        } else {
+            panic!("expected tuple, got {:?}", result);
+        }
+
+        // A *different* session must see empty flags for the same pid (it has
+        // no tracees entry for it).
+        let session_b = trace_session_allocate();
+        let sid_b = session_id_from_term(&session_b).expect("valid handle B");
+        let result_b = trace_info_body(Some(&mut table), &target, &atom("flags"), sid_b).unwrap();
+        if let Repr::Tuple(elems) = &result_b.0 {
+            assert!(
+                matches!(&elems[1].0, Repr::Nil),
+                "unregistered session must report empty flags, got {:?}",
+                elems[1]
+            );
+        } else {
+            panic!("expected tuple for session B, got {:?}", result_b);
+        }
+
+        // Clean up.
+        trace_session_free(&session);
+        trace_session_free(&session_b);
+    }
+
+    /// `trace_info(SessionRef, {M, F, A}, call_count)` on a pattern with a
+    /// counter returns `{call_count, N}`.
+    ///
+    /// OTP: `erl_bif_trace.c::trace_info_func` case `am_call_count` reads the
+    /// per-session `call_count` accumulator.
+    #[test]
+    fn trace_info_3_mfa_call_count_returns_session_count() {
+        // Allocate a fresh session and register a call_count pattern on it.
+        let session = trace_session_allocate();
+        let sid = session_id_from_term(&session).expect("valid handle");
+
+        let mfa = mfa_tuple("ti3_mod", "ti3_fn", 2);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), sid).unwrap();
+
+        // Manually bump the counter in the session registry to simulate calls.
+        {
+            let vm = trace_vm();
+            let mut map = vm.trace.write().unwrap();
+            let reg = map.get_or_default_mut(sid);
+            let key = MfaKey {
+                module: "ti3_mod".to_string(),
+                function: "ti3_fn".to_string(),
+                arity: 2,
+            };
+            *reg.call_counts.entry(key).or_insert(0) += 7;
+        }
+
+        let info_target = Term(Repr::Tuple(vec![
+            atom("ti3_mod"),
+            atom("ti3_fn"),
+            Term(Repr::Int(2)),
+        ]));
+        let result = trace_info_body(None, &info_target, &atom("call_count"), sid).unwrap();
+        let val = tuple_value(&result);
+        assert!(
+            matches!(val.0, Repr::Int(7)),
+            "session call_count must be 7, got {val:?}"
+        );
+
+        // The default session must not see this session's counter (it was never
+        // registered on SESSION_DEFAULT).
+        let result_def =
+            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
+        let val_def = tuple_value(&result_def);
+        assert!(
+            matches!(&val_def.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            "default session must not see custom session's counter, got {val_def:?}"
+        );
+
+        trace_session_free(&session);
+    }
+
+    /// `trace_info(SessionRef, _, _)` for a destroyed session returns
+    /// `{item, undefined}` (single-tenant; DREAM returns undefined rather
+    /// than badarg for simplicity -- the task spec requires this).
+    ///
+    /// OTP raises `badarg` with `{error_info, #{cause => session}}` for a
+    /// destroyed session; DREAM's graceful degradation is documented in
+    /// `trace_info_body`.
+    #[test]
+    fn trace_info_3_destroyed_session_returns_undefined() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_process::SpawnOpts;
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let tracee = table.spawn(SpawnOpts::default());
+
+        let session = trace_session_allocate();
+        let sid = session_id_from_term(&session).expect("valid handle");
+
+        // Destroy the session.
+        assert!(trace_session_free(&session), "destroy must succeed");
+
+        // After destruction the registry entry is gone; trace_info_body must
+        // return {flags, undefined} rather than panicking or returning stale data.
+        let target = Term(Repr::Pid(DreamPid::new(tracee)));
+        let result = trace_info_body(Some(&mut table), &target, &atom("flags"), sid).unwrap();
+
+        if let Repr::Tuple(elems) = &result.0 {
+            assert_eq!(elems.len(), 2, "result must be a 2-tuple");
+            assert!(
+                matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "undefined"),
+                "destroyed session must yield undefined, got {:?}",
+                elems[1]
+            );
+        } else {
+            panic!("expected tuple, got {:?}", result);
+        }
     }
 }

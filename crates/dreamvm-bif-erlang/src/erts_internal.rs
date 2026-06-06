@@ -58,7 +58,7 @@
 //! | `erts_internal:trace/3` | WIRED | `crate::trace` (Chain B keystone) |
 //! | `erts_internal:trace_pattern/3` | WIRED | `crate::trace` (Chain B keystone) |
 //! | `erts_internal:trace_info/2` | WIRED | `crate::trace` (Chain B keystone) |
-//! | `erts_internal:trace_info/3` | STUB | Returns `{item, undefined}` |
+//! | `erts_internal:trace_info/3` | WIRED (task #119) | Per-session lookup: pid flags+tracer from `tracees` map; MFA call_count from session registry; destroyed session -> `{item, undefined}` |
 //! | `erts_internal:system_monitor/1` | WIRED | Reads from `crate::trace::SYSTEM_MONITOR` |
 //! | `erts_internal:system_monitor/3` | WIRED | Writes to `crate::trace::SYSTEM_MONITOR` |
 //! | `erts_internal:breakpoint/4` | STUB | Returns `ok` |
@@ -1057,23 +1057,48 @@ pub fn bif_erts_internal_trace_session_destroy(session: Term) -> Result<Term, Ex
 
 /// `erts_internal:trace_info(Session, PidPortFuncEvent, Item) -> {Item, Value}`.
 ///
-/// OTP source: `kernel/src/trace.erl:1253`.
+/// Per-session (OTP 27+) read-back.  Routes to the per-session registry
+/// identified by the `TraceSessionHandle` resource carried in `session`.
+/// The `any` atom as `session` is the `session_info/1` probe path and falls
+/// back to a special-cased `{session, []}` response (no active sessions to
+/// list in the v0.6 stub).
 ///
-/// DREAM stub: returns `{Item, undefined}`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "trace_info", arity = 3, cost = 1)]
-pub fn bif_erts_internal_trace_info(
-    _session: Term,
-    _target: Term,
+/// Promoted from stub to real implementation (task #119).
+///
+/// OTP source: `kernel/src/trace.erl:1253`,
+///   `erts/emulator/beam/erl_bif_trace.c:erts_internal_trace_info_3`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace_info",
+    arity = 3,
+    cost = 2,
+    wants_process = true
+)]
+pub fn bif_erts_internal_trace_info_3(
+    _caller: &dreamvm_term::Pid,
+    session: Term,
+    target: Term,
     item: Term,
+    table: &mut dreamvm_process::ProcessTable,
 ) -> Result<Term, Exception> {
-    // Return {Item, undefined} for all queries.
-    // Special case: {any, any, session} query returns {session, []} (empty list).
+    // Special case: `erts_internal:trace_info(any, any, session)` is called
+    // by `trace:session_info/1` to enumerate active sessions.  The v0.6 stub
+    // returns `{session, []}` (empty list); full session enumeration is a
+    // follow-on chunk.
     if let Repr::Atom(a) = &item.0
         && a.atom().as_str() == "session"
     {
         return Ok(Term(Repr::Tuple(vec![atom_named("session"), Term::nil()])));
     }
-    Ok(Term(Repr::Tuple(vec![item, atom_undefined()])))
+
+    // Resolve the session ID.  `any` is the session_info probe; treat it as
+    // SESSION_DEFAULT for query purposes (no session-specific info available).
+    let session_id = match &session.0 {
+        Repr::Atom(a) if a.atom().as_str() == "any" => crate::trace::SESSION_DEFAULT,
+        _ => crate::trace::session_id_from_term(&session).unwrap_or(crate::trace::SESSION_DEFAULT),
+    };
+
+    crate::trace::trace_info_body(Some(table), &target, &item, session_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1780,34 +1805,39 @@ mod tests {
         assert_eq!(r, atom_false(), "destroy nil must return false");
     }
 
-    // trace/4 is now a real implementation in crate::trace (wants_process = true);
+    // trace/4 is a real implementation in crate::trace (wants_process = true);
     // it cannot be tested via _inner() without a ProcessTable. End-to-end coverage
     // lives in crate::trace::tests.
 
-    #[test]
-    fn trace_info_3_returns_item_undefined() {
-        // The arity-3 form (session-scoped) still lives here in erts_internal.
-        let item = atom_named("flags");
-        let r = bif_erts_internal_trace_info_inner(nil(), nil(), item.clone()).unwrap();
-        if let Repr::Tuple(elems) = &r.0 {
-            assert_eq!(elems.len(), 2);
-            assert_eq!(elems[0], item);
-            assert_eq!(elems[1], atom_undefined());
-        } else {
-            panic!("expected tuple");
-        }
-    }
+    // ---- trace_info/3 (task #119) ----
 
+    /// Smoke-test the `session` item special case via the macro-generated
+    /// `_inner` helper.  This also prevents the dead_code lint on `_inner`
+    /// (the macro always emits the function; `wants_process = true` BIFs need
+    /// a call site to keep clippy happy).
     #[test]
-    fn trace_info_3_session_query_returns_empty_list() {
-        let item = atom_named("session");
-        let r = bif_erts_internal_trace_info_inner(nil(), nil(), item).unwrap();
+    fn trace_info_3_session_item_returns_empty_list() {
+        use std::sync::Arc;
+        let atom_table = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let caller = {
+            let pid = table.spawn(dreamvm_process::SpawnOpts::default());
+            dreamvm_term::Pid::new(pid)
+        };
+        let r = bif_erts_internal_trace_info_3_inner(
+            &caller,
+            nil(),
+            nil(),
+            atom_named("session"),
+            &mut table,
+        )
+        .unwrap();
         if let Repr::Tuple(elems) = &r.0 {
             assert_eq!(elems.len(), 2);
             assert_eq!(elems[0], atom_named("session"));
             assert_eq!(elems[1], Term::nil());
         } else {
-            panic!("expected tuple");
+            panic!("expected tuple, got {r:?}");
         }
     }
 

@@ -123,6 +123,11 @@ use crate::trace::{
     bif_erlang_trace_info_shim, bif_erts_internal_trace_3_shim, bif_erts_internal_trace_4_shim,
     bif_erts_internal_trace_info_2_shim, bif_trace_delivered_shim,
 };
+// `erts_internal:trace_info/3` is `wants_process = true` and lives in
+// `crate::erts_internal` (not `crate::trace`) because it delegates to
+// `crate::trace::trace_info_body`.  Its shim is imported separately so the
+// `PROCESS_BIF_REGISTRY` entry below can reference it.
+use crate::erts_internal::bif_erts_internal_trace_info_3_shim;
 use dreamvm_process::{
     ExitReason, MonitorRef, NameRegError, ProcessPriority, ProcessStatus, ProcessTable, RegName,
     Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
@@ -5897,6 +5902,20 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 2,
         cost: 2,
         func: bif_erlang_trace_info_shim,
+    },
+    // --- erts_internal:trace_info/3 --- (task #119)
+    //
+    // Session-scoped (OTP 27+) read-back.  Looks up the pid's flags in the
+    // session's `tracees` map (not the PCB union), or the MFA's call_count
+    // in the session's registry.  Destroyed sessions yield `{item, undefined}`.
+    //
+    // OTP source: `erl_bif_trace.c::erts_internal_trace_info_3`.
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "trace_info",
+        arity: 3,
+        cost: 2,
+        func: bif_erts_internal_trace_info_3_shim,
     },
     // --- erlang:trace_delivered/1 ---
     //
