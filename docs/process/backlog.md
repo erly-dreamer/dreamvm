@@ -484,16 +484,21 @@ exists, these need wiring):
 ## Application / OTP
 
 - **Chain A remainder (#36) -- OTP `application_controller` proper
-  boot.** Infrastructure landed (fixture, helper, docs). 6 items
-  remain:
-  1. **Kernel `AppKeys` from runtime code path.** Read
-     `kernel-VSN/ebin/kernel.app` off the configured code path and
-     convert via the existing `load_app_keys_from_bytes` (currently
-     private in `application_controller.rs`; expose it). Feed into
-     `pack_app_descriptor_term` to produce the descriptor.
+  boot.** Infrastructure landed (fixture, helper, docs).
+  Items 1 + 5 + 6 landed this session:
+    - (1) `load_app_keys_from_bytes` made `pub` with `AppKeysLoadError`;
+      `kernel_app_keys_from_code_path` walks the code path for
+      `kernel.app`.
+    - (5) `daemon_cmd::run_start_apps` prepends the synthesized
+      `kernelProcess(application_controller, start, [PackedKernel])`
+      directive when kernel.app is on the code path and no `.boot` ran;
+      added `pack_app_descriptor_etf` ETF wrapper.
+    - (6) `phase3_otp_ac_kernelprocess_boot.rs` acceptance probe added,
+      `#[ignore]`d pending items 2/3/4.
+  Items 2/3/4 remain (the keystone change):
   2. **Placeholder registration conflict.** `Scheduler::new`
      pre-registers an anonymous PID under the atom
-     `application_controller` (lines ~669-675). The real AC's
+     `application_controller` (lines ~684-691). The real AC's
      `init/2` will `badarg` on `already registered`. Preferred:
      skip the placeholder registration entirely once the intercept
      is gone (item 4).
@@ -508,26 +513,18 @@ exists, these need wiring):
      With the real AC running, `application_controller:*` calls
      must fall through to the gen_server. Code lives at
      `dreamvm-interp/src/lib.rs:1715` (`dispatch_application_controller`)
-     and `:6940` (`try_intercept_application_controller`). The
+     and `:7201` (`try_intercept_application_controller`). The
      `AcQuery` trait users still need a way to ask "is X running?";
-     reroute through a direct ETS read against `ac_tab` per OTP's
-     `is_running/1`.
-  5. **Kernel descriptor source in `daemon_cmd::run_boot_script`.**
-     For the DREAM synthetic boot (`--start app` without `--boot`),
-     `run_start_apps` needs to prepend a synthesized
-     `kernelProcess(application_controller, ...)` directive before
-     the logger preamble, using `pack_app_descriptor_term` over
-     kernel AppKeys parsed from the code path.
-  6. **Acceptance probe.** Add `phase3_otp_ac_kernelprocess_boot.rs`
-     driving a script containing the AC kernelProcess + logger
-     preamble + `application:ensure_all_started(kernel)`, asserting:
-     AC pid registered, `ac_tab` is the real OTP-created table,
-     `application_controller:loaded_applications/0` returns kernel
-     spec via real gen_server, `application:get_env(kernel,
-     logger_level)` returns the seeded value.
-  Risks: existing tests on the Rust-AC intercept path will need to
-  swap to OTP-AC. `gen_server:enter_loop/4` substrate readiness
-  (monitors, demonitor, etc.) -- empirical fix-as-you-go.
+     reroute through a direct ETS read against `ac_tab` (key
+     `{application_master, AppName}` per `application_controller.erl:462`).
+     **Test-rewire scope:** `phase3_otp_boot`, `phase4_elixir_boot`,
+     `phase5_phoenix_boot`, `phase6_3_liveview_mount` all read
+     `ctrl.is_running()` directly; each needs swapping to the ETS
+     read. Drop the `#[ignore]` on `phase3_otp_ac_kernelprocess_boot`
+     in the same commit.
+  Risks: `gen_server:enter_loop/4` substrate readiness (monitors,
+  demonitor, etc.) -- empirical fix-as-you-go when the kernelProcess
+  probe is un-ignored.
 - **`erlang:disconnect_node/1`** -- operator basics; used by
   `net_adm:disconnect_node/1` + production cluster scripts. Real
   implementation requires per-VM node-handle seam.

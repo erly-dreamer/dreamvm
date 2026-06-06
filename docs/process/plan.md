@@ -52,24 +52,33 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Next:** `#36` Chain A remaining 6 items (kernel AppKeys at runtime;
-placeholder-PID conflict; ac_tab pre-creation move; retire
-try_intercept_application_controller; synthesize kernelProcess
-directive; acceptance probe). `#47` (-shutdown_time enforcement) is
-blocked on `#36`.
+**Next:** `#36` Chain A items 2/3/4 (placeholder + `ac_tab`
+pre-creation removal, `try_intercept_application_controller`
+retirement). Items 1 + 5 + 6 landed this session (helpers + boot-script
+synthesizer + acceptance probe scaffold). `#47` (-shutdown_time
+enforcement) is blocked on `#36`.
 
-**Immediately next:** Pick up `#36` substrate continuation (the
-chunks 1-3 landed this session need 4-9 next).
+**Immediately next:** Items 2/3/4 are tightly coupled and break a
+number of existing AC-related tests (`phase3_otp_boot`,
+`phase4_elixir_boot`, `phase5_phoenix_boot`,
+`phase6_3_liveview_mount`) that read `ctrl.is_running()` directly.
+Each needs swapping to read the AC ETS state (`{application_master,
+AppName} -> MasterPid`). Plan that as a single chunk that retires the
+intercept + rewires the 4 probes + drops the `#[ignore]` on
+`phase3_otp_ac_kernelprocess_boot`.
 
 ## Up next
 
-1. **`#36` Chain A remainder.** 3 chunks landed (fixture, helper,
-   docs). 6 items remaining per backlog. Unblocks `#47`.
+1. **`#36` Chain A items 2/3/4.** Placeholder + `ac_tab` pre-creation
+   + intercept retirement. The keystone change for the OTP-AC path.
+   Test-rewire scope: 4 probes read `ctrl.is_running` directly; swap
+   each to an AC-ETS read.
 2. **Per-VM isolation Phase 2.** `dreamvm-resources::socket_delivery::REGISTRY`
    (30+ call sites in inet/ssl/host-runtime; reader tasks spawn
    before slot context exists) + `async_bif::CURRENT_PID` thread-local.
    Both need `Arc<Registry>` threaded through socket BIF call paths
    + reader-task constructors.
+
 3. **Fresh-eyes review on the recent sched / signal / trace / per-VM
    substrate surfaces.** Multiple parallel-agent landings across the
    v0.6 sweep + Phase 9 + Phase 10 haven't been cross-validated.
@@ -79,6 +88,22 @@ chunks 1-3 landed this session need 4-9 next).
    hurt the next set of call sites.
 
 ## Last completed
+
+**`#36` Chain A items 1 + 5 + 6.** Three chunks landed: (1)
+`load_app_keys_from_bytes` made `pub` with a typed `AppKeysLoadError`,
+new `kernel_app_keys_from_code_path` helper walks the runtime code
+path for `kernel.app` -- substrate for the daemon-side preamble. (5)
+`daemon_cmd::run_start_apps` now prepends a synthesized
+`kernelProcess(application_controller, start, [PackedKernel])`
+directive when kernel.app is on the code path and no `.boot` ran;
+operators get the OTP-faithful AC boot via `-pa $OTP/lib/kernel-VSN/
+ebin`. Added `pack_app_descriptor_etf` helper (ETF wrapper over
+`pack_app_descriptor_term`) for the BootInstruction wire format. (6)
+`phase3_otp_ac_kernelprocess_boot.rs` acceptance probe added,
+`#[ignore]`d pending items 2/3/4 -- documents the green-state
+contract: real OTP `register/2`, real OTP `ets:new(ac_tab, ...)`,
+intercept-free call path, real `ets:lookup_element` for env reads.
+4 new unit tests on the helpers; preflight green.
 
 **Phase 10 backlog grooming + BIF top-up.** Major backlog cleanup
 (3551 -> ~1450 lines: removed CLOSED/DECLINED/DONE tombstones, the
