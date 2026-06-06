@@ -44,6 +44,7 @@
 
 mod application_controller;
 mod boot_executor;
+pub mod controllers;
 mod module_registry;
 mod pool;
 pub mod queue;
@@ -101,49 +102,6 @@ pub use task::Task;
 /// entirely, every consumer of this constant becomes deletable.
 pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;
 
-/// DREAM-shipped boot-script driver (`dreamvm_boot_driver.beam`).
-///
-/// Pre-registered by `Scheduler::new` so `BootExecutor::run` can always
-/// find it regardless of the configured code path. Moved here from
-/// `dreamvm-application` on ADR 0012 (Rust-AC sunset).
-pub const BOOT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_boot_driver.beam");
-
-/// DREAM-shipped application-master boot protocol (`dreamvm_app_master.beam`).
-///
-/// Pre-registered by `Scheduler::new`. The `dreamvm_app_master` BEAM module
-/// is the callback bridge used by the Rust-AC's `start_application` redirect.
-/// It is still pre-loaded so that any residual reference to it (e.g. in a
-/// loaded `.beam` from the OTP path that calls `whereis(dreamvm_app_master)`)
-/// does not produce `undef`. Moved here from `dreamvm-application` on ADR
-/// 0012 (Rust-AC sunset).
-pub const APP_MASTER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_app_master.beam");
-
-/// DREAM-shipped lightweight io_server registered as `user` (`dreamvm_user_io.beam`).
-///
-/// Pre-registered by `Scheduler::new`. The OTP `user_sup.erl::start_user/3`
-/// path is directed at this module via a synthesised `-user dreamvm_user_io`
-/// init-arg (see `init_get_argument_answer`). `user_sup:init/1` calls
-/// `dreamvm_user_io:start/0` which registers itself as `user` and enters
-/// the io_server receive loop. The result: `whereis(user)` returns a live
-/// pid after boot and `io:format/2` calls on the target node route to
-/// host stdout without the full OTP `user_drv` + `group` + `prim_tty` stack
-/// (which DREAM does not implement -- see `docs/process/user-drv-remsh-investigation.md`
-/// Phase A).
-pub const USER_IO_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_user_io.beam");
-
-/// DREAM-shipped distributed-application controller skeleton
-/// (`dreamvm_dist_ac.beam`).
-///
-/// Pre-registered by `Scheduler::new` so that boot scripts can start it as a
-/// `kernelProcess(dist_ac, dreamvm_dist_ac, start_link, [])` directive without
-/// requiring it to be on the configured code path.  The module registers under
-/// the `dist_ac` name (matching the OTP registered name) so that
-/// `application_controller` can reach it via `whereis(dist_ac)`.
-///
-/// OTP reference: `lib/kernel/src/dist_ac.erl` -- start_link/0 (line 108),
-/// init/1 (line 199), handle_info({nodedown, Node}, ...) (line 621).
-pub const DIST_AC_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_dist_ac.beam");
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -181,7 +139,7 @@ use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 /// `IrAtomLowerer` in the CLI; the IR-lowering trait lives in `dreamvm-ir` so
 /// each crate that lowers supplies its own thin adapter (no shared crate needed
 /// for a one-method wrapper).
-struct SchedAtomLowerer<'a>(&'a AtomTable);
+pub(crate) struct SchedAtomLowerer<'a>(pub(crate) &'a AtomTable);
 
 impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
     fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
@@ -210,120 +168,6 @@ fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &ErlPid, reason: Term) {
     }
     let Some(tracer_pid) = tracer else { return };
     emit_exit_event(table, pid, &tracer_pid, reason);
-}
-
-// ---------------------------------------------------------------------------
-// Per-fixture parse caches (OnceLock<Arc<ModuleRepr>>)
-//
-// Parsing is a pure function of the embedded bytes.  Each fixture has its
-// own `OnceLock` so concurrent `Scheduler::new` calls never serialise on a
-// shared lock: the first caller for a given fixture pays the parse cost;
-// every subsequent caller gets the cached `Arc` with a single atomic load.
-// The lowering step still runs per-`Scheduler` because it folds in the
-// caller's `atom_table` + `bif_table` references.
-// ---------------------------------------------------------------------------
-
-static APP_MASTER_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
-    std::sync::OnceLock::new();
-static BOOT_DRIVER_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
-    std::sync::OnceLock::new();
-static DREAM_LOG_HANDLER_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
-    std::sync::OnceLock::new();
-static USER_IO_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
-    std::sync::OnceLock::new();
-static DIST_AC_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
-    std::sync::OnceLock::new();
-
-fn app_master_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(APP_MASTER_REPR.get_or_init(|| {
-        Arc::new(
-            dreamvm_loader::parse_beam(APP_MASTER_BEAM)
-                .expect("dreamvm_app_master.beam: committed fixture failed to parse"),
-        )
-    }))
-}
-
-fn boot_driver_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(BOOT_DRIVER_REPR.get_or_init(|| {
-        Arc::new(
-            dreamvm_loader::parse_beam(BOOT_DRIVER_BEAM)
-                .expect("dreamvm_boot_driver.beam: committed fixture failed to parse"),
-        )
-    }))
-}
-
-fn dist_ac_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(DIST_AC_REPR.get_or_init(|| {
-        Arc::new(
-            dreamvm_loader::parse_beam(DIST_AC_BEAM)
-                .expect("dreamvm_dist_ac.beam: committed fixture failed to parse"),
-        )
-    }))
-}
-
-fn dream_log_handler_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(DREAM_LOG_HANDLER_REPR.get_or_init(|| {
-        Arc::new(
-            dreamvm_loader::parse_beam(dreamvm_logging::DREAM_LOG_HANDLER_BEAM)
-                .expect("dream_log_handler.beam: committed fixture failed to parse"),
-        )
-    }))
-}
-
-fn user_io_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(USER_IO_REPR.get_or_init(|| {
-        Arc::new(
-            dreamvm_loader::parse_beam(USER_IO_BEAM)
-                .expect("dreamvm_user_io.beam: committed fixture failed to parse"),
-        )
-    }))
-}
-
-/// Lower + register every DREAM-shipped boot fixture into a fresh module table.
-///
-/// Called once by [`Scheduler::new`]; an error is an unrecoverable wiring fault
-/// (the workspace shipped a broken `.beam` -- bytes are embedded via
-/// `include_bytes!` against committed files, so a parse/lower failure means
-/// the committed fixture is corrupt). Fail-fast keeps the invariant loud:
-/// every `Scheduler` either has every embedded module ready, or it never
-/// constructed at all.
-///
-/// **Parse cache.** `Scheduler::new` is called repeatedly across the test
-/// suite (every `Vm::run_scheduled` builds a fresh Scheduler), and beam
-/// binary decoding (atom-table / literal / chunk parsing) is the dominant
-/// cost of preload. Each fixture's `ModuleRepr` is cached in its own
-/// `OnceLock<Arc<ModuleRepr>>`; concurrent `Scheduler::new` calls never
-/// serialise. The lowering step still runs per-Scheduler because it embeds
-/// the caller's `atom_table` + `bif_table` references in the resulting
-/// `DreamModule`.
-fn preload_embedded_modules(
-    modules: &[(&'static str, Arc<dreamvm_loader::ModuleRepr>)],
-    atom_table: &AtomTable,
-    bif_table: &BifTable,
-    export_registry: &ExportRegistry,
-) -> Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
-    let mut map: HashMap<AtomIndex, Arc<DreamModule>> = HashMap::new();
-    for (label, repr) in modules {
-        let module = dreamvm_ir::lower(repr, &SchedAtomLowerer(atom_table), bif_table)
-            .unwrap_or_else(|e| panic!("{label}.beam: committed fixture failed to lower: {e:?}"));
-        let name_idx = atom_table
-            .intern(repr.name.as_str())
-            .unwrap_or_else(|_| panic!("atom table cap exceeded interning {label}"));
-        // Register exports so `erlang:function_exported/3` returns `true`
-        // for functions in preloaded user modules (e.g. `dream_log_handler:log/2`).
-        {
-            let mod_name = module.name.atom().as_str();
-            let exports: Vec<(&str, u32)> = module
-                .metadata
-                .exports
-                .iter()
-                .map(|(f, a): &(AtomIndex, u32)| (f.atom().as_str(), *a))
-                .collect();
-            export_registry.register_module_exports(mod_name, &exports);
-        }
-        map.insert(name_idx, Arc::new(module));
-    }
-    Arc::new(map)
 }
 
 // ---------------------------------------------------------------------------
@@ -782,27 +626,7 @@ impl Scheduler {
         // (the workspace shipped a broken .beam fixture); fail-fast at
         // construction so the daemon / tests crash loud rather than silently
         // degrading at the first application:start.
-        let dispatch_table = preload_embedded_modules(
-            &[
-                ("dreamvm_app_master", app_master_repr()),
-                ("dreamvm_boot_driver", boot_driver_repr()),
-                // The DREAM OTP logger handler: `dream_log_handler:log/2` is
-                // called by `logger_backend` for every event that passes the
-                // handler-chain filters. Preloaded so it is available immediately
-                // after `logger_server` starts (before any `ensure_all_started`).
-                ("dream_log_handler", dream_log_handler_repr()),
-                // Lightweight io_server registered as `user`. OTP's `user_sup`
-                // is directed at this module via a synthesised `-user
-                // dreamvm_user_io` init-arg; it calls `dreamvm_user_io:start/0`
-                // which registers the process as `user` and enters the
-                // io_server receive loop.  See Phase A in
-                // `docs/process/user-drv-remsh-investigation.md`.
-                ("dreamvm_user_io", user_io_repr()),
-                // The distributed-application controller skeleton. Registered as
-                // `dreamvm_dist_ac` so boot scripts can start it; it self-
-                // registers under `dist_ac` (the OTP name) on start_link.
-                ("dreamvm_dist_ac", dist_ac_repr()),
-            ],
+        let dispatch_table = controllers::fixtures::preload_dream_fixtures(
             &atom_table,
             &bif_table,
             &export_registry,
