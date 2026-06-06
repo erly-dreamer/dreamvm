@@ -2018,9 +2018,20 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
   `erly-cookie::read_default()` + `ensure_default()`. Currently
   DREAM uses `""` as default, silently breaking distribution
   with any node that auto-generated its cookie.
-- **`-mode` flag value live** -- store actual `interactive` /
-  `embedded` / `minimal` from `vm.args` and return it from
-  `init:get_argument`. Currently hardcoded to `embedded`.
+- **`-mode` flag parsed + stored -- CLOSED (#104).** `BootMode` enum
+  (`Interactive` | `Embedded`) added to `dreamvm-config`. Parsed from
+  `-mode` in `erl_flags` / `vm.args` at the CLI rung; stored as
+  `VmConfig::boot.boot_mode`. Invalid values surface as
+  `ConfigError::BadBootMode`. `init:get_argument(mode)` readback
+  still returns whatever `init_args` carries (unchanged).
+- **`-mode embedded` code-loading gate** -- `VmConfig::boot.boot_mode`
+  is stored but the `Scheduler` on-demand load hook
+  (`InterpError::ModuleNotLoaded`) does not yet consult it. In
+  `Embedded` mode the hook should skip the `ensure_module_loaded` call
+  and arm `failed_autoload` directly (raising `undef` immediately).
+  Engineering reason: requires threading `boot_mode` through to
+  `run_one` in `dreamvm-sched` -- either as a `Scheduler` field or
+  via a flag set at boot time. Follow-on v0.6 chunk.
 - **`-eval <Expr>`, `-s M F`, `-run M F [A...]`, `-noshell`** as
   first-class `erl`-compat invocation modes.
 - **`.erlang` startup file** (#101) -- OTP reads `$HOME/.erlang`

@@ -55,7 +55,7 @@ use clap::Args;
 use dreamvm_bif_erlang as _;
 use dreamvm_config::{
     CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, VmConfig,
-    VmFlags, resolve, seed_app_env, seed_sys_config,
+    VmFlags, resolve, seed_app_env, seed_sys_config, validate_mode_flag,
 };
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::DreamNode;
@@ -411,11 +411,14 @@ fn resolve_config(args: &DaemonArgs) -> Result<VmConfig, DaemonError> {
     }
 
     // The explicit flags (highest precedence at the CLI rung).
+    // boot_mode has no explicit CLI flag (`--mode` is not a daemon flag);
+    // it flows in from the forward-compat erl_flags / vm.args via projected_vm_args.
     let explicit = CliOverrides {
         node: args.name.clone(),
         cookie: args.cookie.clone(),
         log_level: args.log_level.clone(),
         epmd_address: args.epmd_address.clone(),
+        boot_mode: None,
     };
 
     // The forward-compat OTP flags, projected into CLI-rung overrides via B2.
@@ -496,6 +499,10 @@ fn projected_vm_args(args: &DaemonArgs) -> Result<CliOverrides, DaemonError> {
         // Use the recursive reader so -args_file chains inside the file are
         // followed (with cycle detection).
         let parsed = read_vm_args(path)?;
+        // Validate -mode before projecting: an unrecognised value is a loud
+        // usage error (operator typo must not silently fall back to Interactive).
+        validate_mode_flag(&parsed)
+            .map_err(|e| DaemonError::usage(format!("vm.args -mode: {e}")))?;
         overrides = CliOverrides::from_vm_args(&parsed);
     }
 
@@ -506,6 +513,9 @@ fn projected_vm_args(args: &DaemonArgs) -> Result<CliOverrides, DaemonError> {
         let text = erl_flags_to_vm_args_text(&args.erl_flags);
         let parsed = parse_vm_args(text.as_bytes())
             .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
+        // Validate -mode in the inline flags too.
+        validate_mode_flag(&parsed)
+            .map_err(|e| DaemonError::usage(format!("erl flags -mode: {e}")))?;
         // Inline flags win over the file: project then merge over.
         overrides = CliOverrides::from_vm_args(&parsed).merge_over(overrides);
     }

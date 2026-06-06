@@ -22,7 +22,7 @@
 use erly_config::VmArgs;
 
 use crate::{
-    BreakMode, CliOverrides, ConfigError, DriverWarning, SchedulerBindType, VmFlags,
+    BootMode, BreakMode, CliOverrides, ConfigError, DriverWarning, SchedulerBindType, VmFlags,
     substitute_env_vars,
 };
 
@@ -73,6 +73,10 @@ impl CliOverrides {
     ///   the process environment (k8s downward-API pattern; unknown vars are
     ///   left as the literal `${VAR}`).
     /// - `-setcookie` -> [`CliOverrides::cookie`].
+    /// - `-mode interactive | embedded` -> [`CliOverrides::boot_mode`]. Unknown
+    ///   values are stored as `None` (the resolver will use the default); the
+    ///   caller is responsible for surfacing the error if needed (the raw
+    ///   string is available via [`vm_arg_value`] for diagnostic purposes).
     ///
     /// Code-path flags (`-pa`/`-pz`) and the log level are NOT projected here:
     /// `-pa`/`-pz` are D1's code-path territory, and `vm.args` has no log-level
@@ -88,6 +92,9 @@ impl CliOverrides {
         // Apply ${VAR} substitution to the node name so vm.args entries like
         // `-name myapp-${POD_IP}@cluster.local` work with the k8s downward API.
         let node_raw = first_value("-name").or_else(|| first_value("-sname"));
+        // `-mode interactive | embedded` -- first occurrence wins (OTP takes the
+        // first `-mode` flag, `erl` does not stack them).
+        let boot_mode = first_value("-mode").and_then(|v| BootMode::parse(&v));
         CliOverrides {
             node: node_raw
                 .map(|v| substitute_env_vars(&v))
@@ -98,6 +105,7 @@ impl CliOverrides {
             // the `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT` environment, not a `-flag`);
             // the daemon's `--epmd-address` is the explicit CLI rung.
             epmd_address: None,
+            boot_mode,
         }
     }
 
@@ -111,6 +119,7 @@ impl CliOverrides {
             cookie: self.cookie.or(lower.cookie),
             log_level: self.log_level.or(lower.log_level),
             epmd_address: self.epmd_address.or(lower.epmd_address),
+            boot_mode: self.boot_mode.or(lower.boot_mode),
         }
     }
 }
@@ -311,6 +320,26 @@ fn parse_u32_arg(args: &[String], flag_name: &str, unknown: &mut Vec<String>) ->
             None
         }
     }
+}
+
+/// Validate the `-mode` flag value in a parsed [`VmArgs`].
+///
+/// Returns `Ok(())` when the flag is absent or carries a recognised value
+/// (`interactive`, `embedded`). Returns [`ConfigError::BadBootMode`] when the
+/// flag is present with an unrecognised value.
+///
+/// Call this after [`CliOverrides::from_vm_args`] on the startup path whenever
+/// an unrecognised `-mode` should be a hard error rather than a silent default.
+/// The validation is split out from `from_vm_args` so that callers that
+/// intentionally accept unknown values (test harnesses, advisory defaults) are
+/// not forced to handle the error.
+pub fn validate_mode_flag(args: &VmArgs) -> Result<(), ConfigError> {
+    if let Some(value) = vm_arg_value(args, "-mode")
+        && BootMode::parse(value).is_none()
+    {
+        return Err(ConfigError::BadBootMode(value.to_owned()));
+    }
+    Ok(())
 }
 
 /// The value of the first `-Name` flag in `args`, for generic release knobs
@@ -677,5 +706,64 @@ mod tests {
         let (flags, unknown) = parse_vm_flags(&args);
         assert_eq!(flags.scheduler_bind_type, None);
         assert!(unknown.contains(&"+stbt".to_string()));
+    }
+
+    // -- -mode interactive|embedded (#104) ------------------------------------
+
+    #[test]
+    fn mode_interactive_projects_to_cli_overrides() {
+        let args = parse("-name n@h\n-mode interactive\n");
+        let cli = CliOverrides::from_vm_args(&args);
+        assert_eq!(cli.boot_mode, Some(BootMode::Interactive));
+    }
+
+    #[test]
+    fn mode_embedded_projects_to_cli_overrides() {
+        let args = parse("-mode embedded\n");
+        let cli = CliOverrides::from_vm_args(&args);
+        assert_eq!(cli.boot_mode, Some(BootMode::Embedded));
+    }
+
+    #[test]
+    fn mode_absent_leaves_boot_mode_none() {
+        let args = parse("-name n@h\n-setcookie c\n");
+        let cli = CliOverrides::from_vm_args(&args);
+        assert_eq!(cli.boot_mode, None);
+    }
+
+    #[test]
+    fn mode_unknown_value_is_none_in_from_vm_args() {
+        // from_vm_args silently treats unknown -mode as None; validation is
+        // done separately via validate_mode_flag.
+        let args = parse("-mode blastoff\n");
+        let cli = CliOverrides::from_vm_args(&args);
+        assert_eq!(cli.boot_mode, None);
+    }
+
+    #[test]
+    fn validate_mode_flag_accepts_interactive() {
+        let args = parse("-mode interactive\n");
+        assert!(validate_mode_flag(&args).is_ok());
+    }
+
+    #[test]
+    fn validate_mode_flag_accepts_embedded() {
+        let args = parse("-mode embedded\n");
+        assert!(validate_mode_flag(&args).is_ok());
+    }
+
+    #[test]
+    fn validate_mode_flag_absent_is_ok() {
+        let args = parse("-name n@h\n");
+        assert!(validate_mode_flag(&args).is_ok());
+    }
+
+    #[test]
+    fn validate_mode_flag_unknown_value_is_bad_boot_mode_error() {
+        let args = parse("-mode blastoff\n");
+        match validate_mode_flag(&args) {
+            Err(crate::ConfigError::BadBootMode(v)) => assert_eq!(v, "blastoff"),
+            other => panic!("expected BadBootMode, got {other:?}"),
+        }
     }
 }

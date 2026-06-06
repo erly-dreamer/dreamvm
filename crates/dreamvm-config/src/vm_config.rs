@@ -426,6 +426,55 @@ pub struct ClusterConfig {
     pub seed_nodes: Vec<String>,
 }
 
+/// The `-mode interactive | embedded` boot mode from OTP's `erl` launcher.
+///
+/// Controls how the VM resolves cross-module calls for modules that are not
+/// yet loaded.
+///
+/// | Mode          | Behaviour                                                 |
+/// |---------------|-----------------------------------------------------------|
+/// | `interactive` | On-demand code loading (the default). When a module is   |
+/// |               | referenced but not loaded, the code server searches the  |
+/// |               | code path and loads it automatically.                    |
+/// | `embedded`    | No on-demand loading. All modules must be preloaded by   |
+/// |               | the `.boot` script. Referencing an unloaded module raises |
+/// |               | `undef` immediately rather than triggering a disk search. |
+///
+/// OTP reference: `code.erl` boot-mode check; `code_server.erl::do_get_object_code`
+/// for the on-demand load gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BootMode {
+    /// `-mode interactive` -- on-demand code loading (the OTP default).
+    #[default]
+    Interactive,
+    /// `-mode embedded` -- no on-demand loading; all modules must be
+    /// preloaded by the boot script.
+    Embedded,
+}
+
+impl BootMode {
+    /// Parse a `-mode` string as it appears on the command line or in `vm.args`.
+    /// Returns `None` for an unrecognised value.
+    ///
+    /// OTP accepts only `interactive` and `embedded` (plus the undocumented
+    /// `minimal` alias for `embedded`). DREAM follows the documented set.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "interactive" => Some(Self::Interactive),
+            "embedded" => Some(Self::Embedded),
+            _ => None,
+        }
+    }
+
+    /// Serialise back to the canonical OTP flag value string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Embedded => "embedded",
+        }
+    }
+}
+
 /// `[boot]` config: OTP application names to auto-start after the `.boot`
 /// script (if any) has run.
 ///
@@ -440,6 +489,18 @@ pub struct BootConfig {
     /// no-op -- the lazy-load-only path (apps must be started over the wire
     /// or by the `.boot` script itself).
     pub start_apps: Vec<String>,
+
+    /// The code-loading strategy for this node (`-mode interactive | embedded`).
+    ///
+    /// `Interactive` (the default) enables on-demand loading: a cross-module
+    /// call into an unloaded module triggers `code:ensure_loaded/1` to search
+    /// the code path. `Embedded` disables on-demand loading: all modules must
+    /// be preloaded by the `.boot` script; an unloaded-module reference raises
+    /// `undef` immediately.
+    ///
+    /// Parsed from the `-mode` flag in the `erl_flags` / `vm.args` input at the
+    /// CLI rung.
+    pub boot_mode: BootMode,
 }
 
 /// `kernel` application `sync_nodes_*` configuration (#co-3).
@@ -930,6 +991,9 @@ pub enum ConfigError {
          \"auto_mint\", \"warn_if_missing\", or \"fail_if_missing\", got {0:?}"
     )]
     BadCookieMode(String),
+    /// The `-mode` flag value was not `interactive` or `embedded`.
+    #[error("-mode must be \"interactive\" or \"embedded\", got {0:?}")]
+    BadBootMode(String),
     /// A `+`-prefixed vm.args / erl flag was not recognised, and
     /// `DREAM_STRICT_VM_FLAGS=1` is set.
     ///
@@ -1267,6 +1331,16 @@ pub struct CliOverrides {
     /// time (the file value, then the default, then takes over) -- the CLI
     /// layer surfaces the parse error before it reaches here.
     pub epmd_address: Option<String>,
+    /// `-mode interactive | embedded` from the `erl_flags` / `vm.args` input.
+    ///
+    /// `None` means the flag was absent; the resolver falls back to the
+    /// built-in default (`Interactive`). An unrecognised value surfaces as
+    /// [`ConfigError::BadBootMode`] at resolve time.
+    ///
+    /// OTP sets this via the release boot script; DREAM carries it forward as
+    /// a typed field so the code-loading gate can consult it without re-parsing
+    /// `init_args` strings at dispatch time.
+    pub boot_mode: Option<BootMode>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1450,8 +1524,13 @@ pub fn resolve(
     // Boot start_apps: file-only (no CLI/env rung -- a deployment-time
     // decision). CLI-supplied apps are appended + deduped later in the daemon.
     // ADR 0012: the `controller` knob is gone; OTP path is the only path.
+    //
+    // boot_mode: cli rung only (the `-mode` flag from erl_flags / vm.args).
+    // There is no dream.toml knob or env-var equivalent -- this is a
+    // release-script flag, not an operator file-config knob. Default: Interactive.
     let boot = BootConfig {
         start_apps: file.boot.start_apps.clone(),
+        boot_mode: cli.boot_mode.unwrap_or_default(),
     };
 
     // Health probe: env rung (`DREAM_HEALTH_BIND`) > file rung
@@ -1654,6 +1733,8 @@ mod tests {
         assert!(cfg.cluster.seed_nodes.is_empty());
         // ADR 0012: OTP path is canonical; no controller field.
         assert!(cfg.boot.start_apps.is_empty());
+        // boot_mode defaults to Interactive (the OTP default).
+        assert_eq!(cfg.boot.boot_mode, BootMode::Interactive);
         // HEART_COMMAND defaults to None (not set).
         assert_eq!(cfg.heart_command, None);
         // sync_nodes defaults to all-empty (populated from kernel app env at boot).
@@ -2693,5 +2774,63 @@ mod tests {
         assert_eq!(cfg.release.root.as_deref(), Some("/srv/myapp-2.0.0"));
         assert_eq!(cfg.release.tmp.as_deref(), Some("/tmp/myapp"));
         assert_eq!(cfg.release.prog.as_deref(), Some("myapp"));
+    }
+
+    // -- BootMode (#104) --------------------------------------------------------
+
+    #[test]
+    fn boot_mode_default_is_interactive() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.boot.boot_mode, BootMode::Interactive);
+    }
+
+    #[test]
+    fn boot_mode_interactive_from_cli_rung() {
+        let cli = CliOverrides {
+            boot_mode: Some(BootMode::Interactive),
+            ..CliOverrides::default()
+        };
+        let cfg = resolve(
+            &cli,
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.boot.boot_mode, BootMode::Interactive);
+    }
+
+    #[test]
+    fn boot_mode_embedded_from_cli_rung() {
+        let cli = CliOverrides {
+            boot_mode: Some(BootMode::Embedded),
+            ..CliOverrides::default()
+        };
+        let cfg = resolve(
+            &cli,
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.boot.boot_mode, BootMode::Embedded);
+    }
+
+    #[test]
+    fn boot_mode_parse_all_variants() {
+        assert_eq!(BootMode::parse("interactive"), Some(BootMode::Interactive));
+        assert_eq!(BootMode::parse("embedded"), Some(BootMode::Embedded));
+        assert_eq!(BootMode::parse("unknown"), None);
+        assert_eq!(BootMode::parse(""), None);
+    }
+
+    #[test]
+    fn boot_mode_as_str_round_trips() {
+        for mode in [BootMode::Interactive, BootMode::Embedded] {
+            assert_eq!(BootMode::parse(mode.as_str()), Some(mode));
+        }
     }
 }
