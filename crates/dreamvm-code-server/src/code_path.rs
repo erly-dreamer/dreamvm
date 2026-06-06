@@ -409,6 +409,14 @@ impl CodePath {
         // `read_module_bytes` for the same prefix resolves correctly.
         //
         // Surfaced by docs/process/fresh-eyes-v4-findings.md F8.
+        //
+        // TODO(perf, v4 F10 carry-over): `enumerate_archive_ebin_dirs` opens
+        // the zip once; the inner `read_entry_from_zip` call opens it again per
+        // ebin dir. For a rebar3 archive with ~10 ebin dirs that is 11 zip
+        // opens per `where_is_file` invocation. Fix: cache the ebin dir list
+        // on `CodePath` and consider caching a per-ebin-dir file set so the
+        // inner lookup is a hash hit, not a full zip reparse. See
+        // fresh-eyes-v5-findings.md F14 / v4 F10.
         if let Some((archive_path, _)) = &self.primary_archive {
             for ebin_dir in self.enumerate_archive_ebin_dirs() {
                 let virtual_path = format!("{ebin_dir}/{filename}");
