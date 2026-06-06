@@ -218,12 +218,12 @@ fn inets_boot_httpd_httpc_roundtrip() {
         .expect("tokio runtime for inets_probe");
     let _guard = runtime.handle().enter();
 
-    // The inets round-trip is a complex OTP stack (inets + httpd + httpc).
-    // The default 1M slot budget is insufficient for the full gen_server
-    // message-passing chain (httpc_manager -> httpc_handler -> httpd ->
-    // httpc_handler -> httpc_manager -> inets_probe). 100M is generous
-    // but correct: the probe completes in < 1s on C BEAM; DREAM runs at
-    // ~5-10% of C BEAM speed in debug mode, so ~10-20x slots is reasonable.
+    // The inets round-trip exercises a deep gen_server message-passing chain
+    // (httpc_manager -> httpc_handler -> httpd -> httpc_handler ->
+    // httpc_manager -> inets_probe) that exceeds the default 1M slot budget.
+    // Empirically a 100M cap completes well under one minute on this hardware.
+    // The default 1M is intentionally tight to surface boot-time regressions
+    // early; the 100x bump here is specific to the inets round-trip depth.
     let outcome = BootExecutor::new(&mut sched)
         .with_apply_slot_budget(100_000_000)
         .run(&script);
