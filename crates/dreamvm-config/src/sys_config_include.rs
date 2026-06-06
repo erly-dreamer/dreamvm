@@ -22,10 +22,15 @@
 //! directly before delegating to `parse_sys_config` for individual app
 //! entries.
 //!
-//! ## Cycle detection
+//! ## Cycle detection and depth limit
 //!
 //! A `HashSet<PathBuf>` of absolute, canonicalised paths is threaded through
 //! the recursion. Revisiting a path returns `SysConfigIncludeError::CycleDetected`.
+//!
+//! Additionally, a hard depth cap of [`MAX_INCLUDE_DEPTH`] (8) is applied.
+//! This guards against non-cyclical but arbitrarily deep include chains that
+//! could exhaust the call stack. Exceeding the cap returns
+//! `SysConfigIncludeError::DepthLimitExceeded`.
 //!
 //! ## OTP semantics
 //!
@@ -39,6 +44,13 @@ use std::path::{Path, PathBuf};
 
 use erly_config::{SysConfig, SysConfigEntry, SysConfigError, parse_sys_config};
 use erly_erl_term::Term;
+
+/// Hard cap on `{config, Path}` include nesting depth.
+///
+/// Prevents non-cyclical but arbitrarily deep chains from exhausting the call
+/// stack. OTP does not document a cap; 8 levels is a generous upper bound for
+/// any real deployment split across release / base / per-env / per-node layers.
+const MAX_INCLUDE_DEPTH: u32 = 8;
 
 /// Error from [`load_sys_config`].
 #[derive(Debug, thiserror::Error)]
@@ -98,6 +110,18 @@ pub enum SysConfigIncludeError {
         /// The underlying I/O error.
         source: std::io::Error,
     },
+    /// The include chain exceeded [`MAX_INCLUDE_DEPTH`] levels.
+    ///
+    /// Returned before recursing into the next level so the stack is always
+    /// bounded. This is a hard cap, not a cycle: the path itself may not have
+    /// been visited before.
+    #[error("include depth limit ({limit}) exceeded at {path}")]
+    DepthLimitExceeded {
+        /// The path that would have been the next level.
+        path: PathBuf,
+        /// The limit that was hit.
+        limit: u32,
+    },
 }
 
 /// Load a `sys.config` file from disk, recursively expanding any
@@ -131,7 +155,7 @@ pub fn load_sys_config(path: &Path) -> Result<SysConfig, SysConfigIncludeError> 
             source,
         })?;
     let mut seen = HashSet::new();
-    load_recursive(&abs, &mut seen)
+    load_recursive(&abs, &mut seen, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -141,8 +165,18 @@ pub fn load_sys_config(path: &Path) -> Result<SysConfig, SysConfigIncludeError> 
 fn load_recursive(
     path: &Path,
     seen: &mut HashSet<PathBuf>,
+    depth: u32,
 ) -> Result<SysConfig, SysConfigIncludeError> {
-    // Cycle check.
+    // Hard depth cap: guard against non-cyclical chains that are simply
+    // unreasonably deep (e.g. a chain of 200 forwarding files).
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(SysConfigIncludeError::DepthLimitExceeded {
+            path: path.to_owned(),
+            limit: MAX_INCLUDE_DEPTH,
+        });
+    }
+
+    // Cycle check: a path revisited on the *same* include chain is a cycle.
     if !seen.insert(path.to_owned()) {
         return Err(SysConfigIncludeError::CycleDetected {
             path: path.to_owned(),
@@ -155,7 +189,7 @@ fn load_recursive(
     })?;
 
     let parent_dir = path.parent().unwrap_or(Path::new("."));
-    let entries = expand_entries(&bytes, path, parent_dir, seen)?;
+    let entries = expand_entries(&bytes, path, parent_dir, seen, depth)?;
 
     // Cycle-set management: pop this path so siblings can include it without
     // triggering a false cycle. (A cycle is parent->child->...->parent, not
@@ -172,6 +206,7 @@ fn expand_entries(
     source_path: &Path,
     parent_dir: &Path,
     seen: &mut HashSet<PathBuf>,
+    depth: u32,
 ) -> Result<Vec<SysConfigEntry>, SysConfigIncludeError> {
     // Parse to raw terms first so we can inspect each entry ourselves.
     let terms =
@@ -213,7 +248,7 @@ fn expand_entries(
                 // {config, "path"} -- DREAM extension: recursive include.
                 let include_path = resolve_include_path(parent_dir, &path_str);
                 let abs = canonicalise_include(&include_path)?;
-                let child = load_recursive(&abs, seen)?;
+                let child = load_recursive(&abs, seen, depth + 1)?;
                 out.extend(child.entries);
             }
             EntryKind::StringInclude(path_str) => {
@@ -516,5 +551,86 @@ mod tests {
         // Should NOT error -- siblings are popped from the seen set after load.
         let result = load_sys_config(&dir.path().join("a.config"));
         assert!(result.is_ok(), "sibling re-include must not be a cycle");
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-task acceptance tests
+    // -----------------------------------------------------------------------
+
+    /// Include-first, then an explicit per-app entry: the per-app entry (later
+    /// in source order) must beat the included value.
+    ///
+    /// This mirrors OTP's `check_conf_sys/4` last-write-wins semantics:
+    /// `merge_env(SysEnv, NewEntry)` keeps Env2 (the new entry) on conflict,
+    /// so the later position always wins.
+    ///
+    /// OTP source: application_controller.erl check_conf_sys/4 lines 1982-2005;
+    /// merge_env/2 lines 1719-1731 (lib/kernel/src/application_controller.erl).
+    #[test]
+    fn per_app_entry_after_include_overrides_include() {
+        // base.config:
+        //   [{config, "defaults.config"}, {kernel, [{logger_level, info}]}].
+        // defaults.config:
+        //   [{kernel, [{logger_level, warning}]}].
+        //
+        // The explicit {kernel, [{logger_level, info}]} comes *after* the
+        // include, so it must win: logger_level = info.
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(
+            &dir,
+            "defaults.config",
+            b"[{kernel, [{logger_level, warning}]}].",
+        );
+        write_temp(
+            &dir,
+            "base.config",
+            b"[{config, \"defaults.config\"}, {kernel, [{logger_level, info}]}].",
+        );
+        let cfg = load_sys_config(&dir.path().join("base.config")).unwrap();
+        let merged = cfg.merged_env();
+        let kernel: erly_symbols::Atom = "kernel".parse().unwrap();
+        let logger_level: erly_symbols::Atom = "logger_level".parse().unwrap();
+        let got = merged
+            .get(&kernel)
+            .and_then(|e| e.get(&logger_level))
+            .expect("kernel.logger_level must be present");
+        // The per-app entry (info) follows the include (warning) -> info wins.
+        assert_eq!(
+            got,
+            &erly_etf::Term::Atom("info".parse().unwrap()),
+            "per-app entry after include must override the include value"
+        );
+    }
+
+    /// A non-cyclical include chain exactly one level deeper than MAX_INCLUDE_DEPTH
+    /// must return DepthLimitExceeded, not a stack overflow.
+    ///
+    /// We build a chain of (MAX_INCLUDE_DEPTH + 2) files: root -> 0 -> 1 -> ...
+    /// -> MAX_INCLUDE_DEPTH -> (MAX_INCLUDE_DEPTH + 1). The last hop exceeds the
+    /// cap.
+    #[test]
+    fn depth_limit_triggers_honest_error_not_stack_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = MAX_INCLUDE_DEPTH;
+        // Build a linear chain: file N includes file N+1, leaf is a leaf config.
+        // We need limit+2 files so that the load of file (limit+1) triggers the cap.
+        // Depth at root call = 0. Each {config,...} match recurses at depth+1.
+        // So depth=0 loads file 0, depth=1 loads file 1, ..., depth=limit loads
+        // file `limit`, depth=limit+1 would load file `limit+1` but the guard
+        // fires first.
+        let leaf_name = format!("level_{}.config", limit + 1);
+        write_temp(&dir, &leaf_name, b"[{leaf, [{x, 1}]}].");
+        for n in (0..=limit).rev() {
+            let next = format!("level_{}.config", n + 1);
+            let content = format!("[{{config, \"{}\"}}].", next);
+            write_temp(&dir, &format!("level_{n}.config"), content.as_bytes());
+        }
+        // Root includes level_0, which starts the chain.
+        write_temp(&dir, "root.config", b"[{config, \"level_0.config\"}].");
+        let err = load_sys_config(&dir.path().join("root.config")).unwrap_err();
+        assert!(
+            matches!(err, SysConfigIncludeError::DepthLimitExceeded { limit: l, .. } if l == MAX_INCLUDE_DEPTH),
+            "chain exceeding MAX_INCLUDE_DEPTH must return DepthLimitExceeded, got: {err}"
+        );
     }
 }
