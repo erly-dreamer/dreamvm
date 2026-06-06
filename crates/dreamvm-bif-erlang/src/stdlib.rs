@@ -2560,6 +2560,25 @@ pub fn bif_size(term: Term) -> Result<Term, Exception> {
 pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
     match &binary.0 {
         Repr::Binary(bytes) => Ok(Term::from(bytes.len() as i64)),
+        // A match context here represents a sub-binary slice produced by binary
+        // pattern matching (e.g. the `T` in `<<$\n, T/binary>>`). OTP BEAM's
+        // byte_size/1 accepts both binaries and sub-binaries uniformly; DREAM
+        // must do the same so that io_lib:collect_line_bin and similar stdlib
+        // functions that call `byte_size` on a freshly-matched tail work.
+        //
+        // For byte-aligned match contexts, `bits_remaining() / 8` gives the
+        // correct byte count. Non-byte-aligned contexts are bitstrings (not
+        // binaries) and raise badarg per OTP semantics.
+        //
+        // OTP source: erts/emulator/beam/erl_bif_guard.c byte_size_1 --
+        // handles both ErlSubBits and ErlBinary uniformly.
+        Repr::MatchContext(ctx) => {
+            let bits = ctx.bits_remaining();
+            if bits % 8 != 0 {
+                return Err(Exception::badarg_no_interner());
+            }
+            Ok(Term::from((bits / 8) as i64))
+        }
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -2582,6 +2601,9 @@ pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
 pub fn bif_bit_size(binary: Term) -> Result<Term, Exception> {
     match &binary.0 {
         Repr::Binary(bytes) => Ok(Term::from((bytes.len() as i64) * 8)),
+        // Same sub-binary / match-context reasoning as byte_size/1 above.
+        // OTP source: erts/emulator/beam/erl_bif_guard.c bit_size_1.
+        Repr::MatchContext(ctx) => Ok(Term::from(ctx.bits_remaining() as i64)),
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -3642,8 +3664,26 @@ pub fn bif_iolist_size(iolist: Term) -> Result<Term, Exception> {
 /// bytes and conses them into a list.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_list", arity = 1, cost = 1)]
 pub fn bif_binary_to_list(binary: Term) -> Result<Term, Exception> {
-    let bytes = match &binary.0 {
-        Repr::Binary(b) => b,
+    let bytes: Vec<u8> = match &binary.0 {
+        Repr::Binary(b) => b.clone(),
+        // Sub-binary / match-context: convert remaining bytes to list.
+        // Same alignment requirement as byte_size: non-byte-aligned = badarg.
+        // OTP source: erts/emulator/beam/erl_bif_binary.c binary_to_list_1 --
+        // handles sub-binaries and match contexts via erts_get_binary_bytes.
+        Repr::MatchContext(ctx) => {
+            let bits = ctx.bits_remaining();
+            if bits % 8 != 0 {
+                return Err(Exception::badarg_no_interner());
+            }
+            let mut cloned = (**ctx).clone();
+            let term = cloned
+                .get_tail()
+                .expect("byte-aligned context tail always succeeds");
+            match &term.0 {
+                Repr::Binary(b) => b.clone(),
+                _ => return Err(Exception::badarg_no_interner()),
+            }
+        }
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut acc = Term(Repr::Nil);
