@@ -2146,6 +2146,15 @@ struct MonitorOpts {
 ///   deferral.
 /// - `{tag, Atom}`: customises the DOWN message tag. Accepted and silently
 ///   ignored (DREAM always sends `'DOWN'`; OTP tag support is deferred).
+/// - `priority` (bare atom): accepted and silently ignored. OTP sets the
+///   `ERTS_ML_FLG_PRIO_ML` emulator flag, causing the monitor DOWN signal to
+///   be delivered to the front of the receiver's signal queue (priority
+///   message ordering). DREAM has no priority monitor scheduling at v0.6; the
+///   option is accepted for BEAM compatibility without functional effect.
+///   Used by `global:insert_lock/4` (OTP 25+) to ensure lock cleanup reaches
+///   the global name server promptly.
+///   OTP source: `erts/emulator/beam/bif.c::erts_monitor_opts` line 680
+///   (`case am_priority`).
 fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
     let mut result = MonitorOpts { has_alias: false };
     let mut cur = opts;
@@ -2154,6 +2163,12 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 match &cell.0.0 {
+                    // Bare atom options.
+                    Repr::Atom(_) if is_atom_named(&cell.0, "priority") => {
+                        // priority: accepted, silently ignored (no priority
+                        // monitor scheduling at v0.6).
+                    }
+                    // Tuple options: {Key, Val}.
                     Repr::Tuple(elems) if elems.len() == 2 => {
                         if is_atom_named(&elems[0], "alias") {
                             result.has_alias = true;
@@ -8422,6 +8437,41 @@ mod tests {
             Some(caller_erl),
             "monitor/3 {{alias,...}} must register ref in alias_table"
         );
+    }
+
+    /// `monitor/3` with `[priority]` bare-atom option is accepted without error.
+    ///
+    /// OTP's `global:insert_lock/4` calls `erlang:monitor(process, Pid, [priority])`
+    /// to get priority delivery of DOWN signals.  The bare atom `priority` must be
+    /// accepted and silently ignored (DREAM has no priority monitor scheduling).
+    ///
+    /// OTP source: `erts/emulator/beam/bif.c::erts_monitor_opts` line 680.
+    #[test]
+    fn monitor_3_priority_bare_atom_option_accepted() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+
+        let process_atom = Term(Repr::Atom(at.intern("process").unwrap()));
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        // Build opts: [priority]
+        let priority_atom = Term(Repr::Atom(at.intern("priority").unwrap()));
+        let opts = Term(Repr::Cons(Box::new((priority_atom, Term(Repr::Nil)))));
+
+        let result = bif_monitor_3_inner(&caller, process_atom, target_term, opts, &mut pt);
+        assert!(
+            result.is_ok(),
+            "monitor/3 with [priority] must not raise badarg; got {:?}",
+            result.err()
+        );
+        // Must return a Ref.
+        match &result.unwrap().0 {
+            Repr::Ref(_) => {}
+            other => panic!("monitor/3 [priority] must return a Ref, got {other:?}"),
+        }
     }
 
     /// `demonitor/2` removes the alias entry for a ref created by `monitor/3

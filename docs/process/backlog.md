@@ -889,6 +889,16 @@ Closed in v0.6 Chain D batch:
   wall-clock 3-tuple. Trivial given existing time substrate.
 - `erlang:is_alive/0` -- returns `true` when node has registered
   name. Called by `net_kernel`, `global`.
+- `erlang:monitor_node/3` with `[allow_passive_connect]` option --
+  absent from DREAM (only the `process_flag(monitor_nodes, ...)` path
+  exists). Used by `global:lock_on_known_node_known/2` (multi-node
+  sync path). Not a single-node blocker but required for multi-node
+  global operation. OTP source: `bif.c::monitor_node_3`.
+- `erlang:system_info(creation)` -- missing from `system_info_value`
+  match arms in `dreamvm-interp`. Returns the node creation counter
+  used by `global:inform_connection_loss/2` for partition tracking.
+  Only called in the `prevent_overlapping_partitions=true` + node-down
+  path; not a single-node blocker.
 - `erlang:is_builtin/3` -- BIF predicate; dialyzer + `erl_eval`.
 - `erlang:seq_trace/{1,2}`, `seq_trace_print/{1,2}`,
 - `erlang:seq_trace/{1,2}`, `seq_trace_print/{1,2}`,
@@ -1637,17 +1647,24 @@ Still open:
   real IDs in `update_node_pool`; `bif_nodes_2` now returns the actual counter
   instead of placeholder 0. Matches OTP `erts_find_or_insert_dist_entry` counter
   semantics. `dreamvm-node` + `dreamvm-bif-erlang` + `dreamvm-cli` daemon path.
-- **`global` module BIFs**: `global:register_name/{2,3}`,
+- **`global` module BIFs** (#93 investigation complete): `global:register_name/{2,3}`,
   `unregister_name/1`, `re_register_name/{2,3}`, `whereis_name/1`,
   `send/2`, `sync/0`, `notify_all_name/3`. Verified: these are NOT
   ERTS BIFs -- they are pure-Erlang functions in `global.erl` that
   call `gen_server:call(global_name_server, ...)`. They auto-load and
-  run through the interpreter unchanged. They work once the kernel
-  application starts `global_name_server` (Chain A AC proper boot
-  prerequisite). `erly-global*` crates are for *external clients*
-  querying a running global registry over dist, not for implementing
-  global itself. No DREAM-side implementation needed; this entry
-  resolves as a verified OTP-compat path once Chain A lands.
+  run through the interpreter unchanged. `global.beam` (OTP 29.0.1)
+  loads and lowers to IR cleanly (`global_beam_loads_and_lowers_to_ir`
+  test green). The `erlang:monitor/3` `[priority]` bare-atom option gap
+  found and FIXED in this commit (was rejecting `badarg`; `global:insert_lock/4`
+  uses it). Remaining blockers for full single-node smoke: (a) logger ETS
+  not initialized in isolated harness -- `proc_lib:crash_report` crashes
+  before a real init/1 error can propagate; (b) Chain A AC proper boot
+  needed for auto-start through kernel supervisor. Multi-node gaps:
+  `erlang:monitor_node/3` (`[allow_passive_connect]`) absent, and
+  `erlang:system_info(creation)` missing from `system_info_value` (both
+  backlogged separately; not single-node blockers). `erly-global*` crates
+  are for *external clients* over dist, not global itself. This entry
+  resolves fully once Chain A lands + logger harness is initialized.
 - **`global_group` module BIFs**: cluster partitioning. Same
   status as `global` -- pure Erlang, auto-loads, depends on kernel
   being started via Chain A.
