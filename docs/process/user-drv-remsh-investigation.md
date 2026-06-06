@@ -186,19 +186,37 @@ half of the io_server protocol; Phase B's trap infrastructure applies directly.
 
 ### Phase D: -remsh CLI flag parsing + distribution auto-start
 
-`dreamvm-cli` currently ignores `-remsh`. Parsing it and triggering
-distribution startup + the Phase A user process is another bounded chunk.
-The local client side is the OTP `erl` binary; DREAM only needs to be a
-well-behaved target.
+**LANDED.** The target-node side is fully wired:
+
+- Distribution starts automatically when `-name`/`-sname` is configured,
+  which is the standard way to run `dreamvm-cli daemon` as a named node.
+- `dreamvm_user_io` registers as `user` at boot via the Phase A wiring in
+  `init_get_argument_answer` (`dreamvm-interp/src/lib.rs`): the `user`
+  init-arg returns `{ok, [["dreamvm_user_io"]]}` so `user_sup:check_flags/3`
+  starts it automatically.
+- `-remsh n@host` in `erl_flags` (or a `vm.args` file) flows through to
+  `init_args` unchanged via `configure_init_args`, so
+  `init:get_argument(remsh)` answers `{ok, [["n@host"]]}` on the target.
+- The `DaemonArgs::erl_flags` doc in `daemon_cmd.rs` explicitly notes the
+  remsh-target behaviour and the client-role limitation.
+- A unit test in `daemon_cmd.rs` (`configure_init_args_remsh_flag_flows_to_init_args`)
+  guards the passthrough.
+
+**Client role is out of scope.** DREAM running as `erl -remsh n@host`
+(i.e., DREAM being the *connecting* client) requires `user_drv:start/0`,
+`prim_tty:init/1`, and `group.erl` -- none of which are implemented.
+`prim_tty:init/1` calls into a TTY driver that DREAM doesn't have, so
+`user_drv:start/0` crashes immediately. Use OTP's `erl` binary as the
+remsh client; DREAM is the target.
 
 ### Summary table
 
-| Phase | What                                      | Size   | Blocker      |
-|-------|-------------------------------------------|--------|--------------|
-| A     | `dreamvm_user_io` Erlang process + boot   | Small  | none         |
-| B     | Synchronous io_request round-trip (BIFs)  | Medium | none         |
-| C     | io:get_line / get_chars / get_until BIFs  | Medium | Phase B      |
-| D     | -remsh CLI flag + dist auto-start         | Small  | Phase A + B  |
+| Phase | What                                      | Size   | Blocker      | Status  |
+|-------|-------------------------------------------|--------|--------------|---------|
+| A     | `dreamvm_user_io` Erlang process + boot   | Small  | none         | LANDED  |
+| B     | Synchronous io_request round-trip (BIFs)  | Medium | none         | LANDED  |
+| C     | io:get_line / get_chars / get_until BIFs  | Medium | Phase B      | LANDED  |
+| D     | -remsh CLI flag + dist auto-start         | Small  | Phase A + B  | LANDED  |
 
 Phases A + B + C + D together = **medium** overall. Phases A + D alone give
 the target node the ability to accept remsh connections and handle output;
@@ -215,15 +233,19 @@ requires no new Rust crate.
 
 ## Recommendation
 
-Promote to an early v0.6 chunk. Suggested landing order:
+**All four phases are landed as of 2026-06-06.** The complete remsh
+target-node stack is in production:
 
-1. Phase A (`dreamvm_user_io` skeleton + boot wiring). Small, isolated,
-   unblocks operator reconnect diagnostics immediately (remsh connects,
-   output works, input blocks gracefully instead of crashing).
-2. Phase B (synchronous io_request). Unblocks interactive io:format round-trip
-   correctness and is a prerequisite for Phase C.
-3. Phase C (get_line / get_chars). Completes the interactive shell loop.
-4. Phase D (-remsh CLI). Polish; needed before promoting remsh to "supported".
+1. Phase A: `dreamvm_user_io` registers as `user` at boot. LANDED.
+2. Phase B: synchronous io_request round-trip wired for remote GLs. LANDED.
+3. Phase C: `io:get_line` / `get_chars` / `get_until` BIFs. LANDED.
+4. Phase D: `-remsh` passthrough in `init_args`; target-node documented. LANDED.
+
+An `erl -remsh dream@host` session from an OTP client to a DREAM target
+node is fully functional for both output (Phase B) and input (Phase C).
+The client role (DREAM itself as `erl -remsh n@host`) remains out of scope:
+it requires `prim_tty:init/1` and the full `user_drv`/`group` stack.
+Document as a known limitation; use OTP `erl` as the remsh client.
 
 ## OTP source citations
 

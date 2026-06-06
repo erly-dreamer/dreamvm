@@ -183,6 +183,17 @@ pub struct DaemonArgs {
     /// B2's `vm.args` machinery (recognised knobs feed the precedence chain;
     /// the rest are accepted-and-ignored so a stock boot script does not choke).
     /// Pass after `--`, e.g. `dreamvm-cli daemon -- -name n@h -setcookie c`.
+    ///
+    /// **`-remsh n@host` (remsh target support):** DREAM is a valid *target* for
+    /// `erl -remsh dream@host` once distribution is running and the `user`
+    /// kernel process is registered. The daemon satisfies both conditions by
+    /// default: distribution starts when `-name`/`-sname` is given, and
+    /// `dreamvm_user_io` registers as `user` at boot (Phase A of
+    /// `docs/process/user-drv-remsh-investigation.md`). No special `-remsh`
+    /// handling is required on the target; the flag is accepted-and-ignored as
+    /// any other unknown OTP flag. The *client* role (DREAM itself running
+    /// `erl -remsh n@host`) requires `user_drv` + `prim_tty` -- not implemented;
+    /// use OTP's `erl` binary as the client.
     #[arg(
         trailing_var_arg = true,
         allow_hyphen_values = true,
@@ -5378,6 +5389,54 @@ mod tests {
             occurrences[0],
             vec!["my_runner".to_string()],
             "operator-supplied progname value must be preserved"
+        );
+    }
+
+    // -- configure_init_args: -remsh passthrough (Phase D) ----------------------
+    //
+    // `-remsh n@host` in `erl_flags` flows through to `init_args` unchanged.
+    // On the *target* node (DREAM) the flag is a no-op: distribution and the
+    // `user` kernel process are already up, so the remsh client's connection
+    // is accepted without any special handling. But `init:get_argument(remsh)`
+    // must answer `{ok, [["n@host"]]}` in case any OTP code inside the running
+    // node reads it (e.g. OTP's `user_drv.erl` on a node that happens to be
+    // both client and target -- an edge case, but the wire should be correct).
+    //
+    // OTP authority: `lib/kernel/src/user_drv.erl::start/0` reads
+    // `init:get_argument(remsh)` to decide whether to start a remote shell
+    // on the *client* side. The target node has no such reader; storing the
+    // flag correctly is a correctness-by-construction property, not an
+    // active behaviour change.
+
+    /// `-remsh n@host` in `erl_flags` is forwarded to `init_args` so that
+    /// `init:get_argument(remsh)` answers `{ok, [["n@host"]]}`.
+    ///
+    /// Phase D of `docs/process/user-drv-remsh-investigation.md`.
+    #[test]
+    fn configure_init_args_remsh_flag_flows_to_init_args() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = vec!["-remsh".to_string(), "target@host".to_string()];
+        let mut sched = test_scheduler();
+
+        configure_init_args(&mut sched, &args, None)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        let init_args = sched.init_args();
+        let occurrences = init_args
+            .get("remsh")
+            .expect("remsh must be in init_args after -remsh target@host in erl_flags");
+
+        // One occurrence with one value: the node name charlist.
+        assert_eq!(
+            occurrences.len(),
+            1,
+            "expected exactly one -remsh occurrence, got {}",
+            occurrences.len()
+        );
+        assert_eq!(
+            occurrences[0],
+            vec!["target@host".to_string()],
+            "-remsh value must be stored verbatim (OTP charlist semantics)"
         );
     }
 
