@@ -22,3 +22,4 @@ pub(crate) mod data;
 pub(crate) mod guards;
 pub(crate) mod maps;
 pub(crate) mod runtime_erts_internal;
+pub(crate) mod runtime_statistics;

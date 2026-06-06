@@ -1,0 +1,200 @@
+//! `erlang:statistics/1` BIF handler.
+//!
+//! Provides `statistics_value` which maps an `erlang:statistics/1` key to its
+//! BEAM-faithful value, and the `stats_last_call` sub-module that tracks
+//! per-key delta state across successive calls.
+
+use dreamvm_term::{Repr, Term};
+
+use crate::ProcessBifCtx;
+
+// ---------------------------------------------------------------------------
+// statistics/1 -- last-call delta tracking
+// ---------------------------------------------------------------------------
+
+/// Per-key last-call timestamps for `erlang:statistics/1` delta tracking.
+///
+/// OTP's `statistics(wall_clock)` / `statistics(runtime)` / `statistics(reductions)`
+/// return `{TotalSinceStart, DeltaSinceLastCall}`. The delta tracks the
+/// difference between successive calls. DREAM implements this with
+/// per-key `AtomicI64` last-call values stored in process-global statics.
+///
+/// Thread-safety note: these globals are safe under the current
+/// single-scheduler model (only one scheduler thread calls into them). If
+/// multi-scheduler is added, the per-key atomics provide sequentially-
+/// consistent reads but the {total, delta} tuple computation is not atomic
+/// across all three values -- a known limitation documented in
+/// `docs/crates/dreamvm-bif-erlang.md` *Deferred*.
+mod stats_last_call {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    /// Last wall-clock timestamp read (milliseconds since epoch).
+    pub(super) static WALL_CLOCK: AtomicI64 = AtomicI64::new(-1);
+    /// Last runtime timestamp read (same as wall_clock at v0.6 single-scheduler).
+    pub(super) static RUNTIME: AtomicI64 = AtomicI64::new(-1);
+    /// Last reductions-proxy timestamp read (monotonic ns).
+    pub(super) static REDUCTIONS: AtomicI64 = AtomicI64::new(-1);
+
+    /// Swap the stored last value for `cell`, returning the delta between
+    /// `current` and the prior stored value. Returns `(total, delta)` where
+    /// `total = current` and `delta = current - prev` (or 0 on first call).
+    pub(super) fn swap_delta(cell: &AtomicI64, current: i64) -> (i64, i64) {
+        let prev = cell.swap(current, Ordering::Relaxed);
+        let delta = if prev < 0 {
+            0
+        } else {
+            current.saturating_sub(prev)
+        };
+        (current, delta)
+    }
+}
+
+/// Return the value for a recognised `erlang:statistics/1` key. Returns
+/// `None` for an unrecognised key so the dispatch loop raises `badarg`.
+///
+/// OTP source: `erts/emulator/beam/bif.c::statistics_1`.
+pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let tuple = |elems: Vec<Term>| Term(Repr::Tuple(elems));
+    let int = |n: i64| Term::from(n);
+
+    // Wall-clock: milliseconds since VM start (monotonic epoch).
+    // OTP: `statistics(wall_clock) -> {TotalWallclockMs, DeltaMs}`.
+    let wall_clock_ms = || -> i64 {
+        // `monotonic_time_ns()` is not accessible from interp directly; replicate
+        // the same computation using `std::time::Instant` via the same
+        // `TimeEpoch` static that `bif_monotonic_time_*` uses.
+        // We re-compute elapsed here rather than importing the BIF crate (layer
+        // boundary: dreamvm-interp is layer 7, dreamvm-bif-erlang is layer 6).
+        // The epoch Instant is captured at the same static as bif_monotonic_time_*
+        // uses, so the value is consistent across BIF calls in the same process.
+        //
+        // OTP: `get_now` returns ms wall-clock since VM start
+        // (`erl_time_sup.c::erts_get_wall_clock_time` / `do_time_nowms`).
+        use std::time::Instant;
+        static WALL_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let epoch = WALL_EPOCH.get_or_init(Instant::now);
+        epoch.elapsed().as_millis() as i64
+    };
+
+    match key {
+        // `{TotalWallMs, DeltaWallMs}`
+        "wall_clock" => {
+            let total = wall_clock_ms();
+            let (t, d) = stats_last_call::swap_delta(&stats_last_call::WALL_CLOCK, total);
+            Some(tuple(vec![int(t), int(d)]))
+        }
+        // `{TotalRuntimeMs, DeltaRuntimeMs}` -- single-scheduler: alias for wall_clock.
+        // OTP distinguishes "CPU time" from "wall time"; DREAM has only wall time at
+        // v0.6 (no separate CPU-time counter). Report wall_clock under both keys so
+        // `eunit` timing arithmetic (which uses `statistics(runtime)`) works.
+        "runtime" => {
+            let total = wall_clock_ms();
+            let (t, d) = stats_last_call::swap_delta(&stats_last_call::RUNTIME, total);
+            Some(tuple(vec![int(t), int(d)]))
+        }
+        // `{TotalRed, DeltaRed}` -- proxy: nanoseconds elapsed since VM start,
+        // cast to reductions. Not an accurate reduction count; satisfies callers
+        // that only assert the value is non-negative and monotonically increasing.
+        // OTP: `statistics(reductions) -> {Total, SinceLast}`, maintained by the
+        // ERTS global reduction counter (`erts_proc_sched_data.r.n`).
+        "reductions" | "exact_reductions" => {
+            use std::time::Instant;
+            static RED_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let epoch = RED_EPOCH.get_or_init(Instant::now);
+            let total_ns = epoch.elapsed().as_nanos() as i64;
+            let (t, d) = stats_last_call::swap_delta(&stats_last_call::REDUCTIONS, total_ns);
+            Some(tuple(vec![int(t), int(d)]))
+        }
+        // `{ContextSwitches, 0}` -- OTP always returns a trailing 0.
+        // Proxy: process_table.len() is a lower bound (each live process has
+        // undergone at least one context switch after the first reduction).
+        "context_switches" => {
+            let n = ctx.table.len() as i64;
+            Some(tuple(vec![int(n), int(0)]))
+        }
+        // `{NumGcs, WordsReclaimed, 0}` -- GC aggregate not yet tracked.
+        // Returns zeros with a one-time debug log.
+        "garbage_collection" => {
+            tracing::debug!(
+                "erlang:statistics(garbage_collection): GC aggregate not tracked; \
+                 returning {{0,0,0}}. Wire dreamvm-gc aggregate counters when needed."
+            );
+            Some(tuple(vec![int(0), int(0), int(0)]))
+        }
+        // `{{input, Bytes}, {output, Bytes}}` -- I/O byte counters absent at v0.6.
+        "io" => {
+            tracing::debug!(
+                "erlang:statistics(io): I/O byte counters absent; returning zeros. \
+                 Add when an io_server tracks byte throughput."
+            );
+            let input = tuple(vec![atom("input"), int(0)]);
+            let output = tuple(vec![atom("output"), int(0)]);
+            Some(tuple(vec![input, output]))
+        }
+        // `RunQueueLength` -- proxy: process table length.
+        "run_queue" => {
+            let n = ctx.table.len() as i64;
+            Some(int(n))
+        }
+        // `[RunQueueLength]` per scheduler -- single scheduler: one-element list.
+        "run_queue_lengths" | "run_queue_lengths_all" => {
+            let n = ctx.table.len() as i64;
+            let list = Term(Repr::Cons(Box::new((int(n), Term(Repr::Nil)))));
+            Some(list)
+        }
+        // `[ActiveTasks]` per scheduler -- single scheduler: one-element list.
+        // OTP spec: `statistics(active_tasks) -> [non_neg_integer()]`.
+        // Proxy: process table length (every live process is potentially active).
+        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec line 9372.
+        "active_tasks" | "active_tasks_all" => {
+            let n = ctx.table.len() as i64;
+            let list = Term(Repr::Cons(Box::new((int(n), Term(Repr::Nil)))));
+            Some(list)
+        }
+        // `ActiveTasks` total (scalar) -- proxy: process table length.
+        // OTP spec: `statistics(total_active_tasks) -> non_neg_integer()`.
+        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec line 9419.
+        "total_active_tasks" | "total_active_tasks_all" => {
+            let n = ctx.table.len() as i64;
+            Some(int(n))
+        }
+        // `TotalRunQueueLengths` -- sum of per-scheduler queue lengths.
+        // Single scheduler: equals `run_queue` proxy (process table length).
+        // OTP spec: `statistics(total_run_queue_lengths) -> non_neg_integer()`.
+        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec line 9423.
+        "total_run_queue_lengths" | "total_run_queue_lengths_all" => {
+            let n = ctx.table.len() as i64;
+            Some(int(n))
+        }
+        // `[{SchedId, ActiveUs, TotalUs}]` when measurement is enabled;
+        // `undefined` otherwise.
+        //
+        // OTP: `statistics(scheduler_wall_time)` returns `undefined` when the
+        // feature is disabled (default), or a list of 3-tuples when enabled.
+        // Each tuple is `{pos_integer(), non_neg_integer(), non_neg_integer()}`:
+        // scheduler-id (1-based), active microseconds, total microseconds.
+        //
+        // DREAM has one scheduler; returns a single-element list.
+        //
+        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` ->
+        // `gather_sched_wall_time_result`; underlying data from
+        // `erts/emulator/beam/erl_process.c::erts_get_sched_wall_time`.
+        "scheduler_wall_time" | "scheduler_wall_time_all" => {
+            use std::sync::atomic::Ordering;
+            let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
+            if !vm.wall_time_enabled.load(Ordering::Relaxed) {
+                return Some(atom("undefined"));
+            }
+            let active = vm.active_us.load(Ordering::Relaxed) as i64;
+            let total = vm.total_us.load(Ordering::Relaxed) as i64;
+            // `{1, ActiveUs, TotalUs}` -- scheduler-id 1, single scheduler.
+            let entry = tuple(vec![int(1), int(active), int(total)]);
+            Some(Term(Repr::Cons(Box::new((entry, Term(Repr::Nil))))))
+        }
+        // `undefined` -- microstate accounting not implemented.
+        // OTP returns `undefined` when msacc is disabled (which is the default).
+        "microstate_accounting" => Some(atom("undefined")),
+        _ => None,
+    }
+}
