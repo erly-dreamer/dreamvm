@@ -139,10 +139,19 @@ impl PartialOrd for AtomIndex {
 impl Ord for AtomIndex {
     /// Ordered lexicographically on the canonical atom string.
     ///
-    /// Matches OTP's atom ordering: atoms sort by their byte representation
-    /// in `ATOM_UTF8_EXT` encoding (lexicographic on UTF-8 bytes). Since
-    /// `erly_symbols::Atom` stores UTF-8, delegating to `Atom`'s `Ord`
-    /// is correct.
+    /// Matches OTP's general atom comparison: `erts_cmp_atoms`
+    /// (`erts/emulator/beam/erl_utils.h:193`) compares atoms via `ord0`
+    /// (first 4 bytes packed) then byte-by-byte -- lexicographic on
+    /// UTF-8 bytes. Since `erly_symbols::Atom` stores UTF-8, delegating
+    /// to `Atom`'s `Ord` is correct for standalone `<`/`>` comparisons.
+    ///
+    /// ## Map atom-key comparison is separate
+    ///
+    /// OTP's flatmap atom-KEY comparison (`compare_flatmap_atom_keys`,
+    /// `utils.c:1536`) uses atom-TABLE-INDEX order (not string order).
+    /// That path is handled in `dreamvm-term::compare_maps_sorted` via
+    /// `otp_map_key_cmp`, which reads `AtomIndex::index()` directly
+    /// instead of delegating to this `Ord` impl.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.atom.cmp(&other.atom)
     }

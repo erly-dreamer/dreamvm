@@ -254,19 +254,20 @@ canonical identity remains in erly.
   level: `SortedMap` is a newtype with private inner field; construction is
   only via `SortedMap::new` (sorts + deduplicates) or `SortedMap::from_sorted`
   (asserts in debug builds). `compare_maps_sorted` implements OTP-faithful
-  map comparison: size first, then key-value pairs in sorted key order.
+  map comparison: size first, then non-atom key-value pairs in BEAM term
+  order, then atom key-value pairs in atom-table-index order (matching OTP's
+  `compare_flatmap_atom_keys`). `SortedMap` stores atom keys in lexicographic
+  string order for binary-search lookup; the comparison re-sorts the atom
+  partition by `AtomIndex::index()` without changing storage.
   `maps:to_list/1`, `maps:keys/1`, `maps:values/1` return entries in sorted
-  key order for both representations. Two `.beam` fixtures (OTP 29.0.1)
-  validate: `map_large_iteration` (100-entry HAMT, iteration order),
-  `map_compare` (equality across construction paths); both are `#[ignore]`d
-  pending resolution of the pre-existing duplicate-BIF-registration defect
-  in `BifTable::new()` (introduced by the port-BIF-wiring commit).
-  **Known divergence from OTP:** `compare_maps_sorted` orders atom keys by
-  their canonical UTF-8 string (BEAM term order), not by local atom-table
-  index as OTP's flatmap algorithm does. This divergence is confined to
-  `<`/`>` ordering of maps with atom keys; equality (`=:=`, `==`) is
-  unaffected. OTP source: `erts/emulator/beam/utils.c` `compare_terms`,
-  `compare_flatmap_atom_keys` function (~line 1536).
+  key order (string order for atoms) for both representations. Two `.beam`
+  fixtures (OTP 29.0.1) validate: `map_large_iteration` (100-entry HAMT,
+  iteration order), `map_compare` (equality across construction paths); both
+  are `#[ignore]`d pending resolution of the pre-existing duplicate-BIF-
+  registration defect in `BifTable::new()` (introduced by the port-BIF-
+  wiring commit). OTP source: `erts/emulator/beam/utils.c`
+  `compare_flatmap_atom_keys` (~line 1536); comment at line 1999: "All keys
+  are sorted in term order except atoms which are sorted by atom index."
 
 - **Bit-level binaries (bitstrings / non-byte-aligned *results*).**
   `Repr::Binary` is still byte-granular (`Vec<u8>`). Both the match side

@@ -78,10 +78,12 @@ const MAP_SMALL_MAP_LIMIT: usize = 32;
 ///
 /// ## OTP-faithful ordering
 ///
-/// Keys are ordered by BEAM term order (`Term: Ord`). This matches OTP's
-/// flatmap key ordering for non-atom keys and for equality comparisons; see
-/// `docs/crates/dreamvm-term.md` for the known divergence on atom key ordering
-/// in the total-order comparison (`<`/`>`).
+/// Keys are stored in BEAM term order (`Term: Ord`), which uses lexicographic
+/// string order for atoms. OTP's flatmap stores atom keys in atom-table-index
+/// order, which differs from string order. `SortedMap` retains string order
+/// for storage (binary-search lookup depends on it); map `<`/`>` comparison
+/// re-sorts the atom partition by index in `compare_maps_sorted`, achieving
+/// OTP-faithful ordering without changing the storage layout.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SortedMap(Vec<(Term, Term)>);
 
@@ -1879,6 +1881,123 @@ mod display_tests {
         );
     }
 
+    // ------------------------------------------------------------------
+    // Map comparison: atom keys ordered by atom-table-index (#89)
+    //
+    // OTP's flatmap `<`/`>` comparison uses atom-table-index order for
+    // atom keys, not lexicographic string order. These tests verify that
+    // `compare_maps_sorted` is OTP-faithful.
+    //
+    // OTP source: `erts/emulator/beam/utils.c` `compare_flatmap_atom_keys`
+    // (~line 1536) and the comment at line 1999: "All keys are sorted in
+    // term order except atoms which are sorted by atom index."
+    // ------------------------------------------------------------------
+
+    /// Build an atom Term with a specific atom-table index.
+    ///
+    /// Used only in map-ordering tests to simulate atoms interned in a
+    /// specific order. The `generation=0` value is fine for comparison
+    /// tests; it does not affect `AtomIndex::index()` or
+    /// `otp_map_key_cmp`.
+    fn atom_with_index(s: &str, idx: u32) -> Term {
+        Term::from(AtomIndex::pack(s.parse().expect("valid atom"), idx, 0))
+    }
+
+    #[test]
+    fn map_atom_key_ordering_uses_atom_table_index_not_string() {
+        // `:zebra` minted first (index 1), `:apple` minted second (index 2).
+        // String order: apple < zebra.
+        // Index order: zebra(1) < apple(2).
+        // OTP flatmap comparison uses index order, so #{zebra=>1} < #{apple=>1}.
+        let zebra = atom_with_index("zebra", 1);
+        let apple = atom_with_index("apple", 2);
+
+        // Confirm string ordering is the opposite of index ordering.
+        assert!(
+            apple < zebra,
+            "sanity: apple < zebra in string/BEAM term order"
+        );
+
+        let map_zebra = Term::map_from_pairs(vec![(zebra, int(1))]);
+        let map_apple = Term::map_from_pairs(vec![(apple, int(1))]);
+
+        // OTP uses index order for map atom-key comparison.
+        // zebra has index 1 < apple index 2, so map_zebra < map_apple.
+        assert!(
+            map_zebra < map_apple,
+            "#{{zebra=>1}} < #{{apple=>1}}: zebra has lower atom-table index"
+        );
+    }
+
+    #[test]
+    fn map_atom_key_ordering_equal_maps_are_equal() {
+        // Equality is unaffected by the ordering change: two maps with the
+        // same atom-key + value pairs must be =:= equal regardless of
+        // which order the atoms were interned.
+        let a = atom_with_index("foo", 5);
+        let b = atom_with_index("foo", 5);
+        let map_a = Term::map_from_pairs(vec![(a, int(42))]);
+        let map_b = Term::map_from_pairs(vec![(b, int(42))]);
+        assert_eq!(
+            map_a, map_b,
+            "maps with equal atom keys and values must be equal"
+        );
+    }
+
+    #[test]
+    fn map_atom_key_ordering_value_tiebreak() {
+        // Same atom key (same index), different values: the map with the
+        // smaller value is less.
+        let k = atom_with_index("ok", 3);
+        let k2 = atom_with_index("ok", 3);
+        let map_small = Term::map_from_pairs(vec![(k, int(1))]);
+        let map_large = Term::map_from_pairs(vec![(k2, int(2))]);
+        assert!(
+            map_small < map_large,
+            "#{{ok=>1}} < #{{ok=>2}}: same key, smaller value is less"
+        );
+    }
+
+    #[test]
+    fn map_atom_key_ordering_mixed_keys_non_atom_compares_by_term_order() {
+        // Maps with both integer and atom keys: integer keys compare by term
+        // order; atom keys compare by index.
+        let a = atom_with_index("z", 1);
+        let b = atom_with_index("a", 2);
+        // String order: a < z. Index order: z(1) < a(2).
+        let map_a = Term::map_from_pairs(vec![(int(0), int(1)), (a, int(1))]);
+        let map_b = Term::map_from_pairs(vec![(int(0), int(1)), (b, int(1))]);
+        // The integer key is equal; the atom key determines order.
+        // Index order: z(1) < a(2) -> map_a < map_b.
+        assert!(
+            map_a < map_b,
+            "#{{0=>1, z=>1}} < #{{0=>1, a=>1}}: z has lower index than a"
+        );
+    }
+
+    #[test]
+    fn map_atom_key_ordering_two_atoms_both_in_each_map() {
+        // Two maps each containing two atom keys.
+        // A: apple(idx=2)->1, cherry(idx=5)->2
+        // B: zebra(idx=1)->1, cherry(idx=5)->2
+        // Re-sorted by index: A=[apple(2),cherry(5)], B=[zebra(1),cherry(5)]
+        // Compare: zebra(1) < apple(2) -> B < A.
+        let apple = atom_with_index("apple", 2);
+        let cherry_a = atom_with_index("cherry", 5);
+        let zebra = atom_with_index("zebra", 1);
+        let cherry_b = atom_with_index("cherry", 5);
+
+        let map_a = Term::map_from_pairs(vec![(apple, int(1)), (cherry_a, int(2))]);
+        let map_b = Term::map_from_pairs(vec![(zebra, int(1)), (cherry_b, int(2))]);
+
+        // B's first key by index is zebra(1) < apple(2).
+        // The maps differ at the first key position (by index), so B < A.
+        assert!(
+            map_b < map_a,
+            "#{{zebra=>1,cherry=>2}} < #{{apple=>1,cherry=>2}}: zebra has lower index"
+        );
+    }
+
     // --- binaries ---
     // OTP: erl_printf_term.c write_binary_body: "<<b0,b1,...>>".
     #[test]
@@ -3116,30 +3235,113 @@ fn compare_tuples(a: &[Term], b: &[Term]) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.iter().cmp(b.iter()))
 }
 
-/// Map comparison (v0.1 placeholder).
-///
-/// ## Ordering is provisional -- v0.1 only
-///
-/// This implementation compares maps by size first, then pairs in insertion
-/// order. OTP's canonical map ordering is defined in
 /// OTP-faithful map comparison for sorted-Vec maps.
 ///
-/// Compares by size first (smaller map < larger map), then by key-value pairs
-/// in sorted key order. This matches OTP's `compare_terms` for flatmaps:
-/// size first, then key-by-key comparison.
+/// Compares by size first (smaller map < larger map), then by key-value pairs.
+/// Non-atom keys are compared in BEAM term order; atom keys are compared by
+/// atom-table-index, matching OTP's `compare_flatmap_atom_keys`.
 ///
 /// OTP source: `erts/emulator/beam/utils.c` `compare_terms`, flatmap case
 /// (~line 1971): `if (i != flatmap_get_size(bfm)) RETURN_NEQ(...)`.
+/// OTP source: `erts/emulator/beam/utils.c` `compare_flatmap_atom_keys`
+/// (~line 1536): atoms advance in index order; the smallest unique atom
+/// (by atom-table index) determines which map is less.
+/// OTP source: comment at line 1999: "All keys are sorted in term order
+/// except atoms which are sorted by atom index."
 ///
-/// ## Atom-key ordering note
+/// ## Implementation note
 ///
-/// OTP's flatmap comparison uses atom index order for atom keys (not term
-/// order). DREAM orders all atoms by their canonical string (BEAM term order),
-/// which differs from OTP's atom-index-based ordering. Equality is unaffected;
-/// the divergence is confined to `<`/`>` ordering on maps with atom keys.
-/// Documented in `docs/crates/dreamvm-term.md` as a known v0.6 limitation.
+/// DREAM's `SortedMap` stores all keys in BEAM term order (atoms in
+/// lexicographic string order). For comparison, the atom partition is
+/// re-sorted into atom-table-index order before comparing positionally.
+/// Non-atom keys (numbers, refs, etc.) compare identically in both orderings.
 fn compare_maps_sorted(a: &[(Term, Term)], b: &[(Term, Term)]) -> Ordering {
-    a.len().cmp(&b.len()).then_with(|| a.iter().cmp(b.iter()))
+    // Size first -- OTP: RETURN_NEQ((int)(i - flatmap_get_size(bfm)))
+    let size_cmp = a.len().cmp(&b.len());
+    if size_cmp != Ordering::Equal {
+        return size_cmp;
+    }
+    if a.is_empty() {
+        return Ordering::Equal;
+    }
+
+    // Re-order both into OTP map-comparison order and compare positionally.
+    let a_ord = otp_map_compare_order(a);
+    let b_ord = otp_map_compare_order(b);
+
+    for (ap, bp) in a_ord.iter().zip(b_ord.iter()) {
+        let key_cmp = otp_map_key_cmp(&ap.0, &bp.0);
+        let pair_cmp = key_cmp.then_with(|| ap.1.cmp(&bp.1));
+        if pair_cmp != Ordering::Equal {
+            return pair_cmp;
+        }
+    }
+
+    Ordering::Equal
+}
+
+/// Reorder a map's key-value pairs into OTP flatmap comparison order.
+///
+/// OTP's `compare_terms` for flatmaps compares keys in three partitions:
+/// 1. Numbers (rank < atom rank): BEAM term order -- unchanged.
+/// 2. Atoms: atom-table-index order (NOT lexicographic string order).
+/// 3. Everything else (rank > atom rank): BEAM term order -- unchanged.
+///
+/// DREAM's `SortedMap` stores atoms in lexicographic string order. This
+/// function re-sorts the atom partition by `AtomIndex::index()` so that
+/// `compare_maps_sorted` produces OTP-faithful results.
+///
+/// OTP source: `erts/emulator/beam/utils.c` line 1999:
+/// "All keys are sorted in term order except atoms which are sorted by
+/// atom index."
+fn otp_map_compare_order(pairs: &[(Term, Term)]) -> Vec<&(Term, Term)> {
+    // Find the contiguous atom partition.
+    // In BEAM term order atoms follow numbers (rank 0) and precede refs/funs/etc.
+    let atom_start = pairs.partition_point(|(k, _)| !matches!(k.0, Repr::Atom(_)));
+    let atom_end =
+        atom_start + pairs[atom_start..].partition_point(|(k, _)| matches!(k.0, Repr::Atom(_)));
+
+    let mut result: Vec<&(Term, Term)> = Vec::with_capacity(pairs.len());
+
+    // Non-atom prefix: already in term order.
+    result.extend(&pairs[..atom_start]);
+
+    // Atom section: re-sort by atom-table-index.
+    let mut atoms: Vec<&(Term, Term)> = pairs[atom_start..atom_end].iter().collect();
+    atoms.sort_unstable_by(|(ka, _), (kb, _)| {
+        let ia = match &ka.0 {
+            Repr::Atom(a) => a.index(),
+            _ => unreachable!("atom partition contains non-atom"),
+        };
+        let ib = match &kb.0 {
+            Repr::Atom(b) => b.index(),
+            _ => unreachable!("atom partition contains non-atom"),
+        };
+        ia.cmp(&ib)
+    });
+    result.extend(atoms);
+
+    // Non-atom suffix: already in term order.
+    result.extend(&pairs[atom_end..]);
+
+    result
+}
+
+/// Compare two map keys using OTP map-comparison semantics.
+///
+/// - Atom vs atom: compare by atom-table-index (OTP's flatmap ordering).
+/// - All other cases: standard BEAM term order (`Term::cmp`).
+///
+/// OTP source: `erts/emulator/beam/erl_utils.h` `erts_cmp_atoms` (line 193):
+/// general atom comparison uses `ord0` (first 4 bytes) then byte-by-byte --
+/// this is lexicographic and is the BEAM term order for standalone atoms.
+/// Flatmap atom-KEY comparison is different: it uses the `Eterm` integer value
+/// directly (which encodes the atom-table index) per `compare_flatmap_atom_keys`.
+fn otp_map_key_cmp(a: &Term, b: &Term) -> Ordering {
+    match (&a.0, &b.0) {
+        (Repr::Atom(ai), Repr::Atom(bi)) => ai.index().cmp(&bi.index()),
+        _ => a.cmp(b),
+    }
 }
 
 /// Extract sorted key-value pairs from a HAMT map for comparison.
@@ -3583,7 +3785,14 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Atom lexicographic ordering
+    // Atom lexicographic ordering (standalone `<`/`>` on atoms)
+    //
+    // OTP's `erts_cmp_atoms` (`erl_utils.h:193`) uses `ord0` (first 4
+    // bytes packed) then byte-by-byte comparison -- this is lexicographic
+    // string order, matching BEAM term order.
+    //
+    // Note: map atom-KEY comparison is different (uses atom-table-index
+    // order); see the map-ordering tests for that path.
     // ------------------------------------------------------------------
 
     #[test]
