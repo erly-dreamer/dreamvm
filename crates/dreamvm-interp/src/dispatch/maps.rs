@@ -28,25 +28,14 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
     pairs: &[(Operand, Register)],
 ) -> Result<(), InterpError> {
     let map_val = eval_operand(src, process)?;
-    let entries_opt: Option<Vec<(Term, Term)>> = match &map_val.0 {
-        Repr::Map(sm) => Some(sm.as_slice().to_vec()),
-        Repr::HamtMap(hamt) => {
-            let mut v: Vec<(Term, Term)> =
-                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-            Some(v)
-        }
-        _ => None,
-    };
-    match entries_opt {
-        Some(entries) => {
-            // Eval keys (may be literals or registers) and resolve values.
-            // Check all keys first to avoid partial writes on failure.
+    match &map_val.0 {
+        Repr::Map(sm) => {
+            // Small map (<=32 entries): sorted Vec -- binary_search is O(log n).
+            let entries = sm.as_slice();
             let mut resolved = Vec::with_capacity(pairs.len());
             let mut all_found = true;
             for (key_op, _dst) in pairs {
                 let key = eval_operand(key_op, process)?;
-                // Binary search on sorted entries.
                 match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
                     Ok(idx) => resolved.push(entries[idx].1.clone()),
                     Err(_) => {
@@ -68,7 +57,37 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
                 process.ip = resolve_label(module, fail)?;
             }
         }
-        None => {
+        Repr::HamtMap(hamt) => {
+            // Large map (>32 entries): HAMT -- use O(log n) direct key lookup
+            // rather than extracting and sorting all entries O(n log n).
+            // Opcode key sets are typically tiny (1-3 keys), so a loop of
+            // get() calls is far cheaper than a full sort.
+            let mut resolved = Vec::with_capacity(pairs.len());
+            let mut all_found = true;
+            for (key_op, _dst) in pairs {
+                let key = eval_operand(key_op, process)?;
+                match hamt.get(&key) {
+                    Some(val) => resolved.push(val.clone()),
+                    None => {
+                        all_found = false;
+                        break;
+                    }
+                }
+            }
+            if all_found {
+                for ((_, dst), val) in pairs.iter().zip(resolved) {
+                    store_register(*dst, val, process)?;
+                }
+                process.ip += 1;
+            } else if fail == Label::NO_FAIL {
+                return Err(InterpError::Exception(
+                    dreamvm_error::Exception::badmatch_no_interner(map_val),
+                ));
+            } else {
+                process.ip = resolve_label(module, fail)?;
+            }
+        }
+        _ => {
             // src is not a map -- branch to fail or raise badmatch.
             if fail == Label::NO_FAIL {
                 return Err(InterpError::Exception(
@@ -91,18 +110,10 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
     keys: &[Operand],
 ) -> Result<(), InterpError> {
     let map_val = eval_operand(src, process)?;
-    let entries_opt: Option<Vec<(Term, Term)>> = match &map_val.0 {
-        Repr::Map(sm) => Some(sm.as_slice().to_vec()),
-        Repr::HamtMap(hamt) => {
-            let mut v: Vec<(Term, Term)> =
-                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-            Some(v)
-        }
-        _ => None,
-    };
-    match entries_opt {
-        Some(entries) => {
+    match &map_val.0 {
+        Repr::Map(sm) => {
+            // Small map: sorted Vec -- binary_search is O(log n) per key.
+            let entries = sm.as_slice();
             let mut all_found = true;
             for key_op in keys {
                 let key = eval_operand(key_op, process)?;
@@ -121,7 +132,28 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
                 process.ip = resolve_label(module, fail)?;
             }
         }
-        None => {
+        Repr::HamtMap(hamt) => {
+            // Large map: HAMT -- O(log n) direct contains check per key;
+            // no full-map sort needed.
+            let mut all_found = true;
+            for key_op in keys {
+                let key = eval_operand(key_op, process)?;
+                if !hamt.contains_key(&key) {
+                    all_found = false;
+                    break;
+                }
+            }
+            if all_found {
+                process.ip += 1;
+            } else if fail == Label::NO_FAIL {
+                return Err(InterpError::Exception(
+                    dreamvm_error::Exception::badmatch_no_interner(map_val),
+                ));
+            } else {
+                process.ip = resolve_label(module, fail)?;
+            }
+        }
+        _ => {
             if fail == Label::NO_FAIL {
                 return Err(InterpError::Exception(
                     dreamvm_error::Exception::badmatch_no_interner(map_val),
@@ -136,7 +168,7 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
 
 /// put_map_assoc {fail, src, dst, pairs} -- insert/update map keys.
 ///
-/// Builds a new sorted-Vec map from src with each (key, val) pair merged in
+/// Builds a new map from src with each (key, val) pair merged in
 /// (insert if absent, overwrite if present).
 ///
 /// OTP source: erts/emulator/beam/emu/ops.tab put_map_assoc ->
@@ -150,30 +182,14 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
     pairs: &[(Operand, Operand)],
 ) -> Result<(), InterpError> {
     let src_val = eval_operand(src, process)?;
-    let entries_opt: Option<Vec<(Term, Term)>> = match &src_val.0 {
-        Repr::Map(sm) => Some(sm.as_slice().to_vec()),
-        Repr::HamtMap(hamt) => {
-            let mut v: Vec<(Term, Term)> =
-                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-            Some(v)
-        }
-        _ => None,
-    };
-    match entries_opt {
-        Some(entries) => {
-            // Evaluate all new (key, value) pairs.
-            let mut new_pairs: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
+    match &src_val.0 {
+        Repr::Map(sm) => {
+            // Small map: sorted Vec -- maintain sort invariant via
+            // binary_search + insert/update in place.
+            let mut merged: Vec<(Term, Term)> = sm.as_slice().to_vec();
             for (k_op, v_op) in pairs {
                 let k = eval_operand(k_op, process)?;
                 let v = eval_operand(v_op, process)?;
-                new_pairs.push((k, v));
-            }
-            // Merge: start with a clone of the existing map and insert/update
-            // each new pair. Keep the sorted invariant by inserting in sorted
-            // position.
-            let mut merged: Vec<(Term, Term)> = entries;
-            for (k, v) in new_pairs {
                 match merged.binary_search_by(|(ek, _)| ek.cmp(&k)) {
                     Ok(idx) => merged[idx].1 = v,
                     Err(idx) => merged.insert(idx, (k, v)),
@@ -185,7 +201,20 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             store_register(dst, new_map, process)?;
             process.ip += 1;
         }
-        None => {
+        Repr::HamtMap(hamt) => {
+            // Large map: HAMT -- each insert is O(log n); no sort or rebuild
+            // required. Clone the persistent map once and apply mutations.
+            let mut new_hamt = hamt.clone();
+            for (k_op, v_op) in pairs {
+                let k = eval_operand(k_op, process)?;
+                let v = eval_operand(v_op, process)?;
+                new_hamt.insert(k, v);
+            }
+            let new_map = Term(Repr::HamtMap(new_hamt));
+            store_register(dst, new_map, process)?;
+            process.ip += 1;
+        }
+        _ => {
             // src is not a map.
             if fail == Label::NO_FAIL {
                 return Err(InterpError::Exception(
@@ -215,19 +244,11 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
     pairs: &[(Operand, Operand)],
 ) -> Result<(), InterpError> {
     let src_val = eval_operand(src, process)?;
-    let entries_opt: Option<Vec<(Term, Term)>> = match &src_val.0 {
-        Repr::Map(sm) => Some(sm.as_slice().to_vec()),
-        Repr::HamtMap(hamt) => {
-            let mut v: Vec<(Term, Term)> =
-                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-            Some(v)
-        }
-        _ => None,
-    };
-    match entries_opt {
-        Some(entries) => {
-            // Validate all keys exist before writing anything.
+    match &src_val.0 {
+        Repr::Map(sm) => {
+            // Small map: validate all keys exist first (no partial writes), then
+            // update in sorted-Vec order.
+            let entries = sm.as_slice().to_vec();
             let mut resolved: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
             let mut all_found = true;
             for (k_op, v_op) in pairs {
@@ -262,7 +283,38 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 process.ip = resolve_label(module, fail)?;
             }
         }
-        None => {
+        Repr::HamtMap(hamt) => {
+            // Large map: validate all keys exist first (all-or-nothing semantics),
+            // then apply updates via O(log n) HAMT insert rather than sorting.
+            let mut resolved: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
+            let mut all_found = true;
+            for (k_op, v_op) in pairs {
+                let k = eval_operand(k_op, process)?;
+                let v = eval_operand(v_op, process)?;
+                if hamt.contains_key(&k) {
+                    resolved.push((k, v));
+                } else {
+                    all_found = false;
+                    break;
+                }
+            }
+            if all_found {
+                let mut new_hamt = hamt.clone();
+                for (k, v) in resolved {
+                    new_hamt.insert(k, v);
+                }
+                let new_map = Term(Repr::HamtMap(new_hamt));
+                store_register(dst, new_map, process)?;
+                process.ip += 1;
+            } else if fail == Label::NO_FAIL {
+                return Err(InterpError::Exception(
+                    dreamvm_error::Exception::badkey_no_interner(src_val),
+                ));
+            } else {
+                process.ip = resolve_label(module, fail)?;
+            }
+        }
+        _ => {
             // src is not a map.
             if fail == Label::NO_FAIL {
                 return Err(InterpError::Exception(
@@ -274,4 +326,247 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for the HAMT map opcode arms.
+    //!
+    //! These focus on the direct-HAMT-lookup path (>32-entry maps) since the
+    //! sorted-Vec path for small maps is exercised by the oracle / integration
+    //! tests.  The goal is regression coverage on the sort-path -> direct-lookup
+    //! migration: a bug that accidentally re-introduces a sort would still pass
+    //! correctness-wise, but these tests confirm the right values are returned
+    //! and the all-or-nothing invariant is maintained.
+
+    use std::collections::HashMap;
+
+    use dreamvm_ir::{DreamModule, Label, Operand, Register};
+    use dreamvm_term::{AtomIndex, Repr, Term};
+
+    use crate::dispatch::maps::{
+        get_map_elements, has_map_fields, put_map_assoc, put_map_exact,
+    };
+    use crate::Process;
+
+    /// Build a minimal `DreamModule` with no instructions and no label offsets.
+    /// Sufficient for the happy-path tests (which never call `resolve_label`).
+    fn empty_module() -> DreamModule {
+        let atom = "test".parse::<erly_symbols::Atom>().unwrap();
+        let name = AtomIndex::pack(atom, 0, 0);
+        DreamModule::with_defaults(name, vec![], vec![], HashMap::new())
+    }
+
+    /// Build a bare `Process` with X-registers initialised to `Nil`.
+    fn make_proc() -> Process {
+        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
+        let inner = erly_symbols::Pid::new(node, 0, 0, 0);
+        let pid = dreamvm_term::Pid::new(inner);
+        Process::new(pid)
+    }
+
+    /// Build a `Term` that is `Repr::HamtMap` with `n` integer key-value pairs
+    /// `(i, i*10)` for `i` in `0..n`. `n` must be > 32 to guarantee HamtMap.
+    fn large_hamt(n: i64) -> Term {
+        assert!(n > 32, "must exceed MAP_SMALL_MAP_LIMIT");
+        let pairs: Vec<(Term, Term)> = (0..n)
+            .map(|i| (Term::int(i), Term::int(i * 10)))
+            .collect();
+        Term::map_from_pairs(pairs)
+    }
+
+    /// Verify the result is a HamtMap (not silently downgraded to SortedMap).
+    fn assert_is_hamt(t: &Term) {
+        assert!(
+            matches!(t.0, Repr::HamtMap(_)),
+            "expected HamtMap, got {:?}",
+            t
+        );
+    }
+
+    // --- get_map_elements -------------------------------------------------------
+
+    /// Single-key fetch on a HAMT with >32 entries returns the correct value.
+    /// Regression: the old path sorted all n entries for every lookup; the new
+    /// path calls HAMT get() directly -- O(log n) per key.
+    #[test]
+    fn hamt_get_single_key_direct_lookup() {
+        let src = large_hamt(50);
+        // Key 7 -> value 70.
+        let src_op = Operand::Literal(src);
+        let key_op = Operand::Literal(Term::int(7));
+        let dst = Register::X(0);
+        let mut proc = make_proc();
+        let module = empty_module();
+        get_map_elements(
+            &mut proc,
+            &module,
+            Label::NO_FAIL,
+            &src_op,
+            &[(key_op, dst)],
+        )
+        .expect("get_map_elements should succeed");
+        assert_eq!(proc.x_regs[0], Term::int(70));
+    }
+
+    /// Multi-key fetch retrieves all matching values in declaration order.
+    #[test]
+    fn hamt_get_multi_key_all_found() {
+        let src = large_hamt(50);
+        let pairs = vec![
+            (Operand::Literal(Term::int(3)), Register::X(0)),
+            (Operand::Literal(Term::int(40)), Register::X(1)),
+            (Operand::Literal(Term::int(1)), Register::X(2)),
+        ];
+        let src_op = Operand::Literal(src);
+        let mut proc = make_proc();
+        let module = empty_module();
+        get_map_elements(&mut proc, &module, Label::NO_FAIL, &src_op, &pairs)
+            .expect("get_map_elements should succeed");
+        assert_eq!(proc.x_regs[0], Term::int(30));
+        assert_eq!(proc.x_regs[1], Term::int(400));
+        assert_eq!(proc.x_regs[2], Term::int(10));
+    }
+
+    /// Missing key with NO_FAIL raises badmatch.
+    #[test]
+    fn hamt_get_missing_key_raises_badmatch() {
+        let src = large_hamt(50);
+        // Key 999 does not exist.
+        let pairs = vec![(Operand::Literal(Term::int(999)), Register::X(0))];
+        let src_op = Operand::Literal(src);
+        let mut proc = make_proc();
+        let module = empty_module();
+        let err =
+            get_map_elements(&mut proc, &module, Label::NO_FAIL, &src_op, &pairs)
+                .expect_err("missing key with NO_FAIL should raise");
+        assert!(
+            matches!(err, crate::InterpError::Exception(_)),
+            "expected Exception, got {:?}",
+            err
+        );
+        // All-or-nothing: X(0) must not have been written.
+        assert_eq!(proc.x_regs[0], Term(Repr::Nil));
+    }
+
+    // --- has_map_fields ---------------------------------------------------------
+
+    /// Keys present: ip advances.
+    #[test]
+    fn hamt_has_map_fields_all_present() {
+        let src = large_hamt(50);
+        let keys = vec![
+            Operand::Literal(Term::int(0)),
+            Operand::Literal(Term::int(25)),
+            Operand::Literal(Term::int(49)),
+        ];
+        let src_op = Operand::Literal(src);
+        let mut proc = make_proc();
+        let module = empty_module();
+        let ip_before = proc.ip;
+        has_map_fields(&mut proc, &module, Label::NO_FAIL, &src_op, &keys)
+            .expect("has_map_fields should succeed");
+        assert_eq!(proc.ip, ip_before + 1);
+    }
+
+    /// Missing key with NO_FAIL raises badmatch and ip is unchanged.
+    #[test]
+    fn hamt_has_map_fields_missing_key_raises() {
+        let src = large_hamt(50);
+        let keys = vec![Operand::Literal(Term::int(999))];
+        let src_op = Operand::Literal(src);
+        let mut proc = make_proc();
+        let module = empty_module();
+        let ip_before = proc.ip;
+        let err = has_map_fields(&mut proc, &module, Label::NO_FAIL, &src_op, &keys)
+            .expect_err("missing key with NO_FAIL should raise");
+        assert!(matches!(err, crate::InterpError::Exception(_)));
+        assert_eq!(proc.ip, ip_before);
+    }
+
+    // --- put_map_assoc ----------------------------------------------------------
+
+    /// Insert new key into HAMT; result remains a HAMT and contains the new
+    /// entry while existing entries are unchanged.
+    #[test]
+    fn hamt_put_assoc_insert_new_key() {
+        let src = large_hamt(50);
+        let pairs =
+            vec![(Operand::Literal(Term::int(100)), Operand::Literal(Term::int(999)))];
+        let src_op = Operand::Literal(src);
+        let dst = Register::X(0);
+        let mut proc = make_proc();
+        let module = empty_module();
+        put_map_assoc(&mut proc, &module, Label::NO_FAIL, &src_op, dst, &pairs)
+            .expect("put_map_assoc should succeed");
+        let result = proc.x_regs[0].clone();
+        assert_is_hamt(&result);
+        if let Repr::HamtMap(h) = &result.0 {
+            assert_eq!(h.get(&Term::int(100)), Some(&Term::int(999)));
+            // Existing key untouched.
+            assert_eq!(h.get(&Term::int(7)), Some(&Term::int(70)));
+        }
+    }
+
+    /// Update existing key: value is replaced, map size unchanged.
+    #[test]
+    fn hamt_put_assoc_update_existing_key() {
+        let src = large_hamt(50);
+        let pairs =
+            vec![(Operand::Literal(Term::int(5)), Operand::Literal(Term::int(555)))];
+        let src_op = Operand::Literal(src);
+        let dst = Register::X(0);
+        let mut proc = make_proc();
+        let module = empty_module();
+        put_map_assoc(&mut proc, &module, Label::NO_FAIL, &src_op, dst, &pairs)
+            .expect("put_map_assoc should succeed");
+        let result = proc.x_regs[0].clone();
+        assert_is_hamt(&result);
+        if let Repr::HamtMap(h) = &result.0 {
+            assert_eq!(h.get(&Term::int(5)), Some(&Term::int(555)));
+            assert_eq!(h.len(), 50); // size unchanged
+        }
+    }
+
+    // --- put_map_exact ----------------------------------------------------------
+
+    /// Update existing key via put_map_exact: succeeds and value is replaced.
+    #[test]
+    fn hamt_put_exact_update_existing_key() {
+        let src = large_hamt(50);
+        let pairs =
+            vec![(Operand::Literal(Term::int(10)), Operand::Literal(Term::int(777)))];
+        let src_op = Operand::Literal(src);
+        let dst = Register::X(0);
+        let mut proc = make_proc();
+        let module = empty_module();
+        put_map_exact(&mut proc, &module, Label::NO_FAIL, &src_op, dst, &pairs)
+            .expect("put_map_exact should succeed");
+        let result = proc.x_regs[0].clone();
+        assert_is_hamt(&result);
+        if let Repr::HamtMap(h) = &result.0 {
+            assert_eq!(h.get(&Term::int(10)), Some(&Term::int(777)));
+        }
+    }
+
+    /// Missing key via put_map_exact with NO_FAIL raises badkey.
+    #[test]
+    fn hamt_put_exact_missing_key_raises_badkey() {
+        let src = large_hamt(50);
+        // Key 999 does not exist in a 50-entry map keyed 0..49.
+        let pairs =
+            vec![(Operand::Literal(Term::int(999)), Operand::Literal(Term::int(1)))];
+        let src_op = Operand::Literal(src);
+        let dst = Register::X(0);
+        let mut proc = make_proc();
+        let module = empty_module();
+        let err =
+            put_map_exact(&mut proc, &module, Label::NO_FAIL, &src_op, dst, &pairs)
+                .expect_err("put_map_exact on missing key should fail");
+        assert!(
+            matches!(err, crate::InterpError::Exception(_)),
+            "expected InterpError::Exception, got {:?}",
+            err
+        );
+    }
 }
