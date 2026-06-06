@@ -101,8 +101,8 @@
 //! | `erts_internal:trace/3` | WIRED -- `crate::trace::bif_erts_internal_trace_3` (Chain B) |
 //! | `erts_internal:trace_pattern/3` | WIRED -- `crate::trace::bif_erts_internal_trace_pattern_3` (Chain B) |
 //! | `erts_internal:dist_ctrl_put_data/2` | Distribution control; dist-layer |
-//! | `erts_internal:new_connection/1` | Net kernel connection; dist-layer |
-//! | `erts_internal:abort_pending_connection/2` | Net kernel; dist-layer |
+//! | `erts_internal:new_connection/1` | WIRED (task #118) -- v0.6 stub: returns `{1, dist_handle_placeholder}` for any remote node; local node raises badarg |
+//! | `erts_internal:abort_pending_connection/2` | WIRED (task #118) -- v0.6 noop stub: returns `ok` |
 //! | `erts_internal:create_dist_channel/3` | Distribution; dist-layer |
 //! | `erts_internal:gather_alloc_histograms/1` | WIRED (noop) -- returns 0; instrument:allocations/1 gets {error, not_enabled} |
 //! | `erts_internal:gather_carrier_info/1` | WIRED (noop) -- returns 0; instrument:carriers/1 gets {error, not_enabled} |
@@ -1336,6 +1336,98 @@ pub fn bif_erts_internal_gather_carrier_info(_arg: Term) -> Result<Term, Excepti
 }
 
 // ---------------------------------------------------------------------------
+// erts_internal:new_connection/1  (task #118)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:new_connection(Node) -> {ConnId, DHandle}`.
+///
+/// Allocates a new connection identifier for the given remote node, returning
+/// an opaque `{ConnId, DHandle}` tuple that `net_kernel` stores in its
+/// `sys_dist` ETS table and passes back to `abort_pending_connection/2` if
+/// the handshake fails.
+///
+/// OTP C implementation: allocates or reuses a `DistEntry` for the node,
+/// assigns the next connection counter, and builds a `dhandle` (which encodes
+/// both the entry pointer and the `conn_id` integer). Raises BADARG for the
+/// local node (same atom as `node()`).
+///
+/// DREAM v0.6 stub: the full implementation requires the dist connection state
+/// machine (`DistEntry` + pending/connected/exiting lifecycle).  This stub
+/// returns `{1, dist_handle_placeholder}` for any remote node and raises
+/// `badarg` for the local node (matching OTP's BADARG for the local-node path),
+/// which is sufficient for `net_kernel` to store a `conn_id` and call
+/// `abort_pending_connection/2` without crashing.
+///
+/// `net_kernel` uses the result as an opaque key; it does not inspect the
+/// DHandle further until the real dist handshake protocol fires (which is not
+/// reachable in DREAM's current dist layer).
+///
+/// OTP source: `erts/emulator/beam/dist.c::erts_internal_new_connection_1`;
+/// `erts/preloaded/src/erts_internal.erl:728` (spec).
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "new_connection", arity = 1, cost = 1)]
+pub fn bif_erts_internal_new_connection(node: Term) -> Result<Term, Exception> {
+    // Must be an atom (a node name).
+    let Repr::Atom(a) = &node.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+
+    // Raise badarg for the local node, matching the C implementation which
+    // calls BIF_ERROR(BADARG) when `dep == erts_this_dist_entry`.
+    // Compare against the current node name; default "nonode@nohost" counts as local.
+    let local_name: String = crate::lifecycle::live_node_atom()
+        .map(|la| la.as_str().to_owned())
+        .unwrap_or_else(|| "nonode@nohost".to_owned());
+    if a.atom().as_str() == local_name {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // Stub: connection id 1, placeholder DHandle atom.
+    // Full impl: allocate/reuse a DistEntry, bump its connection_id counter,
+    // and build an erts_build_dhandle() equivalent.
+    let conn_id = Term(Repr::Int(1));
+    let dhandle = atom_named("dist_handle_placeholder");
+    Ok(Term(Repr::Tuple(vec![conn_id, dhandle])))
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:abort_pending_connection/2  (task #118)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:abort_pending_connection(Node, ConnId) -> boolean()`.
+///
+/// Cancels a pending connection setup that was previously initiated by
+/// `new_connection/1`.  Called by `net_kernel` when a handshake fails,
+/// an auto-connect is suppressed, or the connection is superseded.
+///
+/// OTP C implementation: transitions the `DistEntry` for `Node` from
+/// `ERTS_DE_STATE_PENDING` back to `ERTS_DE_STATE_IDLE`, cleans up any
+/// pending output buffers and blocked processes, and returns `true` if the
+/// entry was pending (abort succeeded) or `false` if it was already connected
+/// (the window where the connection raced to `up` while the abort arrived).
+///
+/// DREAM v0.6 stub: the full implementation requires the dist connection state
+/// machine.  This stub returns `ok` unconditionally, which is a safe no-op:
+/// `net_kernel` discards the return value at most call sites.  The one call
+/// site that pattern-matches on `false` (`pending_nodedown` re-accept path)
+/// will fall through to the default branch, which is acceptable behaviour
+/// for a non-distributed stub node.
+///
+/// OTP source: `erts/emulator/beam/dist.c::erts_internal_abort_pending_connection_2`;
+/// `erts/preloaded/src/erts_internal.erl:734` (spec).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "abort_pending_connection",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_erts_internal_abort_pending_connection(
+    _node: Term,
+    _conn_id: Term,
+) -> Result<Term, Exception> {
+    Ok(ok())
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -1849,5 +1941,65 @@ mod tests {
         let opts = nil();
         let r = bif_erts_internal_check_process_code_inner(pid, module, opts).unwrap();
         assert_eq!(r, atom_false(), "check_process_code must return false");
+    }
+
+    // ---- erts_internal:new_connection/1 + abort_pending_connection/2 (task #118) ----
+
+    /// new_connection with the local node raises badarg.
+    ///
+    /// OTP C raises BADARG when `dep == erts_this_dist_entry`.  The local node
+    /// is whichever atom `node()` returns; in tests that is "nonode@nohost".
+    #[test]
+    fn new_connection_local_node_is_badarg() {
+        // "nonode@nohost" is the default local node when no dist is started.
+        let local = atom_named("nonode@nohost");
+        assert!(
+            bif_erts_internal_new_connection_inner(local).is_err(),
+            "new_connection(node()) must raise badarg"
+        );
+    }
+
+    /// new_connection with a remote node returns a 2-tuple.
+    ///
+    /// The v0.6 stub returns `{1, dist_handle_placeholder}`.  `net_kernel` treats
+    /// the result as an opaque `ConnId` and does not inspect the DHandle further
+    /// until the real handshake protocol fires.
+    #[test]
+    fn new_connection_remote_node_returns_tuple() {
+        let remote = atom_named("other_node@host");
+        let r = bif_erts_internal_new_connection_inner(remote).unwrap();
+        if let Repr::Tuple(elems) = &r.0 {
+            assert_eq!(elems.len(), 2, "new_connection must return a 2-tuple");
+            assert!(
+                matches!(elems[0].0, Repr::Int(1)),
+                "conn_id must be 1 (v0.6 stub)"
+            );
+        } else {
+            panic!("new_connection must return a tuple, got {:?}", r);
+        }
+    }
+
+    /// new_connection with a non-atom raises badarg.
+    #[test]
+    fn new_connection_non_atom_is_badarg() {
+        assert!(bif_erts_internal_new_connection_inner(int(42)).is_err());
+    }
+
+    /// abort_pending_connection is a noop returning ok.
+    ///
+    /// The v0.6 stub does not have a dist state machine to cancel; it returns
+    /// `ok` unconditionally.  `net_kernel` discards the return value at most
+    /// call sites, and the one branch that matches on `false` safely falls
+    /// through to the default arm.
+    #[test]
+    fn abort_pending_connection_returns_ok() {
+        let node = atom_named("other_node@host");
+        let conn_id = int(1);
+        let r = bif_erts_internal_abort_pending_connection_inner(node, conn_id).unwrap();
+        assert_eq!(
+            r,
+            atom_named("ok"),
+            "abort_pending_connection must return ok"
+        );
     }
 }
