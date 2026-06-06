@@ -364,6 +364,160 @@ pub fn write_crashdump<W: Write>(dump: &CrashDump, w: W) -> Result<(), String> {
     ciborium::into_writer(dump, w).map_err(|e| format!("crashdump CBOR encode failed: {e}"))
 }
 
+/// Emit a [`CrashDump`] in the OTP-faithful text format understood by
+/// `crashdump_viewer:start/1` and `:recon` dump tools.
+///
+/// ## Format reference
+///
+/// The text format is line-oriented with `=section_name[:id]` headers.
+/// Field names and value formats are taken directly from:
+///
+/// - `erts/emulator/beam/erl_crash_dump.c` -- the top-level writer
+///   (`do_crash_dump`, lines ~560-693: header, Slogan, System version,
+///   Taints, Atoms, Calling Thread).
+/// - `erts/emulator/beam/break.c` -- `print_process_info` (the `=proc:Pid`
+///   section, lines ~247-430): State, Name, Spawned as, Current call,
+///   Message queue length, Reductions, Stack+heap, OldHeap, Memory fields;
+///   and the module loop (lines ~518-560): `=mod:name`, Current size,
+///   Old size.
+/// - `lib/observer/src/crashdump_viewer.erl` -- the consumer; its
+///   `tag_to_atom/1` clause list (lines ~3293-3329) is the authoritative
+///   set of recognised section headers. `tag_to_atom("end") -> ?ende` means
+///   the file terminator written to disk is the literal text `=end\n`.
+///
+/// ## What is emitted vs omitted
+///
+/// Only the sections that can be populated from the DREAM [`CrashDump`]
+/// model are emitted:
+///
+/// - File header (`=erl_crash_dump:0.5`, timestamp, Slogan, System version,
+///   Taints, Atoms).
+/// - `=proc:<Pid>` per process in [`CrashDump::processes`].
+/// - `=mod:<name>` per module in [`CrashDump::modules`].
+/// - `=end` terminator.
+///
+/// Sections not yet in the DREAM model (memory, schedulers, ETS, distribution)
+/// are deliberately absent rather than fabricated; `crashdump_viewer` treats
+/// missing optional sections as empty, not as an error.
+///
+/// ## Calling Thread line
+///
+/// OTP prints `Calling Thread: scheduler:N` or a thread name. DREAM does not
+/// have a calling-thread concept in the dump model, so the line is omitted.
+/// `crashdump_viewer` does not require it.
+///
+/// ## Any I/O error is returned as a `String`
+///
+/// The same error-as-string convention as [`write_crashdump`], keeping the
+/// fatal-fault path allocation-light and panic-free.
+pub fn emit_text<W: Write>(dump: &CrashDump, w: &mut W) -> Result<(), String> {
+    macro_rules! wln {
+        ($($arg:tt)*) => {
+            writeln!(w, $($arg)*).map_err(|e| format!("crashdump text write failed: {e}"))?
+        };
+    }
+
+    // --- Header ---
+    // OTP: `erl_crash_dump.c::do_crash_dump`, line ~566:
+    //   erts_cbprintf(to, to_arg, "=erl_crash_dump:0.5\n%s", ctime(&now));
+    // We emit a fixed DREAM-compatible timestamp from the stored `created`
+    // field rather than calling ctime(3); the viewer accepts any string on
+    // the second line.
+    wln!("=erl_crash_dump:0.5");
+    wln!("{}", dump.created);
+    // OTP: `erts_cbprintf(to, to_arg, "Slogan: ");` then the reason string.
+    wln!("Slogan: {}", dump.slogan);
+    // OTP: `erts_cbprintf(to, to_arg, "System version: ");` then
+    // `erts_print_system_version` (the emulator version string).
+    wln!("System version: {}", dump.system_version);
+    // OTP: `erts_cbprintf(to, to_arg, "Taints: ");` followed by a list of
+    // tainted modules.  DREAM has no taint tracking; emit an empty line to
+    // satisfy the parser.
+    wln!("Taints: ");
+    // OTP: `erts_cbprintf(to, to_arg, "Atoms: %d\n", atom_table_size());`
+    if let Some(count) = dump.atom_count {
+        wln!("Atoms: {count}");
+    }
+
+    // --- Per-process sections ---
+    // OTP: `break.c::print_process_info`, called from `erts_deep_process_dump`.
+    //   erts_print(to, to_arg, "=proc:%T\n", p->common.id);
+    //   erts_print(to, to_arg, "State: "); ...
+    //   erts_print(to, to_arg, "Name: %T\n", ...);
+    //   erts_print(to, to_arg, "Spawned as: %T:%T/%bpu\n", ...);
+    //   erts_print(to, to_arg, "Current call: %T:%T/%bpu\n", ...);
+    //   erts_print(to, to_arg, "Message queue length: %d\n", len);
+    //   erts_print(to, to_arg, "Reductions: %beu\n", p->reds);
+    //   erts_print(to, to_arg, "Stack+heap: %beu\n", p->heap_sz);
+    //   erts_print(to, to_arg, "OldHeap: %bpu\n", ...);
+    //   erts_print(to, to_arg, "Memory: %beu\n", erts_process_memory(...));
+    for proc in &dump.processes {
+        wln!("=proc:{}", proc.pid);
+        wln!("State: {}", proc.state);
+        if let Some(ref name) = proc.registered_name {
+            wln!("Name: {name}");
+        }
+        if let Some(ref mfa) = proc.spawned_as {
+            wln!("Spawned as: {mfa}");
+        }
+        if let Some(ref mfa) = proc.current_function {
+            wln!("Current call: {mfa}");
+        }
+        if let Some(mql) = proc.message_queue_len {
+            wln!("Message queue length: {mql}");
+        }
+        if let Some(reds) = proc.reductions {
+            wln!("Reductions: {reds}");
+        }
+        if let Some(words) = proc.stack_heap_words {
+            wln!("Stack+heap: {words}");
+            // OTP emits OldHeap as a separate field (old generation size);
+            // DREAM's model does not distinguish generations -- emit 0 so the
+            // viewer parses a valid integer and does not skip the section.
+            wln!("OldHeap: 0");
+        }
+    }
+
+    // --- Per-module sections ---
+    // OTP: `break.c`, the module loop (~line 521):
+    //   erts_print(to, to_arg, "=mod:");
+    //   erts_print(to, to_arg, "%T", make_atom(modp->module));
+    //   erts_print(to, to_arg, "\n");
+    //   erts_print(to, to_arg, "Current size: %d\n", code_size(&modp->curr));
+    //   // if old code:
+    //   erts_print(to, to_arg, "Old size: %d\n", code_size(&modp->old));
+    for module in &dump.modules {
+        wln!("=mod:{}", module.name);
+        if let Some(sz) = module.current_size_bytes {
+            wln!("Current size: {sz}");
+        }
+        if let Some(old_sz) = module.old_size_bytes {
+            wln!("Old size: {old_sz}");
+        }
+    }
+
+    // --- Terminator ---
+    // OTP: `erl_crash_dump.c::do_crash_dump` line ~693:
+    //   erts_cbprintf(to, to_arg, "=end\n");
+    // `crashdump_viewer.erl` tag_to_atom("end") -> ?ende (line ~3302); the
+    // `?ende` macro is the Erlang atom `ende` -- the *atom name* used
+    // internally. The *text written to the file* is the literal `=end\n`.
+    wln!("=end");
+
+    Ok(())
+}
+
+/// Convenience: emit the OTP text crashdump to a `Vec<u8>` and return it.
+///
+/// Useful for tests and for callers that need the text in memory before
+/// writing to disk (e.g. to check the budget before flushing).
+pub fn crashdump_to_text(dump: &CrashDump) -> String {
+    let mut buf = Vec::new();
+    // emit_text only fails on I/O; Vec<u8> never fails I/O.
+    emit_text(dump, &mut buf).expect("emit_text into Vec cannot fail");
+    String::from_utf8(buf).expect("OTP text dump is always valid UTF-8")
+}
+
 /// Read a [`CrashDump`] back from CBOR on `r`, validating the magic tag and
 /// schema version.
 ///
@@ -593,5 +747,155 @@ mod tests {
             assert_eq!(entry.message, event.message);
             assert_eq!(entry.meta, event.meta);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // OTP text format tests
+    // -------------------------------------------------------------------------
+
+    /// `crashdump_to_text` emits the mandatory OTP header and terminator.
+    ///
+    /// The text format is consumed by `crashdump_viewer:start/1`
+    /// (`lib/observer/src/crashdump_viewer.erl`). The parser requires:
+    ///
+    /// - First line: `=erl_crash_dump:0.5` (the file magic).
+    /// - Last content line: `=end` (the `tag_to_atom("end") -> ?ende`
+    ///   clause in the parser -- `?ende` is the Erlang macro name; the on-disk
+    ///   text is `=end\n`).
+    ///
+    /// Sources: `erts/emulator/beam/erl_crash_dump.c::do_crash_dump` (header),
+    /// `lib/observer/src/crashdump_viewer.erl::tag_to_atom` (terminator).
+    #[test]
+    fn text_format_has_otp_header_and_terminator() {
+        let dump = representative_dump();
+        let text = crashdump_to_text(&dump);
+
+        // OTP magic: first line must be `=erl_crash_dump:0.5`.
+        let first_line = text.lines().next().unwrap_or("");
+        assert_eq!(
+            first_line, "=erl_crash_dump:0.5",
+            "first line must be the OTP magic header; got: {first_line:?}"
+        );
+
+        // OTP terminator: last non-empty line must be `=end`.
+        // `crashdump_viewer.erl` tag_to_atom("end") -> ?ende.
+        let last_nonempty = text.lines().rfind(|l| !l.is_empty()).unwrap_or("");
+        assert_eq!(
+            last_nonempty, "=end",
+            "last non-empty line must be `=end`; got: {last_nonempty:?}"
+        );
+    }
+
+    /// `crashdump_to_text` emits at least one `=proc:<Pid>` section for each
+    /// process in the dump, and at least one `=mod:<name>` section for each
+    /// loaded module.
+    ///
+    /// Sources: `erts/emulator/beam/break.c::print_process_info` (`=proc:`),
+    /// `break.c` module loop (~line 521, `=mod:`).
+    #[test]
+    fn text_format_has_proc_and_mod_sections() {
+        let dump = representative_dump();
+        let text = crashdump_to_text(&dump);
+
+        // At least one =proc: section.
+        assert!(
+            text.contains("=proc:"),
+            "text dump must contain at least one =proc: section; got:\n{text}"
+        );
+        // All process pids appear as section headers.
+        for proc in &dump.processes {
+            let header = format!("=proc:{}", proc.pid);
+            assert!(
+                text.contains(&header),
+                "expected {header:?} in text dump; got:\n{text}"
+            );
+        }
+
+        // At least one =mod: section.
+        assert!(
+            text.contains("=mod:"),
+            "text dump must contain at least one =mod: section; got:\n{text}"
+        );
+        // All module names appear as section headers.
+        for module in &dump.modules {
+            let header = format!("=mod:{}", module.name);
+            assert!(
+                text.contains(&header),
+                "expected {header:?} in text dump; got:\n{text}"
+            );
+        }
+    }
+
+    /// `crashdump_to_text` emits OTP-faithful field names inside `=proc:`
+    /// sections: State, Name (if registered), Spawned as, Current call,
+    /// Message queue length, Reductions, Stack+heap.
+    ///
+    /// Source: `erts/emulator/beam/break.c::print_process_info`.
+    #[test]
+    fn text_format_proc_fields_are_otp_faithful() {
+        let dump = representative_dump();
+        let text = crashdump_to_text(&dump);
+
+        // The representative dump has a process with registered_name "acceptance_counter".
+        assert!(text.contains("Name: acceptance_counter"), "{text}");
+        // Spawned as.
+        assert!(text.contains("Spawned as: acceptance:init/1"), "{text}");
+        // Current call.
+        assert!(text.contains("Current call: acceptance:loop/1"), "{text}");
+        // Message queue length.
+        assert!(text.contains("Message queue length: 3"), "{text}");
+        // Reductions.
+        assert!(text.contains("Reductions: 987654"), "{text}");
+        // Stack+heap.
+        assert!(text.contains("Stack+heap: 2584"), "{text}");
+        // OldHeap placeholder (0 -- DREAM does not track old-gen separately).
+        assert!(text.contains("OldHeap: 0"), "{text}");
+    }
+
+    /// `crashdump_to_text` emits `Current size:` for modules that have a known
+    /// code size, and `Old size:` for modules with old (not-yet-purged) code.
+    ///
+    /// Source: `erts/emulator/beam/break.c` module loop (~line 526).
+    #[test]
+    fn text_format_mod_section_has_size_fields() {
+        let mut dump = CrashDump::new("test", "now", "DREAM test");
+        dump.modules = vec![
+            ModuleInfo {
+                name: "mymod".to_string(),
+                current_size_bytes: Some(8192),
+                old_size_bytes: Some(4096),
+            },
+            ModuleInfo {
+                name: "nosize".to_string(),
+                current_size_bytes: None,
+                old_size_bytes: None,
+            },
+        ];
+        let text = crashdump_to_text(&dump);
+
+        assert!(text.contains("=mod:mymod"), "{text}");
+        assert!(text.contains("Current size: 8192"), "{text}");
+        assert!(text.contains("Old size: 4096"), "{text}");
+        assert!(text.contains("=mod:nosize"), "{text}");
+        // nosize has no size fields -- verify we don't fabricate 0s.
+        // The only "Current size" or "Old size" in the dump is for mymod.
+        let current_size_count = text.matches("Current size:").count();
+        assert_eq!(
+            current_size_count, 1,
+            "exactly one Current size line (for mymod); got {current_size_count}"
+        );
+    }
+
+    /// `crashdump_to_text` on a minimal dump (no processes, no modules)
+    /// still produces a valid file with the required header and terminator.
+    #[test]
+    fn text_format_minimal_dump_is_valid() {
+        let dump = CrashDump::new("minimal", "2026-01-01T00:00:00Z", "DREAM test");
+        let text = crashdump_to_text(&dump);
+
+        assert!(text.starts_with("=erl_crash_dump:0.5\n"), "{text}");
+        assert!(text.contains("Slogan: minimal"), "{text}");
+        let last = text.lines().rfind(|l| !l.is_empty()).unwrap_or("");
+        assert_eq!(last, "=end", "{text}");
     }
 }

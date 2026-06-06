@@ -86,7 +86,8 @@ pub use backend::{configure, recent_events, set_primary_level};
 // that `dreamvm-cli`'s `crashdump` subcommand consumes.
 pub use boot_preamble::make_logger_preamble;
 pub use crashdump::{
-    CrashDump, CrashDumpError, crashdump_to_json, read_crashdump, write_crashdump,
+    CrashDump, CrashDumpError, crashdump_to_json, crashdump_to_text, emit_text, read_crashdump,
+    write_crashdump,
 };
 pub use event::LogEvent;
 pub use handler::{LogHandler, add_handler, remove_handler};

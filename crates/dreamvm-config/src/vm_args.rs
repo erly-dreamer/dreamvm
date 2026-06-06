@@ -110,6 +110,9 @@ impl CliOverrides {
             // is a DREAM-only knob (no OTP equivalent). The daemon's
             // `--healthz-addr` is the explicit CLI rung.
             health_bind: None,
+            // No `vm.args` flag for crashdump format; the daemon's
+            // `--crashdump-format` is the explicit CLI rung.
+            crashdump_format: None,
         }
     }
 
@@ -125,6 +128,7 @@ impl CliOverrides {
             epmd_address: self.epmd_address.or(lower.epmd_address),
             boot_mode: self.boot_mode.or(lower.boot_mode),
             health_bind: self.health_bind.or(lower.health_bind),
+            crashdump_format: self.crashdump_format.or(lower.crashdump_format),
         }
     }
 }

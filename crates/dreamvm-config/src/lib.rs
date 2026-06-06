@@ -107,10 +107,11 @@ pub use vm_args::{
 pub use vm_args_include::{VmArgsIncludeError, load_vm_args};
 pub use vm_config::{
     BootConfig, BootMode, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CookieMode,
-    CrashdumpConfig, CrashdumpTable, DistConfig, DistTable, DistTlsParams, DistTlsVerify,
-    DreamToml, DriverWarning, EnvOverrides, HealthConfig, HealthTable, LoggingConfig, LoggingTable,
-    SchedulerBindType, SchedulerConfig, SchedulerTable, SecurityConfig, SecurityTable,
-    SyncNodesConfig, VmConfig, VmFlags, resolve, substitute_env_vars,
+    CrashdumpConfig, CrashdumpFormat, CrashdumpTable, DistConfig, DistTable, DistTlsParams,
+    DistTlsVerify, DreamToml, DriverWarning, EnvOverrides, HealthConfig, HealthTable,
+    LoggingConfig, LoggingTable, SchedulerBindType, SchedulerConfig, SchedulerTable,
+    SecurityConfig, SecurityTable, SyncNodesConfig, VmConfig, VmFlags, resolve,
+    substitute_env_vars,
 };
 
 #[cfg(test)]

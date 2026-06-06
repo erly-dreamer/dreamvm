@@ -258,6 +258,72 @@ pub struct LoggingConfig {
     pub format: String,
 }
 
+/// The format in which a crashdump is written to disk.
+///
+/// Controlled by `--crashdump-format` on the `daemon` subcommand, or by
+/// `dream.toml [crashdump] format` (the file rung). Absent: `both`.
+///
+/// | Variant | Files written                                             |
+/// |---------|-----------------------------------------------------------|
+/// | `Cbor`  | `<path>` (CBOR, the DREAM-native format)                  |
+/// | `Text`  | `erl_crash.dump` (OTP text, parseable by                 |
+/// |         | `crashdump_viewer:start/1`)                               |
+/// | `Both`  | Both files side-by-side (the default). The CBOR file      |
+/// |         | keeps the full structured data; the text file enables     |
+/// |         | `crashdump_viewer` and `:recon` compatibility out of the  |
+/// |         | box.                                                      |
+///
+/// ## Text path derivation
+///
+/// The CBOR path is resolved from `ERL_CRASH_DUMP` / `dream.toml
+/// [crashdump] path` / the built-in default `erl_crash.dump`. The OTP text
+/// path is always `erl_crash.dump` in the same directory as the CBOR file
+/// (or in the cwd when using the built-in default). When `format = text`,
+/// the CBOR file is not written; when `format = cbor`, the text file is not
+/// written; when `format = both` (the default) both files are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CrashdumpFormat {
+    /// Write only the DREAM CBOR dump.
+    Cbor,
+    /// Write only the OTP-compatible text dump (`erl_crash.dump`).
+    Text,
+    /// Write both (the default).
+    #[default]
+    Both,
+}
+
+impl CrashdumpFormat {
+    /// Parse a `format` string as used in `dream.toml` or `--crashdump-format`.
+    /// Returns `None` for an unrecognised value.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "cbor" => Some(Self::Cbor),
+            "text" => Some(Self::Text),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    /// Serialise back to the canonical string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cbor => "cbor",
+            Self::Text => "text",
+            Self::Both => "both",
+        }
+    }
+
+    /// Whether to write the CBOR file.
+    pub fn write_cbor(self) -> bool {
+        matches!(self, Self::Cbor | Self::Both)
+    }
+
+    /// Whether to write the OTP text file.
+    pub fn write_text(self) -> bool {
+        matches!(self, Self::Text | Self::Both)
+    }
+}
+
 /// Crashdump knobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrashdumpConfig {
@@ -277,6 +343,9 @@ pub struct CrashdumpConfig {
     /// dump entirely -- DREAM follows the OTP interpretation of `0` as "no
     /// dump" when the value is 0; a `None` means uncapped).
     pub dump_seconds: Option<u64>,
+    /// The on-disk format(s) to emit when a crashdump is triggered.
+    /// Default: [`CrashdumpFormat::Both`].
+    pub format: CrashdumpFormat,
 }
 
 /// Scheduler bind type (`+stbt` / `+sbt`).
@@ -800,6 +869,7 @@ impl Default for CrashdumpConfig {
             enabled: true,
             path: None,
             dump_seconds: None, // uncapped by default
+            format: CrashdumpFormat::Both,
         }
     }
 }
@@ -925,6 +995,9 @@ pub struct CrashdumpTable {
     pub path: Option<PathBuf>,
     /// `dump_seconds = 30` -- budget cap for crashdump write (seconds).
     pub dump_seconds: Option<u64>,
+    /// `format = "text" | "cbor" | "both"` -- on-disk format(s) to emit.
+    /// Absent: `"both"` (the default).
+    pub format: Option<String>,
 }
 
 /// `[scheduler]` table.
@@ -1346,6 +1419,10 @@ pub struct CliOverrides {
     /// `dream.toml [health] bind`). `None` means the flag was absent.
     /// When set, the health probe is implicitly enabled.
     pub health_bind: Option<String>,
+    /// `--crashdump-format text|cbor|both` -> the on-disk format(s) to emit.
+    /// Highest precedence; beats `dream.toml [crashdump] format` and the
+    /// built-in default (`both`). `None` means the flag was absent.
+    pub crashdump_format: Option<CrashdumpFormat>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1443,10 +1520,21 @@ pub fn resolve(
         .erl_crash_dump_seconds
         .or(file.crashdump.dump_seconds)
         .or(defaults.crashdump.dump_seconds);
+    // Crashdump format: cli rung > file rung > default (Both).
+    let crashdump_format = cli
+        .crashdump_format
+        .or_else(|| {
+            file.crashdump
+                .format
+                .as_deref()
+                .and_then(CrashdumpFormat::parse)
+        })
+        .unwrap_or(defaults.crashdump.format);
     let crashdump = CrashdumpConfig {
         enabled: file.crashdump.enabled.unwrap_or(defaults.crashdump.enabled),
         path: crashdump_path,
         dump_seconds,
+        format: crashdump_format,
     };
 
     // Scheduler knobs: vm_flags takes highest precedence (CLI rung), then the
@@ -1553,15 +1641,15 @@ pub fn resolve(
     // the file bind (or the default) is used in that case.
     let health = {
         let default_bind: SocketAddr = "127.0.0.1:9090".parse().expect("static default");
-        let cli_bind: Option<SocketAddr> =
-            cli.health_bind.as_deref().and_then(|s| s.parse().ok());
+        let cli_bind: Option<SocketAddr> = cli.health_bind.as_deref().and_then(|s| s.parse().ok());
         let env_bind: Option<SocketAddr> = env.health_bind.as_deref().and_then(|s| s.parse().ok());
         let file_bind: Option<SocketAddr> =
             file.health.bind.as_deref().and_then(|s| s.parse().ok());
         // Enabled when any of: --healthz-addr set, DREAM_HEALTH_BIND set,
         // [health] enabled = true.
-        let enabled =
-            cli.health_bind.is_some() || env.health_bind.is_some() || file.health.enabled.unwrap_or(false);
+        let enabled = cli.health_bind.is_some()
+            || env.health_bind.is_some()
+            || file.health.enabled.unwrap_or(false);
         let bind = if enabled {
             Some(cli_bind.or(env_bind).or(file_bind).unwrap_or(default_bind))
         } else {
