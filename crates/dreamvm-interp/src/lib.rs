@@ -8266,6 +8266,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 Ok(BifReturn::Term(result)) => {
                                     self.process.x_regs[0] = result;
                                     self.process.ip += 1;
+                                    // Drain deferred pdict writes produced by BIFs
+                                    // (e.g. `rand:seed/1,2`, `rand:uniform/0,1`).
+                                    // The pdict lives here on `ProcessImpl`; layer-6
+                                    // BIFs push (key, value) pairs onto
+                                    // `Process::pending_pdict_writes` and this site
+                                    // drains them into the real pdict.
+                                    let pending: Vec<(Term, Term)> = {
+                                        let caller_id = self.process.pid.inner();
+                                        ctx.table
+                                            .get_mut(caller_id)
+                                            .map(|p| p.pending_pdict_writes.drain(..).collect())
+                                            .unwrap_or_default()
+                                    };
+                                    for (key, val) in pending {
+                                        self.process.pdict_put(key, val);
+                                    }
                                 }
                                 Ok(BifReturn::Trap(future)) => {
                                     return Err(InterpError::Trapped {

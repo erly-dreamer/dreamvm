@@ -1190,6 +1190,22 @@ pub struct Process {
     /// migration-safe.
     pub rand_state: Option<[u64; 4]>,
 
+    /// Deferred pdict writes produced by `rand:*` BIFs.
+    ///
+    /// `rand:seed/1,2` and `rand:uniform/0,1` write the `rand_seed` key to the
+    /// process dictionary (OTP: `seed_put(?SEED_DICT, ...)` in `rand.erl`).
+    /// The pdict lives in `ProcessImpl` (layer 7) and is not directly accessible
+    /// from `wants_process = true` BIFs (layer 6).  As a thin bridge, these BIFs
+    /// push `(rand_seed_atom, state_tuple)` pairs here; the interpreter drains
+    /// them into `self.pdict` after each successful BIF dispatch.
+    ///
+    /// Invariant: the vec is always empty at scheduling boundaries (the interp
+    /// drains it inline, before the dispatch arm returns).  Allocating a `Vec`
+    /// here is acceptable because seeding is rare; an inline `Option<(Term, Term)>`
+    /// would be cheaper but a `Vec` makes the drain loop uniform without a special
+    /// case at the call site.
+    pub pending_pdict_writes: Vec<(Term, Term)>,
+
     /// The MFA this process was spawned with, for `process_info(Pid, initial_call)`.
     ///
     /// OTP: `erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL` reads `rp->u.initial`
@@ -1350,6 +1366,7 @@ impl Process {
             pending_trap: None,
             pending_apply_fun: Vec::new(),
             rand_state: None,
+            pending_pdict_writes: Vec::new(),
             initial_call: None,
             reductions: 0,
             last_calls: VecDeque::new(),

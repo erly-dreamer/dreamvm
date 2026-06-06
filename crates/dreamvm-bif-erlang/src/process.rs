@@ -114,8 +114,8 @@ use crate::io_format::{
     bif_io_setopts_1_shim, bif_io_setopts_2_shim,
 };
 use crate::rand_mod::{
-    bif_rand_export_seed_0_shim, bif_rand_seed_1_shim, bif_rand_seed_2_shim,
-    bif_rand_uniform_0_shim, bif_rand_uniform_1_shim,
+    bif_rand_export_seed_0_shim, bif_rand_normal_0_shim, bif_rand_normal_2_shim,
+    bif_rand_seed_1_shim, bif_rand_seed_2_shim, bif_rand_uniform_0_shim, bif_rand_uniform_1_shim,
 };
 // Trace BIF shims -- `erts_internal:trace/{3,4}` and related `erlang:trace_*`
 // are `wants_process = true` so they are NOT submitted to the inventory by the
@@ -7334,6 +7334,20 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 0,
         cost: crate::rand_mod::RAND_COST,
         func: bif_rand_export_seed_0_shim,
+    },
+    ProcessBifEntry {
+        module: "rand",
+        function: "normal",
+        arity: 0,
+        cost: 10,
+        func: bif_rand_normal_0_shim,
+    },
+    ProcessBifEntry {
+        module: "rand",
+        function: "normal",
+        arity: 2,
+        cost: 10,
+        func: bif_rand_normal_2_shim,
     },
     // --- erts_internal:trace/{3,4} -- session-less + session-scoped trace ---
     //
