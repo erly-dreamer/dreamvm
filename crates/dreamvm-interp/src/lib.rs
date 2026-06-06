@@ -1998,18 +1998,23 @@ fn dispatch_net_kernel(func_name: &str, arity: u32, init_args: Option<&InitArgs>
                 erly_symbols::Atom::from_utf8(answer).expect("static atom"),
             ))
         }
-        // net_kernel:dflag_unicode_io(Pid) -> boolean()
+        // net_kernel:dflag_unicode_io(Pid) -> true
         //
-        // OTP's io.erl bc_req/3 calls this to decide whether the target
-        // I/O server's node supports Unicode I/O.  In DREAM, local
-        // file_io_server processes always run in the same VM and always
-        // support Unicode; return `true` unconditionally.
+        // OTP's `io.erl::bc_req/3` calls this to decide whether to send an
+        // io_request with an explicit encoding field (true -> send as-is, e.g.
+        // `{get_line, unicode, Prompt}`) or strip the encoding for backward
+        // compatibility (false -> `{get_line, Prompt}`). DREAM's local
+        // file_io_server processes are always unicode-capable; returning `true`
+        // keeps the 3-element form intact so `file_io_server:io_request/2`
+        // routes to the correct arity-3 clause instead of the arity-2
+        // backward-compat clause (which only handles bare-atom requests like
+        // `{setopts, Opts}` and `{get_line, Prompt}`).
         //
-        // Without this intercept, the call autoloads net_kernel.beam,
-        // which attempts gen_server:call({net_kernel, ...}) -- a registered
-        // name that is not running -- and hangs or raises noproc.
-        //
-        // OTP source: lib/kernel/src/net_kernel.erl dflag_unicode_io/1.
+        // OTP source: `lib/kernel/src/net_kernel.erl::dflag_unicode_io/1` is a
+        // NIF stub (`erlang:nif_error(undef)`) -- DREAM cannot run it. Returning
+        // `true` is the correct answer for all local processes in a DREAM node
+        // (single-tenant, always unicode). The `false` path in `bc_req` is a
+        // backward-compat shim for pre-OTP-R16 nodes; it is never needed here.
         ("dflag_unicode_io", 1) => Some(Term::atom(
             erly_symbols::Atom::from_utf8(b"true").expect("static atom"),
         )),
@@ -2485,18 +2490,17 @@ fn dispatch_file_bif(
         ("make_link", 2) => delegate(bif_table, "make_link", args),
         // file:make_symlink(Existing, New) -> ok | {error, Posix}
         ("make_symlink", 2) => delegate(bif_table, "make_symlink", args),
-        // file:open/2, file:write/2, file:close/1 -- fall through to file.beam.
+        // file:open/2, file:write/2, file:close/1 -- fall through to OTP's file.beam.
         //
-        // With file_server_2 running (B2 green), file:open/2 routes through
-        // file_server_2 -> file_io_server:start_link and returns {ok, IoPid}.
-        // file:write/2 and file:close/1 dispatch via the Pid-based IoDevice path
-        // in file.erl (io_request protocol).  Intercepting these with
-        // prim_file:open/write/close bypasses the gen_server round-trip and
-        // returns a #file_descriptor{} Resource instead of a Pid -- breaking
-        // any caller that checks is_pid(Fd) or sends io_request messages.
+        // B3 (file_server_2 green): file:open/2 routes through file_server_2 ->
+        // file_io_server:start_link/3 and returns {ok, IoPid} -- a live Pid, not
+        // a prim_file #file_descriptor{} resource. Removing the prim_file intercept
+        // for open/2, write/2, and close/1 lets file.erl route through the gen_server
+        // protocol. file:close(Pid) sends {file_request,...,close} to file_io_server;
+        // file:write(Pid, Data) sends {io_request,...,{put_chars,latin1,Data}}.
         //
-        // These were previously intercepted pre-B3 when file_server_2 was not
-        // yet running.  B3 green means they must fall through.
+        // OTP source: lib/kernel/src/file.erl::open/2 (non-raw/non-ram path ->
+        // gen_server:call(file_server_2, {open, Name, ModeList})).
         //
         // file:copy(Source, Destination) -> {ok, BytesCopied} | {error, Reason}
         //

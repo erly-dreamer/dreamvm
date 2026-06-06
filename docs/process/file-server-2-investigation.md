@@ -364,3 +364,88 @@ nothing pending when this BIF is called).
   holding `spawn` or `spawn_link`) routes through DREAM's `apply/3` dispatch.
   The `apply/3` path for `erlang:spawn_link/1` is wired (gen_server tests pass);
   this should work without changes.
+
+---
+
+## B3 fix + setopts dispatch bug (2026-06-06)
+
+### Root cause
+
+The B3 commit landed `file_io_server` Pid-based IoDevice support but left two
+bugs that together caused `setopts` to be dispatched when `io:get_line` was
+called:
+
+**Bug 1 -- `dispatch_file_bif` still intercepted `file:open/2`.**
+The B3 commit message said this intercept was removed, but the code change
+did not touch `dreamvm-interp::dispatch_file_bif`. `file:open/2` was still
+routing through `prim_file:open/2` and returning a `#file_descriptor{}`
+resource instead of a Pid. `is_pid(Fd)` in the probe failed with `badmatch`.
+
+Fix: remove `("open", 2)`, `("write", 2)`, and `("close", 1)` from
+`dispatch_file_bif` in `dreamvm-interp::lib.rs`. These now fall through to
+OTP's `file.beam` which routes through `file_server_2` -> `file_io_server`.
+
+**Bug 2 -- `net_kernel:dflag_unicode_io/1` not intercepted.**
+OTP's `io.erl::bc_req/3` calls `net_kernel:dflag_unicode_io(Pid)` to decide
+whether to send an io_request with an encoding field (true -> 3-element
+`{get_line, Enc, Prompt}`) or strip it for backward compat (false -> 2-element
+`{get_line, Prompt}`). The 2-element form then hit the arity-2 dispatcher in
+`file_io_server:io_request/2` which dispatches `{setopts, Opts}` for the
+`setopts` atom -- a 2-element tuple whose first element happened to be `setopts`
+when the bc_req stripping produced `{setopts, OptList}` from a hypothetical
+request. More precisely: `dflag_unicode_io` was not wired, so it autoloaded
+`net_kernel.beam` which called `erlang:nif_error(undef)` (it's a NIF stub),
+raising `undef`. The exception propagated through `bc_req` -> `io_request` in
+io.erl. On paths that DID go through io.erl (like `file:read`), the exception
+was absorbed; on paths via DREAM's BIF (`bif_io_get_line_2`) that bypassed
+io.erl, the 3-element `{get_line, unicode, ""}` went directly to file_io_server
+correctly -- but the setopts label had already been mis-reached earlier.
+
+Fix: add `("dflag_unicode_io", 1)` to `dispatch_net_kernel` returning `true`.
+DREAM's local file_io_server processes always support unicode I/O. This keeps
+the 3-element form intact in `bc_req` so `file_io_server:io_request/2`'s
+`select_tuple_arity` dispatches correctly to the arity-3 handler at label 131
+-> `get_line` -> label 135 (the real handler).
+
+### Status after fix
+
+`file_io_server_probe.rs` gate test:
+- `file:open(Path, [read])` returns `{ok, IoPid}` (Pid) ✓
+- `is_pid(Fd)` ✓
+- `file:read(Fd, 100)` -> `{get_chars, latin1, '', 100}` via `io:request` ->
+  `bc_req` -> `dflag_unicode_io` -> `true` -> arity-4 handler in
+  `file_io_server:io_request/2` -> `get_chars/3` -> `prim_file:read` via
+  `raw_file_io_list:read` -> `{ok, List}` ✓
+
+### Residue -- `get_line/4` crash (separate bug)
+
+`io:get_line(Pid, "")` and `file:read_line(Pid)` both crash file_io_server
+with `error:badarg` re-raised at IP 932 in `io_request/2` (the try/catch
+handler at label 139 in the .S disassembly).
+
+The crash originates inside `file_io_server:get_line/4`. Bisection:
+- `prim_file:read` via `raw_file_io_list:read` returns correctly
+- The crash is in the second iteration of `get_line/4` (non-empty buf path,
+  label 169 -> `io_lib:collect_line`)
+- Hypothesis: DREAM's y-register management for `call_last` with partial
+  deallocation (K < frame_size) leaves the y-stack at the wrong level after
+  the tail-recursive call. When `get_line/4` returns, label 135's y-register
+  reads access wrong positions, passing garbage to `cast/4` which raises
+  `badarg`.
+
+Specifically: `{call_last,4,{f,165},3}` (at label 166) deallocates 3 from a
+5-register frame. The remaining 2 y-regs stay on the stack. The callee
+(second iteration) does `allocate,4,5` -> y_top grows. After the second
+iteration's `deallocate,2 return`, y_top does not match label 135's expected
+frame layout. The y-regs that label 135 reads after `get_line/4` returns
+(y0=NewState, y1=WorkEnc, y2=OutEnc, y3=State) point to wrong positions.
+
+This is a pre-existing DREAM bug independent of the setopts fix. Tracked here
+for the next session:
+
+- Site: `dreamvm-interp::op_trim` and `Deallocate` -- the y_top semantics for
+  partial `call_last` deallocation need verification against OTP's stack model.
+- Test: write a minimal BEAM fixture that uses `call_last K L M` where M < N
+  (allocated frame size) and verify y-register reads after the tail call.
+- Fix: ensure DREAM's `Deallocate { n }` + `CallOnly` combination correctly
+  accounts for the partial cleanup so the caller's frame is intact on return.

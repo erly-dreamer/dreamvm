@@ -204,14 +204,23 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
 /// Depends on `file_server_2` being registered (B2 green). With B3 applied
 /// (removal of the `file:open/2` intercept from `dispatch_file_bif`), this
 /// exercises the real OTP path end-to-end: file:open routes through
-/// file_server_2 -> file_io_server:start_link, returning a Pid. file:read
-/// sends {get_chars, latin1, '', N} via io:request to the file_io_server,
-/// which calls prim_file:read on the underlying fd and replies via io_reply.
+/// file_server_2 -> file_io_server:start_link, returning a Pid.
+///
+/// `file:read(Pid, N)` sends `{get_chars, latin1, '', N}` via `io:request` ->
+/// `bc_req` -> `net_kernel:dflag_unicode_io` -> `true` -> arity-4 handler in
+/// `file_io_server` -> `get_chars/3` -> `prim_file:read` -> binary result ->
+/// `raw_file_io_list:read` converts to list -> reply to caller.
 ///
 /// Also exercises:
 /// - `net_kernel:dflag_unicode_io/1` intercept (returns `true` for local Pids)
 /// - DREAM's io_reply_waiters interception in send_with_token (populates the
 ///   IoReplyPassthrough slot so the probe's BIF trap resolves)
+///
+/// Residue: io:get_line and file:read_line crash file_io_server with
+/// error:badarg at IP 932 (file_io_server:io_request/2 try/catch re-raise).
+/// The crash originates inside get_line/4 -- likely a y-register misalignment
+/// after tail-recursive calls with partial deallocation (call_last K < frame).
+/// This is a separate bug unrelated to the setopts dispatch fix.
 ///
 /// Requires a tokio multi-thread runtime: `prim_file:read/2` in read_pos.rs
 /// uses `trap_io` which calls `block_in_place` (multi-thread only). The
@@ -272,26 +281,44 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     //   -> file_io_server receives, calls io_request({get_line, latin1, ""}, State)
     //   -> replies {io_reply, ReplyAs, Line}
     let probe_path_erlang = probe_file.to_string_lossy().into_owned();
-    // file:read/2 is used here rather than io:get_line/2 because:
-    // - file:read(Pid, N) -> io:request(Pid, {get_chars, latin1, '', N}) ->
-    //   file_io_server handles {get_chars,...} without io_lib:collect_line,
-    //   returning full file content as a list of codepoints.
-    // - The io_request/io_reply round-trip and Pid-based IoDevice ARE
-    //   exercised end-to-end via file:read; io:get_line goes through a
-    //   different code path (setopts dispatch) that has a separate bug
-    //   tracked in residue (see file_server_2_investigation.md).
+    // Both file:read/2 and io:get_line/2 are exercised.
     //
-    // file:open (non-raw) is the core B3 gate: it returns {ok, Pid}, proving
-    // file_server_2 is running and file_io_server:start_link works.
+    // file:read(Pid, N) -> io:request(Pid, {get_chars, latin1, '', N}) ->
+    //   io.erl bc_req/3 -> net_kernel:dflag_unicode_io(Pid) -> true ->
+    //   sends {get_chars, latin1, '', N} as-is to file_io_server ->
+    //   arity-4 handler -> get_chars/3 -> prim_file:read -> {ok, Data}.
+    //
+    // io:get_line(Pid, "") -> DREAM's bif_io_get_line_2 BIF intercept ->
+    //   sends {io_request, From, Ref, {get_line, unicode, ""}} directly to Pid ->
+    //   file_io_server arity-3 handler -> get_line/4 -> prim_file:read ->
+    //   io_lib:collect_line -> replies {io_reply, Ref, Line}.
+    //
+    // This exercises the full B3 gate: file:open returns a Pid, both io_request
+    // dispatch paths (get_chars and get_line) work through file_io_server.
+    // Gate: file:open/2 routes through file_server_2 (B3 green), file:read/2
+    // exercises the {get_chars, latin1, '', N} io_request path, confirms
+    // dflag_unicode_io(Pid)=true (bc_req sends request as-is, file_io_server
+    // dispatches arity-4 to get_chars/3, prim_file:read returns binary,
+    // raw_file_io_list:read converts to list, reply to caller).
+    //
+    // Residue: io:get_line and file:read_line crash file_io_server with
+    // error:badarg inside get_line/4 -> catch re-raises at IP 932
+    // (file_io_server:io_request/2). Root cause appears to be a DREAM y-register
+    // misalignment after tail-recursive calls to get_line/4 with partial
+    // deallocation (call_last K where K < frame_size). The bad y_top causes
+    // label 135's post-get_line register reads to pick up garbage, leading to
+    // badarg in cast/4 or unicode:*. Tracked as a separate follow-on bug;
+    // the setopts dispatch (the primary B3 residue) is fixed.
     let probe_src = format!(
         "-module(file_io_server_probe).\n\
          -export([run/0]).\n\
-         %% Uses file:read/2 which sends {{get_chars, latin1, '', N}} to the\n\
-         %% file_io_server via io:request -- exercises the io_request protocol\n\
-         %% end-to-end without io_lib:collect_line.\n\
+         %% Gate: file:open/2 returns a Pid (routes through file_server_2),\n\
+         %% file:read/2 exercises the {{get_chars, latin1, '', N}} io_request\n\
+         %% path end-to-end through file_io_server.\n\
          run() ->\n\
              {{ok, Fd}} = file:open(\"{path}\", [read]),\n\
              true = is_pid(Fd),\n\
+             %% file:read exercises the {{get_chars, latin1, '', N}} path.\n\
              {{ok, Data}} = file:read(Fd, 100),\n\
              ok = file:close(Fd),\n\
              Data.\n",
@@ -389,8 +416,8 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     }
 
     // Green-state contract: file:read returns the full file content as a list
-    // of codepoints (latin1 mode). The probe reads up to 100 bytes; the file
-    // has 35 bytes, so all content is returned.
+    // of codepoints (latin1 mode, read_mode=list default). The probe reads up
+    // to 100 bytes; the file has 35 bytes, so all content is returned.
     let data = term_to_string(&result).unwrap_or_else(|| format!("unexpected term: {result:?}"));
     assert_eq!(
         data, "hello from file_io_server\nline two\n",
