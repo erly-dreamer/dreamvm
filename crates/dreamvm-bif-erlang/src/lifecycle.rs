@@ -15,9 +15,10 @@
 //!   all Erlang exception handling -- exactly OTP's contract.
 //!
 //! - `disconnect_node/1`: `erts/preloaded/src/erlang.erl` `disconnect_node/1`
-//!   delegates to `net_kernel:disconnect/1`. DREAM has no `net_kernel`;
-//!   v0.6 deferred -- returns `ignored` for now (OTP's return value when
-//!   distribution is not started).
+//!   delegates to `net_kernel:disconnect/1`. DREAM has no `net_kernel`; the
+//!   BIF reads the daemon-maintained node pool snapshot for the `false`
+//!   (not-connected) case and queues the disconnect for the event loop.
+//!   Self-disconnect and non-distributed returns `ignored`.
 //!
 //! - `set_cookie/{1,2}` / `get_cookie/{0,1}`: `erts/preloaded/src/erlang.erl`
 //!   delegates to `auth:set_cookie` / `auth:get_cookie`. DREAM has no
@@ -562,48 +563,74 @@ pub fn drain_disconnect_requests() -> Vec<String> {
     }
 }
 
+/// Check whether `node_name` is present in the BIF-layer node pool snapshot.
+///
+/// Consults both the visible and hidden peer snapshots that the daemon pushes
+/// after each `DreamNode::poll_all` cycle. This is the same store that
+/// `erlang:nodes/{0,1,2}` reads, so the answer is eventually-consistent within
+/// one poll cycle (~50ms) -- correct for `disconnect_node`'s needs: a node that
+/// was connected at call time is in the snapshot; a node never connected is not.
+fn is_node_in_pool(node_name: &str) -> bool {
+    read_visible_peers_bif().iter().any(|n| n == node_name)
+        || read_hidden_peers_bif().iter().any(|n| n == node_name)
+}
+
+/// Return the local node name as a `&str`, falling back to `"nonode@nohost"`.
+///
+/// Used by `bif_disconnect_node` to detect a self-disconnect attempt.
+fn local_node_name_str() -> &'static str {
+    LIVE_NODE_ATOM
+        .get()
+        .map(|a| a.as_str())
+        .unwrap_or("nonode@nohost")
+}
+
 /// `erlang:disconnect_node/1` -- disconnect a dist peer.
 ///
-/// OTP: delegates to `net_kernel:disconnect(Node)`. Returns `true` when a
-/// connection was active and has been closed, `false` when the node was
-/// already not connected, or `ignored` when distribution is not started.
+/// OTP: delegates to `net_kernel:disconnect(Node)`. Returns:
+/// - `ignored` when `Node == node()` (self-disconnect).
+/// - `ignored` when distribution is not started.
+/// - `false` when the node is not currently connected.
+/// - `true` when the node was connected; the disconnect is queued for the
+///   daemon's event loop to process asynchronously (typically <5ms).
 ///
 /// # DREAM implementation
 ///
-/// OTP's full synchronous contract (returns whether the node *was* connected)
-/// is not achievable from the BIF layer (layer 6): the connection pool lives
-/// in `dreamvm-node::DreamNode` at layer 9, and accessing it synchronously
-/// would either require an upward layer dependency (violating the architecture)
-/// or an async-BIF trap shape that is not yet in place.
+/// The connection pool lives in `dreamvm-node::DreamNode` at layer 9. A direct
+/// synchronous call from the BIF layer (layer 6) would violate the layered
+/// architecture. Instead, DREAM uses the same eventually-consistent node pool
+/// snapshot that `erlang:nodes/{0,1,2}` reads -- pushed by the daemon after each
+/// `DreamNode::poll_all` cycle. This gives correct `false` semantics for nodes
+/// that were never connected, and correctly returns `true` for live peers.
 ///
-/// DREAM's partial implementation:
-/// - Returns `ignored` when distribution is not started (correct OTP semantics).
-/// - Returns `true` when distribution is running: the disconnect request is
-///   queued in [`disconnect_queue`] for the daemon's event loop to process
-///   asynchronously. The actual disconnection fires on the next daemon loop
-///   iteration (typically <5ms). OTP callers that check the return value and
-///   re-check `nodes()` immediately may race with the disconnect completing;
-///   in practice `net_adm:disconnect_node/1` and production cluster scripts
-///   treat `true` as "disconnect was initiated", not "disconnect is complete".
-/// - Returns `false` is NOT yet implemented: DREAM would need a synchronous
-///   read of the connection pool to know if the node was connected. This is the
-///   remaining gap; it can be closed when the per-VM node handle is threaded
-///   through (same seam as the multi-scheduler refactor). Tracked in the
-///   Distribution section of `docs/process/backlog.md`.
+/// The disconnect itself is queued in [`disconnect_queue`]; the daemon drains it
+/// on the next event-loop iteration. OTP callers that re-check `nodes()` immediately
+/// after `disconnect_node` may observe a brief window where the peer is still
+/// listed; in practice `net_adm:disconnect_node/1` and cluster scripts treat
+/// `true` as "disconnect was initiated", not "disconnect is complete".
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl` `disconnect_node/1`.
+/// OTP source: `erts/preloaded/src/erlang.erl` `disconnect_node/1`;
+/// `lib/kernel/src/net_kernel.erl` `disconnect/1`.
 #[bif(module = "erlang", name = "disconnect_node", arity = 1, cost = 2)]
 pub fn bif_disconnect_node(node: Term) -> Result<Term, Exception> {
     match &node.0 {
         Repr::Atom(a) => {
             let name = a.atom().as_str();
-            if push_disconnect_request(name) {
-                // Distribution is running; disconnect queued.
-                Ok(atom_true())
-            } else {
-                // Distribution not started.
-                Ok(atom(b"ignored"))
+            // Self-disconnect: always ignored regardless of distribution state.
+            if name == local_node_name_str() {
+                return Ok(atom(b"ignored"));
             }
+            // Distribution not started.
+            if !IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(atom(b"ignored"));
+            }
+            // Distribution running but node is not in the connection pool.
+            if !is_node_in_pool(name) {
+                return Ok(atom(b"false"));
+            }
+            // Node is connected: queue the disconnect and report true.
+            let _ = push_disconnect_request(name);
+            Ok(atom_true())
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -990,6 +1017,8 @@ mod tests {
             // Temporarily set IS_ALIVE_OVERRIDE so the BIF thinks distribution is running.
             let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
             IS_ALIVE_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+            // Seed the node pool snapshot so the BIF sees "peer@host" as connected.
+            update_node_pool(vec![("peer@host".to_owned(), 1)], vec![]);
             // Drain any pre-existing requests so we get a clean count.
             let _ = drain_disconnect_requests();
 
@@ -1008,7 +1037,103 @@ mod tests {
                 "disconnect request should be queued"
             );
 
-            // Restore.
+            // Restore pool and alive flag.
+            update_node_pool(vec![], vec![]);
+            IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn disconnect_node_returns_false_when_node_not_connected() {
+        with_lifecycle_lock(|| {
+            let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+            IS_ALIVE_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+            // Pool is empty -- "ghost@host" is not connected.
+            update_node_pool(vec![], vec![]);
+
+            let node = atom_term("ghost@host");
+            let result = bif_disconnect_node_inner(node).expect("no exception expected");
+            match &result.0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "false",
+                    "not-connected node must return false"
+                ),
+                other => panic!("expected false atom, got {other:?}"),
+            }
+            // Nothing should have been queued.
+            assert!(
+                drain_disconnect_requests().is_empty(),
+                "no disconnect request should be queued for an unconnected node"
+            );
+
+            IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn disconnect_node_returns_ignored_for_self() {
+        with_lifecycle_lock(|| {
+            let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+            // Self-disconnect is ignored regardless of distribution state.
+            for alive in [false, true] {
+                IS_ALIVE_OVERRIDE.store(alive, std::sync::atomic::Ordering::Relaxed);
+                // The local node is "nonode@nohost" when LIVE_NODE_ATOM is unset.
+                let self_node = atom_term("nonode@nohost");
+                let result = bif_disconnect_node_inner(self_node).expect("no exception expected");
+                match &result.0 {
+                    Repr::Atom(a) => assert_eq!(
+                        a.atom().as_str(),
+                        "ignored",
+                        "self-disconnect must return ignored (alive={alive})"
+                    ),
+                    other => panic!("expected ignored atom, got {other:?}"),
+                }
+            }
+            IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn disconnect_node_returns_false_for_hidden_peer_absent_from_pool() {
+        with_lifecycle_lock(|| {
+            let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+            IS_ALIVE_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+            // Seed only a hidden peer; asking about a different node returns false.
+            update_node_pool(vec![], vec![("hidden@host".to_owned(), 2)]);
+
+            let node = atom_term("other@host");
+            let result = bif_disconnect_node_inner(node).expect("no exception expected");
+            match &result.0 {
+                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "false"),
+                other => panic!("expected false atom, got {other:?}"),
+            }
+
+            // Cleanup.
+            update_node_pool(vec![], vec![]);
+            IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn disconnect_node_returns_true_for_hidden_connected_peer() {
+        with_lifecycle_lock(|| {
+            let was_alive = IS_ALIVE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+            IS_ALIVE_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+            // Seed as a hidden peer.
+            update_node_pool(vec![], vec![("hidden@host".to_owned(), 3)]);
+            let _ = drain_disconnect_requests();
+
+            let node = atom_term("hidden@host");
+            let result = bif_disconnect_node_inner(node).expect("no exception expected");
+            match &result.0 {
+                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
+                other => panic!("expected true atom, got {other:?}"),
+            }
+            let drained = drain_disconnect_requests();
+            assert_eq!(drained, vec!["hidden@host"]);
+
+            update_node_pool(vec![], vec![]);
             IS_ALIVE_OVERRIDE.store(was_alive, std::sync::atomic::Ordering::Relaxed);
         });
     }
