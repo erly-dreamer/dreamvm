@@ -4408,6 +4408,85 @@ impl Scheduler {
         // absent, so no additional setup is needed for the allow gate.
     }
 
+    /// Pre-seed the OTP `application_controller` ETS table (`ac_tab`) so
+    /// that `application:get_env/2` returns values rather than raising
+    /// `badarg` in isolated test harnesses (no `application_controller`
+    /// gen_server running).
+    ///
+    /// `application_controller:get_env/2` does:
+    ///
+    /// ```erlang
+    /// ets:lookup_element(ac_tab, {env, AppName, Key}, 2, NotFound)
+    /// ```
+    ///
+    /// If `ac_tab` does not exist the 4-arg `lookup_element` raises `badarg`.
+    /// Creating the named table (empty) makes the lookup return `NotFound`
+    /// (i.e. `undefined`) for absent keys, which is the correct semantics
+    /// when no kernel application is loaded.
+    ///
+    /// Additionally, two kernel environment keys are pre-populated so that
+    /// `global:init/1`'s `application:get_env(kernel, connect_all)` and
+    /// `application:get_env(kernel, prevent_overlapping_partitions)` return
+    /// `{ok, true}` directly, bypassing the `application:set_env` path that
+    /// requires a live `application_controller` gen_server process.
+    ///
+    /// OTP source: `kernel/src/application_controller.erl::get_env/2`,
+    /// `kernel/src/global.erl::init/1` (lines 826-855).
+    pub fn init_otp_ac_tab_ets(&mut self) {
+        use dreamvm_ets::{TableOptions, TableType};
+        use dreamvm_term::{Repr, Term};
+        use erly_symbols::Pid as ErlPid;
+
+        // No-op if ac_tab already exists (full OTP boot created it).
+        if self.ets_registry.get_by_name("ac_tab").is_some() {
+            return;
+        }
+
+        let mk_atom = |this: &mut Self, s: &str| -> Term {
+            let idx = this.atom_table.intern(s).expect("atom table cap");
+            Term(Repr::Atom(idx))
+        };
+
+        let ac_tab_term = mk_atom(self, "ac_tab");
+        let owner = ErlPid::new(self.process_table().local_node().clone(), 0, 0, 0);
+
+        let opts = TableOptions {
+            table_type: TableType::Set,
+            named_table: true,
+            read_concurrency: true,
+            // public so application_controller:get_env can read it from any
+            // process (matches ac_tab's actual OTP options).
+            ..TableOptions::default()
+        };
+
+        let tid = match self
+            .ets_registry
+            .new_table(ac_tab_term, opts, owner.clone())
+        {
+            Ok(tid) => tid,
+            Err(_) => return, // race: already created between the is_some check and here
+        };
+
+        let tid_term = dreamvm_ets::TableId(tid.0).to_term();
+
+        // Insert {env, kernel, connect_all} => true and
+        // {env, kernel, prevent_overlapping_partitions} => true so that
+        // global:init/1's two application:get_env calls return {ok, true}
+        // immediately, bypassing the application:set_env path which
+        // requires a live application_controller gen_server.
+        let env = mk_atom(self, "env");
+        let kernel = mk_atom(self, "kernel");
+        let ca_key = mk_atom(self, "connect_all");
+        let pop_key = mk_atom(self, "prevent_overlapping_partitions");
+        let true_term = mk_atom(self, "true");
+
+        for app_key in [ca_key, pop_key] {
+            let key_tuple = Term(Repr::Tuple(vec![env.clone(), kernel.clone(), app_key]));
+            let row = Term(Repr::Tuple(vec![key_tuple, true_term.clone()]));
+            let _ = self.ets_registry.insert(&tid_term, &owner, row);
+        }
+    }
+
     /// Number of processes currently enqueued in the pool.
     pub fn process_count(&self) -> usize {
         self.pool.task_count()

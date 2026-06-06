@@ -1067,6 +1067,67 @@ fn bif_spawn_link(
 // ---------------------------------------------------------------------------
 // Shared spawn helper
 // ---------------------------------------------------------------------------
+// erlang:spawn_link/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:spawn_link/1` -- spawn-link a fun/0 process.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `spawn_link/1`:
+/// ```erlang
+/// spawn_link(F) when erlang:is_function(F, 0) ->
+///     erlang:spawn_link(erlang, apply, [F, []]);
+/// ```
+///
+/// DREAM implements this directly (without going through the preloaded module)
+/// to avoid depending on `erlang.beam` being autoloaded for a BIF that is
+/// called by `global:init/1` (`start_the_locker/1` and `start_the_registrar/0`
+/// both use `spawn_link(Fun)`).
+///
+/// Raises `error:badarg` if `F` is not a fun or has arity != 0
+/// (OTP: `badarg_with_info([F])`).
+#[bif(
+    module = "erlang",
+    name = "spawn_link",
+    arity = 1,
+    cost = 5,
+    wants_process = true
+)]
+fn bif_spawn_link_1(
+    caller: &Pid,
+    fun_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Validate: must be an arity-0 fun.
+    let (mod_idx, fun_idx, env) = match &fun_term.0 {
+        Repr::Fun(closure) if closure.arity == 0 => (
+            closure.module.clone(),
+            closure.function.clone(),
+            closure.env.clone(),
+        ),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    let caller_erl = caller.inner().clone();
+    let child_erl = match table.try_spawn_link(&caller_erl, SpawnOpts::default()) {
+        Ok(Some(pid)) => pid,
+        Ok(None) => return Err(Exception::badarg_no_interner()),
+        Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+    };
+    let child_pid_term = Term(Repr::Pid(Pid::new(child_erl.clone())));
+
+    // Record the spawn intent: dispatch the closure body with its captured env.
+    if let Some(proc) = table.get_mut(&child_erl) {
+        proc.spawn_intent = Some(SpawnIntent::Mfa {
+            module: mod_idx,
+            function: fun_idx,
+            args: env,
+        });
+    }
+
+    Ok(child_pid_term)
+}
+
+// ---------------------------------------------------------------------------
 
 /// Shared spawn implementation for `spawn/3` and `spawn_link/3`.
 ///
@@ -2239,21 +2300,44 @@ fn bif_monitor_2(
             _ => Err(target.clone()),
         },
         Repr::Tuple(elems) if elems.len() == 2 => {
-            // `{Name, Node}` form -- local-node optimisation: if Node
-            // equals the local node atom (or the v0.5 nonode placeholder),
-            // resolve the Name; otherwise badarg until distribution lands
-            // for the cross-node monitor signal.
-            let Repr::Atom(_name) = &elems[0].0 else {
+            // `{Name, Node}` form.
+            //
+            // Local-node optimisation (OTP `bif.c` `erts_monitor` -- if the
+            // node equals the local node, resolve the atom name locally and
+            // set up a normal process monitor): when `Node` is the local
+            // node atom, look up `Name` in the registry and treat the miss
+            // path exactly like the bare-atom noproc case.
+            //
+            // Remote-node form requires the distribution signal channel
+            // (cross-node monitor) which is deferred.  Raise badarg for
+            // remote nodes until dist lands.
+            //
+            // OTP source: `erts/emulator/beam/bif.c` `monitor_2` --
+            // `{Name, Node}` with `Node == node()` resolves via
+            // `erts_whereis_name_to_id`; remote falls through the
+            // `isDistributed` branch.
+            let Repr::Atom(name_idx) = &elems[0].0 else {
                 return Err(Exception::badarg_no_interner());
             };
-            let Repr::Atom(_node) = &elems[1].0 else {
+            let Repr::Atom(node_idx) = &elems[1].0 else {
                 return Err(Exception::badarg_no_interner());
             };
-            // v0.5: distribution-aware {Name, Node} monitor is deferred
-            // (multi-node monitors require the dist signal channel).
-            // Return badarg loud so the gap is surfaced by the empirical
-            // loop rather than silently faked.
-            return Err(Exception::badarg_no_interner());
+            // Check if Node is the local node (handles both the live
+            // daemon name and the `nonode@nohost` sentinel used in
+            // isolated test harnesses).
+            let local_node_str = table.local_node().as_str();
+            let is_local = node_idx.atom().as_str() == local_node_str
+                || node_idx.atom().as_str() == "nonode@nohost";
+            if !is_local {
+                // Cross-node monitor: requires distribution.  Badarg until
+                // dreamvm-distribution lands the dist-channel monitor path.
+                return Err(Exception::badarg_no_interner());
+            }
+            // Local: resolve the name the same way as the bare-atom path.
+            match table.whereis_name(name_idx) {
+                Some(RegName::Pid(p)) => Ok(p),
+                _ => Err(Term(Repr::Atom(name_idx.clone()))),
+            }
         }
         _ => return Err(Exception::badarg_no_interner()),
     };
@@ -6768,6 +6852,16 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 3,
         cost: SPAWN_LINK_COST,
         func: bif_spawn_link_shim,
+    },
+    // erlang:spawn_link/1 (Fun): spawn_link a fun/0, establishing a link.
+    // OTP source: `erts/preloaded/src/erlang.erl` `spawn_link/1`.
+    // Used by `global:init/1` via `start_the_locker/1` and `start_the_registrar/0`.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "spawn_link",
+        arity: 1,
+        cost: SPAWN_LINK_COST,
+        func: bif_spawn_link_1_shim,
     },
     ProcessBifEntry {
         module: "erlang",

@@ -1,48 +1,55 @@
-//! `global` module smoke investigation (#93).
+//! `global` module multi-node smoke verification (#93).
 //!
 //! OTP's `global` module is a pure-Erlang gen_server (kernel application,
 //! `global_name_server` registered process). These tests verify:
 //!
 //! - **Part A** -- Structural: `global.beam` loads and lowers to IR without error.
 //! - **Part B** -- Runtime: `global:start_link/0` completes on a single node.
-//!   This exercises the init/1 path: `process_flag/2`, `net_kernel:monitor_nodes`,
+//!   Exercises the `init/1` path: `process_flag/2`, `net_kernel:monitor_nodes`,
 //!   `erlang:nodes/2`, seven `ets:new` calls, `application:get_env`,
-//!   `init:get_argument`, `rand:seed`, and two `spawn_link` helper processes.
+//!   `init:get_argument`, `rand:seed`, and two `spawn_link/1` helper processes.
 //! - **Part C** -- API: `global:register_name(foo, self())` + `global:whereis_name(foo)`
-//!   round-trip on a single node.
+//!   round-trip on a single node.  Verifies the full `trans_all_known` locking
+//!   path via `gen_server:multi_call`.
 //!
-//! ## BIF gap surface (investigation 2026-06-06)
+//! ## BIF gaps resolved in this commit
 //!
-//! ### FIXED in this commit: `erlang:monitor/3` bare-atom `priority` option
+//! ### `erlang:spawn_link/1` (Fun) -- was undef
 //!
-//! `global:insert_lock/4` (called from `trans_all_known` -> `set_lock_on_nodes`
-//! -> `handle_call({set_lock, Lock}, ...)`) calls:
+//! `global:init/1` calls `start_the_locker/1` and `start_the_registrar/0`, both
+//! of which do `spawn_link(Fun)`.  The preloaded `erlang.erl` implements this as
+//! `spawn_link(erlang, apply, [F, []])`, but DREAM's preloaded `erlang` module is
+//! intercepted, not loaded from disk, so the 1-arg form was undef.  Fixed by
+//! adding `erlang:spawn_link/1` to `PROCESS_BIF_REGISTRY`.
+//! OTP source: `erts/preloaded/src/erlang.erl` `spawn_link/1`.
 //!
-//! ```erlang
-//! Ref = erlang:monitor(process, Pid, [priority]),
-//! ```
+//! ### `erlang:monitor/2,3` with `{Name, Node}` local form -- was badarg
 //!
-//! The `[priority]` list contains a bare atom, not a `{Key, Val}` tuple.  DREAM's
-//! `parse_monitor_opts` previously only handled tuples (`{alias, ...}`, `{tag,
-//! ...}`) and returned `badarg` for any other option shape.  Fixed: added a
-//! `"priority"` bare-atom arm to `parse_monitor_opts` (accept + ignore; no
-//! priority monitor scheduling at v0.6).
-//! OTP source: `erts/emulator/beam/bif.c::erts_monitor_opts` line 680.
-//! Unit test: `process::tests::monitor_3_priority_bare_atom_option_accepted`.
+//! `gen_server:multi_call/3,4` (used by `global`'s `trans_all_known` locking
+//! path) calls `erlang:monitor(process, {Name, Node}, [{tag, Alias}])` for each
+//! target node.  When `Node` is the local node, DREAM previously raised `badarg`
+//! for the `{Name, Node}` monitor form unconditionally.  Fixed: local-node
+//! `{Name, Node}` monitors now resolve `Name` in the registry and behave like
+//! the bare-atom monitor form (immediate noproc DOWN on miss, normal monitor on
+//! hit).
+//! OTP source: `erts/emulator/beam/bif.c` `monitor_2` -- `{Name, Node}` with
+//! `Node == node()` resolves via `erts_whereis_name_to_id`.
 //!
-//! ### FIXED (#111): logger ETS pre-seeded in Scheduler::build
+//! ### `application:get_env/2` badarg without `ac_tab` -- required pre-seeding
 //!
-//! `Scheduler::build` now calls `init_otp_logger_ets()` unconditionally so
-//! every `Scheduler::new` call (including the `drive()` helper here) has the
-//! logger ETS table pre-seeded.  `proc_lib:crash_report` ->
-//! `logger_config:get(ets:whereis(logger), primary)` no longer raises
-//! `badarg` in isolated harnesses.  Part B + C tests are un-ignored.
+//! `global:init/1` calls `application:get_env(kernel, connect_all)`.
+//! `application_controller:get_env/2` does `ets:lookup_element(ac_tab, ...)`;
+//! `ac_tab` did not exist in the isolated test harness.  Fixed by adding
+//! `Scheduler::init_otp_ac_tab_ets()`, which pre-seeds `ac_tab` with the two
+//! kernel env keys `global:init/1` reads, bypassing the `application:set_env`
+//! path that requires a live `application_controller` gen_server.
+//! OTP source: `kernel/src/application_controller.erl::get_env/2`,
+//! `kernel/src/global.erl::init/1` lines 826-855.
 //!
-//! ### Out-of-scope for single-node
+//! ## Out-of-scope for single-node
 //!
 //! - `erlang:monitor_node/3` with `[allow_passive_connect]` -- multi-node only
-//!   (`lock_on_known_node_known/2` path).  Completely absent from DREAM.
-//!   Backlog entry exists.
+//!   (`lock_on_known_node_known/2` path).  Backlog entry exists.
 //! - `erlang:system_info(creation)` -- only in `inform_connection_loss/2`,
 //!   fires on node disconnect with `prevent_overlapping_partitions=true`.
 //!   Not a single-node blocker.
@@ -54,8 +61,8 @@
 //! `global_name_server` is started by the kernel supervisor's `start_distribution`
 //! child set (`kernel.erl:254-259`).  Until Chain A (#36 real OTP
 //! `application_controller.beam` gen_server boot) is complete, `global` does NOT
-//! start automatically at node boot -- it must be started manually for testing.
-//! The Part B + C tests start it manually to isolate the BIF surface.
+//! start automatically at node boot -- tests start it manually to isolate the
+//! BIF surface.
 //!
 //! ## Global module architecture note
 //!
@@ -165,6 +172,16 @@ fn drive(
     // Fix for #111: isolated Scheduler helpers must call this explicitly.
     sched.init_otp_logger_ets();
 
+    // Pre-seed the application_controller ETS table (ac_tab) so that
+    // application:get_env/2 returns {ok, Val} / undefined rather than
+    // raising badarg (ets:lookup_element on a non-existent named table).
+    // Also pre-populates {env, kernel, connect_all} and
+    // {env, kernel, prevent_overlapping_partitions} to bypass the
+    // application:set_env path in global:init/1 (which requires a live
+    // application_controller gen_server process).
+    // OTP source: application_controller.erl::get_env/2; global.erl::init/1.
+    sched.init_otp_ac_tab_ets();
+
     // Add extra paths first (kernel, stdlib), then smoke dir.
     for p in extra_paths {
         sched.code_path_mut().add_pathz(p.clone());
@@ -242,45 +259,28 @@ fn global_beam_loads_and_lowers_to_ir() {
 
 // ---------------------------------------------------------------------------
 // Part B: runtime -- global:start_link/0 succeeds on a single node
-//
-// The monitor/3 [priority] BIF gap is fixed.  The logger ETS harness issue
-// is resolved (#111): Scheduler::build now pre-seeds the logger ETS table.
 // ---------------------------------------------------------------------------
 
 /// `global:start_link/0` on a single node.
 ///
 /// Tests that `global.beam` starts as a gen_server without the kernel
-/// supervisor (manually started).  The init/1 path exercises:
+/// supervisor (manually started).  The `init/1` path exercises:
 ///   - `process_flag/2` (async_dist, trap_exit)
 ///   - `net_kernel:monitor_nodes/2` -> `process_flag({monitor_nodes, MapOpts}, Flag)`
 ///   - `erlang:nodes/2` with map opts
 ///   - seven `ets:new/2` calls (global_locks, global_names, global_names_ext,
 ///     global_pid_names, global_pid_ids, global_lost_connections,
 ///     global_node_resources)
-///   - `application:get_env/2` (returns `undefined`; takes init:get_argument path)
-///   - `init:get_argument/1`
-///   - `application:set_env/4`
-///   - `rand:seed/2` (needs rand.beam auto-loaded from stdlib ebin)
+///   - `application:get_env/2` (satisfied by `ac_tab` pre-seed)
+///   - `rand:seed/2` (stdlib ebin on code path)
 ///   - `rand:uniform/1`
 ///   - `erlang:put/2` (process dictionary)
-///   - two `spawn_link/1` calls (the_locker, the_registrar helper processes)
+///   - two `erlang:spawn_link/1` calls (the_locker, the_registrar helpers)
 ///
-/// When start_link returns `{ok, Pid}`, the result is verified. On failure
-/// the test prints the exception and fails.
+/// When start_link returns `{ok, Pid}`, the result is verified.
 ///
 /// OTP source: `global.erl::init/1` (lines 773-870).
-///
-/// ## Current failure mode (after #111 logger ETS fix)
-///
-/// The logger ETS issue is resolved: the crash no longer badargs inside
-/// `proc_lib:crash_report`.  The new failure is `{undef, [{gen_server, init_it,
-/// 6, []}, ...]}` -- `gen_server:init_it/6` is undef because the `drive()`
-/// helper's code-path autoload of `gen_server.beam` from `stdlib_ebin` fails
-/// (autoload gap in the isolated harness or a missing OTP beam in the test
-/// environment).  This is a pre-existing BIF/autoload gap, not the logger ETS
-/// issue.  The test remains ignored until the autoload gap is resolved.
 #[test]
-#[ignore = "gen_server:init_it/6 undef in isolated harness autoload path -- pre-existing gap unrelated to logger ETS fix (#111)"]
 fn global_start_link_single_node() {
     let erlc = match erlc_path() {
         Some(e) => e,
@@ -320,19 +320,21 @@ fn global_start_link_single_node() {
 
 // ---------------------------------------------------------------------------
 // Part C: API round-trip -- register_name + whereis_name
-//
-// Both BIF gaps are fixed: monitor/3 [priority] and logger ETS (#111).
 // ---------------------------------------------------------------------------
 
-/// `global:register_name(foo, self())` followed by `global:whereis_name(foo)`
+/// `global:register_name(myproc, self())` followed by `global:whereis_name(myproc)`
 /// on a single node.
 ///
-/// The logger ETS issue (#111) is resolved.  Remaining blocker: the
-/// `drive()` helper's autoload path for `gen_server.beam` fails with
-/// `{undef, [{gen_server, init_it, 6, []}, ...]}` -- same gap as
-/// `global_start_link_single_node`.
+/// Verifies the full `trans_all_known` locking path:
+/// - `gen_server:multi_call([node()], global_name_server, {set_lock, Id})` acquires
+///   a global lock via `erlang:monitor(process, {global_name_server, node()}, [{tag, Alias}])`.
+/// - The `{Name, Node}` monitor form now resolves locally (fixed in this commit).
+/// - `gen_server:multi_call` delivers the reply via the alias-based protocol.
+/// - The second node sees the first's PID via `global:whereis_name/1`.
+///
+/// OTP source: `global.erl::register_name/2,3`, `trans_all_known/1`,
+/// `set_lock_on_nodes/2` (lines 452-466, 1728-1760, 1765-1780).
 #[test]
-#[ignore = "gen_server:init_it/6 undef in isolated harness autoload path -- pre-existing gap unrelated to logger ETS fix (#111)"]
 fn global_register_and_whereis_single_node() {
     let erlc = match erlc_path() {
         Some(e) => e,
