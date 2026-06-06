@@ -1,0 +1,1596 @@
+//! Scheduler run-loop core: `run_one`, `run`, `run_entry`, `spawn`, and parking helpers.
+//!
+//! Moved from `lib.rs` as part of Phase 5 of the `dreamvm-sched` god-object
+//! decomposition. See `docs/design/sched-decomposition.md` Phase 5.
+
+pub(crate) mod drain;
+pub(crate) mod exit_policy;
+pub(crate) mod module_load;
+
+use std::sync::Arc;
+
+use dreamvm_config::BootMode;
+use dreamvm_error::Class as ExceptionClass;
+use dreamvm_gc::ForceCloseResourceDropHook;
+use dreamvm_interp::{
+    Dispatcher, InterpError, LatencyPolicy, ProcessBifCtx, ProcessImpl, SchedulerInfo,
+    SchedulingPolicy,
+};
+use dreamvm_ir::DreamModule;
+use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, SpawnOpts};
+use dreamvm_resources::{async_bif, socket_delivery};
+use dreamvm_term::{Repr, Term};
+use erly_symbols::Pid as ErlPid;
+
+use crate::{
+    EntryPoint, Priority, RunResult, Scheduler, Task, atom_undefined_from_table,
+    build_long_schedule_msg, emit_gc_monitor_messages, max_heap_size_do_kill,
+    maybe_emit_exit_trace, mfa_term_at_ip,
+};
+
+impl Scheduler {
+    /// Render `pid` as `<{pid:?}>` or `<{pid:?}:registered_name>` if the
+    /// process holds a registered name. Used by env-gated traces
+    /// (`dreamvm-exception`, `dreamvm-trap-resume`, ...) so a fresh agent
+    /// reading the dump can tell `pid=Pid(3)` is `logger_server` without
+    /// grepping dispatch lines for the `register_name` call.
+    fn fmt_pid(&self, pid: &ErlPid) -> String {
+        match self.table.name_of_pid(pid) {
+            Some(name) => format!("{pid:?}:{}", name.atom().as_str()),
+            None => format!("{pid:?}"),
+        }
+    }
+
+    /// Spawn a new process that will execute `entry` against `module`.
+    ///
+    /// The process is registered in the `ProcessTable` and enqueued on the
+    /// latency pool's run queue. Priority is read from `opts.flags.priority`
+    /// so the caller has a single consistent place to express scheduling intent.
+    ///
+    /// Returns the canonical PID of the new process.
+    pub fn spawn(&mut self, module: DreamModule, entry: EntryPoint, opts: SpawnOpts) -> ErlPid {
+        // Derive run-queue priority from opts so the priority expressed by
+        // the caller is consistent with what is recorded on the spawned
+        // Process. Defaults to Normal when not specified.
+        let priority = Priority::from_process_priority(
+            opts.priority
+                .unwrap_or(dreamvm_process::ProcessPriority::Normal),
+        );
+
+        // 1. Register in ProcessTable (sets status = Runnable).
+        let erl_pid = self.table.spawn(opts);
+
+        // 2. Resolve entry function IP. If the function is not present in the
+        //    module, C BEAM raises `undef` rather than executing whatever
+        //    instruction sits at bytecode offset 0 (`beam_emu.c:547-558`
+        //    routes through `call_error_handler` with `am_undefined_function`;
+        //    `beam_common.c:1310-1314` sets `freason = EXC_UNDEF` when no
+        //    handler resolves). Mirror the `drain_spawn_intents` noproc path:
+        //    exit the freshly-registered process abnormally and return its pid
+        //    without enqueueing a Task, so no garbage runs.
+        let arity = entry.args.len() as u32;
+        let entry_ip = module
+            .functions
+            .iter()
+            .find(|f| f.name == entry.function && f.arity == arity)
+            .and_then(|f| module.label_offsets.get(&f.entry).copied());
+        let entry_ip = match entry_ip {
+            Some(ip) => ip,
+            None => {
+                let undef_reason = Term(dreamvm_term::Repr::Atom(
+                    self.env
+                        .atom_table
+                        .intern("undef")
+                        .expect("atom table cap exceeded"),
+                ));
+                maybe_emit_exit_trace(&mut self.table, &erl_pid, undef_reason.clone());
+                self.table
+                    .exit_process(&erl_pid, ExitReason::Abnormal(undef_reason));
+                return erl_pid;
+            }
+        };
+
+        // 3. Build the interpreter-side execution state.
+        let pid_term = self
+            .table
+            .get(&erl_pid)
+            .expect("just spawned; must be present")
+            .pid
+            .clone();
+        let mut interp = ProcessImpl::<LatencyPolicy>::new(pid_term);
+        interp.set_args(&entry.args);
+        interp.ip = entry_ip;
+
+        // 4. Build the Task and enqueue.
+        let task = Task::new(
+            self.table
+                .get(&erl_pid)
+                .expect("just spawned; must be present")
+                .pid
+                .clone(),
+            interp,
+            module,
+            entry.function,
+            priority,
+        );
+
+        self.pool.enqueue(erl_pid.clone(), task, priority);
+        erl_pid
+    }
+
+    /// Drive one process for one slot.
+    ///
+    /// Picks the highest-priority runnable process, runs it for one
+    /// scheduler slot, and returns the outcome. Returns `RunResult::Drained`
+    /// if no runnable processes remain.
+    ///
+    /// On normal return the process is marked exited and removed from the pool.
+    /// On uncaught exception the process is marked exited and the error is
+    /// returned. On `WaitingForMessage` the process is parked (left in the task
+    /// map but removed from the run queue) until a message wakes it. On
+    /// interpreter fault (a framework invariant violation) this method panics --
+    /// per `docs/stewardship/resilience.md`, fail-fast is the correct response
+    /// to DREAM's own bugs.
+    ///
+    /// After each slot, `run_one` drains spawn intents and wakeups:
+    /// - **Spawn intents**: processes freshly registered by `bif_spawn_3` that
+    ///   carry a `SpawnIntent`. A `Task<P>` is created for each and enqueued.
+    /// - **Wakeups**: PIDs of processes that received a message this slot. Each
+    ///   `Waiting` process is woken by re-enqueueing it on the run queue.
+    pub fn run_one(&mut self) -> RunResult {
+        // Fire any timers due as of now (scheduler-polled expiry, option A).
+        // `expire_timers` delivers the timer message into each fired timer's
+        // target mailbox: `{timeout, Ref, Msg}` for `start_timer` timers,
+        // bare `Msg` for `send_after` timers, and nothing for a `receive ...
+        // after` timer (`ReceiveTimeout`) -- which instead flips the target
+        // Runnable and records its post-receive resume IP. All push the target
+        // into `pending_wakeups`; the `drain_table_signal_wakeups` call below
+        // then transitions those targets Waiting -> Runnable before
+        // `pool.dequeue`. This runs every slot, so a timer fires on the first
+        // slot at or after its deadline.
+        //
+        // Idle case (A4): when the run queue empties with a timer still
+        // pending, `run`/`run_entry` park on `next_timer_deadline` via
+        // `park_until_next_timer` and loop, so this still runs at the deadline
+        // even on an otherwise-idle node. When no timer is pending but alive
+        // tasks remain blocked on port I/O, `park_for_io` (notify-select, 10 ms
+        // cap) wakes the scheduler as soon as the port reader delivers data.
+        let now = dreamvm_timer::now_ms();
+        self.table.expire_timers(now);
+
+        // Drain any signal wakeups that were enqueued by exit_process (e.g.
+        // DOWN messages delivered when a monitored process exited last slot)
+        // or by timer expiry above. This must happen before pool.dequeue() so
+        // that processes woken by these are in the run queue before we check
+        // for Drained.
+        self.drain_table_signal_wakeups();
+
+        // Drain async socket and port messages into owner mailboxes (A7). A
+        // delivered message that targets a parked owner unparks it; this runs
+        // before pool.dequeue() so a freshly-woken owner is on the run queue
+        // before the Drained check (same contract as the wakeup drains above).
+        self.deliver_async_io_messages();
+
+        // Resume any process whose blocking-I/O BIF trap (K1) has completed: its
+        // driver task pushed the result, so write it into X[0] and unpark the
+        // process. Same contract as the drains above -- runs before pool.dequeue
+        // so a freshly-resumed process is on the run queue before the Drained
+        // check. This is the resume half of the BIF trapping convention.
+        self.resume_completed_traps();
+
+        // Drain the persistent DistInbox and apply every queued event to the
+        // ProcessTable (task #5 chunk 3). Non-blocking: the inbox uses
+        // Arc<Mutex<Vec>> and drain() returns immediately with an empty Vec if
+        // nothing is queued. Runs before pool.dequeue so events pushed by the
+        // dist coordinator in the previous cycle are visible to processes woken
+        // in this slot. This matches the BEAM slot-boundary semantics: messages
+        // queued externally are not visible until the next slot boundary.
+        self.drain_dist_inbox();
+
+        // Wedge sentinel (debug builds only, task #54).
+        //
+        // Invariant: every process with status `Runnable` MUST be in the run
+        // queue (`pool.in_queue`). A "Runnable but unenqueued" process is the
+        // wakeup-loss class of bug -- the producer flipped status without
+        // enqueueing, so the scheduler never schedules it and the process
+        // hangs silently.
+        //
+        // This O(n) scan fires at every slot boundary in debug builds. It is
+        // cheap relative to the slot itself; skip it in release builds where
+        // the overhead would compound over millions of slots.
+        //
+        // Recovery: auto-enqueue the wedged process so the bug is non-fatal
+        // even in a debug build running acceptance tests.
+        #[cfg(debug_assertions)]
+        self.check_wedge_invariant();
+
+        // Defensive ghost-pid skip: `Pool::remove_task` now calls
+        // `PriorityQueue::remove_by_pid` to scrub the run queue at exit time,
+        // so ghost entries (a pid in the queue with no backing Task) should
+        // not occur under normal operation.  However a `wake` that races past
+        // `remove_task` can still inject one, so the skip loop is kept as a
+        // fallback.  Skipping a ghost pid is OTP-faithful: a dead pid in the
+        // run queue is a no-op for scheduling.
+        let (erl_pid, task) = loop {
+            let candidate = match self.pool.dequeue() {
+                Some(pid) => pid,
+                None => {
+                    // No runnable processes. Check for spawn intents from
+                    // prior slots that haven't been drained yet (defensive).
+                    self.drain_spawn_intents();
+                    return RunResult::Drained;
+                }
+            };
+            if self.pool.get_task_mut(&candidate).is_some() {
+                // Re-borrow now that the existence check passed: the
+                // earlier `if let Some(...)` is the right shape for the
+                // existence check, but we want the mutable borrow here.
+                let task = self
+                    .pool
+                    .get_task_mut(&candidate)
+                    .expect("just verified task present");
+                break (candidate, task);
+            }
+            // Ghost pid: skip and pull the next one.
+        };
+
+        // Mark process as Running in the lifecycle table.
+        if let Some(proc) = self.table.get_mut(&erl_pid) {
+            proc.status = ProcessStatus::Running;
+        }
+
+        // Sync the trace-flag cache on ProcessImpl from the authoritative
+        // Process.flags.trace_flags at slot entry.  This keeps the fast-path
+        // `process.trace_flags != 0` guard in maybe_emit_call_trace accurate
+        // for the full slot without any per-call table lookup.  Trace-flag
+        // mutations (erts_internal:trace/{3,4}) write Process.flags; the next
+        // slot's sync picks up the change.
+        //
+        // OTP keeps trace flags directly on the PCB so the no-trace fast path
+        // is a field load; this mirrors that design.
+        task.interp.trace_flags = self
+            .table
+            .get(&erl_pid)
+            .map(|p| p.flags.trace_flags)
+            .unwrap_or(0);
+        // Sync the save_calls_depth cache alongside trace_flags.
+        task.interp.save_calls_depth = self
+            .table
+            .get(&erl_pid)
+            .and_then(|p| p.flags.save_calls_depth);
+
+        // Reset reduction budget for this slot.
+        task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
+
+        // Drive the process for one slot via the dispatcher.
+        // Wire the ProcessBifCtx so that spawn/send/self BIFs can reach the
+        // process table. The block scope ensures `proc_ctx` (and thus the
+        // mutable borrow of `self.table`) is dropped before the subsequent
+        // `self.table.exit_process(...)` calls below.
+        let (result, wakeups, signal_wakeups, loaded_modules, slot_elapsed) = {
+            let mut proc_ctx = ProcessBifCtx {
+                table: &mut self.table,
+                process_bif_table: &self.env.process_bif_table,
+                atom_table: &self.env.atom_table,
+                spawn_requests: Vec::new(),
+                wakeups: Vec::new(),
+                signal_wakeups: Vec::new(),
+                lists_ho_bif_table: Some(&self.env.lists_ho_bif_table),
+                maps_ho_bif_table: Some(&self.env.maps_ho_bif_table),
+                ets_bif_table: Some(&self.env.ets_bif_table),
+                ets_registry: Some(&mut self.env.ets_registry),
+                ets_ho_bif_table: Some(&self.env.ets_ho_bif_table),
+                module_table: Some(Arc::clone(self.env.modules.dispatch_table())),
+                code_server: Some(&mut self.env.code_server),
+                code_path: Some(&mut self.env.code_path),
+                loaded_modules: Vec::new(),
+                init_args: Some(&self.env.init_args),
+                // Port BIF dispatch: wire the port table so open_port/2,
+                // port_command/2, port_close/1, port_connect/2, and
+                // port_info/1,2 reach the scheduler's PortTable.
+                port_table: Some(&mut self.io.port_table),
+                halt_request: Some(&mut self.io.pending_halt),
+                persistent_term_table: Some(Arc::clone(&self.env.persistent_term_table)),
+                scheduler_info: Some(SchedulerInfo {
+                    scheduler_count: 1,
+                    scheduler_id: 1,
+                    smp_support: false,
+                    dist_buf_busy_limit: self.env.dist_buf_busy_limit,
+                }),
+            };
+            // K1: publish the running pid so a blocking-I/O BIF can attribute
+            // newly created socket/TLS resources to their owner process. Set
+            // before the dispatch, cleared after, so a BIF reads exactly the pid
+            // of the process executing it.
+            //
+            // system_monitor({long_schedule, N}) timing: wall-clock the dispatch
+            // slot.  OTP: `check_monitor_long_schedule` in `beam_common.c:347`
+            // checks `erts_system_monitor_long_schedule` after each context-out.
+            let slot_start = std::time::Instant::now();
+            async_bif::set_current_vm_state(Arc::clone(&self.env.async_bif_vm_state));
+            async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
+            // Task #39: install this VM's lifecycle + trace registries for
+            // the slot so `dreamvm_bif_erlang::{lifecycle, trace}` BIFs see
+            // *this* Scheduler's state rather than a process-wide global.
+            // Paired with `clear_current_vm` after dispatch so cross-VM
+            // contamination is impossible when two Schedulers run on the
+            // same thread sequentially.
+            dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
+            socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
+            let outcome = Dispatcher::new(
+                &mut task.interp,
+                &task.module,
+                &self.env.bif_table,
+                Some(&mut proc_ctx),
+            )
+            .run();
+            socket_delivery::clear_current_registry();
+            dreamvm_bif_erlang::clear_current_vm();
+            async_bif::clear_current_vm_state();
+            async_bif::clear_current_pid();
+            // Store elapsed as Duration for sub-ms precision comparison.
+            let slot_elapsed = slot_start.elapsed();
+            let wakeups = proc_ctx.wakeups;
+            let signal_wakeups = proc_ctx.signal_wakeups;
+            // Drain any modules that the `code:ensure_loaded` / `code:load_file`
+            // intercepts loaded this slot. The intercepts already spliced
+            // them into `proc_ctx.module_table` (the slot's eager snapshot);
+            // here we mirror those loads into `Scheduler::module_table` so
+            // the *next* slot's `ProcessBifCtx` is cloned from a table that
+            // already has them. Without this drain, every cross-slot
+            // first-touch of a freshly-loaded module misses, triggers an
+            // auto-load roundtrip, and the auto-load hook converges -- the
+            // observable behaviour is the same but with an extra round
+            // through `error_handler:undefined_function/3`.
+            let loaded_modules = std::mem::take(&mut proc_ctx.loaded_modules);
+            (
+                outcome,
+                wakeups,
+                signal_wakeups,
+                loaded_modules,
+                slot_elapsed,
+            )
+        };
+        for dm in loaded_modules {
+            self.register_module(dm);
+        }
+
+        // Accumulate per-process reduction counter.
+        //
+        // `fcalls` starts at `SLOT_BUDGET` (4000) and counts down as instructions
+        // execute.  Reductions consumed this slot = SLOT_BUDGET - max(0, fcalls).
+        // We add this to `Process::reductions` so `process_info(Pid, reductions)`
+        // can report a real value without accessing the interpreter's `ProcessImpl`.
+        //
+        // OTP: `rp->reds` is updated at context-switch time in
+        // `erts_context_switch` (`erl_process.c`).  DREAM mirrors this by
+        // accumulating at slot-boundary time (equivalent point in the DREAM
+        // schedule cycle).
+        if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+            let spent = (LatencyPolicy::SLOT_BUDGET - task.interp.fcalls.max(0)) as u64;
+            if let Some(proc) = self.table.get_mut(&erl_pid) {
+                proc.reductions = proc.reductions.saturating_add(spent);
+            }
+        }
+
+        // Scheduler wall-time accumulation (task #120).
+        //
+        // When measurement is enabled (`wall_time_enabled`), accumulate the
+        // elapsed slot time into both `total_us` and `active_us`. DREAM's single
+        // scheduler is always "active" when a slot fires (the pool only dequeues
+        // when a process is runnable; idle time = no slot at all). This mirrors
+        // OTP's `sched_wall_time_change(esdp, 1 /* working */)` / `... 0`
+        // bracket around each process context-switch.
+        //
+        // OTP source: `erts/emulator/beam/erl_process.c::erts_get_sched_wall_time`.
+        {
+            use std::sync::atomic::Ordering;
+            if self
+                .env
+                .vm_registries
+                .wall_time_enabled
+                .load(Ordering::Relaxed)
+            {
+                let elapsed_us = slot_elapsed.as_micros() as u64;
+                self.env
+                    .vm_registries
+                    .total_us
+                    .fetch_add(elapsed_us, Ordering::Relaxed);
+                self.env
+                    .vm_registries
+                    .active_us
+                    .fetch_add(elapsed_us, Ordering::Relaxed);
+            }
+        }
+
+        // system_monitor({long_schedule, N}) hook.
+        //
+        // Emit `{monitor, Pid, long_schedule, [{timeout,T},{in,{M,F,A}},{out,undefined}]}`
+        // when the wall-clock slot time exceeds the configured threshold.
+        //
+        // OTP: `check_monitor_long_schedule` in `beam_common.c:347` checks
+        // `erts_system_monitor_long_schedule` after each process context-out.
+        // The `in_fp` / `out_fp` MFA pointers are used for `{in,...}/{out,...}`;
+        // DREAM approximates with the module/function at the current IP.
+        {
+            // Check long_schedule threshold.
+            // Uses sub-ms precision: `slot_elapsed` is a `Duration`; threshold
+            // is stored in ms. OTP fires when `diff > threshold`; with
+            // threshold=0 this means any slot that takes > 0ns fires.
+            let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+            if let Some(mon_pid) = snap.pid.as_ref() {
+                let threshold = std::time::Duration::from_millis(snap.long_schedule_ms);
+                if snap.long_schedule_ms == 0 && !slot_elapsed.is_zero()
+                    || snap.long_schedule_ms > 0 && slot_elapsed > threshold
+                {
+                    let in_mfa_term = if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                        let module = task
+                            .interp
+                            .dispatch_module
+                            .as_deref()
+                            .unwrap_or(&task.module);
+                        mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table)
+                    } else {
+                        atom_undefined_from_table(&self.env.atom_table)
+                    };
+                    let elapsed_ms = slot_elapsed.as_millis() as u64;
+                    let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(erl_pid.clone())));
+                    let msg = build_long_schedule_msg(
+                        &pid_term,
+                        elapsed_ms,
+                        &in_mfa_term,
+                        &in_mfa_term,
+                        &self.env.atom_table,
+                    );
+                    let mon_pid_clone = mon_pid.clone();
+                    self.table.send(&mon_pid_clone, msg);
+                    // Wake the monitor process if it was parked on receive.
+                    if self
+                        .table
+                        .get(&mon_pid_clone)
+                        .map(|p| p.status == ProcessStatus::Waiting)
+                        .unwrap_or(false)
+                    {
+                        if let Some(proc) = self.table.get_mut(&mon_pid_clone) {
+                            proc.status = ProcessStatus::Runnable;
+                        }
+                        self.pool.wake(mon_pid_clone);
+                    }
+                }
+            }
+        }
+
+        // init:stop/{0,1} / init:reboot/0 intercept: if the slot set a halt
+        // request, surface it immediately. The application teardown sweep in
+        // `apply_app_master_exit_policy` / `deliver_node_teardown` is not
+        // re-run here (a `stop/reboot` call from an OTP app implies the app
+        // already intends to shut down; the daemon caller tears down after
+        // the loop exits via the existing EPMD-unregister / peer-disconnect
+        // path). A future v0.6 chunk can add a teardown drain loop here when
+        // `-shutdown_time` semantics are fully implemented.
+        if let Some(code) = self.io.pending_halt.take() {
+            return RunResult::HaltRequested(code);
+        }
+
+        // Process wakeups: re-enqueue any Waiting processes that received a message.
+        // ProcessTable::send does NOT change process status; the scheduler is the
+        // sole authority on when a process transitions Waiting -> Runnable and
+        // gets re-enqueued on the run queue.
+        for wake_pid in wakeups {
+            // Only wake if the process is actually Waiting (parked on receive).
+            if self
+                .table
+                .get(&wake_pid)
+                .map(|p| p.status == ProcessStatus::Waiting)
+                .unwrap_or(false)
+            {
+                if let Some(proc) = self.table.get_mut(&wake_pid) {
+                    proc.status = ProcessStatus::Runnable;
+                }
+                self.sync_task_priority(&wake_pid);
+                self.pool.wake(wake_pid);
+            }
+        }
+
+        // Signal wakeups: re-enqueue any Waiting processes that received a signal.
+        //
+        // A process parked on `receive` must be rescheduled when a typed signal
+        // arrives (Exit, Down, etc.) even if no matching message is in the
+        // mailbox. The signal will be processed at the next `LoopRec` boundary
+        // in the resumed slot.
+        //
+        // OTP: `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c` is called
+        // whenever a non-message signal is enqueued in the outer queue. It
+        // transitions the receiving process from `Waiting` to `Runnable` if it
+        // is parked in a receive.
+        for wake_pid in signal_wakeups {
+            if self
+                .table
+                .get(&wake_pid)
+                .map(|p| p.status == ProcessStatus::Waiting)
+                .unwrap_or(false)
+            {
+                if let Some(proc) = self.table.get_mut(&wake_pid) {
+                    proc.status = ProcessStatus::Runnable;
+                }
+                self.sync_task_priority(&wake_pid);
+                self.pool.wake(wake_pid);
+            }
+        }
+
+        // GC trigger: slot-boundary collection between wakeup drain and spawn drain.
+        //
+        // Collect the interpreter's live register contents as GC roots, push them
+        // into the process heap's young generation, then run `gc_minor`. The
+        // `ProcessHeap::gc_minor` implementation handles escalation to a full major
+        // sweep when the minor-GC counter saturates or the old generation is full,
+        // matching OTP's `garbage_collect` decision at `erl_gc.c:800`:
+        //
+        //   if (GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP))
+        //       ... minor_collection ...
+        //   else
+        //       ... major_collection ...
+        //
+        // The `ResourceDropHook` parameter is `None` at v0.2: no `Term::Resource`
+        // variant exists yet (that lands at A6+). When `dreamvm-resources` is
+        // integrated, the scheduler will pass `Some(&process_resource_hook)` here.
+        //
+        // This wiring exercises the GC path under real workloads (e.g. the
+        // gc_stress.beam fixture) so correctness is validated by the differential
+        // oracle rather than only by constructed-input unit tests.
+        //
+        // Set by max_heap_size_do_kill inside the GC block below. Declared here
+        // (outside the block) so the max_heap_size kill intercept after the block
+        // can read it and drive the exit cascade with reason `killed`.
+        let mut max_heap_killed = false;
+        {
+            // Collect live register values as roots. x_regs and y_stack are the
+            // interpreter's register file and frame stack. C BEAM passes only the
+            // `live`-tagged subset (the `live` operand from the next bytecode op;
+            // `objv = reg, nobj = live` at `beam_common.c:1325`, `:1386`, `:1654`).
+            // DREAM's v0.3 D2 ships the full 1024-slot x_regs array because
+            // `dreamvm-interp` does not yet thread the `live` operand through the
+            // dispatch loop. See `docs/crates/dreamvm-sched.md` "BEAM-compat
+            // deviations" for the narrow-path migration plan.
+            //
+            // TODO(v0.3+): once `dreamvm-interp` threads `live` through dispatch,
+            // narrow this root set to `task.interp.x_regs[..live]` to match BEAM.
+            // Compute the live extent of y_stack: up to max(y_top,
+            // deepest_catch_depth).  Slots in y_stack[..extent] are live
+            // (either currently addressed by y_top or latent -- preserved
+            // across an inner-catch shrink so a future raise_exception can
+            // lift y_top back over them).  Slots above extent can never be
+            // reached by any active catch frame, so they are safe to
+            // truncate once GC is done.
+            let y_gc_extent: usize = self
+                .pool
+                .get_task_mut(&erl_pid)
+                .map(|task| {
+                    let catch_depth = task
+                        .interp
+                        .catch_stack
+                        .iter()
+                        .map(|f| f.y_stack_depth as usize)
+                        .max()
+                        .unwrap_or(0);
+                    let extent = task.interp.y_top.max(catch_depth);
+                    extent.min(task.interp.y_stack.len())
+                })
+                .unwrap_or(0);
+
+            let roots: Vec<Term> = self
+                .pool
+                .get_task_mut(&erl_pid)
+                .map(|task| {
+                    task.interp
+                        .x_regs
+                        .iter()
+                        .chain(task.interp.y_stack[..y_gc_extent].iter())
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // Chain B trace + system_monitor hooks both need state from inside
+            // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
+            // needs `&mut ProcessTable`, conflicting with `&mut Process`).
+            // Read trace state before, and use a Cell + plain mutables to
+            // surface GC results after the block.
+            let (gc_tracer, heap_before_gc) = {
+                use dreamvm_bif_erlang::trace::process_trace_pair;
+                use dreamvm_process::trace_flags::TRACE_GC;
+                let (tf, tracer) = process_trace_pair(&self.table, &erl_pid);
+                let tracer = if tf & TRACE_GC != 0 { tracer } else { None };
+                let heap_before = self
+                    .table
+                    .get(&erl_pid)
+                    .map(|p| p.heap.young_len())
+                    .unwrap_or(0);
+                (tracer, heap_before)
+            };
+            // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
+            // path can read it after the borrow releases.
+            let did_gc_cell = std::cell::Cell::new(false);
+            // system_monitor hook state, populated inside the proc borrow and
+            // consumed after. `gc_elapsed` is nanosecond-precision so the
+            // long_gc threshold comparison works for sub-ms GCs.
+            let mut gc_did_run = false;
+            let mut gc_elapsed = std::time::Duration::ZERO;
+            let mut gc_heap_young: usize = 0;
+            let mut gc_heap_old: usize = 0;
+
+            if let Some(proc) = self.table.get_mut(&erl_pid) {
+                // Push live registers into young gen.  This is the v0.2 equivalent
+                // of BEAM's `test_heap` instruction pre-allocating space: BEAM stores
+                // its terms on the heap before executing; DREAM holds them in
+                // `ProcessImpl::x_regs` (Rust Vecs).  Explicitly copying them in here
+                // gives the GC meaningful young-gen content to evaluate.
+                for term in &roots {
+                    proc.heap.alloc(term.clone());
+                }
+                // Drain an explicit GC request from `erlang:garbage_collect/{0,1}`.
+                //
+                // `ProcessFlags::gc_requested` is set by those BIFs. It causes the
+                // GC to run even when `young_len() == 0` (the normal guard below
+                // would skip an empty young generation). Cleared here before the
+                // collection so a subsequent `garbage_collect/0` in the same slot
+                // can re-arm it.
+                //
+                // OTP equivalent: `garbage_collect_0` calls `erts_garbage_collect_nobump`
+                // synchronously. DREAM defers to the slot boundary because the BIF layer
+                // does not own the register file (the root set). The observable result is
+                // identical: the GC runs before the process executes any more instructions
+                // after the BIF returns.
+                //
+                // OTP source: `bif.c` `garbage_collect_0`.
+                let explicit_gc = proc.flags.gc_requested;
+                proc.flags.gc_requested = false;
+
+                // Run GC if the young generation has any content OR an explicit GC
+                // was requested.  `gc_minor` escalates automatically to `gc_major`
+                // when the escalation criteria are met (counter saturation or old-gen
+                // full).
+                //
+                // Hook: ForceCloseResourceDropHook -- wired at B2 (dreamvm-rust-process).
+                // Calls `ResourceRef::close()` on any `Repr::Resource` term the GC
+                // collects, ensuring the wrapped Rust value is dropped deterministically
+                // rather than waiting for the Arc refcount to reach zero. Replaces the
+                // P1-installed NoopResourceDropHook stub (post-mortem #5 / #9).
+                //
+                // system_monitor({long_gc, N}) timing: measure wall-clock elapsed
+                // around the GC sweep.  OTP: `erl_gc.c::start_time` stamped before
+                // the sweep, consumed by `monitor_long_gc` after.
+                let gc_start = std::time::Instant::now();
+                let should_gc = proc.heap.young_len() > 0 || explicit_gc;
+                if should_gc {
+                    let hook = ForceCloseResourceDropHook;
+                    proc.heap.gc_minor(&roots, Some(&hook));
+                    did_gc_cell.set(true);
+                }
+                gc_elapsed = gc_start.elapsed();
+                gc_did_run = should_gc;
+
+                // max_heap_size enforcement: after GC, check if the total
+                // live heap (young + old) exceeds the process's limit.
+                //
+                // OTP: `erl_gc.c::has_reached_max_heap_size` (line 3699) checks
+                // `used > MAX_HEAP_SIZE_GET(p)`; if true, `reached_max_heap_size`
+                // (line 3710) runs the logger and/or kill path depending on flags.
+                // `reached_max_heap_size` returns non-zero iff MAX_HEAP_SIZE_KILL
+                // is set; OTP callers kill the process on a non-zero return.
+                //
+                // The check runs after every GC, not just full sweeps, so
+                // `on_heap` mailbox length also counts (OTP counts message
+                // queue words in `total_heap_size`; DREAM approximates with
+                // mailbox len * 1 word each -- a conservative undercount that
+                // is safe: if the heap itself exceeds the limit without messages
+                // the process is still killed).
+                if let Some(limit) = proc.flags.max_heap_size {
+                    let heap_words = proc.heap.young_len() + proc.heap.old_len();
+                    // Count on-heap mailbox messages toward the limit.
+                    let mailbox_words = if !proc.flags.message_queue_data_off_heap {
+                        proc.mailbox.len()
+                    } else {
+                        0
+                    };
+                    let total = heap_words + mailbox_words;
+                    if total > limit {
+                        let should_kill = proc.flags.max_heap_size_kill;
+                        let should_log = proc.flags.max_heap_size_error_logger;
+                        if should_log {
+                            // OTP source: `erl_gc.c::reached_max_heap_size` line 3728:
+                            // `erts_send_error_term_to_logger` when `MAX_HEAP_SIZE_LOG`.
+                            // DREAM emits a `tracing::error!` to the runtime log since
+                            // the OTP error_logger subsystem is the Erlang-side
+                            // `logger` application (not wired at v0.6).
+                            // The log fires unconditionally of `kill`; OTP also logs
+                            // when kill=false (the "warn but don't kill" config).
+                            tracing::error!(
+                                total_heap_words = total,
+                                limit_words = limit,
+                                kill = should_kill,
+                                "max_heap_size limit reached"
+                            );
+                        }
+                        if should_kill {
+                            // Kill the process. Sets ProcessStatus::Exiting so
+                            // that the post-GC intercept below drives the full
+                            // exit cascade before normal result handling. The
+                            // returned `true` arms `max_heap_killed` so we know
+                            // to intercept even if the interpreter returned Ok.
+                            //
+                            // OTP: `erl_gc.c::reached_max_heap_size` returns
+                            // `MAX_HEAP_SIZE_KILL`; the caller at line 1175
+                            // invokes `erts_set_self_exiting(c_p, am_killed)`.
+                            max_heap_killed =
+                                max_heap_size_do_kill(proc, limit, &self.env.atom_table);
+                        }
+                    }
+                }
+
+                // Capture heap sizes for the system_monitor GC hooks below.
+                // Must happen inside this `proc` borrow before the borrow ends.
+                gc_heap_young = proc.heap.young_len();
+                gc_heap_old = proc.heap.old_len();
+            }
+
+            // system_monitor GC hooks (sm-1: large_heap, sm-2: long_gc).
+            //
+            // Executed OUTSIDE the `proc` borrow so `self.table` is available
+            // for message delivery.  The heap sizes were captured above.
+            //
+            // Read the parsed snapshot once after the GC so both threshold
+            // checks share the same consistent read.  This is always a fast
+            // path (no lock contention under single-scheduler) and the
+            // `large_heap == 0 && long_gc_ms == 0` fast-exit avoids the
+            // Term allocation entirely when no monitor is configured.
+            //
+            // OTP: `erl_gc.c:873-888` -- checked unconditionally after every
+            // GC sweep: `erts_system_monitor_long_gc` + `erts_system_monitor_large_heap`.
+            if gc_did_run {
+                let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+                // Call emit if a monitor pid is configured, regardless of
+                // threshold values: the threshold checks inside determine
+                // whether each individual message fires.  A threshold of 0
+                // means "fire on any measurable event", so we always call in
+                // and let the inner checks decide.
+                if let Some(ref mon_pid) = snap.pid {
+                    let mon_pid_clone = mon_pid.clone();
+                    emit_gc_monitor_messages(
+                        &mut self.table,
+                        &erl_pid,
+                        &self.env.atom_table,
+                        &snap,
+                        gc_heap_young,
+                        gc_heap_old,
+                        gc_elapsed,
+                    );
+                    // Wake the monitor process if it is parked on receive.
+                    if self
+                        .table
+                        .get(&mon_pid_clone)
+                        .map(|p| p.status == ProcessStatus::Waiting)
+                        .unwrap_or(false)
+                    {
+                        if let Some(proc) = self.table.get_mut(&mon_pid_clone) {
+                            proc.status = ProcessStatus::Runnable;
+                        }
+                        self.pool.wake(mon_pid_clone);
+                    }
+                }
+            }
+
+            // Chain B: emit gc_minor_start / gc_minor_end trace events now that
+            // the `proc` borrow is released and we can call `table.send()`.
+            // OTP: `trace_gc(p, am_gc_minor_start, ...)` / `am_gc_minor_end` in
+            // erl_trace.c:1439.  Emitted as a gc_start/gc_end pair.
+            if did_gc_cell.get()
+                && let Some(tracer_pid) = &gc_tracer
+            {
+                use dreamvm_bif_erlang::trace::emit_gc_event;
+                let heap_after = self
+                    .table
+                    .get(&erl_pid)
+                    .map(|p| p.heap.young_len())
+                    .unwrap_or(0);
+                emit_gc_event(
+                    &mut self.table,
+                    &erl_pid,
+                    tracer_pid,
+                    "gc_minor_start",
+                    heap_before_gc,
+                );
+                emit_gc_event(
+                    &mut self.table,
+                    &erl_pid,
+                    tracer_pid,
+                    "gc_minor_end",
+                    heap_after,
+                );
+            }
+
+            // Truncate y_stack latent slots: anything above y_gc_extent is
+            // now unreachable (no active catch frame can restore y_top above
+            // it) and was not a GC root, so dropping it here is safe.
+            // This converts the "max-seen" memory characteristic to
+            // "current" for processes that grow the Y-stack once then
+            // shrink.  The y_stack.len() >= y_top invariant is preserved
+            // because y_gc_extent >= y_top by construction.
+            if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                task.interp.y_stack.truncate(y_gc_extent);
+            }
+        }
+
+        // Drain spawn intents: create Tasks for all newly-spawned processes.
+        self.drain_spawn_intents();
+
+        // max_heap_size kill intercept.
+        //
+        // When the post-slot GC detected a heap-limit breach and set
+        // `max_heap_killed = true`, the `proc.status` is already
+        // `ProcessStatus::Exiting`. The `result` below is whatever the
+        // interpreter returned THIS slot (e.g. `Err(Yielded)`, `Ok(value)`,
+        // `Err(WaitingForMessage)`). If we let `match result` proceed normally
+        // the wrong handler fires: a `Yielded` arm would set status back to
+        // `Runnable` and re-enqueue the process, silently undoing the kill.
+        //
+        // Intercept here: drive the exit cascade immediately with reason
+        // `killed` (OTP: `erts_set_self_exiting(c_p, am_killed)` at
+        // erl_gc.c:1177; gc_SUITE.erl:202 confirms the DOWN reason is `killed`).
+        // The exit cascade (ProcessTable::exit_process) pushes DOWN signals to
+        // monitors and EXIT signals to linked processes, so observers receive
+        // the correct reason rather than never receiving anything.
+        if max_heap_killed {
+            let killed_atom = Term(dreamvm_term::Repr::Atom(
+                self.env
+                    .atom_table
+                    .intern("killed")
+                    .expect("atom table cap"),
+            ));
+            self.pool.remove_task(&erl_pid);
+            self.close_owned_ports(&erl_pid);
+            self.cleanup_owned_ets_tables(&erl_pid);
+            let node_down = self.apply_app_master_exit_policy(&erl_pid, &killed_atom);
+            maybe_emit_exit_trace(&mut self.table, &erl_pid, killed_atom.clone());
+            self.table
+                .exit_process(&erl_pid, ExitReason::Abnormal(killed_atom.clone()));
+            if let Some(reason) = node_down {
+                return RunResult::NodeTerminated(reason);
+            }
+            return RunResult::Exited(erl_pid, ExitReason::Abnormal(killed_atom), Term::from(0i64));
+        }
+
+        match result {
+            Ok(return_value) => {
+                // Process returned normally. Capture X[0] before removing the
+                // task so callers (e.g. `Vm::run_scheduled`) can read the result.
+                self.pool.remove_task(&erl_pid);
+                // Post-mortem #4: close ports owned by this process.
+                // OTP: `erts_do_exit_process` -> `erts_port_release` for each
+                // owned port. We close before `exit_process` so the port resources
+                // are freed before monitors/links see the death signal.
+                self.close_owned_ports(&erl_pid);
+                self.cleanup_owned_ets_tables(&erl_pid);
+                // B1b: a master exiting `normal` only takes the node down for a
+                // `permanent` app; check before exit_process consumes the pid.
+                let normal_atom = Term(dreamvm_term::Repr::Atom(
+                    self.env
+                        .atom_table
+                        .intern("normal")
+                        .expect("atom table cap"),
+                ));
+                let node_down = self.apply_app_master_exit_policy(&erl_pid, &normal_atom);
+                maybe_emit_exit_trace(&mut self.table, &erl_pid, normal_atom.clone());
+                self.table.exit_process(&erl_pid, ExitReason::Normal);
+                if let Some(reason) = node_down {
+                    return RunResult::NodeTerminated(reason);
+                }
+                RunResult::Exited(erl_pid, ExitReason::Normal, return_value)
+            }
+            Err(InterpError::WaitingForMessage { resume_ip }) => {
+                // Process blocked on receive. Park it: leave it in the task map
+                // but do not re-enqueue it. The process will be woken when a
+                // message arrives (via a future send that generates a wakeup).
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    proc.status = ProcessStatus::Waiting;
+                }
+                // Store the resume IP so the process resumes at the correct point.
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                }
+                self.pool.park(&erl_pid);
+                RunResult::Waiting(erl_pid)
+            }
+            Err(InterpError::WaitingForTimeout {
+                resume_ip,
+                timeout_ip,
+                timeout_ms,
+            }) => {
+                // Process blocked on `receive ... after T` with a finite T. Park
+                // it like `WaitingForMessage`, AND arm a receive-after timer so
+                // the scheduler wakes it when the deadline passes even if no
+                // message ever arrives.
+                //
+                // Two resume paths:
+                //   - a message arrives first -> the message-wakeup drain
+                //     re-enqueues the process at `resume_ip` (the LoopRec) and
+                //     `RemoveMessage` cancels this timer on a successful match;
+                //   - the timer fires first -> `expire_timers` records
+                //     `timeout_ip` as the resume point and flips the process
+                //     Runnable; `resume_after_timeout` sets `task.interp.ip =
+                //     timeout_ip` before re-enqueueing.
+                //
+                // OTP: `wait.execute` parks at the LoopRec label and the proc
+                // timer (set by `wait.src`/`wait.int`) overrides `c_p->i` to the
+                // post-`wait_timeout` instruction on expiry (`emu/msg_instrs.tab`).
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    proc.status = ProcessStatus::Waiting;
+                }
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                }
+                let deadline = dreamvm_timer::now_ms().saturating_add(timeout_ms);
+                self.table.arm_receive_timer(&erl_pid, deadline, timeout_ip);
+                self.pool.park(&erl_pid);
+                RunResult::Waiting(erl_pid)
+            }
+            Err(InterpError::Yielded { resume_ip }) => {
+                // A.3: the process exhausted its reduction budget (or called
+                // `erlang:yield/0`) at a reduction boundary. Unlike a receive,
+                // it stays `Runnable`: re-enqueue it at the tail of its priority
+                // class so every other runnable process at that priority runs
+                // before it resumes. This is what prevents a tight loop in one
+                // process from starving another runnable process.
+                //
+                // `fcalls` is reset to `SLOT_BUDGET` at the top of the next
+                // `run_one` slot that dequeues this PID, so the budget is fresh
+                // on resume.
+                //
+                // OTP: `erts_schedule` re-adds the process to its run queue when
+                // `fcalls` goes non-positive (`erl_process.c`).
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    proc.status = ProcessStatus::Runnable;
+                }
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                }
+                // Pick up any priority change made during the slot.
+                self.sync_task_priority(&erl_pid);
+                self.pool.reenqueue(erl_pid.clone());
+                RunResult::Yielded(erl_pid)
+            }
+            Err(InterpError::Trapped { resume_ip, future }) => {
+                // K1: the process called a blocking I/O BIF that trapped.
+                //
+                // The BIF returned `BifReturn::Trap(future)` directly. Install
+                // the future on the process's `pending_trap` slot;
+                // `resume_completed_traps` polls it.
+                //
+                // Park the process in the DISTINCT `TrapWaiting` state (NOT
+                // `Waiting`): its IP is already advanced past the call and X[0]
+                // holds a placeholder, so a message/signal/monitor-DOWN
+                // arriving mid-trap must NOT wake it prematurely. The SOLE
+                // exit from trap-park is `resume_completed_traps`.
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    proc.status = ProcessStatus::TrapWaiting;
+                    proc.pending_trap = Some(future.0);
+                }
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                }
+                self.pool.park(&erl_pid);
+                RunResult::Waiting(erl_pid)
+            }
+            Err(InterpError::Hibernate {
+                resume_ip,
+                resume_args,
+            }) => {
+                // The process called `erlang:hibernate/3`. The interpreter has
+                // already discarded the call stack and set up the resume context
+                // (`x_regs[0..arity]` = args, `ip` = the MFA entry,
+                // `dispatch_module` = the resume module). Two scheduler steps
+                // remain:
+                //
+                //   1. The hibernate full-sweep GC: collapse both heap
+                //      generations to the minimal footprint, rooting the resume
+                //      args so the MFA's arguments survive (OTP
+                //      `erts_garbage_collect_hibernate` full-sweeps with
+                //      `p->arg_reg[0..arity]` as roots, `erl_gc.c`). `ProcessHeap`
+                //      lives on the `Process` (not the interpreter `Task`), so the
+                //      shrink happens here.
+                //   2. Park as `Waiting` and record `resume_ip` = the MFA entry.
+                //
+                // Parking as `Waiting` (not the distinct `Hibernated` status)
+                // reuses the existing message/signal wake machinery verbatim:
+                // OTP does not expose a separate "hibernated" process status to
+                // Erlang (`process_info(Pid, status)` reports `waiting` for a
+                // hibernating process), so this is BEAM-faithful and avoids
+                // teaching every `== Waiting` wake gate about a second parked
+                // state. On the next message the process is woken Waiting ->
+                // Runnable and re-enters at the MFA entry with the collapsed
+                // stack -- it never returns to the hibernate caller.
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    let hook = ForceCloseResourceDropHook;
+                    proc.heap.hibernate(&resume_args, Some(&hook));
+                    proc.status = ProcessStatus::Waiting;
+                }
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = resume_ip;
+                }
+                self.pool.park(&erl_pid);
+                RunResult::Waiting(erl_pid)
+            }
+            Err(InterpError::Exception(exc)) => {
+                // Uncaught-exception trace: surfaces class + reason + first
+                // stack frame. Enable with
+                // `DREAM_LOG=dreamvm_sched::exceptions=trace`.
+                if tracing::enabled!(
+                    target: "dreamvm_sched::exceptions",
+                    tracing::Level::TRACE
+                ) {
+                    let frame0 = exc.captured_stack.as_deref().and_then(|s| {
+                        if let dreamvm_term::Repr::Cons(pair) = &s.0 {
+                            Some(format!("{:?}", pair.0))
+                        } else {
+                            None
+                        }
+                    });
+                    tracing::trace!(
+                        target: "dreamvm_sched::exceptions",
+                        pid = self.fmt_pid(&erl_pid).as_str(),
+                        class = ?exc.class,
+                        reason = ?exc.value,
+                        frame0 = frame0.as_deref().unwrap_or("none"),
+                        "uncaught_exception",
+                    );
+                }
+                // Uncaught exception: extract the reason term and determine exit kind.
+                //
+                // BEAM semantics: `erlang:exit(normal)` is a normal exit -- no
+                // signal propagation to linked processes, DOWN reason = `normal`.
+                // Only `Class::Exit` with reason atom `normal` qualifies; all
+                // other exception classes (error, throw) and non-normal exit
+                // reasons are treated as abnormal exits.
+                //
+                // OTP `beam_common.c::handle_error` -> `terminate_proc` shapes
+                // the exit reason as `{Value, Stack}` for the error class so a
+                // linked process / supervisor sees the failure site in
+                // `{'EXIT', From, Reason}`. DREAM mirrors: when
+                // `exc.captured_stack` is present (set by `raise_exception`
+                // at the uncaught-raise site for `Class::Error`), the
+                // propagated reason is `{value, stack}`; otherwise the bare
+                // value (Throw / Exit class, or no stack captured).
+                let reason_term = match (&exc.class, exc.captured_stack.as_deref()) {
+                    (ExceptionClass::Error, Some(stack)) => {
+                        dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![
+                            exc.value.clone(),
+                            stack.clone(),
+                        ]))
+                    }
+                    _ => exc.value.clone(),
+                };
+                let is_normal_exit = exc.class == ExceptionClass::Exit
+                    && matches!(&reason_term.0, dreamvm_term::Repr::Atom(a)
+                        if a.atom().as_str() == "normal");
+                self.pool.remove_task(&erl_pid);
+                // Post-mortem #4: close ports owned by this process.
+                self.close_owned_ports(&erl_pid);
+                self.cleanup_owned_ets_tables(&erl_pid);
+                if is_normal_exit {
+                    // `exit(normal)` is a clean process termination, not an
+                    // exception: C BEAM's `op_normal_exit` calls
+                    // `erts_do_exit_process(c_p, am_normal)` and the scheduler
+                    // returns normally (`beam_emu.c:505-514`). Report it as
+                    // `Exited` so callers (e.g. `run_entry`) see a successful
+                    // exit rather than `Err`.
+                    // B1b: `exit(normal)` from a master only takes a permanent
+                    // app's node down.
+                    let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
+                    maybe_emit_exit_trace(&mut self.table, &erl_pid, reason_term.clone());
+                    self.table.exit_process(&erl_pid, ExitReason::Normal);
+                    if let Some(reason) = node_down {
+                        return RunResult::NodeTerminated(reason);
+                    }
+                    RunResult::Exited(erl_pid, ExitReason::Normal, reason_term)
+                } else {
+                    // B1b: an abnormal master exit takes the node down for
+                    // permanent/transient apps (the start-type policy).
+                    let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
+                    maybe_emit_exit_trace(&mut self.table, &erl_pid, reason_term.clone());
+                    self.table
+                        .exit_process(&erl_pid, ExitReason::Abnormal(reason_term));
+                    if let Some(reason) = node_down {
+                        return RunResult::NodeTerminated(reason);
+                    }
+                    RunResult::Exception(erl_pid, InterpError::Exception(exc))
+                }
+            }
+            Err(InterpError::ModuleNotLoaded { module, resume_ip }) => {
+                // D1b auto-load hook: a cross-module call/apply targeted a module
+                // not in the dispatch table. Resolve + load it on the code path
+                // (OTP error_handler:undefined_function/3 -> code:ensure_loaded/1),
+                // then RE-RUN the slot at `resume_ip` (the same call instruction).
+                //
+                // Task #109: in Embedded mode the autoload attempt is skipped
+                // entirely. OTP: `code.erl:ensure_loaded/1` returns
+                // `{error, embedded}` without touching the code path.
+                // DREAM mirrors this by arming `failed_autoload` directly so the
+                // re-run raises a catchable `undef` (same path as `nofile`).
+                //
+                // Interactive mode: the two failure modes both arm `failed_autoload`
+                // so the dispatch site re-runs and raises a catchable undef
+                // (degrade-not-crash per resilience.md), but they have
+                // very different debugging stories:
+                //
+                // - **`Ok(false)` (NoFile).** The module name has no
+                //   `<module>.beam` on the code path. This is the OTP-compat
+                //   case (`code:ensure_loaded/1` returns `{error, nofile}`);
+                //   silent is correct.
+                // - **`Err(_)` (Parse / Lower / Io).** The `.beam` was
+                //   resolved on disk but loading failed. This is *almost
+                //   certainly a DREAM gap* (a missing BIF the lower needs,
+                //   a malformed user `.beam` is the only legitimate case),
+                //   and silently armed undef is what made the iter-14
+                //   "autoload-then-undef on an exported function" trace
+                //   misleading -- the dispatch site raised undef on the
+                //   MFA it was *trying* to resolve, never naming the
+                //   load error on the (different) module. Route the
+                //   error to the trace stream so a
+                //   `DREAM_LOG=dreamvm_interp=trace` run surfaces "load
+                //   failed: UnknownBif erlang:band/2" directly.
+                if self.env.boot_mode == BootMode::Embedded {
+                    // Embedded: skip disk search, arm undef immediately.
+                    dreamvm_interp::trace_autoload_entry(module.atom().as_str());
+                    dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "embedded");
+                    if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                        task.interp.ip = resume_ip;
+                        task.interp.failed_autoload = Some(module);
+                    }
+                } else {
+                    dreamvm_interp::trace_autoload_entry(module.atom().as_str());
+                    let load = self.ensure_module_loaded(&module);
+                    if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                        task.interp.ip = resume_ip;
+                        match load {
+                            Ok(true) => {
+                                // Loaded (or already present): clear any stale hint.
+                                dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "ok");
+                                task.interp.failed_autoload = None;
+                            }
+                            Ok(false) => {
+                                // NoFile: OTP-compat undef. Silent.
+                                dreamvm_interp::trace_autoload_exit(
+                                    module.atom().as_str(),
+                                    "nofile",
+                                );
+                                task.interp.failed_autoload = Some(module);
+                            }
+                            Err(detail) => {
+                                // Real load failure: surface for debuggability.
+                                dreamvm_interp::trace_autoload_exit(
+                                    module.atom().as_str(),
+                                    "error",
+                                );
+                                dreamvm_interp::trace_autoload_error(
+                                    module.atom().as_str(),
+                                    &detail,
+                                );
+                                task.interp.failed_autoload = Some(module);
+                            }
+                        }
+                    }
+                }
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    proc.status = ProcessStatus::Runnable;
+                }
+                self.pool.reenqueue(erl_pid.clone());
+                RunResult::Yielded(erl_pid)
+            }
+            Err(InterpError::ApplyFunRequested {
+                closure_entry_ip,
+                resume_ip,
+                cont,
+            }) => {
+                // #54 chunks 4-5, #135: a higher-order BIF returned `BifReturn::ApplyFunCall { cont }`.
+                //
+                // `setup_closure_entry` already set up the closure entry on the interpreter
+                // (sentinel on call_stack, ip = closure_entry_ip). Push the continuation
+                // onto `Process.pending_apply_fun` (a LIFO stack) and keep in `ApplyFunWaiting`
+                // so the next slot runs the closure body through the normal preemptible dispatch
+                // loop. Nested HO BIF calls push additional entries; each sentinel pop removes
+                // the innermost one.
+                //
+                // `resume_ip` is the instruction following the HO BIF call site (outer);
+                // `closure_entry_ip` is where the closure runs. Set `task.interp.ip =
+                // closure_entry_ip` so the next slot starts at the closure entry.
+                // `resume_ip` is stored on `PendingApplyFun.resume_ip` so the sentinel
+                // handler can return there after the HO BIF finishes.
+                //
+                // Invariant (Q5 in apply-fun design doc): `!pending_apply_fun.is_empty()`
+                // whenever `status == ApplyFunWaiting`. When both `pending_trap` and the
+                // top of `pending_apply_fun` are active, the trap represents the INNER
+                // (closer-to-running) closure I/O; the top `pending_apply_fun` entry is
+                // the OUTER HO BIF iteration. The scheduler MUST poll the trap first.
+                assert!(
+                    self.table
+                        .get(&erl_pid)
+                        .map(|p| p.pending_trap.is_none())
+                        .unwrap_or(true),
+                    "ApplyFunRequested with pending_trap already set -- Q5 invariant violated"
+                );
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    // The closure hasn't run yet -- it will run on the next slot.
+                    proc.status = ProcessStatus::Runnable;
+                    proc.pending_apply_fun.push(PendingApplyFun {
+                        continuation: (*cont).clone(),
+                        wait_signal: None,
+                        closure_entry_ip,
+                        resume_ip,
+                    });
+                }
+                // Point the interpreter at the closure entry AND install the
+                // continuation in the interp-side pending_apply_fun so that
+                // handle_sentinel_with_pending_apply_fun can find it during the
+                // next slot.
+                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                    task.interp.ip = closure_entry_ip;
+                    task.interp.pending_apply_fun.push(PendingApplyFun {
+                        continuation: *cont,
+                        wait_signal: None,
+                        closure_entry_ip,
+                        resume_ip,
+                    });
+                }
+                self.pool.reenqueue(erl_pid.clone());
+                RunResult::Yielded(erl_pid)
+            }
+            Err(other_err) => {
+                // Interpreter fault (framework invariant violation).
+                // Fail fast per docs/stewardship/resilience.md.
+                let (ip, dispatch_module, entry_module, y_stack_len, instr_desc, call_depth) =
+                    if let Some(task) = self.pool.get_task(&erl_pid) {
+                        let dm = task
+                            .interp
+                            .dispatch_module
+                            .as_ref()
+                            .map(|m| m.name.atom().as_str().to_string());
+                        let em = task
+                            .interp
+                            .module
+                            .as_ref()
+                            .map(|m| m.name.atom().as_str().to_string());
+                        let active = task
+                            .interp
+                            .dispatch_module
+                            .as_ref()
+                            .or(task.interp.module.as_ref());
+                        let instr = active
+                            .and_then(|m| m.instructions.get(task.interp.ip))
+                            .map(|i| format!("{:?}", i))
+                            .unwrap_or_else(|| "<no-instr>".into());
+                        (
+                            task.interp.ip,
+                            dm,
+                            em,
+                            task.interp.y_top,
+                            instr,
+                            task.interp.call_stack.len(),
+                        )
+                    } else {
+                        (0, None, None, 0, "<no-task>".into(), 0)
+                    };
+                panic!(
+                    "interpreter fault in process {:?} at ip={ip} dispatch_module={:?} entry_module={:?} y_stack_len={y_stack_len} call_depth={call_depth} instr={instr_desc}: {:?}",
+                    erl_pid, dispatch_module, entry_module, other_err
+                );
+            }
+        }
+    }
+
+    /// Park the (single, v0.4) scheduler until the next timer is due, when the
+    /// run queue is empty but a timer is still pending (A4 idle wakeup).
+    ///
+    /// Returns `true` if it parked (a timer is pending and the caller should
+    /// loop back into `run_one`, which will `expire_timers` and wake whatever
+    /// the timer fired); `false` if the system is genuinely idle (no pending
+    /// timers) and the caller should return `Drained`.
+    ///
+    /// When the nearest deadline is in the future, this sleeps the OS thread
+    /// for `deadline - now` ms, **or wakes early if port data arrives**
+    /// (the port idle-poll gap fix, task #73).
+    ///
+    /// The port-data wakeup is implemented with `tokio::sync::Notify`: each
+    /// port reader task fires `notify_one()` after every successful channel
+    /// send. When a tokio runtime is active and open ports exist, the park
+    /// awaits `select!(notify.notified() | sleep(wait_ms))` so the thread
+    /// wakes within one scheduler loop trip of the first byte arriving, rather
+    /// than sleeping for the full timer deadline.
+    ///
+    /// Falls back to `thread::sleep` when no tokio runtime is active (e.g.
+    /// synchronous test harnesses without a tokio context).
+    ///
+    /// OTP: a scheduler with an empty run queue blocks in `erts_sys_schedule`
+    /// (`scheduler_wait`, `erl_process.c`) on a timeout bounded by the next
+    /// timer-wheel deadline; the timer service wakes it via `erts_bump_timers`
+    /// (`time.c` / `erl_time_sup.c`). DREAM's single-thread equivalent is a
+    /// bounded `thread::sleep` (or notify-select) on `next_timer_deadline`.
+    pub(crate) fn park_until_next_timer(&mut self) -> bool {
+        let Some(deadline) = self.table.next_timer_deadline() else {
+            return false;
+        };
+        let now = dreamvm_timer::now_ms();
+        if deadline > now {
+            // Bounded sleep until the nearest deadline. Cap the per-iteration
+            // sleep so a pathologically large deadline cannot wedge the thread
+            // for an unbounded span; the loop re-checks after each nap.
+            let wait_ms = (deadline - now).min(60_000);
+
+            // Port idle-poll gap fix (#73): if there are open ports and a
+            // tokio runtime is active, sleep in an async select so port-data
+            // notifications wake us early instead of waiting the full timer
+            // interval. This is the core fix: a parked scheduler with a
+            // 30-second `receive...after` timer would previously not drain
+            // port data until the timer fired.
+            //
+            // `try_current()` is `Ok` whenever the scheduler thread is
+            // running inside a tokio runtime context (which is always true in
+            // the daemon and acceptance tests; may be false in bare-unit tests
+            // that create a Scheduler without tokio). We only take the async
+            // path when a runtime is already active so we never accidentally
+            // block_on from inside another async context (which would panic).
+            if !self.io.port_table.is_empty()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let notify = Arc::clone(self.io.port_table.data_notify());
+                handle.block_on(async move {
+                    let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        _ = notify.notified() => {}
+                        _ = &mut sleep => {}
+                    }
+                });
+                return true;
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        }
+        // Whether the deadline was already past or we just slept up to it, there
+        // is a due (or soon-due) timer: loop back so `run_one` expires it.
+        true
+    }
+
+    /// Park the scheduler for up to `max_wait_ms` milliseconds, waking early if
+    /// a port reader delivers data via `data_notify`.
+    ///
+    /// Used by `run()` and `run_entry()` when the run queue is empty, alive tasks
+    /// remain, and no timer is pending (the no-timer variant of the A4 idle
+    /// wakeup). Without this, the scheduler would busy-poll every 1 ms even when
+    /// all processes are blocked on port I/O and no data has arrived yet.
+    ///
+    /// When a tokio runtime is active and open ports exist, this awaits
+    /// `select!(data_notify.notified() | sleep(max_wait_ms))`, waking as soon as
+    /// the reader task fires its notify (i.e., within one scheduler loop trip of
+    /// the first byte arriving). Falls back to `thread::sleep(max_wait_ms)` when
+    /// no runtime is active (bare-unit-test contexts without tokio).
+    ///
+    /// OTP: a scheduler with an empty run queue and no pending timers blocks in
+    /// `scheduler_wait` (`erl_process.c`) until a pollset event wakes it --
+    /// equivalent to an unbounded notify-wait in DREAM's single-thread model.
+    /// `max_wait_ms` bounds the sleep so a scheduler that has no ports (and thus
+    /// no notify) still exits the park and re-checks the pool for liveness.
+    pub(crate) fn park_for_io(&mut self, max_wait_ms: u64) {
+        if !self.io.port_table.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let notify = Arc::clone(self.io.port_table.data_notify());
+            handle.block_on(async move {
+                let sleep = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
+                tokio::pin!(sleep);
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = &mut sleep => {}
+                }
+            });
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(max_wait_ms));
+    }
+
+    /// Drive all processes until the scheduler is drained.
+    ///
+    /// Loops over `run_one()` until `Drained` is returned: the pool is empty
+    /// and no more processes can run. `Exited` and `Exception` results are
+    /// consumed internally -- a process that exits or raises is removed from
+    /// the pool by `run_one()`; this method keeps driving the remaining
+    /// processes until the pool is fully empty.
+    ///
+    /// When the run queue empties but a `receive ... after` / `start_timer`
+    /// timer is still pending, the loop parks on the nearest deadline
+    /// (`park_until_next_timer`) instead of returning, so an otherwise-idle
+    /// node still fires its timers (A4).
+    ///
+    /// Use `run_one()` directly when you need to observe individual process
+    /// exits or exceptions before the pool drains.
+    pub fn run(&mut self) -> RunResult {
+        // Task #54 (2): once node-down is determined, we do NOT return
+        // immediately. `apply_app_master_exit_policy` has enqueued
+        // `exit(Master, shutdown)` to every remaining running master; we keep
+        // draining so those teardown trees actually run (each app gets its
+        // orderly `terminate/1`) before surfacing the termination. The FIRST
+        // node-down reason wins; a master dying during teardown does not
+        // overwrite it.
+        let mut node_termination: Option<Term> = None;
+        loop {
+            match self.run_one() {
+                RunResult::Drained => {
+                    // Run queue empty: park on the next timer if one is pending,
+                    // otherwise the system is genuinely idle.
+                    if node_termination.is_none() && self.park_until_next_timer() {
+                        continue;
+                    }
+                    // Port/socket idle-poll gap fix: even with no pending timer,
+                    // alive waiting processes may unblock on async I/O that has
+                    // not yet arrived in the channel. If the pool still has tasks
+                    // (processes exist but none are runnable) and no node
+                    // termination has been decided, park waiting for either a
+                    // port-data notification or the fallback cap, then loop to
+                    // drain the channel.
+                    //
+                    // OTP: the scheduler blocks in `scheduler_wait` (`erl_process.c`)
+                    // on a pollset event when no timer is pending. DREAM's
+                    // single-thread equivalent is `park_for_io` -- a notify-select
+                    // capped at 10 ms -- so port output wakes the scheduler within
+                    // one loop trip instead of spinning at 1 ms intervals.
+                    if node_termination.is_none() && !self.pool.is_empty() {
+                        self.park_for_io(10);
+                        continue;
+                    }
+                    return match node_termination {
+                        Some(reason) => RunResult::NodeTerminated(reason),
+                        None => RunResult::Drained,
+                    };
+                }
+                // v0.3: scheduler will detect yield mid-run; re-enqueue
+                // is handled by run_one; just continue driving.
+                RunResult::Yielded(_) => continue,
+                // Both terminal-for-this-process states: keep driving
+                // until the pool is fully drained.
+                RunResult::Exited(_, _, _) | RunResult::Exception(_, _) => continue,
+                // Process is parked on receive; keep driving the pool's
+                // other runnable processes until they finish too. The
+                // parked process is woken when its mailbox receives a
+                // matching message (via ProcessTable::send + Pool::wake).
+                RunResult::Waiting(_) => continue,
+                // B1b: a permanent/transient app's master died and the
+                // start-type policy takes the node down. Record the reason and
+                // keep draining so the controller teardown sweep runs; surface
+                // it once the pool empties.
+                RunResult::NodeTerminated(reason) => {
+                    if node_termination.is_none() {
+                        node_termination = Some(reason);
+                    }
+                    continue;
+                }
+                // init:stop/reboot intercept: propagate immediately; the
+                // calling code (daemon run loop) handles teardown.
+                RunResult::HaltRequested(code) => return RunResult::HaltRequested(code),
+            }
+        }
+    }
+
+    /// Drive all processes until the entry process exits, then return its result.
+    ///
+    /// Drives the scheduler (spawning workers, waking parked processes) until
+    /// `entry_pid` exits normally, then returns `X[0]` from that process as the
+    /// call result. Continues driving until the pool fully drains (workers may
+    /// outlive the entry process).
+    ///
+    /// Returns `Ok(result)` when `entry_pid` exits normally. Returns
+    /// `Err(InterpError)` if `entry_pid` raises an uncaught exception or if the
+    /// pool drains without `entry_pid` having exited (indicates a scheduler bug).
+    ///
+    /// Worker processes that exit abnormally do not abort the call; their
+    /// exception is silently consumed. This mirrors BEAM's default: a worker
+    /// that raises unlinks-and-dies silently unless linked to the entry process.
+    /// Full link propagation is a v0.3 concern.
+    pub fn run_entry(&mut self, entry_pid: &ErlPid) -> Result<Term, InterpError> {
+        let mut entry_result: Option<Term> = None;
+        // Task #54 (2): a node-down verdict enqueues `exit(Master, shutdown)` to
+        // the remaining masters; keep draining so the teardown trees run, then
+        // surface the termination once the pool empties. The first reason wins.
+        let mut node_termination: Option<Term> = None;
+        loop {
+            match self.run_one() {
+                RunResult::Drained => {
+                    // Run queue empty. If a timer is still pending (e.g. the
+                    // entry process is parked in `receive ... after T`), park on
+                    // the nearest deadline and loop -- the next `run_one` expires
+                    // it and wakes the parked process (A4).
+                    if node_termination.is_none() && self.park_until_next_timer() {
+                        continue;
+                    }
+                    // Port/socket idle-poll gap fix: if alive tasks remain but
+                    // no timer is pending, park waiting for port-data notification
+                    // (matching the same fix in `run()`). Only wait while the
+                    // entry hasn't yet exited -- once it has, return immediately
+                    // regardless of orphan workers (otherwise `ring(1, 0)` and
+                    // any flow that leaves workers parked on `receive` would hang).
+                    if node_termination.is_none() && entry_result.is_none() && !self.pool.is_empty()
+                    {
+                        self.park_for_io(10);
+                        continue;
+                    }
+                    // Node went down: surface it as an exit-class exception
+                    // carrying the `{application_terminated, App, Reason}` term.
+                    if let Some(reason) = node_termination {
+                        return Err(InterpError::Exception(dreamvm_error::Exception::exit(
+                            reason,
+                        )));
+                    }
+                    // Pool exhausted with no pending timers. Return the entry
+                    // process's result if it exited. Reaching here without the
+                    // entry having exited is a scheduler invariant violation;
+                    // fail fast.
+                    return entry_result.ok_or(InterpError::UnsupportedInstruction {
+                        opcode: 0,
+                        name: "scheduler_drain_without_entry_exit",
+                    });
+                }
+                RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry_pid => {
+                    // Entry process exited normally. Capture the result and keep
+                    // driving until the pool drains (workers may still be running).
+                    entry_result = Some(value);
+                    continue;
+                }
+                // Worker or entry with abnormal exit reason (normal is handled above).
+                RunResult::Exited(_pid, _reason, _val) => {
+                    if std::env::var_os("DREAMVM_DEBUG_SCHED").is_some() {
+                        eprintln!(
+                            "DREAMVM_DEBUG_SCHED: exited (pid={:?}, reason={:?}, val={:?})",
+                            _pid, _reason, _val
+                        );
+                    }
+                    continue;
+                }
+                RunResult::Exception(pid, err) if &pid == entry_pid => {
+                    return Err(err);
+                }
+                // Worker exception: silently consume and keep driving.
+                //
+                // Set the `DREAMVM_DEBUG_SCHED` env var to print the silenced
+                // exception (useful when an entry process is unexpectedly
+                // parked and the scheduler hits Drained -- a non-entry process
+                // exception may carry the root cause).
+                RunResult::Exception(_pid, _err) => {
+                    if std::env::var_os("DREAMVM_DEBUG_SCHED").is_some() {
+                        eprintln!(
+                            "DREAMVM_DEBUG_SCHED: worker exception (pid={:?}): {:?}",
+                            _pid, _err
+                        );
+                    }
+                    continue;
+                }
+                RunResult::Yielded(_) => continue,
+                RunResult::Waiting(_) => continue,
+                // B1b / task #54 (2): the node went down (a permanent/transient
+                // app's master died). Record the reason and keep draining so the
+                // controller teardown sweep runs (every remaining app gets its
+                // orderly `terminate/1`); surface it as an exit-class exception
+                // once the pool empties.
+                RunResult::NodeTerminated(reason) => {
+                    if node_termination.is_none() {
+                        node_termination = Some(reason);
+                    }
+                    continue;
+                }
+                // init:stop/reboot intercept: propagate immediately.
+                RunResult::HaltRequested(code) => {
+                    return Err(InterpError::Exception(dreamvm_error::Exception::exit(
+                        dreamvm_term::Term(dreamvm_term::Repr::Int(code as i64)),
+                    )));
+                }
+            }
+        }
+    }
+}

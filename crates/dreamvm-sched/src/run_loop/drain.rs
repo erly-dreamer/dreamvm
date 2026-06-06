@@ -1,0 +1,1113 @@
+//! Scheduler drain helpers: wakeup drains, dist inbox, async I/O, trap resumption,
+//! spawn-intent draining.
+//!
+//! Moved from `lib.rs` as part of Phase 5 of the `dreamvm-sched` god-object
+//! decomposition. See `docs/design/sched-decomposition.md` Phase 5.
+
+use std::sync::Arc;
+
+use dreamvm_interp::{LatencyPolicy, ProcessImpl};
+use dreamvm_ir::DreamModule;
+use dreamvm_port::PortMessage;
+use dreamvm_process::{ExitReason, ProcessStatus};
+use dreamvm_resources::{DistEvent, inet_async_inbox, socket_delivery};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
+use erly_symbols::Pid as ErlPid;
+
+use crate::{
+    NoprocReply, Priority, Scheduler, Task, apply_nodedown_to_table, apply_nodeup_to_subscribers,
+    collect_list_terms, term_to_exit_reason_sched,
+};
+
+impl Scheduler {
+    /// Drain pending wakeups from `ProcessTable` into the run pool.
+    ///
+    /// Drains `ProcessTable::pending_wakeups` and re-enqueues any process that
+    /// needs scheduler attention. Called at slot entry from `run_one`, after
+    /// `expire_timers` and before `pool.dequeue`.
+    ///
+    /// # Producer contract (task #55)
+    ///
+    /// `pending_wakeups` is pushed by two categories of producer:
+    ///
+    /// **Category A -- pre-flipped (status already changed before push)**
+    /// - `expire_timers` (`ReceiveTimeout`): flips `Waiting -> Runnable`,
+    ///   records the resume IP, then pushes.
+    ///   (`dreamvm-process/src/table.rs::expire_timers`)
+    /// - `expire_timers` (message delivery): flips `Waiting -> Runnable`
+    ///   then pushes if the target was `Waiting`.
+    ///   (`dreamvm-process/src/table.rs::expire_timers`)
+    /// - `deliver_external`: flips `Waiting -> Runnable` then pushes.
+    ///   (`dreamvm-process/src/table.rs::deliver_external`)
+    /// - `exit_process` cascade: sets `Exiting` then pushes linked / monitor
+    ///   observers. (`dreamvm-sched/src/lib.rs::exit_process`)
+    ///
+    /// **Category B -- status NOT pre-flipped (still `Waiting` at push time)**
+    /// - `apply_dist_events` (Exit, Link, MonitorP, Unlink, MonitorPExit,
+    ///   SetGroupLeader, MonitorPName): pushes signal into process queue then
+    ///   pushes pid into `pending_wakeups` without flipping.
+    ///   (`dreamvm-sched/src/lib.rs::apply_dist_events`)
+    ///
+    /// The per-slot `wakeups` and `signal_wakeups` drains in `run_one` are a
+    /// DIFFERENT path: producers there leave status `Waiting` and push directly
+    /// onto `ctx.wakeups` or `ctx.signal_wakeups` (BIF-slot-local vecs), and
+    /// the scheduler drains them immediately after the slot completes, flipping
+    /// `Waiting -> Runnable` at that point. Those vecs do NOT go through
+    /// `pending_wakeups`.
+    ///
+    /// The two paths are complementary:
+    /// - `pending_wakeups` / `drain_table_signal_wakeups`: for events that fire
+    ///   OUTSIDE a slot (timer expiry, dist events at slot entry, exit cascades
+    ///   after a slot completes). The scheduler is the authority on the status
+    ///   flip for Category B producers; Category A producers pre-flip because
+    ///   they need the flip to be atomic with other state changes (e.g. timer
+    ///   fires recording the resume IP on the process before pushing).
+    /// - `ctx.wakeups` / `ctx.signal_wakeups`: for events fired INSIDE a slot
+    ///   (op_send, signal BIFs like bif_link/bif_unlink/bif_monitor). Producers
+    ///   keep status `Waiting` and rely on the post-slot drain to flip.
+    ///
+    /// # Which states this drain handles
+    ///
+    /// | State        | Parked? | Action here                                    |
+    /// |--------------|---------|------------------------------------------------|
+    /// | `Waiting`    | yes     | Flip -> Runnable + enqueue (Category B producers + any pre-flip gap) |
+    /// | `Runnable`   | no      | Enqueue only (Category A pre-flipped; also catches recovered wedges) |
+    /// | `Exiting`    | n/a     | Enqueue so the scheduler drives exit_process   |
+    /// | `Running`    | no      | Skip: already in a slot, will drain at LoopRec |
+    /// | `TrapWaiting`| yes     | Skip: must NOT wake (K1 contract; only resume_completed_traps exits this) |
+    /// | `Created`    | no      | Skip: spawn-intent drain handles this          |
+    /// | `Exited`     | n/a     | Skip: already removed from table               |
+    ///
+    /// OTP: `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c` is the
+    /// unified "signal-enqueued, schedule if parked" gate. DREAM splits it
+    /// across this drain (for out-of-slot events) and the per-slot
+    /// `signal_wakeups` drain (for in-slot BIF calls).
+    pub(super) fn drain_table_signal_wakeups(&mut self) {
+        let pending = self.table.take_pending_wakeups();
+        for pid in pending {
+            let status = self.table.get(&pid).map(|p| p.status.clone());
+            match status {
+                Some(ProcessStatus::Waiting) => {
+                    // Category B producer: status not pre-flipped. Flip here
+                    // so pool.wake sees Runnable and can enqueue.
+                    if let Some(proc) = self.table.get_mut(&pid) {
+                        proc.status = ProcessStatus::Runnable;
+                    }
+                    // If this wakeup came from a `receive ... after` timer
+                    // firing, advance the IP to the `after` clause before
+                    // re-enqueueing (timer expiry records the resume IP on
+                    // the process before pushing to pending_wakeups).
+                    self.resume_after_timeout(&pid);
+                    self.sync_task_priority(&pid);
+                    self.pool.wake(pid);
+                }
+                Some(ProcessStatus::Runnable) => {
+                    // Category A producer already flipped status. Just enqueue.
+                    // resume_after_timeout is still needed: the ReceiveTimeout
+                    // arm of expire_timers sets receive_timed_out before pushing.
+                    self.resume_after_timeout(&pid);
+                    self.sync_task_priority(&pid);
+                    self.pool.wake(pid);
+                }
+                Some(ProcessStatus::Exiting(_)) => {
+                    // Exit cascade: the process is dying and needs the scheduler
+                    // to drive its exit_process sweep.
+                    self.sync_task_priority(&pid);
+                    self.pool.wake(pid);
+                }
+                // Running: already in a slot -- signal will be drained at its
+                //   next LoopRec boundary; no re-enqueue needed.
+                // TrapWaiting: K1 contract -- must NOT wake prematurely.
+                //   Only resume_completed_traps exits this state.
+                // Created: spawn-intent drain handles this.
+                // Exited: already removed from table -- wake is a no-op.
+                // None (not in table): process exited; drop the wakeup.
+                _ => {}
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // check_wedge_invariant -- debug-only sentinel (task #54)
+    // -----------------------------------------------------------------------
+
+    /// Scan for the "Runnable but not in run queue" invariant violation.
+    ///
+    /// The invariant `Runnable ⊆ in_queue` must hold at every slot boundary:
+    /// any process whose `ProcessTable` status is `Runnable` MUST also be
+    /// present in `Pool::in_queue`. A violation means some producer flipped
+    /// a process's status to `Runnable` without calling `pool.wake`, leaving
+    /// it permanently unscheduled -- the wakeup-loss class (see commit
+    /// "process,interp,bif: fix wakeup loss on signal delivery to parked process").
+    ///
+    /// This scan is O(n) in the number of tasks. In debug builds the n is
+    /// small (test scenarios) and the cost is negligible relative to a full
+    /// scheduler slot. It is compiled out in release builds.
+    ///
+    /// On detection: logs via `tracing::warn!` (structured, not eprintln) and
+    /// auto-recovers by pushing the wedged pid onto `pending_wakeups` so
+    /// `drain_table_signal_wakeups` will enqueue it. The process is not lost;
+    /// the warning surfaces the bug without wedging the daemon.
+    ///
+    /// OTP analogue: OTP does not have an analogous sentinel because its
+    /// scheduler data structures use atomic operations to maintain the
+    /// invariant at the call site. DREAM's single-threaded scheduler can
+    /// afford an explicit post-hoc check in debug mode.
+    #[cfg(debug_assertions)]
+    pub(super) fn check_wedge_invariant(&mut self) {
+        let wedged: Vec<erly_symbols::Pid> = self
+            .pool
+            .task_pids()
+            .filter(|pid| {
+                let is_runnable = self
+                    .table
+                    .get(pid)
+                    .map(|p| p.status == ProcessStatus::Runnable)
+                    .unwrap_or(false);
+                is_runnable && !self.pool.is_in_queue(pid)
+            })
+            .cloned()
+            .collect();
+
+        for pid in wedged {
+            tracing::warn!(
+                target: "dreamvm_sched::wedge",
+                pid = ?pid,
+                "wedge-sentinel: process is Runnable but not in run queue; \
+                 producer flipped status without enqueueing -- auto-recovering",
+            );
+            // Push to pending_wakeups; drain_table_signal_wakeups will see
+            // the Runnable status and call pool.wake atomically.
+            self.table.pending_wakeups.push(pid);
+        }
+        if !self.table.pending_wakeups.is_empty() {
+            // Re-run the drain now so the recovered processes are on the run
+            // queue before pool.dequeue() (which runs immediately after this
+            // method returns).
+            self.drain_table_signal_wakeups();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // drain_dist_inbox / apply_dist_events -- dist inbox drain (task #5 chunk 3)
+    // -----------------------------------------------------------------------
+
+    /// Drain the persistent [`DistInbox`] and apply every queued event.
+    ///
+    /// Called at slot entry from [`Self::run_one`], after
+    /// `resume_completed_traps` and before `pool.dequeue`. The drain is
+    /// non-blocking: `DistInboxReceiver::drain` acquires the lock for a
+    /// single `std::mem::take` and returns an empty `Vec` if nothing is
+    /// queued.
+    ///
+    /// # Chunk 3 wiring note
+    ///
+    /// Chunk 3 wires the inbox drain at slot entry. The dist coordinator
+    /// still calls `apply_events_to_table` directly (via the legacy
+    /// `&mut ProcessTable` path) in the same tick; the inbox may be empty
+    /// at first if nothing pushes onto the shared sender yet. Chunk 4
+    /// removes the `&mut ProcessTable` path and routes all events through
+    /// the inbox exclusively.
+    ///
+    /// # Scheduler never blocks
+    ///
+    /// The inbox uses `Arc<Mutex<Vec>>` -- the lock is only contested
+    /// during the single-call `Vec::push` on the dist side. The scheduler
+    /// holds the lock for one `std::mem::take`, so contention is
+    /// negligible.
+    pub(super) fn drain_dist_inbox(&mut self) {
+        // chunk 3 wires the inbox drain at slot entry; scheduler never blocks
+        // on the inbox -- drain() is a single lock + std::mem::take.
+        let events = self.io.dist_inbox_rx.drain();
+        if !events.is_empty() {
+            self.apply_dist_events(events);
+        }
+    }
+
+    /// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
+    ///
+    /// This is the scheduler-drain half of the task-#5 collect+apply split.
+    /// The dist coordinator calls `collect_dist_events` to push events onto a
+    /// `DistInboxSender` without touching the `ProcessTable`; the scheduler
+    /// calls this method at slot entry (chunk 3+) to perform all `ProcessTable`
+    /// mutations.
+    ///
+    /// At chunk 2 this method was also called directly by the node coordinator's
+    /// `poll_all` compatibility path via `process_table_mut()`. In chunk 3 the
+    /// primary call site moves to [`Self::drain_dist_inbox`] (slot entry).
+    /// The `&mut ProcessTable` compat path in `DreamNode::poll_all` remains
+    /// as bridge state until chunk 4 removes it.
+    ///
+    /// # Q1 -- noproc MONITOR_P_EXIT reply
+    ///
+    /// When a `MonitorP` event finds the target pid absent, OTP replies with
+    /// `DOP_MONITOR_P_EXIT reason=noproc` (`dist.c:2379-2412`). The scheduler
+    /// cannot send wire-level control messages directly (no socket handle). At
+    /// chunk 2, `apply_events_to_table` in `dreamvm-distribution` (layer 8)
+    /// still handles the noproc reply in the `route_events` path. This method
+    /// handles only the pure `ProcessTable` mutations; noproc reply generation
+    /// via the scheduler-only path is deferred to chunk 4.
+    ///
+    /// # Q3 -- DEMONITOR_P async window
+    ///
+    /// OTP also has an async window between a peer sending `DEMONITOR_P` and
+    /// the target draining the signal (demonitor is async at the target's
+    /// signal drain in OTP). DREAM-faithful: a spurious DOWN arriving in this
+    /// window is silently ignored by the local monitor-resolve logic (unknown
+    /// ref -> drop). Confirmed BEAM-compat.
+    pub fn apply_dist_events(&mut self, events: Vec<DistEvent>) {
+        use dreamvm_process::signal_queue::Signal;
+
+        for event in events {
+            match event {
+                DistEvent::Send { to, msg } => {
+                    // `deliver_external` takes `&erly_symbols::Pid`.
+                    self.table.deliver_external(to.inner(), msg);
+                }
+
+                DistEvent::RegSend { to_name, msg } => {
+                    // Resolve name via the scheduler's own atom table. `by_name`
+                    // is a pure lookup (no intern side effect).
+                    let Some(name_idx) = self.env.atom_table.by_name(&to_name) else {
+                        continue;
+                    };
+                    let Some(dreamvm_process::RegName::Pid(target)) =
+                        self.table.whereis_name(&name_idx)
+                    else {
+                        continue;
+                    };
+                    // `target` from `RegName::Pid` is `erly_symbols::Pid`.
+                    self.table.deliver_external(&target, msg);
+                }
+
+                DistEvent::Exit {
+                    to,
+                    from,
+                    reason: reason_term,
+                    link_exit,
+                } => {
+                    let exit_reason = term_to_exit_reason_sched(reason_term);
+                    // `Signal::Exit.from` is `dreamvm_term::Pid` -- `from` already is.
+                    let signal = Signal::Exit {
+                        from,
+                        reason: exit_reason,
+                        link_exit,
+                        normal_kills: false,
+                    };
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.into_inner();
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key);
+                    }
+                }
+
+                DistEvent::Link { to, from } => {
+                    // `Signal::Link.from` is `dreamvm_term::Pid`.
+                    let signal = Signal::Link { from };
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.into_inner();
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key);
+                    }
+                }
+
+                DistEvent::MonitorP { to, ref_, by } => {
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.into_inner();
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        // Live target: deliver Signal::Monitor.
+                        // `Signal::Monitor.ref_id` is `erly_symbols::Ref`;
+                        // `Signal::Monitor.by` is `dreamvm_term::Pid`.
+                        let signal = Signal::Monitor {
+                            ref_id: ref_.into_inner(),
+                            by,
+                        };
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key);
+                    } else {
+                        // Noproc: target is absent.  OTP replies immediately with
+                        // `DOP_MONITOR_P_EXIT reason=noproc` (`dist.c:2379-2412`)
+                        // so the remote `monitor/2` resolves instead of hanging.
+                        // Park the reply; the daemon drains it via
+                        // `take_pending_dist_replies` and routes it through
+                        // `DreamNode::send_monitor_p_exit_noproc` (Q1, chunk 4a).
+                        let peer_node = by.inner().node().as_str().to_owned();
+                        self.io.pending_dist_replies.push(NoprocReply {
+                            peer_node,
+                            watcher: by.into_inner(),
+                            to: key,
+                            ref_: ref_.into_inner(),
+                        });
+                    }
+                }
+
+                DistEvent::DemonitorP { to, ref_ } => {
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.into_inner();
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        // `monitors_in` keyed by `erly_symbols::Ref`.
+                        proc.monitors_in.remove(ref_.inner());
+                    }
+                }
+
+                DistEvent::MonitorPExit {
+                    to,
+                    ref_,
+                    from,
+                    reason,
+                } => {
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.clone().into_inner();
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        // `Signal::Down.ref_id` is `erly_symbols::Ref`;
+                        // `.pid` is `dreamvm_term::Pid`.
+                        let signal = Signal::Down {
+                            ref_id: ref_.into_inner(),
+                            pid: from,
+                            reason,
+                        };
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key);
+                    }
+                }
+
+                DistEvent::Unlink { to, from, id } => {
+                    // `Signal::Unlink.from` is `dreamvm_term::Pid`.
+                    // Pass the distribution id through so drain_signals can ack.
+                    let signal = Signal::Unlink {
+                        from: from.clone(),
+                        id,
+                    };
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.clone().into_inner();
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key.clone());
+                        if id != 0 {
+                            // UNLINK_ID_ACK reply: generated by the layer-8 path
+                            // (`apply_events_to_table`). The scheduler-only path
+                            // (chunk 3+) will queue the reply. For now it is
+                            // handled by the route_events fallback (Q2 compat).
+                        }
+                    }
+                }
+
+                // SetGroupLeader -- DOP_GROUP_LEADER: update a process's group
+                // leader. Queue Signal::SetGroupLeader; drain_signals applies.
+                //
+                // OTP: `dist.c:2871-2882`; applied by `handle_group_leader`
+                // via `erts_set_group_leader` (`erl_proc_sig_queue.c:5305`).
+                DistEvent::SetGroupLeader { to, leader } => {
+                    let signal = Signal::SetGroupLeader { new_leader: leader };
+                    let key = to.into_inner();
+                    if let Some(proc) = self.table.get_mut(&key) {
+                        proc.push_signal(signal);
+                        self.table.pending_wakeups.push(key);
+                    }
+                    // Dead pid: silent drop per OTP.
+                }
+
+                // MonitorPName -- DOP_MONITOR_P targeting a registered name.
+                // Resolve the name; deliver Signal::Monitor or queue noproc.
+                //
+                // OTP: dist.c:2375-2412 (`is_atom(watched)` branch).
+                DistEvent::MonitorPName { name, ref_, by } => {
+                    // Sentinel pid used in NoprocReply.to when the name has no
+                    // associated local pid (unregistered or port target). The
+                    // actual wire noproc reply uses the name atom as `from` in
+                    // OTP; NoprocReply.to is informational only and carries a
+                    // null pid here since no real pid was ever allocated.
+                    let null_pid = || {
+                        erly_symbols::Pid::new(
+                            "nonode@nohost"
+                                .parse::<erly_symbols::Atom>()
+                                .expect("static atom"),
+                            0,
+                            0,
+                            0,
+                        )
+                    };
+                    let peer_node = by.inner().node().as_str().to_owned();
+                    let watcher_erl = by.inner().clone();
+                    let Some(name_idx) = self.env.atom_table.by_name(&name) else {
+                        // Name not interned: noproc.
+                        self.io.pending_dist_replies.push(crate::NoprocReply {
+                            peer_node,
+                            watcher: watcher_erl,
+                            to: null_pid(),
+                            ref_: ref_.into_inner(),
+                        });
+                        continue;
+                    };
+                    let target_pid_opt = match self.table.whereis_name(&name_idx) {
+                        Some(dreamvm_process::RegName::Pid(p)) => Some(p),
+                        _ => None,
+                    };
+                    match target_pid_opt {
+                        Some(target) => {
+                            let signal = Signal::Monitor {
+                                ref_id: ref_.clone().into_inner(),
+                                by,
+                            };
+                            if let Some(proc) = self.table.get_mut(&target) {
+                                proc.push_signal(signal);
+                                self.table.pending_wakeups.push(target);
+                            } else {
+                                // Name resolved but process gone: noproc.
+                                self.io.pending_dist_replies.push(crate::NoprocReply {
+                                    peer_node,
+                                    watcher: watcher_erl,
+                                    to: target,
+                                    ref_: ref_.into_inner(),
+                                });
+                            }
+                        }
+                        None => {
+                            // Unregistered name or port target: noproc.
+                            self.io.pending_dist_replies.push(crate::NoprocReply {
+                                peer_node,
+                                watcher: watcher_erl,
+                                to: null_pid(),
+                                ref_: ref_.into_inner(),
+                            });
+                        }
+                    }
+                }
+
+                // AliasSend -- deliver a message via a process alias.
+                //
+                // Resolve `alias` in `ProcessTable::alias_table`; deliver to the
+                // owning pid.  Silent drop when the alias is absent (deregistered
+                // via `erlang:unalias/1` or demonitor-with-flush), matching OTP
+                // `erts_proc_sig_send_alias_msg` semantics.
+                //
+                // OTP citation: `dist.c:2555-2576`.
+                DistEvent::AliasSend { alias, msg } => {
+                    let alias_inner = alias.into_inner();
+                    if let Some(owner) = self.table.alias_table.get(&alias_inner).cloned() {
+                        self.table.deliver_external(&owner, msg);
+                    }
+                    // Alias absent or owner dead: silent drop.
+                }
+
+                // NodeUp -- deliver {nodeup, Node} / {nodeup, Node, Info} to
+                // every process whose monitor_nodes_count is non-zero.
+                //
+                // This is the scheduler-side counterpart of the deleted
+                // `DreamNode::drain_pending_nodeups` (task #5 chunk 3b):
+                // the node coordinator pushes DistEvent::NodeUp when a peer
+                // joins, and the scheduler fan-out fires at slot entry.
+                //
+                // OTP citation: `net_kernel.erl::mark_nodeup_send` fans
+                // `{nodeup, Node, Info}` to each monitor_nodes/2 subscriber.
+                DistEvent::NodeUp { node } => {
+                    apply_nodeup_to_subscribers(&node, &mut self.table, &self.env.atom_table);
+                }
+
+                // NodeDown -- synthesize EXIT signals (links), DOWN signals
+                // (local-origin monitors), and {nodedown, Node} deliveries
+                // (monitor_nodes subscribers).
+                //
+                // This is the scheduler-side counterpart of the deleted
+                // `DreamNode::nodedown_fanout` / `deliver_nodedown_to_subscribers`
+                // (task #5 chunk 3b): the node coordinator pushes
+                // DistEvent::NodeDown when a peer drops, and the scheduler
+                // applies all three delivery categories at slot entry.
+                //
+                // OTP citation: `erts/emulator/beam/dist.c::erts_do_net_exits`;
+                // `lib/kernel/src/net_kernel.erl` nodedown subscriber fan-out.
+                DistEvent::NodeDown {
+                    node,
+                    cause,
+                    link_pairs,
+                    local_monitors,
+                } => {
+                    apply_nodedown_to_table(
+                        &node,
+                        cause,
+                        link_pairs,
+                        local_monitors,
+                        &mut self.table,
+                        &self.env.atom_table,
+                    );
+                }
+
+                // SpawnRequest -- a remote node asked us to spawn a local process.
+                //
+                // Spawn the process, record the MFA intent, and park a
+                // PendingDistSpawnReply so the daemon can send the
+                // DOP_SPAWN_REPLY wire frame back to the requester.
+                //
+                // OTP citation: `dist.c case DOP_SPAWN_REQUEST`.
+                DistEvent::SpawnRequest {
+                    request_id,
+                    from,
+                    module,
+                    function,
+                    args,
+                    link,
+                    ..
+                } => {
+                    use dreamvm_process::{
+                        PendingDistSpawnReply, SpawnIntent, SpawnLimitError, SpawnOpts,
+                    };
+
+                    let peer_node = from.inner().node().as_str().to_string();
+                    let from_inner = from.inner().clone();
+
+                    let module_idx = match self.env.atom_table.intern(&module) {
+                        Ok(idx) => idx,
+                        Err(_) => {
+                            self.table
+                                .pending_dist_spawn_req_replies
+                                .push(PendingDistSpawnReply {
+                                    peer_node,
+                                    to: from_inner,
+                                    request_id: request_id.into_inner(),
+                                    result: None,
+                                    error_reason: "system_limit".to_owned(),
+                                    link_setup: false,
+                                });
+                            continue;
+                        }
+                    };
+                    let func_idx = match self.env.atom_table.intern(&function) {
+                        Ok(idx) => idx,
+                        Err(_) => {
+                            self.table
+                                .pending_dist_spawn_req_replies
+                                .push(PendingDistSpawnReply {
+                                    peer_node,
+                                    to: from_inner,
+                                    request_id: request_id.into_inner(),
+                                    result: None,
+                                    error_reason: "system_limit".to_owned(),
+                                    link_setup: false,
+                                });
+                            continue;
+                        }
+                    };
+
+                    let child_erl = if link {
+                        match self.table.try_spawn_link(&from_inner, SpawnOpts::default()) {
+                            Ok(Some(pid)) => pid,
+                            _ => {
+                                self.table.pending_dist_spawn_req_replies.push(
+                                    PendingDistSpawnReply {
+                                        peer_node,
+                                        to: from_inner,
+                                        request_id: request_id.into_inner(),
+                                        result: None,
+                                        error_reason: "system_limit".to_owned(),
+                                        link_setup: false,
+                                    },
+                                );
+                                continue;
+                            }
+                        }
+                    } else {
+                        match self.table.try_spawn(SpawnOpts::default()) {
+                            Ok(pid) => pid,
+                            Err(SpawnLimitError) => {
+                                self.table.pending_dist_spawn_req_replies.push(
+                                    PendingDistSpawnReply {
+                                        peer_node,
+                                        to: from_inner,
+                                        request_id: request_id.into_inner(),
+                                        result: None,
+                                        error_reason: "system_limit".to_owned(),
+                                        link_setup: false,
+                                    },
+                                );
+                                continue;
+                            }
+                        }
+                    };
+
+                    let spawn_args = collect_list_terms(&args);
+                    if let Some(proc) = self.table.get_mut(&child_erl) {
+                        proc.spawn_intent = Some(SpawnIntent::Mfa {
+                            module: module_idx,
+                            function: func_idx,
+                            args: spawn_args,
+                        });
+                    }
+                    self.table.pending_wakeups.push(child_erl.clone());
+
+                    self.table
+                        .pending_dist_spawn_req_replies
+                        .push(PendingDistSpawnReply {
+                            peer_node,
+                            to: from_inner,
+                            request_id: request_id.into_inner(),
+                            result: Some(child_erl),
+                            error_reason: String::new(),
+                            link_setup: link,
+                        });
+                }
+
+                // SpawnReply -- a remote spawn we requested completed.
+                // Deliver {spawn_reply, Ref, ok|error, Pid|Reason} to the caller.
+                //
+                // OTP: the preloaded erlang.erl spawn_opt/5 arm waits for this.
+                DistEvent::SpawnReply {
+                    to,
+                    request_id,
+                    ok,
+                    pid,
+                    error_reason,
+                } => {
+                    let key = to.into_inner();
+                    let (Ok(spawn_reply_idx), Ok(ok_idx), Ok(error_idx)) = (
+                        self.env.atom_table.intern("spawn_reply"),
+                        self.env.atom_table.intern("ok"),
+                        self.env.atom_table.intern("error"),
+                    ) else {
+                        continue;
+                    };
+
+                    let msg = if ok {
+                        Term(Repr::Tuple(vec![
+                            Term(Repr::Atom(spawn_reply_idx)),
+                            Term(Repr::Ref(DreamRef::new(request_id.into_inner()))),
+                            Term(Repr::Atom(ok_idx)),
+                            Term(Repr::Pid(DreamPid::new(pid.into_inner()))),
+                        ]))
+                    } else {
+                        let reason = match self.env.atom_table.intern(&error_reason) {
+                            Ok(idx) => Term(Repr::Atom(idx)),
+                            Err(_) => Term(Repr::Atom(error_idx.clone())),
+                        };
+                        Term(Repr::Tuple(vec![
+                            Term(Repr::Atom(spawn_reply_idx)),
+                            Term(Repr::Ref(DreamRef::new(request_id.into_inner()))),
+                            Term(Repr::Atom(error_idx)),
+                            reason,
+                        ]))
+                    };
+
+                    if self.table.deliver_external(&key, msg) {
+                        self.pool.wake(key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Deliver async socket (A7) and port messages into owner mailboxes, then
+    /// wake any parked owners.
+    ///
+    /// This is the scheduler-side half of two reader-task -> mpsc -> mailbox
+    /// pumps that were previously unwired:
+    ///
+    /// - **Sockets** (A7): `setopts({active, _})` arms a tokio reader task that
+    ///   pushes `SocketMessage`s onto a channel held by
+    ///   `dreamvm_resources::socket_delivery`. `socket_delivery::drain` applies
+    ///   the active-mode state machine (once / N / true) and returns the
+    ///   deliveries; each becomes `{tcp|ssl, Socket, Data}` /
+    ///   `{tcp|ssl_closed, Socket}` / `{tcp|ssl_error, Socket, Reason}`, with a
+    ///   trailing `{tcp|ssl_passive, Socket}` when active:N reaches zero.
+    /// - **Ports**: `PortTable::drain_port_messages` was implemented but never
+    ///   called -- so even port stdout never reached a mailbox. It is wired here
+    ///   alongside sockets. Each `PortMessage` becomes `{Port, {data, Bytes}}` /
+    ///   `{Port, eof}` / `{Port, {exit_status, N}}` / `{Port, closed}`.
+    ///
+    /// Delivery uses `ProcessTable::send`, which appends to the mailbox without
+    /// changing process status; the scheduler is the sole authority on the
+    /// Waiting -> Runnable transition, so a parked owner is explicitly woken
+    /// here (the A4 park/unpark contract). An owner that has already exited is
+    /// simply skipped -- the message is dropped, matching OTP, where a message
+    /// to a dead pid is silently discarded.
+    ///
+    /// OTP message shapes: sockets -- `erts/emulator/drivers/common/inet_drv.c`
+    /// (`tcp_message`/`tcp_closed_message`/`tcp_error_message`/
+    /// `packet_passive_message`); ports -- `erts/emulator/beam/io.c`
+    /// `deliver_read_message`.
+    pub(super) fn deliver_async_io_messages(&mut self) {
+        // --- Sockets (A7) ---
+        for delivery in self.env.socket_delivery_registry.drain() {
+            let owner: ErlPid = delivery.owner.clone().into_inner();
+            // Task D (active-mode owner-check): if the controlling process has
+            // already exited, drop the delivery. The socket itself was closed by
+            // `close_owned_sockets_for_owner` on the owner's exit path; the
+            // dangling delivery is a race between the reader task queuing a
+            // message and the scheduler's drain running after the exit sweep.
+            // OTP drops messages to dead pids silently (matching the port loop
+            // below). We do NOT attempt to close the socket here again --
+            // the exit path already did it; `close_owned_sockets_for_owner` is
+            // idempotent but the extra O(n) scan on every dead-owner delivery
+            // is not worth it.
+            //
+            // OTP reference: `inet_drv.c` -- the driver's output callback
+            // checks that the port's connected process is alive before sending.
+            if self.table.get(&owner).is_none() {
+                continue;
+            }
+            let msg = socket_delivery::message_term(&delivery, |name| self.intern_atom(name));
+            self.deliver_to_mailbox(&owner, msg);
+            if delivery.emit_passive {
+                let passive =
+                    socket_delivery::passive_term(&delivery, |name| self.intern_atom(name));
+                self.deliver_to_mailbox(&owner, passive);
+            }
+        }
+
+        // --- inet_async completions (task #90: prim_inet:async_accept/2) ---
+        //
+        // Each `InetAsyncCompletion` carries a fully-formed
+        // `{inet_async, ListenSocket, Ref, Result}` term and the destination
+        // pid. Deliver it the same way as active-mode socket messages: push
+        // into the mailbox and wake a parked owner. Dead-pid delivery is
+        // silently skipped (same policy as sockets and ports).
+        //
+        // OTP shape: `inet_drv.c` `async_reply` ->
+        // `{inet_async, ListenSocket, Ref, {ok, AcceptedSocket} | {error, Reason}}`.
+        for completion in inet_async_inbox::drain() {
+            let owner: ErlPid = completion.to.into_inner();
+            if self.table.get(&owner).is_none() {
+                continue; // owner exited before completion; drop silently
+            }
+            self.deliver_to_mailbox(&owner, completion.msg);
+        }
+
+        // --- Ports (fix: drain_port_messages was never called) ---
+        let port_msgs = self.io.port_table.drain_port_messages();
+        for (port, owner_pid, msg) in port_msgs {
+            // Skip if the owner has already exited.
+            if self.table.get(&owner_pid).is_none() {
+                continue;
+            }
+            let port_term = Term(Repr::Port(dreamvm_term::Port::new(port)));
+            let msg_term = self.port_message_term(&port_term, &msg);
+            self.deliver_to_mailbox(&owner_pid, msg_term);
+        }
+    }
+
+    /// Resume processes whose blocking-I/O BIF trap (K1) has completed.
+    ///
+    /// When a process calls a blocking I/O BIF (`gen_tcp:accept/recv/send`,
+    /// `ssl:*`, `pg:*`), the BIF returns `BifReturn::Trap(future)` and the
+    /// interpreter installs the future on `Process.pending_trap`, then parks
+    /// the caller in `TrapWaiting`. This function polls every such future once
+    /// per scheduler slot with a noop waker: the futures are `JoinHandle`
+    /// wrappers (tokio spawns the actual I/O work) and are already-ready by
+    /// the time the scheduler polls them (Q1 resolution in the trap design doc).
+    ///
+    /// For each ready future:
+    /// - `Poll::Ready(Ok(result))` -- write `result` into `X[0]` and re-enqueue.
+    /// - `Poll::Ready(Err(exc))` -- write `exc` into `task.interp.exception` and
+    ///   re-enqueue (the dispatch loop consumes `pending_exception` at slot entry).
+    ///
+    /// OTP analogue: a trapped BIF's continuation is scheduled when its async
+    /// dependency is ready (`erts_resume` / the I/O readiness path), placing the
+    /// result in the process's argument registers before it runs again.
+    pub(super) fn resume_completed_traps(&mut self) {
+        let noop_waker = futures_util::task::noop_waker_ref();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+
+        // Collect TrapWaiting pids that have a pending_trap future.
+        // iter_pids() yields owned ErlPid values; no .cloned() needed.
+        let trap_pids: Vec<ErlPid> = self
+            .table
+            .iter_pids()
+            .filter(|pid| {
+                self.table
+                    .get(pid)
+                    .map(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        for pid in trap_pids {
+            let Some(proc) = self.table.get_mut(&pid) else {
+                continue;
+            };
+            let Some(fut) = proc.pending_trap.as_mut() else {
+                continue;
+            };
+            // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives
+            // `Pin<&mut dyn Future>`, which implements `Future::poll`.
+            let poll_result = fut.as_mut().poll(&mut noop_cx);
+            match poll_result {
+                std::task::Poll::Pending => continue,
+                std::task::Poll::Ready(Ok(result)) => {
+                    proc.pending_trap = None;
+                    proc.status = ProcessStatus::Runnable;
+                    if let Some(task) = self.pool.get_task_mut(&pid) {
+                        task.interp.x_regs[0] = result;
+                    }
+                    self.sync_task_priority(&pid);
+                    tracing::trace!(
+                        target: "dreamvm_sched::trap_resume",
+                        "pending_trap_wake_ok",
+                    );
+                    self.pool.wake(pid.clone());
+                }
+                std::task::Poll::Ready(Err(exc)) => {
+                    proc.pending_trap = None;
+                    proc.status = ProcessStatus::Runnable;
+                    if let Some(task) = self.pool.get_task_mut(&pid) {
+                        task.interp.exception = Some(exc);
+                    }
+                    self.sync_task_priority(&pid);
+                    tracing::trace!(
+                        target: "dreamvm_sched::trap_resume",
+                        "pending_trap_wake_err",
+                    );
+                    self.pool.wake(pid.clone());
+                }
+            }
+        }
+    }
+
+    /// Append `msg` to `pid`'s mailbox (if it is live) and wake it when parked.
+    ///
+    /// A no-op if `pid` is not in the table (already exited): OTP silently drops
+    /// a message sent to a dead process.
+    pub(super) fn deliver_to_mailbox(&mut self, pid: &ErlPid, msg: Term) {
+        if !self.table.send(pid, msg) {
+            return; // dead/unknown target: message dropped (OTP semantics).
+        }
+        // Wake a parked owner: Waiting -> Runnable + re-enqueue (A4 contract).
+        if self
+            .table
+            .get(pid)
+            .map(|p| p.status == ProcessStatus::Waiting)
+            .unwrap_or(false)
+        {
+            if let Some(proc) = self.table.get_mut(pid) {
+                proc.status = ProcessStatus::Runnable;
+            }
+            self.sync_task_priority(pid);
+            self.pool.wake(pid.clone());
+        }
+    }
+
+    /// Intern an atom name into an atom `Term`. Helper for building delivery
+    /// message tuples.
+    fn intern_atom(&self, name: &str) -> Term {
+        Term(Repr::Atom(
+            self.env
+                .atom_table
+                .intern(name)
+                .expect("atom table cap exceeded"),
+        ))
+    }
+
+    /// Convert a [`PortMessage`] into its BEAM mailbox term.
+    ///
+    /// OTP shapes (`erts/emulator/beam/io.c` `deliver_read_message`):
+    /// - `Data`       -> `{Port, {data, <<Bytes>>}}`
+    /// - `Eof`        -> `{Port, eof}`
+    /// - `ExitStatus` -> `{Port, {exit_status, N}}`
+    /// - `Closed`     -> `{Port, closed}`
+    fn port_message_term(&self, port_term: &Term, msg: &PortMessage) -> Term {
+        match msg {
+            PortMessage::Data(bytes) => Term(Repr::Tuple(vec![
+                port_term.clone(),
+                Term(Repr::Tuple(vec![
+                    self.intern_atom("data"),
+                    Term(Repr::Binary(bytes.clone())),
+                ])),
+            ])),
+            PortMessage::Eof => Term(Repr::Tuple(vec![
+                port_term.clone(),
+                self.intern_atom("eof"),
+            ])),
+            PortMessage::ExitStatus(code) => Term(Repr::Tuple(vec![
+                port_term.clone(),
+                Term(Repr::Tuple(vec![
+                    self.intern_atom("exit_status"),
+                    Term::from(*code as i64),
+                ])),
+            ])),
+            PortMessage::Closed => Term(Repr::Tuple(vec![
+                port_term.clone(),
+                self.intern_atom("closed"),
+            ])),
+        }
+    }
+
+    /// Drain spawn intents from the `ProcessTable` and create `Task<P>`s.
+    ///
+    /// Walks all processes in `Runnable` state that have a `spawn_intent`
+    /// field set. For each such process, creates a `Task<P>` with the
+    /// resolved entry IP and enqueues it at Normal priority.
+    ///
+    /// The single loaded `DreamModule` is the only module available at v0.2.
+    /// The scheduler cannot dispatch by module name; it finds the function by
+    /// atom index + arity in `module`. This is the v0.2 single-module limit.
+    ///
+    /// Called after each `run_one` slot and on `Drained` to ensure no orphaned
+    /// spawn intents remain.
+    pub(super) fn drain_spawn_intents(&mut self) {
+        // Collect PIDs with pending spawn intents (avoid borrow conflict).
+        let pids_with_intents: Vec<ErlPid> = self
+            .table
+            .iter_pids()
+            .filter(|pid| {
+                self.table
+                    .get(pid)
+                    .map(|p| p.spawn_intent.is_some() && !self.pool.has_task(pid))
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        for pid in pids_with_intents {
+            // Take the intent, clearing it from the process.
+            let intent = match self.table.get_mut(&pid) {
+                Some(proc) => proc.spawn_intent.take(),
+                None => continue,
+            };
+            let intent = match intent {
+                Some(i) => i,
+                None => continue,
+            };
+
+            match intent {
+                dreamvm_process::SpawnIntent::Mfa {
+                    module: intent_module,
+                    function: intent_function,
+                    args: intent_args,
+                } => {
+                    // Resolve the target module. Two fallbacks in order:
+                    // 1. `self.module_table` -- the authoritative cross-module
+                    //    dispatch table. The slot-end `loaded_modules` drain
+                    //    (in `run_one`) registers same-slot loads here BEFORE
+                    //    `drain_spawn_intents` runs, so a
+                    //    `code:ensure_loaded(M) + spawn(M, F, A)` in the same
+                    //    slot is fully resolved by this lookup.
+                    // 2. `pool.any_module()` -- single-module-test fallback
+                    //    (v0.2 legacy).
+                    let arity = intent_args.len() as u32;
+                    let module: Arc<DreamModule> =
+                        if let Some(m) = self.env.modules.get(&intent_module) {
+                            Arc::clone(m)
+                        } else {
+                            match self.pool.any_module() {
+                                Some(m) => Arc::new(m.clone()),
+                                None => continue, // No tasks yet; will retry.
+                            }
+                        };
+
+                    // Resolve the entry IP by function name + arity.
+                    let entry_ip = module
+                        .functions
+                        .iter()
+                        .find(|f| f.name == intent_function && f.arity == arity)
+                        .and_then(|f| module.label_offsets.get(&f.entry).copied());
+
+                    let entry_ip = match entry_ip {
+                        Some(ip) => ip,
+                        None => {
+                            // Function not found in module: caller error.
+                            // Exit the spawned process with noproc.
+                            self.table.exit_process(
+                                &pid,
+                                ExitReason::Abnormal(dreamvm_term::Term(dreamvm_term::Repr::Atom(
+                                    self.env
+                                        .atom_table
+                                        .intern("noproc")
+                                        .expect("atom table cap exceeded"),
+                                ))),
+                            );
+                            continue;
+                        }
+                    };
+
+                    // Build the pid term from the process table.
+                    let pid_term = match self.table.get(&pid) {
+                        Some(p) => p.pid.clone(),
+                        None => continue,
+                    };
+
+                    // Build the ProcessImpl for the spawned process.
+                    let mut interp = ProcessImpl::<LatencyPolicy>::new(pid_term.clone());
+                    interp.set_args(&intent_args);
+                    interp.ip = entry_ip;
+
+                    // Clone the MFA atoms for initial_call BEFORE moving into Task.
+                    let initial_call_mfa = (intent_module.clone(), intent_function.clone(), arity);
+
+                    // Determine the effective priority for this child.
+                    // OTP: `erl_create_process` uses the spawn-opts priority
+                    // when `SPO_USE_ARGS` is set, otherwise `PRIORITY_NORMAL`.
+                    // The process table carries `proc.flags.priority` (set by
+                    // `spawn_opt` / `process_flag` before this drain runs).
+                    let proc_priority = self
+                        .table
+                        .get(&pid)
+                        .map(|p| crate::queue::Priority::from_process_priority(p.flags.priority))
+                        .unwrap_or(Priority::Normal);
+
+                    // Build the Task and enqueue at the process's priority.
+                    let task = Task::new(
+                        pid_term,
+                        interp,
+                        (*module).clone(),
+                        intent_function,
+                        proc_priority,
+                    );
+
+                    if let Some(proc) = self.table.get_mut(&pid) {
+                        proc.status = ProcessStatus::Runnable;
+                        // Persist the spawn MFA as `initial_call` for
+                        // `process_info(Pid, initial_call)`. OTP records
+                        // this in `rp->u.initial` at spawn time
+                        // (`erts/emulator/beam/erl_bif_info.c`
+                        // `ERTS_PI_IX_INITIAL_CALL`).
+                        proc.initial_call = Some(initial_call_mfa);
+                    }
+                    // Enqueue at the FRONT of the priority sub-queue so the
+                    // child runs before any process that was already runnable
+                    // when the spawn intent was drained.
+                    //
+                    // OTP semantics: `gen:register_name` (inside
+                    // `gen_server:init_it/6`) is called before
+                    // `proc_lib:init_ack`, so the parent's `start_link`
+                    // return is guaranteed to observe the child's registration.
+                    // On C BEAM this is satisfied naturally because the child
+                    // runs on its scheduler thread concurrently.  On DREAM's
+                    // single-threaded scheduler, a process already in the run
+                    // queue can dequeue and call `whereis(Name)` BEFORE the
+                    // child's first slot if it is enqueued at the back.
+                    // Front-insertion closes that window: the child's first
+                    // slot runs before any process that was already queued at
+                    // the same priority, matching the effective OTP ordering.
+                    //
+                    // Regression pinned by:
+                    // `spawn_intent_child_precedes_existing_runnable_process`.
+                    self.pool.enqueue_front(pid, task, proc_priority);
+                }
+                dreamvm_process::SpawnIntent::BadArityFun { closure } => {
+                    // `spawn_opt(Fun, _)` with mismatched arity: exit the
+                    // child with `{badarity, {Fun, []}}` here, on its first
+                    // scheduling slot. Parent has already observed the pid
+                    // synchronously; observers receive EXIT / DOWN through
+                    // the regular propagation path. Observable behaviour
+                    // matches OTP's `spawn_opt(F, O) -> spawn_opt(erlang,
+                    // apply, [F, []], O)` lowering. We decompose the closure
+                    // at the BIF layer (see `bif_spawn_1`, `bif_spawn_opt_2`)
+                    // rather than routing through `erlang:apply/2`; that path
+                    // exists only as an interpreter-internal intercept
+                    // (`try_intercept_apply2`) and is intentionally not
+                    // exposed to the scheduler's MFA-based spawn-target
+                    // resolution.
+                    let badarity_atom = dreamvm_term::Term::atom(
+                        erly_symbols::Atom::from_utf8(b"badarity")
+                            .expect("badarity is a valid atom"),
+                    );
+                    let inner = dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![
+                        closure,
+                        dreamvm_term::Term(dreamvm_term::Repr::Nil),
+                    ]));
+                    let reason =
+                        dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![badarity_atom, inner]));
+                    self.table.exit_process(&pid, ExitReason::Abnormal(reason));
+                }
+            }
+        }
+    }
+}

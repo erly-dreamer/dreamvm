@@ -1,0 +1,191 @@
+//! Application-exit policy: process exit cleanup and node teardown.
+//!
+//! Moved from `lib.rs` as part of Phase 5 of the `dreamvm-sched` god-object
+//! decomposition. See `docs/design/sched-decomposition.md` Phase 5.
+
+use dreamvm_process::{ExitReason, ProcessStatus};
+use dreamvm_term::Term;
+use erly_symbols::Pid as ErlPid;
+
+use crate::Scheduler;
+
+impl Scheduler {
+    /// Release the OS-level resources `pid` owns when it exits: ports, TCP/TLS
+    /// sockets and listeners, and any in-flight blocking-I/O trap.
+    ///
+    /// OTP analogue: `erts_do_exit_process` releases every port/driver/socket
+    /// the dying process owns. DREAM mirrors that:
+    ///
+    /// - **Ports** (post-mortem #4): `PortTable::close_ports_for_owner` closes
+    ///   each port where `port->connected == pid`.
+    /// - **Sockets/listeners** (task #63): `close_owned_sockets_for_owner`
+    ///   (inet + ssl) closes the fd, removes the resource-table entry, and
+    ///   deregisters active-mode delivery for every socket/listener whose
+    ///   recorded owner is `pid`. Without this a process that crashes holding a
+    ///   socket leaks the fd forever -- the resource table holds a `Resource<T>`
+    ///   clone that keeps the GC's last-reference drop hook from ever collecting
+    ///   it. A socket handed off via `controlling_process/2` is attributed to
+    ///   the new owner, so this does not tear down a live connection.
+    /// - **Trap** (K1): cancel any blocking-I/O BIF trap this process parked on.
+    ///   A process exits while parked on a trap only via a signal (an exit/kill
+    ///   arriving while it waited on `accept`/`recv`); dropping the trap entry
+    ///   means a late-completing driver task pushes its result onto a channel
+    ///   nobody reads (harmless) rather than the scheduler later trying to
+    ///   resume a dead (or pid-reused) process.
+    ///
+    /// Ports and sockets are backed by async tasks, so their release needs a
+    /// tokio `Handle`. `Handle::try_current()` picks up whatever runtime is
+    /// active (the VM always runs under one). If no runtime is active (e.g.
+    /// pure-Erlang unit tests with no ports/sockets), the process owns none, so
+    /// the no-op path is correct. Called from the same exit cleanup path for all
+    /// exit sub-branches.
+    pub(super) fn close_owned_ports(&mut self, pid: &ErlPid) {
+        let term_pid = dreamvm_term::Pid::new(pid.clone());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.io.port_table.close_ports_for_owner(pid, &handle);
+            // Task #63: release TCP sockets/listeners owned by the dying process.
+            dreamvm_bif_inet::close_owned_sockets_for_owner(&term_pid, &handle);
+            dreamvm_bif_ssl::close_owned_sockets_for_owner(&term_pid, &handle);
+            // #if-4: release UDP sockets owned by the dying process.
+            dreamvm_bif_inet::close_owned_udp_for_owner(&term_pid, &handle);
+        }
+        // No tokio runtime: no ports/sockets can have been opened; nothing to do.
+    }
+
+    /// Drop every ETS table owned by `pid`, or transfer to the configured heir.
+    ///
+    /// Mirrors OTP `db_proc_dead` (`erts/emulator/beam/erl_db.c`): a process exit
+    /// destroys every table it owns unless an `{heir, Pid, Data}` option was set,
+    /// in which case the table transfers to the heir and an
+    /// `{'ETS-TRANSFER', Tid, FromPid, Data}` message is delivered to the heir's
+    /// mailbox.
+    ///
+    /// Without this call, a supervisor that creates a named ETS table during
+    /// `init/1` and later dies (e.g. max_restarts exceeded) leaves the table
+    /// behind; the restarted supervisor's `:ets.new(Name, [named_table, ...])`
+    /// then raises `:badarg` and the cascade repeats. Phoenix.Tracker is the
+    /// load-bearing case at v0.5.
+    pub(super) fn cleanup_owned_ets_tables(&mut self, pid: &ErlPid) {
+        let transfers = self.env.ets_registry.handle_owner_exit(pid);
+        for (heir_pid, msg) in transfers {
+            self.deliver_to_mailbox(&heir_pid, msg);
+        }
+    }
+
+    /// Apply the application start-type exit policy when a process exits (B1b).
+    ///
+    /// If `exited_pid` was an application master (linked to the
+    /// `application_controller`), the controller deregisters the app and
+    /// returns whether its start type takes the node down. When it does, this
+    /// returns `Some({application_terminated, App, Reason})` -- the OTP shape
+    /// the controller would `{stop, ...}` on (`application_controller.erl:1251`)
+    /// -- and the caller surfaces `RunResult::NodeTerminated`.
+    ///
+    /// `reason_term` is the master's exit reason (the supervisor's exit reason,
+    /// forwarded by `dreamvm_app_master:main_loop/1`).
+    pub(super) fn apply_app_master_exit_policy(
+        &mut self,
+        exited_pid: &ErlPid,
+        reason_term: &Term,
+    ) -> Option<Term> {
+        let reason_atom = match &reason_term.0 {
+            dreamvm_term::Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
+            _ => None,
+        };
+        let (app_name, down) = self
+            .controllers
+            .ac
+            .master_exited(exited_pid, reason_atom.as_deref())?;
+        if !down {
+            return None;
+        }
+        // Task #54 (2): the node is going down. Before surfacing it, drive a
+        // controller teardown pass -- `exit(Master, shutdown)` EVERY remaining
+        // running application master, newest-started first. OTP's controller
+        // `terminate/2` does exactly this: it walks `S#state.running` and
+        // `exit(Id, shutdown)`s each master so each app gets an orderly
+        // teardown (`terminate/1` -> graceful socket close, PubSub deregister)
+        // before the VM dies (`application_controller.erl:1263`). Without this,
+        // DREAM left every other app's tree alive in the about-to-die VM -- a
+        // real BEAM-compat gap on the crash-handling path. The signals are
+        // enqueued + the masters woken; the `run`/`run_entry` drain loop then
+        // runs the teardown before surfacing `NodeTerminated`.
+        self.deliver_node_teardown();
+        // OTP {application_terminated, AppName, Reason} -- the term the
+        // controller `{stop, ...}`s on (application_controller.erl:1251).
+        let atom = |s: &str| {
+            Term(dreamvm_term::Repr::Atom(
+                self.env.atom_table.intern(s).expect("atom table cap"),
+            ))
+        };
+        Some(Term(dreamvm_term::Repr::Tuple(vec![
+            atom("application_terminated"),
+            atom(&app_name),
+            reason_term.clone(),
+        ])))
+    }
+
+    /// Deliver `exit(Master, shutdown)` to every remaining running application
+    /// master (newest-started first), so each application tree is torn down
+    /// before the node goes down. The exiting master that triggered node-down
+    /// has already been removed by `master_exited`, so this drains the rest.
+    ///
+    /// Mirrors the interpreter's `deliver_shutdown_to_master`: the signal is
+    /// enqueued FROM the controller (so the master's `{'EXIT', Controller, _}`
+    /// teardown clause fires) and the master is woken if parked. OTP:
+    /// `application_controller:terminate/2` (`application_controller.erl:1263`).
+    pub(crate) fn deliver_node_teardown(&mut self) {
+        let masters = self.controllers.ac.drain_running_masters();
+        if masters.is_empty() {
+            return;
+        }
+        let controller = self.controllers.ac.controller_pid().clone();
+        let from = dreamvm_term::Pid::new(controller);
+        let shutdown = Term(dreamvm_term::Repr::Atom(
+            self.env
+                .atom_table
+                .intern("shutdown")
+                .expect("atom table cap"),
+        ));
+        for (_app, master) in masters {
+            // Exit-to trace: node teardown delivers `shutdown` to each
+            // remaining application master. Match on the master's registered
+            // name so the delivery is observable. Enable with:
+            //   DREAM_LOG=dreamvm_sched::exit_to=trace \
+            //   DREAMVM_TRACE_EXIT_TO=<registered-name>
+            if tracing::enabled!(target: "dreamvm_sched::exit_to", tracing::Level::TRACE)
+                && let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO")
+            {
+                let to_label = self
+                    .table
+                    .registered_name(&master)
+                    .map(|atom| atom.as_str().to_string());
+                if to_label.as_deref() == Some(target_name.as_str()) {
+                    tracing::trace!(
+                        target: "dreamvm_sched::exit_to",
+                        from = ?from.inner(),
+                        to = ?master,
+                        to_name = %target_name,
+                        reason = "Abnormal(shutdown)",
+                        via = "node-teardown",
+                        "exit_to",
+                    );
+                }
+            }
+            if let Some(master_proc) = self.table.get_mut(&master) {
+                master_proc.push_signal(dreamvm_process::Signal::Exit {
+                    from: from.clone(),
+                    reason: ExitReason::Abnormal(shutdown.clone()),
+                    link_exit: false,
+                    normal_kills: false,
+                });
+                // Wake the (parked, in its main_loop receive) master so it
+                // drains the shutdown signal and tears its tree down.
+                if master_proc.status == ProcessStatus::Waiting {
+                    master_proc.status = ProcessStatus::Runnable;
+                    self.pool.wake(master.clone());
+                }
+            }
+        }
+    }
+}
