@@ -111,12 +111,13 @@
 //! | `erts_internal:system_check/1` | WIRED (task #125) -- returns `ok`; heart BIF; v0.6 noop (VM is responsive if this returns) |
 //! | `erts_internal:request_dirty_io_dispatcher/0` | WIRED (task #125) -- returns `ok`; dirty schedulers v0.6-OUT; BIF must exist for compat |
 //! | `erts_internal:flush_monitor_messages/3` | WIRED (task #124) -- `crate::process` (`wants_process = true`); drains `{_, Ref, _, _, _}` from caller's mailbox |
-//! | `erts_internal:await_result/1` | Async task result; interp-layer |
+//! | `erts_internal:await_result/1` | BYPASS | Pure Erlang receive loop in OTP (`erts_internal.erl:152`); no BIF body needed |
 //! | `erts_internal:request_system_task/3,4` | WIRED (task #116) -- `crate::process` (`wants_process = true`); v0.6 stub delivers `{RequestId, ok}` to requester without performing the real task |
-//! | `erts_internal:process_display/2` | Process stack display; interp-layer |
-//! | `erts_internal:process_flag/3` | 3-arg form needs process table |
-//! | `erts_internal:suspend_process/2` | Needs process table; interp-layer |
-//! | `erts_internal:is_process_alive/1,2` | Already on `erlang:`; alias unneeded |
+//! | `erts_internal:process_display/2` | WIRED (task #128) -- `crate::process` (`wants_process = true`); emits one-liner to stderr; returns `true` / `badopt` / `badarg` |
+//! | `erts_internal:process_flag/3` | WIRED (task #128) -- `crate::process` (`wants_process = true`); sets `save_calls` on target pid; returns prior value |
+//! | `erts_internal:suspend_process/2` | WIRED (task #128) -- `crate::process` (`wants_process = true`); supports `[]` / `[unless_suspending]`; `asynchronous` returns `not_supported` |
+//! | `erts_internal:is_process_alive/2` | WIRED (task #128) -- `crate::process` (`wants_process = true`); synchronous delivery of `{Ref, bool}` to caller's mailbox; returns `ok` |
+//! | `erts_internal:is_process_alive/1` | BYPASS | Pure Erlang wrapper in OTP (`erts_internal.erl:812`); calls `/2` NIF; `erlang:is_process_alive/1` already intercepted natively |
 //! | `erts_internal:group_leader/2` | WIRED (`crate::process`) | Fast sync path: sets GL, returns true/badarg; `wants_process = true` |
 //! | `erts_internal:group_leader/3` | Needs process table; async (dist) path not needed for single-node |
 //! | `erts_internal:await_microstate_accounting_modifications/3` | Microstate accounting (v0.6-deferred) |
@@ -142,7 +143,7 @@
 //!
 //! OTP 29.0.1 `erts_internal` exports ~85 distinct BIF/function entries.
 //! - WIRED (pre-existing, elsewhere):  4
-//! - BYPASS (native path supersedes):  5
+//! - BYPASS (native path supersedes):  5  (+ 3 added task #128 = 8 total)
 //! - LANDED HERE (original sweep):    27
 //! - WIRED via `crate::trace` (Chain B): trace/3, trace/4, trace_pattern/3,
 //!   trace_pattern/4, trace_info/2, system_monitor/1 (read), system_monitor/3
@@ -161,7 +162,12 @@
 //!   port_close/1, port_info/1, port_info/2 (interp-delegated) +
 //!   port_control/3, port_call/3 (honest-error) -- 8 additional entries.
 //! - NOT a NIF (pure Erlang): await_port_send_result/3 runs as BEAM bytecode.
-//! - MISSING (deferred with reason):  ~20
+//! - WIRED via task #128 (`crate::process`): process_flag/3, process_display/2,
+//!   suspend_process/2, is_process_alive/2 -- 4 additional entries.
+//! - BYPASS (task #128): await_result/1 (pure Erlang receive in OTP),
+//!   dist_spawn_init/1 (pure Erlang in OTP), is_process_alive/1 (pure Erlang
+//!   wrapper over /2 in OTP) -- 3 additional bypass entries.
+//! - MISSING (deferred with reason):  ~18
 //!
 //! The 27 landed here cover all BIFs called by auto-loaded OTP modules that
 //! DREAM runs: `atomics.erl`, `erlang.erl` (binary_to_integer path, time,
@@ -2093,9 +2099,7 @@ pub fn bif_erts_internal_await_sched_wall_time_modifications(
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_system_flag_scheduler_wall_time(
-    _enable: Term,
-) -> Result<Term, Exception> {
+pub fn bif_erts_internal_system_flag_scheduler_wall_time(_enable: Term) -> Result<Term, Exception> {
     // Previous state: wall-time was not enabled (DREAM has no accumulators).
     Ok(atom_false())
 }
@@ -2167,12 +2171,7 @@ pub fn bif_erts_internal_get_internal_state_blocked(_arg: Term) -> Result<Term, 
 /// own final action; no value is ever returned from `crasher/6`.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:1073`.
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "crasher",
-    arity = 6,
-    cost = 1
-)]
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "crasher", arity = 6, cost = 1)]
 pub fn bif_erts_internal_crasher(
     _node: Term,
     _mod: Term,
@@ -2225,9 +2224,7 @@ pub fn bif_erts_internal_crasher(
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(
-    _prio: Term,
-) -> Result<Term, Exception> {
+pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(_prio: Term) -> Result<Term, Exception> {
     // No code purger or literal area collector in DREAM; return empty list.
     Ok(Term::nil())
 }
@@ -3513,7 +3510,11 @@ mod tests {
     #[test]
     fn gather_sched_wall_time_result_returns_empty_list() {
         let r = bif_erts_internal_gather_sched_wall_time_result_inner(nil()).unwrap();
-        assert_eq!(r, Term::nil(), "gather_sched_wall_time_result must return []");
+        assert_eq!(
+            r,
+            Term::nil(),
+            "gather_sched_wall_time_result must return []"
+        );
     }
 
     // ---- await_sched_wall_time_modifications/2 (stub) ----
@@ -3525,9 +3526,8 @@ mod tests {
     /// a snapshot; false means "no data to publish".
     #[test]
     fn await_sched_wall_time_modifications_returns_false() {
-        let r =
-            bif_erts_internal_await_sched_wall_time_modifications_inner(nil(), atom_true())
-                .unwrap();
+        let r = bif_erts_internal_await_sched_wall_time_modifications_inner(nil(), atom_true())
+            .unwrap();
         assert_eq!(
             r,
             atom_false(),
@@ -3567,8 +3567,7 @@ mod tests {
     /// so callers (OTP test suites) can distinguish from real data.
     #[test]
     fn get_internal_state_blocked_returns_not_implemented() {
-        let r = bif_erts_internal_get_internal_state_blocked_inner(atom_named("some_key"))
-            .unwrap();
+        let r = bif_erts_internal_get_internal_state_blocked_inner(atom_named("some_key")).unwrap();
         assert_eq!(
             r,
             atom_named("not_implemented"),
@@ -3614,7 +3613,10 @@ mod tests {
             "exception class must be Exit, got {:?}",
             exc.class
         );
-        assert_eq!(exc.value, reason, "exit reason must match the Reason argument");
+        assert_eq!(
+            exc.value, reason,
+            "exit reason must match the Reason argument"
+        );
     }
 
     // ---- set_code_and_literal_cleaner_prio/1 (stub) ----
@@ -3625,9 +3627,8 @@ mod tests {
     /// fold over the result list; [] is safe and produces zero iterations.
     #[test]
     fn set_code_and_literal_cleaner_prio_returns_nil() {
-        let r =
-            bif_erts_internal_set_code_and_literal_cleaner_prio_inner(atom_named("normal"))
-                .unwrap();
+        let r = bif_erts_internal_set_code_and_literal_cleaner_prio_inner(atom_named("normal"))
+            .unwrap();
         assert_eq!(
             r,
             Term::nil(),

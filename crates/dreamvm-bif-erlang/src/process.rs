@@ -5995,6 +5995,381 @@ fn shim_exit_signal_3(
 /// Reduction cost for `exit_signal/{2,3}`.
 pub const EXIT_SIGNAL_COST: u32 = EXIT2_COST;
 
+// ---------------------------------------------------------------------------
+// erts_internal:process_flag/3
+// ---------------------------------------------------------------------------
+//
+// Three-argument form: `erts_internal:process_flag(Pid, Flag, Value) -> OldValue | badarg`.
+//
+// This is the cross-process variant of `erlang:process_flag/2`. OTP supports
+// exactly one flag here: `save_calls` (the number of recent-call entries to
+// buffer per process). The /3 form is called by `erlang.erl:process_flag/3`
+// (line 5523 in OTP 29).
+//
+// BEAM semantics (OTP 29, `erts/emulator/beam/bif.c:process_flag_3`):
+//   - If `Pid == self()`, execute synchronously on the calling process (same as /2).
+//   - If `Pid` is a remote pid, return `badtype` (callers escalate to `badarg`).
+//   - Dead or unknown pid: return `badarg` atom.
+//   - Flag other than `save_calls`: return `badarg` atom.
+//   - Success: return the previous value as an integer.
+//
+// DREAM simplification: DREAM is single-node; all pids are "local". The cross-
+// process write is safe inside the BIF body because DREAM's scheduler is
+// single-threaded: the target process is not running while the BIF executes.
+//
+// OTP source: `erts/emulator/beam/bif.c` `erts_internal_process_flag_3` (line 2252);
+//             `bif.c:process_flag_aux` (line 1886, `save_calls` arm);
+//             `erts/preloaded/src/erlang.erl` `process_flag/3` (line 5519).
+
+/// Reduction cost for `erts_internal:process_flag/3`.
+pub const ERTS_INTERNAL_PROCESS_FLAG_3_COST: u32 = 2;
+
+/// `erts_internal:process_flag(Pid, Flag, Value) -> OldValue | badarg | badtype`.
+///
+/// Sets `Flag` on process `Pid` to `Value`, returning the previous value.
+/// Called by `erlang.erl:process_flag/3` (OTP 29, line 5519).
+///
+/// Only the `save_calls` flag is supported (matching OTP's contract for the /3
+/// form). Any other flag returns the atom `badarg`; a non-pid first argument
+/// returns the atom `badtype`.
+///
+/// OTP source: `erts/emulator/beam/bif.c:2252` (`erts_internal_process_flag_3`);
+///             `bif.c:1886` (`process_flag_aux`, `am_save_calls` arm).
+#[bif(
+    module = "erts_internal",
+    name = "process_flag",
+    arity = 3,
+    cost = ERTS_INTERNAL_PROCESS_FLAG_3_COST,
+    wants_process = true
+)]
+fn bif_erts_internal_process_flag_3(
+    caller: &Pid,
+    pid_term: Term,
+    flag: Term,
+    value: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // OTP returns `badtype` (not `badarg`) for a non-pid first argument;
+    // `erlang:process_flag/3` converts `badtype` into `badarg_with_cause`.
+    let target_erl = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Ok(cached_atom!("badtype")),
+    };
+
+    // Only `save_calls` is valid for the /3 form (OTP contract).
+    if !is_atom_named(&flag, "save_calls") {
+        return Ok(cached_atom!("badarg"));
+    }
+
+    // Parse the new depth: must be a non-negative integer in [0, 10000].
+    const MAX_SAVE_CALLS: usize = 10_000;
+    let new_depth = match &value.0 {
+        Repr::Int(n) if *n >= 0 => (*n as usize).min(MAX_SAVE_CALLS),
+        _ => return Ok(cached_atom!("badarg")),
+    };
+
+    // Look up the target. For self-flag, we use the same path (the single-
+    // scheduler guarantee means the target cannot be running concurrently).
+    let _ = caller; // suppress unused warning; used for guard context only
+
+    let Some(proc) = table.get_mut(&target_erl) else {
+        // Dead or unknown pid -> badarg atom (not an exception), matching OTP.
+        return Ok(cached_atom!("badarg"));
+    };
+
+    let prev_depth = proc.flags.save_calls_depth.unwrap_or(0);
+    if new_depth == 0 {
+        proc.flags.save_calls_depth = None;
+        proc.last_calls.clear();
+    } else {
+        proc.flags.save_calls_depth = Some(new_depth);
+        while proc.last_calls.len() > new_depth {
+            proc.last_calls.pop_front();
+        }
+    }
+    Ok(Term::from(prev_depth as i64))
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:process_display/2
+// ---------------------------------------------------------------------------
+//
+// `erts_internal:process_display(Pid, Type) -> true | badarg | Ref`.
+//
+// Dumps diagnostic info about `Pid` to stderr. The only valid `Type` is
+// `backtrace`. Called from `erlang.erl:process_display/2`.
+//
+// DREAM implementation: DREAM does not expose a call-stack representation at
+// the BIF layer (the interpreter does not carry human-readable stack frames;
+// that machinery is backlog task #84). For now, print a brief one-liner to
+// stderr and return `true`. This is a debug-only aid; production code never
+// calls it. A stub that does not crash is strictly better than an exception.
+//
+// OTP source: `erts/emulator/beam/erl_bif_info.c:4133`
+//             (`erts_internal_process_display_2`).
+
+/// Reduction cost for `erts_internal:process_display/2`.
+pub const ERTS_INTERNAL_PROCESS_DISPLAY_2_COST: u32 = 2;
+
+/// `erts_internal:process_display(Pid, Type) -> true | badarg`.
+///
+/// Dumps a one-line diagnostic to stderr identifying the target process.
+/// Returns the atom `badarg` for an unrecognised `Type` or a dead pid;
+/// returns `true` on success.
+///
+/// OTP contract: `Type` must be the atom `backtrace`; any other value returns
+/// `badopt` (which `erlang:process_display/2` converts to `badarg`).
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c:4133`
+///             (`erts_internal_process_display_2`).
+#[bif(
+    module = "erts_internal",
+    name = "process_display",
+    arity = 2,
+    cost = ERTS_INTERNAL_PROCESS_DISPLAY_2_COST,
+    wants_process = true
+)]
+fn bif_erts_internal_process_display_2(
+    _caller: &Pid,
+    pid_term: Term,
+    type_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // OTP returns `badopt` (not `badarg`) for unknown Type; `erlang.erl:
+    // process_display/2` converts `badopt` into `badarg_with_cause`.
+    if !is_atom_named(&type_term, "backtrace") {
+        return Ok(cached_atom!("badopt"));
+    }
+
+    let target_erl = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Ok(cached_atom!("badarg")),
+    };
+
+    if !table.is_alive(&target_erl) {
+        return Ok(cached_atom!("badarg"));
+    }
+
+    // Emit a one-liner to stderr. Full stack dumping requires interpreter
+    // cooperation; that is backlog task #84. This is sufficient to prevent
+    // crashes when debuggers or crash reporters call process_display.
+    eprintln!(
+        "[DREAM process_display] pid={} (stack dump not yet implemented)",
+        target_erl.id()
+    );
+
+    Ok(cached_atom!("true"))
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:suspend_process/2
+// ---------------------------------------------------------------------------
+//
+// `erts_internal:suspend_process(Pid, OptList) -> boolean() | badarg | badopt`.
+//
+// Called by `erlang:suspend_process/1,2`. More capable than `erlang:suspend_process/1`
+// (which is wired separately): supports the `unless_suspending` option (skip
+// if already suspended) and recognises `asynchronous` (honest-error stub;
+// DREAM is single-scheduler so async suspend has no benefit).
+//
+// OTP semantics (OTP 29, `erl_process.c:9013`):
+//   - `[]` (empty opts): suspend unconditionally; return `true`.
+//   - `[unless_suspending]`: suspend only if not already suspended; return
+//     `true` if we suspended, `false` if already suspended.
+//   - `[asynchronous]` / `[{asynchronous, Tag}]`: send an async suspend
+//     signal; OTP returns a reference to be awaited. DREAM returns
+//     `not_supported` (escalated to `badarg` by the Erlang wrapper).
+//   - Unknown option: return `badopt` atom (caller converts to `badarg`).
+//   - Dead pid: return `badarg` atom.
+//   - Pid == self: return `badarg` atom.
+//
+// OTP source: `erts/emulator/beam/erl_process.c:9013`
+//             (`erts_internal_suspend_process_2`).
+
+/// Reduction cost for `erts_internal:suspend_process/2`.
+pub const ERTS_INTERNAL_SUSPEND_PROCESS_2_COST: u32 = 2;
+
+/// Options parsed from `erts_internal:suspend_process/2`'s opt list.
+#[derive(Default)]
+struct SuspendProcessOpts {
+    unless_suspending: bool,
+    asynchronous: bool,
+}
+
+fn parse_suspend_process_opts(opts: &Term) -> Result<SuspendProcessOpts, &'static str> {
+    let mut parsed = SuspendProcessOpts::default();
+    let mut cur = opts;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let head = &cell.0;
+                if is_atom_named(head, "unless_suspending") {
+                    parsed.unless_suspending = true;
+                } else if is_atom_named(head, "asynchronous") {
+                    parsed.asynchronous = true;
+                } else if let Repr::Tuple(elems) = &head.0
+                    && elems.len() == 2
+                    && is_atom_named(&elems[0], "asynchronous")
+                {
+                    // {asynchronous, Tag} -- treat as plain async flag.
+                    parsed.asynchronous = true;
+                } else {
+                    return Err("badopt");
+                }
+                cur = &cell.1;
+            }
+            _ => return Err("badopt"),
+        }
+    }
+    Ok(parsed)
+}
+
+/// `erts_internal:suspend_process(Pid, OptList) -> boolean() | badarg | badopt`.
+///
+/// Suspends `Pid` with optional modifiers. Called by `erlang:suspend_process/1,2`.
+///
+/// OTP source: `erts/emulator/beam/erl_process.c:9013`
+///             (`erts_internal_suspend_process_2`).
+#[bif(
+    module = "erts_internal",
+    name = "suspend_process",
+    arity = 2,
+    cost = ERTS_INTERNAL_SUSPEND_PROCESS_2_COST,
+    wants_process = true
+)]
+fn bif_erts_internal_suspend_process_2(
+    caller: &Pid,
+    pid_term: Term,
+    opts_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let target_erl = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Ok(cached_atom!("badarg")),
+    };
+
+    // OTP: self-suspend raises badarg (caller would block forever).
+    if &target_erl == caller.inner() {
+        return Ok(cached_atom!("badarg"));
+    }
+
+    let opts = match parse_suspend_process_opts(&opts_term) {
+        Ok(o) => o,
+        Err(reason) => {
+            return Ok(Term::atom(
+                erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("reason atom"),
+            ));
+        }
+    };
+
+    // Asynchronous suspend is not supported in DREAM's single-scheduler model.
+    // Return `not_supported`; `erlang:suspend_process/2` treats non-boolean
+    // returns as errors and escalates with `error_with_info`.
+    if opts.asynchronous {
+        return Ok(cached_atom!("not_supported"));
+    }
+
+    if !table.is_alive(&target_erl) {
+        return Ok(cached_atom!("badarg"));
+    }
+
+    let already_suspended = table
+        .get(&target_erl)
+        .map(|p| p.status == ProcessStatus::Suspended)
+        .unwrap_or(false);
+
+    if opts.unless_suspending && already_suspended {
+        // `unless_suspending`: skip if already suspended; return false.
+        return Ok(cached_atom!("false"));
+    }
+
+    if let Some(proc) = table.get_mut(&target_erl) {
+        proc.status = ProcessStatus::Suspended;
+    }
+    Ok(cached_atom!("true"))
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:is_process_alive/2
+// ---------------------------------------------------------------------------
+//
+// `erts_internal:is_process_alive(Pid, Ref) -> ok`.
+//
+// The async form used by `erlang:is_process_alive/1` (via `erts_internal.erl`
+// line 812) and by the remote-process-alive check path. In OTP, this sends an
+// async "is alive?" signal to the target; when the target processes the signal
+// it replies `{Ref, boolean()}` to the caller's mailbox.
+//
+// DREAM simplification: DREAM is single-threaded and single-node. The liveness
+// check is immediate: we look up the target in the process table right here
+// and inject `{Ref, true | false}` directly into the caller's mailbox.
+// This is semantically equivalent -- the caller is parked in a `receive`
+// waiting for `{Ref, Res}`, and the reply arrives before the scheduler can
+// dispatch anything else.
+//
+// `erlang:is_process_alive/1` is already wired as a PROCESS_BIF_REGISTRY entry
+// that bypasses the Erlang wrapper entirely. The /2 form is wired here for
+// cases where the OTP preloaded `erts_internal.erl` wrapper is executed
+// directly (e.g., cross-node liveness queries through the distribution layer).
+//
+// OTP source: `erts/emulator/beam/erl_bif_info.c:4049`
+//             (`erts_internal_is_process_alive_2`).
+//             `erts/preloaded/src/erts_internal.erl:802`
+//             (`erts_internal:is_process_alive/2` spec and wrapper).
+
+/// Reduction cost for `erts_internal:is_process_alive/2`.
+pub const ERTS_INTERNAL_IS_PROCESS_ALIVE_2_COST: u32 = 2;
+
+/// `erts_internal:is_process_alive(Pid, Ref) -> ok`.
+///
+/// Delivers `{Ref, true | false}` to the calling process's mailbox and returns
+/// `ok`. Synchronous in DREAM (single-scheduler guarantee).
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c:4049`
+///             (`erts_internal_is_process_alive_2`).
+#[bif(
+    module = "erts_internal",
+    name = "is_process_alive",
+    arity = 2,
+    cost = ERTS_INTERNAL_IS_PROCESS_ALIVE_2_COST,
+    wants_process = true
+)]
+fn bif_erts_internal_is_process_alive_2(
+    caller: &Pid,
+    pid_term: Term,
+    ref_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Both arguments must be the right types (OTP raises badarg otherwise).
+    let target_erl = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // Verify the second argument is a reference (OTP contract).
+    if !matches!(&ref_term.0, Repr::Ref(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    let alive = table.is_alive(&target_erl);
+    let result_atom = if alive {
+        cached_atom!("true")
+    } else {
+        cached_atom!("false")
+    };
+
+    // Inject {Ref, true|false} into the caller's mailbox. The caller is
+    // parked in `receive {Ref, Res} -> Res end` (erts_internal.erl:815).
+    let reply = Term(Repr::Tuple(vec![ref_term, result_atom]));
+    let caller_erl = caller.inner().clone();
+    if let Some(proc) = table.get_mut(&caller_erl) {
+        proc.mailbox.push(reply);
+        // The caller is Running (it is executing this BIF), so no wakeup needed.
+    }
+
+    Ok(cached_atom!("ok"))
+}
+
 // io:setopts / io:getopts -- per-process opts storage. See
 // `crate::io_format` module docstring for the BEAM-compat rationale.
 
@@ -6735,6 +7110,65 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 3,
         cost: 2,
         func: bif_erts_internal_flush_monitor_messages_shim,
+    },
+    // --- erts_internal:process_flag/3 ---
+    //
+    // Cross-process `save_calls` flag setter. Called by `erlang:process_flag/3`
+    // (OTP 29, line 5519). Returns the previous value as an integer; `badtype`
+    // for a non-pid first arg; `badarg` for a dead pid or unsupported flag.
+    //
+    // OTP source: `erts/emulator/beam/bif.c:2252` (`erts_internal_process_flag_3`).
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "process_flag",
+        arity: 3,
+        cost: ERTS_INTERNAL_PROCESS_FLAG_3_COST,
+        func: bif_erts_internal_process_flag_3_shim,
+    },
+    // --- erts_internal:process_display/2 ---
+    //
+    // Dumps a one-line diagnostic to stderr for the target process. Returns
+    // `true` on success; `badopt` for an unknown Type (caller converts to
+    // `badarg`); `badarg` for a dead or non-pid target.
+    //
+    // OTP source: `erts/emulator/beam/erl_bif_info.c:4133`
+    //             (`erts_internal_process_display_2`).
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "process_display",
+        arity: 2,
+        cost: ERTS_INTERNAL_PROCESS_DISPLAY_2_COST,
+        func: bif_erts_internal_process_display_2_shim,
+    },
+    // --- erts_internal:suspend_process/2 ---
+    //
+    // Suspends a process with optional modifiers (`unless_suspending`,
+    // `asynchronous`). Called by `erlang:suspend_process/1,2`.
+    //
+    // OTP source: `erts/emulator/beam/erl_process.c:9013`
+    //             (`erts_internal_suspend_process_2`).
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "suspend_process",
+        arity: 2,
+        cost: ERTS_INTERNAL_SUSPEND_PROCESS_2_COST,
+        func: bif_erts_internal_suspend_process_2_shim,
+    },
+    // --- erts_internal:is_process_alive/2 ---
+    //
+    // Async-form liveness query. Delivers {Ref, true|false} to the calling
+    // process's mailbox and returns `ok`. Synchronous in DREAM (single-scheduler).
+    // Used by `erts_internal.erl:is_process_alive/1` (line 812) and by the
+    // remote-liveness-check path.
+    //
+    // OTP source: `erts/emulator/beam/erl_bif_info.c:4049`
+    //             (`erts_internal_is_process_alive_2`).
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "is_process_alive",
+        arity: 2,
+        cost: ERTS_INTERNAL_IS_PROCESS_ALIVE_2_COST,
+        func: bif_erts_internal_is_process_alive_2_shim,
     },
 ];
 
@@ -10568,6 +11002,333 @@ mod tests {
             matches!(err.class, dreamvm_error::Class::Error),
             "expected error class, got {:?}",
             err.class
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:process_flag/3
+    // -----------------------------------------------------------------------
+
+    /// `erts_internal:process_flag(Pid, save_calls, N)` sets the save_calls
+    /// depth on the target process and returns the previous depth.
+    ///
+    /// OTP source: `erts/emulator/beam/bif.c:2252` (`erts_internal_process_flag_3`).
+    #[test]
+    fn erts_internal_process_flag_3_save_calls_round_trip() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let flag = cached_atom!("save_calls");
+
+        // Set depth to 10; prior depth is 0 (disabled).
+        let prev = bif_erts_internal_process_flag_3_inner(
+            &caller,
+            target_term.clone(),
+            flag.clone(),
+            Term::from(10_i64),
+            &mut pt,
+        )
+        .expect("process_flag/3 must not raise");
+        assert_eq!(prev, Term::from(0_i64), "prior depth must be 0 (disabled)");
+        assert_eq!(
+            pt.get(&target_erl).unwrap().flags.save_calls_depth,
+            Some(10),
+            "save_calls_depth must be set to 10"
+        );
+
+        // Set depth to 5; prior depth is 10.
+        let prev2 = bif_erts_internal_process_flag_3_inner(
+            &caller,
+            target_term.clone(),
+            flag.clone(),
+            Term::from(5_i64),
+            &mut pt,
+        )
+        .expect("process_flag/3 must not raise");
+        assert_eq!(prev2, Term::from(10_i64), "prior depth must be 10");
+
+        // Disable by setting 0; prior depth is 5.
+        let prev3 = bif_erts_internal_process_flag_3_inner(
+            &caller,
+            target_term,
+            flag,
+            Term::from(0_i64),
+            &mut pt,
+        )
+        .expect("process_flag/3 must not raise");
+        assert_eq!(prev3, Term::from(5_i64), "prior depth must be 5");
+        assert_eq!(
+            pt.get(&target_erl).unwrap().flags.save_calls_depth,
+            None,
+            "save_calls_depth must be disabled"
+        );
+    }
+
+    /// `erts_internal:process_flag/3` returns `badtype` for a non-pid first arg.
+    ///
+    /// OTP: `bif.c:2252` returns `am_badtype` when `is_not_internal_pid(BIF_ARG_1)`.
+    #[test]
+    fn erts_internal_process_flag_3_non_pid_returns_badtype() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+
+        let result = bif_erts_internal_process_flag_3_inner(
+            &caller,
+            Term::from(42_i64), // not a pid
+            cached_atom!("save_calls"),
+            Term::from(10_i64),
+            &mut pt,
+        )
+        .expect("must not raise");
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badtype"),
+            "non-pid must return badtype atom, got {result:?}"
+        );
+    }
+
+    /// `erts_internal:process_flag/3` returns `badarg` for a dead/unknown pid.
+    #[test]
+    fn erts_internal_process_flag_3_dead_pid_returns_badarg() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let remote_node: erly_symbols::Atom = "ghost@nowhere".parse().expect("valid node atom");
+        let dead_erl = erly_symbols::Pid::new(remote_node, 1, 0, 0);
+        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+
+        let result = bif_erts_internal_process_flag_3_inner(
+            &caller,
+            dead_term,
+            cached_atom!("save_calls"),
+            Term::from(10_i64),
+            &mut pt,
+        )
+        .expect("must not raise");
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            "dead pid must return badarg atom, got {result:?}"
+        );
+    }
+
+    /// `erts_internal:process_flag/3` returns `badarg` for an unsupported flag.
+    ///
+    /// OTP: only `save_calls` is valid for the /3 form.
+    #[test]
+    fn erts_internal_process_flag_3_unsupported_flag_returns_badarg() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let result = bif_erts_internal_process_flag_3_inner(
+            &caller,
+            target_term,
+            cached_atom!("trap_exit"), // valid for /2 but not /3
+            cached_atom!("true"),
+            &mut pt,
+        )
+        .expect("must not raise");
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            "unsupported flag must return badarg atom, got {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:suspend_process/2
+    // -----------------------------------------------------------------------
+
+    /// `erts_internal:suspend_process(Pid, [])` suspends the target and returns `true`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.c:9013`
+    ///             (`erts_internal_suspend_process_2`).
+    #[test]
+    fn erts_internal_suspend_process_2_empty_opts_suspends_and_returns_true() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        let result = bif_erts_internal_suspend_process_2_inner(
+            &caller,
+            target_term,
+            Term(Repr::Nil), // []
+            &mut pt,
+        )
+        .expect("must not raise");
+        assert_eq!(result, cached_atom!("true"), "must return true");
+        assert_eq!(
+            pt.get(&target_erl).unwrap().status,
+            ProcessStatus::Suspended,
+            "target must be in Suspended state"
+        );
+    }
+
+    /// `erts_internal:suspend_process(Pid, [unless_suspending])` on a live (not yet
+    /// suspended) process suspends it and returns `true`.
+    #[test]
+    fn erts_internal_suspend_process_2_unless_suspending_on_live_returns_true() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let opt_unless = cached_atom!("unless_suspending");
+        let opts = Term(Repr::Cons(Box::new((opt_unless, Term(Repr::Nil)))));
+
+        let result = bif_erts_internal_suspend_process_2_inner(&caller, target_term, opts, &mut pt)
+            .expect("must not raise");
+        assert_eq!(result, cached_atom!("true"));
+        assert_eq!(
+            pt.get(&target_erl).unwrap().status,
+            ProcessStatus::Suspended
+        );
+    }
+
+    /// `erts_internal:suspend_process(Pid, [unless_suspending])` on an already
+    /// suspended process is a no-op and returns `false`.
+    #[test]
+    fn erts_internal_suspend_process_2_unless_suspending_on_suspended_returns_false() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        // Pre-suspend the target.
+        pt.get_mut(&target_erl).unwrap().status = ProcessStatus::Suspended;
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        let opt_unless = cached_atom!("unless_suspending");
+        let opts = Term(Repr::Cons(Box::new((opt_unless, Term(Repr::Nil)))));
+
+        let result = bif_erts_internal_suspend_process_2_inner(&caller, target_term, opts, &mut pt)
+            .expect("must not raise");
+        assert_eq!(
+            result,
+            cached_atom!("false"),
+            "already suspended must return false"
+        );
+    }
+
+    /// `erts_internal:suspend_process(Self, [])` returns `badarg`.
+    ///
+    /// OTP: self-suspend is rejected because the caller would block forever.
+    #[test]
+    fn erts_internal_suspend_process_2_self_returns_badarg() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let self_term = Term(Repr::Pid(Pid::new(caller_erl)));
+
+        let result =
+            bif_erts_internal_suspend_process_2_inner(&caller, self_term, Term(Repr::Nil), &mut pt)
+                .expect("must not raise");
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            "self-suspend must return badarg atom, got {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:is_process_alive/2
+    // -----------------------------------------------------------------------
+
+    /// `erts_internal:is_process_alive(AlivePid, Ref)` delivers `{Ref, true}`
+    /// to the caller's mailbox and returns `ok`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_info.c:4049`
+    ///             (`erts_internal_is_process_alive_2`).
+    #[test]
+    fn erts_internal_is_process_alive_2_alive_delivers_true_and_returns_ok() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        let r = fresh_ref();
+        let ref_term = Term(Repr::Ref(Ref::new(r.clone())));
+
+        let result =
+            bif_erts_internal_is_process_alive_2_inner(&caller, target_term, ref_term, &mut pt)
+                .expect("must not raise");
+        assert_eq!(result, cached_atom!("ok"), "must return ok");
+
+        // Caller's mailbox must contain {Ref, true}.
+        let messages = pt.get(&caller_erl).unwrap().mailbox.peek_all();
+        assert_eq!(messages.len(), 1, "mailbox must have exactly one message");
+        let msg = &messages[0];
+        if let Repr::Tuple(elems) = &msg.0 {
+            assert_eq!(elems.len(), 2, "reply must be a 2-tuple");
+            assert!(
+                matches!(&elems[0].0, Repr::Ref(rr) if rr.inner() == &r),
+                "first element must be the ref"
+            );
+            assert_eq!(
+                elems[1],
+                cached_atom!("true"),
+                "second element must be true for a live pid"
+            );
+        } else {
+            panic!("reply must be a tuple, got {:?}", msg);
+        }
+    }
+
+    /// `erts_internal:is_process_alive(DeadPid, Ref)` delivers `{Ref, false}`
+    /// to the caller's mailbox and returns `ok`.
+    #[test]
+    fn erts_internal_is_process_alive_2_dead_delivers_false_and_returns_ok() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let remote_node: erly_symbols::Atom = "ghost@nowhere".parse().expect("valid node atom");
+        let dead_erl = erly_symbols::Pid::new(remote_node, 1, 0, 0);
+        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+
+        let r = fresh_ref();
+        let ref_term = Term(Repr::Ref(Ref::new(r.clone())));
+
+        let result =
+            bif_erts_internal_is_process_alive_2_inner(&caller, dead_term, ref_term, &mut pt)
+                .expect("must not raise");
+        assert_eq!(result, cached_atom!("ok"));
+
+        let messages = pt.get(&caller_erl).unwrap().mailbox.peek_all();
+        assert_eq!(messages.len(), 1);
+        let msg = &messages[0];
+        if let Repr::Tuple(elems) = &msg.0 {
+            assert_eq!(
+                elems[1],
+                cached_atom!("false"),
+                "dead pid must deliver false"
+            );
+        } else {
+            panic!("reply must be a tuple");
+        }
+    }
+
+    /// `erts_internal:is_process_alive/2` raises `badarg` for a non-pid first arg.
+    #[test]
+    fn erts_internal_is_process_alive_2_non_pid_raises_badarg() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let r = fresh_ref();
+        let ref_term = Term(Repr::Ref(Ref::new(r)));
+
+        let err = bif_erts_internal_is_process_alive_2_inner(
+            &caller,
+            Term::from(42_i64),
+            ref_term,
+            &mut pt,
+        )
+        .expect_err("non-pid must raise badarg");
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "expected error class"
         );
     }
 }
