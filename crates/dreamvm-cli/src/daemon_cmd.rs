@@ -638,6 +638,64 @@ fn resolve_missing_cookie(mode: CookieMode) -> Result<String, DaemonError> {
     }
 }
 
+/// Handle the case where `~/.erlang.cookie` exists but has wrong Unix
+/// permissions (`mode & 0o077 != 0`), according to the configured
+/// [`CookieMode`].
+///
+/// OTP `auth.erl::ensure_default/0` refuses to start when the mode is not
+/// `0600`/`0400` (group/other bits set). DREAM mirrors that for
+/// `fail_if_missing`; for `auto_mint` and `warn_if_missing` it logs a
+/// warning and continues with the cookie value read ignoring permissions.
+///
+/// On Windows this is never called (Unix-only mode bits).
+///
+/// Called from the `BadPermissions` arm of the cookie-read match in
+/// [`run_node`].
+fn resolve_bad_perm_cookie(mode: u32, cookie_mode: CookieMode) -> Result<String, DaemonError> {
+    // On non-Unix platforms mode bits have no meaning; skip the permission
+    // check entirely and read the cookie through the ignore-perms path.
+    // The `mode` and `cookie_mode` parameters are unused on this branch.
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        let _ = cookie_mode;
+        return erly_cookie::read_default_ignore_perms()
+            .map(|c| c.as_atom().as_str().to_owned())
+            .map_err(|e| DaemonError::usage(format!("cannot read ~/.erlang.cookie: {e}")));
+    }
+
+    #[cfg(unix)]
+    match cookie_mode {
+        CookieMode::AutoMint | CookieMode::WarnIfMissing => {
+            tracing::warn!(
+                cookie_file_mode = format!("{mode:#o}"),
+                "~/.erlang.cookie has wrong access permissions (OTP requires mode & 0o077 == 0); \
+                 proceeding anyway -- fix with: chmod 0600 ~/.erlang.cookie"
+            );
+            erly_cookie::read_default_ignore_perms()
+                .map(|c| c.as_atom().as_str().to_owned())
+                .map_err(|e| {
+                    DaemonError::usage(format!(
+                        "cannot read ~/.erlang.cookie (ignoring permissions): {e}"
+                    ))
+                })
+        }
+        CookieMode::FailIfMissing => {
+            tracing::error!(
+                cookie_file_mode = format!("{mode:#o}"),
+                "~/.erlang.cookie has wrong access permissions and cookie_mode = \
+                 \"fail_if_missing\"; refusing to start -- fix with: chmod 0600 \
+                 ~/.erlang.cookie"
+            );
+            Err(DaemonError::usage(format!(
+                "~/.erlang.cookie has wrong access permissions (mode {mode:#o}); \
+                 refusing to start (cookie_mode = \"fail_if_missing\") -- \
+                 fix with: chmod 0600 ~/.erlang.cookie"
+            )))
+        }
+    }
+}
+
 /// Print the startup banner: node name, version, OTP-compat line.
 fn print_banner(config: &VmConfig) {
     let node = config.node.as_deref().unwrap_or("nonode@nohost");
@@ -845,6 +903,13 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
             }
             Err(erly_cookie::CookieError::NotFound) => {
                 resolve_missing_cookie(config.security.cookie_mode)?
+            }
+            // Cookie file exists but has wrong permissions (group/other bits set).
+            // OTP auth.erl refuses to start in this case; DREAM's behaviour
+            // depends on cookie_mode: warn-and-continue for auto_mint /
+            // warn_if_missing, hard fail for fail_if_missing.
+            Err(erly_cookie::CookieError::BadPermissions { mode }) => {
+                resolve_bad_perm_cookie(mode, config.security.cookie_mode)?
             }
             Err(e) => {
                 return Err(DaemonError::usage(format!(
@@ -3214,6 +3279,157 @@ mod tests {
             OOM_CRASHDUMP_PATH.get().is_some(),
             "OOM_CRASHDUMP_PATH must be set after install_oom_hook with a path"
         );
+    }
+
+    // -- resolve_bad_perm_cookie: per-mode behavior for wrong Unix permissions --
+    //
+    // These tests exercise the routing logic of `resolve_bad_perm_cookie` without
+    // mutating the process-global HOME (which would require unsafe {set_var(..)}
+    // blocked by the workspace `unsafe_code = "forbid"` lint).
+    //
+    // For the warn modes (auto_mint, warn_if_missing), the function reads the
+    // cookie via `erly_cookie::read_default_ignore_perms`, which derives the
+    // path from $HOME. In CI (and dev) that path exists; if it does not, the
+    // function returns a path-resolution error rather than the cookie -- the
+    // test accepts either a non-empty value or an Err from a missing HOME path.
+    //
+    // erly-cookie tests cover `read_from_path_ignore_perms` directly (including
+    // the mode-0644 -> reads-anyway case) without the unsafe-code restriction.
+
+    /// `fail_if_missing` with any bad-permission mode: refuse to start with a
+    /// usage-class exit code and a message that mentions the problem.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_bad_perm_cookie_fail_if_missing_returns_error() {
+        let result = resolve_bad_perm_cookie(0o644, CookieMode::FailIfMissing);
+        assert!(
+            result.is_err(),
+            "fail_if_missing must return an error for bad permissions"
+        );
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.code,
+            crate::EXIT_USAGE,
+            "bad-perm fail must be a usage-class exit"
+        );
+        assert!(
+            err.message.contains("wrong access permissions"),
+            "error message must describe the problem, got: {:?}",
+            err.message
+        );
+        // The mode is reported in the message so the operator knows what to fix.
+        assert!(
+            err.message.contains("0o644"),
+            "error message must include the bad mode, got: {:?}",
+            err.message
+        );
+    }
+
+    /// `auto_mint` does not return an error for bad permissions; it warns and
+    /// tries to continue. If the cookie file exists (common in CI), we get a
+    /// non-empty string back. If $HOME is unset / cookie absent, we may get
+    /// a path-resolution error from `read_default_ignore_perms` -- that is a
+    /// different code path (missing-file, not bad-perms) and is acceptable
+    /// here: the point is we did NOT hard-fail with a usage error that matches
+    /// `fail_if_missing`'s error signature.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_bad_perm_cookie_auto_mint_does_not_fail_like_fail_if_missing() {
+        let result = resolve_bad_perm_cookie(0o644, CookieMode::AutoMint);
+        // On error: must NOT be the "wrong access permissions / refusing to start"
+        // message that fail_if_missing produces (it would be a NotFound-derived
+        // message at most).
+        if let Err(ref err) = result {
+            assert!(
+                !err.message.contains("refusing to start"),
+                "auto_mint must not refuse to start for bad perms, got: {:?}",
+                err.message
+            );
+        }
+    }
+
+    /// `warn_if_missing` does not return a fail-if-missing-style error.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_bad_perm_cookie_warn_if_missing_does_not_fail_like_fail_if_missing() {
+        let result = resolve_bad_perm_cookie(0o666, CookieMode::WarnIfMissing);
+        if let Err(ref err) = result {
+            assert!(
+                !err.message.contains("refusing to start"),
+                "warn_if_missing must not refuse to start for bad perms, got: {:?}",
+                err.message
+            );
+        }
+    }
+
+    /// Helper: write `content` to a new temp file with the given mode and return
+    /// the `NamedTempFile`. Calls `read_from_path` and `read_from_path_ignore_perms`
+    /// directly (no HOME manipulation needed).
+    #[cfg(unix)]
+    fn make_cookie_file_with_mode(content: &[u8], mode: u32) -> tempfile::NamedTempFile {
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = tempfile::NamedTempFile::new().expect("create temp file");
+        std::io::Write::write_all(&mut f, content).expect("write content");
+        std::fs::set_permissions(f.path(), std::fs::Permissions::from_mode(mode))
+            .expect("set permissions");
+        f
+    }
+
+    /// Mode `0o600` is owner-only: `read_from_path` accepts it cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn cookie_mode_0600_is_accepted_by_erly_cookie() {
+        let f = make_cookie_file_with_mode(b"GOODCOOKIE", 0o600);
+        let result = erly_cookie::read_from_path(f.path());
+        assert!(
+            result.is_ok(),
+            "mode 0600 must be accepted by erly-cookie, got: {result:?}"
+        );
+    }
+
+    /// Mode `0o700` is owner-only (`& 0o077 == 0`): accepted.
+    #[cfg(unix)]
+    #[test]
+    fn cookie_mode_0700_is_accepted_by_erly_cookie() {
+        let f = make_cookie_file_with_mode(b"EXECCOOKIE", 0o700);
+        let result = erly_cookie::read_from_path(f.path());
+        assert!(
+            result.is_ok(),
+            "mode 0700 (owner-only, no group/other bits) must be accepted, got: {result:?}"
+        );
+    }
+
+    /// Mode `0o666` triggers `BadPermissions` from `read_from_path`.
+    #[cfg(unix)]
+    #[test]
+    fn cookie_mode_0666_triggers_bad_permissions() {
+        let f = make_cookie_file_with_mode(b"BADCOOKIE", 0o666);
+        let result = erly_cookie::read_from_path(f.path());
+        assert!(
+            matches!(result, Err(erly_cookie::CookieError::BadPermissions { .. })),
+            "mode 0666 must trigger BadPermissions, got: {result:?}"
+        );
+    }
+
+    /// `read_from_path_ignore_perms` reads a mode-0644 file successfully where
+    /// `read_from_path` would refuse it. This is the erly-cookie surface that
+    /// `resolve_bad_perm_cookie` uses for warn-and-continue.
+    #[cfg(unix)]
+    #[test]
+    fn read_from_path_ignore_perms_reads_bad_mode_file() {
+        let f = make_cookie_file_with_mode(b"PERMCOOKIE", 0o644);
+        // Normal path refuses it.
+        assert!(
+            matches!(
+                erly_cookie::read_from_path(f.path()),
+                Err(erly_cookie::CookieError::BadPermissions { .. })
+            ),
+            "0o644 must fail with read_from_path"
+        );
+        // Ignore-perms path succeeds.
+        let cookie = erly_cookie::read_from_path_ignore_perms(f.path())
+            .expect("read_from_path_ignore_perms must succeed on 0o644");
+        assert_eq!(cookie.as_atom().as_str(), "PERMCOOKIE");
     }
 
     // -- resolve_missing_cookie: each mode produces the expected outcome ------
