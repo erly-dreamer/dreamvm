@@ -385,37 +385,14 @@ exists, these need wiring):
   support. Blocks `eunit` test timing; eunit otherwise auto-loads
   cleanly.
 - `tprof` (OTP 26+ profiler). Uses `erlang:trace_pattern/3`.
-- **`peer` module substrate (partial).** The exec-from-DREAM-binary
-  path is blocked on 5 stacked items (see #83 investigation):
-  1. **`hide` + `{env, Env}` options cause `badarg` in
-     `dreamvm-port/src/ops.rs::parse_one_opt`** (the `_` arm fires).
-     `peer.erl` always passes both. Fix: add `hide` as a no-op atom
-     opt and `{env, [...]}` as a tuple opt that plumbs env vars
-     to `std::process::Command::env`. `{stderr_to_stdout}` is also
-     passed and needs the same treatment.
-  2. **`progname` not synthesized in `configure_init_args`**
-     (`dreamvm-cli/src/daemon_cmd.rs`). `peer.erl::exec/1` calls
-     `init:get_argument(progname)` to find the executable; DREAM
-     falls through to `default_erts()` which finds OTP's `erlexec`,
-     not the DREAM binary. Fix: set `-progname <dream-binary-path>`
-     using `std::env::current_exe()`.
-  3. **`-user peer` boot path not wired on the child side.** When
-     DREAM is spawned as the peer child (argv contains `-user peer`),
-     DREAM synthesizes `nouser` unconditionally in
-     `init_get_argument_answer`, which shadows any `-user peer`
-     coming through `erl_flags`. Fix: check `init_args` first in
-     the `nouser` synthesis arm; let a real `-user` flag win.
-  4. **`net_kernel:longnames/0` not intercepted.** `peer.erl` calls
-     this to choose `-sname` vs `-name`; DREAM has no intercept;
-     falls through to the OTP `.beam` which calls the `net_kernel`
-     gen_server (not running on a non-distributed node). Fix: add
-     `net_kernel:longnames/0` intercept returning `false` (short
-     names) when not distributed.
-  5. **`prim_inet:async_accept/2` missing for TCP alternative
-     connection path.** Only `prim_inet:open/{3,4}` stubs exist.
-  - `DOP_SPAWN_REQUEST`/`DOP_SPAWN_REPLY` wiring landed (#115); the
-    `peer:start_link/1` end-to-end test (child node spawns, connects
-    back, `Node.list()` includes it) still requires a full DREAM
+- **`peer` module substrate (partial).** Blockers 1-4 of the 2026-06-06
+  #83 investigation are closed (hide / env / stderr_to_stdout port
+  opts, progname synthesis, -user peer init_args check, net_kernel:longnames
+  intercept). Remaining:
+  - **`prim_inet:async_accept/2` missing for TCP alternative
+    connection path.** Only `prim_inet:open/{3,4}` stubs exist.
+  - The `peer:start_link/1` end-to-end test (child node spawns,
+    connects back, `Node.list()` includes it) requires a full DREAM
     daemon boot with `-sname` -- blocked on `erl_distribution` /
     `net_kernel` boot path in DREAM's OTP-AC runner.
 - `xmerl` auto-load verification (rebar3 hex.pm manifest parsing).
