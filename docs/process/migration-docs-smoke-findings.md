@@ -336,9 +336,9 @@ vars at the same level:
 
 | ID | Item | Blocker |
 |----|------|---------|
-| P1-A | Cookie `~/.erlang.cookie` contradiction | Need to read source to determine truth |
-| P1-B | Profiler status in known-limitations.md | Content edit, non-trivial |
-| P1-C | `[health]` / `[security]` / `--healthz-addr` schema gaps | Feature status unclear |
+| ~~P1-A~~ | ~~Cookie `~/.erlang.cookie` contradiction~~ | **CLOSED**: install.md "NOT consulted" claim was wrong; updated to match implementation (IS read via `erly_cookie::read_default`). |
+| ~~P1-B~~ | ~~Profiler status in known-limitations.md~~ | **CLOSED**: single MISSING bullet split into IMPLEMENTED (cprof), PARTIAL (tprof), and MISSING (fprof + eprof) bullets. |
+| ~~P1-C~~ | ~~`[health]` / `[security]` / `--healthz-addr` schema gaps~~ | **CLOSED**: `[health]` and `[security]` tables added to dream-toml-schema.md; `--healthz-addr`, `DREAM_HEALTH_BIND`, and `DREAM_COOKIE_MODE` added to dreamvm-cli-help.md. |
 | P2-B | ADR 0011 dead reference in dream-toml-schema.md | Content rewrite |
 | P2-C | `[security] cookie_mode` unimplemented key | Same as P1-C |
 | P3-F | Nonexistent `:recon.get_state(:crashdump_reader)` API | Content removal |

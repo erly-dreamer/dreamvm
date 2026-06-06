@@ -231,8 +231,18 @@ Workaround: use `DREAMVM_TRACE_*` env vars (see
 `docs/diagnostic-runbook.md`) for substrate-level diagnostics.
 Backlog: "`:dbg`", "`:recon` / `:redbug`" in Observability.
 
-**MISSING: `:fprof`, `:eprof`, `:tprof`, `:cprof`.**
-Profiling tools are not yet wired (ERLY-OWNED path).
+**IMPLEMENTED: `:cprof`.**
+Call-count profiling via `:cprof` is wired and works. See
+`docs/profilers-guide.md` for usage.
+
+**PARTIAL: `:tprof`.**
+Time profiling via `:tprof` is partially implemented; some call paths
+produce results, others do not. See `docs/profilers-guide.md` for the
+known gaps.
+
+**MISSING: `:fprof`, `:eprof`.**
+These profilers are not yet wired; they depend on an ERLY-OWNED
+scheduling hook that has not landed.
 Workaround: use criterion benchmarks outside the VM, or the
 `DREAMVM_TRACE_DISPATCH` env var for coarse call tracing.
 Backlog: profiling tools in Observability; ERLY-OWNED (`erly-fprof`,

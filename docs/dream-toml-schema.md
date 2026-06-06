@@ -254,6 +254,74 @@ Note: the `controller` knob from ADR 0011's initial draft is
 removed (ADR 0012). The OTP application controller is the canonical
 and only boot path.
 
+## `[health]` table
+
+HTTP health probe for Kubernetes liveness and readiness probes.
+
+### `[health] enabled`
+
+- **Type:** boolean
+- **Default:** `false` (no listener; also implicitly `true` when
+  `bind` is set or `DREAM_HEALTH_BIND` / `--healthz-addr` is present)
+- **Required:** no
+
+Whether to start the health probe HTTP listener. Setting `bind` or
+supplying `DREAM_HEALTH_BIND` / `--healthz-addr` implicitly enables it.
+
+### `[health] bind`
+
+- **Type:** `"host:port"` string
+- **Default:** absent (no listener)
+- **Required:** no (but must be set when `enabled = true`, unless
+  overridden by `DREAM_HEALTH_BIND` or `--healthz-addr`)
+- **CLI override:** `--healthz-addr`
+- **Env override:** `DREAM_HEALTH_BIND`
+
+The address the health probe listener binds. The listener serves:
+
+- `GET /healthz` -- 200 OK as soon as the listener is bound
+  (liveness: the daemon is alive and its network stack is ready).
+- `GET /readyz` -- 200 OK after all `[boot] start_apps` have reached
+  the `running` state; 503 before that point (readiness).
+
+Precedence: `--healthz-addr` beats `DREAM_HEALTH_BIND` beats
+`[health] bind`.
+
+Example:
+
+    [health]
+    enabled = true
+    bind = "0.0.0.0:9090"
+
+## `[security]` table
+
+Security-related knobs. Currently controls how a missing
+`~/.erlang.cookie` is handled; reserved for future security options.
+
+### `[security] cookie_mode`
+
+- **Type:** string
+- **Legal values:** `"auto_mint"`, `"warn_if_missing"`,
+  `"fail_if_missing"`
+- **Default:** `"auto_mint"`
+- **Required:** no
+- **Env override:** `DREAM_COOKIE_MODE`
+
+Controls what happens when no cookie is supplied via `--cookie`,
+`DREAM_COOKIE`/`ERL_COOKIE`, or `dream.toml cookie`, and the
+`~/.erlang.cookie` file is absent:
+
+| Value | Behaviour |
+| ----- | --------- |
+| `"auto_mint"` | Call `erly_cookie::ensure_default` -- silently mint (or reuse) `~/.erlang.cookie`. Default; zero friction for development. |
+| `"warn_if_missing"` | Log a warning and continue with an empty-string cookie sentinel. Distribution rejects connections from peers with a real cookie set. |
+| `"fail_if_missing"` | Log an error and refuse to start. Use in production where a missing cookie is an operator error. |
+
+Example:
+
+    [security]
+    cookie_mode = "fail_if_missing"
+
 ## Validation rules
 
 Parse errors are loud (`deny_unknown_fields`); a typo'd key is a
@@ -269,6 +337,7 @@ config error, not a silently-ignored setting.
 | `tls_verify` value other than `"mutual"` or `"server"` | `ConfigError::BadTlsVerify` |
 | `[dist] epmd` not a valid `host:port` address | `ConfigError::BadEpmdAddress` |
 | `[crashdump] format` not one of `text`/`cbor`/`both` | warning on stderr; falls back to `both` |
+| `[security] cookie_mode` not one of the three legal values | `ConfigError::BadCookieMode` |
 
 ## Full example
 
@@ -307,3 +376,10 @@ config error, not a silently-ignored setting.
 
     [boot]
     start_apps = ["my_app"]
+
+    [health]
+    enabled = true
+    bind = "0.0.0.0:9090"
+
+    [security]
+    cookie_mode = "fail_if_missing"

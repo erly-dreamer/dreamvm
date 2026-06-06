@@ -142,8 +142,11 @@ no env, no `dream.toml` entry) and a peer rejects it with a dist
 handshake failure. Run with `--check` first to see the resolved config
 in the startup banner.
 
-The `~/.erlang.cookie` file that OTP reads by default is NOT consulted
-by DREAM. Set the cookie explicitly via `dream.toml` or an env var.
+If no cookie is supplied via flag, env, or `dream.toml`, DREAM reads
+`~/.erlang.cookie` (the same file OTP reads by default). If the file is
+absent, the default behaviour is to mint it automatically (`auto_mint`
+mode). Set `[security] cookie_mode = "fail_if_missing"` in `dream.toml`
+to make a missing file a hard boot error instead.
 
 If you run `dreamvm-cli cluster ping` and see a connection refused
 rather than pang, EPMD is likely not running or is on a non-default

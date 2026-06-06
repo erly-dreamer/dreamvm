@@ -184,6 +184,7 @@ for each app in the resolved `start_apps` list (from `dream.toml
 | `--start <APP>` | string (repeatable) | none | OTP application name to auto-start via `application:ensure_all_started/1` after the `.boot` script (if any) has run. CLI-supplied apps are appended after `dream.toml [boot] start_apps` entries. |
 | `--listen-port <PORT>` | u16 | 0 (ephemeral) | Distribution listen port. `0` binds an ephemeral port. `dream.toml [dist] port_min` is used when this is unset. |
 | `--epmd-address <ADDR>` | host:port | `127.0.0.1:4369` | EPMD daemon address. Beats `dream.toml [dist] epmd`. Use a private EPMD on an ephemeral port to avoid contending with other clusters on the well-known port. |
+| `--healthz-addr <ADDR>` | host:port | none | Bind an HTTP health probe listener. Serves `GET /healthz` (liveness: 200 as soon as bound) and `GET /readyz` (readiness: 200 after all `start_apps` are running, 503 before). Designed for k8s liveness/readiness probes. Beats `DREAM_HEALTH_BIND` and `dream.toml [health] bind`. |
 | `--crashdump-format <FORMAT>` | string | `both` | Which format(s) to write on a fatal fault: `text` (OTP-compatible `erl_crash.dump`, readable by `crashdump_viewer` and `:recon`), `cbor` (DREAM-native CBOR, readable by `dreamvm-cli crashdump`), or `both` (the default, writes both files side-by-side). Beats `dream.toml [crashdump] format`. |
 | `--check` | flag | off | Resolve config, init logging, print the banner, and exit 0 without binding any socket. The config-validation hook; used by G1 acceptance as a health-check. |
 | `-- <ERL_FLAGS>...` | trailing | none | OTP `erl`-style forward-compat flags: `-name`, `-sname`, `-setcookie`, `-config`, `-pa`, `-pz`, `-proto_dist`, `-boot`, `-mode`, etc. Recognised knobs feed the precedence chain; the rest are accepted-and-ignored so a stock boot script does not choke. |
@@ -200,6 +201,7 @@ Most flags have a `dream.toml` equivalent at lower precedence:
 | `--listen-port` | `[dist] port_min` (exact port range) |
 | `--epmd-address` | `[dist] epmd` |
 | `--start` | `[boot] start_apps` |
+| `--healthz-addr` | `[health] bind` (also sets `[health] enabled = true`) |
 | `--crashdump-format` | `[crashdump] format` |
 
 See `docs/dream-toml-schema.md` for the full schema.
@@ -213,6 +215,8 @@ See `docs/dream-toml-schema.md` for the full schema.
 | `ERL_COOKIE` | Distribution cookie (same rung as `DREAM_COOKIE`) |
 | `ERL_LIBS` | Additional ebin library directories (OTP-compatible) |
 | `DREAM_LOG_LEVEL` | Primary log level |
+| `DREAM_HEALTH_BIND` | Health probe bind address (`host:port`); beats `[health] bind`, below `--healthz-addr` |
+| `DREAM_COOKIE_MODE` | Cookie-missing behaviour (`auto_mint` / `warn_if_missing` / `fail_if_missing`); beats `[security] cookie_mode` |
 
 **Signals**
 
