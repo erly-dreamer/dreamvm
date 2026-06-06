@@ -56,8 +56,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-use dreamvm_sched::{BootExecutor, Scheduler};
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+use dreamvm_sched::{
+    BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
+};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -300,11 +302,24 @@ fn phase6_endpoint_binds_on_per_node_port() {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
 
-    // Build the instruction sequence: logger preamble, then the endpoint
-    // env override (BEFORE ensure_all_started(kernel) so the endpoint's
-    // env is in place by the time its supervisor reads it), then the same
-    // ensure_all_started chain Phase 5 uses.
-    let mut instructions = dreamvm_logging::make_logger_preamble(true);
+    // Chain A #36 keystone: prepend the OTP-faithful AC kernelProcess so the
+    // real OTP `application_controller.beam` gen_server owns `ac_tab`.
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+        .expect("kernel.app must be on the code path for phase6 endpoint probe");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+
+    // Build the instruction sequence: AC kernelProcess, logger preamble, then
+    // the endpoint env override (BEFORE ensure_all_started(kernel) so the
+    // endpoint's env is in place by the time its supervisor reads it), then
+    // the same ensure_all_started chain Phase 5 uses.
+    let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
+        name: atom("application_controller"),
+        module: atom("application_controller"),
+        function: atom("start"),
+        args: vec![packed_kernel],
+    })];
+    instructions.extend(dreamvm_logging::make_logger_preamble(true));
     instructions.push(build_endpoint_override(http_port));
     for app in ["kernel", "elixir", "logger", "dream_acceptance"] {
         instructions.push(BootInstruction::Apply(ApplyEntry {

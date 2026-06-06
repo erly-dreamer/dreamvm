@@ -41,8 +41,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-use dreamvm_sched::{BootExecutor, Scheduler};
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+use dreamvm_sched::{
+    BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
+};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
@@ -312,7 +314,20 @@ fn phase6_endpoint_binds_on_https_port() {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
 
-    let mut instructions = dreamvm_logging::make_logger_preamble(true);
+    // Chain A #36 keystone: prepend the OTP-faithful AC kernelProcess so the
+    // real OTP `application_controller.beam` gen_server owns `ac_tab`.
+    let atoms_for_pack = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms_for_pack)
+        .expect("kernel.app must be on the code path for phase6 endpoint HTTPS probe");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms_for_pack);
+
+    let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
+        name: atom("application_controller"),
+        module: atom("application_controller"),
+        function: atom("start"),
+        args: vec![packed_kernel],
+    })];
+    instructions.extend(dreamvm_logging::make_logger_preamble(true));
     instructions.push(build_endpoint_override(https_port, &cert_pem, &key_pem));
     for app in ["kernel", "elixir", "logger", "dream_acceptance"] {
         instructions.push(BootInstruction::Apply(ApplyEntry {

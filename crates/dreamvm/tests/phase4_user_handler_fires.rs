@@ -23,9 +23,11 @@
 use std::path::{Path, PathBuf};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_logging::backend;
-use dreamvm_sched::{BootExecutor, Scheduler};
+use dreamvm_sched::{
+    BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
+};
 use erly_symbols::Atom;
 
 fn mise_otp_root() -> Option<PathBuf> {
@@ -102,11 +104,26 @@ fn phase4_user_handler_fires_on_log_call() {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
 
+    // Chain A #36 keystone: prepend the OTP-faithful AC kernelProcess directive
+    // so the real OTP `application_controller.beam` gen_server owns `ac_tab`
+    // (the make_logger_preamble below writes `kernel.logger` env via
+    // `ets:insert(ac_tab, ...)` which would badarg without an `ac_tab` to write to).
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+        .expect("kernel.app must be on the code path for phase4 user-handler probe");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+
     // The DREAM logger preamble (KernelProcess(logger_server) + suppress
     // logger_std_h + add dream_log_handler), followed by kernel boot and
     // the probe log call. Helper from dreamvm_logging is the single source
     // of truth for the preamble shape; see make_logger_preamble.
-    let mut instructions = dreamvm_logging::make_logger_preamble(true);
+    let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
+        name: atom("application_controller"),
+        module: atom("application_controller"),
+        function: atom("start"),
+        args: vec![packed_kernel],
+    })];
+    instructions.extend(dreamvm_logging::make_logger_preamble(true));
     instructions.extend([
         // Boot kernel so logger infrastructure is up.
         BootInstruction::Apply(ApplyEntry {
@@ -140,7 +157,18 @@ fn phase4_user_handler_fires_on_log_call() {
         .filter(|e| e.message.contains("probe: user handler fires"))
         .count();
 
-    let outcome = BootExecutor::new(&mut sched).run(&script);
+    // Chain A #36 keystone: run the boot driver on a scoped thread with
+    // BEAM_INTERP_STACK_SIZE; the real-AC boot path recurses deeper through
+    // apply_fun + Inspect.Algebra than the retired Rust-AC intercept.
+    let outcome = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("phase4-user-handler-bootexec".into())
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn_scoped(s, || BootExecutor::new(&mut sched).run(&script))
+            .expect("spawn phase4 user-handler boot driver thread")
+            .join()
+            .expect("phase4 user-handler boot driver thread panicked")
+    });
 
     if let Err(e) = outcome {
         panic!(
