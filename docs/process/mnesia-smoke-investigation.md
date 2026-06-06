@@ -96,49 +96,76 @@ replaced by `Value`.
 **Status after fix**: `mnesia:start()` completes (all 9 `mnesia_kernel_sup`
 workers start). The probe now fails at the NEXT step: `mnesia:create_table`.
 
-## B1 residue -- `create_table` fails with wrong Tab name
+## B1 residue -- `create_table` fails with wrong Tab name (FIXED by caller_y_top fix)
 
-**Symptom**: after the setelement fix, `mnesia:create_table(my_tab, ...)` returns
+**Symptom**: after the setelement fix, `mnesia:create_table(my_tab, ...)` returned
 `{aborted, {already_exists, {tidstore, 32, [], 1}}}`. The tuple
 `{tidstore, 32, [], 1}` is a `#tidstore{store=32}` record (ETS table ID 32).
-In `make_create_table/1` (`mnesia_schema.erl:1549-1551`), `Tab = Cs#cstruct.name`
-should be `my_tab` but is returning the `#tidstore` record.
 
-**Analysis**: `verify(false, check_if_exists(Tab), {already_exists, Tab})` fires
-with `Tab = {tidstore, 32, [], 1}`. Since the abort reason includes `Tab`, and
-`Tab = Cs#cstruct.name`, the `Cs` variable at the point of `make_create_table`
-must have a `#tidstore` record at its name-field position. This is inconsistent
-with `list2cs/2` which builds the cstruct correctly (confirmed via BEAM
-disassembly: the `put_tuple2` in list2cs/2 places the Name from Y(21) at
-position 1 of the cstruct tuple, and Y(21) is updated to `lists:sort(UserProps)`
-before the put_tuple2).
+**Root cause**: `caller_y_top` was not saved/restored correctly at `call_last`
+sites. The Y-register watermark was corrupted between calls, causing the wrong
+value to appear as `Tab` in `make_create_table`.
 
-**Suspected cause**: Y-register state corruption between `do_create_table_1`
-and `make_create_table` during the single-threaded scheduling of the
-schema_coordinator process. The exact mechanism is not yet pinpointed;
-candidates are:
-1. A DREAM bug in how `{init_yregs, [...]}` interacts with the Y-stack after
-   `{call_last}` tail calls (possibly wrong y_top at the `lists:sort` calls
-   that populate Y(21) in list2cs/2).
-2. A misidentified `Cs` variable at the call site for `make_create_table` --
-   the BEAM register that holds `Cs` may be overwritten by an intermediate
-   result between `do_create_table_1`'s `get_tid_ts_and_lock` return and the
-   `make_create_table` call.
+**Fix**: the `caller_y_top` interp fix (separate commit, closed before Phase 13).
 
-**How to confirm**: add DREAM-level Y-register tracing at the `put_tuple2`
-instruction in list2cs/2 (or a targeted `eprintln!` in `op_put_tuple` gated
-on tuple size == 20 with tag == cstruct) and re-run the probe. The expected
-tuple is `{cstruct, my_tab, set, [nonode@nohost], ...}`. If the name field is
-wrong, it confirms the Y-register state at that instruction.
+**Status after fix**: Tab name is now correctly `my_tab`. The next symptom was
+`{aborted, {already_exists, my_tab}}` -- see B1r2 below.
 
-**Estimated chunk size**: S-M (1 session). The setelement fix is the gate-level
-change; this residue is the next actionable item for B1 green smoke.
+## B1r2 -- `{already_exists, my_tab}` from double-execution (FIXED)
 
-**OTP source refs for residue**:
-- `mnesia_schema.erl:1549-1551` -- `make_create_table/1` -> `Tab = Cs#cstruct.name`
-- `mnesia_schema.erl:1534-1541` -- `do_create_table/1` -> `api_list2cs` -> `Cs`
-- `mnesia_schema.erl:793-886` -- `list2cs/2` body; critical put_tuple2 at line 875
-- `mnesia_schema.erl:1544-1547` -- `do_create_table_1/1`
+**Symptom**: after the caller_y_top fix, `mnesia:create_table(my_tab, ...)` returns
+`{aborted, {already_exists, my_tab}}`.
+
+**Root cause (confirmed)**: `check_if_exists/1` in `mnesia_schema.erl:1573-1584`
+ends with a tail call: `call_ext_last 3 {extfunc, ets, foldl, 3} 2`. In DREAM's
+`op_call_ext_only`, the ETS HO BIF (`ets:foldl`) path for `ApplyFunCall` returns
+did NOT pop the caller's call frame before raising `InterpError::ApplyFunRequested`.
+
+This caused the following double-execution:
+
+1. `make_create_table(Cs)` calls `check_if_exists(my_tab)`.
+2. `check_if_exists` tail-calls `ets:foldl(Fun, false, Store)`.
+3. DREAM's HO BIF foldl starts, returns `ApplyFunCall` (store has 2 objects).
+4. The `check_if_exists` frame was NOT popped -- it stays on the call stack.
+5. `resume_ip` was set to `frame.return_ip` (the continuation point in
+   `make_create_table` after the call to `check_if_exists`).
+6. The fold runs to completion (both lock entries fall through to catch-all,
+   final result = `false`). The sentinel fires; `ip = resume_ip`.
+7. Execution resumes in `make_create_table` at the right point, `X[0] = false`.
+8. `verify(false, false, ...)` passes. `unsafe_make_create_table` is tail-called.
+9. `unsafe_make_create_table` runs and returns `[{op, create_table, ...}]`.
+10. The return pops a frame -- but the `check_if_exists` frame (never cleaned up)
+    is on top. Its `return_ip` points back into `make_create_table`.
+11. Execution re-enters `make_create_table` with the return value of
+    `unsafe_make_create_table` in `X[0]`.
+12. `make_create_table` runs again: calls `check_if_exists(my_tab)`.
+13. `check_if_exists` folds over the Store -- which now contains
+    `{op, create_table, [{name, my_tab}|_]}` from the first run (just inserted
+    by `do_insert_schema_ops` which had received the result of the FIRST
+    `make_create_table` call). The fold finds this entry and returns `true`.
+14. `verify(false, true, {already_exists, my_tab})` → `mnesia:abort`.
+
+**Investigation trace**: added ephemeral `eprintln!` tracing to
+`shim_lookup_element_3` and `snapshot_foldl`. Confirmed:
+- `ets:lookup_element(mnesia_gvar, {my_tab, cstruct}, 2)` correctly returns
+  `Err(badarg)` -- `existed_before(my_tab)` correctly returns `false`.
+- The foldl snapshot of the Store shows 2 lock entries, neither matching the
+  `create_table` pattern -- the fold SHOULD return `false`.
+- Conclusion: the fold itself was correct; the bug was the leftover frame causing
+  `make_create_table` to run a second time against an already-populated Store.
+
+**Fix**: in `op_call_ext_only` ETS HO BIF `ApplyFunCall` arm, pop the caller
+frame before raising `ApplyFunRequested` and use the popped frame's `return_ip`
+as `resume_ip`. Also applied the same fix to the maps HO BIF arm in the same
+function, which had the identical latent bug.
+
+**OTP source refs**:
+- `mnesia_schema.erl:1573-1584` -- `check_if_exists/1` body
+- `mnesia_schema.erl:1549-1551` -- `make_create_table/1` verify call
+- `crates/dreamvm-interp/src/lib.rs` -- `op_call_ext_only` ETS HO BIF arm
+
+**Status**: FIXED. Probe passes all four steps: start, create_table, write
+transaction, read transaction.
 
 ## B2 -- `file_server_2` gate for disc_copies
 
@@ -188,18 +215,15 @@ first, then dets).
 | ID | Blocker | OTP file:line | Chunk | Gate |
 |----|---------|---------------|-------|------|
 | B1 | Missing `erlang:setelement/3` BIF (FIXED) | `mnesia_schema.erl:279`, `bif.c:3072` | XS | Standalone |
-| B1r | `create_table` wrong Tab name (`#tidstore` instead of `my_tab`) | `mnesia_schema.erl:1549-1551`, `list2cs/2` put_tuple2 | S-M | Standalone |
+| B1r | `create_table` wrong Tab name -- `caller_y_top` bug (FIXED) | `mnesia_schema.erl:1549-1551`, `list2cs/2` put_tuple2 | S-M | Standalone |
+| B1r2 | `{already_exists, my_tab}` -- HO BIF tail-call frame not popped (FIXED) | `mnesia_schema.erl:1573-1584`, `op_call_ext_only` ETS HO BIF arm | S | Standalone |
 | B2 | `file_server_2` absent for `disc_copies` / disk I/O | `mnesia_tm.erl:107-112`, `kernel/file.erl:3024` | XL | Chain A `file_server_2` |
 | B3 | `dets` absent for `disc_only_copies` / schema.DAT | `mnesia_schema.erl:538-560`, `mnesia_lib.erl:1384` | XL | Chain A `file_server_2` |
 
 ## Order of attack
 
-1. **B1r next** (setelement fix landed): trace Y-register state at `put_tuple2`
-   in `list2cs/2` to find why `Cs#cstruct.name` returns a `#tidstore` record
-   instead of `my_tab`. Fix the underlying DREAM interpreter bug. Once
-   `create_table` passes, attempt write and read transactions. All three mnesia
-   smoke steps (start, create_table, transactions)
-   require B1 to be green.
+1. **B1/B1r/B1r2 CLOSED**: all three create_table blockers are fixed. The
+   ram-schema mnesia smoke (start + create_table + write txn + read txn) passes.
 
 2. **B2/B3 after Chain A**: both disc storage variants gate on `file_server_2`
    which is the next hard blocker in the `plan.md` AC boot chain. File the
@@ -217,3 +241,5 @@ first, then dets).
 - `schema_location=ram` avoids disk_log/dets/file_server_2 entirely for the
   `mnesia:start()` path (the ram-only schema branch is correctly taken)
 - `erlang:setelement/3` (fixed: adds `dreamvm-bif-erlang/src/stdlib.rs`)
+- `mnesia:create_table` ram smoke (fixed: B1r caller_y_top + B1r2 HO BIF tail-call frame)
+- `mnesia:transaction` write + read (works with ram schema)

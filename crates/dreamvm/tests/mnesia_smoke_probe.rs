@@ -29,14 +29,30 @@
 //!
 //! **Fix**: added `erlang:setelement/3` to `dreamvm-bif-erlang/src/stdlib.rs`.
 //!
-//! **After fix**: `mnesia:start()` completes. The next failure is
-//! `{aborted, {already_exists, {tidstore, 32, [], 1}}}` from
-//! `mnesia:create_table(my_tab, ...)`. `{tidstore, 32, [], 1}` is a
-//! `#tidstore{store=32}` record appearing as the table name in
-//! `verify(false, check_if_exists(Tab), {already_exists, Tab})` inside
-//! `make_create_table/1`. Pinpointing the exact DREAM bug requires Rust-level
-//! tracing of the Y-register state at the `put_tuple2` in `list2cs/2`; see
-//! `docs/process/mnesia-smoke-investigation.md` B1 residue.
+//! ## Observed failure (B1r) -- wrong Tab name in `already_exists`
+//!
+//! After the setelement fix, `create_table` returned
+//! `{aborted, {already_exists, {tidstore, 32, [], 1}}}` -- the `#tidstore`
+//! record was appearing as the table name due to a Y-register bug where
+//! the `caller_y_top` was not being saved/restored at `call_last` sites.
+//! Fixed by the `caller_y_top` interp fix (closed before this session).
+//!
+//! ## Observed failure (B1r2) -- `{already_exists, my_tab}` (FIXED)
+//!
+//! After the caller_y_top fix, `create_table` returned
+//! `{aborted, {already_exists, my_tab}}`. Root cause: the HO BIF tail-call
+//! path (`call_ext_last ets:foldl/3` in `check_if_exists/1`) did not pop the
+//! caller's call frame before raising `ApplyFunRequested`. The leftover frame
+//! caused `make_create_table` to execute twice: the second execution saw the
+//! `{op, create_table, ...}` entry in the Store that the first execution had
+//! generated, making `check_if_exists` return `true` and triggering the abort.
+//!
+//! **Fix**: in `op_call_ext_only` for the ETS HO BIF `ApplyFunCall` arm,
+//! pop the caller frame and use its `return_ip` as `resume_ip`. Same fix
+//! applied to the maps HO BIF arm.
+//!
+//! **Status**: ALL STEPS PASS -- full green smoke (start + create_table +
+//! write transaction + read transaction).
 //!
 //! See `docs/process/mnesia-smoke-investigation.md` for the full analysis.
 
@@ -313,8 +329,8 @@ run() ->
     );
 
     // Drive with a generous slot budget: mnesia supervisor tree is ~10 processes.
-    // The probe currently fails at create_table (B1 residue after setelement fix).
-    // 2M confirms it is a true drain, not starvation.
+    // All four steps (start, create_table, write txn, read txn) now pass.
+    // 2M confirms any future drain would be starvation, not a scheduler bug.
     let result = drive_entry(&mut sched, &entry, 2_000_000);
 
     use dreamvm_term::Repr;
