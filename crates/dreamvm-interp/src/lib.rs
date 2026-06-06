@@ -1647,7 +1647,7 @@ fn dispatch_init<P: SchedulingPolicy>(
     ctx: &mut ProcessBifCtx<'_>,
     func_name: &str,
     arity: u32,
-) -> Option<Term> {
+) -> Option<Result<Term, Exception>> {
     let args: Vec<Term> = (0..arity as usize)
         .map(|i| process.x_regs[i].clone())
         .collect();
@@ -1657,17 +1657,25 @@ fn dispatch_init<P: SchedulingPolicy>(
         .as_deref()
         .and_then(derive_otp_root_from_code_path);
 
+    let ok_atom = || {
+        Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom"))
+    };
+
     match (func_name, arity) {
         // init:get_argument(Flag) -> {ok, [[Value, ...]]} | error
-        ("get_argument", 1) => init_get_argument_answer(&args[0], root.as_deref(), ctx.init_args),
+        ("get_argument", 1) => {
+            init_get_argument_answer(&args[0], root.as_deref(), ctx.init_args).map(Ok)
+        }
         // init:get_arguments() -> [{Flag, [Value, ...]}]
-        ("get_arguments", 0) => Some(init_get_arguments_answer(root.as_deref(), ctx.init_args)),
+        ("get_arguments", 0) => {
+            Some(Ok(init_get_arguments_answer(root.as_deref(), ctx.init_args)))
+        }
         // init:fetch_loaded() -> [{Mod, File}]
-        ("fetch_loaded", 0) => Some(init_fetch_loaded_answer()),
+        ("fetch_loaded", 0) => Some(Ok(init_fetch_loaded_answer())),
         // init:code_path_choice() -> strict | relaxed
-        ("code_path_choice", 0) => Some(Term::atom(
+        ("code_path_choice", 0) => Some(Ok(Term::atom(
             erly_symbols::Atom::from_utf8(b"relaxed").expect("atom"),
-        )),
+        ))),
         // init:archive_extension() -> string() (the archive file extension,
         // canonically `"ez"`). OTP returns the value baked at emulator
         // startup; DREAM has no command-line override, so the default is
@@ -1677,7 +1685,7 @@ fn dispatch_init<P: SchedulingPolicy>(
             for ch in "ez".chars().rev() {
                 acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
             }
-            Some(acc)
+            Some(Ok(acc))
         }
         // init:notify_when_started(Pid) -> started | ok
         //
@@ -1695,9 +1703,9 @@ fn dispatch_init<P: SchedulingPolicy>(
         // `notify_started/2` right away, which sends `{started, node()}`
         // to the origin control process -- the signal that makes
         // `peer:start/1` return `{ok, Pid, NodeName}`.
-        ("notify_when_started", 1) => Some(Term::atom(
+        ("notify_when_started", 1) => Some(Ok(Term::atom(
             erly_symbols::Atom::from_utf8(b"started").expect("started atom"),
-        )),
+        ))),
         // init:stop() -> ok
         // Signal a clean shutdown with exit code 0. Mirrors
         // `init.erl::stop/0` which sends `{stop, stop}` to the init
@@ -1707,23 +1715,25 @@ fn dispatch_init<P: SchedulingPolicy>(
             if let Some(req) = ctx.halt_request.as_deref_mut() {
                 *req = Some(0);
             }
-            Some(Term::atom(
-                erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
-            ))
+            Some(Ok(ok_atom()))
         }
-        // init:stop(Status) -> ok
-        // OTP spec: Status is a non-negative integer (exit code) or a
-        // bytelist/charlist (passed to halt/1, which writes a crash dump).
-        // DREAM intercepts all cases here rather than falling through to
-        // init.beam (which requires a live init process message loop):
+        // init:stop(Status) -> ok  |  raises badarg
         //
-        //   - Integer >= 0  : exit with that code.
-        //   - Charlist       : log reason to stderr, exit 0.
-        //   - Binary         : decode UTF-8, log reason, exit 0.
-        //   - Atom           : log atom name as reason, exit 0.
-        //   - Anything else  : format with ~p, log, exit 0.
+        // OTP spec (erts/preloaded/src/init.erl stop/1 + is_bytelist/1):
+        //   - Integer >= 0  : exit with that status code.
+        //   - Bytelist (list whose elements are all integers in 0..=255):
+        //       write crash-dump slogan to stderr, exit 1.
+        //       OTP calls `halt(Status)` which invokes ERTS_DUMP_EXIT (= 1).
+        //       DREAM has no crash-dump facility; logging to stderr is the
+        //       equivalent. Exit code must be 1 to match OTP (bif.c:4376 +
+        //       erl_init.c:2738 -> `ERTS_EXIT_AFTER_DUMP(1)`).
+        //   - Anything else : badarg.
+        //       Covers atoms, binaries, tuples, and charlists with codepoints
+        //       outside 0..=255. OTP's stop/1 guard checks only `is_integer`
+        //       or `is_list` + `is_bytelist`; everything else hits the catch-
+        //       all `stop(_) -> erlang:error(badarg)`.
         //
-        // OTP source: erts/preloaded/src/init.erl stop/1 + do_stop/2.
+        // OTP source: erts/preloaded/src/init.erl stop/1, is_bytelist/1.
         ("stop", 1) => {
             let status = &args[0];
             match &status.0 {
@@ -1731,47 +1741,43 @@ fn dispatch_init<P: SchedulingPolicy>(
                     if let Some(req) = ctx.halt_request.as_deref_mut() {
                         *req = Some(*n as i32);
                     }
+                    Some(Ok(ok_atom()))
                 }
-                _ => {
-                    // Non-integer Status: derive a human-readable reason and
-                    // exit 0 (DREAM does not generate crash dumps for the
-                    // charlist path; logging to stderr is the equivalent).
-                    let reason = match &status.0 {
-                        Repr::Nil => String::new(),
-                        Repr::Cons(_) => {
-                            // Charlist: collect integer codepoints into a String.
-                            // Codepoints outside 0..=0x10FFFF or non-Int heads
-                            // fall back to the ~p representation.
-                            let mut s = String::new();
-                            let mut ok = true;
-                            for elem in proper_list_iter(status) {
-                                if let Repr::Int(c) = elem.0
-                                    && (0..=0x10FFFF_i64).contains(&c)
-                                    && let Some(ch) = char::from_u32(c as u32)
-                                {
-                                    s.push(ch);
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
+                Repr::Nil | Repr::Cons(_) => {
+                    // List: must be a bytelist (elements all integers 0..=255).
+                    // Anything else (non-integer head, value outside 0..=255,
+                    // or improper tail) is badarg per init.erl::is_bytelist/1.
+                    let mut slogan = String::new();
+                    let mut valid = true;
+                    for elem in proper_list_iter(status) {
+                        match elem.0 {
+                            Repr::Int(b) if (0..=255_i64).contains(&b) => {
+                                // Safety: b is in 0..=255, always valid latin-1.
+                                slogan.push(b as u8 as char);
                             }
-                            if ok { s } else { format!("{status}") }
+                            _ => {
+                                valid = false;
+                                break;
+                            }
                         }
-                        Repr::Binary(b) => {
-                            String::from_utf8(b.clone()).unwrap_or_else(|_| format!("{status}"))
+                    }
+                    if valid {
+                        // Bytelist: log slogan to stderr, exit 1.
+                        // Mirrors halt(StringSlogan) -> ERTS_DUMP_EXIT -> exit(1).
+                        eprintln!("Init stopping: {slogan}");
+                        if let Some(req) = ctx.halt_request.as_deref_mut() {
+                            *req = Some(1);
                         }
-                        Repr::Atom(a) => a.atom().as_str().to_owned(),
-                        _ => format!("{status}"),
-                    };
-                    eprintln!("Init stopping: {reason}");
-                    if let Some(req) = ctx.halt_request.as_deref_mut() {
-                        *req = Some(0);
+                        Some(Ok(ok_atom()))
+                    } else {
+                        Some(Err(Exception::badarg_no_interner()))
                     }
                 }
+                _ => {
+                    // Atom, binary, tuple, integer < 0, etc. -> badarg.
+                    Some(Err(Exception::badarg_no_interner()))
+                }
             }
-            Some(Term::atom(
-                erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
-            ))
         }
         // init:reboot() -> ok
         // Signal a restart. OTP calls `halt()` (exit 0) and relies on
@@ -1781,9 +1787,7 @@ fn dispatch_init<P: SchedulingPolicy>(
             if let Some(req) = ctx.halt_request.as_deref_mut() {
                 *req = Some(-1); // -1 sentinel = reboot requested
             }
-            Some(Term::atom(
-                erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
-            ))
+            Some(Ok(ok_atom()))
         }
         _ => None,
     }
@@ -7274,7 +7278,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest_arity,
             DispatchOutcome::Intercept,
         );
-        Some(self.finish_intercept_value(init_result, is_tail))
+        Some(match init_result {
+            Ok(v) => self.finish_intercept_value(v, is_tail),
+            Err(exc) => Err(InterpError::Exception(exc)),
+        })
     }
 
     /// Try the `net_kernel:*` intercept (#87).
@@ -15066,8 +15073,17 @@ mod tests {
     // These call `dispatch_init` (the private module-level function) directly by
     // constructing a minimal `ProcessImpl` with the required args in x_regs and a
     // `ProcessBifCtx` whose `halt_request` slot we inspect after the call.
+    //
+    // Return type: `(Option<Result<Term, Exception>>, Option<i32>)`.
+    //   - `Some(Ok(term))` = intercepted, returned term.
+    //   - `Some(Err(exc))` = intercepted, raised exception (e.g. badarg).
+    //   - `None` = not intercepted (fell through).
+    //   - `Option<i32>` = halt code set during the call (None = not set).
 
-    fn call_dispatch_init_with_halt(func_name: &str, args: &[Term]) -> (Option<Term>, Option<i32>) {
+    fn call_dispatch_init_with_halt(
+        func_name: &str,
+        args: &[Term],
+    ) -> (Option<Result<Term, Exception>>, Option<i32>) {
         use dreamvm_bif_erlang::ProcessBifTable;
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
@@ -15116,11 +15132,19 @@ mod tests {
         (result, halt)
     }
 
+    fn is_ok_atom(t: &Term) -> bool {
+        matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")
+    }
+
+    fn is_badarg(exc: &Exception) -> bool {
+        matches!(&exc.value.0, Repr::Atom(a) if a.atom().as_str() == "badarg")
+    }
+
     #[test]
     fn init_stop_0_sets_halt_code_zero_and_returns_ok() {
         let (result, halt) = call_dispatch_init_with_halt("stop", &[]);
         assert!(
-            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
+            matches!(result, Some(Ok(ref t)) if is_ok_atom(t)),
             "init:stop/0 must return ok, got {result:?}"
         );
         assert_eq!(halt, Some(0), "init:stop/0 must set halt code 0");
@@ -15130,7 +15154,7 @@ mod tests {
     fn init_stop_1_integer_sets_halt_code_and_returns_ok() {
         let (result, halt) = call_dispatch_init_with_halt("stop", &[Term(Repr::Int(42))]);
         assert!(
-            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
+            matches!(result, Some(Ok(ref t)) if is_ok_atom(t)),
             "init:stop/1 integer must return ok, got {result:?}"
         );
         assert_eq!(
@@ -15143,65 +15167,118 @@ mod tests {
     #[test]
     fn init_stop_1_zero_is_clean_exit() {
         let (result, halt) = call_dispatch_init_with_halt("stop", &[Term(Repr::Int(0))]);
-        assert!(result.is_some(), "init:stop(0) must return ok");
+        assert!(
+            matches!(result, Some(Ok(_))),
+            "init:stop(0) must return ok"
+        );
         assert_eq!(halt, Some(0), "init:stop(0) halt code = 0");
     }
 
+    // OTP: init:stop(atom) -> badarg.
+    // OTP source: init.erl stop/1 -- only integer and list are accepted;
+    // the catch-all clause raises erlang:error(badarg).
     #[test]
-    fn init_stop_1_atom_status_exits_zero_and_returns_ok() {
-        // init:stop(atom) -- DREAM intercepts, logs, exits 0.
+    fn init_stop_1_atom_status_raises_badarg() {
         let status = Term::atom(erly_symbols::Atom::from_utf8(b"shutdown").unwrap());
         let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
         assert!(
-            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
-            "init:stop/1 atom must return ok, got {result:?}"
+            matches!(result, Some(Err(ref exc)) if is_badarg(exc)),
+            "init:stop/1 atom must raise badarg (OTP: only integer or bytelist accepted), got {result:?}"
         );
-        assert_eq!(halt, Some(0), "init:stop/1 atom must set halt code 0");
+        assert_eq!(halt, None, "init:stop/1 badarg must not set a halt code");
     }
 
+    // OTP: init:stop("reason") with a valid bytelist (all bytes 0..=255) ->
+    // halt(Status) -> ERTS_DUMP_EXIT -> exit(1).
+    // DREAM logs the slogan to stderr and exits with code 1 (matching ERTS).
+    // OTP source: init.erl stop/1, is_bytelist/1; bif.c:4376 ERTS_DUMP_EXIT;
+    // erl_init.c:2738 ERTS_EXIT_AFTER_DUMP(1).
     #[test]
-    fn init_stop_1_charlist_status_exits_zero_and_returns_ok() {
-        // init:stop("reason") charlist -- DREAM intercepts, logs, exits 0.
-        let status = charlist_from_str("shutdown reason");
+    fn init_stop_1_bytelist_status_exits_one_and_returns_ok() {
+        // Build a bytelist: "stop reason" -- all chars are ASCII (bytes 0..=127).
+        let mut status = Term(Repr::Nil);
+        for b in b"stop reason".iter().rev() {
+            status = Term(Repr::Cons(Box::new((Term(Repr::Int(*b as i64)), status))));
+        }
         let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
         assert!(
-            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
-            "init:stop/1 charlist must return ok, got {result:?}"
+            matches!(result, Some(Ok(ref t)) if is_ok_atom(t)),
+            "init:stop/1 bytelist must return ok, got {result:?}"
         );
-        assert_eq!(halt, Some(0), "init:stop/1 charlist must set halt code 0");
+        assert_eq!(
+            halt,
+            Some(1),
+            "init:stop/1 bytelist must set halt code 1 (mirrors ERTS_DUMP_EXIT)"
+        );
     }
 
+    // OTP: init:stop("reason") with bytes all 0..=255 (latin-1 high byte) ->
+    // valid bytelist; same as above.
     #[test]
-    fn init_stop_1_binary_status_exits_zero_and_returns_ok() {
-        // init:stop(<<"reason">>) binary -- DREAM intercepts, logs, exits 0.
+    fn init_stop_1_bytelist_high_latin1_exits_one() {
+        // Build a list with byte value 200 (valid latin-1, 0..=255).
+        let status = Term(Repr::Cons(Box::new((
+            Term(Repr::Int(200)),
+            Term(Repr::Nil),
+        ))));
+        let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
+        assert!(
+            matches!(result, Some(Ok(ref t)) if is_ok_atom(t)),
+            "init:stop/1 latin-1 bytelist must return ok"
+        );
+        assert_eq!(halt, Some(1), "halt code must be 1 for bytelist");
+    }
+
+    // OTP: init:stop(List) where List contains a codepoint > 255 -> badarg.
+    // OTP source: init.erl is_bytelist/1 -- `B >= 0, B < 256` guard.
+    #[test]
+    fn init_stop_1_charlist_with_high_codepoint_raises_badarg() {
+        // Unicode snowflake U+2603 (codepoint 9731 > 255) is not a valid bytelist.
+        let status = Term(Repr::Cons(Box::new((
+            Term(Repr::Int(0x2603)),
+            Term(Repr::Nil),
+        ))));
+        let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
+        assert!(
+            matches!(result, Some(Err(ref exc)) if is_badarg(exc)),
+            "init:stop/1 with codepoint > 255 must raise badarg, got {result:?}"
+        );
+        assert_eq!(halt, None, "init:stop/1 badarg must not set a halt code");
+    }
+
+    // OTP: init:stop(<<"binary">>) -> badarg (binary is not a list or integer).
+    // OTP source: init.erl stop/1 catch-all.
+    #[test]
+    fn init_stop_1_binary_status_raises_badarg() {
         let status = Term(Repr::Binary(b"binary reason".to_vec()));
         let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
         assert!(
-            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
-            "init:stop/1 binary must return ok, got {result:?}"
+            matches!(result, Some(Err(ref exc)) if is_badarg(exc)),
+            "init:stop/1 binary must raise badarg (OTP: only integer or bytelist accepted), got {result:?}"
         );
-        assert_eq!(halt, Some(0), "init:stop/1 binary must set halt code 0");
+        assert_eq!(halt, None, "init:stop/1 badarg must not set a halt code");
     }
 
+    // OTP: init:stop({error, reason}) -> badarg (tuple is not a list or integer).
+    // OTP source: init.erl stop/1 catch-all.
     #[test]
-    fn init_stop_1_tuple_status_exits_zero_and_returns_ok() {
-        // init:stop({error, reason}) tuple -- any other term -> exits 0.
+    fn init_stop_1_tuple_status_raises_badarg() {
         let error_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap());
         let reason_atom = Term::atom(erly_symbols::Atom::from_utf8(b"reason").unwrap());
         let status = Term(Repr::Tuple(vec![error_atom, reason_atom]));
         let (result, halt) = call_dispatch_init_with_halt("stop", &[status]);
         assert!(
-            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
-            "init:stop/1 tuple must return ok, got {result:?}"
+            matches!(result, Some(Err(ref exc)) if is_badarg(exc)),
+            "init:stop/1 tuple must raise badarg (OTP: only integer or bytelist accepted), got {result:?}"
         );
-        assert_eq!(halt, Some(0), "init:stop/1 tuple must set halt code 0");
+        assert_eq!(halt, None, "init:stop/1 badarg must not set a halt code");
     }
 
     #[test]
     fn init_reboot_sets_halt_code_minus_one_and_returns_ok() {
         let (result, halt) = call_dispatch_init_with_halt("reboot", &[]);
         assert!(
-            matches!(result, Some(ref t) if matches!(&t.0, Repr::Atom(a) if a.atom().as_str() == "ok")),
+            matches!(result, Some(Ok(ref t)) if is_ok_atom(t)),
             "init:reboot/0 must return ok, got {result:?}"
         );
         assert_eq!(halt, Some(-1), "init:reboot/0 must set halt sentinel -1");
