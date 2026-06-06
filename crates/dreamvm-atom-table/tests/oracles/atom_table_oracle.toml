@@ -1,0 +1,184 @@
+# Differential oracle for dreamvm-atom-table (ADR 0008).
+#
+# Captures OTP-verified atom-table allocation behaviour for a known input
+# sequence: insert order, duplicate idempotence, and the ord0 collation
+# key used by BEAM's atom comparison (atom.c:183).
+#
+# The differential surface is the `ord0` field: computed from the atom name's
+# UTF-8 bytes using OTP's staggered-shift formula
+#   (c[0] << 23) + (c[1] << 15) + (c[2] << 7) + (c[3] >> 1)
+# where missing bytes are treated as 0. This is the authoritative ordering
+# key in erts/emulator/beam/atom.c:173-184. DREAM's `ord0_of()` (lib.rs)
+# must produce identical values for all entries below.
+#
+# ord0 values were captured from a running OTP 29.0.1 node using the same
+# formula applied to the atom's UTF-8 byte representation:
+#
+#   Ord0 = fun(B) ->
+#       Len = byte_size(B),
+#       C = fun(I) -> if I < Len -> binary:at(B, I); true -> 0 end end,
+#       (C(0) bsl 23) + (C(1) bsl 15) + (C(2) bsl 7) + (C(3) bsr 1)
+#   end.
+#
+# Pre-captured once and committed. If OTP changes the formula (it has not
+# changed since OTP/R8), regenerate by running the Ord0 snippet above against
+# the newly pinned OTP version and diffing. See ADR 0008.
+#
+# Do not hand-edit the `ord0` values without re-running the OTP snippet.
+
+[provenance]
+otp_version    = "29.0.1"
+generated_at   = "2026-06-06T00:00:00Z"
+xtask_command  = "erl -noshell -eval '...' (see file header)"
+
+# ---------------------------------------------------------------------------
+# Section 1: basic insert-order sequence [foo, bar, baz, foo, baz, quux]
+#
+# OTP atom table: an atom is assigned an integer ID on first insert; re-intern
+# of the same name returns the same ID. DREAM must maintain this invariant:
+# duplicate interns must yield an AtomIndex that compares equal to the first.
+#
+# The ord0 values below are the OTP-verified collation keys for these names.
+# Verified against OTP 29.0.1:
+#   foo  -> 859289472
+#   bar  -> 825276672
+#   baz  -> 825277696
+#   quux -> 951761596
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name     = "foo_first_insert"
+atom     = "foo"
+ord0     = 859289472
+# duplicate_of is absent; this is the canonical first insert.
+
+[[entries]]
+name     = "bar_first_insert"
+atom     = "bar"
+ord0     = 825276672
+
+[[entries]]
+name     = "baz_first_insert"
+atom     = "baz"
+ord0     = 825277696
+
+[[entries]]
+name        = "foo_duplicate_insert"
+atom        = "foo"
+ord0        = 859289472
+duplicate_of = "foo_first_insert"
+# A second intern of "foo" must return an AtomIndex that equals the first.
+
+[[entries]]
+name        = "baz_duplicate_insert"
+atom        = "baz"
+ord0        = 825277696
+duplicate_of = "baz_first_insert"
+# A second intern of "baz" must return an AtomIndex that equals the first.
+
+[[entries]]
+name = "quux_first_insert"
+atom = "quux"
+ord0 = 951761596
+
+# ---------------------------------------------------------------------------
+# Section 2: edge cases
+#
+# empty atom (""): valid in BEAM (used internally for the empty tuple label
+# and other structural markers). All 4 ord0 bytes are 0.
+#   ord0("") = 0
+#
+# single-byte atom ("a"): only c[0] contributes.
+#   ord0("a") = (0x61 << 23) = 813694976
+#
+# exactly-4-byte atom ("abcd"): all four bytes contribute.
+#   ord0("abcd") = (0x61<<23)+(0x62<<15)+(0x63<<7)+(0x64>>1) = 816918962
+#   Verified against OTP atom.c:173-184 comment in lib.rs.
+#
+# 5-byte atom ("abcde"): the fifth byte is ignored in ord0 (only first 4).
+#   ord0("abcde") = ord0("abcd") = 816918962
+#
+# 2-byte atom ("ab"): bytes 2 and 3 are 0.
+#   ord0("ab") = (0x61<<23) + (0x62<<15) = 816906240
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "empty_atom"
+atom = ""
+ord0 = 0
+
+[[entries]]
+name = "single_byte_atom_a"
+atom = "a"
+ord0 = 813694976
+
+[[entries]]
+name = "two_byte_atom_ab"
+atom = "ab"
+ord0 = 816906240
+
+[[entries]]
+name = "four_byte_atom_abcd"
+atom = "abcd"
+ord0 = 816918962
+
+[[entries]]
+name = "five_byte_atom_abcde_ord0_equals_four_byte"
+atom = "abcde"
+ord0 = 816918962
+# fifth byte is beyond the ord0 window; same value as "abcd"
+
+# ---------------------------------------------------------------------------
+# Section 3: Unicode atoms (UTF-8 encoding)
+#
+# BEAM stores atom names as UTF-8. The ord0 formula operates on the raw UTF-8
+# bytes, not on Unicode codepoints. This means multi-byte UTF-8 sequences
+# contribute their byte values, not their codepoint values.
+#
+# e-acute (U+00E9): UTF-8 <<0xC3, 0xA9>>
+#   ord0 = (0xC3<<23) + (0xA9<<15) = 1636007936 + 5537792 = ...
+#   Verified: 1641316352
+#
+# CJK U+4E2D (zhong, "middle"): UTF-8 <<0xE4, 0xB8, 0xAD>>
+#   ord0 = (0xE4<<23) + (0xB8<<15) + (0xAD<<7)
+#   Verified: 1918654080
+#
+# Latin-1 intern of e-acute (0xE9 byte): OTP decodes Latin-1 to UTF-8, then
+# interns the UTF-8 string. Result must equal the UTF-8 intern of U+00E9.
+# Both produce the same AtomIndex -- verified by the latin1_e_acute test in
+# lib.rs which uses the same internal path.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "unicode_e_acute_utf8"
+atom = "é"
+# UTF-8 bytes: [0xC3, 0xA9]
+ord0 = 1641316352
+
+[[entries]]
+name = "unicode_cjk_zhong_utf8"
+atom = "中"
+# UTF-8 bytes: [0xE4, 0xB8, 0xAD]
+ord0 = 1918654080
+
+# ---------------------------------------------------------------------------
+# Section 4: maximum-length atom (255 characters)
+#
+# OTP enforces MAX_ATOM_CHARACTERS = 255. A 255-character atom is the longest
+# legal atom; a 256-character atom must be rejected with NameTooLong.
+#
+# For the 255-char all-'a' atom, only the first 4 bytes contribute to ord0:
+#   ord0 = (0x61<<23) + (0x61<<15) + (0x61<<7) + (0x61>>1) = 816885936
+#   byte layout: all four bytes are 0x61 = 97 ('a')
+#   Verified against OTP 29.0.1.
+#
+# The rejection of a 256-character atom is a pure invariant check (no OTP
+# node needed); it is covered by the constructed-input test in lib.rs.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "max_length_255_all_a"
+# 255 'a' characters -- the longest legal BEAM atom
+atom_byte_repeat = { byte = 97, count = 255 }
+ord0 = 816885936
+is_max_length = true

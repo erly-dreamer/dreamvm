@@ -1036,6 +1036,8 @@ dependencies = [
  "dreamvm-test-fixtures",
  "erly-symbols",
  "proptest",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]
