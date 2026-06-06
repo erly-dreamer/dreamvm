@@ -12383,6 +12383,30 @@ fn drain_signals(
                     // demonitor pre-cleared the origin.
                     continue;
                 }
+                // F11: if this DOWN ref has a pending io_reply_waiters slot,
+                // the GL died before replying. Fill the slot with
+                // {error, terminated} so the IoReplyFuture resolves
+                // immediately with an error instead of hanging until process
+                // exit. OTP's execute_request/3 handles `{'DOWN', Mref, _, _,
+                // _} -> {ErrorTag, terminated}` for exactly this case.
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid)
+                    && let Some(slot) = proc.io_reply_waiters.remove(&ref_id)
+                {
+                    let terminated_atom = Term(Repr::Atom(
+                        ctx.atom_table
+                            .intern("terminated")
+                            .expect("atom table cap exceeded"),
+                    ));
+                    let error_atom = Term(Repr::Atom(
+                        ctx.atom_table
+                            .intern("error")
+                            .expect("atom table cap exceeded"),
+                    ));
+                    let error_term = Term(Repr::Tuple(vec![error_atom, terminated_atom]));
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(error_term);
+                    }
+                }
                 let msg = dreamvm_process::signal_queue::down_message(
                     &ref_id,
                     &pid,
