@@ -4467,11 +4467,11 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
         // OTP source: `erl_bif_info.c::system_info_1` `am_allocated_areas`.
         "allocated_areas" => Some(Term(Repr::Nil)),
 
-        // `lock_counters` -- lock contention profiling. Not implemented at v0.6
-        // (DREAM has no lock-level counters; Rust's std mutexes have no stats
-        // API). Return `[]` (the "disabled" shape OTP returns when built without
-        // lock stats, `erl_bif_info.c::system_info_1` `am_lock_counters`).
-        "lock_counters" => Some(Term(Repr::Nil)),
+        // `lock_counting` -- whether lock-counting profiling is active.
+        // OTP source: `erl_bif_info.c::system_info_1` `ERTS_IS_ATOM_STR("lock_counting", ...)`;
+        // returns `true` when built with `--enable-lock-count`, otherwise `false`.
+        // DREAM has no lock-level counters; return `false` (the "not compiled in" value).
+        "lock_counting" => Some(atom("false")),
 
         // `microstate_accounting` -- thread-level microstate breakdown.
         // Not implemented. OTP returns `undefined` when msacc is disabled
@@ -4495,20 +4495,46 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
         // GC tuning defaults -- read from the VM-wide SpawnDefaults store so
         // that `erlang:system_flag(Flag, Val)` mutations are reflected here.
         //
-        // OTP: `erl_init.c`: `H_DEFAULT_SIZE = 233`, `MAX_FULLSWEEP_AFTER =
-        // u16::MAX`, `H_DEFAULT_MIN_BIN_VHEAP_SIZE = 46422`.
-        // OTP source: `erl_bif_info.c::system_info_1` GC-tuning keys.
+        // OTP: `erl_bif_info.c::system_info_1`:
+        //   `fullsweep_after`    -> `{fullsweep_after, N}`   (TUPLE2)
+        //   `min_heap_size`      -> `{min_heap_size, N}`      (TUPLE2)
+        //   `min_bin_vheap_size` -> `{min_bin_vheap_size, N}` (TUPLE2)
+        //
+        // OTP defaults: `H_DEFAULT_SIZE = 233` (`erl_init.c`),
+        // `MAX_FULLSWEEP_AFTER = u16::MAX`, `H_DEFAULT_MIN_BIN_VHEAP_SIZE = 46422`.
         "min_heap_size" => {
             let d = dreamvm_process::SpawnDefaults::get();
-            Some(Term::from(d.min_heap_size as i64))
+            Some(tuple(vec![atom("min_heap_size"), Term::from(d.min_heap_size as i64)]))
         }
         "fullsweep_after" => {
             let d = dreamvm_process::SpawnDefaults::get();
-            Some(Term::from(d.fullsweep_after as i64))
+            Some(tuple(vec![atom("fullsweep_after"), Term::from(d.fullsweep_after as i64)]))
         }
         "min_bin_vheap_size" => {
             let d = dreamvm_process::SpawnDefaults::get();
-            Some(Term::from(d.min_bin_vheap_size as i64))
+            Some(tuple(vec![
+                atom("min_bin_vheap_size"),
+                Term::from(d.min_bin_vheap_size as i64),
+            ]))
+        }
+
+        // `garbage_collection` -- proplist of VM-wide GC defaults.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_garbage_collection`:
+        //   `[{fullsweep_after,N},{min_heap_size,N},{min_bin_vheap_size,N},{max_heap_size,N}]`
+        "garbage_collection" => {
+            let d = dreamvm_process::SpawnDefaults::get();
+            let pair = |k: &str, v: i64| tuple(vec![atom(k), Term::from(v)]);
+            let pairs = vec![
+                pair("fullsweep_after", d.fullsweep_after as i64),
+                pair("min_heap_size", d.min_heap_size as i64),
+                pair("min_bin_vheap_size", d.min_bin_vheap_size as i64),
+                pair("max_heap_size", 0_i64),
+            ];
+            let mut list = Term(Repr::Nil);
+            for p in pairs.into_iter().rev() {
+                list = Term(Repr::Cons(Box::new((p, list))));
+            }
+            Some(list)
         }
         // `backtrace_depth` -- VM-wide stacktrace frame cap.
         // OTP source: `erl_bif_info.c::system_info_1` `am_backtrace_depth`
