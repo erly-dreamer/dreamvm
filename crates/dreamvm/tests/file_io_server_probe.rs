@@ -1,6 +1,6 @@
-//! Probe: `file:open/2` -> `file_io_server` Pid-based IoDevice -> `file:read/2` round-trip.
+//! Probe: `file:open/2` -> `file_io_server` Pid-based IoDevice -> io_request round-trip.
 //!
-//! ## What this proves (B3 green-state contract)
+//! ## What this proves (B3 + residue-2 green-state contract)
 //!
 //! After B2 green (file_server_2 registered via kernel_sup), OTP's `file:open/2`
 //! now routes through the gen_server protocol:
@@ -12,18 +12,29 @@
 //!   -> {ok, IoPid}
 //! ```
 //!
-//! The returned Pid is the file_io_server process. `file:read(Pid, N)` sends
-//! `{io_request, From, Mref, {get_chars, latin1, '', N}}` (via OTP's io:request)
-//! to the file_io_server, which calls `prim_file:read` on the underlying fd and
-//! replies `{io_reply, Mref, {ok, Data}}`. This exercises the full io_request
-//! round-trip on a real temp file.
+//! The returned Pid is the file_io_server process. Both io_request dispatch paths
+//! are exercised on a real temp file:
 //!
-//! `file:read/2` (get_chars path) is tested end-to-end. `io:get_line/2`
-//! previously crashed file_io_server with a y-register watermark misalignment
-//! from `call_last K < frame_size` (trim+call_last in get_line/4). That
-//! crash is fixed (caller_y_top saved in ReturnFrame and restored on every
-//! call_stack pop). A separate deadlock in the io:get_line path prevents
-//! the probe from completing; tracked as residue in file-server-2-investigation.md.
+//! - `file:read(Pid, N)` -> `{get_chars, latin1, '', N}` path (B3 gate).
+//! - `io:get_line(Pid, "")` -> `{get_line, unicode, ""}` path (residue 2).
+//!
+//! ## Residue 2 root cause (byte_size on MatchContext)
+//!
+//! `io:get_line/2` previously deadlocked because `file_io_server:io_request/2`
+//! raised `error:badarg` before sending the `{io_reply, ...}`, leaving the
+//! caller's `IoReplyPassthrough` slot unfilled forever.
+//!
+//! The badarg came from `erlang:byte_size/1` being called on a `MatchContext`
+//! rather than a plain `Binary`. OTP 29 compiles `io_lib:collect_line_bin/4`
+//! to invoke `byte_size` on the match context directly (type-annotated
+//! `{t_bs_matchable,1}`), which OTP's C BIF handles uniformly. DREAM's
+//! `bif_byte_size` previously only handled `Repr::Binary`, not
+//! `Repr::MatchContext`. The fix adds the `MatchContext` arm: remaining bits / 8.
+//!
+//! With the fix, `file_io_server` completes the get_line request and replies
+//! `{io_reply, ReplyAs, Line}`. `send_with_token` intercepts the message and
+//! fills the `IoReplyPassthrough` slot, which `resume_completed_traps` polls
+//! on the next scheduler slot to unpark the caller.
 //!
 //! ## OTP references
 //!
@@ -202,35 +213,25 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
 // Test
 // ---------------------------------------------------------------------------
 
-/// `file:open/2` -> `file_io_server` Pid IoDevice -> `file:read/2` round-trip.
+/// `file:open/2` -> `file_io_server` Pid IoDevice -> both io_request dispatch paths.
 ///
-/// Depends on `file_server_2` being registered (B2 green). With B3 applied
-/// (removal of the `file:open/2` intercept from `dispatch_file_bif`), this
-/// exercises the real OTP path end-to-end: file:open routes through
-/// file_server_2 -> file_io_server:start_link, returning a Pid.
+/// Depends on `file_server_2` being registered (B2 green). Exercises the real
+/// OTP path end-to-end: file:open routes through file_server_2 ->
+/// file_io_server:start_link, returning a Pid.
 ///
-/// `file:read(Pid, N)` sends `{get_chars, latin1, '', N}` via `io:request` ->
-/// `bc_req` -> `net_kernel:dflag_unicode_io` -> `true` -> arity-4 handler in
-/// `file_io_server` -> `get_chars/3` -> `prim_file:read` -> binary result ->
-/// `raw_file_io_list:read` converts to list -> reply to caller.
+/// Two io_request dispatch paths are exercised:
 ///
-/// `io:get_line(Pid, "")` previously crashed file_io_server with
-/// `error:badarg` at IP 932 (the try/catch re-raise). The root cause was a
-/// y-register watermark misalignment from `call_last K < frame_size` in
-/// `get_line/4`. Fixed by saving `caller_y_top` in `ReturnFrame` and restoring
-/// it on every `call_stack` pop. The crash is eliminated; a separate deadlock
-/// in the io:get_line path prevents the probe from completing (tracked as
-/// residue in file-server-2-investigation.md).
+/// 1. `file:read(Pid, 26)` -> `{get_chars, latin1, '', 26}` path (B3 gate).
+///    Sends via io:request -> bc_req -> net_kernel:dflag_unicode_io=true ->
+///    arity-4 handler -> get_chars/3 -> prim_file:read -> reply.
 ///
-/// Also exercises:
-/// - `net_kernel:dflag_unicode_io/1` intercept (returns `true` for local Pids)
-/// - DREAM's io_reply_waiters interception in send_with_token (populates the
-///   IoReplyPassthrough slot so the probe's BIF trap resolves)
-///
-/// Requires a tokio multi-thread runtime: `prim_file:read/2` in read_pos.rs
-/// uses `trap_io` which calls `block_in_place` (multi-thread only). The
-/// runtime is built inline so this stays a plain `#[test]` that cargo can
-/// discover without a `#[tokio::test]` macro.
+/// 2. `io:get_line(Pid, "")` -> `{get_line, unicode, ""}` path (residue 2 fix).
+///    DREAM's bif_io_get_line_2 sends the io_request directly to the Pid and
+///    traps via IoReplyPassthrough. file_io_server calls io_lib:collect_line_bin
+///    which calls `byte_size` on a MatchContext (OTP 29 leaves the binary tail
+///    `T` in `<<$\n, T/binary>>` as a match context rather than a sub-binary).
+///    Fixed by adding MatchContext support to bif_byte_size: for a byte-aligned
+///    context, returns `bits_remaining() / 8`.
 ///
 /// OTP source: file.erl, file_server.erl, file_io_server.erl (kernel 11.0.1).
 #[test]
@@ -269,66 +270,38 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     let probe_file = dir.join("probe.txt");
     std::fs::write(&probe_file, "hello from file_io_server\nline two\n").expect("write probe.txt");
 
-    // Compile the Erlang probe. It:
-    //   1. Opens the file via file:open/2 (non-raw -> routes through file_server_2).
-    //   2. Reads the first line via io:get_line/2 (sends io_request to file_io_server Pid).
-    //   3. Closes the file.
-    //   4. Returns the line.
-    //
-    // file:open/2 non-raw path (OTP file.erl:1482):
-    //   {false, false} branch -> call(open, [FileName, ModeList])
-    //   -> gen_server:call(file_server_2, {open, FileName, ModeList})
-    //   -> file_io_server:start_link(CallerPid, FileName, ModeList)
-    //   -> {ok, IoPid}
-    //
-    // io:get_line(IoPid, "") (OTP io.erl):
-    //   -> sends {io_request, self(), ReplyAs, {get_line, latin1, ""}} to IoPid
-    //   -> file_io_server receives, calls io_request({get_line, latin1, ""}, State)
-    //   -> replies {io_reply, ReplyAs, Line}
+    // Compile the Erlang probe:
+    //   1. Opens via file:open/2 (non-raw -> file_server_2 -> file_io_server Pid).
+    //   2. file:read(Fd, 26) exercises the {get_chars, latin1, '', 26} path.
+    //   3. io:get_line(Fd, "") exercises the {get_line, unicode, ""} path.
+    //   4. Closes the file and returns {ReadData, LineData}.
     let probe_path_erlang = probe_file.to_string_lossy().into_owned();
-    // Both file:read/2 and io:get_line/2 are exercised.
+    // Gate probe: exercises both io_request dispatch paths through file_io_server.
     //
-    // file:read(Pid, N) -> io:request(Pid, {get_chars, latin1, '', N}) ->
-    //   io.erl bc_req/3 -> net_kernel:dflag_unicode_io(Pid) -> true ->
-    //   sends {get_chars, latin1, '', N} as-is to file_io_server ->
-    //   arity-4 handler -> get_chars/3 -> prim_file:read -> {ok, Data}.
+    // 1. file:read(Fd, N) -> {get_chars, latin1, '', N} path (B3 gate).
+    // 2. io:get_line(Fd, "") -> {get_line, unicode, ""} path (residue 2 fix).
     //
-    // io:get_line(Pid, "") -> DREAM's bif_io_get_line_2 BIF intercept ->
-    //   sends {io_request, From, Ref, {get_line, unicode, ""}} directly to Pid ->
-    //   file_io_server arity-3 handler -> get_line/4 -> prim_file:read ->
-    //   io_lib:collect_line -> replies {io_reply, Ref, Line}.
+    // Both paths end with DREAM's IoReplyPassthrough slot being filled by
+    // send_with_token when file_io_server replies {io_reply, ReplyAs, Data}.
+    // The BIF trap future resolves and the caller process resumes.
     //
-    // This exercises the full B3 gate: file:open returns a Pid, both io_request
-    // dispatch paths (get_chars and get_line) work through file_io_server.
-    // Gate: file:open/2 routes through file_server_2 (B3 green), file:read/2
-    // exercises the {get_chars, latin1, '', N} io_request path, confirms
-    // dflag_unicode_io(Pid)=true (bc_req sends request as-is, file_io_server
-    // dispatches arity-4 to get_chars/3, prim_file:read returns binary,
-    // raw_file_io_list:read converts to list, reply to caller).
-    //
-    // file:read/2 (get_chars path) is the primary gate exercised here.
-    // io:get_line (get_line/4 path) previously crashed file_io_server with
-    // error:badarg at IP 932 (the try/catch re-raise in io_request/2). The
-    // root cause was a y-register watermark misalignment: `call_last K Label M`
-    // with M < the current frame size (the `trim + call_last` pattern in
-    // get_line/4 label 166) left y_top at the wrong level after the
-    // tail-recursive re-entry returned. Fixed by saving caller_y_top in
-    // ReturnFrame and restoring it on every call_stack pop (op_return,
-    // tail_return_step, and all tail-BIF pop sites). The crash is eliminated;
-    // a separate deadlock in the io:get_line path is tracked as residue.
+    // Returns {ReadData, GetLineData} so the assertion can check both.
     let probe_src = format!(
         "-module(file_io_server_probe).\n\
          -export([run/0]).\n\
-         %% Gate: file:open/2 returns a Pid (routes through file_server_2),\n\
-         %% file:read/2 exercises the {{get_chars, latin1, '', N}} io_request\n\
-         %% path end-to-end through file_io_server.\n\
+         %% Exercises both the get_chars and get_line io_request paths through\n\
+         %% file_io_server. Returns {{ReadData, GetLineData}}.\n\
          run() ->\n\
              {{ok, Fd}} = file:open(\"{path}\", [read]),\n\
              true = is_pid(Fd),\n\
-             %% file:read exercises the {{get_chars, latin1, '', N}} path.\n\
-             {{ok, Data}} = file:read(Fd, 100),\n\
+             %% file:read exercises the {{get_chars, latin1, '', N}} io_request path.\n\
+             {{ok, ReadData}} = file:read(Fd, 26),\n\
+             %% io:get_line exercises the {{get_line, unicode, \"\"}} path.\n\
+             %% file_io_server:io_request calls byte_size on a match context\n\
+             %% (OTP 29 compiles collect_line_bin to use match contexts directly).\n\
+             Line = io:get_line(Fd, \"\"),\n\
              ok = file:close(Fd),\n\
-             Data.\n",
+             {{ReadData, Line}}.\n",
         path = probe_path_erlang.replace('\\', "\\\\").replace('"', "\\\"")
     );
     compile(&erlc, &dir, "file_io_server_probe", &probe_src);
@@ -422,14 +395,30 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
         }
     }
 
-    // Green-state contract: file:read returns the full file content as a list
-    // of codepoints (latin1 mode, read_mode=list default). The probe reads up
-    // to 100 bytes; the file has 35 bytes, so all content is returned.
-    let data = term_to_string(&result).unwrap_or_else(|| format!("unexpected term: {result:?}"));
+    // Green-state contract: the probe returns {ReadData, GetLineData}.
+    //
+    // ReadData: file:read(Fd, 26) via get_chars -- first line including \n (26 bytes).
+    // GetLineData: io:get_line(Fd, "") via get_line -- second line including \n.
+    //
+    // file_io_server returns data in list mode (read_mode=list) for [read] opens.
+    // io:get_line in OTP's file_io_server returns a charlist (list of codepoints).
+    let (read_data, get_line_data) = match &result.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
+        _ => panic!("expected {{ReadData, GetLineData}} tuple, got: {result:?}"),
+    };
+    let read_str =
+        term_to_string(read_data).unwrap_or_else(|| format!("unexpected read term: {read_data:?}"));
     assert_eq!(
-        data, "hello from file_io_server\nline two\n",
-        "file:read must return full file content; got {:?}",
-        result
+        read_str, "hello from file_io_server\n",
+        "file:read must return first line; got {:?}",
+        read_data
+    );
+    let line_str = term_to_string(get_line_data)
+        .unwrap_or_else(|| format!("unexpected get_line term: {get_line_data:?}"));
+    assert_eq!(
+        line_str, "line two\n",
+        "io:get_line must return second line; got {:?}",
+        get_line_data
     );
 
     let _ = std::fs::remove_dir_all(&dir);
