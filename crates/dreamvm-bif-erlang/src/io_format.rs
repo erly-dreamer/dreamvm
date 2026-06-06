@@ -1345,6 +1345,70 @@ pub fn bif_io_get_chars_3(
 }
 
 // ---------------------------------------------------------------------------
+// io:rows/0,1 and io:columns/0,1 -- terminal geometry BIFs
+// ---------------------------------------------------------------------------
+//
+// OTP source: `lib/stdlib/src/io.erl::rows/0,1` and `columns/0,1`.
+// In OTP, these send `{get_geometry, rows|columns}` to the group leader and
+// return `{ok, N}` when the io_server is a real terminal, or `{error, enotsup}`
+// otherwise. In DREAM's headless single-tenant posture there is no TTY-backed
+// io_server; `{error, enotsup}` is the honest answer -- identical to what
+// C BEAM returns on a non-tty (redirected) stdout. `observer_cli:check_auto_row/0`
+// matches `{error, _}` and falls back to a fixed row count, so this is
+// the correct compat value.
+//
+// The device argument in the arity-1 forms is accepted but ignored:
+// DREAM has no TTY server to dispatch to regardless of the device.
+//
+// OTP type specs:
+//   rows()  -> {ok, pos_integer()} | {error, enotsup}.
+//   rows(IoDevice) -> {ok, pos_integer()} | {error, enotsup}.
+//   columns()  -> {ok, pos_integer()} | {error, enotsup}.
+//   columns(IoDevice) -> {ok, pos_integer()} | {error, enotsup}.
+
+fn enotsup_tuple() -> Term {
+    // Build {error, enotsup}.
+    let error = Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("error is valid atom"));
+    let enotsup =
+        Term::atom(erly_symbols::Atom::from_utf8(b"enotsup").expect("enotsup is valid atom"));
+    Term(Repr::Tuple(vec![error, enotsup]))
+}
+
+/// `io:rows/0` -- return `{error, enotsup}` (headless / non-tty DREAM node).
+///
+/// OTP source: `lib/stdlib/src/io.erl::rows/0` -- sends `{get_geometry, rows}`
+/// to the group leader and returns `{ok, N}` for a real tty, `{error, enotsup}`
+/// otherwise. DREAM has no tty io_server, so this always returns `{error, enotsup}`.
+#[dreamvm_bif_macro::bif(module = "io", name = "rows", arity = 0, cost = 1)]
+pub fn bif_io_rows_0() -> Result<Term, Exception> {
+    Ok(enotsup_tuple())
+}
+
+/// `io:rows/1` -- return `{error, enotsup}` for any device (headless DREAM).
+///
+/// OTP source: `lib/stdlib/src/io.erl::rows/1`.
+#[dreamvm_bif_macro::bif(module = "io", name = "rows", arity = 1, cost = 1)]
+pub fn bif_io_rows_1(_device: Term) -> Result<Term, Exception> {
+    Ok(enotsup_tuple())
+}
+
+/// `io:columns/0` -- return `{error, enotsup}` (headless / non-tty DREAM node).
+///
+/// OTP source: `lib/stdlib/src/io.erl::columns/0`.
+#[dreamvm_bif_macro::bif(module = "io", name = "columns", arity = 0, cost = 1)]
+pub fn bif_io_columns_0() -> Result<Term, Exception> {
+    Ok(enotsup_tuple())
+}
+
+/// `io:columns/1` -- return `{error, enotsup}` for any device (headless DREAM).
+///
+/// OTP source: `lib/stdlib/src/io.erl::columns/1`.
+#[dreamvm_bif_macro::bif(module = "io", name = "columns", arity = 1, cost = 1)]
+pub fn bif_io_columns_1(_device: Term) -> Result<Term, Exception> {
+    Ok(enotsup_tuple())
+}
+
+// ---------------------------------------------------------------------------
 // prim_tty:isatty/1 -- terminal-detection NIF
 // ---------------------------------------------------------------------------
 //
@@ -1852,6 +1916,52 @@ mod phase4_iter_tests {
     fn prim_tty_isatty_non_atom_returns_ebadf() {
         let r = bif_prim_tty_isatty_inner(Term::int(0)).unwrap();
         assert_eq!(r, atom("ebadf"));
+    }
+
+    // -----------------------------------------------------------------------
+    // io:rows/0 and io:columns/0 (B1: headless stub)
+    // -----------------------------------------------------------------------
+    //
+    // In DREAM's headless posture these always return `{error, enotsup}`.
+    // OTP source: `lib/stdlib/src/io.erl::rows/0`, `columns/0`.
+
+    #[test]
+    fn io_rows_0_returns_error_enotsup() {
+        let r = bif_io_rows_0_inner().unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
+                (Repr::Atom(e), Repr::Atom(n))
+                    if e.atom().as_str() == "error" && n.atom().as_str() == "enotsup" => {}
+                _ => panic!("expected {{error, enotsup}}, got {:?}", r),
+            },
+            _ => panic!("expected 2-tuple, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn io_columns_0_returns_error_enotsup() {
+        let r = bif_io_columns_0_inner().unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
+                (Repr::Atom(e), Repr::Atom(n))
+                    if e.atom().as_str() == "error" && n.atom().as_str() == "enotsup" => {}
+                _ => panic!("expected {{error, enotsup}}, got {:?}", r),
+            },
+            _ => panic!("expected 2-tuple, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn io_rows_1_returns_error_enotsup_for_any_device() {
+        let r = bif_io_rows_1_inner(atom("standard_io")).unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => match (&elems[0].0, &elems[1].0) {
+                (Repr::Atom(e), Repr::Atom(n))
+                    if e.atom().as_str() == "error" && n.atom().as_str() == "enotsup" => {}
+                _ => panic!("expected {{error, enotsup}}, got {:?}", r),
+            },
+            _ => panic!("expected 2-tuple, got {:?}", r),
+        }
     }
 }
 
