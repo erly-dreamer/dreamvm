@@ -310,6 +310,14 @@ static MAX_HEAP_SIZE_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/max_heap_siz
 // Chain B trace hooks: emit_return_to, emit_send, emit_recv, emit_spawn, emit_exit, emit_gc.
 static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam");
 
+// ---------------------------------------------------------------------------
+// #80 logger_olp probe: exercises the BIF primitives logger_olp's overload
+// detection depends on (process_info mql, monotonic_time, persistent_term
+// mode storage, process_flag priority/message_queue_data).
+// Compiled from sources/logger_olp_probe.erl against OTP 29.0.1.
+// ---------------------------------------------------------------------------
+static LOGGER_OLP_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/logger_olp_probe.beam");
+
 /// system_monitor large_heap hook: set threshold, grow heap, assert monitor msg.
 /// OTP `erl_gc.c:884-888` + `erl_trace.c::monitor_large_heap_session`.
 static SYSTEM_MONITOR_LARGE_HEAP_BEAM: &[u8] =
@@ -363,6 +371,7 @@ static OTP_SYS_BEAM: &[u8] = include_bytes!("../fixtures/otp/sys.beam");
 static OTP_LOGGER_CONFIG_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_config.beam");
 static OTP_LOGGER_BACKEND_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_backend.beam");
 static OTP_LOGGER_FILTERS_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_filters.beam");
+static OTP_LOGGER_OLP_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_olp.beam");
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -476,6 +485,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "wait_timeout_test" => WAIT_TIMEOUT_TEST_BEAM,
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
         "trace_events" => TRACE_EVENTS_BEAM,
+        "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
         "otp/gen" => OTP_GEN_BEAM,
         "otp/gen_statem" => OTP_GEN_STATEM_BEAM,
@@ -493,6 +503,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "otp/logger_config" => OTP_LOGGER_CONFIG_BEAM,
         "otp/logger_backend" => OTP_LOGGER_BACKEND_BEAM,
         "otp/logger_filters" => OTP_LOGGER_FILTERS_BEAM,
+        "otp/logger_olp" => OTP_LOGGER_OLP_BEAM,
         other => panic!(
             "unknown fixture: {other:?}; known fixtures: {known:?}",
             known = list_fixtures()
@@ -576,6 +587,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "guards",
         "jump_test",
         "logger_calls",
+        "logger_olp_probe",
         "map_compare",
         "map_large_iteration",
         "map_ops_test",
@@ -596,6 +608,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/logger_backend",
         "otp/logger_config",
         "otp/logger_filters",
+        "otp/logger_olp",
         "otp/maps",
         "otp/proc_lib",
         "otp/supervisor",
@@ -637,6 +650,7 @@ pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
         "logger_config" => Some(OTP_LOGGER_CONFIG_BEAM),
         "logger_backend" => Some(OTP_LOGGER_BACKEND_BEAM),
         "logger_filters" => Some(OTP_LOGGER_FILTERS_BEAM),
+        "logger_olp" => Some(OTP_LOGGER_OLP_BEAM),
         "sys" => Some(OTP_SYS_BEAM),
         _ => None,
     }
@@ -660,6 +674,7 @@ pub fn list_otp_fixtures() -> &'static [&'static str] {
         "logger_backend",
         "logger_config",
         "logger_filters",
+        "logger_olp",
         "maps",
         "proc_lib",
         "supervisor",
@@ -711,7 +726,7 @@ mod tests {
     #[test]
     fn list_otp_fixtures_returns_thirteen_names_in_sorted_order() {
         let names = list_otp_fixtures();
-        assert_eq!(names.len(), 17, "expected 17 OTP fixtures; got {names:?}");
+        assert_eq!(names.len(), 18, "expected 18 OTP fixtures; got {names:?}");
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
         assert_eq!(

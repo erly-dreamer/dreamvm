@@ -125,6 +125,12 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     // Autoloaded when any log event hits the kernel logger handler.
     // Pinning here so lowering regressions in the formatter surface loudly.
     ("logger_formatter", Expect::Ok),
+    // `logger_olp.beam` (kernel) -- the overload-protection gen_server used
+    // by logger_std_h. Loads cleanly; BIF primitives verified by
+    // crates/dreamvm-logging/tests/logger_olp_smoke.rs. Full gen_server
+    // lifecycle test (start_link / load / mode transitions) is blocked on
+    // Chain A (#36) -- timer server and logger_sup supervision tree.
+    ("logger_olp", Expect::Ok),
 ];
 
 #[derive(Debug, Clone, Copy)]

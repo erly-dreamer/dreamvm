@@ -1896,7 +1896,17 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
   add_report_handler/1,2` and the gen_event dispatch paths are
   no-ops (gen_server:call to an unregistered name returns
   `noproc`). Not a BIF surface gap; a Chain A dependency.
-- **`logger_olp`** overload protection + async-mode.
+- **`logger_olp` gen_server lifecycle + overload smoke (#80 deferred)**
+  -- `logger_olp.beam` (OTP 29.0.1) loads into DREAM's IR cleanly and all
+  four BIF primitives its inner loop depends on work under `run_scheduled`:
+  `process_info(self(), message_queue_len)`, `erlang:monotonic_time(microsecond)`,
+  `persistent_term:put/get/2`, and `process_flag(message_queue_data/priority)`.
+  Verified by `dreamvm-logging/tests/logger_olp_smoke.rs` (5 tests, green).
+  The FULL end-to-end smoke (start `logger_olp:start_link/4`, flood with
+  `logger_olp:load/2`, observe async->sync->drop mode transitions) requires
+  the OTP `timer` server and a live `logger_sup` supervision tree -- both
+  blocked on Chain A (`#36` real `application_controller` gen_server boot).
+  Land after #36.
 - ~~**Logger metadata propagation** through `proc_meta/0`
   (currently silently dropped; observable as no correlation ID in
   Phoenix logs). Wire `'$logger_metadata$'` from process
