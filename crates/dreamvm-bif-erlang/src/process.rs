@@ -9842,6 +9842,76 @@ mod tests {
         }
     }
 
+    /// OTP invariant: after `erlang:register/2` returns `true`, the name is
+    /// immediately visible to any subsequent `erlang:whereis/1` call on the same
+    /// node, regardless of which process context calls `whereis`.
+    ///
+    /// OTP source: `erts/emulator/beam/register.c::erts_register_name` acquires
+    /// `reg_safe_write_lock` (the `regtab_rwmtx` write lock), performs
+    /// `hash_put(&process_reg, ...)`, then calls `reg_write_unlock()` before
+    /// returning -- the write is committed under the lock before the BIF
+    /// returns.  Any subsequent `erts_whereis_name_to_id` acquires the read
+    /// lock and observes the committed entry.
+    ///
+    /// DREAM equivalent: `bif_register_inner` -> `ProcessTable::register_name`
+    /// -> `register_id` -> `name_to_id.insert(...)` is fully synchronous.
+    /// Because the scheduler is single-threaded the insert IS the write commit;
+    /// no lock needed.  The name is visible to the next `whereis_name` call on
+    /// the same `ProcessTable` without any intervening tick or drain.
+    ///
+    /// Regression guard: if someone changes `bif_register` to use a deferred
+    /// or batched write (e.g. a pending-write buffer drained at slot
+    /// boundaries), the `whereis` calls below would return `undefined` and
+    /// this test would fail -- catching the BEAM-compat regression before it
+    /// reaches the scheduler.
+    ///
+    /// This test is the unit-level companion to the Phoenix.Tracker.Shard
+    /// noproc race investigation (docs/process/tracker-noproc-investigation.md).
+    /// The investigation confirmed that DREAM's `bif_register` IS synchronous;
+    /// this test encodes that invariant as a durable executable oracle.
+    #[test]
+    fn register_write_immediately_visible_to_all_process_contexts() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+
+        // Spawn several processes to simulate a multi-process node where any
+        // of them could call whereis immediately after the registrar returns
+        // from erlang:register/2.  On C BEAM, all these processes share the
+        // same global `process_reg` hash table protected by `regtab_rwmtx`;
+        // a whereis call from any of them sees the committed entry.  DREAM
+        // must provide the same guarantee.
+        let registrar_erl = pt.spawn(SpawnOpts::default());
+        let observers: Vec<_> = (0..8).map(|_| pt.spawn(SpawnOpts::default())).collect();
+
+        let name = Term(Repr::Atom(at.intern("shard_server").unwrap()));
+        let registrar_pid = Pid::new(registrar_erl.clone());
+        let target_term = Term(Repr::Pid(Pid::new(registrar_erl.clone())));
+
+        // The registrar process calls erlang:register/2.
+        let reg_result =
+            bif_register_inner(&registrar_pid, name.clone(), target_term, &mut pt)
+                .expect("register/2 must succeed for a live pid with an unused name");
+        assert!(
+            is_atom_named(&reg_result, "true"),
+            "register/2 must return true (OTP bif.c::register_2)"
+        );
+
+        // OTP guarantee: the name is visible immediately -- no subsequent
+        // scheduler slot or drain step required.  Each observer simulates a
+        // different BEAM process calling whereis.
+        for (i, observer_erl) in observers.iter().enumerate() {
+            let observer_pid = Pid::new(observer_erl.clone());
+            let result = bif_whereis_inner(&observer_pid, name.clone(), &mut pt)
+                .expect("whereis/1 must not raise for an atom name");
+            assert!(
+                matches!(&result.0, Repr::Pid(p) if p.inner() == &registrar_erl),
+                "observer {i}: whereis must return the registered pid immediately after \
+                 register/2 returns (OTP register.c::erts_register_name commits under \
+                 reg_safe_write_lock before returning)"
+            );
+        }
+    }
+
     // B.4 registry BIFs registered in PROCESS_BIF_REGISTRY.
     #[test]
     fn process_bif_table_lookup_finds_registry_bifs() {
