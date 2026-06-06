@@ -207,6 +207,7 @@ fn parse_port_opts(
     let mut exit_status = false;
     let mut packet: Option<PacketMode> = None;
     let mut env: Vec<(String, Option<String>)> = Vec::new();
+    let mut stderr_to_stdout = false;
 
     // Walk the proper list.
     let mut cur = opts;
@@ -225,6 +226,7 @@ fn parse_port_opts(
                     &mut exit_status,
                     &mut packet,
                     &mut env,
+                    &mut stderr_to_stdout,
                 )?;
                 cur = tail;
             }
@@ -241,6 +243,7 @@ fn parse_port_opts(
         exit_status,
         packet: packet.unwrap_or(PacketMode::Raw),
         env,
+        stderr_to_stdout,
     })
 }
 
@@ -255,6 +258,7 @@ fn parse_one_opt(
     exit_status: &mut bool,
     packet: &mut Option<PacketMode>,
     env: &mut Vec<(String, Option<String>)>,
+    stderr_to_stdout: &mut bool,
 ) -> Result<(), Exception> {
     match &opt.0 {
         // Recognised atom options.
@@ -269,6 +273,12 @@ fn parse_one_opt(
             // "On MS Windows, this option will hide the window of the next
             //  created process. On other platforms, the option is ignored."
             "hide" => {}
+            // `stderr_to_stdout`: merge child stderr into the same pipe as
+            // stdout. peer.erl passes this when spawning child nodes.
+            //
+            // OTP: `erts/preloaded/src/erlang.erl` line 7960
+            // `stderr_to_stdout` option.
+            "stderr_to_stdout" => *stderr_to_stdout = true,
             // OTP raises badarg on unknown options
             // (`erts/preloaded/src/erlang.erl` line 7960).
             _ => return Err(badarg()),

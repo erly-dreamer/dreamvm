@@ -271,6 +271,7 @@ mod tests {
             exit_status: false,
             packet: PacketMode::Raw,
             env: vec![],
+            stderr_to_stdout: false,
         }
     }
 
@@ -284,6 +285,7 @@ mod tests {
             exit_status: false,
             packet: PacketMode::Raw,
             env: vec![],
+            stderr_to_stdout: false,
         }
     }
 

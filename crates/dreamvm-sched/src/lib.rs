@@ -6788,6 +6788,7 @@ mod tests {
             exit_status: false,
             packet: PacketMode::Raw,
             env: vec![],
+            stderr_to_stdout: false,
         };
         let owner = {
             let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
@@ -6856,6 +6857,7 @@ mod tests {
             exit_status: false,
             packet: PacketMode::Raw,
             env: vec![],
+            stderr_to_stdout: false,
         };
         let owner = {
             let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
