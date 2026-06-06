@@ -1245,10 +1245,13 @@ pub fn bif_io_get_line_1(
 
 /// `io:get_line/2` -- read a line from IoDevice, prompting with Prompt.
 ///
-/// `standard_io` / `user` resolve to the caller's group leader. Other
-/// named atoms or pids are used directly (best-effort).
+/// `standard_io` / `user` / atoms resolve to the caller's group leader.
+/// A Pid device (e.g. a `file_io_server` process returned by `file:open/2`)
+/// is used directly: sends `{io_request, From, ReplyAs, {get_line, unicode,
+/// Prompt}}` to the Pid and traps on `{io_reply, ReplyAs, Reply}`.
 ///
-/// OTP source: `lib/stdlib/src/io.erl` `get_line/2`.
+/// OTP source: `lib/stdlib/src/io.erl` `get_line/2` ->
+/// `request(Pid, {get_line, unicode, Prompt})` -> `execute_request/3`.
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "get_line",
@@ -1258,19 +1261,65 @@ pub fn bif_io_get_line_1(
 )]
 pub fn bif_io_get_line_2(
     caller: &Pid,
-    _device: Term,
+    device: Term,
     prompt: Term,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
-    // Device routing: for now, resolve the GL and ignore the explicit device.
-    // The device argument is accepted for arity compatibility; the GL is the
-    // authoritative io_server for this process. This matches the fast-path
-    // posture of io:format/3 for `standard_io`.
     let request_inner = Term(Repr::Tuple(vec![
         term_atom("get_line"),
         term_atom("unicode"),
         prompt,
     ]));
+
+    // When the device is an explicit Pid (e.g. a file_io_server returned by
+    // file:open/2), route the io_request directly to that Pid. This matches
+    // OTP's io:request(Pid, ...) -> execute_request -> send {io_request,...}.
+    //
+    // For standard_io / user / atoms / other non-Pid values, fall through to
+    // the GL-based routing (send_input_request) as before.
+    if let Repr::Pid(device_pid) = &device.0 {
+        let device_erl = device_pid.inner().clone();
+        let is_local = device_erl.node() == table.local_node();
+
+        if !is_local {
+            // Remote device: fire-and-forget, return eof. Distributed I/O is
+            // a deferred item; degrading to eof is the safe BEAM-compat choice.
+            return Ok(BifReturn::Term(term_atom("eof")));
+        }
+
+        // Local device Pid: standard io_request round-trip (same protocol as
+        // the local GL path in send_input_request's IoServer arm).
+        let (erl_ref, reply_as_term) = fresh_reply_ref(table);
+        let from_term = Term(Repr::Pid(caller.clone()));
+        let msg = Term(Repr::Tuple(vec![
+            term_atom("io_request"),
+            from_term,
+            reply_as_term,
+            request_inner,
+        ]));
+        let device_term = device.clone();
+        let delivered = table
+            .deliver_send(caller.inner(), &device_term, msg, true)
+            .ok()
+            .and_then(|opt| opt)
+            .is_some();
+
+        if !delivered {
+            // Device Pid is dead: return eof (OTP: {error, terminated}).
+            return Ok(BifReturn::Term(term_atom("eof")));
+        }
+
+        let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+        if let Some(proc) = table.get_mut(caller.inner()) {
+            proc.io_reply_waiters.insert(erl_ref, Arc::clone(&slot));
+        }
+        let fut: Pin<
+            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
+        > = Box::pin(IoReplyPassthrough { slot });
+        return Ok(BifReturn::Trap(fut));
+    }
+
+    // GL-based routing for standard_io / user / atoms.
     send_input_request(caller, table, request_inner)
 }
 

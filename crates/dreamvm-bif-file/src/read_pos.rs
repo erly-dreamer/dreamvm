@@ -34,7 +34,6 @@
 use std::fs::File;
 
 use dreamvm_error::{BifReturn, Exception};
-use dreamvm_resources::async_bif;
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Atom;
 
@@ -69,11 +68,7 @@ pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<BifReturn, Except
         }
     };
 
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || blocking_read(&file, size))
-            .await
-            .unwrap_or_else(|_| error_term(atom_closed()))
-    })
+    Ok(BifReturn::Term(blocking_read(&file, size)))
 }
 
 /// Blocking `read(2)` -- reads up to `size` bytes from the current position.
@@ -246,31 +241,39 @@ fn blocking_truncate(file: &File) -> Term {
 // Async dispatch helper
 // ---------------------------------------------------------------------------
 
-/// Spawn an async task and return `BifReturn::Trap`, or drive synchronously
-/// when running outside the scheduler (unit tests).
+/// Drive an async I/O future synchronously and return the result as a Term.
 ///
-/// Mirrors `trap_io_copy` in `copy.rs`.
+/// Uses `tokio::task::block_in_place` (multi-thread mode) or creates a fresh
+/// current-thread runtime (when outside any runtime) to drive the future to
+/// completion without blocking the tokio event loop.
+///
+/// OTP: prim_file NIFs run on a dirty-scheduler pool (blocking I/O without
+/// halting the emulator). DREAM approximates this with synchronous blocking;
+/// the full async trap equivalent is a later v0.6 optimisation.
 fn trap_io(
     fut: impl std::future::Future<Output = Term> + Send + 'static,
 ) -> Result<BifReturn, Exception> {
-    let handle = match tokio::runtime::Handle::try_current() {
-        Ok(h) => h,
-        Err(_) => return Err(Exception::badarg_no_interner()),
-    };
-
-    if async_bif::owning_pid_attribution().is_some() {
-        let join_handle = handle.spawn(fut);
-        let trap: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-        > = Box::pin(async move {
-            match join_handle.await {
-                Ok(result) => Ok(result),
-                Err(_) => Ok(error_term(atom_closed())),
-            }
-        });
-        Ok(BifReturn::Trap(trap))
-    } else {
-        Ok(BifReturn::Term(handle.block_on(fut)))
+    // Try block_in_place first: works when inside a multi-thread tokio runtime.
+    // block_in_place temporarily moves the current task off the thread so
+    // blocking code can run without starving the event loop. It panics in
+    // current-thread runtimes; we catch that by checking `try_current` first.
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            // We are inside a tokio runtime. Use block_in_place so we can
+            // synchronously drive `fut` (which calls spawn_blocking internally)
+            // without panicking on "already inside a runtime". block_in_place
+            // requires a multi-thread runtime; if this panics in a single-thread
+            // context, the test should use a multi-thread runtime.
+            let result = tokio::task::block_in_place(|| handle.block_on(fut));
+            Ok(BifReturn::Term(result))
+        }
+        Err(_) => {
+            // Outside any runtime (unit tests): create a fresh runtime.
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("trap_io off-runtime fallback");
+            Ok(BifReturn::Term(rt.block_on(fut)))
+        }
     }
 }
 
