@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_ir::{lower, AtomLowerer, DreamModule};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{Repr, Term};
@@ -320,15 +320,35 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
         Repr::Int(n) => assert!(*n >= 1, "run_queues must be >= 1, got {n}"),
         other => panic!("run_queues must be int, got {other:?}"),
     }
-    // min_heap_size: 233 (BEAM default H_DEFAULT_SIZE)
+    // min_heap_size: {min_heap_size, 233} (BEAM default H_DEFAULT_SIZE).
+    // OTP source: `erl_bif_info.c::system_info_1` `am_min_heap_size` returns
+    // `TUPLE2(hp, am_min_heap_size, make_small(H_MIN_SIZE))`.
     match &elems[7].0 {
-        Repr::Int(n) => assert_eq!(*n, 233, "min_heap_size must be 233 (BEAM default), got {n}"),
-        other => panic!("min_heap_size must be int, got {other:?}"),
+        Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
+            (Repr::Atom(k), Repr::Int(n)) => {
+                assert_eq!(k.atom().as_str(), "min_heap_size", "min_heap_size key atom");
+                assert_eq!(*n, 233, "min_heap_size must be 233 (BEAM default), got {n}");
+            }
+            _ => panic!("min_heap_size must be {{atom, int}}, got {:?}", elems[7]),
+        },
+        other => panic!("min_heap_size must be a 2-tuple, got {other:?}"),
     }
-    // fullsweep_after: positive integer
+    // fullsweep_after: {fullsweep_after, N} with N > 0.
+    // OTP source: `erl_bif_info.c::system_info_1` `am_fullsweep_after` returns
+    // `TUPLE2(hp, am_fullsweep_after, make_small(val))`.
     match &elems[8].0 {
-        Repr::Int(n) => assert!(*n > 0, "fullsweep_after must be > 0, got {n}"),
-        other => panic!("fullsweep_after must be int, got {other:?}"),
+        Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
+            (Repr::Atom(k), Repr::Int(n)) => {
+                assert_eq!(
+                    k.atom().as_str(),
+                    "fullsweep_after",
+                    "fullsweep_after key atom"
+                );
+                assert!(*n > 0, "fullsweep_after must be > 0, got {n}");
+            }
+            _ => panic!("fullsweep_after must be {{atom, int}}, got {:?}", elems[8]),
+        },
+        other => panic!("fullsweep_after must be a 2-tuple, got {other:?}"),
     }
     // time_warp_mode: no_time_warp
     match &elems[9].0 {
@@ -343,6 +363,163 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
     match &elems[10].0 {
         Repr::Atom(a) => assert_eq!(a.atom().as_str(), "false", "time_correction must be false"),
         other => panic!("time_correction must be atom, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Additional `erlang:system_info/1` keys added in v0.6 that are not covered
+/// by the boot-critical or counter sets:
+///
+/// - `min_bin_vheap_size`  -> `{min_bin_vheap_size, N}` (TUPLE2, OTP-compat shape)
+/// - `allocated_areas`     -> `[]` (stub; feature not tracked at v0.6)
+/// - `lock_counting`       -> `false` atom (not compiled in)
+/// - `microstate_accounting` -> `undefined` atom (not enabled)
+/// - `dirty_cpu_schedulers`  -> 0 integer (DREAM has no dirty schedulers)
+/// - `dirty_cpu_schedulers_online` -> 0 integer
+/// - `dirty_io_schedulers` -> 0 integer
+/// - `garbage_collection`  -> proplist of four GC-default pairs
+///
+/// OTP sources:
+///   `erl_bif_info.c::system_info_1` `am_min_bin_vheap_size` (TUPLE2),
+///   `am_allocated_areas`, `ERTS_IS_ATOM_STR("lock_counting", ...)`,
+///   `am_microstate_accounting`, `ERTS_IS_ATOM_STR("dirty_cpu_schedulers", ...)`,
+///   `am_garbage_collection`.
+#[test]
+fn erlang_system_info_extended_v06_keys_have_correct_shapes() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("system-info-ext");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_runtime_sysinfo_ext",
+        "-module(erlang_runtime_sysinfo_ext).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             MBV = erlang:system_info(min_bin_vheap_size),\n\
+             AA  = erlang:system_info(allocated_areas),\n\
+             LC  = erlang:system_info(lock_counting),\n\
+             MSA = erlang:system_info(microstate_accounting),\n\
+             DCS = erlang:system_info(dirty_cpu_schedulers),\n\
+             DCSO = erlang:system_info(dirty_cpu_schedulers_online),\n\
+             DIS = erlang:system_info(dirty_io_schedulers),\n\
+             GC  = erlang:system_info(garbage_collection),\n\
+             {MBV, AA, LC, MSA, DCS, DCSO, DIS, GC}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_runtime_sysinfo_ext");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 8-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 8, "expected 8-tuple, got {value:?}");
+
+    // min_bin_vheap_size: {min_bin_vheap_size, N} with N > 0.
+    // OTP: `TUPLE2(hp, am_min_bin_vheap_size, make_small(BIN_VH_MIN_SIZE))`
+    // where `BIN_VH_MIN_SIZE = H_DEFAULT_MIN_BIN_VHEAP_SIZE = 46422`.
+    match &elems[0].0 {
+        Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
+            (Repr::Atom(k), Repr::Int(n)) => {
+                assert_eq!(k.atom().as_str(), "min_bin_vheap_size");
+                assert!(*n > 0, "min_bin_vheap_size value must be > 0, got {n}");
+            }
+            _ => panic!(
+                "min_bin_vheap_size must be {{atom, int}}, got {:?}",
+                elems[0]
+            ),
+        },
+        other => panic!("min_bin_vheap_size must be a 2-tuple, got {other:?}"),
+    }
+
+    // allocated_areas: [] (empty list -- stub; feature not tracked at v0.6)
+    match &elems[1].0 {
+        Repr::Nil => {}
+        other => panic!("allocated_areas must be [], got {other:?}"),
+    }
+
+    // lock_counting: false (not compiled in -- same as a release build of OTP
+    // without --enable-lock-count).
+    // OTP: `erl_bif_info.c` `ERTS_IS_ATOM_STR("lock_counting", ...)` -> `am_false`.
+    match &elems[2].0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "false",
+            "lock_counting must be false, got {}",
+            a.atom()
+        ),
+        other => panic!("lock_counting must be false atom, got {other:?}"),
+    }
+
+    // microstate_accounting: undefined (disabled by default).
+    // OTP: `erl_bif_info.c` `am_microstate_accounting` -> `am_undefined` when
+    // msacc is not enabled.
+    match &elems[3].0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "undefined",
+            "microstate_accounting must be undefined"
+        ),
+        other => panic!("microstate_accounting must be undefined atom, got {other:?}"),
+    }
+
+    // dirty_cpu_schedulers: 0 (DREAM has no dirty schedulers).
+    // OTP: `erl_bif_info.c` `ERTS_IS_ATOM_STR("dirty_cpu_schedulers", ...)` ->
+    // `make_small(dirty_cpu)`.
+    match &elems[4].0 {
+        Repr::Int(n) => assert_eq!(*n, 0, "dirty_cpu_schedulers must be 0, got {n}"),
+        other => panic!("dirty_cpu_schedulers must be int, got {other:?}"),
+    }
+
+    // dirty_cpu_schedulers_online: 0.
+    match &elems[5].0 {
+        Repr::Int(n) => assert_eq!(*n, 0, "dirty_cpu_schedulers_online must be 0, got {n}"),
+        other => panic!("dirty_cpu_schedulers_online must be int, got {other:?}"),
+    }
+
+    // dirty_io_schedulers: 0.
+    match &elems[6].0 {
+        Repr::Int(n) => assert_eq!(*n, 0, "dirty_io_schedulers must be 0, got {n}"),
+        other => panic!("dirty_io_schedulers must be int, got {other:?}"),
+    }
+
+    // garbage_collection: proplist with 4 keys.
+    // OTP: `[{fullsweep_after,N},{min_heap_size,N},{min_bin_vheap_size,N},{max_heap_size,N}]`
+    let gc_list = &elems[7];
+    let mut cur = gc_list.clone();
+    let mut gc_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match &head.0 {
+                    Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
+                        (Repr::Atom(k), Repr::Int(v)) => {
+                            assert!(*v >= 0, "gc({}) must be >= 0", k.atom());
+                            gc_keys.insert(k.atom().as_str().to_string());
+                        }
+                        _ => panic!("garbage_collection entry must be {{atom, int}}, got {head:?}"),
+                    },
+                    _ => panic!("garbage_collection entry must be 2-tuple, got {head:?}"),
+                }
+                cur = tail;
+            }
+            _ => panic!("garbage_collection must be a proper list"),
+        }
+    }
+    for key in &[
+        "fullsweep_after",
+        "min_heap_size",
+        "min_bin_vheap_size",
+        "max_heap_size",
+    ] {
+        assert!(
+            gc_keys.contains(*key),
+            "garbage_collection must include key '{key}'"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1014,6 +1191,8 @@ fn system_flag_fullsweep_after_round_trips_and_system_info_reflects_it() {
         .expect("SPAWN_DEFAULTS_LOCK poisoned");
     let dir = unique_tmpdir("sys-flag-fsa");
 
+    // OTP: `system_info(fullsweep_after)` returns `{fullsweep_after, N}`.
+    // Destructure in BEAM so the raw integer is what the tuple carries.
     compile(
         &erlc,
         &dir,
@@ -1022,7 +1201,7 @@ fn system_flag_fullsweep_after_round_trips_and_system_info_reflects_it() {
          -export([run/0]).\n\
          run() ->\n\
              OldFsa = erlang:system_flag(fullsweep_after, 99),\n\
-             NewFsa = erlang:system_info(fullsweep_after),\n\
+             {fullsweep_after, NewFsa} = erlang:system_info(fullsweep_after),\n\
              erlang:system_flag(fullsweep_after, OldFsa),\n\
              {OldFsa, NewFsa}.\n",
     );
@@ -1062,6 +1241,8 @@ fn system_flag_min_heap_size_round_trips_and_system_info_reflects_it() {
         .expect("SPAWN_DEFAULTS_LOCK poisoned");
     let dir = unique_tmpdir("sys-flag-mhs");
 
+    // OTP: `system_info(min_heap_size)` returns `{min_heap_size, N}`.
+    // Destructure in BEAM so the raw integer is what the tuple carries.
     compile(
         &erlc,
         &dir,
@@ -1070,7 +1251,7 @@ fn system_flag_min_heap_size_round_trips_and_system_info_reflects_it() {
          -export([run/0]).\n\
          run() ->\n\
              OldMhs = erlang:system_flag(min_heap_size, 512),\n\
-             NewMhs = erlang:system_info(min_heap_size),\n\
+             {min_heap_size, NewMhs} = erlang:system_info(min_heap_size),\n\
              erlang:system_flag(min_heap_size, OldMhs),\n\
              {OldMhs, NewMhs}.\n",
     );
