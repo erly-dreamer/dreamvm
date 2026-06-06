@@ -40,6 +40,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
@@ -2094,6 +2095,33 @@ pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
     }
 
     Err(badarg())
+}
+
+// ---------------------------------------------------------------------------
+// Cross-crate socket-fd extraction (for prim_file:sendfile/8)
+// ---------------------------------------------------------------------------
+
+/// Extract the `Arc<OwnedFd>` from a socket resource term.
+///
+/// Called by `dreamvm-bif-file`'s `prim_file:sendfile/8` implementation to
+/// obtain the raw socket fd for the zero-copy `sendfile(2)` syscall.
+///
+/// Returns `None` if the term is not a registered TCP socket resource (e.g. it
+/// is a listener, a UDP socket, or some other resource type). The caller should
+/// map `None` to `{error, badarg}`.
+///
+/// OTP analogue: `prim_file.erl:434` calls `prim_inet:sendfile(Socket, ...)` which
+/// issues the underlying `sendfile(2)` via the `inet_drv.c` `TCP_REQ_SENDFILE`
+/// ctl command. DREAM exposes the fd directly so the file BIF can issue the
+/// syscall without going through the port/driver layer.
+pub fn extract_socket_fd(socket_term: &Term) -> Option<Arc<std::os::unix::io::OwnedFd>> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return None,
+    };
+    let res = lookup_socket(&rref)?;
+    res.with_value(|ss| Arc::clone(&ss.clone_inner().socket_fd))
+        .ok()
 }
 
 // ---------------------------------------------------------------------------
