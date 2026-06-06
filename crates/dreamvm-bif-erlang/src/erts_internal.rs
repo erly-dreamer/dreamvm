@@ -45,8 +45,8 @@
 //! | `erts_internal:beamfile_module_md5/1` | WIRED | MD5 of module chunk |
 //! | `erts_internal:erase_persistent_terms/0` | WIRED | Clear persistent-term table |
 //! | `erts_internal:processes_next/1` | STUB | Honest stub; full iteration deferred |
-//! | `erts_internal:dynamic_node_name/0` | WIRED | Returns `false` for static nodes |
-//! | `erts_internal:dynamic_node_name/1` | STUB | Accepts call; no effect |
+//! | `erts_internal:dynamic_node_name/0` | WIRED | Reads `VmRegistries::is_alive` (dynamic naming mode flag) |
+//! | `erts_internal:dynamic_node_name/1` | WIRED (task #123) | Sets/clears `VmRegistries::is_alive`; enables `is_alive/0` for dynamic nodes |
 //! | `erts_internal:no_aux_work_threads/0` | WIRED | Returns 1 (single-scheduler) |
 //! | `erts_internal:get_dflags/0` | WIRED | Returns the dist flags record |
 //! | `erts_internal:get_creation/0` | WIRED | Returns node creation (1) |
@@ -126,7 +126,6 @@
 //! | `erts_internal:system_check/1` | System health check; scheduler-layer |
 //! | `erts_internal:gather_system_check_result/1` | Same |
 //! | `erts_internal:@flush_monitor_messages_refopt/0` | Internal compiler opt |
-//! | `erts_internal:dynamic_node_name/1` | Set dynamic name; net_kernel dep |
 //!
 //! ### Sweep summary
 //!
@@ -823,9 +822,15 @@ pub fn bif_erts_internal_erase_persistent_terms() -> Result<Term, Exception> {
 
 /// `erts_internal:dynamic_node_name() -> boolean()`.
 ///
-/// Returns `true` if the node was started with dynamic node naming (no `-name`
-/// or `-sname` on the command line). DREAM always starts with a static node
-/// name; return `false`.
+/// Returns `true` when the VM is in dynamic node naming mode (enabled by a
+/// prior `dynamic_node_name(true)` call). Returns `false` for a static node
+/// (the default) or after `dynamic_node_name(false)` has been called.
+///
+/// In OTP this reads a persistent-term key `{erts_internal, dynamic_node_name}`
+/// set by the Erlang-land `dynamic_node_name/1`. DREAM stores the flag on
+/// `VmRegistries::is_alive` -- the same flag that `erlang:is_alive/0` reads --
+/// because in OTP, enabling dynamic naming also makes `is_alive()` return
+/// `true` even while `node() =:= nonode@nohost` (see `dist.c:5090-5097`).
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:1131`.
 /// Note: `erlang.erl:3725` (`is_alive/0`) calls this when
@@ -837,22 +842,55 @@ pub fn bif_erts_internal_erase_persistent_terms() -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_erts_internal_dynamic_node_name_0() -> Result<Term, Exception> {
-    Ok(atom_false())
+    if crate::lifecycle::is_alive_override() {
+        Ok(atom_true())
+    } else {
+        Ok(atom_false())
+    }
 }
 
-/// `erts_internal:dynamic_node_name(Enable::boolean()) -> ok`.
+/// `erts_internal:dynamic_node_name(Enable :: boolean()) -> ok`.
 ///
-/// Enable/disable dynamic node naming. No-op in DREAM (node name is set at
-/// startup). Called by `net_kernel` when transitioning the node name.
+/// Enable or disable dynamic node naming mode for this VM.
+///
+/// - `dynamic_node_name(true)`: enter dynamic naming mode; stores a flag that
+///   makes `dynamic_node_name/0` return `true` and `erlang:is_alive/0` return
+///   `true` even while `node() =:= nonode@nohost`.  Called by `net_kernel`
+///   when starting a short-lived or peer node that will receive its name
+///   dynamically via a later `erlang:setnode/2` call.
+///
+/// - `dynamic_node_name(false)`: exit dynamic naming mode; clears the flag.
+///   Called by `net_kernel:terminate/2` and after a failed `set_dynamic_name`.
+///
+/// In OTP this writes / erases the persistent-term key
+/// `{erts_internal, dynamic_node_name}`.  DREAM wires it to the per-VM
+/// `VmRegistries::is_alive` flag (same store read by `erlang:is_alive/0`)
+/// because OTP's `is_alive` semantics require this flag to be set whenever
+/// dynamic naming mode is active.
+///
+/// Raises `badarg` for a non-boolean argument (OTP raises `function_clause`).
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:1142`.
+/// Called by: `net_kernel.erl:2604` (enable), `net_kernel.erl:1043,1382`
+/// (disable).
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "dynamic_node_name",
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_dynamic_node_name_1(_enable: Term) -> Result<Term, Exception> {
+pub fn bif_erts_internal_dynamic_node_name_1(enable: Term) -> Result<Term, Exception> {
+    let flag = match &enable.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "true" => true,
+            "false" => false,
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let vm = crate::vm_registries::current_or_fallback();
+    vm.is_alive
+        .store(flag, std::sync::atomic::Ordering::Relaxed);
     Ok(ok())
 }
 
@@ -1722,18 +1760,96 @@ mod tests {
 
     // ---- dynamic_node_name ----
 
-    #[test]
-    fn dynamic_node_name_is_false() {
-        assert_eq!(
-            bif_erts_internal_dynamic_node_name_0_inner().unwrap(),
-            atom_false()
-        );
+    /// Serialize dynamic_node_name tests via the lifecycle lock to avoid races
+    /// on the shared VmRegistries::is_alive flag.
+    fn with_dyn_name_lock<F: FnOnce()>(f: F) {
+        let _guard = crate::lifecycle::test_global_lock().lock().unwrap();
+        f();
     }
 
+    /// After `dynamic_node_name(true)`, the getter returns `true`.
     #[test]
-    fn dynamic_node_name_set_is_ok() {
-        let r = bif_erts_internal_dynamic_node_name_1_inner(atom_true()).unwrap();
-        assert_eq!(r, atom_named("ok"));
+    fn dynamic_node_name_set_true_reflected_by_getter() {
+        with_dyn_name_lock(|| {
+            // Restore state on exit.
+            let was_alive = crate::lifecycle::is_alive_override();
+
+            bif_erts_internal_dynamic_node_name_1_inner(atom_true()).unwrap();
+            assert_eq!(
+                bif_erts_internal_dynamic_node_name_0_inner().unwrap(),
+                atom_true(),
+                "dynamic_node_name/0 must return true after dynamic_node_name(true)"
+            );
+
+            // Restore.
+            let vm = crate::vm_registries::current_or_fallback();
+            vm.is_alive
+                .store(was_alive, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    /// After `dynamic_node_name(false)`, the getter returns `false`.
+    #[test]
+    fn dynamic_node_name_set_false_reflected_by_getter() {
+        with_dyn_name_lock(|| {
+            let was_alive = crate::lifecycle::is_alive_override();
+
+            // First enable, then disable.
+            bif_erts_internal_dynamic_node_name_1_inner(atom_true()).unwrap();
+            bif_erts_internal_dynamic_node_name_1_inner(atom_false()).unwrap();
+            assert_eq!(
+                bif_erts_internal_dynamic_node_name_0_inner().unwrap(),
+                atom_false(),
+                "dynamic_node_name/0 must return false after dynamic_node_name(false)"
+            );
+
+            // Restore.
+            let vm = crate::vm_registries::current_or_fallback();
+            vm.is_alive
+                .store(was_alive, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    /// `dynamic_node_name/1` returns `ok` for both boolean values.
+    #[test]
+    fn dynamic_node_name_1_returns_ok() {
+        with_dyn_name_lock(|| {
+            let was_alive = crate::lifecycle::is_alive_override();
+
+            let r_true = bif_erts_internal_dynamic_node_name_1_inner(atom_true()).unwrap();
+            assert_eq!(
+                r_true,
+                atom_named("ok"),
+                "dynamic_node_name(true) must return ok"
+            );
+            let r_false = bif_erts_internal_dynamic_node_name_1_inner(atom_false()).unwrap();
+            assert_eq!(
+                r_false,
+                atom_named("ok"),
+                "dynamic_node_name(false) must return ok"
+            );
+
+            let vm = crate::vm_registries::current_or_fallback();
+            vm.is_alive
+                .store(was_alive, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    /// `dynamic_node_name/1` raises `badarg` for non-boolean arguments.
+    #[test]
+    fn dynamic_node_name_1_rejects_non_boolean() {
+        assert!(
+            bif_erts_internal_dynamic_node_name_1_inner(int(1)).is_err(),
+            "integer arg must be badarg"
+        );
+        assert!(
+            bif_erts_internal_dynamic_node_name_1_inner(atom_named("maybe")).is_err(),
+            "non-boolean atom must be badarg"
+        );
+        assert!(
+            bif_erts_internal_dynamic_node_name_1_inner(Term::nil()).is_err(),
+            "nil must be badarg"
+        );
     }
 
     // ---- no_aux_work_threads ----
