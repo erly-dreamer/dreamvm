@@ -651,6 +651,274 @@ fn erlang_statistics_other_keys_return_without_raising() {
 }
 
 // ---------------------------------------------------------------------------
+// statistics/1 parity sweep -- missing keys (v0.6 task)
+// OTP spec: `erts/preloaded/src/erlang.erl` lines 9372-9430.
+// ---------------------------------------------------------------------------
+
+/// `erlang:statistics(active_tasks)` and `erlang:statistics(active_tasks_all)`
+/// must return a **list** `[non_neg_integer()]`, one entry per scheduler.
+///
+/// OTP spec: `statistics(active_tasks) -> [ActiveTasks]` (line 9372).
+/// Single scheduler: the list has exactly one element.
+///
+/// This was a shape bug: the previous implementation grouped `active_tasks` with
+/// `total_active_tasks` and returned a bare integer -- wrong type.
+#[test]
+fn erlang_statistics_active_tasks_returns_list() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("statistics-active-tasks");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_stats_active_tasks",
+        "-module(erlang_stats_active_tasks).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             AT  = erlang:statistics(active_tasks),\n\
+             ATA = erlang:statistics(active_tasks_all),\n\
+             {AT, ATA}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_stats_active_tasks");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2);
+
+    // Both keys must return a list, not a bare integer.
+    for (label, term) in [("active_tasks", &elems[0]), ("active_tasks_all", &elems[1])] {
+        // Unwrap a proper list and assert each element is a non-negative integer.
+        let mut cur = term;
+        let mut count = 0;
+        loop {
+            match &cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(pair) => {
+                    match &pair.0.0 {
+                        Repr::Int(n) => assert!(*n >= 0, "{label}[{count}] must be >= 0"),
+                        other => panic!("{label}[{count}] must be int, got {other:?}"),
+                    }
+                    count += 1;
+                    cur = &pair.1;
+                }
+                other => panic!("{label} must be a proper list, got {other:?}"),
+            }
+        }
+        assert!(count >= 1, "{label} list must have at least one element");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:statistics(total_active_tasks)` and
+/// `erlang:statistics(total_active_tasks_all)` must return a scalar
+/// non-negative integer (not a list).
+///
+/// OTP spec: `statistics(total_active_tasks) -> non_neg_integer()` (line 9419).
+/// Distinct from `active_tasks` which is a per-scheduler list.
+#[test]
+fn erlang_statistics_total_active_tasks_returns_integer() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("statistics-total-active");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_stats_total_active",
+        "-module(erlang_stats_total_active).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             TAT  = erlang:statistics(total_active_tasks),\n\
+             TATA = erlang:statistics(total_active_tasks_all),\n\
+             {TAT, TATA}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_stats_total_active");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2);
+
+    for (label, term) in [
+        ("total_active_tasks", &elems[0]),
+        ("total_active_tasks_all", &elems[1]),
+    ] {
+        match &term.0 {
+            Repr::Int(n) => assert!(*n >= 0, "{label} must be >= 0, got {n}"),
+            other => panic!("{label} must be a scalar int, got {other:?}"),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:statistics(run_queue_lengths)` and
+/// `erlang:statistics(run_queue_lengths_all)` must return a list.
+///
+/// OTP spec: `statistics(run_queue_lengths) -> [non_neg_integer()]` (line 9404).
+/// `statistics(run_queue_lengths_all) -> [non_neg_integer()]` (line 9406).
+#[test]
+fn erlang_statistics_run_queue_lengths_returns_list() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("statistics-rql");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_stats_rql",
+        "-module(erlang_stats_rql).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             RQL  = erlang:statistics(run_queue_lengths),\n\
+             RQLA = erlang:statistics(run_queue_lengths_all),\n\
+             {RQL, RQLA}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_stats_rql");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2);
+
+    for (label, term) in [
+        ("run_queue_lengths", &elems[0]),
+        ("run_queue_lengths_all", &elems[1]),
+    ] {
+        let mut cur = term;
+        let mut count = 0;
+        loop {
+            match &cur.0 {
+                Repr::Nil => break,
+                Repr::Cons(pair) => {
+                    match &pair.0.0 {
+                        Repr::Int(n) => assert!(*n >= 0, "{label}[{count}] must be >= 0"),
+                        other => panic!("{label}[{count}] must be int, got {other:?}"),
+                    }
+                    count += 1;
+                    cur = &pair.1;
+                }
+                other => panic!("{label} must be a proper list, got {other:?}"),
+            }
+        }
+        assert!(count >= 1, "{label} list must have at least one element");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:statistics(total_run_queue_lengths_all)` must return a scalar
+/// non-negative integer.
+///
+/// OTP spec: `statistics(total_run_queue_lengths_all) -> non_neg_integer()`
+/// (line 9425). Symmetric to `total_run_queue_lengths`; both already tested
+/// in the "other keys" test but `_all` variant is not covered there.
+#[test]
+fn erlang_statistics_total_run_queue_lengths_all_returns_integer() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("statistics-trql-all");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_stats_trql_all",
+        "-module(erlang_stats_trql_all).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             TRQL  = erlang:statistics(total_run_queue_lengths),\n\
+             TRQLA = erlang:statistics(total_run_queue_lengths_all),\n\
+             {TRQL, TRQLA}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_stats_trql_all");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2);
+
+    for (label, term) in [
+        ("total_run_queue_lengths", &elems[0]),
+        ("total_run_queue_lengths_all", &elems[1]),
+    ] {
+        match &term.0 {
+            Repr::Int(n) => assert!(*n >= 0, "{label} must be >= 0, got {n}"),
+            other => panic!("{label} must be a scalar int, got {other:?}"),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:statistics(runtime)` returns `{Total, Delta}` where Total is
+/// non-decreasing across successive calls.
+///
+/// Exercises the monotonicity guarantee: each call's Total must be >= the
+/// previous call's Total, and Delta must be >= 0.
+///
+/// OTP spec: `statistics(runtime) -> {Total, SinceLastCall}` (line 9408).
+#[test]
+fn erlang_statistics_runtime_is_monotonic() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("statistics-runtime-mono");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_stats_runtime_mono",
+        "-module(erlang_stats_runtime_mono).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             RT1 = erlang:statistics(runtime),\n\
+             RT2 = erlang:statistics(runtime),\n\
+             {RT1, RT2}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_stats_runtime_mono");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2);
+
+    let extract_pair = |label: &str, t: &Term| -> (i64, i64) {
+        match &t.0 {
+            Repr::Tuple(pair) if pair.len() == 2 => match (&pair[0].0, &pair[1].0) {
+                (Repr::Int(total), Repr::Int(delta)) => (*total, *delta),
+                _ => panic!("{label} must be {{int, int}}"),
+            },
+            _ => panic!("{label} must be a 2-tuple"),
+        }
+    };
+
+    let (t1, d1) = extract_pair("runtime first call", &elems[0]);
+    let (t2, d2) = extract_pair("runtime second call", &elems[1]);
+
+    assert!(t1 >= 0, "runtime Total_1 must be >= 0, got {t1}");
+    assert!(d1 >= 0, "runtime Delta_1 must be >= 0, got {d1}");
+    assert!(
+        t2 >= t1,
+        "runtime Total must be non-decreasing: {t1} -> {t2}"
+    );
+    assert!(d2 >= 0, "runtime Delta_2 must be >= 0, got {d2}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
 // #res-3: erlang:system_info(dist_buf_busy_limit) (#res-3)
 // ---------------------------------------------------------------------------
 
