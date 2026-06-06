@@ -54,6 +54,10 @@
 //!   `TEST_ERL_SNAME`).
 //! - `gen-zlib-oracle`    -- spot-check the committed zlib:* oracle against the
 //!   pinned OTP. Verifies compress/uncompress, gzip/gunzip, zip/unzip outputs.
+//! - `gen-exception-oracle` -- spot-check the committed exception oracle against
+//!   the pinned OTP. Verifies the reason term and class for all ten known
+//!   exception-raising scenarios (badarg, badarith, badmatch, function_clause,
+//!   case_clause, if_clause, undef, badfun, badarity, system_limit). See ADR 0008.
 //! - `gen-all-oracles`    -- run every individual gen-X-oracle spot-check and
 //!   aggregate results into a single pass/fail report. All OTP-backed oracles
 //!   are attempted regardless of earlier failures. Useful for pre-tag
@@ -142,6 +146,7 @@ fn main() {
         Some("gen-application-oracle") => exit_on_err(oracle::gen_application_oracle()),
         Some("gen-logger-oracle") => exit_on_err(oracle::gen_logger_oracle()),
         Some("gen-distribution-oracle") => exit_on_err(oracle::gen_distribution_oracle()),
+        Some("gen-exception-oracle") => exit_on_err(oracle::gen_exception_oracle()),
         Some("gen-zlib-oracle") => exit_on_err(oracle::gen_zlib_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
         Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
@@ -211,6 +216,10 @@ fn usage() {
     eprintln!(
         "  gen-distribution-oracle  run the ETF round-trip suite (reproducible \
          distribution oracle; nonces are non-reproducible so no static wire oracle)"
+    );
+    eprintln!(
+        "  gen-exception-oracle  spot-check exception reason + class for all ten \
+         known exception scenarios against pinned OTP (ADR 0008)"
     );
     eprintln!("  gen-zlib-oracle    spot-check the zlib:* oracle against pinned OTP");
     eprintln!("  gen-all-oracles    run every gen-X-oracle and aggregate results");

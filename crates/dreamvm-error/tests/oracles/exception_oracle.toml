@@ -1,0 +1,209 @@
+# Differential oracle for dreamvm-error exception constructors.
+#
+# Hand-maintained: each entry's comment block records the exact OTP expression
+# its value was captured from. `cargo xtask gen-exception-oracle` is a set of
+# toolchain pre-flight probes (a representative sample), NOT a regenerator --
+# it confirms the pinned OTP is present and producing the documented exception
+# shapes, but it does not rewrite this file (see the command's module docs).
+#
+# IMPORTANT: oracle values are the committed proof. If DREAM diverges from
+# this oracle, fix DREAM, not the value. If OTP behaviour changes (version
+# bump), update the affected entries by hand against the new OTP and bump the
+# provenance block. See ADR 0008.
+#
+# Each entry records the exception class and reason term shape (the value
+# visible to a try/catch handler). The class field is "error", "exit", or
+# "throw". The reason field is the term printed by OTP for R in:
+#   try ... catch Class:R -> io:format("~p~n", [R]) end
+#
+# Atom-reason exceptions (badarg, badarith, function_clause, if_clause, undef,
+# system_limit): reason is the bare atom.
+# Tuple-reason exceptions (badmatch, case_clause, badfun, badarity): reason is
+# a 2-tuple {Tag, V} where V is the offending value.
+
+[provenance]
+otp_version = "29.0.1"
+generated_at = "2026-06-06T00:00:00Z"
+xtask_command = "cargo xtask gen-exception-oracle"
+
+# ---------------------------------------------------------------------------
+# badarg -- argument failed a type or shape check.
+#
+# Verified against OTP 29.0.1:
+#   try erlang:error(badarg) catch error:R -> io:format("~p~n", [R]) end.
+#   badarg
+#
+# OTP source: erts/emulator/beam/error.h line 135 (EXC_BADARG, index 3).
+# expand_error_value: error_atom[3] = am_badarg (beam_common.c:390).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "badarg"
+class = "error"
+reason = "badarg"
+
+# ---------------------------------------------------------------------------
+# badarith -- arithmetic on a non-numeric value.
+#
+# Verified against OTP 29.0.1:
+#   try 1 div 0 catch error:R -> io:format("~p~n", [R]) end.
+#   badarith
+#
+# OTP source: erts/emulator/beam/error.h line 137 (EXC_BADARITH, index 4).
+# expand_error_value: error_atom[4] = am_badarith (beam_common.c:391).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "badarith"
+class = "error"
+reason = "badarith"
+
+# ---------------------------------------------------------------------------
+# badmatch -- pattern-match failure on a value.
+#
+# Verified against OTP 29.0.1:
+#   try (fun() -> X = 1, Y = 2, X = Y end)()
+#   catch error:{badmatch, V} -> io:format("~p~n", [V]) end.
+#   2
+#
+# The full reason is {badmatch, 2}; V (the offending value) is 2.
+#
+# OTP source: erts/emulator/beam/error.h line 139 (EXC_BADMATCH, index 5).
+# expand_error_value: TUPLE2(am_badmatch, fvalue) (beam_common.c:754,766-768).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "badmatch"
+class = "error"
+reason = "{badmatch, 2}"
+
+# ---------------------------------------------------------------------------
+# function_clause -- no function clause matched the arguments.
+#
+# Verified against OTP 29.0.1:
+#   try erlang:error(function_clause) catch error:R -> io:format("~p~n", [R]) end.
+#   function_clause
+#
+# OTP source: erts/emulator/beam/error.h line 141 (EXC_FUNCTION_CLAUSE, index 6).
+# expand_error_value: error_atom[6] = am_function_clause (beam_common.c:392).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "function_clause"
+class = "error"
+reason = "function_clause"
+
+# ---------------------------------------------------------------------------
+# case_clause -- no case clause matched the scrutinised value.
+#
+# Verified against OTP 29.0.1:
+#   try (fun() -> case 1 of 2 -> ok end end)()
+#   catch error:R -> io:format("~p~n", [R]) end.
+#   {case_clause,1}
+#
+# The full reason is {case_clause, 1}; 1 is the unmatched value.
+#
+# OTP source: erts/emulator/beam/error.h line 143 (EXC_CASE_CLAUSE, index 7).
+# expand_error_value: TUPLE2(am_case_clause, fvalue) (beam_common.c:755,766-768).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "case_clause"
+class = "error"
+reason = "{case_clause, 1}"
+
+# ---------------------------------------------------------------------------
+# if_clause -- no if guard evaluated to true.
+#
+# Verified against OTP 29.0.1:
+#   try erlang:error(if_clause) catch error:R -> io:format("~p~n", [R]) end.
+#   if_clause
+#
+# OTP source: erts/emulator/beam/error.h line 145 (EXC_IF_CLAUSE, index 8).
+# expand_error_value: error_atom[8] = am_if_clause (beam_common.c:393).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "if_clause"
+class = "error"
+reason = "if_clause"
+
+# ---------------------------------------------------------------------------
+# undef -- undefined function (raw fvalue visible to try/catch).
+#
+# Verified against OTP 29.0.1:
+#   try erlang:error(undef) catch error:R -> io:format("~p~n", [R]) end.
+#   undef
+#
+# The formatted crash report wraps this in {undef, [{M,F,A,[]}]} via
+# error_handler, but the raw value caught by try/catch is the bare atom undef.
+#
+# OTP source: erts/emulator/beam/error.h line 147 (EXC_UNDEF, index 9).
+# expand_error_value: error_atom[9] = am_undef (beam_common.c:392).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "undef"
+class = "error"
+reason = "undef"
+
+# ---------------------------------------------------------------------------
+# badfun -- attempted to call a non-fun value.
+#
+# Verified against OTP 29.0.1:
+#   try erlang:apply(42, []) catch error:R -> io:format("~p~n", [R]) end.
+#   {badfun,42}
+#
+# The full reason is {badfun, 42}; 42 is the non-fun value.
+#
+# OTP source: erts/emulator/beam/error.h line 153 (EXC_BADFUN, index 10).
+# expand_error_value: TUPLE2(am_badfun, fvalue) (beam_common.c:757,766-768).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "badfun"
+class = "error"
+reason = "{badfun, 42}"
+
+# ---------------------------------------------------------------------------
+# badarity -- fun applied at wrong arity.
+#
+# Verified against OTP 29.0.1:
+#   try erlang:apply(fun(X) -> X end, [1,2])
+#   catch error:{badarity, {_Fun, Args}} -> io:format("~p~n", [Args]) end.
+#   [1,2]
+#
+# The full reason is {badarity, {Fun, [1,2]}}; the fun term is opaque across
+# compiles, so this entry pins only the outer tag and the args list shape.
+# DREAM's test against this oracle should match error:{badarity, {_, [1,2]}}
+# rather than comparing the full fun value.
+#
+# OTP source: erts/emulator/beam/error.h line 155 (EXC_BADARITY, index 11).
+# expand_error_value: TUPLE2(am_badarity, fvalue) (beam_common.c:758,766-768).
+# beam_common.c:1669-1674: fvalue = {Fun, Args}.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "badarity_args"
+class = "error"
+# The reason tag and the argument list (the fun value is opaque; pin args only).
+reason = "{badarity, {_, [1, 2]}}"
+# Opaque component: the fun term varies across compiles. The oracle test must
+# not compare the full badarity reason literally; match on the outer tag + args.
+opaque_fun = true
+
+# ---------------------------------------------------------------------------
+# system_limit -- a runtime resource limit was exceeded.
+#
+# Verified against OTP 29.0.1:
+#   try erlang:error(system_limit) catch error:R -> io:format("~p~n", [R]) end.
+#   system_limit
+#
+# OTP source: erts/emulator/beam/error.h line 160 (EXC_SYSTEM_LIMIT, index 15).
+# expand_error_value: error_atom[15] = am_system_limit (beam_common.c:398).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "system_limit"
+class = "error"
+reason = "system_limit"

@@ -40,6 +40,11 @@
 //!                             ADR 0012: crate removed from main; oracle preserved for
 //!                             potential rust-ac branch revival, run against live OTP.
 //!   dreamvm-logging        -- gen-logger-oracle   (logger_oracle.toml)
+//!   dreamvm-error          -- gen-exception-oracle (exception_oracle.toml;
+//!                             10 exception scenarios: badarg / badarith /
+//!                             badmatch / function_clause / case_clause /
+//!                             if_clause / undef / badfun / badarity /
+//!                             system_limit; see ADR 0008)
 //!
 //! Hand-curated oracles (no OTP spot-check generator; documented reason):
 //!   dreamvm-bif-jiffy      -- jiffy_oracle.toml   (jiffy is a community NIF,
@@ -53,8 +58,8 @@
 
 use super::{
     gen_application_oracle, gen_asn1_oracle, gen_bif_oracle, gen_code_server_oracle,
-    gen_counters_oracle, gen_crypto_oracle, gen_ets_oracle, gen_gc_oracle, gen_interp_oracle,
-    gen_lists_oracle, gen_logger_oracle, gen_mailbox_oracle, gen_maps_oracle,
+    gen_counters_oracle, gen_crypto_oracle, gen_ets_oracle, gen_exception_oracle, gen_gc_oracle,
+    gen_interp_oracle, gen_lists_oracle, gen_logger_oracle, gen_mailbox_oracle, gen_maps_oracle,
     gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle, gen_zlib_oracle,
 };
 
@@ -113,6 +118,11 @@ pub fn gen_all_oracles() -> Result<(), String> {
             gen_application_oracle,
         ),
         ("gen-logger-oracle", "dreamvm-logging", gen_logger_oracle),
+        (
+            "gen-exception-oracle",
+            "dreamvm-error",
+            gen_exception_oracle,
+        ),
     ];
 
     let mut runs: Vec<OracleRun> = Vec::with_capacity(generators.len());
