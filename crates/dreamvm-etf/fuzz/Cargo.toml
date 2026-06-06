@@ -1,0 +1,32 @@
+[package]
+name = "dreamvm-etf-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+# cargo-fuzz targets require nightly Rust and are excluded from the main
+# workspace (see root Cargo.toml [workspace] exclude) so that
+# `cargo build --workspace` on stable does not attempt to compile them.
+# Run with: cargo +nightly fuzz run decode_etf
+# See: crates/dreamvm-etf/fuzz/README.md
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.dreamvm-etf]
+path = ".."
+
+# Fuzz targets are compiled as separate binaries.
+[[bin]]
+name = "decode_etf"
+path = "fuzz_targets/decode_etf.rs"
+test = false
+doc = false
+
+# cargo-fuzz requires these profile settings.
+[profile.release]
+debug = 1
+opt-level = 3
