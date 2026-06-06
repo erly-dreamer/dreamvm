@@ -264,3 +264,92 @@ Until then, encrypted config files cannot be used.
 - `erts/preloaded/src/init.erl:402,822,1843-1845` -- `script_id`, `objfile_extension`
 - `lib/kernel/src/file.erl:1480-1498` -- `file:open/2` routing
 - `lib/stdlib/src/io.erl` -- io:format I/O device protocol
+
+---
+
+## Re-probe: B1-B4 landed (2026-06-06)
+
+B1-B4 are confirmed landed. A `ct_run_b1_b4_bif_probe` acceptance test in
+`crates/dreamvm/tests/ct_util_probe.rs` passes on DREAM, verifying each fix
+independently:
+
+| Step | BIF | Result |
+|------|-----|--------|
+| B1 | `os:timestamp/0` | returns `{MegaSecs, Secs, MicroSecs}` -- PASS |
+| B2 | `init:script_id/0` | returns `{dream, OtpRelease}` -- PASS |
+| B3 | `code:objfile_extension/0` | returns `".beam"` charlist -- PASS |
+| B4 | `io:format/3` + prim_file fd | writes to file (not stdout) -- PASS |
+
+Three additional targeted BIF fixes were also landed during the re-probe
+investigation:
+
+### B5 -- `file:consult/1` -- noproc via file_server_2 (FIXED)
+
+`file:consult/1` in `file.erl` calls `file:open/2` as a local call (within
+`file.erl`), which routes through `file_server_2`. DREAM intercepts external
+`file:*` calls but not internal ones within `file.erl`. The fix adds
+`file:consult/1` to `dispatch_file_bif` via a new `dispatch_file_consult`
+function that reads file bytes with `prim_file:read_file/1` and parses terms
+with `erly_erl_term::parse_terms`.
+
+`ct_util:do_start/5` calls `read_opts()` -> `file:consult("./variables-nonode@nohost")`.
+With B5 fixed, missing variables file returns `{error, enoent}` -> `{error, not_installed}`
+rather than crashing with `{noproc, ...}`. CT boot still fails when not installed;
+the `not_installed` path is the correct OTP behavior for a bare DREAM node.
+
+### B6 -- `file:copy/2,3` -- noproc via file_server_2 (FIXED)
+
+`ct_logs:logger/4` (when `basic_html() = false`, the default without a running
+`common_test` application) copies CSS/JS priv files via `file:copy/2`. `file:copy`
+in `file.erl` opens both files through `file_server_2`. The fix adds `file:copy/2,3`
+to `dispatch_file_bif`: reads source with `prim_file:read_file/1`, writes dest
+with `prim_file:write_file/2`.
+
+### B7 -- `application_controller:get_env/2,3` -- badarg on missing `ac_tab` (FIXED)
+
+`basic_html/0` in `ct_logs.erl` calls `application:get_env(common_test, basic_html)`,
+which delegates to `application_controller:get_env/2`, which calls
+`ets:lookup_element(ac_tab, ...)`. When `ac_tab` does not exist (no AC boot),
+`ets:lookup_element` raises `{error, badarg}`.
+
+The fix adds `try_intercept_application_controller` to the dispatch loop: when
+`ac_tab` is absent, `get_env/2` returns `undefined` and `get_env/3` returns
+`Default`. When `ac_tab` IS registered, the intercept falls through to the real
+`application_controller.beam` ETS lookup.
+
+## Current ct_util:do_start blocker (as of re-probe)
+
+After B5-B7, the `ct_util:do_start/5` path still fails because:
+
+1. `read_opts()` returns `{error, not_installed}` (variables file absent).
+2. `do_start` sends `{self(), {error, not_installed}}` to Parent and exits.
+3. `ct_util:start/1` receives the error and calls `exit({error, not_installed})`.
+
+This is **correct OTP behavior** for running CT on an uninstalled node. To boot
+CT's `do_start/5` fully, either:
+- Create the `variables-<nodename>` file in the log dir, OR
+- Call `ct:run_test/1` which sets up the env before calling `ct_util:start`.
+
+The next integration step is to write a `ct_util:start/1` probe that creates
+the variables file (empty `[]`) before calling `ct_util:start/1`, then verify
+that `ct_logs:init/3` (B1 crash path) succeeds.
+
+**New dependency discovered**: `ct_util:cast/1` (line 765 in `ct_logs:logger/4`)
+sends a message to the registered process `ct_util_server`. When calling
+`ct_logs:init/3` directly without a running `ct_util_server`, the send raises
+`{badarg, ...}`. This means full `ct_logs:init/3` requires `ct_util:start/1`
+to have completed first (which requires the variables file).
+
+### Residue
+
+- `io_lib:format/2` with `~N.P.PadB` format (e.g. `~4.10.0B`) via OTP's
+  `io_lib.beam` raises `badarg` in DREAM. The direct `io_lib:format` BIF
+  (from `erly-io-lib`) handles this correctly; the issue is that
+  `ct_logs:log_timestamp/1` uses `lists:flatten(io_lib:format(...))` which
+  routes through OTP's `io_lib.beam` -> `io_lib_format.beam`. Root cause TBD;
+  likely a `unicode` module or string encoding mismatch. Not on the critical path
+  for B1-B4 proof; tracked as a follow-on bug.
+- Full `ct_util:start/1` requires the variables file. Can be worked around by
+  pre-creating an empty `./variables-nonode@nohost` file. Not done in this probe.
+- `ct_util:cast/1` requires `ct_util_server` registered. The `ct_logs:init/3`
+  path cannot succeed without a running `ct_util_server`.

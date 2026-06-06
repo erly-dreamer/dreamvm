@@ -2416,6 +2416,140 @@ fn dispatch_file_bif(
         ("write", 2) => delegate(bif_table, "write", args),
         // file:close(Fd) -> ok | {error, Posix}
         ("close", 1) => delegate(bif_table, "close", args),
+        // file:copy(Source, Destination) -> {ok, BytesCopied} | {error, Reason}
+        //
+        // Implemented via prim_file:read_file/1 + prim_file:write_file/2 for
+        // the filename-to-filename case (the only shape used by ct_logs:logger/4
+        // when copying CSS/JS priv files). Fd-to-Fd copies are unsupported
+        // (rare; would require sequential read/write loops on open handles).
+        //
+        // OTP source: file.erl:1970-1971 (copy/2 -> copy_int/3),
+        //             file.erl:2028-2060 (copy_int filenames branch).
+        ("copy", 2) => {
+            let source = &args[0];
+            let dest = &args[1];
+            let atom =
+                |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+            // Read the source file as a binary.
+            let bytes = match delegate(bif_table, "read_file", std::slice::from_ref(source)) {
+                Some(Ok(t)) => match t.0 {
+                    Repr::Tuple(ref elems) if elems.len() == 2 => match &elems[0].0 {
+                        Repr::Atom(a) if a.atom().as_str() == "ok" => match &elems[1].0 {
+                            Repr::Binary(b) => b.clone(),
+                            _ => {
+                                return Some(Ok(Term(Repr::Tuple(vec![
+                                    atom("error"),
+                                    atom("badarg"),
+                                ]))));
+                            }
+                        },
+                        Repr::Atom(a) if a.atom().as_str() == "error" => {
+                            return Some(Ok(t.clone()));
+                        }
+                        _ => {
+                            return Some(Ok(Term(Repr::Tuple(vec![
+                                atom("error"),
+                                atom("badarg"),
+                            ]))));
+                        }
+                    },
+                    _ => return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")])))),
+                },
+                Some(Err(e)) => return Some(Err(e)),
+                None => return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")])))),
+            };
+            let byte_count = bytes.len() as i64;
+            // Write bytes to destination via prim_file:write_file/2.
+            let write_args = vec![dest.clone(), Term(Repr::Binary(bytes))];
+            match delegate(bif_table, "write_file", &write_args) {
+                Some(Ok(t)) => match &t.0 {
+                    Repr::Atom(a) if a.atom().as_str() == "ok" => {
+                        Some(Ok(Term(Repr::Tuple(vec![
+                            atom("ok"),
+                            Term::from(byte_count),
+                        ]))))
+                    }
+                    _ => Some(Ok(t.clone())),
+                },
+                Some(Err(e)) => Some(Err(e)),
+                None => Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")])))),
+            }
+        }
+        // file:copy(Source, Destination, ByteCount) -> {ok, BytesCopied} | {error, Reason}
+        //
+        // When ByteCount is the atom `infinity`, delegate to the /2 implementation.
+        // Integer byte limits are unsupported (returns {error, unsupported}).
+        ("copy", 3) => {
+            let atom =
+                |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+            match &args[2].0 {
+                Repr::Atom(a) if a.atom().as_str() == "infinity" => {
+                    // Delegate to the /2 path using only Source and Dest.
+                    let args2 = vec![args[0].clone(), args[1].clone()];
+                    // Re-enter the match -- but we can just call delegate_copy here inline.
+                    let source = &args[0];
+                    let dest = &args[1];
+                    let bytes = match delegate(bif_table, "read_file", std::slice::from_ref(source))
+                    {
+                        Some(Ok(t)) => match t.0 {
+                            Repr::Tuple(ref elems) if elems.len() == 2 => match &elems[0].0 {
+                                Repr::Atom(a) if a.atom().as_str() == "ok" => match &elems[1].0 {
+                                    Repr::Binary(b) => b.clone(),
+                                    _ => {
+                                        return Some(Ok(Term(Repr::Tuple(vec![
+                                            atom("error"),
+                                            atom("badarg"),
+                                        ]))));
+                                    }
+                                },
+                                Repr::Atom(a) if a.atom().as_str() == "error" => {
+                                    return Some(Ok(t.clone()));
+                                }
+                                _ => {
+                                    return Some(Ok(Term(Repr::Tuple(vec![
+                                        atom("error"),
+                                        atom("badarg"),
+                                    ]))));
+                                }
+                            },
+                            _ => {
+                                return Some(Ok(Term(Repr::Tuple(vec![
+                                    atom("error"),
+                                    atom("badarg"),
+                                ]))));
+                            }
+                        },
+                        Some(Err(e)) => return Some(Err(e)),
+                        None => {
+                            return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")]))));
+                        }
+                    };
+                    let _ = args2; // suppress unused warning
+                    let byte_count = bytes.len() as i64;
+                    let write_args = vec![dest.clone(), Term(Repr::Binary(bytes))];
+                    match delegate(bif_table, "write_file", &write_args) {
+                        Some(Ok(t)) => match &t.0 {
+                            Repr::Atom(a) if a.atom().as_str() == "ok" => {
+                                Some(Ok(Term(Repr::Tuple(vec![
+                                    atom("ok"),
+                                    Term::from(byte_count),
+                                ]))))
+                            }
+                            _ => Some(Ok(t.clone())),
+                        },
+                        Some(Err(e)) => Some(Err(e)),
+                        None => Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")])))),
+                    }
+                }
+                _ => {
+                    // Integer ByteCount: unsupported in this minimal implementation.
+                    Some(Ok(Term(Repr::Tuple(vec![
+                        atom("error"),
+                        atom("unsupported"),
+                    ]))))
+                }
+            }
+        }
         // Everything else: fall through. Unknown file:* calls autoload file.beam
         // and attempt the gen_server protocol, raising loudly if file_server_2
         // is not registered.
@@ -2532,6 +2666,104 @@ fn charlist_from_str(s: &str) -> Term {
         acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
     }
     acc
+}
+
+/// Native implementation of `file:consult/1`.
+///
+/// `file.erl:consult/1` opens the file via `file:open/1` (local call within
+/// `file.erl`) then pipes it through `io:read/3`, both of which route through
+/// `file_server_2`. This native intercept bypasses that path: it reads the
+/// file bytes directly with `prim_file:read_file/1` and parses Erlang terms
+/// from the bytes using `erly_erl_term::parse_terms`.
+///
+/// ## Return value
+///
+/// - `{ok, [Term, ...]}` on success.
+/// - `{error, enoent}` when the file does not exist.
+/// - `{error, {parse_error, Reason}}` when the file exists but parsing fails.
+/// - `{error, Reason}` for other prim_file I/O errors (propagated verbatim).
+///
+/// ## OTP source
+///
+/// `lib/kernel/src/file.erl:2272-2283` -- `consult/1` + `consult_stream/1`.
+fn dispatch_file_consult(
+    filename_arg: &Term,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    atom_table: &AtomTable,
+) -> Result<Term, Exception> {
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+
+    // Read the file bytes via prim_file:read_file/1.
+    // prim_file BIFs are synchronous and do not trap.
+    let read_result = bif_table
+        .lookup("prim_file", "read_file", 1)
+        .and_then(|bif_ref| {
+            match bif_table.dispatch(bif_ref, std::slice::from_ref(filename_arg)) {
+                Ok(BifReturn::Term(t)) => Some(t),
+                _ => None,
+            }
+        });
+
+    let bytes = match read_result {
+        None => {
+            // prim_file:read_file not registered -- fall back to {error, enoent}.
+            return Ok(Term(Repr::Tuple(vec![atom("error"), atom("enoent")])));
+        }
+        Some(t) => match &t.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                match &elems[0].0 {
+                    Repr::Atom(a) if a.atom().as_str() == "ok" => {
+                        // {ok, Binary} -- extract the binary bytes.
+                        match &elems[1].0 {
+                            Repr::Binary(b) => b.clone(),
+                            _ => return Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))),
+                        }
+                    }
+                    Repr::Atom(a) if a.atom().as_str() == "error" => {
+                        // {error, Reason} -- propagate the reason verbatim.
+                        return Ok(t.clone());
+                    }
+                    _ => return Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))),
+                }
+            }
+            _ => return Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))),
+        },
+    };
+
+    // Parse the Erlang terms from the file bytes using erly_erl_term.
+    // This covers the `file:consult/1` surface: atoms, integers, floats,
+    // strings, char literals, tuples, lists, maps, binaries. Variables and
+    // expressions are rejected with a parse error.
+    let etf_terms = match erly_erl_term::parse_terms(&bytes) {
+        Ok(terms) => terms,
+        Err(e) => {
+            // {error, {parse_error, Reason}} -- mirrors file.erl's
+            // {error, {Line, Mod, Term}} for parse failures.
+            let reason = charlist_from_str(&format!("{e}"));
+            let detail = Term(Repr::Tuple(vec![atom("parse_error"), reason]));
+            return Ok(Term(Repr::Tuple(vec![atom("error"), detail])));
+        }
+    };
+
+    // Convert erly_etf::Term values to dreamvm_term::Term.
+    let mut dream_terms: Vec<Term> = Vec::with_capacity(etf_terms.len());
+    for etf in &etf_terms {
+        match dreamvm_etf::etf_to_dream(etf, atom_table) {
+            Ok(t) => dream_terms.push(t),
+            Err(e) => {
+                let reason = charlist_from_str(&format!("{e}"));
+                let detail = Term(Repr::Tuple(vec![atom("parse_error"), reason]));
+                return Ok(Term(Repr::Tuple(vec![atom("error"), detail])));
+            }
+        }
+    }
+
+    // Build the result list in OTP order: [{ok, [T1, T2, ...]}.
+    let mut list = Term(Repr::Nil);
+    for t in dream_terms.into_iter().rev() {
+        list = Term(Repr::Cons(Box::new((t, list))));
+    }
+    Ok(Term(Repr::Tuple(vec![atom("ok"), list])))
 }
 
 /// Read an Erlang string/charlist OR atom argument into a Rust `String`.
@@ -6488,6 +6720,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         }
 
+        // -------------------------------------------------------------------
+        // file:consult/1 -- native implementation via prim_file + erly_erl_term.
+        //
+        // `file.erl:consult/1` opens the file and pipes it through `io:read/3`
+        // which requires a running `file_server_2` / I/O server. DREAM's
+        // `file_server_2` is a Chain-A item; until it lands, this intercept
+        // implements the equivalent using prim_file:read_file/1 (native BIF)
+        // and `erly_erl_term::parse_terms` (Rust Erlang-text parser).
+        //
+        // OTP shape:
+        //   file:consult(Filename) -> {ok, [Term]} | {error, enoent} | {error, Reason}
+        //
+        // OTP source: lib/kernel/src/file.erl:2272-2283.
+        // -------------------------------------------------------------------
+        if func_name == "consult" && arity == 1 {
+            // proc_ctx carries the atom_table; if None (no scheduler context),
+            // fall through to the generic dispatch which will raise noproc --
+            // the same outcome as before this intercept was added.
+            let ctx = self.proc_ctx.as_ref()?;
+            let file_result = dispatch_file_consult(&args[0], bif_table, ctx.atom_table);
+            trace_dispatch(
+                if is_tail { "CallExtOnly" } else { "CallExt" },
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            return Some(match file_result {
+                Ok(v) => self.finish_intercept_value(v, is_tail),
+                Err(exc) => Err(InterpError::Exception(exc)),
+            });
+        }
+
         let file_result = dispatch_file_bif(&args, bif_table, func_name, arity)?;
         trace_dispatch(
             if is_tail { "CallExtOnly" } else { "CallExt" },
@@ -6542,6 +6807,65 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `standard_error` child spec on `-nouser` / `-noshell` in
     /// `kernel.erl` so the cascade never starts in headless mode (file
     /// an OTP issue if this remains a real-world pain point).
+    /// Intercept `application_controller:get_env/2,3` -- return `undefined`
+    /// (for /2) or `Default` (for /3) when `ac_tab` does not exist.
+    ///
+    /// OTP's `application_controller:get_env/2,3` calls
+    /// `ets:lookup_element(ac_tab, {env, App, Key}, 2, NotFound)`.
+    /// When `ac_tab` has not been created (no AC boot, e.g. probes that call
+    /// CT modules directly), `ets:lookup_element` raises `{error, badarg}`.
+    ///
+    /// This intercept returns the OTP-canonical "not found" values without
+    /// touching ETS, matching the semantics when the application is not loaded
+    /// or started. When `ac_tab` IS registered, `None` falls through to
+    /// `application_controller.beam` which uses the real ETS table.
+    ///
+    /// OTP source: `lib/kernel/src/application_controller.erl:353-366`.
+    fn try_intercept_application_controller(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "application_controller" {
+            return None;
+        }
+        // Only intercept when ac_tab is NOT registered. When it is registered,
+        // fall through to application_controller.beam for the real ETS lookup.
+        let ac_tab_absent = self
+            .proc_ctx
+            .as_ref()
+            .map(|ctx| {
+                ctx.ets_registry
+                    .as_ref()
+                    .is_none_or(|ets| ets.get_by_name("ac_tab").is_none())
+            })
+            .unwrap_or(true);
+        if !ac_tab_absent {
+            return None;
+        }
+        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+        let result = match (func_name, arity) {
+            // application_controller:get_env(App, Key) -> undefined | {ok, Val}
+            // Returns `undefined` when ac_tab is absent (app not loaded/started).
+            ("get_env", 2) => atom("undefined"),
+            // application_controller:get_env(App, Key, Default) -> Default | Val
+            // Returns `Default` when ac_tab is absent.
+            ("get_env", 3) => self.process.x_regs[2].clone(),
+            _ => return None,
+        };
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(self.finish_intercept_value(result, is_tail))
+    }
+
     fn try_intercept_standard_error(
         &mut self,
         module_name: &str,
@@ -7646,6 +7970,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_file(module_name, func_name, dest_arity, dest.arity, false)
         {
             return res;
+        } else if let Some(res) = self.try_intercept_application_controller(
+            module_name,
+            func_name,
+            dest_arity,
+            dest.arity,
+            false,
+        ) {
+            return res;
         } else if let Some(res) =
             self.try_intercept_standard_error(module_name, func_name, dest_arity, dest.arity, false)
         {
@@ -8406,6 +8738,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else if let Some(res) =
             self.try_intercept_file(module_name, func_name, dest_arity, dest.arity, true)
         {
+            return res;
+        } else if let Some(res) = self.try_intercept_application_controller(
+            module_name,
+            func_name,
+            dest_arity,
+            dest.arity,
+            true,
+        ) {
             return res;
         } else if let Some(res) =
             self.try_intercept_standard_error(module_name, func_name, dest_arity, dest.arity, true)

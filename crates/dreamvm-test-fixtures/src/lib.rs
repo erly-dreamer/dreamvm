@@ -461,6 +461,21 @@ static GEN_EVENT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gen_event_probe
 static DETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/dets_probe.beam");
 
 // ---------------------------------------------------------------------------
+// ct_util startup probe (v0.6 re-investigation).
+//
+// Exercises the ct_util:start/1 path through DREAM after the B1-B4 blocker
+// fixes (os:timestamp/0, init:script_id/0, code:objfile_extension/0,
+// io:format/3 with prim_file fd).  The probe calls ct_util:start/1 with a
+// tmp log dir, waits for the ct_util_server to become registered, then stops
+// cleanly via ct_util:stop/1.
+//
+// Used by crates/dreamvm/tests/ct_util_probe.rs.
+// Source: sources/ct_util_probe.erl.
+// Compiled against OTP 29.0.1 (mise-pinned).
+// ---------------------------------------------------------------------------
+static CT_UTIL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/ct_util_probe.beam");
+
+// ---------------------------------------------------------------------------
 // #80 logger_olp probe: exercises the BIF primitives logger_olp's overload
 // detection depends on (process_info mql, monotonic_time, persistent_term
 // mode storage, process_flag priority/message_queue_data).
@@ -715,6 +730,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "wait_timeout_test" => WAIT_TIMEOUT_TEST_BEAM,
         // gen_event verification probe.
         "gen_event_probe" => GEN_EVENT_PROBE_BEAM,
+        // ct_util startup probe (v0.6 re-investigation after B1-B4 fixes).
+        "ct_util_probe" => CT_UTIL_PROBE_BEAM,
         // dets readiness probe (v0.6 investigation).
         "dets_probe" => DETS_PROBE_BEAM,
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
@@ -801,6 +818,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cons_ops_test",
         "cross_module_try_callee",
         "cross_module_try_caller",
+        "ct_util_probe",
         "dets_probe",
         "dreamvm_rolling_sentinel",
         // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().

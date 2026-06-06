@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-06T15:30:36Z"
-git_commit   = "862ff47b8cbfeadce1f38858f581d66512d7485b"
+generated_at = "2026-06-06T16:04:43Z"
+git_commit   = "d6b8ce6572e05d5d53ed1fb1e0036ce7effbd794"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -33,6 +33,7 @@ compare = "af05f3ccf4222eefe1279f9201c7bd0797a762da5c7f84f75987ed57e44c4ada"
 cons_ops_test = "adf4f6247abd68212ed0c739949838dfe87557ad924e00740c1398cffe97ec7c"
 cross_module_try_callee = "ef5723713934145039cdb6649866d91230e9660e3c309332ccb83be34692d608"
 cross_module_try_caller = "c0df2e278c67a0654f0343a4090f2113a34d35f3bf76c5fe1271699570564f7e"
+ct_util_probe = "cd8fe2ca4d54360c64cb7bc41c6ac67754e269d0b09549f1ba11ca97db9de1f4"
 dets_probe = "893078589ac95ce80031e20a56e96cb59be6ec208d20afc74571dd447bdf6fa0"
 dreamvm_rolling_sentinel = "74b9f531f9d1fb897aae5b672ac8f5b22fdbc6837136d709765942936258b52c"
 dreamvm_rolling_sentinel_v2 = "5a40321eb75976942bf7c0ade32c5975121928007ad56c9cfa8f7b56169f46c7"

@@ -42,6 +42,11 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
+# file:consult/1 dispatch: parse Erlang source text terms (same surface as
+# file:consult produces) + convert erly_etf::Term -> dreamvm_term::Term.
+# erly-erl-term is layer 2; dreamvm-etf is layer 5. Both are below interp (7).
+erly-erl-term = { workspace = true }
+dreamvm-etf = { path = "../dreamvm-etf" }
 imbl = { workspace = true }
 thiserror = { workspace = true }
 # tokio::runtime::Handle::current() is called in the port-BIF intercept
