@@ -12,6 +12,9 @@
 //!   of these returns `{error, _}` from `re:compile/2`, matching OTP's
 //!   error-shape contract (just with a different reason string).
 //! - **Subject is interpreted as a UTF-8 binary or charlist.**
+//! - **PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_*`, `ucp`)
+//!   are accepted and silently discarded** because the `regex` crate has
+//!   no equivalent.  A `tracing::warn!` fires once per option encounter.
 //!
 //! Compiled patterns are stored as a `Repr::Resource` wrapping a
 //! [`CompiledRegex`] (`Arc<Regex>`). OTP's MP shape is a 5-tuple
@@ -21,6 +24,25 @@
 //! match the OTP MP shape (rare; mostly internal to `re.erl`) would not
 //! work, but `Elixir.Regex` and `Elixir.Logger.Formatter` treat the MP
 //! as opaque.
+//!
+//! ## Option coverage (OTP 29 / `erl_bif_re.c` lines 446-532)
+//!
+//! | OTP option        | Mapping                                              |
+//! |-------------------|------------------------------------------------------|
+//! | `caseless`        | `RegexBuilder::case_insensitive(true)`               |
+//! | `multiline`       | `RegexBuilder::multi_line(true)`                     |
+//! | `dotall`          | `RegexBuilder::dot_matches_new_line(true)`           |
+//! | `extended`        | `RegexBuilder::ignore_whitespace(true)`              |
+//! | `unicode`         | `RegexBuilder::unicode(true)` (already the default)  |
+//! | `ungreedy`        | `RegexBuilder::swap_greed(true)`                     |
+//! | `anchored`        | prepend `\A` to pattern (force start-of-string)      |
+//! | `no_auto_capture` | rewrite unnamed `(` to `(?:` non-capturing form      |
+//! | `firstline`       | prepend `(?m)\A` (match only in the first line)      |
+//! | `dupnames`        | PCRE2-only -- accepted, discarded, tracing warn      |
+//! | `dollar_endonly`  | PCRE2-only -- accepted, discarded, tracing warn      |
+//! | `bsr_anycrlf`     | PCRE2-only -- accepted, discarded, tracing warn      |
+//! | `bsr_unicode`     | PCRE2-only -- accepted, discarded, tracing warn      |
+//! | `ucp`             | PCRE2-only -- accepted, discarded, tracing warn      |
 
 use std::any::Any;
 use std::sync::Arc;
@@ -146,19 +168,196 @@ pub fn bif_re_compile_1(pattern: Term) -> Result<Term, Exception> {
 
 /// `re:compile(Pattern, Options) -> {ok, MP} | {error, Reason}`.
 ///
-/// Supported options:
-/// - `unicode` -- default; subjects are UTF-8.
-/// - `caseless` -- case-insensitive matching.
-/// - `multiline` -- `^` / `$` match per-line.
-/// - `dotall` -- `.` matches `\n`.
-/// - `extended` -- ignore whitespace; `#` comments.
-/// - `anchored`, `no_auto_capture`, `newline`, `{newline, _}`,
-///   `{return, _}`, `{capture, _}` -- accepted, ignored at compile.
+/// All OTP 29 compile-time options are accepted.  Supported options:
+/// - `unicode` -- `RegexBuilder::unicode(true)` (RE2 already defaults to UTF-8).
+/// - `caseless` -- `RegexBuilder::case_insensitive(true)`.
+/// - `multiline` -- `RegexBuilder::multi_line(true)`.
+/// - `dotall` -- `RegexBuilder::dot_matches_new_line(true)`.
+/// - `extended` -- `RegexBuilder::ignore_whitespace(true)`.
+/// - `ungreedy` -- `RegexBuilder::swap_greed(true)`.
+/// - `anchored` -- prepend `\A` to force a start-of-string match.
+/// - `no_auto_capture` -- rewrite unnamed `(` groups to `(?:` non-capturing form.
+/// - `firstline` -- prepend `(?m)\A` to restrict to the first line.
 ///
-/// Unsupported options return `{error, badopt}`.
+/// PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_anycrlf`,
+/// `bsr_unicode`, `ucp`) are accepted and discarded with a `tracing::warn!`.
+///
+/// Unrecognised options return `{error, badopt}`.
 #[dreamvm_bif_macro::bif(module = "re", name = "compile", arity = 2, cost = 10)]
 pub fn bif_re_compile_2(pattern: Term, options: Term) -> Result<Term, Exception> {
     compile_inner(&pattern, &options)
+}
+
+// ---------------------------------------------------------------------------
+// Compile option parsing
+// ---------------------------------------------------------------------------
+
+/// Flags derived from `re:compile/2` options.  Builder-level flags map
+/// directly onto `RegexBuilder` setters; pattern-prefix flags require a
+/// source rewrite before building.
+#[derive(Debug, Default)]
+struct CompileFlags {
+    // RegexBuilder setters
+    case_insensitive: bool,
+    multi_line: bool,
+    dot_matches_new_line: bool,
+    ignore_whitespace: bool,
+    unicode: bool,
+    swap_greed: bool,
+    // Pattern rewrites (applied before handing the string to RegexBuilder)
+    anchored: bool,       // prepend `\A`
+    no_auto_capture: bool, // rewrite unnamed `(` to `(?:`
+    firstline: bool,      // prepend `(?m)\A` (first-line-only anchor)
+}
+
+/// Parse `re:compile/2` options into [`CompileFlags`].
+///
+/// Returns `None` if an unrecognised option is encountered (caller should
+/// return `{error, badopt}` to the caller).
+///
+/// PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_anycrlf`,
+/// `bsr_unicode`, `ucp`) are accepted and silently discarded after a
+/// `tracing::warn!`.  They cannot be expressed in the `regex` crate and
+/// would change the compile result only in multi-tenant / unusual-newline
+/// scenarios that DREAM does not support at v0.6.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_re.c`, lines 446-532 (OTP 29).
+fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
+    let mut f = CompileFlags::default();
+    let mut cur = options.clone();
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => return Some(f),
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match &head.0 {
+                    Repr::Atom(a) => match a.atom().as_str() {
+                        "caseless" => f.case_insensitive = true,
+                        "multiline" => f.multi_line = true,
+                        "dotall" => f.dot_matches_new_line = true,
+                        "extended" => f.ignore_whitespace = true,
+                        "unicode" => f.unicode = true,
+                        "ungreedy" => f.swap_greed = true,
+                        "anchored" => f.anchored = true,
+                        "no_auto_capture" => f.no_auto_capture = true,
+                        "firstline" => f.firstline = true,
+                        // PCRE2-only -- accepted, discarded.
+                        "dupnames" => {
+                            tracing::warn!(
+                                "re:compile option `dupnames` is PCRE2-only and \
+                                 has no effect in DREAM (regex crate is RE2-style)"
+                            );
+                        }
+                        "dollar_endonly" => {
+                            tracing::warn!(
+                                "re:compile option `dollar_endonly` is PCRE2-only \
+                                 and has no effect in DREAM"
+                            );
+                        }
+                        "bsr_anycrlf" => {
+                            tracing::warn!(
+                                "re:compile option `bsr_anycrlf` is PCRE2-only \
+                                 and has no effect in DREAM"
+                            );
+                        }
+                        "bsr_unicode" => {
+                            tracing::warn!(
+                                "re:compile option `bsr_unicode` is PCRE2-only \
+                                 and has no effect in DREAM"
+                            );
+                        }
+                        "ucp" => {
+                            tracing::warn!(
+                                "re:compile option `ucp` is PCRE2-only \
+                                 and has no effect in DREAM"
+                            );
+                        }
+                        // Silently accepted at compile time (only meaningful
+                        // at run/match time or as metadata).
+                        "newline" => {}
+                        _ => return None,
+                    },
+                    Repr::Tuple(elems) if elems.len() == 2 => {
+                        if let Repr::Atom(a) = &elems[0].0 {
+                            match a.atom().as_str() {
+                                "newline" | "return" | "capture" => {}
+                                _ => return None,
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                cur = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Rewrite unnamed capturing groups `(...)` to non-capturing `(?:...)`.
+///
+/// Walks the pattern character-by-character, tracking:
+/// - `\` escape: the next character is literal -- skip it.
+/// - `[...]` character class: `(` inside a class is literal -- skip until `]`.
+/// - `(?` at the start of a group: already a flag/non-capturing group -- leave alone.
+/// - bare `(`: rewrite to `(?:`.
+///
+/// Named groups `(?P<name>...)` and `(?<name>...)` start with `(?`, so they
+/// are untouched.  The result is a new `String`; the original is consumed.
+///
+/// This mirrors PCRE2's `PCRE2_NO_AUTO_CAPTURE` behaviour as described in
+/// OTP stdlib re docs ("disables the use of numbered capturing parentheses
+/// in the pattern") -- only unnamed groups are demoted; named captures are
+/// preserved.
+fn rewrite_no_auto_capture(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut chars = pattern.chars().peekable();
+    let mut in_class = false;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                // Escape: pass through the backslash and the next char verbatim.
+                out.push(ch);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            '[' if !in_class => {
+                in_class = true;
+                out.push(ch);
+                // Handle `[^` and `[]` (bracket as first char) so they don't
+                // confuse the `]` detection.
+                if chars.peek() == Some(&'^') {
+                    out.push(chars.next().unwrap());
+                }
+                if chars.peek() == Some(&']') {
+                    out.push(chars.next().unwrap());
+                }
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(ch);
+            }
+            '(' if !in_class => {
+                // Peek at the next character to decide if this is already a
+                // special group form `(?...`.
+                if chars.peek() == Some(&'?') {
+                    // Already a flag/non-capturing/named group -- pass through.
+                    out.push(ch);
+                } else {
+                    // Bare capturing group: demote to non-capturing.
+                    out.push('(');
+                    out.push('?');
+                    out.push(':');
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
@@ -166,58 +365,45 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
         Some(s) => s,
         None => return Err(Exception::badarg_no_interner()),
     };
-    let (flags, supported) = parse_compile_options(options);
-    if !supported {
-        return Ok(error_tuple(atom_named("badopt")));
-    }
-    let full_pattern = if flags.is_empty() {
-        pattern_str
-    } else {
-        format!("(?{}){}", flags, pattern_str)
+    let flags = match parse_compile_options(options) {
+        Some(f) => f,
+        None => return Ok(error_tuple(atom_named("badopt"))),
     };
-    match Regex::new(&full_pattern) {
+
+    // Pattern rewrites are applied in order: no_auto_capture first (on the
+    // original source), then anchoring prefixes on top.
+    let mut pat = if flags.no_auto_capture {
+        rewrite_no_auto_capture(&pattern_str)
+    } else {
+        pattern_str
+    };
+
+    // `anchored` forces a start-of-string match (`\A`).
+    // `firstline` restricts the match to the first line (`(?m)\A`).
+    // Both can be set simultaneously; `firstline` alone already anchors.
+    // OTP erl_bif_re.c line 447: `po->compile |= PCRE2_ANCHORED` (both
+    // compile and match); line 487: `po->compile |= PCRE2_FIRSTLINE`.
+    if flags.anchored {
+        pat = format!("\\A{pat}");
+    } else if flags.firstline {
+        // (?m) makes ^ / $ per-line; \A is start-of-string (first line only).
+        pat = format!("(?m)\\A{pat}");
+    }
+
+    let mut builder = regex::bytes::RegexBuilder::new(&pat);
+    builder.case_insensitive(flags.case_insensitive);
+    builder.multi_line(flags.multi_line);
+    builder.dot_matches_new_line(flags.dot_matches_new_line);
+    builder.ignore_whitespace(flags.ignore_whitespace);
+    builder.unicode(flags.unicode);
+    builder.swap_greed(flags.swap_greed);
+
+    match builder.build() {
         Ok(re) => {
             let mp = Term(Repr::Resource(CompiledRegex::new(re).into_resource_ref()));
             Ok(ok_tuple(mp))
         }
         Err(e) => Ok(error_tuple(Term::binary(e.to_string().into_bytes()))),
-    }
-}
-
-fn parse_compile_options(options: &Term) -> (String, bool) {
-    let mut flags = String::new();
-    let mut cur = options.clone();
-    loop {
-        match cur.into_repr() {
-            Repr::Nil => return (flags, true),
-            Repr::Cons(cell) => {
-                let (head, tail) = *cell;
-                match &head.0 {
-                    Repr::Atom(a) => match a.atom().as_str() {
-                        "unicode" | "anchored" | "no_auto_capture" | "newline" | "ucp"
-                        | "dollar_endonly" | "bsr_anycrlf" | "bsr_unicode" | "firstline" => {}
-                        "caseless" => flags.push('i'),
-                        "multiline" => flags.push('m'),
-                        "dotall" => flags.push('s'),
-                        "extended" => flags.push('x'),
-                        _ => return (flags, false),
-                    },
-                    Repr::Tuple(elems) if elems.len() == 2 => {
-                        if let Repr::Atom(a) = &elems[0].0 {
-                            match a.atom().as_str() {
-                                "newline" | "return" | "capture" => {}
-                                _ => return (flags, false),
-                            }
-                        } else {
-                            return (flags, false);
-                        }
-                    }
-                    _ => return (flags, false),
-                }
-                cur = tail;
-            }
-            _ => return (flags, false),
-        }
     }
 }
 
@@ -801,5 +987,214 @@ mod tests {
             bin("blob"),
         ]));
         assert!(bif_re_import_1_inner(bad).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Option coverage tests (newly-implemented options)
+    // -----------------------------------------------------------------------
+
+    fn compile_with_opts(pat: &str, opts: Vec<Term>) -> Term {
+        let mp_result = bif_re_compile_2_inner(bin(pat), list(opts)).unwrap();
+        match &mp_result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                match &elems[0].0 {
+                    Repr::Atom(a) if a.atom().as_str() == "ok" => elems[1].clone(),
+                    _ => panic!("compile returned non-ok: {:?}", mp_result),
+                }
+            }
+            _ => panic!("unexpected compile result shape: {:?}", mp_result),
+        }
+    }
+
+    fn matches(mp: Term, subject: &str) -> bool {
+        let r = bif_re_run_2_inner(bin(subject), mp).unwrap();
+        match &r.0 {
+            Repr::Atom(a) if a.atom().as_str() == "nomatch" => false,
+            Repr::Tuple(_) => true,
+            _ => panic!("unexpected run result: {:?}", r),
+        }
+    }
+
+    // anchored: pattern must match at the very start of the subject.
+    // OTP erl_bif_re.c line 447: `po->compile |= PCRE2_ANCHORED`.
+    #[test]
+    fn anchored_option_forces_start_of_string_match() {
+        let mp = compile_with_opts("abc", vec![atom("anchored")]);
+        // Match at start: ok.
+        assert!(matches(mp.clone(), "abcdef"));
+        // Match NOT at start: must fail with anchored.
+        assert!(!matches(mp, "xyzabc"));
+    }
+
+    #[test]
+    fn anchored_option_without_anchored_matches_anywhere() {
+        // Sanity: without anchored the same pattern matches in the middle.
+        let mp = compile_with_opts("abc", vec![]);
+        assert!(matches(mp, "xyzabc"));
+    }
+
+    // no_auto_capture: unnamed `(` groups become non-capturing `(?:...)`.
+    // OTP erl_bif_re.c line 495: `po->compile |= PCRE2_NO_AUTO_CAPTURE`.
+    #[test]
+    fn no_auto_capture_unnamed_group_is_non_capturing() {
+        // With no_auto_capture the unnamed group is NOT a capture; only group 0
+        // (the whole match) is returned via `{capture, all}`.
+        let mp = compile_with_opts("(hello) (world)", vec![atom("no_auto_capture")]);
+        let r = bif_re_run_3_inner(
+            bin("hello world"),
+            mp,
+            list(vec![Term(Repr::Tuple(vec![atom("capture"), atom("all")]))]),
+        )
+        .unwrap();
+        // Should be {match, [FullMatch]} -- exactly one entry (no sub-captures).
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+                let mut count = 0usize;
+                let mut cur = elems[1].clone();
+                while let Repr::Cons(cell) = cur.into_repr() {
+                    count += 1;
+                    cur = cell.1;
+                }
+                assert_eq!(count, 1, "expected exactly 1 capture (full match only)");
+            }
+            _ => panic!("expected {{match, [_]}}, got {:?}", r),
+        }
+    }
+
+    #[test]
+    fn no_auto_capture_named_groups_are_preserved() {
+        // Named groups `(?P<name>...)` must survive no_auto_capture.
+        let mp = compile_with_opts("(?P<word>[a-z]+)", vec![atom("no_auto_capture")]);
+        let r = bif_re_run_3_inner(
+            bin("hello"),
+            mp,
+            list(vec![Term(Repr::Tuple(vec![
+                atom("capture"),
+                list(vec![atom("word")]),
+            ]))]),
+        )
+        .unwrap();
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "match"));
+            }
+            _ => panic!("expected {{match, _}}, got {:?}", r),
+        }
+    }
+
+    // no_auto_capture must not mangle escaped parens or parens in char classes.
+    #[test]
+    fn no_auto_capture_ignores_escaped_parens_and_char_class_parens() {
+        // `\(` is a literal paren -- must not be rewritten.
+        // `[(]` is a char class containing `(` -- must not be rewritten.
+        let mp = compile_with_opts(r"\([(]\)", vec![atom("no_auto_capture")]);
+        // Pattern should match the literal string `(()`.
+        // Actually: \( matches `(`, [(] matches `(`, \) matches `)` => matches `(()`.
+        assert!(matches(mp.clone(), "(()"));
+        assert!(!matches(mp, "abc"));
+    }
+
+    // ungreedy: quantifiers match as few characters as possible.
+    // OTP erl_bif_re.c line 503: `po->compile |= PCRE2_UNGREEDY`.
+    #[test]
+    fn ungreedy_quantifier_matches_minimal() {
+        // Without ungreedy, `a.*b` on "aXbYb" captures "aXbYb" (greedy).
+        // With ungreedy it captures "aXb" (lazy).
+        let mp_greedy = compile_with_opts("a.*b", vec![]);
+        let mp_ungreedy = compile_with_opts("a.*b", vec![atom("ungreedy")]);
+
+        let run = |mp: Term, subj: &str| -> usize {
+            let r = bif_re_run_3_inner(
+                bin(subj),
+                mp,
+                list(vec![Term(Repr::Tuple(vec![
+                    atom("capture"),
+                    atom("first"),
+                    atom("binary"),
+                ]))]),
+            )
+            .unwrap();
+            match &r.0 {
+                Repr::Tuple(elems) if elems.len() == 2 => {
+                    let cur = elems[1].clone();
+                    if let Repr::Cons(cell) = cur.into_repr()
+                        && let Repr::Binary(b) = &cell.0 .0
+                    {
+                        return b.len();
+                    }
+                    0
+                }
+                _ => 0,
+            }
+        };
+
+        let greedy_len = run(mp_greedy, "aXbYb");
+        let ungreedy_len = run(mp_ungreedy, "aXbYb");
+        assert!(
+            greedy_len > ungreedy_len,
+            "greedy={greedy_len} ungreedy={ungreedy_len}: ungreedy should be shorter"
+        );
+    }
+
+    // firstline: pattern must match before or at the first newline.
+    // OTP erl_bif_re.c line 487: `po->compile |= PCRE2_FIRSTLINE`.
+    #[test]
+    fn firstline_matches_before_first_newline() {
+        let mp = compile_with_opts("foo", vec![atom("firstline")]);
+        // "foo\nbar" -- foo appears in the first line: match.
+        assert!(matches(mp.clone(), "foo\nbar"));
+        // "bar\nfoo" -- foo only appears after the first newline: no match.
+        assert!(!matches(mp, "bar\nfoo"));
+    }
+
+    // multiline: `^` / `$` match at line boundaries.
+    // OTP erl_bif_re.c line 491: `po->compile |= PCRE2_MULTILINE`.
+    #[test]
+    fn multiline_caret_matches_after_newline() {
+        let mp = compile_with_opts("^bar", vec![atom("multiline")]);
+        assert!(matches(mp.clone(), "foo\nbar\nbaz"));
+        assert!(!matches(mp, "foobar"));
+    }
+
+    // dotall: `.` matches `\n`.
+    // OTP erl_bif_re.c line 479: `po->compile |= PCRE2_DOTALL`.
+    #[test]
+    fn dotall_dot_matches_newline() {
+        let mp_no = compile_with_opts("a.b", vec![]);
+        let mp_yes = compile_with_opts("a.b", vec![atom("dotall")]);
+        assert!(!matches(mp_no, "a\nb"));
+        assert!(matches(mp_yes, "a\nb"));
+    }
+
+    // extended: whitespace and `#` comments are ignored in the pattern.
+    // OTP erl_bif_re.c line 483: `po->compile |= PCRE2_EXTENDED`.
+    #[test]
+    fn extended_whitespace_and_comments_ignored() {
+        // The pattern has literal spaces and a comment -- both should be
+        // stripped when `extended` is set.
+        let mp = compile_with_opts("hel # greeting\nlo", vec![atom("extended")]);
+        assert!(matches(mp.clone(), "hello"));
+        assert!(!matches(mp, "hel lo"));
+    }
+
+    // dupnames: PCRE2-only, accepted and discarded.
+    // OTP erl_bif_re.c line 499: `po->compile |= PCRE2_DUPNAMES`.
+    #[test]
+    fn dupnames_option_is_accepted_without_error() {
+        // Can't actually test the semantic effect (regex crate forbids duplicate
+        // names), but the option must not cause `{error, badopt}`.
+        let r = bif_re_compile_2_inner(bin("hello"), list(vec![atom("dupnames")])).unwrap();
+        // Result is {ok, _} (not {error, badopt}).
+        match &r.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    "expected ok, got {:?}",
+                    r
+                );
+            }
+            _ => panic!("expected 2-tuple, got {:?}", r),
+        }
     }
 }
