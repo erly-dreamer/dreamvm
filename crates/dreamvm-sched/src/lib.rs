@@ -50,7 +50,8 @@ mod task;
 
 pub use application_controller::{
     AppCallback, AppKeys, AppKeysLoadError, ApplicationController, MaxLimit, StartType, StartedApp,
-    kernel_app_keys_from_code_path, load_app_keys_from_bytes, pack_app_descriptor_term,
+    kernel_app_keys_from_code_path, load_app_keys_from_bytes, pack_app_descriptor_etf,
+    pack_app_descriptor_term,
 };
 pub use boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
 pub use pool::Pool;

@@ -2097,8 +2097,8 @@ fn run_start_apps(
     config: &VmConfig,
     boot_script_ran: bool,
 ) -> Result<(), DaemonError> {
-    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-    use dreamvm_sched::BootExecutor;
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+    use dreamvm_sched::{BootExecutor, kernel_app_keys_from_code_path, pack_app_descriptor_etf};
     use erly_etf::Term as EtfTerm;
     use erly_symbols::Atom;
 
@@ -2119,8 +2119,55 @@ fn run_start_apps(
         return Ok(());
     }
 
-    let mut instructions =
-        dreamvm_logging::make_logger_preamble(/* include_logger_server = */ !boot_script_ran);
+    let mut instructions: Vec<BootInstruction> = Vec::new();
+
+    // Chain A item 5: when DREAM is booting synthetically (no `--boot` script),
+    // prepend a `kernelProcess(application_controller, start, [PackedKernel])`
+    // directive. This is the OTP-faithful start of the application controller:
+    // `application_controller:start(KernelApp)` (kernel/src/application_controller.erl:198)
+    // spawns the AC, which registers itself and creates `ac_tab`, then awaits
+    // the `{ack, AC, ok}` handshake. The `KernelApp` arg is the packed
+    // `{application, kernel, [...]}` term `systools_make:pack_app/1` produces
+    // from `kernel.app`.
+    //
+    // If kernel.app is not on the code path, we skip the directive and fall
+    // through to the legacy logger preamble; this preserves the unit-test
+    // boot path (no real OTP install present) without flapping CI.
+    let atoms = scheduler.arc_atom_table();
+    let prepend_kernel_process = if boot_script_ran {
+        // A real `.boot` script already started AC; do not double-start.
+        false
+    } else {
+        match kernel_app_keys_from_code_path(scheduler.code_path(), &atoms) {
+            Ok(keys) => {
+                let packed = pack_app_descriptor_etf("kernel", &keys, &atoms);
+                instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
+                    name: Atom::from_utf8(b"application_controller").expect("static atom"),
+                    module: Atom::from_utf8(b"application_controller").expect("static atom"),
+                    function: Atom::from_utf8(b"start").expect("static atom"),
+                    args: vec![packed],
+                }));
+                true
+            }
+            Err(e) => {
+                tracing::info!(
+                    "kernel.app not on code path ({e}); skipping synthetic \
+                     kernelProcess(application_controller). Set `--vm-args` / \
+                     `-pa $OTP/lib/kernel-VSN/ebin` to enable the OTP-AC boot."
+                );
+                false
+            }
+        }
+    };
+    let _ = prepend_kernel_process;
+
+    // Logger preamble: depends on whether AC ran (above) -- when AC is in
+    // place, `ac_tab` is owned by the real AC gen_server and a direct
+    // `ets:insert(ac_tab, ...)` from the boot script still writes through
+    // because `ac_tab` is `public`.
+    instructions.extend(dreamvm_logging::make_logger_preamble(
+        /* include_logger_server = */ !boot_script_ran,
+    ));
 
     for app in &apps {
         let app_atom = Atom::from_utf8(app.as_bytes()).expect("app name must be valid UTF-8 bytes");

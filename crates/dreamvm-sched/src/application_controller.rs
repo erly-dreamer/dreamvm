@@ -1213,6 +1213,26 @@ pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -
     ]))
 }
 
+/// Pack an `AppKeys` into the ETF form `systools_make:pack_app/1` emits.
+///
+/// Wrapper over [`pack_app_descriptor_term`] + `dreamvm_etf::dream_to_etf` for
+/// the boot-script preamble path: `BootInstruction::KernelProcess` carries ETF
+/// args (the directive ends up on the wire to the boot driver process), so the
+/// daemon synthesizer needs an ETF-shaped descriptor rather than a DREAM
+/// [`Term`]. The encoding is lossless: `dream_to_etf` is total over the term
+/// shapes `pack_app_descriptor_term` emits (atoms, charlists, proper lists,
+/// tuples, small integers).
+///
+/// Panics if the encoding fails -- which can only happen for term shapes
+/// `pack_app_descriptor_term` does not produce (NaN floats, pids, refs),
+/// none of which appear in a `.app` descriptor. A failure here is a
+/// substrate wiring fault, not a recoverable condition.
+pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys, atoms: &AtomTable) -> erly_etf::Term {
+    let dream_term = pack_app_descriptor_term(name, keys, atoms);
+    dreamvm_etf::dream_to_etf(&dream_term, atoms)
+        .expect("pack_app_descriptor_term produces only ETF-encodable shapes")
+}
+
 /// Build an Erlang charlist (a proper list of small-integer codepoints) from
 /// `s`. OTP carries `.app` `description`/`vsn` as `string()` (charlists), and
 /// `which_applications`/`loaded_applications` return them unchanged
