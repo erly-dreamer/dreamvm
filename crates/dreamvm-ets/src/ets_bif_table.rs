@@ -16,12 +16,16 @@
 //! # MFA surface
 //!
 //! Covers the OTP `ets:*` BIFs exercised by OTP behaviours and Phoenix:
-//! `new/2`, `insert/2`, `lookup/2`, `delete/1`, `delete/2`, `delete_object/2`,
-//! `member/2`, `tab2list/1`, `first/1`, `next/2`, `last/1`, `prev/2`,
+//! `new/2`, `insert/2`, `insert_new/2`, `all/0`, `lookup/2`,
+//! `delete/1`, `delete/2`, `delete_object/2`, `member/2`,
+//! `tab2list/1`, `first/1`, `next/2`, `last/1`, `prev/2`,
 //! `info/1`, `info/2`, `select/1`, `select/2`, `select/3`,
-//! `select_delete/2`, `match/2`, `match_object/2`, `match_delete/2`,
+//! `select_count/2`, `select_delete/2`, `match/2`, `match_object/2`,
+//! `match_delete/2`, `match_spec_compile/1`, `match_spec_run/2`,
 //! `lookup_element/3`, `lookup_element/4`, `give_away/3`,
-//! `update_element/3`, `update_counter/3`, `whereis/1`.
+//! `update_element/3`, `update_counter/3`, `whereis/1`,
+//! `rename/2`, `take/2`, `safe_fixtable/2`, `setopts/2`,
+//! `repair_continuation/2`, `tab2file/2`, `file2tab/1`.
 //!
 //! The `select/1,3` + `select_delete/2` + `match_delete/2` family unblocks
 //! Phoenix.Tracker.State's CRDT (join/leave/list use `select/3` batched folds,
@@ -829,10 +833,12 @@ fn build_opts_term(name: &Term, table_type: &str) -> Term {
 // ETS_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Static ETS BIF registry: 26 BIFs covering the OTP `ets:*` surface
+/// Static ETS BIF registry: 40 BIFs covering the OTP `ets:*` surface
 /// needed for OTP-behaviour and Phoenix acceptance (including the
 /// `select/1,3` + `select_delete/2` + `match_delete/2` family that
-/// Phoenix.Tracker.State requires).
+/// Phoenix.Tracker.State requires, plus `select_count/2`, `rename/2`,
+/// `take/2`, `safe_fixtable/2`, `setopts/2`, `match_spec_compile/1`,
+/// `match_spec_run/2`, `repair_continuation/2`, `tab2file/2`, `file2tab/1`).
 ///
 /// Reduction costs:
 /// - Table-structural ops (new/delete-table): 10.

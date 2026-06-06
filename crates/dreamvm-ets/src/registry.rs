@@ -3577,4 +3577,179 @@ mod tests {
         let result = reg.setopts(&tid, &other, &opt);
         assert_eq!(result, Err(EtsError::AccessDenied));
     }
+
+    // -----------------------------------------------------------------------
+    // ets:match_spec_compile/1 and ets:match_spec_run/2
+    //
+    // OTP source:
+    //   match_spec_compile/1: erts/emulator/beam/erl_db.c::ets_match_spec_compile_1
+    //     (line 4591) -- validates and returns an opaque compiled form.
+    //   match_spec_run/2: lib/stdlib/src/ets.erl::match_spec_run/2 (line 2296)
+    //     delegates to ets_match_spec_run_r_3 BIF
+    //     (erts/emulator/beam/erl_db_util.c::ets_match_spec_run_r_3).
+    //
+    // DREAM: match_spec_compile returns {'$dream_ms', OriginalSpec}; run
+    // re-derives the compiled form from the tag's payload.
+    // -----------------------------------------------------------------------
+
+    /// `match_spec_compile/1` accepts a valid spec and returns an opaque term.
+    #[test]
+    fn match_spec_compile_valid_spec_returns_opaque_term() {
+        let reg = EtsRegistry::new();
+        let head = tuple(vec![atom("$1"), atom("_")]);
+        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("$1")])]);
+        let compiled = reg.match_spec_compile(&spec).unwrap();
+        // Must be a 2-tuple {'$dream_ms', _}.
+        let Repr::Tuple(elems) = &compiled.0 else {
+            panic!("compiled ms must be a tuple, got {compiled:?}");
+        };
+        assert_eq!(elems.len(), 2);
+        assert!(
+            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "$dream_ms"),
+            "first element must be '$dream_ms', got {:?}", elems[0]
+        );
+    }
+
+    /// `match_spec_compile/1` rejects a malformed spec with badarg.
+    #[test]
+    fn match_spec_compile_malformed_spec_raises_badarg() {
+        let reg = EtsRegistry::new();
+        // A non-list is not a valid spec.
+        let result = reg.match_spec_compile(&atom("not_a_list"));
+        assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    /// `match_spec_run/2` applies a compiled spec to a list and collects results.
+    ///
+    /// OTP contract: elements that do not match are excluded; matching elements
+    /// return the body value.
+    #[test]
+    fn match_spec_run_filters_and_returns_body_values() {
+        let reg = EtsRegistry::new();
+        // Spec: [{{'$1', _}, [], ['$1']}] -- extract first element of 2-tuples.
+        let head = tuple(vec![atom("$1"), atom("_")]);
+        let body = list_term(vec![atom("$1")]);
+        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), body])]);
+        let compiled = reg.match_spec_compile(&spec).unwrap();
+
+        // List: [{1, a}, {2, b}, not_a_tuple].
+        let items = list_term(vec![
+            tuple(vec![int(1), atom("a")]),
+            tuple(vec![int(2), atom("b")]),
+            atom("not_a_tuple"),
+        ]);
+        let result = reg.match_spec_run(&items, &compiled).unwrap();
+        let list = term_to_list(&result).unwrap();
+        // Only the 2-tuples match; we get [1, 2].
+        assert_eq!(list.len(), 2, "must return 2 results, got {result:?}");
+        assert!(
+            matches!(&list[0].0, Repr::Int(1)),
+            "first result must be 1, got {:?}", list[0]
+        );
+        assert!(
+            matches!(&list[1].0, Repr::Int(2)),
+            "second result must be 2, got {:?}", list[1]
+        );
+    }
+
+    /// `match_spec_run/2` on an empty list returns an empty list.
+    #[test]
+    fn match_spec_run_empty_list_returns_empty() {
+        let reg = EtsRegistry::new();
+        let head = tuple(vec![atom("_")]);
+        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("true")])]);
+        let compiled = reg.match_spec_compile(&spec).unwrap();
+        let result = reg.match_spec_run(&Term(Repr::Nil), &compiled).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Nil),
+            "empty list input must return [], got {result:?}"
+        );
+    }
+
+    /// `match_spec_run/2` with a non-compiled-ms raises badarg.
+    #[test]
+    fn match_spec_run_invalid_compiled_ms_raises_badarg() {
+        let reg = EtsRegistry::new();
+        let result = reg.match_spec_run(&Term(Repr::Nil), &atom("not_a_compiled_ms"));
+        assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:repair_continuation/2
+    //
+    // OTP source: lib/stdlib/src/ets.erl::repair_continuation/2 (line 2348).
+    // Re-establishes the match-spec reference in a continuation that has been
+    // serialised through ETF (e.g. sent across nodes or stored on disk).
+    // DREAM continuations are pure terms with no embedded MSRef, so this is
+    // a near-no-op: validate inputs, return continuation unchanged.
+    // -----------------------------------------------------------------------
+
+    /// A valid DREAM continuation passes through `repair_continuation` unchanged.
+    #[test]
+    fn repair_continuation_passes_through_valid_continuation() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("rc_tab"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(0)]))
+                .unwrap();
+        }
+        // Build a continuation via select/3 with limit 2.
+        let head = tuple(vec![atom("_"), atom("_")]);
+        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("$_")])]);
+        let select_result = reg.select3(&tid, &owner, &spec, 2).unwrap();
+        // select/3 returns {[...], Continuation}.
+        let Repr::Tuple(pair) = &select_result.0 else {
+            panic!("select3 must return a tuple, got {select_result:?}");
+        };
+        let cont = pair[1].clone();
+
+        // repair_continuation with the same spec must return the cont unchanged.
+        let repaired = reg.repair_continuation(&cont, &spec).unwrap();
+        assert_eq!(
+            format!("{:?}", repaired),
+            format!("{:?}", cont),
+            "repair_continuation must return the continuation unchanged"
+        );
+    }
+
+    /// `'$end_of_table'` passes through `repair_continuation` unchanged.
+    #[test]
+    fn repair_continuation_end_of_table_passthrough() {
+        let reg = EtsRegistry::new();
+        let head = tuple(vec![atom("_")]);
+        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("true")])]);
+        let eot = atom("$end_of_table");
+        let result = reg.repair_continuation(&eot, &spec).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "$end_of_table"),
+            "end_of_table must pass through, got {result:?}"
+        );
+    }
+
+    /// `repair_continuation/2` raises badarg for a malformed continuation.
+    #[test]
+    fn repair_continuation_malformed_cont_raises_badarg() {
+        let reg = EtsRegistry::new();
+        let head = tuple(vec![atom("_")]);
+        let spec = list_term(vec![tuple(vec![head, Term(Repr::Nil), atom("true")])]);
+        let bad_cont = atom("not_a_continuation");
+        let result = reg.repair_continuation(&bad_cont, &spec);
+        assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    /// `repair_continuation/2` raises badarg for a malformed match-spec.
+    #[test]
+    fn repair_continuation_bad_ms_raises_badarg() {
+        let reg = EtsRegistry::new();
+        // A well-formed DREAM continuation is a 3-tuple
+        // {'$dream_ets_cont', RemainingList, Limit}.
+        let cont = tuple(vec![atom("$dream_ets_cont"), Term(Repr::Nil), int(2)]);
+        // A bare atom is not a valid match-spec list; must raise badarg.
+        let result = reg.repair_continuation(&cont, &atom("not_a_spec"));
+        assert_eq!(result, Err(EtsError::BadArg));
+    }
 }
