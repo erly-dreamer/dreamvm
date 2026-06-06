@@ -2244,19 +2244,23 @@ async fn drive_scheduler_until_signal(
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-    if let Some(ms) = shutdown_time_ms
-        && ms > 0
-    {
-        tracing::info!(
-            shutdown_time_ms = ms,
-            "-shutdown_time accepted; full teardown-deadline enforcement is a v0.6 follow-on"
-        );
-    }
-
     // -1 means "no halt requested yet"; i32 because HaltRequested carries i32.
     let halt_code = Arc::new(AtomicI32::new(i32::MIN));
     let halt_code_drive = Arc::clone(&halt_code);
 
+    // Phase control:
+    //   `begin_teardown` -- set by the async side after SIGTERM/SIGINT is received;
+    //                       the drive thread calls `begin_shutdown_drain()` once
+    //                       then keeps running to drain application teardown trees.
+    //   `drive_done`     -- set by the drive thread when it exits for ANY reason
+    //                       (clean drain, halt, node-terminated).  The async side
+    //                       polls this to detect completion without joining.
+    //   `stop_drive`     -- set after the teardown deadline expires; the drive
+    //                       thread exits unconditionally on the next iteration.
+    let begin_teardown = Arc::new(AtomicBool::new(false));
+    let begin_teardown_drive = Arc::clone(&begin_teardown);
+    let drive_done = Arc::new(AtomicBool::new(false));
+    let drive_done_signal = Arc::clone(&drive_done);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_drive = Arc::clone(&stop);
     let handle = tokio::runtime::Handle::current();
@@ -2275,13 +2279,47 @@ async fn drive_scheduler_until_signal(
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _guard = handle.enter();
-            while !stop_drive.load(Ordering::Relaxed) {
+            // Track whether we have already delivered teardown signals so we
+            // call `begin_shutdown_drain` exactly once.
+            let mut teardown_started = false;
+
+            let finish = |code: Option<i32>| {
+                if let Some(c) = code {
+                    halt_code_drive.store(c, Ordering::Relaxed);
+                }
+                drive_done_signal.store(true, Ordering::Release);
+            };
+
+            loop {
+                if stop_drive.load(Ordering::Relaxed) {
+                    finish(None);
+                    return;
+                }
+                // Teardown phase: deliver shutdown signals to app masters once,
+                // then keep draining until the pool empties or a halt fires.
+                if begin_teardown_drive.load(Ordering::Relaxed) && !teardown_started {
+                    scheduler.begin_shutdown_drain();
+                    teardown_started = true;
+                }
                 for _ in 0..1024 {
+                    if stop_drive.load(Ordering::Relaxed) {
+                        finish(None);
+                        return;
+                    }
                     match scheduler.run_one() {
-                        RunResult::Drained => break,
+                        RunResult::Drained => {
+                            // Pool empty: if we are in the teardown phase,
+                            // all application processes have exited or parked.
+                            // Teardown is complete.
+                            if teardown_started {
+                                finish(None);
+                                return;
+                            }
+                            break;
+                        }
                         RunResult::NodeTerminated(reason) => {
                             eprintln!("dreamvm daemon: node terminated: {reason:?}");
-                            halt_code_drive.store(1, Ordering::Relaxed);
+                            finish(Some(1));
                             return;
                         }
                         RunResult::HaltRequested(code) => {
@@ -2289,7 +2327,7 @@ async fn drive_scheduler_until_signal(
                             eprintln!(
                                 "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
                             );
-                            halt_code_drive.store(os_code as i32, Ordering::Relaxed);
+                            finish(Some(os_code as i32));
                             return;
                         }
                         _ => {}
@@ -2300,7 +2338,55 @@ async fn drive_scheduler_until_signal(
         .expect("spawn scheduler drive thread");
 
     wait_for_shutdown().await;
-    stop.store(true, Ordering::Relaxed);
+    // Signal the drive thread to begin the teardown drain phase.
+    begin_teardown.store(true, Ordering::Relaxed);
+
+    // Wait for the drive thread to complete the teardown drain, bounded by
+    // the `-shutdown_time` deadline.
+    //
+    // OTP reference: `init.erl:shutdown_timer/1` reads the `-shutdown_time`
+    // flag (defaulting to `infinity` when absent) and delivers `{Timer, timeout}`
+    // to force-kill apps that did not respond to the shutdown signal in time.
+    // When unset we wait indefinitely (matching the OTP `infinity` default).
+    let timeout_ms = shutdown_time_ms.unwrap_or(0);
+    if timeout_ms > 0 {
+        let deadline = tokio::time::Duration::from_millis(timeout_ms);
+        let timed_out = tokio::time::timeout(deadline, async {
+            // Poll for the drive thread to finish. We can't join a std::thread
+            // from async context without blocking, so poll at low frequency --
+            // teardown is not latency-critical.
+            loop {
+                if drive_done.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        if timed_out.is_err() {
+            // Deadline expired before the drain completed -- force-stop the
+            // drive thread and proceed to hard exit, matching OTP's
+            // `{init, shutdown_timeout}` behaviour (`init.erl:1049`).
+            tracing::warn!(
+                shutdown_time_ms = timeout_ms,
+                "shutdown_time deadline expired; forcing hard exit \
+                 (applications did not stop within {}ms)",
+                timeout_ms
+            );
+            stop.store(true, Ordering::Relaxed);
+        }
+    } else {
+        // No deadline: wait for the drive thread to finish the teardown drain.
+        // This matches OTP's `infinity` default for `-shutdown_time`.
+        loop {
+            if drive_done.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+        }
+    }
+
     // Detach the drive thread rather than join. A blocked scheduler
     // (e.g. a wedged BIF) must not hang shutdown; the process exit
     // reaps the thread cleanly.
@@ -2326,6 +2412,76 @@ fn halt_code_for_exit(code: i32) -> u8 {
         1 // reboot sentinel -> exit 1 (restart signal for heart/systemd)
     } else {
         code as u8
+    }
+}
+
+/// Deliver shutdown signals to every running application master, then drive
+/// the scheduler until the drain completes or the `-shutdown_time` deadline
+/// expires.
+///
+/// Called from both the distributed and non-distributed shutdown paths after
+/// a clean SIGTERM/SIGINT is received.  For the non-distributed path the
+/// scheduler is owned by the drive thread, so only `run_until_signal` (the
+/// distributed path) calls this directly; the non-distributed path uses the
+/// `begin_teardown` / `stop_drive` atomic handshake instead.
+///
+/// # OTP correspondence
+///
+/// `init.erl:shutdown_pids/4` sets a deadline from the `-shutdown_time` flag
+/// (default: `infinity`) via `shutdown_timer/1`, then calls `shutdown/4`
+/// which walks each kernel process and drives `shutdown_loop` waiting for
+/// `{'EXIT', Pid, _}`.  When `{Timer, timeout}` fires instead, `throw(timeout)`
+/// propagates and `kill_all_pids` force-kills every surviving process.
+/// (`init.erl:981-987`, `1043-1050`).
+fn drain_on_signal_shutdown(scheduler: &mut Scheduler, shutdown_time_ms: Option<u64>) {
+    use dreamvm_sched::RunResult;
+    use std::time::{Duration, Instant};
+
+    // Enqueue shutdown signals to all running application masters.  This is a
+    // no-op when no applications are running (e.g. non-distributed mode with
+    // no `--start` flag); the drain loop below then returns immediately on the
+    // first `Drained`.
+    scheduler.begin_shutdown_drain();
+
+    if scheduler.is_process_table_empty() {
+        return; // nothing to drain
+    }
+
+    let deadline: Option<Instant> = shutdown_time_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+
+    loop {
+        // Check deadline before each batch.
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            tracing::warn!(
+                shutdown_time_ms = shutdown_time_ms.unwrap_or(0),
+                "shutdown_time deadline expired; forcing hard exit \
+                 (applications did not stop within {}ms)",
+                shutdown_time_ms.unwrap_or(0)
+            );
+            return;
+        }
+
+        let mut batch_drained = false;
+        for _ in 0..1024 {
+            match scheduler.run_one() {
+                RunResult::Drained => {
+                    // The run pool is empty: all application processes have
+                    // either exited or are parked in receive waiting for
+                    // signals that will not arrive.  Teardown is complete.
+                    batch_drained = true;
+                    break;
+                }
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => return,
+                _ => {}
+            }
+        }
+        if batch_drained {
+            return;
+        }
     }
 }
 
@@ -2390,15 +2546,6 @@ async fn run_until_signal(
     seeds: &[String],
     shutdown_time_ms: Option<u64>,
 ) -> u8 {
-    if let Some(ms) = shutdown_time_ms
-        && ms > 0
-    {
-        tracing::info!(
-            shutdown_time_ms = ms,
-            "-shutdown_time accepted; full teardown-deadline enforcement is a v0.6 follow-on"
-        );
-    }
-
     use dreamvm_node::InboundAcceptor;
     use dreamvm_sched::RunResult;
     use std::time::{Duration, Instant};
@@ -2686,6 +2833,25 @@ async fn run_until_signal(
     // listener are reattached before the shutdown teardown unregisters EPMD.
     if let Some(task) = accept_task.take() {
         handle_accept_join(node, task.await).await;
+    }
+
+    // Graceful teardown drain (SIGTERM/SIGINT path only).
+    //
+    // When the loop exited because of a clean shutdown signal (not a
+    // HaltRequested/NodeTerminated that already ran its own teardown sweep),
+    // deliver shutdown signals to every running application master and then
+    // drive the scheduler until the drain completes or the `-shutdown_time`
+    // deadline expires.
+    //
+    // OTP reference: `init.erl:shutdown_pids/4` calls `shutdown_timer/1` to
+    // set a deadline from the `-shutdown_time` flag (default: `infinity`),
+    // then drives the drain loop and force-kills any app that did not exit
+    // within the deadline (`init.erl:1048-1050`).
+    if forced_exit_code.is_none() {
+        // Use block_in_place so the tokio IO driver keeps ticking during
+        // the teardown drain (same pattern as the main BEAM batch above).
+        // Without it, a stubborn app's BIF trap futures could not progress.
+        tokio::task::block_in_place(|| drain_on_signal_shutdown(scheduler, shutdown_time_ms));
     }
 
     forced_exit_code.unwrap_or(EXIT_SUCCESS)

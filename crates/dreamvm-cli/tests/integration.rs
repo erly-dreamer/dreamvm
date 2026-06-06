@@ -966,6 +966,103 @@ fn daemon_boots_then_shuts_down_cleanly_on_sigterm() {
 }
 
 // ---------------------------------------------------------------------------
+// `-shutdown_time` enforcement (v0.6)
+// ---------------------------------------------------------------------------
+
+/// `--check` with `--shutdown-time` accepts the flag without error.
+///
+/// Validates that the parsed value round-trips through config resolution and
+/// exits 0 -- a regression guard against future CLI refactors dropping the
+/// flag or changing its name.
+#[test]
+fn daemon_check_shutdown_time_flag_is_accepted() {
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--name",
+            "shutdown_check@127.0.0.1",
+            "--shutdown-time",
+            "500",
+        ])
+        .assert()
+        .success();
+}
+
+/// Daemon with no applications and `--shutdown-time 100` exits promptly after
+/// SIGTERM (graceful drain completes immediately; timer never fires).
+///
+/// The non-distributed daemon (no `--name`) enters the teardown drain after
+/// SIGTERM.  With no running application masters the pool is empty and the
+/// drain returns on the first `Drained`, well within the 100ms window.
+/// We measure the wall-clock time from signal to exit and require it is under
+/// 1s (generous: avoids CI-timer sensitivity but catches hangs).
+///
+/// OTP reference: `init.erl:shutdown_timer/1` -- when `-shutdown_time N` is
+/// set, teardown must complete within N ms; a clean drain exits before the
+/// timer fires.
+#[cfg(unix)]
+#[test]
+fn daemon_shutdown_time_flag_exits_within_deadline() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut child = Command::new(&bin)
+        .args(["daemon", "--shutdown-time", "100"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon");
+
+    // Give the daemon time to reach the idle wait.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "daemon must still be running before the signal"
+    );
+
+    let pid = child.id().to_string();
+    let t0 = Instant::now();
+    let killed = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(killed.success(), "kill -TERM must succeed");
+
+    // Must exit within 1s (no apps: drain is immediate, well inside 100ms).
+    let exit_budget = Duration::from_secs(1);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break s;
+        }
+        if t0.elapsed() > exit_budget {
+            let _ = child.kill();
+            panic!("daemon did not exit within 1s of SIGTERM (shutdown_time=100)");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    assert!(
+        status.success(),
+        "daemon with --shutdown-time 100 must exit 0 after SIGTERM, got {status:?}"
+    );
+
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    assert!(
+        out.contains("shutdown complete"),
+        "expected orderly shutdown banner, got stdout: {out:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // `cluster` subcommand (v0.5 Z1)
 // ---------------------------------------------------------------------------
 
