@@ -1051,6 +1051,44 @@ impl DreamNode {
         self.registered_identity = None;
     }
 
+    /// Close the dist listener for drain: stop accepting new inbound
+    /// connections while keeping existing peer connections alive.
+    ///
+    /// This is the first step in a graceful drain sequence:
+    ///
+    /// 1. `close_dist_listener()` -- refuse new TLS dist dials; existing peers
+    ///    are untouched (their [`PeerConnection`]s live in [`DreamNode::pool`],
+    ///    not in the acceptor/listener). EPMD is deregistered (the registration
+    ///    socket closes with the listener), so new peers cannot discover us.
+    /// 2. In-flight requests and supervision trees wind down through the
+    ///    scheduler drain (`-shutdown_time` grace period).
+    /// 3. `stop_listening()` / peer disconnects / process exit.
+    ///
+    /// # Difference from `stop_listening`
+    ///
+    /// `stop_listening` also clears `registered_identity`, which is the
+    /// node-name + creation cache used by outbound send paths to rewrite
+    /// locally-minted pids/ports/refs to the registered wire identity.
+    /// Clearing it mid-drain would break dist sends on existing connections.
+    /// `close_dist_listener` drops only the acceptor and listener so new
+    /// inbound connections are refused, but existing dist sends on live peer
+    /// connections continue to encode correctly.
+    ///
+    /// No-op if the node is not currently listening.
+    ///
+    /// # OTP correspondence
+    ///
+    /// `net_kernel:do_terminate/2` -> `stop_dist/1` calls
+    /// `Proc ! {self(), terminate}` to the accept process, which causes the
+    /// TCP listener to stop accepting. DREAM's listener lives in Rust rather
+    /// than an Erlang process, so the drop is synchronous.
+    pub fn close_dist_listener(&mut self) {
+        // Drop the acceptor and listener only; registered_identity is kept so
+        // outbound dist sends on existing connections still encode correctly.
+        self.listener = None;
+        self.acceptor = None;
+    }
+
     // -----------------------------------------------------------------------
     // Off-tick inbound accept (v0.5 C8 -- TLS handshake completion)
     // -----------------------------------------------------------------------

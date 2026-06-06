@@ -2940,6 +2940,12 @@ async fn drive_scheduler_until_signal(
         .expect("spawn scheduler drive thread");
 
     wait_for_shutdown().await;
+
+    // Drain pre-step: emit STOPPING=1 on $NOTIFY_SOCKET so systemd records the
+    // pre-stop state before the -shutdown_time grace period begins.  No-op when
+    // NOTIFY_SOCKET is unset (not under systemd).
+    sd_notify_stopping();
+
     // Signal the drive thread to begin the teardown drain phase.
     begin_teardown.store(true, Ordering::Relaxed);
 
@@ -3473,6 +3479,32 @@ async fn run_until_signal(
     // listener are reattached before the shutdown teardown unregisters EPMD.
     if let Some(task) = accept_task.take() {
         handle_accept_join(node, task.await).await;
+    }
+
+    // Drain pre-step 1: close the dist listener to stop accepting new inbound
+    // TLS dist connections.  Existing peer connections in the pool are unaffected
+    // -- their PeerConnections stay live so in-flight dist traffic can complete
+    // during the -shutdown_time grace period.  EPMD is deregistered (the
+    // registration socket closes with the listener), so new peers cannot discover
+    // us after this point.
+    //
+    // This runs BEFORE the -shutdown_time grace period so a supervisor that holds
+    // a BEAM process monitoring the dist connection observes the listener drop
+    // before the application teardown begins.
+    //
+    // We only do this on the clean-signal path (forced_exit_code.is_none()):
+    // HaltRequested / NodeTerminated already ran their own teardown or are about
+    // to hard-exit; closing the listener mid-halt is a no-op but adds no value.
+    if forced_exit_code.is_none() {
+        node.close_dist_listener();
+        tracing::info!("drain: dist listener closed; refusing new inbound connections");
+    }
+
+    // Drain pre-step 2: emit STOPPING=1 on $NOTIFY_SOCKET so systemd records
+    // the pre-stop state before the -shutdown_time grace period begins.  A
+    // no-op when NOTIFY_SOCKET is unset (not under systemd).
+    if forced_exit_code.is_none() {
+        sd_notify_stopping();
     }
 
     // Graceful teardown drain (SIGTERM/SIGINT path only).
@@ -4546,6 +4578,50 @@ pub fn install_signal_handlers(
 // sd_notify / NOTIFY_SOCKET readiness signal
 // ---------------------------------------------------------------------------
 
+/// Send a single `sd_notify(3)` datagram to the file-path Unix socket at
+/// `socket_path` (the resolved value of `$NOTIFY_SOCKET`).
+///
+/// Returns silently on success or transport error (no-op semantics: a daemon
+/// not running under systemd must never fail to start or stop because
+/// `sd_notify` could not connect).
+///
+/// This is the shared low-level send primitive; callers resolve the socket
+/// path from `$NOTIFY_SOCKET` and dispatch the right payload (`READY=1\n`,
+/// `STOPPING=1\n`, etc.).
+///
+/// # Why a helper (not inlined)
+///
+/// Extracting the send step makes the protocol layer unit-testable without
+/// unsafe env-var manipulation: tests pass a known socket path directly,
+/// avoiding the Rust 2024 `unsafe { set_var }` requirement.
+#[cfg(unix)]
+fn sd_notify_send(socket_path: &str, payload: &[u8], label: &str) {
+    use std::os::unix::net::UnixDatagram;
+
+    // Abstract sockets (prefixed '@') are not yet supported. The abstract-
+    // socket path is uncommon in practice; document the gap.
+    if socket_path.starts_with('@') {
+        tracing::info!(
+            "NOTIFY_SOCKET is an abstract socket ({socket_path}); \
+             sd_notify {label} skipped (abstract sockets not yet supported -- \
+             use a file-path socket or the sd-notify crate)"
+        );
+        return;
+    }
+
+    let sock = match UnixDatagram::unbound() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("sd_notify: cannot create Unix datagram socket: {e}");
+            return;
+        }
+    };
+    match sock.send_to(payload, socket_path) {
+        Ok(_) => tracing::info!("sd_notify: {label} sent to {socket_path}"),
+        Err(e) => tracing::warn!("sd_notify: send to {socket_path} failed: {e}"),
+    }
+}
+
 /// Emit `READY=1` on `$NOTIFY_SOCKET` (systemd `sd_notify(3)` protocol).
 ///
 /// Called once after OTP boot completes and all start_apps have started.
@@ -4571,38 +4647,41 @@ pub fn install_signal_handlers(
 pub fn sd_notify_ready() {
     #[cfg(unix)]
     {
-        use std::os::unix::net::UnixDatagram;
-
         let socket_path = match std::env::var("NOTIFY_SOCKET") {
             Ok(p) if !p.is_empty() => p,
             _ => return, // not under systemd
         };
+        sd_notify_send(&socket_path, b"READY=1\n", "READY=1");
+    }
+    #[cfg(not(unix))]
+    {
+        // No NOTIFY_SOCKET on non-unix; silent no-op.
+    }
+}
 
-        // NOTIFY_SOCKET may be prefixed with '@' for an abstract socket
-        // (Linux-specific). We only handle file-path sockets here; abstract
-        // sockets need a raw UNIX socket with the address in the abstract
-        // namespace. The abstract-socket path is uncommon in practice;
-        // document the gap.
-        if socket_path.starts_with('@') {
-            tracing::info!(
-                "NOTIFY_SOCKET is an abstract socket ({socket_path}); \
-                 sd_notify READY=1 skipped (abstract sockets not yet supported -- \
-                 use a file-path socket or the sd-notify crate)"
-            );
-            return;
-        }
-
-        let sock = match UnixDatagram::unbound() {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("sd_notify: cannot create Unix datagram socket: {e}");
-                return;
-            }
+/// Emit `STOPPING=1` on `$NOTIFY_SOCKET` (systemd `sd_notify(3)` protocol).
+///
+/// Called when the daemon begins its graceful shutdown sequence, before the
+/// `-shutdown_time` grace period starts.  Required by `Type=notify` systemd
+/// units so systemd records the pre-stop state and can enforce its own
+/// `TimeoutStopSec`.
+///
+/// If `NOTIFY_SOCKET` is unset or the send fails, the call is a silent no-op
+/// (a daemon not running under systemd must not fail to shut down because
+/// `sd_notify` could not connect).
+///
+/// ## Reference
+///
+/// `man 3 sd_notify` (systemd.io) -- the `STOPPING=1` notification.
+/// `man 5 systemd.service` -- `Type=notify` + `TimeoutStopSec`.
+pub fn sd_notify_stopping() {
+    #[cfg(unix)]
+    {
+        let socket_path = match std::env::var("NOTIFY_SOCKET") {
+            Ok(p) if !p.is_empty() => p,
+            _ => return, // not under systemd
         };
-        match sock.send_to(b"READY=1\n", &socket_path) {
-            Ok(_) => tracing::info!("sd_notify: READY=1 sent to {socket_path}"),
-            Err(e) => tracing::warn!("sd_notify: send to {socket_path} failed: {e}"),
-        }
+        sd_notify_send(&socket_path, b"STOPPING=1\n", "STOPPING=1");
     }
     #[cfg(not(unix))]
     {
@@ -5878,5 +5957,99 @@ mod tests {
             path.is_absolute() || is_pseudo,
             "/proc/self/fd/2 target must be an absolute path or a pseudo-fd, got: {path:?}"
         );
+    }
+
+    // -- sd_notify_send / sd_notify_stopping: STOPPING=1 datagram -------------
+    //
+    // We test the underlying `sd_notify_send` helper directly with a known
+    // socket path rather than routing through `sd_notify_stopping` (which reads
+    // NOTIFY_SOCKET from the environment).  This avoids the Rust 2024 `unsafe`
+    // requirement for `set_var` / `remove_var` and the inherent process-global-env
+    // race across parallel test threads.
+    //
+    // The production path:
+    //   sd_notify_stopping()  ->  env::var("NOTIFY_SOCKET")  ->  sd_notify_send()
+    //
+    // The interesting logic (create an unbound datagram socket, send to a Unix
+    // path) lives entirely in `sd_notify_send` and is exercised here directly.
+
+    /// `sd_notify_send` delivers `STOPPING=1\n` to a Unix datagram socket.
+    ///
+    /// Binds a receiver socket in a tempdir, calls `sd_notify_send` with the
+    /// stopping payload, and asserts the received datagram is exactly
+    /// "STOPPING=1\n".  This exercises the send primitive that both
+    /// `sd_notify_stopping` and `sd_notify_ready` delegate to.
+    #[cfg(unix)]
+    #[test]
+    fn sd_notify_send_delivers_stopping_payload_to_socket() {
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let socket_path = dir.path().join("notify.sock");
+        let path_str = socket_path.to_str().expect("socket path must be UTF-8");
+
+        // Bind the receiver.
+        let receiver = UnixDatagram::bind(&socket_path).expect("bind receiver socket");
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("set recv timeout");
+
+        // Call the underlying helper directly -- no env-var manipulation needed.
+        sd_notify_send(path_str, b"STOPPING=1\n", "STOPPING=1");
+
+        // Verify the datagram.
+        let mut buf = [0u8; 256];
+        let n = receiver
+            .recv(&mut buf)
+            .expect("must receive a datagram within 5 s");
+        let payload = std::str::from_utf8(&buf[..n]).expect("payload must be UTF-8");
+        assert_eq!(
+            payload, "STOPPING=1\n",
+            "sd_notify_send must deliver exactly \"STOPPING=1\\n\", got: {payload:?}"
+        );
+    }
+
+    /// `sd_notify_send` also delivers `READY=1\n` correctly.
+    ///
+    /// Verifies the helper is payload-agnostic: the same send path used for
+    /// STOPPING=1 delivers READY=1 to the same socket type.
+    #[cfg(unix)]
+    #[test]
+    fn sd_notify_send_delivers_ready_payload_to_socket() {
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let socket_path = dir.path().join("notify_ready.sock");
+        let path_str = socket_path.to_str().expect("socket path must be UTF-8");
+
+        let receiver = UnixDatagram::bind(&socket_path).expect("bind receiver socket");
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("set recv timeout");
+
+        sd_notify_send(path_str, b"READY=1\n", "READY=1");
+
+        let mut buf = [0u8; 256];
+        let n = receiver
+            .recv(&mut buf)
+            .expect("must receive a datagram within 5 s");
+        let payload = std::str::from_utf8(&buf[..n]).expect("payload must be UTF-8");
+        assert_eq!(
+            payload, "READY=1\n",
+            "sd_notify_send must deliver exactly \"READY=1\\n\", got: {payload:?}"
+        );
+    }
+
+    /// `sd_notify_stopping` is a no-op (does not panic) when NOTIFY_SOCKET is unset.
+    #[test]
+    fn sd_notify_stopping_is_noop_when_notify_socket_unset() {
+        // If NOTIFY_SOCKET is set in the outer environment (e.g. by a parent systemd
+        // unit running the test suite), the function would send to the real socket.
+        // That is harmless but not the no-op path we want to assert; skip instead.
+        if std::env::var("NOTIFY_SOCKET").is_ok() {
+            return;
+        }
+        // Must not panic.
+        sd_notify_stopping();
     }
 }
