@@ -34,6 +34,12 @@ rustls-pemfile      = { workspace = true }
 thiserror           = { workspace = true }
 tokio               = { workspace = true }
 tracing             = { workspace = true }
+# v0.6: CN/SAN-to-node-name pinning. Parse the peer's leaf cert Subject DN
+# (iter_common_name) and SubjectAlternativeName extension (DNSName entries)
+# to enforce that the TLS cert was issued for the specific node being
+# connected to, not merely for some node from the same CA. x509-parser is
+# already in the workspace (used by dreamvm-bif-crypto for public_key:*).
+x509-parser         = { workspace = true }
 
 [dev-dependencies]
 # Shared private-EPMD test harness (EpmdGuard + initiator helpers); replaces

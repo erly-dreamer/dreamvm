@@ -76,6 +76,7 @@
 //! See `docs/crates/dreamvm-distribution.md` for the canonical scope doc.
 
 pub mod client;
+pub mod cn_san_verifier;
 pub mod dist_link_table;
 pub mod error;
 pub mod local_identity;

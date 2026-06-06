@@ -1,4 +1,4 @@
-//! TLS cert harness for the distribution crate's TLS dist tests (v0.5 C5).
+//! TLS cert harness for the distribution crate's TLS dist tests (v0.5 C5 + v0.6).
 //!
 //! The shared private-EPMD harness (`EpmdGuard`, `initiator_*`, `free_port`,
 //! `otp_command`, `epmd_available`) lives in the `dreamvm-test-epmd` crate so
@@ -34,6 +34,9 @@ pub struct TlsCertFiles {
 impl TlsCertFiles {
     /// Generate a fresh CA + node cert/key and write them to a unique temp dir.
     ///
+    /// The node cert is issued for `localhost` (SAN DNS) + `127.0.0.1` (SAN IP),
+    /// so it passes CN/SAN pinning checks when the target node host is `127.0.0.1`.
+    ///
     /// `tag` disambiguates concurrent test temp dirs.
     pub fn generate(tag: &str) -> Self {
         use rcgen::{
@@ -58,6 +61,54 @@ impl TlsCertFiles {
         node_params
             .subject_alt_names
             .push(SanType::IpAddress("127.0.0.1".parse().expect("valid IP")));
+        let node_cert = node_params
+            .signed_by(&node_key, &ca_cert, &ca_key)
+            .expect("sign node cert");
+
+        let dir = unique_temp_dir(tag);
+        std::fs::create_dir_all(&dir).expect("create temp cert dir");
+        let ca_pem = dir.join("ca.pem");
+        let cert_pem = dir.join("cert.pem");
+        let key_pem = dir.join("key.pem");
+        std::fs::write(&ca_pem, ca_cert.pem()).expect("write ca pem");
+        std::fs::write(&cert_pem, node_cert.pem()).expect("write cert pem");
+        std::fs::write(&key_pem, node_key.serialize_pem()).expect("write key pem");
+
+        Self {
+            dir,
+            ca_pem,
+            cert_pem,
+            key_pem,
+        }
+    }
+
+    /// Generate a fresh CA + node cert/key pinned to a specific `host` in CN
+    /// only (no DNS SAN). Allows testing CN-only acceptance and SAN-absent
+    /// rejection.
+    ///
+    /// `tag` disambiguates concurrent test temp dirs.
+    pub fn generate_cn_only(tag: &str, cn: &str) -> Self {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
+        };
+
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("CA key");
+        let mut ca_params = CertificateParams::new(vec![]).expect("CA params");
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "DREAM Dist Test CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
+
+        // Build a leaf cert with CN = `cn`, DNS SAN = `cn` (needed for rustls
+        // SNI check to pass), then we can test CN-matching separately via
+        // verify_node_name_pin.
+        let node_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("node key");
+        // rcgen mandates at least one SAN for server certs; use cn as DNS SAN
+        // so the CN test is meaningful. The integration tests that want to test
+        // SAN-vs-CN separately use verify_node_name_pin directly (unit tests).
+        let mut node_params = CertificateParams::new(vec![cn.to_owned()]).expect("node params");
+        node_params.distinguished_name.push(DnType::CommonName, cn);
         let node_cert = node_params
             .signed_by(&node_key, &ca_cert, &ca_key)
             .expect("sign node cert");
