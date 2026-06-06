@@ -62,9 +62,14 @@ use crate::transport::DistTransport;
 /// is required for any handshake in the development environment.
 ///
 /// We also advertise `DFLAG_DIST_HDR_ATOM_CACHE` (the atom-cache distribution
-/// header), `DFLAG_EXIT_PAYLOAD` (separate ETF payload for EXIT signals), and
-/// `DFLAG_SEND_SENDER` because they are negotiated automatically by
-/// `erly-erldist`.
+/// header), `DFLAG_EXIT_PAYLOAD` (separate ETF payload for EXIT signals),
+/// `DFLAG_SEND_SENDER`, and `DFLAG_FRAGMENTS` (send-side fragmentation of
+/// payloads exceeding 64 KiB into `DIST_FRAG_HEADER`/`DIST_FRAG_CONT` frames
+/// and inbound reassembly) because they are negotiated automatically by
+/// `erly-erldist`.  Without `DFLAG_FRAGMENTS`, large Phoenix Presence state
+/// replication payloads that exceed 64 KiB are silently dropped: OTP will not
+/// send fragments to a peer that did not advertise the flag, and DREAM will not
+/// fragment its own outbound sends.
 ///
 /// `published` controls whether `DFLAG_PUBLISHED` is advertised. A published
 /// node is a *visible* node (`erl -name` / `-sname`); a node that omits it is
@@ -79,7 +84,8 @@ use crate::transport::DistTransport;
 /// (`((Uint64)0x4) << 32`, bit 34); `dist.h:92-98` `DFLAG_DIST_MANDATORY_26`
 /// / `DFLAG_DIST_MANDATORY`; `dist.c:5175` (mandatory-flag rejection);
 /// `DFLAG_MANDATORY_25_DIGEST` (bit `0x4000000`) and `DFLAG_BIG_CREATION`
-/// (bit `0x40000`).
+/// (bit `0x40000`); `DFLAG_FRAGMENTS` (bit `0x800000`, `dist.h`) and
+/// `ERTS_DIST_FRAGMENT_SIZE` (64 KiB, `dist.h`).
 /// Resolve every locally-minted pid/port/ref in an outbound ETF payload to the
 /// registered node + creation, when the node has registered. A no-op when
 /// `local_id` is `None` (a non-distributed node, correctly `nonode@nohost`/0).
@@ -141,7 +147,8 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
         | DFlag::ExitPayload.bits()
         | DFlag::UnlinkId.bits()
         | DFlag::SendSender.bits()
-        | DFlag::Spawn.bits(); // enable DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY (v0.6)
+        | DFlag::Spawn.bits() // enable DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY (v0.6)
+        | DFlag::Fragments.bits(); // send-side frag + inbound reassembly (v0.6)
     if published {
         bits |= DFlag::Published.bits();
     }
@@ -517,8 +524,11 @@ impl PeerConnection {
                         closed: Some(NodeDownCause::BadFrame),
                     });
                 }
-                // Fragment frames: DFLAG_FRAGMENTS not negotiated; skip non-fatally.
-                // See the route_events_to_inbox arm for the shared rationale.
+                // Fragment frames: erly reassembles these at the codec level when
+                // DFLAG_FRAGMENTS is negotiated (delivering DistEvent::Message
+                // instead). A FragmentFrame reaching DREAM means the peer sent a
+                // fragment frame without DFLAG_FRAGMENTS being negotiated by both
+                // sides -- a protocol violation. Skip non-fatally.
                 DistEvent::FragmentFrame {
                     seq_id,
                     frag_id,
@@ -528,8 +538,8 @@ impl PeerConnection {
                         seq_id,
                         frag_id,
                         is_header,
-                        "dist: received fragment frame (route_events path); \
-                         DFLAG_FRAGMENTS not negotiated -- skipping"
+                        "dist: received fragment frame (route_events path) from \
+                         peer without DFLAG_FRAGMENTS negotiation -- skipping"
                     );
                 }
             }
@@ -705,11 +715,13 @@ impl PeerConnection {
                         closed: Some(NodeDownCause::BadFrame),
                     });
                 }
-                // Fragment frames: DFLAG_FRAGMENTS is not advertised by erly v0.1,
-                // so a well-behaved OTP peer never sends these. If received anyway,
-                // skip gracefully (non-fatal). When full fragment reassembly is
-                // implemented (dreamvm-distribution `FragmentBuffer`), this arm
-                // will feed the buffer instead of dropping.
+                // Fragment frames: when DFLAG_FRAGMENTS is negotiated (the default
+                // since v0.6), erly reassembles fragment sequences at the codec
+                // level and delivers DistEvent::Message once the last fragment
+                // arrives. A FragmentFrame reaching DREAM here means the peer sent
+                // a fragment without DFLAG_FRAGMENTS being in the negotiated set --
+                // a protocol violation by the peer. Skip non-fatally.
+                //
                 // OTP wire refs: erts/emulator/beam/external.h DIST_FRAG_HEADER/'E',
                 //   DIST_FRAG_CONT/'F'; erts/emulator/beam/dist.h DFLAG_FRAGMENTS=0x800000.
                 DistEvent::FragmentFrame {
@@ -721,9 +733,8 @@ impl PeerConnection {
                         seq_id,
                         frag_id,
                         is_header,
-                        "dist: received fragment frame; \
-                         DFLAG_FRAGMENTS not negotiated -- skipping \
-                         (full reassembly is a v0.6-IN follow-on)"
+                        "dist: received fragment frame (route_events_to_inbox path) \
+                         from peer without DFLAG_FRAGMENTS negotiation -- skipping"
                     );
                 }
             }
@@ -1593,6 +1604,244 @@ mod tests {
         assert!(
             visible.contains(DFlag::V4Nc) && visible.contains(DFlag::UnlinkId),
             "toggling Published must not drop the mandatory OTP-26 flags"
+        );
+    }
+
+    /// `DFLAG_FRAGMENTS` (0x800000) must be in the advertised handshake flags so
+    /// that DREAM negotiates send-side fragmentation with every peer.  Without it:
+    ///
+    /// 1. OTP will not send fragmented messages to DREAM (a peer that has not
+    ///    advertised the flag must not receive `DIST_FRAG_HEADER`/`DIST_FRAG_CONT`
+    ///    frames per `erl_dist_protocol.md`).
+    /// 2. erly's `Connection::send()` will not fragment DREAM's own outbound
+    ///    payloads, silently dropping large Phoenix Presence state replication
+    ///    messages that exceed `ERTS_DIST_FRAGMENT_SIZE` (64 KiB).
+    ///
+    /// OTP reference: `erts/emulator/beam/dist.h:DFLAG_FRAGMENTS = 0x800000`.
+    #[test]
+    fn default_dflags_includes_fragments() {
+        let flags = default_dflags(false);
+        assert!(
+            flags.contains(DFlag::Fragments),
+            "DFLAG_FRAGMENTS must be advertised; large messages (>64 KiB) are \
+             silently dropped without it"
+        );
+        // published = true must also carry the flag (the flag is connection-level,
+        // not visibility-level).
+        let visible = default_dflags(true);
+        assert!(
+            visible.contains(DFlag::Fragments),
+            "DFLAG_FRAGMENTS must be present regardless of the Published toggle"
+        );
+    }
+
+    /// A small message (payload < `FRAGMENT_SIZE`) must encode as a single
+    /// length-prefixed frame, not a fragment sequence.
+    ///
+    /// This verifies that erly's `Connection::send()` -- which the DREAM send
+    /// path delegates to -- does not fragment when the payload fits in one frame.
+    /// The threshold is `ERTS_DIST_FRAGMENT_SIZE` = 64 KiB
+    /// (`erts/emulator/beam/dist.h`).
+    #[test]
+    fn small_message_encodes_as_single_frame() {
+        use erly_erldist::{Connection, DFlags, DistMessage, FRAGMENT_SIZE};
+
+        // Negotiate with DFLAG_FRAGMENTS + DFLAG_DIST_HDR_ATOM_CACHE so the
+        // atom-cache path (which is what DREAM negotiates) is exercised.
+        let flags = DFlags::default();
+        assert!(
+            flags.contains(DFlag::Fragments),
+            "DFlags::default() must include DFLAG_FRAGMENTS for this test"
+        );
+        let mut conn = Connection::establish(flags, 1, 1);
+
+        // Build a binary payload just under the fragment threshold (no trailing
+        // ETF terms, so the encoded body is dominated by the binary literal).
+        let small_payload = erly_etf::Term::Binary(vec![0u8; FRAGMENT_SIZE / 2]);
+        let to_pid = erly_symbols::Pid::new(
+            erly_symbols::Atom::from_utf8(b"test@localhost").unwrap(),
+            1,
+            0,
+            1,
+        );
+
+        let frames = conn
+            .send(DistMessage::Send {
+                to: to_pid,
+                message: small_payload,
+                trace_token: None,
+            })
+            .expect("encode must succeed");
+
+        // A single frame: the output bytes start with a 4-byte length prefix
+        // and the entire payload fits in it.  Two or more frames would indicate
+        // unintended fragmentation.
+        let total_len = frames.len();
+        let declared_len = u32::from_be_bytes(frames[..4].try_into().unwrap()) as usize;
+        assert_eq!(
+            total_len,
+            4 + declared_len,
+            "small message must produce exactly one length-prefixed frame; \
+             got {} bytes where declared body is {} bytes",
+            total_len,
+            declared_len
+        );
+    }
+
+    /// A large message (payload > `FRAGMENT_SIZE`) must be split into a
+    /// `DIST_FRAG_HEADER` frame followed by one or more `DIST_FRAG_CONT` frames.
+    /// The peer's inbound reassembly must recover the original message.
+    ///
+    /// This exercises the full send-side -> receive-side fragmentation round-trip
+    /// at the erly `Connection` layer, which is what DREAM's send path delegates
+    /// to once `DFLAG_FRAGMENTS` is negotiated.
+    ///
+    /// OTP wire format reference:
+    /// - `DIST_FRAG_HEADER` (`'E'`, 69): first fragment, carries atom-cache header
+    /// - `DIST_FRAG_CONT` (`'F'`, 70): continuation fragments
+    /// - `ERTS_DIST_FRAGMENT_SIZE = 64 KiB` (`erts/emulator/beam/dist.h`)
+    /// - `erts/emulator/beam/external.c:erts_encode_ext_dist_header_fragment`
+    #[test]
+    fn large_message_fragments_and_reassembles() {
+        use erly_erldist::{Connection, DFlags, DistEvent, DistMessage};
+
+        let flags = DFlags::default();
+        let mut sender = Connection::establish(flags, 1, 1);
+        let mut receiver = Connection::establish(flags, 1, 1);
+
+        // 200 KiB binary -- well above the 64 KiB threshold; must produce
+        // at least 4 fragments (ceil(200 KiB / 64 KiB) = 4, accounting for
+        // the atom-cache header overhead in the first fragment).
+        let large_payload = erly_etf::Term::Binary(vec![0xAAu8; 200 * 1024]);
+        let to_pid = erly_symbols::Pid::new(
+            erly_symbols::Atom::from_utf8(b"test@localhost").unwrap(),
+            42,
+            0,
+            1,
+        );
+
+        let wire_bytes = sender
+            .send(DistMessage::Send {
+                to: to_pid.clone(),
+                message: large_payload.clone(),
+                trace_token: None,
+            })
+            .expect("large encode must succeed");
+
+        // Verify more than one length-prefixed frame was produced.
+        let mut remaining = wire_bytes.as_slice();
+        let mut frame_count = 0usize;
+        while remaining.len() >= 4 {
+            let declared = u32::from_be_bytes(remaining[..4].try_into().unwrap()) as usize;
+            assert!(
+                remaining.len() >= 4 + declared,
+                "frame {frame_count}: declared body {declared} > remaining bytes"
+            );
+            frame_count += 1;
+            remaining = &remaining[4 + declared..];
+        }
+        assert!(
+            frame_count > 1,
+            "200 KiB payload must produce multiple frames (FRAG_HEADER + FRAG_CONT); \
+             got {frame_count}"
+        );
+        // The fragment threshold is 64 KiB; ceil(200 KiB / 64 KiB) = 4 fragments
+        // (the atom-cache header takes a small slice of the first chunk, so the
+        // fourth fragment may carry the tail).
+        assert!(
+            frame_count >= 4,
+            "200 KiB payload must produce >= 4 fragments; got {frame_count}"
+        );
+
+        // Feed all wire bytes into the receiver; it must reassemble and deliver
+        // exactly one DistEvent::Message.
+        let events = receiver.feed_bytes(&wire_bytes);
+        let messages: Vec<_> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                DistEvent::Message(m) => Some(*m),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            messages.len(),
+            1,
+            "reassembled fragment sequence must yield exactly one message"
+        );
+
+        match &messages[0] {
+            DistMessage::Send { to, message, .. } => {
+                assert_eq!(to.id(), to_pid.id(), "reassembled pid id must match");
+                match message {
+                    erly_etf::Term::Binary(bytes) => {
+                        assert_eq!(
+                            bytes.len(),
+                            200 * 1024,
+                            "reassembled binary must have the original length"
+                        );
+                        assert!(
+                            bytes.iter().all(|&b| b == 0xAA),
+                            "reassembled binary content must be intact"
+                        );
+                    }
+                    other => panic!("expected Binary payload; got {other:?}"),
+                }
+            }
+            other => panic!("expected DistMessage::Send; got {other:?}"),
+        }
+    }
+
+    /// Two large messages sent on the same connection must carry distinct
+    /// `seq_id` values so a receiver with both in-flight can reassemble them
+    /// independently.
+    ///
+    /// OTP reference: `erts/emulator/beam/external.c:erts_encode_ext_dist_header_fragment`
+    /// uses the sender PID as the sequence id; erly uses a monotonically
+    /// incrementing u64 counter, which gives the same uniqueness guarantee within
+    /// a connection lifetime.  `erl_dist_protocol.md` §Fragments: "the
+    /// `SequenceId` identifies the sequence of fragments that make up a single
+    /// message."
+    #[test]
+    fn two_large_messages_have_distinct_seq_ids() {
+        use erly_erldist::{Connection, DFlags, DistMessage, FRAGMENT_SIZE};
+
+        let flags = DFlags::default();
+        let mut conn = Connection::establish(flags, 1, 1);
+
+        let large_payload = erly_etf::Term::Binary(vec![0xBBu8; FRAGMENT_SIZE + 1]);
+        let to_pid = erly_symbols::Pid::new(
+            erly_symbols::Atom::from_utf8(b"test@localhost").unwrap(),
+            7,
+            0,
+            1,
+        );
+
+        let make_msg = || DistMessage::Send {
+            to: to_pid.clone(),
+            message: large_payload.clone(),
+            trace_token: None,
+        };
+
+        let wire_a = conn.send(make_msg()).expect("first encode must succeed");
+        let wire_b = conn.send(make_msg()).expect("second encode must succeed");
+
+        // Extract the seq_id from the first fragment of each message.
+        // Frame layout: 4 bytes length + 1 byte VERSION_MAGIC + 1 byte tag +
+        //               8 bytes seq_id + 8 bytes frag_id + body.
+        // The tag is 'E' (69, DIST_FRAG_HEADER) for the first frame.
+        fn extract_seq_id(wire: &[u8]) -> u64 {
+            // Skip the 4-byte length prefix and the 2-byte [VERSION_MAGIC, tag].
+            assert!(wire.len() >= 4 + 2 + 8, "wire too short to contain seq_id");
+            u64::from_be_bytes(wire[6..14].try_into().unwrap())
+        }
+
+        let seq_a = extract_seq_id(&wire_a);
+        let seq_b = extract_seq_id(&wire_b);
+        assert_ne!(
+            seq_a, seq_b,
+            "two large messages must have distinct seq_ids; \
+             both were {seq_a}"
         );
     }
 }
