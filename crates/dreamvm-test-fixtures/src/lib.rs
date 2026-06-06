@@ -360,6 +360,8 @@ static OTP_GEN_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/otp/gen_statem.b
 static OTP_PROC_LIB_BEAM: &[u8] = include_bytes!("../fixtures/otp/proc_lib.beam");
 static OTP_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/otp/supervisor.beam");
 static OTP_APPLICATION_BEAM: &[u8] = include_bytes!("../fixtures/otp/application.beam");
+static OTP_APPLICATION_CONTROLLER_BEAM: &[u8] =
+    include_bytes!("../fixtures/otp/application_controller.beam");
 static OTP_CODE_BEAM: &[u8] = include_bytes!("../fixtures/otp/code.beam");
 static OTP_ERROR_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/error_logger.beam");
 static OTP_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger.beam");
@@ -492,6 +494,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "otp/proc_lib" => OTP_PROC_LIB_BEAM,
         "otp/supervisor" => OTP_SUPERVISOR_BEAM,
         "otp/application" => OTP_APPLICATION_BEAM,
+        "otp/application_controller" => OTP_APPLICATION_CONTROLLER_BEAM,
         "otp/code" => OTP_CODE_BEAM,
         "otp/error_logger" => OTP_ERROR_LOGGER_BEAM,
         "otp/logger" => OTP_LOGGER_BEAM,
@@ -596,6 +599,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "on_load_fail",
         "on_load_ok",
         "otp/application",
+        "otp/application_controller",
         "otp/code",
         "otp/error_logger",
         "otp/gen",
@@ -640,6 +644,7 @@ pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
         "proc_lib" => Some(OTP_PROC_LIB_BEAM),
         "supervisor" => Some(OTP_SUPERVISOR_BEAM),
         "application" => Some(OTP_APPLICATION_BEAM),
+        "application_controller" => Some(OTP_APPLICATION_CONTROLLER_BEAM),
         "code" => Some(OTP_CODE_BEAM),
         "error_logger" => Some(OTP_ERROR_LOGGER_BEAM),
         "logger" => Some(OTP_LOGGER_BEAM),
@@ -662,6 +667,7 @@ pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
 pub fn list_otp_fixtures() -> &'static [&'static str] {
     &[
         "application",
+        "application_controller",
         "code",
         "error_logger",
         "gen",
@@ -724,9 +730,9 @@ mod tests {
     }
 
     #[test]
-    fn list_otp_fixtures_returns_thirteen_names_in_sorted_order() {
+    fn list_otp_fixtures_returns_names_in_sorted_order() {
         let names = list_otp_fixtures();
-        assert_eq!(names.len(), 18, "expected 18 OTP fixtures; got {names:?}");
+        assert_eq!(names.len(), 19, "expected 19 OTP fixtures; got {names:?}");
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
         assert_eq!(
