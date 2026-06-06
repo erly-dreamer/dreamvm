@@ -1098,6 +1098,19 @@ fn configure_code_path(
 /// The flag name is stored with its leading `-`/`+` stripped so the lookup
 /// key matches OTP's `init:get_argument(progname)` shape.
 ///
+/// ## Synthesised `-progname`
+///
+/// `-progname` is **always injected** (from `std::env::current_exe()`, with a
+/// "dream" fallback) unless the operator already supplied it via `--vm-args`
+/// or the trailing `erl_flags`. OTP's `erlexec` always adds `-progname
+/// <path>` before any user flags; without it, `init:get_argument(progname)`
+/// returns `error` and `peer.erl::exec/0` falls through to `default_erts()`
+/// which tries to spawn a child via `erlexec` (which does not exist in a
+/// DREAM deployment).
+///
+/// Reference: `erts/etc/common/erlexec.c::setup` (the `add_Eargs("-progname")`
+/// block) and `lib/stdlib/src/peer.erl::exec/0`.
+///
 /// ## `-heart` stub handling
 ///
 /// `-heart` is intentionally **not** forwarded to `init_args`. OTP's
@@ -1174,6 +1187,32 @@ fn configure_init_args(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(
         {
             pairs.push((flag_name.to_string(), vec![val]));
         }
+    }
+
+    // Synthesise `-progname <path>` when the operator has not already supplied
+    // it via vm.args / erl_flags. OTP's erlexec always injects this flag before
+    // any user flags (`erlexec.c::setup`, line ~1156); without it,
+    // `init:get_argument(progname)` returns the atom `error` and peer.erl falls
+    // through to `default_erts()` (spawning a child via `erlexec` that does not
+    // exist in a DREAM deployment).
+    //
+    // We use the absolute path of the running daemon binary from
+    // `std::env::current_exe()`, mirroring what OTP's argv[0]-derived
+    // `progname` gives peer.erl. If `current_exe()` fails (a rare but possible
+    // edge case on some platforms), fall back to the string "dream" -- the same
+    // sentinel OTP uses when its own executable lookup fails.
+    //
+    // OTP reference: `erts/etc/common/erlexec.c::setup` (add_Eargs("-progname")
+    // followed by add_Eargs(progname)); `lib/stdlib/src/peer.erl::exec/0` for
+    // how `{ok, [[Prog]]}` is consumed.
+    let progname_already_set = pairs
+        .iter()
+        .any(|(name, _)| name == "-progname" || name == "progname");
+    if !progname_already_set {
+        let progname = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "dream".to_owned());
+        pairs.insert(0, ("-progname".to_string(), vec![progname]));
     }
 
     let init_args = dreamvm_sched::InitArgs::from_pairs(pairs);
@@ -3484,5 +3523,146 @@ mod tests {
         );
         // The error is a usage-class exit (EXIT_USAGE = 2).
         assert_eq!(err.code, crate::EXIT_USAGE);
+    }
+
+    // -- configure_init_args: progname synthesis ---------------------------------
+
+    /// Helper: construct a bare-minimum `DaemonArgs` with no flags set.
+    fn bare_daemon_args() -> DaemonArgs {
+        DaemonArgs {
+            config: None,
+            name: None,
+            cookie: None,
+            log_level: None,
+            vm_args: None,
+            sys_config: None,
+            boot_app: Vec::new(),
+            boot: None,
+            start: Vec::new(),
+            listen_port: None,
+            epmd_address: None,
+            shutdown_time: None,
+            check: false,
+            erl_flags: Vec::new(),
+        }
+    }
+
+    /// Helper: build a minimal Scheduler for testing `configure_init_args`.
+    fn test_scheduler() -> dreamvm_sched::Scheduler {
+        dreamvm_sched::Scheduler::with_node(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm::build_bif_table(),
+            None,
+        )
+    }
+
+    /// `configure_init_args` always seeds `progname` when no `-progname` flag
+    /// was supplied by the operator. The value must be a non-empty string (the
+    /// absolute path of the running test binary, or the "dream" fallback).
+    ///
+    /// OTP contract: `init:get_argument(progname)` must return `{ok, [[Path]]}`
+    /// where `Path` is the program that started the Erlang system. Without this
+    /// injection, `peer.erl::exec/0` gets `error` and falls through to
+    /// `default_erts()`, which tries to spawn via `erlexec` -- absent in DREAM.
+    ///
+    /// Reference: `erts/etc/common/erlexec.c` (add_Eargs("-progname")),
+    /// `lib/stdlib/src/peer.erl::exec/0`.
+    #[test]
+    fn configure_init_args_seeds_progname_when_absent() {
+        let args = bare_daemon_args();
+        let mut sched = test_scheduler();
+
+        configure_init_args(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        let init_args = sched.init_args();
+        let occurrences = init_args
+            .get("progname")
+            .expect("progname must be present after configure_init_args");
+
+        // Exactly one occurrence (the synthetic entry).
+        assert_eq!(
+            occurrences.len(),
+            1,
+            "expected exactly one progname occurrence, got {}",
+            occurrences.len()
+        );
+
+        // The occurrence must have exactly one value -- the path.
+        let values = &occurrences[0];
+        assert_eq!(
+            values.len(),
+            1,
+            "progname occurrence must have exactly one value, got {:?}",
+            values
+        );
+
+        // The value is a real path: non-empty and either absolute (the happy
+        // path from current_exe) or the "dream" fallback sentinel.
+        let path = &values[0];
+        assert!(
+            !path.is_empty(),
+            "progname value must not be empty, got empty string"
+        );
+    }
+
+    /// `configure_init_args` seeds a real filesystem path (or the "dream"
+    /// sentinel), not a placeholder. In the test binary context,
+    /// `std::env::current_exe()` almost always succeeds and returns an absolute
+    /// path; we verify it is either absolute or exactly "dream".
+    #[test]
+    fn configure_init_args_progname_is_real_path_or_sentinel() {
+        let args = bare_daemon_args();
+        let mut sched = test_scheduler();
+
+        configure_init_args(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        let init_args = sched.init_args();
+        let path = &init_args.get("progname").unwrap()[0][0];
+
+        let is_absolute = std::path::Path::new(path.as_str()).is_absolute();
+        let is_fallback = path == "dream";
+        assert!(
+            is_absolute || is_fallback,
+            "progname must be an absolute path or the \"dream\" sentinel, got {:?}",
+            path
+        );
+    }
+
+    /// When the operator supplies `-progname` via `erl_flags`, `configure_init_args`
+    /// does NOT inject a second synthetic entry -- the operator-supplied value
+    /// stands alone.
+    ///
+    /// OTP's `peer.erl::exec/0` matches `{ok, [[Prog]]}` (one occurrence with
+    /// one value); two occurrences produce `{ok, [[A], [B]]}` which falls
+    /// through the match to `default_erts()`. This test guards that invariant.
+    #[test]
+    fn configure_init_args_does_not_duplicate_operator_supplied_progname() {
+        let mut args = bare_daemon_args();
+        // Simulate `-progname my_runner` on the command line.
+        args.erl_flags = vec!["-progname".to_string(), "my_runner".to_string()];
+        let mut sched = test_scheduler();
+
+        configure_init_args(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        let init_args = sched.init_args();
+        let occurrences = init_args
+            .get("progname")
+            .expect("progname must be present when operator supplied it");
+
+        // Exactly one occurrence: the operator-supplied value.
+        assert_eq!(
+            occurrences.len(),
+            1,
+            "operator-supplied progname must not be duplicated, got {} occurrences",
+            occurrences.len()
+        );
+        assert_eq!(
+            occurrences[0],
+            vec!["my_runner".to_string()],
+            "operator-supplied progname value must be preserved"
+        );
     }
 }

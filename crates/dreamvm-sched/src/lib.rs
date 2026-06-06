@@ -775,6 +775,14 @@ impl Scheduler {
         self.init_args = init_args;
     }
 
+    /// Read back the current init args table.
+    ///
+    /// Exposed for CLI tests that verify `configure_init_args` seeds the
+    /// expected flags (e.g. that `-progname` is always present after boot).
+    pub fn init_args(&self) -> &dreamvm_interp::InitArgs {
+        &self.init_args
+    }
+
     /// Access the per-VM persistent-term store.
     ///
     /// Test code uses this to call `dreamvm_persistent_term::diag_get` and
