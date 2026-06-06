@@ -173,11 +173,7 @@ fn run(opts: &PruneOpts) -> Result<(), String> {
     let mut freed_kb: u64 = 0;
 
     for wt in &worktrees {
-        let dir_name = wt
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let dir_name = wt.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
         // Only touch agent-* worktrees.
         if !dir_name.starts_with("agent-") {
@@ -195,25 +191,27 @@ fn run(opts: &PruneOpts) -> Result<(), String> {
         }
 
         // Protect the caller's own worktree.
-        if opts.keep_current {
-            if let Some(ref cur) = current_path {
-                if wt.path == *cur {
-                    eprintln!("keep   {}  (current worktree)", wt.path.display());
-                    continue;
-                }
-            }
+        if opts.keep_current
+            && let Some(ref cur) = current_path
+            && wt.path == *cur
+        {
+            eprintln!("keep   {}  (current worktree)", wt.path.display());
+            continue;
         }
 
         // Evaluate against the chosen strategy.
         let should_prune = match opts.strategy {
-            Strategy::Merged => is_fully_merged(&wt.branch.as_deref().unwrap_or(""), &wt.path)?,
-            Strategy::Ttl => {
-                is_older_than_ttl(&wt.branch.as_deref().unwrap_or(""), &wt.path, now_secs, opts.ttl_days.unwrap_or(0))?
-            }
+            Strategy::Merged => is_fully_merged(wt.branch.as_deref().unwrap_or(""), &wt.path)?,
+            Strategy::Ttl => is_older_than_ttl(
+                wt.branch.as_deref().unwrap_or(""),
+                &wt.path,
+                now_secs,
+                opts.ttl_days.unwrap_or(0),
+            )?,
             Strategy::Both => {
-                is_fully_merged(&wt.branch.as_deref().unwrap_or(""), &wt.path)?
+                is_fully_merged(wt.branch.as_deref().unwrap_or(""), &wt.path)?
                     || is_older_than_ttl(
-                        &wt.branch.as_deref().unwrap_or(""),
+                        wt.branch.as_deref().unwrap_or(""),
                         &wt.path,
                         now_secs,
                         opts.ttl_days.unwrap_or(0),
@@ -258,7 +256,7 @@ fn run(opts: &PruneOpts) -> Result<(), String> {
             }
         } else {
             // Report why we kept it.
-            let reason = kept_reason(opts, &wt.branch.as_deref().unwrap_or(""), &wt.path)?;
+            let reason = kept_reason(opts, wt.branch.as_deref().unwrap_or(""), &wt.path)?;
             eprintln!("kept   {}  ({})", wt.path.display(), reason);
         }
     }
@@ -297,11 +295,7 @@ pub fn is_fully_merged(branch: &str, _worktree_path: &Path) -> Result<bool, Stri
     }
 
     let output = Command::new("git")
-        .args([
-            "rev-list",
-            "--count",
-            &format!("main..{branch}"),
-        ])
+        .args(["rev-list", "--count", &format!("main..{branch}")])
         .output()
         .map_err(|e| format!("git rev-list failed: {e}"))?;
 
@@ -341,10 +335,7 @@ pub fn is_older_than_ttl(
         .map_err(|e| format!("git log failed: {e}"))?;
 
     let commit_ts: Option<u64> = if output.status.success() {
-        String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .ok()
+        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
     } else {
         None
     };
@@ -372,10 +363,7 @@ pub fn is_older_than_ttl(
 
 /// Remove a worktree: unlock, remove, delete branch, clear /tmp cache.
 fn prune_worktree(wt: &WorktreeInfo, tmp_cache: &Path) -> Result<(), String> {
-    let path_str = wt
-        .path
-        .to_str()
-        .ok_or("worktree path is not valid UTF-8")?;
+    let path_str = wt.path.to_str().ok_or("worktree path is not valid UTF-8")?;
 
     // `git worktree unlock` -- ignore errors (not all worktrees are locked).
     let _ = Command::new("git")
@@ -480,20 +468,14 @@ pub(crate) fn parse_worktree_porcelain(text: &str) -> Result<Vec<WorktreeInfo>, 
             path = Some(PathBuf::from(rest));
         } else if let Some(rest) = line.strip_prefix("branch ") {
             // `refs/heads/<name>` or `refs/heads/main`.
-            let name = rest
-                .strip_prefix("refs/heads/")
-                .unwrap_or(rest)
-                .to_string();
+            let name = rest.strip_prefix("refs/heads/").unwrap_or(rest).to_string();
             branch = Some(name);
         }
         // HEAD, locked, prunable lines are ignored -- not needed for policy.
     }
     // Handle final stanza if not terminated by a blank line.
     if let Some(p) = path {
-        result.push(WorktreeInfo {
-            path: p,
-            branch,
-        });
+        result.push(WorktreeInfo { path: p, branch });
     }
 
     Ok(result)
@@ -534,10 +516,7 @@ fn current_worktree_path() -> Option<PathBuf> {
     // CARGO_MANIFEST_DIR is set to the xtask crate directory at compile time.
     // Walk up two levels to reach the worktree root.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .ancestors()
-        .nth(2)
-        .map(|p| p.to_path_buf())
+    manifest_dir.ancestors().nth(2).map(|p| p.to_path_buf())
 }
 
 /// Build a human-readable reason string for a worktree that was kept.
@@ -545,11 +524,7 @@ fn kept_reason(opts: &PruneOpts, branch: &str, path: &Path) -> Result<String, St
     match opts.strategy {
         Strategy::Merged => {
             let output = Command::new("git")
-                .args([
-                    "rev-list",
-                    "--count",
-                    &format!("main..{branch}"),
-                ])
+                .args(["rev-list", "--count", &format!("main..{branch}")])
                 .output()
                 .map_err(|e| format!("git rev-list failed: {e}"))?;
             let count_str = String::from_utf8_lossy(&output.stdout);
@@ -618,9 +593,7 @@ branch refs/heads/worktree-agent-deadbeef00000000
 
         assert_eq!(
             wts[1].path,
-            PathBuf::from(
-                "/home/dev/projects/dreamvm/.claude/worktrees/agent-aabbccdd11223344"
-            )
+            PathBuf::from("/home/dev/projects/dreamvm/.claude/worktrees/agent-aabbccdd11223344")
         );
         assert_eq!(
             wts[1].branch.as_deref(),
@@ -702,7 +675,10 @@ detached
             .map(|s| s.to_string())
             .collect();
         let result = parse_args(&args);
-        assert!(result.is_err(), "ttl strategy without --ttl-days should fail");
+        assert!(
+            result.is_err(),
+            "ttl strategy without --ttl-days should fail"
+        );
     }
 
     #[test]
@@ -738,7 +714,10 @@ detached
         let old_ts = now.saturating_sub(31 * 86_400);
         let age_secs = now.saturating_sub(old_ts);
         let ttl_secs: u64 = 30 * 86_400;
-        assert!(age_secs >= ttl_secs, "31-day old worktree should exceed 30d TTL");
+        assert!(
+            age_secs >= ttl_secs,
+            "31-day old worktree should exceed 30d TTL"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -748,10 +727,7 @@ detached
     #[test]
     fn tmp_cache_path_convention() {
         let p = tmp_cache_path("agent-aabbccdd11223344");
-        assert_eq!(
-            p,
-            PathBuf::from("/tmp/dream-wt-agent-aabbccdd11223344")
-        );
+        assert_eq!(p, PathBuf::from("/tmp/dream-wt-agent-aabbccdd11223344"));
     }
 
     // -----------------------------------------------------------------------

@@ -802,9 +802,40 @@ exists, these need wiring):
 
 ### TLS hardening (single-tenant)
 
-- **OCSP stapling knob** in `dream.toml [tls]` + `ssl:listen/2`
-  options. Currently hardcoded `false` with no enable path.
-  Required for PCI-DSS + similar regulated environments.
+- **OCSP stapling** -- knob landed; full implementation deferred.
+
+  The `[tls] stapling = true` knob in `dream.toml` and the
+  `{stapling, staple | no_staple | map()}` option in `ssl:listen/2`
+  and `ssl:connect/3,4` both parse correctly. When `stapling = true`
+  is requested, DREAM emits a `tracing::warn!` once per call and
+  proceeds without stapling (the connection is still established).
+  This lets PCI-DSS operators assert the correct policy in config
+  and observe the warning in logs, rather than silently running
+  without stapling.
+
+  OTP reference: `lib/ssl/src/ssl.erl` line 1550,
+  `{stapling, Stapling :: staple | no_staple | map()}`.
+
+  Implementation path (rustls integration):
+  1. Implement a custom `rustls::server::ResolvesServerCert` that
+     wraps `ResolvesServerCertUsingSni` and attaches a cached
+     `OcspResponse` DER blob to each `CertifiedKey` returned from
+     `resolve()`.
+  2. Build a background task that fetches the OCSP responder URL from
+     the leaf cert's Authority Information Access (AIA) extension,
+     sends an OCSP request, and updates the cached response before
+     the staple's `nextUpdate` expires (typically hourly).
+  3. Pass the custom resolver to `ServerConfig::with_cert_resolver`
+     instead of the current `with_single_cert` / SNI resolver path.
+  4. On the client side (`ssl:connect/3,4`), `rustls::ClientConfig`
+     has no built-in OCSP nonce/staple request API; stapling for
+     clients means checking the server-provided staple via a custom
+     `rustls::client::ServerCertVerifier` wrapper.
+  5. Wire the `TlsConfig::stapling` field from `dreamvm-config` into
+     `dreamvm-bif-ssl` via the per-VM config accessor (currently the
+     warn fires from the BIF-layer option parse only; tying it to the
+     global config lets an operator flip the policy node-wide without
+     passing the option per-socket).
 
 ### Crypto API surface
 

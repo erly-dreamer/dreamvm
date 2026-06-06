@@ -128,8 +128,7 @@ static CFG_RELOAD_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/cfg_reload_dr
 static CFG_RELOAD_CB_BEAM: &[u8] = include_bytes!("../fixtures/cfg_reload_cb.beam");
 // Task #96 v2: callback module DOES export config_change/3; verifies OTP's
 // do_config_change actually invokes it (application_controller.erl:1823).
-static CFG_RELOAD_DRIVER_V2_BEAM: &[u8] =
-    include_bytes!("../fixtures/cfg_reload_driver_v2.beam");
+static CFG_RELOAD_DRIVER_V2_BEAM: &[u8] = include_bytes!("../fixtures/cfg_reload_driver_v2.beam");
 static CFG_RELOAD_CB_V2_BEAM: &[u8] = include_bytes!("../fixtures/cfg_reload_cb_v2.beam");
 
 // ---------------------------------------------------------------------------

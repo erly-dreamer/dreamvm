@@ -1405,10 +1405,7 @@ mod tests {
             matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "input"),
             "key must be atom 'input'"
         );
-        assert!(
-            matches!(&elems[1].0, Repr::Int(0)),
-            "input stub must be 0"
-        );
+        assert!(matches!(&elems[1].0, Repr::Int(0)), "input stub must be 0");
     }
 
     #[test]
@@ -1526,7 +1523,15 @@ mod tests {
             }
         }
 
-        for expected in &["name", "links", "id", "connected", "input", "output", "os_pid"] {
+        for expected in &[
+            "name",
+            "links",
+            "id",
+            "connected",
+            "input",
+            "output",
+            "os_pid",
+        ] {
             assert!(
                 keys.contains(&expected.to_string()),
                 "port_info/1 must include key '{expected}' -- got: {keys:?}"

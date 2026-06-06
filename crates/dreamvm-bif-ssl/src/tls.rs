@@ -520,6 +520,77 @@ fn parse_sni_hosts(opts: &Term) -> Result<Vec<(String, String, String)>, Term> {
 }
 
 // ---------------------------------------------------------------------------
+// OCSP stapling helpers
+// ---------------------------------------------------------------------------
+
+/// Parse the value term of a `{stapling, Value}` option.
+///
+/// Accepts:
+/// - atom `staple` or boolean-equivalent atom `true` -> `true`
+/// - atom `no_staple` or boolean-equivalent atom `false` -> `false`
+/// - a map (the detailed `#{required => bool, ocsp_nonce => bool}` form) ->
+///   `true` (the map enables stapling; DREAM does not inspect the fields yet)
+///
+/// An unrecognised value is silently treated as `false` (defensive: an unknown
+/// stapling option shape must not break connection setup).
+///
+/// OTP: `{stapling, Stapling :: staple | no_staple | map()}` --
+/// `lib/ssl/src/ssl.erl` line 1550.
+fn parse_stapling_value(val: &Term) -> bool {
+    match &val.0 {
+        Repr::Atom(a) => matches!(a.atom().as_str(), "staple" | "true"),
+        // A map value means stapling is enabled (detailed config).
+        Repr::Map(_) => true,
+        _ => false,
+    }
+}
+
+/// Scan an options proplist for `{stapling, Value}` and return whether
+/// stapling was requested.
+///
+/// Used by `bif_listen_2` (which does not otherwise need a full parsed-opts
+/// struct). Returns `false` when the key is absent.
+///
+/// OTP: `ssl:listen/2` `{stapling, staple | no_staple | map()}` option --
+/// `lib/ssl/src/ssl.erl` line 1550.
+fn parse_listen_stapling(opts: &Term) -> bool {
+    let mut current = opts;
+    loop {
+        match &current.0 {
+            Repr::Nil => return false,
+            Repr::Cons(cell) => {
+                if let Repr::Tuple(elems) = &cell.0.0
+                    && elems.len() == 2
+                    && let Repr::Atom(k) = &elems[0].0
+                    && k.atom().as_str() == "stapling"
+                {
+                    return parse_stapling_value(&elems[1]);
+                }
+                current = &cell.1;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Emit a one-shot `warn!` when OCSP stapling was requested but is not
+/// yet implemented.
+///
+/// `tracing::warn!` is safe to call from any context (scheduler thread,
+/// tokio task, off-slot).  The message is rate-limited at the application
+/// level: real deployments log to a shipper and the volume is bounded by
+/// the number of `ssl:listen/2` or `ssl:connect/3,4` calls, not by
+/// connection count.
+fn warn_ocsp_stapling_unimplemented() {
+    tracing::warn!(
+        target: "dreamvm_bif_ssl::ocsp",
+        "OCSP stapling requested but DREAM v0.6 does not implement it; \
+         falling back to no stapling. PCI-DSS deployments require this -- \
+         see the \"OCSP stapling\" entry in docs/process/backlog.md.",
+    );
+}
+
+// ---------------------------------------------------------------------------
 // ssl:listen/2
 // ---------------------------------------------------------------------------
 
@@ -557,6 +628,14 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         Ok(hosts) => hosts,
         Err(err_term) => return Ok(err_term),
     };
+
+    // Warn once if the operator requested OCSP stapling. The knob is accepted
+    // and recorded in the options (parse_listen_stapling) but the rustls
+    // integration is deferred. OTP: `{stapling, staple | no_staple | map()}`
+    // -- `lib/ssl/src/ssl.erl` line 1550.
+    if parse_listen_stapling(&opts_term) {
+        warn_ocsp_stapling_unimplemented();
+    }
 
     // Build the ServerConfig. If `sni_hosts` is non-empty, use the SNI
     // resolver path; otherwise fall back to the single-cert path.
@@ -1518,6 +1597,15 @@ fn bif_connect_inner(
     };
     let host_str = extract_host_string(&host_term)?;
     let connect_opts = parse_connect_opts(&opts_term);
+
+    // Warn once if the operator requested OCSP stapling. The knob is parsed
+    // (TlsConnectOpts::stapling) but the rustls integration is deferred.
+    // OTP: `{stapling, staple | no_staple | map()}` --
+    // `lib/ssl/src/ssl.erl` line 1550.
+    if connect_opts.stapling {
+        warn_ocsp_stapling_unimplemented();
+    }
+
     let owner = async_bif::owning_pid_attribution();
     trap_io(async move {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1637,6 +1725,16 @@ struct TlsConnectOpts {
     alpn_protocols: Vec<Vec<u8>>,
     /// Client certificate credential for mTLS.  `None` = no client auth.
     client_cert: Option<ClientCert>,
+    /// Whether the caller requested OCSP stapling via `{stapling, staple}`
+    /// or `{stapling, true}`.
+    ///
+    /// OTP: `{stapling, Stapling :: staple | no_staple | map()}` option --
+    /// `lib/ssl/src/ssl.erl` line 1550.
+    ///
+    /// DREAM v0.6 does not implement OCSP stapling; when this is `true` a
+    /// `tracing::warn!` is emitted once per call and the connection proceeds
+    /// without stapling.  See the "OCSP stapling" backlog entry.
+    stapling: bool,
 }
 
 /// Parse the connect options proplist into `TlsConnectOpts`.
@@ -1765,6 +1863,12 @@ fn parse_connect_opts(opts: &Term) -> TlsConnectOpts {
                                 key_algo = Some(algo.atom().as_str().to_string());
                                 key_der = Some(der.clone());
                             }
+                        }
+                        // `{stapling, staple | true}` -> request OCSP stapling.
+                        // `{stapling, no_staple | false}` -> explicitly disable (default).
+                        // OTP: `lib/ssl/src/ssl.erl` line 1550.
+                        "stapling" => {
+                            result.stapling = parse_stapling_value(&elems[1]);
                         }
                         _ => {}
                     }
@@ -5869,5 +5973,115 @@ mod tests {
         let server_t = rref_term(&accept_result);
         let _ = t_close_1(server_t);
         let _ = t_close_1(listener_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // OCSP stapling option parsing
+    // -----------------------------------------------------------------------
+
+    /// `parse_stapling_value` accepts atom `staple` and atom `true`.
+    #[test]
+    fn parse_stapling_value_staple_atom_is_true() {
+        assert!(parse_stapling_value(&atom_term("staple")));
+        assert!(parse_stapling_value(&atom_term("true")));
+    }
+
+    /// `parse_stapling_value` treats `no_staple` and `false` as false.
+    #[test]
+    fn parse_stapling_value_no_staple_atom_is_false() {
+        assert!(!parse_stapling_value(&atom_term("no_staple")));
+        assert!(!parse_stapling_value(&atom_term("false")));
+    }
+
+    /// `parse_listen_stapling` extracts `{stapling, staple}` from a proplist.
+    ///
+    /// OTP: `ssl:listen/2` `{stapling, staple | no_staple | map()}` option --
+    /// `lib/ssl/src/ssl.erl` line 1550.
+    #[test]
+    fn parse_listen_stapling_finds_staple_atom() {
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom_term("stapling"),
+            atom_term("staple"),
+        ]))]);
+        assert!(parse_listen_stapling(&opts));
+    }
+
+    /// `parse_listen_stapling` returns false when the key is absent.
+    #[test]
+    fn parse_listen_stapling_absent_is_false() {
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom_term("certfile"),
+            binary(b"/dev/null"),
+        ]))]);
+        assert!(!parse_listen_stapling(&opts));
+    }
+
+    /// `ssl:listen/2` with `{stapling, staple}` succeeds (returns `{ok,
+    /// Listener}`) and does not raise.  The stapling warn is emitted but we
+    /// do not assert on tracing output in unit tests; the absence of a panic
+    /// or an `{error, ...}` is the observable assertion here.
+    ///
+    /// OTP: `ssl:listen/2` -- `lib/ssl/src/ssl.erl` line 1550.
+    #[test]
+    fn listen_with_stapling_opt_parses_and_succeeds() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-stapling-listen", &cert_pem);
+        let key_path = write_temp_pem("key-stapling-listen", &key_pem);
+
+        let opts = list(vec![
+            Term(Repr::Tuple(vec![
+                atom_term("certfile"),
+                binary(cert_path.as_bytes()),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("keyfile"),
+                binary(key_path.as_bytes()),
+            ])),
+            // The OCSP stapling option.
+            Term(Repr::Tuple(vec![
+                atom_term("stapling"),
+                atom_term("staple"),
+            ])),
+        ]);
+
+        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        assert!(
+            is_ok_tuple(&result),
+            "listen with {{stapling, staple}} must return {{ok, Listener}}: {result:?}"
+        );
+        let listener_t = rref_term(&result);
+        let _ = t_close_1(listener_t);
+    }
+
+    /// `parse_connect_opts` sets `stapling = true` when `{stapling, staple}`
+    /// is present in the proplist.
+    #[test]
+    fn parse_connect_opts_stapling_staple_sets_flag() {
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom_term("stapling"),
+            atom_term("staple"),
+        ]))]);
+        let parsed = parse_connect_opts(&opts);
+        assert!(
+            parsed.stapling,
+            "stapling flag must be set for {{stapling, staple}}"
+        );
+    }
+
+    /// `parse_connect_opts` leaves `stapling = false` when the key is absent.
+    #[test]
+    fn parse_connect_opts_stapling_absent_is_false() {
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom_term("verify"),
+            atom_term("verify_none"),
+        ]))]);
+        let parsed = parse_connect_opts(&opts);
+        assert!(
+            !parsed.stapling,
+            "stapling must default to false when not in opts"
+        );
     }
 }

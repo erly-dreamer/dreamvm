@@ -889,15 +889,15 @@ mod tests {
         // valid, is_map()-true term. `SortedMap` has no `Default` impl so we
         // use a Tuple as a stand-in that is structurally distinguishable.
         // Actually Repr::Tuple with a tag is fine for round-trip identity.
-        let map = Term(Repr::Tuple(vec![
-            Term(Repr::Int(99)),
-            Term(Repr::Int(42)),
-        ]));
+        let map = Term(Repr::Tuple(vec![Term(Repr::Int(99)), Term(Repr::Int(42))]));
 
         let exc = Exception::error_3(reason.clone(), args.clone(), map.clone());
 
         assert_eq!(exc.class, Class::Error);
-        assert_eq!(exc.value, reason, "caught reason must be Reason, not the triple");
+        assert_eq!(
+            exc.value, reason,
+            "caught reason must be Reason, not the triple"
+        );
         assert_eq!(
             exc.top_frame_args,
             Some(Box::new(args)),

@@ -104,24 +104,9 @@ pub fn cmd_check_compat_matrix() -> Result<(), String> {
         .display()
         .to_string();
 
-    check_missing_matrix_rows(
-        &impl_modules,
-        &matrix_modules,
-        &rel_matrix,
-        &mut findings,
-    );
-    check_stale_matrix_rows(
-        &matrix_modules,
-        &impl_modules,
-        &rel_matrix,
-        &mut findings,
-    );
-    check_status_mismatch(
-        &matrix_modules,
-        &impl_modules,
-        &rel_matrix,
-        &mut findings,
-    );
+    check_missing_matrix_rows(&impl_modules, &matrix_modules, &rel_matrix, &mut findings);
+    check_stale_matrix_rows(&matrix_modules, &impl_modules, &rel_matrix, &mut findings);
+    check_status_mismatch(&matrix_modules, &impl_modules, &rel_matrix, &mut findings);
 
     if findings.is_empty() {
         eprintln!(
@@ -423,12 +408,12 @@ pub(crate) fn extract_interp_module_guards(source: &str) -> Vec<String> {
         }
         // Look for `module_name != "X"` or `module_name == "X"`.
         for op in &[r#"module_name != ""#, r#"module_name == ""#] {
-            if let Some(rest) = trimmed.find(op).map(|pos| &trimmed[pos + op.len()..]) {
-                if let Some(end) = rest.find('"') {
-                    let name = &rest[..end];
-                    if is_erlang_module_name(name) {
-                        result.push(name.to_string());
-                    }
+            if let Some(rest) = trimmed.find(op).map(|pos| &trimmed[pos + op.len()..])
+                && let Some(end) = rest.find('"')
+            {
+                let name = &rest[..end];
+                if is_erlang_module_name(name) {
+                    result.push(name.to_string());
                 }
             }
         }
@@ -505,9 +490,7 @@ pub(crate) fn extract_bif_modules_from_source(source: &str) -> Vec<String> {
                 match ch {
                     '{' => test_block_depth += 1,
                     '}' => {
-                        if test_block_depth > 0 {
-                            test_block_depth -= 1;
-                        }
+                        test_block_depth = test_block_depth.saturating_sub(1);
                     }
                     _ => {}
                 }
@@ -540,19 +523,19 @@ pub(crate) fn extract_bif_modules_from_source(source: &str) -> Vec<String> {
             }
             i = j;
 
-            if let Some(m) = extract_module_from_bif_attr(&block) {
-                if is_erlang_module_name(&m) {
-                    result.push(m);
-                }
+            if let Some(m) = extract_module_from_bif_attr(&block)
+                && is_erlang_module_name(&m)
+            {
+                result.push(m);
             }
             continue;
         }
 
         // Pattern 2: struct field `module: "name",` in BifEntry / BIF_REGISTRY.
-        if let Some(m) = extract_module_from_struct_field(trimmed) {
-            if is_erlang_module_name(&m) {
-                result.push(m);
-            }
+        if let Some(m) = extract_module_from_struct_field(trimmed)
+            && is_erlang_module_name(&m)
+        {
+            result.push(m);
         }
 
         i += 1;
@@ -642,9 +625,7 @@ fn check_stale_matrix_rows(
 ) {
     let mut stale: Vec<&MatrixRow> = matrix_modules
         .values()
-        .filter(|row| {
-            row.status.claims_native_impl() && !impl_modules.contains(&row.module)
-        })
+        .filter(|row| row.status.claims_native_impl() && !impl_modules.contains(&row.module))
         .collect();
     stale.sort_by_key(|r| r.line);
 
@@ -672,9 +653,7 @@ fn check_status_mismatch(
 ) {
     let mut mismatches: Vec<&MatrixRow> = matrix_modules
         .values()
-        .filter(|row| {
-            row.status.claims_no_native_impl() && impl_modules.contains(&row.module)
-        })
+        .filter(|row| row.status.claims_no_native_impl() && impl_modules.contains(&row.module))
         .collect();
     mismatches.sort_by_key(|r| r.line);
 
@@ -698,9 +677,7 @@ fn workspace_root() -> Result<PathBuf, String> {
     xtask_dir
         .ancestors()
         .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
-        .ok_or_else(|| {
-            "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string()
-        })
+        .ok_or_else(|| "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
         .map(|p| p.to_path_buf())
 }
 
@@ -728,10 +705,7 @@ mod tests {
 
     #[test]
     fn classify_partial_faithful_combo() {
-        assert_eq!(
-            classify_status("partial/faithful"),
-            MatrixStatus::HasImpl
-        );
+        assert_eq!(classify_status("partial/faithful"), MatrixStatus::HasImpl);
     }
 
     #[test]
@@ -1058,7 +1032,10 @@ mod tests {
             &mut findings,
         );
 
-        assert!(findings.is_empty(), "auto-loaded rows with no impl are fine");
+        assert!(
+            findings.is_empty(),
+            "auto-loaded rows with no impl are fine"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1257,7 +1234,11 @@ mod tests {
         check_stale_matrix_rows(&matrix_modules, &impl_modules, path, &mut findings);
         check_status_mismatch(&matrix_modules, &impl_modules, path, &mut findings);
 
-        assert_eq!(findings.len(), 3, "expected exactly 3 findings: {findings:?}");
+        assert_eq!(
+            findings.len(),
+            3,
+            "expected exactly 3 findings: {findings:?}"
+        );
 
         let missing = findings.iter().filter(|f| f.contains("MISSING")).count();
         let stale = findings.iter().filter(|f| f.contains("STALE")).count();

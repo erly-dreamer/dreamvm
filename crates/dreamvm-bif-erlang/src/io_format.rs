@@ -1658,7 +1658,7 @@ mod gl_routing_tests {
     fn tilde_g_explicit_precision_6_sigfigs() {
         // ~.6g: 6 significant digits, fixed form for values in [0.1, 10000).
         // OTP fwrite_g(3.14159265, _, _, 6, _) -> fixed form "3.14159".
-        let out = fmt("~.6g", vec![Term::from(3.141_592_65f64)]).unwrap();
+        let out = fmt("~.6g", vec![Term::from(std::f64::consts::PI)]).unwrap();
         assert_eq!(out, "3.14159");
     }
 

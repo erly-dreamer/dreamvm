@@ -981,7 +981,6 @@ impl Term {
         }
     }
 
-
     /// Construct a binary `Term` from owned bytes.
     ///
     /// Corresponds to BEAM's `BINARY_EXT`. DREAM's binary representation is

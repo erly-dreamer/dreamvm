@@ -1800,9 +1800,10 @@ impl ProcessTable {
             //
             // OTP: "Spawned as" field in `erl_crash.dump`'s per-process
             // section (`erts/emulator/beam/erl_crash_dump.c::print_process_info`).
-            let spawned_as = proc.initial_call.as_ref().map(|(m, f, a)| {
-                format!("{}:{}/{}", m.atom().as_str(), f.atom().as_str(), a)
-            });
+            let spawned_as = proc
+                .initial_call
+                .as_ref()
+                .map(|(m, f, a)| format!("{}:{}/{}", m.atom().as_str(), f.atom().as_str(), a));
 
             // young_len() + old_len() are O(1) Vec::len() reads -- safe at
             // snapshot time even if a GC is in flight (single-threaded at

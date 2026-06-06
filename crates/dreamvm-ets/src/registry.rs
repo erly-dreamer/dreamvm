@@ -3407,7 +3407,9 @@ mod tests {
             "old name must be removed from index"
         );
         // New name must resolve to the same table.
-        let arc = reg.get_by_name("new_name").expect("new name must be indexed");
+        let arc = reg
+            .get_by_name("new_name")
+            .expect("new name must be indexed");
         assert_eq!(arc.read().unwrap().id, id.0);
     }
 
@@ -3606,7 +3608,8 @@ mod tests {
         assert_eq!(elems.len(), 2);
         assert!(
             matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "$dream_ms"),
-            "first element must be '$dream_ms', got {:?}", elems[0]
+            "first element must be '$dream_ms', got {:?}",
+            elems[0]
         );
     }
 
@@ -3644,11 +3647,13 @@ mod tests {
         assert_eq!(list.len(), 2, "must return 2 results, got {result:?}");
         assert!(
             matches!(&list[0].0, Repr::Int(1)),
-            "first result must be 1, got {:?}", list[0]
+            "first result must be 1, got {:?}",
+            list[0]
         );
         assert!(
             matches!(&list[1].0, Repr::Int(2)),
-            "second result must be 2, got {:?}", list[1]
+            "second result must be 2, got {:?}",
+            list[1]
         );
     }
 

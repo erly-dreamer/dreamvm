@@ -86,6 +86,33 @@ pub struct SecurityConfig {
     pub cookie_mode: CookieMode,
 }
 
+/// Resolved TLS knobs from the `[tls]` table in `dream.toml`.
+///
+/// These apply to Erlang-visible TLS sockets (`ssl:listen/2`,
+/// `ssl:connect/3,4`), distinct from the distribution-channel TLS material
+/// carried in `DistTlsParams`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TlsConfig {
+    /// Whether OCSP stapling is requested by the operator.
+    ///
+    /// When `true`, DREAM emits a `tracing::warn!` once per listen/connect
+    /// call noting that stapling is requested but not yet implemented.
+    /// The knob exists now so operators can assert the policy in their
+    /// `dream.toml` and see the warning rather than silently deploying
+    /// without stapling in a PCI-DSS environment.
+    ///
+    /// OTP analogue: `{stapling, staple | no_staple | map()}` option in
+    /// `ssl:listen/2` and `ssl:connect/3,4` --
+    /// `lib/ssl/src/ssl.erl` line 1550.
+    ///
+    /// Implementation path: `rustls::ServerConfig::with_cert_resolver` + a
+    /// custom `ResolvesServerCert` that attaches a cached `OcspResponse`
+    /// DER blob at handshake time; a background task polls the OCSP responder
+    /// URL from the cert's AIA extension and refreshes the cache before the
+    /// staple expires. See the "OCSP stapling" backlog entry for details.
+    pub stapling: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Environment-variable substitution (#co-1)
 // ---------------------------------------------------------------------------
@@ -232,6 +259,11 @@ pub struct VmConfig {
     /// Security knobs: how to handle a missing `~/.erlang.cookie` (and future
     /// security-related options). See [`CookieMode`].
     pub security: SecurityConfig,
+
+    /// TLS knobs applying to `ssl:listen/2` and `ssl:connect/3,4`
+    /// (`[tls]` table in `dream.toml`). Distinct from `dist.tls` which
+    /// carries the distribution-channel cert material.
+    pub tls: TlsConfig,
 
     /// OTP release environment variables, set by `mix release` / relx scripts
     /// before starting the emulator. `None` for each field when the corresponding
@@ -906,6 +938,8 @@ pub struct DreamToml {
     pub health: HealthTable,
     /// `[security]` table.
     pub security: SecurityTable,
+    /// `[tls]` table.
+    pub tls: TlsTable,
 }
 
 /// `[health]` table: HTTP health probe for k8s deployments.
@@ -955,6 +989,30 @@ pub struct SecurityTable {
     /// falls back to the env rung (`DREAM_COOKIE_MODE`), then the built-in
     /// default (`auto_mint`).
     pub cookie_mode: Option<String>,
+}
+
+/// `[tls]` table: TLS policy knobs for `ssl:listen/2` and `ssl:connect/3,4`.
+///
+/// Distinct from the `[dist]` TLS cert material (which configures the
+/// distribution channel). These knobs apply to application-level TLS sockets.
+///
+/// ```toml
+/// [tls]
+/// stapling = true
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TlsTable {
+    /// `stapling = true` -- request OCSP stapling on TLS sockets.
+    ///
+    /// Default `false` (no stapling). When `true`, DREAM logs a warning that
+    /// stapling is requested but not yet implemented; the connection proceeds
+    /// without stapling. This is a no-op until the rustls OCSP integration
+    /// lands (see backlog "OCSP stapling" entry).
+    ///
+    /// OTP analogue: `{stapling, staple}` in `ssl:listen/2` options --
+    /// `lib/ssl/src/ssl.erl` line 1550.
+    pub stapling: bool,
 }
 
 /// `[cluster]` table: `seed_nodes = ["n1@h", "n2@h"]`.
@@ -1709,6 +1767,12 @@ pub fn resolve(
         health,
         security: SecurityConfig { cookie_mode },
         release,
+        // [tls] table: file rung only (no CLI/env equivalent -- a deployment-
+        // configuration knob, not an operator runtime switch). The resolved
+        // bool is a direct copy of the file field; absent defaults to false.
+        tls: TlsConfig {
+            stapling: file.tls.stapling,
+        },
     }
 }
 
@@ -2985,5 +3049,35 @@ mod tests {
         for mode in [BootMode::Interactive, BootMode::Embedded] {
             assert_eq!(BootMode::parse(mode.as_str()), Some(mode));
         }
+    }
+
+    // -- [tls] stapling knob ---------------------------------------------------
+
+    #[test]
+    fn tls_stapling_true_parses_and_resolves() {
+        let toml = "[tls]\nstapling = true\n";
+        let file = DreamToml::parse(toml).expect("parses");
+        assert!(file.tls.stapling, "file-rung stapling should be true");
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert!(
+            cfg.tls.stapling,
+            "resolved TlsConfig::stapling should be true"
+        );
+    }
+
+    #[test]
+    fn tls_stapling_defaults_to_false_when_absent() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert!(!cfg.tls.stapling, "stapling must default to false");
     }
 }

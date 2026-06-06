@@ -74,9 +74,7 @@ fn atom(s: &str) -> Atom {
 #[test]
 fn phase3_daemon_env_seed_after_ac() {
     let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skipping phase3_daemon_env_seed_after_ac: mise OTP 29.0.1 not installed"
-        );
+        eprintln!("skipping phase3_daemon_env_seed_after_ac: mise OTP 29.0.1 not installed");
         return;
     };
 
@@ -125,10 +123,7 @@ fn phase3_daemon_env_seed_after_ac() {
             BootInstruction::Apply(ApplyEntry {
                 module: atom("ets"),
                 function: atom("insert"),
-                args: vec![
-                    EtfTerm::Atom(atom("ac_tab")),
-                    env_object,
-                ],
+                args: vec![EtfTerm::Atom(atom("ac_tab")), env_object],
             }),
         ],
     };
@@ -142,8 +137,8 @@ fn phase3_daemon_env_seed_after_ac() {
     //
     // We look up the seeded value via a direct ETS lookup on the named table.
     // The key in the set table is the first element of the tuple: {env, myapp, mykey}.
-    use dreamvm_term::{Repr, Term};
     use dreamvm_process::RegName;
+    use dreamvm_term::{Repr, Term};
 
     let atoms = sched.arc_atom_table();
 
@@ -151,9 +146,9 @@ fn phase3_daemon_env_seed_after_ac() {
     let ac_name = atoms.intern("application_controller").expect("atom");
     let ac_pid = match sched.process_table().whereis_name(&ac_name) {
         Some(RegName::Pid(p)) => p,
-        other => panic!(
-            "application_controller must be registered after kernelProcess; got {other:?}"
-        ),
+        other => {
+            panic!("application_controller must be registered after kernelProcess; got {other:?}")
+        }
     };
 
     let tab = Term(Repr::Atom(atoms.intern("ac_tab").expect("atom")));

@@ -134,12 +134,8 @@ fn main() {
         Some("check-bif-duplicates") => {
             exit_on_err(check_bif_duplicates::cmd_check_bif_duplicates())
         }
-        Some("check-compat-matrix") => {
-            exit_on_err(check_compat_matrix::cmd_check_compat_matrix())
-        }
-        Some("check-shim-callers") => {
-            exit_on_err(check_shim_callers::cmd_check_shim_callers())
-        }
+        Some("check-compat-matrix") => exit_on_err(check_compat_matrix::cmd_check_compat_matrix()),
+        Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
         Some("prune-worktrees") => {
             let remaining: Vec<String> = args.collect();
             exit_on_err(prune_worktrees::cmd_prune_worktrees(&remaining))

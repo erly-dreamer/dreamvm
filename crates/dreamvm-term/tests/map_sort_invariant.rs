@@ -258,8 +258,15 @@ fn map_from_pairs_deduplicates_last_value_wins() {
         assert!(is_map_sorted(kv));
         assert_eq!(kv.len(), 2, "duplicate 'x' collapsed");
         // Find 'x' and verify value is 2 (last write wins).
-        let x_val = kv.iter().find(|(k, _)| *k == atom_term("x")).map(|(_, v)| v);
-        assert_eq!(x_val, Some(&Term::from(2i64)), "last value for 'x' must win");
+        let x_val = kv
+            .iter()
+            .find(|(k, _)| *k == atom_term("x"))
+            .map(|(_, v)| v);
+        assert_eq!(
+            x_val,
+            Some(&Term::from(2i64)),
+            "last value for 'x' must win"
+        );
     } else {
         panic!("not a map");
     }

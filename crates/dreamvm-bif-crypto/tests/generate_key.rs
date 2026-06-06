@@ -427,7 +427,11 @@ fn generate_key_eddsa_ed25519_shapes() {
     assert_eq!(pub_bytes.len(), 32, "Ed25519 public key must be 32 bytes");
 
     // Ed25519 private key: 32-byte seed (RFC 8032).
-    assert_eq!(priv_bytes.len(), 32, "Ed25519 private key seed must be 32 bytes");
+    assert_eq!(
+        priv_bytes.len(),
+        32,
+        "Ed25519 private key seed must be 32 bytes"
+    );
 
     // Public key must not be all zeros (sanity check).
     assert!(

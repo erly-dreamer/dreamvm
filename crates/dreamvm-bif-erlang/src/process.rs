@@ -9376,7 +9376,10 @@ mod tests {
             matches!(&cancelled.0, Repr::Int(_)),
             "cancel_timer on a sentinel-wheel ref must return remaining ms, got {cancelled:?}"
         );
-        assert!(pt.timers_mut().is_empty(), "timer must be gone after cancel");
+        assert!(
+            pt.timers_mut().is_empty(),
+            "timer must be gone after cancel"
+        );
     }
 
     /// Post-distribution (live-node wheel): start_timer + cancel_timer

@@ -69,9 +69,10 @@ pub fn cmd_check_shim_callers() -> Result<(), String> {
         // Skip the proc-macro crate: it generates shim names but never calls them.
         // Skip the xtask crate: it is build tooling whose test fixtures contain
         // shim name strings in raw string literals (not real BIF calls).
-        if file_path.components().any(|c| {
-            c.as_os_str() == "dreamvm-bif-macro" || c.as_os_str() == "xtask"
-        }) {
+        if file_path
+            .components()
+            .any(|c| c.as_os_str() == "dreamvm-bif-macro" || c.as_os_str() == "xtask")
+        {
             continue;
         }
         // Skip test directories.
@@ -96,7 +97,9 @@ pub fn cmd_check_shim_callers() -> Result<(), String> {
     }
 
     if violations.is_empty() {
-        eprintln!("check-shim-callers: ok (no direct bif_*_shim calls outside registry declarations)");
+        eprintln!(
+            "check-shim-callers: ok (no direct bif_*_shim calls outside registry declarations)"
+        );
         Ok(())
     } else {
         for v in &violations {
@@ -148,6 +151,12 @@ pub(crate) fn check_line(line: &str) -> Option<String> {
         return None;
     }
 
+    // Suppress function definitions: `fn bif_X_shim(` / `pub fn bif_X_shim(`
+    // etc.  Definitions contain `_shim(` in the signature but are not calls.
+    if trimmed.contains("fn bif_") && trimmed.contains("_shim(") {
+        return None;
+    }
+
     // Extract the shim name for the error message.
     // Walk the line to find `bif_` followed by `_shim(`.
     let shim_name = extract_shim_name(line)?;
@@ -196,9 +205,7 @@ fn workspace_root() -> Result<PathBuf, String> {
     xtask_dir
         .ancestors()
         .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
-        .ok_or_else(|| {
-            "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string()
-        })
+        .ok_or_else(|| "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
         .map(|p| p.to_path_buf())
 }
 
@@ -461,11 +468,7 @@ pub fn bif_pk_verify_4_inner(msg: Term, digest_type: Term, signature: Term, key:
     #[test]
     fn mock_source_tree_inline_registry_passes() {
         let source = "    BifEntry { module: \"crypto\", function: \"hash\", arity: 2, func: bif_hash_2_shim, cost: 10 }\n";
-        let violations: Vec<_> = source
-            .lines()
-            .enumerate()
-            .filter_map(|(_, line)| check_line(line))
-            .collect();
+        let violations: Vec<_> = source.lines().filter_map(check_line).collect();
         assert!(
             violations.is_empty(),
             "inline registry declaration should not be a violation: {violations:?}"

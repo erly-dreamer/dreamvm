@@ -207,8 +207,7 @@ impl Releases {
         let path = releases_path(root);
         let term = build_term(entries);
         let body = format!("%% coding: utf-8\n{}.\n", erly_erl_term::print_term(&term));
-        std::fs::write(&path, body.as_bytes())
-            .map_err(|source| ReleasesError::Io { path, source })
+        std::fs::write(&path, body.as_bytes()).map_err(|source| ReleasesError::Io { path, source })
     }
 }
 
@@ -221,15 +220,11 @@ fn releases_path(root: &Path) -> std::path::PathBuf {
 }
 
 /// Parse a `[{release,...}...]` term from `bytes`.
-fn parse_releases(
-    bytes: &[u8],
-    path: &Path,
-) -> Result<Vec<ReleaseEntry>, ReleasesError> {
-    let terms =
-        erly_erl_term::parse_terms(bytes).map_err(|source| ReleasesError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })?;
+fn parse_releases(bytes: &[u8], path: &Path) -> Result<Vec<ReleaseEntry>, ReleasesError> {
+    let terms = erly_erl_term::parse_terms(bytes).map_err(|source| ReleasesError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
 
     // `file:consult` returns a list of terms; the RELEASES file contains
     // exactly one term: the list of release entries.
@@ -244,7 +239,7 @@ fn parse_releases(
         _ => {
             return Err(ReleasesError::NotAList {
                 path: path.to_path_buf(),
-            })
+            });
         }
     };
 
@@ -282,15 +277,15 @@ fn parse_entry(term: Term, path: &Path) -> Result<ReleaseEntry, ReleasesError> {
         other => {
             return Err(bad(&format!(
                 "first field must be atom 'release', got: {other:?}"
-            )))
+            )));
         }
     }
 
     // Fields 1-3: Name, Vsn, ErtsVsn -- charlist strings.
     let name = term_to_string(it.next().unwrap())
         .ok_or_else(|| bad("Name must be a string (charlist)"))?;
-    let vsn = term_to_string(it.next().unwrap())
-        .ok_or_else(|| bad("Vsn must be a string (charlist)"))?;
+    let vsn =
+        term_to_string(it.next().unwrap()).ok_or_else(|| bad("Vsn must be a string (charlist)"))?;
     let erts_vsn = term_to_string(it.next().unwrap())
         .ok_or_else(|| bad("ErtsVsn must be a string (charlist)"))?;
 
@@ -319,10 +314,7 @@ fn parse_entry(term: Term, path: &Path) -> Result<ReleaseEntry, ReleasesError> {
 }
 
 /// Parse the `Libs` field: `[{AppName, AppVsn, LibDir} | ...]`.
-fn parse_libs(
-    term: Term,
-    path: &Path,
-) -> Result<Vec<AppEntry>, ReleasesError> {
+fn parse_libs(term: Term, path: &Path) -> Result<Vec<AppEntry>, ReleasesError> {
     let bad = |detail: &str| ReleasesError::MalformedEntry {
         path: path.to_path_buf(),
         detail: detail.to_owned(),
@@ -459,10 +451,7 @@ fn string_to_charlist(s: &str) -> Term {
     if s.is_empty() {
         return Term::Nil;
     }
-    let elems: Vec<Term> = s
-        .chars()
-        .map(|c| Term::SmallInteger(c as u8))
-        .collect();
+    let elems: Vec<Term> = s.chars().map(|c| Term::SmallInteger(c as u8)).collect();
     Term::List {
         elements: elems,
         tail: Box::new(Term::Nil),
@@ -586,10 +575,7 @@ permanent}].\n";
             "file must start with OTP-standard encoding comment"
         );
         let trimmed = raw.trim_end();
-        assert!(
-            trimmed.ends_with('.'),
-            "file must end with a full stop"
-        );
+        assert!(trimmed.ends_with('.'), "file must end with a full stop");
     }
 
     // -----------------------------------------------------------------------
@@ -680,9 +666,8 @@ permanent}].\n";
     #[test]
     fn live_otp_releases_file_parses_if_present() {
         // Look for any OTP 29 or similar RELEASES file on disk.
-        let candidate = std::path::Path::new(
-            "/home/devuser/.local/share/mise/installs/erlang/29.0.1",
-        );
+        let candidate =
+            std::path::Path::new("/home/devuser/.local/share/mise/installs/erlang/29.0.1");
         if !candidate.exists() {
             return; // Not installed; skip gracefully.
         }

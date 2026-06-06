@@ -58,8 +58,8 @@ Status key:
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `application` | auto-loaded | Real OTP `application.beam` auto-loaded. The underlying `application_controller` gen_server is intercepted by DREAM's Rust AC (ADR 0012), which is what makes `application:ensure_all_started/1`, `start/1`, `stop/1`, `get_env/2,3`, `set_env/3,4`, `which_applications/0`, and `loaded_applications/0` work. The `application` module itself has no native BIFs; it delegates to `application_controller:*` which is fully intercepted. v0.5 acceptance boots a full Phoenix application tree via this path. |
-| `application_controller` | stubbed (Rust intercept) | All `application_controller:*` calls are intercepted and routed into DREAM's Rust AC. The real OTP `application_controller.beam` is never executed. |
+| `application` | auto-loaded | Real OTP `application.beam` auto-loaded. The underlying `application_controller` gen_server runs as the real OTP process (Rust AC retired by ADR 0012), making `application:ensure_all_started/1`, `start/1`, `stop/1`, `get_env/2,3`, `set_env/3,4`, `which_applications/0`, and `loaded_applications/0` work via standard OTP delegation. v0.5 acceptance boots a full Phoenix application tree via this path. |
+| `application_controller` | auto-loaded | Real OTP `application_controller.beam` auto-loaded. The Rust AC was retired by ADR 0012; DREAM boots the standard OTP application controller and delegates all `application_controller:*` calls through it. |
 | `gen_server` | auto-loaded | DREAM auto-loads the real OTP `gen_server.beam`. Works for typical gen_server usage. Limitation: closures inside gen_server callbacks cannot park on receive (apply_fun trap+resume not yet implemented). |
 | `supervisor` | auto-loaded | Real OTP `supervisor.beam` auto-loaded. Accepts standard child specs; restarts work. Limitation: same apply_fun restriction for supervisors using `check_startspec` with funs. |
 | `gen_statem` | auto-loaded | Real OTP `gen_statem.beam`. Works for standard state-machine usage; apply_fun limitation applies to closure-bearing callback maps. |
