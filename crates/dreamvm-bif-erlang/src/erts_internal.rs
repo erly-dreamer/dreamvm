@@ -67,6 +67,11 @@
 //! | `erts_internal:mc_refill/1` | WIRED (elsewhere) | MAP-comprehension refill; lives in `dreamvm-bif-maps` |
 //! | `erts_internal:prepare_loading/2` | WIRED | Validates .beam bytes; returns opaque prepared-code handle |
 //! | `erts_internal:check_process_code/3` | WIRED | Returns false (DREAM has no old-code tracking) |
+//! | `erts_internal:ets_lookup_binary_info/2` | WIRED (task #122) | Returns `[]`; no binary tracking in DREAM |
+//! | `erts_internal:ets_super_user/1` | WIRED (task #122) | Noop, returns `ok`; no per-process ETS access flags |
+//! | `erts_internal:ets_info_binary/1` | WIRED (task #122) | Returns `[]`; no binary tracking |
+//! | `erts_internal:ets_raw_first/1` | WIRED (task #122) | Delegates to `ets:first` in interp dispatch |
+//! | `erts_internal:ets_raw_next/2` | WIRED (task #122) | Delegates to `ets:next` in interp dispatch |
 //!
 //! ### MISSING -- not yet implemented (deferred with engineering reason)
 //!
@@ -117,11 +122,6 @@
 //! | `erts_internal:crasher/6` | OTP internal crash facility |
 //! | `erts_internal:prepare_loading/2` | WIRED -- see LANDED HERE above |
 //! | `erts_internal:spawn_system_process/3` | WIRED | `crate::process` (spawns + sets `ProcessFlags::system_process`; PROCESS_BIF_REGISTRY) |
-//! | `erts_internal:ets_lookup_binary_info/2` | ETS binary info; ETS-layer |
-//! | `erts_internal:ets_super_user/1` | ETS super user; ETS-layer |
-//! | `erts_internal:ets_info_binary/1` | ETS binary info |
-//! | `erts_internal:ets_raw_first/1` | ETS raw iteration |
-//! | `erts_internal:ets_raw_next/2` | ETS raw iteration |
 //! | `erts_internal:set_code_and_literal_cleaner_prio/1` | Code cleaner prio |
 //! | `erts_internal:system_check/1` | System health check; scheduler-layer |
 //! | `erts_internal:gather_system_check_result/1` | Same |
@@ -141,7 +141,9 @@
 //!   -- 2 additional entries wired as `wants_process = true` process BIFs.
 //! - WIRED via task #117 (noops): gather_alloc_histograms/1, gather_carrier_info/1
 //!   -- 2 additional entries; both return 0 so callers get {error, not_enabled}.
-//! - MISSING (deferred with reason):  ~38
+//! - WIRED via task #122: ets_lookup_binary_info/2, ets_super_user/1,
+//!   ets_info_binary/1, ets_raw_first/1, ets_raw_next/2 -- 5 additional entries.
+//! - MISSING (deferred with reason):  ~33
 //!
 //! The 27 landed here cover all BIFs called by auto-loaded OTP modules that
 //! DREAM runs: `atomics.erl`, `erlang.erl` (binary_to_integer path, time,
@@ -1501,6 +1503,114 @@ pub fn bif_erts_internal_abort_pending_connection(
 }
 
 // ---------------------------------------------------------------------------
+// erts_internal ETS observability stubs  (task #122)
+// ---------------------------------------------------------------------------
+//
+// Five BIFs used by `erts_internal:ets_info_binary/1` (an OTP-internal binary-
+// tracking facility) and `erts_debug` to iterate over raw ETS tables.
+//
+// In DREAM:
+//   - Binary tracking is not implemented; `ets_lookup_binary_info` and
+//     `ets_info_binary` return `[]`.
+//   - `ets_super_user` sets a per-process access-bypass flag in C BEAM;
+//     DREAM has no per-process ETS access flags, so this is a no-op
+//     returning `ok`.
+//   - `ets_raw_first` / `ets_raw_next` bypass lock ordering in C BEAM;
+//     DREAM's single-scheduler model has no locking, so they simply
+//     delegate to `ets:first` / `ets:next` (implemented in
+//     `dreamvm-interp::dispatch_erts_internal_bif` where `EtsRegistry`
+//     is reachable).
+
+/// `erts_internal:ets_lookup_binary_info(Tab, Key) -> BinInfo`.
+///
+/// Returns per-object binary-reference info for the object stored under
+/// `Key` in table `Tab`.  In OTP this calls `db_get_binary_info` on the
+/// table implementation, which returns a list of
+/// `{BinaryRef, RefCount, VirtualHeapSize}` tuples for every sub-binary
+/// held by the object.
+///
+/// DREAM does not track binary references inside ETS objects; return `[]`
+/// (empty list), which is the well-shaped stub: callers like
+/// `erts_internal:ets_info_binary/1` accumulate the results with
+/// `++ Acc` and a consistent `[]` produces a correct empty accumulation.
+///
+/// OTP source: `erts/emulator/beam/erl_db.c:4648`
+///   (`erts_internal_ets_lookup_binary_info_2`);
+///   `erts/preloaded/src/erts_internal.erl:920` (spec).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "ets_lookup_binary_info",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_erts_internal_ets_lookup_binary_info(_tab: Term, _key: Term) -> Result<Term, Exception> {
+    // No binary tracking in DREAM: return [] unconditionally.
+    Ok(Term::nil())
+}
+
+/// `erts_internal:ets_super_user(Bool) -> ok`.
+///
+/// In OTP this sets the `F_ETS_SUPER_USER` flag on the calling process,
+/// bypassing owner / access checks on subsequent ETS BIF calls.  Used by
+/// `erts_internal:ets_info_binary/1` (OTP-internal) to iterate tables
+/// regardless of ownership.
+///
+/// DREAM has no per-process ETS access flags (all access checks are
+/// owner / public / protected comparisons handled inside `EtsRegistry`).
+/// Returning `ok` without setting any flag is correct: the caller only uses
+/// the super-user mode to iterate via `ets_raw_first` / `ets_raw_next`,
+/// which DREAM already allows when the table is accessible in the normal way.
+///
+/// OTP source: `erts/emulator/beam/erl_db.c:4713`
+///   (`erts_internal_ets_super_user_1`);
+///   `erts/preloaded/src/erts_internal.erl:928` (spec: `Bool -> 'ok'`).
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "ets_super_user", arity = 1, cost = 1)]
+pub fn bif_erts_internal_ets_super_user(flag: Term) -> Result<Term, Exception> {
+    // Validate: must be true | false atom.
+    match &flag.0 {
+        Repr::Atom(a) if a.atom().as_str() == "true" || a.atom().as_str() == "false" => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    Ok(ok())
+}
+
+/// `erts_internal:ets_info_binary(Tab) -> BinInfo`.
+///
+/// Returns a list of binary-reference info for all objects in `Tab`.
+/// OTP implements this in pure Erlang on top of `ets_super_user/1`,
+/// `ets_raw_first/1`, `ets_raw_next/2`, and `ets_lookup_binary_info/2`.
+/// The Erlang body in `erts_internal.erl` never calls this entry point
+/// as a BIF -- the pure Erlang `ets_info_binary/1` function body
+/// recursively walks the table itself.
+///
+/// Exposing a Rust stub ensures the atom `erts_internal:ets_info_binary`
+/// resolves to a registered BIF rather than falling through to a NIF error.
+/// Returns `[]` because DREAM does not track ETS binary references.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:947` (pure Erlang);
+/// no C implementation (not a NIF in this form).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "ets_info_binary",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_ets_info_binary(_tab: Term) -> Result<Term, Exception> {
+    Ok(Term::nil())
+}
+
+// NOTE: `erts_internal:ets_raw_first/1` and `erts_internal:ets_raw_next/2`
+// are implemented in `dreamvm-interp::dispatch_erts_internal_bif` (the
+// interp-layer dispatcher) because they need access to `EtsRegistry`, which
+// is threaded through `ProcessBifCtx`.  Plain `#[bif]` functions in this
+// module cannot reach the registry.
+//
+// OTP source:
+//   `erts/emulator/beam/erl_db.c:4672` (`erts_internal_ets_raw_first_1`);
+//   `erts/emulator/beam/erl_db.c:4692` (`erts_internal_ets_raw_next_2`);
+//   `erts/preloaded/src/erts_internal.erl:934,940` (NIF stub specs).
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -2158,4 +2268,67 @@ mod tests {
             "abort_pending_connection must return ok"
         );
     }
+
+    // ---- erts_internal ETS observability stubs (task #122) ----
+
+    /// ets_lookup_binary_info always returns [].
+    ///
+    /// DREAM does not track binary references inside ETS objects.  Callers
+    /// accumulate the result with `++ Acc`; a consistent `[]` is safe.
+    #[test]
+    fn ets_lookup_binary_info_returns_nil() {
+        // Any tab / key combination returns [] since we have no binary tracking.
+        let tab = int(1);
+        let key = atom_named("mykey");
+        let r = bif_erts_internal_ets_lookup_binary_info_inner(tab, key).unwrap();
+        assert_eq!(r, Term::nil(), "ets_lookup_binary_info must return []");
+    }
+
+    /// ets_super_user(true) returns ok.
+    ///
+    /// OTP C sets F_ETS_SUPER_USER on the calling process and returns ok.
+    /// DREAM has no per-process ETS access flags; the call is a no-op.
+    #[test]
+    fn ets_super_user_true_returns_ok() {
+        let r = bif_erts_internal_ets_super_user_inner(atom_named("true")).unwrap();
+        assert_eq!(r, atom_named("ok"));
+    }
+
+    /// ets_super_user(false) returns ok.
+    #[test]
+    fn ets_super_user_false_returns_ok() {
+        let r = bif_erts_internal_ets_super_user_inner(atom_named("false")).unwrap();
+        assert_eq!(r, atom_named("ok"));
+    }
+
+    /// ets_super_user with a non-boolean atom raises badarg.
+    ///
+    /// OTP raises BADARG when the argument is neither the atom `true` nor `false`.
+    #[test]
+    fn ets_super_user_non_boolean_is_badarg() {
+        assert!(
+            bif_erts_internal_ets_super_user_inner(atom_named("maybe")).is_err(),
+            "ets_super_user must reject non-boolean atoms"
+        );
+        assert!(
+            bif_erts_internal_ets_super_user_inner(int(1)).is_err(),
+            "ets_super_user must reject integers"
+        );
+    }
+
+    /// ets_info_binary returns [] for any table argument.
+    ///
+    /// DREAM does not track ETS binary references.
+    #[test]
+    fn ets_info_binary_returns_nil() {
+        let tab = atom_named("some_table");
+        let r = bif_erts_internal_ets_info_binary_inner(tab).unwrap();
+        assert_eq!(r, Term::nil(), "ets_info_binary must return []");
+    }
+
+    // NOTE: ets_raw_first/1 and ets_raw_next/2 are implemented in
+    // `dreamvm-interp::dispatch_erts_internal_bif` (they need `EtsRegistry`).
+    // End-to-end coverage lives in `dreamvm-interp` tests that run with a
+    // full ETS setup.  Smoke tests here cannot use the `_inner()` helpers for
+    // those two BIFs because they are not registered as plain `#[bif]` functions.
 }

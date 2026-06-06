@@ -3109,10 +3109,11 @@ fn dispatch_runtime_bif(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
+    caller_pid: &erly_symbols::Pid,
 ) -> Option<Result<Term, Exception>> {
     // Route erts_internal:* to its own match arm; fall through for erlang:*.
     if module_name == "erts_internal" {
-        return dispatch_erts_internal_bif(func_name, arity, args, ctx);
+        return dispatch_erts_internal_bif(func_name, arity, args, ctx, caller_pid);
     }
     dispatch_erlang_runtime_bif(func_name, arity, args, ctx, bif_resolver)
 }
@@ -3126,6 +3127,7 @@ fn dispatch_erts_internal_bif(
     arity: u32,
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
+    caller_pid: &erly_symbols::Pid,
 ) -> Option<Result<Term, Exception>> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -3234,6 +3236,43 @@ fn dispatch_erts_internal_bif(
             // real implementation checks ctx.code_server for the old gen).
             let _ = ctx;
             Some(Ok(result))
+        }
+
+        // erts_internal:ets_raw_first(Tab) -> Key | '$end_of_table'
+        //
+        // OTP: like ets:first/1 but uses the table's `db_raw_first` method
+        // which bypasses the safe_fixtable lock ordering.  In DREAM, locking
+        // is a no-op and `raw_first` is identical to `first`.  The "raw"
+        // variant is used by `erts_internal:ets_info_binary/1` to iterate over
+        // all keys while the `ets_super_user` flag is set (suppresses access
+        // checks).  For DREAM's v0.6 model (no access-check bypass needed),
+        // delegating directly to `EtsRegistry::first` is fully correct.
+        //
+        // OTP source: `erts/emulator/beam/erl_db.c:4672`
+        //   `erts_internal_ets_raw_first_1`;
+        //   `erts/preloaded/src/erts_internal.erl:934` (NIF stub spec).
+        ("ets_raw_first", 1) => {
+            let ets = ctx.ets_registry.as_mut()?;
+            let result = ets
+                .first(&args[0], caller_pid)
+                .map_err(|e| e.into_exception());
+            Some(result)
+        }
+
+        // erts_internal:ets_raw_next(Tab, Key) -> Key | '$end_of_table'
+        //
+        // OTP: like ets:next/2 but uses `db_raw_next`.  DREAM delegates to
+        // `EtsRegistry::next` for the same reasons as `ets_raw_first`.
+        //
+        // OTP source: `erts/emulator/beam/erl_db.c:4692`
+        //   `erts_internal_ets_raw_next_2`;
+        //   `erts/preloaded/src/erts_internal.erl:940` (NIF stub spec).
+        ("ets_raw_next", 2) => {
+            let ets = ctx.ets_registry.as_mut()?;
+            let result = ets
+                .next(&args[0], caller_pid, args[1].clone())
+                .map_err(|e| e.into_exception());
+            Some(result)
         }
 
         _ => None,
@@ -7316,8 +7355,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args: Vec<Term> = (0..arity as usize)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
+        let caller_pid = self.process.pid.inner().clone();
         let rt_result = self.proc_ctx.as_mut().and_then(|ctx| {
-            dispatch_runtime_bif(module_name, func_name, arity, &args, ctx, self.bif_table)
+            dispatch_runtime_bif(
+                module_name,
+                func_name,
+                arity,
+                &args,
+                ctx,
+                self.bif_table,
+                &caller_pid,
+            )
         })?;
         trace_dispatch(
             if is_tail { "CallExtOnly" } else { "CallExt" },
@@ -14194,6 +14242,7 @@ mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
+    use dreamvm_ets::{TableOptions, TableType};
     use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, Label, Operand, Register, lower};
     use dreamvm_loader::parse_beam;
     use dreamvm_term::{AtomIndex, FunClosure, Repr, Term};
@@ -21386,6 +21435,218 @@ mod tests {
         panic!(
             "selective receive did not return `go` within 10 resume slots; \
              the scheduler is not resuming through the non-matching messages correctly"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:ets_raw_first/1 + ets_raw_next/2 (task #122)
+    //
+    // These BIFs are dispatched through `dispatch_erts_internal_bif` and need
+    // `EtsRegistry` access via `ProcessBifCtx`.  The tests below set up a
+    // minimal `ProcessBifCtx` with a real `EtsRegistry` and call
+    // `dispatch_erts_internal_bif` directly, bypassing the interpreter loop.
+    // -----------------------------------------------------------------------
+
+    /// Helper: build a minimal ProcessBifCtx with a real EtsRegistry.
+    fn make_ets_ctx<'a>(
+        table: &'a mut ProcessTable,
+        bif_table: &'a ProcessBifTable,
+        atom_table: &'a AtomTable,
+        ets_bif_table: &'a EtsBifTable,
+        ets_registry: &'a mut EtsRegistry,
+    ) -> ProcessBifCtx<'a> {
+        ProcessBifCtx {
+            table,
+            process_bif_table: bif_table,
+            atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: Some(ets_bif_table),
+            ets_registry: Some(ets_registry),
+            ets_ho_bif_table: None,
+            module_table: None,
+            code_server: None,
+            code_path: None,
+            loaded_modules: Vec::new(),
+            init_args: None,
+            port_table: None,
+            ac_query: None,
+            halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
+        }
+    }
+
+    /// Helper: make a test ERL PID without requiring a ProcessTable.
+    fn test_owner_pid() -> erly_symbols::Pid {
+        erly_symbols::Pid::new(
+            "nonode@nohost".parse::<erly_symbols::Atom>().unwrap(),
+            99,
+            0,
+            0,
+        )
+    }
+
+    /// `erts_internal:ets_raw_first/1` on an empty table returns `'$end_of_table'`.
+    #[test]
+    fn ets_raw_first_empty_table_returns_end_of_table() {
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(atom_table.clone());
+        let ets_bif_table = EtsBifTable::new();
+        let mut reg = EtsRegistry::new();
+        let owner_erl = test_owner_pid();
+
+        // Create an empty set table (anonymous: name is just an atom used as Tid term).
+        let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_test").unwrap());
+        let table_opts = TableOptions {
+            table_type: TableType::Set,
+            ..TableOptions::default()
+        };
+        let tid = reg
+            .new_table(tab_name, table_opts, owner_erl.clone())
+            .unwrap();
+        let tid_term = tid.to_term();
+
+        let mut ctx = make_ets_ctx(
+            &mut process_table,
+            &process_bif_table,
+            &atom_table,
+            &ets_bif_table,
+            &mut reg,
+        );
+        let result =
+            dispatch_erts_internal_bif("ets_raw_first", 1, &[tid_term], &mut ctx, &owner_erl);
+        let end_of_table = Term::atom(erly_symbols::Atom::from_utf8(b"$end_of_table").unwrap());
+        assert_eq!(
+            result,
+            Some(Ok(end_of_table)),
+            "ets_raw_first on empty table must return '$end_of_table'"
+        );
+    }
+
+    /// `erts_internal:ets_raw_first/1` on a populated table returns the first key.
+    ///
+    /// Inserts three entries and checks that `ets_raw_first` returns a term that
+    /// is a key in the table (exact order depends on table type).
+    #[test]
+    fn ets_raw_first_populated_table_returns_a_key() {
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(atom_table.clone());
+        let ets_bif_table = EtsBifTable::new();
+        let mut reg = EtsRegistry::new();
+        let owner_erl = test_owner_pid();
+
+        let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_test_pop").unwrap());
+        let table_opts = TableOptions {
+            table_type: TableType::Set,
+            ..TableOptions::default()
+        };
+        let tid = reg
+            .new_table(tab_name, table_opts, owner_erl.clone())
+            .unwrap();
+        let tid_term = tid.to_term();
+
+        // Insert three key-value pairs.  Key is always element 1 of the tuple.
+        for k in 1..=3i64 {
+            let obj = Term(Repr::Tuple(vec![
+                Term(Repr::Int(k)),
+                Term(Repr::Int(k * 10)),
+            ]));
+            reg.insert(&tid_term, &owner_erl, obj).unwrap();
+        }
+
+        let mut ctx = make_ets_ctx(
+            &mut process_table,
+            &process_bif_table,
+            &atom_table,
+            &ets_bif_table,
+            &mut reg,
+        );
+        let result =
+            dispatch_erts_internal_bif("ets_raw_first", 1, &[tid_term], &mut ctx, &owner_erl);
+        let end_of_table = Term::atom(erly_symbols::Atom::from_utf8(b"$end_of_table").unwrap());
+        let key = result.unwrap().unwrap();
+        assert_ne!(
+            key, end_of_table,
+            "ets_raw_first on non-empty table must return a key"
+        );
+        // Key must be one of 1..=3.
+        assert!(
+            matches!(&key.0, Repr::Int(n) if (1..=3).contains(n)),
+            "key must be in 1..=3, got {key:?}"
+        );
+    }
+
+    /// `erts_internal:ets_raw_next/2` returns `'$end_of_table'` after the last key.
+    #[test]
+    fn ets_raw_next_after_last_key_returns_end_of_table() {
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(atom_table.clone());
+        let ets_bif_table = EtsBifTable::new();
+        let mut reg = EtsRegistry::new();
+        let owner_erl = test_owner_pid();
+
+        let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_next_test").unwrap());
+        let table_opts = TableOptions {
+            table_type: TableType::Set,
+            ..TableOptions::default()
+        };
+        let tid = reg
+            .new_table(tab_name, table_opts, owner_erl.clone())
+            .unwrap();
+        let tid_term = tid.to_term();
+
+        // Insert one entry with key 42.
+        let obj = Term(Repr::Tuple(vec![Term(Repr::Int(42)), Term(Repr::Int(0))]));
+        reg.insert(&tid_term, &owner_erl, obj).unwrap();
+
+        // first -> 42
+        let first_key = {
+            let mut ctx = make_ets_ctx(
+                &mut process_table,
+                &process_bif_table,
+                &atom_table,
+                &ets_bif_table,
+                &mut reg,
+            );
+            dispatch_erts_internal_bif(
+                "ets_raw_first",
+                1,
+                std::slice::from_ref(&tid_term),
+                &mut ctx,
+                &owner_erl,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(first_key, Term(Repr::Int(42)));
+
+        // next(42) -> '$end_of_table'
+        let mut ctx2 = make_ets_ctx(
+            &mut process_table,
+            &process_bif_table,
+            &atom_table,
+            &ets_bif_table,
+            &mut reg,
+        );
+        let next_result = dispatch_erts_internal_bif(
+            "ets_raw_next",
+            2,
+            &[tid_term, first_key],
+            &mut ctx2,
+            &owner_erl,
+        );
+        let end_of_table = Term::atom(erly_symbols::Atom::from_utf8(b"$end_of_table").unwrap());
+        assert_eq!(
+            next_result,
+            Some(Ok(end_of_table)),
+            "ets_raw_next after last key must return '$end_of_table'"
         );
     }
 }
