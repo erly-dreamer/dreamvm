@@ -126,6 +126,11 @@ static B1B_TEARDOWN_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/b1b_teardow
 // config_change/3 (optional), exercising the undef-catch->ok path.
 static CFG_RELOAD_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/cfg_reload_driver.beam");
 static CFG_RELOAD_CB_BEAM: &[u8] = include_bytes!("../fixtures/cfg_reload_cb.beam");
+// Task #96 v2: callback module DOES export config_change/3; verifies OTP's
+// do_config_change actually invokes it (application_controller.erl:1823).
+static CFG_RELOAD_DRIVER_V2_BEAM: &[u8] =
+    include_bytes!("../fixtures/cfg_reload_driver_v2.beam");
+static CFG_RELOAD_CB_V2_BEAM: &[u8] = include_bytes!("../fixtures/cfg_reload_cb_v2.beam");
 
 // ---------------------------------------------------------------------------
 // v0.4 A1a opcode-coverage fixtures.
@@ -434,6 +439,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Task #96 config reload driver + callback module.
         "cfg_reload_driver" => CFG_RELOAD_DRIVER_BEAM,
         "cfg_reload_cb" => CFG_RELOAD_CB_BEAM,
+        // Task #96 v2: callback exports config_change/3; exercises callback invocation path.
+        "cfg_reload_driver_v2" => CFG_RELOAD_DRIVER_V2_BEAM,
+        "cfg_reload_cb_v2" => CFG_RELOAD_CB_V2_BEAM,
         // v0.4 A1a opcode-coverage fixtures.
         "jump_test" => JUMP_TEST_BEAM,
         "function_clause_test" => FUNCTION_CLAUSE_TEST_BEAM,
@@ -566,7 +574,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_construct",
         "bin_match",
         "cfg_reload_cb",
+        "cfg_reload_cb_v2",
         "cfg_reload_driver",
+        "cfg_reload_driver_v2",
         "compare",
         "cons_ops_test",
         "cross_module_try_callee",
@@ -803,7 +813,9 @@ mod tests {
             "b1b_teardown_app",
             "b1b_teardown_driver",
             "cfg_reload_cb",
+            "cfg_reload_cb_v2",
             "cfg_reload_driver",
+            "cfg_reload_driver_v2",
             "bignum_arith",
             "bignum_literal",
             "compare",

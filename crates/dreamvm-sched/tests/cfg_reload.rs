@@ -234,3 +234,142 @@ fn cfg_reload_driver_returns_pass() {
         "cfg_reload_driver:run/0 must return `pass`, got: {result:?}"
     );
 }
+
+/// Boot a scheduler with OTP ebin dirs, register the v2 fixtures (callback
+/// module exports `config_change/3`), and run `cfg_reload_driver_v2:run/0`.
+///
+/// The v2 path exercises OTP's `do_config_change` invoking the callback
+/// directly (application_controller.erl:1823).  The callback stores its args
+/// in `persistent_term`; the driver reads them back and verifies the diff.
+fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
+    let ebins = collect_otp_ebin_dirs(otp_root);
+    assert!(
+        !ebins.is_empty(),
+        "expected at least one ebin dir under {}/lib",
+        otp_root.display()
+    );
+
+    let atom_table = AtomTable::default();
+    let bif_table = BifTable::new();
+    let mut sched = Scheduler::new(atom_table, bif_table);
+
+    for ebin in &ebins {
+        sched.code_path_mut().add_pathz(ebin.clone());
+    }
+
+    // Boot the real OTP AC gen_server + logger_server (same preamble as v1).
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+        .expect("kernel.app must be on the code path");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+
+    let boot_script = BootScript {
+        name: "cfg_reload_v2_ac_boot".into(),
+        version: "1.0".into(),
+        instructions: vec![
+            BootInstruction::KernelProcess(KernelProcessEntry {
+                name: atom("application_controller"),
+                module: atom("application_controller"),
+                function: atom("start"),
+                args: vec![packed_kernel],
+            }),
+            BootInstruction::KernelProcess(KernelProcessEntry {
+                name: atom("logger"),
+                module: atom("logger_server"),
+                function: atom("start_link"),
+                args: vec![],
+            }),
+        ],
+    };
+
+    if let Err(e) = BootExecutor::new(&mut sched).run(&boot_script) {
+        panic!("cfg_reload_v2: real-AC boot failed: {e}");
+    }
+
+    // Register cfg_reload_cb_v2 (the callback module WITH config_change/3).
+    let cb_bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_cb_v2");
+    let cb_repr = parse_beam(cb_bytes).expect("cfg_reload_cb_v2.beam must parse");
+    let cb_module: DreamModule = lower(
+        &cb_repr,
+        &TableLowerer(sched.atom_table()),
+        &BifTable::new(),
+    )
+    .expect("cfg_reload_cb_v2.beam must lower");
+    sched.register_module(Arc::new(cb_module));
+
+    let bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_driver_v2");
+    let repr = parse_beam(bytes).expect("cfg_reload_driver_v2.beam must parse");
+    let module: DreamModule = lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
+        .expect("cfg_reload_driver_v2.beam must lower");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    for _ in 0..500_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return value;
+            }
+            RunResult::Exception(pid, err) if pid == entry => {
+                panic!("cfg_reload_driver_v2 raised: {err:?}");
+            }
+            RunResult::Drained => panic!(
+                "run queue drained before cfg_reload_driver_v2 exited\n{}",
+                sched.render_process_snapshot()
+            ),
+            RunResult::NodeTerminated(reason) => {
+                panic!("node terminated: {reason:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("cfg_reload_driver_v2 did not finish within 500_000 scheduler slots");
+}
+
+/// `config_change/3` callback invocation -- full path through real OTP AC.
+///
+/// Boots the real OTP `application_controller` gen_server, starts
+/// `cfg_reload_app_v2` (mod = `cfg_reload_cb_v2`), mutates one env key, and
+/// calls `config_change(EnvBefore)`.
+///
+/// Because `cfg_reload_cb_v2` exports `config_change/3`, OTP's
+/// `do_config_change` (application_controller.erl:1823) must invoke it with
+/// `Changed = [{greeting, world}], New = [], Removed = []`.  The callback
+/// stores its args in `persistent_term`; the driver reads them back and
+/// returns `pass` only when the args match exactly.
+///
+/// This test verifies the end-to-end callback invocation path, as opposed to
+/// `cfg_reload_driver_returns_pass` which only exercises the undef-catch path
+/// (no `config_change/3` exported).
+///
+/// OTP citations:
+///   `application_controller.erl:1823` -- `case catch Mod:config_change(...)`
+///   `application_controller.erl:1829` -- `{'EXIT', {undef, _}} -> ok` (NOT hit here)
+///   `release_handler.erl:1166` -- canonical caller sequence.
+///
+/// Skip when OTP 29.0.1 ebin is not installed.
+#[test]
+fn cfg_reload_callback_invoked_with_correct_diff() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "SKIP cfg_reload_callback_invoked_with_correct_diff: OTP 29.0.1 not installed at \
+             ~/.local/share/mise/installs/erlang/29.0.1"
+        );
+        return;
+    };
+
+    let result = run_cfg_reload_driver_v2(&otp_root);
+
+    assert!(
+        matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "pass"),
+        "cfg_reload_driver_v2:run/0 must return `pass`, got: {result:?}"
+    );
+}

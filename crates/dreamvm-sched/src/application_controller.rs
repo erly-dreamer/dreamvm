@@ -595,14 +595,15 @@ impl ApplicationController {
     ///   `config_change/3` is an `optional_callback`; `{'EXIT', {undef, _}}`
     ///   is treated as `ok`.
     ///
-    /// **Chain A dependency**: The BEAM callback invocation requires a running
-    /// OTP `application_controller` gen_server (Chain A, task #36). Until
-    /// Chain A lands, this implementation computes the diff correctly but
-    /// **skips the callback** for apps with a `mod` key whose env changed.
-    /// This is OTP-faithful for the majority case: most applications do not
-    /// define `config_change/3` (it is optional), so the undef-catch path
-    /// fires and the result is `ok`. Apps that DO define the callback will not
-    /// receive it until Chain A ships; this is documented in backlog.md.
+    /// **Note**: This Rust-AC method is used only for unit-level diff and
+    /// env-change tests. In production the real OTP `application_controller`
+    /// gen_server handles the call end-to-end (Chain A #36 landed): OTP's
+    /// `do_config_change` (application_controller.erl:1797) invokes the Erlang
+    /// callback directly. The Rust-AC cannot dispatch to Erlang, so apps with
+    /// a `mod` key that changed env return `ok` here (matches the undef-catch
+    /// path for the common case). The live callback invocation path is
+    /// exercised by `cfg_reload_callback_invoked_with_correct_diff` in
+    /// `dreamvm-sched/tests/cfg_reload.rs`.
     ///
     /// Library apps (no `mod` key) return `{error, {module_not_defined, App}}`
     /// per OTP semantics (application_controller.erl:1828 `{ok, []}` clause).
@@ -656,10 +657,10 @@ impl ApplicationController {
                     ])));
                 }
                 Some(_mod_callback) => {
-                    // App has a callback module. Chain A dependency: cannot invoke
-                    // Mod:config_change/3 from the Rust-AC. Treat as ok (matches
-                    // the optional-callback undef-catch path for the common case
-                    // where config_change/3 is not defined).
+                    // App has a callback module. The Rust-AC cannot dispatch to
+                    // Erlang; return ok (matches the undef-catch path for apps
+                    // that do not export config_change/3). The live path through
+                    // the real OTP AC gen_server handles actual invocation.
                 }
                 None => {
                     // Application not found (shouldn't happen for a running app).
@@ -2330,9 +2331,13 @@ mod tests {
 
     #[test]
     fn config_change_returns_ok_for_app_with_mod_and_changed_env() {
-        // An app WITH a mod callback whose env changed: the Rust-AC returns ok
-        // (treating as the optional undef-catch path -- Chain A dependency for
-        // real callback invocation per backlog #96).
+        // An app WITH a mod callback whose env changed: the Rust-AC's own
+        // config_change() returns ok for this case (treats as the optional
+        // undef-catch path since the Rust-AC cannot dispatch to Erlang).
+        // The real callback invocation path is exercised end-to-end by the
+        // cfg_reload_callback_invoked_with_correct_diff integration test in
+        // dreamvm-sched/tests/cfg_reload.rs, which routes through the live OTP
+        // application_controller gen_server (application_controller.erl:1823).
         let (mut ctrl, mut ets, atoms) = setup();
         let modidx = atoms.intern("my_mod").unwrap();
         let keys = AppKeys {
@@ -2355,7 +2360,7 @@ mod tests {
             &mut ets,
             &atoms,
         );
-        // config_change must return ok (Chain A dependency: callback not invoked).
+        // Rust-AC returns ok for apps with a callback mod (cannot dispatch to Erlang).
         let result = ctrl.config_change(&env_before, &ets, &atoms);
         assert_eq!(result, intern(&atoms, "ok"));
     }
