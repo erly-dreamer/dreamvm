@@ -45,6 +45,7 @@
 mod application_controller;
 mod boot_executor;
 pub mod controllers;
+mod environment;
 mod module_registry;
 mod pool;
 pub mod queue;
@@ -56,6 +57,7 @@ pub use application_controller::{
     pack_app_descriptor_etf, pack_app_descriptor_term,
 };
 pub use boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
+pub use environment::Environment;
 pub use module_registry::ModuleRegistry;
 pub use pool::Pool;
 pub use queue::{Priority, PriorityQueue};
@@ -107,20 +109,17 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
-use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
-use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
-use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
+use dreamvm_bif_erlang::{BifTable, ExportRegistry};
 use dreamvm_code_server::{CodePath, CodeServer};
 use dreamvm_config::BootMode;
 use dreamvm_error::Class as ExceptionClass;
-use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
+use dreamvm_ets::EtsRegistry;
 use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{Dispatcher, ProcessBifCtx, ProcessImpl, SchedulerInfo, SchedulingPolicy};
 use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::{PortMessage, PortTable};
 use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, ProcessTable};
-use dreamvm_resources::async_bif::AsyncBifVmState;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 use dreamvm_resources::{
     DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, inet_async_inbox,
@@ -329,53 +328,27 @@ pub struct NoprocReply {
 /// At v0.2 this owns one concrete pool. The multi-pool enum pattern
 /// (per `docs/crates/dreamvm-sched.md`) is infrastructure-ready but
 /// only `LatencyPolicy` is populated.
+///
+/// After Phase 3 of the god-object decomposition the field set is:
+///   - `pool`, `table` -- run-loop state
+///   - `env: Environment` -- VM-wide shared state (atoms, BIF tables, ETS,
+///     module registry, code server, persistent terms, VM registries)
+///   - `port_table`, `application_controller` -- I/O glue + OTP services
+///     (will move to `SchedulerIo` / `ControllerSet` in Phases 4-5)
+///   - `pending_dist_replies`, `dist_inbox_*`, `pending_halt` -- I/O glue
+///
+/// See `docs/design/sched-decomposition.md` for the full decomposition plan.
 pub struct Scheduler {
     /// The single concrete latency pool.
     pool: Pool<LatencyPolicy>,
     /// The shared process table (lifecycle registry).
     table: ProcessTable,
-    /// Atom table shared between the scheduler and the `ProcessTable`.
-    ///
-    /// Wrapped in `Arc` so both parties intern atoms into the same underlying
-    /// table, keeping atom indices comparable across the two subsystems. The
-    /// `AtomTable` uses interior mutability (`intern(&self)`), so the `Arc`
-    /// is sufficient without an additional lock wrapper.
-    atom_table: Arc<AtomTable>,
-    /// BIF dispatch table (shared; all processes on this scheduler use it).
-    bif_table: BifTable,
-    /// Process-aware BIF dispatch table.
-    ///
-    /// Holds BIFs that need access to the `ProcessTable` at call time:
-    /// `erlang:spawn/3`, `erlang:send/2`, `erlang:self/0`. Separate from
-    /// `bif_table` because their function signature carries `&mut ProcessTable`
-    /// which the pure `BifFn` type cannot accommodate.
-    process_bif_table: ProcessBifTable,
-    /// Higher-order `lists:*` BIF dispatch table (v0.4 A4).
-    lists_ho_bif_table: ListsHoBifTable,
-    /// Higher-order `maps:*` BIF dispatch table (v0.4 A4).
-    maps_ho_bif_table: MapsHoBifTable,
-    /// ETS BIF dispatch table (A5 fix-pass).
-    ///
-    /// Routes `ets:*` external calls (new, insert, lookup, ...) through the
-    /// `EtsRegistry` at execution time. Owned by the scheduler so each slot's
-    /// `ProcessBifCtx` can borrow it.
-    ets_bif_table: EtsBifTable,
-    /// ETS higher-order BIF dispatch table (A5 fix-pass: ets:foldl/3, ets:foldr/3).
-    ets_ho_bif_table: EtsHoBifTable,
-    /// Per-VM ETS registry (A5 fix-pass).
-    ///
-    /// Owns all live ETS tables for this scheduler's VM. Each process slot's
-    /// `ProcessBifCtx` receives a `&mut EtsRegistry` borrow.
-    ets_registry: EtsRegistry,
-    /// Per-Scheduler module + export view (Phase 1 of the dreamvm-sched
-    /// god-object decomposition; see `docs/design/sched-decomposition.md`).
-    ///
-    /// Bundles the cross-module dispatch table (used by `CallExt` /
-    /// `CallExtOnly` and by `register_module`) with the per-Scheduler
-    /// `erlang:function_exported/3` answer-set. The `Arc<HashMap>`
-    /// snapshot inside is cloned into each `ProcessBifCtx` slot so all
-    /// processes on this scheduler share the same dispatch view.
-    modules: ModuleRegistry,
+    /// VM environment: atoms, BIF tables, ETS registry, module registry,
+    /// code server, code path, persistent terms, and VM-wide registries.
+    /// Bundled here as the first step toward `Arc<Environment>` for
+    /// multi-scheduler sharing (Phase 3 of the god-object decomposition;
+    /// see `docs/design/sched-decomposition.md`).
+    env: Environment,
     /// Port ownership registry (post-mortem #4).
     ///
     /// Tracks which ports are owned by which process. When a process exits,
@@ -395,30 +368,6 @@ pub struct Scheduler {
     /// tests that trigger this are `#[ignore]`d pending a proper pre-boot
     /// `kernelProcess(application_controller)` setup).
     application_controller: ApplicationController,
-    /// On-demand code loading: the runtime module registry + search path (D1b).
-    ///
-    /// When a cross-module dispatch misses (the interpreter returns
-    /// [`InterpError::ModuleNotLoaded`]), `run_one` resolves the module on
-    /// `code_path`, reads + parses + lowers the `.beam`, registers it in both
-    /// `code_server` (the two-version registry, for purge/reload) AND
-    /// `module_table` (the interpreter's dispatch table), then re-runs the slot.
-    /// This is DREAM's `error_handler:undefined_function/3` ->
-    /// `code:ensure_loaded/1` auto-load hook.
-    ///
-    /// The same registry backs the `code:*` BIFs (`ensure_loaded/1`,
-    /// `load_file/1`, `which/1`, `get_path/0`, `add_path*`).
-    code_server: CodeServer,
-    /// The ordered list of `ebin` directories searched for `<module>.beam`.
-    code_path: CodePath,
-    /// The parsed command-line flags `init:get_argument/1` reads back.
-    ///
-    /// Defaults to empty. The CLI calls [`Scheduler::set_init_args`] after
-    /// it parses the `--vm-args` file and any inline forward-compat
-    /// `-flag value` tokens. Threaded into each slot's `ProcessBifCtx` so
-    /// the `init:*` dispatch intercept can answer
-    /// `init:get_argument(progname) -> {ok, [["foo"]]}` when the operator
-    /// passed `-progname foo`.
-    init_args: dreamvm_interp::InitArgs,
     /// Pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).
     ///
     /// Accumulated by [`Self::apply_dist_events`] when a `DistEvent::MonitorP`
@@ -469,63 +418,6 @@ pub struct Scheduler {
     ///
     /// Convention: `>= 0` = exit code; `-1` = reboot requested.
     pending_halt: Option<i32>,
-    /// Per-VM persistent-term store (Chain S Phase 1).
-    persistent_term_table: Arc<PtTable>,
-    /// Per-VM lifecycle + trace registries (task #39 -- Phase 1.5).
-    ///
-    /// Holds the cookie store, `is_alive` override, live-node atom, and
-    /// trace pattern registry that previously lived as process-wide
-    /// `OnceLock` statics in `dreamvm_bif_erlang::{lifecycle, trace}`.
-    /// The Scheduler installs this Arc into the per-thread
-    /// `vm_registries::CURRENT_VM` slot around every dispatch step so
-    /// BIFs that previously read the static globals now route through
-    /// the VM-local state. Cross-VM isolation is preserved because each
-    /// Scheduler owns its own `Arc<VmRegistries>`.
-    vm_registries: Arc<VmRegistries>,
-    /// Per-VM socket-delivery registry (task #39e -- Phase 2).
-    ///
-    /// Holds the active-mode socket registration table that previously lived
-    /// as `dreamvm_resources::socket_delivery::REGISTRY`, a process-wide
-    /// `OnceLock<Mutex<_>>`.  The Scheduler installs this `Arc` into the
-    /// per-thread `socket_delivery::CURRENT_REGISTRY` slot around every
-    /// dispatch step, mirroring the [`VmRegistries`] discipline. Two
-    /// Schedulers in the same process therefore see distinct registration
-    /// ids, distinct buffered messages, and never cross-deliver.
-    ///
-    /// The drain call in [`Scheduler::deliver_async_io_messages`] uses this
-    /// `Arc` directly (`socket_delivery_registry.drain()`) rather than going
-    /// through the thread-local, which keeps the hot path off the
-    /// `CURRENT_REGISTRY` lookup.
-    socket_delivery_registry: Arc<SocketDeliveryRegistry>,
-    /// Per-VM async-BIF attribution state (task #39e -- Phase 2).
-    ///
-    /// Holds the current-slot pid used by socket/TLS BIFs (`tcp.rs`,
-    /// `tls.rs`) to stamp newly-created resources with their owner via
-    /// `async_bif::owning_pid_attribution`.  Previously the pid lived in a
-    /// bare `thread_local!` on `dreamvm_resources::async_bif`; that gave
-    /// effective per-scheduler isolation because each Scheduler owned its
-    /// OS thread, but the model broke once two Schedulers could share a
-    /// thread.  The `Arc` per Scheduler gives each VM its own backing
-    /// storage; install/clear around the slot mirrors the discipline used
-    /// for `VmRegistries` and `SocketDeliveryRegistry`.
-    async_bif_vm_state: Arc<AsyncBifVmState>,
-    /// Distribution buffer busy limit in bytes, from `+zdbbl`.
-    ///
-    /// Threaded into `ProcessBifCtx::scheduler_info` each slot so
-    /// `erlang:system_info(dist_buf_busy_limit)` returns the configured value.
-    /// Default: 1 048 576 (OTP's `ERTS_DE_BUSY_LIMIT`, dist.h:213).
-    dist_buf_busy_limit: u64,
-    /// Code-loading mode (`-mode interactive | embedded`), from `VmConfig::boot.boot_mode`.
-    ///
-    /// `Interactive` (the default) enables on-demand loading: a `ModuleNotLoaded`
-    /// miss triggers `ensure_module_loaded` to search the code path.
-    /// `Embedded` disables on-demand loading: a `ModuleNotLoaded` miss arms
-    /// `failed_autoload` directly so the re-run raises a catchable `undef`
-    /// without touching the disk.
-    ///
-    /// OTP reference: `code.erl:ensure_loaded/1` -- `embedded -> {error, embedded}`.
-    /// Task #109.
-    boot_mode: BootMode,
 }
 
 impl Scheduler {
@@ -632,8 +524,6 @@ impl Scheduler {
             &export_registry,
         );
 
-        let ets_registry = EtsRegistry::new();
-        let application_controller = ApplicationController::new(controller_pid);
         // Chain A #36 item 3: `ac_tab` is no longer pre-created by
         // `Scheduler::new`. The real OTP `application_controller.beam`
         // `init/2` calls `ets:new(ac_tab, [set, public, named_table, ...])`
@@ -642,39 +532,32 @@ impl Scheduler {
         // still happens on demand for pre-AC Rust-side env seeding; the
         // boot-script-time-ordering of those seeds vs the AC kernelProcess
         // directive is the substrate follow-on tracked in plan.md.
+        let application_controller = ApplicationController::new(controller_pid);
+
+        // Bundle the 17 VM-environment fields into an `Environment` value.
+        // The `dispatch_table` Arc<HashMap> and `export_registry` Arc are passed
+        // into `Environment::new` which wraps them in a `ModuleRegistry`.
+        let env = Environment::new(
+            Arc::clone(&atom_table),
+            bif_table,
+            dispatch_table,
+            export_registry,
+            EtsRegistry::new(),
+        );
 
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
 
         Self {
             pool: Pool::new(),
             table,
-            atom_table,
-            bif_table,
-            process_bif_table: ProcessBifTable::new(),
-            lists_ho_bif_table: ListsHoBifTable::new(),
-            maps_ho_bif_table: MapsHoBifTable::new(),
-            ets_bif_table: EtsBifTable::new(),
-            ets_ho_bif_table: EtsHoBifTable::new(),
-            ets_registry,
-            modules: ModuleRegistry::new(dispatch_table, export_registry),
+            env,
             port_table: PortTable::new(),
             application_controller,
-            code_server: CodeServer::new(),
-            code_path: CodePath::new(),
-            init_args: dreamvm_interp::InitArgs::new(),
             dist_inbox_tx,
             dist_inbox_rx,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             pending_dist_replies: Vec::new(),
             pending_halt: None,
-            persistent_term_table: Arc::new(PtTable::new()),
-            vm_registries: Arc::new(VmRegistries::new()),
-            socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
-            async_bif_vm_state: Arc::new(AsyncBifVmState::new()),
-            // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 (dist.h:213).
-            dist_buf_busy_limit: 1_048_576,
-            // OTP default: interactive (on-demand loading enabled).
-            boot_mode: BootMode::Interactive,
         }
     }
 
@@ -685,7 +568,7 @@ impl Scheduler {
     /// actual `Arc<VmRegistries>` before the first dispatch slot
     /// installs it into the per-thread slot.
     pub fn vm_registries(&self) -> Arc<VmRegistries> {
-        Arc::clone(&self.vm_registries)
+        Arc::clone(&self.env.vm_registries)
     }
 
     /// Per-VM socket-delivery registry (task #39e -- Phase 2).
@@ -695,7 +578,7 @@ impl Scheduler {
     /// distinct.  Production callers (BIFs, the daemon) go through the
     /// thread-local slot the Scheduler installs each dispatch step.
     pub fn socket_delivery_registry(&self) -> Arc<SocketDeliveryRegistry> {
-        Arc::clone(&self.socket_delivery_registry)
+        Arc::clone(&self.env.socket_delivery_registry)
     }
 
     /// Set the distribution buffer busy limit (from `+zdbbl`).
@@ -704,7 +587,7 @@ impl Scheduler {
     /// The value (in bytes) is threaded into `ProcessBifCtx::scheduler_info`
     /// each slot so `erlang:system_info(dist_buf_busy_limit)` returns it.
     pub fn set_dist_buf_busy_limit(&mut self, limit_bytes: u64) {
-        self.dist_buf_busy_limit = limit_bytes;
+        self.env.dist_buf_busy_limit = limit_bytes;
     }
 
     /// Return the configured distribution buffer busy limit (bytes).
@@ -713,7 +596,7 @@ impl Scheduler {
     /// `configure_vm_flags` unit tests can assert that `+zdbbl` is wired
     /// through to the scheduler without driving a full BIF invocation.
     pub fn dist_buf_busy_limit(&self) -> u64 {
-        self.dist_buf_busy_limit
+        self.env.dist_buf_busy_limit
     }
 
     /// Set the code-loading mode for this scheduler (task #109).
@@ -726,7 +609,7 @@ impl Scheduler {
     ///   directly so the re-run raises a catchable `undef`. OTP reference:
     ///   `code.erl:ensure_loaded/1` -- `embedded -> {error, embedded}`.
     pub fn set_boot_mode(&mut self, mode: BootMode) {
-        self.boot_mode = mode;
+        self.env.boot_mode = mode;
     }
 
     /// Install the parsed command-line flags for `init:get_argument/1`.
@@ -736,7 +619,7 @@ impl Scheduler {
     /// reads). Subsequent slots see the new table via the next
     /// `ProcessBifCtx` snapshot.
     pub fn set_init_args(&mut self, init_args: dreamvm_interp::InitArgs) {
-        self.init_args = init_args;
+        self.env.init_args = init_args;
     }
 
     /// Read back the current init args table.
@@ -744,7 +627,7 @@ impl Scheduler {
     /// Exposed for CLI tests that verify `configure_init_args` seeds the
     /// expected flags (e.g. that `-progname` is always present after boot).
     pub fn init_args(&self) -> &dreamvm_interp::InitArgs {
-        &self.init_args
+        &self.env.init_args
     }
 
     /// Access the per-VM persistent-term store.
@@ -752,7 +635,7 @@ impl Scheduler {
     /// Test code uses this to call `dreamvm_persistent_term::diag_get` and
     /// `dreamvm_persistent_term::reset_for_test` without going through the interpreter.
     pub fn persistent_term_table(&self) -> &PtTable {
-        &self.persistent_term_table
+        &self.env.persistent_term_table
     }
 
     /// Access the runtime code search path (D1b).
@@ -762,17 +645,17 @@ impl Scheduler {
     /// on-demand loads can resolve `<module>.beam` on disk. The `code:*` BIFs
     /// (`get_path`, `add_path*`) also operate on it.
     pub fn code_path_mut(&mut self) -> &mut CodePath {
-        &mut self.code_path
+        &mut self.env.code_path
     }
 
     /// Read-only access to the runtime code search path (D1b).
     pub fn code_path(&self) -> &CodePath {
-        &self.code_path
+        &self.env.code_path
     }
 
     /// Read-only access to the runtime code-server registry (D1b).
     pub fn code_server(&self) -> &CodeServer {
-        &self.code_server
+        &self.env.code_server
     }
 
     /// Access the port table for opening ports.
@@ -793,7 +676,7 @@ impl Scheduler {
     /// Replaces the entire `Arc` with a new one containing the added entry so
     /// that in-flight `ProcessBifCtx` copies (if any) keep the old snapshot.
     pub fn register_module(&mut self, module: Arc<DreamModule>) {
-        self.modules.register(module);
+        self.env.modules.register(module);
     }
 
     /// Read-only access to the current cross-module dispatch table.
@@ -804,7 +687,7 @@ impl Scheduler {
     /// fixture, which `Scheduler::new` registers directly into the dispatch
     /// table (bypassing the code server) so it is reachable without disk I/O.
     pub fn module_table(&self) -> &Arc<HashMap<AtomIndex, Arc<DreamModule>>> {
-        self.modules.dispatch_table()
+        self.env.modules.dispatch_table()
     }
 
     /// Render a one-line-per-process snapshot of every live process in the
@@ -962,26 +845,27 @@ impl Scheduler {
         // Authoritative check: the dispatch table. A module registered via
         // `register_module` (boot preloads) is dispatchable even if it never
         // went through the code server, so short-circuit on it.
-        if self.modules.contains(module) {
+        if self.env.modules.contains(module) {
             return Ok(true);
         }
 
         let erl_atom = module.atom().clone();
-        let atom_table = Arc::clone(&self.atom_table);
-        let bif_table = &self.bif_table;
+        let atom_table = Arc::clone(&self.env.atom_table);
+        let bif_table = &self.env.bif_table;
         let lower = |repr: &dreamvm_loader::ModuleRepr| {
             dreamvm_ir::lower(repr, &SchedAtomLowerer(&atom_table), bif_table)
         };
 
         match self
+            .env
             .code_server
-            .ensure_loaded(&erl_atom, &self.code_path, lower)
+            .ensure_loaded(&erl_atom, &self.env.code_path, lower)
         {
             Ok(dreamvm_code_server::EnsureLoaded::AlreadyLoaded) => {
                 // Already in the code server. Ensure it's also in the dispatch
                 // table (it should be from a prior load, but mirror defensively).
-                if let Some(dm) = self.code_server.lookup_current(&erl_atom)
-                    && !self.modules.contains(module)
+                if let Some(dm) = self.env.code_server.lookup_current(&erl_atom)
+                    && !self.env.modules.contains(module)
                 {
                     self.register_module(dm);
                 }
@@ -998,6 +882,7 @@ impl Scheduler {
                 // returns `ok`. Only after a successful on_load does the module
                 // become callable.
                 let repr = self
+                    .env
                     .code_server
                     .entry(&erl_atom)
                     .and_then(|e| e.repr.clone());
@@ -1013,7 +898,7 @@ impl Scheduler {
                             // on_load returned `ok`: commit the load.
                             // The module is already in code_server.curr; now
                             // add it to the interpreter dispatch table.
-                            if let Some(dm) = self.code_server.lookup_current(&erl_atom) {
+                            if let Some(dm) = self.env.code_server.lookup_current(&erl_atom) {
                                 self.register_module(dm);
                             }
                             Ok(true)
@@ -1028,7 +913,7 @@ impl Scheduler {
                             PurgerState::new().finish_after_on_load(
                                 &erl_atom,
                                 OnLoadResult::Fail(reason.clone()),
-                                &mut self.code_server,
+                                &mut self.env.code_server,
                             );
                             Err(format!(
                                 "on_load for module {} failed: {}",
@@ -1042,7 +927,7 @@ impl Scheduler {
                             PurgerState::new().finish_after_on_load(
                                 &erl_atom,
                                 OnLoadResult::Fail(reason.clone()),
-                                &mut self.code_server,
+                                &mut self.env.code_server,
                             );
                             Err(format!(
                                 "on_load for module {} crashed: {}",
@@ -1053,7 +938,7 @@ impl Scheduler {
                     }
                 } else {
                     // No on_load function: make the module visible immediately.
-                    if let Some(dm) = self.code_server.lookup_current(&erl_atom) {
+                    if let Some(dm) = self.env.code_server.lookup_current(&erl_atom) {
                         self.register_module(dm);
                     }
                     Ok(true)
@@ -1144,7 +1029,7 @@ impl Scheduler {
         // (we were just called from ensure_module_loaded after a successful
         // ensure_loaded, so code_server.curr is set). If lookup fails, it is a
         // logic error -- fail fast.
-        let dm = match self.code_server.lookup_current(module_name) {
+        let dm = match self.env.code_server.lookup_current(module_name) {
             Some(dm) => dm,
             None => {
                 return OnLoadOutcome::Crashed(format!(
@@ -1155,7 +1040,7 @@ impl Scheduler {
         };
 
         // Intern the on_load function name into this scheduler's atom table.
-        let fn_atom_idx = match self.atom_table.intern(on_load_fn.as_str()) {
+        let fn_atom_idx = match self.env.atom_table.intern(on_load_fn.as_str()) {
             Ok(idx) => idx,
             Err(_) => {
                 return OnLoadOutcome::Crashed("on_load: atom table capacity exceeded".to_string());
@@ -1284,7 +1169,8 @@ impl Scheduler {
             Some(ip) => ip,
             None => {
                 let undef_reason = Term(dreamvm_term::Repr::Atom(
-                    self.atom_table
+                    self.env
+                        .atom_table
                         .intern("undef")
                         .expect("atom table cap exceeded"),
                 ));
@@ -1475,32 +1361,32 @@ impl Scheduler {
         let (result, wakeups, signal_wakeups, loaded_modules, slot_elapsed) = {
             let mut proc_ctx = ProcessBifCtx {
                 table: &mut self.table,
-                process_bif_table: &self.process_bif_table,
-                atom_table: &self.atom_table,
+                process_bif_table: &self.env.process_bif_table,
+                atom_table: &self.env.atom_table,
                 spawn_requests: Vec::new(),
                 wakeups: Vec::new(),
                 signal_wakeups: Vec::new(),
-                lists_ho_bif_table: Some(&self.lists_ho_bif_table),
-                maps_ho_bif_table: Some(&self.maps_ho_bif_table),
-                ets_bif_table: Some(&self.ets_bif_table),
-                ets_registry: Some(&mut self.ets_registry),
-                ets_ho_bif_table: Some(&self.ets_ho_bif_table),
-                module_table: Some(Arc::clone(self.modules.dispatch_table())),
-                code_server: Some(&mut self.code_server),
-                code_path: Some(&mut self.code_path),
+                lists_ho_bif_table: Some(&self.env.lists_ho_bif_table),
+                maps_ho_bif_table: Some(&self.env.maps_ho_bif_table),
+                ets_bif_table: Some(&self.env.ets_bif_table),
+                ets_registry: Some(&mut self.env.ets_registry),
+                ets_ho_bif_table: Some(&self.env.ets_ho_bif_table),
+                module_table: Some(Arc::clone(self.env.modules.dispatch_table())),
+                code_server: Some(&mut self.env.code_server),
+                code_path: Some(&mut self.env.code_path),
                 loaded_modules: Vec::new(),
-                init_args: Some(&self.init_args),
+                init_args: Some(&self.env.init_args),
                 // Port BIF dispatch: wire the port table so open_port/2,
                 // port_command/2, port_close/1, port_connect/2, and
                 // port_info/1,2 reach the scheduler's PortTable.
                 port_table: Some(&mut self.port_table),
                 halt_request: Some(&mut self.pending_halt),
-                persistent_term_table: Some(Arc::clone(&self.persistent_term_table)),
+                persistent_term_table: Some(Arc::clone(&self.env.persistent_term_table)),
                 scheduler_info: Some(SchedulerInfo {
                     scheduler_count: 1,
                     scheduler_id: 1,
                     smp_support: false,
-                    dist_buf_busy_limit: self.dist_buf_busy_limit,
+                    dist_buf_busy_limit: self.env.dist_buf_busy_limit,
                 }),
             };
             // K1: publish the running pid so a blocking-I/O BIF can attribute
@@ -1512,7 +1398,7 @@ impl Scheduler {
             // slot.  OTP: `check_monitor_long_schedule` in `beam_common.c:347`
             // checks `erts_system_monitor_long_schedule` after each context-out.
             let slot_start = std::time::Instant::now();
-            async_bif::set_current_vm_state(Arc::clone(&self.async_bif_vm_state));
+            async_bif::set_current_vm_state(Arc::clone(&self.env.async_bif_vm_state));
             async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
             // Task #39: install this VM's lifecycle + trace registries for
             // the slot so `dreamvm_bif_erlang::{lifecycle, trace}` BIFs see
@@ -1520,12 +1406,12 @@ impl Scheduler {
             // Paired with `clear_current_vm` after dispatch so cross-VM
             // contamination is impossible when two Schedulers run on the
             // same thread sequentially.
-            dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.vm_registries));
-            socket_delivery::set_current_registry(Arc::clone(&self.socket_delivery_registry));
+            dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
+            socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
             let outcome = Dispatcher::new(
                 &mut task.interp,
                 &task.module,
-                &self.bif_table,
+                &self.env.bif_table,
                 Some(&mut proc_ctx),
             )
             .run();
@@ -1590,12 +1476,19 @@ impl Scheduler {
         // OTP source: `erts/emulator/beam/erl_process.c::erts_get_sched_wall_time`.
         {
             use std::sync::atomic::Ordering;
-            if self.vm_registries.wall_time_enabled.load(Ordering::Relaxed) {
+            if self
+                .env
+                .vm_registries
+                .wall_time_enabled
+                .load(Ordering::Relaxed)
+            {
                 let elapsed_us = slot_elapsed.as_micros() as u64;
-                self.vm_registries
+                self.env
+                    .vm_registries
                     .total_us
                     .fetch_add(elapsed_us, Ordering::Relaxed);
-                self.vm_registries
+                self.env
+                    .vm_registries
                     .active_us
                     .fetch_add(elapsed_us, Ordering::Relaxed);
             }
@@ -1627,9 +1520,9 @@ impl Scheduler {
                             .dispatch_module
                             .as_deref()
                             .unwrap_or(&task.module);
-                        mfa_term_at_ip(module, task.interp.ip, &self.atom_table)
+                        mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table)
                     } else {
-                        atom_undefined_from_table(&self.atom_table)
+                        atom_undefined_from_table(&self.env.atom_table)
                     };
                     let elapsed_ms = slot_elapsed.as_millis() as u64;
                     let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(erl_pid.clone())));
@@ -1638,7 +1531,7 @@ impl Scheduler {
                         elapsed_ms,
                         &in_mfa_term,
                         &in_mfa_term,
-                        &self.atom_table,
+                        &self.env.atom_table,
                     );
                     let mon_pid_clone = mon_pid.clone();
                     self.table.send(&mon_pid_clone, msg);
@@ -1920,7 +1813,8 @@ impl Scheduler {
                             // OTP: `erl_gc.c::reached_max_heap_size` returns
                             // `MAX_HEAP_SIZE_KILL`; the caller at line 1175
                             // invokes `erts_set_self_exiting(c_p, am_killed)`.
-                            max_heap_killed = max_heap_size_do_kill(proc, limit, &self.atom_table);
+                            max_heap_killed =
+                                max_heap_size_do_kill(proc, limit, &self.env.atom_table);
                         }
                     }
                 }
@@ -1956,7 +1850,7 @@ impl Scheduler {
                     emit_gc_monitor_messages(
                         &mut self.table,
                         &erl_pid,
-                        &self.atom_table,
+                        &self.env.atom_table,
                         &snap,
                         gc_heap_young,
                         gc_heap_old,
@@ -2039,7 +1933,10 @@ impl Scheduler {
         // the correct reason rather than never receiving anything.
         if max_heap_killed {
             let killed_atom = Term(dreamvm_term::Repr::Atom(
-                self.atom_table.intern("killed").expect("atom table cap"),
+                self.env
+                    .atom_table
+                    .intern("killed")
+                    .expect("atom table cap"),
             ));
             self.pool.remove_task(&erl_pid);
             self.close_owned_ports(&erl_pid);
@@ -2068,7 +1965,10 @@ impl Scheduler {
                 // B1b: a master exiting `normal` only takes the node down for a
                 // `permanent` app; check before exit_process consumes the pid.
                 let normal_atom = Term(dreamvm_term::Repr::Atom(
-                    self.atom_table.intern("normal").expect("atom table cap"),
+                    self.env
+                        .atom_table
+                        .intern("normal")
+                        .expect("atom table cap"),
                 ));
                 let node_down = self.apply_app_master_exit_policy(&erl_pid, &normal_atom);
                 maybe_emit_exit_trace(&mut self.table, &erl_pid, normal_atom.clone());
@@ -2329,7 +2229,7 @@ impl Scheduler {
                 //   error to the trace stream so a
                 //   `DREAM_LOG=dreamvm_interp=trace` run surfaces "load
                 //   failed: UnknownBif erlang:band/2" directly.
-                if self.boot_mode == BootMode::Embedded {
+                if self.env.boot_mode == BootMode::Embedded {
                     // Embedded: skip disk search, arm undef immediately.
                     dreamvm_interp::trace_autoload_entry(module.atom().as_str());
                     dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "embedded");
@@ -2534,7 +2434,7 @@ impl Scheduler {
     /// then raises `:badarg` and the cascade repeats. Phoenix.Tracker is the
     /// load-bearing case at v0.5.
     fn cleanup_owned_ets_tables(&mut self, pid: &ErlPid) {
-        let transfers = self.ets_registry.handle_owner_exit(pid);
+        let transfers = self.env.ets_registry.handle_owner_exit(pid);
         for (heir_pid, msg) in transfers {
             self.deliver_to_mailbox(&heir_pid, msg);
         }
@@ -2582,7 +2482,7 @@ impl Scheduler {
         // controller `{stop, ...}`s on (application_controller.erl:1251).
         let atom = |s: &str| {
             Term(dreamvm_term::Repr::Atom(
-                self.atom_table.intern(s).expect("atom table cap"),
+                self.env.atom_table.intern(s).expect("atom table cap"),
             ))
         };
         Some(Term(dreamvm_term::Repr::Tuple(vec![
@@ -2609,7 +2509,10 @@ impl Scheduler {
         let controller = self.application_controller.controller_pid().clone();
         let from = dreamvm_term::Pid::new(controller);
         let shutdown = Term(dreamvm_term::Repr::Atom(
-            self.atom_table.intern("shutdown").expect("atom table cap"),
+            self.env
+                .atom_table
+                .intern("shutdown")
+                .expect("atom table cap"),
         ));
         for (_app, master) in masters {
             // Exit-to trace: node teardown delivers `shutdown` to each
@@ -2901,7 +2804,7 @@ impl Scheduler {
                 DistEvent::RegSend { to_name, msg } => {
                     // Resolve name via the scheduler's own atom table. `by_name`
                     // is a pure lookup (no intern side effect).
-                    let Some(name_idx) = self.atom_table.by_name(&to_name) else {
+                    let Some(name_idx) = self.env.atom_table.by_name(&to_name) else {
                         continue;
                     };
                     let Some(dreamvm_process::RegName::Pid(target)) =
@@ -3064,7 +2967,7 @@ impl Scheduler {
                     };
                     let peer_node = by.inner().node().as_str().to_owned();
                     let watcher_erl = by.inner().clone();
-                    let Some(name_idx) = self.atom_table.by_name(&name) else {
+                    let Some(name_idx) = self.env.atom_table.by_name(&name) else {
                         // Name not interned: noproc.
                         self.pending_dist_replies.push(crate::NoprocReply {
                             peer_node,
@@ -3136,7 +3039,7 @@ impl Scheduler {
                 // OTP citation: `net_kernel.erl::mark_nodeup_send` fans
                 // `{nodeup, Node, Info}` to each monitor_nodes/2 subscriber.
                 DistEvent::NodeUp { node } => {
-                    apply_nodeup_to_subscribers(&node, &mut self.table, &self.atom_table);
+                    apply_nodeup_to_subscribers(&node, &mut self.table, &self.env.atom_table);
                 }
 
                 // NodeDown -- synthesize EXIT signals (links), DOWN signals
@@ -3163,7 +3066,7 @@ impl Scheduler {
                         link_pairs,
                         local_monitors,
                         &mut self.table,
-                        &self.atom_table,
+                        &self.env.atom_table,
                     );
                 }
 
@@ -3190,7 +3093,7 @@ impl Scheduler {
                     let peer_node = from.inner().node().as_str().to_string();
                     let from_inner = from.inner().clone();
 
-                    let module_idx = match self.atom_table.intern(&module) {
+                    let module_idx = match self.env.atom_table.intern(&module) {
                         Ok(idx) => idx,
                         Err(_) => {
                             self.table
@@ -3206,7 +3109,7 @@ impl Scheduler {
                             continue;
                         }
                     };
-                    let func_idx = match self.atom_table.intern(&function) {
+                    let func_idx = match self.env.atom_table.intern(&function) {
                         Ok(idx) => idx,
                         Err(_) => {
                             self.table
@@ -3294,9 +3197,9 @@ impl Scheduler {
                 } => {
                     let key = to.into_inner();
                     let (Ok(spawn_reply_idx), Ok(ok_idx), Ok(error_idx)) = (
-                        self.atom_table.intern("spawn_reply"),
-                        self.atom_table.intern("ok"),
-                        self.atom_table.intern("error"),
+                        self.env.atom_table.intern("spawn_reply"),
+                        self.env.atom_table.intern("ok"),
+                        self.env.atom_table.intern("error"),
                     ) else {
                         continue;
                     };
@@ -3309,7 +3212,7 @@ impl Scheduler {
                             Term(Repr::Pid(DreamPid::new(pid.into_inner()))),
                         ]))
                     } else {
-                        let reason = match self.atom_table.intern(&error_reason) {
+                        let reason = match self.env.atom_table.intern(&error_reason) {
                             Ok(idx) => Term(Repr::Atom(idx)),
                             Err(_) => Term(Repr::Atom(error_idx.clone())),
                         };
@@ -3360,7 +3263,7 @@ impl Scheduler {
     /// `deliver_read_message`.
     fn deliver_async_io_messages(&mut self) {
         // --- Sockets (A7) ---
-        for delivery in self.socket_delivery_registry.drain() {
+        for delivery in self.env.socket_delivery_registry.drain() {
             let owner: ErlPid = delivery.owner.clone().into_inner();
             // Task D (active-mode owner-check): if the controlling process has
             // already exited, drop the delivery. The socket itself was closed by
@@ -3522,7 +3425,8 @@ impl Scheduler {
     /// message tuples.
     fn intern_atom(&self, name: &str) -> Term {
         Term(Repr::Atom(
-            self.atom_table
+            self.env
+                .atom_table
                 .intern(name)
                 .expect("atom table cap exceeded"),
         ))
@@ -3614,15 +3518,15 @@ impl Scheduler {
                     // 2. `pool.any_module()` -- single-module-test fallback
                     //    (v0.2 legacy).
                     let arity = intent_args.len() as u32;
-                    let module: Arc<DreamModule> = if let Some(m) = self.modules.get(&intent_module)
-                    {
-                        Arc::clone(m)
-                    } else {
-                        match self.pool.any_module() {
-                            Some(m) => Arc::new(m.clone()),
-                            None => continue, // No tasks yet; will retry.
-                        }
-                    };
+                    let module: Arc<DreamModule> =
+                        if let Some(m) = self.env.modules.get(&intent_module) {
+                            Arc::clone(m)
+                        } else {
+                            match self.pool.any_module() {
+                                Some(m) => Arc::new(m.clone()),
+                                None => continue, // No tasks yet; will retry.
+                            }
+                        };
 
                     // Resolve the entry IP by function name + arity.
                     let entry_ip = module
@@ -3639,7 +3543,8 @@ impl Scheduler {
                             self.table.exit_process(
                                 &pid,
                                 ExitReason::Abnormal(dreamvm_term::Term(dreamvm_term::Repr::Atom(
-                                    self.atom_table
+                                    self.env
+                                        .atom_table
                                         .intern("noproc")
                                         .expect("atom table cap exceeded"),
                                 ))),
@@ -4087,7 +3992,7 @@ impl Scheduler {
     /// Used by the daemon's `configure_vm_flags` to apply `+e` before
     /// any BEAM code runs.
     pub fn ets_registry_mut(&mut self) -> &mut EtsRegistry {
-        &mut self.ets_registry
+        &mut self.env.ets_registry
     }
 
     /// Drain pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).
@@ -4144,13 +4049,13 @@ impl Scheduler {
     /// another subsystem) can call `Arc::clone` on the value returned by
     /// `arc_atom_table()` instead.
     pub fn atom_table(&self) -> &AtomTable {
-        &self.atom_table
+        &self.env.atom_table
     }
 
     /// Return a clone of the `Arc<AtomTable>` for callers that need shared
     /// ownership (e.g., wiring the table into a BIF context at B3).
     pub fn arc_atom_table(&self) -> Arc<AtomTable> {
-        Arc::clone(&self.atom_table)
+        Arc::clone(&self.env.atom_table)
     }
 
     /// Mutable borrow of the `ApplicationController` and its backing
@@ -4165,7 +4070,7 @@ impl Scheduler {
     /// lives in the registry; the controller gates the `set_env` writes), and a
     /// single split borrow avoids two overlapping `&mut self` calls.
     pub fn application_env_mut(&mut self) -> (&mut ApplicationController, &mut EtsRegistry) {
-        (&mut self.application_controller, &mut self.ets_registry)
+        (&mut self.application_controller, &mut self.env.ets_registry)
     }
 
     /// Initialize the OTP `logger` ETS named table with a default primary
@@ -4188,11 +4093,12 @@ impl Scheduler {
         use erly_symbols::Pid as ErlPid;
 
         // Check if the `logger` named table already exists.
-        if self.ets_registry.get_by_name("logger").is_some() {
+        if self.env.ets_registry.get_by_name("logger").is_some() {
             return;
         }
 
         let logger_atom = self
+            .env
             .atom_table
             .intern("logger")
             .expect("atom table cap exceeded for 'logger'");
@@ -4215,6 +4121,7 @@ impl Scheduler {
         };
 
         let tid = match self
+            .env
             .ets_registry
             .new_table(logger_term, opts, owner.clone())
         {
@@ -4228,12 +4135,13 @@ impl Scheduler {
         // This is the subset that `logger.erl::log_allowed` reads via
         // `logger_config:get(Tid, primary)`.
         let mk_atom = |s: &str| -> Term {
-            let idx = self.atom_table.intern(s).expect("static atom");
+            let idx = self.env.atom_table.intern(s).expect("static atom");
             Term(Repr::Atom(idx))
         };
 
         let primary_key = Term(Repr::Atom(
-            self.atom_table
+            self.env
+                .atom_table
                 .intern("$primary_config$")
                 .expect("atom cap"),
         ));
@@ -4253,7 +4161,7 @@ impl Scheduler {
         let row = Term(Repr::Tuple(vec![primary_key, primary_config]));
 
         let tid_term = dreamvm_ets::TableId(tid.0).to_term();
-        let _ = self.ets_registry.insert(&tid_term, &owner, row);
+        let _ = self.env.ets_registry.insert(&tid_term, &owner, row);
         // Note: `logger_config:allow/1` uses `persistent_term:get({logger_config,
         // primary_key}, ?NOTICE)` (with default ?NOTICE = 5) before checking ETS.
         // DREAM's `persistent_term:get/2` returns the default when the key is
@@ -4290,12 +4198,12 @@ impl Scheduler {
         use erly_symbols::Pid as ErlPid;
 
         // No-op if ac_tab already exists (full OTP boot created it).
-        if self.ets_registry.get_by_name("ac_tab").is_some() {
+        if self.env.ets_registry.get_by_name("ac_tab").is_some() {
             return;
         }
 
         let mk_atom = |this: &mut Self, s: &str| -> Term {
-            let idx = this.atom_table.intern(s).expect("atom table cap");
+            let idx = this.env.atom_table.intern(s).expect("atom table cap");
             Term(Repr::Atom(idx))
         };
 
@@ -4312,6 +4220,7 @@ impl Scheduler {
         };
 
         let tid = match self
+            .env
             .ets_registry
             .new_table(ac_tab_term, opts, owner.clone())
         {
@@ -4335,7 +4244,7 @@ impl Scheduler {
         for app_key in [ca_key, pop_key] {
             let key_tuple = Term(Repr::Tuple(vec![env.clone(), kernel.clone(), app_key]));
             let row = Term(Repr::Tuple(vec![key_tuple, true_term.clone()]));
-            let _ = self.ets_registry.insert(&tid_term, &owner, row);
+            let _ = self.env.ets_registry.insert(&tid_term, &owner, row);
         }
     }
 
@@ -4363,7 +4272,7 @@ impl Scheduler {
         use dreamvm_logging::crashdump::{EtsTableInfo, ModuleInfo, ProcessInfo};
 
         // Atom count: the atom table carries a len() via Arc.
-        dump.atom_count = Some(self.atom_table.len() as u64);
+        dump.atom_count = Some(self.env.atom_table.len() as u64);
 
         // Scheduler info: one synthetic entry for the single scheduler.
         dump.schedulers = vec![dreamvm_logging::crashdump::SchedulerInfo {
@@ -4459,6 +4368,7 @@ impl Scheduler {
             use std::collections::HashSet;
 
             let mut modules: Vec<ModuleInfo> = self
+                .env
                 .code_server
                 .module_snapshot()
                 .into_iter()
@@ -4474,7 +4384,7 @@ impl Scheduler {
 
             // Supplement from the interpreter dispatch table: modules loaded
             // via `register_module` that did not go through `code_server`.
-            for (_, dm) in self.modules.iter() {
+            for (_, dm) in self.env.modules.iter() {
                 let name = dm.name.atom().as_str().to_owned();
                 if !covered.contains(&name) {
                     let size_bytes = (dm.instructions.len() * std::mem::size_of::<usize>()) as u64;
@@ -4490,6 +4400,7 @@ impl Scheduler {
 
         // ETS table snapshot.
         dump.ets_tables = self
+            .env
             .ets_registry
             .ets_snapshot()
             .into_iter()
@@ -4626,12 +4537,12 @@ impl Scheduler {
         //    deadline when no CLI value was provided (matching the intent of
         //    giving operators control via the kernel env).
         let timeout_val: Option<u64> = {
-            let key = match self.atom_table.intern("shutdown_timeout") {
+            let key = match self.env.atom_table.intern("shutdown_timeout") {
                 Ok(k) => Term(Repr::Atom(k)),
                 Err(_) => Term::nil(),
             };
-            let (ctrl, ets) = (&self.application_controller, &self.ets_registry);
-            ctrl.get_env("kernel", &key, ets, &self.atom_table)
+            let (ctrl, ets) = (&self.application_controller, &self.env.ets_registry);
+            ctrl.get_env("kernel", &key, ets, &self.env.atom_table)
                 .and_then(|v| match v.0 {
                     Repr::Int(n) if n > 0 => Some(n as u64),
                     _ => None,
@@ -4652,12 +4563,12 @@ impl Scheduler {
         //    completion before the caller hands off to begin_shutdown_drain.
         //    OTP: `catch M:F(Reason)` -- errors are non-fatal.
         let shutdown_func: Option<(String, String)> = {
-            let key = match self.atom_table.intern("shutdown_func") {
+            let key = match self.env.atom_table.intern("shutdown_func") {
                 Ok(k) => Term(Repr::Atom(k)),
                 Err(_) => Term::nil(),
             };
-            let (ctrl, ets) = (&self.application_controller, &self.ets_registry);
-            ctrl.get_env("kernel", &key, ets, &self.atom_table)
+            let (ctrl, ets) = (&self.application_controller, &self.env.ets_registry);
+            ctrl.get_env("kernel", &key, ets, &self.env.atom_table)
                 .and_then(|v| match v.0 {
                     Repr::Tuple(ref elems) if elems.len() == 2 => {
                         let m = match &elems[0].0 {
@@ -4685,14 +4596,14 @@ impl Scheduler {
         );
 
         // Intern the module and function atoms.
-        let mod_idx = match self.atom_table.intern(&mod_name) {
+        let mod_idx = match self.env.atom_table.intern(&mod_name) {
             Ok(idx) => idx,
             Err(_) => {
                 tracing::warn!("shutdown_func: atom table full; skipping {mod_name}:{fun_name}");
                 return;
             }
         };
-        let fun_idx = match self.atom_table.intern(&fun_name) {
+        let fun_idx = match self.env.atom_table.intern(&fun_name) {
             Ok(idx) => idx,
             Err(_) => {
                 tracing::warn!("shutdown_func: atom table full; skipping {mod_name}:{fun_name}");
@@ -4703,7 +4614,7 @@ impl Scheduler {
         // Resolve the module from the dispatch table.  If it is not loaded we
         // skip the call (mirrors OTP `catch` semantics on an undefined module:
         // the error is swallowed, shutdown proceeds normally).
-        let dm = match self.modules.get(&mod_idx) {
+        let dm = match self.env.modules.get(&mod_idx) {
             Some(m) => (**m).clone(),
             None => {
                 tracing::warn!("shutdown_func: module {mod_name} not loaded; skipping hook");
@@ -4712,7 +4623,7 @@ impl Scheduler {
         };
 
         // Build the `shutdown` atom argument (OTP passes `Reason`).
-        let shutdown_arg = Term(Repr::Atom(match self.atom_table.intern("shutdown") {
+        let shutdown_arg = Term(Repr::Atom(match self.env.atom_table.intern("shutdown") {
             Ok(a) => a,
             Err(_) => return,
         }));
@@ -5523,7 +5434,7 @@ mod tests {
         let entry = sched.spawn(
             module.clone(),
             EntryPoint {
-                function: sched.atom_table.intern("run").unwrap(),
+                function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
             },
             SpawnOpts::default(),
@@ -5572,7 +5483,7 @@ mod tests {
         let entry = sched.spawn(
             module.clone(),
             EntryPoint {
-                function: sched.atom_table.intern("run").unwrap(),
+                function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
             },
             SpawnOpts::default(),
@@ -5618,7 +5529,7 @@ mod tests {
         let perm_master = sched.spawn(
             module.clone(),
             EntryPoint {
-                function: sched.atom_table.intern("run").unwrap(),
+                function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
             },
             SpawnOpts::default(),
@@ -6544,7 +6455,7 @@ mod tests {
         let from_dream = DreamPid::new(from);
 
         // kill atom -> ExitReason::Kill to verify the conversion path fires.
-        let reason_term = Term(Repr::Atom(sched.atom_table().intern("kill").unwrap()));
+        let reason_term = Term(Repr::Atom(sched.env.atom_table().intern("kill").unwrap()));
 
         sched.apply_dist_events(vec![DistEvent::Exit {
             to: DreamPid::new(pid.clone()),
@@ -6580,7 +6491,7 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let from = make_erl_pid_remote("remote@host");
 
-        let reason_term = Term(Repr::Atom(sched.atom_table().intern("normal").unwrap()));
+        let reason_term = Term(Repr::Atom(sched.env.atom_table().intern("normal").unwrap()));
 
         // Drain any init-time wakeups before the test event.
         sched.process_table_mut().take_pending_wakeups();
@@ -6815,7 +6726,7 @@ mod tests {
         let watcher_pid = spawn_waiting_pid(&mut sched);
         let watched = make_erl_pid_remote("remote@host");
         let ref_ = make_erl_ref_sched(77);
-        let reason = Term(Repr::Atom(sched.atom_table().intern("normal").unwrap()));
+        let reason = Term(Repr::Atom(sched.env.atom_table().intern("normal").unwrap()));
 
         sched.apply_dist_events(vec![DistEvent::MonitorPExit {
             to: DreamPid::new(watcher_pid.clone()),
@@ -6848,7 +6759,7 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let watched = make_erl_pid_remote("remote@host");
         let ref_ = make_erl_ref_sched(88);
-        let reason = Term(Repr::Atom(sched.atom_table().intern("noproc").unwrap()));
+        let reason = Term(Repr::Atom(sched.env.atom_table().intern("noproc").unwrap()));
 
         // Drain any init-time wakeups before the test event.
         sched.process_table_mut().take_pending_wakeups();
@@ -6974,8 +6885,8 @@ mod tests {
         );
         match &proc.mailbox.peek_all()[0].0 {
             Repr::Tuple(elems) if elems.len() == 2 => {
-                let nodeup_idx = sched.atom_table().intern("nodeup").unwrap();
-                let peer_idx = sched.atom_table().intern("peer@host").unwrap();
+                let nodeup_idx = sched.env.atom_table().intern("nodeup").unwrap();
+                let peer_idx = sched.env.atom_table().intern("peer@host").unwrap();
                 assert!(
                     matches!(&elems[0].0, Repr::Atom(idx) if *idx == nodeup_idx),
                     "first element must be `nodeup`"
@@ -7060,7 +6971,7 @@ mod tests {
             panic!("expected Signal::Exit");
         };
         assert!(link_exit, "nodedown link exit must be link-propagated");
-        let noconn_idx = sched.atom_table().intern("noconnection").unwrap();
+        let noconn_idx = sched.env.atom_table().intern("noconnection").unwrap();
         assert!(
             matches!(&reason, dreamvm_process::ExitReason::Abnormal(t) if matches!(&t.0, Repr::Atom(idx) if *idx == noconn_idx)),
             "link exit reason must be `noconnection`"
@@ -7095,8 +7006,8 @@ mod tests {
         );
         match &sub_proc.mailbox.peek_all()[0].0 {
             Repr::Tuple(elems) if elems.len() == 2 => {
-                let nodedown_idx = sched.atom_table().intern("nodedown").unwrap();
-                let gone_idx = sched.atom_table().intern("gone@host").unwrap();
+                let nodedown_idx = sched.env.atom_table().intern("nodedown").unwrap();
+                let gone_idx = sched.env.atom_table().intern("gone@host").unwrap();
                 assert!(
                     matches!(&elems[0].0, Repr::Atom(idx) if *idx == nodedown_idx),
                     "first element must be `nodedown`"
@@ -7604,7 +7515,7 @@ mod tests {
         let observer_a = sched.spawn(
             observer_module.clone(),
             EntryPoint {
-                function: sched.atom_table.intern("run").unwrap(),
+                function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
             },
             SpawnOpts::default(),
@@ -7612,7 +7523,7 @@ mod tests {
         let observer_b = sched.spawn(
             observer_module.clone(),
             EntryPoint {
-                function: sched.atom_table.intern("run").unwrap(),
+                function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
             },
             SpawnOpts::default(),
@@ -7730,7 +7641,7 @@ mod tests {
         let driver = sched.spawn(
             driver_module.clone(),
             EntryPoint {
-                function: sched.atom_table.intern("run").unwrap(),
+                function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
             },
             SpawnOpts::default(),
@@ -7738,7 +7649,7 @@ mod tests {
         let b = sched.spawn(
             observer_module.clone(),
             EntryPoint {
-                function: sched.atom_table.intern("run").unwrap(),
+                function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
             },
             SpawnOpts::default(),
@@ -7794,8 +7705,9 @@ mod tests {
         // Pre-load D1..D10 spawn intents BEFORE B's slot.  When B exits,
         // drain fires and these are front-inserted ahead of driver2.
         let d_mod_name = "d_child_mod";
-        let (d_child_module, d_fn_idx) = trivial_module(&sched.atom_table.clone(), d_mod_name, 3);
-        let d_mod_name_idx = sched.atom_table.intern(d_mod_name).unwrap();
+        let (d_child_module, d_fn_idx) =
+            trivial_module(&sched.env.atom_table.clone(), d_mod_name, 3);
+        let d_mod_name_idx = sched.env.atom_table.intern(d_mod_name).unwrap();
         sched.register_module(std::sync::Arc::new(d_child_module));
 
         let mut d_child_pids: Vec<ErlPid> = Vec::with_capacity(10);
@@ -7815,7 +7727,7 @@ mod tests {
         let driver2 = sched.spawn(
             driver_module,
             EntryPoint {
-                function: sched.atom_table.intern("run").unwrap(),
+                function: sched.env.atom_table.intern("run").unwrap(),
                 args: vec![],
             },
             SpawnOpts::default(),
