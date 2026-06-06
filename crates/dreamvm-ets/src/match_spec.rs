@@ -482,11 +482,20 @@ pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
             ));
         }
         let head = compile_pattern(&elems[0]).map_err(|e| format!("clause {i} head: {e}"))?;
+        // Collect the set of variables bound by this clause's head.  Used
+        // below to detect unbound variable references in guards and body.
+        //
+        // OTP: `dmc_variable` (erl_db_util.c:4651) raises a compile-time
+        // error when `n >= heap->vars_used || !heap->vars[n].is_bound`.
+        // DREAM mirrors this check here before the guards/body are accepted.
+        let bound = bound_vars_in_pattern(&head);
         let guard_list =
             term_to_list(&elems[1]).ok_or_else(|| format!("clause {i}: guards must be a list"))?;
         let mut guards = Vec::with_capacity(guard_list.len());
         for g in guard_list {
-            guards.push(compile_guard(&g).map_err(|e| format!("clause {i} guard: {e}"))?);
+            let guard = compile_guard(&g).map_err(|e| format!("clause {i} guard: {e}"))?;
+            check_guard_vars(&guard, &bound).map_err(|e| format!("clause {i} guard: {e}"))?;
+            guards.push(guard);
         }
         // OTP: match-spec body is `[Expr]` -- a list of expressions; the value
         // of the LAST expression is returned.  Most real specs use a
@@ -499,6 +508,7 @@ pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
         // For backwards compatibility with callers that pass a bare Expr (not a
         // list), we also keep the bare-Expr path working.
         let result = compile_body(&elems[2]).map_err(|e| format!("clause {i} body: {e}"))?;
+        check_expr_vars(&result, &bound).map_err(|e| format!("clause {i} body: {e}"))?;
         clauses.push(MatchSpecClause {
             head,
             guards,
@@ -1039,6 +1049,141 @@ fn max_var_in_pattern(pat: &Pattern) -> u32 {
     }
 }
 
+/// Collect the set of variable indices bound by a pattern.
+///
+/// Returns a `HashSet<u32>` of all `$N` indices that the pattern binds.
+/// Wildcards and literals bind nothing.
+///
+/// OTP: `db_match_compile` tracks `heap.vars[n].is_bound` as it processes
+/// the match head (line 4115: if n >= vars_used, bump vars_used; then the
+/// bind step marks is_bound=true). We mirror this with a plain set.
+fn bound_vars_in_pattern(pat: &Pattern) -> std::collections::HashSet<u32> {
+    let mut set = std::collections::HashSet::new();
+    collect_bound_vars(pat, &mut set);
+    set
+}
+
+fn collect_bound_vars(pat: &Pattern, out: &mut std::collections::HashSet<u32>) {
+    match pat {
+        Pattern::Wildcard | Pattern::Literal(_) => {}
+        Pattern::Variable(n) => {
+            out.insert(*n);
+        }
+        Pattern::Tuple(pats) => {
+            for p in pats {
+                collect_bound_vars(p, out);
+            }
+        }
+    }
+}
+
+/// Check that every `Expr::Var(n)` in an expression references a variable
+/// that is bound by the match head.
+///
+/// Returns `Err` with a description if an unbound variable is referenced.
+/// `'$_'` (MatchedObject) and `'$$'` (AllVars) are always valid.
+///
+/// OTP: `dmc_variable` in `erl_db_util.c` line 4651 raises
+/// `RETURN_VAR_ERROR("Variable $%d is unbound.", ...)` at compile time
+/// when `n >= heap->vars_used || !heap->vars[n].is_bound`.
+fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Result<(), String> {
+    match expr {
+        Expr::MatchedObject | Expr::AllVars | Expr::Literal(_) => Ok(()),
+        Expr::Var(n) => {
+            if bound.contains(n) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "variable ${}  is unbound in this clause head; \
+                     OTP erl_db_util.c::dmc_variable raises badarg for \
+                     unbound variable references",
+                    n
+                ))
+            }
+        }
+        Expr::Tuple(exprs) => {
+            for e in exprs {
+                check_expr_vars(e, bound)?;
+            }
+            Ok(())
+        }
+        Expr::Element(_, inner) => check_expr_vars(inner, bound),
+        Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::FDiv(a, b)
+        | Expr::IDiv(a, b)
+        | Expr::Rem(a, b)
+        | Expr::BAnd(a, b)
+        | Expr::BOr(a, b)
+        | Expr::BXor(a, b)
+        | Expr::BSl(a, b)
+        | Expr::BSr(a, b) => {
+            check_expr_vars(a, bound)?;
+            check_expr_vars(b, bound)
+        }
+        Expr::UnaryPlus(a)
+        | Expr::UnaryMinus(a)
+        | Expr::BNot(a)
+        | Expr::Abs(a)
+        | Expr::Float(a)
+        | Expr::Round(a)
+        | Expr::Trunc(a)
+        | Expr::Ceil(a)
+        | Expr::Floor(a)
+        | Expr::Hd(a)
+        | Expr::Tl(a)
+        | Expr::Length(a)
+        | Expr::Size(a)
+        | Expr::TupleSize(a)
+        | Expr::ByteSize(a)
+        | Expr::BitSize(a)
+        | Expr::MapSize(a) => check_expr_vars(a, bound),
+    }
+}
+
+/// Check that every `Expr::Var(n)` inside a guard references a bound var.
+fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Result<(), String> {
+    match guard {
+        Guard::Eq(a, b)
+        | Guard::Ne(a, b)
+        | Guard::ExactEq(a, b)
+        | Guard::ExactNe(a, b)
+        | Guard::Lt(a, b)
+        | Guard::Gt(a, b)
+        | Guard::Le(a, b)
+        | Guard::Ge(a, b)
+        | Guard::IsMapKey(a, b) => {
+            check_expr_vars(a, bound)?;
+            check_expr_vars(b, bound)
+        }
+        Guard::IsInteger(e)
+        | Guard::IsAtom(e)
+        | Guard::IsFloat(e)
+        | Guard::IsList(e)
+        | Guard::IsTuple(e)
+        | Guard::IsBinary(e)
+        | Guard::IsPid(e)
+        | Guard::IsNumber(e)
+        | Guard::IsReference(e)
+        | Guard::IsPort(e)
+        | Guard::IsFunction(e)
+        | Guard::IsFunctionArity(e, _)
+        | Guard::IsMap(e)
+        | Guard::IsBoolean(e)
+        | Guard::Truthy(e) => check_expr_vars(e, bound),
+        Guard::Not(g) => check_guard_vars(g, bound),
+        Guard::And(a, b)
+        | Guard::Or(a, b)
+        | Guard::AndAlso(a, b)
+        | Guard::OrElse(a, b)
+        | Guard::Xor(a, b) => {
+            check_guard_vars(a, bound)?;
+            check_guard_vars(b, bound)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Guard evaluation
 // ---------------------------------------------------------------------------
@@ -1218,12 +1363,17 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>]) -> Option<Term> {
             }
             Some(list)
         }
-        Expr::Var(n) => Some(
-            bindings
-                .get(*n as usize)
-                .and_then(|s| s.clone())
-                .unwrap_or(Term(Repr::Nil)),
-        ),
+        // `'$N'` -- look up the bound value for variable N.
+        //
+        // OTP: `matchPushV` / `matchPushVResult` in `db_prog_match` contains
+        // `ASSERT(is_value(variables[n].term))` -- the variable MUST be bound
+        // because `dmc_variable` (compile time, line 4651) rejects unbound
+        // references with `RETURN_VAR_ERROR`. DREAM mirrors the compile-time
+        // check in `compile_match_spec` (`check_expr_vars`). The runtime arm
+        // returns `None` (guard-fail) as a safety net for any caller that
+        // builds a `MatchSpec` directly without going through
+        // `compile_match_spec`.
+        Expr::Var(n) => bindings.get(*n as usize).and_then(|s| s.clone()),
         Expr::Literal(t) => Some(t.clone()),
         Expr::Tuple(exprs) => {
             let elems: Vec<Term> = exprs
@@ -3384,5 +3534,60 @@ mod tests {
         assert!(spec.run(&tuple(vec![m.clone(), atom("x")])).is_some());
         // $1 = map with x, $2 = y -> absent.
         assert!(spec.run(&tuple(vec![m, atom("y")])).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Unbound variable: $N not bound in head raises badarg.
+    //
+    // OTP: `dmc_variable` in `erl_db_util.c` line 4651 calls
+    // `RETURN_VAR_ERROR("Variable $%d is unbound.", n, ...)` at compile
+    // time when `n >= heap->vars_used || !heap->vars[n].is_bound`.
+    // DREAM raises the error at `compile_match_spec` time (the check in
+    // `check_expr_vars` / `check_guard_vars`) and additionally returns
+    // `None` (guard-fail) at runtime for any unbound slot that reaches
+    // `eval_expr` via a hand-built `MatchSpec`.
+    // -----------------------------------------------------------------------
+
+    /// Body references $99 which is never bound in the head -> compile error.
+    #[test]
+    fn unbound_var_in_body_is_compile_error() {
+        // [{{'$1'}, [], '$99'}]
+        let head = tuple(vec![atom("$1")]);
+        let spec_term = build_spec(head, vec![], atom("$99"));
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "body referencing unbound $99 must fail at compile time"
+        );
+    }
+
+    /// Body references $1 which IS bound in the head -> succeeds and returns
+    /// the bound value.
+    #[test]
+    fn bound_var_in_body_returns_bound_value() {
+        // [{{'$1'}, [], '$1'}]
+        let head = tuple(vec![atom("$1")]);
+        let spec_term = build_spec(head, vec![], atom("$1"));
+        let spec = compile_match_spec(&spec_term).unwrap();
+
+        let obj = tuple(vec![int(42)]);
+        assert_eq!(
+            spec.run(&obj),
+            Some(int(42)),
+            "$1 in body must return the value bound from the head"
+        );
+    }
+
+    /// Guard references $1 which is NOT bound in the head -> compile error.
+    #[test]
+    fn unbound_var_in_guard_is_compile_error() {
+        // Head binds only $2; guard uses $1 -> unbound.
+        // [{ {'$2'}, [{'==', '$1', 0}], '$2' }]
+        let head = tuple(vec![atom("$2")]);
+        let guard = tuple(vec![atom("=="), atom("$1"), int(0)]);
+        let spec_term = build_spec(head, vec![guard], atom("$2"));
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "guard referencing unbound $1 (not in head) must fail at compile time"
+        );
     }
 }
