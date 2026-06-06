@@ -217,7 +217,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `erts_internal:breakpoint/4`, `erts_internal:notify_breakpoint_hit/3`.
   Back the `erl_debugger` kernel module (OTP 28+ process-level
   debugger).
-- `erts_internal:purge_module/2` -- backend for `code:purge/1`.
 - `erts_internal:check_process_code/1` async self-check form.
   Required by `release_handler` and safe `code:purge` paths.
 - `erlang:monitor_node/3` `[allow_passive_connect]` option arm.
@@ -234,8 +233,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
   required by `start_timer/4 {abs, true}`.
 - `erlang:statistics/1` keys not yet covered (`exact_reductions`
   if missing); confirm coverage parity with OTP key list.
-- `erlang:monitor(time_offset, clock_service)` -- must not crash
-  in no-time-warp mode; OTel + telemetry arm this.
 - **Zero-length cookie startup warning/error.** If no cookie
   configured AND `~/.erlang.cookie` fallback fails, warn loudly
   (open authentication is a silent security failure).
