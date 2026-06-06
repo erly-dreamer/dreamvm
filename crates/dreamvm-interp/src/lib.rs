@@ -128,6 +128,22 @@ pub struct InitArgs {
     /// `-extra` flag was present. Returned as-is by
     /// `init:get_plain_arguments/0`.
     pub plain_arguments: Vec<String>,
+    /// Boot DREAM as an interactive Erlang shell (Phase 2 of the interactive
+    /// shell path -- see `docs/design/interactive-erl-shell.md`).
+    ///
+    /// When `false` (the default), DREAM injects `-user dreamvm_user_io` so
+    /// OTP's `user_sup:check_flags/3` registers the lightweight DREAM
+    /// io_server as `user`. When `true`, the injection is suppressed: the
+    /// substrate-synthesised `user` answer is dropped from both
+    /// `init:get_argument(user)` and `init:get_arguments/0`, and `user_sup`
+    /// falls through to `{user_drv, start, []}` -- the real OTP shell stack
+    /// driving `prim_tty`.
+    ///
+    /// Set from the CLI by `dreamvm-cli erl` and by the `daemon --shell` flag.
+    /// Not a `-flag` value in `flags`: there is no `-interactive_shell` token
+    /// in OTP; this is DREAM's substrate switch for choosing between the
+    /// headless and interactive `user`-process arms.
+    pub interactive_shell: bool,
 }
 
 impl InitArgs {
@@ -159,6 +175,7 @@ impl InitArgs {
         Self {
             flags,
             plain_arguments: Vec::new(),
+            interactive_shell: false,
         }
     }
 
@@ -169,6 +186,17 @@ impl InitArgs {
     /// plain args to record.
     pub fn with_plain_arguments(mut self, args: Vec<String>) -> Self {
         self.plain_arguments = args;
+        self
+    }
+
+    /// Mark this `InitArgs` as describing an interactive-shell boot.
+    ///
+    /// See [`InitArgs::interactive_shell`] for the semantic contract: when set
+    /// to `true`, DREAM's `init:get_argument(user)` / `init:get_arguments/0`
+    /// arms drop the synthesised `dreamvm_user_io` entry so OTP's
+    /// `user_sup:check_flags/3` falls through to `{user_drv, start, []}`.
+    pub fn with_interactive_shell(mut self, on: bool) -> Self {
+        self.interactive_shell = on;
         self
     }
 
@@ -2238,6 +2266,13 @@ fn init_get_argument_answer(
         // and calls `dreamvm_user_io:start/0`, which registers itself as
         // `user` and enters the io_server loop.
         //
+        // Interactive-shell mode (Phase 2 of the interactive-erl-shell path):
+        // when `InitArgs::interactive_shell` is `true` and no explicit `-user`
+        // flag was passed, return `error` (OTP's "flag not set" shape). That
+        // lets `user_sup:check_flags/3` fall through to its default of
+        // `{user_drv, start, []}` -- the real OTP shell stack on top of
+        // `prim_tty`. See `docs/design/interactive-erl-shell.md` Phase 2.
+        //
         // OTP authority: `lib/kernel/src/user_sup.erl::check_flags/3` --
         //   `{user, [User]} -> {list_to_atom(User), start, []}`.
         // Phase A of `docs/process/user-drv-remsh-investigation.md`.
@@ -2246,6 +2281,9 @@ fn init_get_argument_answer(
                 && let Some(occurrences) = args.get("user")
             {
                 return Some(ok_occurrences(occurrences));
+            }
+            if init_args.is_some_and(|a| a.interactive_shell) {
+                return Some(atom("error"));
             }
             return Some(ok_one_value(charlist("dreamvm_user_io")));
         }
@@ -2734,12 +2772,17 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     // Synthesise `user -> ["dreamvm_user_io"]` only when the operator did
     // not pass an explicit `-user` flag (an explicit flag is appended from
     // init_args in the loop below, which already wins by position in
-    // check_flags/3's left-to-right scan).
+    // check_flags/3's left-to-right scan), AND only when we are NOT booting
+    // as an interactive shell. Interactive-shell mode drops the entry so
+    // `user_sup:check_flags/3` falls through to `{user_drv, start, []}` --
+    // the real OTP shell stack on top of `prim_tty`. See Phase 2 of
+    // `docs/design/interactive-erl-shell.md`.
     let explicit_user = init_args
         .and_then(|a| a.get("user"))
         .map(|v| !v.is_empty())
         .unwrap_or(false);
-    if !explicit_user {
+    let interactive_shell = init_args.is_some_and(|a| a.interactive_shell);
+    if !explicit_user && !interactive_shell {
         entries.push(Term(Repr::Tuple(vec![
             atom("user"),
             singleton_charlist("dreamvm_user_io"),
@@ -15051,6 +15094,115 @@ mod tests {
             got,
             vec!["m1".to_string(), "m2".to_string()],
             "init:get_argument(user) must return all occurrences"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Interactive-shell gate: when `InitArgs::interactive_shell` is true and
+    // no explicit `-user` flag was passed, drop the synthesised
+    // `dreamvm_user_io` answer so `user_sup:check_flags/3` falls through to
+    // `{user_drv, start, []}` -- the real OTP shell stack on top of
+    // `prim_tty`. See Phase 2 of `docs/design/interactive-erl-shell.md`.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn init_get_argument_user_returns_error_when_interactive_shell_and_no_user_flag() {
+        // Phase 2 gate: `init:get_argument(user)` must report "flag not set"
+        // (atom `error`) when interactive_shell is on, so `user_sup:init/1`
+        // sees no `{user, [_]}` entry and check_flags/3 falls through to its
+        // default `{user_drv, start, []}` initial value.
+        let init_args = InitArgs::default().with_interactive_shell(true);
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
+        let answer = init_get_argument_answer(&flag, None, Some(&init_args));
+        assert_eq!(
+            answer,
+            Some(Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap())),
+            "init:get_argument(user) must return atom(error) when interactive_shell is on \
+             and no -user flag is set (so user_sup falls through to user_drv)"
+        );
+    }
+
+    #[test]
+    fn init_get_argument_user_explicit_flag_still_wins_in_interactive_shell_mode() {
+        // The interactive-shell gate must not stomp on an operator-supplied
+        // `-user <mod>` flag: `peer.erl` passes `-user peer`, and the
+        // explicit-flag arm has to keep winning regardless of the gate.
+        let init_args = InitArgs::from_pairs(vec![("-user".to_string(), vec!["peer".to_string()])])
+            .with_interactive_shell(true);
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
+        let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
+
+        let tuple = match answer.into_repr() {
+            Repr::Tuple(elems) => elems,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        assert_eq!(
+            tuple[0],
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
+        );
+        let outer = match &tuple[1].0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected outer Cons, got {other:?}"),
+        };
+        let inner = match &outer.0.0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected inner Cons, got {other:?}"),
+        };
+        assert_eq!(
+            charlist_to_string(inner.0),
+            "peer",
+            "explicit -user peer must still win when interactive_shell is on"
+        );
+    }
+
+    #[test]
+    fn init_get_arguments_omits_user_entry_when_interactive_shell() {
+        // `init:get_arguments/0` is what `user_sup:init/1` actually walks
+        // (it calls `init:get_arguments()`, not `init:get_argument(user)`).
+        // The synthesised `{user, ["dreamvm_user_io"]}` entry must vanish
+        // when interactive_shell is on, so check_flags/3 never sees a `user`
+        // override and uses its default `{user_drv, start, []}` initial value.
+        let init_args = InitArgs::default().with_interactive_shell(true);
+        let answer = init_get_arguments_answer(None, Some(&init_args));
+        assert!(
+            !get_arguments_contains_key(answer, "user"),
+            "init:get_arguments/0 list must NOT include a {{user, _}} entry when \
+             interactive_shell is on (so user_sup defaults to user_drv:start/0)"
+        );
+    }
+
+    #[test]
+    fn init_get_arguments_omits_user_entry_when_explicit_user_in_interactive_shell_mode() {
+        // The gate only suppresses the *synthesised* user entry. An explicit
+        // `-user <mod>` flag still suppresses the synthesised entry (no
+        // duplicate), AND the flag-walk loop below the synthesis block also
+        // skips `user` (it is already represented by the synthesised arm). So
+        // the existing contract is: an explicit `-user` flag is observable
+        // only through `init:get_argument(user)`, not through
+        // `init:get_arguments/0`. That contract is unchanged by the
+        // interactive-shell gate -- we just verify it here.
+        let init_args = InitArgs::from_pairs(vec![("-user".to_string(), vec!["peer".to_string()])])
+            .with_interactive_shell(true);
+        let answer = init_get_arguments_answer(None, Some(&init_args));
+        assert!(
+            !get_arguments_contains_key(answer, "user"),
+            "init:get_arguments/0 must not contain a {{user, _}} entry when interactive_shell \
+             is on and an explicit -user flag is set (the explicit flag wins through \
+             init:get_argument(user) instead)"
+        );
+    }
+
+    #[test]
+    fn init_get_arguments_includes_user_entry_when_interactive_shell_is_off() {
+        // Regression: the default (non-interactive) path keeps the
+        // `dreamvm_user_io` injection that Phase A wired in. Pairs with the
+        // assertion above.
+        let init_args = InitArgs::default(); // interactive_shell: false
+        let answer = init_get_arguments_answer(None, Some(&init_args));
+        assert!(
+            get_arguments_contains_key(answer, "user"),
+            "init:get_arguments/0 must keep the synthesised {{user, [\"dreamvm_user_io\"]}} \
+             entry when interactive_shell is off (the default headless boot)"
         );
     }
 

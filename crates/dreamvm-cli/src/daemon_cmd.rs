@@ -169,6 +169,21 @@ pub struct DaemonArgs {
     #[arg(long = "check")]
     pub check: bool,
 
+    /// Boot DREAM as an interactive Erlang shell (`erl`-style REPL).
+    ///
+    /// When set, DREAM suppresses its default `-user dreamvm_user_io`
+    /// injection so OTP's `user_sup:check_flags/3` falls through to its
+    /// `{user_drv, start, []}` default -- the real OTP shell stack on top
+    /// of `prim_tty`. The corresponding NIF surface lands in Phase 1 of
+    /// `docs/design/interactive-erl-shell.md`; this flag is the Phase 2
+    /// boot-flow lift.
+    ///
+    /// The top-level `dream erl` subcommand is the discoverable shortcut
+    /// for this mode (no extra flags required); `dream daemon --shell` is
+    /// the equivalent on the long-form command.
+    #[arg(long = "shell")]
+    pub shell: bool,
+
     /// Crashdump format: `text` (OTP-compatible `erl_crash.dump`), `cbor`
     /// (DREAM-native CBOR), or `both` (the default). `text` enables
     /// `crashdump_viewer:start/1` and `:recon` dump tools; `cbor` is compact
@@ -246,6 +261,7 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
         shutdown_time: None,
         healthz_addr: None,
         check: false,
+        shell: false,
         crashdump_format: None,
         erl_flags,
     };
@@ -1741,7 +1757,9 @@ fn configure_init_args(
         pairs.insert(0, ("-progname".to_string(), vec![progname]));
     }
 
-    let init_args = dreamvm_sched::InitArgs::from_pairs(pairs).with_plain_arguments(plain_args);
+    let init_args = dreamvm_sched::InitArgs::from_pairs(pairs)
+        .with_plain_arguments(plain_args)
+        .with_interactive_shell(args.shell);
     scheduler.set_init_args(init_args);
     Ok(())
 }
@@ -5268,6 +5286,7 @@ mod tests {
             shutdown_time: None,
             healthz_addr: None,
             check: false,
+            shell: false,
             crashdump_format: None,
             erl_flags: Vec::new(),
         }
@@ -5329,6 +5348,47 @@ mod tests {
         assert!(
             !path.is_empty(),
             "progname value must not be empty, got empty string"
+        );
+    }
+
+    // -- configure_init_args: interactive-shell flag wiring -------------------
+    //
+    // The `--shell` boolean on `DaemonArgs` flows through to
+    // `InitArgs::interactive_shell`, which is the substrate switch the
+    // `init:get_argument(user)` arm checks in `dreamvm-interp`. See Phase 2
+    // of `docs/design/interactive-erl-shell.md`.
+
+    /// `--shell` off (the default): `InitArgs::interactive_shell` is false,
+    /// preserving the v0.5 headless `-user dreamvm_user_io` injection.
+    #[test]
+    fn configure_init_args_interactive_shell_off_by_default() {
+        let args = bare_daemon_args();
+        let mut sched = test_scheduler();
+
+        configure_init_args(&mut sched, &args, None)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        assert!(
+            !sched.init_args().interactive_shell,
+            "InitArgs::interactive_shell must default to false (headless boot)"
+        );
+    }
+
+    /// `--shell` on: `InitArgs::interactive_shell` is true so the
+    /// `init:get_argument(user)` arm drops the `dreamvm_user_io` injection
+    /// and `user_sup` falls through to `{user_drv, start, []}`.
+    #[test]
+    fn configure_init_args_interactive_shell_on_when_args_shell_set() {
+        let mut args = bare_daemon_args();
+        args.shell = true;
+        let mut sched = test_scheduler();
+
+        configure_init_args(&mut sched, &args, None)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        assert!(
+            sched.init_args().interactive_shell,
+            "InitArgs::interactive_shell must be true after --shell is supplied"
         );
     }
 

@@ -160,6 +160,14 @@ enum Command {
     /// Run local health checks: EPMD reachable, cookie file, OTP toolchain,
     /// /etc/services. Prints PASS/FAIL for each; exits non-zero on any FAIL.
     Doctor(doctor_cmd::DoctorArgs),
+    /// Boot DREAM as an interactive Erlang shell (`erl`-style REPL).
+    ///
+    /// Equivalent to `dream daemon --shell` and matches OTP's discoverability:
+    /// running `erl` with no extra args opens an interactive shell. Suppresses
+    /// the default `-user dreamvm_user_io` injection so OTP's `user_sup` boots
+    /// the real `user_drv` / `prim_tty` stack. See Phase 2 of
+    /// `docs/design/interactive-erl-shell.md`.
+    Erl(daemon_cmd::DaemonArgs),
 }
 
 #[derive(Subcommand)]
@@ -221,6 +229,14 @@ fn main() -> ExitCode {
         Command::Daemon(args) => daemon_cmd::run(args),
         Command::Cluster(args) => cluster_cmd::run(args),
         Command::Doctor(args) => doctor_cmd::run(args),
+        Command::Erl(mut args) => {
+            // `dream erl` is a discoverable alias for `dream daemon --shell`:
+            // it forces the interactive-shell flag on regardless of how the
+            // operator typed the command. Phase 2 of
+            // `docs/design/interactive-erl-shell.md`.
+            args.shell = true;
+            daemon_cmd::run(args)
+        }
     }
 }
 
