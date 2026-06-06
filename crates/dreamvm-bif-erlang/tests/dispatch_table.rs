@@ -262,6 +262,9 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     // `flate2` (zlib.erl is a NIF stub module; DREAM owns the
                     // surface). See `crate::zlib_mod`.
                     | "zlib"
+                    // `erts_debug:*` term-size calculators (flat_size/1,
+                    // size/1); see `crate::erts_debug`.
+                    | "erts_debug"
             ),
             "unexpected module on entry {}:{}/{}",
             entry.module,
