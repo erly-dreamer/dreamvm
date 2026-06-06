@@ -27,6 +27,15 @@ fi
 
 mkdir -p "$repo_root/.claude/agent-pool"
 
+# The workspace's Cargo.toml references erly via `../erly/...`. From a slot
+# dir at .claude/agent-pool/slot-N, that resolves to .claude/agent-pool/erly.
+# Create a symlink there pointing at the real erly checkout so slot builds
+# resolve their workspace deps without each agent re-creating it.
+if [[ ! -e "$repo_root/.claude/agent-pool/erly" ]]; then
+    ln -s "$(realpath "$repo_root/../erly")" "$repo_root/.claude/agent-pool/erly"
+    echo "erly symlink created at .claude/agent-pool/erly"
+fi
+
 main_sha="$(git rev-parse main)"
 
 for ((i = 1; i <= slot_count; i++)); do
