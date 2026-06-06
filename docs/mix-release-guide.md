@@ -7,6 +7,7 @@ today and is explicit about what does not.
 Cross-references:
 - `docs/dream-toml-schema.md` -- full schema for `dream.toml`
 - `docs/dreamvm-cli-help.md` -- flag inventory for `dreamvm-cli daemon`
+- `docs/vm-tuning-guide.md` -- `vm.args` flag support levels and production tuning advice
 
 ---
 

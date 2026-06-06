@@ -1,0 +1,699 @@
+# DREAM VM tuning guide
+
+How to tune DREAM for production workloads using `vm.args` flags and
+`dream.toml` knobs. Each flag is marked with DREAM's level of support:
+
+- **HONORED** -- the flag is parsed and applied; the VM behaves differently
+  when it is set.
+- **STORED** -- the flag is parsed, validated, and stored; readable via
+  `erlang:system_info/1`, but the underlying subsystem does not yet act
+  on the value (the OTP-compatible surface is there, the depth is not).
+- **IGNORED** -- the flag is accepted (no warning) because it is harmless
+  or superseded by DREAM's architecture, but has no effect.
+
+Unrecognised `+`-prefixed flags are accepted-and-warned in normal mode and
+rejected in strict mode (`DREAM_STRICT_VM_FLAGS=1`). See the
+`report_unrecognized_vm_flags` contract in `crates/dreamvm-config/src/vm_args.rs`.
+
+Cross-references:
+- `docs/dream-toml-schema.md` -- full `dream.toml` schema
+- `docs/dreamvm-cli-help.md` -- CLI flag inventory for `dreamvm-cli daemon`
+- `docs/deploy-guide.md` -- systemd/k8s deployment patterns
+
+---
+
+## Table of contents
+
+1. [Process limits](#1-process-limits)
+2. [Port limits](#2-port-limits)
+3. [Scheduler count](#3-scheduler-count)
+4. [Atom table size](#4-atom-table-size)
+5. [Break / signal mode](#5-break--signal-mode)
+6. [Distribution buffer busy limit](#6-distribution-buffer-busy-limit)
+7. [Async thread pool size](#7-async-thread-pool-size)
+8. [Driver warning level](#8-driver-warning-level)
+9. [Shutdown deadline](#9-shutdown-deadline)
+10. [Code-loading mode](#10-code-loading-mode)
+11. [sys.config stack](#11-sysconfg-stack)
+12. [Node naming](#12-node-naming)
+13. [dream.toml equivalents at a glance](#13-dreamtoml-equivalents-at-a-glance)
+14. [Common production patterns](#14-common-production-patterns)
+
+---
+
+## 1. Process limits
+
+### `+P N` -- maximum process count
+
+**Support: HONORED**
+
+OTP semantics: sets the maximum number of simultaneously existing Erlang
+processes. OTP default: 1 048 576 (2^20). Valid range: 1 024 -- 134 217 727
+(2^7 -- 2^27); OTP rounds up to the next power-of-two boundary minus one.
+
+DREAM: parsed and wired into the process table cap. The stored value is
+readable via `erlang:system_info(process_limit)`.
+
+**vm.args**
+
+    +P 2097152
+
+**dream.toml equivalent**
+
+    [scheduler]
+    max_processes = 2097152
+
+The `vm.args` `+P` entry and the `dream.toml` key resolve at the same
+logical rung; `vm.args` has higher precedence when both are supplied
+(the `--vm-args` flag feeds the CLI rung above `dream.toml`).
+
+**Production recommendation**
+
+The OTP default (1 048 576) covers most workloads. Raise only when
+`erlang:system_info(process_count)` approaches the limit under steady-state
+load -- a sign that either a supervisor is not cleaning up terminated
+workers, or the workload genuinely spawns at that scale.
+
+For a large Phoenix/LiveView node receiving many concurrent WebSocket
+connections, each connection is at least one process (often three:
+connection, channel, presence tracker). A node handling 200 000 concurrent
+connections needs `+P` above 600 000. Adding 20-30% headroom avoids
+hitting the cap mid-traffic spike:
+
+    +P 1048576
+
+For a dist-heavy message-routing node that spawns per-message workers,
+model the peak live-process count at steady state, then double it for
+headroom:
+
+    +P 4194304
+
+---
+
+## 2. Port limits
+
+### `+Q N` -- maximum port count
+
+**Support: STORED**
+
+OTP semantics: sets the maximum number of simultaneously open ports
+(network sockets, file descriptors, external programs). OTP default:
+65 536. Valid range: 1 024 -- 134 217 727.
+
+DREAM: parsed, validated, and stored. Readable via
+`erlang:system_info(port_limit)`. Not yet wired into the port-table cap;
+the runtime enforces its own default until the port subsystem honours this
+value.
+
+**vm.args**
+
+    +Q 131072
+
+**dream.toml equivalent**
+
+None at the file rung yet; supply via `vm.args` or the `-- +Q N` trailing
+flags on `dreamvm-cli daemon`.
+
+**Production recommendation**
+
+Each TCP socket, file descriptor, and OS process DREAM drives consumes one
+port slot. A node running Bandit/Phoenix opens a listener (one port), then
+one port per accepted TCP connection. For a node that accepts up to 50 000
+concurrent HTTP connections plus distribution links, 65 536 (the default)
+is tight. Raise to 131 072 or 262 144 and verify `ulimit -n` on the OS
+matches (the OS file-descriptor limit must be at least as large):
+
+    +Q 131072
+
+Set `LimitNOFILE=131072` (or higher) in the systemd unit to match.
+
+---
+
+## 3. Scheduler count
+
+### `+S N` (or `+S N:M`) -- scheduler thread count
+
+**Support: STORED (HONORED at v0.6)**
+
+OTP semantics: `+S N` sets the total number of schedulers; `+S N:M` sets
+the total (`N`) and the number that are online at startup (`M`). OTP
+default: one scheduler per logical CPU. Multi-scheduler is the OTP
+default; reducing the count below `num_cpus` is rarely advisable.
+
+DREAM: parsed and stored at the highest-precedence rung. Readable via
+`erlang:system_info(schedulers)`. The scheduler pool is single-threaded
+in v0.5; v0.6 wires the count into the actual tokio pool. Until then, the
+value is stored and reflected.
+
+**vm.args**
+
+    +S 8
+
+**dream.toml equivalent**
+
+    [scheduler]
+    schedulers = 8
+
+The `vm.args` `+S` entry takes precedence over `[scheduler] schedulers` in
+`dream.toml`.
+
+**Production recommendation**
+
+Leave unset (the default) unless pinning to a CPU quota in a container.
+On a bare-metal host with 32 cores, the default (32 schedulers) is correct.
+
+In a Kubernetes pod with a 4-CPU limit, the OS still reports the host
+core count; set `+S 4` (or `dream.toml [scheduler] schedulers = 4`) to
+match the container's CPU quota and avoid oversubscribing the tokio thread
+pool:
+
+    +S 4
+
+Do not reduce below 2 for any node that uses distribution (the dist
+channel needs scheduling headroom separate from user-process work).
+
+---
+
+## 4. Atom table size
+
+### `+t N` -- atom table capacity
+
+**Support: HONORED**
+
+OTP semantics: the maximum number of atoms the atom table can hold. OTP
+default: 1 048 576. Atoms are never garbage-collected; exhausting the table
+is fatal (`system_limit` exception on `binary_to_atom/2` and friends).
+
+DREAM: parsed and wired into `dreamvm-atom-table`'s hard cap at boot (pre-
+boot only; changing the cap after the table is initialised has no effect).
+Readable via `erlang:system_info(atom_limit)`.
+
+**vm.args**
+
+    +t 2097152
+
+**dream.toml equivalent**
+
+None at the file rung; supply via `vm.args` or trailing `-- +t N` flags.
+
+**Production recommendation**
+
+The default (1 048 576) is almost always sufficient. Atom exhaustion is
+caused by dynamically creating atoms at runtime (e.g.
+`binary_to_atom(UserInput, utf8)` in a hot path). Fix the code to use
+`binary_to_existing_atom/2` instead; raising `+t` papers over a bug.
+
+If atom count is legitimately high (large numbers of registered process
+names, many dynamically loaded modules with many functions), monitor via:
+
+    erlang:system_info(atom_count)
+
+Raise `+t` only when atom count approaches the limit and the source is
+unavoidable (not user-controlled input). A factor-of-2 headroom is
+sufficient:
+
+    +t 2097152
+
+---
+
+## 5. Break / signal mode
+
+### `+Bd` / `+Bi` / `+Bc` -- Ctrl-C / break-handler mode
+
+**Support: STORED**
+
+OTP semantics:
+
+| Flag | Behaviour |
+| ---- | --------- |
+| `+Bd` | Default OTP break-handler: Ctrl-C drops to an abort/continue prompt (non-daemon deployments). |
+| `+Bi` | Ignore Ctrl-C; the VM shuts down only on `SIGTERM`. The production daemon mode. |
+| `+Bc` | Cooperative: the VM installs its own break handler rather than the OS default. |
+
+DREAM: parsed and stored. Readable via `erlang:system_info(break_ignored)`.
+Not yet wired into the signal handler; DREAM responds to `SIGTERM` and
+`SIGINT` with a graceful shutdown regardless of the break-mode setting.
+
+**vm.args**
+
+    +Bi
+
+**dream.toml equivalent**
+
+None at the file rung; supply via `vm.args`.
+
+**Production recommendation**
+
+Use `+Bi` in daemon deployments to prevent a stray `SIGINT` from
+interrupting the node. `SIGTERM` always triggers the graceful drain
+regardless of break mode. `+Bd` is useful only for interactive `erl`
+sessions; it has no value in a production daemon.
+
+---
+
+## 6. Distribution buffer busy limit
+
+### `+zdbbl N` -- dist port busy limit (kilobytes)
+
+**Support: STORED**
+
+OTP semantics: the maximum number of kilobytes buffered in a distribution
+channel's output queue before the sending process is put into a suspended
+state (`dist_port_busy` signal). OTP default: 1 024 KB (1 MB). Raising it
+reduces backpressure under transient dist bursts at the cost of higher
+memory usage during the burst. The OTP source is `ERTS_DE_BUSY_LIMIT` in
+`erts/emulator/beam/dist.h`.
+
+DREAM: the flag value (in KB) is parsed and stored in bytes (multiplied by
+1 024 at parse time, matching `erl_init.c`). Readable via
+`erlang:system_info(dist_buf_busy_limit)`. Not yet wired into the dist-
+channel backpressure implementation.
+
+**vm.args**
+
+    +zdbbl 8192
+
+**dream.toml equivalent**
+
+None at the file rung; supply via `vm.args`.
+
+**Production recommendation**
+
+Raise from the default (1 024 KB) only when the dist channel is the actual
+bottleneck. Diagnosis: `erlang:system_info(dist_buf_busy_limit)` vs. the
+observed `{busy_dist_port, Node}` events in `sys:statistics/1`. For a
+dist-heavy message-routing workload where each node routes 50 000+ messages
+per second through distribution, raising to 8 192 KB can smooth out the
+traffic bursts:
+
+    +zdbbl 8192
+
+Do not raise blindly -- larger buffers mask backpressure problems.
+Better to fix the root cause (slow consumer, network congestion) than to
+add more buffering.
+
+---
+
+## 7. Async thread pool size
+
+### `+A N` -- async thread pool size
+
+**Support: STORED**
+
+OTP semantics: the size of the async thread pool that driver callbacks
+(`driver_async`) run in. OTP default: 1. The C BEAM uses this for
+blocking I/O in linked-in drivers. Raising it is needed when a NIF or
+linked-in driver performs synchronous blocking calls.
+
+DREAM: parsed and stored. DREAM does not use ERTS-style async threads;
+async I/O runs on tokio's blocking thread pool (`tokio::task::spawn_blocking`).
+The flag is accepted so a stock `vm.args` from an OTP release does not
+produce an unrecognised-flag warning. The value is not wired into tokio's
+thread pool size.
+
+**vm.args**
+
+    +A 10
+
+**dream.toml equivalent**
+
+None; the tokio blocking thread pool is configured separately (v0.6+).
+
+**Production recommendation**
+
+In DREAM deployments, do not tune `+A` -- it has no effect. If you need
+to tune the tokio blocking thread pool size, that knob will land in
+`dream.toml [scheduler]` when wired (v0.6 item). Keep `+A` in `vm.args`
+as-is for OTP release compatibility; it will not cause a warning.
+
+---
+
+## 8. Driver warning level
+
+### `+W i|w|e` -- warning level
+
+**Support: STORED**
+
+OTP semantics: controls how driver/port warnings are surfaced.
+
+| Value | Behaviour |
+| ----- | --------- |
+| `w` | Emit a warning (the OTP default). |
+| `e` | Treat driver warnings as errors. |
+| `i` | Ignore driver warnings. |
+
+DREAM: parsed and stored. Readable via `erlang:system_info(driver_version)`
+(the OTP field that includes the warning mode). Not yet wired into the port
+driver layer.
+
+**vm.args**
+
+    +W w
+
+**dream.toml equivalent**
+
+None at the file rung.
+
+**Production recommendation**
+
+Leave at the default (`+W w`) in production. `+W e` is useful in CI to
+surface driver misbehaviour as hard failures. `+W i` is almost never
+appropriate -- driver warnings indicate real problems.
+
+---
+
+## 9. Shutdown deadline
+
+### `-shutdown_time N` -- graceful shutdown deadline (milliseconds)
+
+**Support: STORED**
+
+OTP semantics: the maximum number of milliseconds the VM waits for all OTP
+applications to stop cleanly before performing a hard shutdown. OTP source:
+`lib/kernel/src/application_controller.erl`. Default: 0 (no deadline; wait
+indefinitely for each application's `stop/1` callback).
+
+DREAM: the flag is passed through the OTP-compatible erl-flags surface
+(`-- -shutdown_time N`). The value seeds the kernel app env (`shutdown_time`)
+at the application-environment table level. The underlying shutdown sequencer
+honours it via the OTP application controller.
+
+**vm.args**
+
+    -shutdown_time 30000
+
+**dream.toml equivalent**
+
+None at the `dream.toml` file rung. Set via `vm.args` or as a kernel
+env entry in `sys.config`:
+
+    [{kernel, [{shutdown_time, 30000}]}]
+
+**Production recommendation**
+
+Always set a finite shutdown deadline in production to prevent a stuck
+application `stop/1` from blocking SIGTERM indefinitely. For a Phoenix node
+with database connections and cluster presence:
+
+    -shutdown_time 30000
+
+The 30-second window gives Phoenix, Ecto, and pg time to drain cleanly.
+For a node with heavy streaming I/O, consider up to 60 seconds. The systemd
+`TimeoutStopSec` must be larger than this value (add a 5-second buffer):
+
+    TimeoutStopSec=35s
+
+---
+
+## 10. Code-loading mode
+
+### `-mode embedded|interactive` -- code-loading mode
+
+**Support: HONORED**
+
+OTP semantics:
+
+| Value | Behaviour |
+| ----- | --------- |
+| `interactive` | On-demand loading (the OTP default). A cross-module call into an unloaded module triggers the code server to search the code path and load the module. |
+| `embedded` | No on-demand loading. All modules must be preloaded by the `.boot` script. An unloaded-module reference raises `undef` immediately rather than triggering a disk search. |
+
+DREAM: parsed and wired into the code server's loading gate. `interactive`
+is the default; `embedded` requires a `.boot` file that preloads all needed
+modules.
+
+**vm.args**
+
+    -mode embedded
+
+**dream.toml equivalent**
+
+None at the file rung; the mode comes from the erl-flags surface. When
+using the daemon's trailing-flags form:
+
+    dreamvm-cli daemon -- -mode embedded
+
+**Production recommendation**
+
+Use `embedded` for production releases built with `mix release` or `relx`.
+The `.boot` script preloads all application modules at startup; the code
+server never needs to search the disk at runtime. Benefits:
+
+- Module-not-found errors surface at boot, not mid-request.
+- Eliminates the latency spike on first call to a not-yet-loaded module.
+- Prevents dynamic code loading from an operator error (wrong `--pa` flag,
+  path typo).
+
+For development or exploratory nodes, `interactive` (the default) is more
+convenient -- modules load on first use without an explicit preload step.
+
+When using `embedded` mode, ensure every module the application references
+is included in the `.boot` script's preload list. A missing module causes
+a `undef` at runtime that is harder to diagnose than a boot failure.
+
+---
+
+## 11. sys.config stack
+
+### `-config path` -- sys.config inclusion
+
+**Support: HONORED**
+
+OTP semantics: `erl -config path` loads `path.config` (note: OTP appends
+`.config` to a path that does not already end with `.config`) and merges
+its `[{AppName, [{Key, Value}]}]` terms into the application environment
+table. Multiple `-config` flags are accepted and their entries merge in
+order; later entries override earlier ones for duplicate keys.
+
+DREAM: the `--sys-config FILE` daemon flag is the typed equivalent. The
+`vm.args` `-config path` entry is also honoured when passed through the
+`-- -config path` trailing-flags form. The OTP auto-discovery path
+(release-directory detection) additionally loads `sys.config` when a
+`releases/<vsn>/` directory structure is detected.
+
+**vm.args**
+
+    -config /etc/myapp/sys.config
+
+**dream.toml equivalent**
+
+None at the file rung. The daemon flag is:
+
+    dreamvm-cli daemon --sys-config /etc/myapp/sys.config
+
+**Production recommendation**
+
+For `mix release` deployments, the release-directory auto-discovery loads
+`releases/<vsn>/sys.config` automatically when DREAM detects the standard
+release layout (the OTP-directory-auto-discovery commit landed in the
+vm-flag-wiring-sweep). No explicit `-config` is needed in those cases.
+
+For bespoke deployments or layered config (base config + environment-
+specific overlay):
+
+    -config /etc/myapp/base.config
+    -config /etc/myapp/prod.config
+
+Entries in `prod.config` override `base.config` for the same app+key.
+
+---
+
+## 12. Node naming
+
+### `-sname name` / `-name name@host` -- node name
+
+**Support: HONORED**
+
+OTP semantics:
+
+| Flag | Format | Scope |
+| ---- | ------ | ----- |
+| `-sname name` | Bare name (no `@host`); host is the local short hostname. | Short distribution: nodes communicate only within the same DNS domain. |
+| `-name name@host` | Full name with a resolvable hostname or IP. | Long distribution: nodes communicate across any network. |
+
+Absent means a non-distributed node (`nonode@nohost`).
+
+DREAM: parsed from `vm.args` and from the `-- -name` / `-- -sname` trailing-
+flags form. The `${VAR}` substitution applies at parse time so
+`-name myapp-${POD_IP}@cluster.local` works with the Kubernetes downward
+API. Wired into the node identity and EPMD registration.
+
+**vm.args**
+
+    -name n1@127.0.0.1
+    -setcookie mycluster
+
+**dream.toml equivalent**
+
+    node = "n1@127.0.0.1"
+    cookie = "mycluster"
+
+**Daemon CLI equivalent**
+
+    dreamvm-cli daemon --name n1@127.0.0.1 --cookie mycluster
+
+**Production recommendation**
+
+Prefer long names (`-name name@host`) for any production cluster. Short
+names (`-sname`) restrict connectivity to the local DNS domain and cause
+hard-to-debug split-brain scenarios when nodes are on different subnets.
+
+For Kubernetes deployments, use the pod IP via the downward API to avoid
+DNS caching issues:
+
+    -name myapp-${POD_IP}@myapp.svc.cluster.local
+
+Or set via environment:
+
+    DREAM_NODE=myapp-${POD_IP}@myapp.svc.cluster.local
+
+Always set the cookie explicitly in production. An absent cookie falls
+back to `~/.erlang.cookie` (auto-minted if missing); a shared explicit
+cookie in a `dream.toml` or sealed secret is the correct cluster posture.
+Set `[security] cookie_mode = "fail_if_missing"` to make a missing cookie
+a hard boot error rather than a silent auto-mint.
+
+---
+
+## 13. dream.toml equivalents at a glance
+
+| vm.args flag | dream.toml key | Precedence note |
+| ------------ | -------------- | --------------- |
+| `+P N` | `[scheduler] max_processes = N` | vm.args wins when `--vm-args` supplied |
+| `+Q N` | none yet | vm.args / trailing flags only |
+| `+S N` | `[scheduler] schedulers = N` | vm.args wins |
+| `+t N` | none yet | vm.args / trailing flags only |
+| `+A N` | none yet (STORED; no-op) | vm.args / trailing flags only |
+| `+zdbbl N` | none yet | vm.args / trailing flags only |
+| `+Bd / +Bi / +Bc` | none yet (STORED) | vm.args / trailing flags only |
+| `+W i/w/e` | none yet (STORED) | vm.args / trailing flags only |
+| `-shutdown_time N` | `{kernel, [{shutdown_time, N}]}` in sys.config | sys.config |
+| `-mode embedded` | none (erl-flags / vm.args only) | vm.args / trailing flags |
+| `-config path` | via `--sys-config` flag | `--sys-config` beats vm.args |
+| `-name name@host` | `node = "name@host"` | CLI / vm.args beat dream.toml |
+| `-sname name` | `node = "name"` | CLI / vm.args beat dream.toml |
+| `-setcookie cookie` | `cookie = "cookie"` | CLI / vm.args beat dream.toml |
+
+Full precedence chain (highest wins):
+
+    CLI flags  >  env vars  >  dream.toml  >  built-in defaults
+
+vm.args entries feed the CLI rung (via `--vm-args`); explicit CLI flags
+win over them via `CliOverrides::merge_over`.
+
+---
+
+## 14. Common production patterns
+
+### Large process count (messaging hub / presence server)
+
+A node routing 100 000+ concurrent WebSocket connections or running a
+per-user gen_server:
+
+    # vm.args
+    +P 2097152
+    +Q 262144
+    -mode embedded
+    +Bi
+    -shutdown_time 30000
+
+    # dream.toml
+    [scheduler]
+    max_processes = 2097152
+
+    [boot]
+    start_apps = ["my_app"]
+
+Monitor headroom via:
+
+    erlang:system_info(process_count)     % current process count
+    erlang:system_info(process_limit)     % ceiling (+P value)
+    erlang:system_info(port_count)        % current port count
+    erlang:system_info(port_limit)        % ceiling (+Q value)
+
+### Dist-heavy workload (cluster message router)
+
+A node that routes a high volume of cross-node messages (RPC calls,
+pg group messages, custom protocols):
+
+    # vm.args
+    +zdbbl 8192
+    +P 1048576
+    +Bi
+    -shutdown_time 15000
+
+The distribution buffer (`+zdbbl`) allows bursts of up to 8 MB per
+channel before backpressure engages. Watch
+`erlang:system_info(dist_buf_busy_limit)` and dist channel stats to
+verify the value is appropriate.
+
+    # dream.toml
+    [cluster]
+    seed_nodes = ["n2@myhost", "n3@myhost"]
+
+    [dist]
+    port_min = 9100
+    port_max = 9100
+    tls_cert = "/etc/dream/node.pem"
+    tls_key  = "/etc/dream/node.key"
+    tls_ca   = "/etc/dream/ca.pem"
+    tls_verify = "mutual"
+
+### Embedded mode for releases
+
+The standard posture for a `mix release` or `relx` build:
+
+    # vm.args (generated by mix release)
+    -mode embedded
+    -Bi
+    -shutdown_time 30000
+    +P 1048576
+
+    # dream.toml alongside the release
+    node = "${RELEASE_NODE}"
+    cookie = "${RELEASE_COOKIE}"
+
+    [boot]
+    start_apps = ["my_app"]
+
+With embedded mode, every module must be in the `.boot` preload list.
+DREAM's OTP release-directory auto-discovery (landed in the
+vm-flag-wiring-sweep) detects the `releases/<vsn>/` layout and loads
+`sys.config` and `vm.args` automatically when `dreamvm-cli daemon` is
+started from the release root, matching `erl`'s behaviour.
+
+### Kubernetes liveness / readiness probes
+
+Enable the health probe listener so k8s probes work without relying on
+the Phoenix port (which may be slow to accept during boot):
+
+    # dream.toml
+    [health]
+    enabled = true
+    bind = "0.0.0.0:9090"
+
+Or via environment (preferred for per-pod configuration):
+
+    DREAM_HEALTH_BIND=0.0.0.0:9090
+
+The `/healthz` endpoint returns 200 as soon as the daemon's network
+stack is bound (liveness). The `/readyz` endpoint returns 200 only when
+all `start_apps` entries have reached the `running` state (readiness).
+Use separate probe paths in the k8s manifest:
+
+    livenessProbe:
+      httpGet:
+        path: /healthz
+        port: 9090
+      initialDelaySeconds: 5
+      periodSeconds: 5
+
+    readinessProbe:
+      httpGet:
+        path: /readyz
+        port: 9090
+      initialDelaySeconds: 10
+      periodSeconds: 3
+
+The `/healthz` and `/readyz` endpoints were wired in the healthz-endpoint
+commit alongside the vm-flag-wiring-sweep work.

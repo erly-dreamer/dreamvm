@@ -5,6 +5,7 @@ long-lived service. Covers systemd, Kubernetes, signal semantics, and
 the crash/restart story.
 
 For troubleshooting a running daemon, see `docs/diagnostic-runbook.md`.
+For VM flag tuning (`+P`, `+S`, `-mode`, etc.), see `docs/vm-tuning-guide.md`.
 
 ---
 

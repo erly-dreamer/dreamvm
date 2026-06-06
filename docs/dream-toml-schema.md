@@ -5,6 +5,9 @@ node identity, cookie, code paths, logging, crashdump, scheduler
 threads, distribution (TLS + port range + EPMD), cluster seed nodes,
 and the OTP application auto-start list.
 
+For `vm.args` flag support levels and production tuning advice, see
+`docs/vm-tuning-guide.md`.
+
 **What it does NOT configure:** OTP application environment (AppEnv).
 That is `sys.config`'s domain. `dream.toml` configures *the VM*;
 `sys.config` configures *the applications running on the VM*.
