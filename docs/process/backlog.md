@@ -191,6 +191,45 @@ revealed (vs items already on the audit list).
   dreamvm-test-harness` now surfaces dispatch TRACE events; default
   `just preflight` stays clean.
 
+## From the Phase 9 session (parallel-agent fan-out, post-Phase-8b)
+
+Observations and gaps surfaced during the Phase 9 parallel-agent
+fan-out that landed ~25 additional backlog closures (#58-#89) plus
+the per-VM Phase 1.5 substrate (#39a-d). Notes:
+
+- **Agent worktrees can bleed into main when agents use absolute
+  paths.** Several agents this session edited files at
+  `/home/devuser/projects/dreamvm/...` instead of within their
+  worktree directory; their changes appeared on main before the
+  cherry-pick. Cherry-pick mechanism then auto-applied via the
+  pre-staged working tree state, sometimes silently ("nothing to
+  commit" but HEAD advanced). Mitigation in agent prompts:
+  emphasise "use paths inside your worktree directory; do NOT use
+  absolute paths". Doesn't fully prevent it but reduces incidence.
+
+- **Backlog observations that name a divergence must be verified
+  against OTP before action.** #65 fun_to_list "OTP 21+ NewUniq
+  format" turned out to be misdiagnosed -- OTP actually uses
+  decimal `OldUniq`, the hex MD5 is `fun_info/2`'s `new_uniq` key.
+  Agent caught the misdiagnosis; the backlog entry was wrong.
+  Similar: #89 "atom-key ordering" was partially misdiagnosed;
+  general atom compare in OTP IS string-order, but flatmap
+  atom-KEY compare uses index-order. Fix landed precisely.
+
+- **#74 streaming AEAD divergence**: DREAM's
+  `crypto_init/update/final` accepts AEAD ciphers; OTP's
+  `ng_crypto_init_nif` rejects them. Classified as additive
+  extension. Flag explicitly if a consumer needs OTP-faithful
+  rejection.
+
+- **prim_inet:async_accept/2 missing** (task #90, #83 follow-up).
+  Final substrate gap for peer module TCP connection path.
+
+- **#39e socket_delivery::REGISTRY** -- 30+ call sites; per-VM
+  migration deferred to Phase 2 with async_bif::CURRENT_PID. Two
+  reasons grouped: (a) reader tasks spawn before slot context
+  exists, (b) substrate refactor too coupled to do piecemeal.
+
 ## From the Phase 8b session
 
 Observations and gaps surfaced during the parallel-agent fan-out
