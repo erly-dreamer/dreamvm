@@ -5867,10 +5867,16 @@ mod tests {
             link
         );
         let path = link.unwrap();
-        // The path must be absolute (all /proc/self/fd/N targets are).
+        // In production, stderr is redirected to a log file and /proc/self/fd/2
+        // resolves to an absolute path (the file). In test runners stderr is
+        // typically a pipe (target `pipe:[N]`) or socket; accept either shape.
+        let path_str = path.to_string_lossy();
+        let is_pseudo = path_str.starts_with("pipe:")
+            || path_str.starts_with("socket:")
+            || path_str.starts_with("anon_inode:");
         assert!(
-            path.is_absolute(),
-            "/proc/self/fd/2 target must be an absolute path, got: {path:?}"
+            path.is_absolute() || is_pseudo,
+            "/proc/self/fd/2 target must be an absolute path or a pseudo-fd, got: {path:?}"
         );
     }
 }
