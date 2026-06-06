@@ -549,13 +549,22 @@ impl Scheduler {
             // interpreter's register file and frame stack. C BEAM passes only the
             // `live`-tagged subset (the `live` operand from the next bytecode op;
             // `objv = reg, nobj = live` at `beam_common.c:1325`, `:1386`, `:1654`).
-            // DREAM's v0.3 D2 ships the full 1024-slot x_regs array because
-            // `dreamvm-interp` does not yet thread the `live` operand through the
-            // dispatch loop. See `docs/crates/dreamvm-sched.md` "BEAM-compat
-            // deviations" for the narrow-path migration plan.
-            //
-            // TODO(v0.3+): once `dreamvm-interp` threads `live` through dispatch,
-            // narrow this root set to `task.interp.x_regs[..live]` to match BEAM.
+            // DREAM's GC-bearing opcodes (gc_bif{1,2,3}, allocate, test_heap)
+            // record `live` into `ProcessImpl::gc_live_hint` via
+            // `record_gc_live`; the GC drain here consumes that hint via
+            // `take_gc_live_hint` and slices `x_regs[..x_end]` via
+            // `crate::gc_x_root_extent`. When the hint is None (fresh process,
+            // slot of non-GC-bearing ops, post-exception unwind), the helper
+            // falls back to the conservative full 1024-slot scan.
+            let x_root_extent: usize = self
+                .pool
+                .get_task_mut(&erl_pid)
+                .map(|task| {
+                    let live_hint = task.interp.take_gc_live_hint();
+                    crate::gc_x_root_extent(live_hint, task.interp.x_regs.len())
+                })
+                .unwrap_or(0);
+
             // Compute the live extent of y_stack: up to max(y_top,
             // deepest_catch_depth).  Slots in y_stack[..extent] are live
             // (either currently addressed by y_top or latent -- preserved
@@ -583,8 +592,7 @@ impl Scheduler {
                 .pool
                 .get_task_mut(&erl_pid)
                 .map(|task| {
-                    task.interp
-                        .x_regs
+                    task.interp.x_regs[..x_root_extent]
                         .iter()
                         .chain(task.interp.y_stack[..y_gc_extent].iter())
                         .cloned()
