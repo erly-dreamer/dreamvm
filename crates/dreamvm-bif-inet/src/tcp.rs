@@ -1477,6 +1477,7 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
     // send_timeout: Some(None) means "clear it" (infinity), Some(Some(ms)) sets it.
     let mut send_timeout: Option<Option<u64>> = None;
     let mut send_timeout_close: Option<bool> = None;
+    let mut exit_on_close: Option<bool> = None;
 
     let mut current = &opts_term;
     loop {
@@ -1495,6 +1496,7 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                     SetoptsEntry::Active(a) => active_set = Some(a),
                     SetoptsEntry::SendTimeout(ms) => send_timeout = Some(ms),
                     SetoptsEntry::SendTimeoutClose(v) => send_timeout_close = Some(v),
+                    SetoptsEntry::ExitOnClose(v) => exit_on_close = Some(v),
                     SetoptsEntry::Other => {}
                 }
                 if let Some(ref fd) = socket_fd_opt {
@@ -1506,13 +1508,16 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
         }
     }
 
-    // Apply send_timeout and send_timeout_close to the SocketState.
+    // Apply send_timeout, send_timeout_close, and exit_on_close to the SocketState.
     if let Some(res) = socket_res_opt.as_ref() {
         if let Some(ms_opt) = send_timeout {
             let _ = res.with_value(|ss| ss.set_send_timeout_ms(ms_opt));
         }
         if let Some(close) = send_timeout_close {
             let _ = res.with_value(|ss| ss.set_send_timeout_close(close));
+        }
+        if let Some(eoc) = exit_on_close {
+            let _ = res.with_value(|ss| ss.set_exit_on_close(eoc));
         }
     }
 
@@ -1623,6 +1628,14 @@ enum SetoptsEntry {
     SendTimeout(Option<u64>),
     /// `{send_timeout_close, Bool}`.
     SendTimeoutClose(bool),
+    /// `{exit_on_close, Bool}` -- half-close policy.
+    ///
+    /// `true` (default): EOF on the read side closes the full socket.
+    /// `false`: EOF shuts down only the read half; write half stays open.
+    ///
+    /// OTP: `INET_LOPT_EXITONCLOSE` in
+    /// `erts/emulator/drivers/common/inet_drv.c:7009`.
+    ExitOnClose(bool),
     /// Any other (accepted-and-ignored or kernel-applied) option entry.
     Other,
 }
@@ -1674,6 +1687,16 @@ fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
                         _ => return Ok(SetoptsEntry::Other),
                     };
                     Ok(SetoptsEntry::SendTimeoutClose(v))
+                }
+                "exit_on_close" => {
+                    // OTP: prim_inet.erl:1574 `enc_opt(exit_on_close) -> ?INET_LOPT_EXITONCLOSE`
+                    // type_opt_1(exit_on_close) -> bool  (prim_inet.erl:1771)
+                    let v = match &elems[1].0 {
+                        Repr::Atom(a) if a.atom().as_str() == "true" => true,
+                        Repr::Atom(a) if a.atom().as_str() == "false" => false,
+                        _ => return Ok(SetoptsEntry::Other),
+                    };
+                    Ok(SetoptsEntry::ExitOnClose(v))
                 }
                 _ => Ok(SetoptsEntry::Other), // {Key, Val} other: accepted, ignored
             }
@@ -1849,6 +1872,10 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         .as_ref()
         .and_then(|res| res.with_value(|ss| ss.send_timeout_close()).ok())
         .unwrap_or(false);
+    let exit_on_close_val = socket_res_opt
+        .as_ref()
+        .and_then(|res| res.with_value(|ss| ss.exit_on_close()).ok())
+        .unwrap_or(true); // default true per OTP
 
     let mut pairs: Vec<Term> = Vec::new();
     let mut current = &names_term;
@@ -1862,6 +1889,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                     socket_fd_opt.as_deref(),
                     send_timeout_ms,
                     send_timeout_close,
+                    exit_on_close_val,
                 ) {
                     pairs.push(pair);
                 }
@@ -1884,6 +1912,7 @@ fn getopts_pair(
     fd: Option<&std::os::unix::io::OwnedFd>,
     send_timeout_ms: Option<u64>,
     send_timeout_close: bool,
+    exit_on_close: bool,
 ) -> Option<Term> {
     let name_str = match &name.0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
@@ -1918,6 +1947,15 @@ fn getopts_pair(
         },
         "send_timeout_close" => {
             if send_timeout_close {
+                Term::atom(crate::atoms::atom_true())
+            } else {
+                Term::atom(crate::atoms::atom_false())
+            }
+        }
+        "exit_on_close" => {
+            // OTP: dec_opt(?INET_LOPT_EXITONCLOSE) -> exit_on_close
+            // (erts/preloaded/src/prim_inet.erl:1651)
+            if exit_on_close {
                 Term::atom(crate::atoms::atom_true())
             } else {
                 Term::atom(crate::atoms::atom_false())
@@ -4141,6 +4179,287 @@ mod tests {
             panic!("completion message must be a 4-tuple, got {:?}", comp.msg);
         }
 
+        let _ = bif_close_1_inner(lrref);
+    }
+
+    // -----------------------------------------------------------------------
+    // exit_on_close tests
+    //
+    // OTP: `inet_descriptor.exitf` in
+    // `erts/emulator/drivers/common/inet_drv.c:1240`.
+    // Default true (`exitf = 1`); set via `INET_LOPT_EXITONCLOSE` at line 7009.
+    // Consulted in `tcp_recv_closed` (line 12713): if true, call `tcp_desc_close`
+    // (closes both halves); if false, call `desc_close_read` (read side only).
+    // -----------------------------------------------------------------------
+
+    /// Default `exit_on_close` is `true` -- getopts reflects the OTP default.
+    #[test]
+    fn exit_on_close_default_is_true_via_getopts() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+        let port = expect_ok_int(bif_port_1_inner(lrref.clone()).expect("port")) as u16;
+        let client_rref = raw_connect_and_register(port);
+        let accept_result = t_accept_1(lrref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&accept_result);
+
+        let result =
+            bif_getopts_2_inner(server_rref.clone(), list(vec![atom_term("exit_on_close")]))
+                .expect("getopts must not raise");
+        // {ok, [{exit_on_close, true}]}
+        if let Repr::Tuple(outer) = &result.0 {
+            assert!(
+                is_ok_atom(&outer[0]),
+                "getopts must return ok tuple, got {result:?}"
+            );
+            if let Repr::Cons(cell) = &outer[1].0 {
+                if let Repr::Tuple(pair) = &cell.0.0 {
+                    assert_eq!(pair.len(), 2);
+                    assert!(
+                        matches!(&pair[0].0, Repr::Atom(a) if a.atom().as_str() == "exit_on_close"),
+                        "key must be exit_on_close"
+                    );
+                    assert!(
+                        matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "true"),
+                        "default exit_on_close must be true, got {:?}",
+                        pair[1]
+                    );
+                } else {
+                    panic!("expected {{exit_on_close, true}} pair, got {result:?}");
+                }
+            } else {
+                panic!("expected non-empty option list, got {result:?}");
+            }
+        } else {
+            panic!("expected ok tuple from getopts, got {result:?}");
+        }
+
+        let _ = bif_close_1_inner(client_rref);
+        let _ = bif_close_1_inner(server_rref);
+        let _ = bif_close_1_inner(lrref);
+    }
+
+    /// `setopts({exit_on_close, false})` then `getopts` round-trips the value.
+    #[test]
+    fn exit_on_close_false_round_trips_via_setopts_getopts() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+        let port = expect_ok_int(bif_port_1_inner(lrref.clone()).expect("port")) as u16;
+        let client_rref = raw_connect_and_register(port);
+        let accept_result = t_accept_1(lrref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&accept_result);
+
+        // Apply {exit_on_close, false}.
+        let opt = Term(Repr::Tuple(vec![
+            atom_term("exit_on_close"),
+            atom_term("false"),
+        ]));
+        let setopts_result = bif_setopts_2_inner(server_rref.clone(), list(vec![opt]))
+            .expect("setopts must not raise");
+        assert!(
+            is_ok_atom(&setopts_result),
+            "setopts must return ok, got {setopts_result:?}"
+        );
+
+        // Read back via getopts.
+        let getopts_result =
+            bif_getopts_2_inner(server_rref.clone(), list(vec![atom_term("exit_on_close")]))
+                .expect("getopts must not raise");
+        if let Repr::Tuple(outer) = &getopts_result.0 {
+            if let Repr::Cons(cell) = &outer[1].0 {
+                if let Repr::Tuple(pair) = &cell.0.0 {
+                    assert!(
+                        matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "false"),
+                        "exit_on_close must be false after setopts, got {:?}",
+                        pair[1]
+                    );
+                } else {
+                    panic!("expected {{exit_on_close, false}} pair, got {getopts_result:?}");
+                }
+            } else {
+                panic!("expected option list, got {getopts_result:?}");
+            }
+        } else {
+            panic!("expected ok tuple from getopts, got {getopts_result:?}");
+        }
+
+        let _ = bif_close_1_inner(client_rref);
+        let _ = bif_close_1_inner(server_rref);
+        let _ = bif_close_1_inner(lrref);
+    }
+
+    /// With `exit_on_close = false`: peer closes write side; server socket
+    /// stays writable. A subsequent `gen_tcp:send/2` succeeds.
+    ///
+    /// This is the Bandit / Cowboy HTTP/1.1 pipeline use-case: the client
+    /// sends its last request and shuts down the write side (TCP FIN), but
+    /// the server needs to keep sending the response and any pipelined
+    /// responses before it is done.
+    ///
+    /// OTP: `tcp_recv_closed` with `exitf = 0` calls `desc_close_read` and
+    /// leaves the write side open (`inet_drv.c:12727`).
+    #[test]
+    fn exit_on_close_false_peer_fin_socket_stays_writable() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+        let port = expect_ok_int(bif_port_1_inner(lrref.clone()).expect("port")) as u16;
+
+        // Spawn a client that connects, sends data, then shuts down its write side.
+        let (tx, rx) = std::sync::mpsc::channel::<std::net::TcpStream>();
+        std::thread::spawn(move || {
+            let addr = std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port,
+            );
+            let mut stream = std::net::TcpStream::connect(addr).expect("client connect");
+            use std::io::Write;
+            stream.write_all(b"ping").expect("client write");
+            // Shut down the write side (TCP FIN) -- the server will see EOF.
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("client shutdown write");
+            // Keep the stream alive (send channel) so the TCP connection stays
+            // open for the server's subsequent send.
+            tx.send(stream).expect("channel send");
+        });
+
+        // Accept the server side.
+        let accept_result = t_accept_1(lrref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&accept_result);
+
+        // Set exit_on_close = false before reading, so EOF does not close the write half.
+        let opt = Term(Repr::Tuple(vec![
+            atom_term("exit_on_close"),
+            atom_term("false"),
+        ]));
+        let _ = bif_setopts_2_inner(server_rref.clone(), list(vec![opt]))
+            .expect("setopts must not raise");
+
+        // Recv the client data.
+        let recv_result = t_recv_2(server_rref.clone(), int(4)).expect("recv must not raise");
+        assert_eq!(
+            expect_ok_binary(recv_result),
+            b"ping",
+            "server must receive client data"
+        );
+
+        // Recv again: the client shut down its write side, so we see EOF -> {error, closed}.
+        let eof_result = t_recv_2(server_rref.clone(), int(1)).expect("recv EOF must not raise");
+        match &eof_result.0 {
+            Repr::Tuple(e) if e.len() == 2 => {
+                assert!(
+                    matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    "EOF must be {{error, _}}, got {eof_result:?}"
+                );
+                assert!(
+                    matches!(&e[1].0, Repr::Atom(a) if a.atom().as_str() == "closed"),
+                    "EOF reason must be closed, got {eof_result:?}"
+                );
+            }
+            _ => panic!("expected {{error, closed}}, got {eof_result:?}"),
+        }
+
+        // The write half must still be alive: send a response to the client.
+        // With exit_on_close = false the write half was NOT closed on EOF.
+        let send_result =
+            t_send_2(server_rref.clone(), binary(b"pong")).expect("send must not raise");
+        assert!(
+            is_ok_atom(&send_result),
+            "server send after peer-FIN must succeed with exit_on_close=false, got {send_result:?}"
+        );
+
+        // Keep the client stream alive until the send has gone through.
+        let _client_stream = rx.recv().expect("client stream");
+
+        let _ = bif_close_1_inner(server_rref);
+        let _ = bif_close_1_inner(lrref);
+    }
+
+    /// With default `exit_on_close = true` (OTP default): peer FIN is received
+    /// during a passive recv; the write half is NOT explicitly closed by the
+    /// passive recv path (it only closes the read side logically). Subsequent
+    /// sends are technically still possible at the TCP level (the write half is
+    /// open), but the channel is half-closed. This test confirms the default
+    /// round-trips correctly via getopts and the recv returns {error, closed}.
+    ///
+    /// Note: in passive mode the write half is not explicitly closed by the
+    /// recv path (unlike active mode where the reader task takes the write half).
+    /// The socket must be explicitly closed via gen_tcp:close/1 to tear down
+    /// the full connection.
+    #[test]
+    fn exit_on_close_true_default_recv_returns_closed() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+        let port = expect_ok_int(bif_port_1_inner(lrref.clone()).expect("port")) as u16;
+
+        // Client connects and immediately shuts down its write side.
+        let (tx, rx) = std::sync::mpsc::channel::<std::net::TcpStream>();
+        std::thread::spawn(move || {
+            let addr = std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port,
+            );
+            let stream = std::net::TcpStream::connect(addr).expect("client connect");
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("client shutdown write");
+            tx.send(stream).expect("channel send");
+        });
+
+        let accept_result = t_accept_1(lrref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&accept_result);
+
+        // Keep default exit_on_close = true. Verify it round-trips via getopts.
+        let getopts_result =
+            bif_getopts_2_inner(server_rref.clone(), list(vec![atom_term("exit_on_close")]))
+                .expect("getopts must not raise");
+        if let Repr::Tuple(outer) = &getopts_result.0 {
+            if let Repr::Cons(cell) = &outer[1].0 {
+                if let Repr::Tuple(pair) = &cell.0.0 {
+                    assert!(
+                        matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "true"),
+                        "default exit_on_close must be true, got {:?}",
+                        pair[1]
+                    );
+                } else {
+                    panic!("expected pair");
+                }
+            } else {
+                panic!("expected non-empty list");
+            }
+        } else {
+            panic!("expected ok tuple");
+        }
+
+        // Recv on a socket where the peer's write side is closed -> {error, closed}.
+        let _client_stream = rx.recv().expect("client stream");
+        let eof_result = t_recv_2(server_rref.clone(), int(1)).expect("recv must not raise");
+        match &eof_result.0 {
+            Repr::Tuple(e) if e.len() == 2 => {
+                assert!(
+                    matches!(&e[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+                    "EOF must be {{error, _}}"
+                );
+                assert!(
+                    matches!(&e[1].0, Repr::Atom(a) if a.atom().as_str() == "closed"),
+                    "EOF reason must be closed"
+                );
+            }
+            _ => panic!("expected {{error, closed}}, got {eof_result:?}"),
+        }
+
+        let _ = bif_close_1_inner(server_rref);
         let _ = bif_close_1_inner(lrref);
     }
 }

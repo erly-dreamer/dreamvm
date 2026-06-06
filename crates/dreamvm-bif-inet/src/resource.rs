@@ -258,6 +258,24 @@ pub(crate) struct SocketInner {
     /// Local address, cached at connect/accept time. Same rationale as
     /// `peer_addr`.
     pub(crate) local_addr: Option<SocketAddr>,
+    /// Half-close policy: whether reaching EOF on the read side also closes the
+    /// write side.
+    ///
+    /// `true` (the default, matching OTP's `exitf = 1`): on peer-FIN (EOF),
+    /// close the full socket -- `tcp_closed` is delivered and the write half is
+    /// dropped. `false` (OTP `{exit_on_close, false}`): on peer-FIN, drop only
+    /// the read half via `desc_close_read`; the write half stays open so the
+    /// caller can still send until it calls `gen_tcp:close/1`.
+    ///
+    /// Stored inside `SocketInner` (rather than as a plain bool in
+    /// `SocketState`) because `spawn_socket_reader` and `socket_recv` receive
+    /// only a `SocketInner` clone and need to consult it at EOF time.
+    ///
+    /// OTP: `inet_descriptor.exitf` in
+    /// `erts/emulator/drivers/common/inet_drv.c:1240`; set by
+    /// `INET_LOPT_EXITONCLOSE` in `inet_set_opts` (line 7009); consulted in
+    /// `tcp_recv_closed` (line 12713) and `tcp_recv_error` (line 12761).
+    pub(crate) exit_on_close: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Resource state for a connected TCP socket.
@@ -315,6 +333,10 @@ pub struct SocketState {
     ///
     /// OTP: `inet_drv.c` `inet_descriptor.active_count` (Sint16).
     pub(crate) active_count: std::sync::Mutex<i32>,
+    // NOTE: `exit_on_close` lives in `SocketInner` (an `Arc<AtomicBool>`)
+    // because `spawn_socket_reader` and `socket_recv` only receive a
+    // `SocketInner` clone and need to check it at EOF time without a
+    // separate channel back to `SocketState`.
 }
 
 impl SocketState {
@@ -351,6 +373,9 @@ impl SocketState {
                 socket_fd,
                 peer_addr,
                 local_addr,
+                // Default true: on EOF close fully, matching OTP `exitf = 1`.
+                // OTP: `inet_drv.c:10904` `desc->exitf = 1` in `tcp_inet_init`.
+                exit_on_close: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             },
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
@@ -436,6 +461,29 @@ impl SocketState {
             .lock()
             .expect("active_count mutex poisoned") = n;
     }
+
+    /// Return the current `exit_on_close` value.
+    ///
+    /// `true` (default): EOF on the read side closes the full socket.
+    /// `false`: EOF shuts down only the read half; write half stays open.
+    ///
+    /// OTP: `inet_descriptor.exitf` in
+    /// `erts/emulator/drivers/common/inet_drv.c:1240`.
+    pub(crate) fn exit_on_close(&self) -> bool {
+        self.inner
+            .exit_on_close
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set the `exit_on_close` flag.
+    ///
+    /// OTP: set via `INET_LOPT_EXITONCLOSE` in `inet_set_opts`
+    /// (`erts/emulator/drivers/common/inet_drv.c:7009`).
+    pub(crate) fn set_exit_on_close(&self, val: bool) {
+        self.inner
+            .exit_on_close
+            .store(val, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Spawn a tokio reader task that pumps the socket's read half into the
@@ -495,7 +543,29 @@ pub fn spawn_socket_reader(
             };
             match read_result {
                 Ok(0) => {
+                    // Peer closed its write side (TCP FIN received).
+                    //
+                    // In both cases we deliver {tcp_closed, S} to the owner,
+                    // matching OTP `tcp_recv_closed` active-mode path which
+                    // calls `tcp_closed_message` before checking `exitf`
+                    // (`inet_drv.c:12724`).
                     let _ = tx.send(SocketMessage::Closed);
+
+                    // exit_on_close = true (default): also close the write half
+                    // so the full socket goes away, matching OTP's
+                    // `driver_exit` path (`inet_drv.c:12725`).
+                    //
+                    // exit_on_close = false: drop only the read half (we break
+                    // below and `read_half` drops); the write half stays alive
+                    // so the owner can still call gen_tcp:send/2, matching
+                    // OTP's `desc_close_read` path (`inet_drv.c:12727`).
+                    if inner
+                        .exit_on_close
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        // Take and immediately drop the write half to close it.
+                        let _ = inner.write_half.lock().await.take();
+                    }
                     break;
                 }
                 Ok(n) => {
