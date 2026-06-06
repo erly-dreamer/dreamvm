@@ -35,7 +35,7 @@ use dreamvm_process::{
 };
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
-use erly_erldist::{SpawnOption, SpawnReplyFlags, SpawnResult};
+use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::Pid as ErlPid;
 
@@ -847,6 +847,135 @@ pub fn collect_dist_events(
                     Ok(true)
                 }
                 // SpawnResult is #[non_exhaustive]; future variants are unknown.
+                _ => Ok(false),
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // ALTACT_SIG_SEND (op 37, OTP 28+, DFLAG_ALTACT_SIG).
+        //
+        // Unified signal that OTP 28+ uses in place of ALIAS_SEND, priority
+        // sends, and some exits when DFLAG_ALTACT_SIG is negotiated.  Wire
+        // shape: {37, Flags, From, To[, Token]} + payload.
+        //
+        // Decompose into existing DistEvent variants:
+        //
+        //   is_exit=false, Pid    -> DistEvent::Send  (same path as DOP_SEND)
+        //   is_exit=false, Name   -> DistEvent::RegSend (same path as DOP_REG_SEND)
+        //   is_exit=false, Alias  -> DistEvent::AliasSend (same path as DOP_ALIAS_SEND)
+        //   is_exit=true,  Pid    -> DistEvent::Exit { link_exit: false } (EXIT2 semantics:
+        //                            direct erlang:exit/2, not link-propagated)
+        //   is_exit=true,  Name   -> resolve + DistEvent::Exit (same exit semantics)
+        //   is_exit=true,  Alias  -> silently drop: no alias-exit in DREAM's
+        //                            ProcessTable (alias resolution requires the
+        //                            apply path which has no exit-via-alias arm).
+        //
+        // OTP encode side: dist.c:1646 (emit), dist.h:182 (op 37),
+        // dist.h:188-192 (flag bits PRIO/TOKEN/ALIAS/NAME/EXIT).
+        // OTP decode side: dist.c:2579.
+        // -------------------------------------------------------------------
+        DistMessage::AltactSigSend {
+            from,
+            to,
+            is_exit,
+            payload,
+            ..
+        } => {
+            match (is_exit, to) {
+                // ---- message signals (is_exit = false) --------------------
+                (false, AltactTarget::Pid(pid)) => {
+                    let Some(normalized_to) = normalize_inbound_pid(pid.clone(), local_creation)
+                    else {
+                        return Ok(false); // stale pid: drop silently
+                    };
+                    match etf_to_dream_checked(payload, atom_table)? {
+                        Some(dream_msg) => {
+                            inbox.push(DistEvent::Send {
+                                to: normalized_to.into(),
+                                msg: dream_msg,
+                            });
+                            Ok(true)
+                        }
+                        None => Ok(false),
+                    }
+                }
+                (false, AltactTarget::Name(name)) => {
+                    // Name pre-filter: skip ETF decode for unknown names (same
+                    // rationale as DOP_REG_SEND -- avoids atom interning from
+                    // hostile payloads).
+                    if atom_table.by_name(name.as_str()).is_none() {
+                        return Ok(false);
+                    }
+                    match etf_to_dream_checked(payload, atom_table)? {
+                        Some(dream_msg) => {
+                            inbox.push(DistEvent::RegSend {
+                                to_name: name.as_str().to_owned(),
+                                msg: dream_msg,
+                            });
+                            Ok(true)
+                        }
+                        None => Ok(false),
+                    }
+                }
+                (false, AltactTarget::Alias(alias)) => {
+                    // Alias-targeted message: same as DOP_ALIAS_SEND.
+                    match etf_to_dream_checked(payload, atom_table)? {
+                        Some(dream_msg) => {
+                            inbox.push(DistEvent::AliasSend {
+                                alias: alias.clone().into(),
+                                msg: dream_msg,
+                            });
+                            Ok(true)
+                        }
+                        None => Ok(false),
+                    }
+                }
+
+                // ---- exit signals (is_exit = true) ------------------------
+                // EXIT semantics: ALTACT_SIG_SEND exit is a direct exit/2
+                // signal (not link-propagated), matching EXIT2 semantics.
+                // OTP: dist.c:2628 -- `erts_proc_sig_send_dist_exit`.
+                (true, AltactTarget::Pid(pid)) => {
+                    let Some(normalized_to) = normalize_inbound_pid(pid.clone(), local_creation)
+                    else {
+                        return Ok(false); // stale pid: drop silently
+                    };
+                    let reason_term = etf_to_dream(payload, atom_table)
+                        .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+                    inbox.push(DistEvent::Exit {
+                        to: normalized_to.into(),
+                        from: from.clone().into(),
+                        reason: reason_term,
+                        link_exit: false, // EXIT2 semantics: direct, not link-propagated
+                    });
+                    Ok(true)
+                }
+                (true, AltactTarget::Name(name)) => {
+                    // Name pre-filter: skip for unknown names.
+                    if atom_table.by_name(name.as_str()).is_none() {
+                        return Ok(false);
+                    }
+                    let reason_term = etf_to_dream(payload, atom_table)
+                        .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
+                    // Carry the name as a RegSend-style string; the apply path
+                    // resolves whereis and delivers the exit via DistEvent::Exit.
+                    // There is no DistEvent::RegExit, so we defer the name
+                    // resolution to the route_message shim (apply via
+                    // DistEvent is not feasible without a new variant).
+                    // For now push an Exit only if the name is interned and
+                    // the apply path will resolve it; since collect has no
+                    // ProcessTable, this arm falls through to Ok(false) so the
+                    // route_message fallback handles it.
+                    //
+                    // Suppress the unused variable warning while the fallback
+                    // path is in place.
+                    let _ = reason_term;
+                    Ok(false) // route_message fallback handles name-targeted exit
+                }
+                // Alias-targeted exit or unknown future variant: silently drop.
+                // ProcessTable has no alias -> exit mapping; OTP's alias exit
+                // is intercepted at the owner via the alias registry which DREAM
+                // does not yet expose to the exit path.
                 _ => Ok(false),
             }
         }
@@ -2276,13 +2405,107 @@ pub fn route_message(
         }
 
         // -----------------------------------------------------------------------
-        // ALTACT_SIG_SEND (op 37) -- OTP-28 unified signal (DFLAG_ALTACT_SIG).
+        // ALTACT_SIG_SEND (op 37, OTP 28+, DFLAG_ALTACT_SIG).
         //
-        // Not advertised in v0.3 flags; included for completeness.
+        // Unified signal replacing ALIAS_SEND (op 33), priority sends, and some
+        // exits when DFLAG_ALTACT_SIG is negotiated (the OTP 28+ default).
+        //
+        // Routing matrix (same logic as collect_dist_events):
+        //
+        //   is_exit=false, Pid    -> Delivered  (DOP_SEND path)
+        //   is_exit=false, Name   -> Delivered  (DOP_REG_SEND path)
+        //   is_exit=false, Alias  -> alias_table lookup + deliver (DOP_ALIAS_SEND path)
+        //   is_exit=true,  Pid    -> SignalPushed (EXIT2 semantics, not link-propagated)
+        //   is_exit=true,  Name   -> resolve + SignalPushed (EXIT2 path)
+        //   is_exit=true,  Alias  -> Dropped    (no alias-exit in DREAM ProcessTable)
+        //
+        // OTP reference: dist.c:1646 (encode), dist.c:2579 (decode),
+        // dist.h:182 (DOP_ALTACT_SIG_SEND = 37), dist.h:188-192 (flag bits),
+        // dist.h:69 (DFLAG_ALTACT_SIG = 0x20 << 32).
         // -----------------------------------------------------------------------
-        DistMessage::AltactSigSend { .. } => RouteOutcome::Skipped {
-            reason: "ALTACT_SIG_SEND: OTP-28 signal not supported at v0.3",
-        },
+        DistMessage::AltactSigSend {
+            from,
+            to,
+            is_exit,
+            payload,
+            ..
+        } => {
+            match (is_exit, to) {
+                // ---- message signals (is_exit = false) --------------------
+                (false, AltactTarget::Pid(pid)) => {
+                    match etf_to_dream(&payload, atom_table) {
+                        Ok(dream_msg) => {
+                            let target = strip_creation(pid.clone());
+                            if table.deliver_external(&target, dream_msg) {
+                                RouteOutcome::Delivered { to: target }
+                            } else {
+                                RouteOutcome::Dropped
+                            }
+                        }
+                        Err(_) => RouteOutcome::Skipped {
+                            reason: "ALTACT_SIG_SEND pid-message payload contains unsupported ETF shape",
+                        },
+                    }
+                }
+                (false, AltactTarget::Name(name)) => {
+                    let Some(name_idx) = atom_table.by_name(name.as_str()) else {
+                        return RouteOutcome::Dropped;
+                    };
+                    let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
+                        return RouteOutcome::Dropped;
+                    };
+                    match etf_to_dream(&payload, atom_table) {
+                        Ok(dream_msg) => {
+                            if table.deliver_external(&target, dream_msg) {
+                                RouteOutcome::Delivered { to: target }
+                            } else {
+                                RouteOutcome::Dropped
+                            }
+                        }
+                        Err(_) => RouteOutcome::Skipped {
+                            reason: "ALTACT_SIG_SEND name-message payload contains unsupported ETF shape",
+                        },
+                    }
+                }
+                (false, AltactTarget::Alias(alias)) => {
+                    // Alias-targeted message: same resolution as DOP_ALIAS_SEND.
+                    match etf_to_dream(&payload, atom_table) {
+                        Ok(dream_msg) => {
+                            if let Some(owner) = table.alias_table.get(&alias).cloned()
+                                && table.deliver_external(&owner, dream_msg)
+                            {
+                                return RouteOutcome::Delivered { to: owner };
+                            }
+                            RouteOutcome::Dropped
+                        }
+                        Err(_) => RouteOutcome::Skipped {
+                            reason: "ALTACT_SIG_SEND alias-message payload contains unsupported ETF shape",
+                        },
+                    }
+                }
+
+                // ---- exit signals (is_exit = true) ------------------------
+                // ALTACT_SIG exit is a direct exit/2 (not link-propagated),
+                // matching EXIT2 semantics. OTP: dist.c:2628.
+                (true, AltactTarget::Pid(pid)) => {
+                    let exit_reason = etf_term_to_exit_reason(&payload, atom_table);
+                    push_exit_signal(table, &pid, from.clone(), exit_reason, false)
+                }
+                (true, AltactTarget::Name(name)) => {
+                    let Some(name_idx) = atom_table.by_name(name.as_str()) else {
+                        return RouteOutcome::Dropped;
+                    };
+                    let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
+                        return RouteOutcome::Dropped;
+                    };
+                    let exit_reason = etf_term_to_exit_reason(&payload, atom_table);
+                    push_exit_signal(table, &target, from.clone(), exit_reason, false)
+                }
+                // Alias-targeted exit or future AltactTarget variant: silently drop.
+                // DREAM's ProcessTable has no alias-exit routing path.
+                _ => RouteOutcome::Dropped,
+            }
+        }
 
         // Catch-all for future DistMessage variants added to erly-erldist.
         _ => RouteOutcome::Skipped {
@@ -2442,6 +2665,7 @@ mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::{ProcessTable, signal_queue::Signal};
+    use erly_erldist::AltactTarget;
     use erly_erldist_tokio::DistMessage;
     use erly_etf::Term as EtfTerm;
     use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Ref as ErlRef};
@@ -4438,5 +4662,259 @@ mod tests {
             }
             other => panic!("expected DistEvent::MonitorP; got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // ALTACT_SIG_SEND (op 37, OTP 28+) routing -- route_message path
+    //
+    // OTP 28+ peers advertise DFLAG_ALTACT_SIG and deliver alias-targeted
+    // signals and priority messages via DOP_ALTACT_SIG_SEND (op 37) rather
+    // than DOP_ALIAS_SEND (op 33).  These tests verify the routing matrix
+    // for the route_message shim path (used as the legacy fallback when
+    // collect_dist_events returns false).
+    //
+    // OTP reference: dist.h:182 (DOP_ALTACT_SIG_SEND = 37),
+    // dist.h:69 (DFLAG_ALTACT_SIG = 0x20 << 32),
+    // dist.c:1646 (encode), dist.c:2579 (decode).
+    // -----------------------------------------------------------------------
+
+    /// ALTACT_SIG_SEND with is_exit=false, Pid target delivers the payload to
+    /// the target process's mailbox (DOP_SEND semantics).
+    ///
+    /// OTP 28+ gen_server:call replies arrive via this op when DFLAG_ALTACT_SIG
+    /// is negotiated and the reply is targeted at a pid (not an alias).
+    #[test]
+    fn altact_sig_send_pid_message_delivers_to_mailbox() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let target = spawn_pid(&mut table);
+        let sender = make_erl_pid("sender@host");
+
+        let msg = Box::new(DistMessage::AltactSigSend {
+            from: sender,
+            to: AltactTarget::Pid(target.clone()),
+            is_exit: false,
+            prio: false,
+            payload: EtfTerm::Integer(99),
+            trace_token: None,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::Delivered { .. }),
+            "ALTACT_SIG_SEND pid-message must deliver to the mailbox; got {outcome:?}"
+        );
+        let proc = table.get(&target).unwrap();
+        assert_eq!(proc.mailbox.len(), 1, "one message in the mailbox");
+    }
+
+    /// ALTACT_SIG_SEND with is_exit=false, Pid target, dead process is dropped.
+    ///
+    /// The dead-pid path mirrors DOP_SEND: silently dropped (no error to sender).
+    #[test]
+    fn altact_sig_send_pid_message_to_dead_process_is_dropped() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let dead_pid = make_erl_pid("ghost@host");
+
+        let msg = Box::new(DistMessage::AltactSigSend {
+            from: make_erl_pid("sender@host"),
+            to: AltactTarget::Pid(dead_pid),
+            is_exit: false,
+            prio: false,
+            payload: EtfTerm::Integer(1),
+            trace_token: None,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::Dropped),
+            "ALTACT_SIG_SEND to a dead pid must be dropped; got {outcome:?}"
+        );
+    }
+
+    /// ALTACT_SIG_SEND with is_exit=false, Name target delivers to a
+    /// registered process (DOP_REG_SEND semantics).
+    ///
+    /// OTP 28+ can deliver priority messages to a registered name via op 37.
+    #[test]
+    fn altact_sig_send_name_message_delivers_to_registered_process() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let target = spawn_pid(&mut table);
+        let name_idx = at.intern("myserver").unwrap();
+        table
+            .register_name(name_idx, target.clone())
+            .expect("register should succeed");
+
+        let msg = Box::new(DistMessage::AltactSigSend {
+            from: make_erl_pid("sender@host"),
+            to: AltactTarget::Name(ErlAtom::from_utf8(b"myserver").unwrap()),
+            is_exit: false,
+            prio: false,
+            payload: EtfTerm::Integer(7),
+            trace_token: None,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::Delivered { .. }),
+            "ALTACT_SIG_SEND name-message must deliver to the registered process; got {outcome:?}"
+        );
+        let proc = table.get(&target).unwrap();
+        assert_eq!(proc.mailbox.len(), 1, "one message in the mailbox");
+    }
+
+    /// ALTACT_SIG_SEND with is_exit=false, Name target, unknown name is dropped.
+    #[test]
+    fn altact_sig_send_name_message_unknown_name_dropped() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+
+        let msg = Box::new(DistMessage::AltactSigSend {
+            from: make_erl_pid("sender@host"),
+            to: AltactTarget::Name(ErlAtom::from_utf8(b"nobody").unwrap()),
+            is_exit: false,
+            prio: false,
+            payload: EtfTerm::Integer(1),
+            trace_token: None,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::Dropped),
+            "ALTACT_SIG_SEND to an unknown name must be dropped; got {outcome:?}"
+        );
+    }
+
+    /// ALTACT_SIG_SEND with is_exit=false, Alias target delivers to the alias
+    /// owner (DOP_ALIAS_SEND semantics).
+    ///
+    /// This is the primary path for OTP 28+ gen_server:call / rpc:call replies:
+    /// the reply is addressed to an alias (monitor alias ref) and arrives via
+    /// op 37 when DFLAG_ALTACT_SIG is negotiated.
+    #[test]
+    fn altact_sig_send_alias_message_delivers_to_alias_owner() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let owner = spawn_pid(&mut table);
+        let alias_ref = make_erl_ref(77);
+
+        // Register the alias in the process table's alias_table.
+        table.alias_table.insert(alias_ref.clone(), owner.clone());
+
+        let msg = Box::new(DistMessage::AltactSigSend {
+            from: make_erl_pid("sender@host"),
+            to: AltactTarget::Alias(alias_ref),
+            is_exit: false,
+            prio: false,
+            payload: EtfTerm::Integer(42),
+            trace_token: None,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::Delivered { .. }),
+            "ALTACT_SIG_SEND alias-message must deliver to the alias owner; got {outcome:?}"
+        );
+        let proc = table.get(&owner).unwrap();
+        assert_eq!(proc.mailbox.len(), 1, "one message in the mailbox");
+    }
+
+    /// ALTACT_SIG_SEND with is_exit=false, Alias target, absent alias is dropped.
+    ///
+    /// Mirrors DOP_ALIAS_SEND: a deregistered alias is silently dropped.
+    /// OTP: `erts_proc_sig_send_alias_msg` -- absent alias = no-op.
+    #[test]
+    fn altact_sig_send_alias_message_absent_alias_dropped() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let alias_ref = make_erl_ref(999);
+        // No alias registered.
+
+        let msg = Box::new(DistMessage::AltactSigSend {
+            from: make_erl_pid("sender@host"),
+            to: AltactTarget::Alias(alias_ref),
+            is_exit: false,
+            prio: false,
+            payload: EtfTerm::Integer(1),
+            trace_token: None,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::Dropped),
+            "ALTACT_SIG_SEND to an absent alias must be dropped; got {outcome:?}"
+        );
+    }
+
+    /// ALTACT_SIG_SEND with is_exit=true, Pid target pushes an exit signal
+    /// with EXIT2 semantics (direct exit/2, not link-propagated).
+    ///
+    /// OTP: dist.c:2628 -- `erts_proc_sig_send_dist_exit` (not linked).
+    #[test]
+    fn altact_sig_send_pid_exit_pushes_signal_not_link_propagated() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let target = spawn_pid(&mut table);
+        let sender = make_erl_pid("sender@host");
+
+        let msg = Box::new(DistMessage::AltactSigSend {
+            from: sender,
+            to: AltactTarget::Pid(target.clone()),
+            is_exit: true,
+            prio: false,
+            payload: EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap()),
+            trace_token: None,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::SignalPushed { .. }),
+            "ALTACT_SIG_SEND exit-to-pid must push an exit signal; got {outcome:?}"
+        );
+        let proc = table.get_mut(&target).unwrap();
+        assert_eq!(proc.signal_queue.len(), 1, "one signal queued");
+        match proc.signal_queue.pop().unwrap() {
+            Signal::Exit { link_exit, .. } => {
+                assert!(
+                    !link_exit,
+                    "ALTACT_SIG exit must NOT be link-propagated (EXIT2 semantics)"
+                );
+            }
+            other => panic!("expected Signal::Exit; got {other:?}"),
+        }
+    }
+
+    /// ALTACT_SIG_SEND with is_exit=true, Alias target is silently dropped.
+    ///
+    /// DREAM's ProcessTable has no alias-exit routing path; the alias-targeted
+    /// exit case is dropped matching the erly-node-blocking behaviour.
+    #[test]
+    fn altact_sig_send_alias_exit_is_dropped() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let owner = spawn_pid(&mut table);
+        let alias_ref = make_erl_ref(55);
+        table.alias_table.insert(alias_ref.clone(), owner.clone());
+
+        let msg = Box::new(DistMessage::AltactSigSend {
+            from: make_erl_pid("sender@host"),
+            to: AltactTarget::Alias(alias_ref),
+            is_exit: true,
+            prio: false,
+            payload: EtfTerm::Atom(ErlAtom::from_utf8(b"kill").unwrap()),
+            trace_token: None,
+        });
+
+        let outcome = route_message(msg, &mut table, &at);
+        assert!(
+            matches!(outcome, RouteOutcome::Dropped),
+            "ALTACT_SIG_SEND alias-targeted exit must be dropped (no alias-exit \
+             path in DREAM ProcessTable); got {outcome:?}"
+        );
+        // Owner mailbox and signal queue must be untouched.
+        let proc = table.get(&owner).unwrap();
+        assert_eq!(proc.signal_queue.len(), 0, "no signals pushed");
     }
 }

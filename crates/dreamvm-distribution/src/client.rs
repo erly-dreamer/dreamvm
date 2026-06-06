@@ -63,13 +63,16 @@ use crate::transport::DistTransport;
 ///
 /// We also advertise `DFLAG_DIST_HDR_ATOM_CACHE` (the atom-cache distribution
 /// header), `DFLAG_EXIT_PAYLOAD` (separate ETF payload for EXIT signals),
-/// `DFLAG_SEND_SENDER`, and `DFLAG_FRAGMENTS` (send-side fragmentation of
+/// `DFLAG_SEND_SENDER`, `DFLAG_FRAGMENTS` (send-side fragmentation of
 /// payloads exceeding 64 KiB into `DIST_FRAG_HEADER`/`DIST_FRAG_CONT` frames
-/// and inbound reassembly) because they are negotiated automatically by
-/// `erly-erldist`.  Without `DFLAG_FRAGMENTS`, large Phoenix Presence state
-/// replication payloads that exceed 64 KiB are silently dropped: OTP will not
-/// send fragments to a peer that did not advertise the flag, and DREAM will not
-/// fragment its own outbound sends.
+/// and inbound reassembly), and `DFLAG_ALTACT_SIG` (the OTP-28+ unified signal
+/// op 37 that replaces `ALIAS_SEND` for alias-targeted and priority signals)
+/// because they are negotiated automatically by `erly-erldist`.  Without
+/// `DFLAG_FRAGMENTS`, large Phoenix Presence state replication payloads that
+/// exceed 64 KiB are silently dropped: OTP will not send fragments to a peer
+/// that did not advertise the flag, and DREAM will not fragment its own outbound
+/// sends.  Without `DFLAG_ALTACT_SIG`, an OTP-28+ peer continues to use the
+/// legacy `ALIAS_SEND` (op 33) for `gen_server:call` replies.
 ///
 /// `published` controls whether `DFLAG_PUBLISHED` is advertised. A published
 /// node is a *visible* node (`erl -name` / `-sname`); a node that omits it is
@@ -85,7 +88,8 @@ use crate::transport::DistTransport;
 /// / `DFLAG_DIST_MANDATORY`; `dist.c:5175` (mandatory-flag rejection);
 /// `DFLAG_MANDATORY_25_DIGEST` (bit `0x4000000`) and `DFLAG_BIG_CREATION`
 /// (bit `0x40000`); `DFLAG_FRAGMENTS` (bit `0x800000`, `dist.h`) and
-/// `ERTS_DIST_FRAGMENT_SIZE` (64 KiB, `dist.h`).
+/// `ERTS_DIST_FRAGMENT_SIZE` (64 KiB, `dist.h`);
+/// `DFLAG_ALTACT_SIG = 0x20 << 32` (bit 37, `dist.h:69`).
 /// Resolve every locally-minted pid/port/ref in an outbound ETF payload to the
 /// registered node + creation, when the node has registered. A no-op when
 /// `local_id` is `None` (a non-distributed node, correctly `nonode@nohost`/0).
@@ -148,7 +152,8 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
         | DFlag::UnlinkId.bits()
         | DFlag::SendSender.bits()
         | DFlag::Spawn.bits() // enable DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY (v0.6)
-        | DFlag::Fragments.bits(); // send-side frag + inbound reassembly (v0.6)
+        | DFlag::Fragments.bits() // send-side frag + inbound reassembly (v0.6)
+        | DFlag::AltactSig.bits(); // OTP-28+ unified signal (op 37, v0.6)
     if published {
         bits |= DFlag::Published.bits();
     }
@@ -1632,6 +1637,32 @@ mod tests {
         assert!(
             visible.contains(DFlag::Fragments),
             "DFLAG_FRAGMENTS must be present regardless of the Published toggle"
+        );
+    }
+
+    /// `DFLAG_ALTACT_SIG` (`0x20 << 32`, bit 37) must be in the advertised
+    /// handshake flags so that OTP-28+ peers use `DOP_ALTACT_SIG_SEND` (op 37)
+    /// for alias-targeted and priority signals.  Without it, an OTP 28+ peer
+    /// falls back to the legacy `ALIAS_SEND` (op 33); with it, every
+    /// `gen_server:call` reply and priority send arrives via op 37.
+    ///
+    /// OTP reference: `erts/emulator/beam/dist.h:69`
+    /// (`DFLAG_ALTACT_SIG = 0x20 << 32`), `dist.h:105-110`
+    /// (`DFLAG_DIST_HOPEFULLY` includes `DFLAG_ALTACT_SIG`), `dist.c:1646`
+    /// (encode path selects op 37 when the flag is negotiated).
+    #[test]
+    fn default_dflags_includes_altact_sig() {
+        let flags = default_dflags(false);
+        assert!(
+            flags.contains(DFlag::AltactSig),
+            "DFLAG_ALTACT_SIG must be advertised; without it OTP 28+ peers fall \
+             back to DOP_ALIAS_SEND (op 33) for gen_server:call replies, bypassing \
+             the DOP_ALTACT_SIG_SEND routing path"
+        );
+        let visible = default_dflags(true);
+        assert!(
+            visible.contains(DFlag::AltactSig),
+            "DFLAG_ALTACT_SIG must be present regardless of the Published toggle"
         );
     }
 
