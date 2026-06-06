@@ -657,11 +657,23 @@ fn local_node_name_str() -> String {
 /// `erlang:disconnect_node/1` -- disconnect a dist peer.
 ///
 /// OTP: delegates to `net_kernel:disconnect(Node)`. Returns:
-/// - `ignored` when `Node == node()` (self-disconnect).
-/// - `ignored` when distribution is not started.
+/// - `ignored` when distribution is not started (local node is not alive).
+/// - `false` when `Node == node()` (self-disconnect, distribution is running).
 /// - `false` when the node is not currently connected.
 /// - `true` when the node was connected; the disconnect is queued for the
 ///   daemon's event loop to process asynchronously (typically <5ms).
+///
+/// # OTP semantics for self-disconnect
+///
+/// `net_kernel:disconnect/1` (`lib/kernel/src/net_kernel.erl`) handles the
+/// self case at the gen_server level with an explicit pattern match:
+/// ```erlang
+/// handle_call({disconnect, Node}, From, State) when Node =:= node() ->
+///     async_reply({reply, false, State}, From);
+/// ```
+/// The `ignored` atom is returned only when net_kernel is not running (i.e.
+/// the distribution was never started). When alive, self-disconnect returns
+/// `false` -- the self node can never be "connected" in the peer sense.
 ///
 /// # DREAM implementation
 ///
@@ -679,19 +691,26 @@ fn local_node_name_str() -> String {
 /// `true` as "disconnect was initiated", not "disconnect is complete".
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `disconnect_node/1`;
-/// `lib/kernel/src/net_kernel.erl` `disconnect/1`.
+/// `lib/kernel/src/net_kernel.erl` `handle_call({disconnect, Node}, ...)`.
 #[bif(module = "erlang", name = "disconnect_node", arity = 1, cost = 2)]
 pub fn bif_disconnect_node(node: Term) -> Result<Term, Exception> {
     match &node.0 {
         Repr::Atom(a) => {
             let name = a.atom().as_str();
-            // Self-disconnect: always ignored regardless of distribution state.
-            if name == local_node_name_str() {
-                return Ok(atom(b"ignored"));
-            }
-            // Distribution not started.
+            // Distribution not started: ignored for all nodes including self.
+            // OTP: net_kernel:request/1 returns `ignored` when net_kernel is
+            // not registered (erlang.erl doc: "If the local node is not alive,
+            // `ignored` is returned.").
             if !is_alive_override() {
                 return Ok(atom(b"ignored"));
+            }
+            // Distribution running + self-disconnect: OTP net_kernel returns
+            // `false` (net_kernel.erl handle_call clause for `Node =:= node()`).
+            // The self node is never in the peer pool, so `false` is consistent
+            // with the not-connected path below, but we check explicitly to avoid
+            // relying on a pool invariant about self.
+            if name == local_node_name_str() {
+                return Ok(atom(b"false"));
             }
             // Distribution running but node is not in the connection pool.
             if !is_node_in_pool(name) {
@@ -1147,23 +1166,47 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_node_returns_ignored_for_self() {
+    fn disconnect_node_self_returns_ignored_when_not_alive() {
         with_lifecycle_lock(|| {
             let was_alive = is_alive_override();
-            // Self-disconnect is ignored regardless of distribution state.
-            for alive in [false, true] {
-                set_is_alive_override(alive);
-                // The local node is "nonode@nohost" when LIVE_NODE_ATOM is unset.
-                let self_node = atom_term("nonode@nohost");
-                let result = bif_disconnect_node_inner(self_node).expect("no exception expected");
-                match &result.0 {
-                    Repr::Atom(a) => assert_eq!(
-                        a.atom().as_str(),
-                        "ignored",
-                        "self-disconnect must return ignored (alive={alive})"
-                    ),
-                    other => panic!("expected ignored atom, got {other:?}"),
-                }
+            // Self-disconnect when distribution is NOT started: ignored.
+            // OTP: net_kernel:request/1 returns `ignored` when net_kernel is not
+            // registered (erlang.erl doc: "If the local node is not alive,
+            // `ignored` is returned.").
+            set_is_alive_override(false);
+            // The local node is "nonode@nohost" when LIVE_NODE_ATOM is unset.
+            let self_node = atom_term("nonode@nohost");
+            let result = bif_disconnect_node_inner(self_node).expect("no exception expected");
+            match &result.0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "ignored",
+                    "self-disconnect when not alive must return ignored"
+                ),
+                other => panic!("expected ignored atom, got {other:?}"),
+            }
+            set_is_alive_override(was_alive);
+        });
+    }
+
+    #[test]
+    fn disconnect_node_self_returns_false_when_alive() {
+        with_lifecycle_lock(|| {
+            let was_alive = is_alive_override();
+            // Self-disconnect when distribution IS running: false.
+            // OTP: net_kernel handle_call({disconnect, Node}, ...) when Node =:= node()
+            // replies {reply, false, State} (net_kernel.erl:1184-1185).
+            set_is_alive_override(true);
+            // The local node is "nonode@nohost" when LIVE_NODE_ATOM is unset.
+            let self_node = atom_term("nonode@nohost");
+            let result = bif_disconnect_node_inner(self_node).expect("no exception expected");
+            match &result.0 {
+                Repr::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "false",
+                    "self-disconnect when alive must return false per OTP net_kernel"
+                ),
+                other => panic!("expected false atom, got {other:?}"),
             }
             set_is_alive_override(was_alive);
         });

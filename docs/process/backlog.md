@@ -160,11 +160,12 @@ Per `docs/stewardship/scope-and-completeness.md`:
   alias delivery requires the dist path to carry alias refs (local
   side already resolves via `alias_table`; remote side needs
   `DOP_ALIAS_SEND` wiring extended for cross-node).
-- **`erlang:disconnect_node/1` cannot return `false`.** Implemented
-  as fire-and-forget queue + daemon drain; cannot return `false`
-  (not-connected) without a synchronous read of the connection
-  pool from layer 6. Deferred to the same seam as the per-VM
-  isolation refactor.
+- **`erlang:disconnect_node/1` honest return: CLOSED.** Returns
+  `false` for not-connected nodes (via the BIF-layer pool snapshot),
+  `true` + async queue for connected peers, `ignored` when not alive.
+  Self-disconnect when alive correctly returns `false` per OTP
+  `net_kernel:handle_call({disconnect, Node}, ...) when Node =:= node()`.
+  Full test coverage in `lifecycle.rs`.
 
 ## Process model + signals
 
@@ -525,9 +526,11 @@ exists, these need wiring):
   Risks: `gen_server:enter_loop/4` substrate readiness (monitors,
   demonitor, etc.) -- empirical fix-as-you-go when the kernelProcess
   probe is un-ignored.
-- **`erlang:disconnect_node/1`** -- operator basics; used by
-  `net_adm:disconnect_node/1` + production cluster scripts. Real
-  implementation requires per-VM node-handle seam.
+- **`erlang:disconnect_node/1`** -- honest return + operator basics:
+  CLOSED. Honest `false`/`true`/`ignored` returns wired via the BIF-
+  layer pool snapshot; self-disconnect when alive returns `false` per
+  OTP `net_kernel`. Used by `net_adm:disconnect_node/1` + cluster
+  scripts.
 - **`global` module** auto-loads and runs through interp unchanged.
   Remaining blockers for full single-node smoke: (a) logger ETS not
   initialized in isolated harness -- `proc_lib:crash_report` crashes
