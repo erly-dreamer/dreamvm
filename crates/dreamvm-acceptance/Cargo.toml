@@ -50,6 +50,12 @@ erly-symbols = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
+# Scenario 4 (dynamic_member.rs): pg-scope convergence assertions alongside
+# the TLS-dist mesh. Same dev-dep stance as the dist-TLS and mesh oracle
+# dependencies above -- consumed strictly as test-only.
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
+dreamvm-rust-process = { path = "../dreamvm-rust-process" }
+erly-etf = { workspace = true }
 
 [lints]
 workspace = true
