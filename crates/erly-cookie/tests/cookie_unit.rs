@@ -570,6 +570,67 @@ fn create_at_path_produces_different_cookies_each_call() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// read_from_path_ignore_perms tests (Unix only for permission variants)
+// ---------------------------------------------------------------------------
+
+/// A mode-0644 file that fails `read_from_path` succeeds with
+/// `read_from_path_ignore_perms`.
+#[cfg(unix)]
+#[test]
+fn read_from_path_ignore_perms_reads_bad_mode_file() {
+    use erly_cookie::read_from_path_ignore_perms;
+    let f = write_temp_with_mode(b"secretcookie", 0o644);
+    // Normal read fails.
+    assert!(
+        matches!(
+            read_from_path(f.path()),
+            Err(CookieError::BadPermissions { .. })
+        ),
+        "0o644 must fail with read_from_path"
+    );
+    // Ignore-perms read succeeds.
+    let cookie = read_from_path_ignore_perms(f.path())
+        .expect("read_from_path_ignore_perms must succeed on 0o644");
+    assert_eq!(cookie.as_atom().as_str(), "secretcookie");
+}
+
+/// A mode-0600 file succeeds identically through both paths.
+#[cfg(unix)]
+#[test]
+fn read_from_path_ignore_perms_accepts_correct_mode_too() {
+    use erly_cookie::read_from_path_ignore_perms;
+    let f = write_temp_with_mode(b"goodcookie", 0o600);
+    let cookie = read_from_path_ignore_perms(f.path())
+        .expect("read_from_path_ignore_perms must succeed on 0o600");
+    assert_eq!(cookie.as_atom().as_str(), "goodcookie");
+}
+
+/// Content validation still runs even when permission check is skipped.
+#[cfg(unix)]
+#[test]
+fn read_from_path_ignore_perms_still_rejects_empty_body() {
+    use erly_cookie::read_from_path_ignore_perms;
+    let f = write_temp_with_mode(b"", 0o644);
+    let err = read_from_path_ignore_perms(f.path()).expect_err("empty body must still fail");
+    assert!(
+        matches!(err, CookieError::EmptyCookie),
+        "expected EmptyCookie, got {err:?}"
+    );
+}
+
+/// Missing file still returns `NotFound` through the ignore-perms path.
+#[test]
+fn read_from_path_ignore_perms_missing_file_returns_not_found() {
+    use erly_cookie::read_from_path_ignore_perms;
+    let path = std::path::Path::new("/tmp/erly_cookie_ignore_perms_no_such_file_99999");
+    let err = read_from_path_ignore_perms(path).expect_err("must fail on missing file");
+    assert!(
+        matches!(err, CookieError::NotFound),
+        "expected NotFound, got {err:?}"
+    );
+}
+
 // HOME-dependent paths are exercised in the single combined test
 // `home_dependent_entry_points` above to avoid HOME-mutation races
 // when cargo schedules tests in parallel.

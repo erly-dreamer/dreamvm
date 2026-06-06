@@ -87,6 +87,73 @@ pub fn read_default() -> Result<Cookie, CookieError> {
     read_from_path(&xdg_path)
 }
 
+/// Read the Erlang cookie using the same two-tier path search as
+/// [`read_default`], but skipping Unix permission enforcement.
+///
+/// Use this when you have already detected a bad-permission condition
+/// (e.g. [`CookieError::BadPermissions`] from [`read_default`]) and
+/// want to retrieve the cookie value for a warn-and-continue policy.
+/// All other validations (regular-file, non-empty, printable ASCII body)
+/// still apply.
+///
+/// On Windows this is identical to [`read_default`] (no Unix mode bits).
+pub fn read_default_ignore_perms() -> Result<Cookie, CookieError> {
+    let home = std::env::var_os("HOME");
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+
+    if let Some(ref home_val) = home {
+        let home_path = std::path::PathBuf::from(home_val).join(".erlang.cookie");
+        match read_from_path_ignore_perms(&home_path) {
+            Ok(cookie) => return Ok(cookie),
+            Err(CookieError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    let xdg_base = match (xdg_config_home, home) {
+        (Some(xdg), _) if !xdg.is_empty() => std::path::PathBuf::from(xdg),
+        (_, Some(h)) => std::path::PathBuf::from(h).join(".config"),
+        (None, None) | (Some(_), None) => return Err(CookieError::NoHomeAndNoXdg),
+    };
+    let xdg_path = xdg_base.join("erlang").join(".erlang.cookie");
+
+    read_from_path_ignore_perms(&xdg_path)
+}
+
+/// Read the cookie from an explicit filesystem path, skipping Unix
+/// permission checks.
+///
+/// Identical to [`read_from_path`] except the `mode & 0o077` guard is
+/// not enforced. Useful for callers that have already detected a
+/// bad-permission condition and want to retrieve the cookie value for
+/// a warn-and-continue policy (e.g. DREAM's `auto_mint` / `warn_if_missing`
+/// cookie modes). All other validations (regular-file, non-empty, printable
+/// ASCII body) still apply.
+///
+/// On Windows permission bits have no meaning; this function and
+/// [`read_from_path`] behave identically.
+pub fn read_from_path_ignore_perms(path: &Path) -> Result<Cookie, CookieError> {
+    let metadata = std::fs::metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CookieError::NotFound
+        } else {
+            CookieError::Io { source: e }
+        }
+    })?;
+    let ft = metadata.file_type();
+    if !ft.is_file() {
+        let kind = classify_file_type(ft);
+        return Err(CookieError::NotRegularFile { kind });
+    }
+
+    // Permission check intentionally skipped.
+
+    let bytes = std::fs::read(path).map_err(|e| CookieError::Io { source: e })?;
+    let body = validate_cookie_bytes(&bytes)?;
+    let atom = Atom::from_utf8(&body).map_err(|source| CookieError::AtomConstruction { source })?;
+    Ok(Cookie(atom))
+}
+
 /// Read the cookie from an explicit filesystem path.
 ///
 /// Same validation as [`read_default`], but from the supplied
