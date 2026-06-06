@@ -726,8 +726,11 @@ exists, these need wiring):
   `docs/process/inspect-reference-investigation.md`.
 - **Timer cross-node refs.** Currently `nonode@nohost`; cross-node
   cancellation broken.
-- **Port idle-poll gap.** Idle node with port I/O never drains
-  (silent delivery failure).
+- **Port idle-poll gap.** ~~Idle node with port I/O never drains
+  (silent delivery failure).~~ Fixed: `park_for_io` (notify-select,
+  10 ms cap) replaces the 1 ms busy-poll in `run()`/`run_entry()`;
+  `deliver_async_io_messages` runs at every `run_one` slot boundary
+  regardless of runqueue state.
 - **`dreamvm-cli` `AtomTable::default()` per-call** in helpers.
 - **CLI panic on user-supplied input** -- UX failure.
 

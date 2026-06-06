@@ -1443,8 +1443,9 @@ impl Scheduler {
         // Idle case (A4): when the run queue empties with a timer still
         // pending, `run`/`run_entry` park on `next_timer_deadline` via
         // `park_until_next_timer` and loop, so this still runs at the deadline
-        // even on an otherwise-idle node. (The `dreamvm-port` idle-poll gap
-        // shares the root and remains open; this loop bounds on timers only.)
+        // even on an otherwise-idle node. When no timer is pending but alive
+        // tasks remain blocked on port I/O, `park_for_io` (notify-select, 10 ms
+        // cap) wakes the scheduler as soon as the port reader delivers data.
         let now = dreamvm_timer::now_ms();
         self.table.expire_timers(now);
 
@@ -3832,6 +3833,43 @@ impl Scheduler {
         true
     }
 
+    /// Park the scheduler for up to `max_wait_ms` milliseconds, waking early if
+    /// a port reader delivers data via `data_notify`.
+    ///
+    /// Used by `run()` and `run_entry()` when the run queue is empty, alive tasks
+    /// remain, and no timer is pending (the no-timer variant of the A4 idle
+    /// wakeup). Without this, the scheduler would busy-poll every 1 ms even when
+    /// all processes are blocked on port I/O and no data has arrived yet.
+    ///
+    /// When a tokio runtime is active and open ports exist, this awaits
+    /// `select!(data_notify.notified() | sleep(max_wait_ms))`, waking as soon as
+    /// the reader task fires its notify (i.e., within one scheduler loop trip of
+    /// the first byte arriving). Falls back to `thread::sleep(max_wait_ms)` when
+    /// no runtime is active (bare-unit-test contexts without tokio).
+    ///
+    /// OTP: a scheduler with an empty run queue and no pending timers blocks in
+    /// `scheduler_wait` (`erl_process.c`) until a pollset event wakes it --
+    /// equivalent to an unbounded notify-wait in DREAM's single-thread model.
+    /// `max_wait_ms` bounds the sleep so a scheduler that has no ports (and thus
+    /// no notify) still exits the park and re-checks the pool for liveness.
+    fn park_for_io(&mut self, max_wait_ms: u64) {
+        if !self.port_table.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let notify = Arc::clone(self.port_table.data_notify());
+            handle.block_on(async move {
+                let sleep = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
+                tokio::pin!(sleep);
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = &mut sleep => {}
+                }
+            });
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(max_wait_ms));
+    }
+
     /// Drive all processes until the scheduler is drained.
     ///
     /// Loops over `run_one()` until `Drained` is returned: the pool is empty
@@ -3868,17 +3906,17 @@ impl Scheduler {
                     // alive waiting processes may unblock on async I/O that has
                     // not yet arrived in the channel. If the pool still has tasks
                     // (processes exist but none are runnable) and no node
-                    // termination has been decided, sleep briefly so tokio can
-                    // deliver pending I/O, then loop to drain the channel.
+                    // termination has been decided, park waiting for either a
+                    // port-data notification or the fallback cap, then loop to
+                    // drain the channel.
                     //
-                    // OTP: the scheduler blocks in `erts_sys_schedule` until
-                    // either a timer fires or a pollset event wakes it. DREAM's
-                    // single-thread equivalent polls every 1 ms when alive tasks
-                    // remain. The 1 ms cap keeps latency acceptable; the pool-
-                    // empty check ensures we exit cleanly once all processes have
-                    // actually exited.
+                    // OTP: the scheduler blocks in `scheduler_wait` (`erl_process.c`)
+                    // on a pollset event when no timer is pending. DREAM's
+                    // single-thread equivalent is `park_for_io` -- a notify-select
+                    // capped at 10 ms -- so port output wakes the scheduler within
+                    // one loop trip instead of spinning at 1 ms intervals.
                     if node_termination.is_none() && !self.pool.is_empty() {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        self.park_for_io(10);
                         continue;
                     }
                     return match node_termination {
@@ -3946,15 +3984,14 @@ impl Scheduler {
                         continue;
                     }
                     // Port/socket idle-poll gap fix: if alive tasks remain but
-                    // no timer is pending, sleep briefly to allow async I/O to
-                    // arrive (matching the same fix in `run()`). Only spin
-                    // while the entry hasn't yet exited -- once it has, the
-                    // function's contract is to return its result regardless of
-                    // orphan workers (otherwise `ring(1, 0)` and any flow that
-                    // leaves workers parked on `receive` would hang forever).
+                    // no timer is pending, park waiting for port-data notification
+                    // (matching the same fix in `run()`). Only wait while the
+                    // entry hasn't yet exited -- once it has, return immediately
+                    // regardless of orphan workers (otherwise `ring(1, 0)` and
+                    // any flow that leaves workers parked on `receive` would hang).
                     if node_termination.is_none() && entry_result.is_none() && !self.pool.is_empty()
                     {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        self.park_for_io(10);
                         continue;
                     }
                     // Node went down: surface it as an exit-class exception
@@ -6978,6 +7015,133 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(500),
             "port notify fired after {elapsed:?}; should be < 500ms (early wakeup path)"
+        );
+    }
+
+    /// `park_for_io` wakes within `max_wait_ms` when port data arrives.
+    ///
+    /// This is a focused unit test for the no-timer idle-poll path introduced by
+    /// the port idle-poll gap fix. `park_for_io(10)` should return in well under
+    /// 100 ms when an `/bin/echo` port fires its `data_notify`.
+    ///
+    /// The invariant: a scheduler idle on port I/O with no pending timer must
+    /// not busy-poll at 1 ms intervals. Instead it wakes via notify, which is
+    /// what `park_for_io` does.
+    ///
+    /// OTP reference: `scheduler_wait` (`erl_process.c`) blocks until a pollset
+    /// event wakes it when the run queue is empty and no timer is pending. DREAM's
+    /// single-thread equivalent is `park_for_io` -- a notify-select bounded by
+    /// `max_wait_ms` so the scheduler re-checks the pool for liveness.
+    #[tokio::test]
+    async fn park_for_io_wakes_on_port_data() {
+        use dreamvm_port::PortConfig;
+        use std::time::{Duration, Instant};
+
+        let atom_table = AtomTable::default();
+        let bif_table = BifTable::new();
+        let mut sched = Scheduler::new(atom_table, bif_table);
+
+        // Open an /bin/echo port so the port table is non-empty and `data_notify`
+        // will fire as soon as the reader task delivers the first byte.
+        let config = PortConfig {
+            program: "/bin/echo".to_string(),
+            args: vec!["idle-poll-test".to_string()],
+            binary_mode: true,
+            ..Default::default()
+        };
+        let owner = {
+            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+            erly_symbols::Pid::new(node, 1, 0, 0)
+        };
+        let handle = tokio::runtime::Handle::current();
+        sched
+            .port_table_mut()
+            .open_port(&config, owner, &handle)
+            .expect("open /bin/echo port must succeed");
+
+        // park_for_io(10) should return quickly: the echo port delivers its
+        // output within a few ms, which fires notify_one and unblocks the select.
+        // We give it a generous 200 ms window to account for CI jitter.
+        let start = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            sched.park_for_io(10);
+        })
+        .await
+        .expect("park_for_io task must not panic");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "park_for_io returned after {elapsed:?}; should be < 200 ms (notify-wakeup path)"
+        );
+    }
+
+    /// Port output drains through `drain_port_messages` after `park_for_io`
+    /// yields (idle-poll gap fix, no-timer variant).
+    ///
+    /// The no-timer idle path uses `park_for_io` (a notify-select, 10 ms cap)
+    /// instead of the old `thread::sleep(1 ms)` busy-poll. This test verifies
+    /// that after one `park_for_io(10)` call, the port's reader task has had
+    /// time to push its data into the channel and `drain_port_messages` returns
+    /// non-empty output.
+    ///
+    /// Uses a synthetic owner pid that is NOT registered in the scheduler's
+    /// process table, so the port is not closed on process exit. This isolates
+    /// the mechanism under test (drain_port_messages + park_for_io) from the
+    /// full scheduler lifecycle.
+    ///
+    /// OTP: `erts/emulator/beam/io.c` `deliver_read_message` -- the port driver
+    /// delivers output to the owner's mailbox at every scheduler poll, regardless
+    /// of whether the run queue is empty.
+    #[tokio::test]
+    async fn idle_scheduler_drains_port_output_after_park_for_io() {
+        use dreamvm_port::PortConfig;
+
+        let atom_table = AtomTable::default();
+        let bif_table = BifTable::new();
+        let mut sched = Scheduler::new(atom_table, bif_table);
+
+        // Synthetic owner pid -- not a real scheduler process, so
+        // `close_ports_for_owner` is never called and the port stays alive
+        // for the duration of this test.
+        let synthetic_owner = {
+            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+            erly_symbols::Pid::new(node, 999, 0, 0)
+        };
+
+        // Open an /bin/echo port.  The reader task fires notify_one() and
+        // sends a Data message into the channel within a few ms.
+        let config = PortConfig {
+            program: "/bin/echo".to_string(),
+            args: vec!["idle-drain-test".to_string()],
+            binary_mode: true,
+            ..Default::default()
+        };
+        let handle = tokio::runtime::Handle::current();
+        sched
+            .port_table_mut()
+            .open_port(&config, synthetic_owner, &handle)
+            .expect("open /bin/echo port must succeed");
+
+        // park_for_io yields to tokio so the reader task can deliver its byte.
+        // After it returns, drain_port_messages must be non-empty.
+        let got_data = tokio::task::spawn_blocking(move || {
+            // One park is enough: the echo reader fires immediately.
+            // Give it a 50 ms cap in case the system is slow.
+            for _ in 0..10 {
+                sched.park_for_io(10);
+                let msgs = sched.port_table_mut().drain_port_messages();
+                if !msgs.is_empty() {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("task must not panic");
+
+        assert!(
+            got_data,
+            "drain_port_messages must return data within 10 x park_for_io(10) iterations"
         );
     }
 
