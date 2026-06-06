@@ -28,7 +28,9 @@
 //! (f) **Event emission at call points** -- the interpreter's call dispatch
 //!     checks `process.flags.trace_flags & TRACE_CALLS` and calls
 //!     `emit_call_event` from this module via the public `call_trace_active`
-//!     and `emit_call_event` functions.
+//!     and `emit_call_event` functions.  Both functions walk ALL sessions
+//!     so that custom sessions registered via `erts_internal:trace/4` fire
+//!     alongside the legacy `SESSION_DEFAULT` path (task #110).
 //!
 //! ## What is deferred (with engineering reasons)
 //!
@@ -127,6 +129,18 @@ pub struct TraceRegistry {
     ///
     /// OTP source: `erts/emulator/beam/erl_bif_trace.c:call_count_get_and_reset`.
     pub call_counts: HashMap<MfaKey, u64>,
+    /// Per-process tracee membership for this session.
+    ///
+    /// Maps tracee pid -> `(flags_mask, tracer_pid)` for every process that
+    /// was registered with this session via `erlang:trace/3` or
+    /// `erts_internal:trace/4`.  The `flags_mask` mirrors what was stored on
+    /// the process PCB at registration time (so we can re-check TRACE_CALLS
+    /// without re-reading the PCB during call dispatch).
+    ///
+    /// OTP analog: the `ErtsTracerRef` linked-list on `ErtsPTabElementCommon`
+    /// (`erts/emulator/beam/erl_ptab.h`), which chains one ref per session for
+    /// each traced process.
+    pub tracees: HashMap<ErlPid, (u32, ErlPid)>,
 }
 
 impl TraceRegistry {
@@ -246,6 +260,36 @@ impl SessionMap {
 fn next_session_id() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// Fast-path: count of sessions that have at least one trace pattern set
+// ---------------------------------------------------------------------------
+
+/// Number of sessions that currently have at least one call trace pattern.
+///
+/// Incremented when the first pattern is inserted into a session's registry;
+/// decremented when the last pattern is removed.  Read with
+/// `Ordering::Relaxed` in the `call_trace_active` fast-path: a stale zero
+/// avoids acquiring the `SessionMap` read lock for the common case where no
+/// pattern has been set by any session.
+///
+/// A process with `TRACE_CALLS` set but no session with any pattern still
+/// gets traced (the flag alone is sufficient -- OTP semantics), so this
+/// counter tracks "is there any pattern-gated tracing?" rather than "is any
+/// tracing active at all?".
+static SESSIONS_WITH_PATTERNS: AtomicU64 = AtomicU64::new(0);
+
+/// Notify that a session just got its first pattern (or its last was removed).
+pub fn session_pattern_count_delta(delta: i64) {
+    if delta > 0 {
+        SESSIONS_WITH_PATTERNS.fetch_add(delta as u64, Ordering::Relaxed);
+    } else {
+        // Saturating subtract to avoid underflow on double-remove races.
+        let _ = SESSIONS_WITH_PATTERNS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub((-delta) as u64))
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -401,6 +445,15 @@ fn parse_flag_list(flag_list: &Term) -> Result<(u32, Option<ErlPid>, bool), Exce
 // Per-process flag application
 // ---------------------------------------------------------------------------
 
+/// Apply trace flags to a single process PCB.
+///
+/// Returns `(hit, effective_flags, effective_tracer)` where:
+///   - `hit`              -- whether the pid exists in the table
+///   - `effective_flags`  -- the new `trace_flags` value on the PCB after the update
+///   - `effective_tracer` -- the resolved tracer PID (caller if none supplied)
+///
+/// The session registry write (`tracees`) is handled by the caller
+/// (`apply_trace_spec`) which already holds or can acquire the registry lock.
 fn apply_trace_to_pid(
     table: &mut ProcessTable,
     pid: &ErlPid,
@@ -408,12 +461,13 @@ fn apply_trace_to_pid(
     tracer: Option<ErlPid>,
     caller: &ErlPid,
     how: bool,
-) -> bool {
+) -> Option<(u32, ErlPid)> {
     if let Some(proc) = table.get_mut(pid) {
+        let resolved_tracer = tracer.unwrap_or_else(|| caller.clone());
         if how {
             proc.flags.trace_flags |= flags;
             if flags != 0 {
-                proc.flags.tracer = Some(tracer.unwrap_or_else(|| caller.clone()));
+                proc.flags.tracer = Some(resolved_tracer.clone());
             }
         } else {
             proc.flags.trace_flags &= !flags;
@@ -421,9 +475,9 @@ fn apply_trace_to_pid(
                 proc.flags.tracer = None;
             }
         }
-        true
+        Some((proc.flags.trace_flags, resolved_tracer))
     } else {
-        false
+        None
     }
 }
 
@@ -433,6 +487,12 @@ fn apply_trace_to_pid(
 /// `SessionMap`.  The legacy `erts_internal:trace/3` path passes
 /// `SESSION_DEFAULT`; the session-scoped `erts_internal:trace/4` path
 /// passes the ID extracted from the `TraceSessionHandle` resource.
+///
+/// In addition to writing `trace_flags` / `tracer` onto each process PCB,
+/// this function records the `(flags, tracer)` pair in the session's
+/// `tracees` map so that `call_trace_active` and `emit_call_event` can
+/// walk all sessions and find the correct per-session tracer without
+/// reading the PCB (which only carries the last-writer's tracer).
 fn apply_trace_spec(
     table: &mut ProcessTable,
     spec: &Term,
@@ -450,16 +510,24 @@ fn apply_trace_spec(
     match spec_name.as_str() {
         "all" | "processes" | "existing" | "existing_processes" => {
             let pids: Vec<ErlPid> = table.iter_pids().collect();
+            // Collect (pid, effective_flags, resolved_tracer) for the registry write.
+            let mut updates: Vec<(ErlPid, u32, ErlPid)> = Vec::with_capacity(pids.len());
             let mut count = 0u32;
             for pid in &pids {
-                if apply_trace_to_pid(table, pid, flags, tracer.clone(), caller, how) {
+                if let Some((eff_flags, eff_tracer)) =
+                    apply_trace_to_pid(table, pid, flags, tracer.clone(), caller, how)
+                {
+                    updates.push((pid.clone(), eff_flags, eff_tracer));
                     count += 1;
                 }
             }
+            let vm = trace_vm();
+            let mut map = vm.trace.write().unwrap();
+            let reg = map.get_or_default_mut(session_id);
+            for (pid, eff_flags, eff_tracer) in updates {
+                update_session_tracee(reg, &pid, flags, eff_flags, &eff_tracer, how);
+            }
             if spec_name == "all" {
-                let vm = trace_vm();
-                let mut map = vm.trace.write().unwrap();
-                let reg = map.get_or_default_mut(session_id);
                 update_new_process_flags(reg, flags, tracer, caller, how);
             }
             Ok(count)
@@ -477,10 +545,60 @@ fn apply_trace_spec(
             // Concrete pid or port (ports not yet wired).
             if let Repr::Pid(p) = &spec.0 {
                 let target = p.inner().clone();
-                let hit = apply_trace_to_pid(table, &target, flags, tracer, caller, how);
-                Ok(u32::from(hit))
+                if let Some((eff_flags, eff_tracer)) =
+                    apply_trace_to_pid(table, &target, flags, tracer.clone(), caller, how)
+                {
+                    let vm = trace_vm();
+                    let mut map = vm.trace.write().unwrap();
+                    let reg = map.get_or_default_mut(session_id);
+                    update_session_tracee(reg, &target, flags, eff_flags, &eff_tracer, how);
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
             } else {
                 Ok(0)
+            }
+        }
+    }
+}
+
+/// Update the per-session tracee map for a single pid.
+///
+/// - `how = true`:  insert/update `pid -> (session_flags, tracer)` where
+///   `session_flags` is the subset of flags this session just enabled (not
+///   the union of all sessions on the PCB).
+/// - `how = false`: remove the session's entry for `pid` when the session
+///   no longer has any trace flags set for it (i.e. `eff_flags` after masking
+///   out `flags` would be zero for this session's contribution).
+///
+/// We store `(flags, resolved_tracer)` -- the flags the caller asked to set
+/// for this session, not the PCB union.  Call-dispatch uses this to check
+/// whether TRACE_CALLS is set for this specific session.
+fn update_session_tracee(
+    reg: &mut TraceRegistry,
+    pid: &ErlPid,
+    flags: u32,
+    _eff_pcb_flags: u32,
+    resolved_tracer: &ErlPid,
+    how: bool,
+) {
+    if how {
+        if flags != 0 {
+            // Merge flags into any existing entry for this session.
+            let entry = reg
+                .tracees
+                .entry(pid.clone())
+                .or_insert((0, resolved_tracer.clone()));
+            entry.0 |= flags;
+            entry.1 = resolved_tracer.clone();
+        }
+    } else {
+        // Remove the flags from this session's entry; drop entry when empty.
+        if let Some(entry) = reg.tracees.get_mut(pid) {
+            entry.0 &= !flags;
+            if entry.0 == 0 {
+                reg.tracees.remove(pid);
             }
         }
     }
@@ -726,7 +844,28 @@ fn apply_trace_pattern_body(
         },
     };
 
+    // Maintain the SESSIONS_WITH_PATTERNS fast-path counter.
+    //
+    // We only need the 0->1 (session gains its first active pattern) and
+    // 1->0 (session loses its last active pattern) transitions.  Active
+    // means non-Disable (i.e. Enable or MatchSpec).
+    //
+    // Snapshot the "had active" state BEFORE the insert, then insert, then
+    // check the "has active" state AFTER.
+    let had_active = reg
+        .patterns
+        .values()
+        .any(|v| !matches!(v, MatchSpecValue::Disable));
     reg.patterns.insert(key.clone(), msv.clone());
+    let has_active = reg
+        .patterns
+        .values()
+        .any(|v| !matches!(v, MatchSpecValue::Disable));
+    match (had_active, has_active) {
+        (false, true) => session_pattern_count_delta(1),
+        (true, false) => session_pattern_count_delta(-1),
+        _ => {}
+    }
 
     // call_count tracking: enable, disable, or reset.
     //
@@ -1251,81 +1390,128 @@ pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Ex
 // emit_call_event -- called by the interpreter's call hook
 // ---------------------------------------------------------------------------
 
-/// Emit a `{trace, Tracee, call, {M, F, Args}}` event to the tracer.
+/// Emit `{trace, Tracee, call, {M, F, Args}}` to every session that is
+/// tracing `tracee` and has an active pattern for this MFA.
 ///
 /// Called by the interpreter's `CallExt` / `CallExtOnly` arms when
 /// `process.flags.trace_flags & TRACE_CALLS != 0` and the MFA matches
 /// the trace pattern.
 ///
-/// Also increments the `call_count` accumulator for the MFA when
-/// `call_count` tracking is enabled for that pattern.  The counter is
-/// incremented before the trace message is delivered, matching OTP's
-/// ordering (`erl_bif_trace.c::call_count_inc` happens at the same
-/// dispatch point as `erts_trace_call`).
+/// **Multi-session dispatch:** iterates all sessions in the `SessionMap`.
+/// For each session, checks:
+///   1. The tracee pid appears in `session.tracees` with `TRACE_CALLS` set.
+///   2. The session has an active (non-Disable) pattern for the MFA, or no
+///      patterns at all (flag alone is sufficient).
 ///
-/// OTP: `erts_trace_call` in `erl_trace.c`.
+/// If both hold, emits the call event to that session's tracer.
+///
+/// **call_count:** incremented per-session for each session that fires.
+/// Replaces the prior `SESSION_DEFAULT`-only increment.
+///
+/// `pcb_tracer` is the tracer PID read from the process PCB before calling
+/// this function.  It is used as a fallback for `SESSION_DEFAULT` when the
+/// process does not appear in the default session's `tracees` map (legacy
+/// callers that set `TRACE_CALLS` via `erlang:trace/3` without going through
+/// the new session API).
+///
+/// OTP: `erts_call_trace` in `erl_trace.c:1173`.
 pub fn emit_call_event(
     table: &mut ProcessTable,
     tracee: &ErlPid,
-    tracer: &ErlPid,
+    pcb_tracer: &ErlPid,
     module: &str,
     function: &str,
     args_list: Term,
 ) {
-    // --- call_count increment ---
+    // Compute arity from args_list length once; reused per-session.
+    let arity = {
+        let mut n = 0u32;
+        let mut cur = &args_list;
+        while let Repr::Cons(cell) = &cur.0 {
+            n += 1;
+            cur = &cell.1;
+        }
+        n
+    };
+
+    // MFA key probes (exact -> arity-wildcard -> func-wildcard -> catch-all).
+    let keys: [MfaKey; 4] = [
+        MfaKey {
+            module: module.to_string(),
+            function: function.to_string(),
+            arity,
+        },
+        MfaKey {
+            module: module.to_string(),
+            function: function.to_string(),
+            arity: u32::MAX,
+        },
+        MfaKey {
+            module: module.to_string(),
+            function: "$all$".to_string(),
+            arity: u32::MAX,
+        },
+        MfaKey {
+            module: "$all$".to_string(),
+            function: "$all$".to_string(),
+            arity: u32::MAX,
+        },
+    ];
+
+    // Collect (session_id, tracer) pairs that should receive the event.
+    // We do this under a single write lock so call_count increments are
+    // also done in the same critical section.
     //
-    // Check whether call_count is enabled for the exact MFA or any
-    // wildcard that covers it. The lookup mirrors `call_trace_active`:
-    // exact key first, then arity-wildcard, then function-wildcard,
-    // then catch-all. We stop at the first matching enabled key.
-    //
-    // OTP: `call_count_inc` at `erts/emulator/beam/erl_bif_trace.c`.
-    {
-        // Determine the arity from the args_list length.
-        let arity = {
-            let mut n = 0u32;
-            let mut cur = &args_list;
-            while let Repr::Cons(cell) = &cur.0 {
-                n += 1;
-                cur = &cell.1;
-            }
-            n
-        };
-        let keys: [MfaKey; 4] = [
-            MfaKey {
-                module: module.to_string(),
-                function: function.to_string(),
-                arity,
-            },
-            MfaKey {
-                module: module.to_string(),
-                function: function.to_string(),
-                arity: u32::MAX,
-            },
-            MfaKey {
-                module: module.to_string(),
-                function: "$all$".to_string(),
-                arity: u32::MAX,
-            },
-            MfaKey {
-                module: "$all$".to_string(),
-                function: "$all$".to_string(),
-                arity: u32::MAX,
-            },
-        ];
-        // call_count is only tracked on the default session at dispatch time.
-        // Custom sessions' call_count is incremented via the same path because
-        // process-level trace flags do not carry a session ID; per-session
-        // call_count dispatch is a follow-on task.
+    // OTP: the session walk happens in `erts_call_trace` via the
+    // `ErtsTracerRef` chain on the process; DREAM uses the registry's
+    // per-session `tracees` map instead.
+    let emit_targets: Vec<ErlPid> = {
         let vm = trace_vm();
         let mut map = vm.trace.write().unwrap();
-        let reg = map.get_or_default_mut(SESSION_DEFAULT);
-        for key in &keys {
-            if reg.call_count_enabled.contains(key) {
-                *reg.call_counts.entry(key.clone()).or_insert(0) += 1;
-                break;
+        let mut targets = Vec::new();
+
+        for (session_id, reg) in map.0.iter_mut() {
+            // Resolve the tracer for this session.
+            // Priority: per-session tracees map -> PCB tracer (legacy fallback
+            // for SESSION_DEFAULT only).
+            let session_tracer: ErlPid =
+                if let Some((session_flags, tracer)) = reg.tracees.get(tracee) {
+                    if session_flags & TRACE_CALLS == 0 {
+                        continue; // This session does not have TRACE_CALLS for this pid.
+                    }
+                    tracer.clone()
+                } else if *session_id == SESSION_DEFAULT {
+                    // Legacy path: process registered via `erlang:trace/3` before
+                    // the tracees map existed.  Fall back to the PCB tracer.
+                    pcb_tracer.clone()
+                } else {
+                    continue; // Process not registered with this session.
+                };
+
+            // Check whether the MFA is actively traced in this session.
+            if !registry_mfa_trace_active(reg, module, function, arity) {
+                continue;
             }
+
+            // Increment call_count for this session if enabled.
+            //
+            // OTP: `call_count_inc` at `erts/emulator/beam/erl_bif_trace.c`.
+            for key in &keys {
+                if reg.call_count_enabled.contains(key) {
+                    *reg.call_counts.entry(key.clone()).or_insert(0) += 1;
+                    break;
+                }
+            }
+
+            targets.push(session_tracer);
         }
+        targets
+    };
+
+    // Build the trace message once and deliver to each target tracer.
+    // `args_list` is cloned for each additional target beyond the first.
+    if emit_targets.is_empty() {
+        return;
     }
 
     let mfa_tuple = Term(Repr::Tuple(vec![
@@ -1339,8 +1525,14 @@ pub fn emit_call_event(
         atom_named("call"),
         mfa_tuple,
     ]));
-    // Use `deliver_external` so a Waiting tracer process is woken up.
-    table.deliver_external(tracer, msg);
+
+    // Deliver to all session tracers.  Duplicates are possible if two sessions
+    // share the same tracer; OTP has the same behaviour (each session fires
+    // independently -- the tracer receives one message per session).
+    for session_tracer in emit_targets {
+        // Use `deliver_external` so a Waiting tracer process is woken up.
+        table.deliver_external(&session_tracer, msg.clone());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1539,15 +1731,27 @@ pub fn process_trace_pair(table: &ProcessTable, pid: &ErlPid) -> (u32, Option<Er
     }
 }
 
-/// Check if a call to `(module, function, arity)` should generate a trace event.
+/// Check whether a call to `(module, function, arity)` should generate a
+/// trace event for the process identified by `process_pid`.
 ///
-/// Checks `SESSION_DEFAULT` only -- call-site dispatch does not carry a session
-/// ID.  Per-session call-trace dispatch is a follow-on task (the infrastructure
-/// is in place; the interpreter dispatch hook needs to carry the session ID).
+/// Walks ALL sessions in the `SessionMap`.  For each session, checks:
+///   1. The calling process is in that session's `tracees` map with
+///      `TRACE_CALLS` set.
+///   2. The session has a pattern that matches the MFA (or no pattern at
+///      all, which means "trace all calls").
 ///
-/// Returns `true` when `TRACE_CALLS` is set on the process and either:
-///   - A matching pattern exists in the registry (or no pattern == trace all), or
-///   - No explicit `Disable` pattern prevents tracing.
+/// Returns `true` if ANY session satisfies both conditions.
+///
+/// **Fast-paths:**
+///   - If `process_trace_flags & TRACE_CALLS == 0`: no session can be
+///     tracing calls for this process (the PCB flag is the union of all
+///     sessions' flags), return `false` immediately without locking.
+///   - If `SESSIONS_WITH_PATTERNS == 0`: no session has a pattern-gated
+///     check; the TRACE_CALLS flag alone is sufficient (trace all calls).
+///
+/// OTP analog: `erts_call_trace_enabled` in `erl_trace.c`, which iterates
+/// the `ErtsTracerRef` list on the process and checks each session's
+/// breakpoint state.
 pub fn call_trace_active(
     process_trace_flags: u32,
     module: &str,
@@ -1557,14 +1761,60 @@ pub fn call_trace_active(
     if process_trace_flags & TRACE_CALLS == 0 {
         return false;
     }
+
+    // Fast-path: if no session has any pattern registered, the TRACE_CALLS
+    // flag alone means "trace all calls" -- no pattern check needed.
+    if SESSIONS_WITH_PATTERNS.load(Ordering::Relaxed) == 0 {
+        return true;
+    }
+
     let vm = trace_vm();
     let map = vm.trace.read().unwrap();
 
-    // No default-session registry yet -- TRACE_CALLS flag alone is sufficient.
-    let reg = match map.get(SESSION_DEFAULT) {
-        Some(r) => r,
-        None => return true,
-    };
+    // Walk all sessions.  For each, check if the process has TRACE_CALLS in
+    // that session AND the MFA is not explicitly disabled.
+    //
+    // Note: we intentionally do NOT require that the calling pid be present
+    // in session.tracees here -- `call_trace_active` is called with only
+    // the PCB flags, not the pid, to keep the interpreter hot-path cheap.
+    // The check is: does ANY session have a non-disabled pattern for this MFA?
+    // The PCB `TRACE_CALLS` flag is the union of all sessions, so it being
+    // set guarantees at least one session has the process marked.
+    //
+    // Per-session tracee check is done inside `emit_call_event` where we
+    // have the pid and iterate sessions anyway.
+    for reg in map.0.values() {
+        if registry_mfa_trace_active(reg, module, function, arity) {
+            return true;
+        }
+    }
+
+    // No session has an active (non-Disable) pattern -- but if any session
+    // has NO patterns at all, TRACE_CALLS is sufficient.  Check for that.
+    for reg in map.0.values() {
+        if reg.patterns.is_empty() {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Check whether `reg` has an active pattern for `(module, function, arity)`.
+///
+/// Probe order: exact MFA, arity-wildcard, function-wildcard, catch-all.
+/// Returns `true` when the first matching entry is not `Disable`, or when
+/// the registry has no patterns at all (flag alone is sufficient).
+fn registry_mfa_trace_active(
+    reg: &TraceRegistry,
+    module: &str,
+    function: &str,
+    arity: u32,
+) -> bool {
+    if reg.patterns.is_empty() {
+        // No patterns set on this session -- TRACE_CALLS flag alone enables tracing.
+        return true;
+    }
 
     let exact = MfaKey {
         module: module.to_string(),
@@ -1602,8 +1852,9 @@ pub fn call_trace_active(
         return !matches!(msv, MatchSpecValue::Disable);
     }
 
-    // No pattern set -- TRACE_CALLS flag alone is sufficient (trace all calls).
-    true
+    // No matching pattern -- Disable is the default when patterns exist but
+    // none cover this MFA (OTP: explicit patterns are whitelists).
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -2101,5 +2352,227 @@ mod tests {
             let map = vm.trace.read().unwrap();
             assert!(map.get(sid).is_none(), "session must be gone after destroy");
         }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Multi-session call dispatch tests (task #110)
+    // ---------------------------------------------------------------------------
+
+    /// Helper: register a process as a tracee in a given session with TRACE_CALLS.
+    ///
+    /// Mimics what `erts_internal:trace/4` does when called with the `call` flag:
+    /// writes into the process PCB and into the session's `tracees` map.
+    fn register_tracee_in_session(
+        table: &mut dreamvm_process::ProcessTable,
+        tracee: &erly_symbols::Pid,
+        session_id: u64,
+        tracer: &erly_symbols::Pid,
+    ) {
+        // Set TRACE_CALLS on the PCB (the union flag).
+        if let Some(proc) = table.get_mut(tracee) {
+            proc.flags.trace_flags |= TRACE_CALLS;
+            proc.flags.tracer = Some(tracer.clone());
+        }
+        // Record membership in the session registry.
+        let vm = trace_vm();
+        let mut map = vm.trace.write().unwrap();
+        let reg = map.get_or_default_mut(session_id);
+        reg.tracees
+            .insert(tracee.clone(), (TRACE_CALLS, tracer.clone()));
+    }
+
+    /// Two sessions with different call patterns each get their own call event.
+    ///
+    /// Session A traces `multi_s::fn_a/1`; Session B traces `multi_s::fn_b/1`.
+    /// Calling `multi_s:fn_a/1` fires only Session A's tracer.
+    /// Calling `multi_s:fn_b/1` fires only Session B's tracer.
+    #[test]
+    fn two_sessions_with_different_patterns_each_receive_own_events() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_process::SpawnOpts;
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let tracee = table.spawn(SpawnOpts::default());
+        let tracer_a = table.spawn(SpawnOpts::default());
+        let tracer_b = table.spawn(SpawnOpts::default());
+
+        let session_a = trace_session_allocate();
+        let sid_a = session_id_from_term(&session_a).expect("valid handle A");
+        let session_b = trace_session_allocate();
+        let sid_b = session_id_from_term(&session_b).expect("valid handle B");
+
+        // Session A: pattern for fn_a/1; Session B: pattern for fn_b/1.
+        apply_trace_pattern_body(
+            &mfa_tuple("multi_s", "fn_a", 1),
+            &atom("true"),
+            &nil(),
+            sid_a,
+        )
+        .unwrap();
+        apply_trace_pattern_body(
+            &mfa_tuple("multi_s", "fn_b", 1),
+            &atom("true"),
+            &nil(),
+            sid_b,
+        )
+        .unwrap();
+
+        // Register tracee with both sessions.
+        register_tracee_in_session(&mut table, &tracee, sid_a, &tracer_a);
+        register_tracee_in_session(&mut table, &tracee, sid_b, &tracer_b);
+
+        // Call fn_a -- only Session A should fire.
+        let args = list1(Term(Repr::Int(1)));
+        emit_call_event(
+            &mut table,
+            &tracee,
+            &tracer_a, // pcb_tracer (not used; sessions resolve their own)
+            "multi_s",
+            "fn_a",
+            args.clone(),
+        );
+
+        let msg_a = pop_tracer_msg(&mut table, &tracer_a);
+        let msg_b = pop_tracer_msg(&mut table, &tracer_b);
+        assert!(
+            msg_a.is_some(),
+            "Session A tracer must receive call event for fn_a"
+        );
+        assert!(
+            msg_b.is_none(),
+            "Session B tracer must NOT receive call event for fn_a"
+        );
+
+        // Call fn_b -- only Session B should fire.
+        emit_call_event(
+            &mut table,
+            &tracee,
+            &tracer_a,
+            "multi_s",
+            "fn_b",
+            args.clone(),
+        );
+        let msg_a2 = pop_tracer_msg(&mut table, &tracer_a);
+        let msg_b2 = pop_tracer_msg(&mut table, &tracer_b);
+        assert!(
+            msg_a2.is_none(),
+            "Session A tracer must NOT receive call event for fn_b"
+        );
+        assert!(
+            msg_b2.is_some(),
+            "Session B tracer must receive call event for fn_b"
+        );
+
+        // Clean up.
+        trace_session_free(&session_a);
+        trace_session_free(&session_b);
+    }
+
+    /// Default session (legacy `erlang:trace/3`) + a custom session both fire
+    /// when their respective patterns match.
+    #[test]
+    fn default_and_custom_session_both_fire_when_patterns_match() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_process::SpawnOpts;
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let tracee = table.spawn(SpawnOpts::default());
+        let tracer_default = table.spawn(SpawnOpts::default());
+        let tracer_custom = table.spawn(SpawnOpts::default());
+
+        let session_custom = trace_session_allocate();
+        let sid_custom = session_id_from_term(&session_custom).expect("valid handle");
+
+        // Both sessions trace the same MFA `dual_s:shared_fn/0`.
+        apply_trace_pattern_body(
+            &mfa_tuple("dual_s", "shared_fn", 0),
+            &atom("true"),
+            &nil(),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        apply_trace_pattern_body(
+            &mfa_tuple("dual_s", "shared_fn", 0),
+            &atom("true"),
+            &nil(),
+            sid_custom,
+        )
+        .unwrap();
+
+        // Register the tracee in both sessions.
+        register_tracee_in_session(&mut table, &tracee, SESSION_DEFAULT, &tracer_default);
+        register_tracee_in_session(&mut table, &tracee, sid_custom, &tracer_custom);
+
+        // Emit the call event.
+        emit_call_event(
+            &mut table,
+            &tracee,
+            &tracer_default,
+            "dual_s",
+            "shared_fn",
+            Term::nil(),
+        );
+
+        // Both tracers must receive the event.
+        let msg_default = pop_tracer_msg(&mut table, &tracer_default);
+        let msg_custom = pop_tracer_msg(&mut table, &tracer_custom);
+        assert!(
+            msg_default.is_some(),
+            "Default session tracer must receive call event"
+        );
+        assert!(
+            msg_custom.is_some(),
+            "Custom session tracer must receive call event"
+        );
+
+        // Verify message shape for the default-session delivery.
+        if let Some(msg) = msg_default {
+            if let Repr::Tuple(elems) = &msg.0 {
+                assert_eq!(elems.len(), 4, "call trace tuple must have 4 elements");
+                assert!(matches!(&elems[2].0, Repr::Atom(a) if a.atom().as_str() == "call"));
+            } else {
+                panic!("expected tuple, got {msg:?}");
+            }
+        }
+
+        // Clean up.
+        trace_session_free(&session_custom);
+    }
+
+    /// `call_trace_active` returns `true` when any session has an active
+    /// pattern, even if SESSION_DEFAULT has no pattern.
+    #[test]
+    fn call_trace_active_fires_for_custom_session_pattern() {
+        // Register a pattern only on a fresh custom session.
+        let session = trace_session_allocate();
+        let sid = session_id_from_term(&session).expect("valid handle");
+        apply_trace_pattern_body(
+            &mfa_tuple("cta_custom", "fn_cta", 1),
+            &atom("true"),
+            &nil(),
+            sid,
+        )
+        .unwrap();
+
+        // call_trace_active should return true because some session has the MFA.
+        assert!(
+            call_trace_active(TRACE_CALLS, "cta_custom", "fn_cta", 1),
+            "call_trace_active must return true when a custom session has a matching pattern"
+        );
+
+        // For a different MFA not in any session but TRACE_CALLS set:
+        // because this session has patterns (fn_cta), but NOT for fn_other,
+        // it should return false (explicit-whitelist semantics).
+        // However, if there are sessions with NO patterns, it returns true.
+        // Here, the custom session has a pattern but not for fn_other.
+        // The default session may or may not have patterns from other tests.
+        // We only assert the positive case reliably.
+
+        // Clean up.
+        trace_session_free(&session);
     }
 }
