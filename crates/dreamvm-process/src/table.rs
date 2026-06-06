@@ -1234,6 +1234,34 @@ impl ProcessTable {
         token: Option<SeqTraceToken>,
     ) -> bool {
         if let Some(proc) = self.processes.get_mut(target) {
+            // Fire any io_reply waiter registered by io:format's synchronous
+            // round-trip mechanism before pushing to the mailbox.
+            //
+            // OTP shape: `{io_reply, ReplyAs, Reply}` where ReplyAs is the
+            // unique ref that the io:format BIF generated and used as the
+            // ReplyAs field in the outbound io_request envelope.  The GL
+            // (dreamvm_user_io) sends this reply back; we intercept it here
+            // so the trap future can resolve without the caller having to
+            // process the message through a full receive loop.
+            //
+            // The message is STILL pushed to the mailbox so any other
+            // receive that might match it (unlikely but possible) sees it.
+            //
+            // OTP source: lib/stdlib/src/io.erl::execute_request/3 -- the
+            // caller waits `receive {io_reply, MRef, Reply} -> Reply end`.
+            if let Repr::Tuple(fields) = &msg.0
+                && fields.len() == 3
+                && matches!(&fields[0].0, Repr::Atom(a) if a.atom().as_str() == "io_reply")
+                && let Repr::Ref(reply_as_ref) = &fields[1].0
+            {
+                let erl_ref = reply_as_ref.inner().clone();
+                if let Some(slot) = proc.io_reply_waiters.remove(&erl_ref) {
+                    let reply = fields[2].clone();
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(reply);
+                    }
+                }
+            }
             proc.push_with_token(msg, token);
             true
         } else {

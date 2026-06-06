@@ -56,11 +56,13 @@
 //! `lib/stdlib/src/io_lib_pretty.erl` for `~p`.
 
 use std::io::Write as _;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
-use dreamvm_error::Exception;
+use dreamvm_error::{BifReturn, Exception};
 use dreamvm_etf::dream_to_etf_unindexed;
 use dreamvm_process::ProcessTable;
-use dreamvm_term::{AtomIndex, Pid, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid, Ref as DreamRef, Repr, Term};
 use erly_etf::Term as EtfTerm;
 use erly_io_lib::format as iolib_format;
 use erly_symbols::Pid as ErlPid;
@@ -99,9 +101,10 @@ fn atom_ok() -> Term {
 enum Device {
     Stdout,
     Stderr,
-    /// A custom group-leader process. Formatted output is sent as an
-    /// `{io_request, From, From, {put_chars, unicode, Chars}}` message
-    /// (best-effort; DREAM does not block for the reply in v0.6).
+    /// A custom group-leader process. Formatted output is delivered as an
+    /// `{io_request, From, ReplyAs, {put_chars, unicode, Chars}}` message.
+    /// For local GLs: ReplyAs is a fresh ref; the BIF traps on
+    /// `{io_reply, ReplyAs, _}`. For remote GLs: fire-and-forget (no trap).
     IoServer(ErlPid),
 }
 
@@ -237,33 +240,118 @@ pub fn format_to_string(format: &Term, args: &Term) -> Result<String, Exception>
 // I/O shell + BIF bodies
 // ---------------------------------------------------------------------------
 
-/// Format and write to the given device, returning `ok`.
+/// Format and write to the given device.
 ///
-/// `caller` is `None` for the fast-path arity-1/2 forms when no GL override
-/// is set; `Some((pid, table))` when the caller's GL has been resolved to an
-/// `IoServer` and the message needs to be delivered.
+/// - Fast paths (`Stdout`, `Stderr`): write directly and return
+///   `Ok(BifReturn::Term(ok))`.
+///
+/// - GL path (`IoServer`): generate a unique ref, send the io_request to the
+///   GL with the ref as ReplyAs, register a reply-slot in the caller's process
+///   table entry, and return `Ok(BifReturn::Trap(future))`. The scheduler
+///   polls the future on every slot; it resolves once the GL sends
+///   `{io_reply, Ref, ok}` back to the caller, which fires the reply-slot via
+///   `ProcessTable::send_with_token`.
+///
+///   For **remote** GLs: fall back to best-effort fire-and-forget (no trap),
+///   because the reply will arrive via the distribution layer on a different
+///   code path that cannot fire the local reply-slot.
+///
+/// OTP source: `lib/stdlib/src/io.erl::execute_request/3` -- sends
+/// `{io_request, self(), MRef, Converted}` to the io_server then blocks in
+/// `receive {io_reply, MRef, Reply} -> Reply end`. DREAM replaces the
+/// `receive` with a `BifReturn::Trap` future polled by the scheduler
+/// (`Scheduler::resume_completed_traps`) using a noop waker.
 fn format_and_write(
     device: Device,
     format: &Term,
     args: &Term,
     caller_pid_for_gl: Option<(&Pid, &mut ProcessTable)>,
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     let s = format_to_string(format, args)?;
     match device {
         Device::Stdout => {
             let _ = std::io::stdout().write_all(s.as_bytes());
+            Ok(BifReturn::Term(atom_ok()))
         }
         Device::Stderr => {
             let _ = std::io::stderr().write_all(s.as_bytes());
+            Ok(BifReturn::Term(atom_ok()))
         }
         Device::IoServer(gl_pid) => {
-            // Build {io_request, From, From, {put_chars, unicode, Chars}}
-            // per OTP lib/stdlib/src/io.erl::execute_request/3.
-            // From is the caller's pid (used as both From and ReplyAs --
-            // the GL can send {io_reply, ReplyAs, ok} back to the caller).
-            // DREAM does not block for the reply (best-effort). The
-            // synchronous round-trip is deferred; see module docstring.
-            if let Some((caller, table)) = caller_pid_for_gl {
+            let Some((caller, table)) = caller_pid_for_gl else {
+                // No table context -- should not occur in production (IoServer
+                // is only produced by resolve_gl_device which requires a table).
+                // Fall through to ok as a safe default.
+                return Ok(BifReturn::Term(atom_ok()));
+            };
+
+            let is_local_gl = gl_pid.node() == table.local_node();
+
+            if is_local_gl {
+                // Synchronous round-trip: generate a unique ref used as the
+                // ReplyAs tag. Register a reply-slot on the caller's process
+                // entry. The GL sends {io_reply, Ref, ok} which fires the slot
+                // via ProcessTable::send_with_token. The trap future resolves
+                // once the slot is filled.
+                //
+                // OTP: io.erl::execute_request/3 sends {io_request, self(),
+                // MRef, Converted} and waits for {io_reply, MRef, Reply}.
+                let (erl_ref, reply_as_term) = fresh_reply_ref(table);
+
+                let from_term = Term(Repr::Pid(caller.clone()));
+                let chars_term = Term(Repr::Binary(s.into_bytes()));
+                let inner = Term(Repr::Tuple(vec![
+                    term_atom("put_chars"),
+                    term_atom("unicode"),
+                    chars_term,
+                ]));
+                let msg = Term(Repr::Tuple(vec![
+                    term_atom("io_request"),
+                    from_term,
+                    reply_as_term,
+                    inner,
+                ]));
+
+                // Deliver to the local GL.
+                let gl_term = Term(Repr::Pid(Pid::new(gl_pid)));
+                let delivered = table
+                    .deliver_send(caller.inner(), &gl_term, msg, true)
+                    .ok()
+                    .and_then(|opt| opt)
+                    .is_some();
+
+                if !delivered {
+                    // GL is dead or unknown: no reply will ever arrive.
+                    // Return ok immediately (OTP's execute_request sends a DOWN
+                    // monitor and returns {error, terminated} in this case;
+                    // DREAM's resilience posture for a dead GL is to treat the
+                    // output as silently dropped and keep the caller unblocked).
+                    return Ok(BifReturn::Term(atom_ok()));
+                }
+
+                // Register the reply-slot keyed by the ref so that
+                // send_with_token can fire it when the reply arrives.
+                let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+                if let Some(proc) = table.get_mut(caller.inner()) {
+                    proc.io_reply_waiters.insert(erl_ref, Arc::clone(&slot));
+                }
+
+                // Build the trap future. It polls the slot on each
+                // resume_completed_traps pass (noop-waker path). No tokio
+                // spawn is needed: the slot is filled by the scheduler's own
+                // message-delivery path, not by an async I/O driver.
+                let fut: Pin<
+                    Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
+                > = Box::pin(IoReplyFuture { slot });
+
+                Ok(BifReturn::Trap(fut))
+            } else {
+                // Remote GL: best-effort fire-and-forget. The reply will
+                // arrive over the distribution channel and cannot fire a local
+                // reply-slot. OTP's execute_request/3 uses a monitor-ref loop;
+                // the full distributed io round-trip is a Phase C/D item.
+                // Preserve the From/From shape so the remote node can reply if
+                // it is a C BEAM node that does block on the reply.
                 let from_term = Term(Repr::Pid(caller.clone()));
                 let chars_term = Term(Repr::Binary(s.into_bytes()));
                 let inner = Term(Repr::Tuple(vec![
@@ -277,42 +365,75 @@ fn format_and_write(
                     from_term,
                     inner,
                 ]));
-                // Route via deliver_send so that a remote GL pid (group_leader
-                // on a different node -- e.g. rpc:call output capture) is
-                // queued in pending_dist_sends and flushed by the daemon's
-                // dist-send drain. Previously table.send(&gl_pid, msg) was
-                // used here, which is local-only: a remote GL pid is not in
-                // the local process table and the message was silently dropped.
-                //
-                // Best-effort: Ok(None) means the GL is dead (local) or the
-                // message was queued for remote delivery. Both are silent --
-                // mirrors OTP's execute_request 'DOWN' handler which returns
-                // {error, terminated}; we swallow it to avoid crashing the
-                // caller, consistent with v0.6 resilience posture.
-                //
-                // Remote delivery prerequisite: the remote node must have a
-                // live process at gl_pid that speaks the io_request protocol
-                // (i.e. a `user` or `group_leader`-shaped io_server). Without
-                // one the message sits in the remote mailbox. The `user`
-                // process (`lib/kernel/src/user.erl`) is the OTP-canonical
-                // io_server; wiring a DREAM-native equivalent is tracked in
-                // the backlog as "user io_server process" and is a prerequisite
-                // for distributed io:format round-trip correctness.
-                //
-                // OTP citation: lib/stdlib/src/io.erl::execute_request/3
-                // sends `{io_request, self(), Mref, Converted}` to the GL pid
-                // and waits for `{io_reply, Mref, Reply}`; the GL is expected
-                // to be a process running the io_server loop.
                 let gl_term = Term(Repr::Pid(Pid::new(gl_pid)));
                 let _ = table.deliver_send(caller.inner(), &gl_term, msg, true);
+                Ok(BifReturn::Term(atom_ok()))
             }
-            // If we somehow arrive here without a table reference (which
-            // should not happen because IoServer is only produced by
-            // resolve_gl_device, which requires a table), fall through to
-            // stdout as a safe default.
         }
     }
-    Ok(atom_ok())
+}
+
+// ---------------------------------------------------------------------------
+// IoReplyFuture -- trap future for the synchronous io_request round-trip
+// ---------------------------------------------------------------------------
+
+/// A `Future` that resolves once the io_server has sent `{io_reply, Ref, ok}`
+/// and `ProcessTable::send_with_token` has filled the shared reply-slot.
+///
+/// Polled by `Scheduler::resume_completed_traps` on every scheduler slot
+/// using a noop waker. No tokio spawn is required because the slot is filled
+/// on the scheduler thread itself (in the message-delivery path), and the
+/// noop-waker poll happens on the same thread immediately afterward.
+///
+/// OTP source: `lib/stdlib/src/io.erl::execute_request/3` -- the blocking
+/// `receive {io_reply, MRef, _Reply} -> ok end` that DREAM replaces with
+/// this future so the caller process is parked (not blocking the scheduler
+/// thread) while the GL handles the request.
+struct IoReplyFuture {
+    slot: Arc<Mutex<Option<Term>>>,
+}
+
+impl std::future::Future for IoReplyFuture {
+    type Output = Result<Term, Exception>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match self.slot.lock() {
+            Ok(guard) if guard.is_some() => {
+                // The reply arrived (ProcessTable::send_with_token filled the
+                // slot). Return ok -- the reply body is discarded because
+                // io:format/1,2,3 always returns `ok` regardless of the
+                // io_server's reply value (OTP: execute_request returns the
+                // Reply but io:format ignores it for put_chars).
+                std::task::Poll::Ready(Ok(atom_ok()))
+            }
+            _ => std::task::Poll::Pending,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fresh_reply_ref -- generate a unique ref for io_request ReplyAs tagging
+// ---------------------------------------------------------------------------
+
+/// Generate a fresh `erly_symbols::Ref` + the corresponding `Term` for use
+/// as the `ReplyAs` field in an `io_request` envelope.
+///
+/// Uses the same global ref-counter as `erlang:make_ref/0` so io_request
+/// tags are unique across all ref-minting sites.
+///
+/// OTP source: `lib/stdlib/src/io.erl::execute_request/3` -- `MRef =
+/// make_ref()` then `{io_request, self(), MRef, Request}`.
+fn fresh_reply_ref(table: &ProcessTable) -> (erly_symbols::Ref, Term) {
+    let counter = dreamvm_term::next_ref_counter();
+    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    let node = table.local_node().clone();
+    let ids = [lo, hi, 0u32];
+    let erl_ref = erly_symbols::Ref::new(node, 0, &ids).expect("3-word ref is always valid");
+    let term = Term(Repr::Ref(DreamRef::new(erl_ref.clone())));
+    (erl_ref, term)
 }
 
 /// The empty argument list, used by the arity-1 forms.
@@ -337,7 +458,7 @@ pub fn bif_io_format_1(
     caller: &Pid,
     format: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     let device = resolve_gl_device(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let empty = nil();
@@ -366,7 +487,7 @@ pub fn bif_io_format_2(
     format: Term,
     args: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     let device = resolve_gl_device(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let caller_ctx = if is_io_server {
@@ -397,7 +518,7 @@ pub fn bif_io_format_3(
     format: Term,
     args: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     let dev = classify_device_3(&device, caller, table);
     let is_io_server = matches!(dev, Device::IoServer(_));
     let caller_ctx = if is_io_server {
@@ -422,7 +543,7 @@ pub fn bif_io_fwrite_1(
     caller: &Pid,
     format: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     let device = resolve_gl_device(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let empty = nil();
@@ -447,7 +568,7 @@ pub fn bif_io_fwrite_2(
     format: Term,
     args: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     let device = resolve_gl_device(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let caller_ctx = if is_io_server {
@@ -472,7 +593,7 @@ pub fn bif_io_fwrite_3(
     format: Term,
     args: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
+) -> Result<BifReturn, Exception> {
     let dev = classify_device_3(&device, caller, table);
     let is_io_server = matches!(dev, Device::IoServer(_));
     let caller_ctx = if is_io_server {
@@ -1403,6 +1524,7 @@ mod gl_routing_tests {
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
+    use dreamvm_error::BifReturn;
     use dreamvm_process::{ProcessTable, SpawnOpts};
     use dreamvm_term::{Repr, Term};
 
@@ -1455,7 +1577,7 @@ mod gl_routing_tests {
         // No GL set -> GL == self -> fast path: write to stdout, return ok.
         let (mut table, caller) = make_table_with_caller();
         let r = bif_io_format_1_inner(&caller, estr("hello~n"), &mut table).unwrap();
-        assert_eq!(r, atom("ok"));
+        assert_eq!(r, BifReturn::Term(atom("ok")));
     }
 
     #[test]
@@ -1469,17 +1591,18 @@ mod gl_routing_tests {
             &mut table,
         )
         .unwrap();
-        assert_eq!(r, atom("ok"));
+        assert_eq!(r, BifReturn::Term(atom("ok")));
     }
 
     #[test]
     fn format_1_custom_gl_sends_io_request_to_gl() {
-        // Set a different process as the group leader. io:format/1 should
-        // send {io_request, From, From, {put_chars, unicode, Chars}} to that
-        // process's mailbox (best-effort, no wait for reply).
+        // Set a different process as the group leader. io:format/1 should:
+        // 1. Send {io_request, From, ReplyAs, {put_chars, unicode, Chars}} to GL.
+        // 2. Return BifReturn::Trap (parked waiting for {io_reply, ReplyAs, _}).
         //
         // OTP source: lib/stdlib/src/io.erl::execute_request/3 sends
-        // `{io_request, self(), Mref, Converted}` to the io_server.
+        // `{io_request, self(), MRef, Converted}` and blocks for the reply.
+        // Phase B wires the synchronous round-trip via a trap future.
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
@@ -1493,21 +1616,33 @@ mod gl_routing_tests {
         }
 
         let r = bif_io_format_1_inner(&caller, estr("hi"), &mut table).unwrap();
-        assert_eq!(r, atom("ok"));
+        // Phase B: io:format with a live local GL returns Trap (not Term(ok)).
+        assert!(
+            matches!(r, BifReturn::Trap(_)),
+            "io:format with live local GL must return BifReturn::Trap, got {r:?}"
+        );
 
         // The GL process should have received the io_request message.
         let messages = peek_mailbox(&table, &gl);
         assert_eq!(messages.len(), 1, "GL should receive exactly one message");
 
-        // Verify shape: {io_request, CallerPid, CallerPid, {put_chars, unicode, <<"hi">>}}.
+        // Verify shape: {io_request, CallerPid, ReplyAsRef, {put_chars, unicode, <<"hi">>}}.
+        // Phase B: ReplyAs is a unique Ref (not the caller pid) so it is
+        // unambiguous across concurrent io_requests.
         let msg = &messages[0];
         let Repr::Tuple(fields) = &msg.0 else {
             panic!("expected tuple, got {msg:?}");
         };
         assert_eq!(fields.len(), 4);
         assert_eq!(fields[0], atom("io_request"));
+        // From is the caller pid.
         assert_eq!(fields[1], Term(Repr::Pid(caller.clone())));
-        assert_eq!(fields[2], Term(Repr::Pid(caller.clone())));
+        // ReplyAs is a ref (not the caller pid -- that was the Phase A shape).
+        assert!(
+            matches!(&fields[2].0, Repr::Ref(_)),
+            "ReplyAs must be a Ref, got {:?}",
+            fields[2]
+        );
         let Repr::Tuple(inner) = &fields[3].0 else {
             panic!("expected inner tuple");
         };
@@ -1519,7 +1654,8 @@ mod gl_routing_tests {
 
     #[test]
     fn format_2_custom_gl_sends_io_request_to_gl() {
-        // Same as above but for io:format/2 with an arg.
+        // Same as format_1_custom_gl but for io:format/2 with an arg.
+        // Phase B: returns Trap, not Term(ok).
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
@@ -1538,7 +1674,10 @@ mod gl_routing_tests {
             &mut table,
         )
         .unwrap();
-        assert_eq!(r, atom("ok"));
+        assert!(
+            matches!(r, BifReturn::Trap(_)),
+            "io:format/2 with live local GL must return BifReturn::Trap"
+        );
 
         let messages = peek_mailbox(&table, &gl);
         assert_eq!(messages.len(), 1);
@@ -1546,6 +1685,11 @@ mod gl_routing_tests {
             panic!("expected tuple");
         };
         assert_eq!(fields[0], atom("io_request"));
+        // ReplyAs is a Ref (Phase B shape).
+        assert!(
+            matches!(&fields[2].0, Repr::Ref(_)),
+            "ReplyAs must be a Ref"
+        );
         // Payload is the rendered "99".
         let Repr::Tuple(inner) = &fields[3].0 else {
             panic!("expected inner tuple");
@@ -1557,6 +1701,7 @@ mod gl_routing_tests {
     fn format_3_standard_io_device_resolves_to_gl() {
         // io:format(standard_io, Format, Args) is an alias for
         // io:format(group_leader(), Format, Args) per OTP io.erl::request/3.
+        // Phase B: routes to GL and returns Trap.
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let gl_erl = table.spawn(SpawnOpts::default());
@@ -1576,7 +1721,10 @@ mod gl_routing_tests {
             &mut table,
         )
         .unwrap();
-        assert_eq!(r, atom("ok"));
+        assert!(
+            matches!(r, BifReturn::Trap(_)),
+            "standard_io with live local GL must return BifReturn::Trap"
+        );
 
         let messages = peek_mailbox(&table, &gl);
         assert_eq!(messages.len(), 1, "standard_io should route to GL");
@@ -1585,6 +1733,7 @@ mod gl_routing_tests {
     #[test]
     fn format_3_standard_error_always_goes_to_stderr() {
         // Device == standard_error: not GL-routed, goes to stderr directly.
+        // Fast path: returns BifReturn::Term(ok) immediately.
         let (mut table, caller) = make_table_with_caller();
         let r = bif_io_format_3_inner(
             &caller,
@@ -1594,15 +1743,14 @@ mod gl_routing_tests {
             &mut table,
         )
         .unwrap();
-        assert_eq!(r, atom("ok"));
+        assert_eq!(r, BifReturn::Term(atom("ok")));
     }
 
     #[test]
     fn format_1_dead_gl_drops_silently() {
-        // If the GL pid is set but the process is not in the table (dead),
-        // the send is a no-op; the BIF still returns ok (resilience).
-        // We simulate a dead GL by spawning the caller but never spawning
-        // a real process for the GL pid -- it does not exist in the table.
+        // If the GL pid is set but the process is dead/not in the table,
+        // the send fails and the BIF falls back to BifReturn::Term(ok)
+        // immediately (no trap -- the reply can never arrive from a dead GL).
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
@@ -1618,9 +1766,9 @@ mod gl_routing_tests {
             proc.group_leader = Some(gl_erl.clone());
         }
 
-        // Should return ok without panicking.
+        // Dead GL -> fast-path fallback: BifReturn::Term(ok), never Trap.
         let r = bif_io_format_1_inner(&caller, estr("lost"), &mut table).unwrap();
-        assert_eq!(r, atom("ok"));
+        assert_eq!(r, BifReturn::Term(atom("ok")));
     }
 
     #[test]
@@ -1630,20 +1778,12 @@ mod gl_routing_tests {
         // rather than silently dropping it.  The daemon's dist-send drain
         // then routes it over the wire.
         //
-        // This is the cross-node io:format / rpc:call output-capture path:
-        // the remote node sets its group_leader to a pid on the capturing
-        // node, and io:format on the remote node must deliver the io_request
-        // across the distribution link.
+        // Remote GLs use fire-and-forget (no trap): the reply arrives over
+        // the distribution channel and cannot fire a local reply-slot.
         //
         // OTP citation: lib/stdlib/src/io.erl::execute_request/3 sends
         // {io_request, self(), Mref, Converted} to the GL pid regardless of
         // whether it is local or remote; the distribution layer routes it.
-        //
-        // Prerequisite for end-to-end correctness: the remote node must have
-        // a live process at the GL pid that speaks the io_request protocol
-        // (a `user` or equivalent io_server).  Without one the message sits
-        // in the remote mailbox.  The DREAM-native `user` io_server is
-        // tracked in the backlog; this test pins the routing layer fix.
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
@@ -1659,7 +1799,12 @@ mod gl_routing_tests {
         }
 
         let r = bif_io_format_1_inner(&caller, estr("hello"), &mut table).unwrap();
-        assert_eq!(r, atom("ok"), "io:format must return ok even for remote GL");
+        // Remote GL: fire-and-forget, no trap.
+        assert_eq!(
+            r,
+            BifReturn::Term(atom("ok")),
+            "io:format with remote GL must return BifReturn::Term(ok) immediately"
+        );
 
         // The io_request must be queued as a pending dist send, not dropped.
         let pending = table.take_pending_dist_sends();
@@ -1678,6 +1823,7 @@ mod gl_routing_tests {
         }
 
         // Message shape: {io_request, CallerPid, CallerPid, {put_chars, unicode, <<"hello">>}}.
+        // Remote path preserves From/From shape (no ReplyAs ref for remote).
         let Repr::Tuple(fields) = &pending[0].msg.0 else {
             panic!("expected tuple io_request, got {:?}", pending[0].msg);
         };
@@ -1691,6 +1837,101 @@ mod gl_routing_tests {
         assert_eq!(inner[0], atom("put_chars"));
         assert_eq!(inner[1], atom("unicode"));
         assert_eq!(inner[2], Term(Repr::Binary(b"hello".to_vec())));
+    }
+
+    // --- Phase B: synchronous io_request round-trip test ---------------------
+
+    /// Verify the full io:format synchronous round-trip with a live local GL:
+    ///
+    /// 1. BIF sends `{io_request, From, ReplyAs, {put_chars, unicode, Chars}}`
+    ///    to the GL's mailbox and returns `BifReturn::Trap(future)`.
+    /// 2. The GL processes the request and sends `{io_reply, ReplyAs, ok}`
+    ///    back to the caller via `table.send_with_token`.
+    /// 3. `send_with_token` detects the `{io_reply, Ref, _}` shape and fills
+    ///    the reply-slot registered in the caller's `io_reply_waiters`.
+    /// 4. The trap future resolves with `ok` when polled with a noop waker.
+    ///
+    /// This test exercises steps 2-4 directly (without the scheduler's
+    /// `resume_completed_traps` loop) to validate the slot-filling and
+    /// future-polling mechanics in isolation.
+    ///
+    /// OTP source: lib/stdlib/src/io.erl::execute_request/3 -- the full
+    /// `send -> receive` round-trip that Phase B wires as a trap future.
+    #[test]
+    fn io_format_sync_round_trip_via_gl_reply() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let gl_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let _gl = Pid::new(gl_erl.clone());
+
+        {
+            let proc = table.get_mut(&caller_erl).unwrap();
+            proc.group_leader = Some(gl_erl.clone());
+        }
+
+        // BIF call: returns Trap.
+        let r = bif_io_format_1_inner(&caller, estr("sync~n"), &mut table).unwrap();
+        let mut trap_future = match r {
+            BifReturn::Trap(f) => f,
+            other => panic!("expected Trap, got {other:?}"),
+        };
+
+        // Noop waker -- mirrors the scheduler's resume_completed_traps poll.
+        let noop_waker = futures_util::task::noop_waker_ref();
+        let mut cx = Context::from_waker(noop_waker);
+
+        // Before the GL replies: future must be Pending.
+        let pending = Pin::new(&mut trap_future).poll(&mut cx);
+        assert!(
+            matches!(pending, Poll::Pending),
+            "trap future must be Pending before GL replies"
+        );
+
+        // Extract the ReplyAs ref from the io_request in the GL's mailbox.
+        let gl_messages = table
+            .get(&gl_erl)
+            .map(|p| p.mailbox.peek_all())
+            .unwrap_or_default();
+        assert_eq!(gl_messages.len(), 1, "GL must have received the io_request");
+        let Repr::Tuple(req_fields) = &gl_messages[0].0 else {
+            panic!("expected io_request tuple");
+        };
+        let reply_as_term = req_fields[2].clone();
+
+        // GL sends {io_reply, ReplyAs, ok} back to the caller.
+        // This is exactly what dreamvm_user_io::reply/2 does.
+        let reply_msg = Term(Repr::Tuple(vec![
+            atom("io_reply"),
+            reply_as_term,
+            atom("ok"),
+        ]));
+        // deliver via send_with_token (which fires the waiter slot).
+        table.send_with_token(&caller_erl, reply_msg.clone(), None);
+
+        // The io_reply is also in the caller's mailbox (send always pushes).
+        let caller_msgs = table
+            .get(&caller_erl)
+            .map(|p| p.mailbox.peek_all())
+            .unwrap_or_default();
+        assert!(
+            !caller_msgs.is_empty(),
+            "io_reply must be in caller mailbox"
+        );
+
+        // After the GL replies: future must be Ready(Ok(ok)).
+        let ready = Pin::new(&mut trap_future).poll(&mut cx);
+        match ready {
+            Poll::Ready(Ok(result)) => {
+                assert_eq!(result, atom("ok"), "trap future must resolve with ok");
+            }
+            Poll::Ready(Err(e)) => panic!("trap future resolved with error: {e:?}"),
+            Poll::Pending => panic!("trap future must be Ready after GL reply"),
+        }
     }
 
     // --- ~p extended coverage -----------------------------------------------

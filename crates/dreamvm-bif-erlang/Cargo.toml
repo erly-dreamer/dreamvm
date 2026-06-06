@@ -31,12 +31,14 @@ num-traits = { workspace = true }
 md-5 = { workspace = true }
 adler = { workspace = true }
 regex = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+futures-util = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 

@@ -23,7 +23,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use dreamvm_error::Exception;
 use dreamvm_gc::ProcessHeap;
@@ -1110,6 +1110,28 @@ pub struct Process {
     /// `read_type`, `encoding`, `echo`, `expand_fun`, `save_history`, `log`.
     pub io_opts: HashMap<AtomIndex, Term>,
 
+    /// Pending io_reply waiters registered by the io:format synchronous
+    /// round-trip mechanism (Phase B of the user_drv/remsh plan).
+    ///
+    /// When a process calls `io:format/1,2,3` with a live local group leader,
+    /// the BIF generates a unique ref, sends `{io_request, From, ReplyAs,
+    /// {put_chars, unicode, Chars}}` to the GL, and registers a shared
+    /// `Arc<Mutex<Option<Term>>>` slot here, keyed by the ref. The GL
+    /// (typically `dreamvm_user_io`) handles the request and replies
+    /// `{io_reply, ReplyAs, ok}` to this process via normal message delivery.
+    ///
+    /// `ProcessTable::send_with_token` checks each delivered message for the
+    /// `{io_reply, Ref, Reply}` shape. On a match it fills the slot and
+    /// removes the entry from this map so the trap future can resolve.
+    ///
+    /// The trap future polls the slot on each `resume_completed_traps` pass;
+    /// it resolves with `ok` once the slot is filled.
+    ///
+    /// OTP source of truth: `lib/stdlib/src/io.erl::execute_request/3` --
+    /// `erlang:send(Io, {io_request, self(), MRef, Converted})` followed
+    /// by `receive {io_reply, MRef, Reply} -> Reply end`.
+    pub io_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<Term>>>>,
+
     /// In-flight async-BIF future parked on this process.
     ///
     /// `Some` iff `status == ProcessStatus::TrapWaiting`. Installed by the
@@ -1324,6 +1346,7 @@ impl Process {
             pinned_code_gen: None,
             group_leader: None,
             io_opts: HashMap::new(),
+            io_reply_waiters: HashMap::new(),
             pending_trap: None,
             pending_apply_fun: Vec::new(),
             rand_state: None,
