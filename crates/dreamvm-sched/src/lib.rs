@@ -116,6 +116,19 @@ pub const BOOT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_boot_dri
 /// 0012 (Rust-AC sunset).
 pub const APP_MASTER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_app_master.beam");
 
+/// DREAM-shipped lightweight io_server registered as `user` (`dreamvm_user_io.beam`).
+///
+/// Pre-registered by `Scheduler::new`. The OTP `user_sup.erl::start_user/3`
+/// path is directed at this module via a synthesised `-user dreamvm_user_io`
+/// init-arg (see `init_get_argument_answer`). `user_sup:init/1` calls
+/// `dreamvm_user_io:start/0` which registers itself as `user` and enters
+/// the io_server receive loop. The result: `whereis(user)` returns a live
+/// pid after boot and `io:format/2` calls on the target node route to
+/// host stdout without the full OTP `user_drv` + `group` + `prim_tty` stack
+/// (which DREAM does not implement -- see `docs/process/user-drv-remsh-investigation.md`
+/// Phase A).
+pub const USER_IO_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_user_io.beam");
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -201,6 +214,8 @@ static BOOT_DRIVER_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
     std::sync::OnceLock::new();
 static DREAM_LOG_HANDLER_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
     std::sync::OnceLock::new();
+static USER_IO_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
+    std::sync::OnceLock::new();
 
 fn app_master_repr() -> Arc<dreamvm_loader::ModuleRepr> {
     Arc::clone(APP_MASTER_REPR.get_or_init(|| {
@@ -225,6 +240,15 @@ fn dream_log_handler_repr() -> Arc<dreamvm_loader::ModuleRepr> {
         Arc::new(
             dreamvm_loader::parse_beam(dreamvm_logging::DREAM_LOG_HANDLER_BEAM)
                 .expect("dream_log_handler.beam: committed fixture failed to parse"),
+        )
+    }))
+}
+
+fn user_io_repr() -> Arc<dreamvm_loader::ModuleRepr> {
+    Arc::clone(USER_IO_REPR.get_or_init(|| {
+        Arc::new(
+            dreamvm_loader::parse_beam(USER_IO_BEAM)
+                .expect("dreamvm_user_io.beam: committed fixture failed to parse"),
         )
     }))
 }
@@ -745,6 +769,13 @@ impl Scheduler {
                 // handler-chain filters. Preloaded so it is available immediately
                 // after `logger_server` starts (before any `ensure_all_started`).
                 ("dream_log_handler", dream_log_handler_repr()),
+                // Lightweight io_server registered as `user`. OTP's `user_sup`
+                // is directed at this module via a synthesised `-user
+                // dreamvm_user_io` init-arg; it calls `dreamvm_user_io:start/0`
+                // which registers the process as `user` and enters the
+                // io_server receive loop.  See Phase A in
+                // `docs/process/user-drv-remsh-investigation.md`.
+                ("dreamvm_user_io", user_io_repr()),
             ],
             &atom_table,
             &bif_table,

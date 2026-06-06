@@ -1887,8 +1887,9 @@ fn derive_otp_root_from_code_path(code_path: &dreamvm_code_server::CodePath) -> 
 ///   code path; OTP's `code:do_start/0:1686` badmatches `{ok,[[Root0]]}`
 ///   against the result, so this must resolve cleanly for kernel boot.
 /// - `user` -> checks `init_args` first (so `-user peer` from peer.erl wins);
-///   falls back to `{ok, [["nouser"]]}` -- the headless-DREAM default that
-///   suppresses `user_drv:start/0` in `user_sup.erl`.
+///   falls back to `{ok, [["dreamvm_user_io"]]}` -- directs `user_sup` to
+///   call `dreamvm_user_io:start/0`, which registers a lightweight io_server
+///   as `user`. See Phase A in `docs/process/user-drv-remsh-investigation.md`.
 ///
 /// `None` (fall-through) on a non-atom input mirrors OTP's behaviour
 /// faithfully: in OTP, `init ! {self(), {get_argument, NotAnAtom}}` is
@@ -1991,27 +1992,29 @@ fn init_get_argument_answer(
             }
             return Some(ok_one_value(charlist("embedded")));
         }
-        // {ok, [[]]} -- suppresses user_drv:start/0 in user_sup.
-        // DREAM runs headless; user_drv.beam cannot be autoloaded
-        // at v0.5 (uses bs_skip_utf8, opcode 139). user_sup:get_user/1
-        // sees `nouser` and returns the atom `nouser`; user_sup:init/1
-        // returns `ignore`; supervisor_bridge terminates with `normal`;
-        // kernel's `temporary` user child accepts the normal exit.
+        // {ok, [[]]} -- the `nouser` flag itself is still recognised so
+        // that an explicit `-nouser` CLI flag works as in OTP. DREAM no
+        // longer synthesises this flag at boot (see the `user` arm below).
         "nouser" => return Some(ok_empty_value()),
         // `-user <mod>` selects the user process module. peer.erl passes
         // `-user peer` so that user_sup calls peer:start/0 on the child
         // node; `peer:supervision_child_spec/0` asks `init:get_argument(user)`
         // and matches `{ok, [["peer"]]}`. We check init_args first so an
-        // explicit `-user` flag always wins; fall back to the headless
-        // `nouser` default when no `-user` was passed (matching the
-        // `{nouser, []}` entry synthesised for `init:get_arguments/0`).
+        // explicit `-user` flag always wins; fall back to `dreamvm_user_io`
+        // so OTP's `user_sup:check_flags/3` finds `{user, ["dreamvm_user_io"]}`
+        // and calls `dreamvm_user_io:start/0`, which registers itself as
+        // `user` and enters the io_server loop.
+        //
+        // OTP authority: `lib/kernel/src/user_sup.erl::check_flags/3` --
+        //   `{user, [User]} -> {list_to_atom(User), start, []}`.
+        // Phase A of `docs/process/user-drv-remsh-investigation.md`.
         "user" => {
             if let Some(args) = init_args
                 && let Some(occurrences) = args.get("user")
             {
                 return Some(ok_occurrences(occurrences));
             }
-            return Some(ok_one_value(charlist("nouser")));
+            return Some(ok_one_value(charlist("dreamvm_user_io")));
         }
         _ => {}
     }
@@ -2296,21 +2299,20 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
 
     // Match `init:get_argument/1`'s answer: `root -> [<otp_root>]` when the
     // OTP root is derivable. `mode` uses the init_args value when present,
-    // defaulting to `embedded`. `nouser` suppresses user_drv:start/0.
+    // defaulting to `embedded`. `user` directs user_sup at dreamvm_user_io.
     //
     // A caller walking `init:get_arguments/0` must see the same keys as
     // `init:get_argument/1`, or pattern-match shape diverges.
     //
-    // `nouser -> []` -- suppresses `user_drv:start/0` inside user_sup.
-    // In OTP's emulator the `-nouser` flag prevents the interactive
-    // shell from being started; user_sup:get_user/1 returns `nouser`
-    // when it finds this flag, and user_sup:init/1 returns `ignore`.
-    // DREAM runs headless; user_drv.beam cannot be autoloaded (it uses
-    // `bs_skip_utf8`, opcode 139, which DREAM does not yet support).
-    // Adding `nouser` lets the kernel `user` child terminate normally
-    // (supervisor_bridge converts `ignore` to a `normal` shutdown) and
-    // the kernel supervisor's `temporary` restart strategy allows the
-    // child to stop without bringing down the supervisor.
+    // `user -> ["dreamvm_user_io"]` -- OTP's user_sup:check_flags/3 sees
+    // `{user, ["dreamvm_user_io"]}` and calls `dreamvm_user_io:start/0`,
+    // which registers itself as `user` and enters the io_server receive
+    // loop. This replaces the previous `{nouser, []}` synthesis that made
+    // user_sup:init/1 return `ignore` and left `user` unregistered.
+    //
+    // If the operator passed an explicit `-user <mod>` flag, that wins
+    // over the synthesised default (skipped in the loop below).
+    // Phase A of `docs/process/user-drv-remsh-investigation.md`.
     let mut entries: Vec<Term> = Vec::new();
     if let Some(r) = root {
         entries.push(Term(Repr::Tuple(vec![atom("root"), singleton_charlist(r)])));
@@ -2325,17 +2327,30 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
         atom("mode"),
         singleton_charlist(mode_value),
     ])));
-    entries.push(Term(Repr::Tuple(vec![atom("nouser"), Term(Repr::Nil)])));
+    // Synthesise `user -> ["dreamvm_user_io"]` only when the operator did
+    // not pass an explicit `-user` flag (an explicit flag is appended from
+    // init_args in the loop below, which already wins by position in
+    // check_flags/3's left-to-right scan).
+    let explicit_user = init_args
+        .and_then(|a| a.get("user"))
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if !explicit_user {
+        entries.push(Term(Repr::Tuple(vec![
+            atom("user"),
+            singleton_charlist("dreamvm_user_io"),
+        ])));
+    }
 
     // Append every command-line flag the operator passed. OTP's
     // `init:get_arguments/0` flattens multi-occurrence flags into the
     // same shape `{Flag, [Value]}` per occurrence -- one tuple per
     // command-line appearance, so a caller walking the list sees each
     // -pa entry as its own `{pa, [Dir]}`. We skip `root`, `mode`, and
-    // `nouser` since those are already in the synthesised entries above.
+    // `user` since those are already in the synthesised entries above.
     if let Some(args) = init_args {
         for (name, occurrences) in &args.flags {
-            if matches!(name.as_str(), "root" | "mode" | "nouser") {
+            if matches!(name.as_str(), "root" | "mode" | "user") {
                 continue;
             }
             let flag_atom = atom(name);
@@ -13352,8 +13367,8 @@ mod tests {
     #[test]
     fn init_get_argument_returns_error_for_unknown_atom_flag() {
         // `user` is excluded: it has its own synthesised arm that returns
-        // `{ok, [["nouser"]]}` rather than `error` when no `-user` flag was
-        // passed (headless-DREAM default).
+        // `{ok, [["dreamvm_user_io"]]}` rather than `error` when no `-user`
+        // flag was passed (directs user_sup at the DREAM io_server).
         let cases = ["peer", "progname", "home", "boot", "made_up_flag"];
         for name in cases {
             let flag = Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap());
@@ -13468,6 +13483,23 @@ mod tests {
     }
 
     #[test]
+    fn init_get_arguments_includes_user_dreamvm_user_io_by_default() {
+        // When no `-user` flag is passed, the synthesised list MUST include
+        // `{user, ["dreamvm_user_io"]}` so user_sup:check_flags/3 picks the
+        // `{user, [User]}` arm and calls `dreamvm_user_io:start/0`.
+        // Phase A of `docs/process/user-drv-remsh-investigation.md`.
+        let answer = init_get_arguments_answer(None, None);
+        assert!(
+            get_arguments_contains_key(answer.clone(), "user"),
+            "get_arguments list must include a {{user, [\"dreamvm_user_io\"]}} entry"
+        );
+        assert!(
+            !get_arguments_contains_key(answer, "nouser"),
+            "get_arguments list must NOT include a {{nouser, []}} entry after Phase A"
+        );
+    }
+
+    #[test]
     fn init_get_arguments_returns_root_and_mode_when_root_known() {
         // The list MUST contain a {root, [Root]} entry when the scheduler
         // has derived a root from the code path AND a {mode, ["embedded"]}
@@ -13543,13 +13575,14 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // init:get_argument(user) -- -user flag wins over nouser synthesis.
+    // init:get_argument(user) -- -user flag wins over synthesised default.
     //
     // peer.erl passes `-user peer`; peer:supervision_child_spec/0 calls
     // `init:get_argument(user)` and matches `{ok, [["peer"]]}`. When no
-    // `-user` flag is in init_args, the arm falls back to the headless-DREAM
-    // default `{ok, [["nouser"]]}` (same signal user_sup gets via the
-    // `{nouser, []}` synthesised entry in init:get_arguments/0).
+    // `-user` flag is in init_args, the arm falls back to the DREAM default
+    // `{ok, [["dreamvm_user_io"]]}` so user_sup:check_flags/3 sees
+    // `{user, ["dreamvm_user_io"]}` and calls `dreamvm_user_io:start/0`.
+    // Phase A of `docs/process/user-drv-remsh-investigation.md`.
     // -----------------------------------------------------------------------
 
     #[test]
@@ -13586,11 +13619,12 @@ mod tests {
     }
 
     #[test]
-    fn init_get_argument_user_returns_nouser_when_no_user_flag() {
-        // DREAM runs headless; when no `-user` flag was passed, the arm
-        // synthesises `{ok, [["nouser"]]}` -- user_sup:get_user/1 matches
-        // `{user, [User]}` via init:get_arguments/0 and also indirectly via
-        // this path, landing on the `nouser` path that returns `ignore`.
+    fn init_get_argument_user_returns_dreamvm_user_io_when_no_user_flag() {
+        // When no `-user` flag was passed, the arm synthesises
+        // `{ok, [["dreamvm_user_io"]]}` so user_sup:check_flags/3 sees
+        // `{user, ["dreamvm_user_io"]}` and calls `dreamvm_user_io:start/0`,
+        // registering a lightweight io_server as `user`.
+        // Phase A of `docs/process/user-drv-remsh-investigation.md`.
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
         let answer = init_get_argument_answer(&flag, None, None).expect("Some(...)");
 
@@ -13614,8 +13648,8 @@ mod tests {
         assert_eq!(inner.1, Term(Repr::Nil), "inner list must be one element");
         assert_eq!(
             charlist_to_string(inner.0),
-            "nouser",
-            "init:get_argument(user) must return \"nouser\" when no -user flag is set"
+            "dreamvm_user_io",
+            "init:get_argument(user) must return \"dreamvm_user_io\" when no -user flag is set"
         );
     }
 

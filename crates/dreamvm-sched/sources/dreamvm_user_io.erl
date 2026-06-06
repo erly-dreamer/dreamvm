@@ -69,11 +69,14 @@ loop(Opts) ->
             loop(Opts);
 
         {io_request, _From, ReplyAs, {put_chars, _Encoding, Mod, Fun, Args}} ->
-            case catch apply(Mod, Fun, Args) of
+            try apply(Mod, Fun, Args) of
                 Chars when is_list(Chars); is_binary(Chars) ->
                     write_chars(Chars),
                     reply(ReplyAs, ok);
                 _ ->
+                    reply(ReplyAs, {error, request})
+            catch
+                _:_ ->
                     reply(ReplyAs, {error, request})
             end,
             loop(Opts);
@@ -180,7 +183,7 @@ handle_requests([_ | Rest], From, ReplyAs, Opts) ->
 %% OTP's io.erl::execute_request/3 sends `{io_request, self(), Mref, ...}`
 %% and receives `{io_reply, Mref, Reply}`. ReplyAs here is that Mref.
 reply(ReplyAs, Reply) ->
-    (catch ReplyAs ! {io_reply, ReplyAs, Reply}),
+    try ReplyAs ! {io_reply, ReplyAs, Reply} catch _:_ -> ok end,
     ok.
 
 %% Write IoData (binary, charlist, iolist) to stdout.
@@ -196,7 +199,7 @@ reply(ReplyAs, Reply) ->
 %% (registered user process has no explicit GL set), so DREAM's BIF takes
 %% the fast path straight to host stdout.
 write_chars(Chars) ->
-    catch io:put_chars(standard_io, Chars),
+    try io:put_chars(standard_io, Chars) catch _:_ -> ok end,
     ok.
 
 %% Merge a new proplist of opts into the stored opts. Later entries in
