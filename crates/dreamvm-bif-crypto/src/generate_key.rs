@@ -59,12 +59,28 @@
 //! OTP source: `lib/crypto/c_src/dh.c:dh_generate_key_nif`.
 //! Backend: `num-bigint::BigUint::modpow` + `rand::rngs::OsRng`.
 //!
+//! ## EdDSA (Ed25519)
+//!
+//! OTP `evp_generate_key_nif` for `eddsa` returns `{PubBin, PrivBin}` where:
+//! - `PubBin`  = 32-byte raw Ed25519 public key
+//! - `PrivBin` = 32-byte Ed25519 private key seed (RFC 8032 terminology)
+//!
+//! The 3-arity form accepts an existing 32-byte seed and re-derives the
+//! public key from it.
+//!
+//! `ed448` raises `error:notsup`; ring 0.17 does not expose Ed448 (OpenSSL
+//! EVP_PKEY_ED448 path). The decline matches OTP behaviour on an OpenSSL
+//! build without Ed448 support.
+//!
+//! OTP source: `lib/crypto/c_src/evp.c:evp_generate_key_nif` (Ed25519 arm),
+//!             `lib/crypto/src/crypto.erl:generate_key/2,3` (eddsa arm).
+//! Backend: `ring::signature::Ed25519KeyPair` + `ring::rand::SystemRandom`.
+//!
 //! ## Deferred types
 //!
-//! `x25519` / `x448` / `eddsa` / `srp` -- deferred pending `x25519-dalek`
-//! evaluation. Raises `error:notsup` rather than badarg, matching OTP
-//! behaviour when the NIF is present but the curve is unsupported by the
-//! OpenSSL build in use.
+//! `x25519` / `x448` / `srp` -- deferred. Raises `error:notsup` rather than
+//! `badarg`, matching OTP behaviour when the NIF is present but the curve is
+//! unsupported by the OpenSSL build in use.
 
 use std::sync::OnceLock;
 
@@ -333,6 +349,56 @@ fn parse_dh_params(params: &Term) -> Result<(BigUint, BigUint), Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// EdDSA: Ed25519
+// ---------------------------------------------------------------------------
+
+/// Generate or re-derive an Ed25519 key pair.
+///
+/// When `priv_term` is `undefined`, a fresh 32-byte random seed is generated
+/// via `ring::rand::SystemRandom`.  The public key is derived from the seed
+/// via `ring::signature::Ed25519KeyPair::from_seed_unchecked`.
+///
+/// When `priv_term` is a binary (or key_integer), it must be exactly 32 bytes
+/// (the RFC 8032 private-key seed).  The public key is re-derived from it.
+///
+/// Returns `{PublicKey, PrivateKey}` where both are 32-byte binaries.
+///
+/// OTP source: `lib/crypto/c_src/evp.c:evp_generate_key_nif` (Ed25519 arm),
+///             `lib/crypto/src/crypto.erl:generate_key/2,3`.
+fn eddsa_ed25519_generate(priv_term: &Term) -> Result<Term, Exception> {
+    use ring::rand::SecureRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+    let seed_bytes: Vec<u8> = if is_undefined(priv_term) {
+        let rng = ring::rand::SystemRandom::new();
+        let mut seed = vec![0u8; 32];
+        rng.fill(&mut seed)
+            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+        seed
+    } else {
+        match &priv_term.0 {
+            Repr::Binary(b) => b.clone(),
+            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
+        }
+    };
+
+    if seed_bytes.len() != 32 {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+
+    let key_pair = Ed25519KeyPair::from_seed_unchecked(&seed_bytes)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+
+    let pub_bytes = key_pair.public_key().as_ref().to_vec();
+    let priv_bytes = seed_bytes;
+
+    Ok(make_tuple2(
+        Term(Repr::Binary(pub_bytes)),
+        Term(Repr::Binary(priv_bytes)),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Shared dispatch
 // ---------------------------------------------------------------------------
 
@@ -356,6 +422,19 @@ fn dispatch_generate_key(
                 "secp256r1" | "prime256v1" => ecdh_p256_generate(priv_in),
                 "secp384r1" => ecdh_p384_generate(priv_in),
                 // x25519 / x448 deferred: no x25519-dalek dep yet.
+                _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+            }
+        }
+        "eddsa" => {
+            let curve = match &params.0 {
+                Repr::Atom(a) => a.atom().as_str().to_string(),
+                _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+            };
+            match curve.as_str() {
+                "ed25519" => eddsa_ed25519_generate(priv_in),
+                // Ed448 deferred: ring 0.17 does not expose EVP_PKEY_ED448.
+                // OTP source: lib/crypto/c_src/evp.c:evp_generate_key_nif
+                // (HAVE_ED448 compile-time gate).
                 _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
             }
         }

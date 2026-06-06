@@ -399,6 +399,122 @@ fn generate_key_dh_known_private_3arity() {
 }
 
 // ---------------------------------------------------------------------------
+// EdDSA Ed25519 tests
+// ---------------------------------------------------------------------------
+
+/// Ed25519 key generation: public key is 32 bytes, private key (seed) is 32 bytes.
+///
+/// OTP source: `lib/crypto/c_src/evp.c:evp_generate_key_nif` (Ed25519 arm).
+/// Both keys are raw binaries (no SEC1 header; OTP uses EVP_PKEY_get_raw_public_key
+/// / EVP_PKEY_get_raw_private_key which return the 32-byte RFC 8032 values).
+#[test]
+fn generate_key_eddsa_ed25519_shapes() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table
+        .lookup("crypto", "generate_key", 2)
+        .expect("crypto:generate_key/2 must be registered");
+
+    let result = unwrap_or_panic(
+        bif_table.dispatch(bif_ref, &[atom_term("eddsa"), atom_term("ed25519")]),
+        "generate_key(eddsa, ed25519)",
+    );
+
+    let (pub_term, priv_term) = unpack_tuple2(result, "generate_key(eddsa, ed25519)");
+    let pub_bytes = binary_bytes(pub_term, "eddsa ed25519 public key");
+    let priv_bytes = binary_bytes(priv_term, "eddsa ed25519 private key");
+
+    // Ed25519 public key: 32 bytes (raw, no SEC1 prefix).
+    assert_eq!(pub_bytes.len(), 32, "Ed25519 public key must be 32 bytes");
+
+    // Ed25519 private key: 32-byte seed (RFC 8032).
+    assert_eq!(priv_bytes.len(), 32, "Ed25519 private key seed must be 32 bytes");
+
+    // Public key must not be all zeros (sanity check).
+    assert!(
+        pub_bytes.iter().any(|&b| b != 0),
+        "Ed25519 public key must not be all zeros"
+    );
+
+    eprintln!(
+        "generate_key_eddsa_ed25519_shapes: pub={} priv={} bytes",
+        pub_bytes.len(),
+        priv_bytes.len()
+    );
+}
+
+/// 3-arity: re-derive Ed25519 public key from a known private seed.
+/// Supplying the same seed to generate_key/3 must produce the same public key
+/// as the original generate_key/2 call.
+///
+/// OTP source: `lib/crypto/src/crypto.erl:generate_key/3` (eddsa arm) ->
+///             `evp_generate_key_nif(ed25519, PrivKey)`.
+#[test]
+fn generate_key_eddsa_ed25519_rederive_3arity() {
+    let bif_table = BifTable::new();
+    let bif2_ref = bif_table
+        .lookup("crypto", "generate_key", 2)
+        .expect("crypto:generate_key/2 must be registered");
+    let bif3_ref = bif_table
+        .lookup("crypto", "generate_key", 3)
+        .expect("crypto:generate_key/3 must be registered");
+
+    // Generate a fresh Ed25519 key pair.
+    let fresh = unwrap_or_panic(
+        bif_table.dispatch(bif2_ref, &[atom_term("eddsa"), atom_term("ed25519")]),
+        "generate_key/2 ed25519",
+    );
+    let (pub1, priv_seed_term) = unpack_tuple2(fresh, "fresh ed25519 generate_key");
+
+    // Re-derive public key from the same seed via 3-arity form.
+    let derived = unwrap_or_panic(
+        bif_table.dispatch(
+            bif3_ref,
+            &[atom_term("eddsa"), atom_term("ed25519"), priv_seed_term],
+        ),
+        "generate_key/3 ed25519 rederive",
+    );
+    let (pub2, _priv2) = unpack_tuple2(derived, "rederived ed25519 generate_key");
+
+    // Both public keys must be identical.
+    let pub1_bytes = binary_bytes(pub1, "pub1 ed25519");
+    let pub2_bytes = binary_bytes(pub2, "pub2 ed25519");
+    assert_eq!(
+        pub1_bytes, pub2_bytes,
+        "Re-deriving Ed25519 public key from the same seed must produce the same key"
+    );
+
+    eprintln!(
+        "generate_key_eddsa_ed25519_rederive_3arity: round-trip OK ({} bytes)",
+        pub1_bytes.len()
+    );
+}
+
+/// Ed448 is not implemented (ring 0.17 does not expose EVP_PKEY_ED448).
+/// Must raise error:notsup rather than panic or badarg.
+#[test]
+fn generate_key_eddsa_ed448_returns_notsup() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table
+        .lookup("crypto", "generate_key", 2)
+        .expect("crypto:generate_key/2 registered");
+
+    let result =
+        unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("eddsa"), atom_term("ed448")]));
+
+    let err = result.expect_err("ed448 must raise notsup");
+    let reason = match err.value.into_repr() {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        other => panic!("expected atom reason, got {other:?}"),
+    };
+    assert_eq!(
+        reason, "notsup",
+        "ed448 must raise error:notsup (ring 0.17 does not expose Ed448)"
+    );
+
+    eprintln!("generate_key_eddsa_ed448_returns_notsup: error:notsup as expected");
+}
+
+// ---------------------------------------------------------------------------
 // Error/notsup cases
 // ---------------------------------------------------------------------------
 
