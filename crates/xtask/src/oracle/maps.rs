@@ -105,6 +105,82 @@ pub fn gen_maps_oracle() -> Result<(), String> {
          - maps:size(#{{a=>1,b=>2,c=>3}}) = 3\n\
          - maps:get(answer, #{{answer=>42}}) = 42"
     );
+
+    // -------------------------------------------------------------------------
+    // Higher-order BIF spot-checks.
+    //
+    // These verify the OTP-canonical results for the HO BIFs documented in
+    // maps_oracle.toml. The oracle TOML carries these as `oracle_tag = "ho_skip"`
+    // entries (skipped by the BifTable oracle test -- HO BIFs route through
+    // HoBifTable, not BifTable, and require a real closure + interpreter).
+    // The spot-checks here confirm the committed expected values are correct
+    // against the pinned OTP. See ADR 0008.
+    // -------------------------------------------------------------------------
+
+    let spot_map_fn = |label: &str, expr: &str, expected: &str| -> Result<(), String> {
+        let out = Command::new("mise")
+            .args(["exec", "--", "erl", "-noshell", "-eval", expr])
+            .output()
+            .map_err(|e| format!("spawning erl -noshell for {label}: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "{label} erl -noshell failed (exit {}):\n{}",
+                out.status.code().unwrap_or(-1),
+                stderr.trim()
+            ));
+        }
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if got != expected {
+            return Err(format!(
+                "{label} spot-check failed: expected {expected:?}, got {got:?}\n\
+                 The pinned OTP ({otp_version}) may not match the committed oracle."
+            ));
+        }
+        eprintln!("gen-maps-oracle: {label} spot-check passed (OTP {otp_version})");
+        Ok(())
+    };
+
+    // maps:map/2 -- apply fun(K, V) -> V2, return #{K => V2}.
+    spot_map_fn(
+        "ho_map_doubles_values",
+        "M = maps:map(fun(_, V) -> V*2 end, #{a => 1}), \
+         io:format(\"~p~n\", [maps:get(a, M)]), halt(0).",
+        "2",
+    )?;
+    spot_map_fn(
+        "ho_map_empty_stays_empty",
+        "M = maps:map(fun(_, V) -> V*2 end, #{}), \
+         io:format(\"~p~n\", [map_size(M)]), halt(0).",
+        "0",
+    )?;
+
+    // maps:fold/3 -- fold over all key/value pairs, accumulate result.
+    spot_map_fn(
+        "ho_fold_sum_values",
+        "io:format(\"~p~n\", [maps:fold(fun(_, V, A) -> A+V end, 0, #{a => 1, b => 2})]), halt(0).",
+        "3",
+    )?;
+    spot_map_fn(
+        "ho_fold_empty_returns_acc",
+        "io:format(\"~p~n\", [maps:fold(fun(_, V, A) -> A+V end, 0, #{})]), halt(0).",
+        "0",
+    )?;
+
+    // maps:filter/2 -- keep pairs where fun(K, V) returns true.
+    spot_map_fn(
+        "ho_filter_keeps_matching",
+        "M = maps:filter(fun(_, V) -> V > 1 end, #{a => 1, b => 2}), \
+         io:format(\"~p~n\", [map_size(M)]), halt(0).",
+        "1",
+    )?;
+    spot_map_fn(
+        "ho_filter_value_b_kept",
+        "M = maps:filter(fun(_, V) -> V > 1 end, #{a => 1, b => 2}), \
+         io:format(\"~p~n\", [maps:get(b, M)]), halt(0).",
+        "2",
+    )?;
+
     eprintln!("gen-maps-oracle: oracle still valid against OTP {otp_version}");
     eprintln!(
         "gen-maps-oracle: to regenerate the oracle after an OTP bump, update \

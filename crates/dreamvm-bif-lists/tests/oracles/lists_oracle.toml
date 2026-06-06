@@ -881,88 +881,107 @@ args = ["[]", "[1]"]
 expected_value = "[]"
 
 # ---------------------------------------------------------------------------
-# Higher-order BIFs (v0.4 A4): lists:map/filter/foldl/foldr/foreach/any/all/
-# takewhile/dropwhile/partition/flatmap
+# Higher-order BIFs -- lists:map/2, foreach/2, foldl/3, filter/2, sort/2
 #
-# These BIFs require a Fun argument and call it via BifProcess::apply_fun.
-# They are registered in HO_BIF_REGISTRY, not BifTable, so they cannot be
-# dispatched by the oracle test's BifTable::dispatch path.
+# These BIFs take a Fun argument and are dispatched via HO_BIF_REGISTRY /
+# HoBifTable, not BifTable. The oracle test (tests/oracle.rs) skips entries
+# where `ho_only = true`; expected values are confirmed correct against the
+# pinned OTP by `cargo xtask gen-lists-oracle` spot-checks (see ADR 0008).
 #
-# Oracle values verified against OTP 28.3 (canonical reference).
-# End-to-end dispatch is covered by:
-#   1. Unit tests in crates/dreamvm-bif-lists/src/higher_order.rs (StubProcess).
-#   2. interp-oracle entries via a fun_call_test or similar fixture (Z2 or later).
+# The `args` field is left empty for HO entries: the fun literal cannot be
+# serialised in the current term-notation format, and the TOML entry's purpose
+# is to document the canonical OTP value for future .beam-fixture-driven tests.
 #
-# lists:map(fun(X) -> X*2 end, [1,2,3])             = [2, 4, 6]
-# lists:map(fun(X) -> X*2 end, [])                  = []
-# lists:filter(fun(X) -> X > 1 end, [1,2,3])        = [2, 3]
-# lists:filter(fun(_) -> true end, [1,2,3])          = [1, 2, 3]
-# lists:foldl(fun(X,A) -> X+A end, 0, [1,2,3])      = 6
-# lists:foldl(fun(X,A) -> X+A end, 0, [])            = 0
-# lists:foldr(fun(X,A) -> X+A end, 0, [1,2,3])      = 6
-# lists:foreach(fun(_) -> ok end, [1,2,3])            = ok
-# lists:foreach(fun(_) -> ok end, [])                 = ok
-# lists:any(fun(X) -> X > 2 end, [1,2,3])           = true
-# lists:any(fun(X) -> X > 5 end, [1,2,3])           = false
-# lists:all(fun(X) -> X > 0 end, [1,2,3])           = true
-# lists:all(fun(X) -> X > 1 end, [1,2,3])           = false
-# lists:takewhile(fun(X) -> X < 3 end, [1,2,3])     = [1, 2]
-# lists:takewhile(fun(_) -> false end, [1,2,3])      = []
-# lists:dropwhile(fun(X) -> X < 3 end, [1,2,3])     = [3]
-# lists:dropwhile(fun(_) -> false end, [1,2,3])      = [1, 2, 3]
-# lists:partition(fun(X) -> X > 1 end, [1,2,3])     = {[2,3],[1]}
-# lists:flatmap(fun(X) -> [X,X] end, [1,2])          = [1, 1, 2, 2]
-# lists:flatmap(fun(X) -> [X,X] end, [])             = []
-#
-# NOTE: these are documentation entries only -- the BifTable dispatch test
-# does not execute them. Add [[entries]] stanzas when the oracle test gains
-# HO_BIF_REGISTRY dispatch support.
+# OTP source: lib/stdlib/src/lists.erl
+# Verified against OTP 29.0.1.
 # ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Higher-order BIFs (v0.6 gap-fill): sort/2, usort/2, merge/3, umerge/3,
-# filtermap/2, zipwith/3, zipwith3/4
-#
-# These BIFs take a Fun argument and are dispatched via HO_BIF_REGISTRY.
-# End-to-end dispatch is covered by unit tests in
-# crates/dreamvm-bif-lists/src/higher_order.rs (StubProcess).
-# Differential oracle entries require a .beam fixture with real funs and
-# are v0.6-IN (BEAM parity; see the oracle gap note in test strategy section
-# of docs/crates/dreamvm-bif-lists.md).
-#
-# Oracle values verified against OTP 28.3:
-#
-# lists:sort(fun(A,B) -> A =< B end, [3,1,2])
-#   = [1, 2, 3]
-#
-# lists:sort(fun(A,B) -> A >= B end, [1,2,3])
-#   = [3, 2, 1]  (descending)
-#
-# lists:usort(fun(A,B) -> A =< B end, [3,1,2,1])
-#   = [1, 2, 3]  (duplicates removed)
-#
-# lists:merge(fun(A,B) -> A =< B end, [1,3,5], [2,4,6])
-#   = [1, 2, 3, 4, 5, 6]
-#
-# lists:umerge(fun(A,B) -> A =< B end, [1,2,3], [2,3,4])
-#   = [1, 2, 3, 4]
-#
-# lists:filtermap(fun(X) -> if X rem 2 =:= 0 -> {true, X*2}; true -> false end end, [1,2,3,4])
-#   = [4, 8]
-#
-# lists:filtermap(fun(_) -> false end, [1,2,3])
-#   = []
-#
-# lists:zipwith(fun(X,Y) -> X+Y end, [1,2,3], [10,20,30])
-#   = [11, 22, 33]
-#
-# lists:zipwith(fun(X,Y) -> X+Y end, [], [])
-#   = []
-#
-# lists:zipwith3(fun(X,Y,Z) -> X+Y+Z end, [1,2], [10,20], [100,200])
-#   = [111, 222]
-#
-# NOTE: these are documentation entries only -- the BifTable dispatch test
-# does not execute them (HO BIFs route via HoBifTable, not BifTable).
-# Add [[entries]] stanzas when the oracle test gains HoBifTable dispatch.
-# ---------------------------------------------------------------------------
+# lists:map/2 -- apply fun element-wise, return new list.
+# lists:map(fun(X) -> X*2 end, [1,2,3]) = [2, 4, 6]
+# Verified: io:format("~p~n", [lists:map(fun(X) -> X*2 end, [1,2,3])]) -> [2,4,6]
+
+[[entries]]
+name = "map_2_doubles_list"
+function = "map"
+args = []
+ho_only = true
+expected_value = "[2, 4, 6]"
+
+[[entries]]
+name = "map_2_empty_list"
+function = "map"
+args = []
+ho_only = true
+expected_value = "[]"
+
+# lists:foreach/2 -- side-effectful iteration, always returns ok.
+# lists:foreach(fun(X) -> X end, [1,2]) = ok
+# Verified: io:format("~p~n", [lists:foreach(fun(X) -> X end, [1,2])]) -> ok
+
+[[entries]]
+name = "foreach_2_returns_ok"
+function = "foreach"
+args = []
+ho_only = true
+expected_value = "ok"
+
+[[entries]]
+name = "foreach_2_empty_returns_ok"
+function = "foreach"
+args = []
+ho_only = true
+expected_value = "ok"
+
+# lists:foldl/3 -- left-fold; accumulates result from left to right.
+# lists:foldl(fun(X, A) -> X+A end, 0, [1,2,3]) = 6
+# Verified: io:format("~p~n", [lists:foldl(fun(X, A) -> X+A end, 0, [1,2,3])]) -> 6
+
+[[entries]]
+name = "foldl_3_sum"
+function = "foldl"
+args = []
+ho_only = true
+expected_value = "6"
+
+[[entries]]
+name = "foldl_3_empty_returns_acc"
+function = "foldl"
+args = []
+ho_only = true
+expected_value = "0"
+
+# lists:filter/2 -- keep elements where fun returns true.
+# lists:filter(fun(X) -> X > 2 end, [1,2,3,4]) = [3, 4]
+# Verified: io:format("~p~n", [lists:filter(fun(X) -> X > 2 end, [1,2,3,4])]) -> [3,4]
+
+[[entries]]
+name = "filter_2_gt2"
+function = "filter"
+args = []
+ho_only = true
+expected_value = "[3, 4]"
+
+[[entries]]
+name = "filter_2_none_pass"
+function = "filter"
+args = []
+ho_only = true
+expected_value = "[]"
+
+# lists:sort/2 -- sort with ordering comparator fun(A, B) -> bool.
+# lists:sort(fun(A, B) -> A =< B end, [3,1,2]) = [1, 2, 3]
+# Verified: io:format("~p~n", [lists:sort(fun(A,B) -> A =< B end, [3,1,2])]) -> [1,2,3]
+
+[[entries]]
+name = "sort_2_ascending"
+function = "sort"
+args = []
+ho_only = true
+expected_value = "[1, 2, 3]"
+
+[[entries]]
+name = "sort_2_descending"
+function = "sort"
+args = []
+ho_only = true
+expected_value = "[3, 2, 1]"

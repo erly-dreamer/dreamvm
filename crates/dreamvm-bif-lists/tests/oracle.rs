@@ -15,39 +15,24 @@
 //! `OracleEntry` schema) that routes each entry to the correct BIF. Arity is
 //! inferred from `args.len()`.
 //!
-//! # Residual: higher-order BIFs are not driven here (C.2)
+//! # Higher-order BIF entries (`ho_only = true`)
 //!
-//! The 11 higher-order `lists:*` BIFs (`map/2`, `filter/2`, `foldl/3`,
-//! `foldr/3`, `foreach/2`, `any/2`, `all/2`, `takewhile/2`, `dropwhile/2`,
-//! `partition/2`, `flatmap/2`) take a `Fun` argument and dispatch through
-//! `HoBifTable::dispatch::<P>` with a `P: BifProcess` whose `apply_fun`
-//! invokes the closure. They are deliberately absent from this oracle driver.
+//! The oracle TOML also contains entries for higher-order `lists:*` BIFs
+//! (`map/2`, `foreach/2`, `foldl/3`, `filter/2`, `sort/2`, etc.) that are
+//! marked `ho_only = true`. These entries document OTP-verified expected
+//! values but are skipped by this test. They cannot be dispatched here because:
 //!
-//! Driving them through a *real* fun application (the only acceptable option;
-//! a mock `apply_fun` asserts on the mock, not on the VM -- ADR 0008) requires
-//! a loaded `.beam` module and the interpreter's dispatch loop:
-//! `Interpreter::apply_fun_inner` (dreamvm-interp) matches `Repr::Fun(closure)`,
-//! resolves `closure.module` to a loaded module's instruction stream, and
-//! re-enters `dispatch_loop` at the closure's label. A `FunClosure` that is
-//! not backed by loaded bytecode cannot be applied.
+//! 1. HO BIFs route through `HoBifTable::dispatch::<P>`, not `BifTable`.
+//! 2. Calling them requires a `P: BifProcess` whose `apply_fun` invokes a real
+//!    `FunClosure` backed by loaded bytecode from the interpreter.
+//! 3. Adding that dependency chain would create a layer-7 -> layer-6 dev-dep
+//!    cycle (dreamvm-interp depends on dreamvm-bif-lists; not the reverse).
 //!
-//! Wiring that here would need, all outside this crate's fix scope:
-//!   1. A new `.erl`/`.beam` fixture in `dreamvm-test-fixtures` whose wrapper
-//!      functions call each HO BIF with locally-defined funs.
-//!   2. `dreamvm` (or `dreamvm-sched` + `dreamvm-interp`) plus
-//!      `dreamvm-test-fixtures` as dev-dependencies of `dreamvm-bif-lists`.
-//!      Because `dreamvm` already depends on `dreamvm-bif-lists` (layer 7 ->
-//!      layer 6), this introduces a dev-dependency cycle.
-//!   3. Fixture (re)generation against the pinned OTP toolchain
-//!      (`cargo xtask gen-fixtures`).
-//!
-//! The HO BIF *bodies* are unit-covered in `src/higher_order.rs` (a stub
-//! `BifProcess` exercises the iteration/short-circuit logic) and are reachable
-//! end-to-end through the scheduler (`supervisor:check_startspec` invokes
-//! `lists:all/2` over a closure in the G1 behaviour fixtures). The missing
-//! piece is a lists-owned differential oracle that round-trips each HO BIF
-//! through a real closure; that is the residual C.2 item, blocked on the
-//! cross-crate fixture + dev-dependency-cycle work above.
+//! The HO expected values are confirmed correct against pinned OTP by the
+//! `gen-lists-oracle` xtask spot-checks. End-to-end dispatch is covered by
+//! the scheduler G1 behaviour tests (e.g., `lists:all/2` via
+//! `supervisor:check_startspec`). The residual C.2 item is a lists-owned
+//! differential oracle that drives each HO BIF through a real closure.
 
 use dreamvm_bif_lists::BifTable;
 use dreamvm_error::BifReturn;
@@ -71,6 +56,12 @@ struct ListsOracleEntry {
     /// only pin the exception class.
     #[serde(default)]
     expected_reason: Option<String>,
+    /// When `true`, this entry is for a higher-order BIF that routes through
+    /// `HoBifTable`, not `BifTable`. The oracle test skips these entries; the
+    /// expected values are verified by `cargo xtask gen-lists-oracle` spot-checks
+    /// against the pinned OTP. See the module-level doc for the rationale.
+    #[serde(default)]
+    ho_only: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -117,8 +108,17 @@ fn lists_oracle_passes() {
     );
 
     let bif_table = BifTable::new();
+    let mut ho_skipped = 0usize;
 
     for entry in &oracle.entries {
+        // Higher-order BIF entries route through HoBifTable, not BifTable.
+        // They require a real interpreter + closure; skip in this test.
+        // Expected values are verified by `gen-lists-oracle` xtask spot-checks.
+        if entry.ho_only {
+            ho_skipped += 1;
+            continue;
+        }
+
         let args: Vec<Term> = entry.args.iter().map(|a| parse_arg(a)).collect();
         let arity = args.len() as u32;
 
@@ -221,8 +221,9 @@ fn lists_oracle_passes() {
     }
 
     eprintln!(
-        "lists_oracle_passes: {} entries dispatched via BifTable against OTP {}",
-        oracle.entries.len(),
+        "lists_oracle_passes: {} entries dispatched via BifTable, {} ho_only skipped, against OTP {}",
+        oracle.entries.len() - ho_skipped,
+        ho_skipped,
         oracle.provenance.otp_version
     );
 }

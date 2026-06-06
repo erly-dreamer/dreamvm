@@ -141,6 +141,87 @@ pub fn gen_lists_oracle() -> Result<(), String> {
         &otp_version,
     )?;
 
+    // -------------------------------------------------------------------------
+    // Higher-order BIF spot-checks.
+    //
+    // These verify the OTP-canonical results for the HO BIFs documented in
+    // lists_oracle.toml. The oracle TOML carries these as `ho_only = true`
+    // entries (skipped by the BifTable oracle test -- HO BIFs route through
+    // HoBifTable, not BifTable, and require a real closure + interpreter).
+    // The spot-checks here confirm the committed expected values are correct
+    // against the pinned OTP. See ADR 0008.
+    // -------------------------------------------------------------------------
+
+    // lists:map/2 -- apply fun element-wise, return new list.
+    expect_erl(
+        "ho_map_doubles_list",
+        "io:format(\"~p~n\", [lists:map(fun(X) -> X*2 end, [1,2,3])]), halt(0).",
+        "[2,4,6]",
+        &otp_version,
+    )?;
+    expect_erl(
+        "ho_map_empty",
+        "io:format(\"~p~n\", [lists:map(fun(X) -> X*2 end, [])]), halt(0).",
+        "[]",
+        &otp_version,
+    )?;
+
+    // lists:foreach/2 -- side-effectful iteration, returns ok.
+    expect_erl(
+        "ho_foreach_returns_ok",
+        "io:format(\"~p~n\", [lists:foreach(fun(X) -> X end, [1,2])]), halt(0).",
+        "ok",
+        &otp_version,
+    )?;
+    expect_erl(
+        "ho_foreach_empty_returns_ok",
+        "io:format(\"~p~n\", [lists:foreach(fun(X) -> X end, [])]), halt(0).",
+        "ok",
+        &otp_version,
+    )?;
+
+    // lists:foldl/3 -- left-fold accumulating sum.
+    expect_erl(
+        "ho_foldl_sum",
+        "io:format(\"~p~n\", [lists:foldl(fun(X, A) -> X+A end, 0, [1,2,3])]), halt(0).",
+        "6",
+        &otp_version,
+    )?;
+    expect_erl(
+        "ho_foldl_empty",
+        "io:format(\"~p~n\", [lists:foldl(fun(X, A) -> X+A end, 0, [])]), halt(0).",
+        "0",
+        &otp_version,
+    )?;
+
+    // lists:filter/2 -- keep elements where fun returns true.
+    expect_erl(
+        "ho_filter_gt2",
+        "io:format(\"~p~n\", [lists:filter(fun(X) -> X > 2 end, [1,2,3,4])]), halt(0).",
+        "[3,4]",
+        &otp_version,
+    )?;
+    expect_erl(
+        "ho_filter_none_pass",
+        "io:format(\"~p~n\", [lists:filter(fun(X) -> X > 10 end, [1,2,3])]), halt(0).",
+        "[]",
+        &otp_version,
+    )?;
+
+    // lists:sort/2 -- sort with ordering comparator.
+    expect_erl(
+        "ho_sort2_ascending",
+        "io:format(\"~p~n\", [lists:sort(fun(A,B) -> A =< B end, [3,1,2])]), halt(0).",
+        "[1,2,3]",
+        &otp_version,
+    )?;
+    expect_erl(
+        "ho_sort2_descending",
+        "io:format(\"~p~n\", [lists:sort(fun(A,B) -> A >= B end, [1,2,3])]), halt(0).",
+        "[3,2,1]",
+        &otp_version,
+    )?;
+
     eprintln!("gen-lists-oracle: all spot-checks passed; oracle valid against OTP {otp_version}");
     eprintln!(
         "gen-lists-oracle: to refresh the oracle after an OTP bump, update \

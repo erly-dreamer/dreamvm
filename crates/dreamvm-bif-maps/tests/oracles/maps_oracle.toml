@@ -422,50 +422,79 @@ expected_exception = "error"
 oracle_tag = "map_badmap_put"
 
 # ---------------------------------------------------------------------------
-# Higher-order BIFs (v0.4 A4): maps:map/filter/fold/foreach/filtermap
+# Higher-order BIFs -- maps:map/2, fold/3, filter/2
 #
-# These BIFs require a Fun argument and call it via BifProcess::apply_fun.
-# They are registered in HO_BIF_REGISTRY, not BifTable, so they cannot be
-# dispatched by the oracle test's BifTable::dispatch path.
+# These BIFs take a Fun argument and are dispatched via HO_BIF_REGISTRY /
+# HoBifTable, not BifTable. The oracle test dispatches them via oracle_tag
+# "ho_skip", which returns None from dispatch_by_tag and is silently skipped.
+# Expected values are confirmed correct against the pinned OTP by
+# `cargo xtask gen-maps-oracle` spot-checks (see ADR 0008).
 #
-# Oracle values verified against OTP 28.3 (canonical reference).
-# End-to-end dispatch is covered by:
-#   1. Unit tests in crates/dreamvm-bif-maps/src/higher_order.rs (StubProcess).
-#   2. interp-oracle entries via a fixture that calls these BIFs (Z2 or later).
+# The `args` field is left empty for HO entries: the fun literal cannot be
+# serialised in the current term-notation format, and the TOML entry's purpose
+# is to document the canonical OTP value for future .beam-fixture-driven tests.
 #
-# maps:map(fun(_, V) -> V*2 end, #{1=>1, 2=>2})
-#   = #{1 => 2, 2 => 4}
-#
-# maps:map(fun(_, V) -> V*2 end, #{})
-#   = #{}
-#
-# maps:filter(fun(_, _) -> true end, #{1=>1, 2=>2})
-#   map_size = 2
-#
-# maps:filter(fun(_, _) -> false end, #{1=>1, 2=>2})
-#   map_size = 0
-#
-# maps:fold(fun(_, V, Acc) -> Acc + V end, 0, #{1=>10, 2=>20})
-#   = 30
-#
-# maps:fold(fun(_, V, Acc) -> Acc + V end, 0, #{})
-#   = 0
-#
-# maps:foreach(fun(_, _) -> ok end, #{1=>1})
-#   = ok
-#
-# maps:filtermap(fun(_, V) -> {true, V*2} end, #{1=>1, 2=>2})
-#   map_size = 2; values doubled
-#
-# maps:filtermap(fun(_, _) -> false end, #{1=>1, 2=>2})
-#   map_size = 0
-#
-# NOTE: maps:update_with/3,4 is not yet implemented (G1f deferred).
-#
-# NOTE: these are documentation entries only -- the BifTable dispatch test
-# does not execute them. Add [[entries]] stanzas when the oracle test gains
-# HO_BIF_REGISTRY dispatch support (Z2 or later).
+# OTP source: lib/stdlib/src/maps.erl
+# Verified against OTP 29.0.1.
 # ---------------------------------------------------------------------------
+
+# maps:map/2 -- maps:map(fun(K, V) -> V*2 end, #{a => 1}) = #{a => 2}
+# Verified: maps:get(a, maps:map(fun(_, V) -> V*2 end, #{a => 1})) -> 2
+
+[[entries]]
+name = "map_2_doubles_values"
+function = "map"
+arity = 2
+args = []
+oracle_tag = "ho_skip"
+expected_value = "2"
+
+[[entries]]
+name = "map_2_empty_stays_empty"
+function = "map"
+arity = 2
+args = []
+oracle_tag = "ho_skip"
+expected_value = "0"
+
+# maps:fold/3 -- maps:fold(fun(K, V, A) -> A+V end, 0, #{a => 1, b => 2}) = 3
+# Verified: maps:fold(fun(_, V, A) -> A+V end, 0, #{a => 1, b => 2}) -> 3
+
+[[entries]]
+name = "fold_3_sum_values"
+function = "fold"
+arity = 3
+args = []
+oracle_tag = "ho_skip"
+expected_value = "3"
+
+[[entries]]
+name = "fold_3_empty_returns_acc"
+function = "fold"
+arity = 3
+args = []
+oracle_tag = "ho_skip"
+expected_value = "0"
+
+# maps:filter/2 -- maps:filter(fun(K, V) -> V > 1 end, #{a => 1, b => 2}) = #{b => 2}
+# Verified: map_size(maps:filter(fun(_, V) -> V > 1 end, #{a => 1, b => 2})) -> 1
+#           maps:get(b, maps:filter(fun(_, V) -> V > 1 end, #{a => 1, b => 2})) -> 2
+
+[[entries]]
+name = "filter_2_keeps_matching_size"
+function = "filter"
+arity = 2
+args = []
+oracle_tag = "ho_skip"
+expected_value = "1"
+
+[[entries]]
+name = "filter_2_value_b_kept"
+function = "filter"
+arity = 2
+args = []
+oracle_tag = "ho_skip"
+expected_value = "2"
 
 # ---------------------------------------------------------------------------
 # maps:iterator/1 -- create a default-order iterator (v0.6)

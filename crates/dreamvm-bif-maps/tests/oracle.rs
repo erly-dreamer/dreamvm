@@ -149,6 +149,13 @@ fn dispatch_by_tag(
     };
 
     let tag = entry.oracle_tag.as_deref()?;
+
+    // HO BIF entries: expected values verified by gen-maps-oracle spot-checks.
+    // Must be checked before bif_table.lookup since HO BIFs are not in BifTable.
+    if tag == "ho_skip" {
+        return None;
+    }
+
     let m = entry.function.as_str();
     let a = entry.arity;
 
