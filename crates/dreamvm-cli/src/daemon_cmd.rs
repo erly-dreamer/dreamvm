@@ -3461,15 +3461,18 @@ async fn wait_for_shutdown() {
 /// Drain `pending_dist_sends` accumulated by `bif_send` / `bif_send_3` and
 /// route each entry through the dist mesh.
 ///
-/// `bif_send` only sees `&mut ProcessTable`, so a remote-pid or `{Name,
-/// Node}` target gets parked on the table's `pending_dist_sends` queue
-/// instead of dropped. This helper runs once per daemon loop iteration
-/// (between the BEAM batch and the inbound poll) and:
+/// `bif_send` only sees `&mut ProcessTable`, so a remote-pid, `{Name,
+/// Node}`, or remote-alias-ref target gets parked on the table's
+/// `pending_dist_sends` queue instead of dropped. This helper runs once per
+/// daemon loop iteration (between the BEAM batch and the inbound poll) and:
 ///
 /// - `DistSendTarget::Pid(p)`  -> `DreamNode::send(&p, &msg, Some(&from))`
 /// - `DistSendTarget::RegName{name, node}` -> resolve the two
 ///   `AtomIndex`es into `&str` and call `DreamNode::send_reg(&node_name,
 ///   &reg_name, &msg, &from)`.
+/// - `DistSendTarget::AliasRef{alias}` -> `DreamNode::send_alias(&alias,
+///   &msg, &from)` (emits `DOP_ALIAS_SEND`, op 33; peer resolves alias in
+///   its local `alias_table`).
 ///
 /// Routing failures are silenced per BEAM `!`-on-unreachable-peer
 /// semantics: a closed link silently drops the message. Atom-resolution
@@ -3541,6 +3544,41 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
                         err = %e,
                         "dist_send err",
                     );
+                }
+            }
+            // DOP_ALIAS_SEND (op 33): send a message to a remote process alias.
+            //
+            // The alias ref was minted on a remote node (alias.node() names the
+            // peer). The peer resolves it in its local alias_table; silent drop
+            // if the alias has been deregistered (OTP semantics for expired
+            // alias). We also drop silently on NoConnection (fire-and-forget,
+            // same as DOP_SEND on an unreachable peer) or if the peer did not
+            // negotiate DFLAG_ALIAS (send_alias returns Ok(false)).
+            //
+            // OTP citation: dist.c:1675-1681 (emit), dist.c:2555-2576 (receive).
+            DistSendTarget::AliasRef { alias } => {
+                let peer_name = alias.node().as_str().to_owned();
+                tracing::trace!(
+                    target: "dreamvm_distribution::dist_send",
+                    kind = "alias_ref",
+                    peer = %peer_name,
+                    from = from.inner().id(),
+                    "dist_send",
+                );
+                let res = node.send_alias(alias, &send.msg, &from).await;
+                match &res {
+                    Ok(false) => tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        kind = "alias_ref",
+                        "dist_send alias: dflag_alias not negotiated, drop",
+                    ),
+                    Err(e) => tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        kind = "alias_ref",
+                        err = %e,
+                        "dist_send alias err, drop",
+                    ),
+                    Ok(true) => {}
                 }
             }
         }
