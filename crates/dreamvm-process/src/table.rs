@@ -1234,21 +1234,32 @@ impl ProcessTable {
         token: Option<SeqTraceToken>,
     ) -> bool {
         if let Some(proc) = self.processes.get_mut(target) {
-            // Fire any io_reply waiter registered by io:format's synchronous
-            // round-trip mechanism before pushing to the mailbox.
+            // Intercept `{io_reply, ReplyAs, Reply}` messages that match a
+            // pending io_reply_waiters slot registered by the synchronous
+            // io_request round-trip (io:format / io:get_line / io:setopts with
+            // a Pid io_server). When the ref matches a waiter, fill the slot
+            // and SHORT-CIRCUIT -- do NOT push the message to the mailbox.
             //
-            // OTP shape: `{io_reply, ReplyAs, Reply}` where ReplyAs is the
-            // unique ref that the io:format BIF generated and used as the
-            // ReplyAs field in the outbound io_request envelope.  The GL
-            // (dreamvm_user_io) sends this reply back; we intercept it here
-            // so the trap future can resolve without the caller having to
-            // process the message through a full receive loop.
+            // Why skip the mailbox: the slot is the rendezvous for the
+            // `BifReturn::Trap` future (IoReplyFuture / IoReplyPassthrough).
+            // Delivering the same message to the mailbox as well causes
+            // catch-all receive clauses in io_server-adjacent modules (notably
+            // epp.beam's `loop/1`) to see the stray `{io_reply, ...}` and
+            // log "Epp: unknown '{io_reply,...}'" noise.  DREAM's design
+            // replaces OTP's blocking `receive {io_reply, ...}` with the trap
+            // slot; delivering twice defeats that substitution.
             //
-            // The message is STILL pushed to the mailbox so any other
-            // receive that might match it (unlikely but possible) sees it.
+            // When the ref is NOT in io_reply_waiters (legacy receive path or
+            // an io_reply not originated by this BIF surface), the message
+            // falls through to the normal mailbox push so that Erlang-side
+            // receive clauses can still match it.
             //
             // OTP source: lib/stdlib/src/io.erl::execute_request/3 -- the
             // caller waits `receive {io_reply, MRef, Reply} -> Reply end`.
+            // In real BEAM the message IS only in the mailbox (the process
+            // must pop it there); DREAM's trap-slot design means the message
+            // must reach exactly one destination: either the slot (matched
+            // waiter) or the mailbox (unmatched / legacy path).
             if let Repr::Tuple(fields) = &msg.0
                 && fields.len() == 3
                 && matches!(&fields[0].0, Repr::Atom(a) if a.atom().as_str() == "io_reply")
@@ -1260,6 +1271,8 @@ impl ProcessTable {
                     if let Ok(mut guard) = slot.lock() {
                         *guard = Some(reply);
                     }
+                    // Slot filled; skip mailbox delivery entirely.
+                    return true;
                 }
             }
             proc.push_with_token(msg, token);
@@ -2316,6 +2329,111 @@ mod tests {
         let ghost = ErlPid::new(node, 9999, 9999, 0);
         let ok = t.send(&ghost, Term::from(1i64));
         assert!(!ok, "send to dead PID must return false");
+    }
+
+    // -----------------------------------------------------------------------
+    // send_with_token: io_reply waiter interception
+    //
+    // When an `{io_reply, Ref, Reply}` message arrives and its ref is in
+    // `io_reply_waiters`, the slot must be filled and the message must NOT
+    // be pushed to the mailbox (prevents the double-delivery that caused
+    // "Epp: unknown '{io_reply,...}'" noise in compile:file/2).
+    //
+    // When the ref is unknown (no registered waiter), the message must fall
+    // through to the normal mailbox push so that Erlang-side receive clauses
+    // can still match it.
+    // -----------------------------------------------------------------------
+
+    /// Matching io_reply: slot filled, mailbox stays empty.
+    ///
+    /// Regression test for the double-delivery bug: before the fix,
+    /// `send_with_token` filled the slot AND pushed the `{io_reply,...}` to
+    /// the mailbox. `epp.beam`'s catch-all receive then logged
+    /// "Epp: unknown '{io_reply,...}'" for every `compile:file/2` call.
+    #[test]
+    fn send_with_token_io_reply_matching_waiter_fills_slot_skips_mailbox() {
+        use std::sync::Mutex;
+
+        use dreamvm_term::Ref as DreamRef;
+        use dreamvm_term::Repr;
+
+        let mut t = table();
+        let target = t.spawn(SpawnOpts::default());
+
+        // Mint a ref to use as the ReplyAs token.
+        let erl_ref = make_ref(1);
+
+        // Register a reply-slot on the target process (mirrors what the
+        // io:format BIF does before returning BifReturn::Trap).
+        let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+        t.get_mut(&target)
+            .unwrap()
+            .io_reply_waiters
+            .insert(erl_ref.clone(), Arc::clone(&slot));
+
+        // Build {io_reply, Ref, ok}.
+        let ref_term = Term(Repr::Ref(DreamRef::new(erl_ref)));
+        let ok_term = Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap());
+        let io_reply_tag = Term::atom(erly_symbols::Atom::from_utf8(b"io_reply").unwrap());
+        let msg = Term(Repr::Tuple(vec![io_reply_tag, ref_term, ok_term.clone()]));
+
+        // Deliver. Must return true (target is alive).
+        let delivered = t.send_with_token(&target, msg, None);
+        assert!(delivered, "send to live target must return true");
+
+        // Slot must be filled with the reply body.
+        let guard = slot.lock().unwrap();
+        assert_eq!(
+            guard.as_ref(),
+            Some(&ok_term),
+            "slot must contain the reply body"
+        );
+        drop(guard);
+
+        // Mailbox must be empty: the message was consumed by the slot.
+        let proc = t.get(&target).unwrap();
+        assert_eq!(
+            proc.mailbox.len(),
+            0,
+            "matched io_reply must NOT be pushed to the mailbox"
+        );
+    }
+
+    /// Unmatched io_reply (unknown ref): message goes to mailbox, slot unchanged.
+    ///
+    /// The legacy path: an `{io_reply, ...}` whose ref has no registered waiter
+    /// must be treated as an ordinary message -- pushed to the mailbox so that
+    /// an Erlang-side `receive` can still match it. No slot is created or touched.
+    #[test]
+    fn send_with_token_io_reply_unknown_ref_falls_through_to_mailbox() {
+        use dreamvm_term::Ref as DreamRef;
+        use dreamvm_term::Repr;
+
+        let mut t = table();
+        let target = t.spawn(SpawnOpts::default());
+
+        // A ref that is NOT registered in io_reply_waiters.
+        let unknown_ref = make_ref(2);
+        let ref_term = Term(Repr::Ref(DreamRef::new(unknown_ref)));
+        let ok_term = Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap());
+        let io_reply_tag = Term::atom(erly_symbols::Atom::from_utf8(b"io_reply").unwrap());
+        let msg = Term(Repr::Tuple(vec![io_reply_tag, ref_term, ok_term]));
+
+        let delivered = t.send_with_token(&target, msg, None);
+        assert!(delivered, "send to live target must return true");
+
+        // Message must be in the mailbox (no waiter to consume it).
+        let proc = t.get(&target).unwrap();
+        assert_eq!(
+            proc.mailbox.len(),
+            1,
+            "unmatched io_reply must be delivered to the mailbox"
+        );
+        // io_reply_waiters is still empty (nothing was registered or removed).
+        assert!(
+            proc.io_reply_waiters.is_empty(),
+            "no waiter must be created for an unknown ref"
+        );
     }
 
     // -----------------------------------------------------------------------
