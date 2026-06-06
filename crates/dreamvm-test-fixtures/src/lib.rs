@@ -49,6 +49,14 @@
 //! All `.beam` bytes are embedded at compile time via `include_bytes!`; no
 //! I/O at runtime.
 //!
+//! ## v0.6 perf-bar benchmark fixtures
+//!
+//! - `sieve` -- Sieve of Eratosthenes over a list; compute-bound list-
+//!   allocation stress. Used by `crates/dreamvm/benches/sieve.rs` at N=100/1000/5000.
+//! - `ping_pong_bench` -- gen_server round-trip driver; N `increment` calls via
+//!   `gen_server:call/2`. Used by `crates/dreamvm/benches/gen_server_ping_pong.rs`
+//!   at N=10/100/1000. Requires the OTP behaviour stack pre-loaded.
+//!
 //! Regenerate the committed `.beam` files (and update `fixtures/.provenance.toml`)
 //! with `cargo xtask gen-fixtures`.
 
@@ -78,6 +86,22 @@ static FILE_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/file_bif_test.bea
 static GC_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/gc_stress.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
+
+// ---------------------------------------------------------------------------
+// v0.6 perf-bar benchmarks: compute-bound + gen_server ping-pong.
+//
+// sieve: Sieve of Eratosthenes over a list; compute-bound list-allocation
+//   stress. Used by crates/dreamvm/benches/sieve.rs at N=100/1000/5000.
+//
+// ping_pong_bench: gen_server round-trip driver; calls g1_counter:increment/1
+//   N times via gen_server:call/2. Used by benches/gen_server_ping_pong.rs
+//   at N=10/100/1000. Requires the full OTP behaviour stack (gen_server, gen,
+//   proc_lib, sys, logger, logger_config, logger_backend, logger_filters,
+//   error_logger, maps, lists) pre-loaded alongside g1_counter.
+// ---------------------------------------------------------------------------
+
+static SIEVE_BEAM: &[u8] = include_bytes!("../fixtures/sieve.beam");
+static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
 // ---------------------------------------------------------------------------
 // G1 user-written callback modules (compiled from sources/g1_*.erl).
@@ -441,6 +465,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "gc_stress" => GC_STRESS_BEAM,
         "guards" => GUARDS_BEAM,
         "ring" => RING_BEAM,
+        // v0.6 perf-bar benchmark fixtures.
+        "sieve" => SIEVE_BEAM,
+        "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // G1 user-written callback modules.
         "g1_counter" => G1_COUNTER_BEAM,
         "g1_crasher" => G1_CRASHER_BEAM,
@@ -673,9 +700,11 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/proc_lib",
         "otp/supervisor",
         "otp/sys",
+        "ping_pong_bench",
         "recv_marker_test",
         "ring",
         "select_arity_test",
+        "sieve",
         "telemetry_handler_fire_probe",
         "trace_events",
         "trim_test",

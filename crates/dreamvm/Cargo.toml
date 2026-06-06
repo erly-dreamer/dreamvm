@@ -32,6 +32,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 # Phase 3 OTP-boot empirical-loop instrument (crates/dreamvm/tests/phase3_otp_boot.rs):
 # the test builds a BootScript directly and runs it through BootExecutor, so it
@@ -54,6 +55,18 @@ tempfile = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+
+[[bench]]
+name = "ring"
+harness = false
+
+[[bench]]
+name = "sieve"
+harness = false
+
+[[bench]]
+name = "gen_server_ping_pong"
+harness = false
 
 [lints]
 workspace = true
