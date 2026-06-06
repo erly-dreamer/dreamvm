@@ -86,6 +86,7 @@ mod hosts_erlang;
 mod seed;
 mod sys_config_include;
 mod vm_args;
+mod vm_args_include;
 mod vm_config;
 
 pub use cgroup::{
@@ -97,6 +98,7 @@ pub use sys_config_include::{SysConfigIncludeError, load_sys_config};
 pub use vm_args::{
     RECOGNIZED_VM_FLAGS, parse_vm_flags, report_unrecognized_vm_flags, vm_arg_value,
 };
+pub use vm_args_include::{VmArgsIncludeError, load_vm_args};
 pub use vm_config::{
     BootConfig, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CookieMode,
     CrashdumpConfig, CrashdumpTable, DistConfig, DistTable, DistTlsParams, DistTlsVerify,

@@ -1,0 +1,342 @@
+//! I/O-aware `vm.args` loader with nested `-args_file` expansion.
+//!
+//! ## What this module does
+//!
+//! OTP's `vm.args` (and `-args_file` includes) support recursive inclusion via
+//! the `-args_file /path/to/other.args` directive. When DREAM encounters
+//! `-args_file` inside a `vm.args` file it reads, parses, and inlines that
+//! file's flags at the directive's position -- exactly as OTP's `erlexec.c`
+//! `get_file_args` does (see `~/github/erlang/otp/erts/etc/common/erlexec.c`).
+//!
+//! Recursion is unbounded in depth; cycle detection is required.
+//!
+//! ## Why not extend `erly-config`?
+//!
+//! `erly-config` is a sans-io crate (ADR 0002): bytes in, typed value out.
+//! It deliberately does not perform file I/O. Include expansion requires I/O
+//! at the point of expansion, so it lives here instead -- mirroring the same
+//! split used for `sys.config` include chaining in [`crate::sys_config_include`].
+//!
+//! ## Cycle detection
+//!
+//! A `HashSet<PathBuf>` of absolute, canonicalised paths is threaded through
+//! the recursion. Revisiting a path returns
+//! [`VmArgsIncludeError::CycleDetected`]. After each file is fully expanded,
+//! its path is removed from the seen set so that sibling includes (e.g.
+//! `-args_file a.args` appearing twice) are not false positives.
+//!
+//! ## Path resolution
+//!
+//! Relative paths in `-args_file` directives are resolved against the
+//! **parent file's directory**, mirroring OTP's path-join behaviour from
+//! `read_args_file` in `erlexec.c`.
+//!
+//! ## OTP source
+//!
+//! `~/github/erlang/otp/erts/etc/common/erlexec.c` -- `get_file_args`,
+//! `read_args_file`, and the `-args_file` branch inside `get_file_args`.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use erly_config::{VmArgs, VmFlag, parse_vm_args};
+
+/// Error from [`load_vm_args`].
+#[derive(Debug, thiserror::Error)]
+pub enum VmArgsIncludeError {
+    /// A `-args_file` directive referred to a file that could not be read
+    /// (missing, permission denied, etc.).
+    #[error("args_file include not found: {path}: {source}")]
+    IncludeNotFound {
+        /// The path that could not be read.
+        path: PathBuf,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
+    /// A cycle was detected: `path` was already in the current include stack.
+    #[error("args_file cycle detected: {path} is already in the include chain")]
+    CycleDetected {
+        /// The path that was revisited.
+        path: PathBuf,
+    },
+    /// The file was not valid UTF-8 or contained a malformed flag token.
+    #[error("parse error in {path}: {source}")]
+    ParseError {
+        /// The file that failed to parse.
+        path: PathBuf,
+        /// The underlying parse error.
+        source: erly_config::VmArgsError,
+    },
+    /// The root path could not be canonicalised.
+    #[error("cannot canonicalise {path}: {source}")]
+    CanonicaliseFailed {
+        /// The path that failed to canonicalise.
+        path: PathBuf,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
+}
+
+/// Load a `vm.args` file from disk, recursively expanding any
+/// `-args_file <path>` directives encountered in the file or its includes.
+///
+/// ## Include expansion
+///
+/// Each `-args_file <path>` directive is replaced in-place by the flags from
+/// the referenced file. The directive itself is not included in the output.
+/// Expansion is recursive: an included file may itself contain
+/// `-args_file` directives.
+///
+/// ## Path resolution
+///
+/// Relative paths are resolved against the **parent file's directory**,
+/// mirroring OTP's behaviour in `erlexec.c:get_file_args`.
+///
+/// ## Cycle detection
+///
+/// Paths are canonicalised before being added to the `seen` set. A revisit
+/// returns [`VmArgsIncludeError::CycleDetected`]. Sibling includes (the same
+/// file included more than once at the same level, not in a cycle) are allowed,
+/// matching OTP's behaviour of not deduplicating includes.
+pub fn load_vm_args(path: &Path) -> Result<VmArgs, VmArgsIncludeError> {
+    let abs = path
+        .canonicalize()
+        .map_err(|source| VmArgsIncludeError::CanonicaliseFailed {
+            path: path.to_owned(),
+            source,
+        })?;
+    let mut seen = HashSet::new();
+    load_recursive(&abs, &mut seen)
+}
+
+// ---------------------------------------------------------------------------
+// Internal
+// ---------------------------------------------------------------------------
+
+fn load_recursive(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<VmArgs, VmArgsIncludeError> {
+    // Cycle check: insert returns false if the path is already present.
+    if !seen.insert(path.to_owned()) {
+        return Err(VmArgsIncludeError::CycleDetected {
+            path: path.to_owned(),
+        });
+    }
+
+    let bytes = std::fs::read(path).map_err(|source| VmArgsIncludeError::IncludeNotFound {
+        path: path.to_owned(),
+        source,
+    })?;
+
+    let raw = parse_vm_args(&bytes).map_err(|source| VmArgsIncludeError::ParseError {
+        path: path.to_owned(),
+        source,
+    })?;
+
+    let parent_dir = path.parent().unwrap_or(Path::new("."));
+    let flags = expand_flags(raw.flags, parent_dir, seen)?;
+
+    // Cycle-set management: pop this path so sibling includes (the same file
+    // referenced from two positions in a parent) do not trigger a false
+    // positive. A true cycle is parent -> child -> ... -> parent, which is
+    // caught before the pop because the parent is still in `seen` when the
+    // child's recursive call happens.
+    seen.remove(path);
+
+    Ok(VmArgs { flags })
+}
+
+/// Walk `flags`, expanding any `-args_file <path>` directives in-place.
+fn expand_flags(
+    flags: Vec<VmFlag>,
+    parent_dir: &Path,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<Vec<VmFlag>, VmArgsIncludeError> {
+    let mut out: Vec<VmFlag> = Vec::with_capacity(flags.len());
+
+    for flag in flags {
+        if flag.name == "-args_file" {
+            // The directive takes exactly one argument: the path to include.
+            // If none is present, we silently skip the directive (OTP would
+            // call `usage("-args_file")` which prints a usage message and
+            // exits; DREAM skips it rather than aborting -- the missing-path
+            // case is arguably a caller bug, and IncludeNotFound covers
+            // the case where the path was provided but the file is absent).
+            let Some(include_str) = flag.args.first() else {
+                continue;
+            };
+
+            let include_path = resolve_include_path(parent_dir, include_str);
+            let abs = canonicalise_include(&include_path)?;
+            let child = load_recursive(&abs, seen)?;
+
+            // OTP inlines the child's flags at the directive's position.
+            out.extend(child.flags);
+        } else {
+            out.push(flag);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Resolve an include path relative to the parent directory.
+///
+/// Absolute paths are used as-is; relative paths are joined onto
+/// `parent_dir`, matching OTP's `filename:join` / `filename:dirname`
+/// pattern in `erlexec.c`.
+fn resolve_include_path(parent_dir: &Path, include: &str) -> PathBuf {
+    let p = PathBuf::from(include);
+    if p.is_absolute() {
+        p
+    } else {
+        parent_dir.join(p)
+    }
+}
+
+/// Canonicalise an include path, mapping a failure to
+/// [`VmArgsIncludeError::IncludeNotFound`].
+fn canonicalise_include(path: &Path) -> Result<PathBuf, VmArgsIncludeError> {
+    path.canonicalize()
+        .map_err(|source| VmArgsIncludeError::IncludeNotFound {
+            path: path.to_owned(),
+            source,
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    /// Write bytes to a temp file and return the path.
+    fn write_temp(dir: &tempfile::TempDir, name: &str, content: &[u8]) -> PathBuf {
+        let p = dir.path().join(name);
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(content).unwrap();
+        p
+    }
+
+    // -----------------------------------------------------------------------
+    // Happy-path: -args_file expansion
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn args_file_inlines_child_flags() {
+        // parent.args: -args_file child.args
+        // child.args:  -name foo@host
+        // -> parent inherits -name foo@host
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(&dir, "child.args", b"-name foo@host\n");
+        write_temp(&dir, "parent.args", b"-args_file child.args\n");
+        let parent_path = dir.path().join("parent.args");
+        let args = load_vm_args(&parent_path).expect("should load");
+        assert_eq!(args.flags.len(), 1);
+        assert_eq!(args.flags[0].name, "-name");
+        assert_eq!(args.flags[0].args, vec!["foo@host".to_string()]);
+    }
+
+    #[test]
+    fn args_file_inlined_at_directive_position() {
+        // parent.args: -setcookie c1\n-args_file child.args\n+P 2048
+        // child.args:  -name bar@host
+        // -> flags in order: -setcookie, -name, +P
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(&dir, "child.args", b"-name bar@host\n");
+        write_temp(
+            &dir,
+            "parent.args",
+            b"-setcookie c1\n-args_file child.args\n+P 2048\n",
+        );
+        let args = load_vm_args(&dir.path().join("parent.args")).unwrap();
+        assert_eq!(args.flags.len(), 3);
+        assert_eq!(args.flags[0].name, "-setcookie");
+        assert_eq!(args.flags[1].name, "-name");
+        assert_eq!(args.flags[2].name, "+P");
+    }
+
+    #[test]
+    fn three_level_nesting() {
+        // a.args -> b.args -> c.args; c.args has -name leaf@host
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(&dir, "c.args", b"-name leaf@host\n");
+        write_temp(&dir, "b.args", b"-args_file c.args\n");
+        write_temp(&dir, "a.args", b"-args_file b.args\n");
+        let args = load_vm_args(&dir.path().join("a.args")).unwrap();
+        assert_eq!(args.flags.len(), 1);
+        assert_eq!(args.flags[0].name, "-name");
+        assert_eq!(args.flags[0].args, vec!["leaf@host".to_string()]);
+    }
+
+    #[test]
+    fn sibling_includes_do_not_trigger_false_cycle() {
+        // parent.args includes child.args twice; same file, not a cycle.
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(&dir, "child.args", b"+P 1024\n");
+        write_temp(
+            &dir,
+            "parent.args",
+            b"-args_file child.args\n-args_file child.args\n",
+        );
+        let result = load_vm_args(&dir.path().join("parent.args"));
+        // Two copies of +P 1024 -- odd but legal, matching OTP's no-dedup.
+        assert!(result.is_ok(), "sibling re-include must not be a cycle");
+        let args = result.unwrap();
+        assert_eq!(args.flags.len(), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // Error cases
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn cycle_parent_includes_child_includes_parent() {
+        // a.args: -args_file b.args
+        // b.args: -args_file a.args
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(&dir, "a.args", b"-args_file b.args\n");
+        write_temp(&dir, "b.args", b"-args_file a.args\n");
+        let err = load_vm_args(&dir.path().join("a.args")).unwrap_err();
+        assert!(
+            matches!(err, VmArgsIncludeError::CycleDetected { .. }),
+            "cycle a->b->a must be detected, got: {err}"
+        );
+    }
+
+    #[test]
+    fn missing_include_returns_include_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(&dir, "parent.args", b"-args_file nonexistent.args\n");
+        let err = load_vm_args(&dir.path().join("parent.args")).unwrap_err();
+        assert!(
+            matches!(err, VmArgsIncludeError::IncludeNotFound { .. }),
+            "missing include must be IncludeNotFound, got: {err}"
+        );
+    }
+
+    #[test]
+    fn missing_root_returns_canonicalise_failed() {
+        let err = load_vm_args(Path::new("/nonexistent/path/vm.args")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmArgsIncludeError::CanonicaliseFailed { .. }
+                    | VmArgsIncludeError::IncludeNotFound { .. }
+            ),
+            "nonexistent root must fail with CanonicaliseFailed or IncludeNotFound, got: {err}"
+        );
+    }
+
+    #[test]
+    fn args_file_without_path_argument_is_skipped() {
+        // A bare -args_file with no argument: skipped gracefully, not a crash.
+        let dir = tempfile::tempdir().unwrap();
+        write_temp(&dir, "vm.args", b"-args_file\n-noshell\n");
+        let args = load_vm_args(&dir.path().join("vm.args")).unwrap();
+        // The -args_file with no path is skipped; -noshell remains.
+        assert_eq!(args.flags.len(), 1);
+        assert_eq!(args.flags[0].name, "-noshell");
+    }
+}
