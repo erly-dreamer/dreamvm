@@ -232,6 +232,11 @@ pub struct VmConfig {
     /// Security knobs: how to handle a missing `~/.erlang.cookie` (and future
     /// security-related options). See [`CookieMode`].
     pub security: SecurityConfig,
+
+    /// OTP release environment variables, set by `mix release` / relx scripts
+    /// before starting the emulator. `None` for each field when the corresponding
+    /// variable was not set in the process environment.
+    pub release: ReleaseConfig,
 }
 
 /// Logging knobs. Seeds `dreamvm-logging::configure(capacity, level)` at boot.
@@ -482,6 +487,61 @@ pub struct SyncNodesConfig {
     ///
     /// Corresponds to `{kernel, [{sync_nodes_timeout, Ms}]}` in `sys.config`.
     pub timeout_ms: Option<u64>,
+}
+
+/// OTP release environment: the `RELEASE_*` variables set by mix release /
+/// relx scripts before starting the emulator.
+///
+/// These are the standard env vars that OTP release scripts export so that
+/// downstream code (relup callbacks, `observer_cli`, `sasl`, user application
+/// supervisors) can read the release context without knowing where the release
+/// root is at compile time. DREAM reads them at startup and stores them here
+/// so they are accessible to Rust-level code without a second env scan.
+///
+/// The same values are also forwarded as `init_args` flags
+/// (`-release_vsn`, `-release_root`, etc.) by `dreamvm-cli` so that
+/// `init:get_argument(release_vsn)` etc. work at the BEAM level.
+///
+/// All fields are `None` when the corresponding variable was not set.
+///
+/// OTP / mix release references:
+/// - `lib/mix/lib/mix/release.ex` -- the canonical mix release boot script
+///   that exports these variables before starting the BEAM.
+/// - `lib/sasl/src/release_handler.erl` -- consumes `RELEASE_ROOT` / version
+///   context during relup.
+/// - `lib/kernel/src/application.erl` -- `application:get_key(vsn)` is the
+///   app-level peer; `RELEASE_VSN` is the release-level peer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReleaseConfig {
+    /// `RELEASE_VSN` -- the release version string (e.g. `"1.2.3"`).
+    ///
+    /// Set by mix release to the `version:` field in `mix.exs`; relx sets it
+    /// to the relx release version. Used by `sasl` relup and `observer_cli`
+    /// to display the running release version.
+    pub vsn: Option<String>,
+
+    /// `RELEASE_ROOT` -- absolute path to the release root directory.
+    ///
+    /// The top-level directory that contains `bin/`, `lib/`, `releases/`, and
+    /// `erts-*/`. Used by `sasl`'s release handler, relup scripts, and any
+    /// Erlang code that needs to locate release artefacts at runtime.
+    pub root: Option<String>,
+
+    /// `RELEASE_TMP` -- directory for temporary files created by the release.
+    ///
+    /// mix release defaults to `$RELEASE_ROOT/tmp`; operators may override it
+    /// to a writable path on a larger filesystem (e.g. `/tmp` or a dedicated
+    /// volume). SASL uses this for the crash-dump staging path on some
+    /// configurations.
+    pub tmp: Option<String>,
+
+    /// `RELEASE_PROG` -- the release program / entry-point script name.
+    ///
+    /// Typically the base name of the release launcher script (e.g. `"myapp"`
+    /// for a mix release built for application `MyApp`). Mix release sets this
+    /// so that `peer.erl` and release management scripts can locate the
+    /// entry-point without hard-coding the application name.
+    pub prog: Option<String>,
 }
 
 /// HTTP health probe configuration.
@@ -1061,6 +1121,26 @@ pub struct EnvOverrides {
     /// value is silently ignored so a typo does not prevent startup (the
     /// file-level or default value takes over).
     pub cookie_mode: Option<CookieMode>,
+
+    /// `RELEASE_VSN` -- release version string from a mix/relx release.
+    ///
+    /// `None` when the variable is not set (non-release deployments).
+    pub release_vsn: Option<String>,
+
+    /// `RELEASE_ROOT` -- absolute path to the release root directory.
+    ///
+    /// `None` when the variable is not set (non-release deployments).
+    pub release_root: Option<String>,
+
+    /// `RELEASE_TMP` -- directory for temporary files created by the release.
+    ///
+    /// `None` when the variable is not set (non-release deployments).
+    pub release_tmp: Option<String>,
+
+    /// `RELEASE_PROG` -- the release program / entry-point script name.
+    ///
+    /// `None` when the variable is not set (non-release deployments).
+    pub release_prog: Option<String>,
 }
 
 impl EnvOverrides {
@@ -1153,6 +1233,10 @@ impl EnvOverrides {
                 .ok()
                 .filter(|s| !s.is_empty()),
             cookie_mode,
+            release_vsn: std::env::var("RELEASE_VSN").ok().filter(|s| !s.is_empty()),
+            release_root: std::env::var("RELEASE_ROOT").ok().filter(|s| !s.is_empty()),
+            release_tmp: std::env::var("RELEASE_TMP").ok().filter(|s| !s.is_empty()),
+            release_prog: std::env::var("RELEASE_PROG").ok().filter(|s| !s.is_empty()),
         }
     }
 }
@@ -1417,6 +1501,16 @@ pub fn resolve(
         })
         .unwrap_or_default();
 
+    // Release env vars: env-only (no CLI/file rung -- these are set by the
+    // release script before starting the emulator; they are not knobs the
+    // operator configures in dream.toml). None in non-release deployments.
+    let release = ReleaseConfig {
+        vsn: env.release_vsn.clone(),
+        root: env.release_root.clone(),
+        tmp: env.release_tmp.clone(),
+        prog: env.release_prog.clone(),
+    };
+
     VmConfig {
         node,
         cookie,
@@ -1436,6 +1530,7 @@ pub fn resolve(
         sync_nodes: SyncNodesConfig::default(), // populated from kernel app env by seed_sys_config
         health,
         security: SecurityConfig { cookie_mode },
+        release,
     }
 }
 
@@ -1568,6 +1663,11 @@ mod tests {
         // Health probe is disabled by default.
         assert!(!cfg.health.enabled);
         assert_eq!(cfg.health.bind, None);
+        // Release env vars default to None (not set in a bare process).
+        assert_eq!(cfg.release.vsn, None);
+        assert_eq!(cfg.release.root, None);
+        assert_eq!(cfg.release.tmp, None);
+        assert_eq!(cfg.release.prog, None);
     }
 
     // -- HEART_COMMAND env var (#h-2) ----------------------------------------
@@ -2465,5 +2565,133 @@ mod tests {
             &flags,
         );
         assert_eq!(cfg.scheduler.max_processes, Some(524_288));
+    }
+
+    // -- RELEASE_VSN / RELEASE_ROOT / RELEASE_TMP / RELEASE_PROG (#102) --------
+
+    #[test]
+    fn release_vsn_present_populates_config() {
+        let env = EnvOverrides {
+            release_vsn: Some("1.2.3".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.release.vsn.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn release_vsn_absent_is_none() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.release.vsn, None);
+    }
+
+    #[test]
+    fn release_root_present_populates_config() {
+        let env = EnvOverrides {
+            release_root: Some("/opt/myapp".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.release.root.as_deref(), Some("/opt/myapp"));
+    }
+
+    #[test]
+    fn release_root_absent_is_none() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.release.root, None);
+    }
+
+    #[test]
+    fn release_tmp_present_populates_config() {
+        let env = EnvOverrides {
+            release_tmp: Some("/opt/myapp/tmp".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.release.tmp.as_deref(), Some("/opt/myapp/tmp"));
+    }
+
+    #[test]
+    fn release_tmp_absent_is_none() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.release.tmp, None);
+    }
+
+    #[test]
+    fn release_prog_present_populates_config() {
+        let env = EnvOverrides {
+            release_prog: Some("myapp".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.release.prog.as_deref(), Some("myapp"));
+    }
+
+    #[test]
+    fn release_prog_absent_is_none() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.release.prog, None);
+    }
+
+    #[test]
+    fn all_release_fields_set_together() {
+        // A full release environment: all four vars present simultaneously.
+        let env = EnvOverrides {
+            release_vsn: Some("2.0.0".to_owned()),
+            release_root: Some("/srv/myapp-2.0.0".to_owned()),
+            release_tmp: Some("/tmp/myapp".to_owned()),
+            release_prog: Some("myapp".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.release.vsn.as_deref(), Some("2.0.0"));
+        assert_eq!(cfg.release.root.as_deref(), Some("/srv/myapp-2.0.0"));
+        assert_eq!(cfg.release.tmp.as_deref(), Some("/tmp/myapp"));
+        assert_eq!(cfg.release.prog.as_deref(), Some("myapp"));
     }
 }
