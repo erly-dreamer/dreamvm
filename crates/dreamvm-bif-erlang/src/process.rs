@@ -109,7 +109,8 @@ use dreamvm_error::{BifReturn, Exception};
 // here lets the registry table use the bare names.
 use crate::io_format::{
     bif_io_format_1_shim, bif_io_format_2_shim, bif_io_format_3_shim, bif_io_fwrite_1_shim,
-    bif_io_fwrite_2_shim, bif_io_fwrite_3_shim, bif_io_getopts_0_shim, bif_io_getopts_1_shim,
+    bif_io_fwrite_2_shim, bif_io_fwrite_3_shim, bif_io_get_chars_2_shim, bif_io_get_chars_3_shim,
+    bif_io_get_line_1_shim, bif_io_get_line_2_shim, bif_io_getopts_0_shim, bif_io_getopts_1_shim,
     bif_io_setopts_1_shim, bif_io_setopts_2_shim,
 };
 use crate::rand_mod::{
@@ -7228,6 +7229,46 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: crate::io_format::IO_FORMAT_COST,
         func: bif_io_getopts_1_shim,
+    },
+    // --- io:get_line / io:get_chars (Phase C: input BIFs) -------------------
+    //
+    // Process-aware: body resolves the caller's group_leader, sends an
+    // io_request, registers a reply-slot in `Process::io_reply_waiters`,
+    // and returns `BifReturn::Trap(future)`. The future resolves with the
+    // io_server's reply (a charlist / binary / `eof` / `{error, Reason}`).
+    //
+    // Fast path (no GL / GL == self): DREAM is headless; return `eof`
+    // immediately, matching OTP's noshell group.erl dumb/3 state and the
+    // dreamvm_user_io shim.
+    //
+    // OTP source: lib/stdlib/src/io.erl::get_line/{1,2}, get_chars/{2,3}.
+    ProcessBifEntry {
+        module: "io",
+        function: "get_line",
+        arity: 1,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: bif_io_get_line_1_shim,
+    },
+    ProcessBifEntry {
+        module: "io",
+        function: "get_line",
+        arity: 2,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: bif_io_get_line_2_shim,
+    },
+    ProcessBifEntry {
+        module: "io",
+        function: "get_chars",
+        arity: 2,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: bif_io_get_chars_2_shim,
+    },
+    ProcessBifEntry {
+        module: "io",
+        function: "get_chars",
+        arity: 3,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: bif_io_get_chars_3_shim,
     },
     // --- rand:seed / rand:uniform ---
     // OTP's `rand.beam` cannot IR-lower (opcode 118 `bs_get_float2`);

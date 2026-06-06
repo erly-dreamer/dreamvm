@@ -414,6 +414,40 @@ impl std::future::Future for IoReplyFuture {
     }
 }
 
+/// A `Future` that resolves once the io_server has sent `{io_reply, Ref, Data}`
+/// and returns the `Data` term directly as the BIF result.
+///
+/// Used by `io:get_line` and `io:get_chars`, which return the io_server's
+/// reply value verbatim (a string charlist, binary, `eof`, or
+/// `{error, Reason}`). Unlike `IoReplyFuture` (which always returns `ok`),
+/// this variant passes the reply body through unmodified.
+///
+/// OTP source: `lib/stdlib/src/io.erl::execute_request/3` -- returns
+/// `convert_binaries(Reply)` for input requests (MaybeConvert = true).
+/// DREAM skips the `convert_binaries` step: the reply is returned as the
+/// io_server produced it, which is correct for a unicode-capable server.
+struct IoReplyPassthrough {
+    slot: Arc<Mutex<Option<Term>>>,
+}
+
+impl std::future::Future for IoReplyPassthrough {
+    type Output = Result<Term, Exception>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut guard = match self.slot.lock() {
+            Ok(g) => g,
+            Err(_) => return std::task::Poll::Pending,
+        };
+        match guard.take() {
+            Some(reply) => std::task::Poll::Ready(Ok(reply)),
+            None => std::task::Poll::Pending,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // fresh_reply_ref -- generate a unique ref for io_request ReplyAs tagging
 // ---------------------------------------------------------------------------
@@ -993,6 +1027,239 @@ fn term_atom(name: &str) -> Term {
 fn atom_index(name: &str) -> AtomIndex {
     let tmp = dreamvm_atom_table::AtomTable::default();
     tmp.intern(name).expect("intern valid atom")
+}
+
+// ---------------------------------------------------------------------------
+// io:get_line / io:get_chars -- input BIFs
+// ---------------------------------------------------------------------------
+//
+// `io:get_line/1,2` and `io:get_chars/2,3` send an `{io_request, ...}`
+// message to the caller's group leader and block until the GL replies with
+// `{io_reply, ReplyAs, Data}`. Data is a string charlist, binary, `eof`, or
+// `{error, Reason}`. DREAM returns the reply as-is (no conversion).
+//
+// For the fast path (GL == self / no GL set): DREAM is headless; there is
+// no stdin to read from. Return `eof` immediately, matching the behaviour
+// of OTP's noshell group (`lib/kernel/src/group.erl` dumb/3 state) and the
+// `dreamvm_user_io` shim.
+//
+// For a live local GL: send `{io_request, From, ReplyAs, Request}` and
+// trap via `IoReplyPassthrough`. The GL (dreamvm_user_io or a custom
+// io_server) replies `{io_reply, ReplyAs, Data}`, which fires the reply-slot
+// in `ProcessTable::send_with_token`. The future resolves with Data.
+//
+// For a remote GL: fire-and-forget (best-effort). Return `eof` immediately.
+// Full distributed input round-trip is out of v0.6 scope for the Phase C
+// chunk; the remsh use-case routes io_requests to the client-side group
+// process via the distribution channel from Phase D onward.
+//
+// OTP source:
+//   lib/stdlib/src/io.erl::get_line/{1,2} -- `request(Io, {get_line, unicode, Prompt})`
+//   lib/stdlib/src/io.erl::get_chars/{2,3} -- `request(Io, {get_chars, unicode, Prompt, N})`
+//   lib/stdlib/src/io.erl::execute_request/3 -- the send + receive shape.
+//   lib/kernel/src/group.erl -- dumb/3 state: `{io_request, _, ReplyAs, {get_line,_,_}} ->
+//     reply(ReplyAs, eof)` when shell == noshell.
+
+/// Send a `{get_line, unicode, Prompt}` or `{get_chars, unicode, Prompt, N}`
+/// io_request to the caller's group leader and trap-wait for the reply.
+///
+/// Returns:
+///   - `BifReturn::Term(eof)` if there is no custom GL (headless fast path)
+///     or the GL is remote.
+///   - `BifReturn::Trap(future)` if the GL is a live local process. The
+///     future resolves with the reply data once the GL replies.
+///   - `BifReturn::Term(ok)` (dead GL fallback) if the GL exists in the
+///     table but `deliver_send` finds it exited.
+///
+/// `request_inner` is the tuple to place in position 4 of the io_request
+/// envelope, e.g. `{get_line, unicode, Prompt}`.
+fn send_input_request(
+    caller: &Pid,
+    table: &mut ProcessTable,
+    request_inner: Term,
+) -> Result<BifReturn, Exception> {
+    let device = resolve_gl_device(caller, table);
+    match device {
+        // No custom GL -> headless: eof immediately.
+        Device::Stdout | Device::Stderr => Ok(BifReturn::Term(term_atom("eof"))),
+        Device::IoServer(gl_pid) => {
+            let is_local_gl = gl_pid.node() == table.local_node();
+
+            if !is_local_gl {
+                // Remote GL: fire-and-forget, return eof.
+                // The full distributed input round-trip is a Phase D item.
+                return Ok(BifReturn::Term(term_atom("eof")));
+            }
+
+            // Local GL: synchronous round-trip via trap future.
+            let (erl_ref, reply_as_term) = fresh_reply_ref(table);
+
+            let from_term = Term(Repr::Pid(caller.clone()));
+            let msg = Term(Repr::Tuple(vec![
+                term_atom("io_request"),
+                from_term,
+                reply_as_term,
+                request_inner,
+            ]));
+
+            let gl_term = Term(Repr::Pid(Pid::new(gl_pid)));
+            let delivered = table
+                .deliver_send(caller.inner(), &gl_term, msg, true)
+                .ok()
+                .and_then(|opt| opt)
+                .is_some();
+
+            if !delivered {
+                // GL is dead: no reply can arrive. Treat as eof (matches
+                // OTP's `{error, terminated}` -> caller's `receive` never
+                // fires; DREAM degrades to eof rather than hanging).
+                return Ok(BifReturn::Term(term_atom("eof")));
+            }
+
+            // Register the reply-slot.
+            let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+            if let Some(proc) = table.get_mut(caller.inner()) {
+                proc.io_reply_waiters.insert(erl_ref, Arc::clone(&slot));
+            }
+
+            let fut: Pin<
+                Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
+            > = Box::pin(IoReplyPassthrough { slot });
+
+            Ok(BifReturn::Trap(fut))
+        }
+    }
+}
+
+// --- io:get_line/{1,2} ------------------------------------------------------
+
+/// `io:get_line/1` -- read a line from the calling process's group leader.
+///
+/// OTP: `get_line(Prompt) -> get_line(default_input(), Prompt)` where
+/// `default_input() = group_leader()`. Sends `{io_request, self(), Ref,
+/// {get_line, unicode, Prompt}}` and waits for `{io_reply, Ref, Data}`.
+/// Returns `Data` (a string | binary) or `eof`.
+///
+/// OTP source: `lib/stdlib/src/io.erl` `get_line/1,2`.
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "get_line",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_get_line_1(
+    caller: &Pid,
+    prompt: Term,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    let request_inner = Term(Repr::Tuple(vec![
+        term_atom("get_line"),
+        term_atom("unicode"),
+        prompt,
+    ]));
+    send_input_request(caller, table, request_inner)
+}
+
+/// `io:get_line/2` -- read a line from IoDevice, prompting with Prompt.
+///
+/// `standard_io` / `user` resolve to the caller's group leader. Other
+/// named atoms or pids are used directly (best-effort).
+///
+/// OTP source: `lib/stdlib/src/io.erl` `get_line/2`.
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "get_line",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_get_line_2(
+    caller: &Pid,
+    _device: Term,
+    prompt: Term,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    // Device routing: for now, resolve the GL and ignore the explicit device.
+    // The device argument is accepted for arity compatibility; the GL is the
+    // authoritative io_server for this process. This matches the fast-path
+    // posture of io:format/3 for `standard_io`.
+    let request_inner = Term(Repr::Tuple(vec![
+        term_atom("get_line"),
+        term_atom("unicode"),
+        prompt,
+    ]));
+    send_input_request(caller, table, request_inner)
+}
+
+// --- io:get_chars/{2,3} -----------------------------------------------------
+
+/// `io:get_chars/2` -- read N characters from the calling process's GL.
+///
+/// OTP: `get_chars(Prompt, N) -> get_chars(default_input(), Prompt, N)`.
+/// Sends `{io_request, self(), Ref, {get_chars, unicode, Prompt, N}}` and
+/// waits for `{io_reply, Ref, Data}`. Returns `Data` or `eof`.
+///
+/// `N` must be a non-negative integer (OTP guard: `is_integer(N), N >= 0`).
+/// Non-integer or negative N raises `error:badarg`.
+///
+/// OTP source: `lib/stdlib/src/io.erl` `get_chars/2,3`.
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "get_chars",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_get_chars_2(
+    caller: &Pid,
+    prompt: Term,
+    count: Term,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    // Validate N: must be a non-negative integer (OTP guard).
+    match &count.0 {
+        Repr::Int(n) if *n >= 0 => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    let request_inner = Term(Repr::Tuple(vec![
+        term_atom("get_chars"),
+        term_atom("unicode"),
+        prompt,
+        count,
+    ]));
+    send_input_request(caller, table, request_inner)
+}
+
+/// `io:get_chars/3` -- read N characters from IoDevice, prompting with Prompt.
+///
+/// OTP source: `lib/stdlib/src/io.erl` `get_chars/3`.
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "get_chars",
+    arity = 3,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_get_chars_3(
+    caller: &Pid,
+    _device: Term,
+    prompt: Term,
+    count: Term,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    // Validate N: must be a non-negative integer.
+    match &count.0 {
+        Repr::Int(n) if *n >= 0 => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    let request_inner = Term(Repr::Tuple(vec![
+        term_atom("get_chars"),
+        term_atom("unicode"),
+        prompt,
+        count,
+    ]));
+    send_input_request(caller, table, request_inner)
 }
 
 // ---------------------------------------------------------------------------
@@ -2024,5 +2291,276 @@ mod gl_routing_tests {
             out.contains("1.5"),
             "value body must be present, got {out:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// io:get_line / io:get_chars tests
+// ---------------------------------------------------------------------------
+//
+// Phase C: verify that get_line/1,2 and get_chars/2,3 behave correctly
+// when the caller's group leader is dreamvm_user_io (which always replies
+// `eof` for input requests -- matching the noshell headless posture).
+//
+// OTP source:
+//   lib/stdlib/src/io.erl::get_line/{1,2}, get_chars/{2,3}
+//   lib/kernel/src/group.erl dumb/3 state: eof on get_line when noshell
+//   crates/dreamvm-sched/sources/dreamvm_user_io.erl: reply eof for input
+
+#[cfg(test)]
+mod get_line_get_chars_tests {
+    use std::sync::Arc;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_error::BifReturn;
+    use dreamvm_process::{ProcessTable, SpawnOpts};
+    use dreamvm_term::{Repr, Term};
+
+    use super::*;
+
+    fn atom(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    fn make_table_with_caller() -> (ProcessTable, Pid) {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        (table, caller)
+    }
+
+    /// Simulate the dreamvm_user_io `reply(ReplyAs, eof)` response.
+    ///
+    /// Extracts the ReplyAs ref from the io_request in `target`'s mailbox,
+    /// then delivers `{io_reply, ReplyAs, eof}` to `caller` via
+    /// `send_with_token`. Returns `true` if the io_request was found.
+    fn simulate_eof_reply(
+        table: &mut ProcessTable,
+        target: &erly_symbols::Pid,
+        caller: &erly_symbols::Pid,
+    ) -> bool {
+        let msgs = table
+            .get(target)
+            .map(|p| p.mailbox.peek_all())
+            .unwrap_or_default();
+        let Some(req) = msgs.first() else {
+            return false;
+        };
+        let Repr::Tuple(fields) = &req.0 else {
+            return false;
+        };
+        if fields.len() != 4 {
+            return false;
+        }
+        let reply_as = fields[2].clone();
+        let reply_msg = Term(Repr::Tuple(vec![atom("io_reply"), reply_as, atom("eof")]));
+        table.send_with_token(caller, reply_msg, None);
+        true
+    }
+
+    // --- get_line fast path (no GL set -> headless) --------------------------
+
+    #[test]
+    fn get_line_1_no_gl_returns_eof() {
+        // Fast path: no GL set (GL == self). DREAM is headless -> eof.
+        // OTP: noshell group returns eof after buffer exhausted.
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_get_line_1_inner(&caller, atom("prompt"), &mut table).unwrap();
+        assert_eq!(
+            r,
+            BifReturn::Term(atom("eof")),
+            "get_line/1 with no GL must return BifReturn::Term(eof)"
+        );
+    }
+
+    #[test]
+    fn get_line_2_no_gl_returns_eof() {
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_get_line_2_inner(&caller, atom("standard_io"), atom("prompt"), &mut table)
+            .unwrap();
+        assert_eq!(r, BifReturn::Term(atom("eof")));
+    }
+
+    // --- get_chars fast path -------------------------------------------------
+
+    #[test]
+    fn get_chars_2_no_gl_returns_eof() {
+        let (mut table, caller) = make_table_with_caller();
+        let r =
+            bif_io_get_chars_2_inner(&caller, atom("prompt"), Term::int(10), &mut table).unwrap();
+        assert_eq!(r, BifReturn::Term(atom("eof")));
+    }
+
+    #[test]
+    fn get_chars_3_no_gl_returns_eof() {
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_get_chars_3_inner(
+            &caller,
+            atom("standard_io"),
+            atom("prompt"),
+            Term::int(5),
+            &mut table,
+        )
+        .unwrap();
+        assert_eq!(r, BifReturn::Term(atom("eof")));
+    }
+
+    // --- get_chars badarg on non-integer N -----------------------------------
+
+    #[test]
+    fn get_chars_2_non_integer_count_is_badarg() {
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_get_chars_2_inner(&caller, atom("prompt"), atom("notanint"), &mut table);
+        assert!(r.is_err(), "non-integer count must raise badarg");
+    }
+
+    #[test]
+    fn get_chars_2_negative_count_is_badarg() {
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_get_chars_2_inner(&caller, atom("prompt"), Term::int(-1), &mut table);
+        assert!(r.is_err(), "negative count must raise badarg");
+    }
+
+    // --- get_line with live local GL -> Trap + eof round-trip ----------------
+
+    #[test]
+    fn get_line_1_live_gl_sends_io_request_and_traps() {
+        // When the caller has a live local GL, io:get_line/1 must:
+        // 1. Send {io_request, From, ReplyAs, {get_line, unicode, Prompt}} to GL.
+        // 2. Return BifReturn::Trap (waiting for {io_reply, ReplyAs, Data}).
+        //
+        // OTP source: lib/stdlib/src/io.erl::execute_request/3 sends the
+        // io_request and blocks until {io_reply, MRef, Reply}.
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let gl_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        {
+            let proc = table.get_mut(&caller_erl).unwrap();
+            proc.group_leader = Some(gl_erl.clone());
+        }
+
+        let r = bif_io_get_line_1_inner(&caller, atom("prompt>"), &mut table).unwrap();
+        assert!(
+            matches!(r, BifReturn::Trap(_)),
+            "get_line/1 with live local GL must return BifReturn::Trap, got {r:?}"
+        );
+
+        // GL must have received the io_request.
+        let msgs = table
+            .get(&gl_erl)
+            .map(|p| p.mailbox.peek_all())
+            .unwrap_or_default();
+        assert_eq!(msgs.len(), 1, "GL must receive exactly one io_request");
+
+        let Repr::Tuple(fields) = &msgs[0].0 else {
+            panic!("expected io_request tuple, got {:?}", msgs[0]);
+        };
+        assert_eq!(fields.len(), 4);
+        assert_eq!(fields[0], atom("io_request"));
+        assert_eq!(fields[1], Term(Repr::Pid(caller.clone())));
+        assert!(
+            matches!(&fields[2].0, Repr::Ref(_)),
+            "ReplyAs must be a Ref"
+        );
+        // Inner: {get_line, unicode, Prompt}
+        let Repr::Tuple(inner) = &fields[3].0 else {
+            panic!("expected inner tuple");
+        };
+        assert_eq!(inner.len(), 3);
+        assert_eq!(inner[0], atom("get_line"));
+        assert_eq!(inner[1], atom("unicode"));
+        assert_eq!(inner[2], atom("prompt>"));
+    }
+
+    #[test]
+    fn get_line_1_live_gl_eof_round_trip() {
+        // Full round-trip: GL replies eof; the trap future resolves with eof.
+        //
+        // This mirrors what dreamvm_user_io does for all input requests:
+        //   reply(ReplyAs, eof) -> caller ! {io_reply, ReplyAs, eof}.
+        //
+        // OTP source: lib/stdlib/src/io.erl::execute_request/3 -- returns
+        // the Reply directly for input requests (Convert=true, but eof passes
+        // through convert_binaries unchanged).
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let gl_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        {
+            let proc = table.get_mut(&caller_erl).unwrap();
+            proc.group_leader = Some(gl_erl.clone());
+        }
+
+        let r = bif_io_get_line_1_inner(&caller, atom(">"), &mut table).unwrap();
+        let mut fut = match r {
+            BifReturn::Trap(f) => f,
+            other => panic!("expected Trap, got {other:?}"),
+        };
+
+        let noop_waker = futures_util::task::noop_waker_ref();
+        let mut cx = Context::from_waker(noop_waker);
+
+        // Before the GL replies: Pending.
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+
+        // Simulate dreamvm_user_io replying eof.
+        let replied = simulate_eof_reply(&mut table, &gl_erl, &caller_erl);
+        assert!(replied, "GL must have had an io_request to reply to");
+
+        // After the GL replies: Ready(Ok(eof)).
+        match Pin::new(&mut fut).poll(&mut cx) {
+            Poll::Ready(Ok(result)) => {
+                assert_eq!(result, atom("eof"), "trap future must resolve with eof");
+            }
+            Poll::Ready(Err(e)) => panic!("trap future resolved with error: {e:?}"),
+            Poll::Pending => panic!("trap future must be Ready after GL reply"),
+        }
+    }
+
+    #[test]
+    fn get_chars_2_live_gl_sends_correct_request_shape() {
+        // io:get_chars/2 must send {get_chars, unicode, Prompt, N} to the GL.
+        //
+        // OTP source: lib/stdlib/src/io.erl::get_chars/3 ->
+        //   request(Io, {get_chars, unicode, Prompt, N}).
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let gl_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        {
+            let proc = table.get_mut(&caller_erl).unwrap();
+            proc.group_leader = Some(gl_erl.clone());
+        }
+
+        let r = bif_io_get_chars_2_inner(&caller, atom("read:"), Term::int(8), &mut table).unwrap();
+        assert!(
+            matches!(r, BifReturn::Trap(_)),
+            "get_chars/2 with live GL must return BifReturn::Trap"
+        );
+
+        let msgs = table
+            .get(&gl_erl)
+            .map(|p| p.mailbox.peek_all())
+            .unwrap_or_default();
+        assert_eq!(msgs.len(), 1);
+        let Repr::Tuple(fields) = &msgs[0].0 else {
+            panic!("expected io_request tuple");
+        };
+        let Repr::Tuple(inner) = &fields[3].0 else {
+            panic!("expected inner tuple");
+        };
+        assert_eq!(inner.len(), 4, "get_chars inner tuple must have 4 elements");
+        assert_eq!(inner[0], atom("get_chars"));
+        assert_eq!(inner[1], atom("unicode"));
+        assert_eq!(inner[2], atom("read:"), "prompt must be forwarded as-is");
+        assert_eq!(inner[3], Term::int(8), "count must be forwarded as-is");
     }
 }
