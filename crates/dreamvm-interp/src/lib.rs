@@ -1083,24 +1083,34 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pub ip: usize,
     /// Process identity.
     pub pid: Pid,
-    /// Pending exception set by `#[bif]`-generated wrappers (or by
-    /// `set_exception`) when a BIF returns `Err(exc)` or panics.
+    /// Pending exception consumed at the START of each dispatcher slot.
     ///
-    /// `None` at process creation and after the exception is consumed.
-    /// The dispatch loop must check this field after every BIF call
-    /// site that goes through a `#[bif]` wrapper and propagate the
-    /// exception when set (B2 scheduler integration / dispatch_loop
-    /// follow-on work). Direct dispatch through `BifTable::dispatch`
-    /// (the v0.1 path) does not set this field; it returns
-    /// `Err(Exception)` directly to the dispatch loop.
+    /// ## Writers
     ///
-    /// ## B2 integration note
+    /// 1. **Trap-error resume** (`dreamvm-sched::resume_completed_traps`): when a
+    ///    blocking I/O BIF's future resolves with `Err(exc)`, the scheduler stores
+    ///    the exception here and re-enqueues the process. The next `Dispatcher::run`
+    ///    entry drains it before executing any instruction.
     ///
-    /// Once `#[bif]`-wrapped BIFs are called via a process-local
-    /// wrapper, the dispatch loop must gate on
-    /// `process.exception.take()` after each wrapper call and convert
-    /// it to `Err(InterpError::Exception(_))`. Until then this field
-    /// is populated but never consumed by the dispatch loop.
+    /// 2. **`#[bif]` pool/JIT wrappers** (`BifProcess::set_exception`): the
+    ///    pool-monomorphized wrappers (`bif_X_bif<P>`) call `set_exception` when
+    ///    the inner BIF returns `Err(exc)`. This path is not yet wired into the
+    ///    interpreter (the shim path through `BifTable::dispatch` returns
+    ///    `Err(Exception)` directly and never touches this field), but the
+    ///    slot-entry drain handles it correctly when the pool path is connected.
+    ///
+    /// ## Consumer
+    ///
+    /// `Dispatcher::run()` calls `self.process.exception.take()` at slot entry
+    /// before the main instruction loop. If an exception is present it is routed
+    /// through `raise_exception` (consulting catch/try frames) exactly as if the
+    /// trapping BIF had returned `Err(exc)` via a normal instruction dispatch.
+    ///
+    /// ## Invariant
+    ///
+    /// `None` at process creation. Must be `None` on every `set_exception` call
+    /// (enforced by the `assert!` in `set_exception`): a stale unhandled exception
+    /// signals that the dispatch loop forgot to drain the previous one.
     pub exception: Option<Exception>,
     /// Catch/try frame stack.
     ///
@@ -4979,28 +4989,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Record a pending exception on this process.
     ///
-    /// Called by `#[bif]`-generated wrappers when the BIF returns
+    /// Called by `#[bif]`-generated pool wrappers when the BIF returns
     /// `Err(exc)` or panics in the `catch_unwind` branch. The wrapper
-    /// returns `Term::NON_VALUE` as a sentinel; the dispatch loop is
-    /// responsible for checking `process.exception.take()` after each
-    /// BIF wrapper call and routing to exception handling.
+    /// returns `Term::NON_VALUE` as a sentinel.
     ///
-    /// Direct `BifTable::dispatch` calls (the v0.1 hot path) do not
-    /// use this field; they return `Err(Exception)` directly.
+    /// Also called directly by the scheduler's `resume_completed_traps`
+    /// when a blocking I/O BIF's future resolves with `Err(exc)`.
     ///
-    /// ## B2 / dispatch_loop integration
+    /// **Consumer**: `Dispatcher::run()` drains `process.exception` at
+    /// slot entry (before executing any instruction) and routes it through
+    /// `raise_exception`, consulting catch/try frames exactly as a normal
+    /// `InterpError::Exception` from `dispatch_instr`.
     ///
-    /// When `#[bif]`-wrapped BIFs are invoked via the process-local
-    /// wrapper path, the dispatch loop must check `process.exception`
-    /// after each call and propagate it:
-    /// ```text
-    /// let result = some_bif_bif(process, args);
-    /// if result.is_non_value() {
-    ///     let exc = process.exception.take()
-    ///         .expect("NON_VALUE implies exception was set");
-    ///     return Err(InterpError::Exception(exc));
-    /// }
-    /// ```
+    /// Direct `BifTable::dispatch` calls (the current interpreter hot path)
+    /// return `Err(Exception)` directly to the dispatch arm and do not touch
+    /// this field. This field is only used by the pool/JIT wrapper path and
+    /// the trap-resume scheduler path.
     pub fn set_exception(&mut self, exc: Exception) {
         assert!(
             self.exception.is_none(),
@@ -6156,7 +6160,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Run the dispatch trampoline until the process halts, parks, or yields.
+    ///
+    /// **Slot-entry exception drain**: before executing any instruction, consume
+    /// a pending `process.exception` (if present) and route it through the normal
+    /// `raise_exception` path. This is the consumer that the scheduler's
+    /// trap-resume path relies on: when a blocking I/O BIF's future resolves with
+    /// `Err(exc)`, `resume_completed_traps` writes the exception onto
+    /// `process.exception` and re-enqueues the process; the next slot's
+    /// `run()` entry picks it up here.
+    ///
+    /// The `#[bif]`-generated pool wrappers call `BifProcess::set_exception` on
+    /// the same field when the pool/JIT dispatch path is active; that path is not
+    /// yet wired into the interpreter (BifTable still routes through the shim),
+    /// but the slot-entry drain is already correct for it when it lands.
     pub fn run(mut self) -> Result<Term, InterpError> {
+        // Drain any exception that was stashed on the process before this slot
+        // started (e.g. by `resume_completed_traps` when a trap future resolved
+        // with Err). Route it through `raise_exception` so catch/try frames are
+        // consulted before the exception propagates to the scheduler.
+        if let Some(exc) = self.process.exception.take() {
+            let cur = &*self.cur_module;
+            match raise_exception(self.process, cur, exc) {
+                Ok((handler_ip, handler_mod)) => {
+                    self.cur_module = handler_mod;
+                    self.process.ip = handler_ip;
+                }
+                Err(e) => {
+                    self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                    return Err(e);
+                }
+            }
+        }
         loop {
             let module_arc = Arc::clone(&self.cur_module);
             let instr = match module_arc.instructions.get(self.process.ip) {
@@ -16645,9 +16679,9 @@ mod tests {
 
     /// `set_exception` stores the exception on the process.
     ///
-    /// The dispatch loop consumes it via `process.exception.take()` after
-    /// a BIF wrapper returns `Term::NON_VALUE`. This test verifies the basic
-    /// store path without a running dispatch loop.
+    /// `Dispatcher::run` consumes it at slot entry via `process.exception.take()`
+    /// before executing any instruction. This test verifies the basic store path
+    /// without a running dispatcher.
     #[test]
     fn set_exception_populates_field() {
         let mut process = make_process();
@@ -16660,6 +16694,40 @@ mod tests {
         assert!(
             process.exception.is_some(),
             "exception must be populated after set_exception"
+        );
+    }
+
+    /// `Dispatcher::run` drains a pending exception at slot entry.
+    ///
+    /// This pins the consume path introduced when the stale "populated but never
+    /// consumed" comment was fixed. The scheduler's `resume_completed_traps` stores
+    /// an exception on `process.exception` when a trap future resolves with Err;
+    /// the next slot must raise it through the normal exception path.
+    ///
+    /// With no catch frame, an uncaught exception propagates out of `run()` as
+    /// `InterpError::Exception`. The `Return` instruction at ip=0 is never reached.
+    #[test]
+    fn dispatcher_drains_pending_exception_at_slot_entry() {
+        let bif_table = BifTable::new();
+        // A module whose only instruction is Return. With a pending exception
+        // stashed on the process, Dispatcher::run must never execute Return --
+        // it should raise the exception before the instruction loop.
+        let module = minimal_module(vec![Instruction::Return]);
+        let mut process = make_process();
+        process.x_regs[0] = Term::from(42i64);
+        // Simulate what resume_completed_traps does when a trap future resolves Err.
+        process.set_exception(Exception::badarg_no_interner());
+        let result = Dispatcher::new(&mut process, &module, &bif_table, None).run();
+        // The exception must surface as InterpError::Exception (uncaught).
+        assert!(
+            matches!(result, Err(InterpError::Exception(_))),
+            "slot-entry exception drain must propagate as InterpError::Exception; got: {:?}",
+            result
+        );
+        // The field must have been taken (not left populated).
+        assert!(
+            process.exception.is_none(),
+            "exception field must be None after Dispatcher::run consumes it"
         );
     }
 
