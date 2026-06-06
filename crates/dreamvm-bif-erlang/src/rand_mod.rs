@@ -481,6 +481,21 @@ fn decode_state_tuple(t: &Term) -> Result<[u64; 4], Exception> {
                 })
                 .ok_or_else(Exception::badarg_no_interner)?
         }
+        Repr::HamtMap(hamt) => {
+            // rand handler maps have at most ~4 keys, so hitting this arm
+            // requires a hand-crafted >32-key state -- not reachable from OTP's
+            // rand module. Guard it anyway for completeness.
+            let type_key = atom_named("type");
+            hamt.get(&type_key)
+                .and_then(|v| {
+                    if let Repr::Atom(a) = &v.0 {
+                        Alg::from_str(a.atom().as_str())
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(Exception::badarg_no_interner)?
+        }
         Repr::Atom(a) => {
             Alg::from_str(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?
         }

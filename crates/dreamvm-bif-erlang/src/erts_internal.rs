@@ -784,6 +784,10 @@ pub fn bif_erts_internal_cmp_term(a: Term, b: Term) -> Result<Term, Exception> {
 pub fn bif_erts_internal_term_type(term: Term) -> Result<Term, Exception> {
     match &term.0 {
         Repr::Map(_) => Ok(atom_named("flatmap")),
+        // OTP returns `hashmap` for maps backed by the HAMT trie (>32 keys).
+        // DREAM uses `Repr::HamtMap` for the equivalent large-map representation.
+        // OTP source: `erts/emulator/beam/erl_map.c` `erts_internal_term_type_1`.
+        Repr::HamtMap(_) => Ok(atom_named("hashmap")),
         // Non-map: OTP returns badarg.
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -810,6 +814,19 @@ pub fn bif_erts_internal_map_to_tuple_keys(map: Term) -> Result<Term, Exception>
         Repr::Map(pairs) => {
             // Keys are already in sorted order (Vec<(Term,Term)> sorted invariant).
             let keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
+            Ok(Term(Repr::Tuple(keys)))
+        }
+        Repr::HamtMap(hamt) => {
+            // OTP calls `erts_internal:map_to_tuple_keys` only on flatmap nodes;
+            // hashmap inputs go through `erts_internal:map_hashmap_children/1`
+            // to walk the trie. DREAM has no HAMT trie nodes, so we materialise
+            // the sorted-key tuple the same way the small-map arm does. A caller
+            // that does not depend on the flatmap-vs-hashmap trie distinction gets
+            // a correct result; one that does would need the trie walk, which is
+            // out of DREAM's v0.6 scope (DREAM's HAMT is opaque to Erlang code).
+            // OTP source: `erts/emulator/beam/erl_map.c` `map_to_tuple_keys_1`.
+            let mut keys: Vec<Term> = hamt.iter().map(|(k, _)| k.clone()).collect();
+            keys.sort();
             Ok(Term(Repr::Tuple(keys)))
         }
         _ => Err(Exception::badarg_no_interner()),

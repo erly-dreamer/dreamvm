@@ -3151,6 +3151,30 @@ fn bif_process_flag(
                 proc.flags.max_heap_size_kill = kill;
                 proc.flags.max_heap_size_error_logger = error_logger;
             }
+            Repr::HamtMap(hamt) => {
+                // `max_heap_size` map has at most ~4 keys in OTP's surface;
+                // a HAMT-form input is only reachable via hand-crafted code.
+                // Materialise into pairs and parse with the same logic.
+                // OTP source: `bif.c:3804` -- same keys as the flatmap arm.
+                let mut size: Option<usize> = proc.flags.max_heap_size;
+                let mut kill = proc.flags.max_heap_size_kill;
+                let mut error_logger = proc.flags.max_heap_size_error_logger;
+                for (k, v) in hamt {
+                    if is_atom_named(k, "size") {
+                        if let Repr::Int(n) = &v.0 {
+                            size = if *n == 0 { None } else { Some(*n as usize) };
+                        }
+                    } else if is_atom_named(k, "kill") {
+                        kill = is_atom_named(v, "true");
+                    } else if is_atom_named(k, "error_logger") {
+                        error_logger = is_atom_named(v, "true");
+                    }
+                    // `include_shared_binaries` accepted but not acted on.
+                }
+                proc.flags.max_heap_size = size;
+                proc.flags.max_heap_size_kill = kill;
+                proc.flags.max_heap_size_error_logger = error_logger;
+            }
             _ => return Err(Exception::badarg_no_interner()),
         }
         // Return the previous value as a map `#{size => N, kill => Bool, error_logger => Bool}`.

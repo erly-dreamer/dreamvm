@@ -180,11 +180,14 @@ fn resolve_gl_device(caller: &Pid, table: &ProcessTable) -> Device {
 /// Resolve the device for `io:format/3`.
 ///
 /// `standard_io` is OTP's alias for `group_leader()` (per
-/// `lib/stdlib/src/io.erl::request/3`); everything else uses the
-/// per-device classification.
+/// `lib/stdlib/src/io.erl::request/3`). `user` is a registered process
+/// name resolved via `whereis(user)` -- it is *not* an alias for the
+/// group leader. Letting `user` fall through to the registered-name
+/// lookup path gives correct OTP-compatible behaviour once the
+/// `user_drv` skeleton registers `user`.
 fn classify_device_3(device: &Term, caller: &Pid, table: &ProcessTable) -> Device {
     if let Repr::Atom(a) = &device.0
-        && matches!(a.atom().as_str(), "standard_io" | "user")
+        && a.atom().as_str() == "standard_io"
     {
         return resolve_gl_device(caller, table);
     }
