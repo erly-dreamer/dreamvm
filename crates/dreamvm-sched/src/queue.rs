@@ -121,6 +121,36 @@ impl PriorityQueue {
         }
     }
 
+    /// Enqueue `pid` at the **front** of its priority sub-queue.
+    ///
+    /// Semantics are identical to [`enqueue`] except the PID is inserted at
+    /// the front rather than the back of its priority sub-queue.  Used by
+    /// `drain_spawn_intents` to give newly spawned processes priority over
+    /// processes that were already runnable when the spawn was drained.
+    ///
+    /// OTP compatibility: on C BEAM a newly spawned process is placed on the
+    /// run queue of its chosen scheduler thread and can begin executing
+    /// immediately, before any single-threaded observer has a chance to
+    /// call `whereis` on the name the child registers during `gen:register_name`.
+    /// DREAM is single-threaded, so without this front-insertion a third
+    /// process already on the run queue would run BEFORE the child's first
+    /// slot, observing a missing name that has not yet been registered.
+    /// Front-insertion closes that window: the child's first slot runs before
+    /// any process that was already queued at the same priority, matching the
+    /// effective OTP ordering.
+    ///
+    /// The Low-priority case uses `schedule_count = 1` (not `RESCHEDULE_LOW`)
+    /// so the newly spawned low process is not immediately rotated away; it
+    /// runs on its next turn at the front of the queue.
+    pub fn enqueue_front(&mut self, pid: ErlPid, priority: Priority) {
+        match priority {
+            Priority::Max => self.max.push_front(pid),
+            Priority::High => self.high.push_front(pid),
+            Priority::Normal => self.normal.push_front((pid, 1)),
+            Priority::Low => self.normal.push_front((pid, 1)),
+        }
+    }
+
     /// Dequeue the next runnable PID, respecting priority order and the
     /// Normal/Low fairness ratio.
     ///
@@ -436,5 +466,79 @@ mod tests {
         // Only the low pid should remain.
         assert_eq!(q.len(), 1);
         assert_eq!(q.dequeue(), Some(low));
+    }
+
+    // -----------------------------------------------------------------------
+    // enqueue_front: spawn-intent child precedes already-runnable process
+    // -----------------------------------------------------------------------
+
+    /// `enqueue_front` places a pid at the front of its priority sub-queue so
+    /// it dequeues before any process that was already queued at the same
+    /// priority.
+    ///
+    /// This is the core property exploited by `drain_spawn_intents` to close
+    /// the scheduler ordering gap: a child spawned via spawn_intent must run
+    /// before any process that was already runnable when the intent was drained.
+    /// Without front-insertion, an already-queued observer (Bandit) could call
+    /// `whereis(shard_name)` before the child's first slot runs `register/2`.
+    #[test]
+    fn enqueue_front_places_pid_ahead_of_existing_normal_entry() {
+        let mut q = PriorityQueue::new();
+        let existing = make_pid(1); // was already in the queue
+        let child = make_pid(2);   // freshly spawned via drain_spawn_intents
+
+        q.enqueue(existing.clone(), Priority::Normal);
+        // Child arrives via enqueue_front -- simulates drain_spawn_intents.
+        q.enqueue_front(child.clone(), Priority::Normal);
+
+        assert_eq!(
+            q.dequeue(),
+            Some(child),
+            "enqueue_front child must dequeue before the already-queued process"
+        );
+        assert_eq!(
+            q.dequeue(),
+            Some(existing),
+            "existing process dequeues second"
+        );
+    }
+
+    /// Multiple children enqueued via `enqueue_front` are ordered LIFO within
+    /// themselves (last front-enqueue dequeues first) but all precede any
+    /// process that was in the queue before the first front-enqueue.
+    #[test]
+    fn enqueue_front_multiple_children_precede_existing_entry() {
+        let mut q = PriorityQueue::new();
+        let existing = make_pid(1);
+        let child_a = make_pid(2); // drained first
+        let child_b = make_pid(3); // drained second
+
+        q.enqueue(existing.clone(), Priority::Normal);
+        q.enqueue_front(child_a.clone(), Priority::Normal);
+        q.enqueue_front(child_b.clone(), Priority::Normal);
+
+        // child_b was pushed to front last, so it is at the very front.
+        assert_eq!(q.dequeue(), Some(child_b), "last front-enqueue is first out");
+        assert_eq!(q.dequeue(), Some(child_a));
+        assert_eq!(
+            q.dequeue(),
+            Some(existing),
+            "existing process comes after all front-enqueued children"
+        );
+    }
+
+    /// `enqueue_front` on `High` priority places the pid at the front of the
+    /// high sub-queue, before any high-priority process already there.
+    #[test]
+    fn enqueue_front_works_for_high_priority() {
+        let mut q = PriorityQueue::new();
+        let existing_high = make_pid(1);
+        let child_high = make_pid(2);
+
+        q.enqueue(existing_high.clone(), Priority::High);
+        q.enqueue_front(child_high.clone(), Priority::High);
+
+        assert_eq!(q.dequeue(), Some(child_high));
+        assert_eq!(q.dequeue(), Some(existing_high));
     }
 }

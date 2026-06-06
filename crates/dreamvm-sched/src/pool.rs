@@ -79,6 +79,24 @@ impl<P: SchedulingPolicy> Pool<P> {
         }
     }
 
+    /// Enqueue a task at the **front** of its priority sub-queue.
+    ///
+    /// Identical to [`enqueue`] except the PID is placed at the front of
+    /// its priority sub-queue so it runs before any process that was already
+    /// queued at the same priority.  Used by `drain_spawn_intents` to give
+    /// freshly spawned processes priority over already-runnable processes,
+    /// matching OTP's effective behaviour where a spawned child can start
+    /// executing before a single-threaded observer has a chance to call
+    /// `whereis` on the name the child registers.
+    ///
+    /// See `PriorityQueue::enqueue_front` for the BEAM-compat rationale.
+    pub fn enqueue_front(&mut self, pid: ErlPid, task: Task<P>, priority: Priority) {
+        self.tasks.insert(pid.clone(), task);
+        if self.in_queue.insert(pid.clone()) {
+            self.run_queue.enqueue_front(pid, priority);
+        }
+    }
+
     /// Dequeue the next runnable PID from the run queue.
     ///
     /// Returns `None` if no runnable processes exist. The task remains in

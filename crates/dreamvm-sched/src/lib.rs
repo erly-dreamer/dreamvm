@@ -3710,13 +3710,24 @@ impl Scheduler {
                     // Clone the MFA atoms for initial_call BEFORE moving into Task.
                     let initial_call_mfa = (intent_module.clone(), intent_function.clone(), arity);
 
-                    // Build the Task and enqueue at Normal priority.
+                    // Determine the effective priority for this child.
+                    // OTP: `erl_create_process` uses the spawn-opts priority
+                    // when `SPO_USE_ARGS` is set, otherwise `PRIORITY_NORMAL`.
+                    // The process table carries `proc.flags.priority` (set by
+                    // `spawn_opt` / `process_flag` before this drain runs).
+                    let proc_priority = self
+                        .table
+                        .get(&pid)
+                        .map(|p| crate::queue::Priority::from_process_priority(p.flags.priority))
+                        .unwrap_or(Priority::Normal);
+
+                    // Build the Task and enqueue at the process's priority.
                     let task = Task::new(
                         pid_term,
                         interp,
                         (*module).clone(),
                         intent_function,
-                        Priority::Normal,
+                        proc_priority,
                     );
 
                     if let Some(proc) = self.table.get_mut(&pid) {
@@ -3728,7 +3739,26 @@ impl Scheduler {
                         // `ERTS_PI_IX_INITIAL_CALL`).
                         proc.initial_call = Some(initial_call_mfa);
                     }
-                    self.pool.enqueue(pid, task, Priority::Normal);
+                    // Enqueue at the FRONT of the priority sub-queue so the
+                    // child runs before any process that was already runnable
+                    // when the spawn intent was drained.
+                    //
+                    // OTP semantics: `gen:register_name` (inside
+                    // `gen_server:init_it/6`) is called before
+                    // `proc_lib:init_ack`, so the parent's `start_link`
+                    // return is guaranteed to observe the child's registration.
+                    // On C BEAM this is satisfied naturally because the child
+                    // runs on its scheduler thread concurrently.  On DREAM's
+                    // single-threaded scheduler, a process already in the run
+                    // queue can dequeue and call `whereis(Name)` BEFORE the
+                    // child's first slot if it is enqueued at the back.
+                    // Front-insertion closes that window: the child's first
+                    // slot runs before any process that was already queued at
+                    // the same priority, matching the effective OTP ordering.
+                    //
+                    // Regression pinned by:
+                    // `spawn_intent_child_precedes_existing_runnable_process`.
+                    self.pool.enqueue_front(pid, task, proc_priority);
                 }
                 dreamvm_process::SpawnIntent::BadArityFun { closure } => {
                     // `spawn_opt(Fun, _)` with mismatched arity: exit the
@@ -7485,6 +7515,128 @@ mod tests {
         assert!(
             !sched.process_table().contains(&pid),
             "process must be removed from table after undef in Embedded mode"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression: spawn_intent child precedes already-runnable process
+    //
+    // OTP contract (gen_server:init_it/6 + proc_lib:init_ack): the child calls
+    // `gen:register_name` BEFORE `proc_lib:init_ack`.  Therefore any process
+    // that observes the init_ack reply (i.e. the parent's start_link return)
+    // is guaranteed to see the child's name registration.  On C BEAM this is
+    // enforced structurally: the child executes on a scheduler thread
+    // concurrently and registers its name before the parent unblocks.
+    //
+    // On DREAM's single-threaded scheduler, a process already in the run queue
+    // (an "observer") can dequeue and call `whereis(shard_name)` before the
+    // child's first slot, because `drain_spawn_intents` (invoked at slot-end)
+    // appended the child to the BACK of the run queue.  The observer would then
+    // see nil -- a noproc on the subsequent gen_server:call.
+    //
+    // Fix: `drain_spawn_intents` now uses `pool.enqueue_front` so the child's
+    // first slot runs before any process that was already runnable when the
+    // spawn intent was drained.
+    //
+    // OTP source: gen_server.erl `init_it/6`, proc_lib.erl `init_ack/2`.
+    // Phoenix.Tracker.Shard race: docs/process/tracker-noproc-investigation.md.
+    // -----------------------------------------------------------------------
+
+    /// Verify that when `drain_spawn_intents` fires at the end of a slot, the
+    /// newly created child task is placed at the FRONT of the run queue so it
+    /// runs before any process that was already runnable.
+    ///
+    /// Setup:
+    ///   - `observer_a` and `observer_b` are already in the run queue (they
+    ///     model Bandit or any other process that was runnable before the spawn).
+    ///   - `child` has a `spawn_intent` but is not yet in the run queue.
+    ///
+    /// Slot 1: `observer_a` runs its slot and exits. `drain_spawn_intents` fires
+    ///   at slot-end and enqueues `child` at the FRONT of the run queue ahead of
+    ///   `observer_b`.
+    ///
+    /// Slot 2: the fix guarantees `child` dequeues before `observer_b`.
+    ///
+    /// Without the fix (`enqueue` at back), slot 2 would run `observer_b` first,
+    /// and `child` would only run in slot 3 -- which is after a hypothetical
+    /// `whereis` call inside `observer_b`'s slot.
+    #[test]
+    fn spawn_intent_child_precedes_existing_runnable_process() {
+        let atom_table = AtomTable::default();
+
+        // Build a trivial module that `child` will enter.  Register it so
+        // `drain_spawn_intents` can resolve it by name via `module_table`.
+        // `trivial_module` hardcodes the function name as "run".
+        let child_mod_name = "child_mod";
+        let (child_module, child_fn_idx) =
+            trivial_module(&atom_table, child_mod_name, 0);
+        let child_mod_name_idx = atom_table.intern(child_mod_name).unwrap();
+
+        // Build a trivial module for the two observers.
+        let (observer_module, _obs_fn_idx) =
+            trivial_module(&atom_table, "observer_mod", 1);
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // Register the child module so drain_spawn_intents can resolve it.
+        sched.register_module(std::sync::Arc::new(child_module));
+
+        // Spawn observer_a and observer_b via the normal path so they are in
+        // the run queue immediately.
+        let observer_a = sched.spawn(
+            observer_module.clone(),
+            EntryPoint {
+                function: sched.atom_table.intern("run").unwrap(),
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        let observer_b = sched.spawn(
+            observer_module.clone(),
+            EntryPoint {
+                function: sched.atom_table.intern("run").unwrap(),
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // Create `child` as a raw process entry with a spawn_intent -- this
+        // models the state after `bif_spawn_link` returns but before the
+        // scheduler has drained the intent into a Task.
+        let child_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        if let Some(proc) = sched.process_table_mut().get_mut(&child_pid) {
+            proc.spawn_intent = Some(dreamvm_process::SpawnIntent::Mfa {
+                module: child_mod_name_idx.clone(),
+                function: child_fn_idx.clone(),
+                args: vec![],
+            });
+        }
+
+        // Slot 1: observer_a runs and exits.  At slot-end, drain_spawn_intents
+        // fires: it finds `child` with a pending intent and enqueues it.
+        // With the fix, `child` is enqueued at the FRONT (before observer_b).
+        let slot1 = sched.run_one();
+        assert!(
+            matches!(slot1, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &observer_a),
+            "slot 1 must be observer_a exiting normally; got {slot1:?}"
+        );
+
+        // Slot 2: child must dequeue BEFORE observer_b.  Before the fix,
+        // observer_b would run here (back-enqueue) and a whereis call inside
+        // observer_b's slot would not yet see any name registered by child.
+        let slot2 = sched.run_one();
+        assert!(
+            matches!(slot2, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &child_pid),
+            "slot 2 must be child (front-enqueued by drain_spawn_intents); \
+             got {slot2:?} -- without the fix observer_b would run here, \
+             allowing it to call whereis before child registers its name"
+        );
+
+        // Slot 3: now observer_b runs.
+        let slot3 = sched.run_one();
+        assert!(
+            matches!(slot3, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &observer_b),
+            "slot 3 must be observer_b; got {slot3:?}"
         );
     }
 }
