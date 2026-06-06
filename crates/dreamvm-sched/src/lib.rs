@@ -4372,6 +4372,31 @@ impl Scheduler {
             self.pool.wake(pid);
         }
     }
+
+    /// Enqueue `exit(Master, shutdown)` to every running application master,
+    /// preparing for a graceful teardown drain.
+    ///
+    /// Call once after receiving the shutdown signal, then drive `run_one()`
+    /// until `Drained` or `NodeTerminated` or `HaltRequested` to complete
+    /// the drain.
+    ///
+    /// OTP: mirrors `application_controller:terminate/2`
+    /// (`application_controller.erl:1263`) which sends shutdown to every
+    /// running master; and `init.erl:shutdown_pids/4` which drives the drain
+    /// loop bounded by the `-shutdown_time` flag.
+    pub fn begin_shutdown_drain(&mut self) {
+        self.deliver_node_teardown();
+    }
+
+    /// Returns `true` when the process table holds no live processes.
+    ///
+    /// Note: `Scheduler::new` always spawns an internal controller
+    /// placeholder, so this returns `false` on any freshly-constructed
+    /// scheduler. For "no runnable work", use `process_count() == 0` or
+    /// check for `RunResult::Drained` from `run_one()`.
+    pub fn is_process_table_empty(&self) -> bool {
+        self.table.is_empty()
+    }
 }
 
 // ---------------------------------------------------------------------------
