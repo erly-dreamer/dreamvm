@@ -2635,6 +2635,91 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 Err(_) => Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
             }
         }
+        // code:ensure_modules_loaded([Module]) -> ok | {error, [{Module, What}]}
+        //
+        // OTP: lib/kernel/src/code.erl:1319-1347.
+        // Semantics: already-loaded modules are skipped; unloaded ones are
+        // loaded via the same ensure_loaded path. Returns `ok` when all
+        // succeed; `{error, [{Mod, nofile | badfile}]}` listing every failure.
+        // `What` is `nofile` when not found on the code path, `badfile` for
+        // any other load error (parse / format / on_load_failure, etc.).
+        //
+        // Non-atom list elements or a non-list argument raise `badarg` -- same
+        // as OTP `prepare_ensure/2` raising `error(function_clause, ...)`.
+        //
+        // io_lib:format/2 calls this on every invocation (io_lib.erl:465) to
+        // check that io_lib_format, io_lib_pretty, string, and unicode are
+        // loaded.  Without this intercept those calls fall through to
+        // code.beam, which tries to contact the code_server gen_server (not
+        // running in DREAM's single-shot path) and raises `undef`.
+        ("ensure_modules_loaded", 1) => {
+            // Validate: must be a proper list of atoms.  Walk the list once to
+            // collect module names; reject any non-atom element or improper tail.
+            let mut modules: Vec<erly_symbols::Atom> = Vec::new();
+            {
+                let mut cur = &args[0];
+                loop {
+                    match &cur.0 {
+                        Repr::Nil => break,
+                        Repr::Cons(pair) => {
+                            match &pair.0.0 {
+                                Repr::Atom(a) => modules.push(a.atom().clone()),
+                                _ => return Some(Err(Exception::badarg_no_interner())),
+                            }
+                            cur = &pair.1;
+                        }
+                        _ => return Some(Err(Exception::badarg_no_interner())),
+                    }
+                }
+            }
+
+            let atom_table = ctx.atom_table;
+
+            let mut errors: Vec<Term> = Vec::new();
+            for m in &modules {
+                // Skip modules that are already in the code server -- same as
+                // OTP's `erlang:module_loaded(M)` check in `prepare_ensure/2`.
+                {
+                    let server = ctx.code_server.as_deref().unwrap();
+                    if server.is_loaded(m) {
+                        continue;
+                    }
+                }
+                // `ensure_loaded` takes FnOnce, so create a fresh closure per
+                // iteration rather than trying to reuse one.
+                let lower = |repr: &dreamvm_loader::ModuleRepr| {
+                    dreamvm_ir::lower(repr, &AtomTableLowerer(atom_table), bif_resolver)
+                };
+                let server = ctx.code_server.as_deref_mut().unwrap();
+                let path = ctx.code_path.as_deref().unwrap();
+                match server.ensure_loaded(m, path, lower) {
+                    Ok(_) => {
+                        if let Some(dm) = ctx.code_server.as_deref().unwrap().lookup_current(m) {
+                            splice_and_track_loaded(ctx, dm);
+                        }
+                    }
+                    Err(dreamvm_code_server::CodeServerError::NoFile(_)) => {
+                        let mod_term = Term::atom(m.clone());
+                        errors.push(Term(Repr::Tuple(vec![mod_term, atom("nofile")])));
+                    }
+                    Err(_) => {
+                        let mod_term = Term::atom(m.clone());
+                        errors.push(Term(Repr::Tuple(vec![mod_term, atom("badfile")])));
+                    }
+                }
+            }
+
+            if errors.is_empty() {
+                Some(Ok(atom("ok")))
+            } else {
+                // Build the error list: [{Mod, What}] as a proper Erlang list.
+                let mut err_list = Term(Repr::Nil);
+                for e in errors.into_iter().rev() {
+                    err_list = Term(Repr::Cons(Box::new((e, err_list))));
+                }
+                Some(Ok(tuple(vec![atom("error"), err_list])))
+            }
+        }
         // code:which(Module) -> Filename | non_existing
         // OTP: code.erl which/1 -> where_is_file. A loaded module resolves to
         // its (recorded) path; we resolve on the path the same way.
@@ -21612,6 +21697,173 @@ mod tests {
         assert_eq!(
             s, ".beam",
             "code:objfile_extension/0 must return charlist \".beam\""
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // code:ensure_modules_loaded/1 -- plural list form (escript/io_lib unblock).
+    //
+    // B2 from docs/process/escript-verify-investigation.md: io_lib:format/2
+    // calls `code:ensure_modules_loaded([io_lib_format, io_lib_pretty, string,
+    // unicode])` on every invocation.  Without this intercept the call falls
+    // through to code.beam which tries to contact the code_server gen_server
+    // (not running in DREAM's single-shot path) and raises `undef`.
+    //
+    // OTP source: lib/kernel/src/code.erl:1319-1347 (ensure_modules_loaded/1).
+    // -----------------------------------------------------------------------
+
+    // Successful case: all listed modules are on the code path -> `ok`.
+    //
+    // Uses `factorial` and `arith` fixtures (both in the test-fixtures dir).
+    // The `arith` module is listed twice to verify the OTP behaviour that
+    // already-loaded modules are silently skipped rather than counted as
+    // errors.
+    #[test]
+    fn dispatch_code_bif_ensure_modules_loaded_returns_ok_for_known_modules() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let mut code_server = CodeServer::new();
+        let mut code_path = CodePath::new();
+        let fixture_dir = dreamvm_test_fixtures::fixture_path("factorial")
+            .parent()
+            .expect("fixture dir")
+            .to_path_buf();
+        code_path.add_pathz(fixture_dir);
+        let bif_resolver = BifTable::new();
+        let init_args = InitArgs::new();
+
+        // Build the argument: [factorial, arith, arith] -- arith repeated to
+        // exercise the already-loaded short-circuit on the second occurrence.
+        let mk_atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap());
+        let nil = Term(Repr::Nil);
+        let list = Term(Repr::Cons(Box::new((
+            mk_atom("factorial"),
+            Term(Repr::Cons(Box::new((
+                mk_atom("arith"),
+                Term(Repr::Cons(Box::new((mk_atom("arith"), nil)))),
+            )))),
+        ))));
+
+        process.x_regs[0] = list;
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(&mut code_server);
+        ctx.code_path = Some(&mut code_path);
+        ctx.init_args = Some(&init_args);
+
+        let result = dispatch_code_bif(
+            &mut process,
+            &mut ctx,
+            "ensure_modules_loaded",
+            1,
+            &bif_resolver,
+        );
+
+        let Some(Ok(term)) = result else {
+            panic!("dispatch_code_bif must intercept ensure_modules_loaded/1, got {result:?}");
+        };
+        assert!(
+            matches!(term.0, Repr::Atom(ref a) if a.atom().as_str() == "ok"),
+            "ensure_modules_loaded with known modules must return ok, got {term:?}"
+        );
+    }
+
+    // Error case: list contains a module not on the code path -> {error, [{ghost_module, nofile}]}.
+    //
+    // Already-loaded modules before the ghost are loaded successfully; the
+    // ghost (non-existent) produces a `nofile` entry in the error list; the
+    // return value is `{error, [{ghost_module, nofile}]}`.
+    #[test]
+    fn dispatch_code_bif_ensure_modules_loaded_returns_error_for_unknown_module() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let mut code_server = CodeServer::new();
+        let mut code_path = CodePath::new();
+        let fixture_dir = dreamvm_test_fixtures::fixture_path("factorial")
+            .parent()
+            .expect("fixture dir")
+            .to_path_buf();
+        code_path.add_pathz(fixture_dir);
+        let bif_resolver = BifTable::new();
+        let init_args = InitArgs::new();
+
+        // [factorial, ghost_module_does_not_exist] -- first loads, second fails.
+        let mk_atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap());
+        let nil = Term(Repr::Nil);
+        let list = Term(Repr::Cons(Box::new((
+            mk_atom("factorial"),
+            Term(Repr::Cons(Box::new((
+                mk_atom("ghost_module_does_not_exist"),
+                nil,
+            )))),
+        ))));
+
+        process.x_regs[0] = list;
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(&mut code_server);
+        ctx.code_path = Some(&mut code_path);
+        ctx.init_args = Some(&init_args);
+
+        let result = dispatch_code_bif(
+            &mut process,
+            &mut ctx,
+            "ensure_modules_loaded",
+            1,
+            &bif_resolver,
+        );
+
+        let Some(Ok(term)) = result else {
+            panic!("dispatch_code_bif must intercept ensure_modules_loaded/1, got {result:?}");
+        };
+
+        // Expect {error, [{ghost_module_does_not_exist, nofile}]}.
+        let Repr::Tuple(ref elems) = term.0 else {
+            panic!("expected {{error, [...]}} tuple, got {term:?}");
+        };
+        assert_eq!(elems.len(), 2, "expected 2-tuple");
+        assert!(
+            matches!(elems[0].0, Repr::Atom(ref a) if a.atom().as_str() == "error"),
+            "first element must be error atom"
+        );
+        // The error list must contain exactly one entry: {ghost_module_does_not_exist, nofile}.
+        let Repr::Cons(ref cell) = elems[1].0 else {
+            panic!("error list must be non-empty, got {:?}", elems[1]);
+        };
+        let Repr::Tuple(ref err_pair) = cell.0.0 else {
+            panic!("error entry must be a tuple, got {:?}", cell.0);
+        };
+        assert_eq!(err_pair.len(), 2, "error entry must be a 2-tuple");
+        assert!(
+            matches!(err_pair[0].0, Repr::Atom(ref a) if a.atom().as_str() == "ghost_module_does_not_exist"),
+            "error entry module must be ghost_module_does_not_exist"
+        );
+        assert!(
+            matches!(err_pair[1].0, Repr::Atom(ref a) if a.atom().as_str() == "nofile"),
+            "error entry reason must be nofile"
+        );
+        // The tail of the error list must be nil (exactly one error).
+        assert!(
+            matches!(cell.1.0, Repr::Nil),
+            "error list must have exactly one entry"
         );
     }
 }
