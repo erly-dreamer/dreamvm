@@ -108,7 +108,9 @@ use dreamvm_error::{BifReturn, Exception};
 // The `#[bif]` macro emits these in their owning modules; pulling them in
 // here lets the registry table use the bare names.
 use crate::io_format::{
-    bif_io_getopts_0_shim, bif_io_getopts_1_shim, bif_io_setopts_1_shim, bif_io_setopts_2_shim,
+    bif_io_format_1_shim, bif_io_format_2_shim, bif_io_format_3_shim, bif_io_fwrite_1_shim,
+    bif_io_fwrite_2_shim, bif_io_fwrite_3_shim, bif_io_getopts_0_shim, bif_io_getopts_1_shim,
+    bif_io_setopts_1_shim, bif_io_setopts_2_shim,
 };
 use crate::rand_mod::{
     bif_rand_export_seed_0_shim, bif_rand_seed_1_shim, bif_rand_seed_2_shim,
@@ -6758,6 +6760,55 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: 2,
         func: bif_resume_process_1_shim,
+    },
+    // --- io:format / io:fwrite (group-leader routing, v0.6) -----------------
+    //
+    // Moved to PROCESS_BIF_REGISTRY (from stateless BIF_REGISTRY) so the body
+    // can look up the caller's group_leader and route to it when set.
+    // OTP: io:format/1,2 route to default_output() = group_leader();
+    // io:format/3 with standard_io also resolves to group_leader().
+    // See `crate::io_format` module docstring for the routing design.
+    ProcessBifEntry {
+        module: "io",
+        function: "format",
+        arity: 1,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: bif_io_format_1_shim,
+    },
+    ProcessBifEntry {
+        module: "io",
+        function: "format",
+        arity: 2,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: bif_io_format_2_shim,
+    },
+    ProcessBifEntry {
+        module: "io",
+        function: "format",
+        arity: 3,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: bif_io_format_3_shim,
+    },
+    ProcessBifEntry {
+        module: "io",
+        function: "fwrite",
+        arity: 1,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: bif_io_fwrite_1_shim,
+    },
+    ProcessBifEntry {
+        module: "io",
+        function: "fwrite",
+        arity: 2,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: bif_io_fwrite_2_shim,
+    },
+    ProcessBifEntry {
+        module: "io",
+        function: "fwrite",
+        arity: 3,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: bif_io_fwrite_3_shim,
     },
     // --- io:setopts / io:getopts (per-process opts storage, v0.5 Phase 4) ---
     //

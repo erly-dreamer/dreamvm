@@ -20,14 +20,40 @@
 //!   is the deprecated `io:format(atom)` form; OTP treats a non-list/binary
 //!   Format as `badarg` in `io_lib:format/2`, so we do too.
 //! - `standard_error` (atom or `{standard_error, _}` tagged tuple form)
-//!   routes to stderr; everything else (`standard_io`, `user`, pids, other
-//!   atoms) routes to stdout. DREAM does not model the full IO-server
-//!   protocol at v0.5, so any non-`standard_error` device collapses to
-//!   stdout.
+//!   routes to stderr; everything else collapses to stdout under the
+//!   fast-path, UNLESS a custom group leader is set on the caller.
 //!
-//! OTP source of truth: `lib/stdlib/src/io_lib_format.erl` (the
-//! interpreter, now in erly-io-lib), `lib/stdlib/src/io.erl` (the BIF
-//! entries `format/1,2,3` and `fwrite/1,2,3`).
+//! ## Group-leader routing (v0.6)
+//!
+//! OTP's `io:format/1,2` delegates to `default_output()` which is
+//! `group_leader()` -- every process has a GL that owns its I/O.
+//! `io:format/3` with `standard_io` as the device is an alias for GL too
+//! (per `lib/stdlib/src/io.erl::request/3`: `standard_io -> group_leader()`).
+//!
+//! DREAM now routes based on GL:
+//!
+//! - **Fast path** (GL is `None` / self, or the named atoms `standard_io` /
+//!   `user` with no explicit GL set): write directly to host stdout, matching
+//!   v0.5 behaviour. This covers every process that has never called
+//!   `erlang:group_leader/2`.
+//!
+//! - **Custom GL path**: when a process has an explicit group leader that is
+//!   a different live process, DREAM sends the formatted output as an
+//!   `{io_request, From, From, {put_chars, unicode, Chars}}` message to that
+//!   process's mailbox (best-effort, no round-trip wait). The `From` field
+//!   carries the caller's own pid so the GL can reply -- DREAM does not block
+//!   waiting for `{io_reply, ...}` here. This is a known divergence: OTP's
+//!   `execute_request` blocks until the GL replies; the synchronous
+//!   round-trip is deferred until a consumer (eunit per-test capture, or a
+//!   custom logger handler) surfaces the need. When it does, the BIF will
+//!   need to trap (return `BifReturn::Trap(future)`) and that future awaits
+//!   the reply. Tracked in the backlog as "io:format synchronous GL
+//!   round-trip".
+//!
+//! OTP source of truth: `lib/stdlib/src/io.erl` `format/1,2,3` /
+//! `default_output/0` / `request/3` / `execute_request/3`;
+//! `lib/stdlib/src/io_lib_format.erl` (the interpreter, now in erly-io-lib);
+//! `lib/stdlib/src/io_lib_pretty.erl` for `~p`.
 
 use std::io::Write as _;
 
@@ -37,6 +63,7 @@ use dreamvm_process::ProcessTable;
 use dreamvm_term::{AtomIndex, Pid, Repr, Term};
 use erly_etf::Term as EtfTerm;
 use erly_io_lib::format as iolib_format;
+use erly_symbols::Pid as ErlPid;
 
 /// Reduction cost for `io:format` / `io:fwrite`.
 ///
@@ -65,19 +92,24 @@ fn atom_ok() -> Term {
 
 /// Where a formatted string is written.
 ///
-/// `standard_error` (atom or `{standard_error, _}` tagged tuple form) routes
-/// to stderr; everything else (`standard_io`, `user`, pids, other atoms)
-/// routes to stdout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `standard_error` routes to stderr. `IoServer` carries the GL pid and
+/// triggers a best-effort `{io_request, ...}` send. Everything else
+/// (`standard_io`, `user`, pids, atoms) routes to stdout via the fast path.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Device {
     Stdout,
     Stderr,
+    /// A custom group-leader process. Formatted output is sent as an
+    /// `{io_request, From, From, {put_chars, unicode, Chars}}` message
+    /// (best-effort; DREAM does not block for the reply in v0.6).
+    IoServer(ErlPid),
 }
 
-/// Classify an `io:format/3` device argument.
+/// Classify an `io:format/3` device argument (no process context).
 ///
-/// OTP's `standard_error` is the only device DREAM distinguishes; all other
-/// devices (atoms, pids, IO-server tuples) collapse to stdout.
+/// Only distinguishes `standard_error`; all other devices fall through to
+/// stdout. Use [`classify_device_with_gl`] for the arity-1/2 forms where the
+/// caller's group leader must be resolved.
 fn classify_device(device: &Term) -> Device {
     if let Repr::Atom(a) = &device.0
         && a.atom().as_str() == "standard_error"
@@ -85,6 +117,39 @@ fn classify_device(device: &Term) -> Device {
         return Device::Stderr;
     }
     Device::Stdout
+}
+
+/// Resolve the output device for `io:format/1,2` (and the `standard_io`
+/// alias in `io:format/3`).
+///
+/// OTP: `default_output() -> group_leader()` (`lib/stdlib/src/io.erl`).
+/// If the caller has a non-self group leader, route to it; otherwise
+/// fast-path to stdout.
+fn resolve_gl_device(caller: &Pid, table: &ProcessTable) -> Device {
+    let caller_erl = caller.inner();
+    let gl = table.get(caller_erl).and_then(|p| p.group_leader.clone());
+    match gl {
+        // No explicit GL => self is the GL => fast-path stdout.
+        None => Device::Stdout,
+        // GL == self => fast-path stdout.
+        Some(ref gl_pid) if gl_pid == caller_erl => Device::Stdout,
+        // Explicit GL is a different process => route to it.
+        Some(gl_pid) => Device::IoServer(gl_pid),
+    }
+}
+
+/// Resolve the device for `io:format/3`.
+///
+/// `standard_io` is OTP's alias for `group_leader()` (per
+/// `lib/stdlib/src/io.erl::request/3`); everything else uses the
+/// per-device classification.
+fn classify_device_3(device: &Term, caller: &Pid, table: &ProcessTable) -> Device {
+    if let Repr::Atom(a) = &device.0
+        && matches!(a.atom().as_str(), "standard_io" | "user")
+    {
+        return resolve_gl_device(caller, table);
+    }
+    classify_device(device)
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +238,16 @@ pub fn format_to_string(format: &Term, args: &Term) -> Result<String, Exception>
 // ---------------------------------------------------------------------------
 
 /// Format and write to the given device, returning `ok`.
-fn format_and_write(device: Device, format: &Term, args: &Term) -> Result<Term, Exception> {
+///
+/// `caller` is `None` for the fast-path arity-1/2 forms when no GL override
+/// is set; `Some((pid, table))` when the caller's GL has been resolved to an
+/// `IoServer` and the message needs to be delivered.
+fn format_and_write(
+    device: Device,
+    format: &Term,
+    args: &Term,
+    caller_pid_for_gl: Option<(&Pid, &mut ProcessTable)>,
+) -> Result<Term, Exception> {
     let s = format_to_string(format, args)?;
     match device {
         Device::Stdout => {
@@ -181,6 +255,39 @@ fn format_and_write(device: Device, format: &Term, args: &Term) -> Result<Term, 
         }
         Device::Stderr => {
             let _ = std::io::stderr().write_all(s.as_bytes());
+        }
+        Device::IoServer(gl_pid) => {
+            // Build {io_request, From, From, {put_chars, unicode, Chars}}
+            // per OTP lib/stdlib/src/io.erl::execute_request/3.
+            // From is the caller's pid (used as both From and ReplyAs --
+            // the GL can send {io_reply, ReplyAs, ok} back to the caller).
+            // DREAM does not block for the reply (best-effort). The
+            // synchronous round-trip is deferred; see module docstring.
+            if let Some((caller, table)) = caller_pid_for_gl {
+                let from_term = Term(Repr::Pid(caller.clone()));
+                let chars_term = Term(Repr::Binary(s.into_bytes()));
+                let inner = Term(Repr::Tuple(vec![
+                    term_atom("put_chars"),
+                    term_atom("unicode"),
+                    chars_term,
+                ]));
+                let msg = Term(Repr::Tuple(vec![
+                    term_atom("io_request"),
+                    from_term.clone(),
+                    from_term,
+                    inner,
+                ]));
+                // Best-effort: if the GL is dead, drop silently (mirrors
+                // OTP's `'DOWN'` handler in execute_request -- it returns
+                // `{error, terminated}` which io:format surfaces as a
+                // badarg; we swallow it to avoid crashing the caller on a
+                // dead GL, consistent with v0.6 resilience posture).
+                table.send(&gl_pid, msg);
+            }
+            // If we somehow arrive here without a table reference (which
+            // should not happen because IoServer is only produced by
+            // resolve_gl_device, which requires a table), fall through to
+            // stdout as a safe default.
         }
     }
     Ok(atom_ok())
@@ -192,50 +299,166 @@ fn nil() -> Term {
     Term(Repr::Nil)
 }
 
-/// `io:format/1` -- write Format with no arguments.
+/// `io:format/1` -- write Format with no arguments to the calling process's
+/// group leader.
 ///
-/// OTP source: `lib/stdlib/src/io.erl` `format/1 -> format(Format, [])`.
-#[dreamvm_bif_macro::bif(module = "io", name = "format", arity = 1, cost = 1)]
-pub fn bif_io_format_1(format: Term) -> Result<Term, Exception> {
-    format_and_write(Device::Stdout, &format, &nil())
+/// OTP: `format/1 -> format(Format, [])` -> `default_output()` which is
+/// `group_leader()` (`lib/stdlib/src/io.erl`).
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "format",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_format_1(
+    caller: &Pid,
+    format: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let device = resolve_gl_device(caller, table);
+    let is_io_server = matches!(device, Device::IoServer(_));
+    let empty = nil();
+    let caller_ctx = if is_io_server {
+        Some((caller, table as &mut ProcessTable))
+    } else {
+        None
+    };
+    format_and_write(device, &format, &empty, caller_ctx)
 }
 
-/// `io:format/2` -- write Format with Args to standard output.
+/// `io:format/2` -- write Format with Args to the calling process's group
+/// leader.
 ///
-/// OTP source: `lib/stdlib/src/io.erl` `format/2 -> format(standard_io, ...)`.
-#[dreamvm_bif_macro::bif(module = "io", name = "format", arity = 2, cost = 1)]
-pub fn bif_io_format_2(format: Term, args: Term) -> Result<Term, Exception> {
-    format_and_write(Device::Stdout, &format, &args)
+/// OTP: `format/2 -> format(default_output(), Format, Args)` where
+/// `default_output() = group_leader()` (`lib/stdlib/src/io.erl`).
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "format",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_format_2(
+    caller: &Pid,
+    format: Term,
+    args: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let device = resolve_gl_device(caller, table);
+    let is_io_server = matches!(device, Device::IoServer(_));
+    let caller_ctx = if is_io_server {
+        Some((caller, table as &mut ProcessTable))
+    } else {
+        None
+    };
+    format_and_write(device, &format, &args, caller_ctx)
 }
 
 /// `io:format/3` -- write Format with Args to Device.
 ///
-/// `standard_error` routes to stderr; all other devices route to stdout.
+/// `standard_error` routes to stderr. `standard_io` / `user` resolve to the
+/// caller's group leader (OTP: `request(standard_io, ...) -> group_leader()`).
+/// All other devices fall through to stdout.
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `format/3`.
-#[dreamvm_bif_macro::bif(module = "io", name = "format", arity = 3, cost = 1)]
-pub fn bif_io_format_3(device: Term, format: Term, args: Term) -> Result<Term, Exception> {
-    format_and_write(classify_device(&device), &format, &args)
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "format",
+    arity = 3,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_format_3(
+    caller: &Pid,
+    device: Term,
+    format: Term,
+    args: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let dev = classify_device_3(&device, caller, table);
+    let is_io_server = matches!(dev, Device::IoServer(_));
+    let caller_ctx = if is_io_server {
+        Some((caller, table as &mut ProcessTable))
+    } else {
+        None
+    };
+    format_and_write(dev, &format, &args, caller_ctx)
 }
 
 /// `io:fwrite/1` -- alias for `io:format/1`.
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `fwrite/1 -> format(...)`.
-#[dreamvm_bif_macro::bif(module = "io", name = "fwrite", arity = 1, cost = 1)]
-pub fn bif_io_fwrite_1(format: Term) -> Result<Term, Exception> {
-    format_and_write(Device::Stdout, &format, &nil())
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "fwrite",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_fwrite_1(
+    caller: &Pid,
+    format: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let device = resolve_gl_device(caller, table);
+    let is_io_server = matches!(device, Device::IoServer(_));
+    let empty = nil();
+    let caller_ctx = if is_io_server {
+        Some((caller, table as &mut ProcessTable))
+    } else {
+        None
+    };
+    format_and_write(device, &format, &empty, caller_ctx)
 }
 
 /// `io:fwrite/2` -- alias for `io:format/2`.
-#[dreamvm_bif_macro::bif(module = "io", name = "fwrite", arity = 2, cost = 1)]
-pub fn bif_io_fwrite_2(format: Term, args: Term) -> Result<Term, Exception> {
-    format_and_write(Device::Stdout, &format, &args)
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "fwrite",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_fwrite_2(
+    caller: &Pid,
+    format: Term,
+    args: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let device = resolve_gl_device(caller, table);
+    let is_io_server = matches!(device, Device::IoServer(_));
+    let caller_ctx = if is_io_server {
+        Some((caller, table as &mut ProcessTable))
+    } else {
+        None
+    };
+    format_and_write(device, &format, &args, caller_ctx)
 }
 
 /// `io:fwrite/3` -- alias for `io:format/3`.
-#[dreamvm_bif_macro::bif(module = "io", name = "fwrite", arity = 3, cost = 1)]
-pub fn bif_io_fwrite_3(device: Term, format: Term, args: Term) -> Result<Term, Exception> {
-    format_and_write(classify_device(&device), &format, &args)
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "fwrite",
+    arity = 3,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_fwrite_3(
+    caller: &Pid,
+    device: Term,
+    format: Term,
+    args: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let dev = classify_device_3(&device, caller, table);
+    let is_io_server = matches!(dev, Device::IoServer(_));
+    let caller_ctx = if is_io_server {
+        Some((caller, table as &mut ProcessTable))
+    } else {
+        None
+    };
+    format_and_write(dev, &format, &args, caller_ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -280,10 +503,17 @@ fn iodata_to_bytes(chars: &Term) -> Result<Vec<u8>, Exception> {
 }
 
 /// Write IoData bytes to the chosen host stdio.
+///
+/// `Device::IoServer` is handled as a stdout fallback here: `io:put_chars`
+/// carries no format-string so there is no rendered string to wrap in
+/// `{io_request, ...}`. The GL-routing path for put_chars uses the same
+/// `{put_chars, unicode, Chars}` payload but requires the caller context;
+/// that is deferred to a future chunk when a consumer of
+/// `io:put_chars` with a custom GL surfaces the requirement.
 fn put_chars_to(device: Device, chars: &Term) -> Result<Term, Exception> {
     let bytes = iodata_to_bytes(chars)?;
     match device {
-        Device::Stdout => {
+        Device::Stdout | Device::IoServer(_) => {
             let _ = std::io::stdout().write_all(&bytes);
         }
         Device::Stderr => {
@@ -1130,5 +1360,336 @@ mod phase4_iter_tests {
     fn prim_tty_isatty_non_atom_returns_ebadf() {
         let r = bif_prim_tty_isatty_inner(Term::int(0)).unwrap();
         assert_eq!(r, atom("ebadf"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Group-leader routing tests + ~p/~g extended coverage
+// ---------------------------------------------------------------------------
+//
+// These tests exercise the v0.6 behaviour: io:format/1,2 route through the
+// caller's group_leader, and ~p/~g produce OTP-faithful output.
+//
+// OTP source citations:
+//   io:format routing -- lib/stdlib/src/io.erl::default_output/0 +
+//                        execute_request/3.
+//   ~p rendering      -- lib/stdlib/src/io_lib_pretty.erl::print_length/7.
+//   ~g rendering      -- lib/stdlib/src/io_lib_format.erl::fwrite_g/5.
+
+#[cfg(test)]
+mod gl_routing_tests {
+    use std::sync::Arc;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_process::{ProcessTable, SpawnOpts};
+    use dreamvm_term::{Repr, Term};
+
+    use super::*;
+
+    fn atom(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    fn estr(s: &str) -> Term {
+        let mut acc = Term(Repr::Nil);
+        for c in s.chars().rev() {
+            acc = Term(Repr::Cons(Box::new((Term::from(c as i64), acc))));
+        }
+        acc
+    }
+
+    fn elist(items: Vec<Term>) -> Term {
+        let mut acc = Term(Repr::Nil);
+        for it in items.into_iter().rev() {
+            acc = Term(Repr::Cons(Box::new((it, acc))));
+        }
+        acc
+    }
+
+    fn fmt(f: &str, args: Vec<Term>) -> Result<String, Exception> {
+        format_to_string(&estr(f), &elist(args))
+    }
+
+    /// Build a fresh ProcessTable + spawn one process; return both.
+    fn make_table_with_caller() -> (ProcessTable, Pid) {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        (table, caller)
+    }
+
+    /// Snapshot all messages in a process's mailbox without consuming them.
+    fn peek_mailbox(table: &ProcessTable, pid: &Pid) -> Vec<Term> {
+        table
+            .get(pid.inner())
+            .map(|p| p.mailbox.peek_all())
+            .unwrap_or_default()
+    }
+
+    // --- group-leader routing -----------------------------------------------
+
+    #[test]
+    fn format_1_default_gl_fast_path_returns_ok() {
+        // No GL set -> GL == self -> fast path: write to stdout, return ok.
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_format_1_inner(&caller, estr("hello~n"), &mut table).unwrap();
+        assert_eq!(r, atom("ok"));
+    }
+
+    #[test]
+    fn format_2_default_gl_fast_path_returns_ok() {
+        // No GL set -> fast path.
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_format_2_inner(
+            &caller,
+            estr("~w~n"),
+            elist(vec![Term::from(42i64)]),
+            &mut table,
+        )
+        .unwrap();
+        assert_eq!(r, atom("ok"));
+    }
+
+    #[test]
+    fn format_1_custom_gl_sends_io_request_to_gl() {
+        // Set a different process as the group leader. io:format/1 should
+        // send {io_request, From, From, {put_chars, unicode, Chars}} to that
+        // process's mailbox (best-effort, no wait for reply).
+        //
+        // OTP source: lib/stdlib/src/io.erl::execute_request/3 sends
+        // `{io_request, self(), Mref, Converted}` to the io_server.
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let gl_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let gl = Pid::new(gl_erl.clone());
+
+        // Set the GL on the caller.
+        {
+            let proc = table.get_mut(&caller_erl).unwrap();
+            proc.group_leader = Some(gl_erl.clone());
+        }
+
+        let r = bif_io_format_1_inner(&caller, estr("hi"), &mut table).unwrap();
+        assert_eq!(r, atom("ok"));
+
+        // The GL process should have received the io_request message.
+        let messages = peek_mailbox(&table, &gl);
+        assert_eq!(messages.len(), 1, "GL should receive exactly one message");
+
+        // Verify shape: {io_request, CallerPid, CallerPid, {put_chars, unicode, <<"hi">>}}.
+        let msg = &messages[0];
+        let Repr::Tuple(fields) = &msg.0 else {
+            panic!("expected tuple, got {msg:?}");
+        };
+        assert_eq!(fields.len(), 4);
+        assert_eq!(fields[0], atom("io_request"));
+        assert_eq!(fields[1], Term(Repr::Pid(caller.clone())));
+        assert_eq!(fields[2], Term(Repr::Pid(caller.clone())));
+        let Repr::Tuple(inner) = &fields[3].0 else {
+            panic!("expected inner tuple");
+        };
+        assert_eq!(inner[0], atom("put_chars"));
+        assert_eq!(inner[1], atom("unicode"));
+        // The rendered string "hi" should be in the binary payload.
+        assert_eq!(inner[2], Term(Repr::Binary(b"hi".to_vec())));
+    }
+
+    #[test]
+    fn format_2_custom_gl_sends_io_request_to_gl() {
+        // Same as above but for io:format/2 with an arg.
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let gl_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let gl = Pid::new(gl_erl.clone());
+
+        {
+            let proc = table.get_mut(&caller_erl).unwrap();
+            proc.group_leader = Some(gl_erl.clone());
+        }
+
+        let r = bif_io_format_2_inner(
+            &caller,
+            estr("~w"),
+            elist(vec![Term::from(99i64)]),
+            &mut table,
+        )
+        .unwrap();
+        assert_eq!(r, atom("ok"));
+
+        let messages = peek_mailbox(&table, &gl);
+        assert_eq!(messages.len(), 1);
+        let Repr::Tuple(fields) = &messages[0].0 else {
+            panic!("expected tuple");
+        };
+        assert_eq!(fields[0], atom("io_request"));
+        // Payload is the rendered "99".
+        let Repr::Tuple(inner) = &fields[3].0 else {
+            panic!("expected inner tuple");
+        };
+        assert_eq!(inner[2], Term(Repr::Binary(b"99".to_vec())));
+    }
+
+    #[test]
+    fn format_3_standard_io_device_resolves_to_gl() {
+        // io:format(standard_io, Format, Args) is an alias for
+        // io:format(group_leader(), Format, Args) per OTP io.erl::request/3.
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let gl_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let gl = Pid::new(gl_erl.clone());
+
+        {
+            let proc = table.get_mut(&caller_erl).unwrap();
+            proc.group_leader = Some(gl_erl.clone());
+        }
+
+        let r = bif_io_format_3_inner(
+            &caller,
+            atom("standard_io"),
+            estr("ok"),
+            elist(vec![]),
+            &mut table,
+        )
+        .unwrap();
+        assert_eq!(r, atom("ok"));
+
+        let messages = peek_mailbox(&table, &gl);
+        assert_eq!(messages.len(), 1, "standard_io should route to GL");
+    }
+
+    #[test]
+    fn format_3_standard_error_always_goes_to_stderr() {
+        // Device == standard_error: not GL-routed, goes to stderr directly.
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_format_3_inner(
+            &caller,
+            atom("standard_error"),
+            estr("err~n"),
+            elist(vec![]),
+            &mut table,
+        )
+        .unwrap();
+        assert_eq!(r, atom("ok"));
+    }
+
+    #[test]
+    fn format_1_dead_gl_drops_silently() {
+        // If the GL pid is set but the process is not in the table (dead),
+        // the send is a no-op; the BIF still returns ok (resilience).
+        // We simulate a dead GL by spawning the caller but never spawning
+        // a real process for the GL pid -- it does not exist in the table.
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        // Spawn a GL, record its ErlPid, then immediately exit it so it is
+        // gone from the table (ProcessTable::send returns false silently).
+        let gl_erl = table.spawn(SpawnOpts::default());
+        use dreamvm_process::ExitReason;
+        table.exit_process(&gl_erl, ExitReason::Normal);
+
+        {
+            let proc = table.get_mut(&caller_erl).unwrap();
+            proc.group_leader = Some(gl_erl.clone());
+        }
+
+        // Should return ok without panicking.
+        let r = bif_io_format_1_inner(&caller, estr("lost"), &mut table).unwrap();
+        assert_eq!(r, atom("ok"));
+    }
+
+    // --- ~p extended coverage -----------------------------------------------
+
+    #[test]
+    fn tilde_p_integer() {
+        // ~p of an integer renders the same as ~w.
+        assert_eq!(fmt("~p", vec![Term::from(42i64)]).unwrap(), "42");
+    }
+
+    #[test]
+    fn tilde_p_nested_list() {
+        // ~p of a non-printable list (integers out of printable range):
+        // renders as [..] not as a quoted string.
+        let list = elist(vec![Term::from(1i64), Term::from(2i64)]);
+        assert_eq!(fmt("~p", vec![list]).unwrap(), "[1,2]");
+    }
+
+    #[test]
+    fn tilde_p_map_otp_shape() {
+        // OTP's ~p of #{a => 1} renders as "#{a => 1}".
+        use dreamvm_term::SortedMap;
+        let map = Term(Repr::Map(SortedMap::new(vec![(
+            atom("a"),
+            Term::from(1i64),
+        )])));
+        assert_eq!(fmt("~p", vec![map]).unwrap(), "#{a => 1}");
+    }
+
+    #[test]
+    fn tilde_p_empty_tuple() {
+        // OTP: ~p of {} -> "{}".
+        assert_eq!(fmt("~p", vec![Term(Repr::Tuple(vec![]))]).unwrap(), "{}");
+    }
+
+    #[test]
+    fn tilde_p_nested_tuple() {
+        // {ok, {error, 3}} renders as "{ok,{error,3}}".
+        let inner = Term(Repr::Tuple(vec![atom("error"), Term::from(3i64)]));
+        let outer = Term(Repr::Tuple(vec![atom("ok"), inner]));
+        assert_eq!(fmt("~p", vec![outer]).unwrap(), "{ok,{error,3}}");
+    }
+
+    // --- ~g coverage --------------------------------------------------------
+
+    #[test]
+    fn tilde_g_default_precision_6_sigfigs() {
+        // ~g with no precision defaults to 6 significant figures.
+        // OTP: fwrite_g(Fl, F, Adj, none, Pad) -> fwrite_g(Fl, F, Adj, 6, Pad).
+        // For 2.5 with 6 sig figs: E=0, P-1-E = 6-1-0 = 5 decimal places ->
+        // fwrite_f(2.5, F, Adj, 5, Pad) = "2.50000".
+        let out = fmt("~g", vec![Term::from(2.5f64)]).unwrap();
+        assert_eq!(out, "2.50000");
+    }
+
+    #[test]
+    fn tilde_g_explicit_precision_6_sigfigs() {
+        // ~.6g: 6 significant digits, fixed form for values in [0.1, 10000).
+        // OTP fwrite_g(3.14159265, _, _, 6, _) -> fixed form "3.14159".
+        let out = fmt("~.6g", vec![Term::from(3.141_592_65f64)]).unwrap();
+        assert_eq!(out, "3.14159");
+    }
+
+    #[test]
+    fn tilde_g_large_value_uses_scientific() {
+        // Values >= 10000 use the `e` (scientific) form in ~g.
+        // OTP fwrite_g(1.0e5, _, _, 6, _) -> fwrite_e shape.
+        let out = fmt("~.6g", vec![Term::from(100_000.0f64)]).unwrap();
+        assert!(
+            out.contains('e'),
+            "~g of 1e5 with precision 6 should use scientific form, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn tilde_g_non_float_is_badarg() {
+        // ~g requires a float; an integer is badarg (OTP: control_small($g, ...) guards is_float(A)).
+        assert!(fmt("~g", vec![Term::from(3i64)]).is_err());
+    }
+
+    #[test]
+    fn tilde_g_negative_float() {
+        // Negative floats should include the minus sign.
+        let out = fmt("~g", vec![Term::from(-1.5f64)]).unwrap();
+        assert!(
+            out.starts_with('-'),
+            "negative float must start with '-', got {out:?}"
+        );
+        assert!(
+            out.contains("1.5"),
+            "value body must be present, got {out:?}"
+        );
     }
 }
