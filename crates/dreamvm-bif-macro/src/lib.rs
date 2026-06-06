@@ -13,6 +13,82 @@
 //! }
 //! ```
 //!
+//! ## `_inner` / `_shim` suffix convention
+//!
+//! Every `#[bif(...)]` invocation generates two callables beyond the per-pool
+//! monomorphized wrapper (`bif_X_bif`):
+//!
+//! ### `bif_X_inner`
+//!
+//! The user's original function body, renamed. Carries the user's exact
+//! parameter list and return type (`Result<Term, Exception>` for normal BIFs,
+//! `Result<BifReturn, Exception>` for trapping BIFs, etc.).
+//!
+//! **Intended callers**: unit tests and cross-BIF chaining (one BIF
+//! delegating to another's logic directly, without going through the
+//! registry). Using `_inner` from another BIF is the correct pattern for
+//! intra-crate delegation -- it calls the raw function without arity
+//! assertion overhead and gives back the original return type.
+//!
+//! **Not intended for**: interp dispatch code. The interpreter must go
+//! through `BifTable::dispatch` so reduction accounting and `BifReturn`
+//! wrapping are applied uniformly.
+//!
+//! ### `bif_X_shim`
+//!
+//! A thin registry-adapter wrapper. Its signature depends on the BIF kind:
+//!
+//! Normal BIF (`wants_process = false`):
+//! ```text
+//! pub fn bif_X_shim(args: &[Term]) -> Result<BifReturn, Exception>
+//! ```
+//!
+//! Process-aware BIF (`wants_process = true`):
+//! ```text
+//! pub fn bif_X_shim(
+//!     caller: <caller_type>,
+//!     args: &[Term],
+//!     table: <table_type>,
+//! ) -> Result<BifReturn, Exception>
+//! ```
+//!
+//! The shim asserts arity (`debug_assert_eq!`), clones args out of the slice,
+//! and calls `_inner`. It does NOT charge reductions or catch panics; those
+//! live on the `_bif` wrapper used by the pool/JIT dispatch path.
+//!
+//! **Intended callers**: `BIF_REGISTRY` and `PROCESS_BIF_REGISTRY` field
+//! initialisers (`func: bif_X_shim`). That is the only sanctioned call site.
+//! The BIF table resolves a shim at dispatch time; the interp never calls a
+//! shim directly by name.
+//!
+//! **PITFALL -- do not call `_shim` from interp dispatch code or from another
+//! BIF body.** Doing so couples two BIFs through the registry adapter layer,
+//! bypasses the intended call path, and silently skips reduction accounting.
+//! If one BIF needs to invoke another's logic:
+//! - Use `bif_X_inner(...)` directly (correct for intra-crate chaining).
+//! - Or restructure the shared logic into a plain helper function that both
+//!   BIFs call (preferred when the shared path is non-trivial).
+//!
+//! `cargo xtask check-shim-callers` enforces this rule: it reports every
+//! source file outside `BIF_REGISTRY`/`PROCESS_BIF_REGISTRY` declarations,
+//! the macro crate itself, and test files that contains a direct `_shim(`
+//! call expression.
+//!
+//! ### Neither suffix -- `bif_X_bif`
+//!
+//! The per-pool monomorphized wrapper (generic over `P: SchedulingPolicy`)
+//! is the dispatch-loop entry point. The pool calls `bif_X_bif` directly;
+//! it charges reductions and catches panics. Do not call this from BIF body
+//! code; it is generated for the pool/JIT path only.
+//!
+//! ### Summary table
+//!
+//! | Callable      | Signature shape            | Intended caller             |
+//! |---------------|----------------------------|-----------------------------|
+//! | `bif_X_inner` | user's original signature  | unit tests, cross-BIF chain |
+//! | `bif_X_shim`  | `&[Term] -> BifReturn`     | BIF_REGISTRY field only     |
+//! | `bif_X_bif`   | `<P, Proc>(...) -> Term`   | pool / JIT dispatch path    |
+//!
 //! ## Generated code shape (normal BIF)
 //!
 //! For the example above the macro emits approximately:

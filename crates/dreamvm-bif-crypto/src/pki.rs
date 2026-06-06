@@ -50,7 +50,7 @@
 use std::sync::OnceLock;
 
 use dreamvm_bif_macro::bif;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Atom;
 use num_bigint::BigUint;
@@ -769,17 +769,9 @@ pub fn bif_pk_verify_4(
     let (algo_str, crypto_key) = format_verify_key(&key)?;
     let algo = Term::atom(Atom::from_utf8(algo_str.as_bytes()).expect("ascii"));
 
-    // Delegate to crypto:verify/5 shim (synchronous; Trap is unreachable).
-    let args = [algo, digest_type, msg, signature, crypto_key];
-    match crate::pubkey::bif_verify_5_shim(&args) {
-        Ok(BifReturn::Term(t)) => Ok(t),
-        Ok(BifReturn::ApplyFunCall { .. }) => {
-            // crypto:verify/5 never returns ApplyFunCall.
-            Err(Exception::error(Term::atom(atom_badarg().clone())))
-        }
-        Ok(BifReturn::Trap(_)) => Err(Exception::error(Term::atom(atom_badarg().clone()))),
-        Err(e) => Err(e),
-    }
+    // Delegate to crypto:verify/5 inner function (intra-crate chaining via
+    // _inner, not _shim -- see dreamvm-bif-macro crate doc for the convention).
+    crate::pubkey::bif_verify_5_inner(algo, digest_type, msg, signature, crypto_key)
 }
 
 /// Convert an OTP key record to `(algorithm, crypto_key_list)` for `crypto:verify/5`.
