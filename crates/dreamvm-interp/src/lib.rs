@@ -3252,12 +3252,18 @@ fn dispatch_erts_internal_bif(
         // erts_internal:erase_persistent_terms/0
         //
         // OTP: clears the entire persistent_term table. Called by
-        // `erl_init.erl::stop/0` very early in boot AND during hot-restart.
+        // `erl_init.erl` during boot and on hot-restart.
         //
         // DREAM: route through the per-VM PersistentTermTable on
-        // `ProcessBifCtx::persistent_term_table`. If the table handle is
-        // absent (off-slot dispatch), return `ok` as a no-op -- the BIF
-        // stub in `dreamvm-bif-erlang::erts_internal` has the same contract.
+        // `ProcessBifCtx::persistent_term_table`.
+        //
+        // This arm is reached only when `proc_ctx` is present (the
+        // `and_then` guard in `try_intercept_runtime_bif` ensures that).
+        // When `proc_ctx` is absent the BIF table fallback runs instead;
+        // `bif_erts_internal_erase_persistent_terms` in `dreamvm-bif-erlang`
+        // is that fallback and returns `ok` (correct: no table is reachable
+        // without a scheduler context). No stub duplication: the two bodies
+        // complement each other across distinct dispatch paths.
         //
         // OTP source: `erts/preloaded/src/erts_internal.erl::erase_persistent_terms/0`;
         // `erts/emulator/beam/erl_bif_persistent.c::erts_internal_erase_persistent_terms_0`.
@@ -7135,9 +7141,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Callers must have already verified `is_pdict_intercept(func_name, arity)`
     /// returns true (the unmatched arm panics).
     ///
-    /// The /0 forms are intercept-only (they read the running process pdict
-    /// and would not be expressible as a stateless BIF); the /1+ forms exist
-    /// in the static BIF registry as stub bodies that route here.
+    /// The /0 forms have no BIF-table entries (they need process state and
+    /// cannot be expressed as stateless BIFs). The /1+ forms have BIF-table
+    /// registrations kept for IR-lowering BifRef (`get/1`) and
+    /// `erlang:is_builtin/3` BEAM compat (`get/1`, `put/2`); their bodies
+    /// are `unreachable!()` because this intercept always fires before
+    /// `bif_table.dispatch` / `bif_table.lookup` is reached.
     /// OTP: `bif.c` get_0 / get_1 / put_2 / erase_0 / erase_1 / get_keys_0 /
     /// get_keys_1 in `erts/emulator/beam/bif.c`.
     fn dispatch_pdict_intercept(&mut self, func_name: &str, arity: u32) {
@@ -8422,9 +8431,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(res) = self.try_intercept_hibernate(module_name, func_name, dest.arity) {
             return res;
         }
-        // Pdict intercept: erlang:{get,put,erase,get_keys}. The /0 forms are
-        // intercept-only (they read the live process pdict); the /1+ forms
-        // have stub bodies in the static BIF registry that route here.
+        // Pdict intercept: erlang:{get,put,erase,get_keys}. All arities are
+        // handled here before the BIF table is consulted. The /0 forms have
+        // no BIF-table entries. The /1+ forms have BIF-table entries whose
+        // registrations are kept for IR-lowering BifRef (get/1) and
+        // erlang:is_builtin/3 BEAM compat (get/1, put/2); their bodies are
+        // unreachable!() because this intercept always fires first.
         // Helper is shared with op_call_ext_only's tail-call path.
         if module_name == "erlang" && Self::is_pdict_intercept(func_name, dest.arity) {
             self.dispatch_pdict_intercept(func_name, dest.arity);

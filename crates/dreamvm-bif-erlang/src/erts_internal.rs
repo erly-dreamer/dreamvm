@@ -43,7 +43,7 @@
 //! | `erts_internal:map_hashmap_children/1` | WIRED | Hashmap node children list |
 //! | `erts_internal:beamfile_chunk/2` | WIRED | Decode a named chunk from a .beam binary |
 //! | `erts_internal:beamfile_module_md5/1` | WIRED | MD5 of module chunk |
-//! | `erts_internal:erase_persistent_terms/0` | WIRED | Clear persistent-term table |
+//! | `erts_internal:erase_persistent_terms/0` | WIRED | Authoritative path: `dreamvm-interp::dispatch_erts_internal_bif`; BIF-layer body is off-slot fallback |
 //! | `erts_internal:processes_next/1` | STUB | Honest stub; full iteration deferred |
 //! | `erts_internal:dynamic_node_name/0` | WIRED | Reads `VmRegistries::is_alive` (dynamic naming mode flag) |
 //! | `erts_internal:dynamic_node_name/1` | WIRED (task #123) | Sets/clears `VmRegistries::is_alive`; enables `is_alive/0` for dynamic nodes |
@@ -789,8 +789,25 @@ pub fn bif_erts_internal_beamfile_module_md5(beam_binary: Term) -> Result<Term, 
 /// `erts_internal:erase_persistent_terms() -> ok`.
 ///
 /// Clears the persistent-term table. Called from `erl_init.erl` during VM
-/// init to ensure a clean slate. DREAM's persistent-term table lives in
-/// `dreamvm-persistent-term`; the BIF here delegates to its clear function.
+/// init to ensure a clean slate.
+///
+/// **Dispatch architecture (two paths):**
+///
+/// - **Scheduler path (proc_ctx present):** `dispatch_erts_internal_bif` in
+///   `dreamvm-interp` intercepts the `call_ext` before the BIF table is
+///   consulted. It calls `PersistentTermTable::erase_all()` directly via
+///   `ProcessBifCtx::persistent_term_table`. This is the authoritative path
+///   for all scheduler-driven calls including the boot sequence.
+///
+/// - **Off-slot path (proc_ctx absent):** `try_intercept_runtime_bif` in
+///   `dreamvm-interp` requires `proc_ctx` to be present and returns `None`
+///   when it is not, falling through to the BIF table. This function is then
+///   called. With no `ProcessBifCtx` there is no `PersistentTermTable`
+///   reachable, so returning `ok` (no-op) is the correct answer: nothing
+///   can have been stored without a scheduler context.
+///
+/// **Registration:** kept for `erlang:is_builtin/3` BEAM compat -- OTP
+/// returns `true` for `erlang:is_builtin(erts_internal, erase_persistent_terms, 0)`.
 ///
 /// OTP source: `erts/preloaded/src/erl_init.erl:53`;
 /// `erts/emulator/beam/erl_bif_persistent.c` `erase_persistent_terms_0`.
@@ -801,15 +818,9 @@ pub fn bif_erts_internal_beamfile_module_md5(beam_binary: Term) -> Result<Term, 
     cost = 1
 )]
 pub fn bif_erts_internal_erase_persistent_terms() -> Result<Term, Exception> {
-    // Persistent-term state is managed by the interp layer; at the BIF layer
-    // we cannot reach the table directly. The call is a no-op here -- in
-    // practice `erl_init.erl` calls this very early in boot before any
-    // persistent terms have been set, so the no-op is correct for the boot
-    // path. The interp layer will drain any pending erase on context switch.
-    //
-    // Engineering note: a proper implementation would call through a
-    // per-VM handle (like the cookie store pattern in lifecycle.rs). Deferred
-    // until the multi-scheduler refactor supplies the right seam.
+    // Off-slot fallback only: no PersistentTermTable is reachable without a
+    // ProcessBifCtx, so there is nothing to clear. Return ok. The scheduler
+    // path is handled by dispatch_erts_internal_bif in dreamvm-interp.
     Ok(ok())
 }
 

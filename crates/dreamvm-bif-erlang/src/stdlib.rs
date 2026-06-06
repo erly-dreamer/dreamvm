@@ -10,14 +10,20 @@
 //!   max/2, min/2, and/2, or/2, get/1, put/2, raise/2, node/1.
 //! - `erts/emulator/beam/erl_map.c` -- map_size/1, map_get/2, is_map_key/2.
 //!
-//! ## Process dictionary stubs (v0.4)
+//! ## Process dictionary registrations
 //!
-//! `erlang:get/1` and `erlang:put/2` are process-context BIFs that need
-//! access to the calling process's dictionary. At v0.4, these are registered
-//! in the static `BIF_REGISTRY` (for IR lowering) as stubs that return
-//! `undefined`/`ok` respectively. The interpreter's `Bif1`/`Bif2` dispatch
-//! arms check `proc_ctx` and override these stubs with real process-dict
-//! access when a `ProcessBifCtx` is available.
+//! `erlang:get/1` and `erlang:put/2` appear in `BIF_REGISTRY` but their
+//! bodies are unreachable at runtime. The registrations are kept for:
+//!
+//! - `erlang:get/1`: IR lowering needs a `BifRef` index because the OTP
+//!   compiler emits a `bif` opcode for this MFA; and `erlang:is_builtin/3`
+//!   BEAM compat.
+//! - `erlang:put/2`: `erlang:is_builtin/3` BEAM compat only (`put/2`
+//!   compiles to `call_ext`, not `bif2`, so no `BifRef` is needed).
+//!
+//! Both calls are handled by the `dispatch_pdict_intercept` / `try_pdict_bif_1`
+//! paths in `dreamvm-interp` **before** the BIF table is consulted. The
+//! function bodies below are `unreachable!` to catch any future regression.
 //!
 //! ## Node stub (v0.4)
 //!
@@ -1188,38 +1194,71 @@ pub fn bif_make_ref_0() -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// erlang:get/1 (process-dictionary stub)
+// erlang:get/1 (process-dictionary -- interp intercept is authoritative)
 // ---------------------------------------------------------------------------
 
 /// `erlang:get/1` -- fetch a value from the process dictionary.
 ///
-/// v0.4 stub: always returns `undefined`. The interpreter's `Bif1` dispatch
-/// arm overrides this with real process-dictionary access when `proc_ctx` is
-/// available. The stub exists only to satisfy IR lowering's BIF resolver.
+/// **This registration exists for two reasons; the body is unreachable at
+/// runtime:**
 ///
-/// OTP source: `bif.c` `get_1`.
+/// 1. **IR lowering.** The OTP compiler emits a `bif` opcode (DREAM's
+///    `Instruction::Bif1`) for `erlang:get/1`. IR lowering resolves the MFA
+///    to a `BifRef` index via `bif_resolver`; that resolution requires an
+///    entry here or lowering fails with `IrError::UnknownBif`.
+///
+/// 2. **`erlang:is_builtin/3` BEAM compat.** OTP returns `true` for
+///    `erlang:is_builtin(erlang, get, 1)`; `is_builtin_by_idx` consults
+///    `BIF_REGISTRY`, so the entry must stay.
+///
+/// The actual dispatch is handled by `Dispatcher::try_pdict_bif_1` in
+/// `dreamvm-interp`, which intercepts all `Bif1` calls to pdict BIFs
+/// **before** `bif_table.dispatch` is reached. The body below is dead code.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `get_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 1, cost = 1)]
 pub fn bif_get_1(_key: Term) -> Result<Term, Exception> {
-    // v0.4: process-dict lookup is overridden by the interpreter when proc_ctx
-    // is available. This stub satisfies IR lowering's BIF resolver requirement.
-    Ok(atom_undefined())
+    // Interp intercept (try_pdict_bif_1) fires before bif_table.dispatch for
+    // every Bif1 opcode targeting erlang:get/1. This body is unreachable at
+    // runtime. If somehow reached, panic rather than silently returning a
+    // wrong answer.
+    unreachable!(
+        "erlang:get/1 body reached -- interp intercept (try_pdict_bif_1) \
+         should have handled this call; registration exists for IR-lowering \
+         BifRef and erlang:is_builtin/3 BEAM compat only"
+    )
 }
 
 // ---------------------------------------------------------------------------
-// erlang:put/2 (process-dictionary stub)
+// erlang:put/2 (process-dictionary -- interp intercept is authoritative)
 // ---------------------------------------------------------------------------
 
 /// `erlang:put/2` -- store a key-value pair in the process dictionary.
 ///
-/// v0.4 stub: always returns `undefined` (the old value). The interpreter's
-/// `Bif2` dispatch arm overrides this with real process-dictionary access when
-/// `proc_ctx` is available. The stub exists only to satisfy IR lowering.
+/// **This registration exists for `erlang:is_builtin/3` BEAM compat; the body
+/// is unreachable at runtime.**
 ///
-/// OTP source: `bif.c` `put_2`.
+/// OTP returns `true` for `erlang:is_builtin(erlang, put, 2)`;
+/// `is_builtin_by_idx` consults `BIF_REGISTRY`, so the entry must stay.
+///
+/// `erlang:put/2` compiles to `call_ext` / `call_ext_only` (never `bif2`), so
+/// no `BifRef` index is needed for IR lowering. The actual dispatch is handled
+/// by `Dispatcher::dispatch_pdict_intercept` in `dreamvm-interp`, which
+/// intercepts all `call_ext` calls to pdict BIFs **before** `bif_table.lookup`
+/// is reached. The body below is dead code.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `put_2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "put", arity = 2, cost = 1)]
 pub fn bif_put_2(_key: Term, _val: Term) -> Result<Term, Exception> {
-    // v0.4: overridden by the interpreter when proc_ctx is available.
-    Ok(atom_undefined())
+    // Interp intercept (dispatch_pdict_intercept) fires before bif_table.lookup
+    // for every call_ext targeting erlang:put/2. This body is unreachable at
+    // runtime. If somehow reached, panic rather than silently returning a
+    // wrong answer.
+    unreachable!(
+        "erlang:put/2 body reached -- interp intercept (dispatch_pdict_intercept) \
+         should have handled this call; registration exists for erlang:is_builtin/3 \
+         BEAM compat only"
+    )
 }
 
 // ---------------------------------------------------------------------------
