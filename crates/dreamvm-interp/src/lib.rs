@@ -1998,6 +1998,21 @@ fn dispatch_net_kernel(func_name: &str, arity: u32, init_args: Option<&InitArgs>
                 erly_symbols::Atom::from_utf8(answer).expect("static atom"),
             ))
         }
+        // net_kernel:dflag_unicode_io(Pid) -> boolean()
+        //
+        // OTP's io.erl bc_req/3 calls this to decide whether the target
+        // I/O server's node supports Unicode I/O.  In DREAM, local
+        // file_io_server processes always run in the same VM and always
+        // support Unicode; return `true` unconditionally.
+        //
+        // Without this intercept, the call autoloads net_kernel.beam,
+        // which attempts gen_server:call({net_kernel, ...}) -- a registered
+        // name that is not running -- and hangs or raises noproc.
+        //
+        // OTP source: lib/kernel/src/net_kernel.erl dflag_unicode_io/1.
+        ("dflag_unicode_io", 1) => Some(Term::atom(
+            erly_symbols::Atom::from_utf8(b"true").expect("static atom"),
+        )),
         _ => None,
     }
 }
@@ -2296,31 +2311,19 @@ fn dispatch_erl_prim_loader(
     }
 }
 
-/// Intercept a `file:Func/Arity` external call.
+/// Intercept a `file:Func/Arity` external call for the subset that can be
+/// handled directly via `prim_file:*` BIFs without a running `file_server_2`.
 ///
-/// `file.erl` in OTP routes most operations through `gen_server:call(file_server_2,
-/// Req)`. DREAM has no `file_server_2` gen_server process at the interpreter level
-/// (see `docs/crates/dreamvm-bif-file.md` Deferred section and Chain A in
-/// `docs/process/v0.6-sequencing.md`). This intercept provides the same public
-/// `file:*` API by delegating directly to the registered `prim_file:*` BIFs,
-/// bypassing the gen_server protocol entirely.
+/// With `file_server_2` running (B2 green), `file:open/2`, `file:write/2`, and
+/// `file:close/1` fall through here as `None` and are handled by OTP's
+/// `file.beam` via the gen_server/io_request protocol.  Only stateless,
+/// whole-file operations (read_file, write_file, stat, delete, rename, etc.)
+/// are intercepted -- they delegate directly to `prim_file:*` BIFs, which is
+/// safe regardless of `file_server_2` state.
 ///
-/// Returns `Some(Ok(term))` for handled MFAs; `Some(Err(exc))` for errors;
-/// `None` to fall through to the module table (which would autoload `file.beam`
-/// and attempt the gen_server protocol -- failing without a running `file_server_2`).
-///
-/// ## file_server_2 dependency (Chain A)
-///
-/// The full OTP `file:*` API surface goes through `file_server_2`. OTP code that
-/// calls `file:open/2` with streaming semantics receives a `file_io_server` Pid
-/// back, not a `#file_descriptor{}` -- the `file_io_server` is a separate process
-/// started by `file_server_2`. DREAM's intercept covers the most common subset
-/// (whole-file reads/writes, stat, delete, rename, mkdir, symlinks, streaming
-/// prim_file handle open/write/close) and defers the `file_io_server` streaming
-/// path to Chain A. Any `file:*` MFA not in this list falls through to the
-/// autoload chain; if `file.beam` is not on the path or `file_server_2` is not
-/// registered, the call raises `undef` or `noproc` -- a loud signal, not a silent
-/// wrong answer.
+/// Returns `Some(Ok(term))` for handled MFAs; `Some(Err(exc))` for BIF errors;
+/// `None` to fall through to the module table (autoloads `file.beam`, which
+/// routes through `file_server_2`; loud `noproc` if not registered).
 ///
 /// Reference: `lib/kernel/src/file.erl` + `lib/kernel/src/file_server.erl`.
 fn dispatch_file_bif(
@@ -2400,22 +2403,19 @@ fn dispatch_file_bif(
         ("make_link", 2) => delegate(bif_table, "make_link", args),
         // file:make_symlink(Existing, New) -> ok | {error, Posix}
         ("make_symlink", 2) => delegate(bif_table, "make_symlink", args),
-        // file:open(Filename, Modes) -> {ok, #file_descriptor{}} | {error, Posix}
+        // file:open/2, file:write/2, file:close/1 -- fall through to file.beam.
         //
-        // Returns a prim_file #file_descriptor{} handle (DREAM-native Resource).
-        // file:write/2 and file:close/1 call prim_file:write/2 and prim_file:close/1
-        // via the #file_descriptor{module=prim_file} dispatch in file.erl.
-        // The file_io_server streaming path (OTP's Pid-based IoDevice) is deferred
-        // to Chain A (file_server_2 as a proper gen_server process).
-        ("open", 2) => delegate(bif_table, "open", args),
-        // file:write(Fd, Data) -> ok | {error, Posix}
-        // Note: Fd is a #file_descriptor{module=prim_file,...} from file:open/2.
-        // file.erl:1789 dispatches to Module:write(Handle, Bytes) = prim_file:write/2.
-        // We intercept here for callers that call file:write/2 directly with a Fd
-        // obtained from our file:open/2 intercept.
-        ("write", 2) => delegate(bif_table, "write", args),
-        // file:close(Fd) -> ok | {error, Posix}
-        ("close", 1) => delegate(bif_table, "close", args),
+        // With file_server_2 running (B2 green), file:open/2 routes through
+        // file_server_2 -> file_io_server:start_link and returns {ok, IoPid}.
+        // file:write/2 and file:close/1 dispatch via the Pid-based IoDevice path
+        // in file.erl (io_request protocol).  Intercepting these with
+        // prim_file:open/write/close bypasses the gen_server round-trip and
+        // returns a #file_descriptor{} Resource instead of a Pid -- breaking
+        // any caller that checks is_pid(Fd) or sends io_request messages.
+        //
+        // These were previously intercepted pre-B3 when file_server_2 was not
+        // yet running.  B3 green means they must fall through.
+        //
         // file:copy(Source, Destination) -> {ok, BytesCopied} | {error, Reason}
         //
         // Implemented via prim_file:read_file/1 + prim_file:write_file/2 for
@@ -6568,9 +6568,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `gen_server:call` to the (unregistered) `net_kernel` atom, block
     /// on a `receive`, and deadlock the scheduler thread.
     ///
-    /// Currently intercepts: `longnames/0`.  All other `net_kernel:*` calls
-    /// return `None` (fall through to autoload + undef) so missing coverage
-    /// is loud rather than silent.
+    /// Currently intercepts: `longnames/0`, `dflag_unicode_io/1`.  All other
+    /// `net_kernel:*` calls return `None` (fall through to autoload + undef)
+    /// so missing coverage is loud rather than silent.
     fn try_intercept_net_kernel(
         &mut self,
         module_name: &str,
