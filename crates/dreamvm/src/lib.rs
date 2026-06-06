@@ -2361,4 +2361,195 @@ mod tests {
             );
         }
     }
+
+    // -----------------------------------------------------------------------
+    // G5: supervisor strategy probes.
+    //
+    // G1d covers one_for_one (single-child restart); G4 covers one_for_one
+    // max-intensity. The remaining three OTP strategies have no end-to-end
+    // test: one_for_all, rest_for_one, simple_one_for_one.
+    //
+    // G5 adds one fixture pair per missing strategy, each proving the
+    // correct restart semantics via an empirical crash -> observe pattern.
+    //
+    // OTP citations:
+    //   supervisor.erl:restart/4  lib/stdlib/src/supervisor.erl
+    //     one_for_all arm: del_child + restart_multiple_children on all siblings
+    //     rest_for_one arm: split_child + restart_multiple_children on successors
+    //     simple_one_for_one arm: dyn_erase + do_start_child_i + dyn_store
+    //   supervisor.erl:restart_multiple_children/3
+    //   supervisor.erl:split_child/2
+    // -----------------------------------------------------------------------
+
+    /// Helper: extend the supervisor VM with the one_for_all probe fixtures.
+    fn build_one_for_all_vm() -> Vm {
+        let mut vm = build_supervisor_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g5_one_for_all_sup"))
+            .expect("g5_one_for_all_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "g5_one_for_all_driver",
+        ))
+        .expect("g5_one_for_all_driver.beam must load");
+        vm
+    }
+
+    /// Helper: extend the supervisor VM with the rest_for_one probe fixtures.
+    fn build_rest_for_one_vm() -> Vm {
+        let mut vm = build_supervisor_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g5_rest_for_one_sup"))
+            .expect("g5_rest_for_one_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "g5_rest_for_one_driver",
+        ))
+        .expect("g5_rest_for_one_driver.beam must load");
+        vm
+    }
+
+    /// Helper: extend the supervisor VM with the simple_one_for_one probe fixtures.
+    fn build_simple_one_for_one_vm() -> Vm {
+        let mut vm = build_supervisor_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "g5_simple_one_for_one_sup",
+        ))
+        .expect("g5_simple_one_for_one_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "g5_simple_one_for_one_driver",
+        ))
+        .expect("g5_simple_one_for_one_driver.beam must load");
+        vm
+    }
+
+    #[test]
+    fn g5_one_for_all_fixtures_lower_to_ir() {
+        // Structural sanity: g5_one_for_all_sup.beam and
+        // g5_one_for_all_driver.beam must parse and lower to DREAM IR.
+        // If this fails the whole G5 one_for_all suite is moot.
+        let _vm = build_one_for_all_vm();
+    }
+
+    #[test]
+    fn g5_one_for_all_restart_strategy() {
+        // G5 DoD: one_for_all -- when one child crashes, all children restart.
+        //
+        // g5_one_for_all_driver:run/0 drives:
+        //   1. g5_one_for_all_sup:start_link/0 -> {ok, SupPid}
+        //      (two children: counter_a, counter_b, both permanent)
+        //   2. which_children -> record PidA1, PidB1
+        //   3. exit(PidA1, kill) -- crash child A only
+        //   4. Poll which_children until BOTH pids differ from originals:
+        //      PidA2 =/= PidA1  AND  PidB2 =/= PidB1
+        //   5. returns `pass`
+        //
+        // The key assertion is PidB2 =/= PidB1: if the strategy were
+        // one_for_one, only child A would restart; B would keep its pid.
+        //
+        // OTP citation:
+        //   supervisor.erl:restart/4 (one_for_all arm)
+        //   supervisor.erl:restart_multiple_children/3
+        let vm = build_one_for_all_vm();
+        let result = vm
+            .run_scheduled("g5_one_for_all_driver", "run", &[])
+            .expect("g5_one_for_all_driver:run/0 must complete without error");
+
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "g5_one_for_all_driver:run/0 must return `pass`"
+            );
+        } else {
+            panic!(
+                "g5_one_for_all_driver:run/0 must return atom `pass`, got: {:?}",
+                result
+            );
+        }
+    }
+
+    #[test]
+    fn g5_rest_for_one_fixtures_lower_to_ir() {
+        // Structural sanity: g5_rest_for_one_sup.beam and
+        // g5_rest_for_one_driver.beam must parse and lower to DREAM IR.
+        let _vm = build_rest_for_one_vm();
+    }
+
+    #[test]
+    fn g5_rest_for_one_restart_strategy() {
+        // G5 DoD: rest_for_one -- when the middle child crashes, it and all
+        // successors restart; predecessors keep their pids.
+        //
+        // g5_rest_for_one_driver:run/0 drives:
+        //   1. g5_rest_for_one_sup:start_link/0 -> {ok, SupPid}
+        //      (three children in order: counter_a, counter_b, counter_c)
+        //   2. which_children -> record PidA1, PidB1, PidC1
+        //   3. exit(PidB1, kill) -- crash the middle child
+        //   4. Poll until PidB2 =/= PidB1 AND PidC2 =/= PidC1
+        //   5. Assert PidA2 =:= PidA1 (predecessor unchanged)
+        //   6. returns `pass`
+        //
+        // OTP citation:
+        //   supervisor.erl:restart/4 (rest_for_one arm)
+        //   supervisor.erl:split_child/2
+        //   supervisor.erl:restart_multiple_children/3
+        let vm = build_rest_for_one_vm();
+        let result = vm
+            .run_scheduled("g5_rest_for_one_driver", "run", &[])
+            .expect("g5_rest_for_one_driver:run/0 must complete without error");
+
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "g5_rest_for_one_driver:run/0 must return `pass`"
+            );
+        } else {
+            panic!(
+                "g5_rest_for_one_driver:run/0 must return atom `pass`, got: {:?}",
+                result
+            );
+        }
+    }
+
+    #[test]
+    fn g5_simple_one_for_one_fixtures_lower_to_ir() {
+        // Structural sanity: g5_simple_one_for_one_sup.beam and
+        // g5_simple_one_for_one_driver.beam must parse and lower to DREAM IR.
+        let _vm = build_simple_one_for_one_vm();
+    }
+
+    #[test]
+    fn g5_simple_one_for_one_restart_strategy() {
+        // G5 DoD: simple_one_for_one -- dynamic worker pool.
+        //
+        // g5_simple_one_for_one_driver:run/0 drives:
+        //   1. g5_simple_one_for_one_sup:start_link/0 -> {ok, SupPid}
+        //      (template only; no pre-started children)
+        //   2. which_children -> []  (no pre-started children)
+        //   3. supervisor:start_child(SupPid, []) -> {ok, Pid1}
+        //   4. exit(Pid1, kill)
+        //   5. Poll which_children until a child with pid =/= Pid1 appears
+        //   6. returns `pass`
+        //
+        // OTP citation:
+        //   supervisor.erl:handle_call({start_child, EArgs}, ...)
+        //     simple_one_for_one arm: appends EArgs to template MFArgs
+        //   supervisor.erl:restart/4 (simple_one_for_one arm)
+        //     dyn_erase + do_start_child_i + dyn_store
+        let vm = build_simple_one_for_one_vm();
+        let result = vm
+            .run_scheduled("g5_simple_one_for_one_driver", "run", &[])
+            .expect("g5_simple_one_for_one_driver:run/0 must complete without error");
+
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "g5_simple_one_for_one_driver:run/0 must return `pass`"
+            );
+        } else {
+            panic!(
+                "g5_simple_one_for_one_driver:run/0 must return atom `pass`, got: {:?}",
+                result
+            );
+        }
+    }
 }

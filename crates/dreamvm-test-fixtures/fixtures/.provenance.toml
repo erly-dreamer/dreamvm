@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-06T14:45:51Z"
-git_commit   = "9163f1202ed9985598f7bffa3b5a8d3536dc57d9"
+generated_at = "2026-06-06T14:56:26Z"
+git_commit   = "ba22346f4093a70444597fba682e5d0d976e213f"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -62,6 +62,12 @@ g3_code_change_test = "bf0111680b857ad743b953a4296426e2c93bf9c9aee792237603752d9
 g3_statem_cc_test = "5b7235faf618a2c2d93cc8f5c57cf9da225d93edc84af695aca1d76dadbdd160"
 g4_max_restart_driver = "334b76136378f158a0b89e4d815be97fd2417951053e66563f7f8617741acdfb"
 g4_max_restart_sup = "28b421f06d125dc5e5425a3235a5f9e7277bb3fdd63a30b6aaaa9c091329458e"
+g5_one_for_all_driver = "0a3b29d52e00920a61ece7ace1e4fd9ec66a5d5fadee58f8074c05b53387f6e7"
+g5_one_for_all_sup = "e05071e5c2d5bc773e7055a1bdad78597bd2e6d9d7db86fb70ffa17c86e905f2"
+g5_rest_for_one_driver = "69dd0b7b84af2a681fb91220840f5b7777b373164162ea19d83eca68472b5b74"
+g5_rest_for_one_sup = "f99a9dc70c13e9e776bd0b36698cd2ce913523bf7296f4d6a7e9d36b896b1904"
+g5_simple_one_for_one_driver = "a69e372283beb7a0874ecc6d8bf80d5ae198f0b63b933c91893d5ea4018de6bd"
+g5_simple_one_for_one_sup = "3d1ff5339e87f8b7cb17d66c41cc0d37e1d39f21490a0af3f16cec4b5413f680"
 gc_stress = "0093ca377626ebe2ef4ff94fe17470a321b5640797939ac991f0aaaccac5d360"
 gen_event_probe = "2b84b48b0e60fe976d3bb8cb8bba5cbbbc7a9daad9f9baa4f3f502b6aba08218"
 guards = "78930d2b025fa984430df35db3445ef01d8db987b7b106b24f4dd1acb88e563a"

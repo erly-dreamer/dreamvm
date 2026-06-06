@@ -49,6 +49,17 @@
 //! All `.beam` bytes are embedded at compile time via `include_bytes!`; no
 //! I/O at runtime.
 //!
+//! ## v0.6 G5 fixtures: supervisor strategy probes
+//!
+//! End-to-end probes for the three OTP supervisor strategies not covered by G1d/G4:
+//! - `g5_one_for_all_sup` / `g5_one_for_all_driver` -- two children; crash one,
+//!   assert both pids change (all-restart semantics).
+//! - `g5_rest_for_one_sup` / `g5_rest_for_one_driver` -- three children A/B/C;
+//!   crash B, assert B and C restart but A keeps its pid.
+//! - `g5_simple_one_for_one_sup` / `g5_simple_one_for_one_driver` -- dynamic
+//!   worker pool; start_child/2 spawns workers, crash one, assert the supervisor
+//!   restarts it with a new pid.
+//!
 //! ## v0.6 perf-bar benchmark fixtures
 //!
 //! - `sieve` -- Sieve of Eratosthenes over a list; compute-bound list-
@@ -458,6 +469,35 @@ static G4_MAX_RESTART_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g4_max_resta
 static G4_MAX_RESTART_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g4_max_restart_driver.beam");
 
 // ---------------------------------------------------------------------------
+// G5 supervisor strategy probes: one_for_all, rest_for_one, simple_one_for_one.
+//
+// Three strategy-specific supervisor callbacks + drivers that exercise:
+//   g5_one_for_all_sup    -- two permanent workers; crash one -> both restart.
+//   g5_one_for_all_driver -- drives the crash + asserts both pids changed.
+//   g5_rest_for_one_sup   -- three permanent workers in order A, B, C;
+//                            crash B -> B and C restart, A keeps its pid.
+//   g5_rest_for_one_driver -- drives the crash + asserts selective restart.
+//   g5_simple_one_for_one_sup    -- template-only; no pre-started children.
+//   g5_simple_one_for_one_driver -- start_child/2 spawns workers dynamically;
+//                                   crash one -> supervisor restarts it.
+//
+// OTP source:
+//   supervisor.erl:restart/4 (one_for_all, rest_for_one, simple_one_for_one arms)
+//   supervisor.erl:restart_multiple_children/3
+//   supervisor.erl:split_child/2
+// ---------------------------------------------------------------------------
+
+static G5_ONE_FOR_ALL_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g5_one_for_all_sup.beam");
+static G5_ONE_FOR_ALL_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g5_one_for_all_driver.beam");
+static G5_REST_FOR_ONE_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g5_rest_for_one_sup.beam");
+static G5_REST_FOR_ONE_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/g5_rest_for_one_driver.beam");
+static G5_SIMPLE_ONE_FOR_ONE_SUP_BEAM: &[u8] =
+    include_bytes!("../fixtures/g5_simple_one_for_one_sup.beam");
+static G5_SIMPLE_ONE_FOR_ONE_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/g5_simple_one_for_one_driver.beam");
+
+// ---------------------------------------------------------------------------
 // OTP behaviour modules from the pinned OTP installation.
 // Source: OTP 29.0.1, stdlib-8.0, kernel-11.0.1.
 // These are the canonical .beam files DREAM must be compatible with.
@@ -610,6 +650,13 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // C.4 supervisor max_restarts exceeded.
         "g4_max_restart_sup" => G4_MAX_RESTART_SUP_BEAM,
         "g4_max_restart_driver" => G4_MAX_RESTART_DRIVER_BEAM,
+        // G5 supervisor strategy probes: one_for_all, rest_for_one, simple_one_for_one.
+        "g5_one_for_all_sup" => G5_ONE_FOR_ALL_SUP_BEAM,
+        "g5_one_for_all_driver" => G5_ONE_FOR_ALL_DRIVER_BEAM,
+        "g5_rest_for_one_sup" => G5_REST_FOR_ONE_SUP_BEAM,
+        "g5_rest_for_one_driver" => G5_REST_FOR_ONE_DRIVER_BEAM,
+        "g5_simple_one_for_one_sup" => G5_SIMPLE_ONE_FOR_ONE_SUP_BEAM,
+        "g5_simple_one_for_one_driver" => G5_SIMPLE_ONE_FOR_ONE_DRIVER_BEAM,
         "select_arity_test" => SELECT_ARITY_TEST_BEAM,
         "trim_test" => TRIM_TEST_BEAM,
         "try_catch_test" => TRY_CATCH_TEST_BEAM,
@@ -733,6 +780,12 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g3_statem_cc_test",
         "g4_max_restart_driver",
         "g4_max_restart_sup",
+        "g5_one_for_all_driver",
+        "g5_one_for_all_sup",
+        "g5_rest_for_one_driver",
+        "g5_rest_for_one_sup",
+        "g5_simple_one_for_one_driver",
+        "g5_simple_one_for_one_sup",
         "gc_stress",
         "gen_event_probe",
         "guards",
