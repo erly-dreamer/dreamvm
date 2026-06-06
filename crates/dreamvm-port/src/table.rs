@@ -223,6 +223,18 @@ impl PortTable {
         out
     }
 
+    /// Iterate over the `erly_symbols::Port` identifiers of all open ports.
+    ///
+    /// Returns one `ErlPort` per open port, in unspecified order (matching OTP's
+    /// `erlang:ports/0` which makes no ordering guarantee).
+    ///
+    /// Used by `erlang:ports/0` in `dreamvm-interp` to build the port-term list.
+    ///
+    /// OTP source: `erts/emulator/beam/bif.c::ports_0` -- `erts_ptab_list`.
+    pub fn port_erl_ids(&self) -> impl Iterator<Item = ErlPort> + '_ {
+        self.ports.values().map(|p| p.id.clone())
+    }
+
     /// Number of currently open ports.
     pub fn len(&self) -> usize {
         self.ports.len()
@@ -385,5 +397,37 @@ mod tests {
         // Closing for owner_b should now find the port; owner_a should find none.
         let closed_a = table.close_ports_for_owner(&owner_a, &handle);
         assert!(closed_a.is_empty(), "owner_a no longer owns any ports");
+    }
+
+    #[test]
+    fn port_erl_ids_returns_all_open_port_ids() {
+        // Unit test for `PortTable::port_erl_ids` -- the backing helper for
+        // `erlang:ports/0` in `dreamvm-interp::try_intercept_port`.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        assert_eq!(
+            table.port_erl_ids().count(),
+            0,
+            "empty table must yield no IDs"
+        );
+
+        let p1 = table
+            .open_port(&cat_config(), make_pid(1), &handle)
+            .expect("open port 1");
+        let p2 = table
+            .open_port(&cat_config(), make_pid(2), &handle)
+            .expect("open port 2");
+
+        let ids: Vec<_> = table.port_erl_ids().collect();
+        assert_eq!(ids.len(), 2, "two open ports must yield two IDs");
+        assert!(ids.contains(&p1), "port_erl_ids must include port 1 ID");
+        assert!(ids.contains(&p2), "port_erl_ids must include port 2 ID");
+
+        table.close_port(p1.id(), &handle);
+        assert_eq!(
+            table.port_erl_ids().count(),
+            1,
+            "after closing one port, one ID remains"
+        );
     }
 }

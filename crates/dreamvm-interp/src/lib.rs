@@ -27,7 +27,7 @@ use dreamvm_ir::{
 };
 use dreamvm_persistent_term::PersistentTermTable;
 use dreamvm_process::{DebugFuture, ProcessTable, Signal, SignalDispatch, SystemTaskKind};
-use dreamvm_term::{AtomIndex, BifRef, FunClosure, Pid, Repr, Term};
+use dreamvm_term::{AtomIndex, BifRef, FunClosure, Pid, Port as DreamPort, Repr, Term};
 use thiserror::Error;
 
 mod dispatch;
@@ -7530,7 +7530,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         let is_port_bif = matches!(
             (func_name, arity),
-            ("open_port", 2)
+            ("ports", 0)
+                | ("open_port", 2)
                 | ("port_command", 2)
                 | ("port_close", 1)
                 | ("port_connect", 2)
@@ -7554,6 +7555,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let result: Result<dreamvm_error::BifReturn, dreamvm_error::Exception> =
             match (func_name, arity) {
+                // erlang:ports/0 -- return a list of all currently-open Port terms.
+                //
+                // OTP source: `erts/emulator/beam/bif.c::ports_0` --
+                //   `erts_ptab_list(BIF_P, &erts_port)`.
+                // The list is unordered (OTP does not guarantee ordering for this BIF).
+                ("ports", 0) => {
+                    let port_terms: Vec<Term> = port_table
+                        .port_erl_ids()
+                        .map(|erl_port| Term(Repr::Port(DreamPort::new(erl_port))))
+                        .collect();
+                    let mut list = Term(Repr::Nil);
+                    for pt in port_terms.into_iter().rev() {
+                        list = Term(Repr::Cons(Box::new((pt, list))));
+                    }
+                    Ok(dreamvm_error::BifReturn::Term(list))
+                }
                 ("open_port", 2) => {
                     let owner_pid = self.process.pid.inner().clone();
                     dreamvm_port::ops::open_port(
