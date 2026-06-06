@@ -1,52 +1,63 @@
-//! `erlang:decode_packet/3` -- HTTP / line packet decoding.
+//! `erlang:decode_packet/3` -- HTTP / line / sized packet decoding.
 //!
-//! OTP exposes a NIF that parses out one "packet" from the head of a
-//! binary buffer per protocol grammar; DREAM cannot autoload a NIF, so
-//! this BIF reproduces the OTP grammar for the packet types Phase 6.3
-//! actually drives. Bandit's HTTP/1.1 read loop uses `:http_bin` for the
-//! request line and `:httph_bin` for each header.
+//! OTP exposes a BIF that parses out one "packet" from the head of a binary
+//! buffer per protocol grammar. This module reproduces the OTP grammar for
+//! all commonly-used packet types.
 //!
-//! OTP source: `erts/emulator/beam/erl_bif_decode_packet.c`,
-//! `lib/stdlib/src/erl_packet.erl` (the user-facing wrapper is the BIF
-//! itself; no Erlang body).
+//! OTP source: `erts/emulator/beam/erl_bif_port.c` (`decode_packet_3`),
+//! `erts/emulator/beam/packet_parser.c` (`packet_get_length`,
+//! `packet_get_body`), `erts/emulator/beam/packet_parser.h`.
 //!
 //! ## Return shape
 //!
 //! `decode_packet(Type, Bin, Opts) -> {ok, Packet, Rest} | {more, Length}
 //!  | {error, Reason}`
 //!
-//! - `Packet`: protocol-specific decoded term.
+//! - `Packet`: protocol-specific decoded term (or a plain binary for raw /
+//!   sized / line types).
 //! - `Rest`: the remaining buffer after the consumed packet.
-//! - `{more, N}`: more bytes needed before the packet completes. `N` is
-//!   the projected total packet length when known, else the atom
-//!   `undefined` (represented as `Atom("undefined")`).
-//! - `{error, _}`: a malformed packet.
+//! - `{more, N}`: more bytes needed. `N` is the projected total packet length
+//!   when known, else the atom `undefined`.
+//! - `{error, invalid}`: a malformed packet (OTP uses `invalid` as the reason
+//!   for all decode errors).
 //!
 //! ## Packet types implemented here
 //!
-//! - `:http_bin`: parse one HTTP/1 request line. Returns
-//!   `{:http_request, Method, RequestTarget, {Major, Minor}}`. `Method`
-//!   is a binary; well-known atoms aren't synthesised here (Bandit
-//!   passes the result through `to_string/1` anyway).
-//! - `:httph_bin`: parse one HTTP/1 header. Returns
-//!   `{:http_header, 0, Field, undefined, Value}` for an ordinary
-//!   header, or `:http_eoh` at the empty line terminator.
+//! - `raw` / `0`: return the entire buffer as a single packet in one call.
+//!   If the buffer is empty, returns `{more, undefined}`.
+//!   OTP source: `packet_parser.c:TCP_PB_RAW`.
 //!
-//! Other OTP packet types (`http`, `httph`, `line`, `asn1`, `cdr`, ...)
-//! return `{error, packet_type_not_supported}` for now; add them as
-//! Phase 6.3 surfaces a consumer.
+//! - `1` / `2` / `4`: length-prefixed packets. The first 1/2/4 bytes encode
+//!   the body length as an unsigned big-endian integer; returns
+//!   `{ok, BodyBin, RestBin}`. If fewer than `header_len + body_len` bytes are
+//!   present, returns `{more, total_len}`.
+//!   OTP source: `packet_parser.c:TCP_PB_1/2/4`.
 //!
-//! ## OTP semantics nuance
+//! - `line`: return one `\n`-terminated line as a packet (newline included).
+//!   If no `\n` is present, returns `{more, undefined}`.
+//!   OTP source: `packet_parser.c:TCP_PB_LINE_LF`.
 //!
-//! - `:http_bin` and `:httph_bin` return the field/method as **binaries**
-//!   (the `_bin` suffix); the non-_bin variants would return atoms /
-//!   strings. Bandit uses the binary form.
-//! - For `:httph_bin`, the OTP NIF recognises a set of well-known header
-//!   names as atoms in the `HeaderField` slot (e.g. `'Content-Length'`,
-//!   `'Host'`). DREAM returns binaries unconditionally; Bandit calls
+//! - `http_bin` / `http`: parse one HTTP/1 request line.
+//! - `httph_bin` / `httph`: parse one HTTP/1 header line.
+//!   OTP source: `packet_parser.c:TCP_PB_HTTP_BIN / TCP_PB_HTTPH_BIN`.
+//!
+//! Other OTP packet types (`asn1`, `sunrm`, `cdr`, `fcgi`, `tpkt`, `ssl_tls`)
+//! return `{error, invalid}` (OTP badarg) -- they are legitimate badarg
+//! territory until a consumer drives them.
+//!
+//! ## OTP semantics nuances
+//!
+//! - `:http_bin` and `:httph_bin` return the field/method as **binaries**;
+//!   the non-`_bin` variants would return atoms / strings. Bandit uses the
+//!   binary form.
+//! - For `:httph_bin`, OTP recognises well-known header names as atoms in the
+//!   `HeaderField` slot. DREAM returns binaries unconditionally; Bandit calls
 //!   `to_string/1` so the difference is invisible to the application.
-//! - The `packet_size` option caps the projected size; over-limit input
+//! - The `packet_size` option caps the accepted packet length; over-limit input
 //!   returns `{error, invalid}` (OTP). We honour it the same way.
+//! - For sized types (1/2/4), `packet_size` limits the body length, not the
+//!   total length including the header prefix.
+//!   OTP source: `packet_parser.c` `remain:` label.
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
@@ -57,15 +68,23 @@ use dreamvm_term::{Repr, Term};
 ///                                            | {error, Reason}`
 ///
 /// Type-dispatch + delegate to one of the per-type parsers below.
+///
+/// `Type` may be an atom (`raw`, `line`, `http`, `httph`, `http_bin`,
+/// `httph_bin`) or an integer (`0`, `1`, `2`, `4`).
+///
+/// OTP source: `erts/emulator/beam/erl_bif_port.c:decode_packet_3`
 #[bif(module = "erlang", name = "decode_packet", arity = 3, cost = 5)]
 pub fn bif_decode_packet_3(
     type_term: Term,
     bin_term: Term,
     opts_term: Term,
 ) -> Result<Term, Exception> {
-    // Type must be an atom.
-    let type_atom = match &type_term.0 {
-        Repr::Atom(a) => a.atom().as_str().to_string(),
+    // Decode the packet type -- atom or integer.
+    let ptype = match &type_term.0 {
+        Repr::Atom(a) => {
+            PacketType::from_atom(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?
+        }
+        Repr::Int(i) => PacketType::from_int(*i).ok_or_else(Exception::badarg_no_interner)?,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -76,18 +95,173 @@ pub fn bif_decode_packet_3(
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    // Parse the `packet_size` option, if present.
+    // Parse options (packet_size only; line_delimiter not yet surfaced).
     let packet_size = extract_packet_size(&opts_term)?;
 
-    match type_atom.as_str() {
-        "http_bin" | "http" => {
-            parse_http_request_line(&bytes, packet_size, type_atom == "http_bin")
+    match ptype {
+        PacketType::Raw => parse_raw(&bytes),
+        PacketType::Sized1 => parse_sized(&bytes, 1, packet_size),
+        PacketType::Sized2 => parse_sized(&bytes, 2, packet_size),
+        PacketType::Sized4 => parse_sized(&bytes, 4, packet_size),
+        PacketType::Line => parse_line(&bytes, packet_size),
+        PacketType::Http | PacketType::HttpBin => {
+            parse_http_request_line(&bytes, packet_size, ptype == PacketType::HttpBin)
         }
-        "httph_bin" | "httph" => parse_http_header(&bytes, packet_size, type_atom == "httph_bin"),
-        // Atoms like `raw` / `0` / `line` are not driven by the v0.5
-        // workload yet; surface a clear error if a consumer surfaces them.
-        _ => Ok(error_tuple(atom_named("packet_type_not_supported"))),
+        PacketType::Httph | PacketType::HttphBin => {
+            parse_http_header(&bytes, packet_size, ptype == PacketType::HttphBin)
+        }
     }
+}
+
+// ---------------------------------------------------------------------------
+// PacketType -- closed enum of the supported types
+// ---------------------------------------------------------------------------
+
+/// The set of packet types supported by `erlang:decode_packet/3`.
+///
+/// OTP source: `erl_bif_port.c:decode_packet_3` switch on `BIF_ARG_1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacketType {
+    Raw,      // 0 or `raw`
+    Sized1,   // 1
+    Sized2,   // 2
+    Sized4,   // 4
+    Line,     // `line`
+    Http,     // `http`
+    HttpBin,  // `http_bin`
+    Httph,    // `httph`
+    HttphBin, // `httph_bin`
+}
+
+impl PacketType {
+    fn from_atom(s: &str) -> Option<Self> {
+        match s {
+            "raw" => Some(Self::Raw),
+            "line" => Some(Self::Line),
+            "http" => Some(Self::Http),
+            "http_bin" => Some(Self::HttpBin),
+            "httph" => Some(Self::Httph),
+            "httph_bin" => Some(Self::HttphBin),
+            _ => None,
+        }
+    }
+
+    fn from_int(i: i64) -> Option<Self> {
+        match i {
+            0 => Some(Self::Raw),
+            1 => Some(Self::Sized1),
+            2 => Some(Self::Sized2),
+            4 => Some(Self::Sized4),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// raw (Type = 0 / `raw`)
+// ---------------------------------------------------------------------------
+
+/// Return the entire buffer as one packet.
+///
+/// OTP: `TCP_PB_RAW` -- if n == 0 return `{more, undefined}`, else return n.
+/// The packet body is a plain binary; rest is always `<<>>`.
+///
+/// OTP source: `erts/emulator/beam/packet_parser.c:packet_get_length`,
+/// `TCP_PB_RAW` branch.
+fn parse_raw(bytes: &[u8]) -> Result<Term, Exception> {
+    if bytes.is_empty() {
+        return Ok(more_undefined());
+    }
+    Ok(ok_packet(Term(Repr::Binary(bytes.to_vec())), b""))
+}
+
+// ---------------------------------------------------------------------------
+// Sized (Type = 1 / 2 / 4)
+// ---------------------------------------------------------------------------
+
+/// Parse a length-prefixed packet: `[Header(hlen) | Body(plen)]`.
+///
+/// - Returns `{more, total}` when fewer than `hlen` header bytes are present.
+/// - Returns `{more, hlen + plen}` when the full body isn't in the buffer.
+/// - Returns `{error, invalid}` when the body exceeds `packet_size`.
+/// - Returns `{ok, BodyBin, RestBin}` on success; the header prefix is consumed
+///   and the `Packet` term is the body binary with no header.
+///
+/// OTP source: `erts/emulator/beam/packet_parser.c:packet_get_length`,
+/// `TCP_PB_1/2/4` branches + `remain:` label.
+/// `erts/emulator/beam/packet_parser.h:packet_get_body` (`*bufp += hlen`).
+fn parse_sized(bytes: &[u8], hlen: usize, packet_size: Option<usize>) -> Result<Term, Exception> {
+    // Need at least hlen bytes to read the length field.
+    if bytes.len() < hlen {
+        // {more, undefined} -- we don't yet know the total length.
+        return Ok(more_undefined());
+    }
+
+    // Decode body length from the big-endian header.
+    let plen: usize = match hlen {
+        1 => bytes[0] as usize,
+        2 => u16::from_be_bytes([bytes[0], bytes[1]]) as usize,
+        4 => u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize,
+        _ => unreachable!("hlen must be 1, 2, or 4"),
+    };
+
+    // packet_size limits the body length (plen), not the total. OTP source:
+    // packet_parser.c `remain:` label: `if (max_plen != 0 && plen > max_plen)`.
+    if let Some(max) = packet_size
+        && plen > max
+    {
+        return Ok(error_tuple(atom_named("invalid")));
+    }
+
+    let total = hlen + plen;
+    if bytes.len() < total {
+        // {more, total} -- we know how many bytes we need.
+        return Ok(Term(Repr::Tuple(vec![
+            atom_named("more"),
+            Term::int(total as i64),
+        ])));
+    }
+
+    // Full packet available. Packet = body (without header), rest = remainder.
+    let body = &bytes[hlen..total];
+    let rest = &bytes[total..];
+    Ok(ok_packet(Term(Repr::Binary(body.to_vec())), rest))
+}
+
+// ---------------------------------------------------------------------------
+// line (Type = `line`)
+// ---------------------------------------------------------------------------
+
+/// Return one newline-terminated line (delimiter included) as a packet.
+///
+/// - Returns `{more, undefined}` if no `\n` is found.
+/// - Returns `{error, invalid}` if a line is found but exceeds `packet_size`.
+/// - Returns `{ok, LineBin, RestBin}` on success; the newline is included in
+///   the packet binary.
+///
+/// OTP source: `erts/emulator/beam/packet_parser.c:TCP_PB_LINE_LF` branch.
+/// This implementation uses the default `\n` delimiter; `line_delimiter` option
+/// support may be added when a consumer drives it.
+fn parse_line(bytes: &[u8], packet_size: Option<usize>) -> Result<Term, Exception> {
+    let Some(nl_pos) = bytes.iter().position(|&b| b == b'\n') else {
+        if let Some(max) = packet_size
+            && bytes.len() > max
+        {
+            return Ok(error_tuple(atom_named("invalid")));
+        }
+        return Ok(more_undefined());
+    };
+
+    let len = nl_pos + 1; // newline included, per OTP TCP_PB_LINE_LF.
+    if let Some(max) = packet_size
+        && len > max
+    {
+        return Ok(error_tuple(atom_named("invalid")));
+    }
+
+    let line = &bytes[..len];
+    let rest = &bytes[len..];
+    Ok(ok_packet(Term(Repr::Binary(line.to_vec())), rest))
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +631,259 @@ mod tests {
                 Repr::Atom(a) => assert_eq!(a.atom().as_str(), "http_eoh"),
                 _ => panic!("not http_eoh"),
             },
+            _ => panic!("not tuple"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // raw / 0
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn raw_returns_whole_buffer() {
+        // decode_packet(raw, <<"hello">>, []) -> {ok, <<"hello">>, <<>>}
+        // OTP: TCP_PB_RAW -- if n > 0, return all n bytes as one packet.
+        let result = bif_decode_packet_3_inner(type_atom("raw"), binary(b"hello"), Term(Repr::Nil))
+            .expect("ok");
+        match &result.0 {
+            Repr::Tuple(items) => {
+                assert_eq!(items.len(), 3);
+                match &items[0].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+                    _ => panic!("not ok"),
+                }
+                match &items[1].0 {
+                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"hello"),
+                    _ => panic!("packet not binary"),
+                }
+                match &items[2].0 {
+                    Repr::Binary(b) => assert!(b.is_empty(), "rest must be empty"),
+                    _ => panic!("rest not binary"),
+                }
+            }
+            _ => panic!("not tuple"),
+        }
+    }
+
+    #[test]
+    fn raw_integer_zero_alias() {
+        // decode_packet(0, <<"hi">>, []) == decode_packet(raw, <<"hi">>, [])
+        let result =
+            bif_decode_packet_3_inner(Term::int(0), binary(b"hi"), Term(Repr::Nil)).expect("ok");
+        match &result.0 {
+            Repr::Tuple(items) => {
+                assert_eq!(items.len(), 3);
+                match &items[0].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+                    _ => panic!("not ok"),
+                }
+            }
+            _ => panic!("not tuple"),
+        }
+    }
+
+    #[test]
+    fn raw_empty_buffer_returns_more() {
+        // decode_packet(raw, <<>>, []) -> {more, undefined}
+        let result =
+            bif_decode_packet_3_inner(type_atom("raw"), binary(b""), Term(Repr::Nil)).expect("ok");
+        match &result.0 {
+            Repr::Tuple(items) => {
+                assert_eq!(items.len(), 2);
+                match &items[0].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
+                    _ => panic!("not more"),
+                }
+            }
+            _ => panic!("not tuple"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // sized (1 / 2 / 4)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sized1_complete_packet() {
+        // decode_packet(1, <<3, $a, $b, $c, $x>>, []) -> {ok, <<"abc">>, <<"x">>}
+        // OTP: TCP_PB_1 -- 1-byte header encodes body length.
+        let buf = [3u8, b'a', b'b', b'c', b'x'];
+        let result =
+            bif_decode_packet_3_inner(Term::int(1), binary(&buf), Term(Repr::Nil)).expect("ok");
+        match &result.0 {
+            Repr::Tuple(items) => {
+                assert_eq!(items.len(), 3);
+                match &items[0].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+                    _ => panic!("not ok"),
+                }
+                match &items[1].0 {
+                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"abc"),
+                    _ => panic!("body not binary"),
+                }
+                match &items[2].0 {
+                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"x"),
+                    _ => panic!("rest not binary"),
+                }
+            }
+            _ => panic!("not tuple"),
+        }
+    }
+
+    #[test]
+    fn sized1_more_when_header_missing() {
+        // decode_packet(1, <<>>, []) -> {more, undefined}
+        let result =
+            bif_decode_packet_3_inner(Term::int(1), binary(b""), Term(Repr::Nil)).expect("ok");
+        match &result.0 {
+            Repr::Tuple(items) => {
+                assert_eq!(items.len(), 2);
+                match &items[0].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
+                    _ => panic!("not more"),
+                }
+                // undefined when we can't even read the header
+                match &items[1].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "undefined"),
+                    _ => panic!("expected undefined"),
+                }
+            }
+            _ => panic!("not tuple"),
+        }
+    }
+
+    #[test]
+    fn sized1_more_when_body_incomplete() {
+        // decode_packet(1, <<5, $a, $b>>, []) -> {more, 6}  (need 1+5=6 total)
+        let buf = [5u8, b'a', b'b'];
+        let result =
+            bif_decode_packet_3_inner(Term::int(1), binary(&buf), Term(Repr::Nil)).expect("ok");
+        match &result.0 {
+            Repr::Tuple(items) => {
+                assert_eq!(items.len(), 2);
+                match &items[0].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
+                    _ => panic!("not more"),
+                }
+                match &items[1].0 {
+                    Repr::Int(n) => assert_eq!(*n, 6),
+                    _ => panic!("expected integer total"),
+                }
+            }
+            _ => panic!("not tuple"),
+        }
+    }
+
+    #[test]
+    fn sized2_complete_packet() {
+        // decode_packet(2, <<0, 3, $a, $b, $c>>, []) -> {ok, <<"abc">>, <<>>}
+        let buf = [0u8, 3u8, b'a', b'b', b'c'];
+        let result =
+            bif_decode_packet_3_inner(Term::int(2), binary(&buf), Term(Repr::Nil)).expect("ok");
+        match &result.0 {
+            Repr::Tuple(items) => {
+                assert_eq!(items.len(), 3);
+                match &items[1].0 {
+                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"abc"),
+                    _ => panic!("body not binary"),
+                }
+            }
+            _ => panic!("not tuple"),
+        }
+    }
+
+    #[test]
+    fn sized4_complete_packet() {
+        // decode_packet(4, <<0,0,0,3,$a,$b,$c,$d>>, []) -> {ok, <<"abc">>, <<"d">>}
+        let buf = [0u8, 0, 0, 3, b'a', b'b', b'c', b'd'];
+        let result =
+            bif_decode_packet_3_inner(Term::int(4), binary(&buf), Term(Repr::Nil)).expect("ok");
+        match &result.0 {
+            Repr::Tuple(items) => {
+                assert_eq!(items.len(), 3);
+                match &items[0].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+                    _ => panic!("not ok"),
+                }
+                match &items[1].0 {
+                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"abc"),
+                    _ => panic!("body not binary"),
+                }
+                match &items[2].0 {
+                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"d"),
+                    _ => panic!("rest not binary"),
+                }
+            }
+            _ => panic!("not tuple"),
+        }
+    }
+
+    #[test]
+    fn sized1_packet_size_exceeded_returns_error() {
+        // decode_packet(1, <<10, "0123456789">>, [{packet_size, 5}])
+        // -> {error, invalid} because body len 10 > packet_size 5.
+        // OTP source: packet_parser.c `remain:` label.
+        let mut buf = vec![10u8];
+        buf.extend_from_slice(b"0123456789");
+        let opts = Term(Repr::Cons(Box::new((
+            Term(Repr::Tuple(vec![type_atom("packet_size"), Term::int(5)])),
+            Term(Repr::Nil),
+        ))));
+        let result = bif_decode_packet_3_inner(Term::int(1), binary(&buf), opts).expect("ok");
+        match &result.0 {
+            Repr::Tuple(items) => match &items[0].0 {
+                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "error"),
+                _ => panic!("not error"),
+            },
+            _ => panic!("not tuple"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // line
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn line_complete() {
+        // decode_packet(line, <<"hello\nworld">>, []) -> {ok, <<"hello\n">>, <<"world">>}
+        // OTP: TCP_PB_LINE_LF -- newline included in packet.
+        let result =
+            bif_decode_packet_3_inner(type_atom("line"), binary(b"hello\nworld"), Term(Repr::Nil))
+                .expect("ok");
+        match &result.0 {
+            Repr::Tuple(items) => {
+                assert_eq!(items.len(), 3);
+                match &items[0].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+                    _ => panic!("not ok"),
+                }
+                match &items[1].0 {
+                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"hello\n"),
+                    _ => panic!("packet not binary"),
+                }
+                match &items[2].0 {
+                    Repr::Binary(b) => assert_eq!(b.as_slice(), b"world"),
+                    _ => panic!("rest not binary"),
+                }
+            }
+            _ => panic!("not tuple"),
+        }
+    }
+
+    #[test]
+    fn line_no_newline_returns_more() {
+        // decode_packet(line, <<"hello">>, []) -> {more, undefined}
+        let result =
+            bif_decode_packet_3_inner(type_atom("line"), binary(b"hello"), Term(Repr::Nil))
+                .expect("ok");
+        match &result.0 {
+            Repr::Tuple(items) => {
+                assert_eq!(items.len(), 2);
+                match &items[0].0 {
+                    Repr::Atom(a) => assert_eq!(a.atom().as_str(), "more"),
+                    _ => panic!("not more"),
+                }
+            }
             _ => panic!("not tuple"),
         }
     }
