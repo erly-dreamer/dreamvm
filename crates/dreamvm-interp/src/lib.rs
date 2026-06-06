@@ -1957,6 +1957,9 @@ fn derive_otp_root_from_code_path(code_path: &dreamvm_code_server::CodePath) -> 
 /// - `root` -> `{ok, [[Root]]}` when the OTP root can be derived from the
 ///   code path; OTP's `code:do_start/0:1686` badmatches `{ok,[[Root0]]}`
 ///   against the result, so this must resolve cleanly for kernel boot.
+/// - `user` -> checks `init_args` first (so `-user peer` from peer.erl wins);
+///   falls back to `{ok, [["nouser"]]}` -- the headless-DREAM default that
+///   suppresses `user_drv:start/0` in `user_sup.erl`.
 ///
 /// `None` (fall-through) on a non-atom input mirrors OTP's behaviour
 /// faithfully: in OTP, `init ! {self(), {get_argument, NotAnAtom}}` is
@@ -2066,13 +2069,28 @@ fn init_get_argument_answer(
         // returns `ignore`; supervisor_bridge terminates with `normal`;
         // kernel's `temporary` user child accepts the normal exit.
         "nouser" => return Some(ok_empty_value()),
+        // `-user <mod>` selects the user process module. peer.erl passes
+        // `-user peer` so that user_sup calls peer:start/0 on the child
+        // node; `peer:supervision_child_spec/0` asks `init:get_argument(user)`
+        // and matches `{ok, [["peer"]]}`. We check init_args first so an
+        // explicit `-user` flag always wins; fall back to the headless
+        // `nouser` default when no `-user` was passed (matching the
+        // `{nouser, []}` entry synthesised for `init:get_arguments/0`).
+        "user" => {
+            if let Some(args) = init_args
+                && let Some(occurrences) = args.get("user")
+            {
+                return Some(ok_occurrences(occurrences));
+            }
+            return Some(ok_one_value(charlist("nouser")));
+        }
         _ => {}
     }
 
     // Real command-line flags. When the operator passed `-progname foo`,
     // `init:get_argument(progname)` answers `{ok, [["foo"]]}` -- the OTP
-    // shape `peer:supervision_child_spec/0`, Phoenix release-mode boots,
-    // and feature-flag readers all destructure.
+    // shape that Phoenix release-mode boots and feature-flag readers
+    // destructure.
     if let Some(args) = init_args
         && let Some(occurrences) = args.get(&flag_name)
     {
@@ -2080,10 +2098,7 @@ fn init_get_argument_answer(
     }
 
     // Absent from both the synthesised set and the command-line table
-    // -> OTP's "flag not set" shape (atom `error`). The
-    // `peer:supervision_child_spec/0` boot path asks for `user` and
-    // relies on getting `error` when no `-user` was passed, so this
-    // arm must stay.
+    // -> OTP's "flag not set" shape (atom `error`).
     Some(atom("error"))
 }
 
@@ -14016,7 +14031,10 @@ mod tests {
 
     #[test]
     fn init_get_argument_returns_error_for_unknown_atom_flag() {
-        let cases = ["user", "peer", "progname", "home", "boot", "made_up_flag"];
+        // `user` is excluded: it has its own synthesised arm that returns
+        // `{ok, [["nouser"]]}` rather than `error` when no `-user` flag was
+        // passed (headless-DREAM default).
+        let cases = ["peer", "progname", "home", "boot", "made_up_flag"];
         for name in cases {
             let flag = Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap());
             let answer = init_get_argument_answer(&flag, None, None);
@@ -14192,17 +14210,135 @@ mod tests {
     #[test]
     fn init_get_argument_returns_error_for_absent_cli_flag() {
         // Operator passed -name node@host but is asked about progname:
-        // OTP returns `error` for the missing flag. The
-        // peer:supervision_child_spec/0 boot path asks for `user` with no
-        // `-user` passed and depends on this shape.
+        // OTP returns `error` for a completely unrecognised flag.
         let init_args =
             InitArgs::from_pairs(vec![("-name".to_string(), vec!["node@host".to_string()])]);
-        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"progname").unwrap());
         let answer = init_get_argument_answer(&flag, None, Some(&init_args));
         assert_eq!(
             answer,
             Some(Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap())),
-            "init:get_argument(user) must return atom(error) when no -user passed"
+            "init:get_argument(progname) must return atom(error) when no -progname passed"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // init:get_argument(user) -- -user flag wins over nouser synthesis.
+    //
+    // peer.erl passes `-user peer`; peer:supervision_child_spec/0 calls
+    // `init:get_argument(user)` and matches `{ok, [["peer"]]}`. When no
+    // `-user` flag is in init_args, the arm falls back to the headless-DREAM
+    // default `{ok, [["nouser"]]}` (same signal user_sup gets via the
+    // `{nouser, []}` synthesised entry in init:get_arguments/0).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn init_get_argument_user_returns_peer_when_user_flag_is_peer() {
+        // peer.erl spawns the child with `-user peer`; supervision_child_spec/0
+        // matches `{ok, [["peer"]]}` to decide whether to supervise the node.
+        let init_args = InitArgs::from_pairs(vec![("-user".to_string(), vec!["peer".to_string()])]);
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
+        let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
+
+        let tuple = match answer.into_repr() {
+            Repr::Tuple(elems) => elems,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        assert_eq!(
+            tuple[0],
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
+        );
+        let outer = match &tuple[1].0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected outer Cons, got {other:?}"),
+        };
+        assert_eq!(outer.1, Term(Repr::Nil), "outer list must be one element");
+        let inner = match &outer.0.0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected inner Cons, got {other:?}"),
+        };
+        assert_eq!(inner.1, Term(Repr::Nil), "inner list must be one element");
+        assert_eq!(
+            charlist_to_string(inner.0),
+            "peer",
+            "init:get_argument(user) must return \"peer\" when -user peer is set"
+        );
+    }
+
+    #[test]
+    fn init_get_argument_user_returns_nouser_when_no_user_flag() {
+        // DREAM runs headless; when no `-user` flag was passed, the arm
+        // synthesises `{ok, [["nouser"]]}` -- user_sup:get_user/1 matches
+        // `{user, [User]}` via init:get_arguments/0 and also indirectly via
+        // this path, landing on the `nouser` path that returns `ignore`.
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
+        let answer = init_get_argument_answer(&flag, None, None).expect("Some(...)");
+
+        let tuple = match answer.into_repr() {
+            Repr::Tuple(elems) => elems,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        assert_eq!(
+            tuple[0],
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
+        );
+        let outer = match &tuple[1].0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected outer Cons, got {other:?}"),
+        };
+        assert_eq!(outer.1, Term(Repr::Nil), "outer list must be one element");
+        let inner = match &outer.0.0 {
+            Repr::Cons(c) => c.as_ref().clone(),
+            other => panic!("expected inner Cons, got {other:?}"),
+        };
+        assert_eq!(inner.1, Term(Repr::Nil), "inner list must be one element");
+        assert_eq!(
+            charlist_to_string(inner.0),
+            "nouser",
+            "init:get_argument(user) must return \"nouser\" when no -user flag is set"
+        );
+    }
+
+    #[test]
+    fn init_get_argument_user_returns_all_occurrences_for_multiple_user_flags() {
+        // Multiple `-user` occurrences surface as `{ok, [["m1"], ["m2"]]}`.
+        // Each command-line appearance contributes one inner list.
+        let init_args = InitArgs::from_pairs(vec![
+            ("-user".to_string(), vec!["m1".to_string()]),
+            ("-user".to_string(), vec!["m2".to_string()]),
+        ]);
+        let flag = Term::atom(erly_symbols::Atom::from_utf8(b"user").unwrap());
+        let answer = init_get_argument_answer(&flag, None, Some(&init_args)).expect("Some(...)");
+
+        let tuple = match answer.into_repr() {
+            Repr::Tuple(elems) => elems,
+            other => panic!("expected Tuple, got {other:?}"),
+        };
+        assert_eq!(
+            tuple[0],
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
+        );
+        let mut got: Vec<String> = Vec::new();
+        let mut cur = tuple[1].clone();
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    let inner_cons = match head.into_repr() {
+                        Repr::Cons(c) => *c,
+                        other => panic!("expected inner Cons, got {other:?}"),
+                    };
+                    got.push(charlist_to_string(inner_cons.0));
+                    cur = tail;
+                }
+                other => panic!("expected list, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            got,
+            vec!["m1".to_string(), "m2".to_string()],
+            "init:get_argument(user) must return all occurrences"
         );
     }
 
