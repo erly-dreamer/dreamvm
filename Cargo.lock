@@ -1369,6 +1369,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "serde",
+ "tempfile",
  "thiserror",
  "toml 0.8.23",
 ]
