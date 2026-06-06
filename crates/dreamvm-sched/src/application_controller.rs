@@ -1522,6 +1522,11 @@ fn handle_load_application_ac(
                 Ok(x) => x,
                 Err(_) => return Err(dreamvm_error::Exception::badarg_no_interner()),
             };
+            // The Err arm above is intentionally lossy: this code path is reached
+            // from the `application:load(AppName)` BIF intercept where OTP
+            // returns `{error, badarg}` for any malformed `.app`; the structured
+            // [`AppKeysLoadError`] surface is only useful for the daemon-side
+            // boot-script preamble synthesis (see `kernel_app_keys_from_code_path`).
             (n, k)
         }
     };
@@ -1865,9 +1870,41 @@ fn proplist_bool_ac(opts: &dreamvm_term::Term, key: &str) -> bool {
     false
 }
 
+/// Error parsing a `.app` source byte stream into [`AppKeys`].
+///
+/// Surfaced by [`load_app_keys_from_bytes`] and [`kernel_app_keys_from_code_path`]
+/// so callers can distinguish parse failures from filesystem misses.
+#[derive(Debug, thiserror::Error)]
+pub enum AppKeysLoadError {
+    /// The bytes failed to parse as an OTP `.app` resource.
+    #[error("parse .app source: {0}")]
+    Parse(String),
+
+    /// An ETF-shaped value in the resource (env value, `mod` start args)
+    /// could not be converted to a DREAM [`Term`].
+    #[error("term conversion: {0}")]
+    Term(String),
+
+    /// No `.app` file was found on the configured code path. Used only
+    /// by the higher-level resolver helpers; [`load_app_keys_from_bytes`]
+    /// itself is filesystem-agnostic.
+    #[error("`{0}.app` not found on the code path")]
+    NotOnPath(String),
+}
+
 /// Parse an OTP `.app` / `.app.src` source byte stream and return `(Name, AppKeys)`.
-fn load_app_keys_from_bytes(bytes: &[u8], atoms: &AtomTable) -> Result<(String, AppKeys), ()> {
-    let app = erly_app_resource::from_source_bytes(bytes).map_err(|_| ())?;
+///
+/// Public so the boot path (`daemon_cmd::run_start_apps`) can synthesize the
+/// `kernelProcess(application_controller, start, [PackedKernel])` directive
+/// from kernel.app on the code path, instead of building it from the inline
+/// helper baked into [`handle_load_application_ac`]. See the wrapper
+/// [`kernel_app_keys_from_code_path`].
+pub fn load_app_keys_from_bytes(
+    bytes: &[u8],
+    atoms: &AtomTable,
+) -> Result<(String, AppKeys), AppKeysLoadError> {
+    let app = erly_app_resource::from_source_bytes(bytes)
+        .map_err(|e| AppKeysLoadError::Parse(e.to_string()))?;
     let name = app.name.as_str().to_string();
     let map_atoms = |xs: &[erly_symbols::Atom]| -> Vec<String> {
         xs.iter().map(|a| a.as_str().to_owned()).collect()
@@ -1881,12 +1918,14 @@ fn load_app_keys_from_bytes(bytes: &[u8], atoms: &AtomTable) -> Result<(String, 
         let k_term = dreamvm_term::Term(dreamvm_term::Repr::Atom(
             atoms.intern(k.as_str()).expect("atom cap"),
         ));
-        let v_term = dreamvm_etf::etf_to_dream(v, atoms).map_err(|_| ())?;
+        let v_term = dreamvm_etf::etf_to_dream(v, atoms)
+            .map_err(|e| AppKeysLoadError::Term(e.to_string()))?;
         env.push((k_term, v_term));
     }
     let callback = if let Some(mc) = &app.mod_callback {
         let module = atoms.intern(mc.module.as_str()).expect("atom cap");
-        let start_args = dreamvm_etf::etf_to_dream(&mc.args, atoms).map_err(|_| ())?;
+        let start_args = dreamvm_etf::etf_to_dream(&mc.args, atoms)
+            .map_err(|e| AppKeysLoadError::Term(e.to_string()))?;
         Some(AppCallback { module, start_args })
     } else {
         None
@@ -1910,6 +1949,41 @@ fn load_app_keys_from_bytes(bytes: &[u8], atoms: &AtomTable) -> Result<(String, 
         start_phases: None,
     };
     Ok((name, keys))
+}
+
+/// Read `kernel.app` off the configured runtime code path and parse it into
+/// [`AppKeys`] for the OTP application controller's `kernelProcess` directive.
+///
+/// The boot-script preamble (`daemon_cmd::run_start_apps`) prepends a
+/// `kernelProcess(application_controller, start, [PackedKernelTerm])`
+/// directive when no `--boot` script was supplied. The MFA arg is the term
+/// `systools_make:pack_app/1` would have produced from `kernel.app`; this
+/// helper does that read+parse step. The pack step itself is
+/// [`pack_app_descriptor_term`] (see its scope-doc note for the `behave/1`
+/// filter).
+///
+/// Looks up `<dir>/kernel.app` in code-path order and returns the first match.
+/// OTP layouts `kernel.app` under `kernel-VSN/ebin/kernel.app`; the runtime
+/// code path resolves the per-version ebin dirs, so a plain `kernel.app`
+/// lookup is sufficient (no glob over `kernel-*` is needed at runtime).
+///
+/// `Err(AppKeysLoadError::NotOnPath)` means no `kernel.app` was found anywhere
+/// on `path.get_path()`. Callers can treat that as "no kernel descriptor to
+/// pack" -- the synthesized kernelProcess directive is then omitted.
+pub fn kernel_app_keys_from_code_path(
+    code_path: &dreamvm_code_server::CodePath,
+    atoms: &AtomTable,
+) -> Result<AppKeys, AppKeysLoadError> {
+    for dir in code_path.get_path() {
+        let candidate = dir.join("kernel.app");
+        let bytes = match std::fs::read(&candidate) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let (_name, keys) = load_app_keys_from_bytes(&bytes, atoms)?;
+        return Ok(keys);
+    }
+    Err(AppKeysLoadError::NotOnPath("kernel".to_string()))
 }
 
 #[cfg(test)]
@@ -2769,5 +2843,62 @@ mod tests {
             pairs.contains(&want),
             "env must contain {{greeting, world}}"
         );
+    }
+
+    // -- load_app_keys_from_bytes + kernel_app_keys_from_code_path -----------
+
+    /// Minimal `.app` source: `{application, demo, [{vsn, "0.1"}, {env, [{k, v}]}]}.`
+    const MINIMAL_APP_SRC: &[u8] = b"{application, demo, [{vsn, \"0.1\"}, {env, [{k, v}]}]}.\n";
+
+    #[test]
+    fn load_app_keys_from_bytes_parses_minimal_source() {
+        let atoms = AtomTable::default();
+        let (name, keys) = load_app_keys_from_bytes(MINIMAL_APP_SRC, &atoms).expect("parse");
+        assert_eq!(name, "demo");
+        assert_eq!(keys.vsn.as_deref(), Some("0.1"));
+        assert_eq!(keys.env.len(), 1);
+    }
+
+    #[test]
+    fn load_app_keys_from_bytes_surfaces_parse_error() {
+        let atoms = AtomTable::default();
+        let err = load_app_keys_from_bytes(b"not a valid term", &atoms).unwrap_err();
+        assert!(matches!(err, AppKeysLoadError::Parse(_)));
+    }
+
+    #[test]
+    fn kernel_app_keys_from_code_path_returns_not_on_path_for_empty_path() {
+        let atoms = AtomTable::default();
+        let path = dreamvm_code_server::CodePath::new();
+        let err = kernel_app_keys_from_code_path(&path, &atoms).unwrap_err();
+        match err {
+            AppKeysLoadError::NotOnPath(name) => assert_eq!(name, "kernel"),
+            other => panic!("expected NotOnPath, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kernel_app_keys_from_code_path_reads_first_match() {
+        let atoms = AtomTable::default();
+        // Write a fake kernel.app into a temp dir and put it on the path.
+        let tmp =
+            std::env::temp_dir().join(format!("dream_kernel_app_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let kernel_app = tmp.join("kernel.app");
+        std::fs::write(
+            &kernel_app,
+            b"{application, kernel, [{vsn, \"1.0\"}, {env, [{logger_level, info}]}]}.\n",
+        )
+        .expect("write kernel.app");
+
+        let mut path = dreamvm_code_server::CodePath::new();
+        path.add_pathz(tmp.clone());
+        let keys = kernel_app_keys_from_code_path(&path, &atoms).expect("kernel found");
+        assert_eq!(keys.vsn.as_deref(), Some("1.0"));
+        assert_eq!(keys.env.len(), 1);
+
+        // Cleanup; not strictly required but keeps /tmp tidy across runs.
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
