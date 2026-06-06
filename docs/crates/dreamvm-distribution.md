@@ -201,13 +201,17 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   lesser-named node keeps its inbound. Both ends compute the same surviving link
   so no spurious nodedown fires. Tested in `dreamvm-node::node.rs`.
 
-- **`strip_creation` stale-pid detection.** Currently zeroes creation
-  unconditionally; the honest check (compare inbound creation against the local
-  node's EPMD-assigned creation) requires threading the node creation into
-  `collect_dist_events` / `apply_events_to_table`. Zeroing is safe for
-  single-tenant DREAM (stale-pid collision is improbable); full detection is a
-  v0.6 follow-on when the local creation is threaded through the call chain.
-  Documented in `strip_creation`'s doc comment in `router.rs`.
+- **`strip_creation` stale-pid detection -- RESOLVED (v0.6).** The honest
+  stale check is now wired end-to-end via `normalize_inbound_pid` (v0.6).
+  `collect_dist_events` compares inbound creation against `local_creation` for
+  all signal-delivery arms (SEND / SEND_SENDER / EXIT / LINK / MONITOR_P /
+  UNLINK / SPAWN_REPLY / GROUP_LEADER) and drops stale pids.  The Q2
+  connection-level bookkeeping inserts (`LINK`, `MONITOR_P`) in `client.rs`
+  also use `normalize_inbound_pid` and skip stale pids.  Removal paths
+  (UNLINK_ID, DEMONITOR_P) keep `strip_creation` because a no-op removal is
+  harmless.  OTP source: `external.c::dec_is_this_node` -- accepts a pid only
+  when `creation == erts_this_node->creation` or `creation == 0` (sentinel for
+  pre-EPMD / already-stripped terms).
 
 ## BEAM-compat deviations (known gaps)
 

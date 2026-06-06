@@ -147,11 +147,11 @@ Per `docs/stewardship/scope-and-completeness.md`:
   IO device routing defers until the `user` process is built.
 - **OTP-28 `DOP_ALTACT_SIG_SEND`** unified signal (`DFLAG_ALTACT_SIG`).
   Not implemented. Documented in scope doc Deferred section.
-- **`strip_creation` real stale-pid detection.** Zeroing is safe for
-  single-tenant DREAM v0.6. Honest check (compare inbound creation
-  vs local node creation) deferred until local creation is threaded
-  through the call chain. See `strip_creation` doc in `router.rs`
-  and `dreamvm-distribution.md` Deferred section.
+- **`strip_creation` real stale-pid detection -- RESOLVED (v0.6).**
+  `normalize_inbound_pid` is now wired in `collect_dist_events` (all
+  signal-delivery arms) and the Q2 connection-level bookkeeping inserts
+  (`LINK`, `MONITOR_P`). Removal paths keep `strip_creation` (idempotent
+  no-op for stale removals). See `dreamvm-distribution.md` Deferred section.
 - **Cross-node creation tracking.** Local case landed (#92). Cross-
   node case (remote node restarts while peer holds its pids)
   requires substrate to track per-peer-node creation history.

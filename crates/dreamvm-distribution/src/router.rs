@@ -120,23 +120,23 @@ pub(crate) fn normalize_inbound_pid(pid: ErlPid, local_creation: u32) -> Option<
 ///
 /// Strips the creation field unconditionally, regardless of whether the
 /// incoming creation matches the current node incarnation.  Use this only
-/// where:
-/// - The local-creation is unavailable (connection-level bookkeeping that
-///   pre-dates creation threading), OR
-/// - The operation is idempotent with respect to stale pids (e.g. removing
-///   a monitor entry: the worst case is a no-op, not a message misdirected
-///   to the wrong process).
+/// where the operation is idempotent with respect to stale pids -- specifically
+/// removal / lookup paths where the worst case is a no-op:
 ///
-/// Prefer [`normalize_inbound_pid`] at all signal-delivery call sites where
-/// `local_creation` is in scope.
+/// - `UNLINK_ID` / `DEMONITOR_P` removals from `dist_links` / `dist_monitors`:
+///   stripping unconditionally is correct because a removal for a pid that was
+///   never recorded (stale) is a harmless no-op.
+/// - The legacy `route_message` path (still used as a fallback for message
+///   types not yet migrated to `collect_dist_events + apply_events_to_table`).
+/// - Tests that do not need to exercise stale detection.
+///
+/// All *insert* paths in the Q2 connection-level bookkeeping (`LINK`,
+/// `MONITOR_P`) and all signal-delivery paths (`collect_dist_events`) use
+/// [`normalize_inbound_pid`] instead.
 ///
 /// # OTP source
 ///
 /// See `normalize_inbound_pid` for the authoritative OTP reference.
-/// `strip_creation` is the v0.5-era precursor to that function; it lives on
-/// to serve callers that do not yet have creation context (the Q2
-/// connection-level bookkeeping in `client.rs`) and tests that do not want
-/// to exercise stale detection.
 pub(crate) fn strip_creation(pid: ErlPid) -> ErlPid {
     ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0)
 }
@@ -4319,6 +4319,74 @@ mod tests {
             let events = rx.drain();
             assert_eq!(events.len(), 1);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Q2 bookkeeping stale-detection (dist_links / dist_monitors inserts).
+    //
+    // The Q2 code in `client.rs` now calls `normalize_inbound_pid` for LINK
+    // and MONITOR_P inserts, skipping stale pids.  These tests verify the
+    // three canonical creation scenarios that drive that decision.
+    //
+    // OTP source: `dist.c DOP_LINK` treats a pid with a non-matching creation
+    // as external and replies `noproc` rather than inserting into the link
+    // table.  `external.c::dec_is_this_node` -- accepts when creation matches
+    // `erts_this_node->creation` or when creation == 0 (INTERNAL_LOCAL_SYSNAME
+    // sentinel for pre-EPMD / already-stripped terms).
+    // -----------------------------------------------------------------------
+
+    /// Q2 bookkeeping: a LINK with a matching creation (live pid) is accepted
+    /// by `normalize_inbound_pid` and therefore recorded in dist_links.
+    #[test]
+    fn q2_link_live_pid_accepted_for_dist_links() {
+        let pid = ErlPid::new("dream@host".parse().unwrap(), 7, 0, 4);
+        let local_creation = 4u32; // VM incarnation = 4
+        let result = normalize_inbound_pid(pid.clone(), local_creation);
+        assert!(
+            result.is_some(),
+            "live pid (creation=4, local=4) must be accepted by Q2 for dist_links insert"
+        );
+        assert_eq!(
+            result.unwrap().creation(),
+            0,
+            "accepted pid must be stripped to creation=0 for the table key"
+        );
+    }
+
+    /// Q2 bookkeeping: a LINK with a mismatched non-zero creation (stale pid)
+    /// is rejected by `normalize_inbound_pid`; the Q2 code skips the
+    /// dist_links insert.
+    ///
+    /// OTP analogue: `dist.c DOP_LINK` with an external pid (wrong creation)
+    /// replies `noproc` and does NOT insert into the link table.
+    #[test]
+    fn q2_link_stale_pid_rejected_skips_dist_links() {
+        let pid = ErlPid::new("dream@host".parse().unwrap(), 7, 0, 3);
+        let local_creation = 4u32; // VM incarnation = 4; pid is from incarnation 3
+        let result = normalize_inbound_pid(pid, local_creation);
+        assert!(
+            result.is_none(),
+            "stale pid (creation=3, local=4) must be rejected by Q2; dist_links insert skipped"
+        );
+    }
+
+    /// Q2 bookkeeping: a LINK with creation=0 (pre-EPMD sentinel) is always
+    /// accepted by `normalize_inbound_pid`, matching OTP's
+    /// `INTERNAL_LOCAL_SYSNAME` sentinel behaviour.
+    #[test]
+    fn q2_link_creation_zero_always_accepted_for_dist_links() {
+        let pid = ErlPid::new("dream@host".parse().unwrap(), 7, 0, 0);
+        let local_creation = 4u32;
+        let result = normalize_inbound_pid(pid.clone(), local_creation);
+        assert!(
+            result.is_some(),
+            "pid with creation=0 (pre-EPMD sentinel) must always be accepted by Q2"
+        );
+        assert_eq!(
+            result.unwrap().creation(),
+            0,
+            "already-zero creation must remain 0"
+        );
     }
 
     /// `MONITOR_P` for a stale pid is forwarded to the apply path (not dropped)

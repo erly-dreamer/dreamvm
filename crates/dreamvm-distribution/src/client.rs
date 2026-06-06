@@ -43,7 +43,9 @@ use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 use crate::dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
 use crate::error::DistError;
 use crate::local_identity::LocalNodeIdentity;
-use crate::router::{RouteOutcome, apply_events_to_table, collect_dist_events, route_message};
+use crate::router::{
+    RouteOutcome, apply_events_to_table, collect_dist_events, normalize_inbound_pid, route_message,
+};
 use crate::term_conv::dream_to_etf;
 use crate::tls_config::DistTlsConfig;
 use crate::transport::DistTransport;
@@ -369,13 +371,24 @@ impl PeerConnection {
                     // move to the scheduler; this stays dist-side per design Q2(a).
                     match msg.as_ref() {
                         DistMessage::Link { from, to } => {
-                            // Strip EPMD creation on `to` so the table key matches
-                            // the local pid (creation=0) when the process later exits
-                            // and `notify_local_exit` looks up by that local pid.
-                            self.dist_links
-                                .insert(crate::router::strip_creation(to.clone()), from.clone());
+                            // Only record the link when the `to` pid belongs to the
+                            // current node incarnation.  A stale pid (creation != local
+                            // AND creation != 0) cannot name a live process;
+                            // `collect_dist_events` will drop the event, so recording
+                            // it here would insert an entry that is never consumed.
+                            // OTP analogue: `dist.c DOP_LINK` treats a pid with the
+                            // wrong creation as external and replies `noproc` rather
+                            // than inserting into the link table.
+                            if let Some(key) =
+                                normalize_inbound_pid(to.clone(), self.local_creation)
+                            {
+                                self.dist_links.insert(key, from.clone());
+                            }
                         }
                         DistMessage::UnlinkId { from, to, .. } => {
+                            // Removal is idempotent: strip unconditionally so that an
+                            // UNLINK_ID for a pid that `normalize_inbound_pid` would
+                            // reject still clears any stale entry from the table.
                             let key = crate::router::strip_creation(to.clone());
                             self.dist_links.remove(&key, from);
                         }
@@ -384,13 +397,18 @@ impl PeerConnection {
                             to: MonitorTarget::Pid(target),
                             ref_,
                         } => {
-                            self.dist_monitors.insert(
-                                ref_.clone(),
-                                crate::router::strip_creation(target.clone()),
-                                from.clone(),
-                            );
+                            // Same stale-detection logic as LINK: only record when the
+                            // target pid belongs to the current incarnation.  A stale
+                            // MONITOR_P is forwarded by `collect_dist_events` with a
+                            // noproc reply; there is no dist_monitors entry to clean up.
+                            if let Some(key) =
+                                normalize_inbound_pid(target.clone(), self.local_creation)
+                            {
+                                self.dist_monitors.insert(ref_.clone(), key, from.clone());
+                            }
                         }
                         DistMessage::DemonitorP { ref_, .. } => {
+                            // Removal: strip unconditionally (idempotent).
                             self.dist_monitors.remove(ref_);
                         }
                         _ => {}
@@ -576,10 +594,16 @@ impl PeerConnection {
                     // --- Q2: connection-level recording (dist-side, before collect) ---
                     match msg.as_ref() {
                         DistMessage::Link { from, to } => {
-                            self.dist_links
-                                .insert(crate::router::strip_creation(to.clone()), from.clone());
+                            // Stale-pid guard: only record live-incarnation links.
+                            // See the same arm in `route_events` for the full rationale.
+                            if let Some(key) =
+                                normalize_inbound_pid(to.clone(), self.local_creation)
+                            {
+                                self.dist_links.insert(key, from.clone());
+                            }
                         }
                         DistMessage::UnlinkId { from, to, .. } => {
+                            // Removal is idempotent; strip unconditionally.
                             let key = crate::router::strip_creation(to.clone());
                             self.dist_links.remove(&key, from);
                         }
@@ -588,13 +612,16 @@ impl PeerConnection {
                             to: MonitorTarget::Pid(target),
                             ref_,
                         } => {
-                            self.dist_monitors.insert(
-                                ref_.clone(),
-                                crate::router::strip_creation(target.clone()),
-                                from.clone(),
-                            );
+                            // Stale-pid guard: only record live-incarnation monitors.
+                            // See the same arm in `route_events` for the full rationale.
+                            if let Some(key) =
+                                normalize_inbound_pid(target.clone(), self.local_creation)
+                            {
+                                self.dist_monitors.insert(ref_.clone(), key, from.clone());
+                            }
                         }
                         DistMessage::DemonitorP { ref_, .. } => {
+                            // Removal is idempotent; strip unconditionally.
                             self.dist_monitors.remove(ref_);
                         }
                         _ => {}
