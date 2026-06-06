@@ -702,22 +702,23 @@ impl Scheduler {
         // (the prior shape leaked exports across Scheduler instances).
         table.set_export_lookup(Arc::clone(&export_registry) as _);
 
-        // Spawn a placeholder process for the local ApplicationController's
-        // `ac_tab` ETS ownership. The placeholder is also registered as
-        // `application_controller` so that pre-boot `gen_server:call`s from OTP
-        // code (via `application:set_env/3`, `application:ensure_all_started/1`)
-        // reach a known pid. ADR 0012: the Rust-AC intercept that answered those
-        // calls synchronously is gone; calls to the placeholder now behave as
-        // gen_server:call to a non-responsive process (wedge or timeout).
-        // The phase3/4/5 probes that hit this path are `#[ignore]`d pending a
-        // proper pre-boot kernelProcess(application_controller) setup.
+        // Spawn an unregistered placeholder process used as the "operator pid"
+        // for any pre-AC Rust-side ETS operations (e.g. `seed_app_env` /
+        // `seed_sys_config` writing to `ac_tab` before the boot script runs).
+        //
+        // Chain A #36 items 2 + 3: the placeholder is NOT registered as
+        // `application_controller`. The real OTP `application_controller.beam`
+        // `init/2` calls `register(?AC, self())` (kernel/application_controller.erl)
+        // which would `badarg` on an already-registered name. The Rust-AC
+        // intercept that depended on the placeholder being registered is
+        // retired in item 4; the only remaining consumer of the placeholder pid
+        // is `seed_*` writes against `ac_tab` (item 3 follow-on: those should
+        // eventually emit boot instructions running after the AC kernelProcess
+        // directive, but the daemon path already pre-creates `ac_tab` via
+        // `put_env -> ensure_ac_tab` so the AC's `ets:new(ac_tab, ...)` will
+        // still badarg until the seeders are moved post-AC; tracked as a
+        // substrate follow-on in plan.md).
         let controller_pid = table.spawn(SpawnOpts::default());
-        let ac_name = atom_table
-            .intern("application_controller")
-            .expect("atom table cap exceeded interning application_controller");
-        table
-            .register_name(ac_name, controller_pid.clone())
-            .expect("application_controller name must be free at scheduler init");
 
         // Pre-register the two DREAM-shipped boot fixtures:
         //
@@ -750,15 +751,16 @@ impl Scheduler {
             &export_registry,
         );
 
-        let mut ets_registry = EtsRegistry::new();
-        let mut application_controller = ApplicationController::new(controller_pid);
-        // Pre-create `ac_tab` so `ets:insert(ac_tab, ...)` calls from boot
-        // script preambles find the table already present. ADR 0012:
-        // `make_logger_preamble` uses direct ETS insert instead of
-        // `application:set_env` (which would require a running
-        // `application_controller` gen_server that isn't up yet at preamble
-        // time).
-        application_controller.ensure_ac_tab(&mut ets_registry, &atom_table);
+        let ets_registry = EtsRegistry::new();
+        let application_controller = ApplicationController::new(controller_pid);
+        // Chain A #36 item 3: `ac_tab` is no longer pre-created by
+        // `Scheduler::new`. The real OTP `application_controller.beam`
+        // `init/2` calls `ets:new(ac_tab, [set, public, named_table, ...])`
+        // (kernel/application_controller.erl:544) which would badarg on a
+        // pre-existing table. Lazy creation via the seed paths (`put_env`)
+        // still happens on demand for pre-AC Rust-side env seeding; the
+        // boot-script-time-ordering of those seeds vs the AC kernelProcess
+        // directive is the substrate follow-on tracked in plan.md.
 
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
 
