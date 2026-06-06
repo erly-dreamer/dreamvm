@@ -3375,4 +3375,111 @@ mod tests {
             "keys 4,5,6 must be counted (3 total), got {result:?}"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // ets:rename/2
+    //
+    // OTP source: erts/emulator/beam/erl_db.c::ets_rename_2 (line 2444).
+    // Named table: removes old name from meta_name_tab, inserts new one;
+    // returns NewName.  Non-named: updates internal name field; returns tid.
+    // -----------------------------------------------------------------------
+
+    /// `rename/2` on a named table returns the new name and updates the index.
+    #[test]
+    fn rename_named_table_returns_new_name_and_updates_index() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let mut opts = default_opts();
+        opts.named_table = true;
+        let id = reg
+            .new_table(atom("old_name"), opts, owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let result = reg.rename(&tid, &owner, atom("new_name")).unwrap();
+        // Return value must be the new name atom.
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "new_name"),
+            "rename must return new name atom, got {result:?}"
+        );
+        // Old name must no longer resolve.
+        assert!(
+            reg.get_by_name("old_name").is_none(),
+            "old name must be removed from index"
+        );
+        // New name must resolve to the same table.
+        let arc = reg.get_by_name("new_name").expect("new name must be indexed");
+        assert_eq!(arc.read().unwrap().id, id.0);
+    }
+
+    /// `rename/2` rejects a non-atom new name with badarg.
+    #[test]
+    fn rename_non_atom_new_name_raises_badarg() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("r_tab"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let result = reg.rename(&tid, &owner, int(42));
+        assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    /// `rename/2` rejects a non-owner caller with access denied.
+    #[test]
+    fn rename_by_non_owner_returns_access_denied() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let other = make_pid(2);
+        let id = reg
+            .new_table(atom("r_own"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let result = reg.rename(&tid, &other, atom("new_name"));
+        assert_eq!(result, Err(EtsError::AccessDenied));
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:take/2
+    //
+    // OTP source: erts/emulator/beam/erl_db.c::ets_take_2 (line 1355).
+    // Atomically removes and returns all objects matching the key.
+    // -----------------------------------------------------------------------
+
+    /// `take/2` removes and returns the object; subsequent lookup is empty.
+    #[test]
+    fn take_removes_and_returns_object() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("take_tab"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), atom("val")]))
+            .unwrap();
+        let result = reg.take(&tid, &owner, int(1)).unwrap();
+        let list = term_to_list(&result).unwrap();
+        assert_eq!(list.len(), 1, "take must return the single object");
+        // Subsequent lookup must be empty.
+        let after = reg.lookup(&tid, &owner, int(1)).unwrap();
+        assert!(
+            matches!(&after.0, Repr::Nil),
+            "key must be gone after take, got {after:?}"
+        );
+    }
+
+    /// `take/2` on a missing key returns an empty list (not an error).
+    #[test]
+    fn take_missing_key_returns_empty_list() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("take_empty"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let result = reg.take(&tid, &owner, int(99)).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Nil),
+            "take on missing key must return [], got {result:?}"
+        );
+    }
 }
