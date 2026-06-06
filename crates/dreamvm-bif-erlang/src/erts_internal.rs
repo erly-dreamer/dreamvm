@@ -80,8 +80,8 @@
 //! | `erts_internal:port_call/3` | Port |
 //! | `erts_internal:port_info/1,2` | Port |
 //! | `erts_internal:await_port_send_result/3` | Port |
-//! | `erts_internal:garbage_collect/1` | Needs process table; interp-layer BIF |
-//! | `erts_internal:check_process_code/1` | Code loading lifecycle; 3-arg form WIRED above |
+//! | `erts_internal:garbage_collect/1` | WIRED (`crate::process`) | Mode-targeted GC (major\|minor) for the calling process; `wants_process = true` |
+//! | `erts_internal:check_process_code/1` | Code loading lifecycle; 1-arg form needs process table; 3-arg form WIRED above |
 //! | `erts_internal:check_dirty_process_code/2` | Dirty schedulers (v0.6-OUT) |
 //! | `erts_internal:is_process_executing_dirty/1` | Dirty schedulers (v0.6-OUT) |
 //! | `erts_internal:dirty_process_handle_signals/1` | Dirty schedulers (v0.6-OUT) |
@@ -94,7 +94,8 @@
 //! | `erts_internal:process_flag/3` | 3-arg form needs process table |
 //! | `erts_internal:suspend_process/2` | Needs process table; interp-layer |
 //! | `erts_internal:is_process_alive/1,2` | Already on `erlang:`; alias unneeded |
-//! | `erts_internal:group_leader/2,3` | Needs process table; interp-layer |
+//! | `erts_internal:group_leader/2` | WIRED (`crate::process`) | Fast sync path: sets GL, returns true/badarg; `wants_process = true` |
+//! | `erts_internal:group_leader/3` | Needs process table; async (dist) path not needed for single-node |
 //! | `erts_internal:await_microstate_accounting_modifications/3` | Microstate accounting (v0.6-deferred) |
 //! | `erts_internal:gather_microstate_accounting_result/2` | Microstate accounting |
 //! | `erts_internal:trace/3` | WIRED -- `crate::trace::bif_erts_internal_trace_3` (Chain B) |
@@ -137,6 +138,8 @@
 //!   trace_pattern/4, trace_info/2, system_monitor/1 (read), system_monitor/3
 //!   (write) -- 7 additional entries promoted from stub to real.
 //! - WIRED via task #113: prepare_loading/2, check_process_code/3 -- 2 additional.
+//! - WIRED via `crate::process` (task #114): garbage_collect/1, group_leader/2
+//!   -- 2 additional entries wired as `wants_process = true` process BIFs.
 //! - MISSING (deferred with reason):  ~40
 //!
 //! The 27 landed here cover all BIFs called by auto-loaded OTP modules that

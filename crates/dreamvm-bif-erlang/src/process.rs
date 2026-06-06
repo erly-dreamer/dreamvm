@@ -4383,6 +4383,114 @@ fn bif_garbage_collect_1(
 }
 
 // ---------------------------------------------------------------------------
+// erts_internal:garbage_collect/1
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:garbage_collect(Mode) -> true`.
+///
+/// GC the calling process with the given mode. Called from
+/// `erlang.erl:garbage_collect/0` as `erts_internal:garbage_collect(major)`
+/// and from `erlang.erl:garbage_collect/2` for the synchronous self-GC path.
+///
+/// `Mode` must be the atom `major` or `minor`; other values raise `badarg`.
+/// Both modes set `gc_requested` on the caller's process entry so the
+/// scheduler forces a heap collection at the next slot boundary. The `major`
+/// vs `minor` hint is advisory in DREAM: the scheduler's `gc_minor` escalates
+/// automatically to a full sweep when `minor_gc_count >= max_minor_gcs` or
+/// old-gen is full -- so setting `gc_requested` is sufficient for both modes.
+/// This mirrors OTP's single-phase `erts_garbage_collect_nobump` path that
+/// also handles escalation internally.
+///
+/// Returns `true` in all cases (per OTP spec).
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:301`
+///             (`-spec garbage_collect(Mode) -> 'true'`);
+///             `erts/preloaded/src/erlang.erl:3047`
+///             (`erlang:garbage_collect() -> erts_internal:garbage_collect(major)`).
+#[bif(
+    module = "erts_internal",
+    name = "garbage_collect",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_erts_internal_garbage_collect_1(
+    caller: &Pid,
+    mode: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Validate mode: only `major` and `minor` are recognised.
+    match &mode.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "major" | "minor" => {}
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        _ => return Err(Exception::badarg_no_interner()),
+    }
+    if let Some(proc) = table.get_mut(caller.inner()) {
+        proc.flags.gc_requested = true;
+    }
+    Ok(cached_atom!("true"))
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:group_leader/2
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:group_leader(GroupLeader, Pid) -> true | false | badarg`.
+///
+/// Called from `erlang.erl:group_leader/2` as the fast synchronous path.
+/// Sets the group leader of `Pid` to `GroupLeader`.
+///
+/// Return semantics (from OTP `bif.c::group_leader_2` and `erlang.erl`):
+/// - `true`   -- local Pid found and GL updated.
+/// - `false`  -- Pid is on a remote node (async via `/3` needed). DREAM is
+///              single-node so this branch never fires; included for
+///              completeness.
+/// - `badarg` -- Pid or GL is not a pid, or Pid names a dead process.
+///
+/// The caller (`erlang.erl:group_leader/2`) converts a `badarg` return value
+/// into `error(badarg)`. It is not raised as an exception by this BIF itself;
+/// the Erlang wrapper handles the escalation. DREAM raises `error:badarg`
+/// directly (since the preloaded `erlang.erl` path is bypassed by the native
+/// `erlang:group_leader/2` BIF in `PROCESS_BIF_REGISTRY`), but this native
+/// `erts_internal` form matches OTP's contract of returning the atom `badarg`
+/// rather than raising.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:787`
+///             (`-spec group_leader(GL, Pid) -> true | false | badarg`);
+///             `erts/preloaded/src/erlang.erl:3328` (caller).
+#[bif(
+    module = "erts_internal",
+    name = "group_leader",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_erts_internal_group_leader_2(
+    _caller: &Pid,
+    gl: Term,
+    pid_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Both args must be pids.
+    let leader_erl = match &gl.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Ok(cached_atom!("badarg")),
+    };
+    let target_erl = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Ok(cached_atom!("badarg")),
+    };
+    // Look up the target; dead pid -> return badarg atom (not an exception).
+    let Some(proc) = table.get_mut(&target_erl) else {
+        return Ok(cached_atom!("badarg"));
+    };
+    proc.group_leader = Some(leader_erl);
+    Ok(cached_atom!("true"))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:suspend_process/1 and erlang:resume_process/1
 // ---------------------------------------------------------------------------
 
@@ -5464,6 +5572,34 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: 4,
         func: bif_erts_internal_processes_next_shim,
+    },
+    // --- erts_internal:garbage_collect/1 ---
+    //
+    // Mode-targeted GC for the calling process. Called by `erlang.erl:gc/0`
+    // as `erts_internal:garbage_collect(major)` and by `erlang.erl:gc/2` for
+    // the synchronous same-process path.
+    //
+    // OTP source: `erts/preloaded/src/erts_internal.erl:301`.
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "garbage_collect",
+        arity: 1,
+        cost: 1,
+        func: bif_erts_internal_garbage_collect_1_shim,
+    },
+    // --- erts_internal:group_leader/2 ---
+    //
+    // Synchronous fast path for `erlang.erl:group_leader/2`. Sets the GL of a
+    // local process. Returns `true` on success, `badarg` atom on dead/invalid pid.
+    //
+    // OTP source: `erts/preloaded/src/erts_internal.erl:787`;
+    //             `erts/preloaded/src/erlang.erl:3329`.
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "group_leader",
+        arity: 2,
+        cost: 1,
+        func: bif_erts_internal_group_leader_2_shim,
     },
 ];
 
@@ -8613,5 +8749,128 @@ mod tests {
             &mut pt,
         );
         assert!(err.is_err(), "non-integer IterRef must return badarg");
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:garbage_collect/1
+    // -----------------------------------------------------------------------
+
+    /// `erts_internal:garbage_collect(major)` sets gc_requested on the caller.
+    #[test]
+    fn erts_internal_gc_1_major_sets_gc_requested() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let mode = Term::atom(erly_symbols::Atom::from_utf8(b"major").unwrap());
+
+        let result = bif_erts_internal_garbage_collect_1_inner(&caller, mode, &mut pt).unwrap();
+        assert_eq!(result, cached_atom!("true"), "gc/1 must return true");
+        assert!(
+            pt.get(&caller_erl).unwrap().flags.gc_requested,
+            "major mode must set gc_requested"
+        );
+    }
+
+    /// `erts_internal:garbage_collect(minor)` also sets gc_requested.
+    #[test]
+    fn erts_internal_gc_1_minor_sets_gc_requested() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let mode = Term::atom(erly_symbols::Atom::from_utf8(b"minor").unwrap());
+
+        let result = bif_erts_internal_garbage_collect_1_inner(&caller, mode, &mut pt).unwrap();
+        assert_eq!(result, cached_atom!("true"), "gc/1 must return true");
+        assert!(
+            pt.get(&caller_erl).unwrap().flags.gc_requested,
+            "minor mode must set gc_requested"
+        );
+    }
+
+    /// Unknown mode atom raises badarg.
+    #[test]
+    fn erts_internal_gc_1_unknown_mode_is_badarg() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let mode = Term::atom(erly_symbols::Atom::from_utf8(b"full").unwrap());
+
+        let err = bif_erts_internal_garbage_collect_1_inner(&caller, mode, &mut pt);
+        assert!(err.is_err(), "unknown mode must raise badarg");
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:group_leader/2
+    // -----------------------------------------------------------------------
+
+    /// `erts_internal:group_leader(GL, Pid)` returns `true` and updates the
+    /// group_leader field on the target process.
+    #[test]
+    fn erts_internal_group_leader_2_sets_gl_and_returns_true() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let gl_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+
+        let gl_term = Term(Repr::Pid(Pid::new(gl_erl.clone())));
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        let result =
+            bif_erts_internal_group_leader_2_inner(&caller, gl_term, target_term, &mut pt).unwrap();
+        assert_eq!(
+            result,
+            cached_atom!("true"),
+            "group_leader/2 must return true for a live pid"
+        );
+        let stored_gl = pt.get(&target_erl).unwrap().group_leader.clone();
+        assert_eq!(
+            stored_gl,
+            Some(gl_erl),
+            "group_leader field must be updated to the new GL"
+        );
+    }
+
+    /// `erts_internal:group_leader(GL, DeadPid)` returns the atom `badarg`.
+    #[test]
+    fn erts_internal_group_leader_2_dead_pid_returns_badarg_atom() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let gl_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        // Construct a pid that is not in the table by using a remote node name.
+        // A remote-node pid will never appear in the local ProcessTable.
+        let remote_node: erly_symbols::Atom = "ghost@nowhere".parse().expect("valid node atom");
+        let dead_erl = erly_symbols::Pid::new(remote_node, 1, 0, 0);
+
+        let gl_term = Term(Repr::Pid(Pid::new(gl_erl)));
+        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+
+        let result =
+            bif_erts_internal_group_leader_2_inner(&caller, gl_term, dead_term, &mut pt).unwrap();
+        // Must return the atom `badarg` (not raise an exception).
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            "group_leader/2 on a dead pid must return the atom badarg, got {result:?}"
+        );
+    }
+
+    /// `erts_internal:group_leader(GL, NonPid)` returns the atom `badarg`.
+    #[test]
+    fn erts_internal_group_leader_2_non_pid_arg_returns_badarg_atom() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let gl_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+
+        let gl_term = Term(Repr::Pid(Pid::new(gl_erl)));
+        let non_pid = Term(Repr::Int(42));
+
+        let result =
+            bif_erts_internal_group_leader_2_inner(&caller, gl_term, non_pid, &mut pt).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
+            "group_leader/2 with non-pid target must return the atom badarg"
+        );
     }
 }
