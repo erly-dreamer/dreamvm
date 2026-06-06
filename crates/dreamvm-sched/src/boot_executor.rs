@@ -492,6 +492,26 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
                     std::thread::sleep(std::time::Duration::from_millis(1));
                     continue;
                 }
+                // A4 (boot-executor mirror): if a `receive ... after T` timer is
+                // pending (e.g. a probe's post-detach `after 500 -> ok` path),
+                // sleep until the nearest deadline and loop so `run_one`'s
+                // `expire_timers` fires the timer and wakes the parked process.
+                // Without this, `Drained` is returned immediately and the boot
+                // executor reports a spurious "run queue drained while boot driver
+                // still alive" wedge even though the probe is on the correct path.
+                //
+                // This mirrors `Scheduler::run()` and `run_entry()` which both call
+                // `park_until_next_timer()` on `Drained` before surfacing the
+                // idle result. `park_until_next_timer` is private to `Scheduler`;
+                // replicate the essential logic (sleep + loop) inline here.
+                if let Some(deadline) = scheduler.process_table_mut().next_timer_deadline() {
+                    let now = dreamvm_timer::now_ms();
+                    if deadline > now {
+                        let wait_ms = (deadline - now).min(60_000);
+                        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                    }
+                    continue;
+                }
                 return DriveOutcome::Wedged(scheduler.render_process_snapshot());
             }
             // Yielded / Waiting / other process's Exited|Exception -- keep

@@ -90,21 +90,15 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 /// events; execute/3 fires each; detach/1 removes all three; post-detach
 /// execute/3 is silent.
 ///
-/// Currently `#[ignore]`d: the probe reveals that `telemetry:attach_many/4`
-/// does not correctly register handlers in DREAM. `execute/3` finds no handlers
-/// after `attach_many` completes (the handler function is never called), even
-/// though `attach/4` on a single event (as tested by
-/// `telemetry_handler_fires_via_native_dispatch`) works correctly.
-///
-/// Root cause hypothesis: `telemetry_handler_table:insert/4` with a
-/// multi-element event-names list stores the handler differently than the
-/// single-event case; `execute/3`'s ETS lookup (via `list_for_event`) does
-/// not find it. Needs substrate investigation into how `telemetry_ets` maps
-/// multi-event keys in its `duplicate_bag` ETS table.
+/// The acceptance-build `telemetry_handler_table` stores the per-VM
+/// implementation function in `persistent_term` and uses a non-named ETS
+/// table keyed by `event_name` (`{keypos, 3}`). The post-detach `after 500 ->
+/// ok` path parks the probe process via `wait_timeout 500`; the boot-executor
+/// now pumps receive-after timers on `Drained` (mirrors `Scheduler::run()`)
+/// so the probe completes cleanly instead of wedging.
 ///
 /// Skips cleanly when OTP 28.3 or the acceptance Phoenix build are absent.
 #[test]
-#[ignore = "attach_many gap: multi-event handler not found by execute/3 (telemetry_handler_table substrate investigation needed)"]
 fn telemetry_attach_many_and_detach_round_trip() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
