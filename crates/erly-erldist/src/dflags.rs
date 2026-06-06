@@ -187,8 +187,10 @@ pub enum DFlag {
 
     /// Peer supports the `'E'`/`'F'` fragment distribution header.
     ///
-    /// v0.1 declares this flag *rejected* (fragments are out of scope).
-    /// See `docs/crates/erly-erldist.md` Out of scope.
+    /// Set in [`DFlags::default`] from v0.2 onward. When negotiated,
+    /// outbound messages exceeding `FRAGMENT_SIZE` (64 KiB) are split
+    /// into `DIST_FRAG_HEADER` + `DIST_FRAG_CONT` frames, and inbound
+    /// fragment sequences are reassembled before delivery.
     ///
     /// `dist.h`: `DFLAG_FRAGMENTS = 0x800000`
     Fragments,
@@ -386,8 +388,7 @@ impl Default for DFlags {
     /// - Included (additional `DFLAG_DIST_DEFAULT` bits):
     ///   `UNICODE_IO`, `DIST_HDR_ATOM_CACHE`, `SMALL_ATOM_TAGS`,
     ///   `SEND_SENDER`, `BIG_SEQTRACE_LABELS`, `EXIT_PAYLOAD`,
-    ///   `MANDATORY_25_DIGEST`.
-    /// - Excluded: `FRAGMENTS` (fragmentation out of scope v0.1).
+    ///   `FRAGMENTS`, `MANDATORY_25_DIGEST`.
     /// - Excluded: `HIDDEN_ATOM_CACHE`, `NAME_ME` (internal / opt-in only).
     /// - Excluded: `PUBLISHED`. OTP's `DFLAG_DIST_DEFAULT` does not include
     ///   `DFLAG_PUBLISHED`; OTP sets it conditionally in `adjust_flags` based
@@ -440,6 +441,7 @@ impl Default for DFlags {
             | DFlag::SendSender.bits()
             | DFlag::BigSeqTraceLabels.bits()
             | DFlag::ExitPayload.bits()
+            | DFlag::Fragments.bits()
             | DFlag::Mandatory25Digest.bits();
         Self(bits)
     }

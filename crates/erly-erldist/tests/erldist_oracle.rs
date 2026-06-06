@@ -483,10 +483,10 @@ fn default_dflags_include_mandatory_set() {
         f.contains(DFlag::NativeRecords),
         "default should include DFLAG_NATIVE_RECORDS"
     );
-    // Fragments are still out of scope for v0.1 and must not be in the default.
+    // Fragments are supported from v0.2 and must be in the default set.
     assert!(
-        !f.contains(DFlag::Fragments),
-        "default must not include DFLAG_FRAGMENTS"
+        f.contains(DFlag::Fragments),
+        "default must include DFLAG_FRAGMENTS (fragmentation supported from v0.2)"
     );
 }
 
@@ -494,8 +494,8 @@ fn default_dflags_include_mandatory_set() {
 /// `DFLAG_FRAGMENTS`. This test pins that observation; if a future OTP drops
 /// either flag, this test surfaces the change.
 ///
-/// Note: `DFLAG_DIST_HDR_ATOM_CACHE` is now supported (no longer rejected);
-/// `DFLAG_FRAGMENTS` remains out of scope for v0.1.
+/// Both flags are now supported: atom-cache and fragmentation are active
+/// by default from v0.2 onward.
 #[test]
 fn otp_send_name_carries_rejectable_flags() {
     let oracle: Oracle = toml::from_str(ORACLE_TOML).expect("erldist_oracle.toml parses");

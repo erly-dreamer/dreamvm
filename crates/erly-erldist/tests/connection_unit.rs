@@ -9,7 +9,9 @@
 //!   - `erts/emulator/beam/dist.h` -- enum dop opcode values
 //!   - `erts/emulator/beam/external.h` -- ETF tag bytes
 
-use erly_erldist::{AltactTarget, Connection, DFlags, DistEvent, DistMessage, MonitorTarget};
+use erly_erldist::{
+    AltactTarget, Connection, DFlag, DFlags, DistEvent, DistMessage, MonitorTarget,
+};
 use erly_etf::{NativeRecord, Term, encode_term, encode_with_prefix};
 use erly_symbols::{Atom, Pid, Ref};
 
@@ -172,6 +174,63 @@ fn make_connection_via_handshake() -> Connection {
 
     // Now consume the initiator into a Connection.
     initiator.into_connection().expect("handshake complete")
+}
+
+/// Build a Connection with `DFLAG_FRAGMENTS` explicitly cleared.
+///
+/// Used by the "graceful skip" fragment tests: when `DFLAG_FRAGMENTS` is not
+/// negotiated, arriving fragment frames emit `DistEvent::FragmentFrame`
+/// (skipped non-fatally) rather than going through the reassembly path.
+fn make_connection_without_fragments() -> Connection {
+    let flags = DFlags::default().clear(DFlag::Fragments);
+    let init_id = HandshakeIdentity::new(
+        NodeName::parse("a@localhost").expect("valid"),
+        1,
+        HandshakeRole::Initiator,
+        flags,
+    );
+    let peer_name = NodeName::parse("b@localhost").expect("valid");
+    let cookie = "testcookie";
+
+    let (mut initiator, init_bytes) =
+        Handshake::with_initiate_challenge(init_id, peer_name, cookie, 2, 12345678);
+
+    let acc_id = HandshakeIdentity::new(
+        NodeName::parse("b@localhost").expect("valid"),
+        2,
+        HandshakeRole::Acceptor,
+        flags,
+    );
+    let mut acceptor = Handshake::with_accept_challenge(acc_id, cookie, 87654321);
+
+    let acc_events = acceptor.feed_bytes(&init_bytes);
+    let mut acc_write_bytes: Vec<u8> = Vec::new();
+    for evt in &acc_events {
+        if let HandshakeEvent::WriteBytes(bytes) = evt {
+            acc_write_bytes.extend_from_slice(bytes);
+        }
+    }
+
+    let init_events = initiator.feed_bytes(&acc_write_bytes);
+    let mut init_write_bytes: Vec<u8> = Vec::new();
+    for evt in &init_events {
+        if let HandshakeEvent::WriteBytes(bytes) = evt {
+            init_write_bytes.extend_from_slice(bytes);
+        }
+    }
+
+    let acc_events2 = acceptor.feed_bytes(&init_write_bytes);
+    let mut acc_write_bytes2: Vec<u8> = Vec::new();
+    for evt in &acc_events2 {
+        if let HandshakeEvent::WriteBytes(bytes) = evt {
+            acc_write_bytes2.extend_from_slice(bytes);
+        }
+    }
+
+    let _init_events2 = initiator.feed_bytes(&acc_write_bytes2);
+    initiator
+        .into_connection()
+        .expect("handshake complete without fragments")
 }
 
 // ---------------------------------------------------------------------------
@@ -1572,12 +1631,12 @@ fn wrong_arity_errors() {
 #[test]
 fn fragment_header_tag_emits_fragment_frame() {
     // A bare 'E' (DIST_FRAG_HEADER) fragment frame (no VERSION_MAGIC prefix).
-    // Previously this was rejected with UnknownTag; now it emits FragmentFrame
-    // so the connection is not killed if a non-standard peer sends a fragment.
+    // When DFLAG_FRAGMENTS is NOT negotiated the connection skips fragment
+    // frames gracefully (emits FragmentFrame, stays alive) rather than failing.
     let body = vec![b'E', 0, 0, 0];
     let frame = dist_frame(&body);
 
-    let mut conn = make_connection_via_handshake();
+    let mut conn = make_connection_without_fragments();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
     assert!(
@@ -1601,10 +1660,11 @@ fn fragment_header_tag_emits_fragment_frame() {
 #[test]
 fn fragment_cont_tag_emits_fragment_frame() {
     // A bare 'F' (DIST_FRAG_CONT) fragment frame (no VERSION_MAGIC prefix).
+    // When DFLAG_FRAGMENTS is NOT negotiated, skipped gracefully.
     let body = vec![b'F', 0, 0, 0];
     let frame = dist_frame(&body);
 
-    let mut conn = make_connection_via_handshake();
+    let mut conn = make_connection_without_fragments();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
     assert!(
@@ -4303,13 +4363,17 @@ mod traffic_observer {
 //   DIST_FRAG_HEADER ('E', 69): VERSION_MAGIC + 'E' + seq_id(8BE) + frag_id(8BE) + ...
 //   DIST_FRAG_CONT   ('F', 70): VERSION_MAGIC + 'F' + seq_id(8BE) + frag_id(8BE) + ...
 //
-// Since erly v0.1 does not advertise DFLAG_FRAGMENTS, a well-behaved OTP peer
-// will never send these.  The tests verify that if a fragment frame arrives
-// anyway, the connection emits FragmentFrame (non-fatal) rather than failing.
+// When DFLAG_FRAGMENTS is NOT negotiated (make_connection_without_fragments),
+// arriving fragment frames emit DistEvent::FragmentFrame (non-fatal skip).
+// When DFLAG_FRAGMENTS IS negotiated (make_connection_via_handshake), fragment
+// frames go through the reassembly path.
 
 #[test]
 fn frag_header_with_version_magic_emits_fragment_frame() {
-    // OTP's canonical DIST_FRAG_HEADER frame shape:
+    // OTP's canonical DIST_FRAG_HEADER frame shape, received on a connection
+    // that did NOT negotiate DFLAG_FRAGMENTS. Must emit FragmentFrame
+    // (skip gracefully) rather than failing.
+    //
     // body = [VERSION_MAGIC(131), 'E'(69), seq_id(8 bytes BE), frag_id(8 bytes BE), ...]
     // erts/emulator/beam/external.c:465-479 (erts_encode_ext_dist_header_fragment)
     let mut body = Vec::new();
@@ -4321,7 +4385,7 @@ fn frag_header_with_version_magic_emits_fragment_frame() {
     body.extend_from_slice(&[0u8; 4]);
     let frame = dist_frame(&body);
 
-    let mut conn = make_connection_via_handshake();
+    let mut conn = make_connection_without_fragments();
     let events = conn.feed_bytes(&frame);
 
     // Must emit exactly one FragmentFrame event and NOT fail the connection.
@@ -4346,7 +4410,10 @@ fn frag_header_with_version_magic_emits_fragment_frame() {
 
 #[test]
 fn frag_cont_with_version_magic_emits_fragment_frame() {
-    // OTP's canonical DIST_FRAG_CONT frame shape:
+    // OTP's canonical DIST_FRAG_CONT frame shape, received on a connection
+    // that did NOT negotiate DFLAG_FRAGMENTS. Must emit FragmentFrame
+    // (skip gracefully) rather than failing.
+    //
     // body = [VERSION_MAGIC(131), 'F'(70), seq_id(8 bytes BE), frag_id(8 bytes BE), ...]
     let mut body = Vec::new();
     body.push(131u8); // VERSION_MAGIC
@@ -4356,7 +4423,7 @@ fn frag_cont_with_version_magic_emits_fragment_frame() {
     body.extend_from_slice(&[0u8; 4]); // stub remainder
     let frame = dist_frame(&body);
 
-    let mut conn = make_connection_via_handshake();
+    let mut conn = make_connection_without_fragments();
     let events = conn.feed_bytes(&frame);
 
     assert_eq!(events.len(), 1);
@@ -4377,14 +4444,17 @@ fn frag_cont_with_version_magic_emits_fragment_frame() {
 
 #[test]
 fn frag_frame_followed_by_normal_frame_both_decoded() {
-    // A fragment frame followed by a normal LINK message: both must be decoded;
-    // the connection must not fail between them.
+    // A fragment frame (not the last, so buffered) followed by a LINK message:
+    // the fragment is buffered (no event), the LINK is decoded normally.
+    // This test uses a non-fragments connection so the FRAG_HEADER emits
+    // FragmentFrame (skip) rather than going through reassembly.
+    //
     // OTP canonical shape: [VERSION_MAGIC(131), 'E', seq_id(8), frag_id(8), ...]
     let mut frag_body = Vec::new();
     frag_body.push(131u8); // VERSION_MAGIC
     frag_body.push(b'E'); // DIST_FRAG_HEADER
     frag_body.extend_from_slice(&99u64.to_be_bytes()); // seq_id
-    frag_body.extend_from_slice(&1u64.to_be_bytes()); // frag_id (last frag)
+    frag_body.extend_from_slice(&2u64.to_be_bytes()); // frag_id = 2 (NOT last)
     frag_body.extend_from_slice(&[0u8; 4]); // stub remainder
     let frag_frame = dist_frame(&frag_body);
 
@@ -4404,7 +4474,8 @@ fn frag_frame_followed_by_normal_frame_both_decoded() {
     let mut combined = frag_frame;
     combined.extend_from_slice(&link_frame);
 
-    let mut conn = make_connection_via_handshake();
+    // Use a non-fragments connection so FRAG_HEADER emits FragmentFrame (skip).
+    let mut conn = make_connection_without_fragments();
     let events = conn.feed_bytes(&combined);
 
     // Expect [FragmentFrame, Message(Link)].
@@ -4418,4 +4489,274 @@ fn frag_frame_followed_by_normal_frame_both_decoded() {
         "second event should be Message"
     );
     assert!(!conn.is_failed(), "connection must stay alive");
+}
+
+// ---------------------------------------------------------------------------
+// Send-side fragmentation and receive-side reassembly (DFLAG_FRAGMENTS, v0.2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn small_message_not_fragmented() {
+    // A message below FRAGMENT_SIZE must NOT be split into fragments.
+    // The output must be a single frame whose body starts with 131 + 'D'
+    // (the atom-cache header tag), not 131 + 'E' (FRAG_HEADER).
+    let mut conn = make_connection_via_handshake();
+    let frame = conn
+        .send(DistMessage::Link {
+            from: make_pid("sender@host", 1, 0, 1),
+            to: make_pid("receiver@host", 2, 0, 1),
+        })
+        .expect("send succeeds for small message");
+
+    // A single frame: 4-byte length prefix + body.
+    assert!(frame.len() > 4, "frame must contain a body");
+    // The body starts with VERSION_MAGIC (131) + 'D' (68) on the atom-cache path.
+    assert_eq!(frame[4], 131u8, "body[0] must be VERSION_MAGIC");
+    assert_eq!(
+        frame[5], b'D',
+        "body[1] must be DIST_HEADER 'D' not FRAG_HEADER 'E'"
+    );
+}
+
+#[test]
+fn large_message_fragmented_into_correct_frame_count() {
+    // A SEND_SENDER message with a payload large enough to exceed FRAGMENT_SIZE
+    // must be split into multiple fragment frames.
+    use erly_erldist::FRAGMENT_SIZE;
+
+    let from = make_pid("sender@host", 1, 0, 1);
+    let to = make_pid("receiver@host", 2, 0, 1);
+    let big_bin = Term::Binary(vec![0u8; 3 * FRAGMENT_SIZE]);
+    let msg = DistMessage::SendSender {
+        from,
+        to,
+        message: big_bin,
+        trace_token: None,
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let bytes = conn.send(msg).expect("send succeeds");
+
+    // Parse the output as a sequence of length-prefixed frames and verify each.
+    let mut pos = 0;
+    let mut frag_count = 0usize;
+    let mut has_frag_header = false;
+    while pos + 4 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        assert!(
+            pos + 4 + len <= bytes.len(),
+            "frame at pos {pos} extends past end"
+        );
+        let body = &bytes[pos + 4..pos + 4 + len];
+        assert!(
+            body.len() >= 2,
+            "fragment frame body must have at least 2 bytes"
+        );
+        assert_eq!(body[0], 131u8, "fragment body[0] must be VERSION_MAGIC");
+        match body[1] {
+            b'E' => {
+                has_frag_header = true;
+                frag_count += 1;
+            }
+            b'F' => {
+                frag_count += 1;
+            }
+            other => panic!("unexpected tag byte {other} in large-message output"),
+        }
+        pos += 4 + len;
+    }
+    assert_eq!(
+        pos,
+        bytes.len(),
+        "output bytes must be exactly consumed by frames"
+    );
+    assert!(
+        has_frag_header,
+        "output must contain a FRAG_HEADER ('E') frame"
+    );
+    assert!(
+        frag_count >= 3,
+        "3*FRAGMENT_SIZE payload must produce at least 3 fragments, got {frag_count}"
+    );
+}
+
+#[test]
+fn fragment_send_and_receive_round_trip() {
+    // Encode a large SEND_SENDER message on one connection (initiator side),
+    // then feed the resulting bytes through a second connection (acceptor side).
+    // The reassembled message must match the original.
+    use erly_erldist::FRAGMENT_SIZE;
+
+    let from = make_pid("sender@host", 1, 0, 1);
+    let to = make_pid("receiver@host", 2, 0, 1);
+    let payload_size = FRAGMENT_SIZE + 1000;
+    let big_bin = Term::Binary(vec![0xABu8; payload_size]);
+    let msg = DistMessage::SendSender {
+        from: from.clone(),
+        to: to.clone(),
+        message: big_bin.clone(),
+        trace_token: None,
+    };
+
+    let mut send_conn = make_connection_via_handshake();
+    let fragmented_bytes = send_conn.send(msg).expect("send large message succeeds");
+
+    let mut recv_conn = make_connection_via_handshake();
+    let events = recv_conn.feed_bytes(&fragmented_bytes);
+
+    assert_eq!(
+        events.len(),
+        1,
+        "expected exactly one reassembled message event, got: {events:?}"
+    );
+    match &events[0] {
+        DistEvent::Message(m) => match m.as_ref() {
+            DistMessage::SendSender {
+                from: msg_from,
+                to: msg_to,
+                message: msg_payload,
+                trace_token: None,
+            } => {
+                assert_eq!(msg_from, &from, "from pid must match");
+                assert_eq!(msg_to, &to, "to pid must match");
+                assert_eq!(msg_payload, &big_bin, "payload must match");
+            }
+            other => panic!("expected SendSender, got {other:?}"),
+        },
+        other => panic!("expected Message event, got {other:?}"),
+    }
+    assert!(
+        !recv_conn.is_failed(),
+        "receiver must not fail after fragment reassembly"
+    );
+}
+
+#[test]
+fn multiple_fragmented_messages_in_sequence() {
+    // Encode two large messages in sequence; verify both are reassembled
+    // correctly and delivered in order.
+    use erly_erldist::FRAGMENT_SIZE;
+
+    let from = make_pid("sender@host", 1, 0, 1);
+    let to = make_pid("receiver@host", 2, 0, 1);
+    let payload_a = Term::Binary(vec![0xAAu8; FRAGMENT_SIZE + 500]);
+    let payload_b = Term::Binary(vec![0xBBu8; FRAGMENT_SIZE + 800]);
+
+    let msg_a = DistMessage::SendSender {
+        from: from.clone(),
+        to: to.clone(),
+        message: payload_a.clone(),
+        trace_token: None,
+    };
+    let msg_b = DistMessage::SendSender {
+        from: from.clone(),
+        to: to.clone(),
+        message: payload_b.clone(),
+        trace_token: None,
+    };
+
+    let mut send_conn = make_connection_via_handshake();
+    let mut all_bytes = send_conn.send(msg_a).expect("send msg_a");
+    all_bytes.extend_from_slice(&send_conn.send(msg_b).expect("send msg_b"));
+
+    let mut recv_conn = make_connection_via_handshake();
+    let events = recv_conn.feed_bytes(&all_bytes);
+
+    assert_eq!(
+        events.len(),
+        2,
+        "expected 2 message events, got: {events:?}"
+    );
+    for (i, (evt, expected_payload)) in events
+        .iter()
+        .zip([&payload_a, &payload_b].iter())
+        .enumerate()
+    {
+        match evt {
+            DistEvent::Message(m) => match m.as_ref() {
+                DistMessage::SendSender { message, .. } => {
+                    assert_eq!(message, *expected_payload, "message {i} payload must match");
+                }
+                other => panic!("message {i} expected SendSender, got {other:?}"),
+            },
+            other => panic!("event {i} expected Message, got {other:?}"),
+        }
+    }
+    assert!(!recv_conn.is_failed());
+}
+
+#[test]
+fn fragment_reassembly_with_interleaved_small_message() {
+    // Send first fragment of a large message, then a small message, then the
+    // continuation. The small message is delivered immediately; the large
+    // message completes on the final fragment.
+    use erly_erldist::FRAGMENT_SIZE;
+
+    let from = make_pid("sender@host", 1, 0, 1);
+    let to = make_pid("receiver@host", 2, 0, 1);
+    let payload_large = Term::Binary(vec![0xCCu8; FRAGMENT_SIZE + 500]);
+    let msg_large = DistMessage::SendSender {
+        from: from.clone(),
+        to: to.clone(),
+        message: payload_large.clone(),
+        trace_token: None,
+    };
+
+    let mut send_conn = make_connection_via_handshake();
+    let large_bytes = send_conn.send(msg_large).expect("send large");
+
+    // Split large_bytes into FRAG_HEADER frame and FRAG_CONT frame(s).
+    let len_0 = u32::from_be_bytes([
+        large_bytes[0],
+        large_bytes[1],
+        large_bytes[2],
+        large_bytes[3],
+    ]) as usize;
+    let frag_header_frame = large_bytes[..4 + len_0].to_vec();
+    let frag_cont_frame = large_bytes[4 + len_0..].to_vec();
+
+    // Encode a small LINK message.
+    let small_link = DistMessage::Link {
+        from: from.clone(),
+        to: to.clone(),
+    };
+    let small_bytes = send_conn.send(small_link).expect("send small");
+
+    // Feed: FRAG_HEADER (incomplete sequence), small LINK, then FRAG_CONT.
+    let mut recv_conn = make_connection_via_handshake();
+
+    let events_1 = recv_conn.feed_bytes(&frag_header_frame);
+    // FRAG_HEADER is not the last fragment: buffered, no event emitted.
+    assert!(
+        events_1.is_empty(),
+        "FRAG_HEADER alone must not produce an event, got: {events_1:?}"
+    );
+
+    let events_2 = recv_conn.feed_bytes(&small_bytes);
+    // Small message is independent and must be delivered immediately.
+    assert_eq!(
+        events_2.len(),
+        1,
+        "small message must be delivered, got: {events_2:?}"
+    );
+    assert!(matches!(events_2[0], DistEvent::Message(_)));
+
+    let events_3 = recv_conn.feed_bytes(&frag_cont_frame);
+    // Final fragment: reassembly completes, large message delivered.
+    assert_eq!(
+        events_3.len(),
+        1,
+        "FRAG_CONT must deliver the large message, got: {events_3:?}"
+    );
+    match &events_3[0] {
+        DistEvent::Message(m) => match m.as_ref() {
+            DistMessage::SendSender { message, .. } => {
+                assert_eq!(message, &payload_large, "large message payload must match");
+            }
+            other => panic!("expected SendSender, got {other:?}"),
+        },
+        other => panic!("expected Message, got {other:?}"),
+    }
+    assert!(!recv_conn.is_failed());
 }

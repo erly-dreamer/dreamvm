@@ -4,6 +4,7 @@
 //! once the handshake is complete. Construct via
 //! [`crate::Handshake::into_connection`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use erly_etf::{
@@ -35,6 +36,30 @@ const TAG_DIST_HEADER: u8 = b'D'; // 68
 const TAG_PASSTHROUGH: u8 = b'p'; // 112
 const TAG_FRAG_HEADER: u8 = b'E'; // 69
 const TAG_FRAG_CONT: u8 = b'F'; // 70
+
+/// Maximum payload bytes per distribution fragment, matching
+/// `ERTS_DIST_FRAGMENT_SIZE` in `erts/emulator/beam/dist.h`.
+///
+/// OTP uses 64 KiB in production builds. Messages whose encoded body
+/// exceeds this threshold are split into fragment frames when
+/// `DFLAG_FRAGMENTS` was negotiated during the handshake.
+pub const FRAGMENT_SIZE: usize = 64 * 1024;
+
+/// In-progress fragment reassembly buffer.
+///
+/// Created when a `DIST_FRAG_HEADER` (`'E'`) arrives; grown by each
+/// `DIST_FRAG_CONT` (`'F'`); completed when the final fragment
+/// (`frag_id == 1`) is received.
+///
+/// The `body` accumulates the distribution-header body bytes across all
+/// fragments. The first (FRAG_HEADER) frame contributes atom-cache header +
+/// ctrl bytes + first payload bytes; each FRAG_CONT appends continuation
+/// payload bytes.
+#[derive(Debug)]
+struct FragmentBuffer {
+    /// Accumulated distribution-header body bytes.
+    body: Vec<u8>,
+}
 
 /// Why an established distribution connection went down.
 ///
@@ -244,6 +269,18 @@ pub struct Connection {
     /// Optional consumer hook observing every decoded / encoded frame.
     /// `None` (the default) is zero-cost; set via [`Connection::set_traffic_observer`].
     observer: Option<Arc<dyn TrafficObserver>>,
+    /// Monotonically-increasing outbound sequence-id counter.
+    ///
+    /// Each fragmented message gets a unique `seq_id`. A u64 counter since erly
+    /// is not always running inside a BEAM process (OTP recommends the sender
+    /// PID). The receiver only needs uniqueness within a live connection.
+    seq_id_counter: u64,
+    /// In-progress inbound fragment reassembly buffers, keyed by seq_id.
+    ///
+    /// Populated on FRAG_HEADER arrival; cleared when `frag_id == 1`
+    /// (last fragment) completes the sequence. Only active when
+    /// `DFLAG_FRAGMENTS` is negotiated.
+    fragment_bufs: HashMap<u64, FragmentBuffer>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -258,6 +295,8 @@ impl std::fmt::Debug for Connection {
             .field("failed", &self.failed)
             .field("atom_cache", &self.atom_cache)
             .field("observer", &self.observer.is_some())
+            .field("seq_id_counter", &self.seq_id_counter)
+            .field("fragment_bufs_len", &self.fragment_bufs.len())
             .finish()
     }
 }
@@ -285,6 +324,8 @@ impl Connection {
             failed: false,
             atom_cache,
             observer: None,
+            seq_id_counter: 1,
+            fragment_bufs: HashMap::new(),
         }
     }
 
@@ -396,6 +437,88 @@ impl Connection {
             let body = self.buffer[4..4 + len].to_vec();
 
             match parse_dist_frame(&body, self.atom_cache.as_mut()) {
+                Ok(DistEvent::FragmentFrame {
+                    seq_id,
+                    frag_id,
+                    is_header,
+                }) if self.negotiated_flags.contains(DFlag::Fragments) => {
+                    // DFLAG_FRAGMENTS is negotiated: reassemble rather than skip.
+                    //
+                    // Fragment frame body layout (after the 4-byte length prefix):
+                    //   FRAG_HEADER ('E'): VERSION_MAGIC(1) + 'E'(1) + seq_id(8) + frag_id(8) + dist_hdr_body
+                    //   FRAG_CONT   ('F'): VERSION_MAGIC(1) + 'F'(1) + seq_id(8) + frag_id(8) + payload_bytes
+                    //
+                    // body[0] = VERSION_MAGIC, body[1] = tag, body[2..10] = seq_id,
+                    // body[10..18] = frag_id, body[18..] = useful bytes.
+                    const FRAG_ID_END: usize = 18;
+
+                    if is_header {
+                        let useful = if body.len() > FRAG_ID_END {
+                            body[FRAG_ID_END..].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        // frag_id in the FRAG_HEADER = N (total fragment count).
+                        // frag_id == 1 means this is also the ONLY (last) fragment.
+                        let is_last = frag_id == 1;
+                        self.fragment_bufs
+                            .insert(seq_id, FragmentBuffer { body: useful });
+                        if is_last && let Some(buf) = self.fragment_bufs.remove(&seq_id) {
+                            match self.decode_reassembled(buf.body) {
+                                Ok(evt) => {
+                                    if let Some(obs) = &self.observer {
+                                        obs.on_inbound(&self.buffer[..4 + len], &evt);
+                                    }
+                                    events.push(evt);
+                                }
+                                Err(e) => {
+                                    let bad = DistEvent::BadFrame { source: e };
+                                    if let Some(obs) = &self.observer {
+                                        obs.on_inbound(&self.buffer[..4 + len], &bad);
+                                    }
+                                    events.push(bad);
+                                    self.failed = true;
+                                    self.buffer.drain(..4 + len);
+                                    return events;
+                                }
+                            }
+                        }
+                    } else {
+                        // Continuation fragment.
+                        let continuation = if body.len() > FRAG_ID_END {
+                            &body[FRAG_ID_END..]
+                        } else {
+                            &[][..]
+                        };
+                        if let Some(buf) = self.fragment_bufs.get_mut(&seq_id) {
+                            buf.body.extend_from_slice(continuation);
+                            // frag_id == 1 means this is the last fragment.
+                            if frag_id == 1 {
+                                let buf = self.fragment_bufs.remove(&seq_id).unwrap();
+                                match self.decode_reassembled(buf.body) {
+                                    Ok(evt) => {
+                                        if let Some(obs) = &self.observer {
+                                            obs.on_inbound(&self.buffer[..4 + len], &evt);
+                                        }
+                                        events.push(evt);
+                                    }
+                                    Err(e) => {
+                                        let bad = DistEvent::BadFrame { source: e };
+                                        if let Some(obs) = &self.observer {
+                                            obs.on_inbound(&self.buffer[..4 + len], &bad);
+                                        }
+                                        events.push(bad);
+                                        self.failed = true;
+                                        self.buffer.drain(..4 + len);
+                                        return events;
+                                    }
+                                }
+                            }
+                        }
+                        // No buffer for this seq_id: FRAG_HEADER was never received
+                        // or was dropped. Silently ignore -- message is incomplete.
+                    }
+                }
                 Ok(evt) => {
                     if let Some(obs) = &self.observer {
                         obs.on_inbound(&self.buffer[..4 + len], &evt);
@@ -454,7 +577,7 @@ impl Connection {
             });
         }
 
-        let frame = if let Some(ref mut cache) = self.atom_cache {
+        let frames = if let Some(ref mut cache) = self.atom_cache {
             // Atom-cache path: collect atoms from control + payload, build
             // the distribution header, encode the body with ATOM_CACHE_REF.
 
@@ -471,25 +594,34 @@ impl Connection {
             // Encode body: control term with ATOM_CACHE_REF substitutions.
             // Per OTP external.c:500 the wire format is:
             //   VERSION_MAGIC, DIST_HEADER, ..., CtrlTerm [, MsgTerm]
-            // The CtrlTerm and MsgTerm are NOT preceded by a VERSION_MAGIC byte;
-            // that byte is omitted from all terms following the distribution header.
-            let mut body_payload = encode_term_with_refs(&control_tuple, attab);
+            // The CtrlTerm and MsgTerm are NOT preceded by a VERSION_MAGIC byte.
+            let ctrl_bytes = encode_term_with_refs(&control_tuple, attab);
+            let payload_bytes: Option<Vec<u8>> =
+                payload.as_ref().map(|p| encode_term_with_refs(p, attab));
 
-            if let Some(ref p) = payload {
-                let pay_body = encode_term_with_refs(p, attab);
-                body_payload.extend_from_slice(&pay_body);
+            // Assemble: header_bytes ++ ctrl_bytes ++ payload_bytes
+            let mut body = header_out.bytes;
+            body.extend_from_slice(&ctrl_bytes);
+            if let Some(ref pb) = payload_bytes {
+                body.extend_from_slice(pb);
             }
 
-            // Assemble: header_bytes ++ body_payload
-            let mut body = header_out.bytes;
-            body.extend_from_slice(&body_payload);
-
-            let len = u32::try_from(body.len())
-                .map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
-            let mut frame = Vec::with_capacity(4 + body.len());
-            frame.extend_from_slice(&len.to_be_bytes());
-            frame.extend_from_slice(&body);
-            frame
+            // Fragment if negotiated and body exceeds the threshold.
+            //
+            // Constraint (erl_ext_dist.md §Fragments): the atom-cache header AND
+            // the control tuple MUST both fit in the first fragment. Our 64 KiB
+            // fragment size is large enough that this is always satisfied for
+            // realistic control tuples (which are at most a few hundred bytes).
+            if self.negotiated_flags.contains(DFlag::Fragments) && body.len() > FRAGMENT_SIZE {
+                self.encode_fragmented(body)?
+            } else {
+                let len = u32::try_from(body.len())
+                    .map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
+                let mut frame = Vec::with_capacity(4 + body.len());
+                frame.extend_from_slice(&len.to_be_bytes());
+                frame.extend_from_slice(&body);
+                vec![frame]
+            }
         } else {
             // Pass-through path: no atom cache.
             // Body: ['p', 131, ...control..., (131, ...payload...)]
@@ -516,13 +648,134 @@ impl Connection {
             let mut frame = Vec::with_capacity(4 + body.len());
             frame.extend_from_slice(&len.to_be_bytes());
             frame.extend_from_slice(&body);
-            frame
+            vec![frame]
         };
 
-        if let (Some(obs), Some(m)) = (self.observer.as_ref(), observed_msg.as_ref()) {
-            obs.on_outbound(&frame, m);
+        // Concatenate all frames into one output buffer.
+        let mut out = Vec::new();
+        for f in &frames {
+            out.extend_from_slice(f);
         }
-        Ok(frame)
+
+        if let (Some(obs), Some(m)) = (self.observer.as_ref(), observed_msg.as_ref()) {
+            obs.on_outbound(&out, m);
+        }
+        Ok(out)
+    }
+
+    /// Split `body` (assembled atom-cache-path distribution frame body, without
+    /// the 4-byte length prefix) into length-prefixed fragment frames.
+    ///
+    /// Wire format per `erts/doc/guides/erl_ext_dist.md` §Fragments:
+    ///
+    /// FRAG_HEADER (`'E'`): `len(4) + VERSION_MAGIC + 'E' + seq_id(8BE) + frag_id=N(8BE) + body[0..chunk]`
+    /// FRAG_CONT (`'F'`):   `len(4) + VERSION_MAGIC + 'F' + seq_id(8BE) + frag_id(8BE)   + body[chunk..]`
+    ///
+    /// `frag_id` starts at N (total fragment count) and counts down to 1.
+    /// `seq_id` is taken from `self.seq_id_counter` (monotonically incrementing).
+    ///
+    /// OTP reference: `erts/emulator/beam/external.c:465-479`
+    /// (`erts_encode_ext_dist_header_fragment`); the FRAG_HEADER shape is at
+    /// `external.c:440-461`.
+    fn encode_fragmented(&mut self, body: Vec<u8>) -> Result<Vec<Vec<u8>>, DistError> {
+        // VERSION_MAGIC(1) + tag(1) + seq_id(8) + frag_id(8) = 18 bytes overhead per fragment.
+        const FRAG_HDR_OVERHEAD: usize = 18;
+
+        let seq_id = self.seq_id_counter;
+        self.seq_id_counter = self.seq_id_counter.wrapping_add(1);
+        if self.seq_id_counter == 0 {
+            self.seq_id_counter = 1;
+        }
+
+        let n_frags = body.len().div_ceil(FRAGMENT_SIZE);
+        let n_frags_u64 =
+            u64::try_from(n_frags).map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
+
+        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(n_frags);
+
+        for (idx, chunk) in body.chunks(FRAGMENT_SIZE).enumerate() {
+            let is_first = idx == 0;
+            let frag_id = n_frags_u64 - idx as u64; // N, N-1, ..., 1
+            let tag = if is_first {
+                TAG_FRAG_HEADER
+            } else {
+                TAG_FRAG_CONT
+            };
+
+            let frag_body_len = FRAG_HDR_OVERHEAD + chunk.len();
+            let len = u32::try_from(frag_body_len)
+                .map_err(|_| DistError::FrameTooLarge { len: frag_body_len })?;
+
+            let mut frame = Vec::with_capacity(4 + frag_body_len);
+            frame.extend_from_slice(&len.to_be_bytes());
+            frame.push(ETF_VERSION);
+            frame.push(tag);
+            frame.extend_from_slice(&seq_id.to_be_bytes());
+            frame.extend_from_slice(&frag_id.to_be_bytes());
+            frame.extend_from_slice(chunk);
+            frames.push(frame);
+        }
+
+        Ok(frames)
+    }
+
+    /// Decode a fully-reassembled fragmented message body.
+    ///
+    /// `body` is the concatenation of the FRAG_HEADER's distribution-header
+    /// body (atom-cache header + ctrl bytes + first payload bytes) followed by
+    /// all FRAG_CONT continuation bytes.
+    ///
+    /// Structurally identical to a `'D'` frame body, decoded the same way.
+    ///
+    /// OTP reference: `erts/doc/guides/erl_ext_dist.md` §Fragments -- "The
+    /// starting distribution header is very similar to a non-fragmented
+    /// distribution header."
+    fn decode_reassembled(&mut self, body: Vec<u8>) -> Result<DistEvent, DistError> {
+        // The reassembled body starts with the encoded distribution header
+        // from `encode_dist_header`, which emits `[VERSION_MAGIC(131), 'D'(68), N, ...]`.
+        //
+        // `parse_dist_header_body` expects the bytes AFTER the 'D' tag, i.e.
+        // starting at the N byte. Skip the 2-byte prefix.
+        if body.len() < 2 {
+            return Err(DistError::BadFraming {
+                reason: "reassembled fragment body is too short (missing dist-header prefix)",
+            });
+        }
+        if body[0] != ETF_VERSION || body[1] != TAG_DIST_HEADER {
+            return Err(DistError::BadFraming {
+                reason: "reassembled fragment body does not start with VERSION_MAGIC + DIST_HEADER",
+            });
+        }
+        let hdr_body = &body[2..];
+
+        let (payload_start, attab) = parse_dist_header_body(hdr_body, self.atom_cache.as_mut())?;
+
+        // Per the OTP ETF spec: distribution-header path omits the ETF
+        // version byte (131) from the terms that follow. Fragment path matches.
+        let (control_term, remainder) = if attab.is_empty() {
+            decode_term(payload_start).map_err(|e| DistError::EtfDecode { source: e })?
+        } else {
+            decode_term_resolving_cache_refs(payload_start, &attab)
+                .map_err(|e| DistError::EtfDecode { source: e })?
+        };
+
+        let elements = match &control_term {
+            Term::Tuple(elems) => elems,
+            _ => {
+                return Err(DistError::BadFraming {
+                    reason: "distribution control message is not a tuple",
+                });
+            }
+        };
+
+        if elements.is_empty() {
+            return Err(DistError::BadFraming {
+                reason: "distribution control tuple is empty",
+            });
+        }
+
+        let op = extract_op_u8(&elements[0])?;
+        dispatch_op(op, elements, remainder, &attab, false)
     }
 
     /// Emit a keepalive tick frame.

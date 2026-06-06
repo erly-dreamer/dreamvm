@@ -568,8 +568,8 @@ fn negotiated_flags_are_peer_and_local() {
 
     hs.feed_bytes(&build_status(b"ok"));
 
-    // Peer advertises everything including Fragments (not in our default).
-    let peer_flags = DFlags::default().set(DFlag::Fragments).bits();
+    // Peer advertises the same DFlags::default() (includes Fragments from v0.2).
+    let peer_flags = DFlags::default().bits();
     let challenge = build_send_challenge(peer_flags, acc_chal, 7, "peer@host");
     hs.feed_bytes(&challenge);
 
@@ -585,9 +585,10 @@ fn negotiated_flags_are_peer_and_local() {
             _ => None,
         })
         .expect("HandshakeComplete should fire");
+    // Fragments is in both defaults from v0.2: survives AND negotiation.
     assert!(
-        !complete.contains(DFlag::Fragments),
-        "Fragments not in local default: must be masked out of negotiated set"
+        complete.contains(DFlag::Fragments),
+        "Fragments in both defaults: must survive negotiation"
     );
     assert!(
         complete.contains(DFlag::DistHdrAtomCache),
@@ -1248,12 +1249,11 @@ fn acceptor_missing_mandatory_flag_unlink_id() {
 }
 
 // ---------------------------------------------------------------------------
-// Rejectable / out-of-scope flags: DFLAG_FRAGMENTS.
-// Per dist.h DFLAG_DIST_REJECTABLE, these are negotiated as `peer & local`.
-// DFLAG_FRAGMENTS is not in DFlags::default() (out of scope v0.1), so it is
-// masked out of the negotiated set; the handshake proceeds normally.
-// DFLAG_DIST_HDR_ATOM_CACHE IS in DFlags::default() (atom-cache supported),
-// so when both sides advertise it, the negotiated set includes it.
+// Rejectable flags: per dist.h DFLAG_DIST_REJECTABLE, flags are negotiated
+// as `peer & local`. A flag absent from our default gets masked out of the
+// negotiated set; the handshake proceeds normally.
+// DFLAG_DIST_HDR_ATOM_CACHE and DFLAG_FRAGMENTS are both in DFlags::default()
+// from v0.2 onward, so when both sides advertise them they survive negotiation.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1279,12 +1279,14 @@ fn initiator_peer_sets_atom_cache_flag_negotiates_on() {
 }
 
 #[test]
-fn acceptor_peer_sets_fragments_flag_negotiates_off() {
+fn acceptor_peer_only_flag_negotiates_off() {
+    // A peer-only flag (EtsCompressed, not in our default) must be masked
+    // out of the negotiated set. Verifies the AND-negotiation masking logic.
     let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
     let mut hs = Handshake::with_accept_challenge(local, "cookie", 1);
 
-    // Peer sets DFLAG_FRAGMENTS; we mask it out via negotiation.
-    let peer_flags_with_extra = DFlags::default().set(DFlag::Fragments).bits();
+    // Peer sets DFLAG_ETS_COMPRESSED (not in our default); masked out.
+    let peer_flags_with_extra = DFlags::default().set(DFlag::EtsCompressed).bits();
     let send_name = build_send_name(peer_flags_with_extra, 9, "initiator@host");
     let _events = hs.feed_bytes(&send_name);
 
