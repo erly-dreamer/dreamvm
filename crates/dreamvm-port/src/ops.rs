@@ -280,6 +280,14 @@ fn parse_one_opt(
             // OTP: `erts/preloaded/src/erlang.erl` line 7960
             // `stderr_to_stdout` option.
             "stderr_to_stdout" => *stderr_to_stdout = true,
+            // `use_stdio` / `nouse_stdio`: whether the child uses fd 0/1
+            // (use_stdio, the default for spawned ports) or fd 3/4
+            // (nouse_stdio).  DREAM always spawns via stdio pipes on Unix,
+            // so both are accepted and ignored.
+            //
+            // OTP: `erts/emulator/beam/erl_bif_port.c` lines 981-988;
+            // `erts/preloaded/src/erlang.erl` lines 7974-7975.
+            "use_stdio" | "nouse_stdio" => {}
             // OTP raises badarg on unknown options
             // (`erts/preloaded/src/erlang.erl` line 7960).
             _ => return Err(badarg()),
@@ -315,6 +323,23 @@ fn parse_one_opt(
                     //  variable is to be unset."
                     // `erts/emulator/sys/unix/sys_drivers.c` `open_driver` env path.
                     *env = parse_env_list(&elems[1])?;
+                }
+                "line" => {
+                    // `{line, MaxLineLen}` -- enable line-mode delivery; each port
+                    // message delivers one complete newline-terminated line (up to
+                    // MaxLineLen bytes).  This is the form rebar_utils:sh/2 uses:
+                    // `open_port({spawn, Cmd}, [{line, 16384}, ...])`.
+                    //
+                    // OTP: `erts/emulator/beam/erl_bif_port.c` line 862:
+                    //   `} else if (option == am_line) { linebuf = signed_val(*tp); }`
+                    // MaxLineLen must be a positive integer; we accept and use Line
+                    // mode but do not cap at the caller's limit (DREAM's line reader
+                    // already handles arbitrary lengths).
+                    match &elems[1].0 {
+                        Repr::Int(n) if *n > 0 => {}
+                        _ => return Err(badarg()),
+                    }
+                    *packet = Some(PacketMode::Line);
                 }
                 // Unknown tuple option -- badarg per OTP.
                 _ => return Err(badarg()),
@@ -836,6 +861,13 @@ mod tests {
         open_port(port_name, Term(Repr::Nil), test_owner(), table, handle).expect("open_port")
     }
 
+    /// Build a proper Erlang list from a `Vec<Term>`.
+    fn build_list(items: Vec<Term>) -> Term {
+        items.into_iter().rev().fold(Term(Repr::Nil), |acc, item| {
+            Term(Repr::Cons(Box::new((item, acc))))
+        })
+    }
+
     fn make_echo_port(table: &mut PortTable, handle: &tokio::runtime::Handle) -> Term {
         // {spawn_executable, "/bin/echo"} with {args, ["hello"]}
         let args_list = Term(Repr::Cons(Box::new((
@@ -997,6 +1029,87 @@ mod tests {
         assert!(
             result.is_ok(),
             "open_port with hide option must not raise badarg on Linux"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // use_stdio / nouse_stdio options
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn open_port_use_stdio_option_is_accepted() {
+        // `use_stdio` is the OTP default for spawned ports (fd 0/1).
+        // DREAM always uses stdio pipes on Unix, so it must be accepted without
+        // raising badarg.  This is the option rebar_utils:sh/2 passes on every
+        // compiler invocation.
+        //
+        // OTP: `erts/emulator/beam/erl_bif_port.c` line 981;
+        // `erts/preloaded/src/erlang.erl` line 7974.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term(Repr::Tuple(vec![
+            atom_term("spawn"),
+            Term(Repr::Binary(b"true".to_vec())),
+        ]));
+        let use_stdio_opt = atom_term("use_stdio");
+        let opts = Term(Repr::Cons(Box::new((use_stdio_opt, Term(Repr::Nil)))));
+        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        assert!(
+            result.is_ok(),
+            "open_port with use_stdio must not raise badarg"
+        );
+    }
+
+    #[test]
+    fn open_port_nouse_stdio_option_is_accepted() {
+        // `nouse_stdio` is the complement of `use_stdio` (selects fd 3/4).
+        // DREAM accepts it as a no-op on Unix.
+        //
+        // OTP: `erts/emulator/beam/erl_bif_port.c` line 987;
+        // `erts/preloaded/src/erlang.erl` line 7975.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term(Repr::Tuple(vec![
+            atom_term("spawn"),
+            Term(Repr::Binary(b"true".to_vec())),
+        ]));
+        let nouse_stdio_opt = atom_term("nouse_stdio");
+        let opts = Term(Repr::Cons(Box::new((nouse_stdio_opt, Term(Repr::Nil)))));
+        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        assert!(
+            result.is_ok(),
+            "open_port with nouse_stdio must not raise badarg"
+        );
+    }
+
+    #[test]
+    fn open_port_rebar_sh_option_set_accepted() {
+        // Verify the exact option list that rebar_utils:sh/2 passes:
+        // [exit_status, {line, 16384}, use_stdio, stderr_to_stdout, hide, eof, binary]
+        // All must be accepted without badarg.
+        //
+        // OTP: `rebar_utils:sh/2` in the rebar3 source.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term(Repr::Tuple(vec![
+            atom_term("spawn"),
+            Term(Repr::Binary(b"true".to_vec())),
+        ]));
+        // Build the option list from the tail inward.
+        let line_opt = Term(Repr::Tuple(vec![atom_term("line"), Term::from(16384i64)]));
+        let opts = build_list(vec![
+            atom_term("exit_status"),
+            line_opt,
+            atom_term("use_stdio"),
+            atom_term("stderr_to_stdout"),
+            atom_term("hide"),
+            atom_term("eof"),
+            atom_term("binary"),
+        ]);
+        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        assert!(
+            result.is_ok(),
+            "open_port with rebar_utils:sh option set must not raise badarg; got: {result:?}"
         );
     }
 
