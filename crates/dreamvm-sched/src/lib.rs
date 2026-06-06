@@ -1280,6 +1280,14 @@ impl Scheduler {
     /// finishes) while keeping the implementation straightforward for the
     /// single-scheduler v0.6 target.
     ///
+    /// **Native-NIF short-circuit.** Modules whose entire NIF surface is
+    /// provided natively by DREAM's BIF table (e.g. `prim_file`, `prim_buffer`)
+    /// have their on_load short-circuited to `OnLoadOutcome::Ok` before the
+    /// runner process is spawned. Their on_load bodies would call
+    /// `erlang:load_nif/2` -- which DREAM does not support -- so running the
+    /// body would only crash the runner and roll back the module. See
+    /// `NATIVE_NIF_MODULES` inside the function body.
+    ///
     /// The `module_name` atom must already be in `code_server.curr` (staged by
     /// `ensure_loaded`). `on_load_fn` is the Erlang function name (atom) of the
     /// on_load function, detected from the Code-chunk `on_load` instruction.
@@ -1288,6 +1296,51 @@ impl Scheduler {
         module_name: &erly_symbols::Atom,
         on_load_fn: &erly_symbols::Atom,
     ) -> OnLoadOutcome {
+        // Short-circuit for modules whose entire NIF surface is provided
+        // natively by DREAM's BIF table. These modules' on_load bodies call
+        // `erlang:load_nif/2` to install C NIFs; DREAM does not support
+        // loading external NIFs and `load_nif/2` returns
+        // `{error, {load, not_supported}}`. If the on_load body does a bare
+        // `ok = erlang:load_nif(...)`, the badmatch crashes the on_load
+        // process, `run_on_load_for_module` returns `Crashed`, and the
+        // module is rolled back -- becoming `undef` even though DREAM's BIF
+        // table already serves every function the module exports.
+        //
+        // The correct answer: for these modules, the on_load body is
+        // redundant. DREAM's native BIFs supersede the NIF surface; there is
+        // nothing to install. Short-circuit to `Ok` so the module is
+        // committed and callers can dispatch through the BIF table.
+        //
+        // Scope: only modules whose on_load would call `load_nif` AND whose
+        // full exported surface is covered by DREAM's BIF table. Do NOT add
+        // modules here that have on_load side effects beyond NIF registration
+        // (e.g. writing to persistent_term, spawning long-lived processes)
+        // because skipping the body would drop those side effects.
+        //
+        // OTP 29 status: OTP 29's prim_file.beam and prim_buffer.beam use
+        // the `-nifs([...])` attribute (which generates `nif_start` markers
+        // inside individual function bodies) but do NOT declare `-on_load`.
+        // The `on_load_function` detector therefore returns `None` for these
+        // modules, so `run_on_load_for_module` is never called -- this guard
+        // is a no-op in practice for OTP 29. It is retained because:
+        // (a) older OTP versions (<=28) or downstream BEAM compilers may
+        //     compile these modules with an explicit `-on_load(on_load).`
+        //     directive, and (b) it documents the invariant that these
+        //     modules are fully native in DREAM.
+        //
+        // The list is driven by which modules have both:
+        //   1. An on_load body that calls `erlang:load_nif/2`, AND
+        //   2. Full BIF coverage in DREAM (dreamvm-bif-file / dreamvm-bif-erlang).
+        const NATIVE_NIF_MODULES: &[&str] = &["prim_file", "prim_buffer"];
+        if NATIVE_NIF_MODULES.contains(&module_name.as_str()) {
+            tracing::debug!(
+                module = module_name.as_str(),
+                on_load_fn = on_load_fn.as_str(),
+                "on_load short-circuited: module's NIF surface is natively provided by DREAM"
+            );
+            return OnLoadOutcome::Ok;
+        }
+
         // Resolve the staged module from the code server. It must be present
         // (we were just called from ensure_module_loaded after a successful
         // ensure_loaded, so code_server.curr is set). If lookup fails, it is a

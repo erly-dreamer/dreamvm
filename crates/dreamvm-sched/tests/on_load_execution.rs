@@ -211,3 +211,118 @@ run(Mod) -> Mod:answer().
         "on_load side effect must be visible after auto-load"
     );
 }
+
+// ---------------------------------------------------------------------------
+// B1: prim_file + prim_buffer on_load short-circuit
+//
+// DREAM's BIF table natively provides the entire prim_file:* and prim_buffer:*
+// surface. These modules' on_load bodies (when present) call erlang:load_nif/2
+// to install C NIFs -- a call DREAM does not support. Without the short-circuit,
+// the on_load process would crash on the `ok = load_nif(...)` badmatch, rolling
+// back the module and making it undef.
+//
+// The tests below compile synthetic prim_file / prim_buffer modules whose
+// on_load returns `not_ok` (simulating the load_nif failure). Without the
+// short-circuit the module would be rolled back; with it, the module is
+// committed regardless of what the on_load body returns.
+//
+// Note: OTP 29's real prim_file.beam and prim_buffer.beam do NOT declare
+// `-on_load`, so on_load_function() returns None for them and
+// run_on_load_for_module is never called. The guard is exercised here via
+// synthetic modules named `prim_file` / `prim_buffer` to cover older OTP
+// versions and any downstream BEAM compilers that may add `-on_load`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prim_file_on_load_short_circuit_even_when_body_returns_non_ok() {
+    // Compile a synthetic prim_file.beam whose on_load body returns `not_ok`.
+    // Without the B1 guard this would roll back the module (on_load returned
+    // non-ok); with the guard the module must be committed and visible.
+    let erlc = match erlc_path() {
+        Some(p) => p,
+        None => {
+            eprintln!("skipped: mise erlc 29.0.1 not found");
+            return;
+        }
+    };
+
+    let dir = unique_tmpdir("b1_prim_file");
+
+    let src = r#"-module(prim_file).
+-export([on_load/0]).
+-on_load(on_load/0).
+on_load() -> not_ok.
+"#;
+    let erl = dir.join("prim_file.erl");
+    std::fs::write(&erl, src).expect("write prim_file.erl");
+    let status = std::process::Command::new(&erlc)
+        .arg("-o")
+        .arg(&dir)
+        .arg(&erl)
+        .status()
+        .expect("spawn erlc");
+    assert!(status.success(), "erlc failed for synthetic prim_file");
+
+    let mut sched = sched_with_code_path(&dir);
+    let module_idx = sched.atom_table().intern("prim_file").expect("intern");
+
+    let result = sched.ensure_module_loaded(&module_idx);
+
+    // The short-circuit fires: on_load body is skipped entirely, module is
+    // committed regardless of what the body would have returned.
+    assert!(
+        result.is_ok(),
+        "ensure_module_loaded(prim_file) must succeed with B1 short-circuit: {result:?}"
+    );
+    assert!(result.unwrap(), "must report loaded=true");
+    assert!(
+        sched.module_table().contains_key(&module_idx),
+        "prim_file must be visible after load -- B1 short-circuit must have fired"
+    );
+}
+
+#[test]
+fn prim_buffer_on_load_short_circuit_even_when_body_returns_non_ok() {
+    // Compile a synthetic prim_buffer.beam whose on_load body returns `not_ok`.
+    // Without the B1 guard this would roll back the module; with it, the module
+    // must be committed and visible.
+    let erlc = match erlc_path() {
+        Some(p) => p,
+        None => {
+            eprintln!("skipped: mise erlc 29.0.1 not found");
+            return;
+        }
+    };
+
+    let dir = unique_tmpdir("b1_prim_buffer");
+
+    let src = r#"-module(prim_buffer).
+-export([on_load/0]).
+-on_load(on_load/0).
+on_load() -> not_ok.
+"#;
+    let erl = dir.join("prim_buffer.erl");
+    std::fs::write(&erl, src).expect("write prim_buffer.erl");
+    let status = std::process::Command::new(&erlc)
+        .arg("-o")
+        .arg(&dir)
+        .arg(&erl)
+        .status()
+        .expect("spawn erlc");
+    assert!(status.success(), "erlc failed for synthetic prim_buffer");
+
+    let mut sched = sched_with_code_path(&dir);
+    let module_idx = sched.atom_table().intern("prim_buffer").expect("intern");
+
+    let result = sched.ensure_module_loaded(&module_idx);
+
+    assert!(
+        result.is_ok(),
+        "ensure_module_loaded(prim_buffer) must succeed with B1 short-circuit: {result:?}"
+    );
+    assert!(result.unwrap(), "must report loaded=true");
+    assert!(
+        sched.module_table().contains_key(&module_idx),
+        "prim_buffer must be visible after load -- B1 short-circuit must have fired"
+    );
+}

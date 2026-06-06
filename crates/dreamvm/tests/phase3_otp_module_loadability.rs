@@ -82,7 +82,16 @@ const BOOT_CRITICAL_MODULES: &[(&str, Expect)] = &[
     // level, so the marker just falls through to the stub body which
     // raises `nif_error` -- never executed in practice. Pinned so a
     // future lowering regression on this surface fires loudly.
+    // B1: prim_file's on_load (if present) is short-circuited because
+    // DREAM's BIF table natively covers the full prim_file surface.
     ("prim_file", Expect::Ok),
+    // `prim_buffer.beam` -- the preloaded ERTS binary buffer primitive.
+    // OTP 29's prim_buffer.beam uses `-nifs([...])` markers without a
+    // `-on_load` directive, so no on_load runner is spawned. DREAM's
+    // `dreamvm-bif-erlang::prim_buffer` covers the full surface.
+    // B1: prim_buffer's on_load (if present) is short-circuited by the
+    // NATIVE_NIF_MODULES guard in run_on_load_for_module.
+    ("prim_buffer", Expect::Ok),
     // iter 17b unblocked `erlang.beam` -- it used `bs_get_binary2`
     // (plus a handful of already-supported ops). Pin the loader green
     // here too; a future opcode regression in the erts erlang module
