@@ -337,6 +337,21 @@ static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam"
 // ---------------------------------------------------------------------------
 static LOGGER_OLP_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/logger_olp_probe.beam");
 
+// ---------------------------------------------------------------------------
+// HO BIF differential oracle fixture (ADR 0008).
+//
+// Each exported function calls one higher-order BIF (lists:map/2,
+// lists:foldl/3, lists:foldr/3, lists:filter/2, lists:foreach/2,
+// lists:filtermap/2, lists:all/2, lists:any/2, maps:map/2, maps:filter/2,
+// maps:fold/3) with a concrete fun and returns the OTP-canonical result.
+//
+// Requires otp/lists.beam and otp/maps.beam to be preloaded.
+//
+// OTP version: 29.0.1.
+// Source: sources/ho_bif_oracle.erl.
+// ---------------------------------------------------------------------------
+static HO_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle.beam");
+
 /// system_monitor large_heap hook: set threshold, grow heap, assert monitor msg.
 /// OTP `erl_gc.c:884-888` + `erl_trace.c::monitor_large_heap_session`.
 static SYSTEM_MONITOR_LARGE_HEAP_BEAM: &[u8] =
@@ -515,6 +530,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
         "trace_events" => TRACE_EVENTS_BEAM,
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
+        "ho_bif_oracle" => HO_BIF_ORACLE_BEAM,
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
         "otp/gen" => OTP_GEN_BEAM,
         "otp/gen_statem" => OTP_GEN_STATEM_BEAM,
@@ -620,6 +636,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g4_max_restart_sup",
         "gc_stress",
         "guards",
+        "ho_bif_oracle",
         "jump_test",
         "logger_calls",
         "logger_olp_probe",
@@ -856,6 +873,7 @@ mod tests {
             "g4_max_restart_sup",
             "gc_stress",
             "guards",
+            "ho_bif_oracle",
             "jump_test",
             "map_compare",
             "map_large_iteration",
