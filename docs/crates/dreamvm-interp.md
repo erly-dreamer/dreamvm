@@ -537,15 +537,15 @@ Each opcode needs: an `Instruction` variant in `dreamvm-ir`, a lowering arm
 in `dreamvm-ir::lower`, and a dispatch arm in the `dispatch_loop`.
 
 **Landed status (v0.4 sub-chunks):**
-- **A1a** (commit `2a09b77`, 12 opcodes): `jump`, `case_end`, `get_hd`,
+- **A1a** (12 opcodes): `jump`, `case_end`, `get_hd`,
   `get_tl`, `get_list`, `get_map_elements`, `put_map_assoc`, `put_map_exact`,
   `is_map`, `is_tuple`, `select_tuple_arity`, `trim`, `update_record`,
   `wait_timeout`.
-- **A1b** (commit `173348c`, 7 + bonus): `catch`, `catch_end`, `try`,
+- **A1b** (7 + bonus): `catch`, `catch_end`, `try`,
   `try_case`, `try_end`, `is_nonempty_list`, `is_tagged_tuple` (via the
   `badrecord` opcode + tuple guards); bonus `raise/2` and corrected
   `func_info` raising `function_clause` on fall-through.
-- **A1c** (commit `47c5aba`, 5 opcodes): `apply`, `apply_last`, `call_fun`,
+- **A1c** (5 opcodes): `apply`, `apply_last`, `call_fun`,
   `call_fun2`, `make_fun3` + real `apply_fun` impl replacing P3's stub.
 - **A1d** (pending commit, 8 opcodes): `recv_marker_bind`,
   `recv_marker_clear`, `recv_marker_reserve`, `recv_marker_use` (all
@@ -938,7 +938,7 @@ the relevant commits for diffs and per-iter context.
   in `crates/dreamvm-ir/src/lower.rs` now accepts both `is_bitstring`
   (the compiler-level name) and `is_bitstr` (the older genop spelling
   in OTP 28's `genop.tab:129`). `Elixir.Regex.beam` emits the older
-  name. Iter 52, commit `cdec086`.
+  name. Landed in iter 52.
 
 - **External-fun autoload-on-miss** (iter 51). `op_call_fun`,
   `op_call_fun2`, and `apply_fun_inner` previously raised `badfun`

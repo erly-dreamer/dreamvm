@@ -141,4 +141,6 @@ is closed by the prim_tty intercept. But:
 - OTP C ref formatter: `erts/emulator/beam/erl_printf_term.c:498-506`
 - OTP ID count constant: `erts/emulator/beam/erl_term.h:773` (`ERTS_REF_NUMBERS = 3`)
 - Diagnostic trace: `DREAM_LOG=dreamvm_bif_erlang::ref_to_list=trace` (target migrated to `tracing` in chunk 4 of #73)
-- prim_tty cascade silence: commit `07cae2d`
+- prim_tty cascade silence: landed pre-v0.5; see
+  `prim_tty:isatty/1` and the cascade-silence wiring in
+  `dreamvm-bif-erlang::io_format`.

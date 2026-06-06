@@ -654,7 +654,7 @@ Six iterations added BIFs / opcodes the Elixir boot path requires.
 Each is documented here so a fresh agent inheriting the crate sees
 the surface without grepping the registry.
 
-### iter 47 (commit `297ada6`)
+### iter 47
 
 - `erlang:error/3` -- EEP-54 form, accepts `Reason, Args, Options`.
   Options carry static error_info metadata (currently discarded; the
@@ -667,7 +667,7 @@ the surface without grepping the registry.
   name in source is `call_args` rather than `args` to avoid shadowing
   the `#[bif]` macro's generated `args` slice.
 
-### iter 48 (commit `b723be7`)
+### iter 48
 
 - `unicode:characters_to_list/{1,2}` -- flatten chardata to a list
   of Unicode codepoints. /1 is `characters_to_list(Data, unicode)`.
@@ -682,7 +682,7 @@ the surface without grepping the registry.
   `big` (arbitrary-precision via `Repr::BigInt` means small-int
   overflow always succeeds). Source: `src/stdlib.rs`.
 
-### iter 49 (commit `b723be7`)
+### iter 49
 
 - `io:setopts/{1,2}` -- always returns `ok`. **v0.6 BEAM-compat gap**:
   DREAM has no real `standard_io` io_server, so the user-module path
@@ -695,7 +695,7 @@ the surface without grepping the registry.
   Trigger: parity sweep. See `backlog.md` *Known bugs (latent)*
   `Spawn-restart loop class`. Source: `src/process.rs`.
 
-### iter 50 (commit `d80afae`)
+### iter 50
 
 - `erlang:system_info(endian) -> little | big` -- new system_info key
   routed through `system_info_value` in `dreamvm-interp`. Picks from
@@ -707,14 +707,14 @@ the surface without grepping the registry.
   `stdin | stdout | stderr`. Returns `true | false | ebadf`. Source:
   `src/io_format.rs`.
 
-### iter 51 (commit `305ad4a`)
+### iter 51
 
 - `erlang:binary_part/{2,3}` -- extract `Length` bytes from `Subject`
   starting at byte offset `Start`. Negative `Length` extracts
   backward from `Start`. Out-of-range raises `error:badarg`. Source:
   `src/stdlib.rs`.
 
-### iter 52 (commit `cdec086`)
+### iter 52
 
 - `re:compile/{1,2}` -- compile a regex, return `{ok, MP}` where MP
   is a `Repr::Resource` wrapping a `CompiledRegex` (`regex::Regex`).
