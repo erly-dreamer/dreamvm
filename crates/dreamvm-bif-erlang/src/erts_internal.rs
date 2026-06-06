@@ -85,6 +85,7 @@
 //! | `erts_internal:system_flag_scheduler_wall_time/1` | STUB | Returns `false` (previous state); wall-time always disabled |
 //! | `erts_internal:get_internal_state_blocked/1` | HONEST-ERROR | Returns `not_implemented`; no multi-scheduling block |
 //! | `erts_internal:crasher/6` | HONEST-ERROR | Raises `exit(Reason)`; mirrors OTP's own final action |
+//! | `erts_internal:set_code_and_literal_cleaner_prio/1` | STUB | Returns `[]`; no code purger / LAC processes |
 //!
 //! ### MISSING -- not yet implemented (deferred with engineering reason)
 //!
@@ -133,7 +134,6 @@
 //! | `erts_internal:dist_spawn_init/1` | Dist spawn; dist-layer |
 //! | `erts_internal:prepare_loading/2` | WIRED -- see LANDED HERE above |
 //! | `erts_internal:spawn_system_process/3` | WIRED | `crate::process` (spawns + sets `ProcessFlags::system_process`; PROCESS_BIF_REGISTRY) |
-//! | `erts_internal:set_code_and_literal_cleaner_prio/1` | Code cleaner prio |
 //! | `erts_internal:gather_system_check_result/1` | Health check gather; deferred (system_check/1 is now a noop that never sends results) |
 //! | `erts_internal:@flush_monitor_messages_refopt/0` | Internal compiler opt |
 //!
@@ -2182,6 +2182,52 @@ pub fn bif_erts_internal_crasher(
 }
 
 // ---------------------------------------------------------------------------
+// Code cleaner priority group
+// ---------------------------------------------------------------------------
+//
+// `set_code_and_literal_cleaner_prio/1` -- pure Erlang: sends a `{change_prio,
+// self(), Ref, Prio}` message to `erts_code_purger` and the literal area
+// collector process, then waits for ack tuples.  Returns a keyword list
+// `[{code_purger, OldPrio}, {literal_area_collector, OldPrio}]`.
+//
+// DREAM has no separate code purger or literal area collector processes.
+// Returning `ok` would not match the expected list shape; callers that inspect
+// the return value would see a wrong-shape term.
+//
+// Classification: STUB -- returns `[]` (empty list).  Callers
+// (`erlang:system_flag(code_and_literal_cleaner_prio, Prio)`) only use the
+// result to detect whether the flag is supported.  An empty list is accepted
+// by callers that fold over the result list.
+//
+// OTP source: `erts/preloaded/src/erts_internal.erl:564`.
+
+/// `erts_internal:set_code_and_literal_cleaner_prio(Prio) -> [{atom(), term()}]`.
+///
+/// Adjusts the process priority of the code purger and literal area collector.
+/// Called by `erlang:system_flag(code_and_literal_cleaner_prio, Prio)`.
+///
+/// DREAM has no separate code purger or literal area collector processes
+/// (code reloads are handled atomically by the code server without dedicated
+/// background processes).  Returns `[]` as the old-priority keyword list.
+///
+/// Classification: STUB -- `[]` is safe; callers fold over the result list
+/// and an empty list produces the correct zero-iteration fold result.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:564`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "set_code_and_literal_cleaner_prio",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(
+    _prio: Term,
+) -> Result<Term, Exception> {
+    // No code purger or literal area collector in DREAM; return empty list.
+    Ok(Term::nil())
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -3318,5 +3364,39 @@ mod tests {
             exc.class
         );
         assert_eq!(exc.value, reason, "exit reason must match the Reason argument");
+    }
+
+    // ---- set_code_and_literal_cleaner_prio/1 (stub) ----
+
+    /// set_code_and_literal_cleaner_prio returns [] (empty keyword list).
+    ///
+    /// DREAM has no code purger or literal area collector processes.  Callers
+    /// fold over the result list; [] is safe and produces zero iterations.
+    #[test]
+    fn set_code_and_literal_cleaner_prio_returns_nil() {
+        let r =
+            bif_erts_internal_set_code_and_literal_cleaner_prio_inner(atom_named("normal"))
+                .unwrap();
+        assert_eq!(
+            r,
+            Term::nil(),
+            "set_code_and_literal_cleaner_prio must return []"
+        );
+    }
+
+    /// set_code_and_literal_cleaner_prio accepts any priority value.
+    #[test]
+    fn set_code_and_literal_cleaner_prio_accepts_any_prio() {
+        for prio in [
+            atom_named("normal"),
+            atom_named("high"),
+            atom_named("low"),
+            int(0),
+        ] {
+            assert_eq!(
+                bif_erts_internal_set_code_and_literal_cleaner_prio_inner(prio).unwrap(),
+                Term::nil()
+            );
+        }
     }
 }
