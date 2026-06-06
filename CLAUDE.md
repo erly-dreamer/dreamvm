@@ -231,6 +231,12 @@ expensive mistakes.
   docs, ADRs, plan.md, and stewardship docs rot the moment a rebase
   lands. Reference work by what it did, not by SHA. Commit message
   bodies are exempt.
+- **Committing the worktree-local `.cargo/config.toml`.** The
+  committed `.cargo/config.toml` has only `[alias]`; the
+  init-worktree script adds `target-dir` locally and marks the file
+  `--assume-unchanged`. If it shows up in `git status`, something
+  undid the assume-unchanged flag. Do not commit a `target-dir`
+  entry to main. See `## Per-worktree build isolation` above.
 
 ## Build and test
 
@@ -255,6 +261,38 @@ The BEAM-side toolchain (Erlang, Elixir, Gleam) is pinned in
 `mise.toml` so differential tests, fixture regeneration, and oracle
 generation all run against a known reference. Run `mise install` once
 to fetch the pinned versions; `mise current` verifies what is active.
+
+## Per-worktree build isolation
+
+Each agent worktree gets an isolated Cargo `target/` directory so that
+parallel agents never share build artifacts or clobber each other's
+incremental cache.
+
+**Mechanism:** `scripts/init-worktree-cargo.sh` overwrites
+`.cargo/config.toml` in the worktree with `[build] target-dir =
+"/tmp/dream-wt-<worktree-name>"`. This runs automatically via the
+`SessionStart` hook in `.claude/settings.json`. The resulting
+`.cargo/config.toml` is marked `--assume-unchanged` in git so it
+does not appear in `git status` or get committed accidentally.
+
+**Invariant to maintain:** never commit a `.cargo/config.toml` that
+contains a `target-dir` entry back to `main`. The committed
+`.cargo/config.toml` carries only `[alias]`; `target-dir` is
+per-worktree only.
+
+**Manual invocation** (if the hook did not fire):
+
+```bash
+bash scripts/init-worktree-cargo.sh
+```
+
+**Verification:**
+
+```bash
+cargo metadata --no-deps --format-version 1 | python3 -c \
+  "import json,sys; print(json.load(sys.stdin)['target_directory'])"
+# should print: /tmp/dream-wt-agent-<id>
+```
 
 ## Genuine ambiguity
 

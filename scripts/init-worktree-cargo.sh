@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+#
+# scripts/init-worktree-cargo.sh
+#
+# Writes a per-worktree [build] target-dir into .cargo/config.toml so that
+# parallel agents never share build artifacts with the main repo or with each
+# other. The target path is derived from the worktree directory name, making
+# it stable across agent restarts.
+#
+# This script is idempotent: re-running it in the same worktree overwrites
+# .cargo/config.toml with the same content.
+#
+# Invocation: called automatically via the SessionStart hook in
+# .claude/settings.json when Claude Code starts in any worktree. May also
+# be run manually:
+#
+#   bash scripts/init-worktree-cargo.sh
+#
+# In the main repo (not a worktree) the script exits silently -- cargo
+# already resolves the main target/ from the workspace root, and there is
+# only one agent there at a time.
+#
+# The resulting .cargo/config.toml is NOT committed; it is a per-worktree
+# local override of the committed config (which provides only the [alias]).
+# The generated file extends the committed content with [build] target-dir.
+
+set -euo pipefail
+
+# Resolve the directory where this script lives, then find the repo root
+# (one level up from scripts/).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# Determine whether we are inside a worktree.  In a git worktree, .git is a
+# *file* (containing "gitdir: ..."); in the main checkout, .git is a
+# *directory*.  If it is a directory, we are in the main repo -- exit cleanly.
+GIT_PATH="${REPO_ROOT}/.git"
+if [ -d "${GIT_PATH}" ]; then
+    # Main repo: nothing to do.
+    exit 0
+fi
+if [ ! -f "${GIT_PATH}" ]; then
+    # No .git at all -- unexpected; exit without breaking anything.
+    exit 0
+fi
+
+# Derive a unique, stable name from the worktree directory.
+WT_NAME="$(basename "${REPO_ROOT}")"
+TARGET_DIR="/tmp/dream-wt-${WT_NAME}"
+
+CARGO_CONFIG="${REPO_ROOT}/.cargo/config.toml"
+
+# Write (or overwrite) .cargo/config.toml with both the alias and target-dir.
+# The alias is required by the justfile recipes (cargo xtask ...).
+# target-dir pins build artifacts to the per-worktree /tmp path.
+cat > "${CARGO_CONFIG}" << EOF
+[alias]
+xtask = "run --quiet -p xtask --"
+
+[build]
+# Per-worktree build artifact isolation.  Written by scripts/init-worktree-cargo.sh
+# (called from the SessionStart hook in .claude/settings.json).  This file is
+# NOT committed; it overrides the committed .cargo/config.toml locally.
+target-dir = "${TARGET_DIR}"
+EOF
+
+# Mark the file as assume-unchanged in the local worktree index so that
+# `git status` and `git add` do not pick it up.  This is a local-only index
+# flag; it does not affect other checkouts or the committed file on main.
+git -C "${REPO_ROOT}" update-index --assume-unchanged .cargo/config.toml 2>/dev/null || true
+
+echo "dream-wt: target-dir set to ${TARGET_DIR}" >&2
