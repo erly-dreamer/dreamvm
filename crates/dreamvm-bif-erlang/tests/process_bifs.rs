@@ -12,7 +12,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_term::{Pid, Repr, Term};
+use dreamvm_term::{Pid, Ref as DreamRef, Repr, Term};
 
 // `erly_symbols` needed for atom_term helper below.
 
@@ -607,4 +607,183 @@ fn process_info_last_calls_returns_false_stub() {
         },
         other => panic!("expected 2-tuple, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:flush_monitor_messages/3  (task #124)
+// ---------------------------------------------------------------------------
+
+/// Build a reference term from raw ids (no need for a running VM).
+fn make_ref_term(lo: u32, hi: u32) -> Term {
+    let node = "nonode@nohost"
+        .parse::<erly_symbols::Atom>()
+        .expect("static node atom");
+    let erl_ref = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
+        .expect("Ref::new must succeed for valid inputs");
+    Term(Repr::Ref(DreamRef::new(erl_ref)))
+}
+
+/// Build the atom `ok`.
+fn atom_ok() -> Term {
+    let a = erly_symbols::Atom::from_utf8(b"ok").expect("ok atom");
+    Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+}
+
+/// Build a `{'DOWN', Ref, process, Pid, normal}` tuple matching the target ref.
+fn down_msg(ref_term: &Term, sender_pid: &Pid) -> Term {
+    let tag = {
+        let a = erly_symbols::Atom::from_utf8(b"DOWN").expect("DOWN atom");
+        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+    };
+    let kind = {
+        let a = erly_symbols::Atom::from_utf8(b"process").expect("process atom");
+        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+    };
+    let reason = {
+        let a = erly_symbols::Atom::from_utf8(b"normal").expect("normal atom");
+        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+    };
+    Term(Repr::Tuple(vec![
+        tag,
+        ref_term.clone(),
+        kind,
+        Term(Repr::Pid(sender_pid.clone())),
+        reason,
+    ]))
+}
+
+/// flush_monitor_messages with a matching DOWN in the mailbox returns Reply
+/// and drains the message.
+#[test]
+fn flush_monitor_messages_drains_matching_down_and_returns_reply() {
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let sender = spawn_in(&mut pt);
+
+    let ref_term = make_ref_term(1, 2);
+    let msg = down_msg(&ref_term, &sender);
+
+    // Push the DOWN message into the caller's mailbox via ProcessTable::send.
+    pt.send(caller.inner(), msg);
+
+    assert_eq!(
+        pt.get(caller.inner()).unwrap().mailbox.len(),
+        1,
+        "mailbox must have 1 message before flush"
+    );
+
+    let reply = atom_ok();
+    let multi_false = {
+        let a = erly_symbols::Atom::from_utf8(b"false").expect("false atom");
+        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+    };
+
+    let result = dispatch(
+        &bif_table,
+        "erts_internal",
+        "flush_monitor_messages",
+        3,
+        &caller,
+        &[ref_term, multi_false, reply.clone()],
+        &mut pt,
+    )
+    .expect("flush_monitor_messages must not raise");
+
+    assert_eq!(
+        result, reply,
+        "flush_monitor_messages must return Reply when a DOWN was found"
+    );
+    assert_eq!(
+        pt.get(caller.inner()).unwrap().mailbox.len(),
+        0,
+        "matching DOWN must be removed from mailbox"
+    );
+}
+
+/// flush_monitor_messages on an empty mailbox returns Reply.
+#[test]
+fn flush_monitor_messages_on_empty_mailbox_returns_reply() {
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let ref_term = make_ref_term(3, 4);
+    let reply = atom_ok();
+    let multi_false = {
+        let a = erly_symbols::Atom::from_utf8(b"false").expect("false atom");
+        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+    };
+
+    let result = dispatch(
+        &bif_table,
+        "erts_internal",
+        "flush_monitor_messages",
+        3,
+        &caller,
+        &[ref_term, multi_false, reply.clone()],
+        &mut pt,
+    )
+    .expect("flush_monitor_messages must not raise on empty mailbox");
+
+    assert_eq!(
+        result, reply,
+        "flush_monitor_messages must return Reply even when mailbox is empty"
+    );
+    assert_eq!(
+        pt.get(caller.inner()).unwrap().mailbox.len(),
+        0,
+        "empty mailbox must remain empty"
+    );
+}
+
+/// flush_monitor_messages with Multi=true drains all matching messages,
+/// leaving unrelated messages intact.
+#[test]
+fn flush_monitor_messages_multi_true_drains_all_matching() {
+    let bif_table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let sender = spawn_in(&mut pt);
+
+    let ref_term = make_ref_term(5, 6);
+    // Push two matching DOWN messages.
+    pt.send(caller.inner(), down_msg(&ref_term, &sender));
+    pt.send(caller.inner(), down_msg(&ref_term, &sender));
+    // Push one unrelated message (different ref).
+    let other_ref = make_ref_term(7, 8);
+    pt.send(caller.inner(), down_msg(&other_ref, &sender));
+
+    assert_eq!(
+        pt.get(caller.inner()).unwrap().mailbox.len(),
+        3,
+        "mailbox must have 3 messages before flush"
+    );
+
+    let reply = atom_ok();
+    let multi_true = {
+        let a = erly_symbols::Atom::from_utf8(b"true").expect("true atom");
+        Term(Repr::Atom(dreamvm_term::AtomIndex::pack(a, 0, 0)))
+    };
+
+    let result = dispatch(
+        &bif_table,
+        "erts_internal",
+        "flush_monitor_messages",
+        3,
+        &caller,
+        &[ref_term, multi_true, reply.clone()],
+        &mut pt,
+    )
+    .expect("flush_monitor_messages must not raise");
+
+    assert_eq!(
+        result, reply,
+        "must return Reply when messages were drained"
+    );
+    assert_eq!(
+        pt.get(caller.inner()).unwrap().mailbox.len(),
+        1,
+        "only the unrelated message must remain after Multi=true flush"
+    );
 }

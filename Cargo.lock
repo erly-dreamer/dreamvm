@@ -1102,6 +1102,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-loader",
+ "dreamvm-mailbox",
  "dreamvm-process",
  "dreamvm-term",
  "dreamvm-test-fixtures",

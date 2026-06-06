@@ -2469,6 +2469,103 @@ fn demonitor_impl(
 }
 
 // ---------------------------------------------------------------------------
+// erts_internal:flush_monitor_messages/3
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:flush_monitor_messages(Ref, Multi, Reply) -> Reply | Default`.
+///
+/// Drains `{'DOWN', Ref, _, _, _}`-shaped messages from the calling process's
+/// mailbox.  Called by `erlang:demonitor/2` when the `[flush]` option is set
+/// and the monitor has already triggered (or may have triggered) -- the DOWN
+/// message may already be queued before `demonitor` had a chance to cancel it.
+///
+/// Arguments:
+/// - `Ref`   -- the monitor reference to flush.
+/// - `Multi` -- `false` means drain at most one match; any other value means
+///              drain all matches (the recursive-receive loop from OTP).
+/// - `Reply` -- the term to return when at least one match was drained.
+///
+/// Returns `Reply` if one-or-more messages were drained; `Default` (`Reply` is
+/// the third arg and there is no separate `Default` in the call -- the BIF
+/// always returns the third arg regardless of whether anything was flushed,
+/// which is why the spec says `-> term()` and callers ignore the return value
+/// except for testing purposes).  The name "Reply" in the OTP spec is the
+/// return value when a DOWN was found; the caller (erlang:demonitor) does not
+/// inspect the return of flush_monitor_messages at all -- it only cares that
+/// the mailbox is drained.
+///
+/// BEAM-faithful: scans from the save pointer (matching OTP's
+/// `receive ... after 0 ->` semantics which also start from the save pointer).
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:523`
+/// (`flush_monitor_messages/3`).
+#[bif(
+    module = "erts_internal",
+    name = "flush_monitor_messages",
+    arity = 3,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_erts_internal_flush_monitor_messages(
+    caller: &Pid,
+    mref_term: Term,
+    multi: Term,
+    reply: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Validate the ref argument.
+    let target_ref = match &mref_term.0 {
+        Repr::Ref(r) => r.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // Parse Multi: the atom `false` means drain at most one message;
+    // everything else (including `true`) means drain all matches.
+    let drain_all = !is_atom_named(&multi, "false");
+
+    let caller_erl = caller.inner().clone();
+    let proc = match table.get_mut(&caller_erl) {
+        Some(p) => p,
+        None => return Ok(reply),
+    };
+
+    // Matcher: any 5-tuple whose second element is the target ref.
+    // This mirrors OTP's `receive {_, Ref, _, _, _} ->` pattern.
+    let is_match = |msg: &Term| -> bool {
+        if let Repr::Tuple(elems) = &msg.0
+            && elems.len() == 5
+            && let Repr::Ref(r) = &elems[1].0
+        {
+            return r == &target_ref;
+        }
+        false
+    };
+
+    // Drain loop: use try_receive which scans from the save pointer
+    // (BEAM-faithful; `receive ... after 0` also starts from save_ptr).
+    use dreamvm_mailbox::RecvResult;
+    if drain_all {
+        // Multi=true: drain all matches in a loop.
+        // After each consume, save_ptr resets to 0 so the next
+        // try_receive rescans from the head -- correct for multiple DOWNs.
+        while let RecvResult::Consumed(_) = proc.mailbox.try_receive(is_match) {}
+    } else {
+        // Multi=false: drain at most one match.
+        proc.mailbox.try_receive(is_match);
+    }
+
+    // Reset save_ptr after the flush scan unconditionally.
+    //
+    // OTP's `receive ... after 0 -> end` issues a `timeout` instruction on
+    // the no-match arm, which calls `erts_msgq_set_save_first` (save_ptr=0).
+    // DREAM mirrors this: the flush BIF always leaves save_ptr at 0 so the
+    // process's next `receive` rescans from the head of the remaining queue.
+    proc.mailbox.reset_save();
+
+    Ok(reply)
+}
+
+// ---------------------------------------------------------------------------
 // erlang:process_flag/2
 // ---------------------------------------------------------------------------
 
@@ -6086,6 +6183,21 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 4,
         cost: 5,
         func: bif_erts_internal_dist_spawn_request_4_shim,
+    },
+    // --- erts_internal:flush_monitor_messages/3 --- (task #124)
+    //
+    // Drains {_, MonitorRef, _, _, _} messages from the caller's mailbox.
+    // Called by erlang:demonitor/2 when the [flush] option is set and the
+    // DOWN may already be in the mailbox. Needs the ProcessTable to access
+    // the caller's live mailbox.
+    //
+    // OTP source: `erts/preloaded/src/erts_internal.erl:523`.
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "flush_monitor_messages",
+        arity: 3,
+        cost: 2,
+        func: bif_erts_internal_flush_monitor_messages_shim,
     },
 ];
 

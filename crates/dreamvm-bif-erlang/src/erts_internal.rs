@@ -77,6 +77,8 @@
 //! | `erts_internal:set_internal_state/2` | WIRED (task #125) | Noop; returns `undefined` |
 //! | `erts_internal:system_check/1` | WIRED (task #125) | Returns `ok`; heart health check noop |
 //! | `erts_internal:request_dirty_io_dispatcher/0` | WIRED (task #125) | Returns `ok`; dirty-scheduler compat stub |
+//! | `erts_internal:flush_monitor_messages/3` | WIRED (task #124) | `crate::process` (`wants_process = true`); drains `{_, Ref, _, _, _}` from caller's mailbox |
+//! | `erts_internal:spawn_init/1` | WIRED (task #124) | Returns `ok`; DREAM's spawn path doesn't use spawn_request protocol |
 //!
 //! ### MISSING -- not yet implemented (deferred with engineering reason)
 //!
@@ -100,7 +102,7 @@
 //! | `erts_internal:set_internal_state/2` | WIRED (task #125) -- noop: returns `undefined`; debug tooling should not affect production |
 //! | `erts_internal:system_check/1` | WIRED (task #125) -- returns `ok`; heart BIF; v0.6 noop (VM is responsive if this returns) |
 //! | `erts_internal:request_dirty_io_dispatcher/0` | WIRED (task #125) -- returns `ok`; dirty schedulers v0.6-OUT; BIF must exist for compat |
-//! | `erts_internal:flush_monitor_messages/3` | Monitor flush; interp-layer |
+//! | `erts_internal:flush_monitor_messages/3` | WIRED (task #124) -- `crate::process` (`wants_process = true`); drains `{_, Ref, _, _, _}` from caller's mailbox |
 //! | `erts_internal:await_result/1` | Async task result; interp-layer |
 //! | `erts_internal:gather_io_bytes/2` | I/O statistics; not tracked |
 //! | `erts_internal:request_system_task/3,4` | WIRED (task #116) -- `crate::process` (`wants_process = true`); v0.6 stub delivers `{RequestId, ok}` to requester without performing the real task |
@@ -125,7 +127,7 @@
 //! | `erts_internal:system_flag_scheduler_wall_time/1` | Superseded by `scheduler_wall_time/1` in interp dispatch (task #120) |
 //! | `erts_internal:get_internal_state_blocked/1` | Internal state debug; v0.6-deferred |
 //! | `erts_internal:spawn_request/4` | Spawn request protocol; interp-layer |
-//! | `erts_internal:spawn_init/1` | Spawn init; interp-layer |
+//! | `erts_internal:spawn_init/1` | WIRED (task #124) | Returns `ok`; DREAM's spawn path doesn't use spawn_request protocol |
 //! | `erts_internal:dist_spawn_request/4` | WIRED (task #115) | `crate::process`; queues `PendingDistSpawnRequest` for daemon to send |
 //! | `erts_internal:dist_spawn_init/1` | Dist spawn; dist-layer |
 //! | `erts_internal:crasher/6` | OTP internal crash facility |
@@ -1888,6 +1890,30 @@ pub fn bif_erts_internal_request_dirty_io_dispatcher() -> Result<Term, Exception
 }
 
 // ---------------------------------------------------------------------------
+// erts_internal:spawn_init/1  (task #124)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:spawn_init({M, F, A}) -> ok`.
+///
+/// First function of a spawned process in OTP's `spawn_request` protocol
+/// (OTP 25+). The real Erlang body does `apply(M, F, A)`. DREAM does not use
+/// the `spawn_request` protocol internally -- DREAM's spawn path directly
+/// invokes the MFA -- so this BIF is only reachable if preloaded Erlang code
+/// calls it explicitly. Returning `ok` is a safe stub for that case; the
+/// `apply` would be a no-op without the spawn_request machinery behind it.
+///
+/// Classification: honest stub. The caller (the spawned process) runs the
+/// applied function via DREAM's own spawn path before reaching this BIF; if
+/// it does reach this BIF, `ok` is the least surprising result.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1011` (`spawn_init/1`
+/// does `apply(M, F, A)`).
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "spawn_init", arity = 1, cost = 1)]
+pub fn bif_erts_internal_spawn_init(_mfa: Term) -> Result<Term, Exception> {
+    Ok(ok())
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -2855,5 +2881,29 @@ mod tests {
             atom_named("ok"),
             "request_dirty_io_dispatcher must return ok"
         );
+    }
+
+    // ---- erts_internal:spawn_init/1 (task #124) ----
+
+    /// spawn_init returns ok for any argument.
+    ///
+    /// DREAM's spawn path does not use the spawn_request protocol, so
+    /// spawn_init/1 is a stub that returns ok.
+    #[test]
+    fn spawn_init_returns_ok() {
+        let mfa = Term(Repr::Tuple(vec![
+            atom_named("my_mod"),
+            atom_named("my_fun"),
+            nil(),
+        ]));
+        let r = bif_erts_internal_spawn_init_inner(mfa).unwrap();
+        assert_eq!(r, atom_named("ok"), "spawn_init must return ok");
+    }
+
+    /// spawn_init accepts non-tuple arguments without panicking.
+    #[test]
+    fn spawn_init_accepts_any_arg() {
+        let r = bif_erts_internal_spawn_init_inner(int(0)).unwrap();
+        assert_eq!(r, atom_named("ok"));
     }
 }
