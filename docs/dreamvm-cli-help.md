@@ -8,7 +8,6 @@ modules (`daemon_cmd.rs`, `cluster_cmd.rs`, `crashdump_cmd.rs`).
 
 Cross-references:
 - `docs/dream-toml-schema.md` -- config-file equivalents of flags
-- `docs/process/v0.5-readiness-walk.md` -- Persona-2 context for this doc
 
 ---
 

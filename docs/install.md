@@ -98,7 +98,7 @@ Until `dreamvm-compat-bins` lands, you can create manual symlinks:
     chmod +x /usr/local/bin/erl
 
 This covers `-name`, `-setcookie`, `-config`, `-pa`, `-pz`, and other
-OTP flags that `dreamvm daemon` accepts via the forward-compat `--`
+OTP flags that `dreamvm-cli daemon` accepts via the forward-compat `--`
 passthrough.
 
 ---

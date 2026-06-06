@@ -125,7 +125,7 @@ knows how to read a crash dump file.
 **Reading with `crashdump_viewer` (Erlang/OTP Observer):**
 
     # Start the viewer, pointing at the DREAM text dump
-    erl -noshell -s crashdump_viewer start erl_crash.dump
+    erl -noshell -run crashdump_viewer start erl_crash.dump
 
 **Reading with `:recon`:**
 
@@ -223,7 +223,7 @@ automated pipelines and programmatic post-mortem queries.
 
 ## What does NOT exist yet
 
-The following observability surfaces are **not** implemented at v0.5. Each is
+The following observability surfaces are **not** implemented in v0.6. Each is
 marked with its planned target.
 
 ### Prometheus-shape `/metrics` scrape endpoint

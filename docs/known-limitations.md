@@ -218,11 +218,6 @@ Not implemented. Peer nodes running OTP 28+ with `DFLAG_ALTACT_SIG`
 enabled may not receive signals via this path.
 Backlog: "OTP-28 `DOP_ALTACT_SIG_SEND`" in Distribution.
 
-**MISSING: `erlang:disconnect_node/1` honest return (RESOLVED in current main).**
-This was resolved; wired with honest `false`/`true`/`ignored`
-returns per OTP `net_kernel` semantics. Listed here to confirm it
-is NOT a limitation on current main.
-
 ---
 
 ## Observability / diagnostics

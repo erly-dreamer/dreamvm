@@ -300,7 +300,7 @@ The following `mix release`-related features are not yet implemented in DREAM:
 - **`mix release` embedded mode** -- `--boot` can drive a standard `.boot`
   script, but the `embedded` mode assumptions (no code server, all modules
   preloaded) do not match DREAM's lazy-load model. (deferred to v0.6)
-- **Windows releases** -- DREAM is Linux/macOS only at v0.5.
+- **Windows releases** -- DREAM is Linux/macOS only at v0.6.
 
 For v0.5 use cases: build with `mix release`, take the `.beam` tree, and
 drive DREAM directly with `dreamvm-cli daemon` using the translation table
