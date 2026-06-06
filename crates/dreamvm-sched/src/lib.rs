@@ -156,6 +156,29 @@ impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
 /// process from the table.
 ///
 /// OTP: `trace_proc(p, ..., am_exit, reason)` in `erl_process.c:14216`.
+/// Compute the X-register root-scan extent for the slot-boundary GC.
+///
+/// Returns the number of X-registers the GC must trace, given the most recent
+/// `live` hint observed from a BEAM op (`gc_bif1/2/3`, `allocate`, `test_heap`)
+/// and the size of the register file.
+///
+/// `Some(live)` -- the narrowed BEAM-faithful extent: `min(live, x_reg_len)`.
+/// `None` -- fall back to scanning the full register file. Conservative but
+/// safe: over-traces dead slots without dropping live roots. This is the path
+/// taken on the first slot of a fresh process, after an exception unwind that
+/// did not pass through a live-bearing op, or in any other situation where the
+/// hint was never set.
+///
+/// OTP source: `erts/emulator/beam/erl_gc.c` -- `garbage_collect_main` passes
+/// `objv = reg, nobj = LIVE_REGS` (the live operand from the call site); the
+/// root scan walks `objv[0..nobj]` only.
+fn gc_x_root_extent(live_hint: Option<u16>, x_reg_len: usize) -> usize {
+    match live_hint {
+        Some(live) => (live as usize).min(x_reg_len),
+        None => x_reg_len,
+    }
+}
+
 fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &ErlPid, reason: Term) {
     use dreamvm_bif_erlang::trace::{emit_exit_event, process_trace_pair};
     use dreamvm_process::trace_flags::TRACE_PROCS;
@@ -1636,13 +1659,21 @@ impl Scheduler {
             // interpreter's register file and frame stack. C BEAM passes only the
             // `live`-tagged subset (the `live` operand from the next bytecode op;
             // `objv = reg, nobj = live` at `beam_common.c:1325`, `:1386`, `:1654`).
-            // DREAM's v0.3 D2 ships the full 1024-slot x_regs array because
-            // `dreamvm-interp` does not yet thread the `live` operand through the
-            // dispatch loop. See `docs/crates/dreamvm-sched.md` "BEAM-compat
-            // deviations" for the narrow-path migration plan.
             //
-            // TODO(v0.3+): once `dreamvm-interp` threads `live` through dispatch,
-            // narrow this root set to `task.interp.x_regs[..live]` to match BEAM.
+            // DREAM's interpreter records the `live` operand on every BEAM op
+            // that carries one (`gc_bif1/2/3`, `allocate`, `test_heap`) into
+            // `ProcessImpl::gc_live_hint`. Consuming the hint here narrows the
+            // root scan to `x_regs[..live]`, matching OTP's `LIVE_REGS` scan in
+            // `erl_gc.c`. The hint is cleared on read so it is used at most
+            // once per GC.
+            //
+            // When the hint is `None` (a slot that ran no live-bearing op since
+            // the last GC, an exception unwind, or fresh process) the root set
+            // falls back to the full register file -- conservative but safe:
+            // dead-register over-conservation is correctness-equivalent to
+            // OTP, just less precise. The narrow-path activates whenever a
+            // live-bearing op fires, which in practice is essentially every
+            // function call.
             // Compute the live extent of y_stack: up to max(y_top,
             // deepest_catch_depth).  Slots in y_stack[..extent] are live
             // (either currently addressed by y_top or latent -- preserved
@@ -1670,8 +1701,12 @@ impl Scheduler {
                 .pool
                 .get_task_mut(&erl_pid)
                 .map(|task| {
-                    task.interp
-                        .x_regs
+                    // Narrow the x_regs slice using the live hint left by the
+                    // most recent live-bearing opcode. `take` clears the hint
+                    // so a stale value cannot leak into a future GC.
+                    let live_hint = task.interp.take_gc_live_hint();
+                    let x_end = gc_x_root_extent(live_hint, task.interp.x_regs.len());
+                    task.interp.x_regs[..x_end]
                         .iter()
                         .chain(task.interp.y_stack[..y_gc_extent].iter())
                         .cloned()
@@ -7768,5 +7803,45 @@ mod tests {
             matches!(slot23, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &driver2),
             "slot 23 must be driver2 (cross-batch starvation must not occur); got {slot23:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // gc_x_root_extent: BEAM live-register narrowing for the GC root scan
+    //
+    // The interpreter records `live` from `gc_bif1/2/3`, `allocate`, and
+    // `test_heap` into `ProcessImpl::gc_live_hint`. The slot-boundary GC
+    // calls `gc_x_root_extent` to decide how many X-registers to trace.
+    // Tracing the full 1024-slot file over-conserves resources (binaries,
+    // closures) sitting in dead registers -- a silent BEAM divergence
+    // observable via `process_info(Pid, binary)`.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn gc_x_root_extent_narrows_when_hint_is_set() {
+        // Live=3: the GC must walk x[0]..x[2] only; x[3..1024] are dead.
+        assert_eq!(gc_x_root_extent(Some(3), 1024), 3);
+    }
+
+    #[test]
+    fn gc_x_root_extent_falls_back_to_full_register_file_when_hint_is_none() {
+        // No hint: conservative full scan. Correctness-equivalent to OTP,
+        // just less precise -- never drops a live root.
+        assert_eq!(gc_x_root_extent(None, 1024), 1024);
+    }
+
+    #[test]
+    fn gc_x_root_extent_zero_live_means_zero_roots() {
+        // Some opcodes legitimately emit live=0 (e.g. an `allocate {N, 0}`
+        // at function entry before any arg-register has been read). The
+        // GC must not over-walk -- x_regs[..0] is the empty slice.
+        assert_eq!(gc_x_root_extent(Some(0), 1024), 0);
+    }
+
+    #[test]
+    fn gc_x_root_extent_clamps_to_register_file_size() {
+        // Defence in depth: even if the interpreter ever recorded a `live`
+        // value larger than the register file (which `record_gc_live`
+        // already clamps), the scheduler must not slice past the end.
+        assert_eq!(gc_x_root_extent(Some(5000), 1024), 1024);
     }
 }

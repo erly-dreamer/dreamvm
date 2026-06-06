@@ -1469,6 +1469,28 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// to `process_flag(save_calls, N)` takes effect on the next slot.
     pub save_calls_depth: Option<usize>,
 
+    /// Most recent `live` operand observed from a BEAM op that emits one
+    /// (`gc_bif1`, `gc_bif2`, `gc_bif3`, `allocate`, `test_heap`).
+    ///
+    /// BEAM compilers emit a `live` count -- the number of X-registers that
+    /// hold live values at the call site -- on every instruction that may
+    /// trigger a GC.  Registers above `live` are dead and must NOT be in the
+    /// GC root set: tracing them over-conserves any reachable resource (binary,
+    /// closure, refc-bin) they happen to hold, diverging from OTP semantics
+    /// (e.g. `process_info(Pid, binary)` would see a stale dead-register
+    /// binary in DREAM that OTP would have already collected).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_gc.c` -- `garbage_collect_main`
+    /// passes `objv = reg, nobj = LIVE_REGS` (the live operand from the call
+    /// site); the root scan walks `objv[0..nobj]` only.
+    ///
+    /// The scheduler's slot-boundary GC trigger consumes (`.take()`) this hint
+    /// so it is used at most once. `None` means the most recent op did not
+    /// carry a `live` operand (or the process has not executed a `live`-bearing
+    /// op since the last GC); in that case the root set falls back to all
+    /// `X_REG_COUNT` slots -- conservative but safe.
+    pub gc_live_hint: Option<u16>,
+
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -4204,7 +4226,7 @@ fn proper_list_iter(list: &Term) -> impl Iterator<Item = Term> + '_ {
 pub type Process = ProcessImpl<LatencyPolicy>;
 
 /// X-register file size. 1024 slots matches BEAM's register count.
-const X_REG_COUNT: usize = 1024;
+pub const X_REG_COUNT: usize = 1024;
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Create a new process with zeroed registers and a fresh reduction budget.
@@ -4235,8 +4257,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             caught_stacktrace: Term(Repr::Nil),
             trace_flags: 0,
             save_calls_depth: None,
+            gc_live_hint: None,
             _policy: std::marker::PhantomData,
         }
+    }
+
+    /// Record a `live` hint observed from a BEAM opcode that carries one
+    /// (`gc_bif1/2/3`, `allocate`, `test_heap`).
+    ///
+    /// The slot-boundary GC trigger calls [`Self::take_gc_live_hint`] to read
+    /// (and clear) the value, narrowing the X-register root scan to
+    /// `x_regs[0..live]`. Values above [`X_REG_COUNT`] are clamped: BEAM emits
+    /// at most ~1023, but a clamp is the safe response if the loader ever
+    /// admits something larger.
+    #[inline]
+    pub fn record_gc_live(&mut self, live: u32) {
+        let clamped = live.min(X_REG_COUNT as u32) as u16;
+        self.gc_live_hint = Some(clamped);
+    }
+
+    /// Consume the most recent `live` hint, returning the X-register count the
+    /// GC root scan should walk.
+    ///
+    /// Returns `None` when no live-bearing opcode has executed since the last
+    /// consume (e.g. fresh process, exception unwind cleared mid-flight state,
+    /// or a slot of nothing-but-non-GC instructions). The caller falls back to
+    /// the full register file, which is conservatively safe -- it over-traces
+    /// dead slots but never drops a live root.
+    #[inline]
+    pub fn take_gc_live_hint(&mut self) -> Option<u16> {
+        self.gc_live_hint.take()
     }
 
     /// D1b auto-load decision: if a prior scheduler load attempt for `module`
@@ -5910,7 +5960,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::CallExtOnly { arity, dest } => self.op_call_ext_only(arity, dest, module),
 
-            Instruction::Allocate { stack_need, .. } => self.op_allocate(stack_need, module),
+            Instruction::Allocate { stack_need, live } => {
+                self.op_allocate(stack_need, live, module)
+            }
 
             Instruction::Deallocate { n } => self.op_deallocate(n, module),
 
@@ -5926,26 +5978,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::GcBif2 {
                 fail,
+                live,
                 bif,
                 a,
                 b,
                 dst,
-                ..
-            } => self.op_gc_bif2(fail, bif, a, b, dst, module),
+            } => self.op_gc_bif2(fail, live, bif, a, b, dst, module),
 
             Instruction::GcBif1 {
-                fail, bif, a, dst, ..
-            } => self.op_gc_bif1(fail, bif, a, dst, module),
+                fail,
+                live,
+                bif,
+                a,
+                dst,
+            } => self.op_gc_bif1(fail, live, bif, a, dst, module),
 
             Instruction::GcBif3 {
                 fail,
+                live,
                 bif,
                 a,
                 b,
                 c,
                 dst,
-                ..
-            } => self.op_gc_bif3(fail, bif, a, b, c, dst, module),
+            } => self.op_gc_bif3(fail, live, bif, a, b, c, dst, module),
 
             Instruction::Bif2 {
                 fail,
@@ -6030,7 +6086,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::Swap { a, b } => self.op_swap(a, b, module),
 
-            Instruction::TestHeap { .. } => self.op_test_heap(module),
+            Instruction::TestHeap { live, .. } => self.op_test_heap(live, module),
 
             Instruction::InitYregs { regs } => self.op_init_yregs(regs, module),
 
@@ -9701,13 +9757,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn op_allocate(
         &mut self,
         stack_need: &u16,
+        live: &u16,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        // `live` is unused at v0.1. At v0.2 it will be wired for GC
-        // root-set pruning: only X[0..live] need to be traced after
-        // the allocation point. The field is carried in the IR so the
-        // v0.2 GC integration can read it without an IR change.
+        // Record the `live` operand so the scheduler's slot-boundary GC scans
+        // only `x_regs[0..live]` instead of the full 1024 slots. Matches OTP's
+        // `LIVE_REGS`-narrowed root scan in `erl_gc.c`.
+        self.process.record_gc_live(*live as u32);
         let need = *stack_need as usize;
         let new_top = self.process.y_top + need;
         // Slots in [y_top..new_top] become live; OTP's Allocate gives
@@ -9813,9 +9870,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// gc_bif2 {fail, live, bif, a, b, dst}
     /// Opcode helper for [`Instruction::GcBif2`] (extracted iter 42 Stage 2).
+    #[allow(clippy::too_many_arguments)]
     fn op_gc_bif2(
         &mut self,
         fail: &Label,
+        live: &u32,
         bif: &BifRef,
         a: &Operand,
         b: &Operand,
@@ -9823,6 +9882,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        self.process.record_gc_live(*live);
         // Defensive: pdict BIFs (`put/2` etc.) are NOT `gcbif` per OTP's
         // `bif.tab` -- the compiler should never lower them onto this
         // path. If a future OTP version or an IR-lowering bug ever does
@@ -9878,12 +9938,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn op_gc_bif1(
         &mut self,
         fail: &Label,
+        live: &u32,
         bif: &BifRef,
         a: &Operand,
         dst: &Register,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        self.process.record_gc_live(*live);
         // Defensive: pdict BIFs (`get/1`, `erase/1`, `get_keys/1`) are
         // NOT `gcbif` per OTP's `bif.tab`. See `op_gc_bif2` for the
         // full rationale and the iter-43 bug class this guards against.
@@ -9931,6 +9993,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn op_gc_bif3(
         &mut self,
         fail: &Label,
+        live: &u32,
         bif: &BifRef,
         a: &Operand,
         b: &Operand,
@@ -9939,6 +10002,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        self.process.record_gc_live(*live);
         assert!(
             !self.is_pdict_bif(*bif),
             "GcBif3 dispatched a pdict BIF -- pdict ops are not gcbif per OTP bif.tab"
@@ -10733,9 +10797,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// test_heap {heap_need, live} -- no-op at v0.2
     /// Opcode helper for [`Instruction::TestHeap`] (extracted iter 42 Stage 2).
-    fn op_test_heap(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+    fn op_test_heap(
+        &mut self,
+        live: &u32,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        // Stop-the-world GC; no pre-allocation needed.
+        // Stop-the-world GC; no pre-allocation needed, but record `live`
+        // so the slot-boundary GC narrows its root scan to the live subset.
+        self.process.record_gc_live(*live);
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -23247,6 +23317,123 @@ mod tests {
         assert!(
             matches!(&rand_seed_val.0, Repr::Tuple(_)),
             "rand_seed must be in pdict after tail_uniform/0; got {rand_seed_val:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // gc_live_hint: BEAM `live` operand threading
+    //
+    // BEAM emits a `live` count on every opcode that may trigger GC
+    // (`gc_bif1/2/3`, `allocate`, `test_heap`). The interpreter records the
+    // value into `ProcessImpl::gc_live_hint`; the scheduler's slot-boundary
+    // GC trigger reads it (via `take_gc_live_hint`) to narrow the X-register
+    // root scan to `x_regs[0..live]`. Tracing the full 1024-slot register
+    // file over-conserves dead registers -- silently observable as
+    // `process_info(Pid, binary)` reporting a stale dead-register binary
+    // that OTP would have already reclaimed.
+    //
+    // The tests below pin the contract at the interpreter boundary:
+    //
+    //   1. `record_gc_live_clamps_above_x_reg_count` -- a malformed `live`
+    //      operand that exceeds the register file does not over-read.
+    //   2. `take_gc_live_hint_consumes_once` -- the slot-boundary GC reads
+    //      the hint at most once; a stale value cannot leak forward.
+    //   3. `gc_bif2_records_live_hint` / `allocate_records_live_hint` /
+    //      `test_heap_records_live_hint` -- every live-bearing opcode
+    //      writes the hint, so the scheduler sees the narrowed extent.
+    //
+    // The end-to-end correctness of the narrow path (final result matches
+    // OTP under real-fixture GC pressure) is covered by `oracle_gc.rs` in
+    // `dreamvm-sched`.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn record_gc_live_clamps_above_x_reg_count() {
+        let mut process = make_process();
+        // A bogus live value well above 1024 must clamp; the GC must never
+        // try to read past the end of `x_regs`.
+        process.record_gc_live(99_999);
+        let hint = process.take_gc_live_hint().expect("hint must be set");
+        assert_eq!(hint as usize, X_REG_COUNT);
+    }
+
+    #[test]
+    fn take_gc_live_hint_consumes_once() {
+        let mut process = make_process();
+        process.record_gc_live(5);
+        assert_eq!(process.take_gc_live_hint(), Some(5));
+        // Second take must return None: the scheduler-side narrow consumes
+        // the value, so a slot that runs no live-bearing op falls back to
+        // the conservative full-register scan.
+        assert_eq!(process.take_gc_live_hint(), None);
+    }
+
+    #[test]
+    fn gc_bif2_records_live_hint() {
+        let bif_table = BifTable::new();
+        let add_ref = bif_table.lookup("erlang", "+", 2).unwrap();
+
+        let module = minimal_module(vec![
+            Instruction::GcBif2 {
+                fail: Label::NO_FAIL,
+                live: 3,
+                bif: add_ref,
+                a: Operand::Literal(Term::from(1i64)),
+                b: Operand::Literal(Term::from(2i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        let _ = run(&mut process, &module, &bif_table, None).unwrap();
+        assert_eq!(
+            process.take_gc_live_hint(),
+            Some(3),
+            "gc_bif2 must record its `live` operand for the slot-boundary GC"
+        );
+    }
+
+    #[test]
+    fn allocate_records_live_hint() {
+        let bif_table = BifTable::new();
+
+        let module = minimal_module(vec![
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 7,
+            },
+            Instruction::Deallocate { n: 1 },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        let _ = run(&mut process, &module, &bif_table, None).unwrap();
+        assert_eq!(
+            process.take_gc_live_hint(),
+            Some(7),
+            "allocate must record its `live` operand"
+        );
+    }
+
+    #[test]
+    fn test_heap_records_live_hint() {
+        let bif_table = BifTable::new();
+
+        let module = minimal_module(vec![
+            Instruction::TestHeap {
+                heap_need: 4,
+                live: 2,
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        let _ = run(&mut process, &module, &bif_table, None).unwrap();
+        assert_eq!(
+            process.take_gc_live_hint(),
+            Some(2),
+            "test_heap must record its `live` operand"
         );
     }
 }
