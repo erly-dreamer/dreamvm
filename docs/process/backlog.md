@@ -709,7 +709,7 @@ exists, these need wiring):
 - Scheduling-fairness oracle.
 - GC reduction-count oracle.
 - `.provenance.toml` source-file hashes (silent stale fixtures today).
-- `ProcessImpl<P>` generic leakage cleanup in tests.
+- ~~`ProcessImpl<P>` generic leakage cleanup in tests.~~ DONE: test section uses `Process` alias throughout.
 - `InterpError::UnsupportedInstruction(String)` programmatic
   introspection (currently String, hard to enumerate).
 

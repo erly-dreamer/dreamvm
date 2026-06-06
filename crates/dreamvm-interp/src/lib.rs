@@ -13860,7 +13860,7 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let init_args = InitArgs::new();
 
-        let mut process: ProcessImpl<LatencyPolicy> = ProcessImpl::new(caller_pid);
+        let mut process = Process::new(caller_pid);
         // Write args into x_regs so dispatch_init reads them.
         for (i, a) in args.iter().enumerate() {
             process.x_regs[i] = a.clone();
@@ -15354,7 +15354,7 @@ mod tests {
         assert_eq!(
             process.fcalls,
             LatencyPolicy::SLOT_BUDGET,
-            "ProcessImpl<LatencyPolicy>::new must initialise fcalls to SLOT_BUDGET"
+            "Process::new must initialise fcalls to SLOT_BUDGET"
         );
     }
 
@@ -16234,14 +16234,14 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // BifProcess::apply_fun stub: ProcessImpl<LatencyPolicy>
+    // BifProcess::apply_fun stub: Process
     //
     // Verifies that the A1c real `apply_fun` implementation raises a typed
     // exception when called with a non-fun term.
     // -----------------------------------------------------------------------
 
-    /// Calling `apply_fun` on a `ProcessImpl<LatencyPolicy>` with a non-fun
-    /// term raises `error:{badfun, Term}` (the real A1c implementation).
+    /// Calling `apply_fun` on a `Process` with a non-fun term raises
+    /// `error:{badfun, Term}` (the real A1c implementation).
     ///
     /// The stub that raised `apply_fun_not_yet_implemented` was replaced at A1c;
     /// this test pins the new contract.
@@ -20435,7 +20435,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // Task #43: trace-flag PCB fast-path
     //
-    // Verify that ProcessImpl initialises trace_flags to 0 so the no-trace
+    // Verify that Process initialises trace_flags to 0 so the no-trace
     // fast-path guard (`process.trace_flags != 0`) is inactive on a fresh
     // process.  Also verify that writing the field works correctly -- the
     // scheduler syncs it from Process.flags.trace_flags at slot entry; these
@@ -20447,17 +20447,17 @@ mod tests {
     // authoritative Process.flags.
     // -----------------------------------------------------------------------
 
-    /// A freshly-created ProcessImpl has trace_flags == 0.
+    /// A freshly-created `Process` has trace_flags == 0.
     ///
     /// This is the invariant the fast-path guard relies on: a new process is
     /// never traced until `erts_internal:trace` explicitly sets the flag on
     /// its `Process.flags.trace_flags` and the next slot sync propagates it.
     #[test]
     fn process_impl_trace_flags_initialised_to_zero() {
-        let proc = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        let proc = Process::new(test_pid());
         assert_eq!(
             proc.trace_flags, 0,
-            "ProcessImpl::new must initialise trace_flags to 0; \
+            "Process::new must initialise trace_flags to 0; \
              otherwise the no-trace fast-path guard misfires"
         );
     }
@@ -20472,7 +20472,7 @@ mod tests {
     fn process_impl_trace_flags_writable() {
         use dreamvm_process::trace_flags::TRACE_CALLS;
 
-        let mut proc = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        let mut proc = Process::new(test_pid());
         assert_eq!(proc.trace_flags, 0, "starts at zero");
 
         // Simulate slot-entry sync: the scheduler reads Process.flags.trace_flags
