@@ -3082,6 +3082,125 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // lib/kernel/src/code.erl:2318-2322.
         ("set_coverage_mode", 1) => Some(Ok(atom("none"))),
 
+        // code:all_loaded/0 -> [{Module, Loaded}]
+        //
+        // Returns a list of `{Module, Loaded}` tuples for every currently-loaded
+        // module (i.e. every module with a live `curr` generation in the two-version
+        // registry). `Loaded` is the absolute filesystem path as a charlist if one
+        // was recorded (via `ensure_loaded` / `load_abs`), or the atom `preloaded`
+        // for in-memory-only modules (`load_binary`, preLoaded boot modules).
+        //
+        // OTP source: `lib/kernel/src/code.erl:797` (`all_loaded/0 -> call(all_loaded)`)
+        // + `lib/kernel/src/code_server.erl:354-356` (`handle_call(all_loaded)`)
+        // + `lib/kernel/src/code_server.erl:1427-1429` (`all_loaded/1`: ETS select
+        // on `{M, _}` where `is_atom(M)`, which is every loaded module record).
+        ("all_loaded", 0) => {
+            let server = ctx.code_server.as_deref().unwrap();
+            // Collect {Module, Loaded} pairs for every module with a current
+            // generation. Ordering is unspecified in OTP (ETS select order); we
+            // produce a deterministic reverse-insertion order here by collecting
+            // then reversing, matching OTP's "whatever the ETS hash order is"
+            // contract of unspecified-but-stable-within-a-session.
+            let mut pairs: Vec<Term> = server
+                .iter()
+                .filter(|(_, entry)| entry.curr.is_some())
+                .map(|(name, entry)| {
+                    let mod_term = Term::atom(name.clone());
+                    let loaded = match &entry.source_path {
+                        Some(p) => charlist_from_str(&p.to_string_lossy()),
+                        None => atom("preloaded"),
+                    };
+                    Term(Repr::Tuple(vec![mod_term, loaded]))
+                })
+                .collect();
+            // Build a proper list from the collected pairs.
+            let mut acc = Term(Repr::Nil);
+            for pair in pairs.drain(..).rev() {
+                acc = Term(Repr::Cons(Box::new((pair, acc))));
+            }
+            Some(Ok(acc))
+        }
+
+        // code:module_status/0 -> [{Module, Status}]
+        //
+        // Returns `[{Module, Status}]` for every currently-loaded module, where
+        // Status is the same as `module_status/1`.
+        //
+        // OTP source: `lib/kernel/src/code.erl:2055-2056`:
+        //   `module_status() -> module_status([M || {M, _} <- all_loaded()])`.
+        // So /0 delegates to /1 over the full loaded-module set.
+        //
+        // OTP: `module_status/0` added in OTP 23.0
+        // (see `lib/kernel/src/code.erl` changelog).
+        ("module_status", 0) => {
+            let server = ctx.code_server.as_deref().unwrap();
+            let path = ctx.code_path.as_deref().unwrap();
+            // Collect every loaded module name then compute status for each.
+            let modules: Vec<erly_symbols::Atom> = server
+                .iter()
+                .filter(|(_, entry)| entry.curr.is_some())
+                .map(|(name, _)| name.clone())
+                .collect();
+            let pairs: Vec<Term> = modules
+                .iter()
+                .map(|name| {
+                    let status = code_module_status(name, server, path);
+                    let mod_term = Term::atom(name.clone());
+                    let status_term =
+                        Term::atom(erly_symbols::Atom::from_utf8(status.as_bytes()).expect("atom"));
+                    Term(Repr::Tuple(vec![mod_term, status_term]))
+                })
+                .collect();
+            let mut acc = Term(Repr::Nil);
+            for pair in pairs.into_iter().rev() {
+                acc = Term(Repr::Cons(Box::new((pair, acc))));
+            }
+            Some(Ok(acc))
+        }
+
+        // code:module_status/1 -> Status
+        //
+        // Returns the status of a single module relative to its object file on disk:
+        //
+        //   - `not_loaded`  -- module is not in the registry (no `curr` generation).
+        //   - `loaded`      -- module is loaded and the on-disk file has the same MD5,
+        //                      OR the module is preloaded / has no recorded path.
+        //   - `removed`     -- module is loaded but no `.beam` file can be found on
+        //                      the current code path.
+        //   - `modified`    -- module is loaded and a `.beam` file exists on the path,
+        //                      but its MD5 differs from the loaded generation's MD5.
+        //
+        // Argument: `Module` -- atom naming the module.
+        // Raises `badarg` if the argument is not an atom.
+        //
+        // OTP source: `lib/kernel/src/code.erl:2088-2119` (`module_status/1`).
+        // Key OTP rules (lines 2093-2119):
+        //   `is_loaded(M) == false`       -> `not_loaded`
+        //   `{file, preloaded}`           -> `loaded`
+        //   `{file, cover_compiled}`      -> `removed` | `modified` (cover branch)
+        //   `{file, []}`                  -> `loaded`   (empty path = generated code)
+        //   `{file, Path}` where Path != [] ->
+        //       which(M, PathFiles) == non_existing -> `removed`
+        //       else MD5 match                       -> `loaded` | `modified`
+        //
+        // DREAM differences:
+        //   - Cover-compiled modules are not a DREAM concept at v0.6; the
+        //     `cover_compiled` atom never appears as a source_path value (the
+        //     branch is unreachable in DREAM). The OTP cover branch is omitted.
+        //   - Path MD5 comparison uses `code_path.read_module_bytes` (handles .ez
+        //     archives transparently) rather than direct `std::fs::read`.
+        ("module_status", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            let server = ctx.code_server.as_deref().unwrap();
+            let path = ctx.code_path.as_deref().unwrap();
+            let status = code_module_status(&m, server, path);
+            Some(Ok(Term::atom(
+                erly_symbols::Atom::from_utf8(status.as_bytes()).expect("atom"),
+            )))
+        }
+
         _ => None,
     }
 }
@@ -3120,6 +3239,79 @@ fn resolve_dream_root(code_path: Option<&dreamvm_code_server::CodePath>) -> Stri
     std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "/".to_owned())
+}
+
+/// Compute the OTP `module_status()` for a single module.
+///
+/// Returns a `&'static str` naming the status atom:
+///
+/// - `"not_loaded"` -- no `curr` generation in the registry.
+/// - `"loaded"`     -- module is loaded and the on-disk file (if any) has the
+///                     same MD5 checksum as the loaded generation.
+/// - `"removed"`    -- module is loaded but no `.beam` file can be found on the
+///                     current code path.
+/// - `"modified"`   -- module is loaded, a `.beam` file exists on the path, but
+///                     its MD5 differs from the loaded generation's MD5.
+///
+/// OTP source: `lib/kernel/src/code.erl:2093-2119` (`module_status/2`, the
+/// inner 2-arg helper called by both `module_status/0` and `module_status/1`).
+///
+/// Status rules (OTP-faithful):
+///
+/// 1. `is_loaded(M) == false`   -> `not_loaded`
+/// 2. `{file, preloaded}` (no recorded source path) -> `loaded`
+/// 3. `{file, []}` (empty string path = generated code) -> `loaded`
+///    OTP: `{file, []} -> loaded` (line 2104).
+/// 4. Path exists: `which(M)` on current path:
+///    - not found -> `removed`
+///    - found: MD5 of disk file vs loaded repr:
+///      - same -> `loaded`
+///      - different -> `modified`
+///
+/// DREAM omits the `cover_compiled` branch: that is an OTP-specific
+/// instrumentation path (Cover compilation writes directly to memory, no .beam
+/// file created). DREAM has no Cover substrate at v0.6; source_path never
+/// contains the atom `cover_compiled`.
+fn code_module_status(
+    name: &erly_symbols::Atom,
+    server: &dreamvm_code_server::CodeServer,
+    path: &dreamvm_code_server::CodePath,
+) -> &'static str {
+    // Rule 1: not loaded at all.
+    if !server.is_loaded(name) {
+        return "not_loaded";
+    }
+    // Rule 2: no recorded source path -> preloaded or load_binary with no path.
+    let source_path = server.source_path(name);
+    let Some(recorded_path) = source_path else {
+        return "loaded";
+    };
+    // Rule 3: empty recorded path -> generated code (same as OTP `{file, []}`).
+    if recorded_path.as_os_str().is_empty() {
+        return "loaded";
+    }
+    // Rule 4: look up the current .beam file on the code path.
+    match path.read_module_bytes(name) {
+        None => "removed",
+        Some(bytes) => {
+            // Compare the on-disk MD5 against the loaded generation's MD5.
+            // The loaded repr carries the MD5 computed at load time; we parse
+            // the disk bytes to get the current on-disk MD5.
+            let disk_md5 = dreamvm_loader::parse_beam(&bytes)
+                .map(|r| r.md5)
+                .unwrap_or([0u8; 16]);
+            let loaded_md5 = server
+                .entry(name)
+                .and_then(|e| e.repr.as_ref())
+                .map(|r| r.md5)
+                .unwrap_or([0u8; 16]);
+            if loaded_md5 == disk_md5 {
+                "loaded"
+            } else {
+                "modified"
+            }
+        }
+    }
 }
 
 /// Resolve `code:lib_dir(App[, Sub])` / `code:priv_dir(App)` against the code
@@ -20730,5 +20922,187 @@ mod tests {
             Some(Ok(end_of_table)),
             "ets_raw_next after last key must return '$end_of_table'"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // code_module_status / all_loaded / module_status -- BL-STDLIB-10
+    //
+    // Tests for the `code:all_loaded/0`, `code:module_status/0`, and
+    // `code:module_status/1` BIFs landed in BL-STDLIB-10.
+    //
+    // Strategy: test the `code_module_status` helper directly (no dispatch
+    // machinery needed -- it is a pure function over `CodeServer` +
+    // `CodePath`). This exercises the core status logic (not_loaded, loaded,
+    // removed, modified) without the overhead of a full `ProcessBifCtx`.
+    //
+    // OTP source: `lib/kernel/src/code.erl:2093-2119` (module_status/2).
+    // -----------------------------------------------------------------------
+
+    /// Build a minimal (Arc<DreamModule>, Arc<ModuleRepr>) pair for testing.
+    fn make_code_module(
+        name: &str,
+        md5: [u8; 16],
+    ) -> (
+        std::sync::Arc<dreamvm_ir::DreamModule>,
+        std::sync::Arc<dreamvm_loader::ModuleRepr>,
+    ) {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_ir::{DreamModule, FunctionIr, Label};
+        use dreamvm_loader::ModuleRepr;
+        use erly_symbols::Atom;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let eatom = Atom::from_utf8(name.as_bytes()).expect("ascii atom");
+        let at = AtomTable::default();
+        let idx = at.intern(name).expect("intern");
+        let dm = Arc::new(DreamModule::with_defaults(
+            idx.clone(),
+            vec![FunctionIr {
+                name: idx,
+                arity: 0,
+                entry: Label(1),
+            }],
+            vec![],
+            HashMap::new(),
+        ));
+        let repr = Arc::new(ModuleRepr {
+            name: eatom,
+            atoms: vec![],
+            exports: vec![],
+            imports: vec![],
+            locals: vec![],
+            functions: vec![],
+            literals: vec![],
+            line_table: None,
+            attributes: None,
+            compile_info: None,
+            md5,
+        });
+        (dm, repr)
+    }
+
+    // code_module_status: module not in registry -> `not_loaded`
+    //
+    // OTP rule: `is_loaded(M) == false -> not_loaded`
+    // (code.erl:2094).
+    #[test]
+    fn code_module_status_not_loaded_for_unknown_module() {
+        let cs = dreamvm_code_server::CodeServer::new();
+        let cp = dreamvm_code_server::CodePath::new();
+        let name = erly_symbols::Atom::from_utf8(b"does_not_exist").unwrap();
+        assert_eq!(
+            code_module_status(&name, &cs, &cp),
+            "not_loaded",
+            "module not in registry must report not_loaded"
+        );
+    }
+
+    // code_module_status: loaded module with no source_path (preloaded) -> `loaded`
+    //
+    // OTP rule: `{file, preloaded} -> loaded`
+    // (code.erl:2096). No source_path recorded = treated as preloaded.
+    #[test]
+    fn code_module_status_loaded_for_preloaded_module() {
+        let mut cs = dreamvm_code_server::CodeServer::new();
+        let cp = dreamvm_code_server::CodePath::new();
+        let md5 = [1u8; 16];
+        let (dm, repr) = make_code_module("myapp", md5);
+        cs.load_module(dm, repr);
+        // No source_path set -- module was "preloaded" or via load_binary with no path.
+        let name = erly_symbols::Atom::from_utf8(b"myapp").unwrap();
+        assert_eq!(
+            code_module_status(&name, &cs, &cp),
+            "loaded",
+            "loaded module with no source_path must report loaded (preloaded semantics)"
+        );
+    }
+
+    // code_module_status: loaded module with source_path, not on code path -> `removed`
+    //
+    // OTP rule: `which(M, PathFiles) == non_existing -> removed`
+    // (code.erl:2107-2108). Module has a recorded path but the .beam file
+    // no longer appears on the current code path.
+    #[test]
+    fn code_module_status_removed_when_beam_not_on_path() {
+        let mut cs = dreamvm_code_server::CodeServer::new();
+        let cp = dreamvm_code_server::CodePath::new(); // empty path -- no .beam anywhere
+        let md5 = [2u8; 16];
+        let (dm, repr) = make_code_module("orphan", md5);
+        cs.load_module(dm, repr);
+        // Record a non-existent source_path so the status check enters the
+        // "has a path" branch (rule 4 in code.erl).
+        let name = erly_symbols::Atom::from_utf8(b"orphan").unwrap();
+        cs.set_source_path(&name, std::path::PathBuf::from("/no/such/dir/orphan.beam"));
+        assert_eq!(
+            code_module_status(&name, &cs, &cp),
+            "removed",
+            "loaded module whose .beam is not on the current code path must report removed"
+        );
+    }
+
+    // code_module_status: loaded module, file present and MD5 matches -> `loaded`
+    // code_module_status: loaded module, file present but MD5 differs  -> `modified`
+    //
+    // OTP rules (code.erl:2109-2119):
+    //   - `module_changed_on_disk/2` compares `erlang:get_module_info(M, md5)` vs
+    //     `beam_file_md5/2`; DREAM compares `ModuleRepr::md5` vs the parsed
+    //     on-disk file's MD5.
+    //
+    // We use the real `factorial.beam` fixture as the on-disk file -- its MD5
+    // is computed by `parse_beam` and compared against what the registry holds.
+    // Loading the same bytes into the registry gives `loaded`; using a different
+    // MD5 (all-zeros) gives `modified`.
+    #[test]
+    fn code_module_status_loaded_and_modified_against_real_fixture() {
+        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let repr_from_disk = dreamvm_loader::parse_beam(bytes).expect("parse_beam");
+        let disk_md5 = repr_from_disk.md5;
+
+        // `fixture_path` returns the full path including `.beam`; we need the
+        // parent directory so CodePath::which can locate the file.
+        let beam_path = dreamvm_test_fixtures::fixture_path("factorial");
+        let fixture_dir = beam_path.parent().expect("fixture dir");
+
+        let mut cs = dreamvm_code_server::CodeServer::new();
+        let mut cp = dreamvm_code_server::CodePath::new();
+        cp.add_pathz(fixture_dir.to_path_buf());
+
+        // Case 1: registry holds the same MD5 as the disk file -> `loaded`.
+        {
+            let (dm, repr_same) = make_code_module("factorial", disk_md5);
+            cs.load_module(dm, repr_same);
+            let name = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
+            cs.set_source_path(&name, beam_path.clone());
+            assert_eq!(
+                code_module_status(&name, &cs, &cp),
+                "loaded",
+                "matching MD5 must report loaded"
+            );
+        }
+
+        // Case 2: stale generation -- registry MD5 differs from disk -> `modified`.
+        // Soft-purge the old slot (case 1 produced curr), then load with
+        // a zeroed MD5 to simulate a stale in-memory copy.
+        {
+            let stale_md5 = [0u8; 16];
+            let (dm2, repr2) = make_code_module("factorial", stale_md5);
+            let process_table = dreamvm_process::ProcessTable::new(std::sync::Arc::new(
+                dreamvm_atom_table::AtomTable::default(),
+            ));
+            let name = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
+            // After case 1 there is only one generation (curr). Load again
+            // to promote it to old, then purge old before loading the stale.
+            let (dm_tmp, repr_tmp) = make_code_module("factorial", disk_md5);
+            cs.load_module(dm_tmp, repr_tmp); // curr -> old; stale is now curr's successor
+            cs.soft_purge(&name, &process_table); // clear old
+            cs.load_module(dm2, repr2); // load stale MD5 as curr
+            cs.set_source_path(&name, beam_path.clone());
+            assert_eq!(
+                code_module_status(&name, &cs, &cp),
+                "modified",
+                "differing MD5 must report modified"
+            );
+        }
     }
 }
