@@ -399,6 +399,21 @@ layer-5 dreamvm-resources). Key decisions:
 
 ## Open questions
 
+- **Atom ordering in `Term::cmp`. CLOSED (not a real divergence).**
+  A backlog entry claimed DREAM uses string order while OTP uses atom-table-index
+  order for `<`/`>` and `compare/2`. Research against OTP source disproves this:
+  `erts_cmp_atoms` (`erl_utils.h:193`) compares atoms by `ord0` (first 4 bytes of
+  the name packed as a big-endian integer) then byte-by-byte -- lexicographic on
+  UTF-8 bytes. OTP's general `compare_terms` (`utils.c:1737`) calls `erts_cmp_atoms`
+  for atom-vs-atom. DREAM's `AtomIndex::Ord` delegates to `erly_symbols::Atom::Ord`
+  (also lexicographic via `Arc<str>`): the orderings are identical.
+  `compare_flatmap_atom_keys` (`utils.c:1536`) uses atom-table-index order, but that
+  is an internal flatmap key layout concern -- not visible through `<`/`>` or
+  `compare/2`. DREAM already handles both paths correctly: `Term::cmp` uses string
+  order (via `AtomIndex::Ord`); `otp_map_key_cmp` uses index order for flatmap key
+  comparison (via `AtomIndex::index()`). Tests in `atom_index.rs` and `term.rs`
+  lock in both semantics. OTP source: `erl_utils.h:193`, `utils.c:1737`, `utils.c:1536`.
+
 - **`Term::atom(Atom)` index-0 collision. RESOLVED (v0.6 Chain T).**
   `Term::atom()` now packs `index=0, generation=UNTABLED_GEN` (0xFFFF).
   `dreamvm-types::classify` checks `a.generation() == UNTABLED_GEN` and

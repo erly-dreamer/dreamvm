@@ -121,11 +121,15 @@ Per `docs/stewardship/scope-and-completeness.md`:
   See `dreamvm-term.md` + `dreamvm-interp.md`.
 - **Refc-binary repr.** Binary cloning on send is a measured
   Phoenix HTML broadcast cost. Refc-binary semantics needed.
-- **DREAM-vs-OTP atom-key ordering divergence in `Term::cmp`.**
-  DREAM uses string order; OTP uses atom-table-index order.
-  Equality is correct; `</>` and `compare/2` ordering diverges.
-  Documented in `dreamvm-term.md`. Promote to v0.6-IN once a real
-  consumer surfaces.
+- **DREAM-vs-OTP atom ordering in `Term::cmp`. CLOSED (not a real divergence).**
+  Research against OTP source (`erts/emulator/beam/erl_utils.h:193`
+  `erts_cmp_atoms`, `utils.c:1737` `compare_terms`) confirms OTP's general
+  term-order for atoms is lexicographic string order, matching DREAM's
+  `AtomIndex::Ord`. The atom-table-index ordering in `compare_flatmap_atom_keys`
+  (`utils.c:1536`) is an internal flatmap layout concern, not visible through
+  `<`/`>` or `compare/2`. DREAM already implements both paths correctly:
+  `Term::cmp` uses string order; `otp_map_key_cmp` uses index order for maps.
+  Tests added to `atom_index.rs` and `term.rs` to lock in the semantics.
 - **`im 15.x` is archived upstream.** `imbl` is the maintained
   fork. Evaluate before 1.0 commits to a frozen dep.
 

@@ -139,19 +139,30 @@ impl PartialOrd for AtomIndex {
 impl Ord for AtomIndex {
     /// Ordered lexicographically on the canonical atom string.
     ///
-    /// Matches OTP's general atom comparison: `erts_cmp_atoms`
-    /// (`erts/emulator/beam/erl_utils.h:193`) compares atoms via `ord0`
-    /// (first 4 bytes packed) then byte-by-byte -- lexicographic on
-    /// UTF-8 bytes. Since `erly_symbols::Atom` stores UTF-8, delegating
-    /// to `Atom`'s `Ord` is correct for standalone `<`/`>` comparisons.
+    /// This is the correct OTP-compatible ordering for general BEAM term
+    /// comparison. OTP's `erts_cmp_atoms` (`erts/emulator/beam/erl_utils.h:193`)
+    /// compares atoms via `ord0` (first 4 bytes of the atom name packed as a
+    /// big-endian integer: `(c[0]<<23)+(c[1]<<15)+(c[2]<<7)+(c[3]>>1)`) then
+    /// byte-by-byte for the remainder -- this is lexicographic on UTF-8 bytes.
+    /// Since `erly_symbols::Atom` stores UTF-8 and derives `Ord` via `Arc<str>`,
+    /// delegating to `Atom::cmp` produces identical ordering.
     ///
-    /// ## Map atom-key comparison is separate
+    /// OTP's general `compare_terms` (`utils.c:1737`) uses `erts_cmp_atoms` for
+    /// atom-vs-atom, so this impl is correct for `<`, `>`, and `compare/2`.
     ///
-    /// OTP's flatmap atom-KEY comparison (`compare_flatmap_atom_keys`,
-    /// `utils.c:1536`) uses atom-TABLE-INDEX order (not string order).
-    /// That path is handled in `dreamvm-term::compare_maps_sorted` via
-    /// `otp_map_key_cmp`, which reads `AtomIndex::index()` directly
-    /// instead of delegating to this `Ord` impl.
+    /// ## Flatmap atom-key comparison is a separate special case
+    ///
+    /// OTP's flatmap internal representation stores atom keys sorted by
+    /// atom-table-index (NOT string order) -- see `utils.c:1999`: "All keys are
+    /// sorted in term order except atoms which are sorted by atom index." The map
+    /// comparison function (`compare_flatmap_atom_keys`, `utils.c:1536`) advances
+    /// both key arrays in parallel by atom index, which is an efficient
+    /// positional scan over index-sorted arrays. This is a quirk of OTP's
+    /// internal map layout, not a change to the visible term ordering of atoms.
+    ///
+    /// In DREAM, `compare_maps_sorted` / `otp_map_key_cmp` implement this
+    /// flatmap-key path by calling `AtomIndex::index()` directly. That path
+    /// does NOT use this `Ord` impl.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.atom.cmp(&other.atom)
     }
@@ -237,5 +248,72 @@ mod tests {
         assert_eq!(idx.reserved(), 0);
         // High 24 bits should be zero.
         assert_eq!(idx.as_packed() >> RESERVED_SHIFT, 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Ordering tests: AtomIndex::Ord uses string (lexicographic) order,
+    // matching OTP's erts_cmp_atoms (erl_utils.h:193).
+    //
+    // OTP's general compare_terms (utils.c:1737) calls erts_cmp_atoms for
+    // atom-vs-atom, which compares via ord0 (first 4 bytes packed) then
+    // byte-by-byte -- i.e., lexicographic on UTF-8 bytes.
+    //
+    // The flatmap atom-key path (compare_flatmap_atom_keys, utils.c:1536)
+    // uses atom-table-index order, but that is handled separately in
+    // dreamvm-term::otp_map_key_cmp and does NOT go through this Ord impl.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn ord_is_lexicographic_apple_before_zebra() {
+        // "apple" < "zebra" in string order.
+        // These atoms happen to have the SAME packed index (42) to confirm
+        // that index does NOT drive the ordering here.
+        let apple = AtomIndex::pack(make_atom("apple"), 42, 0);
+        let zebra = AtomIndex::pack(make_atom("zebra"), 42, 0);
+        assert!(
+            apple < zebra,
+            "apple < zebra: string order (matching OTP erts_cmp_atoms)"
+        );
+    }
+
+    #[test]
+    fn ord_is_not_driven_by_atom_table_index() {
+        // If ordering were by index, zebra(idx=1) < apple(idx=2).
+        // Correct OTP string order: apple < zebra regardless of index.
+        let zebra = AtomIndex::pack(make_atom("zebra"), 1, 0);
+        let apple = AtomIndex::pack(make_atom("apple"), 2, 0);
+        assert!(
+            apple < zebra,
+            "apple(idx=2) < zebra(idx=1): ordering is by string, not index"
+        );
+        assert!(
+            zebra > apple,
+            "zebra(idx=1) > apple(idx=2): consistent with string order"
+        );
+    }
+
+    #[test]
+    fn ord_equal_atoms_compare_equal_regardless_of_index() {
+        // Two AtomIndex values for the same atom but different indices
+        // must compare Equal (identity is by canonical string, ADR 0004).
+        let a1 = AtomIndex::pack(make_atom("foo"), 1, 0);
+        let a2 = AtomIndex::pack(make_atom("foo"), 99, 15);
+        assert_eq!(
+            a1.cmp(&a2),
+            std::cmp::Ordering::Equal,
+            "same atom string compares Equal regardless of index or generation"
+        );
+    }
+
+    #[test]
+    fn ord_empty_atom_sorts_before_nonempty() {
+        // Empty atom "" < any non-empty atom: consistent with byte comparison.
+        // OTP allows empty atoms (they appear in the atom table at a low index).
+        let empty = AtomIndex::pack(make_atom(""), 0, 0);
+        let nonempty = AtomIndex::pack(make_atom("a"), 0, 0);
+        assert!(
+            empty < nonempty,
+            "empty atom sorts before non-empty: string order"
+        );
     }
 }

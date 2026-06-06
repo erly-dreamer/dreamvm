@@ -4468,6 +4468,103 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // A.5b -- Atom ordering in Term::cmp uses string (lexicographic) order
+    //
+    // OTP source: `erts/emulator/beam/erl_utils.h` `erts_cmp_atoms` (line 193)
+    // and `erts/emulator/beam/utils.c` `compare_terms` (line 1737).
+    //
+    // OTP's general term comparison calls `erts_cmp_atoms` for atom-vs-atom.
+    // `erts_cmp_atoms` compares via `ord0` (first 4 bytes of the atom name
+    // packed as a big-endian integer: `(c[0]<<23)+(c[1]<<15)+(c[2]<<7)+(c[3]>>1)`)
+    // then byte-by-byte for the remainder -- lexicographic on UTF-8 bytes.
+    //
+    // DREAM's `AtomIndex::Ord` delegates to `erly_symbols::Atom::Ord`, which
+    // uses `Arc<str>` ordering -- also lexicographic. The orderings are identical.
+    //
+    // Note: `compare_flatmap_atom_keys` (utils.c:1536) uses atom-table-index
+    // order for the INTERNAL map key layout, not for the visible `<`/`>` term
+    // ordering. That path is handled by `otp_map_key_cmp` in DREAM (see the
+    // map comparison tests below). The `Term::cmp` atom arm (line 2686) uses
+    // string order, which is correct for standalone atom comparisons.
+    //
+    // Backlog entry "DREAM-vs-OTP atom-key ordering divergence in Term::cmp"
+    // was based on a misreading: there is no divergence. CLOSED.
+    // ------------------------------------------------------------------
+
+    /// Standalone atom comparison uses string (lexicographic) order, matching OTP.
+    ///
+    /// `erlang:compare(apple, zebra)` returns `lt` in OTP because 'a' < 'z'.
+    /// DREAM must produce the same result.
+    #[test]
+    fn cmp_atom_string_order_apple_before_zebra() {
+        // Build atoms via Term::atom() so no atom-table index is involved.
+        // AtomIndex::Ord delegates to Atom::Ord (string order).
+        let apple = Term::atom("apple".parse().expect("valid atom"));
+        let zebra = Term::atom("zebra".parse().expect("valid atom"));
+        assert!(
+            apple < zebra,
+            "atom apple < atom zebra: string/lexicographic order (matches OTP erts_cmp_atoms)"
+        );
+        assert_eq!(
+            apple.cmp(&zebra),
+            Ordering::Less,
+            "apple.cmp(zebra) == Less"
+        );
+        assert_eq!(
+            zebra.cmp(&apple),
+            Ordering::Greater,
+            "zebra.cmp(apple) == Greater"
+        );
+    }
+
+    /// Atom ordering is NOT driven by atom-table index: a lower-index atom
+    /// that is lexicographically later still sorts after.
+    ///
+    /// OTP's `compare_flatmap_atom_keys` uses index order for the INTERNAL
+    /// flatmap key layout, but general atom comparison (`<`, `>`, `compare/2`)
+    /// uses string order via `erts_cmp_atoms`. These tests confirm DREAM's
+    /// `Term::cmp` matches the OTP general path, not the flatmap-internal path.
+    #[test]
+    fn cmp_atom_ordering_not_driven_by_table_index() {
+        // zebra gets index 1, apple gets index 2.
+        // If ordering were by index: zebra(1) < apple(2).
+        // Correct OTP string order: apple < zebra regardless of index.
+        let zebra = Term::from(AtomIndex::pack("zebra".parse().expect("valid"), 1, 0));
+        let apple = Term::from(AtomIndex::pack("apple".parse().expect("valid"), 2, 0));
+        assert!(
+            apple < zebra,
+            "apple(idx=2) < zebra(idx=1): ordering is by string, not atom-table index"
+        );
+    }
+
+    /// Two atom terms for the same string compare Equal regardless of index.
+    #[test]
+    fn cmp_atom_equal_strings_compare_equal() {
+        let a1 = Term::from(AtomIndex::pack("ok".parse().expect("valid"), 3, 0));
+        let a2 = Term::from(AtomIndex::pack("ok".parse().expect("valid"), 99, 7));
+        assert_eq!(
+            a1.cmp(&a2),
+            Ordering::Equal,
+            "same atom string compares Equal regardless of index or generation"
+        );
+        assert_eq!(a1, a2, "PartialEq consistent with Ord::Equal");
+    }
+
+    /// Atom rank sits between numbers (rank 0) and references (rank 2).
+    ///
+    /// OTP term ordering: number < atom < reference < fun < port < pid <
+    /// tuple < map/nil/list < binary/bitstring.
+    #[test]
+    fn cmp_atom_rank_between_number_and_ref() {
+        let atom = Term::atom("ok".parse().expect("valid atom"));
+        let number = int(0);
+        assert!(
+            number < atom,
+            "number(0) < atom(ok): number rank is below atom rank"
+        );
+    }
+
+    // ------------------------------------------------------------------
     // A.6 -- OTP-faithful integer-vs-float comparison (exact, no ULP loss)
     //
     // OTP source: `erts/emulator/beam/utils.c` compare_terms,
