@@ -83,6 +83,8 @@
 //! | `erts_internal:gather_sched_wall_time_result/1` | STUB | Returns `[]`; no wall-time accumulators |
 //! | `erts_internal:await_sched_wall_time_modifications/2` | STUB | Returns `false`; short-circuits the scheduler ack wait |
 //! | `erts_internal:system_flag_scheduler_wall_time/1` | STUB | Returns `false` (previous state); wall-time always disabled |
+//! | `erts_internal:get_internal_state_blocked/1` | HONEST-ERROR | Returns `not_implemented`; no multi-scheduling block |
+//! | `erts_internal:crasher/6` | HONEST-ERROR | Raises `exit(Reason)`; mirrors OTP's own final action |
 //!
 //! ### MISSING -- not yet implemented (deferred with engineering reason)
 //!
@@ -125,12 +127,10 @@
 //! | `erts_internal:create_dist_channel/3` | WIRED (task #126) -- v0.6 stub: returns `{ok, dist_channel_placeholder}` for any well-formed call; full impl needs DistEntry state machine |
 //! | `erts_internal:gather_alloc_histograms/1` | WIRED (noop) -- returns 0; instrument:allocations/1 gets {error, not_enabled} |
 //! | `erts_internal:gather_carrier_info/1` | WIRED (noop) -- returns 0; instrument:carriers/1 gets {error, not_enabled} |
-//! | `erts_internal:get_internal_state_blocked/1` | Internal state debug; v0.6-deferred |
 //! | `erts_internal:spawn_request/4` | Spawn request protocol; interp-layer |
 //! | `erts_internal:spawn_init/1` | WIRED (task #124) | Returns `ok`; DREAM's spawn path doesn't use spawn_request protocol |
 //! | `erts_internal:dist_spawn_request/4` | WIRED (task #115) | `crate::process`; queues `PendingDistSpawnRequest` for daemon to send |
 //! | `erts_internal:dist_spawn_init/1` | Dist spawn; dist-layer |
-//! | `erts_internal:crasher/6` | OTP internal crash facility |
 //! | `erts_internal:prepare_loading/2` | WIRED -- see LANDED HERE above |
 //! | `erts_internal:spawn_system_process/3` | WIRED | `crate::process` (spawns + sets `ProcessFlags::system_process`; PROCESS_BIF_REGISTRY) |
 //! | `erts_internal:set_code_and_literal_cleaner_prio/1` | Code cleaner prio |
@@ -2096,6 +2096,92 @@ pub fn bif_erts_internal_system_flag_scheduler_wall_time(
 }
 
 // ---------------------------------------------------------------------------
+// Debug / internal diagnostics group
+// ---------------------------------------------------------------------------
+//
+// Two BIFs from the internal debug surface:
+//
+// - `get_internal_state_blocked/1` -- pure Erlang: blocks all schedulers,
+//   calls `erts_debug:get_internal_state({Arg, blocked})`, then unblocks.
+//   Requires the multi-scheduling block primitive which DREAM does not
+//   implement.  Classification: HONEST-ERROR -- returns `not_implemented`.
+//   Callers (OTP test suites) can distinguish this from real data.
+//
+// - `crasher/6` -- pure Erlang: called by the dist spawn-failure path when
+//   a spawned process on a remote node cannot start.  Logs a warning and
+//   calls `erlang:exit(Reason)`.  DREAM raises the exit signal directly.
+//   Classification: HONEST-ERROR -- raises `exit(Reason)` (matching OTP's
+//   own final action).
+//
+// OTP source:
+//   `erts/preloaded/src/erts_internal.erl:985` (get_internal_state_blocked/1);
+//   `erts/emulator/beam/erl_bif_info.c:4356` (C side that traps into it);
+//   `erts/preloaded/src/erts_internal.erl:1073` (crasher/6 body).
+
+/// `erts_internal:get_internal_state_blocked(Arg) -> term()`.
+///
+/// Blocks all schedulers, queries `erts_debug:get_internal_state({Arg, blocked})`,
+/// then unblocks.  Used by OTP test suites to read globally-consistent
+/// internal state while no other scheduler is running.
+///
+/// DREAM does not implement multi-scheduling block (`erlang:system_flag(multi_scheduling, block)`
+/// has no peer in DREAM's single-scheduler model), so this BIF cannot provide
+/// a semantically correct result.
+///
+/// Classification: HONEST-ERROR -- returns the atom `not_implemented`.
+/// Callers are test-suite code; a distinct atom is better than a silently
+/// wrong value that passes assertions on garbage data.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:983`;
+/// `erts/emulator/beam/erl_bif_info.c:4356`
+/// (C `statistics(scheduler_wall_time, ...)` traps into this via
+/// `get_internal_state_blocked`).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "get_internal_state_blocked",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_get_internal_state_blocked(_arg: Term) -> Result<Term, Exception> {
+    Ok(atom_named("not_implemented"))
+}
+
+/// `erts_internal:crasher(Node, Mod, Fun, Args, Opts, Reason) -> no_return()`.
+///
+/// Called by the dist spawn-failure path when a remote `spawn/3`, `spawn_link/4`,
+/// or `spawn_opt/4` cannot start on `Node`.  The pure-Erlang body logs a warning
+/// and then calls `erlang:exit(Reason)`, so the spawned dummy process exits with
+/// the same reason the original spawn failed with.
+///
+/// DREAM propagates the exit directly: raises an `exit` exception with `Reason`.
+/// The warning log is omitted (DREAM has no `error_logger` wired in the BIF
+/// layer); the essential semantic -- the spawned process exits with `Reason` --
+/// is preserved.
+///
+/// Classification: HONEST-ERROR -- raises `exit(Reason)`.  This matches OTP's
+/// own final action; no value is ever returned from `crasher/6`.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1073`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "crasher",
+    arity = 6,
+    cost = 1
+)]
+pub fn bif_erts_internal_crasher(
+    _node: Term,
+    _mod: Term,
+    _fun: Term,
+    _args: Term,
+    _opts: Term,
+    reason: Term,
+) -> Result<Term, Exception> {
+    // Mirror OTP's `erlang:exit(Reason)` -- the process exits with `Reason`.
+    // OTP source: erts/preloaded/src/erts_internal.erl:1076,1080.
+    Err(Exception::exit(reason))
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -3174,5 +3260,63 @@ mod tests {
             atom_false(),
             "system_flag_scheduler_wall_time(false) must return false (previous state)"
         );
+    }
+
+    // ---- get_internal_state_blocked/1 (honest-error) ----
+
+    /// get_internal_state_blocked returns not_implemented.
+    ///
+    /// DREAM has no multi-scheduling block primitive.  Returns a distinct atom
+    /// so callers (OTP test suites) can distinguish from real data.
+    #[test]
+    fn get_internal_state_blocked_returns_not_implemented() {
+        let r = bif_erts_internal_get_internal_state_blocked_inner(atom_named("some_key"))
+            .unwrap();
+        assert_eq!(
+            r,
+            atom_named("not_implemented"),
+            "get_internal_state_blocked must return not_implemented"
+        );
+    }
+
+    /// get_internal_state_blocked accepts any argument type without panicking.
+    #[test]
+    fn get_internal_state_blocked_accepts_any_arg() {
+        assert_eq!(
+            bif_erts_internal_get_internal_state_blocked_inner(int(42)).unwrap(),
+            atom_named("not_implemented")
+        );
+        assert_eq!(
+            bif_erts_internal_get_internal_state_blocked_inner(nil()).unwrap(),
+            atom_named("not_implemented")
+        );
+    }
+
+    // ---- crasher/6 (honest-error) ----
+
+    /// crasher raises exit(Reason) -- mirrors OTP's own final action.
+    ///
+    /// The BIF is the failure continuation for dist spawn.  OTP calls
+    /// erlang:exit(Reason) as the last step; DREAM raises the same exception.
+    #[test]
+    fn crasher_raises_exit_with_reason() {
+        let reason = atom_named("noconnection");
+        let result = bif_erts_internal_crasher_inner(
+            atom_named("other@host"),
+            atom_named("mymod"),
+            atom_named("myfun"),
+            nil(),
+            nil(),
+            reason.clone(),
+        );
+        assert!(result.is_err(), "crasher must raise an exception");
+        let exc = result.unwrap_err();
+        // Class must be exit, not error.
+        assert!(
+            matches!(exc.class, dreamvm_error::Class::Exit),
+            "exception class must be Exit, got {:?}",
+            exc.class
+        );
+        assert_eq!(exc.value, reason, "exit reason must match the Reason argument");
     }
 }
