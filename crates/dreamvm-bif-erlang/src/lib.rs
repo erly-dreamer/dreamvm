@@ -58,6 +58,7 @@ pub mod lifecycle;
 mod math_mod;
 mod numeric;
 mod phash2;
+mod prim_buffer;
 pub mod process;
 mod rand_mod;
 mod re;
