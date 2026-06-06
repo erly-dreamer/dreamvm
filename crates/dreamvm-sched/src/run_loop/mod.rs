@@ -436,11 +436,17 @@ impl Scheduler {
                     };
                     let elapsed_ms = slot_elapsed.as_millis() as u64;
                     let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(erl_pid.clone())));
+                    // OTP emits {in, InMfa} for the entry mfa and {out,
+                    // undefined} until the long_schedule end-fire (which
+                    // DREAM doesn't track separately yet). v7 F4: previously
+                    // we passed in_mfa twice, so tools diffing in vs out to
+                    // detect stuck functions saw duplicate data.
+                    let out_mfa_term = atom_undefined_from_table(&self.env.atom_table);
                     let msg = build_long_schedule_msg(
                         &pid_term,
                         elapsed_ms,
                         &in_mfa_term,
-                        &in_mfa_term,
+                        &out_mfa_term,
                         &self.env.atom_table,
                     );
                     let mon_pid_clone = mon_pid.clone();

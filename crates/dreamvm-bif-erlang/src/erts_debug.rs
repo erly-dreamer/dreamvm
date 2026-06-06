@@ -336,10 +336,11 @@ pub fn bif_erts_debug_map_info_1(map: Term) -> Result<Term, Exception> {
             Err(Exception::badarg_no_interner())
         }
         _ => {
-            // Non-map: BEAM raises badmap. We approximate with badarg since
-            // DREAM does not have a dedicated badmap exception constructor
-            // accessible here without an interner.
-            Err(Exception::badarg_no_interner())
+            // OTP raises {badmap, Term}. v7 F10 fix: now use the dedicated
+            // badmap_no_interner constructor in dreamvm-error so test suites
+            // catching `{badmap, _}` match correctly. OTP: erl_map.c:3301-3309
+            // `BIF_ERROR(BIF_P, BADMAP)` with the offending term as context.
+            Err(Exception::badmap_no_interner(map.clone()))
         }
     }
 }
