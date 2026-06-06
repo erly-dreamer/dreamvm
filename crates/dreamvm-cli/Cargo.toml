@@ -57,6 +57,10 @@ clap = { workspace = true }
 # received without bringing the node down (warn-and-continue policy).
 tracing = { workspace = true }
 thiserror = { workspace = true }
+# SIGHUP log-fd reopen: dup2_stderr + open for rename-and-create logrotate support.
+# The "stdio" feature exposes rustix::stdio::dup2_stderr (safe wrapper for dup2(2)).
+# rustix is safe Rust and does not require the `unsafe` crate feature gate (ADR 0009).
+rustix = { workspace = true }
 # cluster status: direct dist + RPC path for querying a live peer node.
 # Uses erly-erldist-tokio (already a transitive dep) + the tokio RPC state
 # machine so the CLI can issue erlang:nodes/1 + erlang:statistics(uptime)
