@@ -1126,32 +1126,84 @@ mod tests {
         Some((master, slave))
     }
 
+    /// Probe whether master-to-slave data flow works on this host.
+    ///
+    /// Some container/sandbox environments mount `/dev/ptmx` but restrict
+    /// the tty line discipline so writes to the master side never appear
+    /// readable on the slave. Tests that depend on this direction can call
+    /// this probe and skip gracefully when it returns `false` rather than
+    /// hanging indefinitely.
+    fn pty_master_to_slave_works(
+        master: &std::os::fd::OwnedFd,
+        slave: &std::os::fd::OwnedFd,
+    ) -> bool {
+        use std::os::fd::AsFd;
+
+        // Write one byte to master.
+        if rustix::io::write(master.as_fd(), b"\x00").is_err() {
+            return false;
+        }
+        // Poll slave with a 10 ms timeout.
+        let zero = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 10_000_000, // 10 ms
+        };
+        let mut pollfds = [rustix::event::PollFd::new(
+            slave,
+            rustix::event::PollFlags::IN,
+        )];
+        let _ = rustix::event::poll(&mut pollfds, Some(&zero));
+        if pollfds[0].revents().contains(rustix::event::PollFlags::IN) {
+            // Drain the probe byte so it does not contaminate the test read.
+            let mut buf = [0u8; 1];
+            let _ = rustix::io::read(slave.as_fd(), &mut buf);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Round-trip: write bytes into the master end of a pty pair and
     /// assert `read_nif_via_async_fd` returns them on the slave end.
     /// Exercises the full trap-future path: `AsyncFd::readable().await`
     /// followed by a non-blocking `read(2)`.
+    ///
+    /// The write happens from a background OS thread that sleeps briefly
+    /// to let the tokio reactor arm the epoll interest on the slave fd
+    /// before data arrives. Writing before `block_on` (before the runtime
+    /// is driven) races with the reactor registration: the kernel
+    /// notification can fire before epoll has registered interest, causing
+    /// `readable()` to park indefinitely even though data is sitting in
+    /// the pty buffer.
     #[test]
-    #[ignore = "current_thread runtime can hang when the AsyncFd readable\
-                wakeup races with the master-side write; needs a\
-                multi-thread runtime or an explicit fdtable poll. See\
-                docs/design/interactive-erl-shell.md Phase 1b open question."]
     fn read_nif_round_trips_through_pty() {
         use std::os::fd::AsFd;
 
         let Some((master, slave)) = open_nonblocking_pty() else {
             return; // sandbox skip
         };
+        if !pty_master_to_slave_works(&master, &slave) {
+            // Container/sandbox: pty exists but master->slave data flow is
+            // restricted by the kernel tty layer. Skip rather than hang.
+            return;
+        }
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .build()
             .expect("runtime");
 
-        // Write into the master before kicking off the read so the
-        // first readable() wakeup has data waiting.
-        rustix::io::write(master.as_fd(), b"hello").expect("master write");
+        // Move master into a background OS thread. Sleep briefly so the
+        // reactor has time to arm EPOLLIN on the slave before the write
+        // lands. `OwnedFd` is `Send`; no unsafe needed.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            rustix::io::write(master.as_fd(), b"hello").expect("master write");
+            master // keep alive until thread exits so the pty stays open
+        });
 
         let result = rt.block_on(read_nif_via_async_fd(slave.as_fd(), 1024));
+        let master = writer.join().expect("writer thread panicked");
 
         let Repr::Tuple(elems) = &result.0 else {
             panic!("expected {{ok, _}} tuple, got {result:?}");
@@ -1203,22 +1255,46 @@ mod tests {
     /// the slave fd is still usable for a subsequent read (verifies the
     /// `AsyncFd` registration was cleanly unregistered from the tokio
     /// reactor so another consumer can reattach).
+    ///
+    /// The write for the second read comes from a background OS thread
+    /// (same pattern as `read_nif_round_trips_through_pty`): the thread
+    /// sleeps briefly so that the new `AsyncFd` has time to register
+    /// epoll interest before the write lands in the pty buffer.
     #[test]
-    #[ignore = "second read returns Pending instead of the written bytes;\
-                the AsyncFd re-registration after drop isn't picking up\
-                the master-side write under current_thread runtime.\
-                Needs Phase 1b open question resolved."]
     fn read_nif_future_drops_cleanly() {
         use std::os::fd::AsFd;
 
         let Some((master, slave)) = open_nonblocking_pty() else {
             return;
         };
+        if !pty_master_to_slave_works(&master, &slave) {
+            // Container/sandbox: pty exists but master->slave data flow is
+            // restricted by the kernel tty layer. Skip rather than hang.
+            return;
+        }
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_io()
+            .enable_time()
             .build()
             .expect("runtime");
+
+        // We need to move master into the async block but also into the
+        // writer thread. Use an `Arc<Mutex<OwnedFd>>` so both the timeout
+        // section (which just needs master alive) and the writer thread
+        // can share it safely.
+        use std::sync::{Arc, Mutex};
+        let master = Arc::new(Mutex::new(master));
+        let master2 = Arc::clone(&master);
+
+        // Spawn the writer thread up front; it will sleep and then write.
+        // The sleep covers the timeout (20 ms) + first-drop cleanup +
+        // second AsyncFd registration time.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let guard = master2.lock().expect("master lock");
+            rustix::io::write(guard.as_fd(), b"after_drop").expect("master write");
+        });
 
         rt.block_on(async {
             // First trap: no data yet -> the future is parked on
@@ -1230,20 +1306,20 @@ mod tests {
                 "expected the first trap to time out (no data yet)"
             );
 
-            // After the dropped future, the fd must still work. Write
-            // and read again to prove the reactor registration was
-            // cleaned up.
-            rustix::io::write(master.as_fd(), b"after_drop").expect("master write");
+            // After the dropped future the fd must still work. The writer
+            // thread will deliver bytes after a short sleep -- just await
+            // the second future and let the reactor wake us.
             let result = read_nif_via_async_fd(slave.as_fd(), 1024).await;
             let Repr::Tuple(elems) = &result.0 else {
-                panic!()
+                panic!("expected tuple, got {result:?}")
             };
             let Repr::Binary(bytes) = &elems[1].0 else {
-                panic!()
+                panic!("expected binary in second elem, got {:?}", elems[1])
             };
             assert_eq!(bytes.as_slice(), b"after_drop");
         });
 
+        writer.join().expect("writer thread panicked");
         drop(slave);
         drop(master);
     }
