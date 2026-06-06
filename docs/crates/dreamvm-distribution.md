@@ -157,20 +157,16 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   an actual IO device. See `dreamvm-node.md` deferred section.
 
 - **Distribution fragmentation send-side + full reassembly (`DOP_*_FRAG`,
-  `DFLAG_FRAGMENTS`).** Partially addressed (#df-1): erly's connection state
-  machine now emits `DistEvent::FragmentFrame` (non-fatal skip with debug log)
-  instead of `DistEvent::BadFrame` (fatal connection kill) for inbound fragment
-  frames. `PeerConnection::route_events` and `route_events_to_inbox` handle the
-  variant gracefully. Remaining gap: (1) erly does not yet advertise
-  `DFLAG_FRAGMENTS` in the default handshake flags -- OTP will not send
-  fragmented messages to DREAM until it does; (2) send-side fragmentation (DREAM
-  splitting outgoing messages >64KB into fragments) is not implemented; (3) a
-  `FragmentBuffer` reassembly buffer (keyed by `seq_id`, accumulating payload
-  bytes per `frag_id` counting down from N to 1, reassembling when `frag_id==1`)
-  is needed for full inbound reassembly once the flag is advertised.
-  Engineering reason for continuing to defer: erly `DFLAG_FRAGMENTS` exclusion
-  makes the gap unobservable on the current acceptance path; the change lands
-  when an acceptance workload sends >64KB messages. v0.6-IN.
+  `DFLAG_FRAGMENTS`). DONE (#67).** erly-erldist now advertises
+  `DFLAG_FRAGMENTS` in `DFlags::default()`, implements send-side fragmentation
+  (bodies >64 KiB split into `DIST_FRAG_HEADER` + `DIST_FRAG_CONT` frames with
+  `frag_id` counting down from N to 1), and reassembles inbound fragment
+  sequences via a per-connection `HashMap<u64, FragmentBuffer>` keyed by
+  `seq_id`. DREAM inherits both directions automatically through the erly path
+  dependency. Large Phoenix Presence state (>64 KB) is now delivered correctly
+  over the distribution layer. `PeerConnection::route_events` handles the
+  (now-unused) `DistEvent::FragmentFrame` variant gracefully for the
+  non-fragments-negotiated legacy case.
   OTP wire format: `erts/emulator/beam/external.h` (`DIST_FRAG_HEADER='E'`,
   `DIST_FRAG_CONT='F'`); `erts/emulator/beam/dist.h`
   (`DFLAG_FRAGMENTS=0x800000`, `ERTS_DIST_FRAGMENT_SIZE=64*1024`).
@@ -655,13 +651,11 @@ the tokio runtime context. Per ADR 0002.
 
 ### v0.5 G1 de-risk audit deferrals
 
-- **Distribution message fragmentation (`DOP_*_FRAG`, `DFLAG_FRAGMENTS`).**
-  erly declares `DFLAG_FRAGMENTS` rejected and refuses `'E'`/`'F'` fragment
-  headers; OTP only fragments when the flag is negotiated, so DREAM receives
-  unfragmented frames. v0.6-IN (BEAM parity + scale): a large-cluster Presence
-  state exceeding one frame would be silently dropped without fragmentation
-  support. Verify that the negotiated dflags exclude FRAGMENTS on both legs
-  before shipping.
+- **Distribution message fragmentation (`DOP_*_FRAG`, `DFLAG_FRAGMENTS`).
+  DONE (#67).** erly now advertises `DFLAG_FRAGMENTS` and implements both
+  send-side fragmentation (>64 KiB bodies split) and inbound reassembly.
+  DREAM inherits this through the erly path dependency; no DREAM-side code
+  changes were required beyond this scope-doc update.
 - **C5 TLS `poll_with_timeout` full-tick fallback -- RESOLVED (G1b blocker 2).**
   The TLS arm of `DistTransport::poll_with_timeout` originally ignored the
   caller's `read_timeout` and fell back to the full-tick `AsyncAdapter::poll`,
