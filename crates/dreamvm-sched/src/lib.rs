@@ -50,8 +50,8 @@ mod task;
 
 pub use application_controller::{
     AppCallback, AppKeys, AppKeysLoadError, ApplicationController, MaxLimit, StartType, StartedApp,
-    kernel_app_keys_from_code_path, load_app_keys_from_bytes, pack_app_descriptor_etf,
-    pack_app_descriptor_term,
+    is_app_running, kernel_app_keys_from_code_path, load_app_keys_from_bytes,
+    pack_app_descriptor_etf, pack_app_descriptor_term,
 };
 pub use boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
 pub use pool::Pool;
@@ -1579,14 +1579,6 @@ impl Scheduler {
                 // port_command/2, port_close/1, port_connect/2, and
                 // port_info/1,2 reach the scheduler's PortTable.
                 port_table: Some(&mut self.port_table),
-                // ADR 0012: minimal read-only AC query for is_running/1 and
-                // which_applications/0 / loaded_applications/0 intercepts.
-                // Prevents gen_server:call wedge on placeholder before OTP AC
-                // starts. The Rust-side tracking answers these queries; write
-                // operations fall through to the real OTP gen_server.
-                ac_query: Some(
-                    &mut self.application_controller as &mut dyn dreamvm_interp::AcDispatch,
-                ),
                 halt_request: Some(&mut self.pending_halt),
                 persistent_term_table: Some(Arc::clone(&self.persistent_term_table)),
                 scheduler_info: Some(SchedulerInfo {

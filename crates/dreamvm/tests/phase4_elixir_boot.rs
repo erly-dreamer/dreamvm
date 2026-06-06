@@ -32,8 +32,11 @@
 use std::path::{Path, PathBuf};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-use dreamvm_sched::{BootExecutor, Scheduler};
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+use dreamvm_sched::{
+    BootExecutor, Scheduler, is_app_running, kernel_app_keys_from_code_path,
+    pack_app_descriptor_etf,
+};
 use erly_symbols::Atom;
 
 fn mise_otp_root() -> Option<PathBuf> {
@@ -128,6 +131,15 @@ fn phase4_application_ensure_all_started_elixir() {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
 
+    // Chain A #36 keystone: with the Rust-AC intercept retired, the boot
+    // script must start the real OTP `application_controller.beam` gen_server
+    // via a kernelProcess directive before `application:ensure_all_started`
+    // can be answered.
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+        .expect("kernel.app must be on the code path for phase4 boot");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+
     // Phase 4 DoD: `application:ensure_all_started(elixir)` returns `{ok, _}`,
     // the Elixir `:logger` application boots, and a `Logger.info/1`-style
     // log call routes through the configured handler chain. The landmine
@@ -138,7 +150,13 @@ fn phase4_application_ensure_all_started_elixir() {
     // boot and the probe log call. Helper from dreamvm_logging owns the
     // preamble shape (see make_logger_preamble); the local additions are
     // just the ensure_all_started steps and the assertion driver.
-    let mut instructions = dreamvm_logging::make_logger_preamble(true);
+    let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
+        name: atom("application_controller"),
+        module: atom("application_controller"),
+        function: atom("start"),
+        args: vec![packed_kernel],
+    })];
+    instructions.extend(dreamvm_logging::make_logger_preamble(true));
     instructions.extend([
         // Boot kernel, elixir, and Elixir :logger.
         BootInstruction::Apply(ApplyEntry {
@@ -171,22 +189,40 @@ fn phase4_application_ensure_all_started_elixir() {
     ]);
     let script = make_script(instructions);
 
-    let outcome = BootExecutor::new(&mut sched).run(&script);
+    // Chain A #36 keystone: with the real OTP AC now driving boot, the
+    // boot-driver process recurses deeper through apply_fun than the prior
+    // Rust-AC intercept path. Run on a scoped thread with the larger
+    // BEAM_INTERP_STACK_SIZE (matches the phase6.3 pattern); the default
+    // 8 MiB OS stack overflows during Inspect.Algebra recursion through
+    // apply_fun (see `BEAM_INTERP_STACK_SIZE` doc + backlog
+    // *BEAM-compat bugs (substantial substrate)*).
+    let outcome = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("phase4-bootexec".into())
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn_scoped(s, || BootExecutor::new(&mut sched).run(&script))
+            .expect("spawn phase4 boot driver thread")
+            .join()
+            .expect("phase4 boot driver thread panicked")
+    });
 
     if let Err(e) = outcome {
         panic!("phase4 probe: apply crashed (run with DREAMVM_TRACE_DISPATCH=1 for trace):\n  {e}");
     }
 
-    let (ctrl, _ets) = sched.application_env_mut();
+    // Chain A #36 item 4: running checks via `ac_tab` lookup of
+    // `{application_master, AppName}` (OTP `application_controller.erl:462`).
+    let (ctrl, ets) = sched.application_env_mut();
+    let caller_pid = ctrl.controller_pid().clone();
     assert!(
-        ctrl.is_running("elixir"),
-        "phase4 probe: apply returned normally but elixir is NOT running. \
-         Re-run with DREAMVM_TRACE_DISPATCH=1 and inspect the dispatch trace to \
-         name the new iteration surface."
+        is_app_running(ets, &atoms, &caller_pid, "elixir"),
+        "phase4 probe: apply returned normally but elixir is NOT running \
+         per `ac_tab` lookup. Re-run with DREAMVM_TRACE_DISPATCH=1 to see the \
+         dispatch trace."
     );
     assert!(
-        ctrl.is_running("logger"),
-        "phase4 probe: elixir runs but `:logger` is NOT running. \
-         Re-run with DREAMVM_TRACE_DISPATCH=1 to see the boot surface."
+        is_app_running(ets, &atoms, &caller_pid, "logger"),
+        "phase4 probe: elixir runs but `:logger` is NOT running per `ac_tab` \
+         lookup. Re-run with DREAMVM_TRACE_DISPATCH=1 to see the boot surface."
     );
 }

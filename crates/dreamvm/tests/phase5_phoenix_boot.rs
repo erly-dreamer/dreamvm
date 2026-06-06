@@ -22,8 +22,11 @@
 use std::path::{Path, PathBuf};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-use dreamvm_sched::{BootExecutor, Scheduler};
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+use dreamvm_sched::{
+    BootExecutor, Scheduler, is_app_running, kernel_app_keys_from_code_path,
+    pack_app_descriptor_etf,
+};
 use erly_symbols::Atom;
 
 fn mise_otp_root() -> Option<PathBuf> {
@@ -122,11 +125,26 @@ fn phase5_application_ensure_all_started_phoenix() {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
 
+    // Chain A #36 keystone: prepend the OTP-faithful
+    // `kernelProcess(application_controller, start, [PackedKernel])` directive
+    // so the real OTP AC gen_server owns `ac_tab` and answers
+    // `application:ensure_all_started/1`.
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+        .expect("kernel.app must be on the code path for phase5 boot");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+
     // The DREAM logger preamble (KernelProcess(logger_server) + suppress
     // logger_std_h + add dream_log_handler), then ensure_all_started for
     // the kernel / elixir / logger / dream_acceptance app chain. Helper
     // from dreamvm_logging owns the preamble shape.
-    let mut instructions = dreamvm_logging::make_logger_preamble(true);
+    let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
+        name: atom("application_controller"),
+        module: atom("application_controller"),
+        function: atom("start"),
+        args: vec![packed_kernel],
+    })];
+    instructions.extend(dreamvm_logging::make_logger_preamble(true));
     for app in ["kernel", "elixir", "logger", "dream_acceptance"] {
         instructions.push(BootInstruction::Apply(ApplyEntry {
             module: atom("application"),
@@ -136,7 +154,19 @@ fn phase5_application_ensure_all_started_phoenix() {
     }
     let script = make_script(instructions);
 
-    let outcome = BootExecutor::new(&mut sched).run(&script);
+    // Chain A #36 keystone: run the boot driver on a scoped thread with
+    // BEAM_INTERP_STACK_SIZE (matches phase6.3 pattern). The real OTP AC
+    // path recurses deeper through apply_fun + Inspect.Algebra than the
+    // retired Rust-AC intercept, exhausting the default 8 MiB OS stack.
+    let outcome = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("phase5-bootexec".into())
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn_scoped(s, || BootExecutor::new(&mut sched).run(&script))
+            .expect("spawn phase5 boot driver thread")
+            .join()
+            .expect("phase5 boot driver thread panicked")
+    });
 
     if let Err(e) = outcome {
         panic!(
@@ -144,9 +174,12 @@ fn phase5_application_ensure_all_started_phoenix() {
         );
     }
 
-    let (ctrl, _ets) = sched.application_env_mut();
+    // Chain A #36 item 4: running check via `ac_tab` lookup.
+    let (ctrl, ets) = sched.application_env_mut();
+    let caller_pid = ctrl.controller_pid().clone();
     assert!(
-        ctrl.is_running("dream_acceptance"),
-        "phase5 probe: apply returned normally but dream_acceptance is NOT running."
+        is_app_running(ets, &atoms, &caller_pid, "dream_acceptance"),
+        "phase5 probe: apply returned normally but dream_acceptance is NOT \
+         running per `ac_tab` lookup."
     );
 }

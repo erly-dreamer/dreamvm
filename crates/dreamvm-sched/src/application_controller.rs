@@ -1262,335 +1262,14 @@ fn iter_list(list: &Term) -> Vec<Term> {
     out
 }
 
-/// Implement the `AcQuery` trait (read-only subset, used by `AcDispatch`).
-impl dreamvm_interp::AcQuery for ApplicationController {
-    fn is_running(&self, app: &str) -> bool {
-        ApplicationController::is_running(self, app)
-    }
-
-    fn which_applications(&self, atoms: &AtomTable) -> dreamvm_term::Term {
-        ApplicationController::which_applications(self, atoms)
-    }
-
-    fn loaded_applications(&self, atoms: &AtomTable) -> dreamvm_term::Term {
-        ApplicationController::loaded_applications(self, atoms)
-    }
-}
-
-/// Implement the full `AcDispatch` trait so `ApplicationController` handles
-/// ALL `application_controller:*` BEAM calls via the Rust state machine.
-///
-/// ADR 0012: the logic moved from `dreamvm-interp/src/lib.rs`
-/// (`dispatch_application_controller`) to here. `dreamvm-interp` defines the
-/// trait + `AcDispatchOutcome` enum; `dreamvm-sched` provides this impl.
-impl dreamvm_interp::AcDispatch for ApplicationController {
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch(
-        &mut self,
-        func_name: &str,
-        arity: u32,
-        args: &[dreamvm_term::Term],
-        atoms: &AtomTable,
-        ets: Option<&mut dreamvm_ets::EtsRegistry>,
-        code_server: Option<&mut dreamvm_code_server::CodeServer>,
-        code_path: Option<&mut dreamvm_code_server::CodePath>,
-        app_master_module: Option<std::sync::Arc<dreamvm_ir::DreamModule>>,
-    ) -> Option<dreamvm_interp::AcDispatchOutcome> {
-        use dreamvm_interp::AcDispatchOutcome;
-
-        let atom = |s: &str| {
-            dreamvm_term::Term::atom(
-                erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"),
-            )
-        };
-        let ok = || atom("ok");
-
-        let sync = |r: Result<dreamvm_term::Term, dreamvm_error::Exception>| match r {
-            Ok(t) => AcDispatchOutcome::Value(t),
-            Err(e) => AcDispatchOutcome::Raise(e),
-        };
-
-        match (func_name, arity) {
-            ("which_applications", 0) => {
-                Some(AcDispatchOutcome::Value(self.which_applications(atoms)))
-            }
-            ("loaded_applications", 0) => {
-                Some(AcDispatchOutcome::Value(self.loaded_applications(atoms)))
-            }
-            ("is_running", 1) => {
-                let name = atom_name_of(&args[0])?;
-                Some(AcDispatchOutcome::Value(atom(if self.is_running(&name) {
-                    "true"
-                } else {
-                    "false"
-                })))
-            }
-            ("load_application", 1) => Some(sync(handle_load_application_ac(
-                self,
-                atoms,
-                ets,
-                code_server,
-                code_path,
-                &args[0],
-            ))),
-            ("unload_application", 1) => {
-                let name = atom_name_of(&args[0])?;
-                let ets = ets?;
-                self.unload(&name, ets, atoms);
-                Some(AcDispatchOutcome::Value(ok()))
-            }
-            ("get_env", 2) => {
-                let name = atom_name_of(&args[0])?;
-                let ets = ets.as_deref()?;
-                Some(AcDispatchOutcome::Value(
-                    match self.get_env(&name, &args[1], ets, atoms) {
-                        Some(val) => dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![ok(), val])),
-                        None => atom("undefined"),
-                    },
-                ))
-            }
-            ("get_env", 3) => {
-                let name = atom_name_of(&args[0])?;
-                let ets = ets.as_deref()?;
-                Some(AcDispatchOutcome::Value(
-                    self.get_env(&name, &args[1], ets, atoms)
-                        .unwrap_or_else(|| args[2].clone()),
-                ))
-            }
-            ("get_all_env", 1) => {
-                let name = atom_name_of(&args[0])?;
-                let ets = ets.as_deref()?;
-                Some(AcDispatchOutcome::Value(
-                    self.get_all_env(&name, ets, atoms),
-                ))
-            }
-            ("get_key", 2) => {
-                let name = atom_name_of(&args[0])?;
-                let key = atom_name_of(&args[1])?;
-                Some(AcDispatchOutcome::Value(
-                    match self.get_key(&name, &key, atoms) {
-                        Some(val) => dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![ok(), val])),
-                        None => atom("undefined"),
-                    },
-                ))
-            }
-            ("set_env", 3) => {
-                let name = atom_name_of(&args[0])?;
-                let ets = ets?;
-                self.set_env(&name, args[1].clone(), args[2].clone(), false, ets, atoms);
-                Some(AcDispatchOutcome::Value(ok()))
-            }
-            ("set_env", 4) => {
-                let name = atom_name_of(&args[0])?;
-                let persistent = proplist_bool_ac(&args[3], "persistent");
-                let ets = ets?;
-                self.set_env(
-                    &name,
-                    args[1].clone(),
-                    args[2].clone(),
-                    persistent,
-                    ets,
-                    atoms,
-                );
-                Some(AcDispatchOutcome::Value(ok()))
-            }
-            ("unset_env", 2) => {
-                let name = atom_name_of(&args[0])?;
-                let persistent = false;
-                let ets = ets?;
-                self.unset_env(&name, &args[1], persistent, ets, atoms);
-                Some(AcDispatchOutcome::Value(ok()))
-            }
-            ("unset_env", 3) => {
-                let name = atom_name_of(&args[0])?;
-                let persistent = proplist_bool_ac(&args[2], "persistent");
-                let ets = ets?;
-                self.unset_env(&name, &args[1], persistent, ets, atoms);
-                Some(AcDispatchOutcome::Value(ok()))
-            }
-            ("start_application", 2) => Some(
-                handle_start_application_dispatch(
-                    self,
-                    atoms,
-                    ets,
-                    &args[0],
-                    &args[1],
-                    app_master_module,
-                )
-                .unwrap_or_else(AcDispatchOutcome::Raise),
-            ),
-            ("stop_application", 1) => {
-                let name = atom_name_of(&args[0])?;
-                self.stop_application(&name);
-                Some(AcDispatchOutcome::Value(ok()))
-            }
-            ("register_started", 4) => Some(sync(handle_register_started_ac(
-                self, atoms, &args[0], &args[1], &args[2], &args[3],
-            ))),
-            ("prep_config_change", 0) => {
-                let ets = ets.as_deref()?;
-                Some(AcDispatchOutcome::Value(
-                    self.prep_config_change(ets, atoms),
-                ))
-            }
-            ("change_application_data", 2) => {
-                let ets = ets?;
-                let result = self.change_application_data(&args[0], &args[1], ets, atoms);
-                Some(AcDispatchOutcome::Value(result))
-            }
-            ("config_change", 1) => {
-                let ets = ets.as_deref()?;
-                Some(AcDispatchOutcome::Value(
-                    self.config_change(&args[0], ets, atoms),
-                ))
-            }
-            _ => None,
-        }
-    }
-
-    fn record_started(
-        &mut self,
-        app: &str,
-        start_type_str: &str,
-        master: erly_symbols::Pid,
-        top_sup: erly_symbols::Pid,
-    ) {
-        let start_type = StartType::from_atom(start_type_str).unwrap_or(StartType::Temporary);
-        self.record_started(app, start_type, master, top_sup);
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Helper functions for AcDispatch::dispatch
+// Helper functions used by the inherent `ApplicationController` methods
+// (kept for `change_application_data/2`; the Rust-side AC dispatch trait was
+// retired by Chain A #36 item 4 -- the real OTP `application_controller.beam`
+// gen_server now handles every `application_controller:*` call).
 // ---------------------------------------------------------------------------
 
 /// `application_controller:load_application/1` handler.
-fn handle_load_application_ac(
-    ctrl: &mut ApplicationController,
-    atoms: &AtomTable,
-    ets: Option<&mut dreamvm_ets::EtsRegistry>,
-    code_server: Option<&mut dreamvm_code_server::CodeServer>,
-    code_path: Option<&mut dreamvm_code_server::CodePath>,
-    arg: &dreamvm_term::Term,
-) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
-    use dreamvm_term::Repr;
-    let ok = || dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom"));
-    let already = |name: &str| {
-        let a = |s: &str| {
-            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
-        };
-        dreamvm_term::Term(Repr::Tuple(vec![
-            a("error"),
-            dreamvm_term::Term(Repr::Tuple(vec![a("already_loaded"), a(name)])),
-        ]))
-    };
-
-    let (name, keys) = match parse_app_resource_ac(arg) {
-        Some((n, k)) => (n, k),
-        None => {
-            // Bare atom: check already-loaded first (OTP does the same --
-            // `handle_call({load_application,...})` checks `get_loaded` before
-            // any file I/O). An in-memory-loaded app may have no `.app` on disk
-            // (e.g. loaded via an inline `{application, Name, [...]}` resource),
-            // so resolving the file before the is_loaded check would wrongly
-            // return `{error, {"no such file or directory", ...}}`.
-            let name = match &arg.0 {
-                Repr::Atom(a) => a.atom().as_str().to_owned(),
-                _ => return Err(dreamvm_error::Exception::badarg_no_interner()),
-            };
-            if ctrl.is_loaded(&name) {
-                return Ok(already(&name));
-            }
-            let bytes = try_resolve_app_file_ac(code_server, code_path, &name);
-            let bytes = match bytes {
-                Some(b) => b,
-                None => {
-                    let a = |s: &str| {
-                        dreamvm_term::Term::atom(
-                            erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"),
-                        )
-                    };
-                    // OTP's application_controller returns
-                    // {error, {"no such file or directory", Filename}} when the
-                    // .app file is not found. This shape is matched by
-                    // application.erl::enqueue_or_start to skip optional apps.
-                    // Both strings are charlists (Erlang string() = list of ints).
-                    let charlist = |s: &str| -> dreamvm_term::Term {
-                        let mut acc = dreamvm_term::Term::nil();
-                        for c in s.chars().rev() {
-                            acc = dreamvm_term::Term(dreamvm_term::Repr::Cons(Box::new((
-                                dreamvm_term::Term::int(c as i64),
-                                acc,
-                            ))));
-                        }
-                        acc
-                    };
-                    let filename = format!("{}.app", name);
-                    let enoent = || {
-                        dreamvm_term::Term(Repr::Tuple(vec![
-                            a("error"),
-                            dreamvm_term::Term(Repr::Tuple(vec![
-                                charlist("no such file or directory"),
-                                charlist(&filename),
-                            ])),
-                        ]))
-                    };
-                    return Ok(enoent());
-                }
-            };
-            let (n, k) = match load_app_keys_from_bytes(&bytes, atoms) {
-                Ok(x) => x,
-                Err(_) => return Err(dreamvm_error::Exception::badarg_no_interner()),
-            };
-            // The Err arm above is intentionally lossy: this code path is reached
-            // from the `application:load(AppName)` BIF intercept where OTP
-            // returns `{error, badarg}` for any malformed `.app`; the structured
-            // [`AppKeysLoadError`] surface is only useful for the daemon-side
-            // boot-script preamble synthesis (see `kernel_app_keys_from_code_path`).
-            (n, k)
-        }
-    };
-
-    // For the inline resource path (parse_app_resource_ac returned Some): check
-    // after parsing (we need the name from the parsed resource).
-    if ctrl.is_loaded(&name) {
-        return Ok(already(&name));
-    }
-
-    // Convert AppKeys from dreamvm_config to AppKeys in ApplicationController.
-    // The types are structurally identical; we just reconstruct.
-    let ets_ref = ets
-        .map(|e| e as &mut _)
-        .map(|e: &mut dreamvm_ets::EtsRegistry| e);
-    if let Some(ets) = ets_ref {
-        ctrl.load(&name, keys, ets, atoms);
-    } else {
-        // If ets is not available, still load the keys (no env seeding).
-        let mut tmp_ets = dreamvm_ets::EtsRegistry::new();
-        ctrl.load(&name, keys, &mut tmp_ets, atoms);
-    }
-    Ok(ok())
-}
-
-/// Resolve `<name>.app` bytes from the code path. Returns `None` if not found.
-fn try_resolve_app_file_ac(
-    code_server: Option<&mut dreamvm_code_server::CodeServer>,
-    code_path: Option<&mut dreamvm_code_server::CodePath>,
-    name: &str,
-) -> Option<Vec<u8>> {
-    let server = code_server?;
-    let path = code_path?;
-    let filename = format!("{}.app", name);
-    for dir in path.get_path() {
-        let candidate = dir.join(&filename);
-        if let Ok(bytes) = std::fs::read(&candidate) {
-            let _ = server;
-            return Some(bytes);
-        }
-    }
-    None
-}
-
 /// Parse `{application, Name, Opts}` from a Term into `(String, AppKeys)`.
 fn parse_app_resource_ac(term: &dreamvm_term::Term) -> Option<(String, AppKeys)> {
     use dreamvm_term::Repr;
@@ -1699,131 +1378,12 @@ fn parse_app_resource_ac(term: &dreamvm_term::Term) -> Option<(String, AppKeys)>
     Some((name, keys))
 }
 
-/// `application_controller:start_application/2` handler.
-///
-/// Returns `AcDispatchOutcome` directly (not `Result<Term, Exception>`) because
-/// the `RunCallback` case needs to return a `Redirect`, not a `Value` or `Raise`.
-#[allow(clippy::too_many_arguments)]
-fn handle_start_application_dispatch(
-    ctrl: &mut ApplicationController,
-    atoms: &AtomTable,
-    ets: Option<&mut dreamvm_ets::EtsRegistry>,
-    app_term: &dreamvm_term::Term,
-    type_term: &dreamvm_term::Term,
-    app_master_module: Option<std::sync::Arc<dreamvm_ir::DreamModule>>,
-) -> Result<dreamvm_interp::AcDispatchOutcome, dreamvm_error::Exception> {
-    use dreamvm_interp::AcDispatchOutcome;
-    let a = |s: &str| {
-        dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
-    };
-    let ok = || a("ok");
-
-    let name = atom_str_of(app_term)
-        .ok_or_else(dreamvm_error::Exception::badarg_no_interner)?
-        .to_owned();
-    let start_type = atom_str_of(type_term)
-        .and_then(StartType::from_atom)
-        .ok_or_else(dreamvm_error::Exception::badarg_no_interner)?;
-
-    let require_deps = true;
-    let outcome = match ctrl.start_application(&name, start_type, require_deps) {
-        Ok(o) => o,
-        Err(e) => {
-            // ControllerError -> OTP's {error, Reason} term shape.
-            return Ok(AcDispatchOutcome::Value(e.to_error_term(atoms)));
-        }
-    };
-
-    let _ = (ets, atoms);
-
-    match outcome {
-        StartOutcome::AlreadyRunning => {
-            // OTP application_controller:start_application returns
-            // {error, {already_started, App}} when the app is already running.
-            // application.erl::enqueue_or_start_app matches on this shape.
-            Ok(AcDispatchOutcome::Value(dreamvm_term::Term(
-                dreamvm_term::Repr::Tuple(vec![
-                    a("error"),
-                    dreamvm_term::Term(dreamvm_term::Repr::Tuple(vec![
-                        a("already_started"),
-                        a(&name),
-                    ])),
-                ]),
-            )))
-        }
-        StartOutcome::NoCallback => Ok(AcDispatchOutcome::Value(ok())),
-        StartOutcome::RunCallback {
-            app,
-            module,
-            start_args,
-            start_type,
-        } => {
-            // Redirect the calling process into dreamvm_app_master:boot/4.
-            // Protocol: boot(App, Mod, Type, StartArgs).
-            let app_master =
-                app_master_module.ok_or_else(dreamvm_error::Exception::badarg_no_interner)?;
-            // Find boot/4 entry IP: look up the FunctionIr and resolve its label.
-            let boot_entry = app_master
-                .functions
-                .iter()
-                .find(|f| f.name.atom().as_str() == "boot" && f.arity == 4)
-                .and_then(|f| app_master.label_offsets.get(&f.entry).copied())
-                .ok_or_else(dreamvm_error::Exception::badarg_no_interner)?;
-            let type_atom = a(start_type.as_atom_str());
-            let app_atom = a(&app);
-            let mod_term = dreamvm_term::Term(dreamvm_term::Repr::Atom(module));
-            Ok(AcDispatchOutcome::Redirect {
-                module: app_master,
-                entry_ip: boot_entry,
-                args: vec![app_atom, mod_term, type_atom, start_args],
-            })
-        }
-    }
-}
-
-/// `application_controller:register_started/4` handler.
-fn handle_register_started_ac(
-    ctrl: &mut ApplicationController,
-    atoms: &AtomTable,
-    app_term: &dreamvm_term::Term,
-    type_term: &dreamvm_term::Term,
-    master_term: &dreamvm_term::Term,
-    sup_term: &dreamvm_term::Term,
-) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
-    use dreamvm_term::Repr;
-    let ok = || dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom"));
-
-    let name = atom_str_of(app_term)
-        .ok_or_else(dreamvm_error::Exception::badarg_no_interner)?
-        .to_owned();
-    let start_type = atom_str_of(type_term)
-        .and_then(StartType::from_atom)
-        .ok_or_else(dreamvm_error::Exception::badarg_no_interner)?;
-    let master_pid = match &master_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
-        _ => return Err(dreamvm_error::Exception::badarg_no_interner()),
-    };
-    let sup_pid = match &sup_term.0 {
-        Repr::Pid(p) => p.inner().clone(),
-        _ => return Err(dreamvm_error::Exception::badarg_no_interner()),
-    };
-
-    ctrl.record_started(&name, start_type, master_pid, sup_pid);
-    let _ = atoms;
-    Ok(ok())
-}
-
 /// The atom name of a term if it's an atom.
 fn atom_str_of(term: &dreamvm_term::Term) -> Option<&str> {
     match &term.0 {
         dreamvm_term::Repr::Atom(a) => Some(a.atom().as_str()),
         _ => None,
     }
-}
-
-/// The atom name as owned String.
-fn atom_name_of(term: &dreamvm_term::Term) -> Option<String> {
-    atom_str_of(term).map(str::to_owned)
 }
 
 /// Parse a Term as MaxLimit.
@@ -1872,22 +1432,6 @@ fn proper_list_iter_ac(list: &dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
         cur = &pair.1;
     }
     out
-}
-
-/// Lookup a boolean-valued option in an OTP-style proplist.
-fn proplist_bool_ac(opts: &dreamvm_term::Term, key: &str) -> bool {
-    for entry in proper_list_iter_ac(opts) {
-        match &entry.0 {
-            dreamvm_term::Repr::Atom(a) if a.atom().as_str() == key => return true,
-            dreamvm_term::Repr::Tuple(elems)
-                if elems.len() == 2 && atom_str_of(&elems[0]) == Some(key) =>
-            {
-                return matches!(&elems[1].0, dreamvm_term::Repr::Atom(a) if a.atom().as_str() == "true");
-            }
-            _ => continue,
-        }
-    }
-    false
 }
 
 /// Error parsing a `.app` source byte stream into [`AppKeys`].
@@ -2004,6 +1548,44 @@ pub fn kernel_app_keys_from_code_path(
         return Ok(keys);
     }
     Err(AppKeysLoadError::NotOnPath("kernel".to_string()))
+}
+
+/// Whether the named application is running according to the `ac_tab` state
+/// the real OTP `application_controller.beam` gen_server maintains.
+///
+/// Chain A #36 item 4: with `try_intercept_application_controller` retired,
+/// the Rust-side `ApplicationController::is_running` (`#state.running`) is
+/// only updated by `application_controller:*` calls the retired intercept
+/// caught. The real AC tracks running apps via the `{application_master,
+/// AppName} -> MasterPid` object in `ac_tab`
+/// (OTP `kernel/src/application_controller.erl:462`:
+///   `ets:lookup_element(ac_tab, {application_master, AppName}, 2, undefined)`).
+///
+/// This helper performs that lookup so test probes (phase3/4/5/6 boot
+/// acceptances) can ask the same question via the same path the gen_server
+/// uses.
+///
+/// Returns `false` when `ac_tab` doesn't exist (no AC ever booted),
+/// the lookup raises (badarg etc.), or the lookup returns an empty list.
+pub fn is_app_running(ets: &EtsRegistry, atoms: &AtomTable, caller: &ErlPid, app: &str) -> bool {
+    let tab = Term(Repr::Atom(atoms.intern("ac_tab").expect("atom cap")));
+    if ets.get_by_name("ac_tab").is_none() {
+        return false;
+    }
+    let key = Term(Repr::Tuple(vec![
+        Term(Repr::Atom(
+            atoms.intern("application_master").expect("atom cap"),
+        )),
+        Term(Repr::Atom(atoms.intern(app).expect("atom cap"))),
+    ]));
+    // OTP source: `application_controller.erl:462`:
+    //   `ets:lookup_element(ac_tab, {application_master, AppName}, 2, undefined)`.
+    // Use plain `lookup` here (returns a list of objects) so we don't have to
+    // produce an exception on miss; an empty result list means "not running".
+    match ets.lookup(&tab, caller, key) {
+        Ok(list) => !matches!(list.0, Repr::Nil),
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]

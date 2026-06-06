@@ -45,7 +45,10 @@ use std::path::{Path, PathBuf};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-use dreamvm_sched::{BootExecutor, Scheduler};
+use dreamvm_sched::{
+    BootExecutor, Scheduler, is_app_running, kernel_app_keys_from_code_path,
+    pack_app_descriptor_etf,
+};
 use erly_symbols::Atom;
 
 /// The `mise`-pinned OTP install root. Returns `None` when not installed --
@@ -134,17 +137,25 @@ fn phase3_application_ensure_all_started_kernel() {
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
-    // `dreamvm_app_master.beam` -- the start_application redirect target --
-    // is auto-registered by Scheduler::new (embedded via
-    // `dreamvm_application::APP_MASTER_BEAM`); no probe-side staging needed.
 
-    // Mirror OTP `start.boot`'s pre-apply `kernelProcess` directives. Real
-    // boot starts heart + logger + application_controller before any apply;
-    // DREAM has `application_controller` as a Rust placeholder already, heart
-    // is a fault-watchdog the probe does not need, but `logger_server` MUST
-    // be registered before `kernel:start/2` runs (it calls
-    // `gen_server:call(logger, ...)`).
+    // Chain A #36 keystone: drive the OTP-faithful kernelProcess boot. The
+    // synthesized `kernelProcess(application_controller, start, [PackedKernel])`
+    // directive starts the real OTP `application_controller.beam` gen_server
+    // (per `kernel/src/application_controller.erl:198`), which owns `ac_tab`
+    // and answers `application:ensure_all_started/1`. Without this directive
+    // there is no AC to start kernel.
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+        .expect("kernel.app must be on the code path for phase3 boot");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+
     let script = make_script(vec![
+        BootInstruction::KernelProcess(KernelProcessEntry {
+            name: atom("application_controller"),
+            module: atom("application_controller"),
+            function: atom("start"),
+            args: vec![packed_kernel],
+        }),
         BootInstruction::KernelProcess(KernelProcessEntry {
             name: atom("logger"),
             module: atom("logger_server"),
@@ -166,14 +177,16 @@ fn phase3_application_ensure_all_started_kernel() {
 
     // The apply returning normally is necessary but not sufficient: the body
     // might have returned an error term like `{error, {kernel, ...}}` without
-    // crashing. The controller's `is_running` flag is the gate -- a Phoenix
-    // tree can only start if kernel/stdlib/sasl are actually running.
-    let (ctrl, _ets) = sched.application_env_mut();
+    // crashing. With the Rust-AC intercept retired (Chain A #36 item 4), the
+    // running check goes via `ac_tab` lookup of `{application_master, kernel}`
+    // (OTP `application_controller.erl:462`), matching how the real AC tracks
+    // running apps.
+    let (ctrl, ets) = sched.application_env_mut();
+    let caller_pid = ctrl.controller_pid().clone();
     assert!(
-        ctrl.is_running("kernel"),
-        "phase3 probe: apply returned normally but kernel is NOT running. \
-         Re-run with DREAMVM_TRACE_DISPATCH=1 and inspect the dispatch trace to \
-         name the new iteration surface; update the probe's panic / iteration \
-         comments to match."
+        is_app_running(ets, &atoms, &caller_pid, "kernel"),
+        "phase3 probe: apply returned normally but kernel is NOT running \
+         per `ac_tab` lookup of {{application_master, kernel}}. \
+         Re-run with DREAMVM_TRACE_DISPATCH=1 and inspect the dispatch trace."
     );
 }

@@ -149,88 +149,6 @@ impl InitArgs {
 }
 
 // ---------------------------------------------------------------------------
-// AcQuery / AcDispatch -- application-controller interface
-// ---------------------------------------------------------------------------
-
-/// Read-only query interface for the Rust-side application-controller state.
-///
-/// ADR 0012: the full `dispatch_application_controller` intercept is moved
-/// from `dreamvm-interp` to the `dreamvm-sched`-side `ApplicationController`
-/// via the `AcDispatch` trait. `AcQuery` covers the read-only subset used by
-/// the `dispatch_application_controller_read_only` helper.
-pub trait AcQuery: Send {
-    /// Whether `app` is recorded as started in the Rust-side state.
-    fn is_running(&self, app: &str) -> bool;
-
-    /// Render `which_applications/0` as a BEAM term list.
-    fn which_applications(&self, atoms: &dreamvm_atom_table::AtomTable) -> Term;
-
-    /// Render `loaded_applications/0` as a BEAM term list.
-    fn loaded_applications(&self, atoms: &dreamvm_atom_table::AtomTable) -> Term;
-}
-
-/// The outcome of an `application_controller:*` interception (full dispatch).
-///
-/// Mirrors the original `AcOutcome` from the `dreamvm-application` crate,
-/// moved here so `dreamvm-interp` can use it without depending on `dreamvm-sched`.
-pub enum AcDispatchOutcome {
-    /// Synchronous result -> `X[0]`.
-    Value(Term),
-    /// Synchronous failure -> raise.
-    Raise(dreamvm_error::Exception),
-    /// Redirect the caller into a loaded MFA (a local-style call).
-    Redirect {
-        /// The target module (must already be in the scheduler's module table).
-        module: std::sync::Arc<dreamvm_ir::DreamModule>,
-        /// The instruction-pointer offset within `module` for the entry point.
-        entry_ip: usize,
-        /// Arguments to load into `X[0..n]`.
-        args: Vec<Term>,
-    },
-}
-
-/// Full (mutable) application-controller dispatch interface.
-///
-/// ADR 0012: the `dispatch_application_controller` logic is implemented on
-/// `ApplicationController` in `dreamvm-sched` and exposed here via a trait.
-/// `dreamvm-interp` cannot depend on `dreamvm-sched` (cycle), so the interface
-/// is defined in `dreamvm-interp` and implemented in `dreamvm-sched`.
-pub trait AcDispatch: AcQuery {
-    /// Dispatch an `application_controller:Func/Arity` call.
-    ///
-    /// Returns `Some(outcome)` when the function is handled; `None` when
-    /// the function is not recognized (fall through to the normal module path).
-    ///
-    /// - `code_server`/`code_path`: needed by `load_application` for disk
-    ///   resolution of bare atom names.
-    /// - `app_master_module`: the pre-loaded `dreamvm_app_master` module, needed
-    ///   by `start_application` to construct the `Redirect` outcome.
-    ///   `None` if the module is not loaded (falls back to error).
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch(
-        &mut self,
-        func_name: &str,
-        arity: u32,
-        args: &[Term],
-        atoms: &dreamvm_atom_table::AtomTable,
-        ets: Option<&mut dreamvm_ets::EtsRegistry>,
-        code_server: Option<&mut dreamvm_code_server::CodeServer>,
-        code_path: Option<&mut dreamvm_code_server::CodePath>,
-        app_master_module: Option<std::sync::Arc<dreamvm_ir::DreamModule>>,
-    ) -> Option<AcDispatchOutcome>;
-
-    /// Called by the interpreter when `start_application`'s `Redirect` runs
-    /// the callback `Mod:start(Type, Args)` and produces `{ok, SupPid}`.
-    fn record_started(
-        &mut self,
-        app: &str,
-        start_type_str: &str,
-        master: erly_symbols::Pid,
-        top_sup: erly_symbols::Pid,
-    );
-}
-
-// ---------------------------------------------------------------------------
 // ProcessBifCtx
 // ---------------------------------------------------------------------------
 
@@ -416,22 +334,6 @@ pub struct ProcessBifCtx<'a> {
     /// module, splice it -- an extra roundtrip per cross-slot first
     /// reference. Same drain pattern `spawn_requests` and `wakeups` use.
     pub loaded_modules: Vec<Arc<DreamModule>>,
-    /// Full application-controller dispatch interface (ADR 0012).
-    ///
-    /// When `Some`, the dispatch loop intercepts ALL `application_controller:*`
-    /// calls (is_running, load_application, start_application, set_env,
-    /// get_env, which_applications, ...) and routes them into the Rust
-    /// `ApplicationController` state machine in `dreamvm-sched`.
-    ///
-    /// This replaces the old `application: Option<&'a mut ApplicationController>`
-    /// field (which required `dreamvm-interp` to depend on `dreamvm-application`).
-    /// The `AcDispatch` trait is defined in `dreamvm-interp`; `dreamvm-sched`
-    /// implements it. The dependency direction is unchanged: interp defines the
-    /// interface, sched provides the implementation.
-    ///
-    /// `None` disables the interception (unit-test call paths, or future
-    /// setups where the real OTP AC runs without the Rust shim).
-    pub ac_query: Option<&'a mut dyn AcDispatch>,
     /// Pending halt request from `init:stop/{0,1}` or `init:reboot/0`.
     ///
     /// When the intercepted `init:stop(N)` / `init:stop()` / `init:reboot()`
@@ -1700,45 +1602,6 @@ fn do_hibernate3<P: SchedulingPolicy>(
     *cur_module = Arc::clone(&target_mod);
     process.dispatch_module = Some(target_mod);
     process.ip = entry_ip;
-}
-
-/// Route `application_controller:*` calls through the `AcDispatch` trait.
-///
-/// ADR 0012: the `dispatch_application_controller` logic moved from inline
-/// Rust code in `dreamvm-interp` to the `ApplicationController` in
-/// `dreamvm-sched` (via the `AcDispatch` trait). This function is the
-/// interp-side glue: it calls `ctx.ac_query.dispatch(...)` and maps the
-/// `AcDispatchOutcome` to the interpreter's step type.
-///
-/// Returns `Some(outcome)` when handled, `None` to fall through to the
-/// module table (the real OTP `application_controller.beam` if loaded).
-fn dispatch_application_controller(
-    ctx: &mut ProcessBifCtx<'_>,
-    func_name: &str,
-    arity: u32,
-    args: &[Term],
-) -> Option<AcDispatchOutcome> {
-    let ets = ctx.ets_registry.as_deref_mut();
-    let code_server = ctx.code_server.as_deref_mut();
-    let code_path = ctx.code_path.as_deref_mut();
-    let atoms = ctx.atom_table;
-    // Look up dreamvm_app_master from the module table for the Redirect case.
-    let app_master = ctx.module_table.as_ref().and_then(|mt| {
-        mt.iter()
-            .find(|(idx, _)| idx.atom().as_str() == "dreamvm_app_master")
-            .map(|(_, m)| std::sync::Arc::clone(m))
-    });
-    let ac = ctx.ac_query.as_mut()?;
-    ac.dispatch(
-        func_name,
-        arity,
-        args,
-        atoms,
-        ets,
-        code_server,
-        code_path,
-        app_master,
-    )
 }
 
 /// `init:*` external-call interception.
@@ -7199,74 +7062,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// Try the `application_controller:*` intercept (ADR 0012).
-    ///
-    /// Routes ALL `application_controller:*` calls through the `AcDispatch`
-    /// trait (implemented by `ApplicationController` in `dreamvm-sched`).
-    /// This enables `application:ensure_all_started` to work via the Rust
-    /// state machine without a running OTP `application_controller.beam`
-    /// gen_server. The `Redirect` variant runs `dreamvm_app_master:boot/4`
-    /// for applications with callbacks.
-    fn try_intercept_application_controller(
-        &mut self,
-        module_name: &str,
-        func_name: &str,
-        dest_arity: u32,
-        arity: u32,
-        is_tail: bool,
-    ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "application_controller" {
-            return None;
-        }
-        let args: Vec<Term> = (0..arity as usize)
-            .map(|i| self.process.x_regs[i].clone())
-            .collect();
-        let ac_result = self
-            .proc_ctx
-            .as_mut()
-            .and_then(|ctx| dispatch_application_controller(ctx, func_name, arity, &args))?;
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
-        Some(match ac_result {
-            AcDispatchOutcome::Value(result) => self.finish_intercept_value(result, is_tail),
-            AcDispatchOutcome::Raise(exc) => Err(InterpError::Exception(exc)),
-            AcDispatchOutcome::Redirect {
-                module: redir_mod,
-                entry_ip,
-                args,
-            } => {
-                if !is_tail {
-                    self.process.call_stack.push(ReturnFrame {
-                        return_ip: self.process.ip + 1,
-                        return_module: Some(Arc::clone(&self.cur_module)),
-                    });
-                }
-                // Load redirect args into x_regs.
-                // Grow X-regs if needed (never shrink -- application.beam may
-                // need more X-regs after the redirect returns).
-                if args.len() > self.process.x_regs.len() {
-                    self.process.x_regs.resize(args.len(), Term(Repr::Nil));
-                }
-                for (i, a) in args.iter().enumerate() {
-                    self.process.x_regs[i] = a.clone();
-                }
-                // Clear args above the boot/4 argument count to nil (avoid stale
-                // values, but only up to current length).
-                for reg in self.process.x_regs.iter_mut().skip(args.len()) {
-                    *reg = Term(Repr::Nil);
-                }
-                self.cur_module = redir_mod;
-                self.process.ip = entry_ip;
-                Ok(DispatchStep::Continue)
-            }
-        })
-    }
-
     /// Try the `code:*` intercept (D1b). Returns `None` when the module isn't
     /// `code` or `dispatch_code_bif` doesn't recognise the function (falls
     /// through to autoload + undef). `is_tail` selects between non-tail
@@ -8550,14 +8345,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_apply3(module_name, func_name, dest.arity, false)
         {
             return res;
-        } else if let Some(res) = self.try_intercept_application_controller(
-            module_name,
-            func_name,
-            dest_arity,
-            dest.arity,
-            false,
-        ) {
-            return res;
         } else if let Some(res) =
             self.try_intercept_code(module_name, func_name, dest_arity, dest.arity, false)
         {
@@ -9299,14 +9086,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else if let Some(res) =
             self.try_intercept_apply3(module_name, func_name, dest.arity, true)
         {
-            return res;
-        } else if let Some(res) = self.try_intercept_application_controller(
-            module_name,
-            func_name,
-            dest_arity,
-            dest.arity,
-            true,
-        ) {
             return res;
         } else if let Some(res) =
             self.try_intercept_code(module_name, func_name, dest_arity, dest.arity, true)
@@ -15130,7 +14909,6 @@ mod tests {
             code_path: None,
             loaded_modules: Vec::new(),
             init_args: Some(&init_args),
-            ac_query: None,
             halt_request: Some(&mut halt),
             persistent_term_table: None,
             scheduler_info: None,
@@ -16867,7 +16645,6 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             port_table: None,
-            ac_query: None,
             halt_request: None,
             persistent_term_table: None,
             scheduler_info: None,
@@ -19160,7 +18937,6 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             port_table: None,
-            ac_query: None,
             halt_request: None,
             persistent_term_table: None,
             scheduler_info: None,
@@ -19230,7 +19006,6 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             port_table: None,
-            ac_query: None,
             halt_request: None,
             persistent_term_table: None,
             scheduler_info: None,
@@ -19375,7 +19150,6 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             port_table: None,
-            ac_query: None,
             halt_request: None,
             persistent_term_table: None,
             scheduler_info: None,
@@ -19465,7 +19239,6 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             port_table: None,
-            ac_query: None,
             halt_request: None,
             persistent_term_table: None,
             scheduler_info: None,
@@ -19563,7 +19336,6 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             port_table: None,
-            ac_query: None,
             halt_request: None,
             persistent_term_table: None,
             scheduler_info: None,
@@ -19717,7 +19489,6 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             port_table: None,
-            ac_query: None,
             halt_request: None,
             persistent_term_table: None,
             scheduler_info: None,
@@ -19846,8 +19617,7 @@ mod tests {
                 loaded_modules: Vec::new(),
                 init_args: None,
                 port_table: None,
-                ac_query: None,
-                halt_request: None,
+                    halt_request: None,
                 persistent_term_table: None,
                 scheduler_info: None,
             };
@@ -19944,7 +19714,6 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             port_table: None,
-            ac_query: None,
             halt_request: None,
             persistent_term_table: None,
             scheduler_info: None,
@@ -20209,8 +19978,7 @@ mod tests {
                 loaded_modules: Vec::new(),
                 init_args: None,
                 port_table: None,
-                ac_query: None,
-                halt_request: None,
+                    halt_request: None,
                 persistent_term_table: None,
                 scheduler_info: None,
             };
@@ -20362,7 +20130,6 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             port_table: None,
-            ac_query: None,
             halt_request: None,
             persistent_term_table: None,
             scheduler_info: None,
@@ -21628,8 +21395,7 @@ mod tests {
                 loaded_modules: Vec::new(),
                 init_args: None,
                 port_table: None,
-                ac_query: None,
-                halt_request: None,
+                    halt_request: None,
                 persistent_term_table: None,
                 scheduler_info: None,
             };
@@ -21683,8 +21449,7 @@ mod tests {
                 loaded_modules: Vec::new(),
                 init_args: None,
                 port_table: None,
-                ac_query: None,
-                halt_request: None,
+                    halt_request: None,
                 persistent_term_table: None,
                 scheduler_info: None,
             };
@@ -21744,7 +21509,6 @@ mod tests {
             loaded_modules: Vec::new(),
             init_args: None,
             port_table: None,
-            ac_query: None,
             halt_request: None,
             persistent_term_table: None,
             scheduler_info: None,

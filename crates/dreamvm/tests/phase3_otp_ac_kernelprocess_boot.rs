@@ -94,11 +94,10 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 }
 
 /// Phase 3 OTP-AC kernelProcess boot probe. See module-level docs for the
-/// green-state contract and the `#[ignore]` rationale.
+/// green-state contract. Chain A #36 items 2/3/4 landed: placeholder name
+/// registration removed, ac_tab pre-creation removed,
+/// `try_intercept_application_controller` retired.
 #[test]
-#[ignore = "Chain A #36 items 2/3/4 not yet landed: placeholder + ac_tab \
-            pre-creation + AC intercept still active. Drop the ignore in the \
-            commit that retires `try_intercept_application_controller`."]
 fn phase3_otp_ac_kernelprocess_boot() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skipping phase3 OTP-AC kernelProcess probe: mise OTP 29.0.1 not installed");
