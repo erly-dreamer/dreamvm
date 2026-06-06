@@ -7918,8 +7918,7 @@ mod tests {
         );
 
         // Slots 2-11: all 10 children must run before B.
-        let mut seen_children: std::collections::HashSet<ErlPid> =
-            std::collections::HashSet::new();
+        let mut seen_children: std::collections::HashSet<ErlPid> = std::collections::HashSet::new();
         for slot_n in 2..=11 {
             let result = sched.run_one();
             let ran_pid = match &result {
