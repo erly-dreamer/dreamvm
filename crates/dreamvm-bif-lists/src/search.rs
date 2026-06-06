@@ -57,8 +57,18 @@ pub fn bif_member_2(elem: Term, list: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `erts/emulator/beam/erl_bif_lists.c:1295` `lists_keyfind_3`.
 /// N is 1-indexed. Returns the tuple if found, `false` otherwise.
-/// Raises `badarg` if N < 1, N is not an integer, or `List` is not a
-/// proper list of tuples.
+/// Raises `badarg` if N < 1, N is not an integer, or `List` is an
+/// improper list.
+///
+/// Non-tuple elements in the list are skipped silently: OTP's C loop
+/// checks `if (is_tuple(term))` and only processes tuples; non-tuples
+/// are ignored.  Badarg fires only when the list tail is not nil
+/// (improper list), which `term_to_vec` already enforces via `None`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_lists.c:1302` (`keyfind`):
+/// the inner loop body is `if (is_tuple(term)) { ... }` -- no else branch,
+/// non-tuples are silently skipped.  Badarg is at line 1377:
+/// `if (is_not_nil(List)) { BIF_ERROR(p, BADARG); }`.
 ///
 /// BEAM `bif.tab` line 438: `bif lists:keyfind/3`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keyfind", arity = 3, cost = 3)]
@@ -72,13 +82,10 @@ pub fn bif_keyfind_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> 
                     return Ok(elem);
                 }
             }
-            Repr::Tuple(_) => {
-                // Tuple is shorter than N; skip (OTP behaviour: just continue).
-            }
-            _ => {
-                // Non-tuple element; OTP raises badarg.
-                return Err(Exception::badarg_no_interner());
-            }
+            // Tuple shorter than N, or non-tuple element: skip silently.
+            // OTP's C implementation only processes `is_tuple(term)` elements
+            // and ignores everything else without raising an error.
+            _ => {}
         }
     }
     Ok(false_term())
@@ -92,7 +99,8 @@ pub fn bif_keyfind_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> 
 ///
 /// OTP: `erts/emulator/beam/erl_bif_lists.c:1280` `lists_keysearch_3`.
 /// Like `keyfind/3` but wraps the result in `{value, Tuple}`.
-/// N is 1-indexed. Raises `badarg` on invalid arguments.
+/// N is 1-indexed. Non-tuple elements are skipped silently (same as
+/// `keyfind/3`; see its doc for the OTP source reference).
 ///
 /// BEAM `bif.tab` line 437: `bif lists:keysearch/3`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keysearch", arity = 3, cost = 3)]
@@ -107,8 +115,8 @@ pub fn bif_keysearch_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
                     return Ok(result);
                 }
             }
-            Repr::Tuple(_) => {}
-            _ => return Err(Exception::badarg_no_interner()),
+            // Non-tuple or short tuple: skip silently (OTP behaviour).
+            _ => {}
         }
     }
     Ok(false_term())
@@ -121,7 +129,8 @@ pub fn bif_keysearch_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
 /// `lists:keymember/3` -- return `true` if any tuple's Nth element equals Key.
 ///
 /// OTP: `erts/emulator/beam/erl_bif_lists.c:1266` `lists_keymember_3`.
-/// N is 1-indexed. Returns `true` or `false`. Raises `badarg` on invalid args.
+/// N is 1-indexed. Returns `true` or `false`. Non-tuple elements are
+/// skipped silently (same as `keyfind/3`; see its doc for the OTP source).
 ///
 /// BEAM `bif.tab` line 436: `bif lists:keymember/3`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keymember", arity = 3, cost = 3)]
@@ -135,8 +144,8 @@ pub fn bif_keymember_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
                     return Ok(true_term());
                 }
             }
-            Repr::Tuple(_) => {}
-            _ => return Err(Exception::badarg_no_interner()),
+            // Non-tuple or short tuple: skip silently (OTP behaviour).
+            _ => {}
         }
     }
     Ok(false_term())
