@@ -524,8 +524,7 @@ fn cmd_run(
     // One AtomTable for the entire parse loop: atoms minted in separate
     // parse_term_arg calls share the same index space.  The Vm re-interns
     // them into its own canonical table on invocation; this table is ephemeral
-    // to the command run.  Backlog: dreamvm-cli AtomTable::default() per-call
-    // cleanup.
+    // to the command run.
     let arg_atom_table = dreamvm_atom_table::AtomTable::default();
     let mut args: Vec<dreamvm::Term> = Vec::with_capacity(raw_args.len());
     for raw in raw_args {
