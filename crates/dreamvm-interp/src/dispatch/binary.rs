@@ -70,6 +70,7 @@ fn ctx_register(op: &Operand) -> Result<Register, InterpError> {
     match op {
         Operand::Register(reg) => Ok(*reg),
         Operand::Literal(_) => Err(InterpError::UnsupportedInstruction {
+            opcode: 0, // internal: shared guard across multiple bs_* opcodes
             name: "bs_* context operand was a literal, expected a register",
         }),
     }
@@ -145,6 +146,7 @@ pub(crate) fn bs_match<P: SchedulingPolicy>(
             // always pairs bs_match with a preceding bs_start_match, so this
             // is a bytecode invariant violation rather than a match failure.
             return Err(InterpError::UnsupportedInstruction {
+                opcode: 182, // bs_match
                 name: "bs_match: context register did not hold a match context",
             });
         }
@@ -253,6 +255,7 @@ fn run_command(
                 }
                 Err(BitExtractError::NotEnoughBits) => Ok(CommandOutcome::Fail),
                 Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+                    opcode: 182, // bs_match
                     name: "bs_match binary: non-byte-aligned sub-binary (bitstring deferred)",
                 }),
                 Err(BitExtractError::InvalidUtf8) => {
@@ -289,6 +292,7 @@ fn run_command(
                 Ok(CommandOutcome::Fail)
             }
             Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+                opcode: 182, // bs_match
                 name: "bs_match utf8: unexpected Unaligned (UTF-8 reads are whole-byte)",
             }),
             Err(BitExtractError::InvalidFloatSize) => {
@@ -305,6 +309,7 @@ fn run_command(
                 Ok(CommandOutcome::Fail)
             }
             Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+                opcode: 182, // bs_match
                 name: "bs_match utf16: unexpected Unaligned (UTF-16 reads are whole-byte)",
             }),
             Err(BitExtractError::InvalidFloatSize) => {
@@ -321,6 +326,7 @@ fn run_command(
                 Ok(CommandOutcome::Fail)
             }
             Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+                opcode: 182, // bs_match
                 name: "bs_match utf32: unexpected Unaligned (UTF-32 reads are whole-byte)",
             }),
             Err(BitExtractError::InvalidFloatSize) => {
@@ -341,6 +347,7 @@ fn run_command(
                 }
                 Err(BitExtractError::NotEnoughBits) => Ok(CommandOutcome::Fail),
                 Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+                    opcode: 182, // bs_match
                     name: "bs_match get_tail: non-byte-aligned tail (bitstring deferred)",
                 }),
                 Err(BitExtractError::InvalidUtf8) => {
@@ -366,12 +373,14 @@ pub(crate) fn get_tail<P: SchedulingPolicy>(
         let ctx = value
             .as_match_context_mut()
             .ok_or(InterpError::UnsupportedInstruction {
+                opcode: 165, // bs_get_tail
                 name: "bs_get_tail: source register did not hold a match context",
             })?;
         match ctx.get_tail() {
             Ok(t) => t,
             Err(BitExtractError::Unaligned) => {
                 return Err(InterpError::UnsupportedInstruction {
+                    opcode: 165, // bs_get_tail
                     name: "bs_get_tail: non-byte-aligned tail (bitstring deferred)",
                 });
             }
@@ -399,6 +408,7 @@ pub(crate) fn get_position<P: SchedulingPolicy>(
     let pos = value
         .as_match_context()
         .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 167, // bs_get_position
             name: "bs_get_position: register did not hold a match context",
         })?
         .bit_pos();
@@ -423,10 +433,12 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
     let ctx_reg = ctx_register(ctx)?;
     let pos_value = eval_operand(pos, process)?;
     let new_pos = i64::try_from(pos_value).map_err(|_| InterpError::UnsupportedInstruction {
+        opcode: 168, // bs_set_position
         name: "bs_set_position: position operand was not an integer",
     })?;
     if new_pos < 0 {
         return Err(InterpError::UnsupportedInstruction {
+            opcode: 168, // bs_set_position
             name: "bs_set_position: position is negative",
         });
     }
@@ -436,10 +448,12 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
         let context = value
             .as_match_context_mut()
             .ok_or(InterpError::UnsupportedInstruction {
+                opcode: 168, // bs_set_position
                 name: "bs_set_position: register did not hold a match context",
             })?;
         if new_pos > context.bit_len() {
             return Err(InterpError::UnsupportedInstruction {
+                opcode: 168, // bs_set_position
                 name: "bs_set_position: position exceeds binary length",
             });
         }
@@ -528,6 +542,7 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
     } else {
         let value = eval_operand(size, process)?;
         let n = i64::try_from(value).map_err(|_| InterpError::UnsupportedInstruction {
+            opcode: 119, // bs_get_binary2
             name: "bs_get_binary2: size operand was not an integer",
         })?;
         if n < 0 {
@@ -544,6 +559,7 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
     let ctx = ctx_term
         .as_match_context_mut()
         .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 119, // bs_get_binary2
             name: "bs_get_binary2: source register did not hold a match context",
         })?;
 
@@ -569,6 +585,7 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
         }
         Err(BitExtractError::NotEnoughBits) => branch_fail(process, module, fail),
         Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            opcode: 119, // bs_get_binary2
             name: "bs_get_binary2: non-byte-aligned sub-binary (bitstring deferred)",
         }),
         Err(BitExtractError::InvalidUtf8) => {
@@ -602,6 +619,7 @@ pub(crate) fn get_integer2<P: SchedulingPolicy>(
 
     let size_value = eval_operand(size, process)?;
     let n = i64::try_from(size_value).map_err(|_| InterpError::UnsupportedInstruction {
+        opcode: 117, // bs_get_integer2
         name: "bs_get_integer2: size operand was not an integer",
     })?;
     if n < 0 {
@@ -613,6 +631,7 @@ pub(crate) fn get_integer2<P: SchedulingPolicy>(
     let ctx = ctx_term
         .as_match_context_mut()
         .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 117, // bs_get_integer2
             name: "bs_get_integer2: source register did not hold a match context",
         })?;
 
@@ -651,6 +670,7 @@ pub(crate) fn get_float2<P: SchedulingPolicy>(
 
     let size_value = eval_operand(size, process)?;
     let n = i64::try_from(size_value).map_err(|_| InterpError::UnsupportedInstruction {
+        opcode: 118, // bs_get_float2
         name: "bs_get_float2: size operand was not an integer",
     })?;
     if n < 0 {
@@ -662,6 +682,7 @@ pub(crate) fn get_float2<P: SchedulingPolicy>(
     let ctx = ctx_term
         .as_match_context_mut()
         .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 118, // bs_get_float2
             name: "bs_get_float2: source register did not hold a match context",
         })?;
 
@@ -703,6 +724,7 @@ pub(crate) fn skip_bits2<P: SchedulingPolicy>(
     // bad size operand fails atomically.
     let size_value = eval_operand(size, process)?;
     let n = i64::try_from(size_value).map_err(|_| InterpError::UnsupportedInstruction {
+        opcode: 120, // bs_skip_bits2
         name: "bs_skip_bits2: size operand was not an integer",
     })?;
     if n < 0 {
@@ -714,6 +736,7 @@ pub(crate) fn skip_bits2<P: SchedulingPolicy>(
     let ctx = ctx_term
         .as_match_context_mut()
         .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 120, // bs_skip_bits2
             name: "bs_skip_bits2: source register did not hold a match context",
         })?;
 
@@ -751,6 +774,7 @@ pub(crate) fn match_string<P: SchedulingPolicy>(
     let ctx = ctx_term
         .as_match_context_mut()
         .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 132, // bs_match_string
             name: "bs_match_string: source register did not hold a match context",
         })?;
 
@@ -786,6 +810,7 @@ pub(crate) fn get_utf8<P: SchedulingPolicy>(
     let ctx = ctx_term
         .as_match_context_mut()
         .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 138, // bs_get_utf8
             name: "bs_get_utf8: source register did not hold a match context",
         })?;
 
@@ -800,6 +825,7 @@ pub(crate) fn get_utf8<P: SchedulingPolicy>(
             branch_fail(process, module, fail)
         }
         Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            opcode: 138, // bs_get_utf8
             name: "bs_get_utf8: unexpected Unaligned (UTF-8 reads are whole-byte)",
         }),
         Err(BitExtractError::InvalidFloatSize) => {
@@ -829,6 +855,7 @@ pub(crate) fn skip_utf8<P: SchedulingPolicy>(
     let ctx = ctx_term
         .as_match_context_mut()
         .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 139, // bs_skip_utf8
             name: "bs_skip_utf8: source register did not hold a match context",
         })?;
 
@@ -842,6 +869,7 @@ pub(crate) fn skip_utf8<P: SchedulingPolicy>(
             branch_fail(process, module, fail)
         }
         Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            opcode: 139, // bs_skip_utf8
             name: "bs_skip_utf8: unexpected Unaligned (UTF-8 reads are whole-byte)",
         }),
         Err(BitExtractError::InvalidFloatSize) => {
@@ -871,6 +899,7 @@ pub(crate) fn get_utf16<P: SchedulingPolicy>(
     let ctx = ctx_term
         .as_match_context_mut()
         .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 140, // bs_get_utf16
             name: "bs_get_utf16: source register did not hold a match context",
         })?;
 
@@ -885,6 +914,7 @@ pub(crate) fn get_utf16<P: SchedulingPolicy>(
             branch_fail(process, module, fail)
         }
         Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            opcode: 140, // bs_get_utf16
             name: "bs_get_utf16: unexpected Unaligned (UTF-16 reads are whole-byte)",
         }),
         Err(BitExtractError::InvalidFloatSize) => {
@@ -914,6 +944,7 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
     let ctx = ctx_term
         .as_match_context_mut()
         .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 142, // bs_get_utf32
             name: "bs_get_utf32: source register did not hold a match context",
         })?;
 
@@ -928,6 +959,7 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
             branch_fail(process, module, fail)
         }
         Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            opcode: 142, // bs_get_utf32
             name: "bs_get_utf32: unexpected Unaligned (UTF-32 reads are whole-byte)",
         }),
         Err(BitExtractError::InvalidFloatSize) => {
@@ -1152,6 +1184,7 @@ fn finish_build_error<P: SchedulingPolicy>(
 ) -> Result<(), InterpError> {
     match err {
         BuildError::Unaligned => Err(InterpError::UnsupportedInstruction {
+            opcode: 177, // bs_create_bin
             name: "bs_create_bin: non-byte-aligned bitstring result (bitstring Repr deferred)",
         }),
         BuildError::Badarg => raise_or_branch(

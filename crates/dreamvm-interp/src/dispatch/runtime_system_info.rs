@@ -226,11 +226,17 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `MAX_FULLSWEEP_AFTER = u16::MAX`, `H_DEFAULT_MIN_BIN_VHEAP_SIZE = 46422`.
         "min_heap_size" => {
             let d = dreamvm_process::SpawnDefaults::get();
-            Some(tuple(vec![atom("min_heap_size"), Term::from(d.min_heap_size as i64)]))
+            Some(tuple(vec![
+                atom("min_heap_size"),
+                Term::from(d.min_heap_size as i64),
+            ]))
         }
         "fullsweep_after" => {
             let d = dreamvm_process::SpawnDefaults::get();
-            Some(tuple(vec![atom("fullsweep_after"), Term::from(d.fullsweep_after as i64)]))
+            Some(tuple(vec![
+                atom("fullsweep_after"),
+                Term::from(d.fullsweep_after as i64),
+            ]))
         }
         "min_bin_vheap_size" => {
             let d = dreamvm_process::SpawnDefaults::get();

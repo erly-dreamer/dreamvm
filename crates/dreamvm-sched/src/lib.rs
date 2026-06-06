@@ -4006,6 +4006,7 @@ impl Scheduler {
                     // entry having exited is a scheduler invariant violation;
                     // fail fast.
                     return entry_result.ok_or(InterpError::UnsupportedInstruction {
+                        opcode: 0,
                         name: "scheduler_drain_without_entry_exit",
                     });
                 }

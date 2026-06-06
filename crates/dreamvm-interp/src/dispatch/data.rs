@@ -64,12 +64,14 @@ pub(crate) fn get_tuple_element<P: SchedulingPolicy>(
                 .get(idx)
                 .cloned()
                 .ok_or(InterpError::UnsupportedInstruction {
-                    name: "get_tuple_element",
+                    opcode: 66, // get_tuple_element
+                    name: "get_tuple_element: index out of bounds",
                 })?
         }
         _other => {
             return Err(InterpError::UnsupportedInstruction {
-                name: "get_tuple_element",
+                opcode: 66, // get_tuple_element
+                name: "get_tuple_element: source is not a tuple",
             });
         }
     };

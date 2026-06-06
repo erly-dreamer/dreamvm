@@ -646,15 +646,27 @@ pub enum InterpError {
         module: String,
     },
 
-    /// The interpreter encountered an opcode it does not implement.
+    /// The interpreter encountered an opcode or sub-operation it does not
+    /// implement.
     ///
-    /// `name` is the opcode variant name as a static string, making it
-    /// machine-readable for downstream tooling (e.g. the A1 opcode-coverage
-    /// chunk). The v0.3 `String` form was not programmatically inspectable
-    /// and could change between Rust versions. (Post-mortem V.)
-    #[error("unsupported instruction: {name}")]
+    /// `opcode` is the BEAM genop number (1-191, sourced from OTP
+    /// `lib/compiler/src/genop.tab`). Opcode 0 is a sentinel for
+    /// interpreter-internal errors that are not tied to a specific BEAM opcode
+    /// (dispatch edge-cases, runtime invariant violations).
+    ///
+    /// `name` disambiguates sub-operations within an opcode (e.g. separate
+    /// bitstring alignment checks within `bs_match` opcode 182). Tests can
+    /// pattern-match on `opcode` for precise opcode-level assertions and use
+    /// `name` for sub-operation specifics.
+    ///
+    /// The v0.3 `String` form was free-form and required string grep in tests.
+    /// The v0.4 `name: &'static str` form added machine-readable names but no
+    /// numeric opcode. This structured form completes the transition.
+    #[error("unsupported instruction: {name} (opcode {opcode})")]
     UnsupportedInstruction {
-        /// The opcode variant name.
+        /// BEAM genop number (OTP genop.tab, 1-191). 0 = interpreter-internal.
+        opcode: u32,
+        /// Sub-operation name within the opcode, or the opcode name itself.
         name: &'static str,
     },
 
@@ -1657,9 +1669,7 @@ fn dispatch_init<P: SchedulingPolicy>(
         .as_deref()
         .and_then(derive_otp_root_from_code_path);
 
-    let ok_atom = || {
-        Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom"))
-    };
+    let ok_atom = || Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom"));
 
     match (func_name, arity) {
         // init:get_argument(Flag) -> {ok, [[Value, ...]]} | error
@@ -1667,9 +1677,10 @@ fn dispatch_init<P: SchedulingPolicy>(
             init_get_argument_answer(&args[0], root.as_deref(), ctx.init_args).map(Ok)
         }
         // init:get_arguments() -> [{Flag, [Value, ...]}]
-        ("get_arguments", 0) => {
-            Some(Ok(init_get_arguments_answer(root.as_deref(), ctx.init_args)))
-        }
+        ("get_arguments", 0) => Some(Ok(init_get_arguments_answer(
+            root.as_deref(),
+            ctx.init_args,
+        ))),
         // init:fetch_loaded() -> [{Mod, File}]
         ("fetch_loaded", 0) => Some(Ok(init_fetch_loaded_answer())),
         // init:code_path_choice() -> strict | relaxed
@@ -6530,6 +6541,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     match self.process.call_stack.pop() {
                         Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
                             Some(Err(InterpError::UnsupportedInstruction {
+                                opcode: 0,
                                 name: "trap_from_top_level_tail_call",
                             }))
                         }
@@ -6544,6 +6556,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             }))
                         }
                         None => Some(Err(InterpError::UnsupportedInstruction {
+                            opcode: 0,
                             name: "trap_from_top_level_tail_call",
                         })),
                     }
@@ -6560,6 +6573,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }));
                     }
                     Some(Err(InterpError::UnsupportedInstruction {
+                        opcode: 0,
                         name: "apply_fun_call_from_tail_bif",
                     }))
                 }
@@ -6593,6 +6607,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // consistency with the BifReturn shape.
                     if is_tail {
                         Some(Err(InterpError::UnsupportedInstruction {
+                            opcode: 0,
                             name: "trap_from_process_bif_tail",
                         }))
                     } else {
@@ -6607,6 +6622,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // Process BIFs don't currently emit ApplyFunCall; wire the arm.
                     if is_tail {
                         Some(Err(InterpError::UnsupportedInstruction {
+                            opcode: 0,
                             name: "apply_fun_call_from_process_bif_tail",
                         }))
                     } else {
@@ -6767,6 +6783,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // BifResult trap in apply_fun closure context.
                         if is_tail {
                             Some(Err(InterpError::UnsupportedInstruction {
+                                opcode: 0,
                                 name: "trap_from_apply_closure_tail",
                             }))
                         } else {
@@ -6780,6 +6797,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(BifReturn::ApplyFunCall { cont }) => {
                         if is_tail {
                             Some(Err(InterpError::UnsupportedInstruction {
+                                opcode: 0,
                                 name: "apply_fun_call_from_closure_tail",
                             }))
                         } else {
@@ -7325,6 +7343,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     }
                                 } else {
                                     return Err(InterpError::UnsupportedInstruction {
+                                        opcode: 7, // call_ext
                                         name: "call_ext",
                                     });
                                 }
@@ -7370,6 +7389,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         }
                                         None => {
                                             return Err(InterpError::UnsupportedInstruction {
+                                                opcode: 7, // call_ext
                                                 name: "call_ext",
                                             });
                                         }
@@ -7409,6 +7429,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     }
                                 } else {
                                     return Err(InterpError::UnsupportedInstruction {
+                                        opcode: 7, // call_ext
                                         name: "call_ext",
                                     });
                                 }
@@ -7887,6 +7908,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             match self.process.call_stack.pop() {
                                 Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
                                     return Err(InterpError::UnsupportedInstruction {
+                                        opcode: 0,
                                         name: "trap_from_top_level_tail_call",
                                     });
                                 }
@@ -7902,6 +7924,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 }
                                 None => {
                                     return Err(InterpError::UnsupportedInstruction {
+                                        opcode: 0,
                                         name: "trap_from_top_level_tail_call",
                                     });
                                 }
@@ -7912,6 +7935,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             match self.process.call_stack.pop() {
                                 Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
                                     return Err(InterpError::UnsupportedInstruction {
+                                        opcode: 0,
                                         name: "apply_fun_call_from_tail_call_sentinel",
                                     });
                                 }
@@ -7928,6 +7952,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 }
                                 None => {
                                     return Err(InterpError::UnsupportedInstruction {
+                                        opcode: 0,
                                         name: "apply_fun_call_from_tail_call_empty_stack",
                                     });
                                 }
@@ -8007,6 +8032,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             if frame.return_ip == APPLY_FUN_RETURN_SENTINEL =>
                                         {
                                             return Err(InterpError::UnsupportedInstruction {
+                                                opcode: 0,
                                                 name: "trap_from_top_level_tail_call",
                                             });
                                         }
@@ -8022,6 +8048,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         }
                                         None => {
                                             return Err(InterpError::UnsupportedInstruction {
+                                                opcode: 0,
                                                 name: "trap_from_top_level_tail_call",
                                             });
                                         }
@@ -8034,6 +8061,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             if frame.return_ip == APPLY_FUN_RETURN_SENTINEL =>
                                         {
                                             return Err(InterpError::UnsupportedInstruction {
+                                                opcode: 0,
                                                 name: "apply_fun_call_from_tail_sentinel",
                                             });
                                         }
@@ -8050,6 +8078,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         }
                                         None => {
                                             return Err(InterpError::UnsupportedInstruction {
+                                                opcode: 0,
                                                 name: "apply_fun_call_from_tail_empty_stack",
                                             });
                                         }
@@ -8170,6 +8199,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     }
                                 } else {
                                     return Err(InterpError::UnsupportedInstruction {
+                                        opcode: 78, // call_ext_only
                                         name: "call_ext_only",
                                     });
                                 }
@@ -8216,6 +8246,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         }
                                         None => {
                                             return Err(InterpError::UnsupportedInstruction {
+                                                opcode: 78, // call_ext_only
                                                 name: "call_ext_only",
                                             });
                                         }
@@ -8255,6 +8286,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     }
                                 } else {
                                     return Err(InterpError::UnsupportedInstruction {
+                                        opcode: 78, // call_ext_only
                                         name: "call_ext_only",
                                     });
                                 }
@@ -9157,10 +9189,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
             } else {
-                return Err(InterpError::UnsupportedInstruction { name: "bif0" });
+                return Err(InterpError::UnsupportedInstruction {
+                    opcode: 9,
+                    name: "bif0",
+                });
             }
         } else {
-            return Err(InterpError::UnsupportedInstruction { name: "bif0" });
+            return Err(InterpError::UnsupportedInstruction {
+                opcode: 9,
+                name: "bif0",
+            });
         }
         Ok(DispatchStep::Continue)
     }
@@ -13687,10 +13725,7 @@ mod tests {
     #[test]
     fn init_stop_1_zero_is_clean_exit() {
         let (result, halt) = call_dispatch_init_with_halt("stop", &[Term(Repr::Int(0))]);
-        assert!(
-            matches!(result, Some(Ok(_))),
-            "init:stop(0) must return ok"
-        );
+        assert!(matches!(result, Some(Ok(_))), "init:stop(0) must return ok");
         assert_eq!(halt, Some(0), "init:stop(0) halt code = 0");
     }
 
@@ -13968,7 +14003,9 @@ mod tests {
         let atom_table = make_atom_table();
         let (module, module_atom) = make_module_for_info(&atom_table);
 
-        let result = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 1, None).unwrap();
+        let result =
+            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 1, None)
+                .unwrap();
         // /1 returns a proper list; flatten and check each pair's key.
         let mut keys: Vec<String> = Vec::new();
         let mut cur = &result;
@@ -14000,7 +14037,9 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"exports").unwrap());
-        let result = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        let result =
+            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
+                .unwrap();
         // Expect a single {public_fun, 0} pair.
         let Repr::Cons(cell) = &result.0 else {
             panic!("exports must be a non-empty list, got {result:?}");
@@ -14021,7 +14060,9 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"functions").unwrap());
-        let result = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        let result =
+            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
+                .unwrap();
         // Both public_fun and private_fun must appear.
         let mut names: Vec<String> = Vec::new();
         let mut cur = &result;
@@ -14042,7 +14083,9 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"md5").unwrap());
-        let result = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        let result =
+            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
+                .unwrap();
         assert_eq!(result, Term::binary(vec![0xAB; 16]));
     }
 
@@ -14052,7 +14095,9 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"attributes").unwrap());
-        let result = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        let result =
+            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
+                .unwrap();
         // The lowered attributes term: [{vsn, [1]}].
         assert!(matches!(result.0, Repr::Cons(_)));
     }
@@ -14063,7 +14108,9 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"made_up_key").unwrap());
-        let err = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap_err();
+        let err =
+            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
+                .unwrap_err();
         assert_eq!(err.class, dreamvm_error::Class::Error);
     }
 
@@ -14073,7 +14120,9 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::from(42i64);
-        let err = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap_err();
+        let err =
+            dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key))
+                .unwrap_err();
         assert_eq!(err.class, dreamvm_error::Class::Error);
     }
 
@@ -20528,8 +20577,13 @@ mod tests {
             &ets_bif_table,
             &mut reg,
         );
-        let result =
-            dispatch::runtime_erts_internal::dispatch_erts_internal_bif("ets_raw_first", 1, &[tid_term], &mut ctx, &owner_erl);
+        let result = dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
+            "ets_raw_first",
+            1,
+            &[tid_term],
+            &mut ctx,
+            &owner_erl,
+        );
         let end_of_table = Term::atom(erly_symbols::Atom::from_utf8(b"$end_of_table").unwrap());
         assert_eq!(
             result,
@@ -20577,8 +20631,13 @@ mod tests {
             &ets_bif_table,
             &mut reg,
         );
-        let result =
-            dispatch::runtime_erts_internal::dispatch_erts_internal_bif("ets_raw_first", 1, &[tid_term], &mut ctx, &owner_erl);
+        let result = dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
+            "ets_raw_first",
+            1,
+            &[tid_term],
+            &mut ctx,
+            &owner_erl,
+        );
         let end_of_table = Term::atom(erly_symbols::Atom::from_utf8(b"$end_of_table").unwrap());
         let key = result.unwrap().unwrap();
         assert_ne!(
