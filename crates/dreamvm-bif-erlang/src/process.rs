@@ -4022,23 +4022,39 @@ pub(crate) fn is_builtin_by_idx(
 /// at mint time; `access_sched_local_btm` checks `tmr->btm.pid.node ==
 /// erts_this_node` before accepting the cancel. DREAM matches this
 /// semantics: sentinel pids/refs == local node.
+/// Map an incoming timer ref to the key the local timer wheel uses.
+///
+/// The wheel mints refs with `self.node_atom` -- either `nonode@nohost` (the
+/// boot sentinel, when constructed via `ProcessTable::new`) or the live node
+/// atom (when constructed via `ProcessTable::with_pid_gen`).  Both forms must
+/// be accepted as "local" so that a caller can cancel a timer regardless of
+/// whether distribution was up when the ref was minted.
+///
+/// The rule:
+/// - ref.node == `local_node()` (the live or sentinel name): local -- pass
+///   through as-is.  The wheel keyed the entry under this same atom.
+/// - ref.node == `nonode@nohost` AND `local_node()` is the live name: the ref
+///   was minted before distribution started (or was received from a peer that
+///   rewrote it).  It will simply miss in the wheel -- which is correct; that
+///   timer belongs to a different identity epoch and cannot be cancelled here.
+/// - ref.node is a foreign node atom: not a local timer -- return `None`.
+///
+/// OTP analogue: `access_sched_local_btm` (`erl_hl_timer.c:2077`) finds the
+/// timer on the owning scheduler by the ref's content; there is no rewrite
+/// step because OTP internal refs already carry `erts_this_node` at mint time.
 fn normalize_timer_ref_for_lookup(
     r: &erly_symbols::Ref,
     table: &ProcessTable,
 ) -> Option<erly_symbols::Ref> {
     const SENTINEL: &str = "nonode@nohost";
     let node_str = r.node().as_str();
-    if node_str == SENTINEL {
-        // Already in sentinel form -- use as-is.
-        return Some(r.clone());
-    }
-    if node_str == table.local_node().as_str() {
-        // Live-node form: re-mint with sentinel for lookup.
-        let sentinel: erly_symbols::Atom =
-            SENTINEL.parse().expect("static sentinel is a valid atom");
-        // `ErlRef::new` only errors on invalid id-word count; `r.ids()` is
-        // valid by the ref's own invariant, so this cannot fail.
-        erly_symbols::Ref::new(sentinel, 0, r.ids()).ok()
+    let local = table.local_node().as_str();
+    // Accept any ref whose node atom is either the current local name or the
+    // nonode@nohost sentinel (covers non-distributed VMs and refs minted
+    // before distribution started).  Return the ref as-is -- the wheel entry
+    // was keyed under that same atom.
+    if node_str == local || node_str == SENTINEL {
+        Some(r.clone())
     } else {
         // Foreign node: not a local timer.
         None
@@ -9200,6 +9216,96 @@ mod tests {
             *kind,
             dreamvm_timer::DeliveryKind::Bare,
             "send_after must yield DeliveryKind::Bare on expiry"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Timer ref node atom: cross-node cancellation regression (task backlog)
+    //
+    // Before this fix `normalize_timer_ref_for_lookup` rewrote a live-node
+    // timer ref to the `nonode@nohost` sentinel before looking it up in the
+    // wheel.  For `ProcessTable::with_pid_gen` nodes the wheel mints refs
+    // with the live node atom, so the rewrite caused a miss -- cancel always
+    // returned `false`.
+    //
+    // OTP analogue: `access_sched_local_btm` (`erl_hl_timer.c:2077`) looks
+    // up the timer by the raw ref content; there is no rewrite because OTP
+    // internal refs already carry `erts_this_node` at mint time.
+    // -----------------------------------------------------------------------
+
+    /// Pre-distribution (`nonode@nohost` wheel): start_timer + cancel_timer
+    /// round-trips correctly.  Regression: must not regress the sentinel path
+    /// (the most common case for in-process tests and undistributed VMs).
+    #[test]
+    fn cancel_timer_round_trips_on_sentinel_wheel() {
+        let mut pt = make_table(); // uses ProcessTable::new -> nonode@nohost wheel
+        let caller = make_pid();
+        let r = bif_start_timer_3_inner(
+            &caller,
+            Term::from(3_600_000i64),
+            dest_pid_term(),
+            Term::from(99i64),
+            &mut pt,
+        )
+        .unwrap();
+        // Timer ref must carry nonode@nohost (the sentinel).
+        match &r.0 {
+            Repr::Ref(wrapped) => assert_eq!(
+                wrapped.inner().node().as_str(),
+                "nonode@nohost",
+                "pre-dist timer ref must carry nonode@nohost"
+            ),
+            other => panic!("start_timer must return a Ref, got {other:?}"),
+        }
+        // cancel_timer/1 must find and remove the timer.
+        let cancelled = bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap();
+        assert!(
+            matches!(&cancelled.0, Repr::Int(_)),
+            "cancel_timer on a sentinel-wheel ref must return remaining ms, got {cancelled:?}"
+        );
+        assert!(pt.timers_mut().is_empty(), "timer must be gone after cancel");
+    }
+
+    /// Post-distribution (live-node wheel): start_timer + cancel_timer
+    /// round-trips correctly via the minted ref.
+    ///
+    /// This exercises the bug fixed in `normalize_timer_ref_for_lookup`: the
+    /// live-node ref must not be rewritten to sentinel before wheel lookup.
+    #[test]
+    fn cancel_timer_round_trips_on_live_node_wheel() {
+        // Build a table with a live node name (as a distributed daemon would).
+        let mut pt = make_named_table("canceltest@host");
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let dest = Term(Repr::Pid(Pid::new(caller_erl.clone())));
+
+        let r = bif_start_timer_3_inner(
+            &caller,
+            Term::from(3_600_000i64),
+            dest,
+            Term::from(42i64),
+            &mut pt,
+        )
+        .unwrap();
+        // Timer ref must carry the live node atom.
+        match &r.0 {
+            Repr::Ref(wrapped) => assert_eq!(
+                wrapped.inner().node().as_str(),
+                "canceltest@host",
+                "live-node timer ref must carry the live node atom"
+            ),
+            other => panic!("start_timer must return a Ref, got {other:?}"),
+        }
+        // cancel_timer/1 must find and remove the timer (was broken before fix).
+        let cancelled = bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap();
+        assert!(
+            matches!(&cancelled.0, Repr::Int(_)),
+            "cancel_timer on a live-node-wheel ref must return remaining ms \
+             (not false), got {cancelled:?}"
+        );
+        assert!(
+            pt.timers_mut().is_empty(),
+            "timer must be removed after cancel on live-node wheel"
         );
     }
 
