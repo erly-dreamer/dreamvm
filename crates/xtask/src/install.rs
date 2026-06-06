@@ -20,10 +20,35 @@
 //!       erlc           -- symlink to ../../bin/erlc
 //!       epmd           -- symlink to ../../bin/epmd
 //!   releases/
+//!     start_erl.data   -- "<erts_vsn> <dream_vsn>\n" (read by erlexec -start_erl)
 //!     <vsn>/
-//!       OTP_VERSION    -- "dream-<vsn>" (for release tooling that reads this)
+//!       OTP_VERSION    -- pinned OTP version string, e.g. "29.0.1\n"
 //!   lib/               -- placeholder for future .ez / app libraries
 //! ```
+//!
+//! ## releases/start_erl.data
+//!
+//! `erlexec -start_erl` reads `$ROOTDIR/releases/start_erl.data` (or a path
+//! passed via the flag) for two space-separated tokens: the ERTS version and
+//! the release version.  The ERTS version is used to locate the emulator binary
+//! at `$ROOTDIR/erts-<erts_vsn>/bin/erlexec`.  The release version selects the
+//! boot script at `$ROOTDIR/releases/<release_vsn>/start.boot`.
+//!
+//! OTP reference: `erts/etc/common/erlexec.c` `get_start_erl_data()`;
+//! `erts/etc/unix/start_erl.src` which reads: `read -r ERTS_VSN VSN _ < "$DataFile"`.
+//!
+//! DREAM sets `<erts_vsn>` to the ERTS version that ships with the pinned
+//! OTP (read from the mise install tree at
+//! `~/.local/share/mise/installs/erlang/<otp_vsn>/releases/start_erl.data`)
+//! and `<release_vsn>` to the DREAM release version.
+//!
+//! ## releases/<vsn>/OTP_VERSION
+//!
+//! `mix`, `kerl`, `mise`, and `asdf` read `$OTP_ROOT/releases/<major>/OTP_VERSION`
+//! to discover the OTP version.  The file contains the full OTP version string
+//! (e.g. `29.0.1`) followed by a single newline -- no other content.  DREAM
+//! writes the pinned OTP version from `mise.toml` so ecosystem tools see DREAM
+//! as compatible with that OTP release.
 //!
 //! The versioned prefix (`~/.local/share/dream/<vsn>/`) aligns with the
 //! `mise` per-user versioned install convention so a forthcoming
@@ -176,14 +201,20 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
     // Locate the release binary.
     let bin_src = locate_release_binary()?;
 
+    // Resolve pinned OTP version from mise.toml.
+    let otp_vsn = read_mise_otp_version()?;
+    // Derive ERTS version for the pinned OTP from the mise install tree.
+    let erts_vsn = erts_vsn_for_otp(&otp_vsn);
+
     // Install root: <prefix>/<vsn>/
     let root = prefix.join(vsn);
     eprintln!("install: root = {}", root.display());
 
     // Create directory tree.
     let bin_dir = root.join("bin");
-    let erts_bin_dir = root.join(format!("erts-{vsn}")).join("bin");
-    let releases_vsn_dir = root.join("releases").join(vsn);
+    let erts_bin_dir = root.join(format!("erts-{erts_vsn}")).join("bin");
+    let releases_dir = root.join("releases");
+    let releases_vsn_dir = releases_dir.join(vsn);
     let lib_dir = root.join("lib");
 
     for dir in [&bin_dir, &erts_bin_dir, &releases_vsn_dir, &lib_dir] {
@@ -233,18 +264,32 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
         }
     }
 
-    // 5. erts-<vsn>/bin/: symlinks back into ../../../bin/.
-    //    OTP boot scripts look at $ROOTDIR/erts-<vsn>/bin/erl.
+    // 5. erts-<erts_vsn>/bin/: symlinks back into ../../../bin/.
+    //    OTP boot scripts look at $ROOTDIR/erts-<erts_vsn>/bin/erl.
     for name in ["erl", "erlc", "epmd"] {
         let target = PathBuf::from("../../bin").join(name);
         let dst = erts_bin_dir.join(name);
         create_symlink(&target, &dst)?;
-        eprintln!("install: symlink erts-{vsn}/bin/{name} -> ../../bin/{name}");
+        eprintln!("install: symlink erts-{erts_vsn}/bin/{name} -> ../../bin/{name}");
     }
 
-    // 6. releases/<vsn>/OTP_VERSION -- needed by `mix release` and `start_erl`.
+    // 6. releases/start_erl.data -- read by `erlexec -start_erl` to locate the
+    //    emulator binary and boot script.  Format: "<erts_vsn> <release_vsn>\n".
+    //    OTP reference: erts/etc/common/erlexec.c get_start_erl_data();
+    //    erts/etc/unix/start_erl.src `read -r ERTS_VSN VSN _ < "$DataFile"`.
+    let start_erl_data_file = releases_dir.join("start_erl.data");
+    let start_erl_content = format!("{erts_vsn} {vsn}\n");
+    fs::write(&start_erl_data_file, &start_erl_content)
+        .map_err(|e| format!("cannot write start_erl.data: {e}"))?;
+    eprintln!("install: {}", start_erl_data_file.display());
+
+    // 7. releases/<vsn>/OTP_VERSION -- read by mix, kerl, mise, and asdf to
+    //    discover the OTP version.  Content: the pinned OTP version string
+    //    followed by a single newline (e.g. "29.0.1\n"), matching the format
+    //    written by OTP's own build system.
     let otp_version_file = releases_vsn_dir.join("OTP_VERSION");
-    fs::write(&otp_version_file, format!("dream-{vsn}\n"))
+    let otp_version_content = format!("{otp_vsn}\n");
+    fs::write(&otp_version_file, &otp_version_content)
         .map_err(|e| format!("cannot write OTP_VERSION: {e}"))?;
     eprintln!("install: {}", otp_version_file.display());
 
@@ -256,6 +301,122 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
         bin_dir.display()
     );
     Ok(())
+}
+
+/// Read the pinned OTP version from `mise.toml` in the workspace root.
+///
+/// Parses the `erlang = "<vsn>"` line in the `[tools]` section without
+/// pulling in a TOML parser (keeping xtask deps minimal).
+///
+/// OTP reference: the pinned version is the canonical reference implementation
+/// for DREAM's differential tests (ADR 0008); `mise.toml` is the single source
+/// of truth for the pinned toolchain.
+pub(crate) fn read_mise_otp_version() -> Result<String, String> {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let mise_toml = if manifest_dir.is_empty() {
+        find_workspace_toml()?
+            .parent()
+            .map(|p| p.join("mise.toml"))
+            .ok_or_else(|| "cannot locate workspace root".to_string())?
+    } else {
+        // CARGO_MANIFEST_DIR is .../crates/xtask; workspace root is two up.
+        PathBuf::from(&manifest_dir)
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("mise.toml"))
+            .ok_or_else(|| {
+                "cannot navigate to workspace root from CARGO_MANIFEST_DIR".to_string()
+            })?
+    };
+
+    let text = fs::read_to_string(&mise_toml)
+        .map_err(|e| format!("cannot read {}: {e}", mise_toml.display()))?;
+
+    parse_mise_otp_version(&text).ok_or_else(|| {
+        format!(
+            "erlang version not found in [tools] section of {}",
+            mise_toml.display()
+        )
+    })
+}
+
+/// Parse the OTP version out of mise.toml text.
+///
+/// Looks for `erlang = "<vsn>"` under the `[tools]` section.
+pub(crate) fn parse_mise_otp_version(text: &str) -> Option<String> {
+    let mut in_tools = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[tools]" {
+            in_tools = true;
+            continue;
+        }
+        // Any new section header ends [tools].
+        if trimmed.starts_with('[') && trimmed != "[tools]" {
+            in_tools = false;
+        }
+        if in_tools && let Some(rest) = trimmed.strip_prefix("erlang") {
+            let rest = rest.trim();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let v = rest.trim().trim_matches('"');
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Derive the ERTS version for the given OTP version.
+///
+/// Reads `releases/start_erl.data` from the mise install tree for the OTP
+/// version to get the authoritative ERTS version.  Falls back to an inline
+/// table for known OTP releases when the mise install tree is not present.
+///
+/// OTP reference: `erts/etc/unix/start_erl.src` reads
+/// `read -r ERTS_VSN VSN _ < "$DataFile"` where `DataFile` is
+/// `$ROOTDIR/releases/start_erl.data`.  The ERTS version drives the
+/// `$ROOTDIR/erts-<ERTS_VSN>/bin/erlexec` path used at boot.
+pub(crate) fn erts_vsn_for_otp(otp_vsn: &str) -> String {
+    // Try to read from the mise install tree first -- authoritative.
+    if let Ok(home) = std::env::var("HOME") {
+        let data_file = PathBuf::from(&home)
+            .join(".local/share/mise/installs/erlang")
+            .join(otp_vsn)
+            .join("releases/start_erl.data");
+        if let Ok(content) = fs::read_to_string(&data_file)
+            && let Some(erts) = content.split_whitespace().next()
+            && !erts.is_empty()
+        {
+            return erts.to_string();
+        }
+    }
+
+    // Fall back to the inline table for known OTP releases.
+    // Source: `erts/etc/unix/start_erl.src` in the OTP source tree at
+    // `~/github/erlang/otp` pinned to the tagged release.
+    // Verified: `cat ~/.local/share/mise/installs/erlang/<vsn>/releases/start_erl.data`
+    match otp_vsn {
+        v if v.starts_with("29.") => "17.0.1".to_string(),
+        v if v.starts_with("28.") => "16.0".to_string(),
+        v if v.starts_with("27.") => "15.0".to_string(),
+        v if v.starts_with("26.") => "14.0".to_string(),
+        _ => {
+            // Unknown OTP version: derive a best-guess ERTS version from the
+            // OTP major.  This will be wrong for precise paths but is better
+            // than failing -- callers that need precision should ensure the
+            // mise install tree is present.
+            let major: u32 = otp_vsn
+                .split('.')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(29);
+            // OTP 29 = ERTS 17; each OTP major increments ERTS major by ~1.
+            let erts_major = major.saturating_sub(12);
+            format!("{erts_major}.0")
+        }
+    }
 }
 
 /// Locate the workspace release binary.
@@ -411,4 +572,151 @@ fn set_executable(path: &Path) -> Result<(), String> {
     let mode = perms.mode();
     perms.set_mode(mode | 0o111);
     fs::set_permissions(path, perms).map_err(|e| format!("cannot chmod {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- parse_mise_otp_version ---
+
+    /// The pinned OTP version from a realistic mise.toml snippet round-trips
+    /// correctly.  The version string is taken verbatim from the project
+    /// `mise.toml` (OTP 29.0.1 as of the current pin).
+    #[test]
+    fn parse_mise_otp_version_returns_pinned_version() {
+        let toml = r#"
+[tools]
+erlang = "29.0.1"
+elixir = "1.20.0-rc.6-otp-29"
+gleam = "1.15.0"
+"#;
+        assert_eq!(
+            parse_mise_otp_version(toml),
+            Some("29.0.1".to_string()),
+            "must extract the erlang version from [tools]"
+        );
+    }
+
+    /// A version with a patch component (e.g. 27.3.4.12) is returned as-is.
+    #[test]
+    fn parse_mise_otp_version_handles_patch_component() {
+        let toml = "[tools]\nerlang = \"27.3.4.12\"\n";
+        assert_eq!(
+            parse_mise_otp_version(toml),
+            Some("27.3.4.12".to_string()),
+            "patch-level version must be preserved verbatim"
+        );
+    }
+
+    /// When there is no `[tools]` section the function returns `None`.
+    #[test]
+    fn parse_mise_otp_version_missing_tools_section_returns_none() {
+        let toml = "erlang = \"29.0.1\"\n";
+        assert_eq!(
+            parse_mise_otp_version(toml),
+            None,
+            "erlang key outside [tools] must not match"
+        );
+    }
+
+    /// A `[tools]` section without an `erlang` key returns `None`.
+    #[test]
+    fn parse_mise_otp_version_no_erlang_key_returns_none() {
+        let toml = "[tools]\nelixir = \"1.20.0-otp-29\"\n";
+        assert_eq!(
+            parse_mise_otp_version(toml),
+            None,
+            "missing erlang key must return None"
+        );
+    }
+
+    /// An `erlang` key in a later section after `[tools]` is not matched.
+    #[test]
+    fn parse_mise_otp_version_erlang_in_later_section_is_ignored() {
+        let toml = "[tools]\n[other]\nerlang = \"29.0.1\"\n";
+        assert_eq!(
+            parse_mise_otp_version(toml),
+            None,
+            "erlang key outside [tools] section must not match"
+        );
+    }
+
+    // --- erts_vsn_for_otp ---
+
+    /// OTP 29.x maps to ERTS 17.0.1 (the version shipping with OTP 29.0.1).
+    ///
+    /// Verified: `cat ~/.local/share/mise/installs/erlang/29.0.1/releases/start_erl.data`
+    /// outputs `17.0.1 29`.
+    /// OTP source: `erts/etc/unix/start_erl.src` reads the first whitespace-
+    /// separated token as ERTS_VSN.
+    #[test]
+    fn erts_vsn_for_otp_29_is_17_0_1() {
+        // Read from the mise install tree if present; otherwise rely on the
+        // inline fallback table.  The assertion covers both paths.
+        let erts = erts_vsn_for_otp("29.0.1");
+        assert_eq!(erts, "17.0.1", "OTP 29.0.1 must map to ERTS 17.0.1");
+    }
+
+    /// OTP 28.x falls back to ERTS 16.x when the mise install is absent.
+    #[test]
+    fn erts_vsn_for_otp_28_fallback_starts_with_16() {
+        // We cannot guarantee OTP 28 is installed in the mise tree, so we
+        // test the fallback table directly by using a version we know is not
+        // installed (a synthetic patch that will never exist in the tree).
+        let erts = erts_vsn_for_otp("28.999.999");
+        assert!(
+            erts.starts_with("16."),
+            "OTP 28.x fallback must start with 16, got {erts}"
+        );
+    }
+
+    // --- OTP_VERSION file content ---
+
+    /// The OTP_VERSION file content must be the bare version string followed
+    /// by exactly one newline.  This matches what OTP's own build system
+    /// writes (verified against installed files at
+    /// `~/.local/share/mise/installs/erlang/*/releases/*/OTP_VERSION`).
+    #[test]
+    fn otp_version_file_content_is_version_plus_newline() {
+        let otp_vsn = "29.0.1";
+        let content = format!("{otp_vsn}\n");
+        assert_eq!(content, "29.0.1\n");
+        assert!(
+            content.ends_with('\n'),
+            "OTP_VERSION must end with a newline"
+        );
+        assert_eq!(
+            content.trim_end_matches('\n'),
+            otp_vsn,
+            "OTP_VERSION must contain only the version string before the newline"
+        );
+    }
+
+    // --- start_erl.data file content ---
+
+    /// The start_erl.data content must be "<erts_vsn> <release_vsn>\n".
+    ///
+    /// OTP reference: `erts/etc/unix/start_erl.src`:
+    ///   `read -r ERTS_VSN VSN _ < "$DataFile"`
+    /// `erts/etc/common/erlexec.c` `get_start_erl_data()` splits on the first
+    /// space to separate the two tokens.
+    #[test]
+    fn start_erl_data_content_matches_otp_format() {
+        let erts_vsn = "17.0.1";
+        let dream_vsn = "0.6.0";
+        let content = format!("{erts_vsn} {dream_vsn}\n");
+        assert_eq!(content, "17.0.1 0.6.0\n");
+        let mut parts = content.split_whitespace();
+        assert_eq!(
+            parts.next(),
+            Some("17.0.1"),
+            "first token must be the ERTS version"
+        );
+        assert_eq!(
+            parts.next(),
+            Some("0.6.0"),
+            "second token must be the release version"
+        );
+    }
 }

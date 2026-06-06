@@ -744,8 +744,9 @@ Rationale:
       erlc       -- symlink to ../../bin/erlc
       epmd       -- symlink to ../../bin/epmd
   releases/
+    start_erl.data -- "<erts_vsn> <dream_vsn>\n" (for erlexec -start_erl)
     <vsn>/
-      OTP_VERSION  -- "dream-<vsn>" (for release tooling that reads this file)
+      OTP_VERSION  -- pinned OTP version, e.g. "29.0.1\n" (read by mix/kerl/mise/asdf)
   lib/             -- placeholder for future .ez / app libraries
 ```
 
