@@ -2480,6 +2480,69 @@ fn dispatch_file_bif(
         })
     }
 
+    /// Read `source` as a path, write the bytes (capped to `byte_limit` if
+    /// `Some`) to `dest`, and return `{ok, BytesCopied}`.
+    ///
+    /// Callers must check for Pid inputs before calling this; path inputs
+    /// are the only supported shape.
+    ///
+    /// OTP source: file.erl:2028-2060 (copy_int filenames branch).
+    fn copy_path_to_path(
+        source: &Term,
+        dest: &Term,
+        byte_limit: Option<u64>,
+        bif_table: &dreamvm_bif_erlang::BifTable,
+    ) -> Option<Result<Term, Exception>> {
+        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+        let bytes = match delegate(bif_table, "read_file", std::slice::from_ref(source)) {
+            Some(Ok(t)) => match t.0 {
+                Repr::Tuple(ref elems) if elems.len() == 2 => match &elems[0].0 {
+                    Repr::Atom(a) if a.atom().as_str() == "ok" => match &elems[1].0 {
+                        Repr::Binary(b) => b.clone(),
+                        _ => {
+                            return Some(Ok(Term(Repr::Tuple(vec![
+                                atom("error"),
+                                atom("badarg"),
+                            ]))));
+                        }
+                    },
+                    Repr::Atom(a) if a.atom().as_str() == "error" => {
+                        return Some(Ok(t.clone()));
+                    }
+                    _ => {
+                        return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))));
+                    }
+                },
+                _ => {
+                    return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))));
+                }
+            },
+            Some(Err(e)) => return Some(Err(e)),
+            None => return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")])))),
+        };
+        // Apply byte limit: slice to min(limit, len).
+        let bytes = match byte_limit {
+            Some(limit) => {
+                let cap = limit.min(bytes.len() as u64) as usize;
+                bytes[..cap].to_vec()
+            }
+            None => bytes,
+        };
+        let byte_count = bytes.len() as i64;
+        let write_args = vec![dest.clone(), Term(Repr::Binary(bytes))];
+        match delegate(bif_table, "write_file", &write_args) {
+            Some(Ok(t)) => match &t.0 {
+                Repr::Atom(a) if a.atom().as_str() == "ok" => Some(Ok(Term(Repr::Tuple(vec![
+                    atom("ok"),
+                    Term::from(byte_count),
+                ])))),
+                _ => Some(Ok(t.clone())),
+            },
+            Some(Err(e)) => Some(Err(e)),
+            None => Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")])))),
+        }
+    }
+
     match (func_name, arity) {
         // -----------------------------------------------------------------------
         // Read side (already worked via prim_file:* BIFs; alias for file:* callers)
@@ -2540,137 +2603,53 @@ fn dispatch_file_bif(
         //
         // file:copy(Source, Destination) -> {ok, BytesCopied} | {error, Reason}
         //
-        // Implemented via prim_file:read_file/1 + prim_file:write_file/2 for
-        // the filename-to-filename case (the only shape used by ct_logs:logger/4
-        // when copying CSS/JS priv files). Fd-to-Fd copies are unsupported
-        // (rare; would require sequential read/write loops on open handles).
+        // Fast path for filename-to-filename copies (used by ct_logs:logger/4
+        // when copying CSS/JS priv files): read via prim_file:read_file/1, write
+        // via prim_file:write_file/2.
+        //
+        // When either argument is a Pid (i.e. an open file handle returned by
+        // file:open/2 post-B3), fall through to file.beam which runs the
+        // io:get_chars / io:put_chars loop on the two Pids.
         //
         // OTP source: file.erl:1970-1971 (copy/2 -> copy_int/3),
-        //             file.erl:2028-2060 (copy_int filenames branch).
+        //             file.erl:2028-2060 (copy_int filenames branch),
+        //             file.erl:2001-2026 (copy_int Pid io-loop branch).
         ("copy", 2) => {
-            let source = &args[0];
-            let dest = &args[1];
-            let atom =
-                |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-            // Read the source file as a binary.
-            let bytes = match delegate(bif_table, "read_file", std::slice::from_ref(source)) {
-                Some(Ok(t)) => match t.0 {
-                    Repr::Tuple(ref elems) if elems.len() == 2 => match &elems[0].0 {
-                        Repr::Atom(a) if a.atom().as_str() == "ok" => match &elems[1].0 {
-                            Repr::Binary(b) => b.clone(),
-                            _ => {
-                                return Some(Ok(Term(Repr::Tuple(vec![
-                                    atom("error"),
-                                    atom("badarg"),
-                                ]))));
-                            }
-                        },
-                        Repr::Atom(a) if a.atom().as_str() == "error" => {
-                            return Some(Ok(t.clone()));
-                        }
-                        _ => {
-                            return Some(Ok(Term(Repr::Tuple(vec![
-                                atom("error"),
-                                atom("badarg"),
-                            ]))));
-                        }
-                    },
-                    _ => return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")])))),
-                },
-                Some(Err(e)) => return Some(Err(e)),
-                None => return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")])))),
-            };
-            let byte_count = bytes.len() as i64;
-            // Write bytes to destination via prim_file:write_file/2.
-            let write_args = vec![dest.clone(), Term(Repr::Binary(bytes))];
-            match delegate(bif_table, "write_file", &write_args) {
-                Some(Ok(t)) => match &t.0 {
-                    Repr::Atom(a) if a.atom().as_str() == "ok" => {
-                        Some(Ok(Term(Repr::Tuple(vec![
-                            atom("ok"),
-                            Term::from(byte_count),
-                        ]))))
-                    }
-                    _ => Some(Ok(t.clone())),
-                },
-                Some(Err(e)) => Some(Err(e)),
-                None => Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")])))),
+            // Pid source or dest: fall through to file.beam's io-loop.
+            if matches!(args[0].0, Repr::Pid(_)) || matches!(args[1].0, Repr::Pid(_)) {
+                return None;
             }
+            copy_path_to_path(&args[0], &args[1], None, bif_table)
         }
         // file:copy(Source, Destination, ByteCount) -> {ok, BytesCopied} | {error, Reason}
         //
-        // When ByteCount is the atom `infinity`, delegate to the /2 implementation.
-        // Integer byte limits are unsupported (returns {error, unsupported}).
+        // infinity -> unbounded path-to-path copy (same as /2).
+        // Integer  -> path-to-path copy capped at ByteCount bytes: reads the
+        //             full source, slices to min(ByteCount, file_size), writes.
+        //             OTP's copy_int/3 does an io-loop with a shrinking budget;
+        //             for path inputs the slice approach is equivalent and avoids
+        //             the round-trip cost.
+        //
+        // Pid source or dest: fall through to file.beam in all cases.
+        //
+        // OTP source: file.erl:1972-1973 (copy/3 -> copy_int/3 with N),
+        //             file.erl:2001-2026 (copy_int Pid io-loop branch).
         ("copy", 3) => {
-            let atom =
-                |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-            match &args[2].0 {
-                Repr::Atom(a) if a.atom().as_str() == "infinity" => {
-                    // Delegate to the /2 path using only Source and Dest.
-                    let args2 = vec![args[0].clone(), args[1].clone()];
-                    // Re-enter the match -- but we can just call delegate_copy here inline.
-                    let source = &args[0];
-                    let dest = &args[1];
-                    let bytes = match delegate(bif_table, "read_file", std::slice::from_ref(source))
-                    {
-                        Some(Ok(t)) => match t.0 {
-                            Repr::Tuple(ref elems) if elems.len() == 2 => match &elems[0].0 {
-                                Repr::Atom(a) if a.atom().as_str() == "ok" => match &elems[1].0 {
-                                    Repr::Binary(b) => b.clone(),
-                                    _ => {
-                                        return Some(Ok(Term(Repr::Tuple(vec![
-                                            atom("error"),
-                                            atom("badarg"),
-                                        ]))));
-                                    }
-                                },
-                                Repr::Atom(a) if a.atom().as_str() == "error" => {
-                                    return Some(Ok(t.clone()));
-                                }
-                                _ => {
-                                    return Some(Ok(Term(Repr::Tuple(vec![
-                                        atom("error"),
-                                        atom("badarg"),
-                                    ]))));
-                                }
-                            },
-                            _ => {
-                                return Some(Ok(Term(Repr::Tuple(vec![
-                                    atom("error"),
-                                    atom("badarg"),
-                                ]))));
-                            }
-                        },
-                        Some(Err(e)) => return Some(Err(e)),
-                        None => {
-                            return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")]))));
-                        }
-                    };
-                    let _ = args2; // suppress unused warning
-                    let byte_count = bytes.len() as i64;
-                    let write_args = vec![dest.clone(), Term(Repr::Binary(bytes))];
-                    match delegate(bif_table, "write_file", &write_args) {
-                        Some(Ok(t)) => match &t.0 {
-                            Repr::Atom(a) if a.atom().as_str() == "ok" => {
-                                Some(Ok(Term(Repr::Tuple(vec![
-                                    atom("ok"),
-                                    Term::from(byte_count),
-                                ]))))
-                            }
-                            _ => Some(Ok(t.clone())),
-                        },
-                        Some(Err(e)) => Some(Err(e)),
-                        None => Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("undef")])))),
-                    }
-                }
-                _ => {
-                    // Integer ByteCount: unsupported in this minimal implementation.
-                    Some(Ok(Term(Repr::Tuple(vec![
-                        atom("error"),
-                        atom("unsupported"),
-                    ]))))
-                }
+            // Pid source or dest: fall through to file.beam's io-loop.
+            if matches!(args[0].0, Repr::Pid(_)) || matches!(args[1].0, Repr::Pid(_)) {
+                return None;
             }
+            let byte_limit = match &args[2].0 {
+                Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+                Repr::Int(n) if *n >= 0 => Some(*n as u64),
+                _ => {
+                    let atom = |s: &str| {
+                        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
+                    };
+                    return Some(Ok(Term(Repr::Tuple(vec![atom("error"), atom("badarg")]))));
+                }
+            };
+            copy_path_to_path(&args[0], &args[1], byte_limit, bif_table)
         }
         // Everything else: fall through. Unknown file:* calls autoload file.beam
         // and attempt the gen_server protocol, raising loudly if file_server_2
@@ -22521,6 +22500,192 @@ mod tests {
         assert!(
             matches!(cell.1.0, Repr::Nil),
             "error list must have exactly one entry"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // dispatch_file_bif -- file:copy/{2,3} (v4 F2, F3, F4)
+    //
+    // F2: Pid source or dest falls through to file.beam (returns None) so
+    //     OTP's io:get_chars/io:put_chars io-loop can run.
+    // F3: Integer ByteCount is honored -- slices source bytes to
+    //     min(limit, file_size) before writing to dest.
+    // (F4 is structural: the shared helper is exercised by both /2 and /3.)
+    //
+    // OTP source: file.erl:2001-2026 (Pid io-loop), 2028-2060 (path branch).
+    // -----------------------------------------------------------------------
+
+    // F2: file:copy(Pid, Path) -> falls through (None) so file.beam handles it.
+    #[test]
+    fn dispatch_file_bif_copy2_pid_source_falls_through() {
+        let bif_table = BifTable::new();
+        let pid_term = Term(Repr::Pid(test_pid()));
+        let dest_term = Term::atom(erly_symbols::Atom::from_utf8(b"/dev/null").unwrap());
+        let args = vec![pid_term, dest_term];
+        let result = dispatch_file_bif(&args, &bif_table, "copy", 2);
+        assert!(
+            result.is_none(),
+            "file:copy/2 with Pid source must fall through to file.beam (None), got {result:?}"
+        );
+    }
+
+    // F2: file:copy(Path, Pid) -> falls through (None) so file.beam handles it.
+    #[test]
+    fn dispatch_file_bif_copy2_pid_dest_falls_through() {
+        let bif_table = BifTable::new();
+        let src_term = Term::atom(erly_symbols::Atom::from_utf8(b"/dev/null").unwrap());
+        let pid_term = Term(Repr::Pid(test_pid()));
+        let args = vec![src_term, pid_term];
+        let result = dispatch_file_bif(&args, &bif_table, "copy", 2);
+        assert!(
+            result.is_none(),
+            "file:copy/2 with Pid dest must fall through to file.beam (None), got {result:?}"
+        );
+    }
+
+    // F3: file:copy(Src, Dst, ByteCount) with integer limit < file_size
+    //     returns {ok, ByteCount} (slices to the limit).
+    #[test]
+    fn dispatch_file_bif_copy3_integer_limit_smaller_than_file_returns_limit() {
+        let bif_table = BifTable::new();
+        let content = b"hello world";
+        let limit: i64 = 5;
+
+        let src = std::env::temp_dir().join("dream_copy3_test_src.bin");
+        let dst = std::env::temp_dir().join("dream_copy3_test_dst_small.bin");
+        std::fs::write(&src, content).expect("write src");
+
+        let mk_binary_path = |p: &std::path::Path| -> Term {
+            Term(Repr::Binary(p.to_str().unwrap().as_bytes().to_vec()))
+        };
+        let args = vec![
+            mk_binary_path(&src),
+            mk_binary_path(&dst),
+            Term::from(limit),
+        ];
+        let result = dispatch_file_bif(&args, &bif_table, "copy", 3);
+
+        let Some(Ok(term)) = result else {
+            panic!("expected Some(Ok(_)), got {result:?}");
+        };
+        let Repr::Tuple(ref elems) = term.0 else {
+            panic!("expected tuple, got {term:?}");
+        };
+        assert_eq!(elems.len(), 2);
+        assert!(
+            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            "first element must be ok, got {:?}",
+            elems[0]
+        );
+        assert!(
+            matches!(&elems[1].0, Repr::Int(n) if *n == limit),
+            "byte count must be {limit}, got {:?}",
+            elems[1]
+        );
+        // Verify the destination got exactly `limit` bytes.
+        let written = std::fs::read(&dst).expect("read dst");
+        assert_eq!(written, &content[..limit as usize]);
+    }
+
+    // F3: file:copy(Src, Dst, ByteCount) with integer limit >= file_size
+    //     returns {ok, file_size} (entire file copied).
+    #[test]
+    fn dispatch_file_bif_copy3_integer_limit_larger_than_file_returns_file_size() {
+        let bif_table = BifTable::new();
+        let content = b"hello world";
+        let limit: i64 = 9999;
+
+        let src = std::env::temp_dir().join("dream_copy3_test_src2.bin");
+        let dst = std::env::temp_dir().join("dream_copy3_test_dst_large.bin");
+        std::fs::write(&src, content).expect("write src");
+
+        let mk_binary_path = |p: &std::path::Path| -> Term {
+            Term(Repr::Binary(p.to_str().unwrap().as_bytes().to_vec()))
+        };
+        let args = vec![
+            mk_binary_path(&src),
+            mk_binary_path(&dst),
+            Term::from(limit),
+        ];
+        let result = dispatch_file_bif(&args, &bif_table, "copy", 3);
+
+        let Some(Ok(term)) = result else {
+            panic!("expected Some(Ok(_)), got {result:?}");
+        };
+        let Repr::Tuple(ref elems) = term.0 else {
+            panic!("expected tuple, got {term:?}");
+        };
+        assert_eq!(elems.len(), 2);
+        assert!(
+            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            "first element must be ok, got {:?}",
+            elems[0]
+        );
+        let expected_size = content.len() as i64;
+        assert!(
+            matches!(&elems[1].0, Repr::Int(n) if *n == expected_size),
+            "byte count must be {expected_size}, got {:?}",
+            elems[1]
+        );
+        let written = std::fs::read(&dst).expect("read dst");
+        assert_eq!(written, content);
+    }
+
+    // -----------------------------------------------------------------------
+    // dispatch_erl_prim_loader -- set_primary_archive/4 (v4 F9)
+    //
+    // When ctx.code_path is None the registration would be silently discarded;
+    // the fix returns {error, no_code_path} instead so callers fail loudly.
+    //
+    // OTP source: erl_prim_loader.erl:363-373 (set_primary_archive/4).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn dispatch_erl_prim_loader_set_primary_archive_no_code_path_returns_error() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let process_bif_table = ProcessBifTable::new();
+        let bif_resolver = BifTable::new();
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        // Deliberately leave ctx.code_path as None.
+
+        let mk_atom =
+            |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+
+        // Args: ("/some/archive.ez", <<>>, undefined, undefined)
+        // A non-undefined path so the clear form is not triggered.
+        // An empty binary for ArchiveBin -- never parsed since we return before
+        // reaching the zip-enumeration code.
+        let args = vec![
+            mk_atom("/some/archive.ez"),
+            Term(Repr::Binary(vec![])), // ArchiveBin (empty -- never parsed)
+            mk_atom("undefined"),       // FileInfo placeholder
+            mk_atom("undefined"),       // ParserFun placeholder
+        ];
+
+        let result =
+            dispatch_erl_prim_loader(&args, &mut ctx, &bif_resolver, "set_primary_archive", 4);
+
+        let Some(term) = result else {
+            panic!("set_primary_archive/4 must intercept the call, got None");
+        };
+        let Repr::Tuple(ref elems) = term.0 else {
+            panic!("expected tuple, got {term:?}");
+        };
+        assert_eq!(elems.len(), 2, "expected 2-tuple");
+        assert!(
+            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "error"),
+            "first element must be error atom, got {:?}",
+            elems[0]
+        );
+        assert!(
+            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "no_code_path"),
+            "second element must be no_code_path atom, got {:?}",
+            elems[1]
         );
     }
 }
