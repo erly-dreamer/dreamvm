@@ -3482,4 +3482,99 @@ mod tests {
             "take on missing key must return [], got {result:?}"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // ets:safe_fixtable/2
+    //
+    // OTP source: erts/emulator/beam/erl_db.c::ets_safe_fixtable_2 (line 1136).
+    // DREAM: no-op (snapshot-based traversal requires no fixation in the
+    // single-scheduler model).  Always returns `true`; rejects non-boolean Fix.
+    // -----------------------------------------------------------------------
+
+    /// `safe_fixtable/2` with `true` returns `true`.
+    #[test]
+    fn safe_fixtable_fix_true_returns_true() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("sft_tab"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let result = reg.safe_fixtable(&tid, &owner, &atom("true")).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "safe_fixtable(true) must return true, got {result:?}"
+        );
+    }
+
+    /// `safe_fixtable/2` with `false` returns `true` (unfix is also a no-op).
+    #[test]
+    fn safe_fixtable_unfix_false_returns_true() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("sft_tab2"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let result = reg.safe_fixtable(&tid, &owner, &atom("false")).unwrap();
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "safe_fixtable(false) must return true, got {result:?}"
+        );
+    }
+
+    /// `safe_fixtable/2` with a non-boolean Fix raises badarg.
+    ///
+    /// OTP: `ets_safe_fixtable_2` line 1162 raises `BADARG` for non-boolean.
+    #[test]
+    fn safe_fixtable_non_boolean_fix_raises_badarg() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("sft_bad"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let result = reg.safe_fixtable(&tid, &owner, &int(1));
+        assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:setopts/2 -- protection and heir options
+    //
+    // OTP source: erts/emulator/beam/erl_db.c::ets_setopts_2 (line 3146).
+    // read_concurrency and decentralized_counters are tested above.
+    // -----------------------------------------------------------------------
+
+    /// `setopts/2` can change the protection mode to `private`.
+    #[test]
+    fn setopts_protection_private_round_trip() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("so_prot"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let opt = tuple(vec![atom("protection"), atom("private")]);
+        reg.setopts(&tid, &owner, &opt).unwrap();
+        let info = reg.info_item(&tid, &owner, "protection").unwrap();
+        assert!(
+            matches!(&info.0, Repr::Atom(a) if a.atom().as_str() == "private"),
+            "protection must be private after setopts, got {info:?}"
+        );
+    }
+
+    /// `setopts/2` by a non-owner returns `AccessDenied`.
+    #[test]
+    fn setopts_by_non_owner_returns_access_denied() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let other = make_pid(2);
+        let id = reg
+            .new_table(atom("so_own"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let opt = tuple(vec![atom("protection"), atom("public")]);
+        let result = reg.setopts(&tid, &other, &opt);
+        assert_eq!(result, Err(EtsError::AccessDenied));
+    }
 }
