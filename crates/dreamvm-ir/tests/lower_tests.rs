@@ -3077,6 +3077,224 @@ fn get_record_field_lowers_as_always_branch_stub() {
 }
 
 // ---------------------------------------------------------------------------
+// put_record/6 -- OTP-29 native-record construction/update (opcode 189)
+//
+// Tests that the lowering stub:
+//   1. Accepts put_record with Src=nil (fresh creation) and with Src=X register
+//      (copy-update), preserving the fail label, id, src, dst, and updates list.
+//   2. Rejects a put_record where the updates list has an odd element count.
+//
+// The stub does NOT implement native records; it always raises
+// `error:{badrecord, Id}` at runtime. The tests here verify the shape of the
+// lowered IR, not runtime behaviour.
+//
+// OTP source: `lib/compiler/src/genop.tab` opcode 189.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn put_record_nil_src_lowers_to_put_record_variant() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        2,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(2),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            // put_record/6: Lbl=0 Id=point Src=nil Dst=x0 Live=2
+            //               {list,[x field_atom, x0, y field_atom, x1]}
+            instr(
+                opcode("put_record", 189, 6),
+                vec![
+                    DisasmOperand::Label(0), // fail = NO_FAIL
+                    DisasmOperand::Atom(Some(Atom::from_str("point").unwrap())),
+                    DisasmOperand::Atom(None), // nil = fresh creation
+                    DisasmOperand::XReg(0),    // dst
+                    DisasmOperand::U(2),       // live
+                    DisasmOperand::List(vec![
+                        DisasmOperand::Atom(Some(Atom::from_str("x").unwrap())),
+                        DisasmOperand::XReg(0),
+                        DisasmOperand::Atom(Some(Atom::from_str("y").unwrap())),
+                        DisasmOperand::XReg(1),
+                    ]),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::PutRecord { .. }))
+        .unwrap_or_else(|| panic!("expected PutRecord in lowered IR"));
+    if let Instruction::PutRecord {
+        fail,
+        id,
+        src,
+        dst,
+        updates,
+    } = found
+    {
+        assert_eq!(*fail, Label::NO_FAIL);
+        // Id lowers as an atom literal.
+        assert!(matches!(id, Operand::Literal(_)));
+        // Src=nil lowers as an atom literal (empty-list / nil term).
+        assert!(matches!(src, Operand::Literal(_)));
+        assert_eq!(*dst, Register::X(0));
+        // Two field/value pairs.
+        assert_eq!(updates.len(), 2);
+    }
+}
+
+#[test]
+fn put_record_register_src_lowers_to_put_record_variant() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        3,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(3),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            // put_record/6: Lbl=0 Id=point Src=x0 Dst=x0 Live=3
+            //               {list,[x field_atom, x1, y field_atom, x2]}
+            instr(
+                opcode("put_record", 189, 6),
+                vec![
+                    DisasmOperand::Label(0), // fail = NO_FAIL
+                    DisasmOperand::Atom(Some(Atom::from_str("point").unwrap())),
+                    DisasmOperand::XReg(0), // src = existing record
+                    DisasmOperand::XReg(0), // dst
+                    DisasmOperand::U(3),    // live
+                    DisasmOperand::List(vec![
+                        DisasmOperand::Atom(Some(Atom::from_str("x").unwrap())),
+                        DisasmOperand::XReg(1),
+                        DisasmOperand::Atom(Some(Atom::from_str("y").unwrap())),
+                        DisasmOperand::XReg(2),
+                    ]),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::PutRecord { .. }))
+        .unwrap_or_else(|| panic!("expected PutRecord in lowered IR"));
+    if let Instruction::PutRecord { src, updates, .. } = found {
+        // Src=x0 register for the update case.
+        assert_eq!(*src, Operand::Register(Register::X(0)));
+        assert_eq!(updates.len(), 2);
+    }
+}
+
+#[test]
+fn put_record_odd_updates_list_is_rejected() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            // Malformed: odd-length updates list (3 elements, not 4).
+            instr(
+                opcode("put_record", 189, 6),
+                vec![
+                    DisasmOperand::Label(0),
+                    DisasmOperand::Atom(Some(Atom::from_str("point").unwrap())),
+                    DisasmOperand::Atom(None),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::U(1),
+                    DisasmOperand::List(vec![
+                        DisasmOperand::Atom(Some(Atom::from_str("x").unwrap())),
+                        DisasmOperand::XReg(0),
+                        DisasmOperand::Atom(Some(Atom::from_str("y").unwrap())), // missing val
+                    ]),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    assert!(
+        lower(&module, &lowerer, &make_bif_table()).is_err(),
+        "odd-length updates list must produce a lowering error"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// put_record_test.beam lowers without error (opcode 189)
+//
+// Verifies that a real OTP-29.0.1 compiled `.beam` containing `put_record`
+// opcodes (both Src=nil creation and Src=register update forms) loads and
+// lowers without an `UnsupportedOpcode` error.
+//
+// The fixture is `crates/dreamvm-test-fixtures/fixtures/put_record_test.beam`,
+// compiled from `crates/dreamvm-test-fixtures/sources/put_record_test.erl`
+// against the mise-pinned OTP 29.0.1 toolchain.
+//
+// OTP source: `lib/compiler/src/genop.tab` opcode 189.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn put_record_test_beam_lowers_without_error() {
+    let bytes = dreamvm_test_fixtures::fixture_bytes("put_record_test");
+
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bif_table = BifTable::new();
+
+    let module = parse_beam(bytes)
+        .unwrap_or_else(|e| panic!("put_record_test.beam must parse cleanly: {e}"));
+    lower(&module, &lowerer, &bif_table).unwrap_or_else(|e| {
+        panic!("put_record_test.beam must lower without error (opcode 189 put_record): {e:?}")
+    });
+}
+
+// ---------------------------------------------------------------------------
 // user_drv.beam lowers without error (bs_skip_utf8 / opcode 139)
 //
 // user_drv is a kernel stdlib module that uses bs_skip_utf8 (genop.tab:139)

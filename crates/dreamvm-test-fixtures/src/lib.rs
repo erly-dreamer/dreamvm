@@ -327,6 +327,26 @@ static BIN_CONSTRUCT_BEAM: &[u8] = include_bytes!("../fixtures/bin_construct.bea
 static BS_SKIP_UTF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/bs_skip_utf_test.beam");
 
 // ---------------------------------------------------------------------------
+// v0.6 opcode-coverage: put_record (opcode 189) -- OTP-29 native-record
+// construction and update.
+//
+// Exercises the `put_record` lowering stub that was added so that OTP-29+
+// compiled modules containing native-record construction ops load cleanly
+// without an `UnsupportedOpcode` error.  The fixture exports `make/2` (fresh
+// creation, `Src=nil`) and `update/3` (copy-update, `Src=register`).
+//
+// DREAM stubs opcode 189 as raising `error:{badrecord, Id}` when reached;
+// this fixture is used to verify loader acceptance, not execution correctness.
+// Full native-record runtime support is deferred pending `Repr::NativeRecord`.
+//
+// OTP source: `erts/emulator/beam/erl_record.c`
+//   `erl_create_local_native_record`, `erl_update_native_record`;
+//   `lib/compiler/src/genop.tab` opcode 189.
+// Compiled against OTP 29.0.1 (mise-pinned).
+// ---------------------------------------------------------------------------
+static PUT_RECORD_TEST_BEAM: &[u8] = include_bytes!("../fixtures/put_record_test.beam");
+
+// ---------------------------------------------------------------------------
 // bs_init_writable + private_append performance fixture.
 // Exercises the buffer-coalescing fast path: bs_init_writable pre-allocates
 // a Vec<u8>, and each bs_create_bin with private_append TAKES the Vec from
@@ -699,6 +719,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bin_construct" => BIN_CONSTRUCT_BEAM,
         // v0.6 opcode-coverage: bs_skip_utf16 + bs_skip_utf32.
         "bs_skip_utf_test" => BS_SKIP_UTF_TEST_BEAM,
+        // v0.6 opcode 189: put_record -- OTP-29 native-record construction/update stub.
+        "put_record_test" => PUT_RECORD_TEST_BEAM,
         // bs_init_writable + private_append fast path.
         "writable_binary" => WRITABLE_BINARY_BEAM,
         "bignum_literal" => BIGNUM_LITERAL_BEAM,
@@ -925,6 +947,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/supervisor",
         "otp/sys",
         "ping_pong_bench",
+        "put_record_test",
         "recv_marker_test",
         "ring",
         "select_arity_test",

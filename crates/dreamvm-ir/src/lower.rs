@@ -850,6 +850,81 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // put_record/6 -- OTP-29 native-record construction / update
+        // (opcode 189).
+        //
+        // Operands: Lbl Id Src Dst Live {list, [FieldAtom, Val, ...]}
+        //
+        // Lbl  -- reserved fail label (always 0 in OTP 29; kept for shape).
+        // Id   -- record identity: an atom for local records (compiler emits
+        //         the record name directly), or a {Module, Name} literal tuple
+        //         for externally-exported records.
+        // Src  -- nil for fresh creation; X/Y register for update-copy.
+        // Dst  -- destination X/Y register for the resulting record.
+        // Live -- number of live X-registers (consumed for shape; DREAM's GC
+        //         does not use it because `put_record` never executes).
+        // list -- alternating [field_atom, value, ...] pairs in field order.
+        //
+        // DREAM has no native-record representation.  The lowered instruction
+        // raises `error:badrecord` if reached (unreachable in practice because
+        // every `put_record` is guarded by `is_native_record`, which DREAM
+        // always branches away from).  The arm exists solely so that OTP-29+
+        // compiled modules load without an `UnsupportedOpcode` error.
+        //
+        // Full implementation: per-VM `ErtsRecordEntry` table + new
+        // `Repr::NativeRecord` in dreamvm-term + module-load registration.
+        // Tracked in the opcode coverage audit (opcode 189, P3).
+        //
+        // OTP source: `lib/compiler/src/genop.tab` opcode 189;
+        //   `erts/emulator/beam/erl_record.c`.
+        // ------------------------------------------------------------------
+        "put_record" => {
+            expect_arg_count(op, args, 6)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let id = lower_operand(op, args, 1, "id", atom_table)?;
+            let src = lower_operand(op, args, 2, "src", atom_table)?;
+            let dst = require_dst_reg(op, args, 3, "dst")?;
+            // arg 4: U(live) -- number of live X-registers for GC; consumed
+            // for shape validation; not stored (DREAM never executes this).
+            let _ = args.get(4);
+            // arg 5: {list, [field_atom, val, field_atom, val, ...]}
+            let raw_list = get_arg(op, args, 5, "updates")?;
+            let items = match raw_list {
+                DisasmOperand::List(items) => items,
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "updates",
+                        &format!(
+                            "expected List for put_record updates, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            if items.len() % 2 != 0 {
+                return Err(mismatch(
+                    op,
+                    "updates",
+                    "put_record updates list must have an even number of elements",
+                ));
+            }
+            let mut updates = Vec::with_capacity(items.len() / 2);
+            for chunk in items.chunks_exact(2) {
+                let field = lower_operand_val(op, &chunk[0], "field", atom_table)?;
+                let val = lower_operand_val(op, &chunk[1], "val", atom_table)?;
+                updates.push((field, val));
+            }
+            out.push(Instruction::PutRecord {
+                fail,
+                id,
+                src,
+                dst,
+                updates,
+            });
+        }
+
+        // ------------------------------------------------------------------
         // swap/2 -- swap two registers
         //
         // Operands: reg_a, reg_b (both must be X- or Y-registers)

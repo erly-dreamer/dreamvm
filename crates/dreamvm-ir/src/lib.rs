@@ -640,6 +640,45 @@ pub enum Instruction {
         dst: Register,
     },
 
+    /// `put_record {lbl, id, src, dst, live, updates}` -- OTP-29 native-record
+    /// construction or update (opcode 189).
+    ///
+    /// Creates (`src` is nil) or updates (`src` is a register holding an
+    /// existing native record) a native record.  The `updates` list holds
+    /// `[field_atom, value, ...]` pairs that set individual fields; missing
+    /// fields take their default values from the record definition.
+    ///
+    /// DREAM has no native-record representation.  This instruction **raises
+    /// `error:badrecord`** if actually reached.  In well-compiled OTP-29 code
+    /// every `put_record` is dominated by an `is_native_record` guard, which
+    /// DREAM always branches away from, so the body arm is unreachable in
+    /// practice.  The variant exists so that modules containing `put_record`
+    /// opcodes load cleanly without an `UnsupportedOpcode` error.
+    ///
+    /// Full implementation requires a new `Repr::NativeRecord` variant in
+    /// `dreamvm-term`, a per-VM record definition table analogous to the ETS
+    /// table map, and module-load-time registration -- a multi-crate effort
+    /// tracked in the opcode coverage audit under opcode 189.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_record.c`
+    ///   `erl_create_local_native_record` / `erl_update_native_record`;
+    ///   `lib/compiler/src/genop.tab` opcode 189.
+    PutRecord {
+        /// Fail label (must be 0 per genop.tab; reserved for future use).
+        fail: Label,
+        /// Record identity (atom for local records; `{Module, Name}` tuple
+        /// literal for external records).
+        id: Operand,
+        /// Source register (the existing record for an update), or
+        /// `Operand::Literal(Term::nil())` for a fresh creation.
+        src: Operand,
+        /// Destination register to write the resulting record into.
+        dst: Register,
+        /// Field updates: alternating `(field_atom, value)` pairs, in
+        /// definition order (sorted by atom index).
+        updates: Vec<(Operand, Operand)>,
+    },
+
     /// `swap {a, b}` -- swap the contents of two registers.
     Swap {
         /// First register.

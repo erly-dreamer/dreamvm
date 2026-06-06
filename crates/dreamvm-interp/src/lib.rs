@@ -5966,6 +5966,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.op_get_record_field(fail, rec, module)
             }
 
+            Instruction::PutRecord { id, src, .. } => self.op_put_record(id, src, module),
+
             Instruction::Swap { a, b } => self.op_swap(a, b, module),
 
             Instruction::TestHeap { .. } => self.op_test_heap(module),
@@ -10595,6 +10597,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         self.process.ip = resolve_label(&self.cur_module, *fail)?;
         Ok(DispatchStep::Continue)
+    }
+
+    /// put_record {lbl, id, src, dst, live, updates} -- OTP-29 native-record
+    /// construction or update (opcode 189).
+    ///
+    /// DREAM has no native-record representation.  When executed this raises
+    /// `error:{badrecord, Id}` so that the failure is loud and explicit rather
+    /// than silent.  In well-compiled OTP-29 code every `put_record` is
+    /// dominated by an `is_native_record` guard, which DREAM always branches
+    /// away from, so this handler is unreachable in practice.
+    ///
+    /// `id` is evaluated so that register-read errors surface faithfully.
+    /// `src` is also evaluated (a live register holds the existing record for
+    /// update paths; nil for creation paths -- both are safe to eval).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_record.c`
+    ///   `erl_create_local_native_record` / `erl_update_native_record`.
+    /// See [`dreamvm_ir::Instruction::PutRecord`].
+    fn op_put_record(
+        &mut self,
+        id: &Operand,
+        src: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let id_term = eval_operand(id, self.process)?;
+        // Evaluate src so that any register-read errors surface before we raise.
+        let _ = eval_operand(src, self.process)?;
+        // DREAM has no native-record representation: raise error:{badrecord, Id}.
+        let exc = dreamvm_error::Exception::badrecord_no_interner(id_term);
+        Err(InterpError::Exception(exc))
     }
 
     /// swap {a, b} -- swap two registers
@@ -22743,5 +22776,94 @@ mod tests {
             "second element must be no_code_path atom, got {:?}",
             elems[1]
         );
+    }
+
+    // PutRecord: raises error:{badrecord, Id} (opcode 189 stub).
+    //
+    // Verifies that the put_record stub surfaces an explicit `badrecord`
+    // exception with the record identity as the fvalue. In well-compiled
+    // OTP-29 code, every `put_record` is preceded by an `is_native_record`
+    // guard which DREAM always branches away from -- so this handler is
+    // unreachable in practice. The test constructs a minimal module that
+    // reaches put_record directly (no guard) and asserts on the exception.
+    //
+    // OTP source: `lib/compiler/src/genop.tab` opcode 189.
+    // See `dreamvm_ir::Instruction::PutRecord`.
+    #[test]
+    fn put_record_raises_badrecord_with_id() {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+
+        // Build the record identity atom (simulates the `point` record name).
+        let id_atom_idx = atom_table.intern("point").expect("intern failed");
+        let id_term = Term(Repr::Atom(id_atom_idx));
+
+        // Layout:
+        //   ip 0: Catch { y: 0, fail: L1 }  -- push catch frame
+        //   ip 1: PutRecord { ... }          -- raises badrecord
+        //   ip 2: (unreachable)
+        //   ip 3: Label(1)                   -- catch handler entry
+        //   ip 4: Move X[1] -> X[0]          -- return exception value
+        //   ip 5: Return
+        let module = minimal_module(vec![
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 1,
+            },
+            Instruction::Catch {
+                y: 0,
+                fail: Label(1),
+            },
+            Instruction::PutRecord {
+                fail: Label::NO_FAIL,
+                id: Operand::Literal(id_term.clone()),
+                src: Operand::Literal(Term(Repr::Nil)), // creation form (Src=nil)
+                dst: Register::X(0),
+                updates: Vec::new(),
+            },
+            // Unreachable normal-path fallthrough.
+            Instruction::Move {
+                src: Operand::Literal(Term::from(0i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            // Handler: X[1] holds the exception value ({badrecord, point}).
+            Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+
+        let mut process = make_process();
+        // X[0] is irrelevant for creation form (Src=nil); set to nil for safety.
+        process.x_regs[0] = Term(Repr::Nil);
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+
+        // X[1] on handler entry holds the badrecord exception value.
+        // Shape: {badrecord, point} -- a 2-tuple.
+        match &result.0 {
+            Repr::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "badrecord"),
+                    "first element must be badrecord atom, got {:?}",
+                    elems[0]
+                );
+                assert_eq!(
+                    elems[1], id_term,
+                    "second element must be the record id (point atom)"
+                );
+            }
+            other => panic!("expected {{badrecord, point}} 2-tuple, got {other:?}"),
+        }
+        // X[3] on handler entry holds the exception class atom.
+        match &process.x_regs[3].0 {
+            Repr::Atom(a) => {
+                assert_eq!(a.atom().as_str(), "error", "exception class must be error")
+            }
+            other => panic!("expected error class atom, got {other:?}"),
+        }
     }
 }

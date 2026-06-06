@@ -99,13 +99,26 @@ are accounted for separately as "not applicable."
 
 ---
 
-### 5. `put_record/6` (opcode 189) -- LARGE (when actually implemented)
+### 5. `put_record/6` (opcode 189) -- LARGE (when fully implemented)
 
-**What it does.** Create (`Src` is nil) or update (`Src` is a register holding an existing native record) a native record. Operands: `Lbl` (reserved, must be 0), `Id` (compiler-internal record identity), `Src` (nil or existing record), `Dst` (destination), `Live`, `Updates` (list of field updates). The most complex of the native-record opcodes -- it requires actual native-record construction.
+**What it does.** Create (`Src` is nil) or update (`Src` is a register holding an existing native record) a native record. Operands: `Lbl` (reserved, must be 0), `Id` (compiler-internal record identity), `Src` (nil or existing record), `Dst` (destination), `Live`, `Updates` (list of `[field_atom, val, ...]` pairs in field order). The most complex of the native-record opcodes.
 
-**OTP source.** `lib/compiler/src/genop.tab:740`.
+**OTP source.** `lib/compiler/src/genop.tab:740`; `erts/emulator/beam/erl_record.c`
+  (`erl_create_local_native_record`, `erl_create_native_record`, `erl_update_native_record`).
 
-**Real-world impact.** Only reached in code paths that actually construct native records. Until DREAM implements native-record storage (a new `Repr::NativeRecord` variant or similar), the safe stub is to raise `error:badarg` or `error:undef` so the failure is explicit rather than silent. As with the other native-record ops, OTP 29 production code that creates records will fail. This is the highest-complexity native-record op and should be deferred until the others are stubbed and the feature priority is re-evaluated.
+**Why a tagged tuple is NOT sufficient.** OTP 29 native records are a distinct heap object type (`ErtsRecordInstance`) with their own header word (`MAKE_RECORD_HEADER`, not `make_arityval`), a pointer to an `ErtsRecordDefinition`, and a `values[]` array. They are identified by the `is_record`/`is_not_record` tag family, not `is_tuple`. Representing them as tagged tuples would require every `is_any_native_record` guard to do a tuple shape-match, which violates BEAM semantics (a tuple `{point, 1, 2}` is not a native record in OTP).
+
+**Implementation complexity -- actual.** The audit rating of "L = 1-2 days" underestimates the scope. Full implementation requires:
+1. A new `Repr::NativeRecord` variant in `dreamvm-term` (or equivalent heap object layout) with GC integration.
+2. A per-VM record definition table (`ErtsRecordEntry` / `ErtsRecordDefinition` analogue), staged across code loads.
+3. Module-load-time registration of record definitions (analogous to the ETS or atom-table infrastructure).
+4. Wire `put_record`, `is_native_record`, `get_record_elements`, and `get_record_field` through all the new infrastructure.
+
+This is weeks of multi-crate work, not a single session.
+
+**Current status (post 2026-06-06 session).** Opcode 189 is now **stubbed**: the lowering arm accepts the 6-operand form, builds a `PutRecord` IR variant preserving fail/id/src/dst/updates, and the interp handler raises `error:{badrecord, Id}` if actually reached. Modules compiled by OTP 29+ that contain `put_record` ops now load and lower without `UnsupportedOpcode`. In well-compiled OTP 29 code every `put_record` is guarded by `is_native_record` (which DREAM always branches away from), so the handler is unreachable in practice. Real `.beam` fixture: `crates/dreamvm-test-fixtures/fixtures/put_record_test.beam` (compiled from `sources/put_record_test.erl` against OTP 29.0.1).
+
+**Real-world impact.** OTP 29 production code that creates native records will hit the `badrecord` stub (if not guarded -- which well-compiled code always is). The loader no longer rejects these modules. Full implementation is deferred pending the `Repr::NativeRecord` decision.
 
 ---
 
@@ -163,7 +176,7 @@ DREAM correctly returns `UnsupportedOpcode` for all of these. If a `.beam` from 
 | P2 | `is_record_accessible` (190) | S | Same stub treatment |
 | P2 | `get_record_elements` (188) | S | Stub with always-branch; only reached past is_native_record guard |
 | P2 | `get_record_field` (191) | M | Stub with always-branch or badarg |
-| P3 | `put_record` (189) | L | Needs design; deferred until native-record representation decision |
+| P3 | `put_record` (189) | XL | **Stubbed** (loader + lowering, raises badrecord at runtime). Full impl needs Repr::NativeRecord + per-VM record table + module-load registration. Multi-crate, weeks of work. |
 | P3 | `set_tuple_element` (67) | S | Only pre-OTP-29 files; low urgency |
 | P4 | `executable_line` (183) | S | Coverage-instrumented builds only; treat as no-op like `line` |
 | P4 | `debug_line` (184) | S | Same as executable_line |
