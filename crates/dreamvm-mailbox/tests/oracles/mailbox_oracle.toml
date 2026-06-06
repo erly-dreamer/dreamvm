@@ -164,3 +164,110 @@ description = "push [1,2]; scan miss -> save_ptr=2; timeout reset -> save_ptr=0;
 sequence = "timeout_reset"
 expected_consumed = "1"
 expected_remaining_len = 1
+
+# ---------------------------------------------------------------------------
+# Two-sender FIFO: within-pair ordering preserved (ADR 0008 / BEAM guarantee)
+#
+# BEAM guarantee (erl_proc_sig_queue.c): messages sent from the same process
+# to the same receiver are delivered in send order -- the scheduler never
+# reorders messages from a single sender. Messages from two distinct senders
+# are also delivered in the order they arrive at the receiver (the OS/runtime
+# serialises the enqueue); within-sender ordering is therefore preserved
+# across any interleaving.
+#
+# Scenario: Sender A sends [10, 11]; Sender B sends [20, 21]. Delivery order
+# at receiver C is the interleaving as they arrive: 10, 20, 11, 21 (A and B
+# alternate). Within-A sequence must be 10 before 11; within-B sequence must
+# be 20 before 21.
+#
+# OTP authority: erl_proc_sig_queue.c erts_proc_sig_handle_incoming_signals --
+# signals are processed in arrival order; no reorder occurs.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "two_sender_within_pair_A_order_preserved"
+description = "interleaved A[10,11] B[20,21]; receive A-tagged (>=10 and <20) in order; must get 10 then 11"
+sequence = "two_sender_a_order"
+expected_first_consumed = "10"
+expected_second_consumed = "11"
+expected_remaining_len = 2
+
+[[entries]]
+name = "two_sender_within_pair_B_order_preserved"
+description = "interleaved A[10,11] B[20,21]; receive B-tagged (>=20) in order; must get 20 then 21"
+sequence = "two_sender_b_order"
+expected_first_consumed = "20"
+expected_second_consumed = "21"
+expected_remaining_len = 0
+
+# ---------------------------------------------------------------------------
+# Multi-guard selective receive
+#
+# BEAM: a receive with multiple pattern clauses tries each clause against the
+# current message in scan order.  The FIRST matching message is consumed --
+# not the first clause whose guard happens to match a later message.
+#
+# Scenario: push [{tag1, 1}, {tag2, 2}, {tag1, 3}].
+# Receive matching tag2 -> {tag2, 2}; [{tag1,1},{tag1,3}] remain.
+# Receive matching tag1 -> {tag1, 1} (head); [{tag1,3}] remain.
+#
+# Simulated with integer-tagged tuples: tag1 = Int(1), tag2 = Int(2).
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "multi_guard_tag2_wins_over_later_tag1"
+description = "push tag1:1, tag2:2, tag1:3; receive tag2 -> (2,2); [tag1:1,tag1:3] remain"
+sequence = "multi_guard_tag2_first"
+expected_consumed = "22"
+expected_remaining_len = 2
+
+[[entries]]
+name = "multi_guard_after_consume_tag1_from_head"
+description = "push tag1:1, tag2:2, tag1:3; consume tag2; then receive tag1 -> (1,1) from head"
+sequence = "multi_guard_tag1_after_tag2"
+expected_first_consumed = "22"
+expected_second_consumed = "11"
+expected_remaining_len = 1
+
+# ---------------------------------------------------------------------------
+# Signal-mailbox interleaving: EXIT signal via trap_exit
+#
+# BEAM (erl_proc_sig_queue.c erts_proc_sig_handle_incoming_signals): when a
+# linked process exits, an EXIT signal is placed in the receiving process's
+# signal queue.  If the receiver has trap_exit=true the signal is converted
+# to a message {'EXIT', From, Reason} and inserted into the mailbox (the inner
+# queue) in arrival order alongside ordinary messages.
+#
+# DREAM models this at the mailbox level: the interpreter converts the signal
+# to a tuple term and calls Mailbox::push, which enqueues it at the tail like
+# any other message.  A selective receive matching the {'EXIT', _, _} shape
+# will consume it; an unrelated receive leaves it in place.
+#
+# Scenario: push [ordinary_1, exit_signal_tuple, ordinary_2].
+# Receive matching ordinary (Int) -> ordinary_1.
+# Receive matching exit tuple -> exit_signal_tuple; [ordinary_2] remains.
+#
+# The exit tuple is simulated as Int(999) (a sentinel value) to avoid
+# dragging AtomIndex construction into the oracle driver; the oracle
+# verifies the FIFO-within-arrival-order property, not the exact wire shape.
+# The exact {'EXIT', From, Reason} tuple shape is exercised by the
+# interp-level tests (dreamvm-interp/tests/) which use real .beam fixtures.
+#
+# OTP authority: erl_proc_sig_queue.c lines for
+# SIG_TYPE_EXIT / SIG_TYPE_MONITOR_DOWN: handle_msg_trapping / convert_to_message.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "exit_signal_stays_queued_during_ordinary_receive"
+description = "push [ord_1, exit_sentinel, ord_2]; receive ordinary (non-999) -> ord_1; exit+ord_2 remain"
+sequence = "exit_signal_queued"
+expected_consumed = "1"
+expected_remaining_len = 2
+
+[[entries]]
+name = "exit_signal_consumed_by_matching_receive"
+description = "after ord_1 removed, receive exit sentinel (999) -> 999; [ord_2] remains"
+sequence = "exit_signal_consumed"
+expected_first_consumed = "1"
+expected_second_consumed = "999"
+expected_remaining_len = 1

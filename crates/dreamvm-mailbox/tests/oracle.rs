@@ -340,6 +340,338 @@ fn run_timeout_reset(entry: &MailboxOracleEntry) {
     );
 }
 
+/// Run the `two_sender_a_order` scenario:
+///
+/// Interleaved sends from A=[10,11] and B=[20,21] arrive at receiver C in
+/// order [10, 20, 11, 21].  Selective receive for "A-tagged" messages
+/// (Int in [10..19]) must yield 10 then 11 -- within-sender FIFO preserved.
+///
+/// OTP authority: `erl_proc_sig_queue.c`
+/// `erts_proc_sig_handle_incoming_signals` -- signals processed in arrival
+/// order; no reorder. Sender-to-receiver FIFO is the BEAM contract.
+fn run_two_sender_a_order(entry: &MailboxOracleEntry) {
+    let mut mb = Mailbox::new();
+    // Interleaved arrival: A sends 10, B sends 20, A sends 11, B sends 21.
+    mb.push(int(10));
+    mb.push(int(20));
+    mb.push(int(11));
+    mb.push(int(21));
+
+    // A-tagged: integers in [10,19].
+    let is_a = |t: &Term| matches!(&t.0, Repr::Int(n) if *n >= 10 && *n < 20);
+
+    let r1 = mb.try_receive(is_a);
+    let exp1 = parse_expected_consumed(
+        entry.expected_first_consumed.as_deref().unwrap_or("10"),
+    );
+    assert_eq!(
+        r1, exp1,
+        "oracle entry {:?}: first A-receive expected {:?}, got {:?}; {}",
+        entry.name, exp1, r1, entry.description
+    );
+
+    let r2 = mb.try_receive(is_a);
+    let exp2 = parse_expected_consumed(
+        entry.expected_second_consumed.as_deref().unwrap_or("11"),
+    );
+    assert_eq!(
+        r2, exp2,
+        "oracle entry {:?}: second A-receive expected {:?}, got {:?}; {}",
+        entry.name, exp2, r2, entry.description
+    );
+
+    let expected_remaining = entry.expected_remaining_len.unwrap_or(2);
+    assert_eq!(
+        mb.len(),
+        expected_remaining,
+        "oracle entry {:?}: remaining_len expected {}, got {}; {}",
+        entry.name,
+        expected_remaining,
+        mb.len(),
+        entry.description
+    );
+
+    // The two B-tagged messages must survive in arrival order: [20, 21].
+    let remaining: Vec<i64> = mb
+        .drain()
+        .map(|t| match t.0 {
+            Repr::Int(n) => n,
+            _ => panic!("unexpected term variant in two_sender_a_order"),
+        })
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![20, 21],
+        "oracle entry {:?}: B-tagged survivors must be [20, 21] in arrival order",
+        entry.name
+    );
+}
+
+/// Run the `two_sender_b_order` scenario:
+///
+/// Same interleaved queue [10, 20, 11, 21]. After draining A-tagged messages
+/// (two receives of is_a) the remaining queue is [20, 21]. Selective receive
+/// for B-tagged (Int >= 20) must yield 20 then 21.
+fn run_two_sender_b_order(entry: &MailboxOracleEntry) {
+    let mut mb = Mailbox::new();
+    mb.push(int(10));
+    mb.push(int(20));
+    mb.push(int(11));
+    mb.push(int(21));
+
+    // Drain A-tagged first (to set up a state where only B-tagged remain).
+    let is_a = |t: &Term| matches!(&t.0, Repr::Int(n) if *n >= 10 && *n < 20);
+    mb.try_receive(is_a); // consumes 10
+    mb.try_receive(is_a); // consumes 11
+
+    // Now receive B-tagged in order.
+    let is_b = |t: &Term| matches!(&t.0, Repr::Int(n) if *n >= 20);
+
+    let r1 = mb.try_receive(is_b);
+    let exp1 = parse_expected_consumed(
+        entry.expected_first_consumed.as_deref().unwrap_or("20"),
+    );
+    assert_eq!(
+        r1, exp1,
+        "oracle entry {:?}: first B-receive expected {:?}, got {:?}; {}",
+        entry.name, exp1, r1, entry.description
+    );
+
+    let r2 = mb.try_receive(is_b);
+    let exp2 = parse_expected_consumed(
+        entry.expected_second_consumed.as_deref().unwrap_or("21"),
+    );
+    assert_eq!(
+        r2, exp2,
+        "oracle entry {:?}: second B-receive expected {:?}, got {:?}; {}",
+        entry.name, exp2, r2, entry.description
+    );
+
+    let expected_remaining = entry.expected_remaining_len.unwrap_or(0);
+    assert_eq!(
+        mb.len(),
+        expected_remaining,
+        "oracle entry {:?}: remaining_len expected {}, got {}; {}",
+        entry.name,
+        expected_remaining,
+        mb.len(),
+        entry.description
+    );
+}
+
+/// Encode a tagged tuple as a single integer sentinel: tag * 10 + payload.
+///
+/// Avoids AtomIndex construction in oracle tests.  Tag 1 = "tag1"; tag 2 =
+/// "tag2".  A tagged message `{tag1, 1}` is encoded as `Int(11)`, `{tag2, 2}`
+/// as `Int(22)`, `{tag1, 3}` as `Int(13)`.  The predicate extracts the tag
+/// digit from the tens position.
+fn tagged(tag: i64, payload: i64) -> Term {
+    int(tag * 10 + payload)
+}
+
+fn tag_of(t: &Term) -> Option<i64> {
+    match &t.0 {
+        Repr::Int(n) => Some(n / 10),
+        _ => None,
+    }
+}
+
+/// Run the `multi_guard_tag2_first` scenario:
+///
+/// Queue: [{tag1,1}, {tag2,2}, {tag1,3}] (encoded as [11, 22, 13]).
+/// Selective receive matching tag2 must skip 11, consume 22.
+/// Remaining: [11, 13].
+fn run_multi_guard_tag2_first(entry: &MailboxOracleEntry) {
+    let mut mb = Mailbox::new();
+    mb.push(tagged(1, 1)); // 11
+    mb.push(tagged(2, 2)); // 22
+    mb.push(tagged(1, 3)); // 13
+
+    let is_tag2 = |t: &Term| tag_of(t) == Some(2);
+
+    let r = mb.try_receive(is_tag2);
+    let expected = parse_expected_consumed(entry.expected_consumed.as_deref().unwrap_or("22"));
+    assert_eq!(
+        r, expected,
+        "oracle entry {:?}: expected {:?}, got {:?}; {}",
+        entry.name, expected, r, entry.description
+    );
+
+    let expected_remaining = entry.expected_remaining_len.unwrap_or(2);
+    assert_eq!(
+        mb.len(),
+        expected_remaining,
+        "oracle entry {:?}: remaining_len expected {}, got {}; {}",
+        entry.name,
+        expected_remaining,
+        mb.len(),
+        entry.description
+    );
+
+    // Remaining must be [tag1:1, tag1:3] == [11, 13] in arrival order.
+    let remaining: Vec<i64> = mb
+        .drain()
+        .map(|t| match t.0 {
+            Repr::Int(n) => n,
+            _ => panic!("unexpected term variant in multi_guard_tag2_first"),
+        })
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![11, 13],
+        "oracle entry {:?}: non-matching messages must survive in arrival order",
+        entry.name
+    );
+}
+
+/// Run the `multi_guard_tag1_after_tag2` scenario:
+///
+/// Queue: [11, 22, 13].  First receive tag2 -> 22.  Then receive tag1 from
+/// remaining [11, 13] (save_ptr reset to 0 after consume) -> 11.
+/// Remaining: [13].
+fn run_multi_guard_tag1_after_tag2(entry: &MailboxOracleEntry) {
+    let mut mb = Mailbox::new();
+    mb.push(tagged(1, 1)); // 11
+    mb.push(tagged(2, 2)); // 22
+    mb.push(tagged(1, 3)); // 13
+
+    let is_tag2 = |t: &Term| tag_of(t) == Some(2);
+    let is_tag1 = |t: &Term| tag_of(t) == Some(1);
+
+    let r1 = mb.try_receive(is_tag2);
+    let exp1 = parse_expected_consumed(
+        entry.expected_first_consumed.as_deref().unwrap_or("22"),
+    );
+    assert_eq!(
+        r1, exp1,
+        "oracle entry {:?}: first receive (tag2) expected {:?}, got {:?}; {}",
+        entry.name, exp1, r1, entry.description
+    );
+
+    // After consuming 22, save_ptr resets to 0. Remaining: [11, 13].
+    // Next receive (tag1) must scan from head and return 11.
+    let r2 = mb.try_receive(is_tag1);
+    let exp2 = parse_expected_consumed(
+        entry.expected_second_consumed.as_deref().unwrap_or("11"),
+    );
+    assert_eq!(
+        r2, exp2,
+        "oracle entry {:?}: second receive (tag1) expected {:?}, got {:?}; {}",
+        entry.name, exp2, r2, entry.description
+    );
+
+    let expected_remaining = entry.expected_remaining_len.unwrap_or(1);
+    assert_eq!(
+        mb.len(),
+        expected_remaining,
+        "oracle entry {:?}: remaining_len expected {}, got {}; {}",
+        entry.name,
+        expected_remaining,
+        mb.len(),
+        entry.description
+    );
+}
+
+/// Run the `exit_signal_queued` scenario:
+///
+/// BEAM (erl_proc_sig_queue.c): when trap_exit=true, an EXIT signal is
+/// converted to a message `{'EXIT', From, Reason}` and pushed into the
+/// mailbox at arrival position.  Ordinary messages before and after the EXIT
+/// message stay in their positions; a selective receive that does not match
+/// the EXIT tuple leaves it in place.
+///
+/// Simulated: push [Int(1), Int(999), Int(2)] where 999 is the EXIT sentinel.
+/// Receive matching ordinary (non-999) -> 1; [999, 2] remain.
+fn run_exit_signal_queued(entry: &MailboxOracleEntry) {
+    let mut mb = Mailbox::new();
+    mb.push(int(1));   // ordinary message before EXIT
+    mb.push(int(999)); // EXIT signal sentinel
+    mb.push(int(2));   // ordinary message after EXIT
+
+    // Ordinary receive: match anything that is NOT the EXIT sentinel.
+    let is_ordinary = |t: &Term| matches!(&t.0, Repr::Int(n) if *n != 999);
+
+    let r = mb.try_receive(is_ordinary);
+    let expected = parse_expected_consumed(entry.expected_consumed.as_deref().unwrap_or("1"));
+    assert_eq!(
+        r, expected,
+        "oracle entry {:?}: expected {:?}, got {:?}; {}",
+        entry.name, expected, r, entry.description
+    );
+
+    let expected_remaining = entry.expected_remaining_len.unwrap_or(2);
+    assert_eq!(
+        mb.len(),
+        expected_remaining,
+        "oracle entry {:?}: remaining_len expected {}, got {}; {}",
+        entry.name,
+        expected_remaining,
+        mb.len(),
+        entry.description
+    );
+
+    // EXIT sentinel and ordinary_2 must survive in arrival order.
+    let remaining: Vec<i64> = mb
+        .drain()
+        .map(|t| match t.0 {
+            Repr::Int(n) => n,
+            _ => panic!("unexpected term variant in exit_signal_queued"),
+        })
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![999, 2],
+        "oracle entry {:?}: EXIT sentinel and trailing ordinary must survive in order",
+        entry.name
+    );
+}
+
+/// Run the `exit_signal_consumed` scenario:
+///
+/// Same queue [1, 999, 2].  First receive ordinary -> 1 (as in previous
+/// scenario).  Then receive matching the EXIT sentinel -> 999; [2] remains.
+/// This verifies the EXIT message is dequeued when a matching receive runs.
+fn run_exit_signal_consumed(entry: &MailboxOracleEntry) {
+    let mut mb = Mailbox::new();
+    mb.push(int(1));
+    mb.push(int(999));
+    mb.push(int(2));
+
+    let is_ordinary = |t: &Term| matches!(&t.0, Repr::Int(n) if *n != 999);
+    let is_exit = |t: &Term| matches!(&t.0, Repr::Int(n) if *n == 999);
+
+    let r1 = mb.try_receive(is_ordinary);
+    let exp1 = parse_expected_consumed(
+        entry.expected_first_consumed.as_deref().unwrap_or("1"),
+    );
+    assert_eq!(
+        r1, exp1,
+        "oracle entry {:?}: first receive (ordinary) expected {:?}, got {:?}; {}",
+        entry.name, exp1, r1, entry.description
+    );
+
+    let r2 = mb.try_receive(is_exit);
+    let exp2 = parse_expected_consumed(
+        entry.expected_second_consumed.as_deref().unwrap_or("999"),
+    );
+    assert_eq!(
+        r2, exp2,
+        "oracle entry {:?}: second receive (EXIT) expected {:?}, got {:?}; {}",
+        entry.name, exp2, r2, entry.description
+    );
+
+    let expected_remaining = entry.expected_remaining_len.unwrap_or(1);
+    assert_eq!(
+        mb.len(),
+        expected_remaining,
+        "oracle entry {:?}: remaining_len expected {}, got {}; {}",
+        entry.name,
+        expected_remaining,
+        mb.len(),
+        entry.description
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Entry dispatcher
 // ---------------------------------------------------------------------------
@@ -350,6 +682,12 @@ fn run_entry(entry: &MailboxOracleEntry) {
             "save_ptr_advance" => run_save_ptr_advance(entry),
             "save_ptr_reset" => run_save_ptr_reset(entry),
             "timeout_reset" => run_timeout_reset(entry),
+            "two_sender_a_order" => run_two_sender_a_order(entry),
+            "two_sender_b_order" => run_two_sender_b_order(entry),
+            "multi_guard_tag2_first" => run_multi_guard_tag2_first(entry),
+            "multi_guard_tag1_after_tag2" => run_multi_guard_tag1_after_tag2(entry),
+            "exit_signal_queued" => run_exit_signal_queued(entry),
+            "exit_signal_consumed" => run_exit_signal_consumed(entry),
             other => panic!(
                 "oracle entry {:?}: unknown sequence {:?}",
                 entry.name, other
