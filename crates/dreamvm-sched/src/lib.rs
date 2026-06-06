@@ -825,6 +825,15 @@ impl Scheduler {
         self.dist_buf_busy_limit = limit_bytes;
     }
 
+    /// Return the configured distribution buffer busy limit (bytes).
+    ///
+    /// Companion getter for [`set_dist_buf_busy_limit`]. Exposed so
+    /// `configure_vm_flags` unit tests can assert that `+zdbbl` is wired
+    /// through to the scheduler without driving a full BIF invocation.
+    pub fn dist_buf_busy_limit(&self) -> u64 {
+        self.dist_buf_busy_limit
+    }
+
     /// Set the code-loading mode for this scheduler (task #109).
     ///
     /// The daemon calls this from `run_node` after `Scheduler::with_node`,
