@@ -130,9 +130,7 @@ fn main() {
         Some("gen-fixtures") => exit_on_err(fixtures::cmd_gen_fixtures()),
         Some("verify-fixtures") => exit_on_err(fixtures::cmd_verify_fixtures()),
         Some("verify-otp-fixtures") => exit_on_err(fixtures::cmd_verify_otp_fixtures()),
-        Some("check-fixture-provenance") => {
-            exit_on_err(fixtures::cmd_check_fixture_provenance())
-        }
+        Some("check-fixture-provenance") => exit_on_err(fixtures::cmd_check_fixture_provenance()),
         Some("refresh-fixture-provenance") => {
             exit_on_err(fixtures::cmd_refresh_fixture_provenance())
         }

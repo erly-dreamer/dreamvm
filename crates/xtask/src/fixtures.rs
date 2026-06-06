@@ -718,9 +718,7 @@ pub fn cmd_check_fixture_provenance() -> Result<(), String> {
     }
 
     if errors.is_empty() {
-        eprintln!(
-            "check-fixture-provenance: all {ok_count} fixture(s) match provenance -- ok"
-        );
+        eprintln!("check-fixture-provenance: all {ok_count} fixture(s) match provenance -- ok");
         Ok(())
     } else {
         for e in &errors {
@@ -1042,7 +1040,11 @@ arith     = \"cafebabe\"\n\
             .expect("write must succeed");
 
         let beams = collect_beam_files(fixtures);
-        assert_eq!(beams.len(), 1, "must find exactly one beam (not the otp/ one)");
+        assert_eq!(
+            beams.len(),
+            1,
+            "must find exactly one beam (not the otp/ one)"
+        );
         assert_eq!(
             beams[0].file_name().unwrap(),
             "arith.beam",
@@ -1141,8 +1143,7 @@ arith     = \"cafebabe\"\n\
 
         // Write a source and a matching .beam stub.
         let erl_content = b"-module(hello). -export([go/0]). go() -> ok.\n";
-        std::fs::write(sources.join("hello.erl"), erl_content)
-            .expect("write source must succeed");
+        std::fs::write(sources.join("hello.erl"), erl_content).expect("write source must succeed");
         std::fs::write(fixtures_dir.join("hello.beam"), b"fake beam bytes")
             .expect("write beam must succeed");
 
@@ -1212,7 +1213,7 @@ arith     = \"cafebabe\"\n\
             .to_string();
         // This is the condition check-fixture-provenance catches.
         assert!(
-            recorded.get(&stem).is_none(),
+            !recorded.contains_key(&stem),
             "missing provenance entry must be detected"
         );
     }
@@ -1236,14 +1237,13 @@ arith     = \"cafebabe\"\n\
 
         // Provenance records the hash of the ORIGINAL content.
         let original_hash = sha256_of_bytes(original_content);
-        let prov = format!(
-            "otp_version = \"29.0.1\"\n\n[sources]\narith = \"{original_hash}\"\n"
-        );
+        let prov = format!("otp_version = \"29.0.1\"\n\n[sources]\narith = \"{original_hash}\"\n");
         std::fs::write(fixtures_dir.join(".provenance.toml"), prov)
             .expect("write provenance must succeed");
 
         // Now silently modify the source (simulating "edited without regen").
-        let modified_content = b"-module(arith). -export([add/2,sub/2]). add(A,B) -> A+B. sub(A,B) -> A-B.\n";
+        let modified_content =
+            b"-module(arith). -export([add/2,sub/2]). add(A,B) -> A+B. sub(A,B) -> A-B.\n";
         std::fs::write(sources.join("arith.erl"), modified_content)
             .expect("overwrite source must succeed");
 

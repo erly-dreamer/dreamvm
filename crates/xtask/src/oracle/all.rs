@@ -63,7 +63,8 @@ use super::{
     gen_application_oracle, gen_asn1_oracle, gen_bif_oracle, gen_code_server_oracle,
     gen_counters_oracle, gen_crypto_oracle, gen_ets_oracle, gen_exception_oracle, gen_gc_oracle,
     gen_interp_oracle, gen_jiffy_oracle, gen_lists_oracle, gen_logger_oracle, gen_mailbox_oracle,
-    gen_maps_oracle, gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle, gen_zlib_oracle,
+    gen_maps_oracle, gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle,
+    gen_zlib_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
