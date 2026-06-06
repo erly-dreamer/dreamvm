@@ -290,8 +290,14 @@ fn shim_prev_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<
 
 fn shim_info_1(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.info_all(&args[0], caller)
-        .map_err(|e| e.into_exception())
+    // OTP `erl_db.c::ets_info_1`: when the table does not exist, return the
+    // atom `undefined` (not badarg). All other errors surface as badarg.
+    // OTP source: `erts_db_find_table` returns NULL -> BIF returns `am_undefined`.
+    match ets.info_all(&args[0], caller) {
+        Ok(v) => Ok(v),
+        Err(crate::EtsError::NoSuchTable) => Ok(atom_term("undefined")),
+        Err(e) => Err(e.into_exception()),
+    }
 }
 
 fn shim_info_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
@@ -300,8 +306,16 @@ fn shim_info_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<
         Repr::Atom(idx) => idx.atom().as_str().to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    ets.info_item(&args[0], caller, &key_str)
-        .map_err(|e| e.into_exception())
+    // OTP `erl_db.c::ets_info_2`: when the table does not exist, return the
+    // atom `undefined` (not badarg). All other errors surface as badarg.
+    // OTP source: `erts_db_find_table` returns NULL -> BIF returns `am_undefined`.
+    // Verified: `observer_cli_lib:render_menu/2` pattern-matches `undefined`
+    // from `ets:info(schema, owner)` when mnesia is not running.
+    match ets.info_item(&args[0], caller, &key_str) {
+        Ok(v) => Ok(v),
+        Err(crate::EtsError::NoSuchTable) => Ok(atom_term("undefined")),
+        Err(e) => Err(e.into_exception()),
+    }
 }
 
 fn shim_select_2(caller: &ErlPid, args: &[Term], ets: &mut EtsRegistry) -> Result<Term, Exception> {
@@ -1598,5 +1612,81 @@ mod tests {
             format!("{err:?}").contains("badarg"),
             "non-atom whereis arg must raise badarg (got {err:?})",
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:info/2 -- NoSuchTable returns `undefined` (B2 BEAM-compat fix)
+    // -----------------------------------------------------------------------
+    //
+    // OTP `erl_db.c::ets_info_2`: when the table is not found,
+    // `erts_db_find_table` returns NULL and the BIF returns `am_undefined`.
+    // DREAM was incorrectly mapping `EtsError::NoSuchTable` to `badarg`.
+    //
+    // `observer_cli_lib:render_menu/2` uses:
+    //   case ets:info(schema, owner) of
+    //       undefined -> "";
+    //       _ -> "Mnesia(M)"
+    //   end
+    // This requires `undefined`, not `badarg`, for a missing table.
+
+    #[test]
+    fn info_2_no_such_table_returns_undefined_not_badarg() {
+        // B2: ets:info(NonexistentTable, owner) must return `undefined`,
+        // not raise badarg. OTP source: erl_db.c::ets_info_2.
+        let mut ets = EtsRegistry::new();
+        let res = shim_info_2(
+            &caller_pid(),
+            &[atom_arg("schema"), atom_arg("owner")],
+            &mut ets,
+        )
+        .expect("ets:info/2 on missing table must not raise");
+        match res.into_repr() {
+            Repr::Atom(idx) => assert_eq!(
+                idx.atom().as_str(),
+                "undefined",
+                "ets:info(missing, key) must return `undefined`",
+            ),
+            other => panic!("expected `undefined` atom, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn info_1_no_such_table_returns_undefined_not_badarg() {
+        // B2: ets:info(NonexistentTable) must return `undefined`,
+        // not raise badarg. OTP source: erl_db.c::ets_info_1.
+        let mut ets = EtsRegistry::new();
+        let res = shim_info_1(&caller_pid(), &[atom_arg("schema")], &mut ets)
+            .expect("ets:info/1 on missing table must not raise");
+        match res.into_repr() {
+            Repr::Atom(idx) => assert_eq!(
+                idx.atom().as_str(),
+                "undefined",
+                "ets:info(missing) must return `undefined`",
+            ),
+            other => panic!("expected `undefined` atom, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn info_2_existing_table_returns_value() {
+        // Sanity: ets:info/2 on a real table still returns the proper value.
+        let mut ets = EtsRegistry::new();
+        let opts = crate::TableOptions {
+            named_table: true,
+            ..Default::default()
+        };
+        ets.new_table(atom_arg("my_table"), opts, caller_pid())
+            .expect("create table");
+        let res = shim_info_2(
+            &caller_pid(),
+            &[atom_arg("my_table"), atom_arg("type")],
+            &mut ets,
+        )
+        .expect("ets:info/2 on existing table must not raise");
+        // type is 'set' (the default)
+        match res.into_repr() {
+            Repr::Atom(idx) => assert_eq!(idx.atom().as_str(), "set"),
+            other => panic!("expected `set` atom for type info, got {other:?}"),
+        }
     }
 }
