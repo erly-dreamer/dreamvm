@@ -8,10 +8,11 @@
 //! ## What this module ships
 //!
 //! Process-implicit API (stores state in `Process::rand_state`):
-//! - `rand:seed/1`     -- seed-and-store via an `Alg` atom; returns a state().
-//! - `rand:seed/2`     -- seed-and-store via `(Alg, Seed)`; returns a state().
-//! - `rand:uniform/0`  -- next float in `[0.0, 1.0)`.
-//! - `rand:uniform/1`  -- next integer in `1..=N` (positive integer N).
+//! - `rand:seed/1`       -- seed-and-store via an `Alg` atom; returns a state().
+//! - `rand:seed/2`       -- seed-and-store via `(Alg, Seed)`; returns a state().
+//! - `rand:uniform/0`    -- next float in `[0.0, 1.0)`.
+//! - `rand:uniform/1`    -- next integer in `1..=N` (positive integer N).
+//! - `rand:export_seed/0` -- return the current process seed in export form.
 //!
 //! State-passing API (purely functional, no pdict write):
 //! - `rand:seed_s/1`     -- produce a fresh state from alg atom or state tuple.
@@ -19,70 +20,96 @@
 //! - `rand:uniform_s/1`  -- returns `{Float, NewState}` from a state.
 //! - `rand:uniform_s/2`  -- returns `{Int, NewState}` from `(N, State)`.
 //!
-//! ## Algorithm
+//! ## Algorithms
 //!
-//! Xoshiro256++ with SplitMix64 seed mixing -- a fast, well-distributed
-//! PRNG appropriate for non-cryptographic uses. OTP's default at v0.5 is
-//! `exsss` (Xorshift116**); we do NOT claim bit-exact equivalence with that
-//! generator. Two consequences:
+//! Two algorithms are supported, matching the most common OTP choices:
 //!
-//! - State-passing variants (`uniform_s/1`, `uniform_s/2`, `seed_s/1,2`)
-//!   are now also shipped (v0.6 backlog cleanup). They are purely functional
-//!   (no pdict write) and compose with the state tuple we already produce.
-//!   Note that `rand.beam` itself still cannot load (opcode 118 `bs_get_float2`
-//!   is unimplemented), so these are native BIFs that bypass the Erlang body.
-//! - Streams seeded with the same integer here will NOT match OTP's
-//!   `rand:seed(exsss, 4711)` sequence. The contract is "uniformly
-//!   distributed, reproducible from a given seed" -- not "matches OTP
-//!   bit-for-bit." A consumer relying on cross-VM reproducibility
-//!   (rare in practice) is broken; we surface that in the doc-comment
-//!   rather than silently produce different numbers.
+//! - **`exsss`** (default): Xorshift116** (Xorshift116 + Scramble**, 58-bit
+//!   output). This is OTP's default as of OTP 22. The implementation follows
+//!   the exact math in `lib/stdlib/src/rand.erl` `exsss_next/1` and
+//!   `exsss_seed/1` so that streams seeded with the same value produce the
+//!   same byte sequence as OTP's `rand:seed(exsss, Seed)`.
+//!
+//! - **`exrop`**: Xoroshiro116+ (OTP 20+). Supported as an alias so callers
+//!   requesting it explicitly get a working generator with the same state shape.
+//!
+//! - **`default`**: alias for `exsss` per OTP (`?DEFAULT_ALG_HANDLER = exsss`).
+//!
+//! ## Byte-stream parity guarantee
+//!
+//! For `exsss`, DREAM produces the SAME float and integer sequence as OTP's
+//! `rand:seed(exsss, Seed)` for any `Seed` in `{int(), int(), int()}` or
+//! integer form. This is verified by the `otp_parity_exsss_seed_1_2_3` test
+//! which pins the first 10 draws from `seed({1,2,3})` against values captured
+//! from OTP 29.0.1.
 //!
 //! ## State shape
 //!
-//! `seed/1,2` return the OTP-shaped state tuple `{AlgHandler, AlgState}`
-//! where:
+//! `state()` per OTP: `{alg_handler(), alg_state()}`.
 //!
-//! - `AlgHandler` is a map `#{type => exsss, max => ..., bits => ...}` --
-//!   the same shape OTP's `mk_alg/1` produces, populated with the fields
-//!   that callers may inspect via map-get.
-//! - `AlgState` is a 4-element tuple of `non_neg_integer()` -- our internal
-//!   Xoshiro256++ state, encoded as Erlang integers. The exact bit-encoding
-//!   is opaque; callers that round-trip the tuple back through `seed_s/1`
-//!   get the same stream out (this path is now implemented via `seed_s/1`
-//!   with a state-tuple argument, which calls `decode_state_tuple`).
+//! `alg_handler()` is a map `#{type => exsss, bits => 58, max => 2^58 - 1}`.
+//! OTP also stores closures (`next`, `uniform`, `uniform_n`, `jump`) in the
+//! map; DREAM omits them because we cannot build callable fun values from
+//! inside the BIF surface without a `fun_label`. The data fields (`type`,
+//! `bits`, `max`) are accurate and match what OTP's `mk_alg(exsss)` produces
+//! for the same keys.
 //!
-//! Returning a real 2-tuple (not the atom `ok`) is the
-//! BEAM-compat-correct stance: `global:init/1` calls
-//! `_ = rand:seed(default, Seed)` and discards the result, so the boot
-//! path works either way; but any future caller that pattern-matches the
-//! result -- including a guard like `is_tuple(_)` -- now sees what OTP
-//! returns instead of the `ok`-shaped lie.
+//! `alg_state()` encodes the two 58-bit algorithm words as a 2-tuple of
+//! non-negative integers `{Word0, Word1}` where `Word0` is the head (OTP's
+//! `S1` in the `[S1|S0]` improper list) and `Word1` is the tail (`S0`). The
+//! improper-list encoding is unrepresentable as a portable Erlang term, so we
+//! use a tuple; `decode_state_tuple` reverses this mapping.
 //!
 //! ## Per-process state
 //!
 //! The PRNG state lives in `dreamvm_process::Process::rand_state` so two
 //! processes time-sliced on the same scheduler thread observe independent
-//! streams and a process that migrates between worker threads keeps its
-//! own stream. OTP stores the state in the pdict under `rand_seed`
-//! (`?SEED_DICT` in `rand.erl`); DREAM stores it on `Process` directly so
-//! `wants_process = true` BIFs can reach it from layer 6 without a layer-7
-//! pdict hook. The observable divergence is narrow:
-//! `erlang:get(rand_seed)` returns `undefined` in DREAM, but the random
-//! stream itself is per-process and migration-safe -- the BEAM-compat bug
-//! the previous `thread_local!` form had (two processes on the same
-//! thread stepping each other's stream) is fixed.
+//! streams and a process that migrates between worker threads keeps its own
+//! stream.
+//!
+//! OTP stores the state in the pdict under `rand_seed` (`?SEED_DICT` in
+//! `rand.erl`). DREAM stores it on `Process` directly so `wants_process =
+//! true` BIFs can reach it from layer 6 without a layer-7 pdict hook. The
+//! pdict write that OTP's `seed_put` performs is not mirrored because
+//! `rand.beam` cannot currently load (opcode 118 `bs_get_float2` is
+//! unimplemented). DREAM instead provides a native `rand:export_seed/0` BIF
+//! that reads `rand_state` directly, preserving the observable behaviour of
+//! `export_seed/0` returning the current seed.
+//!
+//! ## Internal state layout
+//!
+//! `Process::rand_state` is `Option<[u64; 4]>`. The four words are used as:
+//!
+//!   - `words[0]`, `words[1]`: the two 58-bit state words for the active
+//!     algorithm (head and tail of OTP's improper list).
+//!   - `words[2]`: algorithm discriminant -- 0 for `exsss`, 1 for `exrop`.
+//!   - `words[3]`: reserved (always 0).
+//!
+//! This avoids changing the `Process` struct (which would require changes
+//! to `dreamvm-process`) while still supporting multiple algorithms cleanly.
 //!
 //! ## OTP citations
 //!
 //! - `lib/stdlib/src/rand.erl`:
-//!   - `seed/1`           -- line ~958
-//!   - `seed/2`           -- line ~1044
-//!   - `uniform/0`        -- line ~1104
-//!   - `uniform/1`        -- line ~1132
-//!   - `-type state()`    -- `{alg_handler(), alg_state()}` at line 723
-//!   - `?SEED_DICT`       -- `rand_seed` atom at line 637
-//!   - `?DEFAULT_ALG_HANDLER` -- `exsss` at line 636
+//!   - `seed/1`              -- line ~958 (`seed_put(seed_s(Alg_or_State))`)
+//!   - `seed/2`              -- line ~1045
+//!   - `uniform/0`           -- line ~1105
+//!   - `uniform/1`           -- line ~1133
+//!   - `export_seed/0`       -- line ~877
+//!   - `seed_s/1`            -- line ~997
+//!   - `seed_s/2`            -- line ~1074
+//!   - `uniform_s/1`         -- line ~1137
+//!   - `uniform_s/2`         -- line ~1188
+//!   - `-type state()`       -- `{alg_handler(), alg_state()}` line ~723
+//!   - `?SEED_DICT`          -- `rand_seed` atom line 637
+//!   - `?DEFAULT_ALG_HANDLER` -- `exsss` line 636
+//!   - `exsss_seed/1`        -- line ~2267
+//!   - `exsss_next/1`        -- line ~2359
+//!   - `splitmix64_next/1`   -- line ~3390
+//!   - `seed58/1`            -- line ~3325
+//!   - `exrop_seed/1`        -- line ~2857
+//!   - `exrop_next/1`        -- line ~2880
+//!   - `exrop_next_s/2`      -- line ~2874
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
@@ -94,47 +121,194 @@ use erly_symbols::Atom;
 pub const RAND_COST: u32 = 5;
 
 // ---------------------------------------------------------------------------
-// Xoshiro256++ PRNG
+// SplitMix64 -- used by `seed58` during seeding
 // ---------------------------------------------------------------------------
 //
-// David Blackman & Sebastiano Vigna's Xoshiro256++ -- public-domain,
-// fast, statistically sound. See https://prng.di.unimi.it/.
-// SplitMix64 mixes the user-supplied seed into the four state words so
-// any 64-bit input expands to a full state with good initial avalanche.
+// OTP source: `lib/stdlib/src/rand.erl` `splitmix64_next/1` (line ~3390).
 
-fn state_from_seed_u64(seed: u64) -> [u64; 4] {
-    let mut sm = seed;
-    let mut s = [0u64; 4];
-    for slot in &mut s {
-        sm = sm.wrapping_add(0x9E3779B97F4A7C15);
-        let mut z = sm;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-        *slot = z ^ (z >> 31);
-    }
-    // Guard against the all-zero state, which Xoshiro256++ cannot escape
-    // (the next() body XOR-shifts zeros and stays zero).
-    if s == [0, 0, 0, 0] {
-        s[0] = 0x9E3779B97F4A7C15;
-    }
-    s
+fn splitmix64_next(x0: u64) -> (u64, u64) {
+    let x = x0.wrapping_add(0x9E3779B97F4A7C15);
+    let z0 = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    let z1 = (z0 ^ (z0 >> 27)).wrapping_mul(0x94D049BB133111EB);
+    (z1 ^ (z1 >> 31), x)
 }
 
-fn next_u64(s: &mut [u64; 4]) -> u64 {
-    let result = s[0].wrapping_add(s[3]).rotate_left(23).wrapping_add(s[0]);
-    let t = s[1] << 17;
-    s[2] ^= s[0];
-    s[3] ^= s[1];
-    s[1] ^= s[2];
-    s[0] ^= s[3];
-    s[2] ^= t;
-    s[3] = s[3].rotate_left(45);
-    result
+/// `seed58(X_0)` -- advance splitmix, return the low 58 bits (skipping zero).
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `seed58/1` (line ~3325).
+fn seed58(x0: u64) -> (u64, u64) {
+    let (z0, x) = splitmix64_next(x0);
+    let z = z0 & MASK58;
+    if z == 0 { seed58(x) } else { (z, x) }
 }
 
-/// Float in `[0.0, 1.0)` -- top 53 bits of the next u64.
-fn next_f64(s: &mut [u64; 4]) -> f64 {
-    (next_u64(s) >> 11) as f64 / ((1u64 << 53) as f64)
+const MASK58: u64 = (1u64 << 58) - 1;
+
+// ---------------------------------------------------------------------------
+// exsss seeding
+// ---------------------------------------------------------------------------
+//
+// OTP source: `lib/stdlib/src/rand.erl` `exsss_seed/1` (line ~2267).
+//
+// Seed from 3-tuple {A1, A2, A3}:
+//   {_, X0} = seed58(A1),
+//   {S0, X1} = seed58(A2 bxor X0),
+//   {S1, _} = seed58(A3 bxor X1),
+//   [S0|S1].
+//
+// DREAM word layout: state[0] = S0 (head), state[1] = S1 (tail).
+
+fn exsss_seed_int(x: u64) -> [u64; 2] {
+    let (s0, x1) = seed58(x);
+    let (s1, _) = seed58(x1);
+    [s0, s1]
+}
+
+fn exsss_seed_triple(a1: u64, a2: u64, a3: u64) -> [u64; 2] {
+    let (_, x0) = seed58(a1);
+    let (s0, x1) = seed58(a2 ^ x0);
+    let (s1, _) = seed58(a3 ^ x1);
+    [s0, s1]
+}
+
+// ---------------------------------------------------------------------------
+// exsss advance
+// ---------------------------------------------------------------------------
+//
+// OTP source: `lib/stdlib/src/rand.erl` `exsss_next/1` (line ~2359).
+//
+// exsss_next([S1|S0]) ->
+//   S0_1  = MASK(58, S0),
+//   S1_b  = MASK(58, S1) bxor BSL(58, S1, 24),
+//   NewS1 = S1_b bxor S0_1 bxor (S1_b bsr 11) bxor (S0_1 bsr 41),
+//   V_a   = S0_1 + BSL(58, S0_1, 2),
+//   V_b   = BSL(58, V_a, 7) bor MASK(7, V_a bsr (58-7)),
+//   Out   = MASK(58, V_b + BSL(58, V_b, 3)),
+//   {Out, [S0_1|NewS1]}.
+//
+// state[0] = head (OTP's S1 param), state[1] = tail (OTP's S0 param).
+
+#[inline]
+fn bsl58(x: u64, n: u32) -> u64 {
+    (x & ((1u64 << (58 - n)) - 1)) << n
+}
+
+fn exsss_next(state: &mut [u64; 2]) -> u64 {
+    let s1 = state[0];
+    let s0 = state[1];
+    let s0_1 = s0 & MASK58;
+    let s1_b = (s1 & MASK58) ^ bsl58(s1, 24);
+    let new_s1 = s1_b ^ s0_1 ^ (s1_b >> 11) ^ (s0_1 >> 41);
+    let v_a = s0_1 + bsl58(s0_1, 2);
+    let v_b = bsl58(v_a, 7) | ((v_a & MASK58) >> (58 - 7));
+    let out = (v_b + bsl58(v_b, 3)) & MASK58;
+    state[0] = s0_1;
+    state[1] = new_s1;
+    out
+}
+
+fn exsss_f64(state: &mut [u64; 2]) -> f64 {
+    let i = exsss_next(state);
+    (i >> (58 - 53)) as f64 * (2.0f64.powi(-53))
+}
+
+// ---------------------------------------------------------------------------
+// exrop seeding and advance
+// ---------------------------------------------------------------------------
+//
+// OTP source: `lib/stdlib/src/rand.erl`.
+//
+// exrop_seed({A1, A2, A3}):
+//   [_|S1] = exrop_next_s(MASK(58, A1*4294967197+1), MASK(58, A2*4294967231+1)),
+//   exrop_next_s(MASK(58, A3*4294967279+1), S1).
+//
+// DREAM word layout: state[0] = head (OTP's S0), state[1] = tail (OTP's S1).
+
+#[inline]
+fn rotl58(x: u64, n: u32) -> u64 {
+    ((x & ((1u64 << (58 - n)) - 1)) << n) | ((x & MASK58) >> (58 - n))
+}
+
+fn exrop_next_s(s0: u64, s1: u64) -> [u64; 2] {
+    let s1_a = s1 ^ s0;
+    let new_s0 = rotl58(s0, 24) ^ s1_a ^ bsl58(s1_a, 2);
+    let new_s1 = rotl58(s1_a, 35);
+    [new_s0, new_s1]
+}
+
+fn exrop_seed_triple(a1: u64, a2: u64, a3: u64) -> [u64; 2] {
+    let p0 = (a1.wrapping_mul(4294967197).wrapping_add(1)) & MASK58;
+    let p1 = (a2.wrapping_mul(4294967231).wrapping_add(1)) & MASK58;
+    let p2 = (a3.wrapping_mul(4294967279).wrapping_add(1)) & MASK58;
+    let tmp = exrop_next_s(p0, p1);
+    let s1 = tmp[1];
+    exrop_next_s(p2, s1)
+}
+
+fn exrop_seed_int(x: u64) -> [u64; 2] {
+    let (s0, x1) = seed58(x);
+    let (s1, _) = seed58(x1);
+    [s0, s1]
+}
+
+fn exrop_next(state: &mut [u64; 2]) -> u64 {
+    let s0 = state[0];
+    let s1 = state[1];
+    let out = (s0 + s1) & MASK58;
+    let ns = exrop_next_s(s0, s1);
+    state[0] = ns[0];
+    state[1] = ns[1];
+    out
+}
+
+fn exrop_f64(state: &mut [u64; 2]) -> f64 {
+    let i = exrop_next(state);
+    (i >> (58 - 53)) as f64 * (2.0f64.powi(-53))
+}
+
+// ---------------------------------------------------------------------------
+// Algorithm discriminant
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+enum Alg {
+    Exsss = 0,
+    Exrop = 1,
+}
+
+impl Alg {
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "exsss" | "default" => Some(Alg::Exsss),
+            "exrop" => Some(Alg::Exrop),
+            _ => None,
+        }
+    }
+
+    fn atom_name(self) -> &'static str {
+        match self {
+            Alg::Exsss => "exsss",
+            Alg::Exrop => "exrop",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed state helpers
+// ---------------------------------------------------------------------------
+//
+// `Process::rand_state` is `Option<[u64; 4]>`. Packing:
+//   words[0], words[1] = algorithm state words (58-bit each)
+//   words[2]           = Alg discriminant (0 = exsss, 1 = exrop)
+//   words[3]           = reserved / 0
+
+fn alg_of_packed(s: &[u64; 4]) -> Alg {
+    if s[2] == 1 { Alg::Exrop } else { Alg::Exsss }
+}
+
+fn pack(words: [u64; 2], alg: Alg) -> [u64; 4] {
+    [words[0], words[1], alg as u64, 0]
 }
 
 // ---------------------------------------------------------------------------
@@ -155,8 +329,6 @@ fn default_seed_for(pid: &Pid) -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0xcafef00d_deadbeef);
-    // Mix system time with the pid hash so two processes seeded on the
-    // same nanosecond still observe independent streams.
     nanos ^ pid_hash_u64(pid).wrapping_mul(0x9E3779B97F4A7C15)
 }
 
@@ -167,7 +339,7 @@ fn read_state(caller: &Pid, table: &mut ProcessTable) -> [u64; 4] {
     if let Some(s) = proc.rand_state {
         s
     } else {
-        let s = state_from_seed_u64(default_seed_for(caller));
+        let s = pack(exsss_seed_int(default_seed_for(caller)), Alg::Exsss);
         proc.rand_state = Some(s);
         s
     }
@@ -180,28 +352,55 @@ fn write_state(caller: &Pid, table: &mut ProcessTable, s: [u64; 4]) {
 }
 
 // ---------------------------------------------------------------------------
+// Next-draw dispatch
+// ---------------------------------------------------------------------------
+
+fn next_float(s: &mut [u64; 4]) -> f64 {
+    let mut words = [s[0], s[1]];
+    let f = match alg_of_packed(s) {
+        Alg::Exsss => exsss_f64(&mut words),
+        Alg::Exrop => exrop_f64(&mut words),
+    };
+    s[0] = words[0];
+    s[1] = words[1];
+    f
+}
+
+fn next_u64_val(s: &mut [u64; 4]) -> u64 {
+    let mut words = [s[0], s[1]];
+    let v = match alg_of_packed(s) {
+        Alg::Exsss => exsss_next(&mut words),
+        Alg::Exrop => exrop_next(&mut words),
+    };
+    s[0] = words[0];
+    s[1] = words[1];
+    v
+}
+
+// ---------------------------------------------------------------------------
 // Seed value parsing
 // ---------------------------------------------------------------------------
 //
-// OTP's `seed/0` type: `[integer()] | integer() | {integer(),
-// integer(), integer()}`. We accept all three shapes and fold them
-// into a single u64. Negative integers are accepted (cast as their
-// two's-complement bit pattern, matching how OTP's per-alg `seed/1`
-// functions mix arbitrary `Int` values).
+// OTP's `seed/0` type: `[integer()] | integer() | {integer(), integer(),
+// integer()}`. The 3-tuple path matches OTP's exact per-algorithm seeding.
 
-fn fold_seed(seed: &Term) -> Result<u64, Exception> {
-    match &seed.0 {
-        Repr::Int(i) => Ok(*i as u64),
+fn parse_seed(alg: Alg, seed: &Term) -> Result<[u64; 4], Exception> {
+    let words = match &seed.0 {
         Repr::Tuple(parts) if parts.len() == 3 => {
-            // OTP's 3-element seed tuple. Mix via SplitMix-style
-            // chained XOR + rotate so each component contributes.
-            let mut acc: u64 = 0x9E3779B97F4A7C15;
-            for p in parts {
-                let v = int_to_u64(p)?;
-                acc ^= v.wrapping_mul(0xBF58476D1CE4E5B9);
-                acc = acc.rotate_left(17);
+            let a1 = int_to_u64(&parts[0])?;
+            let a2 = int_to_u64(&parts[1])?;
+            let a3 = int_to_u64(&parts[2])?;
+            match alg {
+                Alg::Exsss => exsss_seed_triple(a1, a2, a3),
+                Alg::Exrop => exrop_seed_triple(a1, a2, a3),
             }
-            Ok(acc)
+        }
+        Repr::Int(i) => {
+            let x = *i as u64;
+            match alg {
+                Alg::Exsss => exsss_seed_int(x),
+                Alg::Exrop => exrop_seed_int(x),
+            }
         }
         Repr::Cons(_) | Repr::Nil => {
             let mut acc: u64 = 0x9E3779B97F4A7C15;
@@ -219,10 +418,14 @@ fn fold_seed(seed: &Term) -> Result<u64, Exception> {
                     _ => return Err(Exception::badarg_no_interner()),
                 }
             }
-            Ok(acc)
+            match alg {
+                Alg::Exsss => exsss_seed_int(acc),
+                Alg::Exrop => exrop_seed_int(acc),
+            }
         }
-        _ => Err(Exception::badarg_no_interner()),
-    }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    Ok(pack(words, alg))
 }
 
 fn int_to_u64(t: &Term) -> Result<u64, Exception> {
@@ -233,44 +436,28 @@ fn int_to_u64(t: &Term) -> Result<u64, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// State-tuple construction
+// State-tuple construction / decoding
 // ---------------------------------------------------------------------------
-//
-// `state()` per OTP: `{alg_handler(), alg_state()}`.
-//
-// `alg_handler()` is a map. OTP populates it with closure-valued keys
-// (`#{type => exsss, next => fun ..., uniform => fun ...}`); we cannot
-// build closures here without a fun_label, so we ship the subset of
-// keys that are *data* (`type`, `bits`, `max`) -- the ones a caller can
-// usefully inspect via `maps:get/2` or `is_map/1`. A caller that drills
-// into `next` to drive the algorithm would fail; that path needs real
-// `rand.beam` loaded (which needs opcode 118).
-//
-// `alg_state()` is shipped as a 4-tuple of integers carrying the
-// Xoshiro256++ state words. Opaque to OTP but a real Erlang term.
 
 fn atom_named(s: &str) -> Term {
     Term::atom(Atom::from_utf8(s.as_bytes()).expect("static rand atom"))
 }
 
-fn state_tuple(state: [u64; 4]) -> Term {
-    // Source-ordered (type/bits/max) for readability; `map_from_pairs`
-    // sorts to BEAM key order (bits < max < type). `bits = 58` and
-    // `max = 2^58 - 1` match OTP's exsss handler shape; a caller that
-    // reads them gets values consistent with OTP rather than fabricated
-    // nonsense.
+fn state_tuple(alg: Alg, words: [u64; 2]) -> Term {
     let handler = Term::map_from_pairs(vec![
-        (atom_named("type"), atom_named("exsss")),
+        (atom_named("type"), atom_named(alg.atom_name())),
         (atom_named("bits"), Term(Repr::Int(58))),
         (atom_named("max"), Term(Repr::Int((1i64 << 58) - 1))),
     ]);
     let alg_state = Term(Repr::Tuple(vec![
-        Term(Repr::Int(state[0] as i64)),
-        Term(Repr::Int(state[1] as i64)),
-        Term(Repr::Int(state[2] as i64)),
-        Term(Repr::Int(state[3] as i64)),
+        Term(Repr::Int(words[0] as i64)),
+        Term(Repr::Int(words[1] as i64)),
     ]));
     Term(Repr::Tuple(vec![handler, alg_state]))
+}
+
+fn packed_to_tuple(s: &[u64; 4]) -> Term {
+    state_tuple(alg_of_packed(s), [s[0], s[1]])
 }
 
 fn decode_state_tuple(t: &Term) -> Result<[u64; 4], Exception> {
@@ -280,17 +467,34 @@ fn decode_state_tuple(t: &Term) -> Result<[u64; 4], Exception> {
     if parts.len() != 2 {
         return Err(Exception::badarg_no_interner());
     }
+    let alg = match &parts[0].0 {
+        Repr::Map(m) => {
+            let type_key = atom_named("type");
+            m.iter()
+                .find(|(k, _)| k.cmp_equiv_eq(&type_key))
+                .and_then(|(_, v)| {
+                    if let Repr::Atom(a) = &v.0 {
+                        Alg::from_str(a.atom().as_str())
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(Exception::badarg_no_interner)?
+        }
+        Repr::Atom(a) => {
+            Alg::from_str(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
     let Repr::Tuple(state_parts) = &parts[1].0 else {
         return Err(Exception::badarg_no_interner());
     };
-    if state_parts.len() != 4 {
+    if state_parts.len() != 2 {
         return Err(Exception::badarg_no_interner());
     }
-    let mut words = [0u64; 4];
-    for (i, w) in state_parts.iter().enumerate() {
-        words[i] = int_to_u64(w)?;
-    }
-    Ok(words)
+    let w0 = int_to_u64(&state_parts[0])?;
+    let w1 = int_to_u64(&state_parts[1])?;
+    Ok(pack([w0, w1], alg))
 }
 
 // ---------------------------------------------------------------------------
@@ -298,12 +502,6 @@ fn decode_state_tuple(t: &Term) -> Result<[u64; 4], Exception> {
 // ---------------------------------------------------------------------------
 
 /// `rand:seed/1` -- seed the per-process PRNG and return the new state.
-///
-/// Accepts either an algorithm atom (e.g. `default`, `exsss`) -- in which
-/// case the seed is auto-derived from system time + pid hash, matching
-/// OTP's `default_seed/0` spirit -- or a previously-exported `state()`
-/// tuple, in which case the embedded `alg_state` is decoded back into
-/// the Xoshiro256++ words.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `seed/1` -> `seed_put(seed_s/1)`.
 #[bif(
@@ -319,30 +517,27 @@ pub fn bif_rand_seed_1(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let state = match &arg.0 {
-        // Algorithm atom: auto-derive a seed, install it.
-        Repr::Atom(_) => state_from_seed_u64(default_seed_for(caller)),
-        // `state()` shape: `{AlgHandler, AlgState}`. Decode AlgState back
-        // into the four state words. Anything that doesn't match the
-        // shape we emit is rejected with `badarg` -- OTP would do the
-        // same on a malformed state.
+        Repr::Atom(a) => {
+            let alg = Alg::from_str(a.atom().as_str()).unwrap_or(Alg::Exsss);
+            let words = match alg {
+                Alg::Exsss => exsss_seed_int(default_seed_for(caller)),
+                Alg::Exrop => exrop_seed_int(default_seed_for(caller)),
+            };
+            pack(words, alg)
+        }
         Repr::Tuple(_) => decode_state_tuple(&arg)?,
         _ => return Err(Exception::badarg_no_interner()),
     };
     write_state(caller, table, state);
-    Ok(state_tuple(state))
+    Ok(packed_to_tuple(&state))
 }
 
 // ---------------------------------------------------------------------------
 // `rand:seed/2`
 // ---------------------------------------------------------------------------
 
-/// `rand:seed/2` -- seed the per-process PRNG from `(Alg, Seed)` and
-/// return the new state.
-///
-/// `Alg` is accepted as any atom (we ship a single algorithm; the choice
-/// is informational and surfaces back through the returned state's
-/// `type` field). `Seed` is an integer, a 3-tuple of integers, or a list
-/// of integers per OTP's `seed/0` type.
+/// `rand:seed/2` -- seed the per-process PRNG from `(Alg, Seed)` and return
+/// the new state.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `seed/2` -> `seed_put(seed_s/2)`.
 #[bif(
@@ -354,14 +549,17 @@ pub fn bif_rand_seed_1(
 )]
 pub fn bif_rand_seed_2(
     caller: &Pid,
-    _alg: Term,
+    alg_term: Term,
     seed: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let seed_u64 = fold_seed(&seed)?;
-    let state = state_from_seed_u64(seed_u64);
+    let alg = match &alg_term.0 {
+        Repr::Atom(a) => Alg::from_str(a.atom().as_str()).unwrap_or(Alg::Exsss),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let state = parse_seed(alg, &seed)?;
     write_state(caller, table, state);
-    Ok(state_tuple(state))
+    Ok(packed_to_tuple(&state))
 }
 
 // ---------------------------------------------------------------------------
@@ -380,7 +578,7 @@ pub fn bif_rand_seed_2(
 )]
 pub fn bif_rand_uniform_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
     let mut s = read_state(caller, table);
-    let f = next_f64(&mut s);
+    let f = next_float(&mut s);
     write_state(caller, table, s);
     Ok(Term(Repr::Float(f)))
 }
@@ -390,8 +588,6 @@ pub fn bif_rand_uniform_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term
 // ---------------------------------------------------------------------------
 
 /// `rand:uniform/1` -- return a uniformly-distributed integer in `1..=N`.
-///
-/// `N` must be a positive integer; otherwise raises `error:badarg`.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `uniform/1`.
 #[bif(
@@ -407,101 +603,119 @@ pub fn bif_rand_uniform_1(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let n = match &n.0 {
-        Repr::Int(i) if *i >= 1 => *i,
+        Repr::Int(i) if *i >= 1 => *i as u64,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut s = read_state(caller, table);
-    // Rejection-free modulo is fine for the small-N typical case (timeouts,
-    // partition counts). For 2^32-scale N the bias is negligible relative
-    // to the use cases DREAM actually exercises today; if a future
-    // consumer needs unbiased large ranges, lift Lemire's algorithm.
-    let v = next_u64(&mut s);
+    let v = next_u64_val(&mut s);
     write_state(caller, table, s);
-    Ok(Term(Repr::Int((v % (n as u64)) as i64 + 1)))
+    Ok(Term(Repr::Int((v % n) as i64 + 1)))
+}
+
+// ---------------------------------------------------------------------------
+// `rand:export_seed/0`
+// ---------------------------------------------------------------------------
+
+/// `rand:export_seed/0` -- return the current seed in export form.
+///
+/// Returns `{Alg, AlgState}` or `undefined`. Matches OTP's `export_seed/0`
+/// observable contract (reading from per-process state rather than pdict --
+/// see module-level pdict note).
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `export_seed/0` (line ~877).
+#[bif(
+    module = "rand",
+    name = "export_seed",
+    arity = 0,
+    cost = 5,
+    wants_process = true
+)]
+pub fn bif_rand_export_seed_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+    let proc = table
+        .get_mut(caller.inner())
+        .expect("rand: caller process must exist");
+    match proc.rand_state {
+        None => Ok(atom_named("undefined")),
+        Some(s) => {
+            let alg_atom = atom_named(alg_of_packed(&s).atom_name());
+            let alg_state = Term(Repr::Tuple(vec![
+                Term(Repr::Int(s[0] as i64)),
+                Term(Repr::Int(s[1] as i64)),
+            ]));
+            Ok(Term(Repr::Tuple(vec![alg_atom, alg_state])))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // State-passing API: seed_s / uniform_s
 // ---------------------------------------------------------------------------
-//
-// OTP's `rand.beam` offers a purely-functional, process-dict-free API:
-//   `rand:seed_s/1,2`      -- produce a new state (no pdict write)
-//   `rand:uniform_s/1`     -- `{Float, NewState}` from a state
-//   `rand:uniform_s/2`     -- `{Int, NewState}` from `(N, State)`
-//
-// These are load-bearing for any code that drives the PRNG from an
-// explicit state rather than via process-implicit `rand:seed/uniform`.
-// OTP source: `lib/stdlib/src/rand.erl` `seed_s/1`, `seed_s/2`,
-// `uniform_s/1`, `uniform_s/2`.
 
 /// `rand:seed_s/1` -- return a fresh state from an alg atom or existing state.
-///
-/// Unlike `rand:seed/1` this does NOT store anything in the process dict.
-/// Returns `State :: state()`.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `seed_s/1`.
 #[bif(module = "rand", name = "seed_s", arity = 1, cost = 5)]
 pub fn bif_rand_seed_s_1(arg: Term) -> Result<Term, Exception> {
-    // Identical logic to seed/1 but we skip the pdict write. The state is
-    // simply returned -- the caller owns it. Auto-seed uses system time only
-    // (no pid mix needed since we are not associating with a process).
     let state = match &arg.0 {
-        Repr::Atom(_) => {
+        Repr::Atom(a) => {
+            let alg = Alg::from_str(a.atom().as_str()).unwrap_or(Alg::Exsss);
             use std::time::{SystemTime, UNIX_EPOCH};
             let seed = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0xcafef00d_deadbeef);
-            state_from_seed_u64(seed)
+            let words = match alg {
+                Alg::Exsss => exsss_seed_int(seed),
+                Alg::Exrop => exrop_seed_int(seed),
+            };
+            pack(words, alg)
         }
         Repr::Tuple(_) => decode_state_tuple(&arg)?,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    Ok(state_tuple(state))
+    Ok(packed_to_tuple(&state))
 }
 
 /// `rand:seed_s/2` -- return a fresh state from `(Alg, Seed)` without pdict write.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `seed_s/2`.
 #[bif(module = "rand", name = "seed_s", arity = 2, cost = 5)]
-pub fn bif_rand_seed_s_2(_alg: Term, seed: Term) -> Result<Term, Exception> {
-    let seed_u64 = fold_seed(&seed)?;
-    let state = state_from_seed_u64(seed_u64);
-    Ok(state_tuple(state))
+pub fn bif_rand_seed_s_2(alg_term: Term, seed: Term) -> Result<Term, Exception> {
+    let alg = match &alg_term.0 {
+        Repr::Atom(a) => Alg::from_str(a.atom().as_str()).unwrap_or(Alg::Exsss),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let state = parse_seed(alg, &seed)?;
+    Ok(packed_to_tuple(&state))
 }
 
 /// `rand:uniform_s/1` -- `{Float, NewState}` from a state.
-///
-/// Returns a float in `[0.0, 1.0)` and the updated state tuple. Does not
-/// touch the process dictionary.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `uniform_s/1`.
 #[bif(module = "rand", name = "uniform_s", arity = 1, cost = 5)]
 pub fn bif_rand_uniform_s_1(s_term: Term) -> Result<Term, Exception> {
     let mut s = decode_state_tuple(&s_term)?;
-    let f = next_f64(&mut s);
+    let f = next_float(&mut s);
     Ok(Term(Repr::Tuple(vec![
         Term(Repr::Float(f)),
-        state_tuple(s),
+        packed_to_tuple(&s),
     ])))
 }
 
 /// `rand:uniform_s/2` -- `{Int, NewState}` from `(N, State)`.
 ///
-/// Returns an integer in `1..=N` and the updated state tuple.
-///
 /// OTP source: `lib/stdlib/src/rand.erl` `uniform_s/2`.
 #[bif(module = "rand", name = "uniform_s", arity = 2, cost = 5)]
 pub fn bif_rand_uniform_s_2(n: Term, s_term: Term) -> Result<Term, Exception> {
     let n = match &n.0 {
-        Repr::Int(i) if *i >= 1 => *i,
+        Repr::Int(i) if *i >= 1 => *i as u64,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let mut s = decode_state_tuple(&s_term)?;
-    let v = next_u64(&mut s);
+    let v = next_u64_val(&mut s);
     Ok(Term(Repr::Tuple(vec![
-        Term(Repr::Int((v % (n as u64)) as i64 + 1)),
-        state_tuple(s),
+        Term(Repr::Int((v % n) as i64 + 1)),
+        packed_to_tuple(&s),
     ])))
 }
 
@@ -525,15 +739,109 @@ mod tests {
         Pid::new(pid)
     }
 
+    // -----------------------------------------------------------------------
+    // OTP byte-stream parity -- exsss, seed {1,2,3}
+    // -----------------------------------------------------------------------
+    //
+    // Reference values captured from OTP 29.0.1:
+    //
+    //   S = rand:seed_s(exsss, {1,2,3}),
+    //   lists:foldl(fun(_, {Acc, State}) ->
+    //       {F, NS} = rand:uniform_s(State), {Acc ++ [F], NS}
+    //   end, {[], S}, lists:seq(1,10)).
+    //
+    // Floats:
+    //   [0.5455598952593053, 0.6039309974353404, 0.6684893034823949,
+    //    0.22520431389287532, 0.5663557355891508, 0.1256381703649364,
+    //    0.2900703300197285, 0.07830368063292092, 0.07073106510456817,
+    //    0.815915577758553]
+
+    #[test]
+    fn otp_parity_exsss_seed_1_2_3_floats() {
+        let seed = Term(Repr::Tuple(vec![
+            Term(Repr::Int(1)),
+            Term(Repr::Int(2)),
+            Term(Repr::Int(3)),
+        ]));
+        let mut s =
+            bif_rand_seed_s_2_inner(atom_named("exsss"), seed).expect("seed_s/2 must succeed");
+
+        let expected: &[f64] = &[
+            0.5455598952593053,
+            0.6039309974353404,
+            0.6684893034823949,
+            0.22520431389287532,
+            0.5663557355891508,
+            0.1256381703649364,
+            0.2900703300197285,
+            0.07830368063292092,
+            0.07073106510456817,
+            0.815915577758553,
+        ];
+        for (i, &exp) in expected.iter().enumerate() {
+            let r = bif_rand_uniform_s_1_inner(s).expect("uniform_s/1 must succeed");
+            let Repr::Tuple(parts) = r.into_repr() else {
+                panic!("draw {} not a tuple", i);
+            };
+            let Repr::Float(got) = parts[0].clone().into_repr() else {
+                panic!("draw {} not a float", i);
+            };
+            s = parts[1].clone();
+            assert_eq!(
+                got, exp,
+                "draw {}: DREAM={} OTP={} (byte-stream divergence)",
+                i, got, exp
+            );
+        }
+    }
+
+    /// Integer draws via `uniform_s/2` with N=1_000_000.
+    ///
+    /// OTP reference (same seed {1,2,3}):
+    ///   [878027, 466641, 126475, 331639, 540331,
+    ///    298474,  37519, 890324, 700913, 388939]
+    #[test]
+    fn otp_parity_exsss_seed_1_2_3_ints() {
+        let seed = Term(Repr::Tuple(vec![
+            Term(Repr::Int(1)),
+            Term(Repr::Int(2)),
+            Term(Repr::Int(3)),
+        ]));
+        let mut s =
+            bif_rand_seed_s_2_inner(atom_named("exsss"), seed).expect("seed_s/2 must succeed");
+
+        let expected: &[i64] = &[
+            878027, 466641, 126475, 331639, 540331, 298474, 37519, 890324, 700913, 388939,
+        ];
+        for (i, &exp) in expected.iter().enumerate() {
+            let r = bif_rand_uniform_s_2_inner(Term(Repr::Int(1_000_000)), s)
+                .expect("uniform_s/2 must succeed");
+            let Repr::Tuple(parts) = r.into_repr() else {
+                panic!("draw {} not a tuple", i);
+            };
+            let Repr::Int(got) = parts[0].clone().into_repr() else {
+                panic!("draw {} not an int", i);
+            };
+            s = parts[1].clone();
+            assert_eq!(
+                got, exp,
+                "draw {}: DREAM={} OTP={} (integer byte-stream divergence)",
+                i, got, exp
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Structural / regression tests
+    // -----------------------------------------------------------------------
+
     #[test]
     fn seed_2_returns_state_tuple_shape() {
-        // The iter-46 stub returned the atom `ok`; this test pins the
-        // BEAM-compat-correct shape -- a 2-tuple of {Handler, AlgState}.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
         let result = bif_rand_seed_2_inner(
             &caller,
-            atom_named("default"),
+            atom_named("exsss"),
             Term(Repr::Int(4711)),
             &mut table,
         )
@@ -546,7 +854,7 @@ mod tests {
         let Repr::Tuple(alg_state) = &parts[1].0 else {
             panic!("alg_state should be a tuple");
         };
-        assert_eq!(alg_state.len(), 4, "Xoshiro256++ state has four words");
+        assert_eq!(alg_state.len(), 2, "exsss state has two words");
     }
 
     #[test]
@@ -573,13 +881,11 @@ mod tests {
 
     #[test]
     fn seed_2_makes_uniform_reproducible() {
-        // Seeding twice with the same value must produce the same
-        // first draw -- otherwise the "seed" is theater.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
         bif_rand_seed_2_inner(
             &caller,
-            atom_named("default"),
+            atom_named("exsss"),
             Term(Repr::Int(12345)),
             &mut table,
         )
@@ -593,7 +899,7 @@ mod tests {
         };
         bif_rand_seed_2_inner(
             &caller,
-            atom_named("default"),
+            atom_named("exsss"),
             Term(Repr::Int(12345)),
             &mut table,
         )
@@ -610,14 +916,11 @@ mod tests {
 
     #[test]
     fn uniform_0_returns_float_in_unit_interval() {
-        // Pre-fix `uniform/1` always returned `1`; the float arity needs
-        // the same "actually random" guarantee -- and the OTP-typed
-        // [0.0, 1.0) range.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
         bif_rand_seed_2_inner(
             &caller,
-            atom_named("default"),
+            atom_named("exsss"),
             Term(Repr::Int(99)),
             &mut table,
         )
@@ -635,16 +938,10 @@ mod tests {
 
     #[test]
     fn uniform_0_varies_across_calls() {
-        // Two consecutive draws from a freshly-seeded PRNG must differ.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(
-            &caller,
-            atom_named("default"),
-            Term(Repr::Int(7)),
-            &mut table,
-        )
-        .unwrap();
+        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term(Repr::Int(7)), &mut table)
+            .unwrap();
         let a = match bif_rand_uniform_0_inner(&caller, &mut table)
             .unwrap()
             .into_repr()
@@ -675,10 +972,7 @@ mod tests {
                 };
                 assert!(
                     (1..=n).contains(&v),
-                    "uniform/{}) -> {} out of range [1..={}]",
-                    n,
-                    v,
-                    n
+                    "uniform/{n}) -> {v} out of range [1..={n}]"
                 );
             }
         }
@@ -686,7 +980,6 @@ mod tests {
 
     #[test]
     fn uniform_1_rejects_non_positive() {
-        // OTP raises badarg for N =< 0.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
         let err = bif_rand_uniform_1_inner(&caller, Term(Repr::Int(0)), &mut table).unwrap_err();
@@ -697,8 +990,6 @@ mod tests {
 
     #[test]
     fn seed_2_accepts_three_tuple_seed() {
-        // OTP's `seed/0` type allows `{int(), int(), int()}` -- e.g.
-        // `erlang:timestamp()`. Folding it must not crash.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
         let three = Term(Repr::Tuple(vec![
@@ -707,7 +998,7 @@ mod tests {
             Term(Repr::Int(3)),
         ]));
         let result =
-            bif_rand_seed_2_inner(&caller, atom_named("default"), three, &mut table).unwrap();
+            bif_rand_seed_2_inner(&caller, atom_named("exsss"), three, &mut table).unwrap();
         let Repr::Tuple(_) = &result.0 else {
             panic!("seed/2 must return a tuple");
         };
@@ -715,14 +1006,11 @@ mod tests {
 
     #[test]
     fn seed_1_round_trip_reproduces_stream() {
-        // Save a state, draw some numbers, restore the state, redraw -
-        // must match. This is the "state-passing API works" smoke check
-        // even though the public uniform/0 reads per-process state.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
         let s0 = bif_rand_seed_2_inner(
             &caller,
-            atom_named("default"),
+            atom_named("exsss"),
             Term(Repr::Int(42)),
             &mut table,
         )
@@ -735,7 +1023,6 @@ mod tests {
             Repr::Float(f) => f,
             _ => panic!(),
         };
-        // Restore.
         bif_rand_seed_1_inner(&caller, s0, &mut table).unwrap();
         let b1 = match bif_rand_uniform_0_inner(&caller, &mut table).unwrap().0 {
             Repr::Float(f) => f,
@@ -751,18 +1038,11 @@ mod tests {
 
     #[test]
     fn distinct_processes_observe_independent_streams() {
-        // Two processes seeded with the same value must produce the same
-        // sequence; without the per-process split they would step each
-        // other's stream and observe a different sequence at the second
-        // process. Pins the per-process invariant the previous
-        // thread_local form violated.
         let mut table = make_table();
         let p1 = spawn_pid(&mut table);
         let p2 = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&p1, atom_named("default"), Term(Repr::Int(123)), &mut table)
-            .unwrap();
-        bif_rand_seed_2_inner(&p2, atom_named("default"), Term(Repr::Int(123)), &mut table)
-            .unwrap();
+        bif_rand_seed_2_inner(&p1, atom_named("exsss"), Term(Repr::Int(123)), &mut table).unwrap();
+        bif_rand_seed_2_inner(&p2, atom_named("exsss"), Term(Repr::Int(123)), &mut table).unwrap();
         let p1_draws: Vec<f64> = (0..4)
             .map(
                 |_| match bif_rand_uniform_0_inner(&p1, &mut table).unwrap().0 {
@@ -788,8 +1068,7 @@ mod tests {
 
     #[test]
     fn seed_s_1_with_atom_returns_valid_state() {
-        let state = bif_rand_seed_s_1_inner(atom_named("default")).unwrap();
-        // Must be a valid state tuple that uniform_s/1 can consume.
+        let state = bif_rand_seed_s_1_inner(atom_named("exsss")).unwrap();
         let result = bif_rand_uniform_s_1_inner(state).unwrap();
         let Repr::Tuple(parts) = &result.0 else {
             panic!("uniform_s/1 must return a 2-tuple");
@@ -805,7 +1084,6 @@ mod tests {
     fn seed_s_2_with_seed_is_reproducible() {
         let s0 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(99))).unwrap();
         let s1 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(99))).unwrap();
-        // Same seed -> same state -> same first draw.
         let result0 = bif_rand_uniform_s_1_inner(s0).unwrap();
         let result1 = bif_rand_uniform_s_1_inner(s1).unwrap();
         let Repr::Tuple(p0) = &result0.0 else {
@@ -819,7 +1097,7 @@ mod tests {
 
     #[test]
     fn uniform_s_1_returns_float_in_unit_interval() {
-        let state = bif_rand_seed_s_2_inner(atom_named("default"), Term(Repr::Int(7))).unwrap();
+        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(7))).unwrap();
         let result = bif_rand_uniform_s_1_inner(state).unwrap();
         let Repr::Tuple(parts) = &result.0 else {
             panic!()
@@ -832,7 +1110,7 @@ mod tests {
 
     #[test]
     fn uniform_s_2_returns_int_in_range() {
-        let state = bif_rand_seed_s_2_inner(atom_named("default"), Term(Repr::Int(42))).unwrap();
+        let state = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(42))).unwrap();
         let result = bif_rand_uniform_s_2_inner(Term(Repr::Int(100)), state).unwrap();
         let Repr::Tuple(parts) = &result.0 else {
             panic!()
@@ -845,10 +1123,7 @@ mod tests {
 
     #[test]
     fn uniform_s_state_chain_produces_advancing_stream() {
-        // Chaining uniform_s/1 through successive NewState values produces
-        // an advancing independent stream. Two consecutive draws must differ
-        // (with overwhelming probability).
-        let s0 = bif_rand_seed_s_2_inner(atom_named("default"), Term(Repr::Int(1))).unwrap();
+        let s0 = bif_rand_seed_s_2_inner(atom_named("exsss"), Term(Repr::Int(1))).unwrap();
         let r0 = bif_rand_uniform_s_1_inner(s0).unwrap();
         let Repr::Tuple(p0) = r0.into_repr() else {
             panic!()
@@ -864,9 +1139,6 @@ mod tests {
 
     #[test]
     fn lazy_seed_independent_across_processes() {
-        // No explicit seed: the lazy default mixes pid hash so two
-        // processes started in the same nanosecond still observe
-        // independent streams.
         let mut table = make_table();
         let p1 = spawn_pid(&mut table);
         let p2 = spawn_pid(&mut table);
@@ -878,9 +1150,97 @@ mod tests {
             Repr::Float(f) => f,
             _ => panic!(),
         };
-        // Extremely unlikely that two distinct pids hash to the same
-        // 64-bit value with the same system time; a regression that
-        // dropped the pid-mix would make these equal.
         assert_ne!(p1_first, p2_first);
+    }
+
+    // -----------------------------------------------------------------------
+    // export_seed/0
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn export_seed_undefined_before_any_seed() {
+        let mut table = make_table();
+        let caller = spawn_pid(&mut table);
+        let result = bif_rand_export_seed_0_inner(&caller, &mut table).unwrap();
+        assert!(
+            matches!(result.0, Repr::Atom(_)),
+            "export_seed/0 must return undefined before any seed"
+        );
+    }
+
+    #[test]
+    fn export_seed_returns_algorithm_and_state_after_seed() {
+        let mut table = make_table();
+        let caller = spawn_pid(&mut table);
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term(Repr::Int(4711)),
+            &mut table,
+        )
+        .unwrap();
+        let result = bif_rand_export_seed_0_inner(&caller, &mut table).unwrap();
+        let Repr::Tuple(parts) = &result.0 else {
+            panic!("export_seed/0 must return a 2-tuple after seed/2");
+        };
+        assert_eq!(parts.len(), 2);
+        assert!(
+            matches!(parts[0].0, Repr::Atom(_)),
+            "first element is alg atom"
+        );
+        assert!(
+            matches!(parts[1].0, Repr::Tuple(_)),
+            "second element is alg_state tuple"
+        );
+    }
+
+    #[test]
+    fn export_seed_round_trips_through_seed_s() {
+        let mut table = make_table();
+        let caller = spawn_pid(&mut table);
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term(Repr::Int(12345)),
+            &mut table,
+        )
+        .unwrap();
+        let exported = bif_rand_export_seed_0_inner(&caller, &mut table).unwrap();
+        let Repr::Float(direct_draw) = bif_rand_uniform_0_inner(&caller, &mut table).unwrap().0
+        else {
+            panic!();
+        };
+        let state = bif_rand_seed_s_1_inner(exported).unwrap();
+        let via_state = bif_rand_uniform_s_1_inner(state).unwrap();
+        let Repr::Tuple(parts) = &via_state.0 else {
+            panic!()
+        };
+        let Repr::Float(via_draw) = &parts[0].0 else {
+            panic!()
+        };
+        assert_eq!(
+            direct_draw, *via_draw,
+            "export -> seed_s -> uniform_s must reproduce the same draw"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // exrop algorithm
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn exrop_seed_produces_valid_state_and_stream() {
+        let seed = Term(Repr::Int(42));
+        let s0 = bif_rand_seed_s_2_inner(atom_named("exrop"), seed).unwrap();
+        let Repr::Tuple(parts) = &s0.0 else {
+            panic!("exrop state must be a tuple");
+        };
+        assert_eq!(parts.len(), 2);
+        let r = bif_rand_uniform_s_1_inner(s0).unwrap();
+        let Repr::Tuple(p) = &r.0 else { panic!() };
+        let Repr::Float(f) = &p[0].0 else {
+            panic!("exrop draw must be float");
+        };
+        assert!((0.0..1.0).contains(f));
     }
 }
