@@ -231,7 +231,7 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
                 Term(Repr::Pid(target.pid.clone())),
                 Term(Repr::Atom(normal_atom)),
             ]));
-            observer.mailbox.push(down_msg);
+            observer.push_with_token(down_msg, None);
 
             let expected_len: usize = entry.expected_value.parse().unwrap_or_else(|_| {
                 panic!(
@@ -268,7 +268,7 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
                 Term(Repr::Pid(target.pid.clone())),
                 Term(Repr::Atom(normal_atom)),
             ]));
-            observer.mailbox.push(down_msg);
+            observer.push_with_token(down_msg, None);
             assert_eq!(
                 observer.mailbox.len(),
                 1,

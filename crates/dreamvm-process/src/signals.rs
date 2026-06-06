@@ -305,7 +305,7 @@ impl SignalDispatch {
             // OTP: `demonitor(Ref, [flush])` scans both the inner message
             // queue and the outer signal queue for matching DOWN signals.
             // DREAM mirrors this by scrubbing both storage locations.
-            flush_down_message(&mut observer.mailbox, monitor_ref);
+            flush_down_message(observer, monitor_ref);
             observer.signal_queue.flush_down_signal(monitor_ref);
         }
     }
@@ -314,13 +314,21 @@ impl SignalDispatch {
     // Send
     // -----------------------------------------------------------------------
 
-    /// Enqueue a message into `target`'s mailbox.
+    /// Enqueue a message into `target`'s mailbox (no seq_trace token).
+    ///
+    /// Used for system-generated messages (EXIT, DOWN, nodeup, io replies, etc.)
+    /// that do not participate in seq_trace propagation. The token slot is
+    /// always `None` so the positional invariant between `mailbox` and
+    /// `mailbox_tokens` is preserved.
+    ///
+    /// User-facing `!` sends go through `ProcessTable::deliver_send` which uses
+    /// `send_with_token` and propagates the sender's seq_trace token.
     ///
     /// The message is deep-cloned if necessary; at v0.2 `Term` is an owned
     /// tree so the clone is implicit (the caller moves or clones the `Term`).
     /// Cross-process memory isolation is maintained by the Rust ownership model.
     pub fn send(target: &mut Process, msg: Term) {
-        target.mailbox.push(msg);
+        target.push_with_token(msg, None);
     }
 
     // -----------------------------------------------------------------------
@@ -394,7 +402,7 @@ impl SignalDispatch {
             if target.flags.trap_exit {
                 let reason_term = reason.term_clone(atom_table);
                 let msg = exit_message(from_pid, reason_term, atom_table);
-                target.mailbox.push(msg);
+                target.push_with_token(msg, None);
                 // Waiting process wakes up to receive the message.
                 if target.status == ProcessStatus::Waiting {
                     target.status = ProcessStatus::Runnable;
@@ -429,7 +437,7 @@ impl SignalDispatch {
                 reason.term_clone(atom_table)
             };
             let msg = exit_message(from_pid, reason_term, atom_table);
-            target.mailbox.push(msg);
+            target.push_with_token(msg, None);
             if target.status == ProcessStatus::Waiting {
                 target.status = ProcessStatus::Runnable;
             }
@@ -544,21 +552,26 @@ impl SignalDispatch {
 /// Used by `demonitor(Ref, [flush])` on both the live-target and dead-target
 /// paths -- a dead target has already queued the DOWN, and the post-reply
 /// `gen_server:call` demonitor must scrub it.
-pub(crate) fn flush_down_message(mailbox: &mut Mailbox, target_ref: &ErlRef) {
+pub(crate) fn flush_down_message(proc: &mut Process, target_ref: &ErlRef) {
     // Scan the entire mailbox (save-pointer bypass via a full scan).
-    // `Mailbox::drain` takes ownership; swap with a fresh mailbox, drain,
-    // filter, and re-push into the original.
+    // `Mailbox::drain` takes ownership; swap with a fresh mailbox and token
+    // queue, drain, filter, and re-push into the originals.
+    //
+    // The token queue must be kept in sync with the mailbox: when we drop a
+    // DOWN message we also drop the corresponding (always None) token entry.
+    // System-generated DOWN messages never carry a seq_trace token, but the
+    // positional invariant between `mailbox` and `mailbox_tokens` must hold.
     let target_down = Ref::new(target_ref.clone());
     let mut found = false;
-    // Take the mailbox contents by swapping with an empty one.
-    let old_mailbox = std::mem::replace(mailbox, Mailbox::new());
-    for msg in old_mailbox.drain() {
+    let old_mailbox = std::mem::replace(&mut proc.mailbox, Mailbox::new());
+    let old_tokens = std::mem::take(&mut proc.mailbox_tokens);
+    for (msg, tok) in old_mailbox.drain().zip(old_tokens) {
         if !found && is_down_for_ref(&msg, &target_down) {
-            // Drop the first matching DOWN message.
+            // Drop the first matching DOWN message (and its token slot).
             found = true;
             continue;
         }
-        mailbox.push(msg);
+        proc.push_with_token(msg, tok);
     }
 }
 
@@ -1284,7 +1297,7 @@ mod tests {
             Term(Repr::Pid(target.pid.clone())),
             Term(Repr::Atom(at.intern("normal").unwrap())),
         ]));
-        observer.mailbox.push(not_down);
+        observer.push_with_token(not_down, None);
         assert_eq!(observer.mailbox.len(), 1);
 
         // demonitor with flush must NOT remove the non-DOWN tuple.
@@ -1314,7 +1327,7 @@ mod tests {
             Term(Repr::Pid(target.pid.clone())),
             Term(Repr::Atom(at.intern("normal").unwrap())),
         ]));
-        observer.mailbox.push(down);
+        observer.push_with_token(down, None);
         assert_eq!(observer.mailbox.len(), 1);
 
         // demonitor with flush should remove the DOWN message.

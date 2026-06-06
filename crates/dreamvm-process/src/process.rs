@@ -19,7 +19,7 @@
 //! - `flags`: process flags (`trap_exit`, `min_heap_size`, `priority`).
 //! - `status`: current lifecycle state.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -541,9 +541,9 @@ pub struct ProcessFlags {
     ///
     /// `None` means no token is set; `seq_trace_info/1` returns `[]` for the
     /// queried component in that state. `Some(token)` carries the live token
-    /// state set via `seq_trace/2`. The token is normally propagated through
-    /// send/receive automatically; at v0.6 that propagation is not yet wired
-    /// (the token is per-process state only).
+    /// state set via `seq_trace/2`. The token is propagated through local-node
+    /// send/receive automatically at v0.6 (see `ProcessTable::deliver_send`
+    /// and `Process::apply_inbound_seq_trace_token`).
     ///
     /// OTP source: `erts/emulator/beam/erl_process.h::SEQ_TRACE_TOKEN(c_p)`;
     /// `erts/emulator/beam/bif.c::seq_trace_2`.
@@ -566,10 +566,16 @@ pub struct SeqTraceToken {
     /// is accepted and stored as 0 with a deferred-shape note.
     pub label: i64,
 
-    /// Previous serial value in the `{Previous, Current}` pair. At v0.6 the
-    /// runtime does not auto-increment on send/receive (propagation deferred).
+    /// Previous serial value in the `{Previous, Current}` pair.
+    ///
+    /// OTP field: `SEQ_TRACE_TOKEN_LASTCNT`. Updated at send time to the
+    /// pre-increment value of `serial_curr` (`seq_trace_update_serial` sets
+    /// `lastcnt = seq_trace_lastcnt` before incrementing the clock).
     pub serial_prev: i64,
     /// Current serial value in the `{Previous, Current}` pair.
+    ///
+    /// OTP field: `SEQ_TRACE_TOKEN_SERIAL`. Incremented at send time by
+    /// `seq_trace_update_serial` (`++seq_trace_clock`).
     pub serial_curr: i64,
 
     /// `send` flag: when set, send operations emit a seq_trace SEND event.
@@ -584,6 +590,30 @@ pub struct SeqTraceToken {
     pub monotonic_timestamp: bool,
     /// `strict_monotonic_timestamp` flag: emit strict monotonic timestamps.
     pub strict_monotonic_timestamp: bool,
+}
+
+impl SeqTraceToken {
+    /// Advance the serial as required by OTP's `seq_trace_update_serial`.
+    ///
+    /// On each send, OTP does:
+    /// ```c
+    /// SEQ_TRACE_TOKEN_SENDER(p) = p->common.id;
+    /// SEQ_TRACE_TOKEN_SERIAL(p) = make_small(++(p->seq_trace_clock));
+    /// SEQ_TRACE_TOKEN_LASTCNT(p) = make_small(p->seq_trace_lastcnt);
+    /// ```
+    /// where `seq_trace_lastcnt` is the value of `seq_trace_clock` *before*
+    /// the increment. In DREAM terms: `serial_prev = serial_curr` (capture the
+    /// old value as lastcnt), then `serial_curr += 1`.
+    ///
+    /// The updated token is then cloned into the message; the sender retains
+    /// the updated state so subsequent sends from the same process continue
+    /// incrementing from the same clock.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_trace.c:920` `seq_trace_update_serial`.
+    pub fn update_serial_for_send(&mut self) {
+        self.serial_prev = self.serial_curr;
+        self.serial_curr = self.serial_curr.saturating_add(1);
+    }
 }
 
 impl Default for ProcessFlags {
@@ -1192,7 +1222,47 @@ pub struct Process {
     ///
     /// OTP source: `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`;
     /// `erl_bif_info.c::process_info_aux` `ERTS_PI_IX_LAST_CALLS`.
-    pub last_calls: std::collections::VecDeque<(AtomIndex, AtomIndex, u32)>,
+    pub last_calls: VecDeque<(AtomIndex, AtomIndex, u32)>,
+
+    /// Parallel token queue for seq_trace token propagation.
+    ///
+    /// Each element corresponds positionally to the message at the same index
+    /// in `mailbox`. `Some(token)` means the message was sent by a process
+    /// with an active seq_trace token; `None` means no token was attached.
+    ///
+    /// # Protocol
+    ///
+    /// **Send path** (`ProcessTable::send_with_token`): if the sending
+    /// process's `flags.seq_trace_token` is `Some`, the token's serial is
+    /// incremented (OTP: `seq_trace_update_serial`), and the updated token
+    /// clone is pushed here alongside the message. Otherwise `None` is pushed.
+    ///
+    /// **Receive path** (`op_remove_message`): after `mailbox.consume_current()`
+    /// the receiver calls `Process::pop_mailbox_token()` which removes the
+    /// head of this queue. If the result is `Some(token)`, the token is
+    /// installed on the receiver's `flags.seq_trace_token` and its serial
+    /// counters are updated per OTP `remove_message` semantics:
+    /// `serial_prev = token.serial_curr` (i.e. lastcnt = what the sender's
+    /// serial was), and `serial_curr` advances if the token's `serial_curr`
+    /// exceeds the current `serial_curr`.
+    ///
+    /// # Invariant
+    ///
+    /// `mailbox_tokens.len() == mailbox.len()` at all times where the process
+    /// is at a stable scheduling boundary (not mid-signal-drain). Both queues
+    /// are pushed together in `send_with_token` and popped together when
+    /// `consume_current`/`flush_down_message` remove a message.
+    ///
+    /// # Cross-node
+    ///
+    /// Local-node propagation only at v0.6. Cross-node token embedding
+    /// (DOP_SEQ_TRACE_TOKEN augmentation on the dist wire) is a follow-on
+    /// backlog entry. Remote sends push `None` here.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_message.c:739` (send path,
+    /// `seq_trace_update_serial` + token embed); `emu/msg_instrs.tab:179`
+    /// (receive path, `SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`).
+    pub mailbox_tokens: VecDeque<Option<SeqTraceToken>>,
 }
 
 /// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
@@ -1259,7 +1329,8 @@ impl Process {
             rand_state: None,
             initial_call: None,
             reductions: 0,
-            last_calls: std::collections::VecDeque::new(),
+            last_calls: VecDeque::new(),
+            mailbox_tokens: VecDeque::new(),
         }
     }
 
@@ -1335,6 +1406,72 @@ impl Process {
             self.last_calls.pop_front();
         }
         self.last_calls.push_back((module, function, arity));
+    }
+
+    /// Push a message + optional seq_trace token into the process mailbox.
+    ///
+    /// This is the primary mailbox-write entry point for all send paths that
+    /// may carry a seq_trace token. The `token` argument is the sender's token
+    /// snapshot **after** `seq_trace_update_serial` has been applied (i.e.
+    /// `serial_curr` has already been incremented on the sender's side before
+    /// this call).
+    ///
+    /// A `None` token is pushed for messages that carry no seq_trace context
+    /// (remote sends, system messages, timer messages, etc.).
+    ///
+    /// OTP analogue: `erts_queue_message` attaches `ERL_MESSAGE_TOKEN(mp)` to
+    /// the `ErlMessage` struct (`erl_message.c:802`); DREAM uses a parallel
+    /// `VecDeque` for the same purpose.
+    pub fn push_with_token(&mut self, msg: dreamvm_term::Term, token: Option<SeqTraceToken>) {
+        self.mailbox.push(msg);
+        self.mailbox_tokens.push_back(token);
+    }
+
+    /// Pop the seq_trace token for the next-to-be-consumed mailbox slot.
+    ///
+    /// Must be called immediately after `mailbox.consume_current()` (which
+    /// removes the message at the save pointer). Returns the token that was
+    /// attached to that message, if any.
+    ///
+    /// If the token queue is shorter than the mailbox (e.g. because messages
+    /// were pushed via the legacy `mailbox.push` path or the queues drifted
+    /// due to a bug), returns `None` defensively.
+    ///
+    /// OTP analogue: reading `ERL_MESSAGE_TOKEN(msgp)` on the matched
+    /// `ErlMessage` in `remove_message` (`emu/msg_instrs.tab:179`).
+    pub fn pop_mailbox_token(&mut self) -> Option<SeqTraceToken> {
+        self.mailbox_tokens.pop_front().flatten()
+    }
+
+    /// Apply a received seq_trace token to this process's own token state.
+    ///
+    /// Called on the receive side after a token arrives in a message. This
+    /// mirrors OTP's `remove_message` token-install logic:
+    ///
+    /// 1. The receiver's seq_trace token is replaced by the inbound token.
+    /// 2. `serial_prev` is set to the token's `serial_curr` (OTP:
+    ///    `c_p->seq_trace_lastcnt = unsigned_val(SEQ_TRACE_TOKEN_SERIAL(c_p))`
+    ///    at `msg_instrs.tab:195`).
+    /// 3. If the token's `serial_curr` > receiver's current `serial_curr`,
+    ///    the receiver's `serial_curr` is advanced (OTP:
+    ///    `if (c_p->seq_trace_clock < ...) c_p->seq_trace_clock = ...`
+    ///    at `msg_instrs.tab:196-198`).
+    ///
+    /// OTP source: `emu/msg_instrs.tab:179-199`.
+    pub fn apply_inbound_seq_trace_token(&mut self, mut token: SeqTraceToken) {
+        // OTP `msg_instrs.tab:195`: lastcnt <- serial of the arriving token.
+        // In DREAM terms: serial_prev <- token.serial_curr (the sender's final
+        // serial at the time it sent this message).
+        let arriving_serial = token.serial_curr;
+        token.serial_prev = arriving_serial;
+
+        // OTP `msg_instrs.tab:196-198`: advance clock if the arriving serial
+        // exceeds our current clock (serial_curr in DREAM terms).
+        if arriving_serial > self.flags.seq_trace_token.as_ref().map_or(0, |t| t.serial_curr) {
+            token.serial_curr = arriving_serial;
+        }
+
+        self.flags.seq_trace_token = Some(token);
     }
 }
 
