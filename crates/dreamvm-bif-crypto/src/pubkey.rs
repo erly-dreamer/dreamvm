@@ -49,7 +49,7 @@ use crate::hash::{atom_badarg, atom_notsup, flatten_iodata};
 // key_integer() helpers
 // ---------------------------------------------------------------------------
 
-fn key_integer_to_biguint(t: &Term) -> Result<BigUint, Exception> {
+pub(crate) fn key_integer_to_biguint(t: &Term) -> Result<BigUint, Exception> {
     match &t.0 {
         Repr::Binary(b) => Ok(BigUint::from_bytes_be(b)),
         Repr::Int(n) if *n >= 0 => Ok(BigUint::from(*n as u64)),
@@ -100,7 +100,7 @@ fn collect_list(t: &Term) -> Result<Vec<Term>, Exception> {
 
 /// Convert our `num_bigint::BigUint` to the `rsa` crate's internal `BigUint`
 /// (which is `num-bigint-dig`) by going through bytes.
-fn to_rsa_biguint(n: &BigUint) -> rsa::BigUint {
+pub(crate) fn to_rsa_biguint(n: &BigUint) -> rsa::BigUint {
     rsa::BigUint::from_bytes_be(&n.to_bytes_be())
 }
 

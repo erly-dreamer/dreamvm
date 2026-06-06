@@ -1,0 +1,448 @@
+//! Tests for `crypto:generate_key/{2,3}` -- ECDH, RSA, DH.
+//!
+//! These tests exercise key shapes and basic round-trip properties.
+//! They do not compare against a fixed OTP oracle because key generation
+//! is randomised; instead they assert structural invariants:
+//!
+//! - ECDH P-256: public key is 65 bytes (uncompressed SEC1), private is 32 bytes.
+//! - ECDH P-384: public key is 97 bytes (uncompressed SEC1), private is 48 bytes.
+//! - RSA 2048: {[E,N], [E,N,D,...]} round-trips through public_encrypt/private_decrypt.
+//! - DH: Pub == G^Priv mod P.
+//! - 3-arity form: re-derives the same public point from a known private scalar.
+//!
+//! OTP source: `lib/crypto/src/crypto.erl:generate_key/{2,3}`,
+//!             `lib/crypto/c_src/ec.c:ec_generate_key_nif`,
+//!             `lib/crypto/c_src/dh.c:dh_generate_key_nif`,
+//!             `lib/crypto/c_src/rsa.c:rsa_generate_key_nif`.
+
+use dreamvm_bif_crypto::BifTable;
+use dreamvm_error::BifReturn;
+use dreamvm_term::{Repr, Term};
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom_term(s: &str) -> Term {
+    let a: Atom = s.parse().expect("valid atom");
+    Term::atom(a)
+}
+
+fn int_term(n: i64) -> Term {
+    Term(Repr::Int(n))
+}
+
+fn bin_term(b: Vec<u8>) -> Term {
+    Term(Repr::Binary(b))
+}
+
+fn nil() -> Term {
+    Term(Repr::Nil)
+}
+
+fn cons(head: Term, tail: Term) -> Term {
+    Term(Repr::Cons(Box::new((head, tail))))
+}
+
+fn list2(a: Term, b: Term) -> Term {
+    cons(a, cons(b, nil()))
+}
+
+fn tuple2(a: Term, b: Term) -> Term {
+    Term(Repr::Tuple(vec![a, b]))
+}
+
+fn unwrap_result(
+    r: Result<BifReturn, dreamvm_error::Exception>,
+) -> Result<Term, dreamvm_error::Exception> {
+    r.map(|br| match br {
+        BifReturn::Term(t) => t,
+        BifReturn::Trap(_) => unreachable!("no Trap from generate_key"),
+        BifReturn::ApplyFunCall { .. } => unreachable!("no HO call from generate_key"),
+    })
+}
+
+fn unwrap_or_panic(r: Result<BifReturn, dreamvm_error::Exception>, context: &str) -> Term {
+    unwrap_result(r).unwrap_or_else(|e| panic!("{context}: exception {:?}", e.value))
+}
+
+/// Extract the two elements from a 2-tuple Term.
+fn unpack_tuple2(t: Term, context: &str) -> (Term, Term) {
+    match t.into_repr() {
+        Repr::Tuple(v) if v.len() == 2 => {
+            let mut iter = v.into_iter();
+            (iter.next().unwrap(), iter.next().unwrap())
+        }
+        other => panic!("{context}: expected 2-tuple, got {other:?}"),
+    }
+}
+
+/// Flatten a cons-list to a Vec<Term>.
+fn flatten_list(t: Term) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut cur = t;
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                out.push(head);
+                cur = tail;
+            }
+            other => panic!("flatten_list: not a proper list; got {other:?}"),
+        }
+    }
+    out
+}
+
+/// Extract bytes from a Binary Term.
+fn binary_bytes(t: Term, context: &str) -> Vec<u8> {
+    match t.into_repr() {
+        Repr::Binary(b) => b,
+        other => panic!("{context}: expected Binary, got {other:?}"),
+    }
+}
+
+/// Build a BigUint from a key_integer term (Binary = big-endian).
+fn term_to_biguint(t: &Term) -> num_bigint::BigUint {
+    match &t.0 {
+        Repr::Binary(b) => num_bigint::BigUint::from_bytes_be(b),
+        Repr::Int(n) if *n >= 0 => num_bigint::BigUint::from(*n as u64),
+        other => panic!("term_to_biguint: unexpected term {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ECDH P-256 tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn generate_key_ecdh_secp256r1_shapes() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table
+        .lookup("crypto", "generate_key", 2)
+        .expect("crypto:generate_key/2 must be registered");
+
+    let result = unwrap_or_panic(
+        bif_table.dispatch(bif_ref, &[atom_term("ecdh"), atom_term("secp256r1")]),
+        "generate_key(ecdh, secp256r1)",
+    );
+
+    let (pub_term, priv_term) = unpack_tuple2(result, "generate_key(ecdh, secp256r1)");
+    let pub_bytes = binary_bytes(pub_term, "ecdh p256 public key");
+    let priv_bytes = binary_bytes(priv_term, "ecdh p256 private key");
+
+    // OTP: uncompressed SEC1 point = 04 || X || Y = 65 bytes for P-256.
+    assert_eq!(
+        pub_bytes.len(),
+        65,
+        "P-256 public key must be 65 bytes (uncompressed SEC1)"
+    );
+    assert_eq!(
+        pub_bytes[0], 0x04,
+        "P-256 public key must start with 0x04 (uncompressed)"
+    );
+
+    // P-256 private scalar: 32 bytes (field order = 256 bits).
+    assert_eq!(priv_bytes.len(), 32, "P-256 private key must be 32 bytes");
+
+    eprintln!(
+        "generate_key_ecdh_secp256r1_shapes: pub={} priv={} bytes",
+        pub_bytes.len(),
+        priv_bytes.len()
+    );
+}
+
+#[test]
+fn generate_key_ecdh_secp384r1_shapes() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table
+        .lookup("crypto", "generate_key", 2)
+        .expect("crypto:generate_key/2 must be registered");
+
+    let result = unwrap_or_panic(
+        bif_table.dispatch(bif_ref, &[atom_term("ecdh"), atom_term("secp384r1")]),
+        "generate_key(ecdh, secp384r1)",
+    );
+
+    let (pub_term, priv_term) = unpack_tuple2(result, "generate_key(ecdh, secp384r1)");
+    let pub_bytes = binary_bytes(pub_term, "ecdh p384 public key");
+    let priv_bytes = binary_bytes(priv_term, "ecdh p384 private key");
+
+    // OTP: uncompressed SEC1 point = 04 || X || Y = 97 bytes for P-384.
+    assert_eq!(
+        pub_bytes.len(),
+        97,
+        "P-384 public key must be 97 bytes (uncompressed SEC1)"
+    );
+    assert_eq!(
+        pub_bytes[0], 0x04,
+        "P-384 public key must start with 0x04 (uncompressed)"
+    );
+
+    // P-384 private scalar: 48 bytes (field order = 384 bits).
+    assert_eq!(priv_bytes.len(), 48, "P-384 private key must be 48 bytes");
+
+    eprintln!(
+        "generate_key_ecdh_secp384r1_shapes: pub={} priv={} bytes",
+        pub_bytes.len(),
+        priv_bytes.len()
+    );
+}
+
+/// 3-arity: Re-derive public key from a known P-256 private scalar.
+/// Uses an arbitrary 32-byte scalar that is non-zero and less than the P-256
+/// order (the exact value does not matter for the structural test).
+#[test]
+fn generate_key_ecdh_secp256r1_rederive_3arity() {
+    let bif_table = BifTable::new();
+    let bif2_ref = bif_table
+        .lookup("crypto", "generate_key", 2)
+        .expect("crypto:generate_key/2 must be registered");
+    let bif3_ref = bif_table
+        .lookup("crypto", "generate_key", 3)
+        .expect("crypto:generate_key/3 must be registered");
+
+    // Generate a fresh key pair.
+    let fresh = unwrap_or_panic(
+        bif_table.dispatch(bif2_ref, &[atom_term("ecdh"), atom_term("secp256r1")]),
+        "generate_key/2 secp256r1",
+    );
+    let (pub1, priv_bytes_term) = unpack_tuple2(fresh, "fresh generate_key");
+
+    // Re-derive public key from the same private scalar using the 3-arity form.
+    let derived = unwrap_or_panic(
+        bif_table.dispatch(
+            bif3_ref,
+            &[atom_term("ecdh"), atom_term("secp256r1"), priv_bytes_term],
+        ),
+        "generate_key/3 secp256r1 rederive",
+    );
+    let (pub2, _priv2) = unpack_tuple2(derived, "rederived generate_key");
+
+    // Both public keys must be identical.
+    let pub1_bytes = binary_bytes(pub1, "pub1");
+    let pub2_bytes = binary_bytes(pub2, "pub2");
+    assert_eq!(
+        pub1_bytes, pub2_bytes,
+        "Re-deriving public key from the same private scalar must produce the same point"
+    );
+
+    eprintln!(
+        "generate_key_ecdh_secp256r1_rederive_3arity: round-trip OK ({} bytes)",
+        pub1_bytes.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// RSA 2048 tests
+// ---------------------------------------------------------------------------
+
+/// Generate an RSA 2048 key pair and verify round-trip via encrypt/decrypt.
+///
+/// NOTE: RSA 2048 generation is CPU-intensive (two prime searches).
+/// The test is correct but may be slow (~1-3 s on a typical workstation).
+#[test]
+fn generate_key_rsa_2048_round_trip() {
+    let bif_table = BifTable::new();
+
+    let gen_ref = bif_table
+        .lookup("crypto", "generate_key", 2)
+        .expect("generate_key/2 registered");
+    let enc_ref = bif_table
+        .lookup("crypto", "public_encrypt", 4)
+        .expect("public_encrypt/4 registered");
+    let dec_ref = bif_table
+        .lookup("crypto", "private_decrypt", 4)
+        .expect("private_decrypt/4 registered");
+
+    // Params = {2048, 65537}
+    let params = tuple2(int_term(2048), int_term(65537));
+
+    let result = unwrap_or_panic(
+        bif_table.dispatch(gen_ref, &[atom_term("rsa"), params]),
+        "generate_key(rsa, {2048, 65537})",
+    );
+
+    let (pub_list_term, priv_list_term) = unpack_tuple2(result, "generate_key rsa result");
+
+    // Public key list must have exactly 2 elements: [E, N].
+    let pub_items = flatten_list(pub_list_term.clone());
+    assert_eq!(
+        pub_items.len(),
+        2,
+        "RSA public key must be [E, N] (2 elements)"
+    );
+
+    // Private key list must have 3 or 8 elements.
+    let priv_items = flatten_list(priv_list_term.clone());
+    assert!(
+        priv_items.len() == 3 || priv_items.len() == 8,
+        "RSA private key must be [E,N,D] or [E,N,D,P1,P2,E1,E2,C], got {} elements",
+        priv_items.len()
+    );
+
+    // Round-trip: encrypt a short message with the public key, decrypt with private.
+    let plaintext: Vec<u8> = b"hello dreamvm rsa".to_vec();
+    let pt_term = bin_term(plaintext.clone());
+    // Options = [] (default PKCS1v1.5 padding).
+    let opts = nil();
+
+    let ciphertext_term = unwrap_or_panic(
+        bif_table.dispatch(
+            enc_ref,
+            &[atom_term("rsa"), pt_term, pub_list_term, opts.clone()],
+        ),
+        "public_encrypt",
+    );
+
+    let decrypted_term = unwrap_or_panic(
+        bif_table.dispatch(
+            dec_ref,
+            &[atom_term("rsa"), ciphertext_term, priv_list_term, opts],
+        ),
+        "private_decrypt",
+    );
+
+    let decrypted = binary_bytes(decrypted_term, "decrypted plaintext");
+    assert_eq!(
+        decrypted, plaintext,
+        "RSA encrypt/decrypt round-trip must recover original plaintext"
+    );
+
+    eprintln!(
+        "generate_key_rsa_2048_round_trip: {} elem pub, {} elem priv, round-trip OK",
+        pub_items.len(),
+        priv_items.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// DH tests
+// ---------------------------------------------------------------------------
+
+/// DH with a small known prime (P = 23, G = 5).
+/// Verifies Pub == G^Priv mod P.
+#[test]
+fn generate_key_dh_small_prime_verify_pub() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table
+        .lookup("crypto", "generate_key", 2)
+        .expect("generate_key/2 registered");
+
+    // Small but valid DH group: P = 23 (prime), G = 5.
+    let p_bytes = bin_term(vec![23u8]);
+    let g_bytes = bin_term(vec![5u8]);
+    let params = list2(p_bytes, g_bytes);
+
+    let result = unwrap_or_panic(
+        bif_table.dispatch(bif_ref, &[atom_term("dh"), params]),
+        "generate_key(dh, [23, 5])",
+    );
+
+    let (pub_term, priv_term) = unpack_tuple2(result, "generate_key dh result");
+
+    let p = num_bigint::BigUint::from(23u32);
+    let g = num_bigint::BigUint::from(5u32);
+
+    let pub_val = term_to_biguint(&pub_term);
+    let priv_val = term_to_biguint(&priv_term);
+
+    let expected_pub = g.modpow(&priv_val, &p);
+    assert_eq!(
+        pub_val, expected_pub,
+        "DH public key must equal G^Priv mod P. got={pub_val} expected={expected_pub}"
+    );
+
+    eprintln!(
+        "generate_key_dh_small_prime_verify_pub: priv={priv_val} pub={pub_val} == 5^{priv_val} mod 23"
+    );
+}
+
+/// DH 3-arity: supply a known private key and verify the public value.
+#[test]
+fn generate_key_dh_known_private_3arity() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table
+        .lookup("crypto", "generate_key", 3)
+        .expect("generate_key/3 registered");
+
+    // P = 23, G = 5, PrivKey = 6 -> Pub = 5^6 mod 23 = 15625 mod 23 = 8.
+    let p_bytes = bin_term(vec![23u8]);
+    let g_bytes = bin_term(vec![5u8]);
+    let params = list2(p_bytes, g_bytes);
+    let priv_key = bin_term(vec![6u8]);
+
+    let result = unwrap_or_panic(
+        bif_table.dispatch(bif_ref, &[atom_term("dh"), params, priv_key]),
+        "generate_key(dh, [23,5], 6)",
+    );
+
+    let (pub_term, priv_term) = unpack_tuple2(result, "generate_key dh 3-arity result");
+    let pub_val = term_to_biguint(&pub_term);
+    let priv_val = term_to_biguint(&priv_term);
+
+    // 5^6 = 15625.  15625 mod 23 = 15625 - 679*23 = 15625 - 15617 = 8.
+    assert_eq!(
+        pub_val,
+        num_bigint::BigUint::from(8u32),
+        "5^6 mod 23 must be 8, got {pub_val}"
+    );
+    assert_eq!(
+        priv_val,
+        num_bigint::BigUint::from(6u32),
+        "private key must be preserved as 6, got {priv_val}"
+    );
+
+    eprintln!("generate_key_dh_known_private_3arity: pub={pub_val} priv={priv_val} OK");
+}
+
+// ---------------------------------------------------------------------------
+// Error/notsup cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn generate_key_unknown_curve_returns_notsup() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table
+        .lookup("crypto", "generate_key", 2)
+        .expect("generate_key/2 registered");
+
+    let result =
+        unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("ecdh"), atom_term("x25519")]));
+
+    let err = result.expect_err("x25519 must raise notsup");
+    let reason = match err.value.into_repr() {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        other => panic!("expected atom reason, got {other:?}"),
+    };
+    assert_eq!(
+        reason, "notsup",
+        "x25519 must raise error:notsup (deferred curve)"
+    );
+
+    eprintln!("generate_key_unknown_curve_returns_notsup: error:notsup as expected");
+}
+
+#[test]
+fn generate_key_unknown_type_returns_notsup() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table
+        .lookup("crypto", "generate_key", 2)
+        .expect("generate_key/2 registered");
+
+    let result = unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("srp"), nil()]));
+
+    let err = result.expect_err("srp must raise notsup");
+    let reason = match err.value.into_repr() {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        other => panic!("expected atom reason, got {other:?}"),
+    };
+    assert_eq!(
+        reason, "notsup",
+        "srp must raise error:notsup (deferred type)"
+    );
+
+    eprintln!("generate_key_unknown_type_returns_notsup: error:notsup as expected");
+}

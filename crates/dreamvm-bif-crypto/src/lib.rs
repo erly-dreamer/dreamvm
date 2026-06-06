@@ -44,6 +44,7 @@
 
 mod cipher;
 mod dispatch;
+mod generate_key;
 mod hash;
 mod mac;
 mod pbkdf2;

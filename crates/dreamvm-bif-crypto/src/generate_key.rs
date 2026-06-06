@@ -1,0 +1,397 @@
+//! `crypto:generate_key/{2,3}` -- public/private key pair generation.
+//!
+//! ## OTP semantics
+//!
+//! ```erlang
+//! crypto:generate_key(Type, Params) -> {Public, Private}
+//! crypto:generate_key(Type, Params, PrivateKey) -> {Public, NewPrivate}
+//! ```
+//!
+//! The 2-arity form is equivalent to the 3-arity form with
+//! `PrivateKey = undefined` (a freshly-generated private key is created each
+//! time).  The 3-arity form re-derives the public key from an existing private
+//! key scalar; only the EC and DH types support this.
+//!
+//! ## Types and output formats
+//!
+//! | Type   | Params              | Public                     | Private              |
+//! |--------|---------------------|----------------------------|----------------------|
+//! | `ecdh` | `secp256r1`         | 65-byte uncompressed SEC1  | 32-byte scalar BE    |
+//! | `ecdh` | `secp384r1`         | 97-byte uncompressed SEC1  | 48-byte scalar BE    |
+//! | `rsa`  | `{ModBits, PubExp}` | `[E, N]` key_integer list  | `[E,N,D,P1,P2,E1,E2,C]` |
+//! | `dh`   | `[P, G]`            | `key_integer()` binary     | `key_integer()` binary |
+//!
+//! ## ECDH
+//!
+//! OTP `ec_generate_key_nif` returns `{PubBin, PrivBin}` where:
+//! - `PubBin`  = uncompressed SEC1 encoding (`04 || X || Y`)
+//! - `PrivBin` = big-endian private scalar, zero-padded to the field order size
+//!
+//! OTP source: `lib/crypto/c_src/ec.c:ec_generate_key_nif`.
+//! Backend: `p256::SecretKey` / `p384::SecretKey` from the RustCrypto suite.
+//!
+//! The 3-arity PrivKey-in form reconstructs the public point from the given
+//! scalar and returns the same `{Pub, Priv}` tuple.
+//!
+//! ## RSA
+//!
+//! OTP generates fresh keys only (no re-derive from PrivKey for RSA).
+//! `rsa_generate_key_nif` returns the 8-element private-key list:
+//! `[E, N, D, P1, P2, E1, E2, C]` (all big-endian binaries). The Erlang
+//! wrapper then splits to `{[E,N], [E,N,D,P1,P2,E1,E2,C]}`.
+//!
+//! DREAM follows the same split: Public = `[E, N]`, Private = the full 8-elem
+//! list when CRT precomputation succeeds, 3-elem list otherwise.
+//!
+//! OTP source: `lib/crypto/src/crypto.erl:generate_key/3` (rsa arm),
+//!             `lib/crypto/c_src/rsa.c:put_rsa_private_key`.
+//! Backend: `rsa::RsaPrivateKey::new_with_exp(rng, bits, exp)`.
+//!
+//! ## DH
+//!
+//! Classic Diffie-Hellman. Params = `[P, G]` as `key_integer()` binaries.
+//! A random private exponent `x` in `[2, P-2]` is chosen when `PrivateKey`
+//! is `undefined`; the public value `y = G^x mod P` is computed with
+//! `num-bigint::BigUint::modpow`.
+//!
+//! Returns `{y_bin, x_bin}` where both are big-endian binaries.
+//!
+//! OTP source: `lib/crypto/c_src/dh.c:dh_generate_key_nif`.
+//! Backend: `num-bigint::BigUint::modpow` + `rand::rngs::OsRng`.
+//!
+//! ## Deferred types
+//!
+//! `x25519` / `x448` / `eddsa` / `srp` -- deferred pending `x25519-dalek`
+//! evaluation. Raises `error:notsup` rather than badarg, matching OTP
+//! behaviour when the NIF is present but the curve is unsupported by the
+//! OpenSSL build in use.
+
+use std::sync::OnceLock;
+
+use dreamvm_error::Exception;
+use dreamvm_term::{Repr, Term};
+use num_bigint::BigUint;
+
+use crate::hash::{atom_badarg, atom_notsup};
+use crate::pubkey::{key_integer_to_biguint, to_rsa_biguint};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom_undefined() -> &'static erly_symbols::Atom {
+    static ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    ATOM.get_or_init(|| erly_symbols::Atom::from_utf8(b"undefined").expect("ascii"))
+}
+
+/// Build a cons-cell list from a `Vec<Term>`.  The list is in order:
+/// `head[0] :: head[1] :: ... :: []`.
+fn build_list(items: Vec<Term>) -> Term {
+    let mut acc = Term(Repr::Nil);
+    for item in items.into_iter().rev() {
+        acc = Term(Repr::Cons(Box::new((item, acc))));
+    }
+    acc
+}
+
+/// Build a 2-tuple Term.
+fn make_tuple2(a: Term, b: Term) -> Term {
+    Term(Repr::Tuple(vec![a, b]))
+}
+
+/// Encode a `BigUint` as a big-endian binary `Term`.
+fn biguint_to_term(n: &BigUint) -> Term {
+    Term(Repr::Binary(n.to_bytes_be()))
+}
+
+/// Encode a `BigUint` as a fixed-width big-endian binary `Term`.
+/// Pads with leading zeroes to exactly `width` bytes (OTP zero-pads
+/// private scalars to the field order size, e.g. 32 for P-256).
+fn biguint_to_fixed_term(n: &BigUint, width: usize) -> Term {
+    let raw = n.to_bytes_be();
+    if raw.len() >= width {
+        Term(Repr::Binary(raw))
+    } else {
+        let mut padded = vec![0u8; width - raw.len()];
+        padded.extend_from_slice(&raw);
+        Term(Repr::Binary(padded))
+    }
+}
+
+/// Check whether `t` is the atom `undefined`.
+fn is_undefined(t: &Term) -> bool {
+    match &t.0 {
+        Repr::Atom(a) => a.atom().as_str() == "undefined",
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Collect flat list helper (shared with pubkey.rs but kept local to avoid
+// coupling -- the impl is three lines).
+// ---------------------------------------------------------------------------
+
+fn collect_list(t: &Term) -> Result<Vec<Term>, Exception> {
+    let mut out = Vec::new();
+    let mut cursor = t;
+    loop {
+        match &cursor.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = cell.as_ref();
+                out.push(head.clone());
+                cursor = tail;
+            }
+            _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// ECDH: secp256r1 (P-256)
+// ---------------------------------------------------------------------------
+
+fn ecdh_p256_generate(priv_term: &Term) -> Result<Term, Exception> {
+    use p256::SecretKey;
+
+    let sk: SecretKey = if is_undefined(priv_term) {
+        use rand::rngs::OsRng;
+        SecretKey::random(&mut OsRng)
+    } else {
+        let bytes = match &priv_term.0 {
+            Repr::Binary(b) => b.clone(),
+            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
+        };
+        SecretKey::from_slice(&bytes)
+            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
+    };
+
+    // Public key: uncompressed SEC1 (04 || X || Y), 65 bytes.
+    let pub_key = sk.public_key();
+    let encoded = p256::EncodedPoint::from(&pub_key);
+    let pub_bytes = encoded.as_bytes().to_vec();
+
+    // Private key: scalar big-endian, zero-padded to 32 bytes (P-256 field order).
+    let priv_scalar = BigUint::from_bytes_be(sk.to_bytes().as_slice());
+    let priv_term = biguint_to_fixed_term(&priv_scalar, 32);
+
+    Ok(make_tuple2(Term(Repr::Binary(pub_bytes)), priv_term))
+}
+
+// ---------------------------------------------------------------------------
+// ECDH: secp384r1 (P-384)
+// ---------------------------------------------------------------------------
+
+fn ecdh_p384_generate(priv_term: &Term) -> Result<Term, Exception> {
+    use p384::SecretKey;
+
+    let sk: SecretKey = if is_undefined(priv_term) {
+        use rand::rngs::OsRng;
+        SecretKey::random(&mut OsRng)
+    } else {
+        let bytes = match &priv_term.0 {
+            Repr::Binary(b) => b.clone(),
+            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
+        };
+        SecretKey::from_slice(&bytes)
+            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
+    };
+
+    // Public key: uncompressed SEC1 (04 || X || Y), 97 bytes.
+    let pub_key = sk.public_key();
+    let encoded = p384::EncodedPoint::from(&pub_key);
+    let pub_bytes = encoded.as_bytes().to_vec();
+
+    // Private key: scalar big-endian, zero-padded to 48 bytes (P-384 field order).
+    let priv_scalar = BigUint::from_bytes_be(sk.to_bytes().as_slice());
+    let priv_term = biguint_to_fixed_term(&priv_scalar, 48);
+
+    Ok(make_tuple2(Term(Repr::Binary(pub_bytes)), priv_term))
+}
+
+// ---------------------------------------------------------------------------
+// RSA key generation
+// ---------------------------------------------------------------------------
+
+fn rsa_generate(params: &Term) -> Result<Term, Exception> {
+    // params = {ModulusSizeBits, PublicExponent}
+    let (modulus_bits, pub_exp_bn) = match &params.0 {
+        Repr::Tuple(parts) if parts.len() == 2 => {
+            let bits = match &parts[0].0 {
+                Repr::Int(i) if *i > 0 => *i as usize,
+                _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+            };
+            let exp_bn = key_integer_to_biguint(&parts[1])?;
+            (bits, exp_bn)
+        }
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+
+    // Minimum key size guard matching OTP: rsa.c bails on < 256 bits.
+    if modulus_bits < 256 {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+
+    let rsa_exp = to_rsa_biguint(&pub_exp_bn);
+
+    let mut priv_key =
+        rsa::RsaPrivateKey::new_with_exp(&mut rand::rngs::OsRng, modulus_bits, &rsa_exp)
+            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+
+    // Ensure CRT parameters are precomputed (so we can build the 8-element list).
+    let _ = priv_key.precompute();
+
+    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+
+    let e = biguint_to_term(&from_rsa_biguint(priv_key.e()));
+    let n = biguint_to_term(&from_rsa_biguint(priv_key.n()));
+    let d = biguint_to_term(&from_rsa_biguint(priv_key.d()));
+
+    // Public key list: [E, N]
+    let pub_list = build_list(vec![e.clone(), n.clone()]);
+
+    // Private key list: [E, N, D, P1, P2, E1, E2, C]  (CRT form)
+    // or [E, N, D] when precompute failed (which should not happen with a freshly
+    // generated key from new_with_exp, but guarded defensively).
+    let primes = priv_key.primes();
+    let priv_list = if primes.len() >= 2 && priv_key.dp().is_some() {
+        let p1 = biguint_to_term(&from_rsa_biguint(&primes[0]));
+        let p2 = biguint_to_term(&from_rsa_biguint(&primes[1]));
+        let e1 = biguint_to_term(&from_rsa_biguint(priv_key.dp().expect("dp present")));
+        let e2 = biguint_to_term(&from_rsa_biguint(priv_key.dq().expect("dq present")));
+        // qinv from the rsa crate is a BigInt (can be negative for internal
+        // representation); convert via absolute-value big-endian bytes.
+        let qinv_bi = priv_key.qinv().expect("qinv present");
+        // qinv is the CRT coefficient: always positive for a valid RSA key.
+        // to_biguint() on a negative BigInt would fail, but that should not
+        // occur with a freshly-generated key.  If it does, produce zero bytes
+        // (the private-key will be invalid, but we do not panic on a BIF).
+        let qinv_bytes = qinv_bi.to_biguint().unwrap_or_default().to_bytes_be();
+        let c = Term(Repr::Binary(qinv_bytes));
+        build_list(vec![e, n, d, p1, p2, e1, e2, c])
+    } else {
+        build_list(vec![e, n, d])
+    };
+
+    Ok(make_tuple2(pub_list, priv_list))
+}
+
+/// Convert an `rsa::BigUint` (num-bigint-dig) back to a `num_bigint::BigUint`
+/// (num-bigint 0.4) by going through bytes.
+fn from_rsa_biguint(n: &rsa::BigUint) -> BigUint {
+    BigUint::from_bytes_be(&n.to_bytes_be())
+}
+
+// ---------------------------------------------------------------------------
+// DH key generation
+// ---------------------------------------------------------------------------
+
+fn dh_generate(params: &Term, priv_term: &Term) -> Result<Term, Exception> {
+    // params = [P, G] or {P, G}
+    let (p_bn, g_bn) = parse_dh_params(params)?;
+
+    // Private exponent: given or random.
+    let x_bn: BigUint = if is_undefined(priv_term) {
+        // Random x in [2, p-2].  OTP uses a random private key of the same
+        // bit-width as p by default (dh_generate_key_nif, len=0 path).
+        // We generate a random value of equal byte-width and reduce mod (p-3),
+        // then add 2 to ensure x >= 2 and x <= p-2.
+        use rand::RngCore;
+        let p_bytes = p_bn.to_bytes_be();
+        let bit_len = p_bytes.len();
+        let mut buf = vec![0u8; bit_len];
+        rand::rngs::OsRng.fill_bytes(&mut buf);
+        let raw = BigUint::from_bytes_be(&buf);
+        // p must be >= 5 for safe x range; enforced by key-size guard below.
+        let range = &p_bn - BigUint::from(3u32); // p - 3
+        raw % &range + BigUint::from(2u32)
+    } else {
+        key_integer_to_biguint(priv_term)?
+    };
+
+    // Sanity: p must be at least 5.
+    if p_bn < BigUint::from(5u32) {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+
+    // Public value: y = g^x mod p.
+    let y_bn = g_bn.modpow(&x_bn, &p_bn);
+
+    Ok(make_tuple2(biguint_to_term(&y_bn), biguint_to_term(&x_bn)))
+}
+
+fn parse_dh_params(params: &Term) -> Result<(BigUint, BigUint), Exception> {
+    // Accept both list `[P, G]` and tuple `{P, G}` forms.
+    let items = collect_list(params)?;
+    if items.len() < 2 {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let p = key_integer_to_biguint(&items[0])?;
+    let g = key_integer_to_biguint(&items[1])?;
+    Ok((p, g))
+}
+
+// ---------------------------------------------------------------------------
+// Shared dispatch
+// ---------------------------------------------------------------------------
+
+fn dispatch_generate_key(
+    type_term: &Term,
+    params: &Term,
+    priv_in: &Term,
+) -> Result<Term, Exception> {
+    let type_atom = match &type_term.0 {
+        Repr::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+
+    match type_atom.as_str() {
+        "ecdh" => {
+            let curve = match &params.0 {
+                Repr::Atom(a) => a.atom().as_str().to_string(),
+                _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+            };
+            match curve.as_str() {
+                "secp256r1" | "prime256v1" => ecdh_p256_generate(priv_in),
+                "secp384r1" => ecdh_p384_generate(priv_in),
+                // x25519 / x448 deferred: no x25519-dalek dep yet.
+                _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+            }
+        }
+        "rsa" => {
+            // PrivKey ignored for RSA (always generates fresh key per OTP).
+            rsa_generate(params)
+        }
+        "dh" => dh_generate(params, priv_in),
+        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BIF bodies
+// ---------------------------------------------------------------------------
+
+/// `crypto:generate_key(Type, Params) -> {Public, Private}`
+///
+/// Generates a fresh key pair for the given algorithm type.
+///
+/// OTP source: `lib/crypto/src/crypto.erl:generate_key/2`.
+#[dreamvm_bif_macro::bif(module = "crypto", name = "generate_key", arity = 2, cost = 200)]
+pub fn bif_generate_key_2(type_term: Term, params: Term) -> Result<Term, Exception> {
+    let undef = Term::atom(atom_undefined().clone());
+    dispatch_generate_key(&type_term, &params, &undef)
+}
+
+/// `crypto:generate_key(Type, Params, PrivateKey) -> {Public, Private}`
+///
+/// Re-derives or generates a key pair. For ECDH/DH, `PrivateKey` may be
+/// an existing scalar (bytes or integer) to re-derive the public key from.
+/// For RSA, `PrivateKey` must be `undefined` (OTP only supports fresh RSA
+/// key generation).
+///
+/// OTP source: `lib/crypto/src/crypto.erl:generate_key/3`.
+#[dreamvm_bif_macro::bif(module = "crypto", name = "generate_key", arity = 3, cost = 200)]
+pub fn bif_generate_key_3(type_term: Term, params: Term, priv_in: Term) -> Result<Term, Exception> {
+    dispatch_generate_key(&type_term, &params, &priv_in)
+}

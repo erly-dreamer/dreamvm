@@ -18,6 +18,7 @@ use crate::cipher::{
     bif_crypto_one_time_4_shim, bif_crypto_one_time_5_shim, bif_crypto_one_time_aead_6_shim,
     bif_crypto_one_time_aead_7_shim, bif_crypto_update_2_shim,
 };
+use crate::generate_key::{bif_generate_key_2_shim, bif_generate_key_3_shim};
 use crate::hash::{bif_hash_2_shim, bif_hash_xof_3_shim};
 use crate::mac::bif_mac_4_shim;
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
@@ -105,6 +106,12 @@ const CRYPTO_SIGN_COST: u32 = 100;
 
 /// Baseline cost for RSA/ECDSA verify (public-key operation).
 const CRYPTO_VERIFY_COST: u32 = 80;
+
+/// Baseline cost for `generate_key/{2,3}`. Key generation is CPU-heavy:
+/// ECDH requires a scalar-multiply; RSA requires two prime searches.
+/// 200 reductions is a conservative flat charge; RSA 2048 will dominate
+/// real wall time regardless of the reduction count.
+const CRYPTO_GENERATE_KEY_COST: u32 = 200;
 
 // ---------------------------------------------------------------------------
 // public_key:* BIF costs (#pk-1 / #pk-2 / #pk-3)
@@ -329,6 +336,25 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 5,
         cost: CRYPTO_VERIFY_COST,
         func: bif_verify_5_shim,
+    },
+    // ---------------------------------------------------------------------------
+    // v0.6 key generation: crypto:generate_key/{2,3}
+    // OTP source: lib/crypto/src/crypto.erl:generate_key/{2,3}
+    // Types: ecdh (secp256r1/secp384r1), rsa, dh.
+    // ---------------------------------------------------------------------------
+    BifEntry {
+        module: "crypto",
+        function: "generate_key",
+        arity: 2,
+        cost: CRYPTO_GENERATE_KEY_COST,
+        func: bif_generate_key_2_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "generate_key",
+        arity: 3,
+        cost: CRYPTO_GENERATE_KEY_COST,
+        func: bif_generate_key_3_shim,
     },
     // ---------------------------------------------------------------------------
     // #pk-1: public_key:pem_decode/1

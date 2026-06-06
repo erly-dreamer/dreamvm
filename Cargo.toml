@@ -201,8 +201,8 @@ ctr = "0.9"
 poly1305 = "0.9"
 cmac = "0.7"
 rsa = { version = "0.9", features = [] }
-p256 = { version = "0.13", features = ["ecdsa"] }
-p384 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
+p384 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 crc32fast = "1"
 adler = "1"
 # rand 0.8: OsRng for RSA randomized encrypt/decrypt. The rsa crate requires rand 0.8.
