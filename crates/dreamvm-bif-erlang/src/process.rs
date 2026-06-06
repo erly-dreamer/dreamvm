@@ -421,7 +421,10 @@ fn bif_ref_to_list_proc(
     let mut s = String::with_capacity(32);
     s.push_str("#Ref<");
     s.push_str(&ref_node_slot(inner.node(), table.local_node()));
-    for word in inner.ids() {
+    // OTP prints ids from highest index to lowest (erl_printf_term.c REF_DEF:
+    // `for (i = ref_no_numbers-1; i >= 0; i--)`).  erly stores them in
+    // ascending wire order; we must reverse to match.
+    for word in inner.ids().iter().rev() {
         use std::fmt::Write;
         let _ = write!(s, ".{word}");
     }
@@ -604,6 +607,10 @@ fn bif_list_to_ref_proc(
     };
 
     // Parse the id words: could be 1..=5 u32 values.
+    // The string carries them high-to-low (matching OTP's erl_printf_term.c
+    // `for (i = ref_no_numbers-1; i >= 0; i--)` printing order).  We must
+    // reverse back to the ascending internal / wire order that erly stores.
+    // OTP's list_to_ref_1 does the same: `for (n = 0; i > 0; i--) refn[n++] = ints[i]`.
     let mut ids: Vec<u32> = Vec::new();
     for part in rest.split('.') {
         let v: u64 = part.parse().map_err(|_| Exception::badarg_no_interner())?;
@@ -618,6 +625,7 @@ fn bif_list_to_ref_proc(
     if ids.is_empty() {
         return Err(Exception::badarg_no_interner());
     }
+    ids.reverse();
 
     let erl_ref =
         erly_symbols::Ref::new(node_atom, 0, &ids).map_err(|_| Exception::badarg_no_interner())?;
@@ -5495,24 +5503,47 @@ mod tests {
 
     #[test]
     fn ref_to_list_local_uses_zero_node_index() {
+        // OTP prints ids high-to-low (erl_printf_term.c `for (i = n-1; i >= 0; i--)`)
+        // so ids=[1,2,3] prints as #Ref<0.3.2.1>.
         let mut pt = make_named_table("n1@127.0.0.1");
         let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
         let ref_val = erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("valid ref");
         let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val)));
         let caller = make_pid();
         let result = bif_ref_to_list_proc_inner(&caller, term, &mut pt).unwrap();
-        assert_eq!(charlist_to_string(&result), "#Ref<0.1.2.3>");
+        assert_eq!(charlist_to_string(&result), "#Ref<0.3.2.1>");
     }
 
     #[test]
     fn ref_to_list_remote_keeps_node_name() {
+        // ids=[4,5] prints reversed: #Ref<node.5.4>
         let mut pt = make_named_table("n1@127.0.0.1");
         let node: erly_symbols::Atom = "n2@127.0.0.1".parse().unwrap();
         let ref_val = erly_symbols::Ref::new(node, 7, &[4, 5]).expect("valid ref");
         let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val)));
         let caller = make_pid();
         let result = bif_ref_to_list_proc_inner(&caller, term, &mut pt).unwrap();
-        assert_eq!(charlist_to_string(&result), "#Ref<n2@127.0.0.1.4.5>");
+        assert_eq!(charlist_to_string(&result), "#Ref<n2@127.0.0.1.5.4>");
+    }
+
+    /// ref_to_list / list_to_ref are inverses: round-trip must recover the
+    /// original ids in the internal (ascending) order.
+    #[test]
+    fn ref_to_list_and_back_roundtrip() {
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
+        let ref_val = erly_symbols::Ref::new(node, 0, &[10, 20, 30]).expect("valid ref");
+        let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val.clone())));
+        let caller = make_pid();
+        // ref_to_list emits ids high-to-low: #Ref<0.30.20.10>
+        let list = bif_ref_to_list_proc_inner(&caller, term, &mut pt).unwrap();
+        assert_eq!(charlist_to_string(&list), "#Ref<0.30.20.10>");
+        // list_to_ref must recover the original ascending internal order
+        let recovered = bif_list_to_ref_proc_inner(&caller, list, &mut pt).unwrap();
+        let Repr::Ref(ref rr) = recovered.0 else {
+            panic!("expected Ref")
+        };
+        assert_eq!(rr.inner().ids(), &[10, 20, 30]);
     }
 
     #[test]
