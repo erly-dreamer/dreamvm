@@ -52,144 +52,67 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Next:** `#36` Chain A daemon-path seed reordering. With items 2/3/4
-landed (placeholder name + `ac_tab` pre-creation removed, Rust-AC
-intercept retired, 4 cascading probes rewired through `ac_tab` lookup,
-new acceptance probe un-ignored), the in-process probes pass against
-real OTP `application_controller.beam`. The daemon path
-(`daemon_cmd::seed_env_table -> seed_sys_config / seed_app_env`) still
-writes ETS objects directly *before* `run_start_apps` runs the
-synthesized AC kernelProcess, so real AC's `ets:new(ac_tab, ...)` will
-`badarg`. Move those seeds into `BootInstruction::Apply(ets:insert)`
-emitted after the kernelProcess directive.
+**`user_drv` + `group` + `io_server` stack.** The highest daily-ops
+pain point: `erl -remsh n@host` and `iex --remsh` require `user_drv`,
+`group`, and a functional `io_server` protocol on the target node.
+Start with `user_drv.beam` auto-loading (bs_skip_utf8 already unblocked)
+and trace through the first live remsh session. The tprof end-to-end
+probe (Gap 2 onwards) is a secondary consumer of the same io_server
+substrate.
 
 ## Up next
 
-1. **`#36` Chain A daemon seed reordering.** `seed_sys_config` /
-   `seed_app_env` should emit `BootInstruction::Apply(ets:insert)`
-   the daemon prepends after the AC kernelProcess directive. Drops the
-   pre-AC ETS write that collides with real-AC `init/2`. The
-   `dreamvm_application` apply intercept + integration test for the
-   `--start dream_acceptance` daemon path will trip on the conflict
-   the moment a Phoenix fixture is present in CI.
-2. **Per-VM isolation Phase 2.** `dreamvm-resources::socket_delivery::REGISTRY`
-   (30+ call sites in inet/ssl/host-runtime; reader tasks spawn
-   before slot context exists) + `async_bif::CURRENT_PID` thread-local.
-   Both need `Arc<Registry>` threaded through socket BIF call paths
-   + reader-task constructors.
+1. **`tprof` end-to-end (Gap 2+).** Gap 1 (`on_load` arm in
+   `parse_mfa_spec`) landed. Remaining gaps are documented in the
+   tprof probe at `crates/dreamvm/tests/tprof_probe.rs`. Drive the
+   probe green.
 
-3. **Fresh-eyes review on the recent sched / signal / trace / per-VM
-   substrate surfaces.** Multiple parallel-agent landings across the
-   v0.6 sweep + Phase 9 + Phase 10 haven't been cross-validated.
-4. **PortConfig brittle-to-extend cleanup.** Either Default impl +
-   struct-update syntax or builder pattern. Next field add (e.g.
-   for `{exit_on_close, false}` semantic or `nice` priority) will
-   hurt the next set of call sites.
+2. **Chain A AC boot -- `file_server_2` phase.** The daemon-path
+   seed reordering landed; the env-seed-after-AC probe is `#[ignore]`d.
+   The next hard blocker is `file_server_2` booting via the real AC
+   kernel supervisor. Unblocks: `net_adm:host_file/0`, `xmerl`
+   autoload, `file_io_server` Pid-based IoDevice, `:dets`, the Config.Provider
+   runtime injection path, and `logger_olp` full smoke.
+
+3. **Fresh-eyes review on sched / signal / trace / per-VM substrate.**
+   Multiple parallel-agent landings across the v0.6 sweep haven't
+   been cross-validated. High-value targets: (a) every site that
+   constructs `Repr::Map` / `HamtMap`, (b) every `ProcessBifCtx`
+   initialiser, (c) the persistent_term shim panic surface.
+
+4. **Multi-scheduler substrate Phase 1: `dreamvm-sched`
+   god-object decomposition.** Must land before the threaded pool.
+   See `dreamvm-sched.md` for the split into `Scheduler` (run loop),
+   `Environment` (code/atoms/modules/ets), `ControllerSet` (AC/boot).
 
 ## Last completed
 
-**`#36` Chain A items 2 + 3 + 4 (keystone).** Two commits landed:
-sched dropped the placeholder name registration + the `ensure_ac_tab`
-pre-creation, then the Rust-AC intercept retired
-(`try_intercept_application_controller` +
-`dispatch_application_controller` + `AcQuery`/`AcDispatch`/`AcDispatchOutcome`
-traits + the dispatch-side helpers + `ProcessBifCtx::ac_query` field
-all deleted). The inherent `ApplicationController` methods stay (used
-by sched for node-teardown bookkeeping + cluster-ops
-`change_application_data` / `config_change`). New
-`dreamvm_sched::is_app_running(ets, atoms, caller, app)` helper
-performs the OTP `ets:lookup(ac_tab, {application_master, AppName})`
-the real gen_server tracks via. The 4 cascading probes
-(`phase3_otp_boot`, `phase4_elixir_boot`, `phase5_phoenix_boot`,
-`phase6_3_liveview_mount`) now prepend the
-`kernelProcess(application_controller, start, [PackedKernel])`
-directive and call `is_app_running` instead of the stale
-`ctrl.is_running`. phase4/phase5 wrap their `BootExecutor::run` in a
-`std::thread::scope` with `BEAM_INTERP_STACK_SIZE` (the real-AC boot
-recurses deeper through `apply_fun` + Inspect.Algebra than the
-retired Rust-AC intercept). `phase3_otp_ac_kernelprocess_boot.rs`
-un-ignored, passes against OTP 29.0.1.
-
-Daemon-path seed reordering (the seeds still write ETS directly
-pre-AC; collides with real AC's `ets:new(ac_tab, ...)`) carries
-forward as the next sub-chunk.
-
-**`#36` Chain A items 1 + 5 + 6.** Three chunks landed: (1)
-`load_app_keys_from_bytes` made `pub` with a typed `AppKeysLoadError`,
-new `kernel_app_keys_from_code_path` helper walks the runtime code
-path for `kernel.app` -- substrate for the daemon-side preamble. (5)
-`daemon_cmd::run_start_apps` now prepends a synthesized
-`kernelProcess(application_controller, start, [PackedKernel])`
-directive when kernel.app is on the code path and no `.boot` ran;
-operators get the OTP-faithful AC boot via `-pa $OTP/lib/kernel-VSN/
-ebin`. Added `pack_app_descriptor_etf` helper (ETF wrapper over
-`pack_app_descriptor_term`) for the BootInstruction wire format. (6)
-`phase3_otp_ac_kernelprocess_boot.rs` acceptance probe added,
-`#[ignore]`d pending items 2/3/4 -- documents the green-state
-contract: real OTP `register/2`, real OTP `ets:new(ac_tab, ...)`,
-intercept-free call path, real `ets:lookup_element` for env reads.
-4 new unit tests on the helpers; preflight green.
-
-**Phase 10 backlog grooming + BIF top-up.** Major backlog cleanup
-(3551 -> ~1450 lines: removed CLOSED/DECLINED/DONE tombstones, the
-"Phoenix-boot session" / "Phase 9 session" / "Phase 8b session"
-historical note sections, and stale "X is missing" entries verified
-against the codebase). New BIF surface this session: `erlang:dist_ctrl_*`
-honest-error stubs (6 BIFs); `code:load_abs/1` + `code:replace_path/2`;
-`port` accepts `stderr_to_stdout` open_port option (peer.erl blocker);
-`erlang:seq_trace/2` + `seq_trace_print/{1,2}` + `seq_trace_info/1`
-with per-process SeqTraceToken state; `erlang:processes_iterator/0`
-+ `processes_next/1`; `erts_debug:flat_size/1` + `size/1`;
-`erlang:ports/0` + `process_info/1` + `link/2` (B1 agent);
-`erlang:check_process_code/{2,3}`; `erlang:monitor(time_offset,
-clock_service)` no-time-warp stub; `erts_internal:check_process_code/1`
-self-form; `erts_internal:erase_persistent_terms/0` wired through
-per-VM PersistentTermTable. Promoted silent-corruption `debug_assert!`
-to hard `assert!` in interp gc_bif1/2/3 + sched ApplyFun Q5 + bif-erlang
-duplicate-resolver guard. Many "missing" backlog entries verified as
-already-landed during the grooming (cookie auto-read, progname synth,
--user peer wiring, longnames intercept, alias_table cleanup, time/date
-BIF set, md5/crc32/adler32 + combine forms, system_info time-keys,
-purge_module, monitor_node opts, term_to_string Limit). Preflight green
-throughout.
-
-**`#36` Chain A keystone -- substrate chunks 1+2 (partial).** OTP
-29.0.1 `application_controller.beam` embedded as a `dreamvm-test-
-fixtures` fixture (`otp/application_controller`); `pack_app_descriptor_term`
-helper added to `dreamvm-sched` (re-exports `AppKeys`, `AppCallback`,
-`MaxLimit`) builds the `{application, Name, [{Key, Val}, ...]}` term
-that `application_controller:start/1` takes per `systools_make:pack_app/1`.
-7 unit tests on the shape; preflight green at every commit. Remaining
-work (kernel `AppKeys` from code path, placeholder dereg, `ac_tab`
-pre-creation removal, AC intercept retirement, boot-script preamble
-re-ordering, acceptance probe) detailed in `backlog.md` under "The
-Rust-AC placeholder still active."
-
-**Phase 8b parallel-agent fan-out -- ~30 backlog items closed in one
-session.** Agents in worktrees closed: Chain B trace hooks beyond
-`call` (return_to / send / recv / spawn / exit / gc -- #obs-1); `+P`
-process-cap + `+e` ETS-table-cap + `dist_buf_busy_limit` enforcement
-(#res-1/#res-2/#res-3); `public_key` PEM/DER/verify native BIFs
-(#pk-1/#pk-2/#pk-3); `erlang:alias/{0,1}` + `unalias/1` (#al-1–3);
-ETF Port V4_PORT_EXT round-trip (#et-1); `erlang:split_binary/2` +
-`BsMatchCommand::Utf8/16/32` IR + dispatch (#bs-1); `erlang:
-system_flag/2` VM-wide spawn defaults + `system_info` read-back
-(#sys-1/#sys-2); `erlang:disconnect_node/1` queue-dispatch (#df-2);
-distribution FragmentFrame non-fatal (#df-1); `erlang:set_node_flag/2`
-+ `nodes/1` all types (#nf-1/#nf-2); `trace/{3,4}` process-BIF
-registry wiring; config cluster-ops (#co-1–3) + env-var substitute
-fix; `crypto:suspend_process/1` + `resume_process/1` (#sf-2);
-`trace_pattern/3 [call_count]` cprof substrate (#sf-3); `crypto:hash
-md4` + `supports` advertisement (#sf-1/#sf-4); `process_info` stubs
-(heap/memory/gc/status/reductions/dictionary); `process_flag` real
-semantics (#ep-3/#ep-4/#ep-5: min_bin_vheap_size doc, backtrace,
-save_calls/last_calls); ETS `read/write_concurrency` + `decentralized_
-counters` (#ep-1/#ep-2); SSL getstat + controlling_process flush + SNI
-sni_hosts (#ssl-1–3); inet UDP dispatch gaps + DNS cache + multicast_if
-+ owner-EOL (#if-1–4); system_monitor large_heap/long_gc/long_schedule;
-OTP-29 knock-on tests (#ot-1–4); compat-binary FHS + epmd shim + erlc
-shim; cgroup-aware defaults (#cg-1–2); .ez archive loading + is_loaded
-path tracking (#cs-1/#cs-3). Preflight green.
+**Phase 11 backlog grooming + plan refresh.** Closed ~200 completed
+entries from the backlog (per-VM Phase 2 socket delivery + AsyncBifVmState,
+PortConfig Default, DOP_ALTACT_SIG_SEND, send-side fragmentation,
+cross-node alias delivery, OTP text crashdump, prim_file full read/write/seek/sync
+surface, prim_buffer NIF, prim_file:sendfile/8 + copy/3, binary_to_term
+safe + depth/size caps, ETF inbound term depth cap, all 8 missing ETS BIFs,
+rand exsss OTP-compat, zlib native NIF surface, all listed stdlib BIF additions,
+erts_internal port + process + debug stubs, system_info key sweep, statistics/1
+parity, system_flag real surface, error/3 EEP-54 materialisation, io:format
+group-leader routing, re option handling, Aho-Corasick compile_pattern, imbl
+migration, SIGHUP fd reopen, -shutdown_time enforcement, release-dir auto-discovery,
+multiple --sys-config stacking, embedded boot mode gate, EPMD bypass, /healthz,
+CN/SAN dist pinning, mTLS client cert, exit_on_close, TLS handshake oracle,
+scheduling-fairness oracle, signal-propagation oracle, mailbox-ordering oracle,
+HO BIF oracle, atom-table oracle, gen-exception-oracle, check-fixture-provenance,
+GC reduction-count oracle scaffold, check-compat-matrix, check-bif-duplicates
+extension, check-shim-callers, prune-worktrees, is_pdict_bif HashSet fix,
+UnsupportedInstruction structured, dispatch_runtime_bif per-area split,
+interp_override_ok acknowledgement, alias_table dead-process cleanup, max_heap_size
+enforcement split, crash dump per-process fields + module_info, distributed failover
+probe, cargo-fuzz harnesses for loader/etf/distribution, loom SocketDeliveryRegistry
+harness, peer blockers 1-4, code:load_abs/1, code:replace_path/2, sys.config
+includes, RELEASES reader/writer, sync_nodes wiring, install guide, known-limitations
+page, vm-args tuning guide, hot-upgrade workaround doc, profilers migration guide,
+Chain A keystone items 2/3/4 + daemon seed reordering). Backlog reduced from
+~1450 to ~900 lines.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
@@ -224,8 +147,6 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   constructs `Repr::Map`/`HamtMap`, (b) every `ProcessBifCtx`
   initialiser, (c) the persistent_term shim panic surface, would be
   high-value before more sweep work.
-  Closed regressions (signal-queue wakeup, inet_db bif3, pg
-  map-comprehension) are in the git log; removed from here.
 
 ### Standing landmines (pre-session)
 
@@ -241,46 +162,34 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   works via the `BifReturn::ApplyFunCall` substrate; multi-item
   needs the iteration state to survive a trap+resume. Required for
   `telemetry:*` intercept removal.
-- **Chain A remainder** (full OTP `application_controller.beam`
-  gen_server as canonical AC, removing Rust-AC intercept): the
-  fixture infrastructure landed; the gen_server boot wiring
-  remains.
+- **Chain A file_server_2 phase.** The Rust-AC intercept is retired
+  and real OTP AC boots. The next hard gate is `file_server_2`
+  booting via the kernel supervisor. Unblocks io_server Pid-device,
+  dets, net_adm:host_file, xmerl, and several more.
 - **Multi-scheduler substrate** is the load-bearing v0.6 item:
   fcalls carry-forward + multi-pool + work-stealing + per-VM
   isolation of global state + signal queue MPSC + `PortTable`
-  Send+Sync all converge here. Phase 1 (per-VM isolation of
-  `persistent_term::STORE`) landed this session; Phase 2
-  (`socket_delivery::REGISTRY` + `async_bif::CURRENT_PID`)
-  documented as deferred.
+  Send+Sync all converge here. Per-VM isolation Phases 1, 1.5, and
+  2 all landed; `async_bif::CURRENT_PID` full multi-thread safety
+  is the remaining per-VM item under the multi-scheduler chunk.
 - **`file_io_server` Pid-based IoDevice.** Chain F write side landed
   prim_file + a `file:*` intercept, but `file:open/2` returns a
   `#file_descriptor{}` rather than the OTP-faithful Pid. Blocks
   `:io.format(Fd, ...)`, `:dets`, `:disk_log`, and anything that
   treats the file device as a gen_server. Gated on real
   `file_server_2` running, which is gated on Chain A AC boot.
-- **DREAM-vs-OTP atom ordering divergence.** `Term::cmp` on atom
-  keys uses string order (DREAM) vs atom-table-index order (OTP).
-  Equality is correct; `</>` and `compare/2` ordering diverges for
-  atoms. Surfaced by the Chain T map-compare work; documented in
-  the scope doc with a `compare_maps` test sidestepping the issue.
-  Not yet on the v0.6-IN list because no consumer has been bitten.
-- **`im` crate vs `imbl`.** The HamtMap dep is `im 15.x` which is
-  archived upstream; `imbl` is the maintained fork. Worth
-  evaluating before 1.0 commits to an upstream-frozen dep.
-- **CWD drift silent merge failure** (memory entry): after
-  worktree-agent runs, `git merge --ff-only` from a worktree dir
-  returns "Already up to date" silently. Use `git cherry-pick <sha>`
-  after `cd /home/devuser/projects/dreamvm` and verify with
-  `pwd && git log` before each batch. This bit hard this session;
-  also surfaced: `git stash pop` in main can replay state into a
-  worktree-branch checkout that drifted -- always confirm
-  `git branch --show-current` is `main` before each cherry-pick
-  batch.
-- **Stale worktree base default.** Default `worktree.baseRef` is
-  `fresh` (origin/main), not `head`. Caused massive merge pain when
-  origin was 207 commits behind local. Fixed mid-session via
-  `.claude/settings.json`. Future sessions should verify the
-  setting and rebase any worktrees that pre-date the fix.
+- **`Inspect.Reference` format divergence.** DREAM's `ref_to_list`
+  emits literal node-name codepoints vs OTP's numeric channel.
+  ASCII-only "happens to work"; non-ASCII node names hit
+  ArgumentError via Elixir's `IO.iodata_to_binary`. See
+  `docs/process/inspect-reference-investigation.md`.
+- **Timer cross-node refs.** Currently `nonode@nohost`; cross-node
+  cancellation broken.
+- **`dreamvm-cli` `AtomTable::default()` per-call** in helpers;
+  now a HashSet for pdict detection but AtomTable default still
+  creates a new table per call in some arg-parse paths.
+- **CLI panic on user-supplied input** -- UX failure; partially
+  addressed (too-long app name now returns usage error).
 
 ## Recent discoveries
 
