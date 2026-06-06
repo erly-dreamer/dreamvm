@@ -784,7 +784,7 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
         if want_node_type {
             info_pairs.push((atom_named("node_type"), atom_named("this")));
         }
-        let info_map = Term::map_from_sorted(info_pairs);
+        let info_map = Term::map_from_pairs(info_pairs);
         entries.push(Term(Repr::Tuple(vec![local_term, info_map])));
     }
 
@@ -805,7 +805,7 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
             if want_node_type {
                 info_pairs.push((atom_named("node_type"), atom_named("visible")));
             }
-            let info_map = Term::map_from_sorted(info_pairs);
+            let info_map = Term::map_from_pairs(info_pairs);
             entries.push(Term(Repr::Tuple(vec![node_term, info_map])));
         }
     }
@@ -824,7 +824,7 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
             if want_node_type {
                 info_pairs.push((atom_named("node_type"), atom_named("hidden")));
             }
-            let info_map = Term::map_from_sorted(info_pairs);
+            let info_map = Term::map_from_pairs(info_pairs);
             entries.push(Term(Repr::Tuple(vec![node_term, info_map])));
         }
     }

@@ -179,9 +179,9 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
                     Err(idx) => merged.insert(idx, (k, v)),
                 }
             }
-            // `merged` was constructed by binary-search insert into a
-            // pre-sorted vec, so the sort invariant holds by construction.
-            let new_map = Term::map_from_sorted(merged);
+            // SAFETY: binary_search_by + insert into a pre-sorted Vec preserves
+            // strict ascending key order; no duplicate keys are introduced.
+            let new_map = Term::map_from_sorted_unchecked(merged);
             store_register(dst, new_map, process)?;
             process.ip += 1;
         }
@@ -247,9 +247,10 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                         merged[idx].1 = v;
                     }
                 }
-                // In-place updates to a pre-sorted vec preserve the sort
-                // invariant -- put_map_exact replaces only, never inserts.
-                let new_map = Term::map_from_sorted(merged);
+                // SAFETY: put_map_exact replaces existing values only (never
+                // inserts new keys), so in-place updates to a pre-sorted Vec
+                // preserve strict ascending key order.
+                let new_map = Term::map_from_sorted_unchecked(merged);
                 store_register(dst, new_map, process)?;
                 process.ip += 1;
             } else if fail == Label::NO_FAIL {

@@ -108,7 +108,9 @@ pub fn persistent_term_info_0_inner(table: &PersistentTermTable) -> Result<Term,
     static MEMORY_KEY: OnceLock<erly_symbols::Atom> = OnceLock::new();
     let count_key = atom_term("count", &COUNT_KEY);
     let memory_key = atom_term("memory", &MEMORY_KEY);
-    Ok(Term::map_from_sorted(vec![
+    // SAFETY: "count" < "memory" in lexicographic atom order; pairs are in
+    // strictly ascending BEAM term order by construction.
+    Ok(Term::map_from_sorted_unchecked(vec![
         (count_key, Term::from(count as i64)),
         (memory_key, Term::from(memory as i64)),
     ]))

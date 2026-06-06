@@ -71,8 +71,9 @@ const MAP_SMALL_MAP_LIMIT: usize = 32;
 /// ascending BEAM term-order by key, with no duplicate keys.
 ///
 /// The invariant is unforgeable: the private inner field can only be written
-/// via `SortedMap::new` (which sorts + deduplicates) or `SortedMap::from_sorted`
-/// (which asserts the invariant in debug builds and trusts it in release builds).
+/// via `SortedMap::new` (which sorts + deduplicates) or
+/// `SortedMap::from_sorted_unchecked` (which asserts the invariant in both
+/// debug and release builds; the name signals caller responsibility).
 /// Every `Repr::Map(SortedMap)` value therefore carries the invariant by
 /// construction; no consumer needs to remember to sort.
 ///
@@ -110,16 +111,30 @@ impl SortedMap {
     /// Build a `SortedMap` from pairs that the caller guarantees are already
     /// in strictly-ascending BEAM term order with no duplicate keys.
     ///
-    /// In debug builds, a panic fires if the invariant is violated (keys not
-    /// strictly ascending). In release builds the invariant is trusted: this
-    /// is a zero-cost wrapper around the raw `Vec`. Use `SortedMap::new` when
-    /// the ordering is not already established.
+    /// # Caller contract
+    ///
+    /// The caller asserts that `pairs` is already sorted by key in strictly
+    /// ascending BEAM term order with no duplicate keys. A hard `assert!` fires
+    /// in both debug and release builds when the invariant is violated, so a
+    /// bug at the call site produces an immediate panic rather than silent map
+    /// corruption. Call sites that hold the invariant by construction (e.g. a
+    /// `binary_search_by`-driven insert into a pre-sorted Vec, or a literal
+    /// sequence in known lexicographic order) must document the reason in a
+    /// `// SAFETY:` comment.
+    ///
+    /// Use `SortedMap::new` when the ordering is not already established.
+    ///
+    /// # Naming
+    ///
+    /// The `_unchecked` suffix signals that *correctness is the caller's
+    /// responsibility* (analogous to `std` unsafe APIs), not that the function
+    /// skips all checks -- in fact it asserts in both build modes.
     #[inline]
-    pub fn from_sorted(pairs: Vec<(Term, Term)>) -> Self {
-        debug_assert!(
+    pub(crate) fn from_sorted_unchecked(pairs: Vec<(Term, Term)>) -> Self {
+        assert!(
             pairs.windows(2).all(|w| w[0].0 < w[1].0),
-            "SortedMap::from_sorted: keys must be strictly-ascending in BEAM term order \
-             (use SortedMap::new if order is unknown)"
+            "SortedMap::from_sorted_unchecked: keys must be strictly-ascending in BEAM \
+             term order (use SortedMap::new if order is unknown)"
         );
         SortedMap(pairs)
     }
@@ -147,7 +162,7 @@ impl SortedMap {
     /// The caller receives a `Vec<(Term, Term)>` that is guaranteed to be
     /// in sorted order. If the caller intends to insert or remove entries,
     /// it must re-wrap the result in a new `SortedMap` via `new` or
-    /// `from_sorted` to restore the invariant.
+    /// `from_sorted_unchecked` to restore the invariant.
     #[inline]
     pub fn into_vec(self) -> Vec<(Term, Term)> {
         self.0
@@ -439,11 +454,12 @@ pub enum Repr {
     /// to be in strictly-ascending BEAM term order with no duplicates.
     /// The invariant is unforgeable: `SortedMap`'s private inner field
     /// can only be written via `SortedMap::new` (sorts + deduplicates) or
-    /// `SortedMap::from_sorted` (asserts in debug builds).
+    /// `SortedMap::from_sorted_unchecked` (asserts in both build modes;
+    /// caller documents the invariant guarantor).
     ///
     /// Maps with more than 32 entries are represented as `HamtMap`.
     /// Conversion happens automatically at the `Term::map_from_pairs` /
-    /// `Term::map_from_sorted` constructors.
+    /// `Term::map_from_sorted_unchecked` constructors.
     ///
     /// ## OTP correspondence
     ///
@@ -938,20 +954,25 @@ impl Term {
     /// Construct a map `Term` from key-value pairs whose key order the
     /// caller asserts is already correct (strictly-ascending, no duplicates).
     ///
-    /// Sibling of [`Self::map_from_pairs`] for hot paths where the sort +
-    /// dedup invariant is already established by construction (e.g. cloning
-    /// an existing map and inserting via `binary_search_by`, or decoding a
-    /// fixed-shape literal in lexicographic order).
+    /// # Caller contract
     ///
-    /// Under `debug_assertions`, the invariant is checked at construction.
-    /// A violation indicates a bug at the call site -- prefer
-    /// [`Self::map_from_pairs`] when order is genuinely unknown.
+    /// The caller asserts that `pairs` is already sorted in strictly ascending
+    /// BEAM term order with no duplicate keys.  A hard `assert!` fires in both
+    /// debug and release builds on violation, so a bug at the call site panics
+    /// immediately rather than producing a silently corrupt map.  The `_unchecked`
+    /// suffix signals caller responsibility (it does not skip the assert).
+    ///
+    /// Call sites must document *why* the invariant holds with a `// SAFETY:`
+    /// comment -- for example: "binary_search_by + insert preserves sort" or
+    /// "literal pairs are in lexicographic atom order by inspection."
+    ///
+    /// Prefer [`Self::map_from_pairs`] when order is not already established.
     ///
     /// Maps with <= `MAP_SMALL_MAP_LIMIT` (32) entries become
     /// `Repr::Map(SortedMap)`; larger maps become `Repr::HamtMap`.
     #[inline]
-    pub fn map_from_sorted(pairs: Vec<(Term, Term)>) -> Term {
-        let sm = SortedMap::from_sorted(pairs);
+    pub fn map_from_sorted_unchecked(pairs: Vec<(Term, Term)>) -> Term {
+        let sm = SortedMap::from_sorted_unchecked(pairs);
         if sm.len() > MAP_SMALL_MAP_LIMIT {
             let hamt: im::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
             Term(Repr::HamtMap(hamt))
@@ -959,6 +980,7 @@ impl Term {
             Term(Repr::Map(sm))
         }
     }
+
 
     /// Construct a binary `Term` from owned bytes.
     ///

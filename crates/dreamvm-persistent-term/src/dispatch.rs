@@ -97,7 +97,9 @@ fn fallback_info_0(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception
     static MEMORY_KEY: OnceLock<Atom> = OnceLock::new();
     let count_key = atom_term("count", &COUNT_KEY);
     let memory_key = atom_term("memory", &MEMORY_KEY);
-    let map = Term::map_from_sorted(vec![
+    // SAFETY: "count" < "memory" in lexicographic atom order; pairs are in
+    // strictly ascending BEAM term order by construction.
+    let map = Term::map_from_sorted_unchecked(vec![
         (count_key, Term::from(0i64)),
         (memory_key, Term::from(0i64)),
     ]);

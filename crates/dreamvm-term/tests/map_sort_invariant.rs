@@ -98,7 +98,9 @@ fn build_sorted_map(pairs: Vec<(Term, Term)>) -> Term {
         }
     }
     deduped.sort_by(|(a, _), (b, _)| a.cmp(b));
-    Term::map_from_sorted(deduped)
+    // SAFETY: sort_by immediately above establishes strictly ascending key
+    // order; the dedup loop above guarantees no duplicate keys.
+    Term::map_from_sorted_unchecked(deduped)
 }
 
 // ---------------------------------------------------------------------------
@@ -212,4 +214,70 @@ fn build_sorted_map_deduplicates_and_sorts() {
     } else {
         panic!("not a map");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Safe-path: map_from_pairs sorts unsorted input
+// ---------------------------------------------------------------------------
+
+/// `map_from_pairs` must accept unsorted input and produce a correctly-sorted
+/// map, making it safe for callers that cannot prove the input order.
+#[test]
+fn map_from_pairs_sorts_unsorted_input() {
+    // Reverse-sorted: [c, b, a] -- deliberately wrong order.
+    let unsorted = vec![
+        (atom_term("c"), Term::from(3i64)),
+        (atom_term("b"), Term::from(2i64)),
+        (atom_term("a"), Term::from(1i64)),
+    ];
+    let t = Term::map_from_pairs(unsorted);
+    if let Repr::Map(ref kv) = t.0 {
+        assert!(
+            is_map_sorted(kv),
+            "map_from_pairs must produce a sorted map regardless of input order"
+        );
+        assert_eq!(kv.len(), 3);
+        assert_eq!(kv[0].0, atom_term("a"));
+        assert_eq!(kv[1].0, atom_term("b"));
+        assert_eq!(kv[2].0, atom_term("c"));
+    } else {
+        panic!("not a map");
+    }
+}
+
+/// `map_from_pairs` deduplicates with last-value-wins semantics.
+#[test]
+fn map_from_pairs_deduplicates_last_value_wins() {
+    let pairs = vec![
+        (atom_term("x"), Term::from(1i64)),
+        (atom_term("y"), Term::from(10i64)),
+        (atom_term("x"), Term::from(2i64)), // second 'x' wins
+    ];
+    let t = Term::map_from_pairs(pairs);
+    if let Repr::Map(ref kv) = t.0 {
+        assert!(is_map_sorted(kv));
+        assert_eq!(kv.len(), 2, "duplicate 'x' collapsed");
+        // Find 'x' and verify value is 2 (last write wins).
+        let x_val = kv.iter().find(|(k, _)| *k == atom_term("x")).map(|(_, v)| v);
+        assert_eq!(x_val, Some(&Term::from(2i64)), "last value for 'x' must win");
+    } else {
+        panic!("not a map");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// map_from_sorted_unchecked: caller-guaranteed path panics on bad input
+// ---------------------------------------------------------------------------
+
+/// `map_from_sorted_unchecked` panics in both debug and release builds when
+/// the invariant is violated, providing a hard failure rather than silent
+/// map corruption.
+#[test]
+#[should_panic(expected = "strictly-ascending")]
+fn map_from_sorted_unchecked_panics_on_unsorted_input() {
+    // Reversed input violates the caller contract.
+    let _ = Term::map_from_sorted_unchecked(vec![
+        (atom_term("z"), Term::from(99i64)),
+        (atom_term("a"), Term::from(1i64)),
+    ]);
 }

@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn round_trip_map() {
         // Phoenix stores maps via term_to_binary; this is the headline case.
-        let m = Term::map_from_sorted(vec![
+        let m = Term::map_from_pairs(vec![
             (atom("a"), Term::from(1i64)),
             (atom("b"), list(vec![Term::from(2i64), Term::from(3i64)])),
         ]);

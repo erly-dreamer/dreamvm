@@ -55,13 +55,16 @@ pub fn as_map(t: &Term) -> Option<Cow<'_, [(Term, Term)]>> {
 
 /// Construct a `Term::Map` from a sorted key-value vec.
 ///
-/// **Invariant**: the caller must ensure `pairs` is sorted by key in BEAM
-/// term order. Use `make_map_from_unsorted` if the order is unknown.
-/// Under `debug_assertions` the invariant is asserted by
-/// [`Term::map_from_sorted`].
+/// **Invariant**: the caller must ensure `pairs` is sorted by key in strictly
+/// ascending BEAM term order with no duplicate keys.  A hard `assert!` fires
+/// in both debug and release builds if the invariant is violated.  Use
+/// `make_map_from_unsorted` when the order is not already established.
+///
+/// Call sites must document *why* the invariant holds -- see
+/// [`Term::map_from_sorted_unchecked`].
 #[inline]
 pub fn make_map_sorted(pairs: Vec<(Term, Term)>) -> Term {
-    Term::map_from_sorted(pairs)
+    Term::map_from_sorted_unchecked(pairs)
 }
 
 /// Construct a `Term::Map` from an unsorted key-value vec.
