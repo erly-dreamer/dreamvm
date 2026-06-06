@@ -52,68 +52,92 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**`user_drv` + `group` + `io_server` stack -- Phase D (`-remsh` CLI
-flag dispatch).** Phases A (user registration), B (sync io_request),
-and C (io:get_line/get_chars) have all landed. Phase D is the final
-piece: wire the `-remsh n@host` CLI flag through `dreamvm-cli` into
-`user_drv.beam` and drive a live remsh session end-to-end. The
-`tprof` end-to-end probe (Gap 2+) is a secondary consumer of the
-same io_server substrate.
+**Multi-scheduler substrate Phase 1: `dreamvm-sched` god-object
+decomposition.** Chain A is now mostly closed: file_server_2 B1/B2/B3
+all green (file:open returns a Pid; file_io_server protocol works
+end-to-end). Phoenix endpoint binds. dets/rebar3/mnesia probes all
+advance well past their prior cliffs. The next load-bearing v0.6
+chunk is the scheduler split into `Scheduler` (run loop),
+`Environment` (code/atoms/modules/ets), `ControllerSet` (AC/boot) --
+prerequisite for the threaded pool, multi-pool, and work-stealing
+work that converges on v0.6. See `dreamvm-sched.md`.
 
 ## Up next
 
-1. **`tprof` end-to-end (Gap 2+).** Gap 1 (`on_load` arm in
-   `parse_mfa_spec`) landed. Remaining gaps are documented in the
-   tprof probe at `crates/dreamvm/tests/tprof_probe.rs`. Drive the
-   probe green.
+1. **mnesia Phase 2** -- B1 (mnesia_rpc deadlock) was setelement/3
+   missing; landed. caller_y_top y-register fix closed the
+   `{tidstore, ...}` follow-on residue. The mnesia probe now reaches
+   create_table and reports `{already_exists, my_tab}` -- either a
+   probe-state issue or a schema-tracking divergence. Drive the
+   `create_table -> write -> read` cycle green.
 
-2. **Chain A AC boot -- `file_server_2` phase.** Prim_tty on_load
-   short-circuit landed; the env-seed-after-AC probe is `#[ignore]`d.
-   The next hard gate is `file_server_2` booting via the real AC
-   kernel supervisor. Unblocks: `net_adm:host_file/0`, `xmerl`
-   autoload, `file_io_server` Pid-based IoDevice, `:dets`, the
-   Config.Provider runtime injection path, `logger_olp` full smoke,
-   rebar3 `file:consult/1`, and the ranch + cowboy boot chain.
+2. **inets step 4 (HTTP round-trip)** -- gen_tcp:connect/4 landed.
+   The probe reaches the TCP connect step but is `#[ignore]`d pending
+   profiling (slow in debug). Profile + un-ignore.
 
-3. **Multi-scheduler substrate Phase 1: `dreamvm-sched`
-   god-object decomposition.** Must land before the threaded pool.
-   See `dreamvm-sched.md` for the split into `Scheduler` (run loop),
-   `Environment` (code/atoms/modules/ets), `ControllerSet` (AC/boot).
+3. **`user_drv` + `group` + `io_server` -- Phase D** -- `-remsh n@host`
+   CLI flag wiring. Phases A/B/C all landed. Phase D drives a live
+   remsh session end-to-end.
 
-4. **`put_record/6` (opcode 189) implementation.** The other three
-   native-record opcodes (187/188/190/191) are stubbed as always-branch;
-   opcode 189 is the creation/update path and is Large (1-2 days per
-   the coverage audit). Implement before OTP 29 native-record adoption
-   widens. See `docs/process/opcode-coverage-audit-2026-06-06.md`.
+4. **`tprof` end-to-end (Gap 2+).** Probe at
+   `crates/dreamvm/tests/tprof_probe.rs`. Drive green.
+
+5. **`put_record/6` (opcode 189) implementation.** Other native-record
+   opcodes (187/188/190/191) stubbed as always-branch; 189 is the
+   creation/update path, Large (1-2 days per the coverage audit).
+   See `docs/process/opcode-coverage-audit-2026-06-06.md`.
+
+6. **`rebar3` cliff #3 (`compile:file/2` chain)** -- escript startup
+   probe green; the next blocker is the `compile:file/2` invocation
+   path used by `rebar3 compile` against a hex-fetched dep.
+
+7. **`io:get_line` Pid path deadlock (residue 2)** -- after the
+   caller_y_top fix, file_io_server `io:get_line` no longer crashes
+   but the `IoReplyPassthrough` slot is never filled. Bisect.
 
 ## Last completed
 
-**Phase 12 backlog grooming + plan refresh.** 70+ commits landed since Phase
-11: investigation docs for stress/soak harness, cluster-ops smoke, OTP version
-bump procedure, ct_run empirical (blockers and per-module status), first v0.6
-criterion baseline sweep, GC pause regression profile + fix path, file_server_2
-boot investigation, ranch 2.2.0 verification probe, gen_event full lifecycle
-verification (all 9 scenarios pass), BEAM opcode coverage audit (91.7%, 11
-unsupported), Phoenix feature empirical loop, dialyzer static dependency analysis,
-and rebar3 BIF cliff map. BIF/opcode landings: os:timestamp/0, init:script_id/0,
-code:objfile_extension/0, io:format/3 prim_file fd routing, io:format Phase B
-sync io_request round-trip, io:get_line/{1,2} + io:get_chars/{2,3} (Phase C),
-list_to_existing_atom/1, erts_internal:breakpoint/4 returns ok (OTP-faithful),
-bs_test_tail2 (opcode 121), bs_skip_utf16/32 (opcodes 141/143), native-record
-opcodes 187/188/190/191 stubbed as always-branch, fresh-eyes v3 findings applied
-(HamtMap BIF re-sort eliminated F1; erts_internal:term_type/map_to_tuple_keys
-HamtMap arms F2/F3; rand + process_flag HamtMap-blind fixes F4/F5; io:format
-remote-GL fresh-ref F10; io_reply_waiters GL-monitor fix F11; user atom alias
-fix F12). Substrate: prim_tty + prim_file + prim_buffer on_load short-circuits,
-GC root-set replaced with HashSet (eliminates O(N*R) is_live scan), drain
-dist-listener close + sd_notify STOPPING=1, ProcessBifCtx::for_test helper
-(eliminated 200+ lines of repeated test scaffolding), dreamvm_dist_ac BEAM
-skeleton + dist_app_failover probe un-ignored, fix ref_to_list/pid_to_list/
-port_to_list numeric channel_no, max_heap_size kill reason propagated to monitor
-DOWN. Acceptance: scenario 2 partition+heal, scenario 4 dynamic add/remove
-(nodeup/nodedown + pg convergence), rolling-upgrade 2PC smoke. Benches: ring,
-sieve, gen_server ping-pong criterion suite landed. Backlog updated to reflect
-closed items and newly surfaced gaps.
+**Phase 13 -- production-stack readiness sweep.** ~40 commits closed multiple
+long-standing Chain A / Phoenix / OTP-tool gates. **Substrate fixes:** caller_y_top
+on ReturnFrame closes a deep y-register misalignment bug surfaced by `call_last K`
+with `K < frame_size` (broke file_io_server `get_line/4`, mnesia `do_set_schema`,
+rebar3 archive read paths -- the same bug surface as the prior `{tidstore, 32, [], 1}`
+mnesia residue); op_apply_last fixed to pop the caller's frame on BIF returns
+(closes dets `position/2 -> prim_file:position/2` silent badarg surface; was
+masking dets:open/insert/lookup); `Cons` Hash/Eq/Ord/Clone made iterative
+(fixed phase6 stack overflow on 100+ element lists). **Chain A B3 (file_io_server):**
+`file:open/2`/`write/2`/`close/1` now route through OTP's `file.beam` ->
+`file_io_server:start_link/3` and return a Pid; `file:read(Pid, N)` works via
+io_request protocol; `net_kernel:dflag_unicode_io/1` wired so `bc_req/3` selects
+the correct arity-3 io_request shape. **BIFs:** `gen_tcp:connect/4` native (unblocks
+inets/httpc), `erlang:setelement/3` (unblocks mnesia past `do_set_schema`),
+`erlang:make_tuple/2,3` + `erlang:external_size/1,2`, `io:rows/0,1` + `io:columns/0,1`
+honest stubs, `ets:info/1,2` -> undefined for missing table (was badarg), `system_info`
+tuple-key dispatch + 6 observer_cli atom keys, `code:ensure_modules_loaded/1`,
+`init:get_plain_arguments/0` + `InitArgs.plain_arguments` storage, `init:script_id/0`
+returns `"Erlang/OTP"` charlist (v4 F5), `file:consult/1` + `file:copy/2,3` (native
+via prim_file), `file:pread/pwrite` async-trap routing, `prim_file:read_file_info/1`
+badarg on non-paths (BEAM-compat), `erlang:alias/{0,1}` + `erlang:unalias/1`,
+`erts_internal:notify_breakpoint_hit/3`. **Loader/IR:** `erl_prim_loader:set_primary_archive/4`
+implemented end-to-end via `CodePath.primary_archive` (closes rebar3 escript startup);
+`CodePath::where_is_file` falls back to archive scan (v4 F8, closes silent escript
+app-load failure). **Opcodes:** `bs_test_tail2` (121), `bs_skip_utf16` (141),
+`bs_skip_utf32` (143). **Port:** `open_port` accepts `use_stdio`/`nouse_stdio`/`{line,N}`
+(unblocks rebar_utils:sh). **Probes/empirical investigations:** ct_run/dets/inets/
+escript/observer_cli/rebar3/Phoenix-channels/mnesia/gen_event/gen_statem all-modes/
+supervisor all-shapes (one_for_all/rest_for_one/simple_one_for_one) -- each landed
+its investigation doc and a probe test, several already green (gen_event, gen_statem
+all modes, all supervisor strategies, observer_cli BIF surface, dets full cycle,
+rebar3 escript startup, phoenix endpoint bind, telemetry attach_many). **Sched:**
+BootExecutor `drive_until_exit` pumps TrapWaiting and receive-after timers on
+`Drained`; wall-clock budget on retry sleeps (v4 F11, was 16-min worst case);
+`prim_file` + `prim_buffer` + `prim_tty` on_load short-circuited (unblocks ranch);
+init:run_on_load_handlers/0 intercepted. **Acceptance:** Phoenix Channel raw-WS
+probe (UserSocket + PingChannel + WS test harness); 2PC rolling-upgrade scenario
+landed (3-node cluster, prepare/commit, happy-path + abort-on-prepare-fail). **Fresh
+eyes v3** all critical/important findings applied (F1/F2/F3/F4/F5/F10/F11/F12);
+**v4** review surfaced 16 (0 critical, 7 important) -- F5, F8, F11 applied; F2/F3/F9/F13
+documented in findings doc, pending small follow-ons.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
@@ -139,14 +163,22 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
 
 ### Active regressions from the v0.6 sweep
 
-- **Fresh-eyes v3 review complete; resolved.** The cross-agent
-  design dust-ups (SortedMap+HamtMap, persistent_term per-VM,
-  port_table on ProcessBifCtx) were audited by fresh-eyes v3.
-  All critical/important findings (F1-F5, F10-F12) are applied.
-  Remaining nits (F6 for_test helper, F7/F8/F9 persistent_term)
-  are documented in the findings doc -- F6 was already addressed by
-  ProcessBifCtx::for_test, F7/F8 are acceptable non-blocking
-  divergences, F9 is a framework-invariant panic only.
+- **Fresh-eyes v4 review complete; partially resolved.** 16 findings
+  (0 critical, 7 important, 9 nit). Resolved: F5 (init:script_id
+  charlist), F8 (where_is_file primary-archive scan), F11
+  (BootExecutor wall-clock retry budget). Pending: F2 (file:copy/2
+  with Pid inputs raises badarg -- post-B3 fallout), F3 (file:copy/3
+  integer ByteCount unsupported), F9 (set_primary_archive silently
+  discards registration when ctx.code_path is None), F13
+  (decode_packet/3 ignores http vs http_bin distinction). See
+  `docs/process/fresh-eyes-v4-findings.md`.
+
+- **Stale agent worktrees / branches.** ~100 prunable worktree dirs
+  + `worktree-agent-*` branches accumulated during the Phase 13
+  agent-fanout sweep. Run `cargo xtask prune-worktrees` between
+  sessions. The fresh-eyes-v4 agent leaked a branch named
+  `fresh-eyes-v4` onto the main worktree (cleaned up); subsequent
+  sessions should watch for similar drift.
 
 ### Standing landmines (pre-session)
 
