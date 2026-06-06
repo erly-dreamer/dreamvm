@@ -209,4 +209,23 @@ fn phase3_otp_ac_kernelprocess_boot() {
         "ac_tab lookup of {{env, kernel, logger_level}} must succeed once AC \
          is running with its kernel descriptor loaded"
     );
+
+    // Assertion 5: `file_server_2` is registered.
+    // `application:ensure_all_started(kernel)` starts kernel_sup which starts
+    // the file_server_2 child (third in the normal-mode child list):
+    //   kernel:init([]) -> File = #{id => file_server_2,
+    //                               start => {file_server, start_link, []}, ...}
+    // `file_server:start_link/0` calls `gen_server:start_link({local, file_server_2},
+    // file_server, [], [])`. This assertion verifies the gen_server registered.
+    let fs2_name = atoms.intern("file_server_2").expect("atom");
+    match sched.process_table().whereis_name(&fs2_name) {
+        Some(RegName::Pid(_)) => {
+            // file_server_2 is registered: B2 green.
+        }
+        other => panic!(
+            "file_server_2 must be registered after ensure_all_started(kernel); \
+             got {other:?}. Chain blocker: kernel_sup child spec either did not reach \
+             file_server_2 or file_server:start_link/0 failed."
+        ),
+    }
 }

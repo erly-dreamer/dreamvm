@@ -1824,6 +1824,32 @@ fn dispatch_init<P: SchedulingPolicy>(
             let rel_term = charlist_from_str("29");
             Some(Ok(Term(Repr::Tuple(vec![name_term, rel_term]))))
         }
+        // init:run_on_load_handlers() -> ok
+        //
+        // OTP: `erts/preloaded/src/init.erl:1861-1878`.
+        // In C BEAM, this sends `{run_on_load, Ref}` to the
+        // `init__boot__on_load_handler` process (spawned during emulator
+        // startup by `start_on_load_handler_process/0`) and waits for a
+        // DOWN reply.  The handler process runs any queued on_load functions
+        // for modules that were loaded before code_server was up.
+        //
+        // DREAM has no `init__boot__on_load_handler` process.  DREAM runs
+        // on_load handlers synchronously at load time via
+        // `run_on_load_for_module` in the scheduler -- there is nothing
+        // queued by the time `kernel:init(on_load)` calls this function.
+        //
+        // The intercept returns `ok` immediately.  Falling through to
+        // `init.beam` would also work (the `noproc` arm of the receive
+        // pattern returns `ok` when the handler process doesn't exist), but
+        // an explicit intercept is cleaner and avoids the monitor/receive
+        // round-trip.
+        //
+        // Callers: `kernel:init(on_load)` (via `kernel_sup`'s transient
+        // `on_load` child) is the only boot-path caller in OTP 29.
+        //
+        // OTP source: `erts/preloaded/src/init.erl:1861-1878`,
+        //             `lib/kernel/src/kernel.erl:233` (`init(on_load)`).
+        ("run_on_load_handlers", 0) => Some(Ok(ok_atom())),
         _ => None,
     }
 }
