@@ -1161,6 +1161,13 @@ specific v0.6 use case + wire-up location.
   vm.args + CLI flags + trailing `--` passthrough + `--sys-config` +
   `dream.toml` + env vars all converge on the same config. Document
   a precedence table before adding the next set of v0.6 knobs.
+- **`PortConfig` is brittle to extend.** Adding a new field touches
+  ~6 construction sites across `dreamvm-port`, `dreamvm-sched`,
+  and tests. Stale call sites then surface as compile errors --
+  workable but tedious. Options: switch to `#[derive(Default)]`
+  with struct-update syntax (`PortConfig { foo, ..Default::default() }`),
+  or a builder. The `stderr_to_stdout` add this session was the
+  trigger; next add will hurt more.
 
 # Migration documentation (v0.6 pre-ship)
 
