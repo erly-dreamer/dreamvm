@@ -284,6 +284,14 @@ static LOGGER_CALLS_BEAM: &[u8] = include_bytes!("../fixtures/logger_calls.beam"
 static TELEMETRY_HANDLER_FIRE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/telemetry_handler_fire_probe.beam");
 
+// Phoenix-feature follow-on: telemetry:attach_many/4 + detach/1 round-trip.
+// Exercises the multi-event attach path (insert_many in telemetry_handler_table)
+// and the detach path that purges all events for a given handler id.
+// Three events attached in one call; each fired and asserted; then detached and
+// confirmed silent.
+static TELEMETRY_ATTACH_MANY_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/telemetry_attach_many_probe.beam");
+
 // ---------------------------------------------------------------------------
 // v0.5 A1: real binary pattern matching.
 // Exercises bs_start_match3, the bs_match command interpreter, and bs_get_tail
@@ -687,6 +695,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "logger_calls" => LOGGER_CALLS_BEAM,
         // #54 chunk 6: telemetry handler attach+execute probe.
         "telemetry_handler_fire_probe" => TELEMETRY_HANDLER_FIRE_PROBE_BEAM,
+        // Phoenix-feature follow-on: attach_many/4 + detach/1 round-trip.
+        "telemetry_attach_many_probe" => TELEMETRY_ATTACH_MANY_PROBE_BEAM,
         // v0.6 process-model fixtures.
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
@@ -902,6 +912,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ring",
         "select_arity_test",
         "sieve",
+        "telemetry_attach_many_probe",
         "telemetry_handler_fire_probe",
         "trace_events",
         "trim_test",

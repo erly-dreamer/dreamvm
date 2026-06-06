@@ -548,6 +548,18 @@ fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
+
+        // Special case: a source file whose `.erl` stem differs from its
+        // `-module(Name)` declaration (e.g. `dreamvm_rolling_sentinel_v2.erl`
+        // declares `-module(dreamvm_rolling_sentinel)` so it can be loaded as
+        // the v2 replacement in 2PC rolling-upgrade tests). `erlc` refuses to
+        // compile it with the mismatched filename. The workaround: copy the
+        // source to a temp file named `<module_name>.erl`, compile from there
+        // into a temp dir, then rename the output to `<stem>.beam` in out_dir.
+        if stderr.contains("does not match file name") {
+            return compile_erl_with_mismatched_module(source_path, sources_dir, out_dir);
+        }
+
         return Err(format!(
             "erlc failed for {}:\n{}",
             source_path.display(),
@@ -555,6 +567,96 @@ fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result
         ));
     }
     Ok(())
+}
+
+/// Compile a `.erl` file whose `-module(Name)` declaration does not match the
+/// file stem. Copies the source to a temp file named `<module_name>.erl`,
+/// compiles it there, then renames the output to `<original_stem>.beam` in
+/// `out_dir`.
+///
+/// This pattern exists for `dreamvm_rolling_sentinel_v2.erl`: the 2PC
+/// rolling-upgrade test needs a `.beam` file whose module name is
+/// `dreamvm_rolling_sentinel` (same as v1) but whose fixture file is named
+/// `dreamvm_rolling_sentinel_v2.beam` so both versions can coexist in the
+/// fixture directory.
+fn compile_erl_with_mismatched_module(
+    source_path: &Path,
+    _sources_dir: &Path,
+    out_dir: &Path,
+) -> Result<(), String> {
+    // Extract the module name from the source by scanning for `-module(Name).`.
+    let source_text = std::fs::read_to_string(source_path).map_err(|e| {
+        format!(
+            "reading {} for module-name extraction: {e}",
+            source_path.display()
+        )
+    })?;
+    let module_name = extract_module_name(&source_text).ok_or_else(|| {
+        format!(
+            "compile_erl_with_mismatched_module: could not extract module name from {}",
+            source_path.display()
+        )
+    })?;
+
+    // Compute the original stem (used as the output beam filename).
+    let original_stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("source has no stem: {}", source_path.display()))?;
+
+    // Use a temp directory so the copy does not pollute sources/.
+    let tmp = tempfile::tempdir()
+        .map_err(|e| format!("creating tempdir for mismatched-module compile: {e}"))?;
+    let tmp_src = tmp.path().join(format!("{module_name}.erl"));
+    std::fs::copy(source_path, &tmp_src)
+        .map_err(|e| format!("copying {source_path:?} -> {tmp_src:?}: {e}"))?;
+
+    let out = Command::new("mise")
+        .args(["exec", "--", "erlc", "+deterministic", "-o"])
+        .arg(tmp.path())
+        .arg(format!("{module_name}.erl"))
+        .current_dir(tmp.path())
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERLC_EMULATOR")
+        .output()
+        .map_err(|e| format!("spawning erlc (mismatched-module) for {source_path:?}: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "erlc (mismatched-module) failed for {}:\n{}",
+            source_path.display(),
+            stderr.trim()
+        ));
+    }
+
+    // Copy `<module_name>.beam` from the temp dir to `<original_stem>.beam` in
+    // out_dir. Use copy+remove rather than rename because /tmp may be on a
+    // different filesystem (EXDEV / cross-device link error).
+    let tmp_beam = tmp.path().join(format!("{module_name}.beam"));
+    let dest_beam = out_dir.join(format!("{original_stem}.beam"));
+    std::fs::copy(&tmp_beam, &dest_beam)
+        .map_err(|e| format!("copying {tmp_beam:?} -> {dest_beam:?}: {e}"))?;
+
+    Ok(())
+}
+
+/// Extract the module name from `-module(Name).` in Erlang source text.
+/// Returns `None` if no such declaration is found.
+fn extract_module_name(source: &str) -> Option<String> {
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("-module(")
+            && let Some(name_end) = rest.find(')')
+        {
+            let name = rest[..name_end].trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Return the current HEAD commit hash via `git rev-parse HEAD`.

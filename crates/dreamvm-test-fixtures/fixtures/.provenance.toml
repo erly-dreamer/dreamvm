@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-06T16:04:43Z"
-git_commit   = "d6b8ce6572e05d5d53ed1fb1e0036ce7effbd794"
+generated_at = "2026-06-06T16:13:08Z"
+git_commit   = "159e202066602bdf1a14b0094c917dfe20d156d2"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -99,6 +99,7 @@ sieve = "01c794eaed276c8d5ed5e6b2c1c0167ad80aeaf049a2d3210e6c163ed9f1fc95"
 system_monitor_large_heap = "2d498b0117b3027347154b73e1b2fa38bcbe685ee0048ed3fe7eeeb6b3912359"
 system_monitor_long_gc = "6342d52ada25fb2a5c16d68f8a7b77a6e9d347c8043d2dde8209d22e68097580"
 system_monitor_long_schedule = "8cd14145b53c42c1f7bbd06032fae02891969d4f1bdfb2de554682b407778114"
+telemetry_attach_many_probe = "52d18e9ac5a8c267db57a24203f3e9d9ee15dd103c59ed774bc0630f314e4295"
 telemetry_handler_fire_probe = "f85b3ff03156b7c089ade28217a6f28e088c4b967e70c1c860d1d7216faaf70a"
 trace_events = "2bf547ed90b86b382fbf9fbfa5daa9f3d635100ca398dd69b2be685519c0f053"
 trim_test = "299b18911d74a6176a94361d2a635ff6ed33b1fd7e4b174805a5fddd24992ee0"

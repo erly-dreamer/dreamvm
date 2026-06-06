@@ -33,8 +33,9 @@ dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # BifTable::new() panic during cargo test.
 dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
 
-[dev-dependencies]
 tempfile = { workspace = true }
+
+[dev-dependencies]
 
 [lints]
 workspace = true
