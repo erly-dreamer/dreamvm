@@ -2554,6 +2554,139 @@ fn demonitor_impl(
 }
 
 // ---------------------------------------------------------------------------
+// erlang:monitor_node/{2,3} -- per-process node-down monitoring.
+// ---------------------------------------------------------------------------
+
+/// `erlang:monitor_node/2` -- start or stop monitoring a node for disconnect.
+///
+/// When `Flag` is `true`, the calling process subscribes to `{nodedown, Node}`
+/// if `Node` disconnects or is never connected. When `Flag` is `false`, one
+/// subscription is cancelled. Stacking is allowed (N true calls need N false
+/// calls to fully unsubscribe).
+///
+/// DREAM single-node: any atom that is not the local node name is treated as
+/// a non-connected remote node. For `Flag = true`, `{nodedown, Node}` is
+/// delivered immediately to the caller's mailbox (mirroring OTP's
+/// `dmonitor_node/3` trap-and-deliver path for not-yet-connected nodes).
+/// For `Flag = false` or the local node itself: no message is queued.
+///
+/// Always returns `true` (OTP spec; `monitor_node_3` in `dist.c` line 6638:
+/// `ERTS_BIF_PREP_RET(ret, am_true)`).
+///
+/// Raises `badarg` if `Node` is not an atom or `Flag` is not a boolean.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::monitor_node/2` (NIF entry
+/// point); C body: `erts/emulator/beam/dist.c::monitor_node` (line 6481).
+#[bif(
+    module = "erlang",
+    name = "monitor_node",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_monitor_node_2(
+    caller: &Pid,
+    node: Term,
+    flag: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    monitor_node_impl(caller, node, flag, false, table)
+}
+
+/// `erlang:monitor_node/3` -- start or stop monitoring a node with options.
+///
+/// Behaves as `monitor_node/2` with an additional `Options` list. The only
+/// recognised option is `allow_passive_connect`.
+///
+/// In OTP, `allow_passive_connect` changes the connection strategy: without
+/// it, a not-connected node triggers an async connect attempt that delivers
+/// `{nodedown, Node}` if it fails; with it, the VM waits for a passive
+/// (inbound) connection (used by `global` to monitor without initiating).
+/// In DREAM's single-node model both paths result in immediate `{nodedown,
+/// Node}` delivery for non-local atoms, so the option is parsed (to reject
+/// unknowns) but has no further effect on behaviour.
+///
+/// Raises `badarg` if:
+/// - `Node` is not an atom.
+/// - `Flag` is not a boolean.
+/// - `Options` is not a proper list.
+/// - Any element of `Options` is not a recognised option atom.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::monitor_node/3` (NIF entry
+/// point); C body: `erts/emulator/beam/dist.c::monitor_node` (line 6481);
+/// `dmonitor_node/3` fallback: `erts/preloaded/src/erlang.erl` line 12546.
+#[bif(
+    module = "erlang",
+    name = "monitor_node",
+    arity = 3,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_monitor_node_3(
+    caller: &Pid,
+    node: Term,
+    flag: Term,
+    options: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Options must be a proper list of recognised option atoms.
+    // `allow_passive_connect` is the only defined option (OTP `dist.c:6491`).
+    let mut cur = &options;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                if !is_atom_named(&pair.0, "allow_passive_connect") {
+                    return Err(Exception::badarg_no_interner());
+                }
+                cur = &pair.1;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    monitor_node_impl(caller, node, flag, false, table)
+}
+
+/// Shared implementation for `erlang:monitor_node/{2,3}`.
+///
+/// `_allow_passive_connect` is parsed but has no effect in single-node DREAM:
+/// both the default async-connect path and the passive-connect path result in
+/// immediate `{nodedown, Node}` delivery for non-local atoms.
+fn monitor_node_impl(
+    caller: &Pid,
+    node: Term,
+    flag: Term,
+    _allow_passive_connect: bool,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Node must be an atom (OTP `dist.c:6507`).
+    let node_atom = match &node.0 {
+        Repr::Atom(a) => a.atom().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // Flag must be a boolean.
+    let monitor_on = match &flag.0 {
+        Repr::Atom(a) if is_atom_named_idx(a, "true") => true,
+        Repr::Atom(a) if is_atom_named_idx(a, "false") => false,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // OTP: monitoring the current node itself is a no-op (the dist entry for
+    // erts_this_node is never external; `dep == erts_this_dist_entry` -> break,
+    // `dist.c:6561`).
+    if monitor_on && node_atom.as_str() != table.local_node().as_str() {
+        // Non-local node, not currently connected: deliver `{nodedown, Node}`
+        // immediately, mirroring OTP's `dmonitor_node(Node, Flag, [])` path
+        // (`erlang.erl:12546`): `erlang:self() ! {nodedown, Node}, true`.
+        let nodedown_msg = Term(Repr::Tuple(vec![cached_atom!("nodedown"), node.clone()]));
+        let caller_erl = caller.inner().clone();
+        table.send(&caller_erl, nodedown_msg);
+    }
+
+    Ok(cached_atom!("true"))
+}
+
+// ---------------------------------------------------------------------------
 // erts_internal:flush_monitor_messages/3
 // ---------------------------------------------------------------------------
 
@@ -6661,6 +6794,26 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         cost: DEMONITOR2_COST,
         func: bif_demonitor_2_shim,
     },
+    // erlang:monitor_node/{2,3} -- per-process node-down monitoring.
+    //
+    // Needs the ProcessTable to enqueue `{nodedown, Node}` into the caller's
+    // mailbox for non-local, non-connected nodes when Flag = true.
+    // OTP: `dist.c::monitor_node` (line 6481); `dmonitor_node/3` fallback
+    // (`erlang.erl:12546`).
+    ProcessBifEntry {
+        module: "erlang",
+        function: "monitor_node",
+        arity: 2,
+        cost: 1,
+        func: bif_monitor_node_2_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "monitor_node",
+        arity: 3,
+        cost: 1,
+        func: bif_monitor_node_3_shim,
+    },
     ProcessBifEntry {
         module: "erlang",
         function: "process_flag",
@@ -9888,9 +10041,8 @@ mod tests {
         let target_term = Term(Repr::Pid(Pid::new(registrar_erl.clone())));
 
         // The registrar process calls erlang:register/2.
-        let reg_result =
-            bif_register_inner(&registrar_pid, name.clone(), target_term, &mut pt)
-                .expect("register/2 must succeed for a live pid with an unused name");
+        let reg_result = bif_register_inner(&registrar_pid, name.clone(), target_term, &mut pt)
+            .expect("register/2 must succeed for a live pid with an unused name");
         assert!(
             is_atom_named(&reg_result, "true"),
             "register/2 must return true (OTP bif.c::register_2)"
