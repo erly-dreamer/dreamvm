@@ -13844,7 +13844,7 @@ fn find_function_entry_ip(
 // raise_exception + build_stacktrace_term
 // ---------------------------------------------------------------------------
 
-/// Build a `[{M, F, A, []}]` stacktrace term from the interpreter call stack.
+/// Build a `[{M, F, A, Loc}]` stacktrace term from the interpreter call stack.
 ///
 /// Walks the call stack (most recent first) plus the current execution position,
 /// and emits one entry per frame whose function can be identified via
@@ -13867,10 +13867,19 @@ fn find_function_entry_ip(
 /// when `EXF_ARGLIST` is set. Only the top frame is affected; deeper frames
 /// always report arity.
 ///
+/// `top_frame_error_info` is the EEP-54 map from `erlang:error/3`
+/// ([`dreamvm_error::Exception::top_frame_error_info`]). When `Some`, the
+/// top frame's Extra proplist (4th element) is `[{error_info, Map}]` rather
+/// than `[]`. Only the top frame is augmented; deeper frames always see `[]`.
+///
 /// OTP source: `beam_common.c::build_stacktrace` -- iterates `s->trace[]`
 /// (saved continuation pointers) and calls `erts_lookup_function_info`
-/// on each, building `{Mod, Fun, Arity, []}` tuples via `erts_build_mfa_item`,
-/// with `args` (the arglist) supplied for the topmost item.
+/// on each, building `{Mod, Fun, Arity, Loc}` tuples via `erts_build_mfa_item`,
+/// with `args` and the error_info-derived `loc` supplied for the topmost item.
+/// Specifically, `save_stacktrace` (beam_common.c:1030-1051) stores the error_info
+/// as `[{error_info, Map}]` in `c_p->ftrace`, and `build_stacktrace`
+/// (beam_common.c:1253,1285) passes it to `erts_build_mfa_item` as the `loc`
+/// argument for the top frame.
 fn build_stacktrace_term(
     cur_module: &DreamModule,
     cur_ip: usize,
@@ -13878,6 +13887,7 @@ fn build_stacktrace_term(
     top_frame_args: Option<&Term>,
     synthetic_top_frame: Option<&(Term, Term, Term)>,
     with_ip_diagnostic: bool,
+    top_frame_error_info: Option<&Term>,
 ) -> Term {
     // Read the backtrace depth cap from the VM-wide SpawnDefaults so that
     // `erlang:system_flag(backtrace_depth, N)` takes effect on subsequent
@@ -13885,49 +13895,81 @@ fn build_stacktrace_term(
     let cap = dreamvm_process::SpawnDefaults::get().backtrace_depth;
     let mut frames: Vec<Term> = Vec::with_capacity(cap);
 
-    // Helper: emit one {M, F, A, []} tuple for the given module + ip, if the
-    // function can be identified. `args_override`, when present, replaces the
-    // arity slot with the materialised error/2 argument list (top frame only).
-    let push_frame =
-        |m: &DreamModule, ip: usize, args_override: Option<&Term>, frames: &mut Vec<Term>| {
-            if frames.len() >= cap {
-                return;
-            }
-            if let Some(func) = m.function_at_ip(ip) {
-                let mod_term = Term(Repr::Atom(m.name.clone()));
-                let fun_term = Term(Repr::Atom(func.name.clone()));
-                let arity_or_args = match args_override {
-                    Some(args) => args.clone(),
-                    None => Term(Repr::Int(func.arity as i64)),
-                };
-                // OTP-compat location: `[]` matches BEAM's `Loc` slot when no
-                // source info is available. The `with_ip_diagnostic` flag is
-                // for the uncaught-error capture path only (the propagated exit
-                // reason -- see `raise_exception`); live `process_info(self(),
-                // current_stacktrace)` callers (and any BEAM code reading the
-                // stacktrace as a value) get OTP-faithful `[]`.
-                let info_term = if with_ip_diagnostic {
-                    Term(Repr::Cons(Box::new((
-                        Term(Repr::Tuple(vec![
-                            Term::atom(
-                                erly_symbols::Atom::from_utf8(b"ip")
-                                    .expect("ip is a valid ASCII atom"),
-                            ),
-                            Term::from(ip as i64),
-                        ])),
-                        Term(Repr::Nil),
-                    ))))
-                } else {
-                    Term(Repr::Nil)
-                };
-                frames.push(Term(Repr::Tuple(vec![
-                    mod_term,
-                    fun_term,
-                    arity_or_args,
-                    info_term,
-                ])));
-            }
-        };
+    // Helper: emit one {M, F, A, Loc} tuple for the given module + ip.
+    //
+    // `args_override`, when `Some`, replaces the arity slot with the
+    // materialised error/2 argument list (top frame only).
+    //
+    // `extra_proplist`, when `Some`, is used as the 4th element (the Extra /
+    // Loc proplist) verbatim.  Pass `None` for all frames that should carry
+    // `[]` as the location.
+    //
+    // OTP: `erts_build_mfa_item` (utils.c:3429) takes a `loc` argument that
+    // becomes the 4th element after prepending `{file,_}` / `{line,_}` when
+    // source info is available.  DREAM has no source info yet so `loc` is
+    // the entire 4th element.
+    let push_frame = |m: &DreamModule,
+                      ip: usize,
+                      args_override: Option<&Term>,
+                      extra_proplist: Option<Term>,
+                      frames: &mut Vec<Term>| {
+        if frames.len() >= cap {
+            return;
+        }
+        if let Some(func) = m.function_at_ip(ip) {
+            let mod_term = Term(Repr::Atom(m.name.clone()));
+            let fun_term = Term(Repr::Atom(func.name.clone()));
+            let arity_or_args = match args_override {
+                Some(args) => args.clone(),
+                None => Term(Repr::Int(func.arity as i64)),
+            };
+            let info_term = extra_proplist.unwrap_or(Term(Repr::Nil));
+            frames.push(Term(Repr::Tuple(vec![
+                mod_term,
+                fun_term,
+                arity_or_args,
+                info_term,
+            ])));
+        }
+    };
+
+    // Build the Extra proplist for the top (raise-site) frame.
+    //
+    // Priority: error_info > ip-diagnostic.  OTP only ever has one; the
+    // ip-diagnostic is DREAM-internal and only appears on the uncaught path.
+    // When both apply, error_info wins so the EEP-54 structure is correct
+    // in the propagated exit reason.
+    //
+    // OTP: save_stacktrace (beam_common.c:1046) wraps the error/3 map as
+    // `[{error_info, Map}]` and stores it in c_p->ftrace.  build_stacktrace
+    // (beam_common.c:1285) passes it as the `loc` arg for the top frame.
+    let top_extra: Option<Term> = if let Some(map) = top_frame_error_info {
+        static EI_ATOM: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+        let ei_atom = EI_ATOM.get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"error_info")
+                .expect("error_info is a valid ASCII atom")
+        });
+        let ei_term = Term::atom(ei_atom.clone());
+        Some(Term(Repr::Cons(Box::new((
+            Term(Repr::Tuple(vec![ei_term, map.clone()])),
+            Term(Repr::Nil),
+        )))))
+    } else if with_ip_diagnostic {
+        // OTP-compat location: `[{ip, N}]` for the uncaught-error capture
+        // path only; live BEAM code reading the stacktrace sees OTP-faithful
+        // `[]`. Used by the panic-snapshot mailbox preview + wedge grep.
+        static IP_ATOM: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+        let ip_atom = IP_ATOM.get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"ip").expect("ip is a valid ASCII atom")
+        });
+        let ip_term = Term::atom(ip_atom.clone());
+        Some(Term(Repr::Cons(Box::new((
+            Term(Repr::Tuple(vec![ip_term, Term::from(cur_ip as i64)])),
+            Term(Repr::Nil),
+        )))))
+    } else {
+        None
+    };
 
     // Synthesised top frame: only set for `error:undef` raised from a
     // missing-dispatch path. OTP's `call_error_handler` routes such a
@@ -13950,7 +13992,13 @@ fn build_stacktrace_term(
     // Raise-site frame. error/2 supplies the arglist here. When a
     // `synthetic_top_frame` is present, this is the SECOND frame (the
     // actual code that triggered the failed dispatch).
-    push_frame(cur_module, cur_ip, top_frame_args, &mut frames);
+    push_frame(
+        cur_module,
+        cur_ip,
+        top_frame_args,
+        top_extra,
+        &mut frames,
+    );
 
     // Walk the call stack from top (most recent caller) to bottom.
     // `call_stack` is ordered bottom-to-top (index 0 = outermost), so we
@@ -13972,7 +14020,7 @@ fn build_stacktrace_term(
                 }
             }
         };
-        push_frame(m, ret_frame.return_ip, None, &mut frames);
+        push_frame(m, ret_frame.return_ip, None, None, &mut frames);
     }
 
     // Materialise as an Erlang list (cons-chain), most-recent frame first.
@@ -14026,7 +14074,7 @@ fn process_info_self_exec_state(
             // process_info reads the live trace as a BEAM term -- callers
             // pattern-match `[{M, F, A, []} | _]` per OTP -- so the location
             // slot stays empty (no `with_ip_diagnostic`).
-            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack, None, None, false);
+            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack, None, None, false, None);
             Some(Term(Repr::Tuple(vec![key.clone(), trace])))
         }
         "current_function" | "current_location" => {
@@ -14243,6 +14291,7 @@ fn raise_exception<P: SchedulingPolicy>(
             exc.top_frame_args.as_deref(),
             exc.synthetic_top_frame.as_deref(),
             false,
+            exc.top_frame_error_info.as_deref(),
         );
 
         // Unwind the call stack to the depth it was at the catch/try entry.
@@ -14344,6 +14393,7 @@ fn raise_exception<P: SchedulingPolicy>(
                 exc.top_frame_args.as_deref(),
                 exc.synthetic_top_frame.as_deref(),
                 true,
+                exc.top_frame_error_info.as_deref(),
             );
             let mut exc = exc;
             exc.captured_stack = Some(Box::new(stacktrace_term));
@@ -16782,7 +16832,7 @@ mod tests {
             })
             .collect();
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, false);
+        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, false, None);
 
         // Count list elements.
         let mut count = 0usize;
@@ -16853,7 +16903,7 @@ mod tests {
             Term(Repr::Cons(Box::new((Term::from(2i64), Term(Repr::Nil))))),
         ))));
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None, false);
+        let trace = build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None, false, None);
 
         // Innermost (head) frame must carry the Args LIST as its 3rd element,
         // not the integer arity 2.
@@ -16894,6 +16944,154 @@ mod tests {
                 );
             }
             other => panic!("expected a 4-tuple frame; got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // EEP-54: error_info map in the top stacktrace frame.
+    //
+    // OTP `build_stacktrace` (beam_common.c:1253,1285) feeds the error_info
+    // map captured by `save_stacktrace` (beam_common.c:1030-1051) as the
+    // `loc` argument for the top frame only, via `erts_build_mfa_item`.
+    // The top frame's Extra (4th element) becomes `[{error_info, Map}]`
+    // instead of `[]`.  Deeper frames always receive `[]`.
+    //
+    // References: EEP-54 (OTP 24+); bif.c:1452-1492 (error_3);
+    // error.h:126 (EXC_ERROR_3); beam_common.c:1030-1051, 1253, 1285.
+    // -----------------------------------------------------------------------
+
+    /// EEP-54: `top_frame_error_info` appears as `[{error_info, Map}]` in the
+    /// top frame's Extra proplist, and deeper frames still carry `[]`.
+    #[test]
+    fn build_stacktrace_term_attaches_error_info_to_top_frame() {
+        use dreamvm_ir::FunctionIr;
+        use dreamvm_term::SortedMap;
+
+        let atom_table = make_atom_table();
+        let mod_name = atom_table.intern("eep54_mod").unwrap();
+        let fn_name = atom_table.intern("g").unwrap();
+
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
+                name: fn_name,
+                arity: 1,
+                entry: Label(1),
+            }],
+            vec![Instruction::Label { n: 1 }, Instruction::Return],
+            label_offsets,
+        );
+
+        // One caller frame so we have a deeper frame to verify it gets `[]`.
+        let call_stack = vec![ReturnFrame {
+            return_ip: 0,
+            return_module: None,
+        }];
+
+        // The error_info map: an empty map #{} is a valid EEP-54 map term.
+        let map = Term(Repr::Map(SortedMap::new(vec![])));
+
+        let trace = build_stacktrace_term(
+            &module,
+            0,
+            &call_stack,
+            None,
+            None,
+            false,
+            Some(&map),
+        );
+
+        // Top (head) frame: Extra must be `[{error_info, #{}}]`.
+        let head = match &trace.0 {
+            Repr::Cons(pair) => &pair.0,
+            other => panic!("expected non-empty list; got {other:?}"),
+        };
+        match &head.0 {
+            Repr::Tuple(elems) if elems.len() == 4 => {
+                // 4th element must be [{error_info, Map}].
+                match &elems[3].0 {
+                    Repr::Cons(pair) => {
+                        match &pair.0.0 {
+                            Repr::Tuple(kv) if kv.len() == 2 => {
+                                match &kv[0].0 {
+                                    Repr::Atom(a) => assert_eq!(
+                                        a.atom().as_str(),
+                                        "error_info",
+                                        "Extra key must be 'error_info'"
+                                    ),
+                                    other => panic!("expected atom key; got {other:?}"),
+                                }
+                                assert_eq!(kv[1], map, "Extra value must be the error_info map");
+                            }
+                            other => panic!("expected 2-tuple in Extra list; got {other:?}"),
+                        }
+                        assert_eq!(pair.1, Term(Repr::Nil), "Extra list must have exactly one entry");
+                    }
+                    other => panic!("top frame Extra must be a Cons list; got {other:?}"),
+                }
+            }
+            other => panic!("expected 4-tuple frame; got {other:?}"),
+        }
+
+        // Deeper (second) frame: Extra must be `[]`.
+        let second = match &trace.0 {
+            Repr::Cons(pair) => match &pair.1.0 {
+                Repr::Cons(pair2) => &pair2.0,
+                other => panic!("expected second frame; got {other:?}"),
+            },
+            _ => unreachable!(),
+        };
+        match &second.0 {
+            Repr::Tuple(elems) if elems.len() == 4 => {
+                assert_eq!(
+                    elems[3],
+                    Term(Repr::Nil),
+                    "deeper frames must carry [] as Extra, not error_info"
+                );
+            }
+            other => panic!("expected 4-tuple; got {other:?}"),
+        }
+    }
+
+    /// Without error_info (None), the top frame's Extra is `[]`.
+    #[test]
+    fn build_stacktrace_term_no_error_info_top_frame_extra_is_nil() {
+        use dreamvm_ir::FunctionIr;
+
+        let atom_table = make_atom_table();
+        let mod_name = atom_table.intern("noei_mod").unwrap();
+        let fn_name = atom_table.intern("h").unwrap();
+
+        let mut label_offsets = HashMap::new();
+        label_offsets.insert(Label(1), 0usize);
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
+                name: fn_name,
+                arity: 0,
+                entry: Label(1),
+            }],
+            vec![Instruction::Label { n: 1 }, Instruction::Return],
+            label_offsets,
+        );
+
+        let trace = build_stacktrace_term(&module, 0, &[], None, None, false, None);
+
+        let head = match &trace.0 {
+            Repr::Cons(pair) => &pair.0,
+            other => panic!("expected non-empty list; got {other:?}"),
+        };
+        match &head.0 {
+            Repr::Tuple(elems) if elems.len() == 4 => {
+                assert_eq!(
+                    elems[3],
+                    Term(Repr::Nil),
+                    "top frame Extra must be [] when no error_info is set"
+                );
+            }
+            other => panic!("expected 4-tuple; got {other:?}"),
         }
     }
 

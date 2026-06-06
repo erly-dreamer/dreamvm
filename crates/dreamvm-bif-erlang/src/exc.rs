@@ -93,19 +93,76 @@ pub fn bif_error_2(reason: Term, args: Term) -> Result<Term, Exception> {
 ///
 /// Identical semantics to [`bif_error_2`] from the perspective of a
 /// `try`/`catch`: the caught reason is `Reason`, the top stacktrace frame
-/// shows `Args`. The `Options` term is an EEP-54 keyword list (currently
-/// `[{error_info, #{...}}]`) carrying static metadata that the runtime
-/// would attach to the top frame's location for richer formatter output.
-/// DREAM does not yet route EEP-54 metadata through its stacktrace
-/// representation -- the option is accepted and discarded. The exception
-/// term reaching `try`/`catch` is identical to `error/2`.
+/// shows `Args`. When `Options` is a proper list containing
+/// `{error_info, #{...}}`, the map is extracted and stored on the exception
+/// so `build_stacktrace` can prepend `{error_info, Map}` to the top frame's
+/// Extra proplist, per EEP-54 (OTP 24+).
 ///
-/// OTP source: `bif.c` line 1492 (`error_3`). Sets
-/// `fvalue = TUPLE2(Reason, Args)` and raises `EXC_ERROR_3` (extending
-/// `EXC_ERROR_2` with the EEP-54 error-info attached at `error.h:128`).
+/// If `Options` is empty, an improper list, or contains no valid
+/// `{error_info, Map}` entry where the value is a map, the behaviour falls
+/// back to `error/2` (no error_info in the stacktrace). This matches OTP's
+/// `bif.c:1475-1491` which invalidates `error_info` and falls through to
+/// `EXC_ERROR_2` when the option list is improper or the value is not a map.
+///
+/// OTP source: `bif.c:1452-1492` (`error_3`). With a valid `{error_info, Map}`
+/// sets `fvalue = TUPLE3(Reason, Args, Map)` and raises `EXC_ERROR_3`
+/// (`EXC_ERROR | EXF_ARGLIST | EXF_HAS_EXT_INFO`, `error.h:126`).
+/// `save_stacktrace` (`beam_common.c:1030-1051`) repackages the map into
+/// `c_p->ftrace = {StackBig, Args, [{error_info, Map}]}`.
+/// `build_stacktrace` (`beam_common.c:1253,1285`) feeds the proplist as the
+/// `loc` argument for the top frame only, producing
+/// `{M, F, Args, [{error_info, Map}]}`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 3, cost = 1)]
-pub fn bif_error_3(reason: Term, call_args: Term, _options: Term) -> Result<Term, Exception> {
-    Err(Exception::error_2(reason, call_args))
+pub fn bif_error_3(reason: Term, call_args: Term, options: Term) -> Result<Term, Exception> {
+    // Walk the options list looking for `{error_info, Map}`.
+    // OTP: bif.c:1457-1478 iterates the list; for each element that is a
+    // 2-tuple with tag `error_info` and a map value, it captures the map and
+    // advances.  An improper list or a non-map value invalidates the capture.
+    let error_info = extract_error_info(&options);
+    match error_info {
+        Some(map) => Err(Exception::error_3(reason, call_args, map)),
+        None => Err(Exception::error_2(reason, call_args)),
+    }
+}
+
+/// Walk `options` (expected to be `[{error_info, Map}]`) and return the map
+/// term if a valid `{error_info, #{...}}` entry is found in a proper list.
+///
+/// Returns `None` when `options` is the empty list, an improper list, or
+/// contains no `{error_info, Map}` entry with a map-typed value.
+///
+/// OTP reference: `bif.c:1457-1478` (`error_3`).
+fn extract_error_info(options: &Term) -> Option<Term> {
+    use dreamvm_term::Repr;
+    let mut cursor = options;
+    let mut result: Option<Term> = None;
+
+    loop {
+        match &cursor.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                let head = &pair.0;
+                // Each element must be a 2-tuple `{error_info, Map}`.
+                if let Repr::Tuple(elems) = &head.0 {
+                    if elems.len() == 2 {
+                        if let Repr::Atom(tag) = &elems[0].0 {
+                            if tag.atom().as_str() == "error_info" && elems[1].is_map() {
+                                result = Some(elems[1].clone());
+                            }
+                        }
+                    }
+                }
+                cursor = &pair.1;
+            }
+            // Improper list: invalidate any candidate found so far, per OTP.
+            _ => {
+                result = None;
+                break;
+            }
+        }
+    }
+
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -144,30 +201,104 @@ pub fn bif_exit(reason: Term) -> Result<Term, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::Term;
+    use dreamvm_term::{Repr, SortedMap, Term};
 
+    // -----------------------------------------------------------------------
+    // extract_error_info
+    // -----------------------------------------------------------------------
+
+    /// Empty list -> no error_info.
     #[test]
-    fn error_3_raises_with_reason_and_args() {
-        let reason = Term::atom(erly_symbols::Atom::from_utf8(b"badarg").unwrap());
-        let args = Term::nil();
-        let options = Term::nil();
-        let r = bif_error_3_inner(reason.clone(), args.clone(), options);
-        assert!(r.is_err());
-        // The exception carries reason; verified via Exception::error_2 below.
-        // (full Exception inspection is integration-tested via the dispatcher.)
+    fn extract_error_info_empty_list_returns_none() {
+        assert_eq!(extract_error_info(&Term::nil()), None);
     }
 
+    /// Improper list (non-nil tail) -> None, even if a good entry was seen.
+    ///
+    /// OTP: `bif.c:1475-1477` -- when `is_not_nil(list)` after the loop,
+    /// `error_info` is invalidated.
     #[test]
-    fn error_3_options_are_ignored_payload_matches_error_2() {
+    fn extract_error_info_improper_list_returns_none() {
+        let map = Term(Repr::Map(SortedMap::new(vec![])));
+        let ei_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error_info").unwrap());
+        let good_entry = Term(Repr::Tuple(vec![ei_atom, map]));
+        // [{error_info, #{}} | not_a_list]  -- improper tail
+        let improper = Term(Repr::Cons(Box::new((good_entry, Term(Repr::Int(99))))));
+        assert_eq!(extract_error_info(&improper), None);
+    }
+
+    /// A non-map value for error_info is not captured.
+    ///
+    /// OTP: `bif.c:1469-1471` -- `if (is_not_map(error_info)) { break; }`.
+    #[test]
+    fn extract_error_info_non_map_value_returns_none() {
+        let ei_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error_info").unwrap());
+        let not_a_map = Term(Repr::Int(42));
+        let entry = Term(Repr::Tuple(vec![ei_atom, not_a_map]));
+        let list = Term(Repr::Cons(Box::new((entry, Term::nil()))));
+        assert_eq!(extract_error_info(&list), None);
+    }
+
+    /// A well-formed `[{error_info, #{}}]` list -> returns the map.
+    ///
+    /// OTP: `bif.c:1480` -- `if (is_value(error_info))` branches to EXC_ERROR_3.
+    #[test]
+    fn extract_error_info_valid_entry_returns_map() {
+        let map = Term(Repr::Map(SortedMap::new(vec![])));
+        let ei_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error_info").unwrap());
+        let entry = Term(Repr::Tuple(vec![ei_atom, map.clone()]));
+        let list = Term(Repr::Cons(Box::new((entry, Term::nil()))));
+        assert_eq!(extract_error_info(&list), Some(map));
+    }
+
+    // -----------------------------------------------------------------------
+    // bif_error_3 dispatch
+    // -----------------------------------------------------------------------
+
+    /// No options (empty list) -> falls back to error/2 (no error_info field).
+    #[test]
+    fn error_3_no_options_behaves_as_error_2() {
         let reason = Term::atom(erly_symbols::Atom::from_utf8(b"badarg").unwrap());
         let args = Term::nil();
-        let options1 = Term::nil();
-        let options2 = Term::atom(erly_symbols::Atom::from_utf8(b"anything").unwrap());
-        let r1 = bif_error_3_inner(reason.clone(), args.clone(), options1);
-        let r2 = bif_error_3_inner(reason, args, options2);
-        // Both must raise; the Options arg is currently ignored, so the
-        // payload is identical to error/2.
-        assert!(r1.is_err());
-        assert!(r2.is_err());
+        let exc = bif_error_3_inner(reason, args, Term::nil())
+            .unwrap_err();
+        assert!(exc.top_frame_error_info.is_none(), "no error_info should be set for empty options");
+        assert!(exc.flags.bits() & dreamvm_error::ExceptionFlags::FLAG_HAS_EXT_INFO == 0);
+    }
+
+    /// Valid `[{error_info, Map}]` -> EXC_ERROR_3 path: error_info captured,
+    /// EXF_ARGLIST + EXF_HAS_EXT_INFO set.
+    #[test]
+    fn error_3_with_error_info_map_captured_in_exception() {
+        let reason = Term::atom(erly_symbols::Atom::from_utf8(b"badarg").unwrap());
+        let args = Term::nil();
+        let map = Term(Repr::Map(SortedMap::new(vec![])));
+        let ei_atom = Term::atom(erly_symbols::Atom::from_utf8(b"error_info").unwrap());
+        let entry = Term(Repr::Tuple(vec![ei_atom, map.clone()]));
+        let options = Term(Repr::Cons(Box::new((entry, Term::nil()))));
+
+        let exc = bif_error_3_inner(reason, args, options).unwrap_err();
+        assert_eq!(
+            exc.top_frame_error_info.as_deref(),
+            Some(&map),
+            "error_info map must be captured on the exception"
+        );
+        assert!(exc.flags.is_arglist(), "EXF_ARGLIST must be set");
+        assert!(
+            exc.flags.bits() & dreamvm_error::ExceptionFlags::FLAG_HAS_EXT_INFO != 0,
+            "EXF_HAS_EXT_INFO must be set"
+        );
+    }
+
+    /// Improper options list -> falls back to error/2 semantics.
+    #[test]
+    fn error_3_improper_options_behaves_as_error_2() {
+        let reason = Term::atom(erly_symbols::Atom::from_utf8(b"badarg").unwrap());
+        let args = Term::nil();
+        // Not even a list: a bare atom as options.
+        let bad_options = Term::atom(erly_symbols::Atom::from_utf8(b"anything").unwrap());
+        let exc = bif_error_3_inner(reason, args, bad_options).unwrap_err();
+        assert!(exc.top_frame_error_info.is_none());
+        assert!(exc.flags.bits() & dreamvm_error::ExceptionFlags::FLAG_HAS_EXT_INFO == 0);
     }
 }
