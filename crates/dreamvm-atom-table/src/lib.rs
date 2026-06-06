@@ -377,6 +377,36 @@ impl AtomTable {
         Some(Arc::clone(&entry.name))
     }
 
+    /// Returns the name for a given raw global index, without a generation check.
+    ///
+    /// Used by `erlang:list_to_ref/1` and `erlang:list_to_port/1` when parsing
+    /// the numeric channel-number slot in `"#Ref<N.X.Y.Z>"` format.  The
+    /// channel number is a raw atom-table index (matching OTP's `atom_val` /
+    /// `erts_channel_no_to_dist_entry` convention); no `AtomIndex` ABA guard is
+    /// appropriate here because the caller obtained `N` from a string, not from
+    /// a live in-VM reference.
+    ///
+    /// Returns `None` if `raw` is out of range or the slot is empty (recycled
+    /// and not yet re-interned).
+    ///
+    /// OTP analogue: `erts_channel_no_to_dist_entry` (`erl_node_tables.c:316`)
+    /// calls `make_atom(cno)` then `find_dist_entry`; this method is the
+    /// equivalent raw index-to-name lookup on the DREAM atom table.
+    pub fn by_raw_index(&self, raw: u32) -> Option<Arc<str>> {
+        let shard_id = (raw >> SHARD_SHIFT) as usize;
+        let local_idx = raw & ((1 << SHARD_SHIFT) - 1);
+
+        if shard_id >= SHARD_COUNT {
+            return None;
+        }
+
+        let state = self.shards[shard_id].read();
+        state
+            .entries
+            .get(local_idx as usize)
+            .map(|e| Arc::clone(&e.name))
+    }
+
     /// Returns the `ord0` field for a live `AtomIndex`.
     ///
     /// `ord0` holds the first up-to-4 bytes of the atom name packed as a big-

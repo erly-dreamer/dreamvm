@@ -362,31 +362,88 @@ fn bif_node_0(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception
 // erlang:ref_to_list/1 / pid_to_list/1 / port_to_list/1
 //
 // These format identity terms (Pid / Port / Ref) into the OTP shell-charlist
-// shape. The "local vs remote" test reads the *live* local node atom from
-// the per-Scheduler ProcessTable: a term whose `node()` equals the local
-// node renders with `0` in the node slot (matching OTP exactly), otherwise
-// the node name is interpolated.
+// shape.  The format matches OTP's `erl_printf_term.c` exactly:
 //
-// Elixir's `Inspect.{Reference, PID, Port}` pattern-matches the leading
-// prefix and runs the tail through `IO.iodata_to_binary`. The tail must
-// only contain valid codepoints; the `@` in a node name like
-// `n1@127.0.0.1` is fine, but OTP-faithful inspect output depends on the
-// `0` slot for any term minted on the local VM. With the
-// `Scheduler::with_node` plumbing in place, locally-minted terms carry
-// the live node atom (not the `nonode@nohost` sentinel), so the local
-// check has to compare against `ProcessTable::local_node()`, not a
-// hardcoded sentinel string.
+//   #Ref<channel_no.id[n-1]...id[0]>
+//   <channel_no.number.serial>
+//   #Port<channel_no.id>
+//
+// where `channel_no` is:
+//   - 0 (ERST_INTERNAL_CHANNEL_NO) for any term whose node atom equals the
+//     live local node atom.
+//   - the atom-table index of the node-name atom for external terms.
+//
+// This mirrors OTP's `ref_channel_no` / `pid_channel_no` macros
+// (`erts/emulator/beam/erl_node_container_utils.h:102-116`):
+//   "For this node (and previous incarnations of this node), 0 is used as
+//    channel no.  For other nodes, the atom index of the atom corresponding
+//    to the node name is used as channel no."
+//
+// Using a numeric channel_no (rather than the literal node-name string)
+// keeps the charlist within the 0-255 byte range that Elixir's
+// `IO.iodata_to_binary` requires, fixing the ArgumentError that fires when
+// a non-ASCII node name is embedded as codepoints.
+//
+// `list_to_ref/1` and `list_to_port/1` are the inverses: they parse N as a
+// raw atom-table index, call `AtomTable::by_raw_index` to recover the node
+// name, and reconstruct the term.
 // ---------------------------------------------------------------------------
 
-/// Format the node slot for the OTP shell shape: `0` for local, name for
-/// remote. The "local" test compares the term's own node atom against the
-/// per-Scheduler ProcessTable's live local atom.
-fn ref_node_slot(term_node: &erly_symbols::Atom, local_node: &erly_symbols::Atom) -> String {
+/// Format the node slot for the OTP shell shape: `0` for local, the atom-
+/// table index of the node atom for remote.
+///
+/// Interns `term_node` into `atom_table` if not already present.  Returns
+/// 0 if `term_node == local_node`, otherwise the global 24-bit atom-table
+/// index for `term_node`.
+///
+/// OTP source: `erl_node_container_utils.h` `dist_entry_channel_no` (lines
+/// 102-117) -- local node always 0, external node uses `atom_val(sysname)`.
+fn ref_node_slot(
+    term_node: &erly_symbols::Atom,
+    local_node: &erly_symbols::Atom,
+    atom_table: &dreamvm_atom_table::AtomTable,
+) -> u32 {
     if term_node == local_node {
-        "0".to_string()
+        0
     } else {
-        term_node.as_str().to_string()
+        // Intern the remote node atom and return its global index.  On a
+        // healthy VM the atom is almost certainly already in the table (it
+        // arrived via the distribution wire or was produced by a prior
+        // `erlang:node/0` call), so the intern is usually a fast-path
+        // read-lock hit.
+        atom_table
+            .intern(term_node.as_str())
+            .map(|idx| idx.index())
+            .unwrap_or(0)
     }
+}
+
+/// Resolve a numeric channel number to a node atom.
+///
+/// Inverse of `ref_node_slot`: given the `N` parsed from a
+/// `"#Ref<N.X.Y.Z>"` or `"#Port<N.Id>"` string, recover the
+/// `erly_symbols::Atom` for the node.
+///
+/// - `0` (ERST_INTERNAL_CHANNEL_NO) maps to the local node atom from the
+///   `ProcessTable`.
+/// - Any other value is a raw DREAM atom-table index; resolved via
+///   `AtomTable::by_raw_index`.  Returns `Err(badarg)` if the index is
+///   not found in the table (the ref string was produced by a different VM
+///   instance or is corrupt).
+///
+/// OTP analogue: `erts_channel_no_to_dist_entry` in `erl_node_tables.c`.
+fn channel_no_to_atom(
+    channel_no: u32,
+    table: &ProcessTable,
+) -> Result<erly_symbols::Atom, Exception> {
+    if channel_no == 0 {
+        return Ok(table.local_node().clone());
+    }
+    let name = table
+        .atom_table()
+        .by_raw_index(channel_no)
+        .ok_or_else(Exception::badarg_no_interner)?;
+    erly_symbols::Atom::from_utf8(name.as_bytes()).map_err(|_| Exception::badarg_no_interner())
 }
 
 /// `erlang:ref_to_list/1` -- format a reference as the Erlang shell charlist
@@ -428,9 +485,10 @@ fn bif_ref_to_list_proc(
         return Err(Exception::badarg_no_interner());
     };
     let inner = r.inner();
+    let channel_no = ref_node_slot(inner.node(), table.local_node(), table.atom_table());
     let mut s = String::with_capacity(32);
     s.push_str("#Ref<");
-    s.push_str(&ref_node_slot(inner.node(), table.local_node()));
+    s.push_str(&channel_no.to_string());
     // OTP prints ids from highest index to lowest (erl_printf_term.c REF_DEF:
     // `for (i = ref_no_numbers-1; i >= 0; i--)`).  erly stores them in
     // ascending wire order; we must reverse to match.
@@ -461,8 +519,8 @@ fn bif_pid_to_list_proc(
         return Err(Exception::badarg_no_interner());
     };
     let inner = p.inner();
-    let slot = ref_node_slot(inner.node(), table.local_node());
-    let s = format!("<{}.{}.{}>", slot, inner.id(), inner.serial());
+    let channel_no = ref_node_slot(inner.node(), table.local_node(), table.atom_table());
+    let s = format!("<{}.{}.{}>", channel_no, inner.id(), inner.serial());
     Ok(crate::stdlib::string_to_charlist(&s))
 }
 
@@ -485,8 +543,8 @@ fn bif_port_to_list_proc(
         return Err(Exception::badarg_no_interner());
     };
     let inner = p.inner();
-    let slot = ref_node_slot(inner.node(), table.local_node());
-    let s = format!("#Port<{}.{}>", slot, inner.id());
+    let channel_no = ref_node_slot(inner.node(), table.local_node(), table.atom_table());
+    let s = format!("#Port<{}.{}>", channel_no, inner.id());
     Ok(crate::stdlib::string_to_charlist(&s))
 }
 
@@ -529,16 +587,18 @@ fn charlist_to_string(term: &Term) -> Option<String> {
     }
 }
 
-/// `erlang:list_to_port/1` -- parse "#Port<Node.Num>" into a Port term.
+/// `erlang:list_to_port/1` -- parse "#Port<N.Num>" into a Port term.
 ///
 /// Inverse of `port_to_list/1`. Accepts the canonical OTP shell format
-/// `"#Port<N.Num>"` where `N` is `0` (local node) or a node name string.
-/// DREAM maps `0` to the local node atom (matching how `port_to_list` emits
-/// it); any other node prefix reconstructs a port with that node atom.
+/// `"#Port<N.Num>"` where `N` is a numeric atom-table index: `0` for the
+/// local node, or the `AtomTable::intern` index of the remote node atom.
+/// DREAM maps `0` to the local node atom; any non-zero `N` is resolved via
+/// `AtomTable::by_raw_index`.
 ///
 /// Raises `error:badarg` on any malformed or invalid input.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `list_to_port_1`.
+/// OTP source: `erts/emulator/beam/bif.c` `list_to_port_1`; channel-number
+/// reverse-lookup via `erts_channel_no_to_dist_entry` (`erl_node_tables.c`).
 #[bif(
     module = "erlang",
     name = "list_to_port",
@@ -552,7 +612,7 @@ fn bif_list_to_port_proc(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let s = charlist_to_string(&arg).ok_or_else(Exception::badarg_no_interner)?;
-    // Expected: "#Port<N.Num>" where N is "0" (local) or a node name.
+    // Expected: "#Port<N.Num>" where N is a numeric atom-table index.
     let s = s
         .strip_prefix("#Port<")
         .ok_or_else(Exception::badarg_no_interner)?;
@@ -565,26 +625,27 @@ fn bif_list_to_port_proc(
     let num: u64 = num_str
         .parse()
         .map_err(|_| Exception::badarg_no_interner())?;
-    // Resolve node: "0" means the local node.
-    let node_atom = if node_str == "0" {
-        table.local_node().clone()
-    } else {
-        erly_symbols::Atom::from_utf8(node_str.as_bytes())
-            .map_err(|_| Exception::badarg_no_interner())?
-    };
+    // Resolve node: 0 means local; non-zero is a raw atom-table index.
+    let node_atom = channel_no_to_atom(
+        node_str
+            .parse::<u32>()
+            .map_err(|_| Exception::badarg_no_interner())?,
+        table,
+    )?;
     let erl_port = erly_symbols::Port::new(node_atom, num, 0);
     Ok(Term(Repr::Port(dreamvm_term::Port::new(erl_port))))
 }
 
 /// `erlang:list_to_ref/1` -- parse "#Ref<N.X.Y.Z>" into a Ref term.
 ///
-/// Inverse of `ref_to_list/1`. Accepts `"#Ref<N.id0.id1...>"` where `N` is
-/// `0` (local node) or a node name string. OTP DREAM uses up to 5 id words
-/// (ERTS_MAX_REF_NUMBERS = 5); 3-word refs are the common case.
+/// Inverse of `ref_to_list/1`. Accepts `"#Ref<N.id0.id1...>"` where `N` is a
+/// numeric atom-table index: `0` for the local node, or the index produced by
+/// `ref_to_list` for a remote node atom.  Up to 5 id words (ERTS_MAX_REF_NUMBERS).
 ///
 /// Raises `error:badarg` on any malformed input.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `list_to_ref_1`.
+/// OTP source: `erts/emulator/beam/bif.c` `list_to_ref_1`; channel-number
+/// reverse-lookup via `erts_channel_no_to_dist_entry` (`erl_node_tables.c`).
 #[bif(
     module = "erlang",
     name = "list_to_ref",
@@ -598,7 +659,7 @@ fn bif_list_to_ref_proc(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let s = charlist_to_string(&arg).ok_or_else(Exception::badarg_no_interner)?;
-    // Expected: "#Ref<N.id0.id1...>" -- at least 2 components after the node.
+    // Expected: "#Ref<N.id0.id1...>" -- N is a numeric atom-table index.
     let s = s
         .strip_prefix("#Ref<")
         .ok_or_else(Exception::badarg_no_interner)?;
@@ -609,12 +670,12 @@ fn bif_list_to_ref_proc(
     let node_str = parts.next().ok_or_else(Exception::badarg_no_interner)?;
     let rest = parts.next().ok_or_else(Exception::badarg_no_interner)?;
 
-    let node_atom = if node_str == "0" {
-        table.local_node().clone()
-    } else {
-        erly_symbols::Atom::from_utf8(node_str.as_bytes())
-            .map_err(|_| Exception::badarg_no_interner())?
-    };
+    let node_atom = channel_no_to_atom(
+        node_str
+            .parse::<u32>()
+            .map_err(|_| Exception::badarg_no_interner())?,
+        table,
+    )?;
 
     // Parse the id words: could be 1..=5 u32 values.
     // The string carries them high-to-low (matching OTP's erl_printf_term.c
@@ -7607,15 +7668,51 @@ mod tests {
     }
 
     #[test]
-    fn ref_to_list_remote_keeps_node_name() {
-        // ids=[4,5] prints reversed: #Ref<node.5.4>
+    fn ref_to_list_remote_uses_atom_table_index() {
+        // Remote node: channel_no is the atom-table index of the node atom,
+        // NOT the literal node-name string.  ids=[4,5] prints reversed.
         let mut pt = make_named_table("n1@127.0.0.1");
+        let remote_idx = pt
+            .atom_table()
+            .intern("n2@127.0.0.1")
+            .expect("intern must succeed")
+            .index();
         let node: erly_symbols::Atom = "n2@127.0.0.1".parse().unwrap();
         let ref_val = erly_symbols::Ref::new(node, 7, &[4, 5]).expect("valid ref");
         let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val)));
         let caller = make_pid();
         let result = bif_ref_to_list_proc_inner(&caller, term, &mut pt).unwrap();
-        assert_eq!(charlist_to_string(&result), "#Ref<n2@127.0.0.1.5.4>");
+        assert_eq!(
+            charlist_to_string(&result),
+            format!("#Ref<{}.5.4>", remote_idx)
+        );
+    }
+
+    #[test]
+    fn ref_to_list_non_ascii_node_emits_numeric_index() {
+        // Non-ASCII node name: if the literal string were embedded, each
+        // codepoint > 127 would exceed the 0-255 byte range required by
+        // Elixir's IO.iodata_to_binary, causing ArgumentError.  The fix emits
+        // a numeric atom-table index, which is always ASCII-safe.
+        let mut pt = make_named_table("n1@127.0.0.1");
+        let non_ascii = "nodo\u{00e9}@example"; // 'e' with acute accent
+        let remote_idx = pt
+            .atom_table()
+            .intern(non_ascii)
+            .expect("intern must succeed")
+            .index();
+        let node: erly_symbols::Atom = non_ascii.parse().unwrap();
+        let ref_val = erly_symbols::Ref::new(node, 0, &[1]).expect("valid ref");
+        let term = Term(Repr::Ref(dreamvm_term::Ref::new(ref_val)));
+        let caller = make_pid();
+        let result = bif_ref_to_list_proc_inner(&caller, term, &mut pt).unwrap();
+        let s = charlist_to_string(&result);
+        // Every character in the output must be ASCII (codepoint <= 127).
+        assert!(
+            s.is_ascii(),
+            "ref_to_list output must be ASCII-safe, got: {s:?}"
+        );
+        assert_eq!(s, format!("#Ref<{}.1>", remote_idx));
     }
 
     /// ref_to_list / list_to_ref are inverses: round-trip must recover the
@@ -7650,14 +7747,20 @@ mod tests {
     }
 
     #[test]
-    fn pid_to_list_remote_keeps_node_name() {
+    fn pid_to_list_remote_uses_atom_table_index() {
+        // Remote pid: channel_no is the atom-table index of the node atom.
         let mut pt = make_named_table("n1@127.0.0.1");
+        let remote_idx = pt
+            .atom_table()
+            .intern("n3@127.0.0.1")
+            .expect("intern must succeed")
+            .index();
         let node: erly_symbols::Atom = "n3@127.0.0.1".parse().unwrap();
         let pid = erly_symbols::Pid::new(node, 7, 1, 1);
         let term = Term(Repr::Pid(dreamvm_term::Pid::new(pid)));
         let caller = make_pid();
         let result = bif_pid_to_list_proc_inner(&caller, term, &mut pt).unwrap();
-        assert_eq!(charlist_to_string(&result), "<n3@127.0.0.1.7.1>");
+        assert_eq!(charlist_to_string(&result), format!("<{}.7.1>", remote_idx));
     }
 
     #[test]
