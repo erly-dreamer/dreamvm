@@ -65,14 +65,18 @@ chunks 1-3 landed this session need 4-9 next).
 
 1. **`#36` Chain A remainder.** 3 chunks landed (fixture, helper,
    docs). 6 items remaining per backlog. Unblocks `#47`.
-2. **`#39e` socket_delivery::REGISTRY per-VM.** Deferred to Phase 2
-   with async_bif::CURRENT_PID. 30+ call sites; needs threading
-   `Arc<Registry>` through socket BIF call paths + reader-task
-   constructors.
-3. **Fresh-eyes review on the Phase 9 sweep.** This session landed
-   53 commits across many crates with limited cross-validation. A
-   review pass on the sched / signal / trace / per-VM substrate
-   surfaces is overdue.
+2. **Per-VM isolation Phase 2.** `dreamvm-resources::socket_delivery::REGISTRY`
+   (30+ call sites in inet/ssl/host-runtime; reader tasks spawn
+   before slot context exists) + `async_bif::CURRENT_PID` thread-local.
+   Both need `Arc<Registry>` threaded through socket BIF call paths
+   + reader-task constructors.
+3. **Fresh-eyes review on the recent sched / signal / trace / per-VM
+   substrate surfaces.** Multiple parallel-agent landings across the
+   v0.6 sweep + Phase 9 + Phase 10 haven't been cross-validated.
+4. **PortConfig brittle-to-extend cleanup.** Either Default impl +
+   struct-update syntax or builder pattern. Next field add (e.g.
+   for `{exit_on_close, false}` semantic or `nice` priority) will
+   hurt the next set of call sites.
 
 ## Last completed
 
