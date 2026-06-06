@@ -16,7 +16,8 @@
 //! - `port_close/1`: `erts/preloaded/src/erlang.erl` line 12105;
 //!   `erts/emulator/beam/erl_port.c` `close_port`.
 //! - `port_info/1-2`: `erts/preloaded/src/erlang.erl` line 12248;
-//!   `erts/emulator/beam/erl_bif_port.c` `port_info_1`.
+//!   `erts/emulator/beam/erl_bif_port.c` `erts_internal_port_info_1/2`;
+//!   `erts/emulator/beam/erl_bif_info.c` `erts_bld_port_info` line 3661.
 
 use std::sync::OnceLock;
 
@@ -474,40 +475,48 @@ pub fn port_close(
 
 /// Return a list of `{Item, Value}` pairs for all info items.
 ///
-/// `port_info/1` returns a list of `{connected, Pid}`, `{id, Id}`,
-/// `{name, Name}`, `{os_pid, OsPid | undefined}`, `{links, []}`.
+/// The returned proplist follows `ERTS_PORT_INFO_1_ITEMS` from
+/// `erts/emulator/beam/erl_port.h` line 100:
+/// `registered_name`, `name`, `links`, `id`, `connected`, `input`, `output`,
+/// `os_pid`.  If the port has no registered name (the common case), OTP omits
+/// the `registered_name` pair -- this matches the behaviour in `io.c`
+/// `make_port_info_term` lines 4803-4806 where `value[0] == am_undefined`
+/// causes `start++` / `len--`.
 ///
-/// Returns `undefined` if the port is not found (OTP behaviour: returns
-/// `undefined` for closed ports).
+/// Returns the atom `undefined` if the port is not found (dead port).
 ///
-/// OTP: `erlang:port_info(Port)` -- `erts/preloaded/src/erlang.erl` line 12248;
-/// `erts/emulator/beam/erl_bif_port.c` `port_info_1`.  OTP includes
-/// `{connected, Pid}` in the returned proplist.
+/// OTP: `erts/preloaded/src/erlang.erl` line 12261;
+/// `erts/emulator/beam/io.c` `make_port_info_term` line 4788;
+/// `erts/emulator/beam/erl_port.h` `ERTS_PORT_INFO_1_ITEMS` line 100.
 pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_id = extract_port_id(&port_term)?;
     let Some(port) = table.get(port_id) else {
-        static UNDEF: OnceLock<Atom> = OnceLock::new();
-        let a = UNDEF
-            .get_or_init(|| Atom::from_utf8(b"undefined").expect("undefined atom"))
-            .clone();
-        return Ok(Term::atom(a));
+        return Ok(atom_term("undefined"));
     };
 
+    // OTP ERTS_PORT_INFO_1_ITEMS order: registered_name (first, omitted if
+    // unregistered), name, links, id, connected, input, output, os_pid.
+    // DREAM does not yet track registered_name per port, so we skip it (matches
+    // OTP's "start++" path for unregistered ports).
     let mut pairs = vec![
-        // OTP lists `connected` first in `port_info/1`.
+        info_pair("name", Term(Repr::Binary(port.name.as_bytes().to_vec()))),
+        info_pair("links", Term(Repr::Nil)),
+        info_pair("id", Term::from(port.id.id() as i64)),
         info_pair(
             "connected",
             Term(Repr::Pid(dreamvm_term::Pid::new(port.owner_pid.clone()))),
         ),
-        info_pair("id", Term::from(port.id.id() as i64)),
-        info_pair("name", Term(Repr::Binary(port.name.as_bytes().to_vec()))),
+        // input/output: bytes transferred.  DREAM does not yet instrument
+        // per-port byte counters; stub as 0 (matching OTP's prt->bytes_in /
+        // prt->bytes_out -- `erl_bif_info.c` lines 3787-3799).
+        info_pair("input", Term::from(0i64)),
+        info_pair("output", Term::from(0i64)),
         match port.os_pid {
             Some(pid) => info_pair("os_pid", Term::from(pid as i64)),
             None => info_pair("os_pid", atom_term("undefined")),
         },
-        info_pair("links", Term(Repr::Nil)),
     ];
-    // Build proper list [{K,V}] from tail.
+    // Build a proper Erlang list [{K,V}] from the tail.
     let mut list = Term(Repr::Nil);
     for pair in pairs.drain(..).rev() {
         list = Term(Repr::Cons(Box::new((pair, list))));
@@ -517,11 +526,33 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 
 /// Return `{Item, Value}` for a specific info item, or `undefined`.
 ///
-/// Recognised items: `connected`, `id`, `name`, `os_pid`, `links`.
+/// Covers every key defined in OTP 29 `erts_bld_port_info`
+/// (`erts/emulator/beam/erl_bif_info.c` lines 3668-3898):
 ///
-/// Returns `undefined` if the port is not found or if `Item` is unknown.
+/// | Key              | Source         | Status  |
+/// |------------------|----------------|---------|
+/// | `connected`      | `port.owner_pid` | real  |
+/// | `id`             | `port.id`        | real  |
+/// | `input`          | bytes received   | stub 0 |
+/// | `links`          | link table       | stub [] |
+/// | `locking`        | driver flags     | stub `port_level` |
+/// | `memory`         | port alloc size  | stub 0 |
+/// | `monitored_by`   | monitor list     | stub [] |
+/// | `monitors`       | monitor tree     | stub [] |
+/// | `name`           | `port.name`      | real  |
+/// | `os_pid`         | `port.os_pid`    | real  |
+/// | `output`         | bytes sent       | stub 0 |
+/// | `parallelism`    | sched flags      | stub `false` |
+/// | `queue_size`     | output queue     | stub 0 |
+/// | `registered_name`| name registry    | stub [] |
 ///
-/// OTP: `erlang:port_info(Port, Item)` -- `erts/preloaded/src/erlang.erl` line 12248.
+/// Stubs are documented with the OTP line that drives the real value.
+/// Returns `undefined` for an unknown key (OTP: `THE_NON_VALUE` path at
+/// `erl_bif_info.c` line 3895).
+/// Returns `undefined` if the port is not open (dead port).
+///
+/// OTP: `erts/preloaded/src/erlang.erl` line 12315;
+/// `erts/emulator/beam/erl_bif_port.c` `erts_internal_port_info_2`.
 pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_id = extract_port_id(&port_term)?;
     let item_str = match &item.0 {
@@ -530,18 +561,91 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
     };
 
     let Some(port) = table.get(port_id) else {
+        // Dead port: OTP returns `undefined` (not `badarg`).
+        // OTP: `erts_internal_port_info_2` -- `erl_bif_port.c` line 543;
+        // `port_sig_info` returning `am_undefined` when port state is invalid.
         return Ok(atom_term("undefined"));
     };
 
     let value = match item_str.as_str() {
+        // --- real-impl keys ---
+
+        // `connected` -- owner pid.
+        // OTP: `erl_bif_info.c` line 3779: `ERTS_PORT_GET_CONNECTED(prt)`.
         "connected" => Term(Repr::Pid(dreamvm_term::Pid::new(port.owner_pid.clone()))),
+
+        // `id` -- port index (the low-bits numeric ID).
+        // OTP: `erl_bif_info.c` line 3668: `internal_port_index(prt->common.id)`.
         "id" => Term::from(port.id.id() as i64),
+
+        // `name` -- program name as a character list (string).
+        // OTP: `erl_bif_info.c` line 3767: `buf_to_intlist(prt->name, ...)`.
+        // DREAM returns a binary (the stored UTF-8 name bytes), matching the
+        // current `port_info/1` convention; a charlist conversion is deferred.
         "name" => Term(Repr::Binary(port.name.as_bytes().to_vec())),
+
+        // `os_pid` -- OS process ID, or `undefined` for non-spawn ports.
+        // OTP: `erl_bif_info.c` line 3801: `prt->os_pid < 0 ? am_undefined : ...`.
         "os_pid" => match port.os_pid {
             Some(pid) => Term::from(pid as i64),
             None => atom_term("undefined"),
         },
+
+        // `registered_name` -- atom if registered, `[]` (empty list) if not.
+        // OTP: `erl_bif_info.c` line 3810: returns `NIL` when `reg == NULL`.
+        // DREAM has no per-port name registry yet; always returns `[]`.
+        "registered_name" => Term(Repr::Nil),
+
+        // --- stub keys (not yet tracked by DREAM) ---
+
+        // `links` -- list of linked pids.
+        // OTP: `erl_bif_info.c` line 3676: traverses `ERTS_P_LINKS(prt)`.
+        // DREAM does not track port link sets yet; stub as `[]`.
         "links" => Term(Repr::Nil),
+
+        // `monitors` -- list of `{process, Pid}` for processes monitoring this port.
+        // OTP: `erl_bif_info.c` line 3704: traverses `ERTS_P_MONITORS(prt)`.
+        // DREAM does not track port monitor sets yet; stub as `[]`.
+        "monitors" => Term(Repr::Nil),
+
+        // `monitored_by` -- list of pids monitoring this port.
+        // OTP: `erl_bif_info.c` line 3736: traverses `ERTS_P_LT_MONITORS(prt)`.
+        // DREAM does not track port monitor sets yet; stub as `[]`.
+        "monitored_by" => Term(Repr::Nil),
+
+        // `input` -- bytes received from the port driver.
+        // OTP: `erl_bif_info.c` line 3787: `prt->bytes_in`.
+        // DREAM does not instrument per-port byte counters yet; stub as 0.
+        "input" => Term::from(0i64),
+
+        // `output` -- bytes sent to the port driver.
+        // OTP: `erl_bif_info.c` line 3794: `prt->bytes_out`.
+        // DREAM does not instrument per-port byte counters yet; stub as 0.
+        "output" => Term::from(0i64),
+
+        // `memory` -- bytes consumed by the port (links + monitors + queue + linebuf).
+        // OTP: `erl_bif_info.c` line 3825: `erts_port_data_size(prt) + ...`.
+        // DREAM does not track port memory accounting yet; stub as 0.
+        "memory" => Term::from(0i64),
+
+        // `queue_size` -- output queue size in bytes.
+        // OTP: `erl_bif_info.c` line 3855: `erts_port_ioq_size(prt)`.
+        // DREAM does not track port output queue yet; stub as 0.
+        "queue_size" => Term::from(0i64),
+
+        // `parallelism` -- whether parallelism scheduling hint is set.
+        // OTP: `erl_bif_info.c` line 3884: `ERTS_PTS_FLG_PARALLELISM` flag.
+        // DREAM has no per-port parallelism flag; stub as `false`.
+        "parallelism" => atom_term("false"),
+
+        // `locking` -- `port_level` or `driver_level` based on driver flags.
+        // OTP: `erl_bif_info.c` line 3863: `ERTS_PORT_SFLG_PORT_SPECIFIC_LOCK`.
+        // DREAM uses a single-scheduler model with no driver lock distinction;
+        // always returns `port_level` (the default for non-driver-level ports).
+        "locking" => atom_term("port_level"),
+
+        // Unknown key: OTP returns THE_NON_VALUE which becomes `undefined`.
+        // OTP: `erl_bif_info.c` line 3895.
         _ => return Ok(atom_term("undefined")),
     };
 
@@ -1278,6 +1382,161 @@ mod tests {
         let result = port_info_2(port_term, atom_term("id"), &table);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), atom_term("undefined"));
+    }
+
+    // Stub keys: each must return {Key, StubValue} rather than `undefined`.
+
+    #[test]
+    fn port_info_2_input_returns_zero() {
+        // `input` -- bytes received from port.  DREAM stubs at 0 until per-port
+        // byte counters are wired (OTP: `erl_bif_info.c` line 3787: `prt->bytes_in`).
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        let result = port_info_2(port_term, atom_term("input"), &table);
+        assert!(result.is_ok());
+        let t = result.unwrap();
+        let Repr::Tuple(elems) = t.into_repr() else {
+            panic!("port_info input must return a tuple");
+        };
+        assert_eq!(elems.len(), 2);
+        assert!(
+            matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "input"),
+            "key must be atom 'input'"
+        );
+        assert!(
+            matches!(&elems[1].0, Repr::Int(0)),
+            "input stub must be 0"
+        );
+    }
+
+    #[test]
+    fn port_info_2_locking_returns_port_level() {
+        // `locking` -- DREAM stubs as `port_level` (OTP: `erl_bif_info.c` line 3863).
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        let result = port_info_2(port_term, atom_term("locking"), &table);
+        assert!(result.is_ok());
+        let t = result.unwrap();
+        let Repr::Tuple(elems) = t.into_repr() else {
+            panic!("port_info locking must return a tuple");
+        };
+        assert_eq!(elems.len(), 2);
+        assert!(
+            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "port_level"),
+            "locking stub must be port_level"
+        );
+    }
+
+    #[test]
+    fn port_info_2_monitors_returns_empty_list() {
+        // `monitors` -- DREAM stubs as `[]` until port monitor sets are tracked
+        // (OTP: `erl_bif_info.c` line 3704: `ERTS_P_MONITORS(prt)`).
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        let result = port_info_2(port_term, atom_term("monitors"), &table);
+        assert!(result.is_ok());
+        let t = result.unwrap();
+        let Repr::Tuple(elems) = t.into_repr() else {
+            panic!("port_info monitors must return a tuple");
+        };
+        assert_eq!(elems.len(), 2);
+        assert!(
+            matches!(&elems[1].0, Repr::Nil),
+            "monitors stub must be empty list"
+        );
+    }
+
+    #[test]
+    fn port_info_2_registered_name_returns_empty_list_when_unregistered() {
+        // `registered_name` -- returns `[]` when the port has no registered name.
+        // OTP: `erl_bif_info.c` line 3820: `return NIL` when `reg == NULL`.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        let result = port_info_2(port_term, atom_term("registered_name"), &table);
+        assert!(result.is_ok());
+        let t = result.unwrap();
+        let Repr::Tuple(elems) = t.into_repr() else {
+            panic!("port_info registered_name must return a tuple");
+        };
+        assert_eq!(elems.len(), 2);
+        assert!(
+            matches!(&elems[1].0, Repr::Nil),
+            "registered_name must be empty list when unregistered"
+        );
+    }
+
+    #[test]
+    fn port_info_1_dead_port_returns_undefined() {
+        // Dead port: port_info/1 must return the atom `undefined`, not raise badarg.
+        // OTP: `io.c` `port_sig_info` returning `am_undefined` for invalid port state.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+        let port_id = match &port_term.0 {
+            Repr::Port(p) => p.inner().id(),
+            _ => panic!("expected port term"),
+        };
+        table.close_port(port_id, &handle);
+
+        let result = port_info_1(port_term, &table);
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap(),
+            atom_term("undefined"),
+            "port_info/1 on dead port must return undefined"
+        );
+    }
+
+    #[test]
+    fn port_info_1_contains_all_otp_keys() {
+        // OTP ERTS_PORT_INFO_1_ITEMS (erl_port.h line 100) for an unregistered
+        // port: name, links, id, connected, input, output, os_pid.
+        // `registered_name` is omitted when unregistered (OTP: io.c line 4803).
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        let list = port_info_1(port_term, &table).expect("port_info/1 must succeed");
+
+        // Collect key atoms from the proplist.
+        let mut keys: Vec<String> = Vec::new();
+        let mut cur = list;
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    if let Repr::Tuple(elems) = head.into_repr()
+                        && elems.len() == 2
+                        && let Repr::Atom(a) = &elems[0].0
+                    {
+                        keys.push(a.atom().as_str().to_string());
+                    }
+                    cur = tail;
+                }
+                _ => break,
+            }
+        }
+
+        for expected in &["name", "links", "id", "connected", "input", "output", "os_pid"] {
+            assert!(
+                keys.contains(&expected.to_string()),
+                "port_info/1 must include key '{expected}' -- got: {keys:?}"
+            );
+        }
+        // registered_name must NOT appear for an unregistered port.
+        assert!(
+            !keys.contains(&"registered_name".to_string()),
+            "port_info/1 must omit registered_name when port is not registered"
+        );
     }
 
     // ------------------------------------------------------------------
