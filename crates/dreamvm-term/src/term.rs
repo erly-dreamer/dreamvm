@@ -471,7 +471,7 @@ pub enum Repr {
     // --- map rank (rank 7) -- HAMT for >32 entries ---
     /// A large map term (more than `MAP_SMALL_MAP_LIMIT` = 32 entries).
     ///
-    /// Backed by `im::HashMap<Term, Term>`: an immutable, persistent hash-
+    /// Backed by `imbl::HashMap<Term, Term>`: an immutable, persistent hash-
     /// array-mapped trie. Lookups, insertions, and deletions are O(log n);
     /// structural sharing keeps clone cost low.
     ///
@@ -482,7 +482,7 @@ pub enum Repr {
     ///
     /// OTP uses a HAMT (`hashmap_t`) for maps with > 32 entries.
     /// (`erts/emulator/beam/erl_map.h` `hashmap_head_t`.)
-    HamtMap(im::HashMap<Term, Term>),
+    HamtMap(imbl::HashMap<Term, Term>),
 
     // --- nil rank (rank 8) ---
     /// The empty list, `[]`. BEAM's `NIL_EXT` (tag 106).
@@ -934,7 +934,7 @@ impl Term {
     /// Sorts the input in ascending BEAM term order by key and de-duplicates
     /// by key (later value wins -- matching `maps:from_list/1`). Maps with
     /// <= `MAP_SMALL_MAP_LIMIT` (32) entries become `Repr::Map(SortedMap)`;
-    /// larger maps become `Repr::HamtMap(im::HashMap)`.
+    /// larger maps become `Repr::HamtMap(imbl::HashMap)`.
     ///
     /// OTP source: `lib/stdlib/src/maps.erl::from_list/1` -- later value for
     /// duplicate key wins; the BEAM-internal sort uses `cmp_term`
@@ -944,7 +944,7 @@ impl Term {
     pub fn map_from_pairs(pairs: Vec<(Term, Term)>) -> Term {
         let sm = SortedMap::new(pairs);
         if sm.len() > MAP_SMALL_MAP_LIMIT {
-            let hamt: im::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
+            let hamt: imbl::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
             Term(Repr::HamtMap(hamt))
         } else {
             Term(Repr::Map(sm))
@@ -974,7 +974,7 @@ impl Term {
     pub fn map_from_sorted_unchecked(pairs: Vec<(Term, Term)>) -> Term {
         let sm = SortedMap::from_sorted_unchecked(pairs);
         if sm.len() > MAP_SMALL_MAP_LIMIT {
-            let hamt: im::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
+            let hamt: imbl::HashMap<Term, Term> = sm.into_vec().into_iter().collect();
             Term(Repr::HamtMap(hamt))
         } else {
             Term(Repr::Map(sm))
@@ -3367,14 +3367,14 @@ fn otp_map_key_cmp(a: &Term, b: &Term) -> Ordering {
 }
 
 /// Extract sorted key-value pairs from a HAMT map for comparison.
-fn sorted_hamt_pairs(hamt: &im::HashMap<Term, Term>) -> Vec<(Term, Term)> {
+fn sorted_hamt_pairs(hamt: &imbl::HashMap<Term, Term>) -> Vec<(Term, Term)> {
     let mut pairs: Vec<(Term, Term)> = hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
     pairs
 }
 
 /// OTP-faithful map comparison for two HAMT maps.
-fn compare_hamt_maps(a: &im::HashMap<Term, Term>, b: &im::HashMap<Term, Term>) -> Ordering {
+fn compare_hamt_maps(a: &imbl::HashMap<Term, Term>, b: &imbl::HashMap<Term, Term>) -> Ordering {
     let a_pairs = sorted_hamt_pairs(a);
     let b_pairs = sorted_hamt_pairs(b);
     compare_maps_sorted(&a_pairs, &b_pairs)

@@ -6,7 +6,7 @@
 //! ## Two-representation maps
 //!
 //! Small maps (<=32 entries) are `Repr::Map(SortedMap)`; large maps
-//! (>32 entries) are `Repr::HamtMap(im::HashMap)`. The `as_map` helper
+//! (>32 entries) are `Repr::HamtMap(imbl::HashMap)`. The `as_map` helper
 //! returns a `Cow<'_, [(Term, Term)]>`:
 //!
 //! - `Repr::Map(SortedMap)` -- `Cow::Borrowed` over the existing slice.

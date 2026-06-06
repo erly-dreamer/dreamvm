@@ -42,7 +42,7 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
-im = { workspace = true }
+imbl = { workspace = true }
 thiserror = { workspace = true }
 # tokio::runtime::Handle::current() is called in the port-BIF intercept
 # (try_intercept_port) to get the tokio handle for spawn_executable port opens

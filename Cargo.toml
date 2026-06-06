@@ -259,11 +259,13 @@ ciborium = "0.2"
 # COMPRESSED_EXT (131 prefix -> zlib deflate wrapper -> raw ETF bytes).
 flate2 = "1"
 # Persistent HAMT-backed HashMap for large maps (>32 entries, Repr::HamtMap).
-# `im` provides an immutable HashMap with structural sharing via HAMT;
+# `imbl` is the actively maintained fork of the archived `im` 15.x crate;
+# the public API is identical (same HashMap, same insert/get/contains_key/iter
+# surface). Swapped to avoid pinning on an archived dep before 1.0.
 # insertion/lookup/deletion are O(log n) with low clone cost. Used by
 # dreamvm-term for the Repr::HamtMap variant (MAP_SMALL_MAP_LIMIT = 32).
 # OTP reference: erts/emulator/beam/erl_map.h hashmap_head_t.
-im = "15"
+imbl = "7"
 # ZIP archive reader for `.ez` (OTP application bundles). Used by
 # dreamvm-code-server to resolve `.beam` modules from `.ez` archives on the
 # code path. Only deflate support needed; aes-crypto / bzip2 / time / zstd
