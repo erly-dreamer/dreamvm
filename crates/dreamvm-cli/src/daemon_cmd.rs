@@ -811,6 +811,10 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     // warn-and-continue (operator typos must not bring down nodes).
     configure_vm_flags(&mut scheduler, &args)?;
 
+    // Task #109: wire the boot mode from VmConfig into the scheduler so the
+    // `ModuleNotLoaded` auto-load hook respects Embedded mode (no disk search).
+    scheduler.set_boot_mode(config.boot.boot_mode);
+
     // Cgroup v2 memory-limit awareness: read the container memory limit and
     // apply advisory scaled defaults for max_processes and atom_table_size.
     // This only takes effect when the operator has NOT explicitly set `+P` or

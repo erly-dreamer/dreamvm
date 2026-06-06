@@ -124,6 +124,7 @@ use dreamvm_bif_erlang::{BifTable, ExportRegistry, ProcessBifTable};
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
 use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_code_server::{CodePath, CodeServer};
+use dreamvm_config::BootMode;
 use dreamvm_error::Class as ExceptionClass;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_gc::ForceCloseResourceDropHook;
@@ -597,6 +598,17 @@ pub struct Scheduler {
     /// `erlang:system_info(dist_buf_busy_limit)` returns the configured value.
     /// Default: 1 048 576 (OTP's `ERTS_DE_BUSY_LIMIT`, dist.h:213).
     dist_buf_busy_limit: u64,
+    /// Code-loading mode (`-mode interactive | embedded`), from `VmConfig::boot.boot_mode`.
+    ///
+    /// `Interactive` (the default) enables on-demand loading: a `ModuleNotLoaded`
+    /// miss triggers `ensure_module_loaded` to search the code path.
+    /// `Embedded` disables on-demand loading: a `ModuleNotLoaded` miss arms
+    /// `failed_autoload` directly so the re-run raises a catchable `undef`
+    /// without touching the disk.
+    ///
+    /// OTP reference: `code.erl:ensure_loaded/1` -- `embedded -> {error, embedded}`.
+    /// Task #109.
+    boot_mode: BootMode,
 }
 
 impl Scheduler {
@@ -747,6 +759,8 @@ impl Scheduler {
             vm_registries: Arc::new(VmRegistries::new()),
             // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 (dist.h:213).
             dist_buf_busy_limit: 1_048_576,
+            // OTP default: interactive (on-demand loading enabled).
+            boot_mode: BootMode::Interactive,
         }
     }
 
@@ -767,6 +781,19 @@ impl Scheduler {
     /// each slot so `erlang:system_info(dist_buf_busy_limit)` returns it.
     pub fn set_dist_buf_busy_limit(&mut self, limit_bytes: u64) {
         self.dist_buf_busy_limit = limit_bytes;
+    }
+
+    /// Set the code-loading mode for this scheduler (task #109).
+    ///
+    /// The daemon calls this from `run_node` after `Scheduler::with_node`,
+    /// before any BEAM code runs, reflecting `VmConfig::boot.boot_mode`.
+    ///
+    /// - `Interactive` (the default): on-demand loading via `ensure_module_loaded`.
+    /// - `Embedded`: autoload is skipped; `ModuleNotLoaded` arms `failed_autoload`
+    ///   directly so the re-run raises a catchable `undef`. OTP reference:
+    ///   `code.erl:ensure_loaded/1` -- `embedded -> {error, embedded}`.
+    pub fn set_boot_mode(&mut self, mode: BootMode) {
+        self.boot_mode = mode;
     }
 
     /// Install the parsed command-line flags for `init:get_argument/1`.
@@ -2236,8 +2263,14 @@ impl Scheduler {
                 // (OTP error_handler:undefined_function/3 -> code:ensure_loaded/1),
                 // then RE-RUN the slot at `resume_ip` (the same call instruction).
                 //
-                // The two failure modes both arm `failed_autoload` so the
-                // dispatch site re-runs and raises a catchable undef
+                // Task #109: in Embedded mode the autoload attempt is skipped
+                // entirely. OTP: `code.erl:ensure_loaded/1` returns
+                // `{error, embedded}` without touching the code path.
+                // DREAM mirrors this by arming `failed_autoload` directly so the
+                // re-run raises a catchable `undef` (same path as `nofile`).
+                //
+                // Interactive mode: the two failure modes both arm `failed_autoload`
+                // so the dispatch site re-runs and raises a catchable undef
                 // (degrade-not-crash per resilience.md), but they have
                 // very different debugging stories:
                 //
@@ -2257,26 +2290,45 @@ impl Scheduler {
                 //   error to the trace stream so a
                 //   `DREAM_LOG=dreamvm_interp=trace` run surfaces "load
                 //   failed: UnknownBif erlang:band/2" directly.
-                dreamvm_interp::trace_autoload_entry(module.atom().as_str());
-                let load = self.ensure_module_loaded(&module);
-                if let Some(task) = self.pool.get_task_mut(&erl_pid) {
-                    task.interp.ip = resume_ip;
-                    match load {
-                        Ok(true) => {
-                            // Loaded (or already present): clear any stale hint.
-                            dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "ok");
-                            task.interp.failed_autoload = None;
-                        }
-                        Ok(false) => {
-                            // NoFile: OTP-compat undef. Silent.
-                            dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "nofile");
-                            task.interp.failed_autoload = Some(module);
-                        }
-                        Err(detail) => {
-                            // Real load failure: surface for debuggability.
-                            dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "error");
-                            dreamvm_interp::trace_autoload_error(module.atom().as_str(), &detail);
-                            task.interp.failed_autoload = Some(module);
+                if self.boot_mode == BootMode::Embedded {
+                    // Embedded: skip disk search, arm undef immediately.
+                    dreamvm_interp::trace_autoload_entry(module.atom().as_str());
+                    dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "embedded");
+                    if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                        task.interp.ip = resume_ip;
+                        task.interp.failed_autoload = Some(module);
+                    }
+                } else {
+                    dreamvm_interp::trace_autoload_entry(module.atom().as_str());
+                    let load = self.ensure_module_loaded(&module);
+                    if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                        task.interp.ip = resume_ip;
+                        match load {
+                            Ok(true) => {
+                                // Loaded (or already present): clear any stale hint.
+                                dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "ok");
+                                task.interp.failed_autoload = None;
+                            }
+                            Ok(false) => {
+                                // NoFile: OTP-compat undef. Silent.
+                                dreamvm_interp::trace_autoload_exit(
+                                    module.atom().as_str(),
+                                    "nofile",
+                                );
+                                task.interp.failed_autoload = Some(module);
+                            }
+                            Err(detail) => {
+                                // Real load failure: surface for debuggability.
+                                dreamvm_interp::trace_autoload_exit(
+                                    module.atom().as_str(),
+                                    "error",
+                                );
+                                dreamvm_interp::trace_autoload_error(
+                                    module.atom().as_str(),
+                                    &detail,
+                                );
+                                task.interp.failed_autoload = Some(module);
+                            }
                         }
                     }
                 }
@@ -6629,6 +6681,85 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(500),
             "port notify fired after {elapsed:?}; should be < 500ms (early wakeup path)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task #109: Embedded mode gates autoload
+    // -----------------------------------------------------------------------
+
+    /// In Embedded mode a `ModuleNotLoaded` miss must skip the disk search and
+    /// arm `failed_autoload` directly.  The re-run then raises `undef` via the
+    /// standard `autoload_already_failed` path.
+    ///
+    /// The module under test (`caller`) does a tail-call into `ghost:run/0`,
+    /// which is not registered in the scheduler.  Two slots are driven:
+    ///
+    /// - Slot 1: `ModuleNotLoaded` -- scheduler arms `failed_autoload` and
+    ///   re-enqueues -> `RunResult::Yielded`.
+    /// - Slot 2: the re-run fires `autoload_already_failed`, the dispatch site
+    ///   raises `undef`, the scheduler exits the process -> `RunResult::Exception`.
+    ///
+    /// OTP reference: `code.erl:ensure_loaded/1` embedded clause.
+    #[test]
+    fn embedded_mode_module_not_loaded_raises_undef_not_autoload() {
+        let atom_table = AtomTable::default();
+
+        // Module `caller`: tail-call into ghost:run/0.
+        // Label 1: CallExtOnly ghost:run/0
+        let ghost_mod = atom_table.intern("ghost").unwrap();
+        let run_fn = atom_table.intern("run").unwrap();
+        let (caller_mod, caller_fn) = make_module(
+            &atom_table,
+            "caller",
+            "start",
+            0,
+            1,
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::CallExtOnly {
+                    arity: 0,
+                    dest: ExtFunc {
+                        module: ghost_mod,
+                        function: run_fn,
+                        arity: 0,
+                    },
+                },
+            ],
+        );
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        // Switch to Embedded mode: autoload must be skipped.
+        sched.set_boot_mode(BootMode::Embedded);
+
+        let pid = sched.spawn(
+            caller_mod,
+            EntryPoint {
+                function: caller_fn,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // Slot 1: interpreter signals ModuleNotLoaded; embedded path arms
+        // failed_autoload and re-enqueues the process.
+        let slot1 = sched.run_one();
+        assert!(
+            matches!(slot1, RunResult::Yielded(ref p) if p == &pid),
+            "slot 1 in Embedded mode must yield (re-enqueue for undef re-run); got {slot1:?}"
+        );
+
+        // Slot 2: failed_autoload is set; dispatch raises undef; process exits.
+        let slot2 = sched.run_one();
+        assert!(
+            matches!(slot2, RunResult::Exception(ref p, _) if p == &pid),
+            "slot 2 in Embedded mode must exit the process with undef; got {slot2:?}"
+        );
+
+        // Process must be gone from the table after the undef exit.
+        assert!(
+            !sched.process_table().contains(&pid),
+            "process must be removed from table after undef in Embedded mode"
         );
     }
 }
