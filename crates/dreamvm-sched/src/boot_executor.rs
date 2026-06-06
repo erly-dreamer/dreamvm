@@ -412,6 +412,16 @@ enum DriveOutcome {
 /// pattern). The slot budget bounds the wait so a regression that wedges
 /// fails loudly rather than hanging.
 fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -> DriveOutcome {
+    // Separate wall-clock budget for time spent sleeping on Drained retries
+    // (TrapWaiting trap-resume / receive-after timer pump). Without this cap,
+    // the slot budget interacts pathologically with the sleep paths: 1_000_000
+    // slots * 1 ms = ~16 minutes worst-case for a stalled trap, or
+    // 1_000_000 * 60 s = ~277 hours for a pinned receive-after. Healthy boots
+    // never approach this; a stalled regression should fail loud in seconds.
+    //
+    // Surfaced by docs/process/fresh-eyes-v4-findings.md F11.
+    const RETRY_SLEEP_BUDGET_MS: u64 = 30_000;
+    let mut retry_sleep_ms_total: u64 = 0;
     // Spawn-rate watchdog: sample the live process count every 64 slots and
     // bail out if it crossed DEFAULT_SPAWN_LOOP_CAP. The check is cheap
     // (one `len()` call) and runs infrequently enough that healthy boots
@@ -489,7 +499,11 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
                         .unwrap_or(false)
                 });
                 if has_trap_waiting {
+                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(1));
+                    retry_sleep_ms_total += 1;
                     continue;
                 }
                 // A4 (boot-executor mirror): if a `receive ... after T` timer is
@@ -507,8 +521,13 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
                 if let Some(deadline) = scheduler.process_table_mut().next_timer_deadline() {
                     let now = dreamvm_timer::now_ms();
                     if deadline > now {
-                        let wait_ms = (deadline - now).min(60_000);
+                        if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                            return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                        }
+                        let remaining = RETRY_SLEEP_BUDGET_MS - retry_sleep_ms_total;
+                        let wait_ms = (deadline - now).min(60_000).min(remaining);
                         std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                        retry_sleep_ms_total += wait_ms;
                     }
                     continue;
                 }
