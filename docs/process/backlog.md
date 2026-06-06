@@ -217,12 +217,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `erts_internal:breakpoint/4`, `erts_internal:notify_breakpoint_hit/3`.
   Back the `erl_debugger` kernel module (OTP 28+ process-level
   debugger).
-- `erts_internal:check_process_code/1` async self-check form.
-  Required by `release_handler` and safe `code:purge` paths.
-- `erlang:monitor_node/3` `[allow_passive_connect]` option arm.
-  The BIF is registered; the option arm needs handling. Used by
-  `global:lock_on_known_node_known/2` (multi-node sync path).
-  OTP source: `bif.c::monitor_node_3`.
 - Cross-process token propagation for `seq_trace` (send/receive
   tag passing). The BIF surface + per-process token storage landed;
   propagation is the deferred half. Required for `:dbg` distributed

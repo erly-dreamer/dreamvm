@@ -1358,6 +1358,22 @@ pub fn bif_erts_internal_check_process_code(
     Ok(atom_false())
 }
 
+/// `erts_internal:check_process_code/1(Module)` -- the self-check form
+/// used by `erlang.erl::check_process_code/2` after a same-pid optimisation.
+///
+/// Returns false (DREAM has no per-process old-code frame tracking).
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl::check_process_code/1`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "check_process_code",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_check_process_code_self(_module: Term) -> Result<Term, Exception> {
+    Ok(atom_false())
+}
+
 // ---------------------------------------------------------------------------
 // erts_internal:gather_alloc_histograms/1  +  erts_internal:gather_carrier_info/1
 // ---------------------------------------------------------------------------
