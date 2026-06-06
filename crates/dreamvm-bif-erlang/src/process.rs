@@ -1072,6 +1072,138 @@ fn spawn_mfa(
 }
 
 // ---------------------------------------------------------------------------
+// erts_internal:spawn_system_process/3
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:spawn_system_process(Module, Function, ArgList) -> Pid`.
+///
+/// Spawns a new process and marks it as a system process
+/// (`flags.system_process = true`). System processes are kernel-internal
+/// workers (e.g. `prim_file`, `prim_socket`) that are spawned during OTP
+/// boot. The `system_process` flag is visible via
+/// `erts_internal:is_system_process/1`.
+///
+/// The spawn machinery is identical to `erlang:spawn/3` -- the only
+/// difference is the `system_process` flag set on the newly-created
+/// process's `ProcessFlags`.
+///
+/// OTP source:
+/// - `erts/preloaded/src/erts_internal.erl:908` -- Erlang spec + NIF stub.
+/// - `erts/emulator/beam/erl_init.c:436` -- `erts_internal_spawn_system_process_3`.
+///   Sets `so.flags |= SPO_SYSTEM_PROC` before calling `erl_spawn_system_process`,
+///   which propagates to `p->static_flags |= ERTS_STC_FLG_SYSTEM_PROC`.
+#[bif(
+    module = "erts_internal",
+    name = "spawn_system_process",
+    arity = 3,
+    cost = 5,
+    wants_process = true
+)]
+fn bif_erts_internal_spawn_system_process(
+    caller: &Pid,
+    module: Term,
+    function: Term,
+    args: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Validate M, F are atoms and A is a list -- same guards as spawn/3.
+    if !matches!(&module.0, Repr::Atom(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+    if !matches!(&function.0, Repr::Atom(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+    if !is_list_or_nil(&args) {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    let module_idx = match &module.0 {
+        Repr::Atom(idx) => idx.clone(),
+        _ => unreachable!("validated above"),
+    };
+    let func_idx = match &function.0 {
+        Repr::Atom(idx) => idx.clone(),
+        _ => unreachable!("validated above"),
+    };
+    let spawn_args = collect_list(&args);
+
+    let erl_pid = match table.try_spawn(SpawnOpts::default()) {
+        Ok(pid) => pid,
+        Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
+    };
+
+    // Set the system_process flag and record the spawn intent.
+    if let Some(proc) = table.get_mut(&erl_pid) {
+        proc.flags.system_process = true;
+        proc.spawn_intent = Some(SpawnIntent::Mfa {
+            module: module_idx,
+            function: func_idx,
+            args: spawn_args,
+        });
+    }
+
+    // Chain B: emit spawn trace if the parent has TRACE_PROCS set.
+    let caller_erl = caller.inner().clone();
+    maybe_emit_spawn_trace(table, &caller_erl, &erl_pid, &module, &function, args);
+
+    Ok(Term(Repr::Pid(Pid::new(erl_pid))))
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:is_system_process/1
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:is_system_process(Pid) -> boolean()`.
+///
+/// Returns `true` if `Pid` names a live local process that was spawned as a
+/// system process (i.e. `flags.system_process == true`). Returns `false` for
+/// dead or unknown pids, external pids, and ordinary processes.
+///
+/// Moved from the stateless BIF table in `erts_internal.rs` (where it always
+/// returned `false`) to the process-aware table here so it can read the real
+/// `ProcessFlags::system_process` flag.
+///
+/// OTP source:
+/// - `erts/emulator/beam/erl_bif_info.c::erts_internal_is_system_process_1`.
+///   Reads `rp->static_flags & ERTS_STC_FLG_SYSTEM_PROC`.
+#[bif(
+    module = "erts_internal",
+    name = "is_system_process",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_erts_internal_is_system_process(
+    _caller: &Pid,
+    pid_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Only local pids can be system processes in DREAM.
+    let erl_pid = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        // External pid: OTP returns false for external pids whose dist entry
+        // matches `erts_this_dist_entry`; for foreign nodes it raises badarg.
+        // DREAM has no dist entry concept here -- just return false for all
+        // non-local pids (they cannot be local system processes).
+        _ => {
+            return Ok(Term::atom(
+                erly_symbols::Atom::from_utf8(b"false").expect("static atom"),
+            ));
+        }
+    };
+
+    let is_sys = table
+        .get(&erl_pid)
+        .map(|p| p.flags.system_process)
+        .unwrap_or(false);
+
+    let atom_bytes: &[u8] = if is_sys { b"true" } else { b"false" };
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(atom_bytes).expect("static atom"),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:spawn_opt/4
 // ---------------------------------------------------------------------------
 
@@ -5601,6 +5733,35 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         cost: 1,
         func: bif_erts_internal_group_leader_2_shim,
     },
+    // --- erts_internal:spawn_system_process/3 ---
+    //
+    // Spawns a process and marks it as a system process (flags.system_process
+    // = true). Used by prim_file, prim_socket, and other OTP boot-time kernel
+    // workers. Needs the ProcessTable to spawn and set the flag.
+    //
+    // OTP source: `erts/emulator/beam/erl_init.c::erts_internal_spawn_system_process_3`
+    // (sets SPO_SYSTEM_PROC -> ERTS_STC_FLG_SYSTEM_PROC on the new process).
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "spawn_system_process",
+        arity: 3,
+        cost: 5,
+        func: bif_erts_internal_spawn_system_process_shim,
+    },
+    // --- erts_internal:is_system_process/1 ---
+    //
+    // Returns true if the given pid is a system process (flags.system_process
+    // == true). Needs the ProcessTable to read the flag from the live process.
+    // Supersedes the stateless stub in `erts_internal.rs` that always returned false.
+    //
+    // OTP source: `erts/emulator/beam/erl_bif_info.c::erts_internal_is_system_process_1`.
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "is_system_process",
+        arity: 1,
+        cost: 1,
+        func: bif_erts_internal_is_system_process_shim,
+    },
 ];
 
 /// Runtime dispatch table for process-aware BIFs.
@@ -8838,8 +8999,6 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let gl_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
-        // Construct a pid that is not in the table by using a remote node name.
-        // A remote-node pid will never appear in the local ProcessTable.
         let remote_node: erly_symbols::Atom = "ghost@nowhere".parse().expect("valid node atom");
         let dead_erl = erly_symbols::Pid::new(remote_node, 1, 0, 0);
 
@@ -8848,7 +9007,6 @@ mod tests {
 
         let result =
             bif_erts_internal_group_leader_2_inner(&caller, gl_term, dead_term, &mut pt).unwrap();
-        // Must return the atom `badarg` (not raise an exception).
         assert!(
             matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
             "group_leader/2 on a dead pid must return the atom badarg, got {result:?}"
@@ -8871,6 +9029,94 @@ mod tests {
         assert!(
             matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "badarg"),
             "group_leader/2 with non-pid target must return the atom badarg"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:spawn_system_process/3  +  erts_internal:is_system_process/1
+    // -----------------------------------------------------------------------
+
+    /// `spawn_system_process/3` returns a Pid and `is_system_process/1` returns
+    /// `true` for that Pid.
+    #[test]
+    fn spawn_system_process_sets_flag_visible_via_is_system_process() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+
+        let m = Term(Repr::Atom(at.intern("prim_file").unwrap()));
+        let f = Term(Repr::Atom(at.intern("start").unwrap()));
+        let a = Term(Repr::Nil);
+
+        let result =
+            bif_erts_internal_spawn_system_process_inner(&caller, m, f, a, &mut pt).unwrap();
+
+        let child_erl = match &result.0 {
+            Repr::Pid(p) => p.inner().clone(),
+            other => panic!("spawn_system_process must return a Pid, got {other:?}"),
+        };
+
+        let child_term = Term(Repr::Pid(Pid::new(child_erl)));
+        let is_sys =
+            bif_erts_internal_is_system_process_inner(&caller, child_term, &mut pt).unwrap();
+        assert_eq!(
+            is_sys,
+            Term::atom(erly_symbols::Atom::from_utf8(b"true").unwrap()),
+            "is_system_process must return true for a system-spawned process"
+        );
+    }
+
+    /// A regular `spawn/3` process is NOT a system process.
+    #[test]
+    fn regular_spawn_is_not_system_process() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+
+        let m = Term(Repr::Atom(at.intern("some_module").unwrap()));
+        let f = Term(Repr::Atom(at.intern("start").unwrap()));
+        let a = Term(Repr::Nil);
+
+        let result = bif_spawn_inner(&caller, m, f, a, &mut pt).unwrap();
+
+        let child_erl = match &result.0 {
+            Repr::Pid(p) => p.inner().clone(),
+            other => panic!("spawn must return a Pid, got {other:?}"),
+        };
+
+        let child_term = Term(Repr::Pid(Pid::new(child_erl)));
+        let is_sys =
+            bif_erts_internal_is_system_process_inner(&caller, child_term, &mut pt).unwrap();
+        assert_eq!(
+            is_sys,
+            Term::atom(erly_symbols::Atom::from_utf8(b"false").unwrap()),
+            "is_system_process must return false for a regular spawn"
+        );
+    }
+
+    /// `is_system_process/1` returns `false` for a dead (unknown) Pid.
+    #[test]
+    fn is_system_process_returns_false_for_dead_pid() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+
+        let unknown_pid = Term(Repr::Pid(Pid::new(erly_symbols::Pid::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            9999,
+            0,
+            0,
+        ))));
+
+        let is_sys =
+            bif_erts_internal_is_system_process_inner(&caller, unknown_pid, &mut pt).unwrap();
+        assert_eq!(
+            is_sys,
+            Term::atom(erly_symbols::Atom::from_utf8(b"false").unwrap()),
+            "is_system_process must return false for a dead/unknown pid"
         );
     }
 }

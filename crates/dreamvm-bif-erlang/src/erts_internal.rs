@@ -50,7 +50,7 @@
 //! | `erts_internal:no_aux_work_threads/0` | WIRED | Returns 1 (single-scheduler) |
 //! | `erts_internal:get_dflags/0` | WIRED | Returns the dist flags record |
 //! | `erts_internal:get_creation/0` | WIRED | Returns node creation (1) |
-//! | `erts_internal:is_system_process/1` | WIRED | Returns false (no system processes) |
+//! | `erts_internal:is_system_process/1` | WIRED | `crate::process` (reads `ProcessFlags::system_process`; PROCESS_BIF_REGISTRY) |
 //! | `erts_internal:trace_session_create/3` | STUB | Returns a dummy session handle |
 //! | `erts_internal:trace_session_destroy/1` | STUB | Returns true |
 //! | `erts_internal:trace/4` | WIRED | `crate::trace` (Chain B keystone) |
@@ -116,7 +116,7 @@
 //! | `erts_internal:dist_spawn_init/1` | Dist spawn; dist-layer |
 //! | `erts_internal:crasher/6` | OTP internal crash facility |
 //! | `erts_internal:prepare_loading/2` | WIRED -- see LANDED HERE above |
-//! | `erts_internal:spawn_system_process/3` | System processes; v0.6 deferred |
+//! | `erts_internal:spawn_system_process/3` | WIRED | `crate::process` (spawns + sets `ProcessFlags::system_process`; PROCESS_BIF_REGISTRY) |
 //! | `erts_internal:ets_lookup_binary_info/2` | ETS binary info; ETS-layer |
 //! | `erts_internal:ets_super_user/1` | ETS super user; ETS-layer |
 //! | `erts_internal:ets_info_binary/1` | ETS binary info |
@@ -984,22 +984,14 @@ pub fn bif_erts_internal_get_creation() -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 // erts_internal:is_system_process/1
 // ---------------------------------------------------------------------------
-
-/// `erts_internal:is_system_process(Pid) -> boolean()`.
-///
-/// Returns `true` if `Pid` is a system process (e.g. the error logger,
-/// kernel supervisor). DREAM has no system-process registry; return `false`.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:558` (NIF stub).
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "is_system_process",
-    arity = 1,
-    cost = 1
-)]
-pub fn bif_erts_internal_is_system_process(_pid: Term) -> Result<Term, Exception> {
-    Ok(atom_false())
-}
+//
+// NOTE: moved to `crate::process` as a `wants_process = true` BIF so it can
+// read the real `ProcessFlags::system_process` flag on the target process.
+// Registered in `PROCESS_BIF_REGISTRY` under `("erts_internal", "is_system_process", 1)`.
+// The stateless stub that always returned `false` no longer exists here.
+//
+// OTP source: `erts/preloaded/src/erts_internal.erl:558` (NIF stub);
+// `erts/emulator/beam/erl_bif_info.c::erts_internal_is_system_process_1`.
 
 // ---------------------------------------------------------------------------
 // Trace session management (OTP 27+, kernel:trace)  -- task #106
@@ -1603,15 +1595,8 @@ mod tests {
     }
 
     // ---- is_system_process ----
-
-    #[test]
-    fn is_system_process_always_false() {
-        let pid = int(0); // dummy
-        assert_eq!(
-            bif_erts_internal_is_system_process_inner(pid).unwrap(),
-            atom_false()
-        );
-    }
+    // NOTE: `is_system_process/1` is now a `wants_process = true` BIF implemented
+    // in `crate::process`. Tests live there alongside `spawn_system_process/3`.
 
     // ---- trace session lifecycle (task #106) ----
 

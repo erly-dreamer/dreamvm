@@ -504,6 +504,23 @@ pub struct ProcessFlags {
     /// stored in `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`.  OTP clears the
     /// buffer on disable.  DREAM clears on `None` and resizes on change.
     pub save_calls_depth: Option<usize>,
+
+    /// Whether this process is a system process (set at spawn time, never
+    /// changed afterwards).
+    ///
+    /// System processes are spawned by `erts_internal:spawn_system_process/3`
+    /// and are used for kernel-internal init work (e.g. `prim_file`,
+    /// `prim_socket`). The flag is analogous to OTP's `ERTS_STC_FLG_SYSTEM_PROC`
+    /// on `p->static_flags` (set via `SPO_SYSTEM_PROC` in `erl_spawn_system_process`
+    /// in `erts/emulator/beam/erl_init.c`).
+    ///
+    /// In DREAM, "static" (immutable after spawn) and "process_flag-settable"
+    /// flags live together in `ProcessFlags`; the distinction is enforced by
+    /// convention -- `system_process` is only written by the spawn path.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.h::ERTS_STC_FLG_SYSTEM_PROC`;
+    /// `erts/emulator/beam/erl_bif_info.c::erts_internal_is_system_process_1`.
+    pub system_process: bool,
 }
 
 impl Default for ProcessFlags {
@@ -527,6 +544,7 @@ impl Default for ProcessFlags {
             message_queue_data_off_heap: false,
             gc_requested: false,
             save_calls_depth: None,
+            system_process: false,
         }
     }
 }
