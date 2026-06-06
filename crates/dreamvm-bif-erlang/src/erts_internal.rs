@@ -79,6 +79,10 @@
 //! | `erts_internal:request_dirty_io_dispatcher/0` | WIRED (task #125) | Returns `ok`; dirty-scheduler compat stub |
 //! | `erts_internal:flush_monitor_messages/3` | WIRED (task #124) | `crate::process` (`wants_process = true`); drains `{_, Ref, _, _, _}` from caller's mailbox |
 //! | `erts_internal:spawn_init/1` | WIRED (task #124) | Returns `ok`; DREAM's spawn path doesn't use spawn_request protocol |
+//! | `erts_internal:gather_io_bytes/2` | STUB | Returns `{{input,0},{output,0}}`; no per-scheduler I/O accounting |
+//! | `erts_internal:gather_sched_wall_time_result/1` | STUB | Returns `[]`; no wall-time accumulators |
+//! | `erts_internal:await_sched_wall_time_modifications/2` | STUB | Returns `false`; short-circuits the scheduler ack wait |
+//! | `erts_internal:system_flag_scheduler_wall_time/1` | STUB | Returns `false` (previous state); wall-time always disabled |
 //!
 //! ### MISSING -- not yet implemented (deferred with engineering reason)
 //!
@@ -104,7 +108,6 @@
 //! | `erts_internal:request_dirty_io_dispatcher/0` | WIRED (task #125) -- returns `ok`; dirty schedulers v0.6-OUT; BIF must exist for compat |
 //! | `erts_internal:flush_monitor_messages/3` | WIRED (task #124) -- `crate::process` (`wants_process = true`); drains `{_, Ref, _, _, _}` from caller's mailbox |
 //! | `erts_internal:await_result/1` | Async task result; interp-layer |
-//! | `erts_internal:gather_io_bytes/2` | I/O statistics; not tracked |
 //! | `erts_internal:request_system_task/3,4` | WIRED (task #116) -- `crate::process` (`wants_process = true`); v0.6 stub delivers `{RequestId, ok}` to requester without performing the real task |
 //! | `erts_internal:process_display/2` | Process stack display; interp-layer |
 //! | `erts_internal:process_flag/3` | 3-arg form needs process table |
@@ -122,9 +125,6 @@
 //! | `erts_internal:create_dist_channel/3` | WIRED (task #126) -- v0.6 stub: returns `{ok, dist_channel_placeholder}` for any well-formed call; full impl needs DistEntry state machine |
 //! | `erts_internal:gather_alloc_histograms/1` | WIRED (noop) -- returns 0; instrument:allocations/1 gets {error, not_enabled} |
 //! | `erts_internal:gather_carrier_info/1` | WIRED (noop) -- returns 0; instrument:carriers/1 gets {error, not_enabled} |
-//! | `erts_internal:gather_sched_wall_time_result/1` | Scheduler wall time async gather path deferred; sync path via `scheduler_wall_time/1` (task #120) covers the common case |
-//! | `erts_internal:await_sched_wall_time_modifications/2` | Async modification-ack path; deferred |
-//! | `erts_internal:system_flag_scheduler_wall_time/1` | Superseded by `scheduler_wall_time/1` in interp dispatch (task #120) |
 //! | `erts_internal:get_internal_state_blocked/1` | Internal state debug; v0.6-deferred |
 //! | `erts_internal:spawn_request/4` | Spawn request protocol; interp-layer |
 //! | `erts_internal:spawn_init/1` | WIRED (task #124) | Returns `ok`; DREAM's spawn path doesn't use spawn_request protocol |
@@ -1954,6 +1954,148 @@ pub fn bif_erts_internal_spawn_init(_mfa: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// Scheduler wall-time group
+// ---------------------------------------------------------------------------
+//
+// Four BIFs used by `erlang:statistics(io)` and `erlang:system_flag(scheduler_wall_time, _)`:
+//
+// - `gather_io_bytes/2` -- pure Erlang in OTP: drives a per-scheduler message
+//   round-trip (started by C `statistics(io)` trap -> `erts_request_io_bytes`)
+//   to accumulate per-scheduler byte counts.  DREAM returns
+//   `{{input, 0}, {output, 0}}` (all-zeros stub): no per-scheduler I/O
+//   accounting infrastructure; callers only check shape, not magnitude.
+//   Classification: STUB.
+//
+// - `gather_sched_wall_time_result/1` -- pure Erlang: collects per-scheduler
+//   wall-time messages and returns them as a list.  DREAM returns `[]`
+//   (empty list): same shape as "disabled" / "no data yet".
+//   Classification: STUB.
+//
+// - `await_sched_wall_time_modifications/2` -- pure Erlang: waits for N
+//   per-scheduler ack messages, then returns its second argument.  DREAM
+//   returns `false` (the `Result` arg when wall-time is not being enabled).
+//   Classification: STUB.
+//
+// - `system_flag_scheduler_wall_time/1` -- pure Erlang: calls
+//   `kernel_refc:scheduler_wall_time/1` to reference-count the enablement.
+//   In OTP the underlying NIF `scheduler_wall_time/1` sets per-scheduler
+//   accumulator mode; DREAM has no accumulators, so both enable and disable
+//   are noops.  Returns `false` (the previous state, always "not enabled").
+//   Classification: STUB.
+//
+// OTP source:
+//   `erts/preloaded/src/erts_internal.erl:159` (gather_io_bytes/2 body);
+//   `erts/emulator/beam/erl_bif_info.c:4297` (statistics(io) -> trap);
+//   `erts/preloaded/src/erts_internal.erl:745,759,768` (wall-time bodies).
+
+/// `erts_internal:gather_io_bytes(Ref, No) -> {{input, In}, {output, Out}}`.
+///
+/// Collects per-scheduler byte-count acknowledgement messages sent by
+/// `erts_request_io_bytes` in the C runtime.  Called from `erlang:statistics(io)`.
+///
+/// DREAM stub: no per-scheduler I/O accounting; returns `{{input, 0}, {output, 0}}`.
+/// Callers only inspect the shape (two 2-tuples) and the magnitude is informational.
+///
+/// Classification: STUB -- zero values are a well-shaped, safe answer; callers
+/// cannot distinguish "not tracked" from "nothing sent/received yet".
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:159`;
+/// trap target of `erts/emulator/beam/erl_bif_info.c:4299`
+/// (`erts_request_io_bytes` -> `BIF_TRAP2(gather_io_bytes_trap, ...)`).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "gather_io_bytes",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_erts_internal_gather_io_bytes(_ref: Term, _no: Term) -> Result<Term, Exception> {
+    // {{input, 0}, {output, 0}}
+    let input_tuple = Term(Repr::Tuple(vec![atom_named("input"), Term(Repr::Int(0))]));
+    let output_tuple = Term(Repr::Tuple(vec![atom_named("output"), Term(Repr::Int(0))]));
+    Ok(Term(Repr::Tuple(vec![input_tuple, output_tuple])))
+}
+
+/// `erts_internal:gather_sched_wall_time_result(Ref) -> [{SchedId, Active, Total}]`.
+///
+/// Collects per-scheduler wall-time messages identified by `Ref` and returns
+/// them as a list of `{SchedId, ActiveTime, TotalTime}` triples.
+///
+/// DREAM stub: no per-scheduler wall-time accounting; returns `[]`.
+/// Same shape as "wall-time not enabled" or "no data" -- callers guard against
+/// `undefined` in the list but handle an empty list as "no schedulers reported".
+///
+/// Classification: STUB -- `[]` is indistinguishable from a VM with zero
+/// schedulers or wall-time not yet flushed.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:768`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "gather_sched_wall_time_result",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_gather_sched_wall_time_result(_ref: Term) -> Result<Term, Exception> {
+    Ok(Term::nil())
+}
+
+/// `erts_internal:await_sched_wall_time_modifications(Ref, Result) -> Result`.
+///
+/// Waits for one ack message per scheduler (sent by `scheduler_wall_time/1`
+/// NIF when toggling per-scheduler accumulation), then returns `Result`.
+///
+/// DREAM stub: no accumulators to toggle and no messages will arrive, so we
+/// short-circuit and return `false` (the value passed when disabling, matching
+/// the always-disabled state of DREAM's wall-time tracking).
+///
+/// Classification: STUB -- returning `false` is safe; callers only branch on
+/// the boolean to decide whether wall-time was previously enabled.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:759`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "await_sched_wall_time_modifications",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_erts_internal_await_sched_wall_time_modifications(
+    _ref: Term,
+    _result: Term,
+) -> Result<Term, Exception> {
+    // Always-disabled: return false (no wall-time was previously enabled).
+    Ok(atom_false())
+}
+
+/// `erts_internal:system_flag_scheduler_wall_time(Enable) -> boolean()`.
+///
+/// Reference-counts scheduler wall-time enablement via `kernel_refc` and
+/// returns the *previous* enable state.  The underlying NIF
+/// `erts_internal:scheduler_wall_time/1` sets per-scheduler accumulator mode.
+///
+/// DREAM stub: DREAM has no per-scheduler wall-time accumulators.  Both enable
+/// and disable are noops.  Returns `false` (previous state = "not enabled"),
+/// which is always correct since DREAM never enables wall-time accumulators.
+///
+/// Classification: STUB -- callers (kernel_refc, runtime_tools:scheduler) use
+/// the return value to decide whether to publish a wall-time snapshot; `false`
+/// is the safe answer for a VM without wall-time tracking.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:745`
+/// (`system_flag_scheduler_wall_time/1` calls `kernel_refc:scheduler_wall_time/1`);
+/// `erts/emulator/beam/erl_bif_info.c:4166` (underlying C BIF).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "system_flag_scheduler_wall_time",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_system_flag_scheduler_wall_time(
+    _enable: Term,
+) -> Result<Term, Exception> {
+    // Previous state: wall-time was not enabled (DREAM has no accumulators).
+    Ok(atom_false())
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -2945,5 +3087,92 @@ mod tests {
     fn spawn_init_accepts_any_arg() {
         let r = bif_erts_internal_spawn_init_inner(int(0)).unwrap();
         assert_eq!(r, atom_named("ok"));
+    }
+
+    // ---- gather_io_bytes/2 (stub) ----
+
+    /// gather_io_bytes returns {{input,0},{output,0}} regardless of arguments.
+    ///
+    /// DREAM has no per-scheduler I/O accounting.  The result is a well-shaped
+    /// stub matching the OTP return contract (two 2-tuples with tagged integers).
+    /// Callers (erlang:statistics/1 via a C trap) only check the shape.
+    #[test]
+    fn gather_io_bytes_returns_zero_totals() {
+        // OTP calls gather_io_bytes(Ref, NumSchedulers).  DREAM ignores both.
+        let r = bif_erts_internal_gather_io_bytes_inner(nil(), int(1)).unwrap();
+        if let Repr::Tuple(outer) = &r.0 {
+            assert_eq!(outer.len(), 2, "outer must be a 2-tuple");
+            // First element: {input, 0}
+            if let Repr::Tuple(inp) = &outer[0].0 {
+                assert_eq!(inp[0], atom_named("input"), "first tag must be input");
+                assert_eq!(inp[1], int(0), "input count must be 0");
+            } else {
+                panic!("first element must be a tuple, got {:?}", outer[0]);
+            }
+            // Second element: {output, 0}
+            if let Repr::Tuple(out) = &outer[1].0 {
+                assert_eq!(out[0], atom_named("output"), "second tag must be output");
+                assert_eq!(out[1], int(0), "output count must be 0");
+            } else {
+                panic!("second element must be a tuple, got {:?}", outer[1]);
+            }
+        } else {
+            panic!("gather_io_bytes must return a 2-tuple, got {:?}", r);
+        }
+    }
+
+    // ---- gather_sched_wall_time_result/1 (stub) ----
+
+    /// gather_sched_wall_time_result returns [] -- no scheduler data available.
+    ///
+    /// DREAM has no per-scheduler wall-time accumulators.  Callers fold over
+    /// the result list; [] is the correct "no data" answer.
+    #[test]
+    fn gather_sched_wall_time_result_returns_empty_list() {
+        let r = bif_erts_internal_gather_sched_wall_time_result_inner(nil()).unwrap();
+        assert_eq!(r, Term::nil(), "gather_sched_wall_time_result must return []");
+    }
+
+    // ---- await_sched_wall_time_modifications/2 (stub) ----
+
+    /// await_sched_wall_time_modifications returns false -- wall time was not enabled.
+    ///
+    /// DREAM never enables wall-time accumulators; the previous state is always
+    /// false.  OTP callers branch on the boolean to decide whether to publish
+    /// a snapshot; false means "no data to publish".
+    #[test]
+    fn await_sched_wall_time_modifications_returns_false() {
+        let r =
+            bif_erts_internal_await_sched_wall_time_modifications_inner(nil(), atom_true())
+                .unwrap();
+        assert_eq!(
+            r,
+            atom_false(),
+            "await_sched_wall_time_modifications must return false"
+        );
+    }
+
+    // ---- system_flag_scheduler_wall_time/1 (stub) ----
+
+    /// system_flag_scheduler_wall_time returns false for both enable and disable.
+    ///
+    /// DREAM never enables wall-time accumulators; the previous state is always
+    /// false regardless of the argument.
+    #[test]
+    fn system_flag_scheduler_wall_time_returns_false() {
+        let r_enable =
+            bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_true()).unwrap();
+        assert_eq!(
+            r_enable,
+            atom_false(),
+            "system_flag_scheduler_wall_time(true) must return false (previous state)"
+        );
+        let r_disable =
+            bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_false()).unwrap();
+        assert_eq!(
+            r_disable,
+            atom_false(),
+            "system_flag_scheduler_wall_time(false) must return false (previous state)"
+        );
     }
 }
