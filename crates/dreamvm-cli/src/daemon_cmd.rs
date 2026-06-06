@@ -94,8 +94,11 @@ pub struct DaemonArgs {
 
     /// Path to an OTP `sys.config` (`-config` equivalent). Seeded into the
     /// application-environment table at boot order, before any app start.
+    /// Repeatable: later files override earlier ones on a per-key basis
+    /// (OTP last-wins semantics -- `erl -config a -config b` loads both,
+    /// `b` overrides `a` for any key that appears in both).
     #[arg(long = "sys-config", value_name = "FILE")]
-    pub sys_config: Option<PathBuf>,
+    pub sys_config: Vec<PathBuf>,
 
     /// Path to a `.app` / `.app.src` resource whose `{env, ...}` defaults seed
     /// the env table first (below `sys.config`). Repeatable.
@@ -191,7 +194,7 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
         cookie: None,
         log_level: None,
         vm_args: None,
-        sys_config: None,
+        sys_config: Vec::new(),
         boot_app: Vec::new(),
         boot: None,
         start: Vec::new(),
@@ -1116,8 +1119,25 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
 /// Seed `.app` env then `sys.config` into the scheduler's `ac_tab` at boot
 /// order (the B2 ingestion consumer). A malformed config file is a loud usage
 /// error -- operator-facing startup, fail fast with a clear diagnostic.
+///
+/// ## Multi-file stacking (OTP `-config` parity)
+///
+/// OTP's `erl` accepts multiple `-config` flags on the command line
+/// (`erlexec.c::process_args` accumulates them in `config_scripts[]`, then
+/// adds each as a `-config` init arg; `application_controller.erl::get_config`
+/// loads and merges them in source order). DREAM mirrors this: all sources are
+/// applied in command-line order, later files override earlier ones per key per
+/// app (last-wins).
+///
+/// Source order (within rung 2):
+/// 1. `--sys-config` paths, in the order they appear on the command line.
+/// 2. Any `-config PATH` entries from `--vm-args` / trailing `erl_flags`,
+///    appended after the explicit flags (consistent with how other flag sources
+///    layer in DREAM: explicit `--sys-config` flags are at the "CLI override"
+///    rung, OTP-compat erl_flags are at the "vm.args projection" rung below).
 fn seed_env_table(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
     use erly_config::parse_sys_config;
+    use erly_config::parse_vm_args;
 
     let atoms = scheduler.arc_atom_table();
     let (ctrl, ets) = scheduler.application_env_mut();
@@ -1133,8 +1153,42 @@ fn seed_env_table(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), Da
             .map_err(|e| DaemonError::usage(format!("{}: {e}", app_path.display())))?;
     }
 
-    // Rung 2: `sys.config` overrides.
-    if let Some(sys_path) = &args.sys_config {
+    // Rung 2: `sys.config` overrides -- all paths in source order.
+    // Collect: explicit --sys-config paths first, then -config entries from
+    // vm.args / erl_flags (OTP-compat sources, lower precedence within the
+    // rung).
+    let mut sys_paths: Vec<PathBuf> = args.sys_config.clone();
+
+    // Extract any -config entries from the --vm-args file.
+    if let Some(vm_args_path) = &args.vm_args
+        && let Ok(parsed) = read_vm_args(vm_args_path)
+    {
+        for flag in &parsed.flags {
+            if flag.name == "-config"
+                && let Some(path_str) = flag.args.first()
+            {
+                sys_paths.push(PathBuf::from(path_str.as_str()));
+            }
+        }
+    }
+
+    // Extract any -config entries from the inline trailing erl_flags.
+    if !args.erl_flags.is_empty() {
+        let text = erl_flags_to_vm_args_text(&args.erl_flags);
+        if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
+            for flag in &parsed.flags {
+                if flag.name == "-config"
+                    && let Some(path_str) = flag.args.first()
+                {
+                    sys_paths.push(PathBuf::from(path_str.as_str()));
+                }
+            }
+        }
+    }
+
+    // Seed each file in order: later files override earlier ones per key
+    // (ETS insert is last-wins for the same key).
+    for sys_path in &sys_paths {
         let bytes = std::fs::read(sys_path)
             .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", sys_path.display())))?;
         let cfg = parse_sys_config(&bytes)
@@ -3708,7 +3762,7 @@ mod tests {
             cookie: None,
             log_level: None,
             vm_args: None,
-            sys_config: None,
+            sys_config: Vec::new(),
             boot_app: Vec::new(),
             boot: None,
             start: Vec::new(),
@@ -3836,6 +3890,155 @@ mod tests {
             occurrences[0],
             vec!["my_runner".to_string()],
             "operator-supplied progname value must be preserved"
+        );
+    }
+
+    // -- seed_env_table: multiple --sys-config stacking -----------------------
+
+    /// Look up an env value from the ac_tab via the scheduler's ETS registry.
+    ///
+    /// Mirrors the `get_env_from_ets` helper in `dreamvm-config::seed` tests.
+    fn get_env_via_sched(
+        sched: &mut dreamvm_sched::Scheduler,
+        app: &str,
+        key: &str,
+    ) -> Option<dreamvm_term::Term> {
+        use dreamvm_term::{Repr, Term};
+
+        let atoms = sched.arc_atom_table();
+        let (ctrl, ets) = sched.application_env_mut();
+        let controller_pid = ctrl.controller_pid().clone();
+
+        let tid = Term(Repr::Atom(atoms.intern("ac_tab").ok()?));
+        let env_key = Term(Repr::Tuple(vec![
+            Term(Repr::Atom(atoms.intern("env").ok()?)),
+            Term(Repr::Atom(atoms.intern(app).ok()?)),
+            Term(Repr::Atom(atoms.intern(key).ok()?)),
+        ]));
+
+        let objects = ets.lookup(&tid, &controller_pid, env_key).ok()?;
+        let mut cur = &objects;
+        while let Repr::Cons(pair) = &cur.0 {
+            if let Repr::Tuple(elems) = &pair.0.0
+                && elems.len() >= 2
+            {
+                return Some(elems[1].clone());
+            }
+            cur = &pair.1;
+        }
+        None
+    }
+
+    /// Single --sys-config: existing behaviour is unchanged.
+    #[test]
+    fn seed_env_single_sys_config_seeds_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("a.config");
+        std::fs::write(&cfg_path, b"[{myapp, [{port, 8080}]}].").unwrap();
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![cfg_path];
+
+        let mut sched = test_scheduler();
+        seed_env_table(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
+
+        let port = get_env_via_sched(&mut sched, "myapp", "port").expect("port must be seeded");
+        assert_eq!(port, dreamvm_term::Term::int(8080));
+    }
+
+    /// Two --sys-config files with overlapping keys: later file wins.
+    #[test]
+    fn seed_env_two_configs_later_wins_on_overlap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("first.config");
+        let second = dir.path().join("second.config");
+        std::fs::write(&first, b"[{kernel, [{net_ticktime, 30}]}].").unwrap();
+        std::fs::write(&second, b"[{kernel, [{net_ticktime, 60}]}].").unwrap();
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![first, second];
+
+        let mut sched = test_scheduler();
+        seed_env_table(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
+
+        let tick = get_env_via_sched(&mut sched, "kernel", "net_ticktime")
+            .expect("net_ticktime must be seeded");
+        // second.config's value (60) must win.
+        assert_eq!(
+            tick,
+            dreamvm_term::Term::int(60),
+            "later --sys-config must override earlier one for overlapping keys"
+        );
+    }
+
+    /// Three --sys-config files with disjoint env: all keys present.
+    #[test]
+    fn seed_env_three_configs_disjoint_all_merged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.config");
+        let b = dir.path().join("b.config");
+        let c = dir.path().join("c.config");
+        std::fs::write(&a, b"[{appa, [{x, 1}]}].").unwrap();
+        std::fs::write(&b, b"[{appb, [{y, 2}]}].").unwrap();
+        std::fs::write(&c, b"[{appc, [{z, 3}]}].").unwrap();
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![a, b, c];
+
+        let mut sched = test_scheduler();
+        seed_env_table(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
+
+        let x = get_env_via_sched(&mut sched, "appa", "x");
+        let y = get_env_via_sched(&mut sched, "appb", "y");
+        let z = get_env_via_sched(&mut sched, "appc", "z");
+
+        assert_eq!(
+            x,
+            Some(dreamvm_term::Term::int(1)),
+            "appa.x from first file must be present"
+        );
+        assert_eq!(
+            y,
+            Some(dreamvm_term::Term::int(2)),
+            "appb.y from second file must be present"
+        );
+        assert_eq!(
+            z,
+            Some(dreamvm_term::Term::int(3)),
+            "appc.z from third file must be present"
+        );
+    }
+
+    /// -config in erl_flags is extracted and applied after --sys-config.
+    #[test]
+    fn seed_env_erl_flags_config_appended_after_sys_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let explicit = dir.path().join("explicit.config");
+        let via_flag = dir.path().join("via_flag.config");
+        // explicit sets port=1000; via_flag overrides it to 2000.
+        std::fs::write(&explicit, b"[{myapp, [{port, 1000}]}].").unwrap();
+        std::fs::write(&via_flag, b"[{myapp, [{port, 2000}]}].").unwrap();
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![explicit];
+        args.erl_flags = vec![
+            "-config".to_string(),
+            via_flag.to_str().unwrap().to_string(),
+        ];
+
+        let mut sched = test_scheduler();
+        seed_env_table(&mut sched, &args)
+            .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
+
+        let port = get_env_via_sched(&mut sched, "myapp", "port").expect("port must be seeded");
+        // via_flag is applied after explicit, so 2000 wins.
+        assert_eq!(
+            port,
+            dreamvm_term::Term::int(2000),
+            "-config via erl_flags must override --sys-config for overlapping keys"
         );
     }
 }
