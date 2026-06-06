@@ -100,55 +100,64 @@ Run under DREAM:
 dreamvm-cli run /tmp/observer_cli_probe.beam observer_cli_probe:run/0
 ```
 
-## DREAM probe output (as of this session)
+## DREAM probe output (B1-B4 fixed, re-probed 2026-06-06)
+
+All probes green after B1-B4 fixes. Probe was expanded to cover more
+keys; representative output below:
 
 ```
 === observer_cli probe under DREAM ===
 
 -- system_info probes --
-  OK   otp_release => "28"
-  OK   process_limit => 262144
-  OK   port_limit => 65536
-  OK   ets_limit => 2053
-  FAIL port_parallelism => error:badarg
-  OK   atom_limit => 1048576
-  OK   atom_count => 140
-  OK   process_count => 2
-  OK   port_count => 0
-  OK   schedulers => 1
-  FAIL multi_scheduling => error:badarg
-  OK   smp_support => false
-  FAIL kernel_poll => error:badarg
-  FAIL threads => error:badarg
-  OK   thread_pool_size => 0
-  FAIL {wordsize,internal} => error:badarg
-  FAIL {wordsize,external} => error:badarg
-  FAIL system_architecture => error:badarg
-  FAIL alloc_util_allocators => error:badarg
+  OK  otp_release => "28"
+  OK  process_limit => 262144
+  OK  port_limit => 65536
+  OK  ets_limit => 2053
+  OK  port_parallelism => false
+  OK  atom_limit => 1048576
+  OK  atom_count => 140
+  OK  process_count => 2
+  OK  port_count => 0
+  OK  schedulers => 1
+  OK  multi_scheduling => disabled
+  OK  smp_support => false
+  OK  kernel_poll => false
+  OK  threads => true
+  OK  thread_pool_size => 0
+  OK  {wordsize,internal} => 8
+  OK  {wordsize,external} => 8
+  OK  system_architecture => "x86_64-unknown-linux-gnu"
+  OK  alloc_util_allocators => []
 
 -- statistics probes --
-  OK   total_active_tasks => 2
-  OK   context_switches => {2,0}
-  OK   reductions => {140,0}
-  OK   io => {{input,0},{output,0}}
-  OK   garbage_collection => {0,0,0}
-  OK   run_queue => 2
-  OK   scheduler_wall_time => undefined
-  OK   wall_clock => {0,0}
+  OK  total_active_tasks => 2
+  OK  context_switches => {2,0}
+  OK  reductions => {211,0}
+  OK  io => {{input,0},{output,0}}
+  OK  garbage_collection => {0,0,0}
+  OK  run_queue => 2
+  OK  scheduler_wall_time => undefined
+  OK  wall_clock => {0,0}
 
 -- io probes --
-  FAIL io:rows() => error:undef
+  OK  io:rows() => {error,enotsup}
 
 -- ets probes --
-  OK   ets:all() => 1
-  FAIL ets:info(schema,owner) => error:badarg
+  OK  ets:all() => 1
+  OK  ets:info(schema, owner) => undefined
 
 -- process_info probes --
-  OK   process_info [group_leader,memory,reductions,message_queue_len] => [...]
+  OK  process_info [group_leader,memory,reductions,message_queue_len] => [...]
 
 -- erlang:processes() --
-  OK   processes() => 2
+  OK  processes() => 2
+
+=== probe complete ===
 ```
+
+Acceptance tests committed in
+`crates/dreamvm-sched/tests/observer_cli_bif_surface.rs` (5 tests,
+all green, `just preflight` clean).
 
 ## First failure
 
