@@ -1614,6 +1614,29 @@ impl Scheduler {
             }
         }
 
+        // Scheduler wall-time accumulation (task #120).
+        //
+        // When measurement is enabled (`wall_time_enabled`), accumulate the
+        // elapsed slot time into both `total_us` and `active_us`. DREAM's single
+        // scheduler is always "active" when a slot fires (the pool only dequeues
+        // when a process is runnable; idle time = no slot at all). This mirrors
+        // OTP's `sched_wall_time_change(esdp, 1 /* working */)` / `... 0`
+        // bracket around each process context-switch.
+        //
+        // OTP source: `erts/emulator/beam/erl_process.c::erts_get_sched_wall_time`.
+        {
+            use std::sync::atomic::Ordering;
+            if self.vm_registries.wall_time_enabled.load(Ordering::Relaxed) {
+                let elapsed_us = slot_elapsed.as_micros() as u64;
+                self.vm_registries
+                    .total_us
+                    .fetch_add(elapsed_us, Ordering::Relaxed);
+                self.vm_registries
+                    .active_us
+                    .fetch_add(elapsed_us, Ordering::Relaxed);
+            }
+        }
+
         // system_monitor({long_schedule, N}) hook.
         //
         // Emit `{monitor, Pid, long_schedule, [{timeout,T},{in,{M,F,A}},{out,undefined}]}`

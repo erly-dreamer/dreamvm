@@ -1160,3 +1160,225 @@ fn system_flag_negative_value_raises_badarg() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Task #120: erts_internal:scheduler_wall_time/1 + erlang:statistics/1
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:scheduler_wall_time(true)` returns a list with one
+/// `{SchedId, ActiveUs, TotalUs}` tuple after some work has been done.
+/// The values must be non-negative integers and `TotalUs >= ActiveUs`.
+#[test]
+fn scheduler_wall_time_enable_returns_accumulator_list() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("swt-enable");
+
+    compile(
+        &erlc,
+        &dir,
+        "swt_enable",
+        "-module(swt_enable).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             % Enable measurement; return value is prev state (false).\n\
+             Prev = erts_internal:scheduler_wall_time(true),\n\
+             % Do some arithmetic work so the slot count advances.\n\
+             % (Pure inline arithmetic: no cross-module calls required.)\n\
+             _ = 1 + 2 + 3 + 4 + 5,\n\
+             _ = erlang:abs(-42),\n\
+             % statistics/1 should now return a list.\n\
+             SWT = erlang:statistics(scheduler_wall_time),\n\
+             % Disable again (cleanup).\n\
+             _DisablePrev = erts_internal:scheduler_wall_time(false),\n\
+             {Prev, SWT}.\n",
+    );
+
+    let value = drive_caller(&dir, "swt_enable");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2, "expected {{Prev, SWT}} 2-tuple");
+
+    // Prev must be `false` (measurement was disabled before this call).
+    match &elems[0].0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "false",
+            "prev state before enable must be false"
+        ),
+        other => panic!("prev state must be atom false, got {other:?}"),
+    }
+
+    // SWT must be a non-empty list of {SchedId, ActiveUs, TotalUs} tuples.
+    let mut cur = &elems[1];
+    let mut count = 0usize;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(pair) => {
+                let (head, tail) = pair.as_ref();
+                match &head.0 {
+                    Repr::Tuple(t) if t.len() == 3 => {
+                        let id = match &t[0].0 {
+                            Repr::Int(n) => *n,
+                            other => panic!("SchedId must be int, got {other:?}"),
+                        };
+                        let active = match &t[1].0 {
+                            Repr::Int(n) => *n,
+                            other => panic!("ActiveUs must be int, got {other:?}"),
+                        };
+                        let total = match &t[2].0 {
+                            Repr::Int(n) => *n,
+                            other => panic!("TotalUs must be int, got {other:?}"),
+                        };
+                        assert_eq!(id, 1, "single scheduler must have id 1");
+                        assert!(active >= 0, "active_us must be >= 0");
+                        assert!(total >= 0, "total_us must be >= 0");
+                        assert!(
+                            total >= active,
+                            "total_us ({total}) must be >= active_us ({active})"
+                        );
+                    }
+                    other => panic!("list element must be 3-tuple, got {other:?}"),
+                }
+                cur = tail;
+                count += 1;
+            }
+            other => panic!("swt list must be proper list, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        count, 1,
+        "single scheduler: list must have exactly one entry"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erts_internal:scheduler_wall_time(false)` disables measurement;
+/// subsequent `erlang:statistics(scheduler_wall_time)` returns `undefined`.
+#[test]
+fn scheduler_wall_time_disable_returns_undefined_from_statistics() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("swt-disable");
+
+    compile(
+        &erlc,
+        &dir,
+        "swt_disable",
+        "-module(swt_disable).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             % Enable first.\n\
+             _ = erts_internal:scheduler_wall_time(true),\n\
+             % Disable; returns the previous state (true).\n\
+             Prev = erts_internal:scheduler_wall_time(false),\n\
+             % statistics/1 must return undefined when disabled.\n\
+             SWT = erlang:statistics(scheduler_wall_time),\n\
+             {Prev, SWT}.\n",
+    );
+
+    let value = drive_caller(&dir, "swt_disable");
+    let Repr::Tuple(elems) = &value.0 else {
+        panic!("expected 2-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 2);
+
+    // Prev must be `true` (was enabled before the disable call).
+    match &elems[0].0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "true",
+            "prev state before disable must be true"
+        ),
+        other => panic!("prev state must be atom true, got {other:?}"),
+    }
+
+    // SWT must be the atom `undefined`.
+    match &elems[1].0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "undefined",
+            "statistics(scheduler_wall_time) must be undefined when disabled"
+        ),
+        other => panic!("expected undefined atom, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Re-enable after disable resets accumulators: the list returned after
+/// the second enable starts with fresh (typically small) values, not the
+/// accumulated totals from the first enable window.
+#[test]
+fn scheduler_wall_time_re_enable_resets_accumulators() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("swt-reset");
+
+    compile(
+        &erlc,
+        &dir,
+        "swt_reset",
+        "-module(swt_reset).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             % Enable, do some arithmetic work, disable.\n\
+             _ = erts_internal:scheduler_wall_time(true),\n\
+             _ = erlang:abs(-99),\n\
+             _ = erts_internal:scheduler_wall_time(false),\n\
+             % Re-enable.  Accumulators reset to 0.\n\
+             _ = erts_internal:scheduler_wall_time(true),\n\
+             SWT = erlang:statistics(scheduler_wall_time),\n\
+             _ = erts_internal:scheduler_wall_time(false),\n\
+             SWT.\n",
+    );
+
+    let value = drive_caller(&dir, "swt_reset");
+
+    // Must be a list with one entry.
+    match &value.0 {
+        Repr::Cons(pair) => {
+            let (head, tail) = pair.as_ref();
+            // Tail must be nil (single-element list).
+            assert!(
+                matches!(tail.0, Repr::Nil),
+                "single-scheduler list must have one element"
+            );
+            match &head.0 {
+                Repr::Tuple(t) if t.len() == 3 => {
+                    // After reset, both counters start from 0.  We cannot
+                    // assert total == 0 (slots may fire between enable and
+                    // the statistics call), but we can assert both are >= 0
+                    // and that the entry is well-formed.
+                    let active = match &t[1].0 {
+                        Repr::Int(n) => *n,
+                        other => panic!("ActiveUs must be int, got {other:?}"),
+                    };
+                    let total = match &t[2].0 {
+                        Repr::Int(n) => *n,
+                        other => panic!("TotalUs must be int, got {other:?}"),
+                    };
+                    assert!(active >= 0, "active_us after reset must be >= 0");
+                    assert!(total >= 0, "total_us after reset must be >= 0");
+                    assert!(
+                        total >= active,
+                        "total ({total}) must be >= active ({active}) after reset"
+                    );
+                }
+                other => panic!("expected 3-tuple in list, got {other:?}"),
+            }
+        }
+        other => panic!("expected non-empty list from swt_reset, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

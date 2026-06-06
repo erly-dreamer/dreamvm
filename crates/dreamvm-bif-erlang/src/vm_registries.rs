@@ -55,6 +55,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, RwLock};
 
 use crate::trace::SessionMap;
@@ -112,6 +113,41 @@ pub struct VmRegistries {
     /// initialised to `0` for `nonode@nohost`, set to the EPMD-assigned
     /// value by `setnode/2` (`dist.c:5036`).
     pub node_creation: std::sync::atomic::AtomicU32,
+
+    // -----------------------------------------------------------------------
+    // Scheduler wall-time accumulators (task #120)
+    // -----------------------------------------------------------------------
+    //
+    // OTP tracks per-scheduler active/total wall-time in `ErtsSchedulerData`
+    // (`erl_process.c::erts_get_sched_wall_time`).  DREAM has one scheduler;
+    // the single-entry list `[{1, ActiveUs, TotalUs}]` mirrors the OTP shape.
+    //
+    // Semantics:
+    //   - `total_us` -- microseconds elapsed in dispatched slots since
+    //     measurement was last enabled.  Updated by `Scheduler::run_one` for
+    //     every slot that executes a process.
+    //   - `active_us` -- same as `total_us` for now; DREAM's single scheduler
+    //     is "working" any time a slot fires (there is no idle-spin inside the
+    //     slot loop: when the pool is drained, `run_one` returns `Drained`
+    //     without entering the timing block at all).  The field is kept separate
+    //     to match OTP's two-counter contract and to allow proper idle accounting
+    //     once a background idle-spin is added.
+    //   - `wall_time_enabled` -- toggled by `erts_internal:scheduler_wall_time/1`.
+    //     When disabled both counters are frozen; enabling resets both to zero
+    //     so that callers always see deltas from the enable point (matching OTP's
+    //     `init_sched_wall_time` reset on enable).
+    //
+    // All three fields use `Relaxed` ordering: there is one writer (the scheduler
+    // slot loop) and one reader (the BIF call, which also runs inside the same
+    // slot). Strict ordering is not required between unrelated memory operations.
+    /// Whether `scheduler_wall_time` measurement is currently active.
+    pub wall_time_enabled: AtomicBool,
+    /// Microseconds spent in active (process-dispatching) scheduler slots
+    /// since measurement was enabled.
+    pub active_us: AtomicU64,
+    /// Microseconds spent in dispatched scheduler slots (active + any future
+    /// idle-spin time) since measurement was enabled.
+    pub total_us: AtomicU64,
 }
 
 impl VmRegistries {
@@ -123,6 +159,9 @@ impl VmRegistries {
             live_node: RwLock::new(None),
             trace: RwLock::new(SessionMap::default()),
             node_creation: std::sync::atomic::AtomicU32::new(0),
+            wall_time_enabled: AtomicBool::new(false),
+            active_us: AtomicU64::new(0),
+            total_us: AtomicU64::new(0),
         }
     }
 }

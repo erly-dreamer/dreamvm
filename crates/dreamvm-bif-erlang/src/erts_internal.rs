@@ -11,7 +11,7 @@
 //! | `erts_internal:map_next/3` | `dreamvm-bif-maps::erts_internal` |
 //! | `erts_internal:list_to_integer/2` | `dreamvm-bif-erlang::stdlib` |
 //! | `erts_internal:purge_module/2` | `dreamvm-interp::dispatch_erts_internal_bif` |
-//! | `erts_internal:scheduler_wall_time/1` | `dreamvm-interp::dispatch_erts_internal_bif` (stub -> false) |
+//! | `erts_internal:scheduler_wall_time/1` | `dreamvm-interp::dispatch_erts_internal_bif` (task #120: real accumulators) |
 //!
 //! ### BYPASS -- native DREAM BIFs supersede the preloaded path
 //!
@@ -106,9 +106,9 @@
 //! | `erts_internal:create_dist_channel/3` | Distribution; dist-layer |
 //! | `erts_internal:gather_alloc_histograms/1` | WIRED (noop) -- returns 0; instrument:allocations/1 gets {error, not_enabled} |
 //! | `erts_internal:gather_carrier_info/1` | WIRED (noop) -- returns 0; instrument:carriers/1 gets {error, not_enabled} |
-//! | `erts_internal:gather_sched_wall_time_result/1` | Scheduler wall time; not tracked |
-//! | `erts_internal:await_sched_wall_time_modifications/2` | Same |
-//! | `erts_internal:system_flag_scheduler_wall_time/1` | Same |
+//! | `erts_internal:gather_sched_wall_time_result/1` | Scheduler wall time async gather path deferred; sync path via `scheduler_wall_time/1` (task #120) covers the common case |
+//! | `erts_internal:await_sched_wall_time_modifications/2` | Async modification-ack path; deferred |
+//! | `erts_internal:system_flag_scheduler_wall_time/1` | Superseded by `scheduler_wall_time/1` in interp dispatch (task #120) |
 //! | `erts_internal:get_internal_state_blocked/1` | Internal state debug; v0.6-deferred |
 //! | `erts_internal:spawn_request/4` | Spawn request protocol; interp-layer |
 //! | `erts_internal:spawn_init/1` | Spawn init; interp-layer |

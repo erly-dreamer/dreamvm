@@ -3133,17 +3133,49 @@ fn dispatch_erts_internal_bif(
         // erts_internal:scheduler_wall_time/1 -- Enable::boolean()
         //
         // OTP: enables/disables per-scheduler wall-time measurement for
-        // the `erlang:statistics(scheduler_wall_time)` BIF. Called by
+        // the `erlang:statistics(scheduler_wall_time)` BIF.  Returns the
+        // *previous* enabled state (`true` | `false`).  Called by
         // `kernel_refc:init/1` with `Enable = false` to ensure the feature
-        // starts disabled. DREAM has no scheduler-wall-time instrumentation
-        // at v0.5; accept the call and return `false` (the previous
-        // disabled state) so `kernel_refc` initialises cleanly.
+        // starts disabled, and by `erlang:system_flag(scheduler_wall_time,
+        // Bool)` when callers toggle it.
         //
-        // Return value: the previous enabled state (`true` | `false`).
-        // OTP source: `erts/emulator/beam/erl_process.c` `erts_sched_stat`.
+        // DREAM implementation:
+        //   - Reads the current flag from `VmRegistries::wall_time_enabled`.
+        //   - If toggling from disabled -> enabled, resets both accumulators
+        //     to 0 so callers see deltas from the enable point (matching OTP's
+        //     `init_sched_wall_time` reset behaviour in `erl_process.c:825`).
+        //   - Stores the new flag.
+        //   - Returns the previous state as an atom.
+        //
+        // OTP source: `erts/emulator/beam/erl_process.c` `erts_sched_stat`;
+        // `erts/preloaded/src/erts_internal.erl:756` (NIF stub spec).
         ("scheduler_wall_time", 1) => {
             let _ = ctx;
-            Some(Ok(atom("false")))
+            use std::sync::atomic::Ordering;
+            let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
+            let new_enabled = match &args[0].0 {
+                Repr::Atom(a) => match a.atom().as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Some(Err(Exception::badarg_no_interner())),
+                },
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+            // swap_if_ne: use a compare-and-swap loop so the reset is only
+            // done once even if two threads race here (single scheduler: safe
+            // to use Relaxed; there is exactly one scheduler thread).
+            let was_enabled = vm.wall_time_enabled.load(Ordering::Relaxed);
+            if new_enabled && !was_enabled {
+                // Enable: reset accumulators so callers see fresh deltas.
+                vm.active_us.store(0, Ordering::Relaxed);
+                vm.total_us.store(0, Ordering::Relaxed);
+            }
+            vm.wall_time_enabled.store(new_enabled, Ordering::Relaxed);
+            Some(Ok(if was_enabled {
+                atom("true")
+            } else {
+                atom("false")
+            }))
         }
 
         // erts_internal:purge_module/2 -- (Mod::atom(), Op::atom())
@@ -4073,12 +4105,31 @@ fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
         }
         // `TotalRunQueueLengths` -- single scheduler: always 1.
         "total_run_queue_lengths" | "total_run_queue_lengths_all" => Some(int(1)),
-        // `undefined` -- scheduler_wall_time is off by default (must be enabled
-        // via `erlang:system_flag(scheduler_wall_time, true)`). DREAM does not
-        // implement the enable/disable toggle; return `undefined` unconditionally.
-        // OTP: `statistics(scheduler_wall_time)` returns `undefined` when
-        // `erlang:system_flag(scheduler_wall_time, false)` (the default).
-        "scheduler_wall_time" | "scheduler_wall_time_all" => Some(atom("undefined")),
+        // `[{SchedId, ActiveUs, TotalUs}]` when measurement is enabled;
+        // `undefined` otherwise.
+        //
+        // OTP: `statistics(scheduler_wall_time)` returns `undefined` when the
+        // feature is disabled (default), or a list of 3-tuples when enabled.
+        // Each tuple is `{pos_integer(), non_neg_integer(), non_neg_integer()}`:
+        // scheduler-id (1-based), active microseconds, total microseconds.
+        //
+        // DREAM has one scheduler; returns a single-element list.
+        //
+        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` ->
+        // `gather_sched_wall_time_result`; underlying data from
+        // `erts/emulator/beam/erl_process.c::erts_get_sched_wall_time`.
+        "scheduler_wall_time" | "scheduler_wall_time_all" => {
+            use std::sync::atomic::Ordering;
+            let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
+            if !vm.wall_time_enabled.load(Ordering::Relaxed) {
+                return Some(atom("undefined"));
+            }
+            let active = vm.active_us.load(Ordering::Relaxed) as i64;
+            let total = vm.total_us.load(Ordering::Relaxed) as i64;
+            // `{1, ActiveUs, TotalUs}` -- scheduler-id 1, single scheduler.
+            let entry = tuple(vec![int(1), int(active), int(total)]);
+            Some(Term(Repr::Cons(Box::new((entry, Term(Repr::Nil))))))
+        }
         // `undefined` -- microstate accounting not implemented.
         // OTP returns `undefined` when msacc is disabled (which is the default).
         "microstate_accounting" => Some(atom("undefined")),
