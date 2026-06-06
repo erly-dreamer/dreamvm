@@ -233,3 +233,84 @@ fn erts_internal_purge_module_non_atom_module_raises_badarg() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// erts_internal:breakpoint/4  +  erts_internal:notify_breakpoint_hit/3
+// ---------------------------------------------------------------------------
+//
+// Both are v0.6 stubs: breakpoint/4 returns `ok` immediately (bypassing the
+// blocking receive in its OTP pure-Erlang body); notify_breakpoint_hit/3
+// returns `ok` (the NIF stub path).
+//
+// OTP source:
+//   `erts/preloaded/src/erts_internal.erl:1183` (breakpoint/4 spec + body)
+//   `erts/preloaded/src/erts_internal.erl:1197` (notify_breakpoint_hit/3 spec)
+
+/// `erts_internal:breakpoint/4` returns `ok` for any module/function/arity/line.
+///
+/// The 4th argument is `Line` (pos_integer), matching the OTP spec.
+/// DREAM intercepts the call before the Erlang body executes, so the
+/// blocking `receive ResumeRef -> ok end` in the OTP body is never reached.
+#[test]
+fn erts_internal_breakpoint_returns_ok() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("breakpoint");
+
+    compile(
+        &erlc,
+        &dir,
+        "erts_internal_breakpoint_test",
+        "-module(erts_internal_breakpoint_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             erts_internal:breakpoint(some_mod, some_fun, 0, 42).\n",
+    );
+
+    let value = drive_caller(&dir, "erts_internal_breakpoint_test");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok", "breakpoint/4 must return ok"),
+        other => panic!("expected ok atom, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erts_internal:notify_breakpoint_hit/3` returns `ok` for any inputs.
+///
+/// Arguments are `(MFA, Line, ResumeAction)` per OTP spec. As a stub, DREAM
+/// accepts any terms and returns `ok`.
+#[test]
+fn erts_internal_notify_breakpoint_hit_returns_ok() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("notify-breakpoint-hit");
+
+    compile(
+        &erlc,
+        &dir,
+        "erts_internal_notify_bp_test",
+        "-module(erts_internal_notify_bp_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             MFA = {some_mod, some_fun, 0},\n\
+             ResumeAction = fun() -> ok end,\n\
+             erts_internal:notify_breakpoint_hit(MFA, 1, ResumeAction).\n",
+    );
+
+    let value = drive_caller(&dir, "erts_internal_notify_bp_test");
+    match &value.0 {
+        Repr::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "ok",
+            "notify_breakpoint_hit/3 must return ok"
+        ),
+        other => panic!("expected ok atom, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -61,8 +61,8 @@
 //! | `erts_internal:trace_info/3` | WIRED (task #119) | Per-session lookup: pid flags+tracer from `tracees` map; MFA call_count from session registry; destroyed session -> `{item, undefined}` |
 //! | `erts_internal:system_monitor/1` | WIRED | Reads from `crate::trace::SYSTEM_MONITOR` |
 //! | `erts_internal:system_monitor/3` | WIRED | Writes to `crate::trace::SYSTEM_MONITOR` |
-//! | `erts_internal:breakpoint/4` | STUB | Returns `ok` |
-//! | `erts_internal:notify_breakpoint_hit/3` | STUB | Returns `ok` |
+//! | `erts_internal:breakpoint/4` | STUB | Pure Erlang in OTP (not a NIF); DREAM intercepts to short-circuit the blocking receive; returns `ok` |
+//! | `erts_internal:notify_breakpoint_hit/3` | STUB | NIF in OTP; DREAM short-circuits from `breakpoint/4` interception; returns `ok` |
 //! | `erts_internal:mc_iterator/1` | WIRED (elsewhere) | MAP-comprehension iterator; lives in `dreamvm-bif-maps` |
 //! | `erts_internal:mc_refill/1` | WIRED (elsewhere) | MAP-comprehension refill; lives in `dreamvm-bif-maps` |
 //! | `erts_internal:prepare_loading/2` | WIRED | Validates .beam bytes; returns opaque prepared-code handle |
@@ -1149,15 +1149,21 @@ pub fn bif_erts_internal_system_monitor_3(
 
 /// `erts_internal:breakpoint(Module, Function, Arity, Line) -> ok`.
 ///
-/// Called by the compiled bytecode when execution reaches a breakpoint on the
-/// given `Line`. In OTP this is pure Erlang: it sends a `{MFA, Line, ResumeAction}`
-/// notification to the debugger via `notify_breakpoint_hit/3` and then blocks
-/// until the debugger sends the resume signal. Used by `erl_debugger` (OTP 28+).
+/// Pure-Erlang function (not a NIF) inserted by the compiler when a breakpoint
+/// is set on a function clause. The body creates a `ResumeRef`, calls
+/// `notify_breakpoint_hit/3` with `{Module, Function, Arity}`, the line number,
+/// and a resume-action closure, then blocks in `receive ResumeRef -> ok end`
+/// waiting for the debugger to fire the closure. Used by `erl_debugger` (OTP 28+).
 ///
-/// DREAM stub: returns `ok` immediately (no debug suspension). Full debugger
-/// substrate is its own chunk.
+/// DREAM stub: intercepts at the BIF layer and returns `ok` immediately, bypassing
+/// the Erlang body entirely. This avoids the blocking receive in a context where
+/// no debugger is attached. Full debugger substrate is its own chunk.
 ///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:1193` (pure Erlang, not a NIF).
+/// Classification note: this is pure Erlang in OTP (not a NIF), but DREAM
+/// registers it as a BIF to intercept and short-circuit the blocking receive.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1183`
+/// (`-spec breakpoint/4`); `:1188` (implementation).
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "breakpoint", arity = 4, cost = 1)]
 pub fn bif_erts_internal_breakpoint(
     _module: Term,
@@ -1170,14 +1176,18 @@ pub fn bif_erts_internal_breakpoint(
 
 /// `erts_internal:notify_breakpoint_hit(MFA, Line, ResumeAction) -> ok | term()`.
 ///
-/// NIF called by `breakpoint/4` to send a breakpoint-hit event to the active
-/// debugger. Returns `ok` when a debugger is listening; the caller then blocks
-/// on a `ResumeRef` message. DREAM has no debugger substrate; returns `ok`
-/// (caller's receive in `breakpoint/4` will never fire, but DREAM never calls
-/// the Erlang `breakpoint/4` body -- it intercepts the call at the BIF layer).
+/// NIF called by the pure-Erlang `breakpoint/4` body to dispatch the
+/// breakpoint-hit event to the active debugger process. Returns `ok` when a
+/// debugger is listening (at which point the caller blocks waiting for the
+/// resume signal); returns any other term to skip the blocking receive.
 ///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:1202` (NIF stub);
-/// `erl_debugger.c` (native implementation).
+/// DREAM has no debugger substrate; returns `ok`. The blocking receive in
+/// `breakpoint/4` is never reached because DREAM intercepts `breakpoint/4`
+/// itself at the BIF layer (see above).
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1197`
+/// (`-spec notify_breakpoint_hit/3`); `:1201` (NIF stub);
+/// `erts/emulator/beam/erl_debugger.c` (native implementation).
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "notify_breakpoint_hit",
@@ -1185,9 +1195,9 @@ pub fn bif_erts_internal_breakpoint(
     cost = 1
 )]
 pub fn bif_erts_internal_notify_breakpoint_hit(
-    _pid: Term,
-    _meta: Term,
-    _info: Term,
+    _mfa: Term,
+    _line: Term,
+    _resume_action: Term,
 ) -> Result<Term, Exception> {
     Ok(ok())
 }
