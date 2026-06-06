@@ -45,7 +45,7 @@
 mod application_controller;
 mod boot_executor;
 mod pool;
-mod queue;
+pub mod queue;
 mod task;
 
 pub use application_controller::{
@@ -55,7 +55,7 @@ pub use application_controller::{
 };
 pub use boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
 pub use pool::Pool;
-pub use queue::Priority;
+pub use queue::{Priority, PriorityQueue};
 pub use task::Task;
 
 /// Recommended stack size for any OS thread that drives `Scheduler::run_one`
