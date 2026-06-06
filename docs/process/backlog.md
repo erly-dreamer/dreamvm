@@ -195,14 +195,9 @@ Per `docs/stewardship/scope-and-completeness.md`:
 
 ## BIF surface gap-fill (erlang module)
 
-- `erlang:load_nif/2` honest result (real load or honest error).
 - `erlang:error/3` EEP-54 `error_info` map (OTP 24+) -- options
   accepted and discarded; materialising the map in the stacktrace
   is deferred (no real consumer at v0.6).
-- `erlang:statistics/1` (missing from BIF table).
-- `erlang:set_cookie/{1,2}` + `get_cookie/{0,1}` BIFs.
-- `erlang:node/0`, `erlang:nodes/{0,1}` BIFs.
-- `erlang:backtrace_depth` flag.
 - `erlang:get/1` + `put/2` BifFn dispatch safety (current stubs
   return wrong values silently if dispatched outside Bif1 override).
 - `phash2` for Resources (DREAM-additive extension; stable zero
@@ -210,16 +205,11 @@ Per `docs/stewardship/scope-and-completeness.md`:
   collision gap).
 - **Tracer side, still open**: IP-tracer port wiring; `call_time`
   per-MFA accumulator (`:eprof` substrate). DEFERRED.
-- `erlang:memory/{0,1}` BEAM memory categories (`total`,
-  `processes`, `processes_used`, `system`, `atom`, `atom_used`,
-  `binary`, `code`, `ets`).
 - `erlang:ports/0` (return list of all open ports).
-- `erlang:port_info/{1,2}` full keys (`connected`, `name`,
-  `command`, `links`, `id`, `input`, `output`, `os_pid`,
-  `registered_name`, `monitored_by`).
-- `erlang:halt/{0,1,2}` BIF (currently absent; OTP code calling
-  `halt/1` hits `undef`).
-- `erlang:process_info/1` (arity 1, all-keys form; currently not
+- `erlang:port_info/{1,2}` extended keys (`registered_name`,
+  `monitored_by`, etc.). The interp intercept handles the common
+  keys; full key coverage matching OTP is the open scope.
+- `erlang:process_info/1` (arity 1, all-keys form; only `/2` is
   registered).
 - `erlang:system_info` missing keys: `atom_count`, `atom_limit`,
   `ets_count`, `ets_limit`, `port_count`, `port_limit`, `memory`,
@@ -232,38 +222,15 @@ Per `docs/stewardship/scope-and-completeness.md`:
   debugger).
 - `erts_internal:term_to_string/{1,2}` (internal pretty-print for
   error messages).
-- `erts_internal:processes_next/1` (underlying
-  `erlang:processes_next/1`).
 - `erts_internal:purge_module/2` -- backend for `code:purge/1`.
 - `erlang:check_old_code/1` -- queries two-version registry.
   Required by `release_handler_1` pre-flight scan.
-- `erlang:check_process_code/{2,3}` -- old-code frame scan. `/3`
-  async form (`erts_internal:check_process_code/1`). Required by
-  `release_handler` and safe `code:purge` paths.
-- `erlang:adler32/{1,2}` + `adler32_combine/3` on erlang module
-  (distinct from `zlib:adler32`).
-- `erlang:crc32/{1,2}` + `crc32_combine/3` on erlang module
-  (distinct from `zlib:crc32`).
-- `erlang:md5/1` + `md5_init/0` + `md5_update/2` + `md5_final/1`
-  (legacy MD5 BIFs; used by `beam_lib` chunk identity,
-  `systools_make`).
-- `erlang:now/0` (deprecated OTP 18+; legacy code).
-- `erlang:timestamp/0` -- preferred replacement for `now/0`
-  wall-clock 3-tuple. Trivial given existing time substrate.
-- `erlang:is_alive/0` -- returns `true` when node has registered
-  name. Called by `net_kernel`, `global`.
-- `erlang:monitor_node/3` with `[allow_passive_connect]` option --
-  absent from DREAM (only the `process_flag(monitor_nodes, ...)`
-  path exists). Used by `global:lock_on_known_node_known/2`
-  (multi-node sync path). Not a single-node blocker but required
-  for multi-node global operation. OTP source:
-  `bif.c::monitor_node_3`.
-- `erlang:system_info(creation)` -- missing from `system_info_value`
-  match arms in `dreamvm-interp`. Returns the node creation counter
-  used by `global:inform_connection_loss/2` for partition tracking.
-  Only called in the `prevent_overlapping_partitions=true` + node-down
-  path; not a single-node blocker.
-- `erlang:is_builtin/3` -- BIF predicate; dialyzer + `erl_eval`.
+- `erts_internal:check_process_code/1` async self-check form.
+  Required by `release_handler` and safe `code:purge` paths.
+- `erlang:monitor_node/3` `[allow_passive_connect]` option arm.
+  The BIF is registered; the option arm needs handling. Used by
+  `global:lock_on_known_node_known/2` (multi-node sync path).
+  OTP source: `bif.c::monitor_node_3`.
 - `erlang:seq_trace/{1,2}`, `seq_trace_print/{1,2}`,
   `seq_trace_info/1` -- underlying `seq_trace` kernel module. Used
   by `dbg`, `ttb`, distributed causality tracing.
@@ -274,26 +241,14 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - `erlang:dist_ctrl_*` family (6 BIFs) -- hooks for custom
   distribution transports. DREAM bypasses; auto-loaded OTP dist
   modules calling them silently undef.
-- `erlang:date/0`, `erlang:time/0`, `erlang:localtime/0`,
-  `erlang:universaltime/0` -- old-style calendar BIFs. Used by
-  `error_logger_*`, `log_mf_h`, `sys.erl`, `calendar:local_time/0`,
-  `calendar:universal_time/0`.
-- `erlang:localtime_to_universaltime/{1,2}` -- inverse of
-  `universaltime_to_localtime`.
-- `erlang:universaltime_to_posixtime/1` -- inverse of
-  `posixtime_to_universaltime`. Used by
-  `calendar:datetime_to_system_time/1`,
-  `calendar:rfc3339_to_system_time` (logger RFC 3339).
 - `erlang:system_info` time-keys (`start_time`, `end_time`,
   `time_warp_mode`, `time_correction`, `time_offset`,
   `os_monotonic_time_source`, `os_system_time_source`). `start_time`
   required by `start_timer/4 {abs, true}`.
-- `erlang:statistics/1` time-keys (`wall_clock`, `runtime`,
-  `exact_reductions`, `reductions`) -- block eunit timing.
+- `erlang:statistics/1` keys not yet covered (`exact_reductions`
+  if missing); confirm coverage parity with OTP key list.
 - `erlang:monitor(time_offset, clock_service)` -- must not crash
   in no-time-warp mode; OTel + telemetry arm this.
-- `erlang:set_cookie/2` per-node-name override table (distinct
-  from `set_cookie/1` global).
 - **Zero-length cookie startup warning/error.** If no cookie
   configured AND `~/.erlang.cookie` fallback fails, warn loudly
   (open authentication is a silent security failure).
@@ -383,12 +338,10 @@ exists, these need wiring):
 
 ## Stdlib BIFs
 
-- `lists:sort/2`, `usort/2` fun-comparator forms.
-- `lists:merge/3`, `umerge/3` (return `undef` today).
-- `lists:filtermap/2`, `zipwith/3`, `zipwith3/4`.
-- `maps:iterator/{1,2}`, `maps:next/1` ordered iteration.
-- `maps:merge_with/3`, `intersect_with/3` fun-comparator forms.
-- `maps:filter/2` iterator argument.
+- `maps:filter/2` iterator argument -- intercepts for `map/2`,
+  `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` were dropped
+  (`higher_order.rs:46`); auto-load path through `maps.beam` works,
+  but no native fast path. Promote when perf bar measures it.
 - `maps:update_with/{3,4}` external-fun trap path (currently
   synchronous fallback breaks preemption).
 - **HO BIF differential oracle** for `lists` + `maps`
@@ -414,7 +367,6 @@ exists, these need wiring):
 - `rand:` OTP-compat sequence (currently Xoshiro256++; OTP is
   `exsss`).
 - `rand:` pdict `rand_seed` key written.
-- `binary:replace/{3,4}` (missing entirely).
 - `binary:compile_pattern/1` real Aho-Corasick (currently naive
   scan).
 - `io:format` group-leader routing + `~p` + `~g`.
@@ -496,12 +448,8 @@ exists, these need wiring):
   Current DREAM impl uses a DREAM-native ETF format that operators
   cannot round-trip with OTP; document the divergence loudly or
   switch to OTP's `disk_log` format.
-- `persistent_term:get/0` (arity-0; list all keys). Missing form.
 - `code:load_abs/1` -- path-based loader. eunit blocker (test
   fixtures specifying file path).
-- `code:delete/1` -- complement to `code:purge/1`; current -> old
-  slot move without process kill. Used by meck/mox before reload.
-  Required by `{remove, ...}` relup instruction.
 - `code:replace_path/2` -- updates code path during relup
   `point_of_no_return`.
 - OTP 27+ native coverage BIFs: `code:coverage_support/0`,
