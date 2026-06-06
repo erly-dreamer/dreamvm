@@ -194,10 +194,28 @@ revealed (vs items already on the audit list).
 ## From the Phase 9 session (parallel-agent fan-out, post-Phase-8b)
 
 Observations and gaps surfaced during the Phase 9 parallel-agent
-fan-out that landed ~45 additional backlog closures (#58-#108) plus
+fan-out that landed ~60 additional backlog closures (#58-#123) plus
 the per-VM Phase 1.5 substrate (#39a-d) and Chain A partial progress
-(#36 chunks 1-3). Final session totals: 60 commits, 13 parallel-agent
+(#36 chunks 1-3). Final session totals: ~76 commits, 18 parallel-agent
 batches, opus on #36 + #39 (substrate); sonnet on the rest. Notes:
+
+- **#115 DOP_SPAWN_REQUEST/REPLY** wires remote `spawn/4`. Both wire
+  paths (initiator -> target + reply) land with PendingDistSpawnRequest
+  + PendingDistSpawnReply queues; integration test in loopback_acceptor.
+
+- **#116 request_system_task substrate** adds `Signal::SystemTask`
+  variant + slot-drain dispatcher. Reply delivery to requester works;
+  the actual action handlers (gc/check_process_code) are stubs that
+  immediately reply ok; real action wiring is a follow-up.
+
+- **#120 scheduler_wall_time accumulators** now real, with toggleable
+  per-VM `wall_time_enabled` + per-slot `active_us` / `total_us`
+  counters on Scheduler. statistics(scheduler_wall_time) returns the
+  expected `[{1, ActiveUs, TotalUs}]` tuple list.
+
+- **#119 trace_info/3 per-session** completes the session-isolation
+  chain (#106 + #110): now reads tracees + patterns from the named
+  session, returning real values vs the prior `undefined` stub.
 
 - **#108 ERL_DIST_PORT bypass** wires `DistListenerHandle::PlainNoEpmd`
   + `TlsNoEpmd` variants and `DistClient::connect_peer_at` for
