@@ -1094,7 +1094,7 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
                 Ok(())
             } else {
                 Err(format!(
-                    "variable ${}  is unbound in this clause head; \
+                    "variable ${} is unbound in this clause head; \
                      OTP erl_db_util.c::dmc_variable raises badarg for \
                      unbound variable references",
                     n
