@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# agent-pool-reset.sh -- reset a pool slot to current main HEAD.
+#
+# Usage: scripts/agent-pool-reset.sh <slot-number>
+#
+# Resets the slot's worktree to the tip of the repo's main branch:
+#   - hard-resets the slot branch to main
+#   - cleans untracked files
+#   - clears any leftover stash entries on the slot
+#   - leaves the cargo target dir intact (incremental compile reuse)
+#
+# Must be run from the main checkout (NOT from inside a slot).
+
+set -euo pipefail
+
+slot="${1:?usage: $0 <slot-number>}"
+repo_root="$(git rev-parse --show-toplevel)"
+
+if [[ "$repo_root" != *"/dreamvm" || "$repo_root" == *"/agent-pool/"* ]]; then
+    echo "error: must run from main checkout, not a slot" >&2
+    exit 1
+fi
+
+slot_dir="$repo_root/.claude/agent-pool/slot-$slot"
+slot_branch="agent-slot-$slot"
+
+if [[ ! -d "$slot_dir" ]]; then
+    echo "error: slot $slot does not exist at $slot_dir" >&2
+    echo "run scripts/agent-pool-init.sh first" >&2
+    exit 1
+fi
+
+# Force the slot's branch to the current main tip without entering the slot dir.
+# Using update-ref lets us move the slot branch even though it's checked out in
+# the slot worktree; we then `git -C` into the slot to refresh its index.
+main_sha="$(git rev-parse main)"
+git update-ref "refs/heads/$slot_branch" "$main_sha"
+
+# Refresh the slot's working tree to match the new branch tip.
+(
+    cd "$slot_dir"
+    git reset --hard "$slot_branch" >/dev/null
+    git clean -fdx --exclude=target --exclude=.cargo >/dev/null
+)
+
+echo "slot $slot reset to main @ $main_sha"

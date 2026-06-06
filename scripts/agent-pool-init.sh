@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# agent-pool-init.sh -- initialize the persistent agent worktree pool.
+#
+# Usage: scripts/agent-pool-init.sh [<slot-count>]
+#
+# Creates N pool slots at .claude/agent-pool/slot-1 ... slot-N. Each slot is a
+# git worktree on a long-lived branch (`agent-slot-N`) that gets reset to main
+# HEAD before each agent dispatch (see scripts/agent-pool-reset.sh).
+#
+# Each slot has its own cargo target dir at /tmp/dream-slot-N/ written into a
+# slot-local .cargo/config.toml. Slots reuse their target dirs between agents,
+# which is the point of the pool -- incremental compilation across dispatches.
+#
+# Idempotent: re-running adds missing slots without disturbing existing ones.
+#
+# Run from the main checkout.
+
+set -euo pipefail
+
+slot_count="${1:-4}"
+repo_root="$(git rev-parse --show-toplevel)"
+
+if [[ "$repo_root" != *"/dreamvm" || "$repo_root" == *"/agent-pool/"* ]]; then
+    echo "error: must run from main checkout, not a slot" >&2
+    exit 1
+fi
+
+mkdir -p "$repo_root/.claude/agent-pool"
+
+main_sha="$(git rev-parse main)"
+
+for ((i = 1; i <= slot_count; i++)); do
+    slot_dir="$repo_root/.claude/agent-pool/slot-$i"
+    slot_branch="agent-slot-$i"
+    slot_target="/tmp/dream-slot-$i"
+
+    if [[ -d "$slot_dir" ]]; then
+        echo "slot $i already exists at $slot_dir; skipping"
+        continue
+    fi
+
+    # Create the long-lived branch at main if it does not exist.
+    if ! git show-ref --verify --quiet "refs/heads/$slot_branch"; then
+        git branch "$slot_branch" "$main_sha"
+    fi
+
+    git worktree add "$slot_dir" "$slot_branch" >/dev/null
+
+    # Per-slot cargo target dir so slots don't share build state with each other
+    # or with main. Mirrors the existing init-worktree-cargo.sh pattern.
+    mkdir -p "$slot_target"
+    cat >"$slot_dir/.cargo/config.toml" <<EOF
+# Per-slot build isolation. Do NOT commit this file.
+[build]
+target-dir = "$slot_target"
+
+[alias]
+xtask = "run --package xtask --"
+EOF
+
+    # Mark the file --assume-unchanged so it never appears in git status.
+    (cd "$slot_dir" && git update-index --assume-unchanged .cargo/config.toml)
+
+    echo "slot $i created: $slot_dir (target=$slot_target)"
+done
+
+echo
+echo "pool ready: $slot_count slots under $repo_root/.claude/agent-pool/"
