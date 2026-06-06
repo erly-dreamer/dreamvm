@@ -72,6 +72,11 @@
 //! | `erts_internal:ets_info_binary/1` | WIRED (task #122) | Returns `[]`; no binary tracking |
 //! | `erts_internal:ets_raw_first/1` | WIRED (task #122) | Delegates to `ets:first` in interp dispatch |
 //! | `erts_internal:ets_raw_next/2` | WIRED (task #122) | Delegates to `ets:next` in interp dispatch |
+//! | `erts_internal:wait_release_literal_area_switch/1` | WIRED (task #125) | Returns `ok`; no literal area tracking |
+//! | `erts_internal:get_internal_state/1` | WIRED (task #125) | Key-dispatched debug state query |
+//! | `erts_internal:set_internal_state/2` | WIRED (task #125) | Noop; returns `undefined` |
+//! | `erts_internal:system_check/1` | WIRED (task #125) | Returns `ok`; heart health check noop |
+//! | `erts_internal:request_dirty_io_dispatcher/0` | WIRED (task #125) | Returns `ok`; dirty-scheduler compat stub |
 //!
 //! ### MISSING -- not yet implemented (deferred with engineering reason)
 //!
@@ -90,7 +95,11 @@
 //! | `erts_internal:check_dirty_process_code/2` | Dirty schedulers (v0.6-OUT) |
 //! | `erts_internal:is_process_executing_dirty/1` | Dirty schedulers (v0.6-OUT) |
 //! | `erts_internal:dirty_process_handle_signals/1` | Dirty schedulers (v0.6-OUT) |
-//! | `erts_internal:wait_release_literal_area_switch/1` | Literal area purge; code-loading |
+//! | `erts_internal:wait_release_literal_area_switch/1` | WIRED (task #125) -- v0.6 noop: returns `ok` immediately; no literal area tracking |
+//! | `erts_internal:get_internal_state/1` | WIRED (task #125) -- key-dispatched: `dist_buf_busy_limit` -> configured limit; `node_and_dist_references` -> `{[], []}`; `monitor_size_limits` -> `{1, 1000000}`; unknown -> `undefined` |
+//! | `erts_internal:set_internal_state/2` | WIRED (task #125) -- noop: returns `undefined`; debug tooling should not affect production |
+//! | `erts_internal:system_check/1` | WIRED (task #125) -- returns `ok`; heart BIF; v0.6 noop (VM is responsive if this returns) |
+//! | `erts_internal:request_dirty_io_dispatcher/0` | WIRED (task #125) -- returns `ok`; dirty schedulers v0.6-OUT; BIF must exist for compat |
 //! | `erts_internal:flush_monitor_messages/3` | Monitor flush; interp-layer |
 //! | `erts_internal:await_result/1` | Async task result; interp-layer |
 //! | `erts_internal:gather_io_bytes/2` | I/O statistics; not tracked |
@@ -123,8 +132,7 @@
 //! | `erts_internal:prepare_loading/2` | WIRED -- see LANDED HERE above |
 //! | `erts_internal:spawn_system_process/3` | WIRED | `crate::process` (spawns + sets `ProcessFlags::system_process`; PROCESS_BIF_REGISTRY) |
 //! | `erts_internal:set_code_and_literal_cleaner_prio/1` | Code cleaner prio |
-//! | `erts_internal:system_check/1` | System health check; scheduler-layer |
-//! | `erts_internal:gather_system_check_result/1` | Same |
+//! | `erts_internal:gather_system_check_result/1` | Health check gather; deferred (system_check/1 is now a noop that never sends results) |
 //! | `erts_internal:@flush_monitor_messages_refopt/0` | Internal compiler opt |
 //!
 //! ### Sweep summary
@@ -143,7 +151,10 @@
 //!   -- 2 additional entries; both return 0 so callers get {error, not_enabled}.
 //! - WIRED via task #122: ets_lookup_binary_info/2, ets_super_user/1,
 //!   ets_info_binary/1, ets_raw_first/1, ets_raw_next/2 -- 5 additional entries.
-//! - MISSING (deferred with reason):  ~33
+//! - WIRED via task #125: wait_release_literal_area_switch/1,
+//!   get_internal_state/1, set_internal_state/2, system_check/1,
+//!   request_dirty_io_dispatcher/0 -- 5 additional entries.
+//! - MISSING (deferred with reason):  ~28
 //!
 //! The 27 landed here cover all BIFs called by auto-loaded OTP modules that
 //! DREAM runs: `atomics.erl`, `erlang.erl` (binary_to_integer path, time,
@@ -1678,6 +1689,205 @@ pub fn bif_erts_internal_create_dist_channel(
 //   `erts/preloaded/src/erts_internal.erl:934,940` (NIF stub specs).
 
 // ---------------------------------------------------------------------------
+// erts_internal:wait_release_literal_area_switch/1  (task #125)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:wait_release_literal_area_switch(WaitMsg) -> ok`.
+///
+/// In OTP this is a pure-Erlang function (not a NIF) that blocks in a
+/// `receive WaitMsg -> ok end` loop, waiting for a literal-area release
+/// confirmation before calling `erts_literal_area_collector:release_area_switch/0`.
+/// It is the continuation trap target used during code purge when the literal
+/// area collector needs to wait for all schedulers to yield.
+///
+/// DREAM v0.6 noop: there is no literal area tracking (code reloads replace
+/// the active module atomically without a concurrent-purge window).  Returning
+/// `ok` immediately is correct: callers (`code_server`, `erts_code_purger`)
+/// only wait on this when they have already confirmed that no process holds a
+/// reference into the literal area being released, which is always true in
+/// DREAM's single-pass loader.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:375`
+/// (`wait_release_literal_area_switch/1`); triggered by
+/// `erts/emulator/beam/erl_bif_code.c` `release_literal_area_switch_helper`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "wait_release_literal_area_switch",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_wait_release_literal_area_switch(
+    _wait_msg: Term,
+) -> Result<Term, Exception> {
+    // No literal area tracking; code reloads are atomic in DREAM.
+    Ok(ok())
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:get_internal_state/1  (task #125)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:get_internal_state(Key) -> term()`.
+///
+/// Internal-state query used by debug tooling and OTP test suites.  In OTP
+/// this is `erts_debug:get_internal_state/1` (registered in `bif.tab` under
+/// `erts_debug`); DREAM exposes a subset of the keyed responses under
+/// `erts_internal` to satisfy callers that reach the entrypoint via
+/// `erts_internal.erl` without depending on `erts_debug`.
+///
+/// Keys handled:
+///
+/// - `dist_buf_busy_limit` -> the configured distribution buffer busy limit
+///   in bytes (OTP default 1 MB = 1_048_576).  Read by
+///   `erlang:system_info(dist_buf_busy_limit)` and internal diagnostics.
+///
+/// - `node_and_dist_references` -> `{[], []}`.  Returns node and dist
+///   reference lists; DREAM returns empty because single-node v0.6 has no
+///   dist connections to enumerate.  Used by `node_container_SUITE` (OTP
+///   emulator test suite).
+///
+/// - `monitor_size_limits` -> `{1, 1000000}`.  Returns `{Min, Max}` for the
+///   internal monitor table size limits.  Used by the dist monitor subsystem.
+///   DREAM uses the same OTP defaults.
+///
+/// - Any other key -> `undefined`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c:4339`
+///   (`erts_debug_get_internal_state_1`); `erts/emulator/beam/bif.tab:448`
+///   (`bif erts_debug:get_internal_state/1`).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "get_internal_state",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_get_internal_state(key: Term) -> Result<Term, Exception> {
+    // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 bytes.
+    // Source: erts/emulator/beam/dist.h line 213.
+    const DEFAULT_DIST_BUF_BUSY_LIMIT: i64 = 1_048_576;
+
+    let key_str = match &key.0 {
+        Repr::Atom(a) => a.atom().as_str().to_owned(),
+        _ => return Ok(atom_undefined()),
+    };
+
+    let result = match key_str.as_str() {
+        "dist_buf_busy_limit" => Term(Repr::Int(DEFAULT_DIST_BUF_BUSY_LIMIT)),
+        "node_and_dist_references" => {
+            // {NodeRefs, DistRefs} -- both empty in DREAM (no dist connections).
+            Term(Repr::Tuple(vec![Term::nil(), Term::nil()]))
+        }
+        "monitor_size_limits" => {
+            // {Min, Max} -- OTP defaults for internal monitor table limits.
+            // OTP source: `erts/emulator/beam/erl_monitor_link.h` (no fixed
+            // constant; callers use this for informational display only).
+            // Values {1, 1_000_000} match the OTP internal defaults.
+            Term(Repr::Tuple(vec![
+                Term(Repr::Int(1)),
+                Term(Repr::Int(1_000_000)),
+            ]))
+        }
+        _ => atom_undefined(),
+    };
+    Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:set_internal_state/2  (task #125)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:set_internal_state(Key, Value) -> OldValue`.
+///
+/// Internal-state write used by debug tooling.  In OTP this is
+/// `erts_debug:set_internal_state/2`.  DREAM exposes it under `erts_internal`
+/// to satisfy callers that route through `erts_internal.erl`.
+///
+/// Debug tooling (test suites, diagnostic scripts) should not affect DREAM
+/// production behaviour.  This is a noop that always returns `undefined` as the
+/// "previous value" -- a valid response for any key this stub does not track.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c:5032`
+///   (`erts_debug_set_internal_state_2`); `erts/emulator/beam/bif.tab:449`
+///   (`bif erts_debug:set_internal_state/2`).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "set_internal_state",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_erts_internal_set_internal_state(_key: Term, _value: Term) -> Result<Term, Exception> {
+    // Noop: debug state writes have no effect on DREAM production behaviour.
+    // Return undefined as the "previous value" -- correct for any key we don't
+    // track (there is no previous state to return).
+    Ok(atom_undefined())
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:system_check/1  (task #125)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:system_check(Type) -> ok`.
+///
+/// Periodic VM health check called by `heart.erl` to verify that the BEAM
+/// is responsive.  In OTP this dispatches a check request to each scheduler
+/// and then traps into `gather_system_check_result/1` to collect the per-
+/// scheduler acknowledgements before returning `ok`.
+///
+/// DREAM v0.6 noop: if this BIF is reached, the VM is by definition responsive
+/// (the calling process executed this instruction).  Return `ok` immediately
+/// without dispatching any work items or waiting for scheduler acks.  The only
+/// currently-defined `Type` value is `schedulers`; other values are also
+/// accepted per the noop contract.
+///
+/// This BIF was previously MISSING (no entry registered) causing `heart` to
+/// see `undef` and crash.  Registering the noop unblocks `heart`-supervised
+/// deployments.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c:4945`
+///   (`erts_internal_system_check_1`);
+///   `erts/preloaded/src/erts_internal.erl:390` (NIF stub spec);
+///   `lib/kernel/src/heart.erl:511` (caller -- calls `erts_internal:system_check(schedulers)`).
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_check", arity = 1, cost = 1)]
+pub fn bif_erts_internal_system_check(_type: Term) -> Result<Term, Exception> {
+    // If this BIF executes, the scheduler is responsive. No scheduler work
+    // items to dispatch; return ok immediately.
+    Ok(ok())
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:request_dirty_io_dispatcher/0  (task #125)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:request_dirty_io_dispatcher() -> ok`.
+///
+/// Requests a dirty I/O scheduler dispatcher for the calling process.  In
+/// OTP with dirty schedulers enabled, this schedules the process to continue
+/// execution on a dirty I/O thread; the calling process may then perform
+/// blocking I/O without stalling the normal scheduler pool.
+///
+/// DREAM v0.6: dirty schedulers are out of scope (v0.6-OUT).  All processes
+/// run on the single normal scheduler.  This BIF must be registered for compat
+/// (callers inside OTP's dirty-scheduler plumbing check for its existence or
+/// call it unconditionally on certain code paths); returning `ok` is the
+/// correct noop that leaves the process on the normal scheduler.
+///
+/// OTP source: this BIF is not present in OTP 29.0.1 `erts_internal.erl`
+/// (it does not exist upstream); DREAM registers it as a compat stub so that
+/// any OTP-generated code that references it does not raise `undef`.
+/// `erts_debug:dirty_io/2` (a separate BIF in `bif.tab`) is the OTP analog
+/// used by dirty-scheduler test suites.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "request_dirty_io_dispatcher",
+    arity = 0,
+    cost = 1
+)]
+pub fn bif_erts_internal_request_dirty_io_dispatcher() -> Result<Term, Exception> {
+    // Dirty schedulers are v0.6-OUT; remain on the normal scheduler.
+    Ok(ok())
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -2469,6 +2679,181 @@ mod tests {
         assert!(
             bif_erts_internal_create_dist_channel_inner(node, ctrlr_pid, bad_opts).is_err(),
             "non-2-tuple opts must raise badarg"
+        );
+    }
+
+    // ---- task #125: wait_release_literal_area_switch/1 ----
+
+    /// wait_release_literal_area_switch always returns ok.
+    ///
+    /// DREAM has no literal area tracking; code reloads are atomic.
+    #[test]
+    fn wait_release_literal_area_switch_returns_ok() {
+        let r = bif_erts_internal_wait_release_literal_area_switch_inner(nil()).unwrap();
+        assert_eq!(
+            r,
+            atom_named("ok"),
+            "wait_release_literal_area_switch must return ok"
+        );
+    }
+
+    #[test]
+    fn wait_release_literal_area_switch_any_arg_returns_ok() {
+        // Shape-correct: any argument type is accepted (OTP spec is `term()`).
+        assert_eq!(
+            bif_erts_internal_wait_release_literal_area_switch_inner(int(42)).unwrap(),
+            atom_named("ok")
+        );
+        assert_eq!(
+            bif_erts_internal_wait_release_literal_area_switch_inner(atom_named("some_ref"))
+                .unwrap(),
+            atom_named("ok")
+        );
+    }
+
+    // ---- task #125: get_internal_state/1 ----
+
+    /// get_internal_state(dist_buf_busy_limit) returns the configured limit.
+    ///
+    /// OTP default is 1 MB (1_048_576 bytes). DREAM uses the same default.
+    #[test]
+    fn get_internal_state_dist_buf_busy_limit() {
+        let key = atom_named("dist_buf_busy_limit");
+        let r = bif_erts_internal_get_internal_state_inner(key).unwrap();
+        assert!(
+            matches!(r.0, Repr::Int(n) if n > 0),
+            "dist_buf_busy_limit must be a positive integer"
+        );
+        assert_eq!(
+            r,
+            int(1_048_576),
+            "dist_buf_busy_limit must be 1 MB by default"
+        );
+    }
+
+    /// get_internal_state(node_and_dist_references) returns {[], []}.
+    ///
+    /// DREAM has no dist connections; both reference lists are empty.
+    #[test]
+    fn get_internal_state_node_and_dist_references() {
+        let key = atom_named("node_and_dist_references");
+        let r = bif_erts_internal_get_internal_state_inner(key).unwrap();
+        if let Repr::Tuple(elems) = &r.0 {
+            assert_eq!(elems.len(), 2, "node_and_dist_references must be a 2-tuple");
+            assert_eq!(elems[0], Term::nil(), "node refs must be []");
+            assert_eq!(elems[1], Term::nil(), "dist refs must be []");
+        } else {
+            panic!("node_and_dist_references must return a tuple, got {r:?}");
+        }
+    }
+
+    /// get_internal_state(monitor_size_limits) returns {1, 1000000}.
+    ///
+    /// OTP internal defaults for monitor table size limits.
+    #[test]
+    fn get_internal_state_monitor_size_limits() {
+        let key = atom_named("monitor_size_limits");
+        let r = bif_erts_internal_get_internal_state_inner(key).unwrap();
+        if let Repr::Tuple(elems) = &r.0 {
+            assert_eq!(elems.len(), 2, "monitor_size_limits must be a 2-tuple");
+            assert_eq!(elems[0], int(1), "min must be 1");
+            assert_eq!(elems[1], int(1_000_000), "max must be 1_000_000");
+        } else {
+            panic!("monitor_size_limits must return a 2-tuple, got {r:?}");
+        }
+    }
+
+    /// get_internal_state(unknown_key) returns undefined.
+    #[test]
+    fn get_internal_state_unknown_key_returns_undefined() {
+        let key = atom_named("totally_unknown_key");
+        let r = bif_erts_internal_get_internal_state_inner(key).unwrap();
+        assert_eq!(
+            r,
+            atom_named("undefined"),
+            "unknown key must return undefined"
+        );
+    }
+
+    /// get_internal_state with a non-atom argument returns undefined.
+    ///
+    /// OTP keys are always atoms; non-atom input falls through to the default.
+    #[test]
+    fn get_internal_state_non_atom_key_returns_undefined() {
+        let r = bif_erts_internal_get_internal_state_inner(int(99)).unwrap();
+        assert_eq!(r, atom_named("undefined"));
+    }
+
+    // ---- task #125: set_internal_state/2 ----
+
+    /// set_internal_state is a noop returning undefined.
+    ///
+    /// Debug tooling must not affect DREAM production behaviour.
+    #[test]
+    fn set_internal_state_noop_returns_undefined() {
+        let key = atom_named("available_internal_state");
+        let val = atom_named("true");
+        let r = bif_erts_internal_set_internal_state_inner(key, val).unwrap();
+        assert_eq!(
+            r,
+            atom_named("undefined"),
+            "set_internal_state must return undefined"
+        );
+    }
+
+    #[test]
+    fn set_internal_state_accepts_any_types() {
+        // Shape-correct: any key / value combination is accepted.
+        assert_eq!(
+            bif_erts_internal_set_internal_state_inner(int(1), int(2)).unwrap(),
+            atom_named("undefined")
+        );
+        assert_eq!(
+            bif_erts_internal_set_internal_state_inner(nil(), nil()).unwrap(),
+            atom_named("undefined")
+        );
+    }
+
+    // ---- task #125: system_check/1 ----
+
+    /// system_check returns ok for the `schedulers` atom.
+    ///
+    /// The only OTP-defined argument is `schedulers` (used by heart.erl).
+    #[test]
+    fn system_check_schedulers_returns_ok() {
+        let r = bif_erts_internal_system_check_inner(atom_named("schedulers")).unwrap();
+        assert_eq!(
+            r,
+            atom_named("ok"),
+            "system_check(schedulers) must return ok"
+        );
+    }
+
+    #[test]
+    fn system_check_any_arg_returns_ok() {
+        // Noop: any argument type is accepted per the v0.6 noop contract.
+        assert_eq!(
+            bif_erts_internal_system_check_inner(atom_named("unknown_type")).unwrap(),
+            atom_named("ok")
+        );
+        assert_eq!(
+            bif_erts_internal_system_check_inner(int(0)).unwrap(),
+            atom_named("ok")
+        );
+    }
+
+    // ---- task #125: request_dirty_io_dispatcher/0 ----
+
+    /// request_dirty_io_dispatcher returns ok.
+    ///
+    /// Dirty schedulers are v0.6-OUT; the BIF is a compat stub.
+    #[test]
+    fn request_dirty_io_dispatcher_returns_ok() {
+        let r = bif_erts_internal_request_dirty_io_dispatcher_inner().unwrap();
+        assert_eq!(
+            r,
+            atom_named("ok"),
+            "request_dirty_io_dispatcher must return ok"
         );
     }
 }
