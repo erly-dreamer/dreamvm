@@ -299,14 +299,6 @@ exists, these need wiring):
 - `erts_internal:set_code_and_literal_cleaner_prio/1` -- code
   cleaner priority
 
-**Stubbed-with-wrong-shape (silent misbehaviour risk)**:
-
-- `erts_internal:get_dflags/0` returns all-zero flag tuple -- means
-  DREAM advertises no capabilities in dist handshakes. Should
-  expose real `dreamvm-node` dist-flags.
-- `erts_internal:erase_persistent_terms/0` returns ok no-op --
-  harmless at boot but wrong after hot-restart.
-- `erts_internal:term_to_string/2` (arity 2) ignores `Limit` arg.
 
 
 ## Stdlib BIFs

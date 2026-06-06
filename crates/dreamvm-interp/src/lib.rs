@@ -3249,6 +3249,26 @@ fn dispatch_erts_internal_bif(
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
     match (func_name, arity) {
+        // erts_internal:erase_persistent_terms/0
+        //
+        // OTP: clears the entire persistent_term table. Called by
+        // `erl_init.erl::stop/0` very early in boot AND during hot-restart.
+        //
+        // DREAM: route through the per-VM PersistentTermTable on
+        // `ProcessBifCtx::persistent_term_table`. If the table handle is
+        // absent (off-slot dispatch), return `ok` as a no-op -- the BIF
+        // stub in `dreamvm-bif-erlang::erts_internal` has the same contract.
+        //
+        // OTP source: `erts/preloaded/src/erts_internal.erl::erase_persistent_terms/0`;
+        // `erts/emulator/beam/erl_bif_persistent.c::erts_internal_erase_persistent_terms_0`.
+        ("erase_persistent_terms", 0) => {
+            if let Some(table) = ctx.persistent_term_table.as_deref() {
+                table.erase_all();
+            }
+            let _ = caller_pid;
+            Some(Ok(atom("ok")))
+        }
+
         // erts_internal:scheduler_wall_time/1 -- Enable::boolean()
         //
         // OTP: enables/disables per-scheduler wall-time measurement for
