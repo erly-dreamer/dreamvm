@@ -507,6 +507,20 @@ impl CodeServer {
             .unwrap_or(false)
     }
 
+    /// Whether the named module has an `old` generation (a prior version of
+    /// the module is still resident, e.g. after a hot reload).
+    ///
+    /// OTP: `erlang:check_old_code/1` returns `true` when the module table
+    /// has an old code index slot for `Module`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_code.c::check_old_code_1`.
+    pub fn has_old_code(&self, name: &Atom) -> bool {
+        self.modules
+            .get(name)
+            .map(|e| e.old.is_some())
+            .unwrap_or(false)
+    }
+
     /// Return the recorded source path for the current generation of `name`, if
     /// any.
     ///

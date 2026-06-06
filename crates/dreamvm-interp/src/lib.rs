@@ -3426,6 +3426,23 @@ fn dispatch_erlang_runtime_bif(
         // the auto-load hook uses, so a module reachable via auto-load is
         // visible here too. Without an OTP-style "what's been preloaded vs.
         // freshly loaded" distinction, we collapse both to `true`.
+        // erlang:check_process_code/{2,3} -- delegate to
+        // erts_internal:check_process_code/3.
+        //
+        // DREAM has no per-process old-code frame tracking (no process is
+        // ever "running in old code"), so the BIF returns false regardless
+        // of the options. OTP source:
+        // erts/preloaded/src/erlang.erl::check_process_code/2,3.
+        ("check_process_code", 2) | ("check_process_code", 3) => {
+            // Validate pid + module shape.
+            if !matches!(&args[0].0, Repr::Pid(_)) {
+                return Some(Err(Exception::badarg_no_interner()));
+            }
+            if !matches!(&args[1].0, Repr::Atom(_)) {
+                return Some(Err(Exception::badarg_no_interner()));
+            }
+            Some(Ok(atom("false")))
+        }
         ("module_loaded", 1) => {
             // A module is "loaded" iff it is callable. DREAM's authoritative
             // callable-set is the interpreter's `module_table` (the flat
