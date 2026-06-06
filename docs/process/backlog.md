@@ -194,8 +194,38 @@ revealed (vs items already on the audit list).
 ## From the Phase 9 session (parallel-agent fan-out, post-Phase-8b)
 
 Observations and gaps surfaced during the Phase 9 parallel-agent
-fan-out that landed ~25 additional backlog closures (#58-#89) plus
-the per-VM Phase 1.5 substrate (#39a-d). Notes:
+fan-out that landed ~37 additional backlog closures (#58-#96) plus
+the per-VM Phase 1.5 substrate (#39a-d) and Chain A partial progress
+(#36 chunks 1-3). Notes:
+
+- **Cross-node creation tracking** (#92 follow-up). The strip_creation
+  fix landed for the local case. Cross-node case (remote node
+  restarts while peer holds its pids) requires substrate to track
+  per-peer-node creation history. Documented in commit 82a30ae2;
+  promote when a real consumer hits it.
+
+- **OTP test harness logger ETS gap** (#93 finding). The isolated
+  Scheduler test harness doesn't init OTP's logger ETS table, so any
+  proc_lib:crash_report fires logger:log_allowed which crashes on
+  ets:whereis(logger)==undefined. Masks real errors in init/1
+  callbacks. Workaround: pre-seed a fake logger ETS table in the
+  Harness::new path; or boot the kernel app properly. Promote when
+  it blocks more tests.
+
+- **Chain A (#36) partial landing**. Fixture embedded, pack_app_descriptor_term
+  helper landed. 6 remaining items documented in commit 8d2240a:
+  (1) source kernel AppKeys at runtime; (2) resolve placeholder-PID
+  registration conflict; (3) move ac_tab pre-creation out of
+  Scheduler::new; (4) retire try_intercept_application_controller;
+  (5) synthesize kernelProcess directive in run_boot_script;
+  (6) acceptance probe.
+
+- **erlang:monitor/3 [priority] bare-atom option** -- fixed in #93
+  side-effect commit 9abf7415. The parse_monitor_opts only handled
+  {Key, Val} tuples; global.erl called monitor(process, Pid,
+  [priority]) which badarg'd. Single bare-atom arm added. Worth a
+  proactive sweep: are there other BIFs with similar tuple-only
+  option parsing that should accept bare atoms?
 
 - **Agent worktrees can bleed into main when agents use absolute
   paths.** Several agents this session edited files at
