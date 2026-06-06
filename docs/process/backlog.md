@@ -1155,11 +1155,51 @@ Closed in v0.6 Chain D batch:
   scheduler's PortTable (`try_intercept_port`); `erlang:crc32/{1,2}` +
   `crc32_combine/3` implemented; `init:notify_when_started/1` returns
   `started`. Charlist path fixed in `term_to_string` (OTP's
-  `os:find_executable` returns charlists). Remaining gaps for
-  `peer:start/1` with distribution:
-  - `net_kernel:longnames/0` (not yet intercepted; peer falls back
-    to short-name mode when node is not alive -- acceptable for
-    non-distributed peer smoke).
+  `os:find_executable` returns charlists). **Task #83 investigation
+  (2026-06-06)** traced the exact call path through
+  `peer.erl::init/1` -> `command_line/2` -> `exec(Options)` ->
+  `open_port({spawn_executable, Exec}, [...])`. Stacked blockers found
+  (all large; none are single-crate one-liners):
+  1. **`hide` + `{env, Env}` options cause `badarg` in
+     `dreamvm-port/src/ops.rs::parse_one_opt`** (the `_` arm fires).
+     `peer.erl` always passes both in its `open_port` call. This is
+     the first crash on the origin side. Fix: add `hide` as a no-op
+     atom opt and `{env, [...]}` as a tuple opt that plumbs env vars
+     to `std::process::Command::env`. `{stderr_to_stdout}` is also
+     passed and needs the same treatment.
+  2. **`progname` not synthesized in `configure_init_args`**
+     (`dreamvm-cli/src/daemon_cmd.rs`). `peer.erl::exec/1` calls
+     `init:get_argument(progname)` to find the executable to spawn as
+     the peer child. DREAM never sets `progname` unless the operator
+     passes `-progname` explicitly; `exec()` falls through to
+     `default_erts()` which finds OTP's `erlexec`, not the DREAM
+     binary. Fix: set `-progname <dream-binary-path>` in
+     `configure_init_args` using `std::env::current_exe()`.
+  3. **`-user peer` boot path not wired on the child side.** When
+     DREAM is spawned as the peer child (argv contains `-user peer`),
+     `user_sup.erl` checks `init:get_argument(user)` and calls
+     `peer:start/0` as the user process. DREAM synthesizes `nouser`
+     unconditionally in `init_get_argument_answer`, which shadows any
+     `-user peer` coming through `erl_flags`. Fix: check `init_args`
+     first in the `nouser` synthesis arm; let a real `-user` flag
+     from the CLI win.
+  4. **`net_kernel:longnames/0` not intercepted.** `peer.erl` calls
+     `net_kernel:longnames()` to choose `-sname` vs `-name` for the
+     child. DREAM has no intercept for this; falls through to the
+     OTP `.beam` which tries to call the `net_kernel` gen_server
+     (not running on a non-distributed DREAM node). Fix: add
+     `net_kernel:longnames/0` intercept returning `false` (short names)
+     when not distributed, or the real long-names flag when it is.
+  5. **`prim_inet:async_accept/2` missing for TCP alternative
+     connection path.** Only `prim_inet:open/{3,4}` stubs exist.
+     The TCP path (`connection => Port`) requires `prim_inet:async_accept`
+     to be implemented. (Standard_io path avoids this but requires a
+     different connection scheme that doesn't work well with detached
+     peers.)
+  All five blockers must be resolved before `peer:start_link/1`
+  succeeds end-to-end. None are single-crate; items 1-3 are
+  tractable per-crate fixes; items 4-5 require deeper substrate work.
+  Remaining pre-existing gaps:
   - `DOP_SPAWN_REQUEST`/`DOP_SPAWN_REPLY` for remote-spawn substrate
     (see `dreamvm-distribution.md` Deferred).
   - `port_connect/2` {Port, connected} message to old owner (connect
