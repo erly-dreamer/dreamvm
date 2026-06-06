@@ -29,6 +29,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use num_bigint::{BigInt as NumBigInt, Sign};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
@@ -670,6 +671,225 @@ fn parse_replace_opts(options: &Term) -> Result<bool, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// binary:join/2
+// ---------------------------------------------------------------------------
+//
+// OTP source: `lib/stdlib/src/binary.erl` `join/2` (~line 1122).
+// Pure Erlang in OTP -- joins a list of binaries interleaved with Separator.
+// Raises badarg if BinList contains non-binaries or if Separator is not a binary.
+//
+// Semantics (verified against OTP 27+ source):
+//   join([], Sep)          -> <<>>  (empty binary, not error)
+//   join([H], Sep)         -> H
+//   join([H|T], Sep)       -> H <> Sep <> join(T, Sep)
+//   Any non-binary element -> badarg
+
+/// `binary:join(BinList, Separator) -> binary()`.
+///
+/// Concatenates `BinList` interleaved with `Separator`.  Returns `<<>>`
+/// for an empty list.  Raises `badarg` if any element of `BinList` or
+/// `Separator` is not a binary.
+///
+/// OTP source: `lib/stdlib/src/binary.erl` `join/2` (~line 1122).
+#[dreamvm_bif_macro::bif(module = "binary", name = "join", arity = 2, cost = 1)]
+pub fn bif_binary_join_2(bin_list: Term, separator: Term) -> Result<Term, Exception> {
+    let sep = match &separator.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // Collect the list elements; validate they are all binaries.
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut cur = bin_list;
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                match head.into_repr() {
+                    Repr::Binary(b) => parts.push(b),
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+
+    if parts.is_empty() {
+        return Ok(Term::binary(Vec::new()));
+    }
+
+    let total = parts.iter().map(|b| b.len()).sum::<usize>()
+        + sep.len() * (parts.len() - 1);
+    let mut out = Vec::with_capacity(total);
+    let mut first = true;
+    for part in parts {
+        if !first {
+            out.extend_from_slice(&sep);
+        }
+        out.extend_from_slice(&part);
+        first = false;
+    }
+    Ok(Term::binary(out))
+}
+
+// ---------------------------------------------------------------------------
+// binary:encode_unsigned/{1,2}
+// ---------------------------------------------------------------------------
+//
+// OTP source: `erts/emulator/beam/erl_bif_binary.c` `do_encode_unsigned`
+// (~line 2572).
+//
+// Semantics:
+//   - Argument must be a non-negative integer (`Int` or `BigInt`).
+//   - Negative or non-integer -> badarg.
+//   - Endianness atom must be `big` or `little`; any other atom -> badarg.
+//   - 0 encodes as `<<0>>` (one byte), not `<<>>`.
+//     `get_need(0)` in the C source returns 1 (falls through all if-branches
+//     to `return 1`).
+//   - Non-zero: minimum-width encoding, MSB first (big) or LSB first (little).
+
+/// `binary:encode_unsigned(Unsigned) -> binary()`. Defaults to big endian.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
+/// `binary_encode_unsigned_1` (~line 2818).
+#[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 1, cost = 1)]
+pub fn bif_binary_encode_unsigned_1(unsigned: Term) -> Result<Term, Exception> {
+    encode_unsigned_inner(&unsigned, true)
+}
+
+/// `binary:encode_unsigned(Unsigned, Endianness) -> binary()`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
+/// `binary_encode_unsigned_2` (~line 2823).
+#[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 2, cost = 1)]
+pub fn bif_binary_encode_unsigned_2(unsigned: Term, endianness: Term) -> Result<Term, Exception> {
+    let big = parse_endianness(&endianness)?;
+    encode_unsigned_inner(&unsigned, big)
+}
+
+/// Core encode_unsigned implementation.
+///
+/// Accepts `Repr::Int` (non-negative) or `Repr::BigInt` (positive).
+/// Returns a minimum-width big- or little-endian binary.
+fn encode_unsigned_inner(unsigned: &Term, big_endian: bool) -> Result<Term, Exception> {
+    let magnitude: NumBigInt = match &unsigned.0 {
+        Repr::Int(n) if *n >= 0 => NumBigInt::from(*n),
+        Repr::BigInt(n) if n.sign() != Sign::Minus => n.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // 0 -> <<0>> (one byte, per OTP `get_need(0) == 1`).
+    if magnitude == NumBigInt::ZERO {
+        return Ok(Term::binary(vec![0u8]));
+    }
+
+    // `to_bytes_be` returns a minimal big-endian encoding with no leading zeros.
+    let (_, mut bytes) = magnitude.to_bytes_be();
+    if !big_endian {
+        bytes.reverse();
+    }
+    Ok(Term::binary(bytes))
+}
+
+// ---------------------------------------------------------------------------
+// binary:decode_unsigned/{1,2}
+// ---------------------------------------------------------------------------
+//
+// OTP source: `erts/emulator/beam/erl_bif_binary.c` `do_decode_unsigned`
+// (~line 2649).
+//
+// Semantics:
+//   - Argument must be a binary (byte-aligned); bitstring with trailing bits
+//     -> badarg.
+//   - Endianness atom must be `big` or `little`; any other atom -> badarg.
+//   - Empty binary -> 0.
+//   - Result is always non-negative.  Fits in i64 -> `Repr::Int`; otherwise
+//     `Repr::BigInt` (via `Term::bigint_or_int`).
+
+/// `binary:decode_unsigned(Bin) -> non_neg_integer()`. Defaults to big endian.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
+/// `binary_decode_unsigned_1` (~line 2828).
+#[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 1, cost = 1)]
+pub fn bif_binary_decode_unsigned_1(bin: Term) -> Result<Term, Exception> {
+    decode_unsigned_inner(&bin, true)
+}
+
+/// `binary:decode_unsigned(Bin, Endianness) -> non_neg_integer()`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
+/// `binary_decode_unsigned_2` (~line 2833).
+#[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 2, cost = 1)]
+pub fn bif_binary_decode_unsigned_2(bin: Term, endianness: Term) -> Result<Term, Exception> {
+    let big = parse_endianness(&endianness)?;
+    decode_unsigned_inner(&bin, big)
+}
+
+/// Core decode_unsigned implementation.
+///
+/// Takes a binary and interprets it as a non-negative integer in the given
+/// byte order.  Leading zero bytes (MSB side) are ignored, matching OTP's
+/// behaviour of stripping them before constructing the integer.
+fn decode_unsigned_inner(bin: &Term, big_endian: bool) -> Result<Term, Exception> {
+    let bytes = match &bin.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    if bytes.is_empty() {
+        return Ok(Term::int(0));
+    }
+
+    // Strip leading zero bytes from the most-significant end, matching OTP
+    // `do_decode_unsigned`'s leading-zero stripping before the int conversion.
+    let significant: &[u8] = if big_endian {
+        let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+        &bytes[start..]
+    } else {
+        // little-endian: trailing bytes are the MSB side
+        let end = bytes
+            .iter()
+            .rposition(|&b| b != 0)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        &bytes[..end]
+    };
+
+    if significant.is_empty() {
+        return Ok(Term::int(0));
+    }
+
+    // `from_bytes_be` expects big-endian bytes.
+    let big_endian_bytes: Vec<u8> = if big_endian {
+        significant.to_vec()
+    } else {
+        let mut v = significant.to_vec();
+        v.reverse();
+        v
+    };
+
+    let n = NumBigInt::from_bytes_be(Sign::Plus, &big_endian_bytes);
+    Ok(Term::bigint_or_int(n))
+}
+
+/// Parse the `big` / `little` endianness atom argument.
+///
+/// Returns `true` for `big`, `false` for `little`.  Raises `badarg` for
+/// anything else -- including non-atom terms.
+fn parse_endianness(endianness: &Term) -> Result<bool, Exception> {
+    match &endianness.0 {
+        Repr::Atom(a) => match a.atom().as_str() {
+            "big" => Ok(true),
+            "little" => Ok(false),
+            _ => Err(Exception::badarg_no_interner()),
+        },
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -896,5 +1116,224 @@ mod tests {
         let result = bif_binary_split_3_inner(bin(b"a,b,c"), bin(b","), global_opt()).unwrap();
         let expected = build_list(vec![bin(b"a"), bin(b"b"), bin(b"c")]);
         assert_eq!(result, expected);
+    }
+
+    // -----------------------------------------------------------------------
+    // binary:join/2
+    // -----------------------------------------------------------------------
+
+    fn little_opt() -> Term {
+        atom_named("little")
+    }
+
+    /// `binary:join([<<"a">>, <<"b">>, <<"c">>], <<", ">>) -> <<"a, b, c">>`.
+    ///
+    /// OTP: `lib/stdlib/src/binary.erl` `join/2` ~line 1117.
+    #[test]
+    fn join_2_basic() {
+        let parts = list_of_bins(&[b"a", b"b", b"c"]);
+        let result = bif_binary_join_2_inner(parts, bin(b", ")).unwrap();
+        assert_eq!(result, bin(b"a, b, c"));
+    }
+
+    /// `binary:join([], <<"sep">>) -> <<>>`.
+    ///
+    /// OTP: `join([], Separator) when is_binary(Separator) -> <<>>`.
+    #[test]
+    fn join_2_empty_list() {
+        let result = bif_binary_join_2_inner(Term::nil(), bin(b"sep")).unwrap();
+        assert_eq!(result, bin(b""));
+    }
+
+    /// `binary:join([<<"alone">>], <<", ">>) -> <<"alone">>`.
+    ///
+    /// OTP: `join([H], Separator) ... -> H`.
+    #[test]
+    fn join_2_single_element() {
+        let parts = list_of_bins(&[b"alone"]);
+        let result = bif_binary_join_2_inner(parts, bin(b", ")).unwrap();
+        assert_eq!(result, bin(b"alone"));
+    }
+
+    /// Non-binary element in list is badarg.
+    #[test]
+    fn join_2_non_binary_element_is_badarg() {
+        let list = Term(Repr::Cons(Box::new((Term::int(42), Term::nil()))));
+        assert!(bif_binary_join_2_inner(list, bin(b",")).is_err());
+    }
+
+    /// Non-binary separator is badarg.
+    #[test]
+    fn join_2_non_binary_separator_is_badarg() {
+        let parts = list_of_bins(&[b"a", b"b"]);
+        assert!(bif_binary_join_2_inner(parts, Term::int(0)).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // binary:encode_unsigned/{1,2}
+    // -----------------------------------------------------------------------
+
+    /// `binary:encode_unsigned(0) -> <<0>>`.
+    ///
+    /// OTP: `get_need(0) == 1` -> one-byte encoding.
+    /// `erl_bif_binary.c` ~line 2568: the function returns 1 for u == 0.
+    #[test]
+    fn encode_unsigned_1_zero() {
+        let result = bif_binary_encode_unsigned_1_inner(Term::int(0)).unwrap();
+        assert_eq!(result, bin(&[0u8]));
+    }
+
+    /// `binary:encode_unsigned(255) -> <<255>>`.
+    ///
+    /// OTP: single-byte value.
+    #[test]
+    fn encode_unsigned_1_single_byte() {
+        let result = bif_binary_encode_unsigned_1_inner(Term::int(255)).unwrap();
+        assert_eq!(result, bin(&[255u8]));
+    }
+
+    /// `binary:encode_unsigned(256) -> <<1, 0>>` (big endian default).
+    ///
+    /// OTP: `binary:encode_unsigned(256, big) -> <<1, 0>>`.
+    #[test]
+    fn encode_unsigned_1_two_bytes_big() {
+        let result = bif_binary_encode_unsigned_1_inner(Term::int(256)).unwrap();
+        assert_eq!(result, bin(&[1u8, 0u8]));
+    }
+
+    /// `binary:encode_unsigned(256, little) -> <<0, 1>>`.
+    ///
+    /// OTP: `binary:encode_unsigned(256, little) -> <<0, 1>>`.
+    #[test]
+    fn encode_unsigned_2_little_endian() {
+        let result =
+            bif_binary_encode_unsigned_2_inner(Term::int(256), little_opt()).unwrap();
+        assert_eq!(result, bin(&[0u8, 1u8]));
+    }
+
+    /// Negative integer is badarg.
+    ///
+    /// OTP: `do_encode_unsigned` ~line 2585: `if (x < 0) goto badarg`.
+    #[test]
+    fn encode_unsigned_1_negative_is_badarg() {
+        assert!(bif_binary_encode_unsigned_1_inner(Term::int(-1)).is_err());
+    }
+
+    /// Non-integer is badarg.
+    #[test]
+    fn encode_unsigned_1_non_integer_is_badarg() {
+        assert!(bif_binary_encode_unsigned_1_inner(bin(b"oops")).is_err());
+    }
+
+    /// Unknown endianness atom is badarg.
+    #[test]
+    fn encode_unsigned_2_bad_endianness_is_badarg() {
+        assert!(
+            bif_binary_encode_unsigned_2_inner(Term::int(1), atom_named("middle")).is_err()
+        );
+    }
+
+    /// Large value that exceeds i64: encodes correctly via BigInt path.
+    ///
+    /// `binary:encode_unsigned(1 bsl 64)` -> `<<1, 0, 0, 0, 0, 0, 0, 0, 0>>`.
+    #[test]
+    fn encode_unsigned_1_bigint_value() {
+        use num_bigint::BigInt as NumBigInt;
+        let big = NumBigInt::from(1u64) << 64u32;
+        let result = bif_binary_encode_unsigned_1_inner(Term::bigint_or_int(big)).unwrap();
+        let expected: Vec<u8> = std::iter::once(1u8).chain(std::iter::repeat(0u8).take(8)).collect();
+        assert_eq!(result, bin(&expected));
+    }
+
+    // -----------------------------------------------------------------------
+    // binary:decode_unsigned/{1,2}
+    // -----------------------------------------------------------------------
+
+    /// `binary:decode_unsigned(<<>>) -> 0`.
+    ///
+    /// OTP: `do_decode_unsigned` ~line 2698: empty binary -> `make_small(0)`.
+    #[test]
+    fn decode_unsigned_1_empty() {
+        let result = bif_binary_decode_unsigned_1_inner(bin(b"")).unwrap();
+        assert_eq!(result, Term::int(0));
+    }
+
+    /// `binary:decode_unsigned(<<7>>) -> 7`.
+    ///
+    /// OTP docs example 1.
+    #[test]
+    fn decode_unsigned_1_single_byte() {
+        let result = bif_binary_decode_unsigned_1_inner(bin(&[7u8])).unwrap();
+        assert_eq!(result, Term::int(7));
+    }
+
+    /// `binary:decode_unsigned(<<1, 0>>) -> 256` (big endian default).
+    ///
+    /// OTP docs example 2: `binary:decode_unsigned(<<1,0>>) -> 256`.
+    #[test]
+    fn decode_unsigned_1_two_bytes_big() {
+        let result = bif_binary_decode_unsigned_1_inner(bin(&[1u8, 0u8])).unwrap();
+        assert_eq!(result, Term::int(256));
+    }
+
+    /// `binary:decode_unsigned(<<0, 1>>, little) -> 256`.
+    ///
+    /// OTP: LSB first.
+    #[test]
+    fn decode_unsigned_2_little_endian() {
+        let result =
+            bif_binary_decode_unsigned_2_inner(bin(&[0u8, 1u8]), little_opt()).unwrap();
+        assert_eq!(result, Term::int(256));
+    }
+
+    /// `binary:decode_unsigned(<<169, 138, 199>>) -> 11111111`.
+    ///
+    /// OTP docs example 3.
+    #[test]
+    fn decode_unsigned_1_three_bytes() {
+        let result =
+            bif_binary_decode_unsigned_1_inner(bin(&[169u8, 138u8, 199u8])).unwrap();
+        assert_eq!(result, Term::int(11_111_111));
+    }
+
+    /// Leading zero bytes are stripped: `<<0, 0, 1>> -> 1`.
+    ///
+    /// OTP: `do_decode_unsigned` strips leading zeroes before constructing the
+    /// integer (`while (size && *bytes == 0) { ++bytes; --size; }`).
+    #[test]
+    fn decode_unsigned_1_leading_zeros_stripped() {
+        let result = bif_binary_decode_unsigned_1_inner(bin(&[0u8, 0u8, 1u8])).unwrap();
+        assert_eq!(result, Term::int(1));
+    }
+
+    /// Non-binary input is badarg.
+    #[test]
+    fn decode_unsigned_1_non_binary_is_badarg() {
+        assert!(bif_binary_decode_unsigned_1_inner(Term::int(42)).is_err());
+    }
+
+    /// Round-trip: encode then decode gives back the original value.
+    ///
+    /// OTP: `binary:decode_unsigned(binary:encode_unsigned(N)) == N` for any
+    /// non-negative integer N.
+    #[test]
+    fn encode_decode_round_trip() {
+        for n in [0i64, 1, 127, 128, 255, 256, 65535, 65536, i64::MAX] {
+            let encoded = bif_binary_encode_unsigned_1_inner(Term::int(n)).unwrap();
+            let decoded = bif_binary_decode_unsigned_1_inner(encoded).unwrap();
+            assert_eq!(decoded, Term::int(n), "round-trip failed for {n}");
+        }
+    }
+
+    /// Little-endian round-trip.
+    #[test]
+    fn encode_decode_round_trip_little() {
+        for n in [0i64, 1, 256, 65536, i64::MAX] {
+            let encoded =
+                bif_binary_encode_unsigned_2_inner(Term::int(n), little_opt()).unwrap();
+            let decoded =
+                bif_binary_decode_unsigned_2_inner(encoded, little_opt()).unwrap();
+            assert_eq!(decoded, Term::int(n), "round-trip failed for {n}");
+        }
     }
 }
