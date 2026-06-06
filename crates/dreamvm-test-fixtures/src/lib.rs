@@ -416,6 +416,18 @@ static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam"
 static GEN_EVENT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gen_event_probe.beam");
 
 // ---------------------------------------------------------------------------
+// dets readiness probe (v0.6 investigation).
+//
+// Exercises the minimal dets path on DREAM:
+//   open_file -> insert -> lookup -> close
+//
+// Used by crates/dreamvm/tests/dets_probe.rs.
+// Source: sources/dets_probe.erl.
+// Compiled against OTP 29.0.1 (mise-pinned).
+// ---------------------------------------------------------------------------
+static DETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/dets_probe.beam");
+
+// ---------------------------------------------------------------------------
 // #80 logger_olp probe: exercises the BIF primitives logger_olp's overload
 // detection depends on (process_info mql, monotonic_time, persistent_term
 // mode storage, process_flag priority/message_queue_data).
@@ -664,6 +676,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "wait_timeout_test" => WAIT_TIMEOUT_TEST_BEAM,
         // gen_event verification probe.
         "gen_event_probe" => GEN_EVENT_PROBE_BEAM,
+        // dets readiness probe (v0.6 investigation).
+        "dets_probe" => DETS_PROBE_BEAM,
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
         "trace_events" => TRACE_EVENTS_BEAM,
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
@@ -786,6 +800,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g5_rest_for_one_sup",
         "g5_simple_one_for_one_driver",
         "g5_simple_one_for_one_sup",
+        "dets_probe",
         "gc_stress",
         "gen_event_probe",
         "guards",
