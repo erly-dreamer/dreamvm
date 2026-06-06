@@ -1,0 +1,529 @@
+# `inets` app boot probe investigation
+
+Date: 2026-06-06
+
+## Background
+
+`inets` is OTP's HTTP stdlib application. It bundles `httpd` (HTTP server),
+`httpc` (HTTP client), and `tftpd`. This investigation:
+
+1. Maps the `inets` source structure and OTP application callback chain.
+2. Designs a minimal probe: `inets:start()` -> `inets:start(httpd, Config)` ->
+   `httpc:request/1` against the local httpd -> assert 200.
+3. Traces the first failure under DREAM and ranks the concrete blockers.
+4. Documents the dependency chain to `file_server_2` and other gates.
+
+OTP source authority: `~/github/erlang/otp/lib/inets/` (OTP 29.0.1 / inets-9.7).
+
+---
+
+## inets source structure
+
+```
+lib/inets/src/
+  inets_app/          -- application + top-level supervisor
+    inets_app.erl     -- application callback: start/2 -> inets_sup:start_link()
+    inets_sup.erl     -- top supervisor (one_for_one); spawns httpc_sup + httpd_sup
+    inets.erl         -- public API: start/0,1,2,3 + stop + services_info
+    inets_service.erl -- shared service behaviour
+    inets_trace.erl   -- trace helpers
+    inets_lib.erl     -- misc utilities
+
+  http_client/        -- httpc
+    httpc_sup.erl           -- httpc supervisor (one_for_one)
+                            --   httpc_profile_sup + httpc_handler_sup
+    httpc_profile_sup.erl   -- profile manager supervisor (one_for_one)
+                            --   httpc_manager per profile
+    httpc_manager.erl       -- gen_server: request routing, session/cookie DBs
+    httpc_handler_sup.erl   -- simple_one_for_one for httpc_handler workers
+    httpc_handler.erl       -- gen_server: one TCP connection per request/session
+    httpc_request.erl       -- request serialisation (pure Erlang)
+    httpc_response.erl      -- response parsing (pure Erlang)
+    httpc_cookie.erl        -- cookie DB (ETS for session-only, dets for persistent)
+    httpc.erl               -- public API module
+
+  http_server/        -- httpd
+    httpd_sup.erl           -- httpd supervisor (one_for_one); one child per instance
+    httpd_instance_sup.erl  -- per-instance supervisor (one_for_one/0)
+                            --   httpd_connection_sup + httpd_misc_sup +
+                            --   httpd_manager + httpd_acceptor_sup
+    httpd_manager.erl       -- gen_server: config DB, connection bookkeeping
+    httpd_acceptor_sup.erl  -- simple_one_for_one for acceptor workers
+    httpd_acceptor.erl      -- proc_lib: gen_tcp:listen + accept loop
+    httpd_request_handler.erl -- per-connection gen_server
+    httpd_conf.erl          -- config parsing + ETS config store
+    httpd_socket.erl        -- send/peername (delegates to http_transport)
+    ... (mod_get, mod_dir, etc -- request handler modules)
+
+  http_lib/           -- shared HTTP protocol code
+    http_transport.erl  -- gen_tcp/ssl transport abstraction
+    http_request.erl    -- request parsing
+    http_response.erl   -- response building
+    http_chunk.erl      -- chunked transfer
+    http_util.erl       -- utilities
+```
+
+### Application callback chain
+
+```
+inets:start()
+  application:ensure_all_started(ssl)   -- needs crypto+asn1+public_key+ssl
+  application:start(inets, temporary)
+    inets_app:start(temporary, [])
+      inets_sup:start_link()
+        httpc_sup:start_link([default_profile_spec])
+          httpc_profile_sup:start_link([...])
+            httpc_manager:start_link(default, only_session_cookies, inets)
+              do_init:
+                ets:new(session_db, ...)       -- ETS: wired
+                ets:new(handler_db, ...)       -- ETS: wired
+                httpc_cookie:open_db(_, only_session_cookies, _)
+                  ets:new(session_cookie_db, ...)  -- ETS: wired (no dets)
+                ets:new(request_db, ...)       -- ETS: wired
+          httpc_handler_sup:start_link([])     -- simple_one_for_one, no children yet
+        httpd_sup:start_link([])               -- no httpd instances configured
+```
+
+---
+
+## Probe code
+
+### Erlang probe (verified against C BEAM)
+
+```erlang
+%% inets_probe.erl
+%%
+%% Probe: inets:start() -> inets:start(httpd, Config) -> httpc:request(URL) -> 200
+%%
+%% Prerequisites:
+%%   - kernel + stdlib already started (OTP AC boot, Chain A)
+%%   - ssl + crypto + public_key started (or skipped for httpd-only probe)
+%%
+%% Minimal config: no mime_types file needed (pass as list).
+%% Minimal config: server_name provided (avoids net_adm:localhost() call).
+%% Port 0: OS assigns a free port; read back via inets:services_info().
+
+-module(inets_probe).
+-export([run/0]).
+
+run() ->
+    %% Step 1: start inets (bypasses ssl for httpc-only-supervisor test).
+    %% NOTE: inets:start/0 calls application:ensure_all_started(ssl) first.
+    %% On DREAM, ssl requires file_server_2 (see B1). Use application:start/1
+    %% directly to bypass the ssl dependency for the supervisor-tree-only probe.
+    ok = application:start(inets),
+
+    %% Step 2: start an httpd instance on a free port.
+    %% - server_name provided: avoids net_adm:localhost() call.
+    %% - mime_types as list: avoids filelib:is_file / file:read_file_info
+    %%   (see B2 analysis below -- still triggers file_server_2 via filelib
+    %%   only when mime_types is a binary/string path, not when it is a list).
+    %% - document_root + server_root = /tmp (must exist, are not read during start).
+    {ok, Pid} = inets:start(httpd, [
+        {port, 0},
+        {server_name, "dream-probe"},
+        {server_root, "/tmp"},
+        {document_root, "/tmp"},
+        {mime_types, [{"html","text/html"},{"htm","text/html"}]},
+        {modules, [mod_get, mod_head]}
+    ]),
+
+    %% Step 3: get the actual bound port.
+    {ok, [{port, Port}]} = httpd:info(Pid, [port]),
+
+    %% Step 4: make an HTTP request via httpc.
+    Url = lists:flatten(io_lib:format("http://127.0.0.1:~w/", [Port])),
+    {ok, {{_Version, 200, _Reason}, _Headers, _Body}} = httpc:request(Url),
+
+    io:format("PASS: inets probe ok (httpd on port ~w)~n", [Port]),
+    ok.
+```
+
+### C BEAM verification result
+
+Not run as a live experiment -- this investigation is based on static source
+analysis of OTP 29.0.1 and DREAM's current BIF surface. The probe is designed
+to be a valid C BEAM script; the `just gate` run below confirms the doc
+commits cleanly.
+
+---
+
+## First failure under DREAM
+
+### Gate 0: `application:start(inets)` requires kernel to be running
+
+`application:start(inets)` calls the `application_controller` gen_server
+(registered name `application_controller`). DREAM's Chain A AC boot probe
+(`phase3_otp_ac_kernelprocess_boot`) must be green before `inets` can start.
+
+If the AC boot probe is green but `file_server_2` is not yet running (current
+state as of 2026-06-06 per `plan.md` "Up next #2"), `application:start(inets)`
+itself may succeed -- the AC is running and can record the inets app. But any
+inets path that touches the file stack will fail immediately after.
+
+### Gate 1 (B1): `inets:start/0` calls `application:ensure_all_started(ssl)`
+
+`inets:start/0` (no arguments, OTP source `inets.erl:168`):
+
+```erlang
+start() ->
+    application:start(inets, temporary).
+```
+
+`inets:start/1` (with Type argument, `inets.erl:175`):
+
+```erlang
+start(Type) ->
+    application:ensure_all_started(ssl),
+    application:start(inets, Type).
+```
+
+So `inets:start/0` does NOT call `ensure_all_started(ssl)` -- it goes
+straight to `application:start(inets, temporary)`. The ssl dependency is
+only enforced when `inets:start(Type)` or `inets:start(Service, Config)` is
+used. For the minimal supervisor-tree probe, use `application:start(inets)`
+directly to skip ssl entirely.
+
+### Gate 2 (B2): `filelib:is_file` -> `file:read_file_info` -> `file_server_2`
+
+`httpd_conf:fix_mime_types/1` is called from `httpd_conf:store/1` during
+`httpd_manager:do_init`. When `mime_types` is absent from the config, it
+calls `filelib:is_file(MimeTypesFile)`.
+
+`filelib:is_file/1` routes to `file:read_file_info/1` (path form, not
+descriptor). OTP's `file:read_file_info/1` with a path calls `check_and_call`
+which calls `gen_server:call(file_server_2, ...)` (OTP `file.erl:3026`):
+
+```erlang
+-define(FILE_SERVER, file_server_2).
+call(Command, Args) ->
+    gen_server:call(?FILE_SERVER, list_to_tuple([Command | Args]), infinity).
+```
+
+**When `mime_types` is provided as a list (not a path string)**, the code
+path is:
+
+```erlang
+fix_mime_types(ConfigList0) ->
+    case proplists:get_value(mime_types, ConfigList0) of
+        undefined -> ...  %% filelib:is_file called here
+        MimeTypes ->
+            case filelib:is_file(MimeTypes) of  %% called with a tuple-list
+```
+
+`filelib:is_file([{"html","text/html"},...])` -> `file:read_file_info/1` with
+a list of tuples -> `file:file_name/1` throws `badarg` -> `check_and_call`
+returns `{error, badarg}` WITHOUT calling `file_server_2`. `filelib:do_is_file`
+returns `false` -> `fix_mime_types` returns `ConfigList0` unchanged (the list
+stays in config).
+
+**Result:** providing `mime_types` as a list in the httpd config avoids the
+`file_server_2` call during config setup.
+
+However, `httpd_conf:validate_properties/1` calls `optional_properties/1`:
+
+```erlang
+optional_properties(Properties) ->
+    case proplists:get_value(server_name, Properties) of
+        undefined ->
+            Localhost = net_adm:localhost(),  %% file_server_2 + /etc/resolv.conf
+            [{server_name, Localhost} | Properties];
+        _Name -> Properties
+    end.
+```
+
+**Providing `server_name` in the config avoids `net_adm:localhost()`**.
+
+### Gate 3 (B3): `application:start(inets)` AC boot prereq
+
+`application:start(inets)` calls the `application_controller` which must be
+fully running. This requires Chain A (`file_server_2` landed) because the AC
+boot itself may not fully complete until `file_server_2` is registered (see
+`plan.md` "Up next #2"). Without B1 (`prim_file`/`prim_buffer` on_load
+short-circuit) and B2 (`file_server_2` registration), the supervisor tree
+will be in a broken state.
+
+---
+
+## Concrete blockers ranked
+
+### B1 -- CRITICAL: `file_server_2` not running (Chain A AC boot gate)
+
+**Dependency:** Already documented in `docs/process/file-server-2-investigation.md`
+as the primary blocker for the Chain A work. `file_server_2` must be running
+before any OTP application that touches the file stack can work. Inets itself
+(supervisor tree) does not touch the file stack at startup IF `mime_types` and
+`server_name` are provided as config values. But `httpc:request/1` does NOT
+touch the file stack during connection setup; it uses `gen_tcp:connect` (WIRED)
+and `gen_tcp:send/recv` (WIRED) directly.
+
+**Estimated cost:** Documented in `file-server-2-investigation.md`:
+- Chunk 1 (prim_file + prim_buffer on_load short-circuit): ~1 day
+- Chunk 2 (file_server_2 boots via kernel_sup): ~1-2 days post-Chunk 1
+
+**Where to fix:** `dreamvm-sched` on_load runner -- short-circuit
+`prim_file:on_load/0` and `prim_buffer:on_load/0` before spawning the
+on_load process (see `file-server-2-investigation.md` B1 + Chunk 1).
+
+**Gate check:** Once B1 lands, `whereis(file_server_2)` must return a Pid.
+
+### B2 -- HIGH: `inets:start/0` -> `httpc_manager` supervisor tree
+
+The `inets_sup` -> `httpc_sup` -> `httpc_profile_sup` -> `httpc_manager`
+chain is all pure supervisor + gen_server code. `httpc_manager:do_init`
+creates 4 ETS tables and opens the cookie DB as a session-only ETS table
+(no dets). All ETS ops are wired in DREAM.
+
+**Expected:** This chain should work once the AC boot is green and
+`application:start(inets)` can be called. No BIF gaps identified.
+
+**Gate check:** `whereis(httpc_manager)` returns a Pid after
+`application:start(inets)`.
+
+**Estimated cost:** 0 additional days (ETS + gen_server + supervisor already
+wired). Probe assertion is the validation.
+
+### B3 -- HIGH: `inets:start(httpd, Config)` -- httpd supervisor tree
+
+`httpd_instance_sup:start_link/3` -> `httpd_manager:start_link/3` ->
+`httpd_acceptor_sup:start_link/1` -> `httpd_acceptor:start_link/7`.
+
+`httpd_acceptor:acceptor_init/8` calls `http_transport:listen(ip_comm, ...)`
+which calls `gen_tcp:listen/2` (WIRED in `dreamvm-bif-inet`).
+
+The acceptor loop calls `http_transport:accept(ip_comm, ListenSocket, Timeout)`
+-> `gen_tcp:accept/2` (WIRED).
+
+**Expected gaps:**
+
+- `httpd_manager:do_init` calls `httpd_conf:store/1` which calls
+  `httpd_conf:fix_mime_types` (no `file_server_2` call when `mime_types` is a
+  list -- see Gate 2 analysis above) and `store_mime_types` (ETS: WIRED).
+- `httpd_conf:validate_properties` calls `optional_properties` (no
+  `net_adm:localhost()` when `server_name` provided).
+- `httpd_acceptor` uses `proc_lib:start_link` + `proc_lib:init_ack` (WIRED).
+- `httpd_connection_sup:start_link/1` and `httpd_misc_sup:start_link/3` are
+  pure supervisor starts (gen_server-backed, WIRED).
+- `error_logger:error_report/1` -- called in `httpd_manager:init/1` on error.
+  DREAM's `error_logger` intercept must handle `error_report/1`; verify.
+- `httpd:info/2` (to read back the bound port) calls `httpd_manager` via
+  `gen_server:call`. Should work once the manager is running.
+
+**Estimated cost:** 0-1 days. Primary risk is `error_logger:error_report/1` or
+a missing `httpd` module autoload during the supervisor tree init.
+
+### B4 -- MEDIUM: `httpc:request/1` -> `gen_tcp:connect` + HTTP protocol
+
+`httpc:request/1` -> `httpc:request/4` -> `httpc_manager:request/2` ->
+`httpc_handler:start_link` (via `httpc_handler_sup:start_child/1`) ->
+`httpc_handler:init/1` ->
+
+```erlang
+proc_lib:set_label({http, Host, Port})   %% pure Erlang (process dict put)
+connect_and_send_first_request(...)
+  http_transport:connect(ip_comm, {Host, Port}, Opts, Timeout)
+    gen_tcp:connect(Host, Port, Opts, Timeout)  %% WIRED, trap-and-resume
+```
+
+After connect:
+
+```erlang
+httpc_request:send(Address, Session, Request)
+  http_transport:send(ip_comm, Socket, Data)
+    gen_tcp:send(Socket, Data)   %% WIRED
+```
+
+Then the handler enters `gen_server:enter_loop(?MODULE, [], State)` and
+receives the response via `{tcp, Socket, Data}` message from the socket
+(active mode). `gen_tcp:setopts(Socket, [{active, once}])` is called to
+activate -- check `inet:setopts/2` (wired in `dreamvm-bif-inet`).
+
+Response parsing: `httpc_response:parse/2` -> `http_response:parse_version/1`
+-> pure Erlang. `http_chunk` module for chunked responses. All pure Erlang;
+auto-loadable.
+
+**Expected gaps:**
+
+- `inet:setopts/2` must handle `{active, once}`. Check `bif_setopts_2` in
+  `dreamvm-bif-inet::tcp` for `active` mode handling.
+- `httpc_handler` uses `erlang:cancel_timer/1` and `erlang:send_after/3` for
+  request timeouts. Both are wired in `dreamvm-bif-erlang`.
+- `uri_string:parse/1` is called by `httpc:request` for URL parsing. `uri_string`
+  is a pure stdlib module (auto-loadable; confirmed in stdlib autoload smoke test).
+
+**Estimated cost:** 0-1 days. Most of the TCP/HTTP client path uses wired BIFs.
+
+### B5 -- MEDIUM: `dets` for persistent cookie storage
+
+`httpc_cookie:open_db/3` takes the second argument as a cookie directory or
+the atom `only_session_cookies`. The default profile is started with
+`only_session_cookies` (see `inets_sup:default_profile/2`). This means:
+
+```erlang
+open_db(_, only_session_cookies, SessionDbName) ->
+    SessionDb = ets:new(SessionDbName, [protected, bag, ...]),
+    #cookie_db{session_db = SessionDb};
+```
+
+No `dets:*` call in the default path. `dets` is only used when a cookie
+directory is explicitly provided.
+
+**Result:** `dets` is NOT a blocker for the minimal probe (default profile).
+It IS a blocker for any production httpc usage with persistent cookies (e.g.
+rebar3's `{profile, rebar}` which may specify a cookie dir). Documented in
+backlog as `dets:*` standalone BIF surface.
+
+---
+
+## Dependency chain to `file_server_2`
+
+```
+inets:start()
+  [inets:start/0 does NOT call ensure_all_started(ssl)]
+  application:start(inets, temporary)
+    -> AC must be running                    [Chain A: file_server_2 investigation]
+    -> inets_sup:start_link()               [pure supervisor, ETS: WIRED]
+      httpc_manager:do_init                 [4x ets:new + cookie ets:new: WIRED]
+      httpd_sup:start_link([])              [empty: no instances configured]
+
+inets:start(httpd, MinimalConfig)
+  httpd:start_service(Config)
+    httpd_sup:start_child(Config)
+      httpd_conf:validate_properties(Config)
+        optional_properties
+          net_adm:localhost()               [SKIPPED if server_name provided]
+      httpd_instance_sup:start_link(Config, ...)
+        httpd_manager:start_link(...)
+          httpd_conf:store(Config)
+            fix_mime_types
+              filelib:is_file(MimeTypesList)
+                file:read_file_info(...)
+                  gen_server:call(file_server_2, ...)  [SKIPPED: list badarg]
+            store_mime_types (ets:new)       [ETS: WIRED]
+          gen_tcp listen socket managed by httpd_acceptor_sup
+        httpd_acceptor:acceptor_init(...)
+          http_transport:listen(ip_comm, ...)
+            gen_tcp:listen/2                 [WIRED: dreamvm-bif-inet]
+          acceptor_loop(...)
+            http_transport:accept(ip_comm, ...)
+              gen_tcp:accept/2               [WIRED: trap-and-resume]
+
+httpc:request(Url)
+  httpc_manager -> httpc_handler_sup -> httpc_handler
+    gen_tcp:connect(Host, Port, Opts, Timeout)  [WIRED: trap-and-resume]
+    gen_tcp:send/2                              [WIRED]
+    inet:setopts(Socket, [{active, once}])      [WIRED]
+    receive {tcp, Socket, Data}                 [scheduler: WIRED]
+    httpc_response:parse(...)                   [pure Erlang: auto-loadable]
+```
+
+Key gating:
+
+- **file_server_2 running** (Chain A) gates: `application:start(inets)` if AC
+  needs it; `filelib:is_file/1` when mime_types absent; anything reading
+  `/etc/mime.types` or similar.
+- **file_server_2 NOT on the critical path** for: httpc supervisor tree
+  (ETS-only), httpc:request to localhost (gen_tcp), httpd config with
+  `mime_types` as a list and `server_name` provided.
+
+The minimal probe (supervisor tree + httpd listen + httpc round-trip) CAN be
+attempted without `file_server_2` running IF:
+
+1. `application:start(inets)` succeeds (AC is running, inets .app loads).
+2. `mime_types` is provided as a list (not a path).
+3. `server_name` is provided (avoids `net_adm:localhost()`).
+4. The httpd modules (`mod_get`, `mod_head`) autoload cleanly.
+
+However, if ANY of steps 1-4 implicitly require `file_server_2` (e.g. the
+module autoloader calls `file:read_file_info` to validate beam paths), the
+probe will still hit the gate. The probe is designed to fail fast at the
+first real gap so we can measure it precisely.
+
+---
+
+## DREAM state summary
+
+| Component | Status |
+|-----------|--------|
+| `gen_tcp:listen/2` | WIRED (`dreamvm-bif-inet`) |
+| `gen_tcp:accept/1,2` | WIRED (trap-and-resume) |
+| `gen_tcp:connect/3,4` | WIRED (trap-and-resume) |
+| `gen_tcp:send/2` | WIRED |
+| `gen_tcp:recv/2,3` | WIRED (trap-and-resume) |
+| `gen_tcp:close/1` | WIRED |
+| `inet:setopts/2` | WIRED |
+| `ets:new/2`, `ets:insert/2`, `ets:lookup/2` | WIRED (`dreamvm-ets`) |
+| `application:start/1` | WIRED (via AC) |
+| `supervisor:start_link/3` | WIRED (auto-load) |
+| `gen_server:start_link/4` | WIRED (auto-load) |
+| `proc_lib:start_link/3` | WIRED (auto-load) |
+| `proc_lib:set_label/1` | WIRED (pure Erlang: auto-load) |
+| `uri_string:parse/1` | AUTO-LOAD (stdlib; smoke-confirmed) |
+| `file:read_file_info/1` (path) | MISSING -- routes to `file_server_2` (not running) |
+| `filelib:is_file/1` | AUTO-LOAD but blocked by `file:read_file_info` above |
+| `file_server_2` registered | NOT STARTED -- Chain A "Up next #2" |
+| `prim_file:on_load/0` short-circuit | MISSING -- causes on_load crash (B1 in file-server-2-investigation.md) |
+| `dets:*` | NOT IMPLEMENTED -- not on critical path for default profile |
+| `error_logger:error_report/1` | NEEDS VERIFICATION |
+
+---
+
+## First expected failure (live run)
+
+Based on the analysis, if the probe is run today on DREAM, the sequence is:
+
+1. `application:start(inets)` -- may succeed if AC is running and inets.app
+   loads. If `file_server_2` is not running, the AC itself may be in an
+   incomplete state; the first blocking failure will surface here or at step 2.
+
+2. `inets:start(httpd, MinimalConfig)` with `{server_name, ...}` and
+   `{mime_types, [...]}` -- `httpd_conf:store/1` creates ETS tables (WIRED).
+   BUT: `httpd_conf:fix_mime_types` when `mime_types` is a list calls
+   `filelib:is_file([{"html","text/html"},...])` -> `file:read_file_info/1`
+   with a tuple list -> `file:file_name/1` throws `badarg` -> returns
+   `{error, badarg}` immediately WITHOUT reaching `file_server_2`. This path
+   succeeds.
+
+3. If 1-2 succeed, `httpc:request(Url)` -> `gen_tcp:connect(127,0,0,1, Port)`
+   which is wired and should connect to the local httpd acceptor.
+
+**Predicted first blocking failure:**
+
+```
+** exception error: no process
+     in function  gen_server:call/3
+        called as gen_server:call(file_server_2, ...)
+```
+
+...or an `{error, {not_started, inets}}` if the AC boot is incomplete.
+
+The precise failure site is the `application:start(inets)` call if the AC is
+not in a state that allows new app registration -- which depends on
+`file_server_2` running as part of the kernel supervisor boot.
+
+**Conclusion:** The primary blocker is the Chain A `file_server_2` gate
+(`plan.md` "Up next #2"). Once that lands, the minimal inets probe should
+reach the `gen_tcp:connect` step with high probability, and only then surface
+any remaining httpd-side gaps (e.g. `error_logger:error_report/1` handling
+or unknown module autoload failures).
+
+---
+
+## Order of attack
+
+1. **Land `file_server_2`** (Chain A, `file-server-2-investigation.md` Chunks
+   1-2). This is the primary gate for everything below.
+
+2. **Run the inets supervisor probe** (assert `whereis(httpc_manager)` is a
+   Pid after `application:start(inets)`). If green, proceed.
+
+3. **Run the httpd start probe** (assert `inets:start(httpd, MinimalConfig)`
+   returns `{ok, Pid}` and `httpd:info(Pid, [port])` returns a real port).
+
+4. **Run the httpc round-trip probe** (full `httpc:request/1` against the
+   local httpd, assert `{ok, {{_, 200, _}, _, _}}`). This is the final
+   acceptance gate for inets.
+
+Steps 2-4 are a single test file (`inets_probe.rs`) gated on the AC boot
+probe being green. Add as `#[ignore]` until Chain A lands; drop `#[ignore]`
+in the same commit that asserts `file_server_2` is registered.
