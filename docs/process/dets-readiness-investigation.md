@@ -241,14 +241,40 @@ dets:insert(my_dets, {k, v})                                [FAILS]
 | B7 | `make_tuple/2`, `setelement/3`, `external_size/1` | RESOLVED | Added BIFs |
 | B8 | `monotonic_time/1` integer unit | RESOLVED | Added pos_integer() unit handling |
 | B9 | BootExecutor `Drained` with TrapWaiting | RESOLVED | Added 1ms sleep-retry in drive_until_exit |
-| B10 | dets:insert write_cache path | OPEN | `{file_error, Filename, badarg}` from pread/pwrite |
+| B10 | dets:insert write_cache path | RESOLVED | `op_apply_last` BIF Term/Trap used `ip+1` instead of popping the call stack; fix in dreamvm-interp |
 
-The dets:insert failure is the only remaining blocker.  Root cause is not yet
-pinpointed but is narrowed to the write_cache -> eval_work_list -> slot_position
-or pread/pwrite path during the actual bucket update.
+All blockers resolved.  The full open_file -> insert -> lookup -> close probe passes.
 
-Run probe explicitly:
+Run probe:
 
 ```
-cargo test -p dreamvm --test dets_probe dets_open_insert_lookup_close -- --ignored
+cargo test -p dreamvm --test dets_probe dets_open_insert_lookup_close
 ```
+
+---
+
+## Root cause for B10 (post-mortem)
+
+The `{file_error, Filename, badarg}` error during dets:close/sync/info came
+from `file:position(Fd, eof)` returning `{error, badarg}` as a value.
+
+`file.erl`'s `position/2` dispatches `Module:position(Handle, At)` via
+`apply_last 2 0` (a BEAM tail call to `prim_file:position/2`).
+
+`op_apply_last` in the interpreter incorrectly used `ip+1` as the
+`resume_ip` for both `BifReturn::Term` and `BifReturn::Trap` returns from
+the BIF dispatch.  `ip+1` points to the `{error,badarg}` catch-all label
+inside `file.erl`'s `position/2` (label 185: `move {literal,{error,badarg}}
+x[0]` + `return`), rather than returning to the actual caller
+(`dets_utils:position`).
+
+The same bug affected `file:close/1` and `file:pread/2` (the `apply_last`
+path in `file.beam`), but the close/pread/pwrite intercepts in
+`try_intercept_file` fire BEFORE `file.beam` is reached for those functions,
+so the `apply_last` bug was never triggered for them.  Only `file:position`
+fell through to `file.beam`'s `apply_last` path.
+
+Fix: `op_apply_last`'s `BifReturn::Term` arm now calls `tail_return_step()`
+(pops the call stack, returns to the caller's continuation) and
+`BifReturn::Trap` pops the frame and records `frame.return_ip` as
+`resume_ip`, matching `op_call_ext_only`'s existing behavior.

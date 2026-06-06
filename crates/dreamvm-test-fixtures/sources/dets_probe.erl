@@ -16,7 +16,7 @@
 %%     -> dets:istart_link/1           (table-per-process gen_server)
 %%     -> dets:internal_open/3         (opens the file via dets_utils:open/2)
 %%     -> file:open(FileName, [raw, binary, read, write])
-%%        NOTE: raw mode -> prim_file:open directly, NOT file_server_2
+%%        NOTE: raw mode goes through prim_file directly
 %%   dets:insert/2
 %%     -> gen_server call to the table pid
 %%   dets:lookup/2

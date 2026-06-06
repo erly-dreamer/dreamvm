@@ -109,21 +109,18 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 /// Once `kernel_safe_sup` is registered, dets can start its own children
 /// (`dets_sup` + `dets` server) under it and proceed with file operations.
 ///
-/// ## Current status (2026-06-06)
+/// ## Current status (2026-06-06, post-B10 fix)
 ///
-/// `dets:open_file` succeeds (kernel_safe_sup up, file I/O wired).
-/// `dets:insert` fails with `{file_error, Filename, badarg}` inside
-/// dets_v9's write_cache -> eval_work_list path.  Root cause: suspected
-/// pread/pwrite intercept gap or slot_position pdict miss.
-/// See `docs/process/dets-readiness-investigation.md` B10.
-///
-/// Run explicitly with:
-///
-///   cargo test -p dreamvm --test dets_probe dets_open_insert_lookup_close -- --ignored
-///
-/// to capture the exact failure mode.
+/// All four steps pass.  Root cause was `op_apply_last` in the interpreter
+/// using `ip+1` as `resume_ip` for BIF `Term`/`Trap` returns instead of
+/// popping the caller's call-stack frame.  `file.beam` dispatches
+/// `Module:position/close/pread(Handle, ...)` via `apply_last`; with the old
+/// `ip+1` behavior the process resumed at `file.erl`'s `{error,badarg}`
+/// catch-all label rather than returning to the real caller
+/// (`dets_utils:position` / `fclose`).  Fixed in `op_apply_last`: `Term` now
+/// calls `tail_return_step()` and `Trap` pops the frame before recording
+/// `resume_ip`.
 #[test]
-#[ignore = "dets:insert blocked on write_cache path (B10); see dets-readiness-investigation.md"]
 fn dets_open_insert_lookup_close() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(

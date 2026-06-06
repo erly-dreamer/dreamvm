@@ -12301,14 +12301,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
             match self.bif_table.dispatch(bif_ref, &args) {
                 Ok(BifReturn::Term(result)) => {
+                    // Tail BIF return: set x[0] and pop the caller's return
+                    // frame.  Using ip+1 here would resume inside the
+                    // apply-dispatching module (e.g. file.erl's catch-all
+                    // `{error,badarg}` label) rather than returning to the real
+                    // caller.  OTP: i_apply_last returns to the continuation
+                    // frame after the BIF body runs.
                     self.process.x_regs[0] = result;
-                    self.process.ip += 1;
+                    return self.tail_return_step();
                 }
                 Ok(BifReturn::Trap(future)) => {
-                    return Err(InterpError::Trapped {
-                        resume_ip: self.process.ip + 1,
-                        future: DebugFuture(future),
-                    });
+                    // Tail BIF trap: pop the caller's frame so the process
+                    // resumes at the caller's return address, not at ip+1
+                    // inside the dispatching module.  Same logic as
+                    // op_call_ext_only's Trap arm.
+                    match self.process.call_stack.pop() {
+                        Some(frame) => {
+                            self.process.ip = frame.return_ip;
+                            if let Some(cm) = frame.return_module {
+                                self.cur_module = cm;
+                            }
+                            return Err(InterpError::Trapped {
+                                resume_ip: self.process.ip,
+                                future: DebugFuture(future),
+                            });
+                        }
+                        None => {
+                            return Err(InterpError::UnsupportedInstruction {
+                                opcode: 0,
+                                name: "apply_last_bif_trap_from_top_level",
+                            });
+                        }
+                    }
                 }
                 Ok(BifReturn::ApplyFunCall { cont }) => {
                     return Err(InterpError::ApplyFunRequested {
@@ -12331,19 +12355,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 DispatchOutcome::ProcessBif,
             );
             let ctx = self.proc_ctx.as_mut().expect("checked above");
-            match ctx
-                .process_bif_table
-                .dispatch(idx, &self.process.pid, &args, ctx.table)
-            {
+            let dispatch_result =
+                ctx.process_bif_table
+                    .dispatch(idx, &self.process.pid, &args, ctx.table);
+            // Drain wakeup signals produced by the ProcessBif before any early
+            // return so the scheduler sees them regardless of which arm fires.
+            let pending_wakeups = ctx.table.take_pending_wakeups();
+            ctx.signal_wakeups.extend(pending_wakeups);
+            match dispatch_result {
                 Ok(BifReturn::Term(result)) => {
+                    // Tail ProcessBif return: same tail-call treatment as the
+                    // BifTable arm above.
                     self.process.x_regs[0] = result;
-                    self.process.ip += 1;
+                    return self.tail_return_step();
                 }
                 Ok(BifReturn::Trap(future)) => {
-                    return Err(InterpError::Trapped {
-                        resume_ip: self.process.ip + 1,
-                        future: DebugFuture(future),
-                    });
+                    // Tail ProcessBif trap: pop frame, resume at caller.
+                    match self.process.call_stack.pop() {
+                        Some(frame) => {
+                            self.process.ip = frame.return_ip;
+                            if let Some(cm) = frame.return_module {
+                                self.cur_module = cm;
+                            }
+                            return Err(InterpError::Trapped {
+                                resume_ip: self.process.ip,
+                                future: DebugFuture(future),
+                            });
+                        }
+                        None => {
+                            return Err(InterpError::UnsupportedInstruction {
+                                opcode: 0,
+                                name: "apply_last_process_bif_trap_from_top_level",
+                            });
+                        }
+                    }
                 }
                 Ok(BifReturn::ApplyFunCall { cont }) => {
                     return Err(InterpError::ApplyFunRequested {
@@ -12354,7 +12399,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Err(exc) => return Err(InterpError::Exception(exc)),
             }
-            ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
         } else if in_module_table {
             let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
                 Arc::clone(&self.cur_module)
