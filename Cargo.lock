@@ -1137,6 +1137,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "regex",
+ "rustix",
  "serde",
  "tempfile",
  "tokio",

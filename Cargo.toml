@@ -241,7 +241,7 @@ socket2 = { version = "0.5", features = ["all"] }
 # rustix::fs::sendfile (safe, no unsafe_code needed). The "fs" feature
 # enables the sendfile and related fs syscall surface.
 # OTP reference: prim_file.erl:434 prim_inet:sendfile/4.
-rustix = { version = "1", features = ["fs", "std", "stdio"] }
+rustix = { version = "1", features = ["fs", "std", "stdio", "termios", "pty", "process"] }
 # v0.4 C1: Cranelift JIT backend.
 # cranelift-jit requires rust-version 1.92; the workspace toolchain pin stays
 # at 1.85 for the non-JIT crates but CI/dev environments run >= 1.92 in practice.

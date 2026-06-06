@@ -59,6 +59,7 @@ mod math_mod;
 mod numeric;
 mod phash2;
 mod prim_buffer;
+mod prim_tty;
 pub mod process;
 mod rand_mod;
 mod re;
