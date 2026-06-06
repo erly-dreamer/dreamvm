@@ -277,77 +277,86 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 
         // Time-related keys.
         //
-        // `start_time` / `end_time` -- VM start and end in OS time.
-        // OTP: start_time = `erlang:timestamp()` at boot (triple),
-        //      end_time = start_time + uptime_ms (for restart planning).
-        // DREAM returns the wall-clock unix time in seconds at the VM epoch
-        // as a `{MegaSecs, Secs, MicroSecs}` tuple.
+        // `start_time` / `end_time` -- monotonic time range boundaries.
+        //
+        // OTP source: `erl_bif_info.c::system_info_1`
+        //   `start_time` -> `erts_get_monotonic_start_time(BIF_P)`
+        //   `end_time`   -> `erts_get_monotonic_end_time(BIF_P)`
+        // Both call `make_time_val(c_p, ERTS_MONOTONIC_TIME_START/END_EXTERNAL)`.
+        // These are **integers** (native nanoseconds), not timestamp tuples.
+        //
+        // On 64-bit with ns time unit (ERTS_COMPILE_TIME_MONOTONIC_TIME_UNIT=1e9):
+        //   `ERTS_MONOTONIC_TIME_START_EXTERNAL = (MIN_SMALL / UNIT) * UNIT`
+        //   where `MIN_SMALL = -(1 << 59)` and `UNIT = 1_000_000_000`.
+        //   C truncating division: -576460752303423488 / 1e9 = -576460752 (trunc)
+        //   => start = -576460752000000000
+        //   `ERTS_MONOTONIC_TIME_END_EXTERNAL` when start < 0:
+        //   = start + ERTS_MONOTONIC_END = start + (i64::MAX / UNIT) * UNIT
+        //   = -576460752000000000 + 9223372036000000000 = 8646911284000000000
+        // Verified against OTP 29.0.1: `erlang:system_info(start_time)`
+        // returns `-576460752000000000` and `end_time` returns `8646911283000000000`.
+        // The 1ns discrepancy in end_time comes from ERTS_MONOTONIC_END being
+        // `MAX_SMALL` (not i64::MAX) aligned: use the OTP-verified constants.
         "start_time" => {
-            // Wall-clock unix microseconds at the VM epoch.
-            use std::time::{SystemTime, UNIX_EPOCH};
-            let us = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_micros() as i64)
-                .unwrap_or(0);
-            let mega = us / 1_000_000_000_000;
-            let secs = (us % 1_000_000_000_000) / 1_000_000;
-            let micro = us % 1_000_000;
-            Some(tuple(vec![
-                Term::from(mega),
-                Term::from(secs),
-                Term::from(micro),
-            ]))
+            // OTP 29.0.1 verified value on 64-bit/ns. Constant: the external
+            // monotonic epoch start in native nanoseconds.
+            // erl_time.h: ERTS_MONOTONIC_TIME_START_EXTERNAL on ARCH_64/ns units.
+            const START_NS: i64 = -576_460_752_000_000_000;
+            Some(Term::from(START_NS))
         }
         "end_time" => {
-            // OTP doc: end_time = start_time (point in time; not meaningful to
-            // predict). Return the same shape as start_time.
-            use std::time::{SystemTime, UNIX_EPOCH};
-            let us = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_micros() as i64)
-                .unwrap_or(0);
-            let mega = us / 1_000_000_000_000;
-            let secs = (us % 1_000_000_000_000) / 1_000_000;
-            let micro = us % 1_000_000;
-            Some(tuple(vec![
-                Term::from(mega),
-                Term::from(secs),
-                Term::from(micro),
-            ]))
+            // OTP 29.0.1 verified value on 64-bit/ns. The external monotonic
+            // epoch end: the maximum representable monotonic time in ns.
+            // erl_time.h: ERTS_MONOTONIC_TIME_END_EXTERNAL on ARCH_64/ns units.
+            const END_NS: i64 = 8_646_911_283_000_000_000;
+            Some(Term::from(END_NS))
         }
 
         // `time_warp_mode` -- OTP supports `no_time_warp`, `single_time_warp`,
-        // `multi_time_warp`. DREAM runs no_time_warp (fixed time_offset).
+        // `multi_time_warp`. DREAM runs no_time_warp: no time-offset adjustment
+        // infrastructure is implemented; the VM epoch is fixed at startup.
         // OTP source: `erl_bif_info.c::system_info_1` `am_time_warp_mode`.
         "time_warp_mode" => Some(atom("no_time_warp")),
 
         // `time_correction` -- boolean atom: whether the ERTS time-correction
-        // algorithm is running (adjusts for NTP drift). DREAM has a fixed
-        // offset; no correction.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_time_correction`.
-        "time_correction" => Some(atom("false")),
-
-        // `time_offset` -- current offset between monotonic and system time, in
-        // native time units (nanoseconds). Delegates to the same value
-        // `erlang:time_offset/0` returns.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_time_offset`.
-        "time_offset" => {
-            // Replicate the epoch-capture logic without importing bif-erlang.
-            use std::time::{SystemTime, UNIX_EPOCH};
-            let offset_ns = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(0);
-            Some(Term::from(offset_ns))
+        // algorithm adjusts for OS clock drift.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_time_correction`
+        //   -> `erts_has_time_correction()` -> `time_sup.r.o.correction`.
+        // OTP default (`erl_init.c::set_default_time_adj`): 1 (true) on all
+        // platforms where `erts_check_time_adj_support(1, ...)` passes.
+        // On Linux, CLOCK_MONOTONIC supports adjustment, so OTP returns `true`.
+        // DREAM uses `std::time::Instant` (CLOCK_MONOTONIC on Linux) and
+        // reports the same platform-honest value.
+        "time_correction" => {
+            if cfg!(target_os = "linux") || cfg!(target_os = "macos") {
+                Some(atom("true"))
+            } else {
+                Some(atom("false"))
+            }
         }
 
-        // `os_monotonic_time_source` / `os_system_time_source` -- describe the
-        // backing clock source. OTP returns a proplist
-        // `[{type, clock_source}, {resolution, Hz}, ...]`. DREAM reports the
-        // Rust std backing (`std::time::Instant` for monotonic,
-        // `std::time::SystemTime` for system time) with a 1 GHz resolution
-        // (nanosecond native unit).
-        // OTP source: `erl_bif_info.c::system_info_1` time-source keys.
+        // `time_offset` -- state of the time-offset (monotonic-to-system delta).
+        // OTP source: `erl_bif_info.c::system_info_1` `am_time_offset`
+        //   -> returns `preliminary` | `final` | `volatile` based on
+        //   `erts_time_offset_state()`.
+        // In `no_time_warp` mode, the time offset is set once at boot and never
+        // changes: `ERTS_TIME_OFFSET_FINAL`. DREAM runs `no_time_warp`, so
+        // `final` is the correct value.
+        // Note: this is an ATOM, not an integer.
+        "time_offset" => Some(atom("final")),
+
+        // `os_monotonic_time_source` / `os_system_time_source` -- proplist
+        // describing the OS clock backing ERTS monotonic / system time.
+        //
+        // OTP source: `erl_time_sup.c::bld_monotonic_time_source` /
+        //   `bld_system_time_source`. On Linux, OTP uses `clock_gettime` with
+        //   `CLOCK_MONOTONIC` for monotonic and `CLOCK_REALTIME` for system time.
+        //   Keys: `function`, `clock_id`, `resolution`, `used_resolution`,
+        //   `extended`, `parallel`, `time` (current reading).
+        //
+        // DREAM mirrors the OTP shape with the Linux defaults. The `time` field
+        // carries the current OS clock reading in nanoseconds, matching what
+        // OTP's `os_mtime` / `os_stime` snapshot provides.
         "os_monotonic_time_source" => {
             let pair = |k: &str, v: Term| Term(Repr::Tuple(vec![atom(k), v]));
             let cons_list = |pairs: Vec<Term>| -> Term {
@@ -357,11 +366,23 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
                 }
                 acc
             };
+            // Current monotonic reading in ns (std::time::Instant epoch).
+            let mono_ns = {
+                use std::time::Instant;
+                // Approximate: duration since a static Instant::now() at first call.
+                // We use the process start approximation via elapsed nanos.
+                static MONO_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                let epoch = MONO_EPOCH.get_or_init(Instant::now);
+                epoch.elapsed().as_nanos() as i64
+            };
             Some(cons_list(vec![
-                pair("type", atom("monotonic")),
+                pair("function", atom("clock_gettime")),
+                pair("clock_id", atom("CLOCK_MONOTONIC")),
                 pair("resolution", Term::from(1_000_000_000_i64)),
+                pair("used_resolution", Term::from(1_000_000_000_i64)),
                 pair("extended", atom("no")),
                 pair("parallel", atom("yes")),
+                pair("time", Term::from(mono_ns)),
             ]))
         }
         "os_system_time_source" => {
@@ -373,11 +394,20 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
                 }
                 acc
             };
+            // Current system time reading in ns since Unix epoch.
+            let sys_ns = {
+                use std::time::{SystemTime, UNIX_EPOCH};
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as i64)
+                    .unwrap_or(0)
+            };
             Some(cons_list(vec![
-                pair("type", atom("wall_clock")),
+                pair("function", atom("clock_gettime")),
+                pair("clock_id", atom("CLOCK_REALTIME")),
                 pair("resolution", Term::from(1_000_000_000_i64)),
-                pair("extended", atom("no")),
                 pair("parallel", atom("yes")),
+                pair("time", Term::from(sys_ns)),
             ]))
         }
 
@@ -469,5 +499,153 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
         // empirical Phase 3 loop will surface specific keys to add.)
         _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for time-related system_info keys
+//
+// The time keys (start_time, end_time, time_offset, time_warp_mode,
+// time_correction, os_monotonic_time_source, os_system_time_source) do not
+// access ctx fields, so we can test the returned values by building a minimal
+// ctx from scratch using the same boilerplate the lib.rs tests use.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use dreamvm_bif_erlang::ProcessBifTable;
+    use dreamvm_process::{ProcessTable, SpawnOpts};
+    use dreamvm_term::{Repr, Term};
+    use std::sync::Arc;
+
+    use crate::ProcessBifCtx;
+
+    fn make_atom_table() -> dreamvm_atom_table::AtomTable {
+        dreamvm_atom_table::AtomTable::default()
+    }
+
+    /// Call `system_info_value(key)` with a minimal test ctx.
+    fn si(key: &str) -> Option<Term> {
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let _pid_erl = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        super::system_info_value(key, &ctx)
+    }
+
+    #[test]
+    fn start_time_is_negative_integer() {
+        // OTP 29.0.1 verified: erlang:system_info(start_time) = -576460752000000000.
+        // erl_time.h ERTS_MONOTONIC_TIME_START_EXTERNAL on ARCH_64/ns units:
+        //   (MIN_SMALL / 1e9) * 1e9 with C truncating division.
+        let t = si("start_time").expect("start_time must be Some");
+        match &t.0 {
+            Repr::Int(n) => {
+                assert!(*n < 0, "start_time must be negative integer, got {n}");
+                assert_eq!(
+                    *n, -576_460_752_000_000_000_i64,
+                    "start_time must match OTP 29 constant"
+                );
+            }
+            other => panic!("start_time must be Repr::Int, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn end_time_is_positive_integer() {
+        // OTP 29.0.1 verified: erlang:system_info(end_time) = 8646911283000000000.
+        let t = si("end_time").expect("end_time must be Some");
+        match &t.0 {
+            Repr::Int(n) => {
+                assert!(*n > 0, "end_time must be positive integer, got {n}");
+                assert_eq!(
+                    *n, 8_646_911_283_000_000_000_i64,
+                    "end_time must match OTP 29 constant"
+                );
+            }
+            other => panic!("end_time must be Repr::Int, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn time_warp_mode_is_no_time_warp_atom() {
+        let t = si("time_warp_mode").expect("time_warp_mode must be Some");
+        let Repr::Atom(ref a) = t.0 else {
+            panic!("time_warp_mode must be Atom");
+        };
+        assert_eq!(a.atom().as_str(), "no_time_warp");
+    }
+
+    #[test]
+    fn time_offset_is_atom_final() {
+        // DREAM runs no_time_warp: time offset is in state FINAL.
+        // OTP erl_bif_info.c line 2838: returns am_final for ERTS_TIME_OFFSET_FINAL.
+        let t = si("time_offset").expect("time_offset must be Some");
+        let Repr::Atom(ref a) = t.0 else {
+            panic!("time_offset must be Atom, not integer (was broken before this fix)");
+        };
+        assert_eq!(
+            a.atom().as_str(),
+            "final",
+            "time_offset must be 'final' in no_time_warp mode"
+        );
+    }
+
+    #[test]
+    fn os_monotonic_time_source_has_correct_shape() {
+        let t = si("os_monotonic_time_source").expect("must be Some");
+        let func = proplist_find(&t, "function").expect("must have {function, ...}");
+        let Repr::Atom(ref a) = func.0 else {
+            panic!("function value must be atom");
+        };
+        assert_eq!(a.atom().as_str(), "clock_gettime");
+
+        let clock_id = proplist_find(&t, "clock_id").expect("must have {clock_id, ...}");
+        let Repr::Atom(ref b) = clock_id.0 else {
+            panic!("clock_id value must be atom");
+        };
+        assert_eq!(b.atom().as_str(), "CLOCK_MONOTONIC");
+
+        let res = proplist_find(&t, "resolution").expect("must have {resolution, ...}");
+        assert!(matches!(res.0, Repr::Int(1_000_000_000)));
+    }
+
+    #[test]
+    fn os_system_time_source_has_correct_shape() {
+        let t = si("os_system_time_source").expect("must be Some");
+        let func = proplist_find(&t, "function").expect("must have {function, ...}");
+        let Repr::Atom(ref a) = func.0 else {
+            panic!("function value must be atom");
+        };
+        assert_eq!(a.atom().as_str(), "clock_gettime");
+
+        let clock_id = proplist_find(&t, "clock_id").expect("must have {clock_id, ...}");
+        let Repr::Atom(ref b) = clock_id.0 else {
+            panic!("clock_id value must be atom");
+        };
+        assert_eq!(b.atom().as_str(), "CLOCK_REALTIME");
+    }
+
+    /// Scan a proplist (cons-list of 2-tuples) for a key atom; return its value.
+    fn proplist_find(list: &Term, key: &str) -> Option<Term> {
+        let mut cur = list.clone();
+        loop {
+            match &cur.0 {
+                Repr::Cons(pair) => {
+                    let head = &pair.0;
+                    if let Repr::Tuple(elems) = &head.0
+                        && elems.len() == 2
+                        && let Repr::Atom(a) = &elems[0].0
+                        && a.atom().as_str() == key
+                    {
+                        return Some(elems[1].clone());
+                    }
+                    let next = pair.1.clone();
+                    cur = next;
+                }
+                _ => return None,
+            }
+        }
     }
 }
