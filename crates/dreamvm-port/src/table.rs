@@ -259,7 +259,6 @@ impl Default for PortTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::port::PacketMode;
 
     fn local_handle() -> tokio::runtime::Handle {
         use std::sync::OnceLock;
@@ -277,27 +276,16 @@ mod tests {
         PortConfig {
             program: "/bin/echo".to_string(),
             args: vec!["hello".to_string()],
-            cd: None,
             binary_mode: true,
-            eof: false,
-            exit_status: false,
-            packet: PacketMode::Raw,
-            env: vec![],
-            stderr_to_stdout: false,
+            ..Default::default()
         }
     }
 
     fn cat_config() -> PortConfig {
         PortConfig {
             program: "/bin/cat".to_string(),
-            args: vec![],
-            cd: None,
             binary_mode: true,
-            eof: false,
-            exit_status: false,
-            packet: PacketMode::Raw,
-            env: vec![],
-            stderr_to_stdout: false,
+            ..Default::default()
         }
     }
 

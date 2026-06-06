@@ -12,7 +12,7 @@
 //! See the oracle TOML header for the full deferral rationale.
 
 use dreamvm_port::ops::{port_closed_message, port_data_message, port_info_1, port_info_2};
-use dreamvm_port::{PacketMode, PortConfig, PortTable};
+use dreamvm_port::{PortConfig, PortTable};
 use dreamvm_term::{Repr, Term};
 
 // ---------------------------------------------------------------------------
@@ -62,14 +62,8 @@ fn make_cat_table() -> (PortTable, erly_symbols::Port, tokio::runtime::Handle) {
     let mut table = PortTable::new();
     let cfg = PortConfig {
         program: "/bin/cat".to_string(),
-        args: vec![],
-        cd: None,
         binary_mode: true,
-        eof: false,
-        exit_status: false,
-        packet: PacketMode::Raw,
-        env: vec![],
-        stderr_to_stdout: false,
+        ..Default::default()
     };
     let port_id = table
         .open_port(&cfg, owner_pid, &handle)
@@ -182,13 +176,8 @@ fn dispatch_tag(tag: &str) -> String {
             let cfg = PortConfig {
                 program: "/bin/sh".to_string(),
                 args: vec!["-c".to_string(), "echo oracle_spawn_test".to_string()],
-                cd: None,
                 binary_mode: true,
-                eof: false,
-                exit_status: false,
-                packet: PacketMode::Raw,
-                env: vec![],
-                stderr_to_stdout: false,
+                ..Default::default()
             };
             let _port_id = table
                 .open_port(&cfg, owner_pid, &handle)
@@ -287,14 +276,8 @@ fn integration_cat_echo() {
     // open_port({spawn_executable, "/bin/cat"}, [])
     let cat_config = dreamvm_port::PortConfig {
         program: "/bin/cat".to_string(),
-        args: vec![],
-        cd: None,
         binary_mode: true,
-        eof: false,
-        exit_status: false,
-        packet: dreamvm_port::PacketMode::Raw,
-        env: vec![],
-        stderr_to_stdout: false,
+        ..Default::default()
     };
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
     let owner_pid = erly_symbols::Pid::new(node, 42, 0, 0);

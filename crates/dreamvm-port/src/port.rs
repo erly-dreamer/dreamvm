@@ -67,9 +67,10 @@ use erly_symbols::{Pid as ErlPid, Port as ErlPort};
 ///   is delivered as a single `PortMessage::Data`.
 /// - `Line`: deliver complete newline-terminated lines (newline excluded
 ///   from the delivered bytes, matching OTP's `line` mode).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PacketMode {
     /// No framing. Pass data through as it arrives (default).
+    #[default]
     Raw,
     /// 1-byte big-endian length prefix.
     N1,
@@ -92,7 +93,14 @@ pub enum PacketMode {
 ///
 /// OTP: `erlang:open_port(PortName, PortSettings)` --
 /// `erts/preloaded/src/erlang.erl` line 7960.
-#[derive(Debug, Clone)]
+///
+/// Derives `Default` so that construction sites can use struct-update syntax
+/// (`PortConfig { program, args, ..Default::default() }`) and remain stable
+/// when new fields are added.  The derived defaults match BEAM's documented
+/// defaults: no `cd`, byte-stream mode (`binary_mode: false`), `eof: false`,
+/// `exit_status: false`, `PacketMode::Raw`, no env overrides, and
+/// `stderr_to_stdout: false`.
+#[derive(Debug, Clone, Default)]
 pub struct PortConfig {
     /// Path to the executable.
     ///
@@ -680,13 +688,8 @@ mod tests {
         PortConfig {
             program: program.to_string(),
             args,
-            cd: None,
             binary_mode: true,
-            eof: false,
-            exit_status: false,
-            packet: PacketMode::Raw,
-            env: vec![],
-            stderr_to_stdout: false,
+            ..Default::default()
         }
     }
 
@@ -786,14 +789,9 @@ mod tests {
         let handle = local_handle();
         let cfg = PortConfig {
             program: "/bin/true".to_string(),
-            args: vec![],
-            cd: None,
             binary_mode: true,
-            eof: false,
             exit_status: true,
-            packet: PacketMode::Raw,
-            env: vec![],
-            stderr_to_stdout: false,
+            ..Default::default()
         };
         let id = make_port_id(4);
         let notify = Arc::new(Notify::new());
@@ -816,6 +814,35 @@ mod tests {
             "/bin/true with exit_status:true must deliver ExitStatus message"
         );
         assert_eq!(exit_msg.unwrap(), 0, "/bin/true must exit with status 0");
+    }
+
+    /// Verify that `PortConfig::default()` matches the BEAM-documented
+    /// defaults: no `cd`, byte-stream mode (`binary_mode: false`), `eof:
+    /// false`, `exit_status: false`, `PacketMode::Raw`, empty env, and
+    /// `stderr_to_stdout: false`.
+    ///
+    /// This test exists to catch regressions if a new field's default is
+    /// set incorrectly -- a silent wrong default here would silently change
+    /// port behaviour for every call site that uses struct-update syntax.
+    #[test]
+    fn port_config_default_matches_beam_defaults() {
+        let cfg = PortConfig::default();
+        assert_eq!(cfg.program, "", "default program must be empty string");
+        assert!(cfg.args.is_empty(), "default args must be empty");
+        assert!(cfg.cd.is_none(), "default cd must be None (inherit cwd)");
+        assert!(!cfg.binary_mode, "default binary_mode must be false");
+        assert!(!cfg.eof, "default eof must be false");
+        assert!(!cfg.exit_status, "default exit_status must be false");
+        assert_eq!(
+            cfg.packet,
+            PacketMode::Raw,
+            "default packet mode must be Raw (no framing)"
+        );
+        assert!(cfg.env.is_empty(), "default env overrides must be empty");
+        assert!(
+            !cfg.stderr_to_stdout,
+            "default stderr_to_stdout must be false"
+        );
     }
 
     #[test]

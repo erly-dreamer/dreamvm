@@ -242,7 +242,7 @@ fn parse_port_opts(
         binary_mode,
         eof,
         exit_status,
-        packet: packet.unwrap_or(PacketMode::Raw),
+        packet: packet.unwrap_or_default(),
         env,
         stderr_to_stdout,
     })

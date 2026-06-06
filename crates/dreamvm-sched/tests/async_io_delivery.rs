@@ -358,13 +358,8 @@ fn port_stdout_delivered_to_owner_mailbox() {
     let cfg = PortConfig {
         program: "/bin/echo".to_string(),
         args: vec!["pong".to_string()],
-        cd: None,
         binary_mode: true,
-        eof: false,
-        exit_status: false,
-        packet: dreamvm_port::PacketMode::Raw,
-        env: vec![],
-        stderr_to_stdout: false,
+        ..Default::default()
     };
     let handle = tokio::runtime::Handle::current();
     sched

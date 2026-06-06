@@ -6878,20 +6878,15 @@ mod tests {
     /// `PortMessage::Data`.
     #[tokio::test]
     async fn port_data_notify_fires_when_output_arrives() {
-        use dreamvm_port::{PacketMode, PortConfig, PortTable};
+        use dreamvm_port::{PortConfig, PortTable};
         use std::time::{Duration, Instant};
 
         let mut table = PortTable::new();
         let config = PortConfig {
             program: "/bin/echo".to_string(),
             args: vec!["hello".to_string()],
-            cd: None,
             binary_mode: true,
-            eof: false,
-            exit_status: false,
-            packet: PacketMode::Raw,
-            env: vec![],
-            stderr_to_stdout: false,
+            ..Default::default()
         };
         let owner = {
             let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
@@ -6927,7 +6922,7 @@ mod tests {
     /// the full sleep.
     #[tokio::test]
     async fn park_until_next_timer_returns_early_on_port_data() {
-        use dreamvm_port::{PacketMode, PortConfig};
+        use dreamvm_port::PortConfig;
         use std::time::{Duration, Instant};
 
         // Build a scheduler with a 5-second timer so park_until_next_timer
@@ -6954,13 +6949,8 @@ mod tests {
         let config = PortConfig {
             program: "/bin/echo".to_string(),
             args: vec!["hi".to_string()],
-            cd: None,
             binary_mode: true,
-            eof: false,
-            exit_status: false,
-            packet: PacketMode::Raw,
-            env: vec![],
-            stderr_to_stdout: false,
+            ..Default::default()
         };
         let owner = {
             let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
