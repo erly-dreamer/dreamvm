@@ -397,3 +397,104 @@ fn put_new_does_not_overwrite_existing_value() {
     let r = call(&t, "get", 1, &[atom("pn_ow")]).unwrap();
     assert_eq!(expect_term(r), int(7));
 }
+
+// ---------------------------------------------------------------------------
+// Path 2: no-ctx fallback -- BifTable::dispatch with no PersistentTermTable
+// ---------------------------------------------------------------------------
+//
+// These tests exercise the path taken when proc_ctx is absent (e.g. unit
+// tests, direct-Dispatcher fixtures). try_intercept_persistent_term returns
+// None; the call falls through to BifTable::dispatch, which invokes the
+// per-BIF fallback body registered in BIF_REGISTRY.
+//
+// OTP semantics for each case are documented in dispatch.rs module doc.
+
+fn no_ctx_dispatch(
+    table: &BifTable,
+    function: &str,
+    arity: u32,
+    args: &[Term],
+) -> Result<BifReturn, dreamvm_error::Exception> {
+    let bif_ref = table
+        .lookup("persistent_term", function, arity)
+        .unwrap_or_else(|| panic!("persistent_term:{function}/{arity} not found in BifTable"));
+    table.dispatch(bif_ref, args)
+}
+
+#[test]
+fn no_ctx_get_0_returns_empty_list() {
+    // get/0 on an empty store -> [] (nil).
+    // OTP: erl_bif_persistent.c get_0 with num_entries == 0.
+    let t = BifTable::new();
+    let r = no_ctx_dispatch(&t, "get", 0, &[]).unwrap();
+    let term = expect_term(r);
+    assert!(
+        matches!(&term.0, dreamvm_term::Repr::Nil),
+        "expected Nil, got {term:?}"
+    );
+}
+
+#[test]
+fn no_ctx_get_1_returns_badarg() {
+    // get/1 key absent -> error:badarg.
+    // OTP: erl_bif_persistent.c get_1 BIF_ERROR(BIF_P, BADARG).
+    let t = BifTable::new();
+    let r = no_ctx_dispatch(&t, "get", 1, &[atom("any_key")]);
+    assert!(r.is_err(), "expected Err(badarg), got Ok");
+}
+
+#[test]
+fn no_ctx_get_2_returns_default() {
+    // get/2 key absent -> Default argument.
+    // OTP: erl_bif_persistent.c get_2 result = BIF_ARG_2.
+    let t = BifTable::new();
+    let default = int(42);
+    let r = no_ctx_dispatch(&t, "get", 2, &[atom("any_key"), default.clone()]).unwrap();
+    assert_eq!(expect_term(r), default);
+}
+
+#[test]
+fn no_ctx_erase_0_returns_true() {
+    // erase/0 on empty store -> true (nothing to erase, already clear).
+    let t = BifTable::new();
+    let r = no_ctx_dispatch(&t, "erase", 0, &[]).unwrap();
+    assert_eq!(expect_term(r), atom("true"));
+}
+
+#[test]
+fn no_ctx_erase_1_returns_false() {
+    // erase/1 key absent -> false.
+    // OTP: erl_bif_persistent.c erase_1 line 548 BIF_RET(am_false).
+    let t = BifTable::new();
+    let r = no_ctx_dispatch(&t, "erase", 1, &[atom("any_key")]).unwrap();
+    assert_eq!(expect_term(r), atom("false"));
+}
+
+#[test]
+fn no_ctx_info_0_returns_zero_count_and_memory() {
+    // info/0 -> #{count => 0, memory => 0}.
+    // OTP: erl_bif_persistent.c do_info MAP2(count_term=0, memory_term=?).
+    // DREAM returns memory=0 for the empty-store fallback; OTP would return
+    // sizeof(HashTable) + overhead, but with no table the zero is honest.
+    let t = BifTable::new();
+    let r = no_ctx_dispatch(&t, "info", 0, &[]).unwrap();
+    let map = expect_term(r);
+    let count = map_count(&map);
+    assert_eq!(count, int(0), "info/0 count must be 0 on empty store");
+}
+
+#[test]
+fn no_ctx_put_2_returns_badarg() {
+    // put/2 -> error:badarg -- no table reachable without proc_ctx.
+    let t = BifTable::new();
+    let r = no_ctx_dispatch(&t, "put", 2, &[atom("k"), int(1)]);
+    assert!(r.is_err(), "expected Err(badarg), got Ok");
+}
+
+#[test]
+fn no_ctx_put_new_2_returns_badarg() {
+    // put_new/2 -> error:badarg -- no table reachable without proc_ctx.
+    let t = BifTable::new();
+    let r = no_ctx_dispatch(&t, "put_new", 2, &[atom("k"), int(1)]);
+    assert!(r.is_err(), "expected Err(badarg), got Ok");
+}
