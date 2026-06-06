@@ -3222,8 +3222,8 @@ fn dispatch_erlang_runtime_bif(
                 None => Some(Err(Exception::badarg_no_interner())),
             }
         }
-        ("memory", 0) => dispatch::runtime_system_info::dispatch_memory_0(ctx),
-        ("memory", 1) => dispatch::runtime_system_info::dispatch_memory_1(args, ctx),
+        ("memory", 0) => dispatch::runtime_memory::dispatch_memory_0(ctx),
+        ("memory", 1) => dispatch::runtime_memory::dispatch_memory_1(args, ctx),
         ("statistics", 1) => {
             let key = match &args[0].0 {
                 Repr::Atom(a) => a.atom().as_str().to_string(),
@@ -13968,7 +13968,7 @@ mod tests {
         let atom_table = make_atom_table();
         let (module, module_atom) = make_module_for_info(&atom_table);
 
-        let result = dispatch::runtime_code_loading::module_info_answer(&module_atom, &module, 1, None).unwrap();
+        let result = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 1, None).unwrap();
         // /1 returns a proper list; flatten and check each pair's key.
         let mut keys: Vec<String> = Vec::new();
         let mut cur = &result;
@@ -14000,7 +14000,7 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"exports").unwrap());
-        let result = dispatch::runtime_code_loading::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        let result = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
         // Expect a single {public_fun, 0} pair.
         let Repr::Cons(cell) = &result.0 else {
             panic!("exports must be a non-empty list, got {result:?}");
@@ -14021,7 +14021,7 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"functions").unwrap());
-        let result = dispatch::runtime_code_loading::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        let result = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
         // Both public_fun and private_fun must appear.
         let mut names: Vec<String> = Vec::new();
         let mut cur = &result;
@@ -14042,7 +14042,7 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"md5").unwrap());
-        let result = dispatch::runtime_code_loading::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        let result = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
         assert_eq!(result, Term::binary(vec![0xAB; 16]));
     }
 
@@ -14052,7 +14052,7 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"attributes").unwrap());
-        let result = dispatch::runtime_code_loading::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
+        let result = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap();
         // The lowered attributes term: [{vsn, [1]}].
         assert!(matches!(result.0, Repr::Cons(_)));
     }
@@ -14063,7 +14063,7 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::atom(erly_symbols::Atom::from_utf8(b"made_up_key").unwrap());
-        let err = dispatch::runtime_code_loading::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap_err();
+        let err = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap_err();
         assert_eq!(err.class, dreamvm_error::Class::Error);
     }
 
@@ -14073,7 +14073,7 @@ mod tests {
         let (module, module_atom) = make_module_for_info(&atom_table);
 
         let key = Term::from(42i64);
-        let err = dispatch::runtime_code_loading::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap_err();
+        let err = dispatch::runtime_module_info::module_info_answer(&module_atom, &module, 2, Some(&key)).unwrap_err();
         assert_eq!(err.class, dreamvm_error::Class::Error);
     }
 
