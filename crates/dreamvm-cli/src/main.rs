@@ -273,8 +273,16 @@ fn parse_mfa(mfa: &str) -> Result<(String, String, u32), String> {
 /// - Lists: `[1,2,3]`, `[]`
 /// - Tuples: `{ok,42}`
 ///
+/// `atom_table` is the shared table for this parse session; atoms minted
+/// across multiple calls are interned into the same table so they share
+/// identity. Callers create one `AtomTable` per command invocation and pass
+/// it through the entire argument-parse loop.
+///
 /// Returns an error string on parse failure.
-fn parse_term_arg(s: &str) -> Result<dreamvm::Term, String> {
+fn parse_term_arg(
+    s: &str,
+    atom_table: &dreamvm_atom_table::AtomTable,
+) -> Result<dreamvm::Term, String> {
     let s = s.trim();
     // Try integer first.
     if let Ok(n) = s.parse::<i64>() {
@@ -287,17 +295,17 @@ fn parse_term_arg(s: &str) -> Result<dreamvm::Term, String> {
     // List: `[elem, ...]`
     if s.starts_with('[') && s.ends_with(']') {
         let inner = &s[1..s.len() - 1];
-        return parse_list(inner);
+        return parse_list(inner, atom_table);
     }
     // Tuple: `{elem, ...}`
     if s.starts_with('{') && s.ends_with('}') {
         let inner = &s[1..s.len() - 1];
-        return parse_tuple(inner);
+        return parse_tuple(inner, atom_table);
     }
     // Quoted atom: `'...'`
     if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
         let name = &s[1..s.len() - 1];
-        return make_atom_term(name);
+        return make_atom_term(name, atom_table);
     }
     // Unquoted atom: starts with lowercase letter or underscore.
     if s.chars()
@@ -307,22 +315,25 @@ fn parse_term_arg(s: &str) -> Result<dreamvm::Term, String> {
         && s.chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '@')
     {
-        return make_atom_term(s);
+        return make_atom_term(s, atom_table);
     }
     Err(format!(
         "cannot parse {s:?} as a Term; supported: integers, atoms, lists, tuples"
     ))
 }
 
-/// Build an atom `Term` from a name string.
+/// Build an atom `Term` from a name string, interning into the shared table.
 ///
-/// Uses a temporary `AtomTable` to intern the atom name. The atoms passed to
-/// `Vm::call` are re-interned by the `Vm`'s own atom table internally.
-fn make_atom_term(name: &str) -> Result<dreamvm::Term, String> {
-    // CLI arg parser helper -- atoms are re-interned by the Vm on call; this
-    // table is ephemeral. No need to thread the canonical scheduler table.
-    let table = dreamvm_atom_table::AtomTable::default();
-    let idx = table
+/// Callers pass the same `AtomTable` across the entire parse session so that
+/// atoms minted in separate `parse_term_arg` calls share a common index
+/// space. The atoms are re-interned by the `Vm` into its own canonical table
+/// on invocation; the CLI-side table just needs to be consistent within one
+/// command run.
+fn make_atom_term(
+    name: &str,
+    atom_table: &dreamvm_atom_table::AtomTable,
+) -> Result<dreamvm::Term, String> {
+    let idx = atom_table
         .intern(name)
         .map_err(|e| format!("atom table cap exceeded for atom {name:?}: {e}"))?;
     Ok(dreamvm::Term(Repr::Atom(idx)))
@@ -353,7 +364,10 @@ fn split_elements(s: &str) -> Vec<String> {
 }
 
 /// Parse `inner` as the contents of `[inner]` into a list `Term`.
-fn parse_list(inner: &str) -> Result<dreamvm::Term, String> {
+fn parse_list(
+    inner: &str,
+    atom_table: &dreamvm_atom_table::AtomTable,
+) -> Result<dreamvm::Term, String> {
     let inner = inner.trim();
     if inner.is_empty() {
         return Ok(dreamvm::Term(Repr::Nil));
@@ -362,20 +376,26 @@ fn parse_list(inner: &str) -> Result<dreamvm::Term, String> {
     // Build a proper list from back to front.
     let mut tail = dreamvm::Term(Repr::Nil);
     for elem_str in elems.into_iter().rev() {
-        let head = parse_term_arg(&elem_str)?;
+        let head = parse_term_arg(&elem_str, atom_table)?;
         tail = dreamvm::Term(Repr::Cons(Box::new((head, tail))));
     }
     Ok(tail)
 }
 
 /// Parse `inner` as the contents of `{inner}` into a tuple `Term`.
-fn parse_tuple(inner: &str) -> Result<dreamvm::Term, String> {
+fn parse_tuple(
+    inner: &str,
+    atom_table: &dreamvm_atom_table::AtomTable,
+) -> Result<dreamvm::Term, String> {
     let inner = inner.trim();
     if inner.is_empty() {
         return Ok(dreamvm::Term(Repr::Tuple(vec![])));
     }
     let elems = split_elements(inner);
-    let terms: Result<Vec<_>, _> = elems.iter().map(|s| parse_term_arg(s)).collect();
+    let terms: Result<Vec<_>, _> = elems
+        .iter()
+        .map(|s| parse_term_arg(s, atom_table))
+        .collect();
     Ok(dreamvm::Term(Repr::Tuple(terms?)))
 }
 
@@ -500,9 +520,16 @@ fn cmd_run(
     };
 
     // 2. Parse arguments.
+    //
+    // One AtomTable for the entire parse loop: atoms minted in separate
+    // parse_term_arg calls share the same index space.  The Vm re-interns
+    // them into its own canonical table on invocation; this table is ephemeral
+    // to the command run.  Backlog: dreamvm-cli AtomTable::default() per-call
+    // cleanup.
+    let arg_atom_table = dreamvm_atom_table::AtomTable::default();
     let mut args: Vec<dreamvm::Term> = Vec::with_capacity(raw_args.len());
     for raw in raw_args {
-        match parse_term_arg(raw) {
+        match parse_term_arg(raw, &arg_atom_table) {
             Ok(term) => args.push(term),
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -848,34 +875,44 @@ mod unit_tests {
     // -- arg parser (pre-existing tests) --
 
     use dreamvm::Term;
+    use dreamvm_atom_table::AtomTable;
+
+    /// Convenience: parse a single term arg with a one-off table.
+    ///
+    /// Tests that exercise a single term in isolation can use this; tests that
+    /// verify cross-call atom sharing must create their own shared table and
+    /// call `parse_term_arg` directly.
+    fn parse_one(s: &str) -> Result<Term, String> {
+        parse_term_arg(s, &AtomTable::default())
+    }
 
     #[test]
     fn parse_integer_positive() {
-        let t = parse_term_arg("42").unwrap();
+        let t = parse_one("42").unwrap();
         assert_eq!(t, Term::from(42i64));
     }
 
     #[test]
     fn parse_integer_negative() {
-        let t = parse_term_arg("-1").unwrap();
+        let t = parse_one("-1").unwrap();
         assert_eq!(t, Term::from(-1i64));
     }
 
     #[test]
     fn parse_integer_zero() {
-        let t = parse_term_arg("0").unwrap();
+        let t = parse_one("0").unwrap();
         assert_eq!(t, Term::from(0i64));
     }
 
     #[test]
     fn parse_nil() {
-        let t = parse_term_arg("[]").unwrap();
+        let t = parse_one("[]").unwrap();
         assert_eq!(t, Term(Repr::Nil));
     }
 
     #[test]
     fn parse_list_of_integers() {
-        let t = parse_term_arg("[1,2,3]").unwrap();
+        let t = parse_one("[1,2,3]").unwrap();
         let expected = Term(Repr::Cons(Box::new((
             Term::from(1i64),
             Term(Repr::Cons(Box::new((
@@ -888,13 +925,13 @@ mod unit_tests {
 
     #[test]
     fn parse_empty_tuple() {
-        let t = parse_term_arg("{}").unwrap();
+        let t = parse_one("{}").unwrap();
         assert_eq!(t, Term(Repr::Tuple(vec![])));
     }
 
     #[test]
     fn parse_tuple_with_elements() {
-        let t = parse_term_arg("{1,2}").unwrap();
+        let t = parse_one("{1,2}").unwrap();
         assert_eq!(
             t,
             Term(Repr::Tuple(vec![Term::from(1i64), Term::from(2i64)]))
@@ -926,13 +963,34 @@ mod unit_tests {
 
     #[test]
     fn parse_unquoted_atom_ok() {
-        let t = parse_term_arg("ok").unwrap();
+        let t = parse_one("ok").unwrap();
         assert!(matches!(t.0, Repr::Atom(_)));
     }
 
     #[test]
     fn parse_quoted_atom() {
-        let t = parse_term_arg("'My Atom'").unwrap();
+        let t = parse_one("'My Atom'").unwrap();
         assert!(matches!(t.0, Repr::Atom(_)));
+    }
+
+    /// Regression: atoms minted across separate `parse_term_arg` calls on a
+    /// shared table must produce the same `AtomIndex` for the same name.
+    ///
+    /// Before the fix, `make_atom_term` created a fresh `AtomTable` on every
+    /// call, so the index for `ok` in call A was from a different table than
+    /// the index for `ok` in call B -- they appeared unequal even though they
+    /// represented the same atom.  With the shared-table fix, both calls hit
+    /// the same intern map and return an identical index.
+    #[test]
+    fn shared_atom_table_atoms_equal_across_calls() {
+        let table = AtomTable::default();
+        let ok_a = parse_term_arg("ok", &table).unwrap();
+        let ok_b = parse_term_arg("ok", &table).unwrap();
+        // Same atom name through the same table: indices must be identical.
+        assert_eq!(
+            ok_a, ok_b,
+            "atom `ok` minted in two parse_term_arg calls must have the same index \
+             when both calls share the same AtomTable"
+        );
     }
 }
