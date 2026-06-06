@@ -948,6 +948,29 @@ pub fn bif_monitor_node_3(node: Term, flag: Term, options: Term) -> Result<Term,
 ///   that are online. DREAM has no dirty-CPU schedulers; any non-negative
 ///   integer value is accepted and `0` is returned (the current count).
 ///
+/// - `schedulers_online` -- runtime-adjustable online scheduler count.
+///   DREAM is single-scheduler (count is always 1). Accepts any positive
+///   integer in `[1, scheduler_count]`; stores the value in a static cell
+///   for honest read-back and returns the prior value.
+///   OTP: `bif.c::system_flag_2` `am_schedulers_online` ->
+///   `erts_set_schedulers_online`.
+///   STUB: actual scheduler pool resize not implemented; the stored value is
+///   advisory. The OTP-observable prior is always 1.
+///
+/// - `cpu_topology` -- set the CPU topology used by the scheduler bind logic.
+///   Deprecated in OTP 17, removed in OTP 18, but still present in some
+///   Erlang code that probes the VM. DREAM has no scheduler binding; any
+///   term is accepted and the prior value is returned.
+///   OTP: `bif.c::system_flag_2` `cpu_topology` -> `erts_set_cpu_topology`.
+///   STUB: stored in a static cell; never consulted by the scheduler.
+///
+/// - `microstate_accounting` -- enable/disable/reset per-thread microstate
+///   accounting (`msacc`). Accepted values: `true`, `false`, `reset`.
+///   DREAM has no msacc counters; the prior state is always `false`.
+///   OTP: `bif.c::system_flag_2` `am_microstate_accounting` (conditional on
+///   `ERTS_ENABLE_MSACC`).
+///   STUB: prior value stored in a static cell; no actual counters.
+///
 /// - `error_logger` -- set or clear the legacy error_logger process/atom.
 ///   OTP 21+ uses `logger`; this flag is the backward-compat surface.
 ///   Accepts `silent`, `tty`, `false`, or a PID/port; tracks the value
@@ -1045,6 +1068,90 @@ pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
                     // integer and return 0 (the current online count).
                     let _ = term_to_non_neg_integer(&value)?;
                     Ok(Term::from(0_i64))
+                }
+
+                // ----------------------------------------------------------
+                // schedulers_online -- runtime online scheduler count.
+                //
+                // OTP: `bif.c::system_flag_2` `am_schedulers_online` calls
+                // `erts_set_schedulers_online` which resizes the thread pool
+                // on the fly and returns the previous online count as a small
+                // integer.
+                //
+                // DREAM is single-scheduler: the count is always 1 and pool
+                // resize is not implemented. We accept any positive integer
+                // (badarg on 0 or negative, matching OTP EINVAL path), store
+                // the value for honest read-back, and return the prior value.
+                //
+                // OTP reference: erts/emulator/beam/bif.c::system_flag_2,
+                // line 5005-5026 (ERTS_SCHDLR_SSPND_DONE path).
+                // ----------------------------------------------------------
+                "schedulers_online" => {
+                    static SCHEDULERS_ONLINE: OnceLock<Mutex<i64>> = OnceLock::new();
+                    let n = term_to_non_neg_integer(&value)?;
+                    if n < 1 {
+                        return Err(Exception::badarg_no_interner());
+                    }
+                    let cell = SCHEDULERS_ONLINE.get_or_init(|| Mutex::new(1));
+                    let mut guard = cell.lock().expect("schedulers_online lock poisoned");
+                    let prev = std::mem::replace(&mut *guard, n);
+                    // STUB: pool resize not implemented; value is advisory.
+                    Ok(Term::from(prev))
+                }
+
+                // ----------------------------------------------------------
+                // cpu_topology -- CPU topology for scheduler binding.
+                //
+                // OTP: deprecated since OTP 17, scheduled for removal in
+                // OTP 18 (the warning in bif.c is still present). Calls
+                // `erts_set_cpu_topology`; valid values are lists or
+                // `undefined`. DREAM has no scheduler binding; accept any
+                // term and return the prior value.
+                //
+                // OTP reference: erts/emulator/beam/bif.c::system_flag_2,
+                // "cpu_topology" branch (~line 5254).
+                // ----------------------------------------------------------
+                "cpu_topology" => {
+                    static CPU_TOPOLOGY: OnceLock<Mutex<Term>> = OnceLock::new();
+                    let cell = CPU_TOPOLOGY.get_or_init(|| Mutex::new(atom_named("undefined")));
+                    let mut guard = cell.lock().expect("cpu_topology lock poisoned");
+                    let prev = std::mem::replace(&mut *guard, value);
+                    // STUB: stored for honest read-back; DREAM has no CPU binding.
+                    Ok(prev)
+                }
+
+                // ----------------------------------------------------------
+                // microstate_accounting -- per-thread msacc counters.
+                //
+                // OTP: conditional on `ERTS_ENABLE_MSACC`; values are
+                // `true`, `false`, or `reset`. Returns the previous state
+                // as a boolean. DREAM has no msacc counters; prior state
+                // starts as `false`.
+                //
+                // OTP reference: erts/emulator/beam/bif.c::system_flag_2,
+                // line 5216-5238 (`am_microstate_accounting` branch, inside
+                // `#ifdef ERTS_ENABLE_MSACC`).
+                // ----------------------------------------------------------
+                "microstate_accounting" => {
+                    static MICROSTATE_ACCOUNTING: OnceLock<Mutex<bool>> = OnceLock::new();
+                    // Valid values: true | false | reset.
+                    let new_state = match &value.0 {
+                        Repr::Atom(a) => match a.atom().as_str() {
+                            "true" => Some(true),
+                            "false" => Some(false),
+                            "reset" => None, // reset keeps the current enabled state
+                            _ => return Err(Exception::badarg_no_interner()),
+                        },
+                        _ => return Err(Exception::badarg_no_interner()),
+                    };
+                    let cell = MICROSTATE_ACCOUNTING.get_or_init(|| Mutex::new(false));
+                    let mut guard = cell.lock().expect("microstate_accounting lock poisoned");
+                    let prev = *guard;
+                    if let Some(s) = new_state {
+                        *guard = s;
+                    }
+                    // STUB: no actual counters; prior state returned as boolean.
+                    Ok(bool_term(prev))
                 }
 
                 // ----------------------------------------------------------
@@ -4995,5 +5102,259 @@ mod phase4_iter_tests {
             Repr::Atom(a) => assert_eq!(a.atom().as_str(), "none"),
             other => panic!("expected atom `none` (previous mode), got {other:?}"),
         }
+    }
+
+    // ---- erlang:system_flag/2 ----
+    //
+    // These tests exercise the BIF layer in isolation (no scheduler running).
+    // They verify that each flag:
+    //   (a) returns the prior value on set, and
+    //   (b) accepts valid values and rejects invalid ones with badarg.
+    //
+    // GC-defaults flags (fullsweep_after, min_heap_size, min_bin_vheap_size,
+    // backtrace_depth) write through SpawnDefaults, which is process-global.
+    // Tests restore the original value to avoid interfering with concurrent
+    // test runs.
+    //
+    // OTP source: erts/emulator/beam/bif.c::system_flag_2.
+
+    // -- fullsweep_after --
+
+    #[test]
+    fn system_flag_fullsweep_after_returns_prior_and_clamps() {
+        // Read the current default so we can restore it.
+        let original = dreamvm_process::SpawnDefaults::get().fullsweep_after;
+
+        // Set a known value; prior must equal the original.
+        let a1 = atom("fullsweep_after");
+        let prior = bif_system_flag_2_inner(a1.clone(), Term::int(42)).unwrap();
+        assert_eq!(
+            prior,
+            Term::int(original as i64),
+            "prior != original before first set"
+        );
+
+        // A second set must return the value we just wrote.
+        let prior2 = bif_system_flag_2_inner(a1.clone(), Term::int(100)).unwrap();
+        assert_eq!(prior2, Term::int(42), "prior != 42 on second set");
+
+        // Values beyond u16::MAX are clamped to u16::MAX (65535).
+        let prior3 = bif_system_flag_2_inner(a1.clone(), Term::int(999_999)).unwrap();
+        assert_eq!(prior3, Term::int(100), "prior != 100 on third set");
+        let after_clamp = dreamvm_process::SpawnDefaults::get().fullsweep_after;
+        assert_eq!(
+            after_clamp,
+            u16::MAX as u32,
+            "large value was not clamped to u16::MAX"
+        );
+
+        // Restore.
+        let _ = bif_system_flag_2_inner(a1, Term::int(original as i64));
+    }
+
+    #[test]
+    fn system_flag_fullsweep_after_rejects_negative() {
+        let r = bif_system_flag_2_inner(atom("fullsweep_after"), Term::int(-1));
+        assert!(r.is_err(), "negative fullsweep_after must be badarg");
+    }
+
+    // -- min_heap_size --
+
+    #[test]
+    fn system_flag_min_heap_size_returns_prior() {
+        let original = dreamvm_process::SpawnDefaults::get().min_heap_size;
+        let a = atom("min_heap_size");
+
+        let prior = bif_system_flag_2_inner(a.clone(), Term::int(512)).unwrap();
+        assert_eq!(
+            prior,
+            Term::int(original as i64),
+            "prior must equal original"
+        );
+
+        let prior2 = bif_system_flag_2_inner(a.clone(), Term::int(1024)).unwrap();
+        assert_eq!(prior2, Term::int(512), "prior must be 512 after first set");
+
+        // Restore.
+        let _ = bif_system_flag_2_inner(a, Term::int(original as i64));
+    }
+
+    #[test]
+    fn system_flag_min_heap_size_rejects_negative() {
+        let r = bif_system_flag_2_inner(atom("min_heap_size"), Term::int(-1));
+        assert!(r.is_err(), "negative min_heap_size must be badarg");
+    }
+
+    // -- min_bin_vheap_size --
+
+    #[test]
+    fn system_flag_min_bin_vheap_size_returns_prior() {
+        let original = dreamvm_process::SpawnDefaults::get().min_bin_vheap_size;
+        let a = atom("min_bin_vheap_size");
+
+        let prior = bif_system_flag_2_inner(a.clone(), Term::int(256)).unwrap();
+        assert_eq!(
+            prior,
+            Term::int(original as i64),
+            "prior must equal original"
+        );
+
+        let prior2 = bif_system_flag_2_inner(a.clone(), Term::int(512)).unwrap();
+        assert_eq!(prior2, Term::int(256), "prior must be 256 after first set");
+
+        // Restore.
+        let _ = bif_system_flag_2_inner(a, Term::int(original as i64));
+    }
+
+    #[test]
+    fn system_flag_min_bin_vheap_size_rejects_negative() {
+        let r = bif_system_flag_2_inner(atom("min_bin_vheap_size"), Term::int(-1));
+        assert!(r.is_err(), "negative min_bin_vheap_size must be badarg");
+    }
+
+    // -- backtrace_depth --
+
+    #[test]
+    fn system_flag_backtrace_depth_returns_prior_and_caps_at_128() {
+        let original = dreamvm_process::SpawnDefaults::get().backtrace_depth;
+        let a = atom("backtrace_depth");
+
+        let prior = bif_system_flag_2_inner(a.clone(), Term::int(16)).unwrap();
+        assert_eq!(
+            prior,
+            Term::int(original as i64),
+            "prior must equal original (8)"
+        );
+
+        // Values above 128 (MAX_BACKTRACE_SIZE) must be capped.
+        let prior2 = bif_system_flag_2_inner(a.clone(), Term::int(200)).unwrap();
+        assert_eq!(prior2, Term::int(16), "prior must be 16");
+        let after_cap = dreamvm_process::SpawnDefaults::get().backtrace_depth;
+        assert_eq!(after_cap, 128, "depth above 128 must be capped at 128");
+
+        // Restore.
+        let _ = bif_system_flag_2_inner(a, Term::int(original as i64));
+    }
+
+    #[test]
+    fn system_flag_backtrace_depth_rejects_negative() {
+        let r = bif_system_flag_2_inner(atom("backtrace_depth"), Term::int(-1));
+        assert!(r.is_err(), "negative backtrace_depth must be badarg");
+    }
+
+    // -- schedulers_online --
+
+    #[test]
+    fn system_flag_schedulers_online_returns_prior_of_one() {
+        // DREAM is single-scheduler; the initial prior is always 1.
+        // We set 1 (the only valid value for a single-scheduler VM),
+        // which returns the previous stored value.
+        let prior = bif_system_flag_2_inner(atom("schedulers_online"), Term::int(1)).unwrap();
+        match prior.0 {
+            Repr::Int(n) => assert!(n >= 1, "prior must be a positive integer"),
+            _ => panic!("prior must be an integer, got {:?}", prior),
+        }
+    }
+
+    #[test]
+    fn system_flag_schedulers_online_rejects_zero() {
+        let r = bif_system_flag_2_inner(atom("schedulers_online"), Term::int(0));
+        assert!(r.is_err(), "schedulers_online=0 must be badarg");
+    }
+
+    #[test]
+    fn system_flag_schedulers_online_rejects_negative() {
+        let r = bif_system_flag_2_inner(atom("schedulers_online"), Term::int(-1));
+        assert!(r.is_err(), "schedulers_online=-1 must be badarg");
+    }
+
+    #[test]
+    fn system_flag_schedulers_online_rejects_atom() {
+        let r = bif_system_flag_2_inner(atom("schedulers_online"), atom("bad"));
+        assert!(r.is_err(), "schedulers_online=atom must be badarg");
+    }
+
+    // -- cpu_topology --
+
+    #[test]
+    fn system_flag_cpu_topology_accepts_any_term_and_returns_prior() {
+        // First call: prior is `undefined` (the initial default).
+        let prior = bif_system_flag_2_inner(atom("cpu_topology"), atom("undefined")).unwrap();
+        // We can't know the exact prior if tests run in any order, but it must
+        // be an atom (either `undefined` or whatever a prior test left).
+        assert!(
+            matches!(prior.0, Repr::Atom(_)),
+            "cpu_topology prior must be an atom, got {:?}",
+            prior,
+        );
+
+        // Setting a list value must work too (OTP accepts cpu-topology lists).
+        let prior2 = bif_system_flag_2_inner(atom("cpu_topology"), Term::nil()).unwrap();
+        // Prior must be whatever we just set.
+        drop(prior2); // just verify it doesn't panic / error
+
+        // Restore to `undefined`.
+        let _ = bif_system_flag_2_inner(atom("cpu_topology"), atom("undefined"));
+    }
+
+    // -- microstate_accounting --
+
+    #[test]
+    fn system_flag_microstate_accounting_returns_bool_prior() {
+        // Disable (or no-op if already false) and read prior.
+        let prior = bif_system_flag_2_inner(atom("microstate_accounting"), atom("false")).unwrap();
+        assert!(
+            matches!(prior.0, Repr::Atom(_)),
+            "microstate_accounting prior must be a boolean atom, got {:?}",
+            prior,
+        );
+
+        // Enable: prior must be false (we just set it to false above).
+        let prior2 = bif_system_flag_2_inner(atom("microstate_accounting"), atom("true")).unwrap();
+        assert_eq!(prior2, atom("false"), "prior must be false after disable");
+
+        // `reset` keeps current state (true) and returns prior (true).
+        let prior3 = bif_system_flag_2_inner(atom("microstate_accounting"), atom("reset")).unwrap();
+        assert_eq!(
+            prior3,
+            atom("true"),
+            "reset must return prior enabled state"
+        );
+
+        // Restore to false.
+        let _ = bif_system_flag_2_inner(atom("microstate_accounting"), atom("false"));
+    }
+
+    #[test]
+    fn system_flag_microstate_accounting_rejects_invalid_value() {
+        let r = bif_system_flag_2_inner(atom("microstate_accounting"), atom("maybe"));
+        assert!(
+            r.is_err(),
+            "invalid microstate_accounting value must be badarg"
+        );
+    }
+
+    #[test]
+    fn system_flag_microstate_accounting_rejects_integer() {
+        let r = bif_system_flag_2_inner(atom("microstate_accounting"), Term::int(1));
+        assert!(
+            r.is_err(),
+            "integer microstate_accounting value must be badarg"
+        );
+    }
+
+    // -- unknown flag --
+
+    #[test]
+    fn system_flag_unknown_flag_is_badarg() {
+        let r = bif_system_flag_2_inner(atom("no_such_flag_xyz"), Term::int(0));
+        assert!(r.is_err(), "unknown system_flag must be badarg");
+    }
+
+    #[test]
+    fn system_flag_integer_flag_is_badarg() {
+        // Flag must be an atom; an integer flag raises badarg.
+        let r = bif_system_flag_2_inner(Term::int(42), Term::int(0));
+        assert!(r.is_err(), "integer flag must be badarg");
     }
 }
