@@ -301,6 +301,13 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             // OTP 29.0.1 verified value on 64-bit/ns. Constant: the external
             // monotonic epoch start in native nanoseconds.
             // erl_time.h: ERTS_MONOTONIC_TIME_START_EXTERNAL on ARCH_64/ns units.
+            //
+            // TODO(F6): these constants assume ERTS_COMPILE_TIME_MONOTONIC_TIME_UNIT
+            // = 1_000_000_000 (nanosecond resolution), which is the default for
+            // OTP 29 on x86_64 Linux/macOS. An OTP build with --enable-time-unit=us
+            // (microsecond) would produce different values. Defer fixing until a real
+            // consumer (benchmark or compat run on a non-ns OTP build) drives the
+            // divergence. See fresh-eyes-v5-findings.md F6.
             const START_NS: i64 = -576_460_752_000_000_000;
             Some(Term::from(START_NS))
         }
@@ -308,6 +315,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             // OTP 29.0.1 verified value on 64-bit/ns. The external monotonic
             // epoch end: the maximum representable monotonic time in ns.
             // erl_time.h: ERTS_MONOTONIC_TIME_END_EXTERNAL on ARCH_64/ns units.
+            // (Same ns-unit assumption as start_time above; see the TODO there.)
             const END_NS: i64 = 8_646_911_283_000_000_000;
             Some(Term::from(END_NS))
         }
