@@ -21,8 +21,11 @@
 //! observable behaviour matches).
 //!
 //! `math:pi/0` and `math:tau/0` are not NIFs in OTP -- they have real
-//! Erlang bodies returning literal constants. They are not intercepted
-//! here; the loaded `math.beam` runs them directly.
+//! Erlang bodies returning literal constants (`math.erl`, OTP stdlib).
+//! DREAM intercepts them as BIFs so the VM does not need to dispatch
+//! through a loaded `math.beam` call frame for trivial constant returns.
+//! Values match OTP verbatim: `pi() -> 3.1415926535897932` and
+//! `tau() -> 6.2831853071795864` (`~/github/erlang/otp/lib/stdlib/src/math.erl`).
 //!
 //! `math:erf/1` and `math:erfc/1` are real native BIFs. OTP's
 //! `erts/emulator/beam/erl_math.c` delegates to libm's `erf`/`erfc`;
@@ -95,6 +98,28 @@ fn unary(t: Term, f: fn(f64) -> f64) -> Result<Term, Exception> {
 #[inline]
 fn binary(a: Term, b: Term, f: fn(f64, f64) -> f64) -> Result<Term, Exception> {
     finite_or_badarith(f(coerce_f64(&a)?, coerce_f64(&b)?))
+}
+
+// --- constants ---------------------------------------------------------
+
+/// `math:pi/0` -- returns pi as a Float.
+///
+/// OTP defines this as a plain Erlang function returning the literal
+/// `3.1415926535897932` (`stdlib/src/math.erl`). DREAM intercepts it
+/// as a BIF; the value is `std::f64::consts::PI` which is identical.
+#[dreamvm_bif_macro::bif(module = "math", name = "pi", arity = 0, cost = 1)]
+pub fn bif_math_pi_0() -> Result<Term, Exception> {
+    Ok(Term(Repr::Float(std::f64::consts::PI)))
+}
+
+/// `math:tau/0` -- returns tau (2*pi) as a Float.
+///
+/// OTP defines this as a plain Erlang function returning the literal
+/// `6.2831853071795864` (`stdlib/src/math.erl`). DREAM intercepts it
+/// as a BIF; the value is `std::f64::consts::TAU` which is identical.
+#[dreamvm_bif_macro::bif(module = "math", name = "tau", arity = 0, cost = 1)]
+pub fn bif_math_tau_0() -> Result<Term, Exception> {
+    Ok(Term(Repr::Float(std::f64::consts::TAU)))
 }
 
 // --- trig --------------------------------------------------------------
@@ -388,6 +413,33 @@ mod tests {
             Repr::Atom(a) => assert_eq!(a.atom().as_str(), expected, "wrong exception reason atom"),
             other => panic!("expected atom reason, got {other:?}"),
         }
+    }
+
+    // --- constants -----------------------------------------------------
+
+    #[test]
+    fn pi_returns_correct_value() {
+        // OTP: `math:pi() -> 3.1415926535897932` (stdlib/src/math.erl).
+        let v = unwrap_float(bif_math_pi_0_inner().unwrap());
+        assert_eq!(v, std::f64::consts::PI);
+        // Sanity: matches the OTP literal to full f64 precision.
+        assert_eq!(v, 3.141_592_653_589_793_f64);
+    }
+
+    #[test]
+    fn tau_returns_correct_value() {
+        // OTP: `math:tau() -> 6.2831853071795864` (stdlib/src/math.erl).
+        let v = unwrap_float(bif_math_tau_0_inner().unwrap());
+        assert_eq!(v, std::f64::consts::TAU);
+        // Sanity: matches the OTP literal to full f64 precision.
+        assert_eq!(v, 6.283_185_307_179_586_f64);
+    }
+
+    #[test]
+    fn tau_is_two_pi() {
+        let pi = unwrap_float(bif_math_pi_0_inner().unwrap());
+        let tau = unwrap_float(bif_math_tau_0_inner().unwrap());
+        assert_eq!(tau, 2.0 * pi);
     }
 
     #[test]
