@@ -169,6 +169,14 @@ pub struct DaemonArgs {
     #[arg(long = "check")]
     pub check: bool,
 
+    /// Crashdump format: `text` (OTP-compatible `erl_crash.dump`), `cbor`
+    /// (DREAM-native CBOR), or `both` (the default). `text` enables
+    /// `crashdump_viewer:start/1` and `:recon` dump tools; `cbor` is compact
+    /// and machine-readable; `both` writes both files side-by-side. Beats
+    /// `dream.toml [crashdump] format` and the built-in default.
+    #[arg(long = "crashdump-format", value_name = "FORMAT")]
+    pub crashdump_format: Option<String>,
+
     /// OTP `erl`-style forward-compat flags a release boot script may pass
     /// (`-name`, `-sname`, `-setcookie`, `-config`, `-pa`, `-pz`,
     /// `-proto_dist`, `-boot`, `-mode`, ...). Captured raw and projected through
@@ -227,6 +235,7 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
         shutdown_time: None,
         healthz_addr: None,
         check: false,
+        crashdump_format: None,
         erl_flags,
     };
     match run_inner(args) {
@@ -307,6 +316,7 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     //     so the closure is 'static (no borrow of `config`).
     let panic_dump_path = config.crashdump.path.clone();
     let panic_dump_seconds = config.crashdump.dump_seconds;
+    let panic_dump_format = config.crashdump.format;
     std::panic::set_hook(Box::new(move |info| {
         // Restore the default panic output so the operator still sees the message.
         let location = info.location().map(|l| format!("{l}")).unwrap_or_default();
@@ -325,6 +335,7 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
             None, // node not safely accessible from panic hook
             panic_dump_path.as_deref(),
             panic_dump_seconds,
+            panic_dump_format,
         );
     }));
 
@@ -354,6 +365,7 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     install_oom_hook(
         config.crashdump.path.as_deref(),
         config.crashdump.dump_seconds,
+        config.crashdump.format,
     );
 
     // 3. Banner.
@@ -558,6 +570,16 @@ fn resolve_config(
     // The explicit flags (highest precedence at the CLI rung).
     // boot_mode has no explicit CLI flag (`--mode` is not a daemon flag);
     // it flows in from the forward-compat erl_flags / vm.args via projected_vm_args.
+    let crashdump_format = args.crashdump_format.as_deref().and_then(|s| {
+        let fmt = dreamvm_config::CrashdumpFormat::parse(s);
+        if fmt.is_none() {
+            eprintln!(
+                "warning: unknown --crashdump-format value {s:?}; \
+                 expected text|cbor|both; using default (both)"
+            );
+        }
+        fmt
+    });
     let explicit = CliOverrides {
         node: args.name.clone(),
         cookie: args.cookie.clone(),
@@ -565,6 +587,7 @@ fn resolve_config(
         epmd_address: args.epmd_address.clone(),
         boot_mode: None,
         health_bind: args.healthz_addr.clone(),
+        crashdump_format,
     };
 
     // The forward-compat OTP flags, projected into CLI-rung overrides via B2.
@@ -1195,7 +1218,11 @@ async fn run_node(
     // the drive loop so a SIGUSR1 crashdump request during normal operation is
     // handled. The handlers run on separate tokio tasks so they do not block the
     // scheduler drive thread.
-    install_signal_handlers(config.crashdump.path.clone(), config.crashdump.dump_seconds);
+    install_signal_handlers(
+        config.crashdump.path.clone(),
+        config.crashdump.dump_seconds,
+        config.crashdump.format,
+    );
 
     // Emit `READY=1` on `$NOTIFY_SOCKET` (systemd sd_notify protocol). Called
     // after all applications are started so a `Type=notify` service unit reports
@@ -1397,6 +1424,7 @@ async fn run_node(
 ///    appended after the explicit flags (OTP-faithful: later flags override
 ///    earlier ones; `erl_flags -config` wins over `--sys-config` just as
 ///    `-config b` wins over `-config a` in OTP's erlexec.c processing).
+///
 /// Collect application-environment tuples from all configured sources.
 ///
 /// Returns `Vec<EnvTuple>` in lowest-to-highest precedence order:
@@ -2431,11 +2459,9 @@ fn run_start_apps(
         // Build `{{env, App, Key}, Val}`.
         let env_tuple = EtfTerm::Tuple(vec![
             EtfTerm::Atom(Atom::from_utf8(b"env").expect("static atom")),
-            EtfTerm::Atom(
-                Atom::from_utf8(app_name.as_bytes()).map_err(|e| {
-                    DaemonError::usage(format!("invalid app name in env tuple {app_name:?}: {e}"))
-                })?,
-            ),
+            EtfTerm::Atom(Atom::from_utf8(app_name.as_bytes()).map_err(|e| {
+                DaemonError::usage(format!("invalid app name in env tuple {app_name:?}: {e}"))
+            })?),
             key_etf.clone(),
         ]);
         let object = EtfTerm::Tuple(vec![env_tuple, val_etf.clone()]);
@@ -3845,6 +3871,10 @@ static OOM_CRASHDUMP_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::ne
 /// Dump-seconds cap for the OOM hook (seconds; 0 = no cap).
 static OOM_DUMP_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Crashdump format for the OOM hook: 0 = Both, 1 = Cbor, 2 = Text.
+/// Matches the discriminants of [`dreamvm_config::CrashdumpFormat`].
+static OOM_DUMP_FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// Install the allocator error hook that writes a crashdump before OOM abort.
 ///
 /// # Stability gap
@@ -3860,7 +3890,11 @@ static OOM_DUMP_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// stable once the feature lands).
 ///
 /// See `docs/crates/dreamvm-cli.md` "Deferred" for the recorded gap.
-fn install_oom_hook(path: Option<&std::path::Path>, dump_seconds: Option<u64>) {
+fn install_oom_hook(
+    path: Option<&std::path::Path>,
+    dump_seconds: Option<u64>,
+    format: dreamvm_config::CrashdumpFormat,
+) {
     // Store the path (written once; OnceLock ignores subsequent set calls if
     // already initialised, which is the safe behaviour in tests that call this
     // function multiple times).
@@ -3870,6 +3904,13 @@ fn install_oom_hook(path: Option<&std::path::Path>, dump_seconds: Option<u64>) {
     if let Some(s) = dump_seconds {
         OOM_DUMP_SECONDS.store(s, std::sync::atomic::Ordering::Release);
     }
+    // Encode the format as a u8: 0 = Both, 1 = Cbor, 2 = Text.
+    let fmt_byte: u8 = match format {
+        dreamvm_config::CrashdumpFormat::Both => 0,
+        dreamvm_config::CrashdumpFormat::Cbor => 1,
+        dreamvm_config::CrashdumpFormat::Text => 2,
+    };
+    OOM_DUMP_FORMAT.store(fmt_byte, std::sync::atomic::Ordering::Release);
 
     #[cfg(feature = "oom-hook")]
     {
@@ -3917,6 +3958,11 @@ fn oom_hook_fn(layout: std::alloc::Layout) {
     } else {
         Some(dump_seconds_raw)
     };
+    let dump_format = match OOM_DUMP_FORMAT.load(std::sync::atomic::Ordering::Acquire) {
+        1 => dreamvm_config::CrashdumpFormat::Cbor,
+        2 => dreamvm_config::CrashdumpFormat::Text,
+        _ => dreamvm_config::CrashdumpFormat::Both,
+    };
 
     // Best-effort crashdump (ring-buffer only; scheduler/node not accessible).
     write_crashdump_now(
@@ -3925,6 +3971,7 @@ fn oom_hook_fn(layout: std::alloc::Layout) {
         None, // node not safely accessible from OOM hook
         path,
         dump_seconds,
+        dump_format,
     );
 
     // Panic: this triggers the existing panic hook (which also writes a
@@ -3953,6 +4000,15 @@ fn oom_hook_fn(layout: std::alloc::Layout) {
 /// call happens before the scheduler is available (e.g. very early panic).
 /// The `node` argument is optional: a None means non-distributed.
 ///
+/// `format` controls which file(s) are written:
+///
+/// - [`CrashdumpFormat::Cbor`]: write only the DREAM CBOR dump at `path`.
+/// - [`CrashdumpFormat::Text`]: write only the OTP-compatible text dump at
+///   `erl_crash.dump` (same directory as `path`, or cwd for the default).
+///   The text file name is always `erl_crash.dump`; `crashdump_viewer`
+///   expects this name by convention.
+/// - [`CrashdumpFormat::Both`] (the default): write both side-by-side.
+///
 /// `erl_crash_dump_seconds` caps the write budget. `0` means uncapped
 /// (the OTP default is 30 seconds; `0` in DREAM's env-rung means "no cap"
 /// per OTP's `ERL_CRASH_DUMP_SECONDS=0` -> infinite). When `> 0`, the write
@@ -3976,6 +4032,7 @@ pub fn write_crashdump_now(
     node: Option<&dreamvm_node::DreamNode>,
     crashdump_path: Option<&std::path::Path>,
     erl_crash_dump_seconds: Option<u64>,
+    format: dreamvm_config::CrashdumpFormat,
 ) {
     let deadline = erl_crash_dump_seconds.and_then(|s| {
         if s == 0 {
@@ -3985,11 +4042,23 @@ pub fn write_crashdump_now(
         }
     });
 
-    // Resolve output path: env rung beats dream.toml rung beats default.
-    let path: std::path::PathBuf = std::env::var("ERL_CRASH_DUMP")
+    // Resolve CBOR output path: env rung beats dream.toml rung beats default.
+    let cbor_path: std::path::PathBuf = std::env::var("ERL_CRASH_DUMP")
         .ok()
         .map(std::path::PathBuf::from)
         .or_else(|| crashdump_path.map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
+
+    // Derive the OTP text path: always named `erl_crash.dump` in the same
+    // directory as the CBOR file. When the CBOR path is already named
+    // `erl_crash.dump` (the built-in default), both formats share the same
+    // file name and `Both` writes text first then CBOR (CBOR overrides).
+    // Operators relying on `crashdump_viewer` should set a distinct CBOR
+    // path (e.g. `ERL_CRASH_DUMP=/var/log/dream.cbor`) so the two files do
+    // not collide.
+    let text_path: std::path::PathBuf = cbor_path
+        .parent()
+        .map(|dir| dir.join("erl_crash.dump"))
         .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
 
     // Timestamp (ISO-8601-ish; no external time crate needed).
@@ -4045,22 +4114,50 @@ pub fn write_crashdump_now(
         });
     }
 
-    // Write.
-    let file = match std::fs::File::create(&path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("dreamvm: cannot create crashdump {}: {e}", path.display());
-            return;
+    // --- OTP text emit ---
+    // Written before CBOR so that if both share the same path (the
+    // `erl_crash.dump` default), the CBOR content takes precedence. In the
+    // normal `Both` case with distinct paths, order does not matter.
+    if format.write_text() {
+        match std::fs::File::create(&text_path) {
+            Ok(file) => {
+                let mut w = std::io::BufWriter::new(file);
+                match dreamvm_logging::emit_text(&dump, &mut w) {
+                    Ok(()) => eprintln!(
+                        "dreamvm: OTP text crashdump written to {}",
+                        text_path.display()
+                    ),
+                    Err(e) => eprintln!("dreamvm: OTP text crashdump write failed: {e}"),
+                }
+            }
+            Err(e) => eprintln!(
+                "dreamvm: cannot create OTP text crashdump {}: {e}",
+                text_path.display()
+            ),
         }
-    };
-    match dreamvm_logging::write_crashdump(&dump, std::io::BufWriter::new(file)) {
-        Ok(()) => eprintln!(
-            "dreamvm: crashdump written to {} ({} processes, {} ETS tables)",
-            path.display(),
-            dump.processes.len(),
-            dump.ets_tables.len()
-        ),
-        Err(e) => eprintln!("dreamvm: crashdump write failed: {e}"),
+    }
+
+    // --- CBOR emit ---
+    if format.write_cbor() {
+        let file = match std::fs::File::create(&cbor_path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!(
+                    "dreamvm: cannot create CBOR crashdump {}: {e}",
+                    cbor_path.display()
+                );
+                return;
+            }
+        };
+        match dreamvm_logging::write_crashdump(&dump, std::io::BufWriter::new(file)) {
+            Ok(()) => eprintln!(
+                "dreamvm: CBOR crashdump written to {} ({} processes, {} ETS tables)",
+                cbor_path.display(),
+                dump.processes.len(),
+                dump.ets_tables.len()
+            ),
+            Err(e) => eprintln!("dreamvm: CBOR crashdump write failed: {e}"),
+        }
     }
 }
 
@@ -4102,7 +4199,7 @@ pub fn write_crashdump_now(
 /// Unix logrotate deployments.
 #[cfg(unix)]
 fn reopen_stderr_log_fd() -> std::io::Result<bool> {
-    use rustix::fs::{OFlags, Mode, open};
+    use rustix::fs::{Mode, OFlags, open};
     use rustix::stdio::dup2_stderr;
 
     // Resolve the current path of fd 2 via /proc/self/fd/2 (Linux only).
@@ -4185,6 +4282,7 @@ fn reopen_stderr_log_fd() -> std::io::Result<bool> {
 pub fn install_signal_handlers(
     crashdump_path: Option<std::path::PathBuf>,
     erl_crash_dump_seconds: Option<u64>,
+    crashdump_format: dreamvm_config::CrashdumpFormat,
 ) {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -4218,6 +4316,7 @@ pub fn install_signal_handlers(
                 None, // node similarly
                 path_usr1.as_deref(),
                 secs_usr1,
+                crashdump_format,
             );
         }
     });
@@ -4302,6 +4401,7 @@ pub fn install_signal_handlers(
 pub fn install_signal_handlers(
     _crashdump_path: Option<std::path::PathBuf>,
     _erl_crash_dump_seconds: Option<u64>,
+    _crashdump_format: dreamvm_config::CrashdumpFormat,
 ) {
 }
 
@@ -4536,6 +4636,7 @@ mod tests {
             None,
             Some(&dump_path),
             None, // no time cap
+            dreamvm_config::CrashdumpFormat::Both,
         );
 
         // The dump file must exist and contain some bytes (CBOR envelope).
@@ -4562,7 +4663,11 @@ mod tests {
         let dump_path = dir.path().join("oom_hook_test.dump");
 
         // Must not panic on stable or nightly.
-        install_oom_hook(Some(&dump_path), Some(30));
+        install_oom_hook(
+            Some(&dump_path),
+            Some(30),
+            dreamvm_config::CrashdumpFormat::Both,
+        );
 
         // The global OnceLock must now hold a value (path was set).
         // Note: if this test runs after another test that also called
@@ -4922,6 +5027,7 @@ mod tests {
             shutdown_time: None,
             healthz_addr: None,
             check: false,
+            crashdump_format: None,
             erl_flags: Vec::new(),
         }
     }
@@ -5061,10 +5167,7 @@ mod tests {
         tuples
             .iter()
             .rev()
-            .find(|(a, k, _)| {
-                a == app
-                    && matches!(k, EtfTerm::Atom(at) if at.as_str() == key)
-            })
+            .find(|(a, k, _)| a == app && matches!(k, EtfTerm::Atom(at) if at.as_str() == key))
             .and_then(|(_, _, v)| match v {
                 EtfTerm::SmallInteger(n) => Some(*n as i64),
                 EtfTerm::Integer(n) => Some(*n as i64),
@@ -5133,9 +5236,21 @@ mod tests {
         let tuples = collect_daemon_env_tuples(&args, None)
             .unwrap_or_else(|e| panic!("collect_daemon_env_tuples failed: {}", e.message));
 
-        assert_eq!(last_int_for(&tuples, "appa", "x"), Some(1), "appa.x from first file");
-        assert_eq!(last_int_for(&tuples, "appb", "y"), Some(2), "appb.y from second file");
-        assert_eq!(last_int_for(&tuples, "appc", "z"), Some(3), "appc.z from third file");
+        assert_eq!(
+            last_int_for(&tuples, "appa", "x"),
+            Some(1),
+            "appa.x from first file"
+        );
+        assert_eq!(
+            last_int_for(&tuples, "appb", "y"),
+            Some(2),
+            "appb.y from second file"
+        );
+        assert_eq!(
+            last_int_for(&tuples, "appc", "z"),
+            Some(3),
+            "appc.z from third file"
+        );
     }
 
     /// -config in erl_flags is appended after --sys-config, so its tuples

@@ -214,3 +214,87 @@ fn fill_crashdump_on_fresh_scheduler_is_valid() {
     let back = read_crashdump(buf.as_slice()).expect("read");
     assert_eq!(back.magic, dreamvm_logging::crashdump::CRASHDUMP_MAGIC);
 }
+
+/// `emit_text` on a live-VM-populated dump produces a valid OTP text crash
+/// dump: `=erl_crash_dump:0.5` header, `=end` terminator, at least one
+/// `=proc:` section, and at least one `=mod:` section.
+///
+/// This test uses the same real-VM setup as `fill_crashdump_populates_*` (the
+/// factorial fixture) to verify the text emit path against data populated from
+/// actual scheduler introspection, not a hand-crafted dump.
+///
+/// ## Format references
+///
+/// - `erts/emulator/beam/erl_crash_dump.c::do_crash_dump` -- the header and
+///   terminator (`=erl_crash_dump:0.5`, `=end`).
+/// - `erts/emulator/beam/break.c::print_process_info` -- the `=proc:` section.
+/// - `erts/emulator/beam/break.c` module loop (~line 521) -- the `=mod:` section.
+/// - `lib/observer/src/crashdump_viewer.erl::tag_to_atom` -- consumer.
+///
+/// ## Why this is not a differential oracle test
+///
+/// The OTP text format is tested here for structural correctness only. A
+/// differential oracle against C BEAM's `erl_crash.dump` is not feasible from
+/// this harness (C BEAM would need to be running), and is not required by
+/// ADR 0008 (the oracle discipline applies to BEAM behaviour on `.beam`
+/// inputs, not to crash-dump format).
+#[test]
+fn emit_text_from_live_scheduler_produces_valid_otp_format() {
+    let sched = run_factorial_and_keep_scheduler();
+
+    let mut dump = CrashDump::new(
+        "test text emit",
+        "2026-06-06T00:00:00Z",
+        "DREAM test [64-bit]",
+    );
+    dump.capture_recent_log();
+    sched.fill_crashdump(&mut dump);
+
+    // Emit the OTP text format into a Vec<u8>.
+    let text = dreamvm_logging::crashdump_to_text(&dump);
+
+    // --- Required: OTP file magic ---
+    // `erl_crash_dump.c::do_crash_dump` line ~566:
+    //   erts_cbprintf(to, to_arg, "=erl_crash_dump:0.5\n%s", ctime(&now));
+    assert!(
+        text.starts_with("=erl_crash_dump:0.5\n"),
+        "first line must be the OTP magic header; got:\n{text}"
+    );
+
+    // --- Required: OTP terminator ---
+    // `erl_crash_dump.c::do_crash_dump` line ~693:
+    //   erts_cbprintf(to, to_arg, "=end\n");
+    // `crashdump_viewer.erl` tag_to_atom("end") -> ?ende.
+    let last = text.lines().filter(|l| !l.is_empty()).last().unwrap_or("");
+    assert_eq!(
+        last, "=end",
+        "last non-empty line must be `=end`; got: {last:?}"
+    );
+
+    // --- Required: at least one =mod: section ---
+    // `break.c` module loop: `=mod:factorial` must appear since we loaded
+    // factorial.beam via the real scheduler.
+    assert!(
+        text.contains("=mod:"),
+        "text dump must contain at least one =mod: section;\ngot:\n{text}"
+    );
+    assert!(
+        text.contains("=mod:factorial"),
+        "text dump must contain =mod:factorial (the loaded module);\ngot:\n{text}"
+    );
+
+    // --- Required: at least one =proc: section (if any processes exist) ---
+    // After factorial:fact(10) exits, the process table may be empty (the
+    // process was cleaned up). We only assert =proc: is present when the
+    // dump actually has processes.
+    if !dump.processes.is_empty() {
+        assert!(
+            text.contains("=proc:"),
+            "text dump must contain =proc: when processes are present;\ngot:\n{text}"
+        );
+    }
+
+    // Slogan and system version must appear in the header block.
+    assert!(text.contains("Slogan: test text emit"), "{text}");
+    assert!(text.contains("System version: DREAM test [64-bit]"), "{text}");
+}
