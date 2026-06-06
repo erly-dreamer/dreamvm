@@ -218,10 +218,11 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `erts_internal:breakpoint/4`, `erts_internal:notify_breakpoint_hit/3`.
   Back the `erl_debugger` kernel module (OTP 28+ process-level
   debugger).
-- Cross-process token propagation for `seq_trace` (send/receive
-  tag passing). The BIF surface + per-process token storage landed;
-  propagation is the deferred half. Required for `:dbg` distributed
-  causality tracing.
+- Cross-node seq_trace token propagation: local-node send/receive
+  propagation landed (v0.6); remote sends carry no token. Wire
+  `DOP_SEQ_TRACE_TOKEN` augmentation on the dist wire so tokens
+  survive cross-node hops. Required for full `:dbg` distributed
+  causality tracing in clustered deployments.
 - `erlang:system_info` time-keys (`start_time`, `end_time`,
   `time_warp_mode`, `time_correction`, `time_offset`,
   `os_monotonic_time_source`, `os_system_time_source`). `start_time`

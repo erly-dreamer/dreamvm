@@ -5,11 +5,16 @@
 //! receive, and print. Subsystems like `dbg` and OTP system-event capture
 //! depend on the API surface being defined.
 //!
-//! DREAM stores the token on `ProcessFlags::seq_trace_token`. Propagation
-//! across send/receive is not yet wired -- the token is per-process state
-//! only at v0.6. `seq_trace_info/1` reads back the stored values
+//! DREAM stores the token on `ProcessFlags::seq_trace_token`. Local-node
+//! propagation across send/receive is wired at v0.6: when a process with
+//! an active token sends a message, the token (with incremented serial) is
+//! embedded in the message envelope; the receiver installs it on
+//! `remove_message`. `seq_trace_info/1` reads back the stored values
 //! BEAM-faithfully, and `seq_trace_print/{1,2}` returns `false` when no
 //! token is set (matching OTP's behaviour for an inactive print flag).
+//!
+//! Cross-node propagation (DOP_SEQ_TRACE_TOKEN augmentation on the dist
+//! wire) is a follow-on backlog entry; remote sends carry no token.
 //!
 //! OTP source:
 //! - `erts/preloaded/src/erlang.erl::seq_trace/2`, `seq_trace_print/1,2`,
@@ -411,5 +416,221 @@ mod tests {
         let res =
             bif_seq_trace_print_2_inner(&caller, Term(Repr::Int(7)), nil(), &mut table).unwrap();
         assert!(matches!(&res.0, Repr::Atom(a) if a.atom().as_str() == "true"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Token propagation -- send path
+    //
+    // These tests exercise the table-level token embedding in
+    // `ProcessTable::deliver_send`. The receive-side installation
+    // (`op_remove_message` calling `pop_mailbox_token` +
+    // `apply_inbound_seq_trace_token`) is exercised at the interpreter level
+    // via the seq_trace integration tests in `dreamvm-sched`.
+    //
+    // OTP source: `erl_message.c:739` (send side), `msg_instrs.tab:179`
+    // (receive side).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn send_with_token_embeds_token_in_message_slot() {
+        // Sender A sets label=42, sends to receiver B. The message in B's
+        // mailbox_tokens queue must carry the token with label=42.
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(atom_table);
+        let sender_pid = table.spawn(SpawnOpts::default());
+        let recvr_pid = table.spawn(SpawnOpts::default());
+
+        let sender = Pid::new(sender_pid.clone());
+
+        // Set label=42 on sender.
+        bif_seq_trace_2_inner(&sender, atom("label"), Term(Repr::Int(42)), &mut table).unwrap();
+
+        // Send a message from sender to receiver.
+        let msg = Term(Repr::Int(99));
+        let to = Term(Repr::Pid(dreamvm_term::Pid::new(recvr_pid.clone())));
+        table
+            .deliver_send(&sender_pid, &to, msg, false)
+            .expect("deliver_send");
+
+        // Inspect the receiver's mailbox_tokens queue.
+        let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
+        assert_eq!(
+            recv_proc.mailbox.len(),
+            1,
+            "receiver must have one message"
+        );
+        let token = recv_proc
+            .mailbox_tokens
+            .front()
+            .cloned()
+            .flatten()
+            .expect("token must be Some");
+        assert_eq!(
+            token.label, 42,
+            "embedded token must carry sender's label"
+        );
+        // OTP: serial_prev = old serial_curr (0), serial_curr = 1 (incremented).
+        assert_eq!(token.serial_prev, 0, "serial_prev must be 0 (pre-send value)");
+        assert_eq!(token.serial_curr, 1, "serial_curr must be 1 after first send");
+    }
+
+    #[test]
+    fn sender_serial_increments_on_each_send() {
+        // Send twice from the same sender. The serial embedded in the second
+        // message must be 2; the sender's own serial advances each time.
+        //
+        // OTP: `seq_trace_update_serial` increments `seq_trace_clock` on
+        // every send (`erl_trace.c:936`).
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(atom_table);
+        let sender_pid = table.spawn(SpawnOpts::default());
+        let recvr_pid = table.spawn(SpawnOpts::default());
+
+        let sender = Pid::new(sender_pid.clone());
+        let to = Term(Repr::Pid(dreamvm_term::Pid::new(recvr_pid.clone())));
+
+        bif_seq_trace_2_inner(&sender, atom("label"), Term(Repr::Int(7)), &mut table).unwrap();
+
+        // First send.
+        table
+            .deliver_send(&sender_pid, &to, Term(Repr::Int(1)), false)
+            .unwrap();
+        // Second send.
+        table
+            .deliver_send(&sender_pid, &to, Term(Repr::Int(2)), false)
+            .unwrap();
+
+        let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
+        assert_eq!(recv_proc.mailbox.len(), 2);
+
+        let tok1 = recv_proc.mailbox_tokens[0].as_ref().expect("msg1 token");
+        let tok2 = recv_proc.mailbox_tokens[1].as_ref().expect("msg2 token");
+
+        assert_eq!(tok1.serial_curr, 1, "first msg serial_curr=1");
+        assert_eq!(tok1.serial_prev, 0, "first msg serial_prev=0");
+        assert_eq!(tok2.serial_curr, 2, "second msg serial_curr=2");
+        assert_eq!(tok2.serial_prev, 1, "second msg serial_prev=1");
+    }
+
+    #[test]
+    fn receive_side_installs_token_on_process() {
+        // Simulate the receive path by manually calling the two methods that
+        // `op_remove_message` calls: `mailbox.consume_current()` +
+        // `pop_mailbox_token()` + `apply_inbound_seq_trace_token()`.
+        //
+        // Verifies that after consuming the message the receiver has a token
+        // with the sender's label and that its serial counters are updated per
+        // OTP `msg_instrs.tab:195-199`.
+        //
+        // OTP source: `emu/msg_instrs.tab:179-199`.
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(atom_table);
+        let sender_pid = table.spawn(SpawnOpts::default());
+        let recvr_pid = table.spawn(SpawnOpts::default());
+
+        let sender = Pid::new(sender_pid.clone());
+        let to = Term(Repr::Pid(dreamvm_term::Pid::new(recvr_pid.clone())));
+
+        bif_seq_trace_2_inner(&sender, atom("label"), Term(Repr::Int(55)), &mut table).unwrap();
+        table
+            .deliver_send(&sender_pid, &to, Term(Repr::Int(0)), false)
+            .unwrap();
+
+        // Simulate op_remove_message on the receiver.
+        let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
+        recv_proc.mailbox.consume_current();
+        let inbound = recv_proc.pop_mailbox_token();
+        assert!(inbound.is_some(), "inbound token must be Some");
+        recv_proc.apply_inbound_seq_trace_token(inbound.unwrap());
+
+        // Verify receiver's seq_trace_token was installed.
+        let tok = recv_proc
+            .flags
+            .seq_trace_token
+            .as_ref()
+            .expect("receiver must have a token after receive");
+
+        assert_eq!(tok.label, 55, "receiver token carries sender label");
+        // OTP msg_instrs.tab:195: lastcnt <- serial_curr of the arriving token
+        // (which was 1 after the sender's first send).
+        // In DREAM: serial_prev = arriving_serial (1), serial_curr stays >= 1.
+        assert_eq!(tok.serial_prev, 1, "serial_prev set to arriving serial");
+        assert!(tok.serial_curr >= 1, "serial_curr at least 1");
+    }
+
+    #[test]
+    fn abc_chain_serial_increments() {
+        // A -> B -> C chain: B receives from A (gets token), then sends to C.
+        // C's message should have serial=2 (A's send was serial=1, B's serial
+        // is advanced to 2 when it sends to C).
+        //
+        // OTP: each process's `seq_trace_clock` increments independently on
+        // every send (`erl_trace.c:937`).
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(atom_table);
+        let a_pid = table.spawn(SpawnOpts::default());
+        let b_pid = table.spawn(SpawnOpts::default());
+        let c_pid = table.spawn(SpawnOpts::default());
+
+        let a = Pid::new(a_pid.clone());
+        let to_b = Term(Repr::Pid(dreamvm_term::Pid::new(b_pid.clone())));
+        let to_c = Term(Repr::Pid(dreamvm_term::Pid::new(c_pid.clone())));
+
+        // A sets label=99 and sends to B (A's send: serial 0->1).
+        bif_seq_trace_2_inner(&a, atom("label"), Term(Repr::Int(99)), &mut table).unwrap();
+        table
+            .deliver_send(&a_pid, &to_b, Term(Repr::Int(1)), false)
+            .unwrap();
+
+        // B receives the message: install A's token (serial_curr=1).
+        {
+            let b_proc = table.get_mut(&b_pid).expect("B exists");
+            b_proc.mailbox.consume_current();
+            let tok = b_proc.pop_mailbox_token().expect("B has token");
+            b_proc.apply_inbound_seq_trace_token(tok);
+            // B now has serial_curr=1, serial_prev=1.
+            let b_tok = b_proc.flags.seq_trace_token.as_ref().unwrap();
+            assert_eq!(b_tok.serial_curr, 1, "B's serial_curr after receive");
+        }
+
+        // B sends to C (B's send: serial 1->2).
+        table
+            .deliver_send(&b_pid, &to_c, Term(Repr::Int(2)), false)
+            .unwrap();
+
+        // C's mailbox_tokens must have serial_curr=2.
+        let c_proc = table.get_mut(&c_pid).expect("C exists");
+        let c_tok = c_proc
+            .mailbox_tokens
+            .front()
+            .cloned()
+            .flatten()
+            .expect("C has token");
+        assert_eq!(
+            c_tok.label, 99,
+            "token label propagates through the chain"
+        );
+        assert_eq!(c_tok.serial_curr, 2, "C's message has serial=2");
+        assert_eq!(c_tok.serial_prev, 1, "C's message serial_prev=1 (B's pre-send)");
+    }
+
+    #[test]
+    fn send_without_token_leaves_none_in_slot() {
+        // A process with no seq_trace token sends a message. The receiver's
+        // mailbox_tokens slot must be None (no token attached).
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(atom_table);
+        let sender_pid = table.spawn(SpawnOpts::default());
+        let recvr_pid = table.spawn(SpawnOpts::default());
+
+        let to = Term(Repr::Pid(dreamvm_term::Pid::new(recvr_pid.clone())));
+        table
+            .deliver_send(&sender_pid, &to, Term(Repr::Int(42)), false)
+            .unwrap();
+
+        let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
+        let slot = recv_proc.mailbox_tokens.front().cloned();
+        // Slot exists but contains None (no token on this message).
+        assert_eq!(slot, Some(None), "untokenised send must produce None slot");
     }
 }
