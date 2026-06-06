@@ -4373,24 +4373,58 @@ impl Scheduler {
 
         // Loaded-module snapshot.
         //
-        // `CodeServer::module_snapshot` iterates the two-version registry and
-        // returns one entry per registered module. Code size is approximated
-        // from the instruction count (each IR instruction = one machine word).
+        // Two sources cover the complete set of modules the VM can dispatch to:
+        //
+        // 1. `code_server`: the two-version registry (current + old). Populated
+        //    by the boot path via `ensure_loaded` / `primLoad`. Includes old
+        //    generations awaiting purge. Code size estimated from instruction
+        //    count (each IR instruction = 1 machine word = 8 bytes on 64-bit).
+        //
+        // 2. `module_table`: the interpreter dispatch table. Populated by
+        //    `register_module` (the direct-load path used for the boot driver,
+        //    tests, and any future in-memory load that bypasses `code_server`).
+        //    A module in `module_table` but not `code_server` appears here with
+        //    `old_size_bytes: None`.
+        //
+        // The two sets overlap in production (boot populates both). The union
+        // ensures the dump is complete under all load paths.
         //
         // OTP: "Loaded Module Information" in `erl_crash.dump` is written by
         // `print_loaded_modules` in `erl_crash_dump.c`, which walks the code
         // index emitting `=mod:<name>` sections with "Current size" and "Old
         // size" byte counts.
-        dump.modules = self
-            .code_server
-            .module_snapshot()
-            .into_iter()
-            .map(|m| ModuleInfo {
-                name: m.name,
-                current_size_bytes: m.current_size_bytes,
-                old_size_bytes: m.old_size_bytes,
-            })
-            .collect();
+        {
+            use std::collections::HashSet;
+
+            let mut modules: Vec<ModuleInfo> = self
+                .code_server
+                .module_snapshot()
+                .into_iter()
+                .map(|m| ModuleInfo {
+                    name: m.name,
+                    current_size_bytes: m.current_size_bytes,
+                    old_size_bytes: m.old_size_bytes,
+                })
+                .collect();
+
+            // Collect names already covered by code_server to avoid duplicates.
+            let covered: HashSet<String> = modules.iter().map(|m| m.name.clone()).collect();
+
+            // Supplement from the interpreter dispatch table: modules loaded
+            // via `register_module` that did not go through `code_server`.
+            for (_, dm) in self.module_table.iter() {
+                let name = dm.name.atom().as_str().to_owned();
+                if !covered.contains(&name) {
+                    let size_bytes = (dm.instructions.len() * std::mem::size_of::<usize>()) as u64;
+                    modules.push(ModuleInfo {
+                        name,
+                        current_size_bytes: Some(size_bytes),
+                        old_size_bytes: None,
+                    });
+                }
+            }
+            dump.modules = modules;
+        }
 
         // ETS table snapshot.
         dump.ets_tables = self
