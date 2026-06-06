@@ -65,6 +65,8 @@
 //! | `erts_internal:notify_breakpoint_hit/3` | STUB | Returns `ok` |
 //! | `erts_internal:mc_iterator/1` | WIRED (elsewhere) | MAP-comprehension iterator; lives in `dreamvm-bif-maps` |
 //! | `erts_internal:mc_refill/1` | WIRED (elsewhere) | MAP-comprehension refill; lives in `dreamvm-bif-maps` |
+//! | `erts_internal:prepare_loading/2` | WIRED | Validates .beam bytes; returns opaque prepared-code handle |
+//! | `erts_internal:check_process_code/3` | WIRED | Returns false (DREAM has no old-code tracking) |
 //!
 //! ### MISSING -- not yet implemented (deferred with engineering reason)
 //!
@@ -79,7 +81,7 @@
 //! | `erts_internal:port_info/1,2` | Port |
 //! | `erts_internal:await_port_send_result/3` | Port |
 //! | `erts_internal:garbage_collect/1` | Needs process table; interp-layer BIF |
-//! | `erts_internal:check_process_code/1,3` | Code loading lifecycle; interp-layer |
+//! | `erts_internal:check_process_code/1` | Code loading lifecycle; 3-arg form WIRED above |
 //! | `erts_internal:check_dirty_process_code/2` | Dirty schedulers (v0.6-OUT) |
 //! | `erts_internal:is_process_executing_dirty/1` | Dirty schedulers (v0.6-OUT) |
 //! | `erts_internal:dirty_process_handle_signals/1` | Dirty schedulers (v0.6-OUT) |
@@ -112,7 +114,7 @@
 //! | `erts_internal:dist_spawn_request/4` | Dist spawn; dist-layer |
 //! | `erts_internal:dist_spawn_init/1` | Dist spawn; dist-layer |
 //! | `erts_internal:crasher/6` | OTP internal crash facility |
-//! | `erts_internal:prepare_loading/2` | Code loading; already on `erlang:` |
+//! | `erts_internal:prepare_loading/2` | WIRED -- see LANDED HERE above |
 //! | `erts_internal:spawn_system_process/3` | System processes; v0.6 deferred |
 //! | `erts_internal:ets_lookup_binary_info/2` | ETS binary info; ETS-layer |
 //! | `erts_internal:ets_super_user/1` | ETS super user; ETS-layer |
@@ -134,7 +136,8 @@
 //! - WIRED via `crate::trace` (Chain B): trace/3, trace/4, trace_pattern/3,
 //!   trace_pattern/4, trace_info/2, system_monitor/1 (read), system_monitor/3
 //!   (write) -- 7 additional entries promoted from stub to real.
-//! - MISSING (deferred with reason):  ~42
+//! - WIRED via task #113: prepare_loading/2, check_process_code/3 -- 2 additional.
+//! - MISSING (deferred with reason):  ~40
 //!
 //! The 27 landed here cover all BIFs called by auto-loaded OTP modules that
 //! DREAM runs: `atomics.erl`, `erlang.erl` (binary_to_integer path, time,
@@ -1175,6 +1178,102 @@ pub fn bif_erts_internal_notify_breakpoint_hit(
 // map / map-iterator inputs.
 
 // ---------------------------------------------------------------------------
+// erts_internal:prepare_loading/2  (task #113)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:prepare_loading(Module, Code) -> PreparedCode | {error, Reason}`.
+///
+/// The real BIF that `erlang:prepare_loading/2` calls after optional
+/// decompression (see `erts/preloaded/src/erlang.erl:prepare_loading_1/2`).
+/// Validates that the .beam bytes are structurally loadable for `Module`,
+/// and returns an opaque `PreparedCode` handle on success.
+///
+/// DREAM representation: the handle is the sentinel tuple
+/// `{'$dream_prepared_code', Module, Code}`, identical to what
+/// `erlang:prepare_loading/2` already uses.  That tuple is round-trippable
+/// through the term heap and is recognised by `erlang:has_prepared_code_on_load/1`
+/// and `erlang:finish_loading/1`.
+///
+/// Returns `{error, badfile}` (no raise) on parse failure.  OTP returns
+/// `{error, {Module, Reason}}` with a more detailed reason atom; `badfile`
+/// is sufficient for all boot-path consumers, which only branch on
+/// success/failure.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:1086` (NIF stub);
+/// `erts/preloaded/src/erlang.erl:5449` (`prepare_loading_1/2` calls
+/// `erts_internal:prepare_loading/2`); `erts/emulator/beam/erl_bif_code.c`
+/// (`prepare_loading_2`).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "prepare_loading",
+    arity = 2,
+    cost = 10
+)]
+pub fn bif_erts_internal_prepare_loading(module: Term, code: Term) -> Result<Term, Exception> {
+    // First arg must be an atom (the module name).
+    if !matches!(&module.0, Repr::Atom(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+    // Second arg must be a binary (the .beam bytes).
+    let bytes = match &code.0 {
+        Repr::Binary(b) => b.clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    // Validate by parsing.  A failure here is not raised -- OTP contract is
+    // `{error, badfile}`.
+    if dreamvm_loader::parse_beam(&bytes).is_err() {
+        let badfile = atom_named("badfile");
+        return Ok(Term(Repr::Tuple(vec![atom_named("error"), badfile])));
+    }
+
+    // Return the opaque sentinel tuple.  Same shape as erlang:prepare_loading/2
+    // so that has_prepared_code_on_load/1 and finish_loading/1 can consume it
+    // from either call path.
+    let sentinel = atom_named("$dream_prepared_code");
+    Ok(Term(Repr::Tuple(vec![sentinel, module, code])))
+}
+
+// ---------------------------------------------------------------------------
+// erts_internal:check_process_code/3  (task #113)
+// ---------------------------------------------------------------------------
+
+/// `erts_internal:check_process_code(Pid, Module, OptionList) -> boolean() | aborted`.
+///
+/// Returns `true` if `Pid` has any stack frame in `Module` that belongs to
+/// "old code" (a previous version of the module that was reloaded and not yet
+/// purged), `false` otherwise.
+///
+/// DREAM does not track old-code frames per process -- every reload replaces
+/// the active code atomically without a concurrent-purge window.  This
+/// function therefore always returns `false`, which is the correct answer for
+/// DREAM's current code-loading model.
+///
+/// The 1-argument form `erts_internal:check_process_code/1` (self-check,
+/// called when the request is synchronous and `Pid == self()`) is left in the
+/// MISSING table; it hits the same no-old-code invariant and can be wired
+/// trivially when a caller surfaces it.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:311`
+/// (`check_process_code/3`); `erts/emulator/beam/erl_bif_code.c`
+/// (`check_process_code_3`).
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "check_process_code",
+    arity = 3,
+    cost = 1
+)]
+pub fn bif_erts_internal_check_process_code(
+    _pid: Term,
+    _module: Term,
+    _options: Term,
+) -> Result<Term, Exception> {
+    // DREAM has no old-code tracking: no process ever holds a frame in old
+    // code.  Return false unconditionally.
+    Ok(atom_false())
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -1571,4 +1670,76 @@ mod tests {
 
     // mc_iterator / mc_refill moved to dreamvm-bif-maps -- see the note
     // above the test module.
+
+    // ---- erts_internal:prepare_loading/2 (task #113) ----
+
+    /// prepare_loading with valid .beam bytes returns an opaque sentinel tuple,
+    /// not an error.
+    #[test]
+    fn prepare_loading_valid_beam_returns_handle() {
+        let mod_name = atom_named("factorial");
+        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let beam_term = Term(Repr::Binary(bytes.to_vec()));
+        let r = bif_erts_internal_prepare_loading_inner(mod_name, beam_term).unwrap();
+        // Must NOT be {error, _}.
+        if let Repr::Tuple(elems) = &r.0 {
+            assert_ne!(
+                elems.first(),
+                Some(&atom_named("error")),
+                "prepare_loading with valid .beam must not return {{error, _}}"
+            );
+            // Must be the sentinel tuple with 3 elements.
+            assert_eq!(elems.len(), 3, "handle must be a 3-tuple");
+            assert_eq!(elems[0], atom_named("$dream_prepared_code"));
+        } else {
+            panic!("prepare_loading must return a tuple, got {:?}", r);
+        }
+    }
+
+    /// prepare_loading with garbage bytes returns {error, badfile}.
+    #[test]
+    fn prepare_loading_garbage_returns_error_badfile() {
+        let mod_name = atom_named("whatever");
+        let junk = Term(Repr::Binary(b"not a beam file at all".to_vec()));
+        let r = bif_erts_internal_prepare_loading_inner(mod_name, junk).unwrap();
+        if let Repr::Tuple(elems) = &r.0 {
+            assert_eq!(elems.len(), 2);
+            assert_eq!(elems[0], atom_named("error"));
+            assert_eq!(elems[1], atom_named("badfile"));
+        } else {
+            panic!(
+                "prepare_loading with garbage must return {{error, badfile}}, got {:?}",
+                r
+            );
+        }
+    }
+
+    /// prepare_loading with a non-atom module raises badarg.
+    #[test]
+    fn prepare_loading_non_atom_module_is_badarg() {
+        let not_atom = int(42);
+        let junk = Term(Repr::Binary(b"irrelevant".to_vec()));
+        assert!(bif_erts_internal_prepare_loading_inner(not_atom, junk).is_err());
+    }
+
+    /// prepare_loading with a non-binary code raises badarg.
+    #[test]
+    fn prepare_loading_non_binary_code_is_badarg() {
+        let m = atom_named("foo");
+        let not_binary = int(0);
+        assert!(bif_erts_internal_prepare_loading_inner(m, not_binary).is_err());
+    }
+
+    // ---- erts_internal:check_process_code/3 (task #113) ----
+
+    /// check_process_code always returns false: DREAM has no old-code frames.
+    #[test]
+    fn check_process_code_returns_false() {
+        // Use a dummy integer as Pid -- the BIF ignores all three args.
+        let pid = int(0);
+        let module = atom_named("some_module");
+        let opts = nil();
+        let r = bif_erts_internal_check_process_code_inner(pid, module, opts).unwrap();
+        assert_eq!(r, atom_false(), "check_process_code must return false");
+    }
 }

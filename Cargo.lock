@@ -1104,6 +1104,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-process",
  "dreamvm-term",
+ "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "dreamvm-timer",
  "erly-beam-format",
