@@ -205,12 +205,9 @@ Per `docs/stewardship/scope-and-completeness.md`:
   collision gap).
 - **Tracer side, still open**: IP-tracer port wiring; `call_time`
   per-MFA accumulator (`:eprof` substrate). DEFERRED.
-- `erlang:ports/0` (return list of all open ports).
 - `erlang:port_info/{1,2}` extended keys (`registered_name`,
   `monitored_by`, etc.). The interp intercept handles the common
   keys; full key coverage matching OTP is the open scope.
-- `erlang:process_info/1` (arity 1, all-keys form; only `/2` is
-  registered).
 - `erlang:system_info` missing keys: `atom_count`, `atom_limit`,
   `ets_count`, `ets_limit`, `port_count`, `port_limit`, `memory`,
   `allocated_areas`, `lock_counters`, `microstate_accounting`,
@@ -231,16 +228,10 @@ Per `docs/stewardship/scope-and-completeness.md`:
   The BIF is registered; the option arm needs handling. Used by
   `global:lock_on_known_node_known/2` (multi-node sync path).
   OTP source: `bif.c::monitor_node_3`.
-- `erlang:seq_trace/{1,2}`, `seq_trace_print/{1,2}`,
-  `seq_trace_info/1` -- underlying `seq_trace` kernel module. Used
-  by `dbg`, `ttb`, distributed causality tracing.
-- `erlang:processes_iterator/0`, `erlang:processes_next/1` --
-  OTP 28+ chunked process-table iteration.
-- `erlang:link/2` -- 2-arity form with options (OTP 28+, `priority`
-  option).
-- `erlang:dist_ctrl_*` family (6 BIFs) -- hooks for custom
-  distribution transports. DREAM bypasses; auto-loaded OTP dist
-  modules calling them silently undef.
+- Cross-process token propagation for `seq_trace` (send/receive
+  tag passing). The BIF surface + per-process token storage landed;
+  propagation is the deferred half. Required for `:dbg` distributed
+  causality tracing.
 - `erlang:system_info` time-keys (`start_time`, `end_time`,
   `time_warp_mode`, `time_correction`, `time_offset`,
   `os_monotonic_time_source`, `os_system_time_source`). `start_time`
@@ -252,9 +243,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - **Zero-length cookie startup warning/error.** If no cookie
   configured AND `~/.erlang.cookie` fallback fails, warn loudly
   (open authentication is a silent security failure).
-- **Cookie warn-on-missing path** as an opt-in mode. The auto-mint
-  path won out at cherry-pick time; production deploys may want
-  the loud warn variant back.
 - `erlang:system_flag/2` real surface: `fullsweep_after`,
   `min_heap_size`, `min_bin_vheap_size`, `backtrace_depth`,
   `cpu_topology`, `schedulers_online`, `microstate_accounting`
@@ -333,8 +321,6 @@ exists, these need wiring):
   harmless at boot but wrong after hot-restart.
 - `erts_internal:term_to_string/2` (arity 2) ignores `Limit` arg.
 
-- `erts_debug:flat_size/1`, `erts_debug:size/1` -- term word-size
-  calculators for memory analysis tools.
 
 ## Stdlib BIFs
 
@@ -725,6 +711,13 @@ exists, these need wiring):
 
 ## Test discipline / oracles
 
+- **`two_sessions_with_different_patterns_each_receive_own_events`
+  is flaky** under parallel test execution; trace registry global
+  state contention. Passes in isolation. Root fix is per-VM
+  isolation Phase 2 (TRACE_REGISTRY is on the per-VM struct now,
+  but the test harness shares VmRegistries across tests). Workaround:
+  `cargo test ... -- --test-threads=1` for trace tests, or serialize
+  via `serial_test` per-binary mutex.
 - HO BIF differential oracle (lists + maps; 16 others).
 - Atom-table differential oracle.
 - Standalone `gen-exception-oracle` xtask.
