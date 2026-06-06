@@ -84,4 +84,24 @@ pub enum DistError {
         /// Human-readable description of the unsupported shape.
         reason: &'static str,
     },
+
+    /// A peer node attempted to intern more atoms than the local table allows.
+    ///
+    /// Raised when `AtomTableError::CapExceeded` occurs during distribution
+    /// frame decoding -- a misbehaving or malicious peer could otherwise exhaust
+    /// the atom table by sending frames containing many novel atom names.
+    ///
+    /// The distribution receive loop should close the connection cleanly when
+    /// it sees this error, emitting a `tracing::warn!` with the peer name before
+    /// doing so. This prevents a single flooded peer from bringing down the VM.
+    ///
+    /// OTP reference: `erts/emulator/beam/external.c` `erts_atom_put` returns
+    /// `THE_NON_VALUE` when the atom table is full; the dist frame decoder
+    /// propagates that as a decode error and the distribution controller
+    /// (`erts_dist_command/3`) tears down the connection.
+    #[error("atom table cap exceeded during distribution frame decoding (cap: {cap})")]
+    AtomCapExceeded {
+        /// The atom table capacity that was hit.
+        cap: usize,
+    },
 }

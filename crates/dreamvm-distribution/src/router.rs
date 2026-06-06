@@ -39,6 +39,7 @@ use erly_erldist::{SpawnOption, SpawnReplyFlags, SpawnResult};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::Pid as ErlPid;
 
+use crate::error::DistError;
 use crate::term_conv::etf_to_dream;
 
 // ---------------------------------------------------------------------------
@@ -292,6 +293,29 @@ fn pids_from_etf(t: &erly_etf::Term) -> Vec<String> {
 // collect_dist_events -- push DistEvents without touching ProcessTable
 // ---------------------------------------------------------------------------
 
+/// Thin wrapper around `etf_to_dream` for distribution frame decoding.
+///
+/// - `Ok(Some(term))`: successful conversion.
+/// - `Ok(None)`: conversion failed for a benign reason (unsupported shape,
+///   malformed bytes); the caller should silently drop the message.
+/// - `Err(DistError::AtomCapExceeded)`: the node atom table is full. The
+///   caller **must** close the peer connection rather than silently dropping
+///   the message -- a flooding peer could exhaust the table indefinitely.
+///
+/// OTP reference: `erts/emulator/beam/external.c` `erts_atom_put` returns
+/// `THE_NON_VALUE` when the table is full; `erts_dist_command/3` tears down
+/// the connection when the decode fails.
+fn etf_to_dream_checked(
+    etf: &erly_etf::Term,
+    atom_table: &Arc<AtomTable>,
+) -> Result<Option<dreamvm_term::Term>, DistError> {
+    match etf_to_dream(etf, atom_table) {
+        Ok(term) => Ok(Some(term)),
+        Err(DistError::AtomCapExceeded { .. }) => Err(DistError::AtomCapExceeded { cap: 0 }),
+        Err(_) => Ok(None), // benign error: unsupported shape, etc.
+    }
+}
+
 /// Push one decoded distribution message onto a [`DistInboxSender`] as a
 /// [`DistEvent`], without touching `ProcessTable`.
 ///
@@ -352,15 +376,22 @@ fn pids_from_etf(t: &erly_etf::Term) -> Vec<String> {
 ///
 /// # Return value
 ///
-/// `true` when at least one `DistEvent` was pushed; `false` for messages that
-/// are skipped entirely (deferred ops, unsupported variants, conversion errors,
-/// or stale-pid drops for non-monitor events).
+/// - `Ok(true)`: at least one `DistEvent` was pushed.
+/// - `Ok(false)`: the message was skipped entirely (deferred op, unsupported
+///   variant, benign conversion error, or stale-pid drop).
+/// - `Err(DistError::AtomCapExceeded)`: the node atom table is at its cap and
+///   the peer tried to intern a new atom. The caller must close the peer
+///   connection cleanly and emit a `tracing::warn!`.
+///
+/// OTP reference: `erts/emulator/beam/external.c` `erts_atom_put` -- returns
+/// `THE_NON_VALUE` when the table is full; `erts_dist_command/3` tears down
+/// the connection on decode failure.
 pub fn collect_dist_events(
     msg: &DistMessage,
     atom_table: &Arc<AtomTable>,
     inbox: &DistInboxSender,
     local_creation: u32,
-) -> bool {
+) -> Result<bool, DistError> {
     // `DistEvent` pids/refs use `dreamvm_term` wrappers (ADR 0004); `DistMessage`
     // uses `erly_symbols` types directly. `.into()` converts via the From impls
     // in `dreamvm_term::identity`. `normalize_inbound_pid` checks the creation
@@ -372,17 +403,17 @@ pub fn collect_dist_events(
         DistMessage::Send { to, message, .. } => {
             trace_pg_payload(message, "SEND", to.node().as_str(), to.id());
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: drop silently
+                return Ok(false); // stale pid: drop silently
             };
-            match etf_to_dream(message, atom_table) {
-                Ok(dream_msg) => {
+            match etf_to_dream_checked(message, atom_table)? {
+                Some(dream_msg) => {
                     inbox.push(DistEvent::Send {
                         to: normalized_to.into(),
                         msg: dream_msg,
                     });
-                    true
+                    Ok(true)
                 }
-                Err(_) => false,
+                None => Ok(false),
             }
         }
 
@@ -392,17 +423,17 @@ pub fn collect_dist_events(
         DistMessage::SendSender { to, message, .. } => {
             trace_pg_payload(message, "SEND_SENDER", to.node().as_str(), to.id());
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: drop silently
+                return Ok(false); // stale pid: drop silently
             };
-            match etf_to_dream(message, atom_table) {
-                Ok(dream_msg) => {
+            match etf_to_dream_checked(message, atom_table)? {
+                Some(dream_msg) => {
                     inbox.push(DistEvent::Send {
                         to: normalized_to.into(),
                         msg: dream_msg,
                     });
-                    true
+                    Ok(true)
                 }
-                Err(_) => false,
+                None => Ok(false),
             }
         }
 
@@ -430,7 +461,7 @@ pub fn collect_dist_events(
         } => {
             // Early-exit: unknown name -> cannot resolve -> skip ETF decode.
             if atom_table.by_name(to_name.as_str()).is_none() {
-                return false;
+                return Ok(false);
             }
             trace_pg_payload(message, "REG_SEND", to_name.as_str(), 0);
             match etf_to_dream(message, atom_table) {
@@ -439,9 +470,14 @@ pub fn collect_dist_events(
                         to_name: to_name.as_str().to_owned(),
                         msg: dream_msg,
                     });
-                    true
+                    Ok(true)
                 }
-                Err(_) => false,
+                Err(e) => {
+                    if matches!(e, DistError::AtomCapExceeded { .. }) {
+                        return Err(e);
+                    }
+                    Ok(false)
+                }
             }
         }
 
@@ -458,7 +494,7 @@ pub fn collect_dist_events(
             from, to, reason, ..
         } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: drop silently
+                return Ok(false); // stale pid: drop silently
             };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
@@ -468,7 +504,7 @@ pub fn collect_dist_events(
                 reason: reason_term,
                 link_exit: true,
             });
-            true
+            Ok(true)
         }
 
         // -------------------------------------------------------------------
@@ -478,7 +514,7 @@ pub fn collect_dist_events(
             from, to, reason, ..
         } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: drop silently
+                return Ok(false); // stale pid: drop silently
             };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
@@ -488,7 +524,7 @@ pub fn collect_dist_events(
                 reason: reason_term,
                 link_exit: false,
             });
-            true
+            Ok(true)
         }
 
         // -------------------------------------------------------------------
@@ -498,7 +534,7 @@ pub fn collect_dist_events(
             from, to, reason, ..
         } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: drop silently
+                return Ok(false); // stale pid: drop silently
             };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
@@ -508,14 +544,14 @@ pub fn collect_dist_events(
                 reason: reason_term,
                 link_exit: true,
             });
-            true
+            Ok(true)
         }
 
         DistMessage::PayloadExit2 {
             from, to, reason, ..
         } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: drop silently
+                return Ok(false); // stale pid: drop silently
             };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
@@ -525,7 +561,7 @@ pub fn collect_dist_events(
                 reason: reason_term,
                 link_exit: false,
             });
-            true
+            Ok(true)
         }
 
         // -------------------------------------------------------------------
@@ -533,13 +569,13 @@ pub fn collect_dist_events(
         // -------------------------------------------------------------------
         DistMessage::Link { from, to } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: drop silently
+                return Ok(false); // stale pid: drop silently
             };
             inbox.push(DistEvent::Link {
                 to: normalized_to.into(),
                 from: from.clone().into(),
             });
-            true
+            Ok(true)
         }
 
         // -------------------------------------------------------------------
@@ -559,7 +595,7 @@ pub fn collect_dist_events(
                     ref_: ref_.clone().into(),
                     by: from.clone().into(),
                 });
-                true
+                Ok(true)
             }
             MonitorTarget::Name(name) => {
                 // The collect path has no ProcessTable; pass the name
@@ -573,7 +609,7 @@ pub fn collect_dist_events(
                     ref_: ref_.clone().into(),
                     by: from.clone().into(),
                 });
-                true
+                Ok(true)
             }
         },
 
@@ -591,9 +627,9 @@ pub fn collect_dist_events(
                     to: strip_creation(watched.clone()).into(),
                     ref_: ref_.clone().into(),
                 });
-                true
+                Ok(true)
             }
-            MonitorTarget::Name(_) => false,
+            MonitorTarget::Name(_) => Ok(false),
         },
 
         // -------------------------------------------------------------------
@@ -607,10 +643,10 @@ pub fn collect_dist_events(
         } => {
             let from_pid = match from {
                 MonitorTarget::Pid(p) => p.clone(),
-                MonitorTarget::Name(_) => return false,
+                MonitorTarget::Name(_) => return Ok(false),
             };
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: watcher is on a previous incarnation, drop
+                return Ok(false); // stale pid: watcher is on a previous incarnation, drop
             };
             match etf_to_dream(reason, atom_table) {
                 Ok(reason_term) => {
@@ -620,9 +656,14 @@ pub fn collect_dist_events(
                         from: from_pid.into(),
                         reason: reason_term,
                     });
-                    true
+                    Ok(true)
                 }
-                Err(_) => false,
+                Err(e) => {
+                    if matches!(e, DistError::AtomCapExceeded { .. }) {
+                        return Err(e);
+                    }
+                    Ok(false)
+                }
             }
         }
 
@@ -637,10 +678,10 @@ pub fn collect_dist_events(
         } => {
             let from_pid = match from {
                 MonitorTarget::Pid(p) => p.clone(),
-                MonitorTarget::Name(_) => return false,
+                MonitorTarget::Name(_) => return Ok(false),
             };
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: watcher is on a previous incarnation, drop
+                return Ok(false); // stale pid: watcher is on a previous incarnation, drop
             };
             match etf_to_dream(reason, atom_table) {
                 Ok(reason_term) => {
@@ -650,9 +691,14 @@ pub fn collect_dist_events(
                         from: from_pid.into(),
                         reason: reason_term,
                     });
-                    true
+                    Ok(true)
                 }
-                Err(_) => false,
+                Err(e) => {
+                    if matches!(e, DistError::AtomCapExceeded { .. }) {
+                        return Err(e);
+                    }
+                    Ok(false)
+                }
             }
         }
 
@@ -661,14 +707,14 @@ pub fn collect_dist_events(
         // -------------------------------------------------------------------
         DistMessage::UnlinkId { id, from, to } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: drop silently
+                return Ok(false); // stale pid: drop silently
             };
             inbox.push(DistEvent::Unlink {
                 to: normalized_to.into(),
                 from: from.clone().into(),
                 id: *id,
             });
-            true
+            Ok(true)
         }
 
         // -------------------------------------------------------------------
@@ -680,13 +726,13 @@ pub fn collect_dist_events(
         // -------------------------------------------------------------------
         DistMessage::GroupLeader { from, to } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: drop silently
+                return Ok(false); // stale pid: drop silently
             };
             inbox.push(DistEvent::SetGroupLeader {
                 to: normalized_to.into(),
                 leader: from.clone().into(),
             });
-            true
+            Ok(true)
         }
 
         // -------------------------------------------------------------------
@@ -706,9 +752,14 @@ pub fn collect_dist_events(
                     alias: alias.clone().into(),
                     msg: dream_msg,
                 });
-                true
+                Ok(true)
             }
-            Err(_) => false,
+            Err(e) => {
+                if matches!(e, DistError::AtomCapExceeded { .. }) {
+                    return Err(e);
+                }
+                Ok(false)
+            }
         },
 
         // -------------------------------------------------------------------
@@ -745,9 +796,14 @@ pub fn collect_dist_events(
                         args: args_term,
                         link,
                     });
-                    true
+                    Ok(true)
                 }
-                Err(_) => false,
+                Err(e) => {
+                    if matches!(e, DistError::AtomCapExceeded { .. }) {
+                        return Err(e);
+                    }
+                    Ok(false)
+                }
             }
         }
 
@@ -765,7 +821,7 @@ pub fn collect_dist_events(
             ..
         } => {
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
-                return false; // stale pid: drop silently
+                return Ok(false); // stale pid: drop silently
             };
             match result {
                 SpawnResult::Spawned(pid) => {
@@ -776,7 +832,7 @@ pub fn collect_dist_events(
                         pid: pid.clone().into(),
                         error_reason: String::new(),
                     });
-                    true
+                    Ok(true)
                 }
                 SpawnResult::Error(reason_atom) => {
                     // Use a zero pid as the error-case pid (not meaningful).
@@ -788,15 +844,15 @@ pub fn collect_dist_events(
                         pid: to_clone.into(),
                         error_reason: reason_atom.as_str().to_owned(),
                     });
-                    true
+                    Ok(true)
                 }
                 // SpawnResult is #[non_exhaustive]; future variants are unknown.
-                _ => false,
+                _ => Ok(false),
             }
         }
 
         // All other variants are skipped (deferred or no-op at this version).
-        _ => false,
+        _ => Ok(false),
     }
 }
 
@@ -3142,6 +3198,50 @@ mod tests {
     // collect_dist_events tests (task #5 chunk 2)
     // -----------------------------------------------------------------------
 
+    /// When the atom table is at its cap and a peer sends a `SEND` frame whose
+    /// message payload contains a novel atom, `collect_dist_events` returns
+    /// `Err(DistError::AtomCapExceeded)`.
+    ///
+    /// The caller (`PeerConnection::route_events`) must close the connection on
+    /// this error, preventing the peer from exhausting the node's atom table.
+    ///
+    /// OTP reference: `external.c` `erts_atom_put` returns THE_NON_VALUE when
+    /// the atom table is full; `erts_dist_command/3` tears down the connection.
+    #[test]
+    fn collect_dist_events_atom_cap_exceeded_returns_error() {
+        use std::sync::Arc;
+
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_resources::DistInbox;
+        use erly_etf::Term as EtfTerm;
+        use erly_symbols::Atom as ErlAtom;
+
+        // A tiny atom table with cap=1 and one pre-interned atom.
+        // Any novel atom will exceed the cap.
+        let at = Arc::new(AtomTable::new(1));
+        at.intern("already_here").expect("first intern fits");
+
+        let to_pid = ErlPid::new(ErlAtom::from_utf8(b"nonode@nohost").unwrap(), 1, 0, 0);
+
+        // The message payload contains a novel atom -- this will hit the cap.
+        let novel_atom = ErlAtom::from_utf8(b"totally_new_atom").unwrap();
+        let msg = DistMessage::Send {
+            to: to_pid,
+            message: EtfTerm::Atom(novel_atom),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let result = collect_dist_events(&msg, &at, &tx, 0);
+        drop(tx);
+        drop(rx);
+
+        assert!(
+            matches!(result, Err(crate::error::DistError::AtomCapExceeded { .. })),
+            "SEND with novel atom to a full atom table must return AtomCapExceeded, got: {result:?}"
+        );
+    }
+
     /// `SEND` on the wire pushes exactly one `DistEvent::Send` onto the inbox.
     ///
     /// Verifies the basic collect path: ETF conversion + strip_creation happen
@@ -3168,7 +3268,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "SEND must push a DistEvent");
@@ -3217,7 +3317,7 @@ mod tests {
             trace_token: None,
         };
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg_link, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg_link, &at, &tx, 0).unwrap();
         drop(tx);
         assert!(pushed);
         let events = rx.drain();
@@ -3244,7 +3344,7 @@ mod tests {
             trace_token: None,
         };
         let (tx2, rx2) = DistInbox::new();
-        collect_dist_events(&msg_direct, &at, &tx2, 0);
+        let _ = collect_dist_events(&msg_direct, &at, &tx2, 0);
         drop(tx2);
         let events2 = rx2.drain();
         assert!(
@@ -3354,7 +3454,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
         // The event must be dropped (name not in atom table -> can't resolve).
@@ -3605,7 +3705,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "REG_SEND with known name must push a DistEvent");
@@ -3648,7 +3748,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "LINK must push a DistEvent");
@@ -3692,7 +3792,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "UNLINK_ID must push a DistEvent");
@@ -3737,7 +3837,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "MONITOR_P with pid target must push a DistEvent");
@@ -3779,7 +3879,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "MONITOR_P with name target must push a DistEvent");
@@ -3819,7 +3919,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P with pid target must push a DistEvent");
@@ -3859,7 +3959,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
         assert!(
@@ -3896,7 +3996,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "MONITOR_P_EXIT must push a DistEvent");
@@ -3976,7 +4076,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "GROUP_LEADER must push a DistEvent");
@@ -4109,7 +4209,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 2); // local_creation=2
+        let pushed = collect_dist_events(&msg, &at, &tx, 2).unwrap(); // local_creation=2
         drop(tx);
 
         assert!(
@@ -4144,7 +4244,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 2); // local_creation=2
+        let pushed = collect_dist_events(&msg, &at, &tx, 2).unwrap(); // local_creation=2
         drop(tx);
 
         assert!(pushed, "SEND with matching creation must push a DistEvent");
@@ -4193,7 +4293,7 @@ mod tests {
                 trace_token: None,
             };
             let (tx, rx) = DistInbox::new();
-            let pushed = collect_dist_events(&msg, &at, &tx, local_creation);
+            let pushed = collect_dist_events(&msg, &at, &tx, local_creation).unwrap();
             drop(tx);
             assert!(
                 !pushed,
@@ -4210,7 +4310,7 @@ mod tests {
                 trace_token: None,
             };
             let (tx, rx) = DistInbox::new();
-            let pushed = collect_dist_events(&msg, &at, &tx, local_creation);
+            let pushed = collect_dist_events(&msg, &at, &tx, local_creation).unwrap();
             drop(tx);
             assert!(
                 pushed,
@@ -4246,7 +4346,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 2); // local_creation=2
+        let pushed = collect_dist_events(&msg, &at, &tx, 2).unwrap(); // local_creation=2
         drop(tx);
 
         assert!(

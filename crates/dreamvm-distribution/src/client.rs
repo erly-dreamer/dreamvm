@@ -404,6 +404,27 @@ impl PeerConnection {
                     let pushed =
                         collect_dist_events(msg.as_ref(), atom_table, &tx, self.local_creation);
                     drop(tx);
+                    // AtomCapExceeded: close the connection -- a flooding peer
+                    // tried to exhaust the atom table. Emit a warning and stop
+                    // processing. OTP source: external.c `erts_atom_put` returns
+                    // THE_NON_VALUE when the table is full; erts_dist_command/3
+                    // tears down the connection.
+                    let pushed = match pushed {
+                        Err(DistError::AtomCapExceeded { .. }) => {
+                            let peer_name = self.conn.peer_name();
+                            tracing::warn!(
+                                peer = %peer_name,
+                                "dist: atom table cap exceeded on inbound frame from peer; \
+                                 closing connection to prevent atom table exhaustion"
+                            );
+                            return Ok(PollOutcome {
+                                routed,
+                                closed: Some(NodeDownCause::ConnectionClosed),
+                            });
+                        }
+                        Err(_) => false, // other errors: skip message
+                        Ok(v) => v,
+                    };
 
                     if pushed {
                         // --- Phase 2: apply (ProcessTable mutations + wire replies) ---
@@ -583,8 +604,26 @@ impl PeerConnection {
                     // `collect_dist_events` pushes at most one event per wire
                     // message. Returns `true` when pushed, `false` for skipped
                     // / unsupported variants.
-                    let pushed =
+                    let pushed_result =
                         collect_dist_events(msg.as_ref(), atom_table, inbox, self.local_creation);
+                    // AtomCapExceeded: close the connection cleanly.
+                    // OTP: erts_atom_put -> THE_NON_VALUE -> connection torn down.
+                    let pushed = match pushed_result {
+                        Err(DistError::AtomCapExceeded { .. }) => {
+                            let peer_name = self.conn.peer_name();
+                            tracing::warn!(
+                                peer = %peer_name,
+                                "dist: atom table cap exceeded on inbound frame from peer; \
+                                 closing connection to prevent atom table exhaustion"
+                            );
+                            return Ok(PollOutcome {
+                                routed,
+                                closed: Some(NodeDownCause::ConnectionClosed),
+                            });
+                        }
+                        Err(_) => false,
+                        Ok(v) => v,
+                    };
 
                     if pushed {
                         routed += 1;

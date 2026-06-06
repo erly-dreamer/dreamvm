@@ -16,6 +16,21 @@
 //! convert through `dreamvm-etf` -- a strictly additive widening, since OTP
 //! treats maps as distributable. No distribution test asserted the old reject
 //! behaviour.
+//!
+//! # Atom-cap error handling (Item 3)
+//!
+//! When `etf_to_dream` fails because the atom table cap was exceeded during
+//! distribution frame decoding, the error surfaces as
+//! [`DistError::AtomCapExceeded`] rather than `UnsupportedTermShape`. The
+//! distribution receive loop (`PeerConnection::route_events`) checks for this
+//! variant and closes the connection, emitting a `tracing::warn!` with the peer
+//! name before doing so. This prevents a flooding peer from exhausting the
+//! atom table silently.
+//!
+//! OTP reference: `erts/emulator/beam/external.c` `erts_atom_put` returns
+//! `THE_NON_VALUE` when the table is full; the dist frame decoder propagates
+//! that as a decode failure and the distribution controller tears down the
+//! connection (`erts_dist_command/3`).
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_term::Term;
@@ -34,6 +49,22 @@ impl From<dreamvm_etf::EtfError> for DistError {
             // unsupported shape rather than inventing a new DistError variant.
             dreamvm_etf::EtfError::Decode(_) => DistError::UnsupportedTermShape {
                 reason: "ETF decode error surfaced during term conversion",
+            },
+            // Atom table cap exceeded during distribution ETF->DREAM conversion.
+            // Mapped to AtomCapExceeded so the distribution receive loop can
+            // detect this and close the connection cleanly rather than silently
+            // dropping the frame. The cap value is not available at the ETF layer;
+            // callers that need the cap can log it via AtomTable::len().
+            //
+            // OTP reference: `external.c` `erts_atom_put` -- THE_NON_VALUE when
+            // table full; `erts_dist_command/3` tears down the connection.
+            dreamvm_etf::EtfError::AtomTableCapExceeded => DistError::AtomCapExceeded { cap: 0 },
+            // These arise only in the binary_to_term codec path, not in the
+            // distribution ETF->Term conversion path. Surface as unsupported shape.
+            dreamvm_etf::EtfError::SafeAtomRejected { .. }
+            | dreamvm_etf::EtfError::DepthLimitExceeded { .. }
+            | dreamvm_etf::EtfError::SizeLimitExceeded { .. } => DistError::UnsupportedTermShape {
+                reason: "safe/limits error surfaced during term conversion (unexpected path)",
             },
         }
     }
