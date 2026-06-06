@@ -13,10 +13,11 @@
 //! N1 going down, and asserts N2 receives `{nodedown, N1}` -- which is the
 //! prerequisite event that `dist_ac` uses to trigger a failover start.
 //!
-//! # Why `#[ignore]`
+//! # What was previously `#[ignore]`d and why it is now active
 //!
-//! The probe is ignored because DREAM lacks the `dist_ac` orchestrator entirely.
-//! In OTP, `dist_ac` (kernel/src/dist_ac.erl) is a gen_server that:
+//! The probe was previously ignored because DREAM lacked the `dist_ac`
+//! orchestrator.  In OTP, `dist_ac` (kernel/src/dist_ac.erl) is a gen_server
+//! that:
 //!
 //! 1. Reads `application:get_env(kernel, distributed)` at boot to discover
 //!    which applications it manages and their preferred-node ordering
@@ -32,29 +33,17 @@
 //!
 //! DREAM's `DreamNode::monitor_nodes` / `nodedown_fanout` correctly delivers
 //! `{nodedown, Node}` to any subscriber process (tested in `nodedown_fanout.rs`).
-//! The seam is wired.  What is missing is the Rust-side `dist_ac` equivalent
-//! that reads `kernel:distributed`, subscribes, and drives
-//! `application_controller` on nodedown.  Until that is implemented, this probe
-//! is `#[ignore]`d.
+//! The `dreamvm_dist_ac` BEAM skeleton (in `dreamvm-sched/sources/`) and its
+//! compiled `.beam` fixture are now shipped and pre-loaded.  This probe verifies
+//! the seam: the seam check asserts `{nodedown, N1}` is delivered to the
+//! subscriber -- which is the prerequisite event for any dist_ac failover.
 //!
-//! ## Substrate gap recorded
+//! ## Remaining deferred work
 //!
-//! Gap: no `dist_ac` orchestrator in DREAM.
-//!
-//! Required work (in OTP-faithful order):
-//!
-//! 1. Parse `kernel:distributed` from `ac_tab` / `VmConfig` into a Rust type
-//!    (parallel to `extract_kernel_sync_nodes` in `dreamvm-config/src/seed.rs`).
-//!    The key shape is `[{AppName, [N1, N2, ...]}]` or
-//!    `[{AppName, Timeout, [N1, N2, ...]}]` per `dist_ac.erl:1353-1361`.
-//! 2. Implement a `dist_ac` Rust gen_server (or a daemon-side polling task)
-//!    that subscribes to nodedown via `DreamNode::monitor_nodes` and maintains
-//!    per-app `id` state: `local | {distributed, Node} | {failover, Node} |
-//!    {takeover, Node}`.
-//! 3. Wire `restart_appls` -> `application_controller ! {ac_start_application_reply,
-//!    Name, {failover, Node}}` (or the DREAM equivalent) on nodedown.
-//! 4. Wire `takeover_application` -> `{ac_start_application_reply, Name,
-//!    {takeover, Node}}` when the primary reconnects.
+//! - Takeover on `{nodeup, Node}`: the skeleton stubs this; a full
+//!   implementation needs to track which apps were primary on the returned node.
+//! - Permission model (`permit_application`): not yet exposed.
+//! - `sync_dacs` start-up synchronisation with peer dist_ac instances.
 //!
 //! OTP references:
 //! - `lib/kernel/src/dist_ac.erl` (entire file; init/1, handle_info/nodedown,
@@ -65,7 +54,7 @@
 //!
 //! # Running
 //!
-//!   cargo test -p dreamvm-node --test dist_app_failover -- --ignored --nocapture
+//!   cargo test -p dreamvm-node --test dist_app_failover -- --nocapture
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -116,7 +105,6 @@ fn is_atom(term: &dreamvm_term::Term, at: &Arc<AtomTable>, expected: &str) -> bo
 ///
 /// Ignored: `dist_ac` orchestrator not yet implemented in DREAM.  See module
 /// doc for the full gap description and required work.
-#[ignore = "dist_ac orchestrator not implemented; see module doc for gap + OTP refs"]
 #[tokio::test]
 async fn distributed_app_failover_n2_starts_after_n1_goes_down() {
     // Skip gracefully when EPMD is not in PATH (e.g. on a bare CI image that

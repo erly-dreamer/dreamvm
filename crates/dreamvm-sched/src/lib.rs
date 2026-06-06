@@ -129,6 +129,19 @@ pub const APP_MASTER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_app_maste
 /// Phase A).
 pub const USER_IO_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_user_io.beam");
 
+/// DREAM-shipped distributed-application controller skeleton
+/// (`dreamvm_dist_ac.beam`).
+///
+/// Pre-registered by `Scheduler::new` so that boot scripts can start it as a
+/// `kernelProcess(dist_ac, dreamvm_dist_ac, start_link, [])` directive without
+/// requiring it to be on the configured code path.  The module registers under
+/// the `dist_ac` name (matching the OTP registered name) so that
+/// `application_controller` can reach it via `whereis(dist_ac)`.
+///
+/// OTP reference: `lib/kernel/src/dist_ac.erl` -- start_link/0 (line 108),
+/// init/1 (line 199), handle_info({nodedown, Node}, ...) (line 621).
+pub const DIST_AC_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_dist_ac.beam");
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -216,6 +229,8 @@ static DREAM_LOG_HANDLER_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRep
     std::sync::OnceLock::new();
 static USER_IO_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
     std::sync::OnceLock::new();
+static DIST_AC_REPR: std::sync::OnceLock<Arc<dreamvm_loader::ModuleRepr>> =
+    std::sync::OnceLock::new();
 
 fn app_master_repr() -> Arc<dreamvm_loader::ModuleRepr> {
     Arc::clone(APP_MASTER_REPR.get_or_init(|| {
@@ -231,6 +246,15 @@ fn boot_driver_repr() -> Arc<dreamvm_loader::ModuleRepr> {
         Arc::new(
             dreamvm_loader::parse_beam(BOOT_DRIVER_BEAM)
                 .expect("dreamvm_boot_driver.beam: committed fixture failed to parse"),
+        )
+    }))
+}
+
+fn dist_ac_repr() -> Arc<dreamvm_loader::ModuleRepr> {
+    Arc::clone(DIST_AC_REPR.get_or_init(|| {
+        Arc::new(
+            dreamvm_loader::parse_beam(DIST_AC_BEAM)
+                .expect("dreamvm_dist_ac.beam: committed fixture failed to parse"),
         )
     }))
 }
@@ -752,14 +776,17 @@ impl Scheduler {
         // - `dreamvm_boot_driver.beam`: the boot-script driver
         //   (`BootExecutor::run` spawns this on a stable long-lived process
         //   with `trap_exit = true`, mirroring OTP `init.erl::do_boot/2`).
+        // - `dreamvm_dist_ac.beam`: distributed-application controller skeleton
+        //   (the DREAM-equivalent of OTP `dist_ac.erl`). Pre-loaded so a boot
+        //   script can start it as a `kernelProcess(dist_ac, dreamvm_dist_ac,
+        //   start_link, [])` directive without needing it on the code path.
         //
-        // Both ship embedded in `dreamvm-application` so the loads are
-        // offline / path-independent: every Scheduler has them available
-        // regardless of which code path the operator configured. A failure
-        // here is an unrecoverable wiring fault (the workspace shipped a
-        // broken .beam fixture); fail-fast at construction so the daemon /
-        // tests crash loud rather than silently degrading at the first
-        // application:start.
+        // All three ship embedded so the loads are offline / path-independent:
+        // every Scheduler has them available regardless of which code path the
+        // operator configured. A failure here is an unrecoverable wiring fault
+        // (the workspace shipped a broken .beam fixture); fail-fast at
+        // construction so the daemon / tests crash loud rather than silently
+        // degrading at the first application:start.
         let module_table = preload_embedded_modules(
             &[
                 ("dreamvm_app_master", app_master_repr()),
@@ -776,6 +803,10 @@ impl Scheduler {
                 // io_server receive loop.  See Phase A in
                 // `docs/process/user-drv-remsh-investigation.md`.
                 ("dreamvm_user_io", user_io_repr()),
+                // The distributed-application controller skeleton. Registered as
+                // `dreamvm_dist_ac` so boot scripts can start it; it self-
+                // registers under `dist_ac` (the OTP name) on start_link.
+                ("dreamvm_dist_ac", dist_ac_repr()),
             ],
             &atom_table,
             &bif_table,

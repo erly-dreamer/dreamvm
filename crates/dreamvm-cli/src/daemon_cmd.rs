@@ -2473,6 +2473,42 @@ fn run_start_apps(
         }));
     }
 
+    // dist_ac: start the DREAM distributed-application controller skeleton when
+    // `kernel:distributed` is present in the effective env.
+    //
+    // In OTP, `dist_ac` is started as a kernel supervisor child only when the
+    // `kernel:distributed` env key is set (kernel.erl::start_dist_ac/0, line 286-293).
+    // DREAM's synthetic boot path must mirror that: emit a
+    // `kernelProcess(dist_ac, dreamvm_dist_ac, start_link, [])` directive only when
+    // the env table has a `{kernel, distributed, _}` entry.
+    //
+    // The directive is placed AFTER the env-seed inserts so that
+    // `dreamvm_dist_ac:init/1`'s `application:get_env(kernel, distributed)` call
+    // reads from the already-populated `ac_tab`.  It is placed BEFORE the logger
+    // preamble so that net_kernel:monitor_nodes/1 (called inside init/1) can succeed
+    // after the net_kernel process is live (which started earlier in the boot script,
+    // or is skipped when running non-distributed).
+    //
+    // OTP reference:
+    //   `lib/kernel/src/kernel.erl::start_dist_ac/0` (line 279-293):
+    //     returns dist_ac child spec only when `kernel:distributed` env is present.
+    //   `lib/kernel/src/dist_ac.erl::start_link/0` (line 108-115):
+    //     registers as `dist_ac`; we use `dreamvm_dist_ac:start_link/0` as the
+    //     BEAM entry point.
+    if !boot_script_ran {
+        let has_distributed = env_tuples.iter().any(|(app, key, _)| {
+            app == "kernel" && matches!(key, erly_etf::Term::Atom(a) if a.as_str() == "distributed")
+        });
+        if has_distributed {
+            instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
+                name: Atom::from_utf8(b"dist_ac").expect("static atom"),
+                module: Atom::from_utf8(b"dreamvm_dist_ac").expect("static atom"),
+                function: Atom::from_utf8(b"start_link").expect("static atom"),
+                args: vec![],
+            }));
+        }
+    }
+
     // Logger preamble: depends on whether AC ran (above) -- when AC is in
     // place, `ac_tab` is owned by the real AC gen_server and a direct
     // `ets:insert(ac_tab, ...)` from the boot script still writes through
