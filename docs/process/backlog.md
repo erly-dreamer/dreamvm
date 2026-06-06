@@ -194,9 +194,37 @@ revealed (vs items already on the audit list).
 ## From the Phase 9 session (parallel-agent fan-out, post-Phase-8b)
 
 Observations and gaps surfaced during the Phase 9 parallel-agent
-fan-out that landed ~37 additional backlog closures (#58-#96) plus
+fan-out that landed ~45 additional backlog closures (#58-#108) plus
 the per-VM Phase 1.5 substrate (#39a-d) and Chain A partial progress
-(#36 chunks 1-3). Notes:
+(#36 chunks 1-3). Final session totals: 60 commits, 13 parallel-agent
+batches, opus on #36 + #39 (substrate); sonnet on the rest. Notes:
+
+- **#108 ERL_DIST_PORT bypass** wires `DistListenerHandle::PlainNoEpmd`
+  + `TlsNoEpmd` variants and `DistClient::connect_peer_at` for
+  direct address connect. Cluster deployments using ERL_DIST_PORT must
+  all share the same port (no per-node port negotiation via EPMD).
+
+- **#106 trace per-session isolation** lands the `SessionMap` keyed
+  by `u64` (SESSION_DEFAULT=0 for legacy `erlang:trace/3`). Follow-up:
+  thread session_id into interpreter dispatch (`emit_call_event` +
+  `call_trace_active` -- currently use SESSION_DEFAULT only).
+
+- **#104 boot_mode storage + gating-deferred**. BootMode enum +
+  CliOverrides + VmConfig field landed. Scheduler::run_one autoload
+  gate (refuse on-demand load if Embedded) deferred to follow-up.
+
+- **#36 Chain A 3 chunks landed** (fixture, pack_app_descriptor_term
+  helper, docs); 6 items remain (kernel AppKeys at runtime;
+  placeholder-PID dereg; ac_tab pre-creation move out of Scheduler::new;
+  retire try_intercept_application_controller; synthesize kernelProcess
+  directive in run_boot_script; phase3 acceptance probe). Documented
+  in commit 8d2240a.
+
+- **#97 port_connect + eof DECLINED** for BEAM-compat. Agent's
+  implementation inverted both semantics from OTP. Task brief was
+  wrong; backlog updated with corrected OTP semantics (port_connect
+  delivers to OLD owner via bang-op only; eof option ENABLES message
+  replacing default exit signal).
 
 - **Cross-node creation tracking** (#92 follow-up). The strip_creation
   fix landed for the local case. Cross-node case (remote node
