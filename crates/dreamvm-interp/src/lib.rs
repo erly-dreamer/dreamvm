@@ -9215,15 +9215,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .and_then(|t| t.lookup(module_name, func_name, dest.arity))
                         {
                             // Fallback 2b: higher-order maps BIF (tail, A4, #54 chunk 4).
-                            // For tail calls, `outer_resume_ip` is the return frame's ip
-                            // (whatever tail_return_step would return to). Pop the frame
-                            // now to get outer_resume_ip, then dispatch.
-                            let outer_resume_ip = match self.process.call_stack.last() {
-                                Some(frame) if frame.return_ip != APPLY_FUN_RETURN_SENTINEL => {
-                                    frame.return_ip
-                                }
-                                _ => self.process.ip + 1, // Top-level or sentinel: use post-bif ip.
-                            };
                             let args: Vec<Term> = (0..arg_count)
                                 .map(|i| self.process.x_regs[i].clone())
                                 .collect();
@@ -9241,13 +9232,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     return self.tail_return_step();
                                 }
                                 Ok(BifReturn::ApplyFunCall { cont }) => {
-                                    // setup_closure_entry set self.process.ip = closure entry.
+                                    // `call_ext_last` is a tail call: pop the caller's
+                                    // frame to get the resume address, mirroring the
+                                    // ETS HO BIF tail-call fix. Without this pop, the
+                                    // caller's frame is left on the stack, causing
+                                    // double-execution of the call site when the closure
+                                    // eventually returns. See the ETS HO BIF arm below
+                                    // for a detailed explanation.
                                     let closure_entry_ip = self.process.ip;
-                                    return Err(InterpError::ApplyFunRequested {
-                                        closure_entry_ip,
-                                        resume_ip: outer_resume_ip,
-                                        cont: Box::new(cont),
-                                    });
+                                    match self.process.call_stack.pop() {
+                                        Some(frame)
+                                            if frame.return_ip == APPLY_FUN_RETURN_SENTINEL =>
+                                        {
+                                            return Err(InterpError::ApplyFunRequested {
+                                                closure_entry_ip,
+                                                resume_ip: closure_entry_ip,
+                                                cont: Box::new(cont),
+                                            });
+                                        }
+                                        Some(frame) => {
+                                            self.process.y_top = frame.caller_y_top;
+                                            if let Some(cm) = frame.return_module {
+                                                self.cur_module = cm;
+                                            }
+                                            return Err(InterpError::ApplyFunRequested {
+                                                closure_entry_ip,
+                                                resume_ip: frame.return_ip,
+                                                cont: Box::new(cont),
+                                            });
+                                        }
+                                        None => {
+                                            return Err(InterpError::ApplyFunRequested {
+                                                closure_entry_ip,
+                                                resume_ip: closure_entry_ip,
+                                                cont: Box::new(cont),
+                                            });
+                                        }
+                                    }
                                 }
                                 Ok(BifReturn::Trap(_)) => {
                                     unreachable!("maps HO BIFs do not trap")
@@ -9309,15 +9330,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     .and_then(|t| t.lookup(func_name, dest.arity));
                                 if let Some(ho_idx) = ho_idx {
                                     let ho_table = ctx.ets_ho_bif_table.unwrap();
-                                    // For tail calls, outer_resume_ip is the caller's return ip.
-                                    let outer_resume_ip = match self.process.call_stack.last() {
-                                        Some(frame)
-                                            if frame.return_ip != APPLY_FUN_RETURN_SENTINEL =>
-                                        {
-                                            frame.return_ip
-                                        }
-                                        _ => self.process.ip + 1,
-                                    };
                                     let args: Vec<Term> = (0..arg_count)
                                         .map(|i| self.process.x_regs[i].clone())
                                         .collect();
@@ -9364,12 +9376,64 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             return self.tail_return_step();
                                         }
                                         Ok(BifReturn::ApplyFunCall { cont }) => {
+                                            // `call_ext_last` is a tail call: pop the
+                                            // caller's frame before the closure runs.
+                                            //
+                                            // Without this pop the caller's frame stays
+                                            // on the stack. When the fold completes and
+                                            // the sentinel resumes at `resume_ip` (the
+                                            // popped frame's `return_ip`), the leftover
+                                            // frame causes execution to re-enter the
+                                            // caller on the next function return --
+                                            // doubling up the call-return sequence and
+                                            // producing wrong results (e.g., a second
+                                            // `check_if_exists` call seeing a Store that
+                                            // now has a `create_table` op from the first
+                                            // run, yielding `{already_exists, Tab}`).
+                                            //
+                                            // OTP: `call_ext_last` semantics: pop (via
+                                            // the implicit `deallocate N` prefix) then
+                                            // tail-jump. We mirror by popping the
+                                            // call-stack frame and using its `return_ip`
+                                            // as `resume_ip`.
                                             let closure_entry_ip = self.process.ip;
-                                            return Err(InterpError::ApplyFunRequested {
-                                                closure_entry_ip,
-                                                resume_ip: outer_resume_ip,
-                                                cont: Box::new(cont),
-                                            });
+                                            match self.process.call_stack.pop() {
+                                                Some(frame)
+                                                    if frame.return_ip
+                                                        == APPLY_FUN_RETURN_SENTINEL =>
+                                                {
+                                                    // Closure body tail-called ets:foldl;
+                                                    // treat the fold like a nested HO BIF
+                                                    // and propagate to the outer sentinel.
+                                                    return Err(InterpError::ApplyFunRequested {
+                                                        closure_entry_ip,
+                                                        resume_ip: closure_entry_ip,
+                                                        cont: Box::new(cont),
+                                                    });
+                                                }
+                                                Some(frame) => {
+                                                    // Normal caller frame: restore y_top and
+                                                    // cur_module so the fold closure starts
+                                                    // with the correct frame base.
+                                                    self.process.y_top = frame.caller_y_top;
+                                                    if let Some(cm) = frame.return_module {
+                                                        self.cur_module = cm;
+                                                    }
+                                                    return Err(InterpError::ApplyFunRequested {
+                                                        closure_entry_ip,
+                                                        resume_ip: frame.return_ip,
+                                                        cont: Box::new(cont),
+                                                    });
+                                                }
+                                                None => {
+                                                    // Top-level process: no caller frame.
+                                                    return Err(InterpError::ApplyFunRequested {
+                                                        closure_entry_ip,
+                                                        resume_ip: closure_entry_ip,
+                                                        cont: Box::new(cont),
+                                                    });
+                                                }
+                                            }
                                         }
                                         Ok(BifReturn::Trap(_)) => {
                                             unreachable!("ETS fold does not trap")
