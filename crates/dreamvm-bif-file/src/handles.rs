@@ -124,12 +124,17 @@ impl ErasedResource for PrimFileHandle {
 pub(crate) fn open(path: &Path, modes: &Term) -> Result<Term, Exception> {
     let (write_flag, append_flag, read_flag) = parse_modes(modes)?;
 
+    // OTP prim_file_nif.c (unix_prim_file.c:144-167):
+    // - read only:    O_RDONLY
+    // - write only:   O_WRONLY | O_CREAT | O_TRUNC
+    // - read+write:   O_RDWR  | O_CREAT  (no O_TRUNC -- preserves existing content)
+    // - append:       O_WRONLY | O_CREAT | O_APPEND (clears O_TRUNC from write)
     let file_result = OpenOptions::new()
         .read(read_flag || (!write_flag && !append_flag))
         .write(write_flag)
         .append(append_flag)
         .create(write_flag || append_flag)
-        .truncate(write_flag && !append_flag)
+        .truncate(write_flag && !append_flag && !read_flag)
         .open(path);
 
     match file_result {

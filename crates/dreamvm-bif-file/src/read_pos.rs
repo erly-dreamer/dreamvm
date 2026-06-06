@@ -1,0 +1,547 @@
+//! `prim_file:read/2`, `prim_file:position/2`, `prim_file:truncate/1`.
+//!
+//! ## OTP contracts
+//!
+//! - `prim_file:read(Fd, Size) -> eof | {ok, Binary} | {error, Reason}`.
+//!   Reads up to `Size` bytes from the current file position. Returns `eof`
+//!   when at end of file. OTP reference: `prim_file.erl:162` `read/2` ->
+//!   `read_nif/2`.
+//!
+//! - `prim_file:position(Fd, Location) -> {ok, NewPos} | {error, Reason}`.
+//!   Seeks the file handle to `Location`. `Location` may be:
+//!     - `bof` or integer N: absolute offset N from beginning (bof = 0).
+//!     - `{bof, N}`: absolute offset N from beginning.
+//!     - `cur` or `{cur, N}`: current position plus N.
+//!     - `eof` or `{eof, N}`: end-of-file plus N.
+//!
+//!   Returns `{ok, AbsoluteOffset}` on success.
+//!   OTP reference: `prim_file.erl:306` `position/2` -> `seek_nif/3`.
+//!
+//! - `prim_file:truncate(Fd) -> ok | {error, Reason}`.
+//!   Truncates the file at the current seek position. OTP reference:
+//!   `prim_file.erl:265` `truncate/1` -> `truncate_nif/1`.
+//!
+//! ## Async dispatch
+//!
+//! All three may block on slow/remote storage. They follow the established
+//! `BifReturn::Trap(future)` pattern from `sendfile.rs` / `copy.rs`:
+//! the I/O work is offloaded to the tokio blocking pool so the scheduler
+//! thread is not wedged.
+//!
+//! The off-slot path (unit tests without a scheduler) drives the future
+//! synchronously via `block_on`.
+
+use std::fs::File;
+
+use dreamvm_error::{BifReturn, Exception};
+use dreamvm_resources::async_bif;
+use dreamvm_term::{Repr, Term};
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// prim_file:read/2
+// ---------------------------------------------------------------------------
+
+/// `prim_file:read(Fd, Size) -> eof | {ok, Binary} | {error, Reason}`.
+///
+/// OTP reference: `erts/preloaded/src/prim_file.erl:162`.
+///
+/// DREAM note: OTP's implementation uses a `prim_buffer` read-ahead buffer
+/// on top of `read_nif/2`. DREAM intercepts `prim_file:read` at the BIF level
+/// and calls `read(2)` directly -- the read-ahead is an optimisation inside
+/// the OTP NIF shim; the NIF-boundary contract is the plain read semantics
+/// DREAM implements here.
+pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<BifReturn, Exception> {
+    let size: usize = match &size_term.0 {
+        Repr::Int(n) if *n >= 0 => *n as usize,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    let handle = crate::handles::extract_handle(fd_term)?;
+    let file = {
+        let guard = handle
+            .file_ref()
+            .lock()
+            .expect("PrimFileHandle mutex poisoned in read");
+        match &*guard {
+            None => return Ok(BifReturn::Term(error_term(atom_ebadf()))),
+            Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
+        }
+    };
+
+    trap_io(async move {
+        tokio::task::spawn_blocking(move || blocking_read(&file, size))
+            .await
+            .unwrap_or_else(|_| error_term(atom_closed()))
+    })
+}
+
+/// Blocking `read(2)` -- reads up to `size` bytes from the current position.
+///
+/// Returns `eof` on first-byte EOF, `{ok, Binary}` for a partial or full read,
+/// `{error, Reason}` on I/O failure.
+///
+/// OTP's `read_nif` returns however many bytes a single `read(2)` call
+/// provided; short reads are not errors -- the `file.erl` caller reassembles.
+fn blocking_read(file: &File, size: usize) -> Term {
+    use rustix::io::{Errno, read};
+    use std::os::unix::io::AsFd;
+
+    if size == 0 {
+        return ok_binary(vec![]);
+    }
+
+    let mut buf = vec![0u8; size];
+    loop {
+        match read(file.as_fd(), &mut buf[..]) {
+            Ok(0) => return atom_eof(),
+            Ok(n) => {
+                buf.truncate(n);
+                return ok_binary(buf);
+            }
+            Err(Errno::INTR) => continue, // retry on EINTR
+            Err(e) => return error_term(errno_to_atom(e)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:position/2
+// ---------------------------------------------------------------------------
+
+/// `prim_file:position(Fd, Location) -> {ok, NewPos} | {error, Reason}`.
+///
+/// OTP reference: `erts/preloaded/src/prim_file.erl:306`.
+///
+/// Location shapes (matching OTP's `position/2` clauses, `prim_file.erl:322-325`):
+/// - bare integer N or atom `bof` -> absolute seek from start (bof = 0).
+/// - `{bof, N}` -> absolute seek, N must be >= 0.
+/// - atom `cur` or `{cur, N}` -> seek relative to current position.
+/// - atom `eof` or `{eof, N}` -> seek relative to end of file.
+pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<BifReturn, Exception> {
+    let seek_from = parse_location(location_term)?;
+
+    let handle = crate::handles::extract_handle(fd_term)?;
+    let file = {
+        let guard = handle
+            .file_ref()
+            .lock()
+            .expect("PrimFileHandle mutex poisoned in position");
+        match &*guard {
+            None => return Ok(BifReturn::Term(error_term(atom_ebadf()))),
+            Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
+        }
+    };
+
+    trap_io(async move {
+        tokio::task::spawn_blocking(move || blocking_seek(&file, seek_from))
+            .await
+            .unwrap_or_else(|_| error_term(atom_closed()))
+    })
+}
+
+/// Parse an OTP `Location` into a `rustix::fs::SeekFrom`.
+///
+/// OTP shapes (`prim_file.erl:306-325`):
+/// - `{bof, Offset}` or `bof` -> `SeekFrom::Start(Offset)` (Offset >= 0).
+/// - `{cur, Offset}` or `cur` -> `SeekFrom::Current(Offset)`.
+/// - `{eof, Offset}` or `eof` -> `SeekFrom::End(Offset)`.
+/// - bare integer N -> `SeekFrom::Start(N)` (equiv to `{bof, N}`).
+fn parse_location(loc: &Term) -> Result<rustix::fs::SeekFrom, Exception> {
+    match &loc.0 {
+        // bare integer: absolute seek (`position(Fd, N)` -> `position(Fd, {bof, N})`)
+        Repr::Int(n) if *n >= 0 => Ok(rustix::fs::SeekFrom::Start(*n as u64)),
+        // {bof, N} or {cur, N} or {eof, N}
+        Repr::Tuple(elems) if elems.len() == 2 => {
+            let Repr::Atom(mark_atom) = &elems[0].0 else {
+                return Err(Exception::badarg_no_interner());
+            };
+            let mark = mark_atom.atom().as_str();
+            let offset = match &elems[1].0 {
+                Repr::Int(n) => *n,
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            match mark {
+                "bof" if offset >= 0 => Ok(rustix::fs::SeekFrom::Start(offset as u64)),
+                "cur" => Ok(rustix::fs::SeekFrom::Current(offset)),
+                "eof" => Ok(rustix::fs::SeekFrom::End(offset)),
+                _ => Err(Exception::badarg_no_interner()),
+            }
+        }
+        // bare atom: bof, cur, eof
+        Repr::Atom(a) => match a.atom().as_str() {
+            "bof" => Ok(rustix::fs::SeekFrom::Start(0)),
+            "cur" => Ok(rustix::fs::SeekFrom::Current(0)),
+            "eof" => Ok(rustix::fs::SeekFrom::End(0)),
+            _ => Err(Exception::badarg_no_interner()),
+        },
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Blocking `lseek(2)` using `rustix::fs::seek`.
+fn blocking_seek(file: &File, seek_from: rustix::fs::SeekFrom) -> Term {
+    use rustix::fs::seek;
+    use std::os::unix::io::AsFd;
+
+    match seek(file.as_fd(), seek_from) {
+        Ok(new_pos) => ok_int(new_pos as i64),
+        Err(e) => error_term(errno_to_atom(e)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:truncate/1
+// ---------------------------------------------------------------------------
+
+/// `prim_file:truncate(Fd) -> ok | {error, Reason}`.
+///
+/// Truncates the open file at the **current seek position**.
+///
+/// OTP reference: `erts/preloaded/src/prim_file.erl:265` `truncate/1` ->
+/// `truncate_nif/1`. The NIF reads the current seek offset (via
+/// `lseek(fd, 0, SEEK_CUR)`) then calls `ftruncate(fd, pos)`.
+pub(crate) fn truncate(fd_term: &Term) -> Result<BifReturn, Exception> {
+    let handle = crate::handles::extract_handle(fd_term)?;
+    let file = {
+        let guard = handle
+            .file_ref()
+            .lock()
+            .expect("PrimFileHandle mutex poisoned in truncate");
+        match &*guard {
+            None => return Ok(BifReturn::Term(error_term(atom_ebadf()))),
+            Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
+        }
+    };
+
+    trap_io(async move {
+        tokio::task::spawn_blocking(move || blocking_truncate(&file))
+            .await
+            .unwrap_or_else(|_| error_term(atom_closed()))
+    })
+}
+
+/// Blocking truncate: seek to get current position, then `ftruncate(2)`.
+///
+/// `ftruncate(2)` takes a length, not a mark -- so we must query the current
+/// position first. OTP's `truncate_nif` does the same
+/// (`erts/emulator/drivers/unix/unix_efile.c`: `efile_ftruncate` calls
+/// `lseek(fd, 0, SEEK_CUR)` then `ftruncate(fd, length)`).
+fn blocking_truncate(file: &File) -> Term {
+    use rustix::fs::{ftruncate, seek};
+    use std::os::unix::io::AsFd;
+
+    let cur_pos = match seek(file.as_fd(), rustix::fs::SeekFrom::Current(0)) {
+        Ok(pos) => pos,
+        Err(e) => return error_term(errno_to_atom(e)),
+    };
+
+    match ftruncate(file.as_fd(), cur_pos) {
+        Ok(()) => atom_ok(),
+        Err(e) => error_term(errno_to_atom(e)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async dispatch helper
+// ---------------------------------------------------------------------------
+
+/// Spawn an async task and return `BifReturn::Trap`, or drive synchronously
+/// when running outside the scheduler (unit tests).
+///
+/// Mirrors `trap_io_copy` in `copy.rs`.
+fn trap_io(
+    fut: impl std::future::Future<Output = Term> + Send + 'static,
+) -> Result<BifReturn, Exception> {
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(h) => h,
+        Err(_) => return Err(Exception::badarg_no_interner()),
+    };
+
+    if async_bif::owning_pid_attribution().is_some() {
+        let join_handle = handle.spawn(fut);
+        let trap: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
+        > = Box::pin(async move {
+            match join_handle.await {
+                Ok(result) => Ok(result),
+                Err(_) => Ok(error_term(atom_closed())),
+            }
+        });
+        Ok(BifReturn::Trap(trap))
+    } else {
+        Ok(BifReturn::Term(handle.block_on(fut)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Term constructors
+// ---------------------------------------------------------------------------
+
+fn atom_ok() -> Term {
+    Term::atom(Atom::from_utf8(b"ok").expect("static atom"))
+}
+
+fn atom_eof() -> Term {
+    Term::atom(Atom::from_utf8(b"eof").expect("static atom"))
+}
+
+fn atom_ebadf() -> Atom {
+    Atom::from_utf8(b"ebadf").expect("static atom")
+}
+
+fn atom_closed() -> Atom {
+    Atom::from_utf8(b"closed").expect("static atom")
+}
+
+fn error_term(reason: Atom) -> Term {
+    let atom_error = Atom::from_utf8(b"error").expect("static atom");
+    Term(Repr::Tuple(vec![
+        Term::atom(atom_error),
+        Term::atom(reason),
+    ]))
+}
+
+fn ok_binary(bytes: Vec<u8>) -> Term {
+    Term(Repr::Tuple(vec![
+        Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
+        Term(Repr::Binary(bytes)),
+    ]))
+}
+
+fn ok_int(n: i64) -> Term {
+    Term(Repr::Tuple(vec![
+        Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
+        Term::from(n),
+    ]))
+}
+
+/// Map a `rustix::io::Errno` to a posix `Atom` for use in `{error, Atom}` terms.
+///
+/// Covers the errno values that `read(2)`, `lseek(2)`, and `ftruncate(2)`
+/// can plausibly return. Unknown codes fall through to `eio` (consistent with
+/// the fallback in `sendfile.rs`).
+fn errno_to_atom(e: rustix::io::Errno) -> Atom {
+    use rustix::io::Errno;
+    let s = match e {
+        Errno::ACCESS => "eacces",
+        Errno::AGAIN => "eagain",
+        Errno::BADF => "ebadf",
+        Errno::FBIG => "efbig",
+        Errno::INVAL => "einval",
+        Errno::IO => "eio",
+        Errno::ISDIR => "eisdir",
+        Errno::NOBUFS => "enobufs",
+        Errno::NOSPC => "enospc",
+        Errno::NOSYS => "enosys",
+        Errno::NXIO => "enxio",
+        Errno::OVERFLOW => "eoverflow",
+        Errno::PERM => "eperm",
+        Errno::PIPE => "epipe",
+        Errno::ROFS => "erofs",
+        Errno::SPIPE => "espipe",
+        _ => "eio",
+    };
+    Atom::from_utf8(s.as_bytes()).expect("posix atom")
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+
+    use super::*;
+    use dreamvm_term::{ErasedResource, Repr};
+    use tempfile::NamedTempFile;
+
+    /// Shared tokio runtime for off-slot BIF tests.
+    ///
+    /// Tests enter the runtime via `rt().enter()` (not `block_on`) so that
+    /// `Handle::try_current()` succeeds in the BIF body and `owning_pid_attribution()`
+    /// returns `None` (off-slot). The BIF body then calls `handle.block_on(fut)`
+    /// directly. This matches the pattern used in `prim_file_copy.rs` integration
+    /// tests.
+    fn rt() -> &'static tokio::runtime::Runtime {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test tokio runtime"))
+    }
+
+    /// Open a temp file with [read, write] modes via `handles::open`, returning the
+    /// `{file_descriptor, prim_file, <Resource>}` term and the NamedTempFile
+    /// (kept alive to avoid dropping the temp path).
+    fn open_temp_fd() -> (Term, NamedTempFile) {
+        let tmp = NamedTempFile::new().expect("tempfile");
+        // [read, write, binary] -- OTP: `read_write` is not a valid mode list atom
+        // (file.erl:1455); use separate `read` + `write` atoms instead.
+        let modes = Term(Repr::Cons(Box::new((
+            Term::atom(Atom::from_utf8(b"read").expect("atom")),
+            Term(Repr::Cons(Box::new((
+                Term::atom(Atom::from_utf8(b"write").expect("atom")),
+                Term(Repr::Cons(Box::new((
+                    Term::atom(Atom::from_utf8(b"binary").expect("atom")),
+                    Term(Repr::Nil),
+                )))),
+            )))),
+        ))));
+        let fd_result =
+            crate::handles::open(tmp.path(), &modes).expect("handles::open should not raise");
+        // fd_result = {ok, {file_descriptor, prim_file, <Resource>}}
+        let fd_term = if let Repr::Tuple(ref elems) = fd_result.0 {
+            elems[1].clone()
+        } else {
+            panic!("expected outer ok-tuple from open");
+        };
+        (fd_term, tmp)
+    }
+
+    /// Extract the result kind ("ok", "eof", "error") from a reply term.
+    fn term_tag(t: &Term) -> &str {
+        match &t.0 {
+            Repr::Atom(a) => a.atom().as_str(),
+            Repr::Tuple(elems) => {
+                if let Repr::Atom(a) = &elems[0].0 {
+                    a.atom().as_str()
+                } else {
+                    "<unknown>"
+                }
+            }
+            _ => "<unknown>",
+        }
+    }
+
+    /// Extract the inner `Term` from a `BifReturn::Term`, panicking on `Trap`.
+    fn unwrap_bif(br: BifReturn) -> Term {
+        match br {
+            BifReturn::Term(t) => t,
+            BifReturn::Trap(_) => panic!("unexpected Trap in off-slot test"),
+            BifReturn::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+        }
+    }
+
+    #[test]
+    fn read_happy_path() {
+        let _guard = rt().enter();
+        let (fd, tmp) = open_temp_fd();
+        std::fs::write(tmp.path(), b"hello world").expect("write content");
+
+        // Seek to beginning.
+        let bof = Term::atom(Atom::from_utf8(b"bof").expect("atom"));
+        let pos_r = unwrap_bif(position(&fd, &bof).expect("position ok"));
+        assert_eq!(term_tag(&pos_r), "ok");
+
+        // Read 5 bytes.
+        let size = Term::from(5i64);
+        let result = unwrap_bif(read(&fd, &size).expect("read ok"));
+        let (tag, data_bytes) = if let Repr::Tuple(ref elems) = result.0 {
+            let tag = term_tag(&elems[0]).to_owned();
+            let bytes = if let Repr::Binary(ref b) = elems[1].0 {
+                b.clone()
+            } else {
+                panic!("expected binary in read result");
+            };
+            (tag, bytes)
+        } else {
+            panic!("expected tuple from read");
+        };
+        assert_eq!(tag, "ok");
+        assert_eq!(data_bytes.as_slice(), b"hello");
+    }
+
+    #[test]
+    fn read_eof_returns_eof_atom() {
+        let _guard = rt().enter();
+        let (fd, _tmp) = open_temp_fd();
+        // File is empty; reading should return eof.
+        let size = Term::from(10i64);
+        let result = unwrap_bif(read(&fd, &size).expect("read ok"));
+        assert_eq!(term_tag(&result), "eof");
+    }
+
+    #[test]
+    fn position_bof_tuple_happy_path() {
+        let _guard = rt().enter();
+        let (fd, tmp) = open_temp_fd();
+        std::fs::write(tmp.path(), b"abcdefgh").expect("write");
+
+        let loc = Term(Repr::Tuple(vec![
+            Term::atom(Atom::from_utf8(b"bof").expect("atom")),
+            Term::from(4i64),
+        ]));
+        let result = unwrap_bif(position(&fd, &loc).expect("position ok"));
+        let (tag, new_pos) = if let Repr::Tuple(ref elems) = result.0 {
+            let tag = term_tag(&elems[0]).to_owned();
+            let pos = if let Repr::Int(n) = elems[1].0 {
+                n
+            } else {
+                panic!("expected int new_pos");
+            };
+            (tag, pos)
+        } else {
+            panic!("expected tuple from position");
+        };
+        assert_eq!(tag, "ok");
+        assert_eq!(new_pos, 4);
+    }
+
+    #[test]
+    fn position_negative_bof_is_badarg() {
+        // parse_location is sync -- no runtime needed; badarg before I/O.
+        let (fd, _tmp) = open_temp_fd();
+        let loc = Term(Repr::Tuple(vec![
+            Term::atom(Atom::from_utf8(b"bof").expect("atom")),
+            Term::from(-1i64),
+        ]));
+        assert!(
+            position(&fd, &loc).is_err(),
+            "negative bof offset must be badarg"
+        );
+    }
+
+    #[test]
+    fn truncate_happy_path() {
+        let _guard = rt().enter();
+        let (fd, tmp) = open_temp_fd();
+        std::fs::write(tmp.path(), b"hello world").expect("write");
+
+        // Seek to offset 5.
+        let loc = Term(Repr::Tuple(vec![
+            Term::atom(Atom::from_utf8(b"bof").expect("atom")),
+            Term::from(5i64),
+        ]));
+        let _ = unwrap_bif(position(&fd, &loc).expect("position"));
+
+        let result = unwrap_bif(truncate(&fd).expect("truncate ok"));
+        assert_eq!(term_tag(&result), "ok");
+
+        let meta = std::fs::metadata(tmp.path()).expect("metadata");
+        assert_eq!(meta.len(), 5, "file should be truncated to 5 bytes");
+    }
+
+    #[test]
+    fn truncate_closed_fd_returns_ebadf() {
+        // closed handle: ebadf returned before I/O -- no runtime needed.
+        let (fd, _tmp) = open_temp_fd();
+        crate::handles::extract_handle(&fd)
+            .expect("extract")
+            .force_close();
+        // truncate checks closed before async dispatch -> returns BifReturn::Term({error, ebadf})
+        let _guard = rt().enter();
+        let result = unwrap_bif(truncate(&fd).expect("truncate should not raise"));
+        let (tag, reason_str) = if let Repr::Tuple(ref elems) = result.0 {
+            let tag = term_tag(&elems[0]).to_owned();
+            let reason = if let Repr::Atom(ref a) = elems[1].0 {
+                a.atom().as_str().to_owned()
+            } else {
+                panic!("expected atom reason");
+            };
+            (tag, reason)
+        } else {
+            panic!("expected error tuple from truncate");
+        };
+        assert_eq!(tag, "error");
+        assert_eq!(reason_str, "ebadf");
+    }
+}

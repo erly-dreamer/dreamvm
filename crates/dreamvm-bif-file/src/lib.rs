@@ -74,6 +74,7 @@ mod handles;
 mod iolist;
 mod ops;
 mod path;
+mod read_pos;
 mod reply;
 mod sendfile;
 

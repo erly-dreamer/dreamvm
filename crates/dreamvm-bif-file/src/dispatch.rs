@@ -15,13 +15,14 @@ use crate::ops::{
     bif_prim_file_close_1_shim, bif_prim_file_copy_3_shim, bif_prim_file_del_dir_1_shim,
     bif_prim_file_delete_1_shim, bif_prim_file_get_cwd_0_shim, bif_prim_file_list_dir_1_shim,
     bif_prim_file_make_dir_1_shim, bif_prim_file_make_link_2_shim,
-    bif_prim_file_make_symlink_2_shim, bif_prim_file_open_2_shim,
-    bif_prim_file_read_file_1_shim, bif_prim_file_read_file_info_1_shim,
-    bif_prim_file_read_file_info_2_shim, bif_prim_file_read_link_1_shim,
-    bif_prim_file_read_link_all_1_shim, bif_prim_file_read_link_info_1_shim,
-    bif_prim_file_read_link_info_2_shim, bif_prim_file_rename_2_shim,
-    bif_prim_file_sendfile_8_shim, bif_prim_file_set_cwd_1_shim, bif_prim_file_write_2_shim,
-    bif_prim_file_write_file_2_shim, bif_prim_file_write_file_3_shim,
+    bif_prim_file_make_symlink_2_shim, bif_prim_file_open_2_shim, bif_prim_file_position_2_shim,
+    bif_prim_file_read_2_shim, bif_prim_file_read_file_1_shim,
+    bif_prim_file_read_file_info_1_shim, bif_prim_file_read_file_info_2_shim,
+    bif_prim_file_read_link_1_shim, bif_prim_file_read_link_all_1_shim,
+    bif_prim_file_read_link_info_1_shim, bif_prim_file_read_link_info_2_shim,
+    bif_prim_file_rename_2_shim, bif_prim_file_sendfile_8_shim, bif_prim_file_set_cwd_1_shim,
+    bif_prim_file_truncate_1_shim, bif_prim_file_write_2_shim, bif_prim_file_write_file_2_shim,
+    bif_prim_file_write_file_3_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -204,6 +205,30 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 5,
         func: bif_prim_file_close_1_shim,
+    },
+    // -----------------------------------------------------------------------
+    // prim_file -- positioned / streaming I/O (v0.6 Chain F on-demand)
+    // -----------------------------------------------------------------------
+    BifEntry {
+        module: "prim_file",
+        function: "read",
+        arity: 2,
+        cost: 10,
+        func: bif_prim_file_read_2_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "position",
+        arity: 2,
+        cost: 5,
+        func: bif_prim_file_position_2_shim,
+    },
+    BifEntry {
+        module: "prim_file",
+        function: "truncate",
+        arity: 1,
+        cost: 5,
+        func: bif_prim_file_truncate_1_shim,
     },
     BifEntry {
         module: "prim_file",

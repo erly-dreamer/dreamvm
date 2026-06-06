@@ -600,6 +600,51 @@ pub fn bif_prim_file_close_1(fd: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// prim_file:read/2
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:read/2`.
+///
+/// `prim_file:read(Fd, Size) -> eof | {ok, Binary} | {error, Reason}`.
+/// OTP reference: `erts/preloaded/src/prim_file.erl:162`.
+pub fn bif_prim_file_read_2_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 2 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::read_pos::read(&args[0], &args[1])
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:position/2
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:position/2`.
+///
+/// `prim_file:position(Fd, Location) -> {ok, NewPos} | {error, Reason}`.
+/// OTP reference: `erts/preloaded/src/prim_file.erl:306`.
+pub fn bif_prim_file_position_2_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 2 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::read_pos::position(&args[0], &args[1])
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:truncate/1
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:truncate/1`.
+///
+/// `prim_file:truncate(Fd) -> ok | {error, Reason}`.
+/// OTP reference: `erts/preloaded/src/prim_file.erl:265`.
+pub fn bif_prim_file_truncate_1_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 1 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::read_pos::truncate(&args[0])
+}
+
+// ---------------------------------------------------------------------------
 // prim_file:copy/3
 // ---------------------------------------------------------------------------
 
