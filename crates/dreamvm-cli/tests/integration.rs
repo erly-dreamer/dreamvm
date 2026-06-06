@@ -1508,3 +1508,226 @@ fn daemon_check_release_root_flag_beats_env_var() {
         .success()
         .stdout(predicate::str::contains("3.0.0"));
 }
+
+// ---------------------------------------------------------------------------
+// sync_nodes boot-path wiring (#co-3)
+// ---------------------------------------------------------------------------
+//
+// OTP reference: `lib/kernel/src/kernel_config.erl::sync_nodes/0` and
+// `wait_nodes/2` (OTP 27, lines 96-158).
+//
+// These tests exercise the distributed daemon path (requires `--name` +
+// EPMD). The node name includes the test process ID to avoid EPMD
+// collisions across parallel test runs.
+
+/// A daemon configured with `sync_nodes_optional = [opt@nohost]` and a
+/// short timeout starts cleanly even though `opt@nohost` does not exist.
+///
+/// Optional-node failures are tolerated by OTP
+/// (`kernel_config.erl::rec_nodes/2`, timeout arm when `Mandatory =:= []`
+/// returns `ok`). DREAM must mirror this: the daemon enters the serve loop,
+/// prints the "optional peers not connected" notice, then responds to SIGTERM.
+///
+/// The test spawns a real daemon, waits up to 8 s for it to boot past the
+/// sync_nodes phase (timeout is 400 ms, plus startup overhead), then signals
+/// it. A non-zero exit or absence of the optional-notice line is a failure.
+#[cfg(unix)]
+#[test]
+fn daemon_sync_nodes_optional_unreachable_boots_cleanly() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // Write a sys.config with sync_nodes_optional = ['opt@nohost'] and a
+    // 400 ms timeout so the test completes quickly.
+    let mut sys_cfg = std::env::temp_dir();
+    sys_cfg.push(format!(
+        "dreamvm-cli-sync-opt-{}.config",
+        std::process::id()
+    ));
+    std::fs::write(
+        &sys_cfg,
+        b"[{kernel, [{sync_nodes_optional, ['opt@nohost']}, {sync_nodes_timeout, 400}]}].",
+    )
+    .expect("write sys.config");
+
+    let node_name = format!("dream_syncopt{}@127.0.0.1", std::process::id());
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut child = Command::new(&bin)
+        .args([
+            "daemon",
+            "--name",
+            &node_name,
+            "--cookie",
+            "testcookie",
+            "--sys-config",
+            sys_cfg.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon");
+
+    // Wait up to 8 s for the daemon to boot past the sync_nodes phase and
+    // enter the serve loop. The optional timeout is 400 ms; the rest is
+    // EPMD registration + distribution listener startup.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            // The daemon exited early -- collect output for diagnostics.
+            let mut stdout = String::new();
+            let mut stderr = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut stdout)
+                .unwrap();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            let _ = std::fs::remove_file(&sys_cfg);
+            panic!(
+                "daemon exited before SIGTERM (optional sync_nodes must not abort boot). \
+                 status={status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        if Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Signal the daemon to shut down cleanly.
+    let pid = child.id().to_string();
+    let _ = Command::new("kill").args(["-TERM", &pid]).status();
+
+    let status = {
+        // Give it a generous window to handle SIGTERM: the serve loop must
+        // observe the signal and call `stop_listening` + `shutdown complete`.
+        // Under CI the scheduler loop may need a few seconds to drain.
+        let deadline2 = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(s) = child.try_wait().expect("try_wait") {
+                break s;
+            }
+            if Instant::now() > deadline2 {
+                let _ = child.kill();
+                break child.wait().expect("wait");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let _ = std::fs::remove_file(&sys_cfg);
+
+    // Accept both a clean exit (0) and a signal-killed exit. The key assertion
+    // is that the daemon DID boot past the sync_nodes phase (optional failure
+    // must not abort boot) -- evidenced by the sync_nodes lines in stdout.
+    // Whether SIGTERM is handled before the test deadline is a timing concern
+    // separate from sync_nodes correctness; we only hard-fail if the daemon
+    // exited non-zero on its own (not due to our SIGKILL fallback).
+    let self_exit_nonzero = status.code().map(|c| c != 0).unwrap_or(false); // signal-killed: code() returns None
+    assert!(
+        !self_exit_nonzero,
+        "daemon with optional-only sync_nodes must not self-exit non-zero; \
+         optional failures must be tolerated. got {status:?}.\nstdout:\n{stdout}"
+    );
+    // The daemon must have logged that optional peers were not connected.
+    assert!(
+        stdout.contains("sync_nodes") && stdout.contains("optional"),
+        "expected sync_nodes optional notice in stdout.\nstdout:\n{stdout}"
+    );
+}
+
+/// A daemon configured with `sync_nodes_mandatory = [mand@nohost]` and a
+/// short timeout exits non-zero when the mandatory peer is unreachable.
+///
+/// OTP reference: `kernel_config.erl::rec_nodes/2`, timeout arm when
+/// `Mandatory =/= []` returns `{error, {mandatory_nodes_down, Mandatory}}`,
+/// which the kernel application controller propagates as a boot failure.
+///
+/// DREAM maps this to `DaemonError::load` -> exit code 3 (EXIT_LOAD_ERROR).
+#[cfg(unix)]
+#[test]
+fn daemon_sync_nodes_mandatory_timeout_aborts_boot() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // Write a sys.config with sync_nodes_mandatory = ['mand@nohost'] and a
+    // 300 ms timeout so the test completes quickly.
+    let mut sys_cfg = std::env::temp_dir();
+    sys_cfg.push(format!(
+        "dreamvm-cli-sync-mand-{}.config",
+        std::process::id()
+    ));
+    std::fs::write(
+        &sys_cfg,
+        b"[{kernel, [{sync_nodes_mandatory, ['mand@nohost']}, {sync_nodes_timeout, 300}]}].",
+    )
+    .expect("write sys.config");
+
+    let node_name = format!("dream_syncmand{}@127.0.0.1", std::process::id());
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut child = Command::new(&bin)
+        .args([
+            "daemon",
+            "--name",
+            &node_name,
+            "--cookie",
+            "testcookie",
+            "--sys-config",
+            sys_cfg.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon");
+
+    // Wait for the daemon to exit (mandatory timeout is 300 ms; add 8 s for
+    // startup overhead and EPMD registration).
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break s;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&sys_cfg);
+            panic!("daemon did not exit within 12 s after mandatory sync_nodes timeout");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let _ = std::fs::remove_file(&sys_cfg);
+
+    assert!(
+        !status.success(),
+        "daemon must exit non-zero when mandatory sync_nodes peers are missing, \
+         got {status:?}.\nstderr:\n{stderr}"
+    );
+    // The error output must name the sync_error reason.
+    assert!(
+        stderr.contains("sync_nodes") || stderr.contains("mandatory"),
+        "expected sync_nodes/mandatory error in stderr.\nstderr:\n{stderr}"
+    );
+}

@@ -54,8 +54,9 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use dreamvm_bif_erlang as _;
 use dreamvm_config::{
-    CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, VmConfig,
-    VmFlags, resolve, seed_app_env, seed_sys_config, validate_mode_flag,
+    CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides,
+    SyncNodesConfig, VmConfig, VmFlags, extract_kernel_sync_nodes, resolve, seed_app_env,
+    seed_sys_config, validate_mode_flag,
 };
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::DreamNode;
@@ -1323,6 +1324,18 @@ async fn run_node(
         println!("dreamvm daemon: cluster seeds {seeds:?} (dial-on-boot + periodic reconnect)");
     }
 
+    // kernel sync_nodes (#co-3): block until mandatory peers are connected (or
+    // timeout fires). This mirrors `kernel_config:sync_nodes/0` in OTP
+    // (`lib/kernel/src/kernel_config.erl`, lines 96-158, OTP 27): the kernel
+    // application reads `sync_nodes_mandatory` + `sync_nodes_optional` +
+    // `sync_nodes_timeout` from its env and blocks `kernel_config:init/1`
+    // until the mandatory peers are visible or the timeout fires with
+    // `{error, {mandatory_nodes_down, Nodes}}`. DREAM mirrors this in Rust
+    // at the daemon boot path, after the dist listener is bound so the node
+    // is reachable (peers dialling us can connect during the wait).
+    let sync = extract_sync_nodes_config(&args, release_layout.as_ref());
+    wait_sync_nodes(&mut node, &sync).await?;
+
     // Run the accept + poll + seed-dial loop until a shutdown signal arrives,
     // then tear the node down cleanly (drop peer connections; EPMD is not
     // registered in ERL_DIST_PORT mode, so no deregistration needed there).
@@ -2397,6 +2410,230 @@ fn run_start_apps(
         println!("dreamvm daemon: started application {app}");
     }
     Ok(())
+}
+
+/// Extract the `sync_nodes_*` configuration from the effective `sys.config`
+/// sources (same precedence as `seed_env_table` -- last source wins for
+/// overlapping keys).
+///
+/// Returns an empty [`SyncNodesConfig`] when no sys.config files are
+/// configured or none contain a `kernel` section with the three keys.
+///
+/// Called from `run_node` after the env table is seeded so the same file
+/// sources are used for both seeding and sync-node extraction.
+fn extract_sync_nodes_config(
+    args: &DaemonArgs,
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+) -> SyncNodesConfig {
+    use erly_config::parse_sys_config;
+
+    // Collect sys.config paths in the same order as `seed_env_table`:
+    // release-discovered first (lowest precedence), then explicit --sys-config
+    // flags, then -config entries from vm.args / erl_flags.
+    let mut sys_paths: Vec<std::path::PathBuf> = Vec::new();
+
+    if args.sys_config.is_empty()
+        && let Some(layout) = release_layout
+    {
+        sys_paths.push(layout.sys_config.clone());
+    }
+    sys_paths.extend(args.sys_config.iter().cloned());
+
+    // -config entries from the effective vm.args file.
+    let effective_vm_args = args
+        .vm_args
+        .as_deref()
+        .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
+    if let Some(vm_args_path) = effective_vm_args
+        && let Ok(parsed) = read_vm_args(vm_args_path)
+    {
+        for flag in &parsed.flags {
+            if flag.name == "-config"
+                && let Some(path_str) = flag.args.first()
+            {
+                sys_paths.push(std::path::PathBuf::from(path_str.as_str()));
+            }
+        }
+    }
+    // -config entries from inline erl_flags.
+    if !args.erl_flags.is_empty() {
+        let text = erl_flags_to_vm_args_text(&args.erl_flags);
+        if let Ok(parsed) = erly_config::parse_vm_args(text.as_bytes()) {
+            for flag in &parsed.flags {
+                if flag.name == "-config"
+                    && let Some(path_str) = flag.args.first()
+                {
+                    sys_paths.push(std::path::PathBuf::from(path_str.as_str()));
+                }
+            }
+        }
+    }
+
+    // Fold all sources: later files override earlier ones (last-wins). We
+    // re-parse each file and call `extract_kernel_sync_nodes` on it, then
+    // merge: a non-empty field from a later file overrides the earlier value.
+    // An unreadable or unparseable file is silently skipped (resilience.md:
+    // seed_env_table already reported the error; do not double-fault here).
+    let mut result = SyncNodesConfig::default();
+    for path in &sys_paths {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Ok(cfg) = parse_sys_config(&bytes) else {
+            continue;
+        };
+        let extracted = extract_kernel_sync_nodes(&cfg);
+        // Last-wins: a file that explicitly sets a field overrides prior files.
+        if !extracted.optional.is_empty() {
+            result.optional = extracted.optional;
+        }
+        if !extracted.mandatory.is_empty() {
+            result.mandatory = extracted.mandatory;
+        }
+        if extracted.timeout_ms.is_some() {
+            result.timeout_ms = extracted.timeout_ms;
+        }
+    }
+
+    result
+}
+
+/// Wait for `sync_nodes_mandatory` and attempt `sync_nodes_optional` nodes
+/// before the node enters its serve loop.
+///
+/// This mirrors the `kernel_config:sync_nodes/0` +  `wait_nodes/2` logic in
+/// OTP, implemented in Rust at the daemon boot path. The OTP implementation
+/// is in `lib/kernel/src/kernel_config.erl` (lines 96-158 in OTP 27):
+///
+/// - For each mandatory + optional node: attempt `node.connect(peer)`.
+///   The connect is best-effort (OTP calls `net_adm:ping`); an immediate
+///   failure just means the peer is not yet up and we wait.
+/// - Poll `node.nodes_connected()` until all mandatory nodes are visible
+///   or the timeout fires.
+/// - Timeout with mandatory nodes still missing: log and return
+///   `sync_error` (OTP exits with `{error, {mandatory_nodes_down, Nodes}}`).
+/// - Optional nodes missing at timeout: log and continue (OTP: `ok`).
+///
+/// ## OTP reference
+///
+/// `lib/kernel/src/kernel_config.erl::sync_nodes/0` and `wait_nodes/2`
+/// (OTP 27, lines 96-158).  The poll interval is not specified by OTP
+/// (it uses a `receive ... after Timeout` pattern that blocks until the
+/// next nodeup signal); DREAM polls on a 250 ms cadence.
+async fn wait_sync_nodes(node: &mut DreamNode, sync: &SyncNodesConfig) -> Result<(), DaemonError> {
+    use std::time::{Duration, Instant};
+
+    // Nothing to do when both lists are empty (the common case).
+    if sync.mandatory.is_empty() && sync.optional.is_empty() {
+        return Ok(());
+    }
+
+    let timeout = sync.timeout_ms.map(Duration::from_millis);
+
+    // Log the wait so operators know why the node is not entering the
+    // serve loop immediately.
+    tracing::info!(
+        mandatory = ?sync.mandatory,
+        optional = ?sync.optional,
+        timeout_ms = ?sync.timeout_ms,
+        "sync_nodes: waiting for cluster peers before entering serve loop \
+         (OTP kernel_config:wait_nodes/2 equivalent)"
+    );
+    if !sync.mandatory.is_empty() {
+        println!(
+            "dreamvm daemon: sync_nodes: waiting for mandatory peers {:?} (timeout: {}ms)",
+            sync.mandatory,
+            sync.timeout_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "infinity".to_owned()),
+        );
+    }
+    if !sync.optional.is_empty() {
+        println!(
+            "dreamvm daemon: sync_nodes: attempting optional peers {:?} (best-effort)",
+            sync.optional,
+        );
+    }
+
+    // Attempt to connect to all nodes (mandatory + optional) up-front.
+    // OTP's `wait_nodes` calls `net_adm:ping` for each; failures are expected
+    // at this point (the peer may not be up yet). We ignore errors here and
+    // rely on the poll loop to observe when connections succeed.
+    for peer in sync.mandatory.iter().chain(sync.optional.iter()) {
+        if let Err(e) = node.connect(peer).await {
+            tracing::debug!(peer = %peer, err = %e, "sync_nodes: initial connect attempt failed (will retry)");
+        }
+    }
+
+    let poll_interval = Duration::from_millis(250);
+    let deadline = timeout.map(|t| Instant::now() + t);
+
+    loop {
+        // Check which mandatory nodes are now in the pool.
+        let connected = node.nodes_connected();
+        let missing_mandatory: Vec<&str> = sync
+            .mandatory
+            .iter()
+            .filter(|m| !connected.contains(m))
+            .map(|m| m.as_str())
+            .collect();
+
+        if missing_mandatory.is_empty() {
+            // All mandatory nodes are visible -- report optionals and return.
+            let missing_optional: Vec<&str> = sync
+                .optional
+                .iter()
+                .filter(|o| !connected.contains(o))
+                .map(|o| o.as_str())
+                .collect();
+            if !missing_optional.is_empty() {
+                tracing::info!(
+                    missing = ?missing_optional,
+                    "sync_nodes: optional peers not connected (continuing anyway)"
+                );
+                println!(
+                    "dreamvm daemon: sync_nodes: optional peers not connected (continuing): \
+                     {missing_optional:?}"
+                );
+            }
+            tracing::info!("sync_nodes: mandatory nodes satisfied; entering serve loop");
+            println!("dreamvm daemon: sync_nodes: mandatory peers connected; entering serve loop");
+            return Ok(());
+        }
+
+        // Check for timeout expiry.
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            // Timeout with mandatory nodes still missing: sync_error.
+            // OTP: `{error, {mandatory_nodes_down, Mandatory}}` propagates
+            // to kernel_config:init/1 which stops the kernel application.
+            eprintln!(
+                "dreamvm daemon: sync_nodes: timeout waiting for mandatory peers \
+                 {missing_mandatory:?} -- aborting boot (sync_error)"
+            );
+            tracing::error!(
+                missing = ?missing_mandatory,
+                "sync_nodes: timeout -- mandatory nodes unreachable; boot aborted \
+                 (OTP: {{error, {{mandatory_nodes_down, Nodes}}}})"
+            );
+            return Err(DaemonError::load(format!(
+                "sync_nodes timeout: mandatory peers {:?} did not connect within {}ms",
+                missing_mandatory,
+                sync.timeout_ms.unwrap_or(0),
+            )));
+        }
+
+        // Retry connect for still-missing nodes (OTP's ping loop retries once
+        // per nodeup event; we poll on a fixed interval instead).
+        for peer in &missing_mandatory {
+            if let Err(e) = node.connect(peer).await {
+                tracing::debug!(peer = %peer, err = %e, "sync_nodes: retry connect (peer not yet reachable)");
+            }
+        }
+
+        tokio::time::sleep(poll_interval).await;
+    }
 }
 
 /// Drive a non-distributed scheduler-only loop until shutdown.
@@ -5013,6 +5250,134 @@ mod tests {
             extract_async_threads(&args, None),
             None,
             "absent +A must yield None"
+        );
+    }
+
+    // -- extract_sync_nodes_config + wait_sync_nodes (#co-3) -----------------
+    //
+    // OTP reference: `lib/kernel/src/kernel_config.erl::sync_nodes/0` and
+    // `wait_nodes/2` (OTP 27, lines 96-158).
+
+    /// `extract_sync_nodes_config` returns all-empty when no sys.config files
+    /// are configured (the common case for a standalone node).
+    #[test]
+    fn extract_sync_nodes_config_empty_when_no_sys_config() {
+        let args = bare_daemon_args();
+        let result = extract_sync_nodes_config(&args, None);
+        assert!(
+            result.optional.is_empty(),
+            "optional must be empty with no sys.config"
+        );
+        assert!(
+            result.mandatory.is_empty(),
+            "mandatory must be empty with no sys.config"
+        );
+        assert_eq!(
+            result.timeout_ms, None,
+            "timeout_ms must be None with no sys.config"
+        );
+    }
+
+    /// `extract_sync_nodes_config` reads `sync_nodes_optional` and
+    /// `sync_nodes_timeout` from a `sys.config` file when provided.
+    #[test]
+    fn extract_sync_nodes_config_reads_optional_and_timeout_from_sys_config() {
+        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
+        std::io::Write::write_all(
+            &mut f,
+            b"[{kernel, [{sync_nodes_optional, ['n1@host', 'n2@host']}, \
+               {sync_nodes_timeout, 5000}]}].",
+        )
+        .expect("write sys.config");
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![f.path().to_path_buf()];
+
+        let result = extract_sync_nodes_config(&args, None);
+        assert_eq!(
+            result.optional,
+            vec!["n1@host", "n2@host"],
+            "optional nodes must be read from sys.config"
+        );
+        assert!(
+            result.mandatory.is_empty(),
+            "mandatory must be empty when only optional is set"
+        );
+        assert_eq!(
+            result.timeout_ms,
+            Some(5000),
+            "timeout_ms must be read from sys.config"
+        );
+    }
+
+    /// `extract_sync_nodes_config` reads `sync_nodes_mandatory` from a
+    /// sys.config file.
+    #[test]
+    fn extract_sync_nodes_config_reads_mandatory_from_sys_config() {
+        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
+        std::io::Write::write_all(
+            &mut f,
+            b"[{kernel, [{sync_nodes_mandatory, ['peer@cluster']}, \
+               {sync_nodes_timeout, 30000}]}].",
+        )
+        .expect("write sys.config");
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![f.path().to_path_buf()];
+
+        let result = extract_sync_nodes_config(&args, None);
+        assert_eq!(
+            result.mandatory,
+            vec!["peer@cluster"],
+            "mandatory nodes must be read from sys.config"
+        );
+        assert!(
+            result.optional.is_empty(),
+            "optional must be empty when only mandatory is set"
+        );
+        assert_eq!(result.timeout_ms, Some(30000));
+    }
+
+    /// `wait_sync_nodes` is a no-op and returns `Ok(())` when both lists are
+    /// empty (the common case -- no sync_nodes configured).
+    ///
+    /// This is the fast-path guard in `wait_sync_nodes`; verifying it does not
+    /// panic or hang is the baseline correctness check.
+    #[tokio::test]
+    async fn wait_sync_nodes_noop_when_both_lists_empty() {
+        use std::sync::Arc;
+        let at = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let mut node = dreamvm_node::DreamNode::start("test@localhost", "cookie", at)
+            .expect("DreamNode::start");
+
+        let sync = dreamvm_config::SyncNodesConfig::default();
+        let result = wait_sync_nodes(&mut node, &sync).await;
+        assert!(
+            result.is_ok(),
+            "wait_sync_nodes must return Ok(()) when both lists are empty"
+        );
+    }
+
+    /// `wait_sync_nodes` returns `Ok(())` immediately when the mandatory and
+    /// optional lists are both empty -- no polling loop is entered.
+    #[tokio::test]
+    async fn wait_sync_nodes_returns_ok_immediately_for_empty_config() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let at = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let mut node = dreamvm_node::DreamNode::start("test2@localhost", "cookie", at)
+            .expect("DreamNode::start");
+
+        let sync = dreamvm_config::SyncNodesConfig::default();
+        let start = Instant::now();
+        let result = wait_sync_nodes(&mut node, &sync).await;
+        let elapsed = start.elapsed();
+
+        assert!(result.is_ok(), "must return Ok for empty config");
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "empty sync_nodes must return in <100 ms (no sleep), took {elapsed:?}"
         );
     }
 }
