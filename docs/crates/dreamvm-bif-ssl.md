@@ -383,10 +383,16 @@ include `{certfile, Path}` and `{keyfile, Path}`. The `bif_listen_2` path
 builds a `rustls::server::ResolvesServerCertUsingSni` resolver from the per-
 host cert/key pairs and uses `ServerConfig::builder().with_cert_resolver(...)`.
 
-The `{sni_fun, F}` option (an Erlang fun called per-connection to resolve the
-cert) is accepted and ignored. Calling an Erlang fun from a rustls handshake
-callback would require crossing the tokio/Erlang scheduler boundary (the
-callback runs inside a tokio worker task, not on a scheduler thread). Deferred.
+The `{sni_fun, F}` option (an Erlang fun called per-connection to select the
+cert) is rejected with `{error, {options, sni_fun}}`. Calling an Erlang fun
+from a rustls handshake callback requires crossing the tokio/Erlang scheduler
+boundary (the callback runs inside a tokio worker task, not on a scheduler
+thread) -- Option B is deferred. Silently ignoring the option would leave the
+caller without SNI routing despite having configured it; the honest error is
+required. If both `sni_fun` and `sni_hosts` are present,
+`{error, {options, {mutually_exclusive, sni_fun, sni_hosts}}}` is returned,
+matching OTP's mutual-exclusion rule (`lib/ssl/src/ssl.erl:1836`).
+Use `{sni_hosts, [...]}` with a static hostname-to-cert mapping instead.
 
 ## v0.6 Network/TLS surface -- still deferred
 
@@ -397,12 +403,15 @@ callback runs inside a tokio worker task, not on a scheduler thread). Deferred.
 - **`ssl:controlling_process/2` OTP owner-check (`{error, not_owner}`).** Same
   gap as `gen_tcp:controlling_process/2`. Needs caller pid threading.
 
-- **`{sni_fun, F}` SNI dispatch.** Erlang fun called per-connection to resolve
-  the cert. Requires tokio/Erlang scheduler boundary crossing. Deferred.
+- **`{sni_fun, F}` per-connection SNI dispatch (Option B).** The BIF now
+  rejects `{sni_fun, F}` with `{error, {options, sni_fun}}` (honest error).
+  Full per-connection dispatch would require an async bridge from the rustls
+  handshake task back to the BEAM scheduler (Option B). Deferred post-v0.6.
+  Callers should use `{sni_hosts, [...]}` with a static cert map.
 
 - **`ssl:connection_information` `sni_hostname` field.** rustls server-side
   does not expose the SNI value post-handshake without additional config. A
-  `{sni_fun, F}` option could capture it during the handshake. Deferred.
+  `{sni_fun, F}` callback could capture it during the handshake. Deferred.
 
 - **Mutual TLS (client certificate verification, server side).** The server
   stance is `with_no_client_auth()`. Full mTLS (`{verify, verify_peer}` on

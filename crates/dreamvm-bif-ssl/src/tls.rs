@@ -59,8 +59,9 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::TlsConnector;
 
 use crate::atoms::{
-    atom_badarg, atom_closed, atom_einval, atom_enoent, atom_error, atom_no_runtime,
-    atom_nooptions, atom_not_a_proplist, atom_ok, atom_options, atom_socket_options, atom_timeout,
+    atom_badarg, atom_closed, atom_einval, atom_enoent, atom_error, atom_mutually_exclusive,
+    atom_no_runtime, atom_nooptions, atom_not_a_proplist, atom_ok, atom_options, atom_sni_fun,
+    atom_sni_hosts, atom_socket_options, atom_timeout,
 };
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
@@ -520,6 +521,44 @@ fn parse_sni_hosts(opts: &Term) -> Result<Vec<(String, String, String)>, Term> {
 }
 
 // ---------------------------------------------------------------------------
+// sni_fun detection
+// ---------------------------------------------------------------------------
+
+/// Scan an options proplist for `{sni_fun, F}` and return whether it is
+/// present.
+///
+/// OTP accepts `{sni_fun, fun((string()) -> SslOpts | unrecognized | undefined)}`
+/// as a server option for per-connection certificate selection
+/// (`lib/ssl/src/ssl.erl:1855`). In DREAM v0.6 the sni_fun per-connection
+/// callback is not supported -- calling an Erlang fun from inside a rustls
+/// handshake callback would require crossing the tokio/Erlang scheduler
+/// boundary (Option B deferred; see `docs/crates/dreamvm-bif-ssl.md`
+/// Deferred section). `bif_listen_2` rejects `{sni_fun, _}` with
+/// `{error, {options, sni_fun}}` so the caller gets an honest error rather
+/// than silent loss of the SNI routing configuration.
+///
+/// OTP: `lib/ssl/src/ssl.erl:1855`, `lib/ssl/src/ssl_gen_statem.erl:1352`.
+fn parse_sni_fun_present(opts: &Term) -> bool {
+    let mut current = opts;
+    loop {
+        match &current.0 {
+            Repr::Nil => return false,
+            Repr::Cons(cell) => {
+                if let Repr::Tuple(elems) = &cell.0.0
+                    && elems.len() == 2
+                    && let Repr::Atom(k) = &elems[0].0
+                    && k.atom().as_str() == "sni_fun"
+                {
+                    return true;
+                }
+                current = &cell.1;
+            }
+            _ => return false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // OCSP stapling helpers
 // ---------------------------------------------------------------------------
 
@@ -602,11 +641,17 @@ fn warn_ocsp_stapling_unimplemented() {
 ///   SNI-based multi-cert dispatch (see `load_server_config_sni`).
 ///
 /// When `{sni_hosts, ...}` is present, each named host gets its own cert/key
-/// pair and rustls dispatches based on the ClientHello SNI extension. The
-/// `{sni_fun, F}` option (Erlang fun called per-connection) is accepted and
-/// ignored -- calling an Erlang fun from the rustls handshake callback would
-/// require crossing the tokio/Erlang scheduler boundary and is deferred; see
-/// `docs/crates/dreamvm-bif-ssl.md` Deferred section.
+/// pair and rustls dispatches based on the ClientHello SNI extension.
+///
+/// The `{sni_fun, F}` option (Erlang fun called per-connection to select the
+/// cert) is rejected with `{error, {options, sni_fun}}`. Per-connection
+/// dispatch requires crossing the tokio/Erlang scheduler boundary at rustls
+/// handshake time (Option B); that bridge is deferred to post-v0.6. Use
+/// `{sni_hosts, [...]}` with a static hostname-to-cert mapping instead.
+///
+/// OTP specifies that `sni_fun` and `sni_hosts` are mutually exclusive
+/// (`lib/ssl/src/ssl.erl:1836`). If both are present this function returns
+/// `{error, {options, {mutually_exclusive, sni_fun, sni_hosts}}}`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:listen/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "listen", arity = 2, cost = 10)]
@@ -628,6 +673,31 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         Ok(hosts) => hosts,
         Err(err_term) => return Ok(err_term),
     };
+
+    // Reject `{sni_fun, F}`. OTP calls the fun at handshake time (inside
+    // ssl_gen_statem:update_ssl_options_from_sni/2, `lib/ssl/src/ssl_gen_statem.erl:1352`),
+    // but DREAM's rustls integration runs the handshake in a tokio task -- the
+    // Erlang scheduler is not reachable from there. Silently ignoring sni_fun
+    // would leave the caller with no SNI routing despite having configured it;
+    // an honest error is the correct behaviour (Option A deferred, Option B
+    // deferred -- see docs/crates/dreamvm-bif-ssl.md Deferred section).
+    //
+    // OTP also specifies that sni_fun and sni_hosts are mutually exclusive
+    // (`lib/ssl/src/ssl.erl:1836`).
+    let sni_fun_present = parse_sni_fun_present(&opts_term);
+    if sni_fun_present {
+        if !sni_hosts.is_empty() {
+            // Both supplied: mutual-exclusion violation.
+            // OTP: `lib/ssl/src/ssl.erl:1836`.
+            return Ok(options_error(Term(Repr::Tuple(vec![
+                Term::atom(atom_mutually_exclusive()),
+                Term::atom(atom_sni_fun()),
+                Term::atom(atom_sni_hosts()),
+            ]))));
+        }
+        // sni_fun alone: per-connection dispatch not yet supported.
+        return Ok(options_error(Term::atom(atom_sni_fun())));
+    }
 
     // Warn once if the operator requested OCSP stapling. The knob is accepted
     // and recorded in the options (parse_listen_stapling) but the rustls
@@ -6083,6 +6153,173 @@ mod tests {
         let server_t = rref_term(&accept_result);
         let _ = t_close_1(server_t);
         let _ = t_close_1(listener_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:listen/2 -- sni_fun rejection
+    // -----------------------------------------------------------------------
+
+    /// `ssl:listen/2` with `{sni_fun, F}` alone returns
+    /// `{error, {options, sni_fun}}`.
+    ///
+    /// Per-connection certificate selection via an Erlang fun requires calling
+    /// back into the BEAM scheduler from a rustls handshake task (Option B),
+    /// which is deferred. Silently ignoring sni_fun would leave the caller
+    /// without SNI routing; an honest error is required.
+    ///
+    /// OTP: `ssl:listen/2` `{sni_fun, fun((string()) -> ...)}` option --
+    /// `lib/ssl/src/ssl.erl:1855`; invocation in
+    /// `lib/ssl/src/ssl_gen_statem.erl:1352`.
+    #[test]
+    fn listen_with_sni_fun_returns_options_error() {
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-snifun", &cert_pem);
+        let key_path = write_temp_pem("key-snifun", &key_pem);
+
+        // Build opts: [{certfile, ...}, {keyfile, ...}, {sni_fun, some_fun}]
+        // The fun value is a dummy atom -- the code only checks key presence,
+        // not that the value is actually a callable (matching OTP's treatment
+        // of option validation at the API boundary).
+        let opts = list(vec![
+            Term(Repr::Tuple(vec![
+                atom_term("certfile"),
+                binary(cert_path.as_bytes()),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("keyfile"),
+                binary(key_path.as_bytes()),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("sni_fun"),
+                atom_term("some_fun"),
+            ])),
+        ]);
+
+        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+
+        // Expect {error, {options, sni_fun}}.
+        let is_sni_fun_error = match &result.0 {
+            Repr::Tuple(outer) if outer.len() == 2 => match &outer[0].0 {
+                Repr::Atom(a) if a.atom().as_str() == "error" => match &outer[1].0 {
+                    Repr::Tuple(inner) if inner.len() == 2 => match &inner[0].0 {
+                        Repr::Atom(opt) if opt.atom().as_str() == "options" => match &inner[1].0 {
+                            Repr::Atom(detail) => detail.atom().as_str() == "sni_fun",
+                            _ => false,
+                        },
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        };
+        assert!(
+            is_sni_fun_error,
+            "listen with sni_fun must return {{error, {{options, sni_fun}}}}, got: {result:?}"
+        );
+    }
+
+    /// `ssl:listen/2` with both `{sni_fun, F}` and `{sni_hosts, [...]}` returns
+    /// `{error, {options, {mutually_exclusive, sni_fun, sni_hosts}}}`.
+    ///
+    /// OTP specifies that `sni_fun` and `sni_hosts` are mutually exclusive
+    /// (`lib/ssl/src/ssl.erl:1836`). DREAM enforces this at the BIF boundary.
+    ///
+    /// OTP: `lib/ssl/src/ssl.erl:1836`.
+    #[test]
+    fn listen_with_sni_fun_and_sni_hosts_returns_mutually_exclusive_error() {
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-snifun-exclusive", &cert_pem);
+        let key_path = write_temp_pem("key-snifun-exclusive", &key_pem);
+
+        // Build {sni_hosts, [{"localhost", [{certfile, ...}, {keyfile, ...}]}]}.
+        let host_opts = list(vec![
+            Term(Repr::Tuple(vec![
+                atom_term("certfile"),
+                binary(cert_path.as_bytes()),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("keyfile"),
+                binary(key_path.as_bytes()),
+            ])),
+        ]);
+        let sni_entry = Term(Repr::Tuple(vec![
+            Term(Repr::Binary(b"localhost".to_vec())),
+            host_opts,
+        ]));
+        let opts = list(vec![
+            Term(Repr::Tuple(vec![
+                atom_term("sni_hosts"),
+                list(vec![sni_entry]),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("sni_fun"),
+                atom_term("some_fun"),
+            ])),
+        ]);
+
+        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+
+        // Expect {error, {options, {mutually_exclusive, sni_fun, sni_hosts}}}.
+        let is_mutual_exclusion_error = match &result.0 {
+            Repr::Tuple(outer) if outer.len() == 2 => match &outer[0].0 {
+                Repr::Atom(a) if a.atom().as_str() == "error" => match &outer[1].0 {
+                    Repr::Tuple(inner) if inner.len() == 2 => match &inner[0].0 {
+                        Repr::Atom(opt) if opt.atom().as_str() == "options" => match &inner[1].0 {
+                            Repr::Tuple(detail) if detail.len() == 3 => {
+                                matches!(&detail[0].0, Repr::Atom(a) if a.atom().as_str() == "mutually_exclusive")
+                                    && matches!(&detail[1].0, Repr::Atom(a) if a.atom().as_str() == "sni_fun")
+                                    && matches!(&detail[2].0, Repr::Atom(a) if a.atom().as_str() == "sni_hosts")
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        };
+        assert!(
+            is_mutual_exclusion_error,
+            "listen with sni_fun + sni_hosts must return \
+             {{error, {{options, {{mutually_exclusive, sni_fun, sni_hosts}}}}}}, \
+             got: {result:?}"
+        );
+    }
+
+    /// `parse_sni_fun_present` finds `{sni_fun, _}` in a proplist.
+    #[test]
+    fn parse_sni_fun_present_finds_key() {
+        let opts = list(vec![
+            Term(Repr::Tuple(vec![
+                atom_term("certfile"),
+                binary(b"/dev/null"),
+            ])),
+            Term(Repr::Tuple(vec![
+                atom_term("sni_fun"),
+                atom_term("some_fun"),
+            ])),
+        ]);
+        assert!(
+            parse_sni_fun_present(&opts),
+            "parse_sni_fun_present must find {{sni_fun, _}}"
+        );
+    }
+
+    /// `parse_sni_fun_present` returns false when the key is absent.
+    #[test]
+    fn parse_sni_fun_present_absent_is_false() {
+        let opts = list(vec![Term(Repr::Tuple(vec![
+            atom_term("certfile"),
+            binary(b"/dev/null"),
+        ]))]);
+        assert!(
+            !parse_sni_fun_present(&opts),
+            "parse_sni_fun_present must return false when sni_fun is absent"
+        );
     }
 
     // -----------------------------------------------------------------------

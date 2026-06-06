@@ -33,3 +33,6 @@ cached_atom!(atom_nooptions, "nooptions");
 cached_atom!(atom_options, "options");
 cached_atom!(atom_not_a_proplist, "not_a_proplist");
 cached_atom!(atom_socket_options, "socket_options");
+cached_atom!(atom_sni_fun, "sni_fun");
+cached_atom!(atom_sni_hosts, "sni_hosts");
+cached_atom!(atom_mutually_exclusive, "mutually_exclusive");
