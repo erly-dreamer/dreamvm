@@ -34,6 +34,8 @@ mod codec;
 mod conv;
 mod error;
 
-pub use codec::{binary_to_term, term_to_binary};
+pub use codec::{
+    DecodeLimits, binary_to_term, binary_to_term_with_opts, prescan_atoms_safe, term_to_binary,
+};
 pub use conv::{dream_to_etf, dream_to_etf_unindexed, etf_to_dream, etf_to_dream_unindexed};
 pub use error::EtfError;

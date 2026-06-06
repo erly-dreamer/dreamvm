@@ -27,7 +27,7 @@
 //! `AtomCacheRef`, `NativeRecord`) surface as
 //! [`EtfError::UnsupportedTermShape`]. `Port` round-trips via `Repr::Port`.
 
-use dreamvm_atom_table::AtomTable;
+use dreamvm_atom_table::{AtomTable, AtomTableError};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, Repr, Term};
 use erly_etf::{BigInt as EtfBigInt, EtfFloat, Sign as EtfSign, Term as EtfTerm};
 use erly_symbols::{Atom as ErlAtom, Port as ErlPort, Ref as ErlRef};
@@ -51,11 +51,17 @@ use crate::error::EtfError;
 ///   has no `AtomTable` in scope.
 fn intern_into(atom_table: &AtomTable) -> impl Fn(&ErlAtom) -> Result<AtomIndex, EtfError> + '_ {
     move |a| {
-        atom_table
-            .intern(a.as_str())
-            .map_err(|_| EtfError::UnsupportedTermShape {
-                reason: "atom table cap exceeded during ETF->DREAM conversion",
-            })
+        atom_table.intern(a.as_str()).map_err(|e| match e {
+            // Distinguish cap-exceeded from other errors (name too long etc.) so
+            // the distribution layer can detect peer-induced atom flooding and
+            // close the connection rather than silently dropping the message.
+            // OTP source: `external.c` `erts_atom_put` -- returns THE_NON_VALUE
+            // when the atom table is full; dist controller tears down connection.
+            AtomTableError::CapExceeded { .. } => EtfError::AtomTableCapExceeded,
+            _ => EtfError::UnsupportedTermShape {
+                reason: "atom table error during ETF->DREAM conversion",
+            },
+        })
     }
 }
 
