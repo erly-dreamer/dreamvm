@@ -49,6 +49,7 @@ mod counters;
 mod decode_packet;
 mod dispatch;
 mod dist_ctrl;
+mod erts_debug;
 mod erts_internal;
 mod exc;
 pub mod export_registry;

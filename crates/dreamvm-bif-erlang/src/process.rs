@@ -4648,6 +4648,105 @@ fn bif_erts_internal_processes_next(
 }
 
 // ---------------------------------------------------------------------------
+// erlang:processes_iterator/0 + erlang:processes_next/1 (OTP 28+)
+// ---------------------------------------------------------------------------
+
+/// `erlang:processes_iterator/0` -- returns the initial opaque iterator.
+///
+/// OTP: pure-Erlang in `erts/preloaded/src/erlang.erl` -- returns `{0, []}`.
+/// We register the BIF to short-circuit the auto-load path (DREAM intercepts
+/// many `erlang:*` exports natively rather than loading erlang.beam).
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::processes_iterator/0`.
+#[bif(module = "erlang", name = "processes_iterator", arity = 0, cost = 1)]
+pub fn bif_processes_iterator_0() -> Result<Term, Exception> {
+    Ok(Term(Repr::Tuple(vec![Term(Repr::Int(0)), Term(Repr::Nil)])))
+}
+
+/// `erlang:processes_next/1(IterRef)` -- consume the OTP-shaped iterator
+/// `{IterRef, [Pid | Pids]}`.
+///
+/// Returns `{Pid, {IterRef, Pids}}` while the tail still has pids;
+/// otherwise refills from `erts_internal:processes_next/1`. The first call
+/// (with iter `{0, []}`) reaches the refill path which produces the full
+/// snapshot in a single batch (see `bif_erts_internal_processes_next`).
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::processes_next/1`.
+#[bif(
+    module = "erlang",
+    name = "processes_next",
+    arity = 1,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_processes_next_1(
+    caller: &Pid,
+    iter: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let none_atom = || {
+        Term::atom(erly_symbols::Atom::from_utf8(b"none").expect("static atom"))
+    };
+    // Match `{IterRef, [Pid|Pids]}` or `{IterRef, []}`.
+    let (iter_ref_term, pids_list) = match &iter.0 {
+        Repr::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let iter_ref_val = match &iter_ref_term.0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    match pids_list.into_repr() {
+        Repr::Cons(cell) => {
+            let (head, tail) = *cell;
+            // Validate head is a pid; rest stays untouched.
+            if !matches!(head.0, Repr::Pid(_)) {
+                return Err(Exception::badarg_no_interner());
+            }
+            Ok(Term(Repr::Tuple(vec![
+                head,
+                Term(Repr::Tuple(vec![iter_ref_term, tail])),
+            ])))
+        }
+        Repr::Nil => {
+            // Refill from erts_internal:processes_next/1.
+            let refill = bif_erts_internal_processes_next_inner(
+                caller,
+                Term(Repr::Int(iter_ref_val)),
+                table,
+            )?;
+            match refill.into_repr() {
+                Repr::Atom(a) if a.atom().as_str() == "none" => Ok(none_atom()),
+                Repr::Tuple(mut elems) if elems.len() == 2 => {
+                    let pid_list = elems.pop().expect("len 2");
+                    let new_iter_ref = elems.pop().expect("len 2");
+                    match pid_list.into_repr() {
+                        Repr::Cons(cell) => {
+                            let (head, tail) = *cell;
+                            Ok(Term(Repr::Tuple(vec![
+                                head,
+                                Term(Repr::Tuple(vec![new_iter_ref, tail])),
+                            ])))
+                        }
+                        // Refill returned an empty list -- recurse with new iter
+                        // (matches OTP's processes_next({IterRef, []}) recursive
+                        // call).
+                        Repr::Nil => bif_processes_next_1_inner(
+                            caller,
+                            Term(Repr::Tuple(vec![new_iter_ref, Term(Repr::Nil)])),
+                            table,
+                        ),
+                        _ => Err(Exception::badarg_no_interner()),
+                    }
+                }
+                _ => Err(Exception::badarg_no_interner()),
+            }
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // erlang:group_leader/0
 // ---------------------------------------------------------------------------
 
@@ -6245,6 +6344,18 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: 2,
         func: bif_trace_delivered_shim,
+    },
+    // --- erlang:processes_next/1 (OTP 28+) ---
+    //
+    // Pure-Erlang in OTP, delegates to erts_internal:processes_next/1. We
+    // register the BIF natively so DREAM's intercept path resolves the call
+    // without needing erlang.beam to autoload.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "processes_next",
+        arity: 1,
+        cost: 2,
+        func: bif_processes_next_1_shim,
     },
     // --- erlang:seq_trace/2 + seq_trace_print/{1,2} + seq_trace_info/1 ---
     //
