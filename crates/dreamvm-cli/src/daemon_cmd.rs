@@ -153,6 +153,17 @@ pub struct DaemonArgs {
     #[arg(long = "shutdown-time", value_name = "MS")]
     pub shutdown_time: Option<u64>,
 
+    /// HTTP health probe bind address (`host:port`). When set, the daemon
+    /// spawns a lightweight HTTP listener and serves:
+    ///   GET /healthz -> 200 OK (liveness: daemon is alive)
+    ///   GET /readyz  -> 200 OK after apps start, 503 before (readiness)
+    /// Absent: no listener. Beats `DREAM_HEALTH_BIND` and `dream.toml
+    /// [health] bind` (highest-precedence rung). Designed for k8s liveness
+    /// and readiness probes; the systemd `sd_notify READY=1` path is wired
+    /// separately and fires at the same point in the boot sequence.
+    #[arg(long = "healthz-addr", value_name = "ADDR")]
+    pub healthz_addr: Option<String>,
+
     /// Resolve config, init logging, print the banner, and exit 0 without
     /// binding any socket. The G1 health-check / config-validation hook.
     #[arg(long = "check")]
@@ -214,6 +225,7 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
         listen_port: None,
         epmd_address: None,
         shutdown_time: None,
+        healthz_addr: None,
         check: false,
         erl_flags,
     };
@@ -552,6 +564,7 @@ fn resolve_config(
         log_level: args.log_level.clone(),
         epmd_address: args.epmd_address.clone(),
         boot_mode: None,
+        health_bind: args.healthz_addr.clone(),
     };
 
     // The forward-compat OTP flags, projected into CLI-rung overrides via B2.
@@ -4847,6 +4860,7 @@ mod tests {
             listen_port: None,
             epmd_address: None,
             shutdown_time: None,
+            healthz_addr: None,
             check: false,
             erl_flags: Vec::new(),
         }
