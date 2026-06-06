@@ -138,6 +138,7 @@ use dreamvm_resources::{
     DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, inet_async_inbox,
     socket_delivery,
 };
+use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
@@ -593,6 +594,21 @@ pub struct Scheduler {
     /// the VM-local state. Cross-VM isolation is preserved because each
     /// Scheduler owns its own `Arc<VmRegistries>`.
     vm_registries: Arc<VmRegistries>,
+    /// Per-VM socket-delivery registry (task #39e -- Phase 2).
+    ///
+    /// Holds the active-mode socket registration table that previously lived
+    /// as `dreamvm_resources::socket_delivery::REGISTRY`, a process-wide
+    /// `OnceLock<Mutex<_>>`.  The Scheduler installs this `Arc` into the
+    /// per-thread `socket_delivery::CURRENT_REGISTRY` slot around every
+    /// dispatch step, mirroring the [`VmRegistries`] discipline. Two
+    /// Schedulers in the same process therefore see distinct registration
+    /// ids, distinct buffered messages, and never cross-deliver.
+    ///
+    /// The drain call in [`Scheduler::deliver_async_io_messages`] uses this
+    /// `Arc` directly (`socket_delivery_registry.drain()`) rather than going
+    /// through the thread-local, which keeps the hot path off the
+    /// `CURRENT_REGISTRY` lookup.
+    socket_delivery_registry: Arc<SocketDeliveryRegistry>,
     /// Distribution buffer busy limit in bytes, from `+zdbbl`.
     ///
     /// Threaded into `ProcessBifCtx::scheduler_info` each slot so
@@ -758,6 +774,7 @@ impl Scheduler {
             pending_halt: None,
             persistent_term_table: Arc::new(PtTable::new()),
             vm_registries: Arc::new(VmRegistries::new()),
+            socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
             // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 (dist.h:213).
             dist_buf_busy_limit: 1_048_576,
             // OTP default: interactive (on-demand loading enabled).
@@ -773,6 +790,16 @@ impl Scheduler {
     /// installs it into the per-thread slot.
     pub fn vm_registries(&self) -> Arc<VmRegistries> {
         Arc::clone(&self.vm_registries)
+    }
+
+    /// Per-VM socket-delivery registry (task #39e -- Phase 2).
+    ///
+    /// Exposed for tests that want to assert cross-VM isolation by
+    /// constructing two Schedulers and verifying their registries are
+    /// distinct.  Production callers (BIFs, the daemon) go through the
+    /// thread-local slot the Scheduler installs each dispatch step.
+    pub fn socket_delivery_registry(&self) -> Arc<SocketDeliveryRegistry> {
+        Arc::clone(&self.socket_delivery_registry)
     }
 
     /// Set the distribution buffer busy limit (from `+zdbbl`).
@@ -1561,6 +1588,7 @@ impl Scheduler {
             // contamination is impossible when two Schedulers run on the
             // same thread sequentially.
             dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.vm_registries));
+            socket_delivery::set_current_registry(Arc::clone(&self.socket_delivery_registry));
             let outcome = Dispatcher::new(
                 &mut task.interp,
                 &task.module,
@@ -1568,6 +1596,7 @@ impl Scheduler {
                 Some(&mut proc_ctx),
             )
             .run();
+            socket_delivery::clear_current_registry();
             dreamvm_bif_erlang::clear_current_vm();
             async_bif::clear_current_pid();
             // Store elapsed as Duration for sub-ms precision comparison.
@@ -3345,7 +3374,7 @@ impl Scheduler {
     /// `deliver_read_message`.
     fn deliver_async_io_messages(&mut self) {
         // --- Sockets (A7) ---
-        for delivery in socket_delivery::drain() {
+        for delivery in self.socket_delivery_registry.drain() {
             let owner: ErlPid = delivery.owner.clone().into_inner();
             // Task D (active-mode owner-check): if the controlling process has
             // already exited, drop the delivery. The socket itself was closed by

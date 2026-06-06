@@ -25,7 +25,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
-use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind, SocketMessage};
+use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
 use dreamvm_sched::{EntryPoint, Scheduler};
 use dreamvm_term::{AtomIndex, Repr, Term};
 
@@ -115,8 +115,9 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
     // Register + arm an active:once socket owned by `owner`.
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_a").expect("atom"));
     let (tx, rx) = channel();
-    let id = socket_delivery::register(term_pid(&owner), socket_term, SocketKind::Tcp);
-    socket_delivery::arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
+    let reg = sched.socket_delivery_registry();
+    let id = reg.register(term_pid(&owner), socket_term, SocketKind::Tcp);
+    reg.arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
     tx.send(SocketMessage::Data(b"ping".to_vec())).unwrap();
 
     // A trivial worker keeps run() slotting so the drain runs.
@@ -158,7 +159,7 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
         "a delivered socket message must wake the parked owner"
     );
 
-    socket_delivery::deregister(id);
+    reg.deregister(id);
 }
 
 #[test]
@@ -175,8 +176,9 @@ fn active_once_delivers_exactly_one_then_reverts_to_passive() {
 
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_b").expect("atom"));
     let (tx, rx) = channel();
-    let id = socket_delivery::register(term_pid(&owner), socket_term, SocketKind::Tcp);
-    socket_delivery::arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
+    let reg = sched.socket_delivery_registry();
+    let id = reg.register(term_pid(&owner), socket_term, SocketKind::Tcp);
+    reg.arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
     tx.send(SocketMessage::Data(b"a".to_vec())).unwrap();
     tx.send(SocketMessage::Data(b"b".to_vec())).unwrap();
 
@@ -199,7 +201,7 @@ fn active_once_delivers_exactly_one_then_reverts_to_passive() {
         "active:once delivers exactly one; the second buffered message stays passive"
     );
 
-    socket_delivery::deregister(id);
+    reg.deregister(id);
 }
 
 #[test]
@@ -216,8 +218,9 @@ fn active_multi_emits_passive_after_n_messages() {
 
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_c").expect("atom"));
     let (tx, rx) = channel();
-    let id = socket_delivery::register(term_pid(&owner), socket_term, SocketKind::Tcp);
-    socket_delivery::arm(id, ActiveMode::Multi(2), term_pid(&owner), Some(rx));
+    let reg = sched.socket_delivery_registry();
+    let id = reg.register(term_pid(&owner), socket_term, SocketKind::Tcp);
+    reg.arm(id, ActiveMode::Multi(2), term_pid(&owner), Some(rx));
     tx.send(SocketMessage::Data(b"1".to_vec())).unwrap();
     tx.send(SocketMessage::Data(b"2".to_vec())).unwrap();
     tx.send(SocketMessage::Data(b"3".to_vec())).unwrap();
@@ -249,7 +252,7 @@ fn active_multi_emits_passive_after_n_messages() {
         msgs[2]
     );
 
-    socket_delivery::deregister(id);
+    reg.deregister(id);
 }
 
 #[test]
@@ -266,8 +269,9 @@ fn closed_delivered_as_tcp_closed_tuple() {
 
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_d").expect("atom"));
     let (tx, rx) = channel();
-    let id = socket_delivery::register(term_pid(&owner), socket_term, SocketKind::Tcp);
-    socket_delivery::arm(id, ActiveMode::True, term_pid(&owner), Some(rx));
+    let reg = sched.socket_delivery_registry();
+    let id = reg.register(term_pid(&owner), socket_term, SocketKind::Tcp);
+    reg.arm(id, ActiveMode::True, term_pid(&owner), Some(rx));
     tx.send(SocketMessage::Closed).unwrap();
 
     let atom_table = AtomTable::default();
@@ -295,7 +299,7 @@ fn closed_delivered_as_tcp_closed_tuple() {
         "expected {{tcp_closed, Socket}}, got {msg:?}"
     );
 
-    socket_delivery::deregister(id);
+    reg.deregister(id);
 }
 
 #[test]
@@ -312,8 +316,9 @@ fn ssl_socket_data_delivered_as_ssl_tuple() {
 
     let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"sock_e").expect("atom"));
     let (tx, rx) = channel();
-    let id = socket_delivery::register(term_pid(&owner), socket_term, SocketKind::Ssl);
-    socket_delivery::arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
+    let reg = sched.socket_delivery_registry();
+    let id = reg.register(term_pid(&owner), socket_term, SocketKind::Ssl);
+    reg.arm(id, ActiveMode::Once, term_pid(&owner), Some(rx));
     tx.send(SocketMessage::Data(b"tls".to_vec())).unwrap();
 
     let atom_table = AtomTable::default();
@@ -342,7 +347,7 @@ fn ssl_socket_data_delivered_as_ssl_tuple() {
         "expected {{ssl, Socket, <<\"tls\">>}}, got {msg:?}"
     );
 
-    socket_delivery::deregister(id);
+    reg.deregister(id);
 }
 
 /// A real `/bin/echo` port: opening it through the scheduler's `PortTable` and
