@@ -1331,7 +1331,7 @@ impl Scheduler {
         // The list is driven by which modules have both:
         //   1. An on_load body that calls `erlang:load_nif/2`, AND
         //   2. Full BIF coverage in DREAM (dreamvm-bif-file / dreamvm-bif-erlang).
-        const NATIVE_NIF_MODULES: &[&str] = &["prim_file", "prim_buffer"];
+        const NATIVE_NIF_MODULES: &[&str] = &["prim_file", "prim_buffer", "prim_tty"];
         if NATIVE_NIF_MODULES.contains(&module_name.as_str()) {
             tracing::debug!(
                 module = module_name.as_str(),
