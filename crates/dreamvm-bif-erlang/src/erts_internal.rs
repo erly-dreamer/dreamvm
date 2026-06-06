@@ -104,8 +104,8 @@
 //! | `erts_internal:new_connection/1` | Net kernel connection; dist-layer |
 //! | `erts_internal:abort_pending_connection/2` | Net kernel; dist-layer |
 //! | `erts_internal:create_dist_channel/3` | Distribution; dist-layer |
-//! | `erts_internal:gather_alloc_histograms/1` | Allocator histograms; not tracked |
-//! | `erts_internal:gather_carrier_info/1` | Carrier info; not tracked |
+//! | `erts_internal:gather_alloc_histograms/1` | WIRED (noop) -- returns 0; instrument:allocations/1 gets {error, not_enabled} |
+//! | `erts_internal:gather_carrier_info/1` | WIRED (noop) -- returns 0; instrument:carriers/1 gets {error, not_enabled} |
 //! | `erts_internal:gather_sched_wall_time_result/1` | Scheduler wall time; not tracked |
 //! | `erts_internal:await_sched_wall_time_modifications/2` | Same |
 //! | `erts_internal:system_flag_scheduler_wall_time/1` | Same |
@@ -140,7 +140,9 @@
 //! - WIRED via task #113: prepare_loading/2, check_process_code/3 -- 2 additional.
 //! - WIRED via `crate::process` (task #114): garbage_collect/1, group_leader/2
 //!   -- 2 additional entries wired as `wants_process = true` process BIFs.
-//! - MISSING (deferred with reason):  ~40
+//! - WIRED via task #117 (noops): gather_alloc_histograms/1, gather_carrier_info/1
+//!   -- 2 additional entries; both return 0 so callers get {error, not_enabled}.
+//! - MISSING (deferred with reason):  ~38
 //!
 //! The 27 landed here cover all BIFs called by auto-loaded OTP modules that
 //! DREAM runs: `atomics.erl`, `erlang.erl` (binary_to_integer path, time,
@@ -1269,6 +1271,71 @@ pub fn bif_erts_internal_check_process_code(
 }
 
 // ---------------------------------------------------------------------------
+// erts_internal:gather_alloc_histograms/1  +  erts_internal:gather_carrier_info/1
+// ---------------------------------------------------------------------------
+//
+// Both BIFs are called by `instrument.erl` to collect allocator and carrier
+// histogram data from each scheduler/aux-work thread.  The C implementations
+// dispatch work items to aux-work threads that each reply with a message
+// carrying histogram data; the return value is the *message count* that the
+// caller should expect to receive.
+//
+// DREAM has no allocator histogram infrastructure (all allocation goes through
+// the Rust allocator without per-type tracking).  Returning 0 (zero messages
+// expected) is the well-shaped noop: `instrument:allocations/1` and
+// `instrument:carriers/1` both branch on `MsgCount =:= 0` to return
+// `{error, not_enabled}`, so callers get a clean, typed response rather than
+// hanging in a receive waiting for messages that never arrive.
+//
+// OTP source:
+//   `erts/emulator/beam/erl_bif_info.c` `erts_internal_gather_alloc_histograms_1`
+//   and `erts_internal_gather_carrier_info_1` -> `gather_histograms_helper`;
+//   `erts/preloaded/src/erts_internal.erl:828,839` (NIF stub specs);
+//   `lib/runtime_tools/src/instrument.erl:188,353` (callers).
+
+/// `erts_internal:gather_alloc_histograms(ArgTuple) -> MsgCount`.
+///
+/// Returns the number of histogram-reply messages the calling process should
+/// receive.  DREAM returns 0 (no allocator histogram infrastructure), which
+/// causes `instrument:allocations/1` to return `{error, not_enabled}`.
+///
+/// The argument is a 6-element tuple
+/// `{AllocatorType, SchedId, HistWidth, HistStart, Flags, Ref}` as built by
+/// `instrument.erl:dispatch_gather/5`.  DREAM ignores all fields.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:820`;
+/// `erts/emulator/beam/erl_bif_info.c:5715`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "gather_alloc_histograms",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_gather_alloc_histograms(_arg: Term) -> Result<Term, Exception> {
+    // 0 = no messages; instrument:allocations/1 returns {error, not_enabled}.
+    Ok(Term(Repr::Int(0)))
+}
+
+/// `erts_internal:gather_carrier_info(ArgTuple) -> MsgCount`.
+///
+/// Returns the number of carrier-info-reply messages the calling process
+/// should receive.  DREAM returns 0 (no carrier tracking), which causes
+/// `instrument:carriers/1` to return `{error, not_enabled}`.
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl:831`;
+/// `erts/emulator/beam/erl_bif_info.c:5721`.
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "gather_carrier_info",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_gather_carrier_info(_arg: Term) -> Result<Term, Exception> {
+    // 0 = no messages; instrument:carriers/1 returns {error, not_enabled}.
+    Ok(Term(Repr::Int(0)))
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -1716,6 +1783,59 @@ mod tests {
         let m = atom_named("foo");
         let not_binary = int(0);
         assert!(bif_erts_internal_prepare_loading_inner(m, not_binary).is_err());
+    }
+
+    // ---- erts_internal:gather_alloc_histograms/1 + gather_carrier_info/1 ----
+
+    /// gather_alloc_histograms returns 0: no histogram messages will be sent.
+    /// instrument:allocations/1 treats 0 as {error, not_enabled}.
+    #[test]
+    fn gather_alloc_histograms_returns_zero() {
+        // OTP arg is a 6-tuple; DREAM ignores it and returns 0.
+        let dummy_arg = Term(Repr::Tuple(vec![
+            atom_named("sl_alloc"),
+            int(0),
+            int(18),
+            int(128),
+            int(0),
+            nil(),
+        ]));
+        let r = bif_erts_internal_gather_alloc_histograms_inner(dummy_arg).unwrap();
+        assert_eq!(
+            r,
+            int(0),
+            "gather_alloc_histograms must return 0 (no messages)"
+        );
+    }
+
+    /// gather_carrier_info returns 0: no carrier-info messages will be sent.
+    /// instrument:carriers/1 treats 0 as {error, not_enabled}.
+    #[test]
+    fn gather_carrier_info_returns_zero() {
+        let dummy_arg = Term(Repr::Tuple(vec![
+            atom_named("binary_alloc"),
+            int(0),
+            int(14),
+            int(512),
+            int(0),
+            nil(),
+        ]));
+        let r = bif_erts_internal_gather_carrier_info_inner(dummy_arg).unwrap();
+        assert_eq!(r, int(0), "gather_carrier_info must return 0 (no messages)");
+    }
+
+    /// Both gather BIFs accept any argument without panicking (including a
+    /// non-tuple, since they ignore the arg entirely).
+    #[test]
+    fn gather_bifs_accept_any_arg() {
+        assert_eq!(
+            bif_erts_internal_gather_alloc_histograms_inner(int(42)).unwrap(),
+            int(0)
+        );
+        assert_eq!(
+            bif_erts_internal_gather_carrier_info_inner(atom_named("whatever")).unwrap(),
+            int(0)
+        );
     }
 
     // ---- erts_internal:check_process_code/3 (task #113) ----
