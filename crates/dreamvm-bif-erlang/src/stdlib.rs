@@ -2445,6 +2445,72 @@ pub fn bif_list_to_atom(list: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:list_to_existing_atom/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:list_to_existing_atom/1` -- convert a charlist to an atom that
+/// already exists in the atom table.
+///
+/// ## OTP semantics
+///
+/// OTP's global atom table is a fixed-size hash table; `list_to_existing_atom`
+/// checks whether the name was previously interned (by any module or BIF).
+/// If not, it raises `badarg`. This guards against atom exhaustion attacks.
+///
+/// ## DREAM semantics (additive extension)
+///
+/// DREAM has no single global atom table with an "existing" predicate.
+/// Atoms in DREAM are `erly_symbols::Atom` values (Arc-interned strings),
+/// created on demand everywhere; there is no way to check "was this string
+/// previously seen as an atom?".
+///
+/// DREAM's implementation succeeds for every valid charlist input -- it does
+/// not raise `badarg` for atoms that OTP might consider "not existing". This
+/// is an additive extension: DREAM is strictly more permissive. Code that
+/// relies on `list_to_existing_atom` failing for unknown atoms (e.g. to
+/// validate user input) will behave differently under DREAM, but that usage
+/// pattern is an anti-pattern in production OTP code.
+///
+/// The primary boot-path caller is `proc_lib:dict_find_info/3`, which strips
+/// the leading `$` from a process dictionary key atom name (e.g.
+/// `$initial_call` -> `initial_call`). The resulting atom was already interned
+/// before the call, so in OTP it succeeds -- DREAM matches.
+///
+/// OTP source: `erts/emulator/beam/bif.c:3229` (`list_to_existing_atom_1`):
+/// `erts_unicode_list_to_buf` + `erts_atom_get` (fails if not in table).
+/// DREAM: same charlist parsing as `list_to_atom/1`, no existence check.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_existing_atom", arity = 1, cost = 1)]
+pub fn bif_list_to_existing_atom(list: Term) -> Result<Term, Exception> {
+    // Same charlist -> atom parsing as list_to_atom/1. DREAM does not maintain
+    // a global "existing atoms" predicate, so the existence check is skipped.
+    // See module-level comment above for the rationale.
+    const ATOM_MAX_CHARS: usize = 255;
+
+    let mut name = String::new();
+    let mut cur = list;
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                let cp = match &head.0 {
+                    Repr::Int(n) => *n,
+                    _ => return Err(Exception::badarg_no_interner()),
+                };
+                let ch = char::from_u32(cp as u32).ok_or_else(Exception::badarg_no_interner)?;
+                name.push(ch);
+                if name.chars().count() > ATOM_MAX_CHARS {
+                    return Err(Exception::badarg_no_interner());
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok(atom_term(&name))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:integer_to_list/1
 // ---------------------------------------------------------------------------
 
