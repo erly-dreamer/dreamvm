@@ -441,6 +441,18 @@ later `run-release` / `migrate` surface is still future work.
   evaluator is deep Erlang infrastructure; a BEAM-faithful `-eval` needs the
   full `erl_eval` + `erl_parse` + `erl_scan` module chain loaded and the
   scheduler running. Tracked as Chain C second half in the backlog.
+- **`.erlang` startup file (task #101, Chain C)** -- OTP reads
+  `$HOME/.erlang` after boot via `c:erlangrc/0` -> `file:path_eval/2`
+  -> `erl_eval:exprs/2`. The `.boot` script path already works: a
+  standard OTP `.boot` file ends with `{apply, {c, erlangrc, []}}` and
+  `BootExecutor::run` dispatches it through `dreamvm_boot_driver` when
+  stdlib is loaded. The lazy-load path (no `--boot`) is blocked: stdlib
+  is not preloaded, so dispatching `c:erlangrc/0` there would fail
+  immediately with `{error, nofile}` from `code:ensure_loaded(c)`. The
+  hook is wired in `run_node` as `read_erlang_startup_file()`; it logs
+  at WARN when `$HOME/.erlang` exists but cannot be evaluated, and is
+  silent when the file is absent (matching OTP's enoent behaviour).
+  Unblocks when Chain C (eval substrate) lands.
 - **`+P`/`+Q`/`+S`/`+A`/`+t`/`+zdbbl`/`+Bd`/`+W` full wiring (Chain C
   second half)** -- flags are parsed and logged; subsystem APIs (process-table
   cap, port-table cap, multi-scheduler pool, atom-table cap, tokio blocking

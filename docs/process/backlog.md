@@ -2023,8 +2023,20 @@ compose on `erl`, so the work mostly collapses to faithful `erl`
   `init:get_argument`. Currently hardcoded to `embedded`.
 - **`-eval <Expr>`, `-s M F`, `-run M F [A...]`, `-noshell`** as
   first-class `erl`-compat invocation modes.
-- **`.erlang` startup file** read at node boot (after
-  `-eval`/`-s`/`-run` mode lands).
+- **`.erlang` startup file** (#101) -- OTP reads `$HOME/.erlang`
+  (then `filename:basedir(user_config,"erlang")/.erlang`) after boot
+  and evaluates each term via `c:erlangrc/0` -> `file:path_eval/2` ->
+  `erl_eval:exprs/2`. The `.boot` script path already works: a
+  standard OTP `.boot` script ends with `{apply, {c, erlangrc, []}}`
+  and `BootExecutor::run` dispatches it through `dreamvm_boot_driver`
+  (so `c:erlangrc/0` runs inside the scheduler when stdlib is loaded).
+  The lazy-load path (no `--boot`) is blocked on Chain C: stdlib is
+  not preloaded, so dispatching `c:erlangrc/0` there would immediately
+  fail with `{error, nofile}` from `code:ensure_loaded(c)`. The
+  call-site stub in `daemon_cmd.rs::read_erlang_startup_file` logs at
+  WARN when `$HOME/.erlang` exists but cannot be evaluated; silent
+  when absent. OTP source: `lib/stdlib/src/c.erl::erlangrc/0,1`,
+  `lib/sasl/src/systools_make.erl::script_end/1`.
 - **Nested `-args_file` inside `vm.args`** -- OTP supports
   recursive args-file chaining; DREAM's parser does not.
 - **VM flag wiring from `vm.args`**: `+P` (max processes),
