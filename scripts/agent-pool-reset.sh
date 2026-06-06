@@ -37,10 +37,26 @@ main_sha="$(git rev-parse main)"
 git update-ref "refs/heads/$slot_branch" "$main_sha"
 
 # Refresh the slot's working tree to match the new branch tip.
+#
+# `git reset --hard` rewrites .cargo/config.toml back to the committed
+# `[alias]`-only content, stripping the per-slot `[build] target-dir`
+# entry set by agent-pool-init.sh. After reset we rewrite the per-slot
+# override so the slot keeps its isolated cargo target dir (and the
+# incremental cache that goes with it).
+slot_target="/tmp/dream-slot-$slot"
 (
     cd "$slot_dir"
     git reset --hard "$slot_branch" >/dev/null
     git clean -fdx --exclude=target --exclude=.cargo >/dev/null
+    cat >.cargo/config.toml <<EOF
+# Per-slot build isolation. Do NOT commit this file.
+[build]
+target-dir = "$slot_target"
+
+[alias]
+xtask = "run --quiet -p xtask --"
+EOF
+    git update-index --assume-unchanged .cargo/config.toml
 )
 
-echo "slot $slot reset to main @ $main_sha"
+echo "slot $slot reset to main @ $main_sha (target-dir restored)"

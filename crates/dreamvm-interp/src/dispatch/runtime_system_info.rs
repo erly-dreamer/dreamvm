@@ -503,40 +503,43 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // (safe: observer_cli guards on an empty list).
         "alloc_util_allocators" => Some(Term(Repr::Nil)),
 
-        // `cpu_topology` -- detected CPU topology proplist.
+        // `cpu_topology` -- detected CPU topology, READ shape.
         //
-        // OTP source: `erl_bif_info.c::system_info_1` `am_cpu_topology`
-        //   -> `erts_get_cpu_topology_term(BIF_P, am_used)` (from erl_cpu_topology.c).
-        // OTP shape: a list of `{processor, [{core, [{thread, {logical, N}}]}]}` terms.
+        // OTP source: `erts/emulator/beam/erl_cpu_topology.c::bld_topology_term`
+        // (lines 1516-1543). The READ shape is a flat list of 8-element tuples,
+        // one per logical CPU:
+        //   `[{cpu, Node, Processor, ProcessorNode, Core, Thread, Logical}, ...]`
+        // where `Node`/`ProcessorNode` are `-1` when not represented, and the
+        // others are 0-based ids.
         //
-        // DREAM has no hwloc/cpuid integration at v0.6. We report a
-        // single-processor single-NUMA topology with one thread-per-core
-        // using `std::thread::available_parallelism()` as the logical CPU count.
-        // This is an honest approximation sufficient for observer and scheduler
-        // binding tools. The `erlang:system_flag(cpu_topology, ...)` write path
-        // stores the user-supplied value (see stdlib.rs); this read path reflects
-        // the auto-detected default.
+        // (Note: the WRITE shape accepted by `system_flag(cpu_topology, ...)`
+        // IS the `[{processor, [{core, [{thread, {logical, N}}]}]}]` nested
+        // proplist -- DREAM's earlier read-side reply used that shape by
+        // mistake. v6 F6 corrected to the flat OTP READ shape.)
+        //
+        // DREAM has no hwloc/cpuid integration. We synthesise a flat
+        // single-NUMA, single-processor, single-core-per-thread shape from
+        // `std::thread::available_parallelism()`. Node and ProcessorNode are
+        // `-1` (not represented).
         "cpu_topology" => {
             let logical_count = std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(1);
-            // Build one `{core, [{thread, {logical, N}}]}` per logical CPU,
-            // mirroring the flat single-NUMA shape OTP emits when topology
-            // detection cannot distinguish cores from threads. Observer and
-            // scheduler-binding callers parse the per-core thread count from
-            // this; collapsing all threads into core 0 inflates the count.
-            let mut cores = Term(Repr::Nil);
+            let neg_one = || Term::from(-1_i64);
+            let mut cpus = Term(Repr::Nil);
             for i in (0..logical_count).rev() {
-                let logical = tuple(vec![atom("logical"), Term::from(i as i64)]);
-                let thread_entry = tuple(vec![atom("thread"), logical]);
-                let single_thread_list =
-                    Term(Repr::Cons(Box::new((thread_entry, Term(Repr::Nil)))));
-                let core_entry = tuple(vec![atom("core"), single_thread_list]);
-                cores = Term(Repr::Cons(Box::new((core_entry, cores))));
+                let cpu_entry = tuple(vec![
+                    atom("cpu"),
+                    neg_one(),            // Node
+                    Term::from(0_i64),    // Processor (single processor)
+                    neg_one(),            // ProcessorNode
+                    Term::from(i as i64), // Core (one per logical CPU)
+                    Term::from(0_i64),    // Thread (one per core)
+                    Term::from(i as i64), // Logical
+                ]);
+                cpus = Term(Repr::Cons(Box::new((cpu_entry, cpus))));
             }
-            let processor = tuple(vec![atom("processor"), cores]);
-            let topo = Term(Repr::Cons(Box::new((processor, Term(Repr::Nil)))));
-            Some(topo)
+            Some(cpus)
         }
 
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
