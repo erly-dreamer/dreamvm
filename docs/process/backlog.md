@@ -1947,12 +1947,17 @@ these are single-tenant production primitives.
 
 ### Crypto API surface
 
-- **`crypto:crypto_init/{3,4}` + `crypto_update/2` +
+- ~~**`crypto:crypto_init/{3,4}` + `crypto_update/2` +
   `crypto_final/1` + `crypto_one_time/{4,5}` +
-  `crypto_one_time_aead/{6,7}`** -- OTP 24+'s streaming cipher API
-  replacing deprecated `block_encrypt`/`block_decrypt`. Used by any
-  AES-CBC / AES-CTR / AES-GCM code (cookie signing, field-level DB
-  encryption, log encryption).
+  `crypto_one_time_aead/{6,7}`**~~ CLOSED (#74). Streaming cipher
+  API landed in `5aea29a`. Covers AES-128/192/256-CTR + GCM and
+  ChaCha20/Poly1305. Note: DREAM accepts AEAD ciphers via
+  `crypto_init/crypto_update/crypto_final` while OTP's
+  `ng_crypto_init_nif` rejects them (one-shot AEAD only).
+  Classified as an additive extension -- pure-BEAM code that does
+  not call this path observes BEAM-faithful behaviour; code that
+  does call it gets a strictly more useful result. Flag if a real
+  consumer needs OTP-faithful rejection.
 - **`crypto:generate_key/2`** -- ECDH/DH/RSA key generation. Called
   by `public_key:generate_key/1`, OTP TLS key exchange, JWT
   libraries using ECDH-ES.
