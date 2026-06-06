@@ -47,11 +47,12 @@
 //!
 //! ## What is NOT in here
 //!
-//! `socket_delivery::REGISTRY` (Phase 2 deferral). That module has 30+
-//! call sites in `dreamvm-bif-{inet,ssl}` and `dreamvm-host-runtime`
-//! plus async closures captured by spawned reader tasks. The Phase 1.5
-//! brief explicitly allowed deferring it; see `docs/process/backlog.md`
-//! Per-VM isolation section.
+//! The per-VM socket-delivery registry (`SocketDeliveryRegistry`) and the
+//! per-VM async-BIF attribution state (`AsyncBifVmState`) live in
+//! `dreamvm-resources` (layer 5), not on this struct -- those modules already
+//! live there, and the `Scheduler` owns one `Arc` of each alongside the
+//! `Arc<VmRegistries>` here, installing all three into thread-locals at slot
+//! start.  Phase 2 (task #39e) closed the deferral.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

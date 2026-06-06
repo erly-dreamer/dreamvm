@@ -1,13 +1,10 @@
 //! A7: active-mode socket delivery + port delivery into process mailboxes.
 //!
-//! These tests live in their own integration binary (not the lib unit tests)
-//! because they touch the process-global `dreamvm_resources::socket_delivery`
-//! registry. The scheduler drains that registry on every `run_one`, so a socket
-//! test running in parallel with another scheduler instance would have its
-//! buffered messages stolen (drained by the other scheduler, whose process
-//! table does not contain this test's owner, so the message is dropped). Keeping
-//! them in a dedicated binary, serialised behind one lock, means no other
-//! draining scheduler races them.
+//! These tests live in their own integration binary (not the lib unit tests).
+//! Since Phase 2 of the per-VM isolation chain (task #39e) gave each Scheduler
+//! its own `Arc<SocketDeliveryRegistry>`, the cross-scheduler-race concern
+//! that previously demanded a serialising mutex is gone -- each test
+//! constructs its own Scheduler and operates against its own registry.
 //!
 //! The socket tests feed the registry channel directly (the channel stands in
 //! for the reader task); the real reader-task -> channel path against live
@@ -28,12 +25,6 @@ use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind, SocketMessage};
 use dreamvm_sched::{EntryPoint, Scheduler};
 use dreamvm_term::{AtomIndex, Repr, Term};
-
-/// Serialise the registry-touching socket tests in this binary.
-fn socket_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// Build a "return a constant" module so the scheduler has a runnable process
 /// to slot (driving the per-slot async-IO drain).
@@ -101,7 +92,6 @@ fn term_pid(owner: &erly_symbols::Pid) -> dreamvm_term::Pid {
 
 #[test]
 fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
-    let _g = socket_lock();
     let mut sched = scheduler();
 
     // Owner parked in Waiting (as if blocked in a receive).
@@ -164,7 +154,6 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
 
 #[test]
 fn active_once_delivers_exactly_one_then_reverts_to_passive() {
-    let _g = socket_lock();
     let mut sched = scheduler();
 
     let owner = sched.process_table_mut().spawn(SpawnOpts::default());
@@ -206,7 +195,6 @@ fn active_once_delivers_exactly_one_then_reverts_to_passive() {
 
 #[test]
 fn active_multi_emits_passive_after_n_messages() {
-    let _g = socket_lock();
     let mut sched = scheduler();
 
     let owner = sched.process_table_mut().spawn(SpawnOpts::default());
@@ -257,7 +245,6 @@ fn active_multi_emits_passive_after_n_messages() {
 
 #[test]
 fn closed_delivered_as_tcp_closed_tuple() {
-    let _g = socket_lock();
     let mut sched = scheduler();
 
     let owner = sched.process_table_mut().spawn(SpawnOpts::default());
@@ -304,7 +291,6 @@ fn closed_delivered_as_tcp_closed_tuple() {
 
 #[test]
 fn ssl_socket_data_delivered_as_ssl_tuple() {
-    let _g = socket_lock();
     let mut sched = scheduler();
 
     let owner = sched.process_table_mut().spawn(SpawnOpts::default());
