@@ -55,7 +55,7 @@ use clap::Args;
 use dreamvm_bif_erlang as _;
 use dreamvm_config::{
     CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, VmConfig,
-    resolve, seed_app_env, seed_sys_config,
+    VmFlags, resolve, seed_app_env, seed_sys_config,
 };
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::DreamNode;
@@ -387,6 +387,12 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
 /// flags, then the projected `vm.args` flags (same CLI rung, explicit wins via
 /// `merge_over`), then environment, then `dream.toml`, then defaults. B2 owns
 /// the fold; this only assembles the override structs.
+///
+/// The `+P`/`+e`/`+S`/`+K`/`+stbt` capacity flags from `vm.args` are parsed
+/// here and threaded into `resolve` so `VmConfig::scheduler` reflects the
+/// operator's intent even before the scheduler subsystem is live. The live
+/// wiring (calling `set_max_processes`, `set_max_tables`, etc.) still happens
+/// later in `configure_vm_flags` once the scheduler is constructed.
 fn resolve_config(args: &DaemonArgs) -> Result<VmConfig, DaemonError> {
     let file = load_dream_toml(args.config.as_deref())?;
 
@@ -415,7 +421,42 @@ fn resolve_config(args: &DaemonArgs) -> Result<VmConfig, DaemonError> {
     let from_args = projected_vm_args(args)?;
     let cli = explicit.merge_over(from_args);
 
-    Ok(resolve(&cli, &EnvOverrides::from_env(), &file))
+    // Parse the +P/+e/+S/+K/+stbt capacity flags from vm.args so VmConfig
+    // reflects the operator's intent. `collect_vm_args` expands -args_file
+    // chains; `parse_vm_flags` pulls the +flags out.
+    let vm_flags = collect_vm_args_flags(args);
+
+    Ok(resolve(&cli, &EnvOverrides::from_env(), &file, &vm_flags))
+}
+
+/// Collect all `+`-prefixed VM-capacity flags from the `--vm-args` file and
+/// any inline `--` erl-flags, returning a parsed [`VmFlags`].
+///
+/// This is a lightweight parse for config-resolution time (before the
+/// scheduler is built). The same flags are re-parsed later by
+/// `configure_vm_flags` for live wiring; parsing twice is cheap and avoids
+/// threading a `VmFlags` through every intermediate caller.
+fn collect_vm_args_flags(args: &DaemonArgs) -> VmFlags {
+    use dreamvm_config::parse_vm_flags;
+    use erly_config::parse_vm_args;
+
+    let mut collected: Vec<erly_config::VmFlag> = Vec::new();
+
+    if let Some(path) = &args.vm_args
+        && let Ok(parsed) = read_vm_args(path)
+    {
+        collected.extend(parsed.flags);
+    }
+    if !args.erl_flags.is_empty() {
+        let text = erl_flags_to_vm_args_text(&args.erl_flags);
+        if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
+            collected.extend(parsed.flags);
+        }
+    }
+
+    let synthetic = erly_config::VmArgs { flags: collected };
+    let (vm_flags, _) = parse_vm_flags(&synthetic);
+    vm_flags
 }
 
 /// Load the `dream.toml`, honouring `--config` then default-discovering a

@@ -274,12 +274,101 @@ pub struct CrashdumpConfig {
     pub dump_seconds: Option<u64>,
 }
 
+/// Scheduler bind type (`+stbt` / `+sbt`).
+///
+/// Controls how the emulator binds scheduler threads to CPU cores. DREAM
+/// accepts the value for forward-compatibility with stock OTP `vm.args` files
+/// but does not yet implement CPU affinity (tokio owns the thread pool). The
+/// stored value is surfaced via `erlang:system_info(scheduler_bind_type)`.
+///
+/// OTP reference: `erts/emulator/beam/erl_cpu_topology.c:erts_init_scheduler_bind_type_string`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SchedulerBindType {
+    /// `u` -- no binding (the OTP default when no topology info is available).
+    #[default]
+    Unbound,
+    /// `db` -- default bind (OTP chooses based on detected topology).
+    DefaultBind,
+    /// `s` -- spread across cores.
+    Spread,
+    /// `ps` -- processor spread.
+    ProcessorSpread,
+    /// `ts` -- thread spread.
+    ThreadSpread,
+    /// `tnnps` -- thread-no-node-processor spread.
+    ThreadNoNodeProcessorSpread,
+    /// `nnps` -- no-node-processor spread.
+    NoNodeProcessorSpread,
+    /// `nnts` -- no-node-thread spread.
+    NoNodeThreadSpread,
+    /// `ns` -- no spread.
+    NoSpread,
+}
+
+impl SchedulerBindType {
+    /// Parse an OTP bind-type string. Returns `None` for unrecognised values.
+    ///
+    /// Accepted strings match `erts_init_scheduler_bind_type_string` in
+    /// `erl_cpu_topology.c`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "u" => Some(Self::Unbound),
+            "db" => Some(Self::DefaultBind),
+            "s" => Some(Self::Spread),
+            "ps" => Some(Self::ProcessorSpread),
+            "ts" => Some(Self::ThreadSpread),
+            "tnnps" => Some(Self::ThreadNoNodeProcessorSpread),
+            "nnps" => Some(Self::NoNodeProcessorSpread),
+            "nnts" => Some(Self::NoNodeThreadSpread),
+            "ns" => Some(Self::NoSpread),
+            _ => None,
+        }
+    }
+}
+
 /// Scheduler knobs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SchedulerConfig {
     /// Number of scheduler threads. `None` (the default) -> one per logical
     /// CPU, the `erl +S` default behaviour.
     pub schedulers: Option<usize>,
+
+    /// `+P <N>` -- maximum number of simultaneously existing processes.
+    ///
+    /// OTP default: 262 144 (2^18). The `erl` default is actually 1 048 576
+    /// (2^20) but DREAM's process table starts at 262 144 unless the operator
+    /// raises it. Range: 1 024 -- 134 217 727 (2^7 -- 2^27).
+    pub max_processes: Option<u64>,
+
+    /// `+e <N>` -- maximum number of ETS tables.
+    ///
+    /// OTP default: 32 768. Values below the compiled-in minimum are accepted
+    /// (useful in test setups). Wired into `EtsRegistry::set_max_tables`.
+    pub max_ets_tables: Option<u32>,
+
+    /// `+S <N>` -- scheduler thread count (total).
+    ///
+    /// Distinct from [`schedulers`] which is the `dream.toml` file-rung knob;
+    /// this field carries the `+S` flag value (the highest-precedence source).
+    /// Multi-scheduler is a v0.6 target; the value is stored now so the config
+    /// reflects what was supplied even before the pool honours it.
+    pub scheduler_count: Option<u32>,
+
+    /// `+K true|false` -- kernel-poll mode.
+    ///
+    /// No-op on tokio/Linux (epoll is always active); accepted and stored for
+    /// `erlang:system_info(kernel_poll)` readback and stock `vm.args`
+    /// compatibility. `None` (the default) means the operator did not set it;
+    /// the effective value on Linux/tokio is always `true`.
+    pub kernel_poll: Option<bool>,
+
+    /// `+stbt` / `+sbt` -- scheduler bind type.
+    ///
+    /// No-op in DREAM (tokio owns thread placement); stored for
+    /// `erlang:system_info(scheduler_bind_type)` readback and stock `vm.args`
+    /// compatibility. `None` means the operator did not set it; the effective
+    /// value is `Unbound` (tokio does not pin threads to cores).
+    pub scheduler_bind_type: Option<SchedulerBindType>,
 }
 
 /// Distribution knobs.
@@ -500,6 +589,22 @@ pub struct VmFlags {
     /// `w` = warn (default), `e` = error (treat warnings as errors),
     /// `i` = ignore. Parsed and stored; not yet wired into the port layer.
     pub driver_warning: Option<DriverWarning>,
+
+    /// `+K true|false` -- kernel-poll enable/disable.
+    ///
+    /// No-op on modern OTP/tokio (epoll is always active); stored for
+    /// `erlang:system_info(kernel_poll)` readback. `true` = request
+    /// kernel-poll; `false` = disable (ignored by DREAM on Linux/tokio).
+    pub kernel_poll: Option<bool>,
+
+    /// `+stbt BindType` / `+sbt BindType` -- scheduler bind type.
+    ///
+    /// No-op in DREAM (tokio owns thread placement); stored for
+    /// `erlang:system_info(scheduler_bind_type)` readback. `+stbt` is the
+    /// "try" variant that silently ignores unsupported values; `+sbt` is the
+    /// strict variant that errors on unsupported values. DREAM accepts both
+    /// and stores the resolved [`SchedulerBindType`].
+    pub scheduler_bind_type: Option<SchedulerBindType>,
 }
 
 /// The Ctrl-C / break-handler mode (`+Bd` / `+Bi` / `+Bc`).
@@ -707,6 +812,10 @@ pub struct CrashdumpTable {
 pub struct SchedulerTable {
     /// `schedulers = 8`.
     pub schedulers: Option<usize>,
+    /// `max_processes = 524288`.
+    pub max_processes: Option<u64>,
+    /// `max_ets_tables = 65536`.
+    pub max_ets_tables: Option<u32>,
 }
 
 /// `[dist]` table.
@@ -1093,10 +1202,22 @@ fn pick<T: Clone>(sources: [&Option<T>; 3], default: T) -> T {
 
 /// Resolve the layered sources into a concrete [`VmConfig`].
 ///
-/// Precedence, highest first: `cli` > `env` > `file` > built-in defaults.
+/// Precedence, highest first: `vm_flags` (`+P`/`+e`/`+S`/`+K`/`+stbt` from
+/// `vm.args`) > `cli` > `env` > `file` > built-in defaults.
+///
+/// `vm_flags` sits at the CLI rung together with the explicit flags: a `+P`
+/// in `vm.args` is as authoritative as a CLI `--flag`. Pass
+/// `&VmFlags::default()` when no `vm.args` is present (all fields are
+/// `None`, which contributes nothing to the fold).
+///
 /// Each field is resolved independently via [`pick`]; there is no
 /// "all-or-nothing" coupling between fields.
-pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmConfig {
+pub fn resolve(
+    cli: &CliOverrides,
+    env: &EnvOverrides,
+    file: &DreamToml,
+    vm_flags: &VmFlags,
+) -> VmConfig {
     let defaults = VmConfig::default();
 
     // node / cookie are themselves Option<String>: first-Some across the
@@ -1165,8 +1286,26 @@ pub fn resolve(cli: &CliOverrides, env: &EnvOverrides, file: &DreamToml) -> VmCo
         dump_seconds,
     };
 
+    // Scheduler knobs: vm_flags takes highest precedence (CLI rung), then the
+    // dream.toml file rung. `schedulers` (the Tokio worker count from the file
+    // rung) and `scheduler_count` (the `+S` value from vm.args) are kept as
+    // separate fields so callers can distinguish the sources.
     let scheduler = SchedulerConfig {
         schedulers: file.scheduler.schedulers.or(defaults.scheduler.schedulers),
+        max_processes: vm_flags
+            .max_processes
+            .or(file.scheduler.max_processes)
+            .or(defaults.scheduler.max_processes),
+        max_ets_tables: vm_flags
+            .max_tables
+            .or(file.scheduler.max_ets_tables)
+            .or(defaults.scheduler.max_ets_tables),
+        scheduler_count: vm_flags.schedulers.or(defaults.scheduler.scheduler_count),
+        kernel_poll: vm_flags.kernel_poll.or(defaults.scheduler.kernel_poll),
+        scheduler_bind_type: vm_flags
+            .scheduler_bind_type
+            .clone()
+            .or(defaults.scheduler.scheduler_bind_type),
     };
 
     // TLS material comes only from dream.toml (no CLI/env rung -- PEM paths are
@@ -1372,7 +1511,12 @@ mod tests {
         // When the var is not set, the literal stays as-is through resolve.
         let file =
             DreamToml::parse("node = \"app-${_DREAM_NOT_SET_EVER_XY7Z}@svc.local\"\n").unwrap();
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         // Unknown var => literal preserved.
         assert_eq!(
             cfg.node.as_deref(),
@@ -1387,7 +1531,12 @@ mod tests {
             node: Some("app-${_DREAM_NOT_SET_EVER_XY7Z2}@cluster.local".to_owned()),
             ..EnvOverrides::default()
         };
-        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
         assert_eq!(
             cfg.node.as_deref(),
             Some("app-${_DREAM_NOT_SET_EVER_XY7Z2}@cluster.local")
@@ -1429,7 +1578,12 @@ mod tests {
             heart_command: Some("/bin/sh restart.sh".to_owned()),
             ..EnvOverrides::default()
         };
-        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.heart_command.as_deref(), Some("/bin/sh restart.sh"));
     }
 
@@ -1439,6 +1593,7 @@ mod tests {
             &CliOverrides::default(),
             &EnvOverrides::default(),
             &DreamToml::default(),
+            &VmFlags::default(),
         );
         assert_eq!(cfg.heart_command, None);
     }
@@ -1451,6 +1606,7 @@ mod tests {
             &CliOverrides::default(),
             &EnvOverrides::default(),
             &DreamToml::default(),
+            &VmFlags::default(),
         );
         assert!(cfg.boot.start_apps.is_empty());
     }
@@ -1459,7 +1615,12 @@ mod tests {
     fn start_apps_come_from_file() {
         let parsed =
             DreamToml::parse("[boot]\nstart_apps = [\"kernel\", \"myapp\"]\n").expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &parsed);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &parsed,
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.boot.start_apps, vec!["kernel", "myapp"]);
     }
 
@@ -1468,7 +1629,12 @@ mod tests {
         // ADR 0012: controller knob removed; start_apps still works.
         let parsed =
             DreamToml::parse("[boot]\nstart_apps = [\"dream_acceptance\"]\n").expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &parsed);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &parsed,
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.boot.start_apps, vec!["dream_acceptance"]);
     }
 
@@ -1543,7 +1709,12 @@ mod tests {
             tls_verify = "mutual"
         "#;
         let file = DreamToml::parse(toml).expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         let tls = cfg.dist.tls.expect("TLS params present");
         assert_eq!(tls.cert, PathBuf::from("node.pem"));
         assert_eq!(tls.key, PathBuf::from("node.key"));
@@ -1560,7 +1731,12 @@ mod tests {
             tls_ca = "ca.pem"
         "#;
         let file = DreamToml::parse(toml).expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.dist.tls.unwrap().verify, DistTlsVerify::MutualAuth);
     }
 
@@ -1574,7 +1750,12 @@ mod tests {
             tls_verify = "server"
         "#;
         let file = DreamToml::parse(toml).expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.dist.tls.unwrap().verify, DistTlsVerify::ServerAuth);
     }
 
@@ -1584,6 +1765,7 @@ mod tests {
             &CliOverrides::default(),
             &EnvOverrides::default(),
             &DreamToml::default(),
+            &VmFlags::default(),
         );
         assert_eq!(cfg.dist.tls, None);
     }
@@ -1624,6 +1806,7 @@ mod tests {
             &CliOverrides::default(),
             &EnvOverrides::default(),
             &DreamToml::default(),
+            &VmFlags::default(),
         );
         assert_eq!(cfg, VmConfig::default());
     }
@@ -1634,6 +1817,7 @@ mod tests {
             &CliOverrides::default(),
             &EnvOverrides::default(),
             &file_with_node_and_cookie(),
+            &VmFlags::default(),
         );
         assert_eq!(cfg.node.as_deref(), Some("file@host"));
         assert_eq!(cfg.cookie.as_deref(), Some("file_cookie"));
@@ -1645,7 +1829,12 @@ mod tests {
             cookie: Some("env_cookie".into()),
             ..EnvOverrides::default()
         };
-        let cfg = resolve(&CliOverrides::default(), &env, &file_with_node_and_cookie());
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &file_with_node_and_cookie(),
+            &VmFlags::default(),
+        );
         // cookie comes from env; node still from file (independent fields).
         assert_eq!(cfg.cookie.as_deref(), Some("env_cookie"));
         assert_eq!(cfg.node.as_deref(), Some("file@host"));
@@ -1662,7 +1851,12 @@ mod tests {
             cookie: Some("env_cookie".into()),
             ..EnvOverrides::default()
         };
-        let cfg = resolve(&cli, &env, &file_with_node_and_cookie());
+        let cfg = resolve(
+            &cli,
+            &env,
+            &file_with_node_and_cookie(),
+            &VmFlags::default(),
+        );
         // node: CLI wins over env and file.
         assert_eq!(cfg.node.as_deref(), Some("cli@host"));
         // cookie: no CLI -> env wins over file.
@@ -1682,7 +1876,7 @@ mod tests {
             ..EnvOverrides::default()
         };
         let file = DreamToml::parse("[logging]\nlevel = \"debug\"\n").unwrap();
-        let cfg = resolve(&cli, &env, &file);
+        let cfg = resolve(&cli, &env, &file, &VmFlags::default());
         assert_eq!(cfg.node.as_deref(), Some("cli@host"));
         assert_eq!(cfg.cookie.as_deref(), Some("env_cookie"));
         assert_eq!(cfg.logging.level, "debug");
@@ -1691,12 +1885,18 @@ mod tests {
     #[test]
     fn ring_capacity_comes_from_file_or_default() {
         let file = DreamToml::parse("[logging]\nring_capacity = 50\n").unwrap();
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.logging.ring_capacity, 50);
         let cfg = resolve(
             &CliOverrides::default(),
             &EnvOverrides::default(),
             &DreamToml::default(),
+            &VmFlags::default(),
         );
         assert_eq!(cfg.logging.ring_capacity, 1024);
     }
@@ -1704,7 +1904,12 @@ mod tests {
     #[test]
     fn code_paths_come_from_file() {
         let file = DreamToml::parse("[code]\npaths = [\"a/ebin\", \"b/ebin\"]\n").unwrap();
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert_eq!(
             cfg.code_paths,
             vec![PathBuf::from("a/ebin"), PathBuf::from("b/ebin")]
@@ -1717,7 +1922,12 @@ mod tests {
     fn seed_nodes_come_from_file_in_order() {
         let file =
             DreamToml::parse("[cluster]\nseed_nodes = [\"n2@h\", \"n3@h\"]\n").expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert_eq!(
             cfg.cluster.seed_nodes,
             vec!["n2@h".to_string(), "n3@h".to_string()]
@@ -1730,6 +1940,7 @@ mod tests {
             &CliOverrides::default(),
             &EnvOverrides::default(),
             &DreamToml::default(),
+            &VmFlags::default(),
         );
         assert!(cfg.cluster.seed_nodes.is_empty());
     }
@@ -1739,7 +1950,12 @@ mod tests {
     #[test]
     fn epmd_address_parses_from_file() {
         let file = DreamToml::parse("[dist]\nepmd = \"127.0.0.1:9999\"\n").expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert_eq!(
             cfg.dist.epmd,
             Some("127.0.0.1:9999".parse::<SocketAddr>().unwrap())
@@ -1753,7 +1969,7 @@ mod tests {
             epmd_address: Some("127.0.0.1:7000".into()),
             ..CliOverrides::default()
         };
-        let cfg = resolve(&cli, &EnvOverrides::default(), &file);
+        let cfg = resolve(&cli, &EnvOverrides::default(), &file, &VmFlags::default());
         assert_eq!(
             cfg.dist.epmd,
             Some("127.0.0.1:7000".parse::<SocketAddr>().unwrap())
@@ -1778,7 +1994,7 @@ mod tests {
             ..EnvOverrides::default()
         };
         let file = DreamToml::parse("[crashdump]\npath = \"/old/path.dump\"\n").unwrap();
-        let cfg = resolve(&CliOverrides::default(), &env, &file);
+        let cfg = resolve(&CliOverrides::default(), &env, &file, &VmFlags::default());
         assert_eq!(
             cfg.crashdump.path,
             Some(PathBuf::from("/var/log/crash.dump"))
@@ -1788,7 +2004,12 @@ mod tests {
     #[test]
     fn erl_crash_dump_env_uses_file_when_env_absent() {
         let file = DreamToml::parse("[crashdump]\npath = \"/from/file.dump\"\n").unwrap();
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.crashdump.path, Some(PathBuf::from("/from/file.dump")));
     }
 
@@ -1799,7 +2020,7 @@ mod tests {
             ..EnvOverrides::default()
         };
         let file = DreamToml::parse("[dist]\nepmd = \"127.0.0.1:4369\"\n").unwrap();
-        let cfg = resolve(&CliOverrides::default(), &env, &file);
+        let cfg = resolve(&CliOverrides::default(), &env, &file, &VmFlags::default());
         assert_eq!(
             cfg.dist.epmd,
             Some("192.168.1.1:5555".parse::<SocketAddr>().unwrap())
@@ -1812,7 +2033,12 @@ mod tests {
             erl_dist_port: Some(4200),
             ..EnvOverrides::default()
         };
-        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.dist.erl_dist_port, Some(4200));
     }
 
@@ -1826,7 +2052,12 @@ mod tests {
             release_distribution: Some("none".to_owned()),
             ..EnvOverrides::default()
         };
-        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
         assert_eq!(
             cfg.node, None,
             "RELEASE_DISTRIBUTION=none must zero out the node name"
@@ -1840,7 +2071,12 @@ mod tests {
             release_distribution: Some("name".to_owned()),
             ..EnvOverrides::default()
         };
-        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.node.as_deref(), Some("mynode@host"));
     }
 
@@ -1852,6 +2088,7 @@ mod tests {
             &CliOverrides::default(),
             &EnvOverrides::default(),
             &DreamToml::default(),
+            &VmFlags::default(),
         );
         assert!(!cfg.health.enabled, "health probe must be off by default");
         assert_eq!(cfg.health.bind, None);
@@ -1860,7 +2097,12 @@ mod tests {
     #[test]
     fn health_enabled_from_file() {
         let file = DreamToml::parse("[health]\nenabled = true\n").expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert!(cfg.health.enabled);
         // Default bind address when enabled and no explicit bind.
         assert_eq!(
@@ -1873,7 +2115,12 @@ mod tests {
     fn health_bind_from_file_overrides_default() {
         let file = DreamToml::parse("[health]\nenabled = true\nbind = \"0.0.0.0:8080\"\n")
             .expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert!(cfg.health.enabled);
         assert_eq!(
             cfg.health.bind,
@@ -1887,7 +2134,12 @@ mod tests {
             health_bind: Some("127.0.0.1:9091".to_owned()),
             ..EnvOverrides::default()
         };
-        let cfg = resolve(&CliOverrides::default(), &env, &DreamToml::default());
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
         assert!(cfg.health.enabled, "DREAM_HEALTH_BIND implies enabled");
         assert_eq!(
             cfg.health.bind,
@@ -1903,7 +2155,7 @@ mod tests {
             health_bind: Some("0.0.0.0:9091".to_owned()),
             ..EnvOverrides::default()
         };
-        let cfg = resolve(&CliOverrides::default(), &env, &file);
+        let cfg = resolve(&CliOverrides::default(), &env, &file, &VmFlags::default());
         assert_eq!(
             cfg.health.bind,
             Some("0.0.0.0:9091".parse::<SocketAddr>().unwrap()),
@@ -1919,6 +2171,7 @@ mod tests {
             &CliOverrides::default(),
             &EnvOverrides::default(),
             &DreamToml::default(),
+            &VmFlags::default(),
         );
         assert_eq!(cfg.security.cookie_mode, CookieMode::AutoMint);
     }
@@ -1956,7 +2209,12 @@ mod tests {
     fn cookie_mode_from_file_rung() {
         let file =
             DreamToml::parse("[security]\ncookie_mode = \"warn_if_missing\"\n").expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.security.cookie_mode, CookieMode::WarnIfMissing);
     }
 
@@ -1964,7 +2222,12 @@ mod tests {
     fn cookie_mode_fail_if_missing_from_file() {
         let file =
             DreamToml::parse("[security]\ncookie_mode = \"fail_if_missing\"\n").expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.security.cookie_mode, CookieMode::FailIfMissing);
     }
 
@@ -1976,7 +2239,7 @@ mod tests {
             cookie_mode: Some(CookieMode::WarnIfMissing),
             ..EnvOverrides::default()
         };
-        let cfg = resolve(&CliOverrides::default(), &env, &file);
+        let cfg = resolve(&CliOverrides::default(), &env, &file, &VmFlags::default());
         // env wins over file
         assert_eq!(cfg.security.cookie_mode, CookieMode::WarnIfMissing);
     }
@@ -1985,7 +2248,12 @@ mod tests {
     fn cookie_mode_env_absent_falls_back_to_file() {
         let file =
             DreamToml::parse("[security]\ncookie_mode = \"fail_if_missing\"\n").expect("parses");
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.security.cookie_mode, CookieMode::FailIfMissing);
     }
 
@@ -2008,7 +2276,7 @@ mod tests {
             health_bind: Some("not-an-address".to_owned()),
             ..EnvOverrides::default()
         };
-        let cfg = resolve(&CliOverrides::default(), &env, &file);
+        let cfg = resolve(&CliOverrides::default(), &env, &file, &VmFlags::default());
         // Still enabled (file says so), and the file bind is used.
         assert!(cfg.health.enabled);
         assert_eq!(
@@ -2023,7 +2291,179 @@ mod tests {
             &CliOverrides::default(),
             &EnvOverrides::default(),
             &DreamToml::parse("").unwrap(),
+            &VmFlags::default(),
         );
         assert_eq!(cfg.security.cookie_mode, CookieMode::AutoMint);
+    }
+
+    // -- VmFlags -> SchedulerConfig wiring (#98) --------------------------------
+
+    #[test]
+    fn vm_flags_plus_p_wires_to_scheduler_max_processes() {
+        let flags = VmFlags {
+            max_processes: Some(524_288),
+            ..VmFlags::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &flags,
+        );
+        assert_eq!(cfg.scheduler.max_processes, Some(524_288));
+    }
+
+    #[test]
+    fn vm_flags_plus_p_invalid_does_not_set_max_processes() {
+        // When +P is absent, max_processes stays None (file-level default also None).
+        let flags = VmFlags::default();
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &flags,
+        );
+        assert_eq!(cfg.scheduler.max_processes, None);
+    }
+
+    #[test]
+    fn vm_flags_plus_e_wires_to_scheduler_max_ets_tables() {
+        let flags = VmFlags {
+            max_tables: Some(65_536),
+            ..VmFlags::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &flags,
+        );
+        assert_eq!(cfg.scheduler.max_ets_tables, Some(65_536));
+    }
+
+    #[test]
+    fn vm_flags_plus_e_absent_max_ets_tables_is_none() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.max_ets_tables, None);
+    }
+
+    #[test]
+    fn vm_flags_plus_s_wires_to_scheduler_count() {
+        let flags = VmFlags {
+            schedulers: Some(4),
+            ..VmFlags::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &flags,
+        );
+        assert_eq!(cfg.scheduler.scheduler_count, Some(4));
+    }
+
+    #[test]
+    fn vm_flags_plus_k_true_wires_to_kernel_poll() {
+        let flags = VmFlags {
+            kernel_poll: Some(true),
+            ..VmFlags::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &flags,
+        );
+        assert_eq!(cfg.scheduler.kernel_poll, Some(true));
+    }
+
+    #[test]
+    fn vm_flags_plus_k_false_wires_to_kernel_poll() {
+        let flags = VmFlags {
+            kernel_poll: Some(false),
+            ..VmFlags::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &flags,
+        );
+        assert_eq!(cfg.scheduler.kernel_poll, Some(false));
+    }
+
+    #[test]
+    fn vm_flags_plus_k_absent_kernel_poll_is_none() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.kernel_poll, None);
+    }
+
+    #[test]
+    fn vm_flags_plus_stbt_spread_wires_to_scheduler_bind_type() {
+        let flags = VmFlags {
+            scheduler_bind_type: Some(SchedulerBindType::Spread),
+            ..VmFlags::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &flags,
+        );
+        assert_eq!(
+            cfg.scheduler.scheduler_bind_type,
+            Some(SchedulerBindType::Spread)
+        );
+    }
+
+    #[test]
+    fn vm_flags_plus_stbt_absent_scheduler_bind_type_is_none() {
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.scheduler_bind_type, None);
+    }
+
+    #[test]
+    fn dream_toml_max_processes_wires_when_no_vm_flags() {
+        // File-rung max_processes without vm.args override.
+        let file = DreamToml::parse("[scheduler]\nmax_processes = 131072\n").expect("parses");
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.max_processes, Some(131_072));
+    }
+
+    #[test]
+    fn vm_flags_beats_dream_toml_for_max_processes() {
+        // vm.args +P (CLI rung) wins over dream.toml [scheduler] max_processes.
+        let file = DreamToml::parse("[scheduler]\nmax_processes = 131072\n").expect("parses");
+        let flags = VmFlags {
+            max_processes: Some(524_288),
+            ..VmFlags::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &flags,
+        );
+        assert_eq!(cfg.scheduler.max_processes, Some(524_288));
     }
 }

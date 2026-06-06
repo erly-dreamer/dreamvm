@@ -21,7 +21,10 @@
 
 use erly_config::VmArgs;
 
-use crate::{BreakMode, CliOverrides, ConfigError, DriverWarning, VmFlags, substitute_env_vars};
+use crate::{
+    BreakMode, CliOverrides, ConfigError, DriverWarning, SchedulerBindType, VmFlags,
+    substitute_env_vars,
+};
 
 // ---------------------------------------------------------------------------
 // Recognised `+`-flag names -- the single source of truth
@@ -35,11 +38,11 @@ use crate::{BreakMode, CliOverrides, ConfigError, DriverWarning, VmFlags, substi
 /// - [`report_unrecognized_vm_flags`] can distinguish "unknown to DREAM" flags
 ///   from "known but not yet wired" ones (both end up in `parse_vm_flags`'s
 ///   `unknown` return, but the set here is the ground truth for recognition).
-/// - Task #98 and future callers can consult one canonical list without
-///   duplicating knowledge.
+/// - Future callers can consult one canonical list without duplicating
+///   knowledge.
 ///
 /// OTP also accepts a large number of emulator flags that are silently passed
-/// through (`+K`, `+R`, `+T`, `+M*`, `+B`, `+Di`, `+J`, `+SP`, `+SDcpu`,
+/// through (`+R`, `+T`, `+M*`, `+B`, `+Di`, `+J`, `+SP`, `+SDcpu`,
 /// `+SDio`, `+IOt`, `+IOp`, etc.). Those are deliberately NOT in this set:
 /// DREAM does not implement them, and an unrecognised-flag warning for a stock
 /// OTP `vm.args` entry is the correct signal.
@@ -55,6 +58,9 @@ pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
     "+Bi",    // break_mode = Ignore
     "+Bc",    // break_mode = Cooperative
     "+W",     // driver_warning (w/e/i)
+    "+K",     // kernel_poll (no-op on tokio)
+    "+stbt",  // scheduler_bind_type (no-op)
+    "+sbt",   // scheduler_bind_type alias
 ];
 
 impl CliOverrides {
@@ -115,24 +121,28 @@ impl CliOverrides {
 /// Recognised flags and their `VmFlag.name` values (note: `parse_vm_args`
 /// stores the raw token, so `+P` is stored as `"+P"`):
 ///
-/// | Name    | VmFlags field         | Expected args            |
-/// |---------|-----------------------|--------------------------|
-/// | `+P`    | `max_processes`       | single integer           |
-/// | `+Q`    | `max_ports`           | single integer           |
-/// | `+S`    | `schedulers`          | `N` or `N:M`             |
-/// | `+t`    | `atom_table_size`     | single integer           |
-/// | `+A`    | `async_threads`       | single integer           |
-/// | `+e`    | `max_tables`          | single integer           |
-/// | `+zdbbl`| `dist_buf_busy_limit` | single integer (KB)      |
-/// | `+Bd`   | `break_mode`          | (none)                   |
-/// | `+Bi`   | `break_mode`          | (none)                   |
-/// | `+Bc`   | `break_mode`          | (none)                   |
-/// | `+W`    | `driver_warning`      | `w`, `e`, or `i`         |
+/// | Name    | VmFlags field          | Expected args            |
+/// |---------|------------------------|--------------------------|
+/// | `+P`    | `max_processes`        | single integer           |
+/// | `+Q`    | `max_ports`            | single integer           |
+/// | `+S`    | `schedulers`           | `N` or `N:M`             |
+/// | `+t`    | `atom_table_size`      | single integer           |
+/// | `+A`    | `async_threads`        | single integer           |
+/// | `+e`    | `max_tables`           | single integer           |
+/// | `+zdbbl`| `dist_buf_busy_limit`  | single integer (KB)      |
+/// | `+Bd`   | `break_mode`           | (none)                   |
+/// | `+Bi`   | `break_mode`           | (none)                   |
+/// | `+Bc`   | `break_mode`           | (none)                   |
+/// | `+W`    | `driver_warning`       | `w`, `e`, or `i`         |
+/// | `+K`    | `kernel_poll`          | `true` or `false`        |
+/// | `+stbt` | `scheduler_bind_type`  | bind-type string         |
+/// | `+sbt`  | `scheduler_bind_type`  | bind-type string         |
 ///
 /// Unrecognised `+`-prefixed flags are returned separately so the caller
 /// can warn the operator. Malformed values (non-integer where an integer is
-/// expected) are silently skipped; the field stays `None` and the flag name
-/// is included in the returned unknown list so the operator is notified.
+/// expected, or unrecognised string where an enum value is expected) are
+/// silently skipped; the field stays `None` and the flag name is included in
+/// the returned unknown list so the operator is notified.
 ///
 /// OTP reference: `erts/etc/common/erlexec.c` switch-on-`argv[i][1]` for the
 /// full set of handled `+` flags.
@@ -201,8 +211,22 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
                 Some("i") => flags.driver_warning = Some(DriverWarning::Ignore),
                 _ => unknown.push(flag.name.clone()),
             },
+            "+K" => match flag.args.first().map(String::as_str) {
+                Some("true") => flags.kernel_poll = Some(true),
+                Some("false") => flags.kernel_poll = Some(false),
+                _ => unknown.push(flag.name.clone()),
+            },
+            // `+stbt` (try -- silently ignores unsupported topology) and `+sbt`
+            // (strict -- errors on unsupported topology). DREAM is no-op for
+            // both (tokio owns thread placement); we parse and store the bind
+            // type for `erlang:system_info(scheduler_bind_type)` readback.
+            // OTP reference: `erl_cpu_topology.c:erts_init_scheduler_bind_type_string`.
+            "+stbt" | "+sbt" => match flag.args.first().and_then(|s| SchedulerBindType::parse(s)) {
+                Some(bt) => flags.scheduler_bind_type = Some(bt),
+                None => unknown.push(flag.name.clone()),
+            },
             // Other `+` flags that OTP passes through to the emulator
-            // (+K, +R, +T, +M*, +e, +n, +i, +SP, +SDcpu/SDio, +IOt, +IOp,
+            // (+R, +T, +M*, +n, +i, +SP, +SDcpu/SDio, +IOt, +IOp,
             // +B with trailing arg, +Di, +J, etc.).  Accept-and-ignore so a
             // stock `vm.args` from an OTP release does not error out.
             _ => unknown.push(flag.name.clone()),
@@ -460,12 +484,12 @@ mod tests {
 
     #[test]
     fn unrecognised_plus_flag_is_returned() {
-        let args = parse("+K true\n+MHas 128\n");
+        let args = parse("+MHas 128\n+ZZZunknown 42\n");
         let (flags, unknown) = parse_vm_flags(&args);
         // Neither field is set; both flags come back as unknown.
         assert_eq!(flags.max_processes, None);
-        assert!(unknown.contains(&"+K".to_string()));
         assert!(unknown.contains(&"+MHas".to_string()));
+        assert!(unknown.contains(&"+ZZZunknown".to_string()));
     }
 
     #[test]
@@ -533,6 +557,91 @@ mod tests {
         }
     }
 
+    // -- +K (kernel_poll) -----------------------------------------------------
+
+    #[test]
+    fn plus_k_true_sets_kernel_poll() {
+        let args = parse("+K true\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.kernel_poll, Some(true));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_k_false_sets_kernel_poll() {
+        let args = parse("+K false\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.kernel_poll, Some(false));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_k_invalid_value_pushes_to_unknown() {
+        let args = parse("+K maybe\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.kernel_poll, None);
+        assert!(unknown.contains(&"+K".to_string()));
+    }
+
+    // -- +stbt / +sbt (scheduler_bind_type) -----------------------------------
+
+    #[test]
+    fn plus_stbt_spread_sets_bind_type() {
+        use crate::SchedulerBindType;
+        let args = parse("+stbt s\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.scheduler_bind_type, Some(SchedulerBindType::Spread));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_stbt_unbound_sets_bind_type() {
+        use crate::SchedulerBindType;
+        let args = parse("+stbt u\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.scheduler_bind_type, Some(SchedulerBindType::Unbound));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_sbt_processor_spread_sets_bind_type() {
+        use crate::SchedulerBindType;
+        let args = parse("+sbt ps\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(
+            flags.scheduler_bind_type,
+            Some(SchedulerBindType::ProcessorSpread)
+        );
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_stbt_all_variants_parse() {
+        use crate::SchedulerBindType;
+        let cases = [
+            ("u", SchedulerBindType::Unbound),
+            ("db", SchedulerBindType::DefaultBind),
+            ("s", SchedulerBindType::Spread),
+            ("ps", SchedulerBindType::ProcessorSpread),
+            ("ts", SchedulerBindType::ThreadSpread),
+            ("tnnps", SchedulerBindType::ThreadNoNodeProcessorSpread),
+            ("nnps", SchedulerBindType::NoNodeProcessorSpread),
+            ("nnts", SchedulerBindType::NoNodeThreadSpread),
+            ("ns", SchedulerBindType::NoSpread),
+        ];
+        for (input, expected) in cases {
+            let src = format!("+stbt {input}\n");
+            let args = parse(&src);
+            let (flags, unknown) = parse_vm_flags(&args);
+            assert_eq!(
+                flags.scheduler_bind_type,
+                Some(expected),
+                "+stbt {input} should parse"
+            );
+            assert!(unknown.is_empty(), "+stbt {input} should not be unknown");
+        }
+    }
+
     #[test]
     fn recognized_vm_flags_constant_covers_all_match_arms() {
         // Smoke test: every flag that parse_vm_flags handles must appear in
@@ -550,6 +659,9 @@ mod tests {
             +Bi\n\
             +Bc\n\
             +W w\n\
+            +K true\n\
+            +stbt s\n\
+            +sbt s\n\
         ";
         let args = parse(sample);
         let (_flags, unknown) = parse_vm_flags(&args);
@@ -557,5 +669,13 @@ mod tests {
             unknown.is_empty(),
             "all RECOGNIZED_VM_FLAGS must parse without entering unknown: {unknown:?}"
         );
+    }
+
+    #[test]
+    fn plus_stbt_invalid_value_pushes_to_unknown() {
+        let args = parse("+stbt bogustype\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.scheduler_bind_type, None);
+        assert!(unknown.contains(&"+stbt".to_string()));
     }
 }

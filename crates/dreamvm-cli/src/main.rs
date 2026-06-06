@@ -427,7 +427,7 @@ fn resolve_vm_config(
     config: Option<&Path>,
     log_level: Option<String>,
 ) -> Result<dreamvm_config::VmConfig, String> {
-    use dreamvm_config::{CliOverrides, DreamToml, EnvOverrides, resolve};
+    use dreamvm_config::{CliOverrides, DreamToml, EnvOverrides, VmFlags, resolve};
 
     let file = match config {
         Some(path) => {
@@ -441,7 +441,7 @@ fn resolve_vm_config(
         log_level,
         ..CliOverrides::default()
     };
-    let cfg = resolve(&cli, &EnvOverrides::from_env(), &file);
+    let cfg = resolve(&cli, &EnvOverrides::from_env(), &file, &VmFlags::default());
 
     // Apply the resolved logging knobs to the backend (B3's configure seam).
     // An unrecognised level keeps the backend default rather than failing the

@@ -101,8 +101,8 @@ pub use vm_config::{
     BootConfig, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CookieMode,
     CrashdumpConfig, CrashdumpTable, DistConfig, DistTable, DistTlsParams, DistTlsVerify,
     DreamToml, DriverWarning, EnvOverrides, HealthConfig, HealthTable, LoggingConfig, LoggingTable,
-    SchedulerConfig, SchedulerTable, SecurityConfig, SecurityTable, SyncNodesConfig, VmConfig,
-    VmFlags, resolve, substitute_env_vars,
+    SchedulerBindType, SchedulerConfig, SchedulerTable, SecurityConfig, SecurityTable,
+    SyncNodesConfig, VmConfig, VmFlags, resolve, substitute_env_vars,
 };
 
 #[cfg(test)]
@@ -114,7 +114,12 @@ mod tests {
         // Smoke test that the public surface composes: parse a file and
         // resolve, confirming the resolved level reflects the file.
         let file = DreamToml::parse("[logging]\nlevel = \"info\"\n").unwrap();
-        let cfg = resolve(&CliOverrides::default(), &EnvOverrides::default(), &file);
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
         assert_eq!(cfg.logging.level, "info");
     }
 }
