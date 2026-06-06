@@ -277,12 +277,34 @@ fn format_and_write(
                     from_term,
                     inner,
                 ]));
-                // Best-effort: if the GL is dead, drop silently (mirrors
-                // OTP's `'DOWN'` handler in execute_request -- it returns
-                // `{error, terminated}` which io:format surfaces as a
-                // badarg; we swallow it to avoid crashing the caller on a
-                // dead GL, consistent with v0.6 resilience posture).
-                table.send(&gl_pid, msg);
+                // Route via deliver_send so that a remote GL pid (group_leader
+                // on a different node -- e.g. rpc:call output capture) is
+                // queued in pending_dist_sends and flushed by the daemon's
+                // dist-send drain. Previously table.send(&gl_pid, msg) was
+                // used here, which is local-only: a remote GL pid is not in
+                // the local process table and the message was silently dropped.
+                //
+                // Best-effort: Ok(None) means the GL is dead (local) or the
+                // message was queued for remote delivery. Both are silent --
+                // mirrors OTP's execute_request 'DOWN' handler which returns
+                // {error, terminated}; we swallow it to avoid crashing the
+                // caller, consistent with v0.6 resilience posture.
+                //
+                // Remote delivery prerequisite: the remote node must have a
+                // live process at gl_pid that speaks the io_request protocol
+                // (i.e. a `user` or `group_leader`-shaped io_server). Without
+                // one the message sits in the remote mailbox. The `user`
+                // process (`lib/kernel/src/user.erl`) is the OTP-canonical
+                // io_server; wiring a DREAM-native equivalent is tracked in
+                // the backlog as "user io_server process" and is a prerequisite
+                // for distributed io:format round-trip correctness.
+                //
+                // OTP citation: lib/stdlib/src/io.erl::execute_request/3
+                // sends `{io_request, self(), Mref, Converted}` to the GL pid
+                // and waits for `{io_reply, Mref, Reply}`; the GL is expected
+                // to be a process running the io_server loop.
+                let gl_term = Term(Repr::Pid(Pid::new(gl_pid)));
+                let _ = table.deliver_send(caller.inner(), &gl_term, msg, true);
             }
             // If we somehow arrive here without a table reference (which
             // should not happen because IoServer is only produced by
@@ -1599,6 +1621,76 @@ mod gl_routing_tests {
         // Should return ok without panicking.
         let r = bif_io_format_1_inner(&caller, estr("lost"), &mut table).unwrap();
         assert_eq!(r, atom("ok"));
+    }
+
+    #[test]
+    fn format_1_remote_gl_queues_pending_dist_send() {
+        // When the group_leader is a pid on a remote node, io:format must
+        // queue the io_request as a pending dist send (pending_dist_sends)
+        // rather than silently dropping it.  The daemon's dist-send drain
+        // then routes it over the wire.
+        //
+        // This is the cross-node io:format / rpc:call output-capture path:
+        // the remote node sets its group_leader to a pid on the capturing
+        // node, and io:format on the remote node must deliver the io_request
+        // across the distribution link.
+        //
+        // OTP citation: lib/stdlib/src/io.erl::execute_request/3 sends
+        // {io_request, self(), Mref, Converted} to the GL pid regardless of
+        // whether it is local or remote; the distribution layer routes it.
+        //
+        // Prerequisite for end-to-end correctness: the remote node must have
+        // a live process at the GL pid that speaks the io_request protocol
+        // (a `user` or equivalent io_server).  Without one the message sits
+        // in the remote mailbox.  The DREAM-native `user` io_server is
+        // tracked in the backlog; this test pins the routing layer fix.
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        // Craft a GL pid on a different node.  Its node atom differs from
+        // the local "nonode@nohost" so deliver_send classifies it as remote.
+        let remote_node: erly_symbols::Atom = "peer@remotehost".parse().unwrap();
+        let gl_erl = erly_symbols::Pid::new(remote_node, 42, 0, 1);
+
+        {
+            let proc = table.get_mut(&caller_erl).unwrap();
+            proc.group_leader = Some(gl_erl.clone());
+        }
+
+        let r = bif_io_format_1_inner(&caller, estr("hello"), &mut table).unwrap();
+        assert_eq!(r, atom("ok"), "io:format must return ok even for remote GL");
+
+        // The io_request must be queued as a pending dist send, not dropped.
+        let pending = table.take_pending_dist_sends();
+        assert_eq!(
+            pending.len(),
+            1,
+            "remote GL must produce exactly one pending dist send"
+        );
+
+        // Target must be the remote GL pid.
+        match &pending[0].target {
+            dreamvm_process::DistSendTarget::Pid(p) => {
+                assert_eq!(p, &gl_erl, "pending dist send must target the GL pid");
+            }
+            other => panic!("expected Pid dist target, got {other:?}"),
+        }
+
+        // Message shape: {io_request, CallerPid, CallerPid, {put_chars, unicode, <<"hello">>}}.
+        let Repr::Tuple(fields) = &pending[0].msg.0 else {
+            panic!("expected tuple io_request, got {:?}", pending[0].msg);
+        };
+        assert_eq!(fields.len(), 4);
+        assert_eq!(fields[0], atom("io_request"));
+        assert_eq!(fields[1], Term(Repr::Pid(caller.clone())));
+        assert_eq!(fields[2], Term(Repr::Pid(caller.clone())));
+        let Repr::Tuple(inner) = &fields[3].0 else {
+            panic!("expected inner put_chars tuple");
+        };
+        assert_eq!(inner[0], atom("put_chars"));
+        assert_eq!(inner[1], atom("unicode"));
+        assert_eq!(inner[2], Term(Repr::Binary(b"hello".to_vec())));
     }
 
     // --- ~p extended coverage -----------------------------------------------
