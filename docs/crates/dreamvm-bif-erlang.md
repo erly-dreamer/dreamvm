@@ -910,11 +910,14 @@ boot, reading the resolved `-setcookie` value or `~/.erlang.cookie`.
 
 ### Zero-length cookie warning
 
-`dreamvm-cli::daemon_cmd` now emits a loud `tracing::warn!` when no
-cookie is configured and `~/.erlang.cookie` is absent or empty. OTP
-would generate a random cookie in this case; DREAM starts with an
-empty cookie and warns. An empty cookie is a security hazard for
-any networked deployment.
+`dreamvm-cli::daemon_cmd` emits a loud `tracing::warn!` when the resolved
+cookie is the empty string after all fallback paths. This covers:
+`cookie_mode = warn_if_missing` with no `~/.erlang.cookie` (also warned
+per-mode by `resolve_missing_cookie`), and explicit `--cookie ""`
+/`DREAM_COOKIE=""` supplied by the operator. OTP's `auth.erl::get_cookie/0`
+never returns empty in normal operation; the warning makes open-authentication
+operation visible. An empty cookie is a security hazard for any networked
+deployment.
 
 ### Deferred (with engineering reasons)
 

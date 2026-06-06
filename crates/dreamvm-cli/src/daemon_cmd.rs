@@ -750,6 +750,45 @@ fn resolve_bad_perm_cookie(mode: u32, cookie_mode: CookieMode) -> Result<String,
     }
 }
 
+/// Warn loudly if the resolved distribution cookie is empty.
+///
+/// An empty cookie means distribution authentication is effectively disabled:
+/// DREAM will accept any connection from any peer, and connect to any peer
+/// regardless of their cookie. This is a security hazard for any networked
+/// deployment and an operational footgun even in development (spurious cluster
+/// formation with unrelated nodes on the same LAN).
+///
+/// Called unconditionally after cookie resolution in `run_node`, regardless of
+/// how the empty cookie was reached. This covers:
+///
+///   - Explicit `--cookie ""` / `DREAM_COOKIE=""` / `dream.toml cookie = ""`
+///     (the `Some(explicit)` arm of the resolution match does not warn).
+///   - `cookie_mode = warn_if_missing` with no `~/.erlang.cookie` present
+///     (`resolve_missing_cookie` already emits a specific warning; this one
+///     fires as a second, louder post-resolution signal).
+///
+/// OTP's `auth.erl:get_cookie/0` never returns an empty string in normal
+/// operation: it either returns the cookie atom from `-setcookie`, the one
+/// read from `~/.erlang.cookie`, or the `nocookie` atom (when `-nocookie` is
+/// passed). DREAM maps `nocookie` to the empty string internally; this warning
+/// makes that mapping visible to the operator.
+///
+/// Returns `true` if a warning was emitted (used by unit tests to verify the
+/// code path is taken without log capture).
+fn warn_if_empty_cookie(cookie: &str) -> bool {
+    if cookie.is_empty() {
+        tracing::warn!(
+            "distribution cookie is empty -- authentication is open; \
+             any peer can connect regardless of their cookie. \
+             Supply --cookie, set DREAM_COOKIE, add 'cookie = \"...\"' to dream.toml, \
+             or ensure ~/.erlang.cookie exists and is readable."
+        );
+        true
+    } else {
+        false
+    }
+}
+
 /// Print the startup banner: node name, version, OTP-compat line.
 fn print_banner(config: &VmConfig) {
     let node = config.node.as_deref().unwrap_or("nonode@nohost");
@@ -1047,6 +1086,12 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
             }
         },
     };
+    // Final guard: warn loudly if the resolved cookie is empty regardless of
+    // the path that produced it.  An empty cookie means open authentication.
+    // OTP auth.erl never reaches this state normally (see `warn_if_empty_cookie`
+    // doc); any code path that does reach it should be loud about the hazard.
+    warn_if_empty_cookie(&cookie);
+
     // Seed the per-VM cookie store so `erlang:get_cookie/0` returns the right
     // value even from inside BEAM code. Task #39: the seeds go straight into
     // the Scheduler's own `Arc<VmRegistries>` so a two-VM test wires each
@@ -3989,6 +4034,46 @@ mod tests {
         );
         // The error is a usage-class exit (EXIT_USAGE = 2).
         assert_eq!(err.code, crate::EXIT_USAGE);
+    }
+
+    // -- warn_if_empty_cookie --------------------------------------------------
+    //
+    // `warn_if_empty_cookie` cannot capture the tracing event in a unit test
+    // without pulling in `tracing-subscriber` as a dev-dep (which the crate does
+    // not currently have).  We test the contract -- returns true iff cookie is
+    // empty -- which is sufficient to prove the warning branch is reachable and
+    // that non-empty cookies do not trigger it.
+
+    /// Empty string triggers the warning and returns `true`.
+    #[test]
+    fn warn_if_empty_cookie_returns_true_for_empty() {
+        assert!(
+            warn_if_empty_cookie(""),
+            "empty cookie must trigger the warning"
+        );
+    }
+
+    /// Non-empty cookie does not trigger the warning.
+    #[test]
+    fn warn_if_empty_cookie_returns_false_for_non_empty() {
+        assert!(
+            !warn_if_empty_cookie("SECRETCOOKIE"),
+            "non-empty cookie must not trigger the warning"
+        );
+    }
+
+    /// A cookie with only whitespace is still non-empty (erly-cookie's
+    /// `validate_cookie_bytes` allows space in the body range 0x20..=0x7E).
+    /// The empty-cookie guard fires only on a zero-length string, not on a
+    /// whitespace-only one; that is intentional: the erly-cookie crate already
+    /// rejects empty files via `CookieError::EmptyCookie` before we ever reach
+    /// this check.
+    #[test]
+    fn warn_if_empty_cookie_returns_false_for_whitespace_only() {
+        assert!(
+            !warn_if_empty_cookie("   "),
+            "whitespace-only cookie is not the empty-string sentinel"
+        );
     }
 
     // -- configure_init_args: progname synthesis ---------------------------------

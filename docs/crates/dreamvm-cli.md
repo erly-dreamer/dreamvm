@@ -121,7 +121,17 @@ later `run-release` / `migrate` surface is still future work.
   20-character cookie file at `$HOME/.erlang.cookie`. Using an empty
   string silently breaks distribution with any node that auto-generated its
   cookie; this fallback makes a no-cookie-configured daemon behave exactly
-  like OTP's `erl`.
+  like OTP's `erl`. Permission checks (`mode & 0o077 == 0`) match OTP's
+  `auth.erl::check_cookie_permissions/1`; behaviour on insecure permissions
+  is controlled by `[security] cookie_mode` (warn-and-continue for
+  `auto_mint` / `warn_if_missing`; hard fail for `fail_if_missing`).
+
+  **Zero-length cookie warning (v0.6).** After all resolution paths, if the
+  resolved cookie is the empty string (e.g. explicit `--cookie ""` or
+  `cookie_mode = warn_if_missing` with no cookie file), the daemon emits a
+  loud `tracing::warn!` that distribution authentication is open. OTP
+  `auth.erl::get_cookie/0` never returns empty in normal operation; this
+  warning makes the deviation visible to the operator.
 
   **`init:stop/{0,1}` + `init:reboot/0` intercept (v0.6).** OTP
   supervision trees call `init:stop/1` on max_restarts breaches; the

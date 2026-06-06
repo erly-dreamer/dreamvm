@@ -227,9 +227,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
   required by `start_timer/4 {abs, true}`.
 - `erlang:statistics/1` keys not yet covered (`exact_reductions`
   if missing); confirm coverage parity with OTP key list.
-- **Zero-length cookie startup warning/error.** If no cookie
-  configured AND `~/.erlang.cookie` fallback fails, warn loudly
-  (open authentication is a silent security failure).
 - `erlang:system_flag/2` real surface: `fullsweep_after`,
   `min_heap_size`, `min_bin_vheap_size`, `backtrace_depth`,
   `cpu_topology`, `schedulers_online`, `microstate_accounting`
@@ -619,10 +616,6 @@ exists, these need wiring):
 - **`ct_run`** -- common_test framework runner; separate scoping.
 - FHS layout decision (where DREAM installs so `which erl` resolves).
 - asdf / mise / kerl plugin so version-managers work.
-- **`~/.erlang.cookie` auto-read** -- when no cookie is configured
-  via CLI/env/`dream.toml`, fall back to `erly_cookie::read_default()`
-  + `ensure_default()`. Today DREAM uses `""` as default, silently
-  breaking distribution.
 - **`-mode embedded` code-loading gate** -- `VmConfig::boot.boot_mode`
   is stored (#104) but the `Scheduler` on-demand load hook does
   not consult it. See *Application / OTP*.
@@ -820,10 +813,6 @@ exists, these need wiring):
 
 ### Distribution + cookie security
 
-- **`~/.erlang.cookie` permission check** -- validate file mode
-  `& 0o077 == 0` at startup, matching OTP's
-  `auth.erl check_cookie_permissions/1`. Warn/refuse on insecure
-  permissions.
 - **Atom-cap error handling in `etf_to_dream` / dist router** --
   authenticated peer flooding novel atoms can exhaust the atom
   table. Currently panics or misbehaves on
@@ -964,8 +953,6 @@ across other clusters. This section names them as a coherent set.
 Net-new erly crates DREAM should consume for v0.6. Each names a
 specific v0.6 use case + wire-up location.
 
-- **`erly-cookie`** -- `daemon_cmd.rs` cookie fallback. Wire
-  `ensure_default()`.
 - **`erly-rpc-tokio`** -- `rpc:call/4` substrate. Wire in
   `dreamvm-distribution`.
 - **`erly-io-host-core`** -- substrate-generic `io_protocol` group-
@@ -1084,12 +1071,6 @@ specific v0.6 use case + wire-up location.
 
 # Concrete v0.6-IN items with known fix locations
 
-- **`~/.erlang.cookie` auto-read.** `crates/dreamvm-cli/src/daemon_cmd.rs:448`
-  reads `config.cookie.clone().unwrap_or_default()`, falling back to
-  `""` when no cookie is configured. Fix: when the config cookie is
-  `None`, call `erly_cookie::ensure_default()` (or
-  `erly_cookie::read_default()` read-only). Recommend `ensure_default`
-  to match BEAM muscle memory.
 - **Commit SHA references in durable scope docs.** Per CLAUDE.md
   policy, SHAs rot on rebase. Sweep: `dreamvm-bif-erlang.md`,
   `dreamvm-interp.md`. Replace with semantic references (chunk name
