@@ -243,6 +243,8 @@ pub const DEMONITOR2_COST: u32 = 2;
 pub const PROCESS_FLAG_COST: u32 = 1;
 /// Reduction cost for `erlang:process_info/2`.
 pub const PROCESS_INFO_COST: u32 = 2;
+/// Reduction cost for `erlang:process_info/1` (all-keys form -- more expensive).
+pub const PROCESS_INFO_1_COST: u32 = 4;
 /// Reduction cost for `erlang:function_exported/3`.
 pub const FUNCTION_EXPORTED_COST: u32 = 1;
 /// Reduction cost for `erlang:cancel_timer/2`.
@@ -3421,6 +3423,29 @@ fn bif_process_info(
             list
         };
         Ok(Term(Repr::Tuple(vec![key, last_calls_val])))
+    } else if is_atom_named(&key, "group_leader") {
+        // OTP: `{group_leader, Pid}` -- the group leader of the process.
+        // Returns the process's group_leader Pid, falling back to the process's
+        // own Pid when no group leader is set (OTP semantics: every process
+        // has a group leader; the root process is its own group leader).
+        //
+        // OTP source: `erl_bif_info.c` `ERTS_PI_IX_GROUP_LEADER` --
+        //   `res = STORE_NC(&hp, ..., rp->group_leader)`.
+        let gl_term = match proc.group_leader {
+            Some(ref gl_pid) => Term(Repr::Pid(Pid::new(gl_pid.clone()))),
+            None => Term(Repr::Pid(Pid::new(target_erl.clone()))),
+        };
+        Ok(Term(Repr::Tuple(vec![key, gl_term])))
+    } else if is_atom_named(&key, "suspending") {
+        // OTP: `{suspending, [{Pid, Active, Pending}]}` -- the list of processes
+        // that this process is currently suspending (via `erlang:suspend_process/1`).
+        //
+        // DREAM does not implement priority-based suspend monitors; return `[]`.
+        // OTP: `erl_bif_info.c` `ERTS_PI_IX_SUSPENDING` -- iterates the suspend
+        // monitor tree. An empty list is correct when no processes are suspended.
+        //
+        // OTP source: `erl_bif_info.c:1903` `ERTS_PI_IX_SUSPENDING`.
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
     } else if let Repr::Cons(_) | Repr::Nil = &key.0 {
         // List-of-keys form: `process_info(Pid, [K1, K2, ...])` returns
         // `[{K1, V1}, {K2, V2}, ...]`. Iterate over the proper list,
@@ -3488,6 +3513,107 @@ fn bif_process_info(
         // Unknown key: raise badarg per OTP semantics.
         Err(Exception::badarg_no_interner())
     }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:process_info/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:process_info/1` -- retrieve all default info items about a process.
+///
+/// Returns `[{Key, Value} | ...]` for the standard set of keys, or `undefined`
+/// if the process does not exist.
+///
+/// The key list matches OTP's `pi_1_keys[]` from
+/// `erts/emulator/beam/erl_bif_info.c::process_info_1`:
+///
+///   registered_name, current_function, initial_call, status, message_queue_len,
+///   links, dictionary, trap_exit, error_handler, priority, group_leader,
+///   total_heap_size, heap_size, stack_size, reductions, garbage_collection,
+///   suspending
+///
+/// Each entry is always wrapped as a `{Key, Value}` tuple (the `ALWAYS_WRAP`
+/// contract, same as the list-of-keys form of `process_info/2`).
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_1` --
+///   `process_info_bif(BIF_P, BIF_ARG_1, pi_1_keys_list, 0, 0)`.
+#[bif(
+    module = "erlang",
+    name = "process_info",
+    arity = 1,
+    cost = 4,
+    wants_process = true
+)]
+fn bif_process_info_1(
+    caller: &Pid,
+    pid_term: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Dead-process short-circuit: return `undefined` for non-alive targets.
+    let target_erl: ErlPid = match &pid_term.0 {
+        Repr::Pid(p) => p.inner().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    if !table.is_alive(&target_erl) {
+        return Ok(cached_atom!("undefined"));
+    }
+
+    // OTP pi_1_keys[] in erl_bif_info.c::process_info_init.
+    // Note: `messages` is intentionally absent from pi_1_keys in OTP --
+    // the /1 form does not include messages to avoid draining the mailbox.
+    // The list here is exactly what OTP 29 uses.
+    const PI1_KEYS: &[&str] = &[
+        "registered_name",
+        "current_function",
+        "initial_call",
+        "status",
+        "message_queue_len",
+        "links",
+        "dictionary",
+        "trap_exit",
+        "error_handler",
+        "priority",
+        "group_leader",
+        "total_heap_size",
+        "heap_size",
+        "stack_size",
+        "reductions",
+        "garbage_collection",
+        "suspending",
+    ];
+
+    let mut result = Vec::with_capacity(PI1_KEYS.len());
+    for key_name in PI1_KEYS {
+        let key = cached_atom_dyn(key_name);
+        // Dispatch each key through the /2 inner body.
+        let val = bif_process_info_inner(caller, pid_term.clone(), key.clone(), table)?;
+        // ALWAYS_WRAP: wrap bare sentinels (e.g. `[]` for unregistered name)
+        // into a `{Key, Val}` tuple so the result is a uniform list of
+        // 2-tuples -- same as the list-of-keys form of process_info/2.
+        // OTP source: `erl_bif_info.c:1274` -- `always_wrap = !is_atom(opt)`.
+        let wrapped = match &val.0 {
+            Repr::Tuple(_) => val,
+            _ => Term(Repr::Tuple(vec![key, val])),
+        };
+        result.push(wrapped);
+    }
+
+    // Build a proper Erlang list.
+    let mut list = Term(Repr::Nil);
+    for entry in result.into_iter().rev() {
+        list = Term(Repr::Cons(Box::new((entry, list))));
+    }
+    Ok(list)
+}
+
+/// Build a `Term(Repr::Atom(...))` from a `&str` without a static `OnceLock`.
+///
+/// Used by `bif_process_info_1` where the key names are iterated from a slice;
+/// the `cached_atom!` macro requires a literal and cannot be used in a loop.
+fn cached_atom_dyn(name: &str) -> Term {
+    let atom =
+        erly_symbols::Atom::from_utf8(name.as_bytes()).expect("PI key is a valid UTF-8 atom");
+    Term(Repr::Atom(dreamvm_term::AtomIndex::pack(atom, 0, 0)))
 }
 
 /// Build a proper Erlang list from a Vec of Terms.
@@ -5755,6 +5881,15 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 2,
         cost: PROCESS_INFO_COST,
         func: bif_process_info_shim,
+    },
+    // erlang:process_info/1 -- all-keys form.
+    // OTP source: erl_bif_info.c::process_info_1.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "process_info",
+        arity: 1,
+        cost: PROCESS_INFO_1_COST,
+        func: bif_process_info_1_shim,
     },
     ProcessBifEntry {
         module: "erlang",
@@ -9773,6 +9908,105 @@ mod tests {
             pt.get(&target_erl).unwrap().signal_queue.len(),
             1,
             "target must have one pending SystemTask signal"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:process_info/1  (all-keys form)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn process_info_1_returns_list_of_tuples_for_live_pid() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = make_pid();
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        let result = bif_process_info_1_inner(&caller, target_term, &mut pt).unwrap();
+
+        // Must be a proper list.
+        let mut entries: Vec<Term> = Vec::new();
+        let mut cur = result;
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    entries.push(cell.0);
+                    cur = cell.1;
+                }
+                other => panic!("expected proper list, got {other:?}"),
+            }
+        }
+
+        // Must have at least one entry (the standard key set has 17 entries).
+        assert!(
+            !entries.is_empty(),
+            "process_info/1 must return a non-empty list"
+        );
+
+        // Every entry must be a 2-tuple.
+        for (i, entry) in entries.iter().enumerate() {
+            match &entry.0 {
+                Repr::Tuple(elems) => {
+                    assert_eq!(
+                        elems.len(),
+                        2,
+                        "entry {i} must be a 2-tuple, got {:?}",
+                        entry
+                    );
+                }
+                other => panic!("entry {i} must be a 2-tuple, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn process_info_1_returns_undefined_for_dead_pid() {
+        let mut pt = make_table();
+        let caller = make_pid();
+        let dead_erl = PidGenerator::local().next();
+        let dead_term = Term(Repr::Pid(Pid::new(dead_erl)));
+
+        let result = bif_process_info_1_inner(&caller, dead_term, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "undefined"),
+            "process_info/1 on dead pid must return undefined"
+        );
+    }
+
+    #[test]
+    fn process_info_1_includes_trap_exit_key() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = make_pid();
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        let result = bif_process_info_1_inner(&caller, target_term, &mut pt).unwrap();
+
+        // Find the {trap_exit, false} entry.
+        let mut found = false;
+        let mut cur = result;
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    if let Repr::Tuple(ref elems) = cell.0.0
+                        && is_atom_named(&elems[0], "trap_exit")
+                    {
+                        assert!(
+                            is_atom_named(&elems[1], "false"),
+                            "trap_exit must default to false"
+                        );
+                        found = true;
+                    }
+                    cur = cell.1;
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            found,
+            "process_info/1 result must include a trap_exit entry"
         );
     }
 }
