@@ -278,6 +278,7 @@ to see exactly which exception is raised at startup:
 | Repeated crash/restart | `DREAMVM_TRACE_EXCEPTIONS=1`; look for `[error] GenServer` |
 | Slow request | `DREAMVM_TRACE_TRAPS=1`; check trap arm-to-drain gap |
 | Memory growing | `DREAMVM_TRACE_SEND=1`; check for accumulating sends |
+| Daemon crashed / OOM | Read the crashdump; see `docs/operator-observability.md` (Crashdumps) |
 
 ---
 

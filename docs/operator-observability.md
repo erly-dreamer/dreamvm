@@ -88,22 +88,136 @@ formatted log events (default capacity: 1024 events, configurable via
   CBOR crashdump contains the events captured at the time of the fatal fault.
 - Not exposed over a live query interface today (no HTTP or socket endpoint).
 
-### Crash dumps
+### Crashdumps
 
-When `[crashdump] enabled = true` in `dream.toml` (default: true), a CBOR
-crash dump is written to `[crashdump] path` (default: `erl_crash.dump` in
-the working directory) on a fatal fault.
+DREAM writes crashdumps on fatal faults (panic, OOM, or SIGUSR1 request)
+when `[crashdump] enabled = true` in `dream.toml` (default: true).
 
-Read a crash dump:
+**Default behaviour: both formats written side-by-side.**
 
-    dreamvm-cli crashdump erl_crash.dump | jq '.reason'
-    dreamvm-cli crashdump erl_crash.dump | jq '.recent_log[]'
+    --crashdump-format both   # the default
+    --crashdump-format text   # OTP-compatible text only
+    --crashdump-format cbor   # DREAM CBOR only
 
-The CBOR schema mirrors OTP's `erl_crash.dump` section set (general info,
-schedulers, processes, modules, ETS, distribution, recent-log). At v0.5
-only the `recent_log` section is populated; the other sections are modelled
-but not yet wired to live VM state (the introspection accessors are a v0.6
-ops-hardening item).
+The format knob can also be set in `dream.toml`:
+
+    [crashdump]
+    format = "both"   # text | cbor | both
+
+See `docs/dream-toml-schema.md` (`[crashdump] format`) and
+`docs/dreamvm-cli-help.md` (`--crashdump-format`).
+
+#### OTP-compatible text format (`erl_crash.dump`)
+
+The text file is parseable by `crashdump_viewer:start/1` and `:recon` dump
+tools. It follows the same section syntax as the C BEAM's crash writer:
+
+- `=erl_crash_dump:0.5` header, `Created` timestamp, `Slogan`, `System version`
+- `=atoms` block with the atom table
+- `=proc:<Pid>` per process: `State`, `Name`, `Spawned as`, `Current call`,
+  `Message queue len`, `Reductions`, `Stack+heap`, `OldHeap`
+- `=mod:<name>` per module: `Current size`, `Old size`
+- `=end` terminator
+
+This format is the right choice when using any OTP-ecosystem tooling that
+knows how to read a crash dump file.
+
+**Reading with `crashdump_viewer` (Erlang/OTP Observer):**
+
+    # Start the viewer, pointing at the DREAM text dump
+    erl -noshell -s crashdump_viewer start erl_crash.dump
+
+**Reading with `:recon`:**
+
+    # In an IEx or erl shell with recon available
+    :recon.get_state(:crashdump_reader)   # after pointing recon at the file
+
+#### DREAM CBOR format (`erl_crash.dump.cbor`)
+
+The CBOR file is the DREAM-native format: machine-readable, compact,
+schema-versioned. `dreamvm-cli crashdump` converts it to JSON on stdout.
+
+Schema sections (mirrors the OTP `erl_crash.dump` section set):
+
+| Field | Description |
+| ----- | ----------- |
+| `reason` | Fatal fault reason string |
+| `created` | Unix timestamp of the dump |
+| `slogan` | OTP-style slogan line |
+| `system_version` | DREAM release identifier |
+| `atom_count` | Number of atoms interned at dump time |
+| `processes[]` | Per-process snapshot (see below) |
+| `modules[]` | Per-module snapshot: `name`, `current_size_bytes`, `old_size_bytes` |
+| `recent_log[]` | Ring-buffer events captured at fault time |
+
+Per-process fields (`processes[]` entries):
+
+| Field | Description |
+| ----- | ----------- |
+| `pid` | Process identifier string |
+| `state` | Scheduler state (`Running`, `Waiting`, etc.) |
+| `name` | Registered name (if any) |
+| `spawned_as` | Initial call MFA recorded at spawn |
+| `current_function` | MFA resolved from dispatch_module + ip at dump time |
+| `message_queue_len` | Mailbox depth |
+| `reductions` | Cumulative reduction count |
+| `stack_heap_words` | Young + old heap size in machine words |
+
+The per-process and module snapshot fields were wired in the crashdump
+buildout (per-process fields + module info, and the module-table union
+that ensures both code-server and register_module paths appear).
+
+#### Format comparison
+
+| | OTP text (`erl_crash.dump`) | DREAM CBOR (`erl_crash.dump.cbor`) |
+| - | - | - |
+| **Tooling** | `crashdump_viewer`, `:recon`, `grep` | `dreamvm-cli crashdump`, `jq` |
+| **Human-readable** | Yes | No (binary; use `dreamvm-cli crashdump` to render) |
+| **Machine-parseable** | Fragile (line-oriented text) | Structured (schema-versioned CBOR) |
+| **Schema evolution** | OTP 0.5 tag set (fixed) | Versioned; DREAM-controlled |
+| **Queryable with `jq`** | No | Yes (via JSON conversion) |
+| **Ecosystem tool compat** | Full (OTP standard) | DREAM-only |
+| **Automation pipelines** | Hard | Natural |
+
+Use the text format when you want to read the dump with standard OTP tools.
+Use the CBOR format when you want to query the dump programmatically or pipe
+it into an alerting / incident pipeline.
+
+The default (`both`) gives you both files at zero extra cost -- pick the
+one that fits your workflow.
+
+#### jq workflow: extracting per-process data from the CBOR
+
+Convert the CBOR dump to JSON, then query with `jq`:
+
+    # Top-level reason and timestamp
+    dreamvm-cli crashdump erl_crash.dump.cbor | jq '{reason, created}'
+
+    # All processes with non-empty mailboxes
+    dreamvm-cli crashdump erl_crash.dump.cbor \
+      | jq '.processes[] | select(.message_queue_len > 0) | {pid, name, message_queue_len}'
+
+    # Most-reductions process (likely the crash site)
+    dreamvm-cli crashdump erl_crash.dump.cbor \
+      | jq '[.processes[]] | sort_by(-.reductions) | first | {pid, current_function, reductions}'
+
+    # All loaded modules with size
+    dreamvm-cli crashdump erl_crash.dump.cbor \
+      | jq '.modules[] | {name, current_size_bytes}'
+
+    # Recent log events at fault time
+    dreamvm-cli crashdump erl_crash.dump.cbor | jq '.recent_log[]'
+
+#### Migration note for OTP operators
+
+Operators familiar with the OTP `crashdump_viewer` workflow can use
+DREAM's text format directly -- the file is written to `erl_crash.dump`
+in the configured path directory, which is the conventional filename
+`crashdump_viewer:start/1` looks for. No workflow change is required.
+
+The CBOR file (`erl_crash.dump.cbor`, same directory) is an additive
+DREAM feature. Nothing in the OTP toolchain reads it; it exists for
+automated pipelines and programmatic post-mortem queries.
 
 ---
 
@@ -171,7 +285,9 @@ needs the `/metrics` endpoint above as its sink.  (v0.6+ work)
 | Per-target log filtering (DREAM_LOG / RUST_LOG) | Available |
 | Substrate trace vars (DREAMVM_TRACE_*) | Available (developer-facing) |
 | In-memory recent-event ring buffer | Available (crashdump only) |
-| CBOR crash dump on fatal fault | Available (`dreamvm-cli crashdump`) |
+| CBOR crashdump on fatal fault | Available (`dreamvm-cli crashdump`) |
+| OTP text crashdump (`erl_crash.dump`) | Available (`crashdump_viewer`, `:recon`) |
+| Dual-format dump (`--crashdump-format both`) | Available (default) |
 | Prometheus `/metrics` endpoint | Not yet (v0.6+) |
 | Structured journald output | Not yet (v0.6+) |
 | Live process / ETS / scheduler introspection | Not yet (v0.6+) |

@@ -185,6 +185,7 @@ for each app in the resolved `start_apps` list (from `dream.toml
 | `--start <APP>` | string (repeatable) | none | OTP application name to auto-start via `application:ensure_all_started/1` after the `.boot` script (if any) has run. CLI-supplied apps are appended after `dream.toml [boot] start_apps` entries. |
 | `--listen-port <PORT>` | u16 | 0 (ephemeral) | Distribution listen port. `0` binds an ephemeral port. `dream.toml [dist] port_min` is used when this is unset. |
 | `--epmd-address <ADDR>` | host:port | `127.0.0.1:4369` | EPMD daemon address. Beats `dream.toml [dist] epmd`. Use a private EPMD on an ephemeral port to avoid contending with other clusters on the well-known port. |
+| `--crashdump-format <FORMAT>` | string | `both` | Which format(s) to write on a fatal fault: `text` (OTP-compatible `erl_crash.dump`, readable by `crashdump_viewer` and `:recon`), `cbor` (DREAM-native CBOR, readable by `dreamvm-cli crashdump`), or `both` (the default, writes both files side-by-side). Beats `dream.toml [crashdump] format`. |
 | `--check` | flag | off | Resolve config, init logging, print the banner, and exit 0 without binding any socket. The config-validation hook; used by G1 acceptance as a health-check. |
 | `-- <ERL_FLAGS>...` | trailing | none | OTP `erl`-style forward-compat flags: `-name`, `-sname`, `-setcookie`, `-config`, `-pa`, `-pz`, `-proto_dist`, `-boot`, `-mode`, etc. Recognised knobs feed the precedence chain; the rest are accepted-and-ignored so a stock boot script does not choke. |
 
@@ -200,6 +201,7 @@ Most flags have a `dream.toml` equivalent at lower precedence:
 | `--listen-port` | `[dist] port_min` (exact port range) |
 | `--epmd-address` | `[dist] epmd` |
 | `--start` | `[boot] start_apps` |
+| `--crashdump-format` | `[crashdump] format` |
 
 See `docs/dream-toml-schema.md` for the full schema.
 
@@ -290,7 +292,7 @@ Same flags as `cluster ping`.
 
 ---
 
-### `crashdump` -- read a DREAM crashdump
+### `crashdump` -- read a DREAM CBOR crashdump
 
 **Synopsis**
 
@@ -298,13 +300,22 @@ Same flags as `cluster ping`.
 
 **Purpose**
 
-Reads a DREAM CBOR crashdump file (written on a fatal fault when
-`[crashdump] enabled = true` in `dream.toml`, default enabled) and
-prints its contents as pretty-printed JSON on stdout. Diagnostics go
-to stderr.
+Reads a DREAM CBOR crashdump file and prints its contents as
+pretty-printed JSON on stdout. Diagnostics go to stderr.
 
-The CBOR schema and JSON render live in `dreamvm-logging`; this
-command is a thin reader over the same schema definition.
+DREAM writes up to two files on a fatal fault (controlled by
+`--crashdump-format` / `[crashdump] format`):
+
+- `erl_crash.dump` -- OTP-compatible text format; read by
+  `crashdump_viewer:start/1` and `:recon` tools.
+- `<path>` (default `erl_crash.dump`) or `<path>.cbor` -- DREAM CBOR format;
+  read by this command.
+
+The `crashdump` subcommand only reads the CBOR file. To inspect the
+text format, use `crashdump_viewer` or `:recon` from an OTP shell.
+
+For the full format comparison and `jq` workflow, see
+`docs/operator-observability.md` (Crashdumps section).
 
 **Positional arguments**
 
@@ -320,6 +331,14 @@ command is a thin reader over the same schema definition.
 | 2 | File missing or unreadable |
 | 3 | File is not a valid or compatible DREAM crashdump (bad magic, unsupported schema version, decode error) |
 
-**Example**
+**Examples**
 
-    dreamvm-cli crashdump erl_crash.dump | jq '.reason'
+    # Inspect the reason for the crash
+    dreamvm-cli crashdump erl_crash.dump.cbor | jq '.reason'
+
+    # Find the process with the longest mailbox queue
+    dreamvm-cli crashdump erl_crash.dump.cbor \
+      | jq '[.processes[]] | sort_by(-.message_queue_len) | first'
+
+    # List recent log events captured at fault time
+    dreamvm-cli crashdump erl_crash.dump.cbor | jq '.recent_log[]'

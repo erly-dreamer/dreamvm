@@ -112,7 +112,30 @@ Whether a crashdump is written on a fatal fault.
   matching `erl`'s default when `ERL_CRASH_DUMP` is unset)
 - **Required:** no
 
-Output path for the crashdump file.
+Output path for the crashdump file. DREAM writes both format files
+into the same directory: `<path>` for the CBOR file and `<dir>/erl_crash.dump`
+for the OTP text file (when format is `both` or `text`).
+
+### `[crashdump] format`
+
+- **Type:** string
+- **Legal values:** `"text"`, `"cbor"`, `"both"`
+- **Default:** `"both"`
+- **Required:** no
+- **CLI override:** `--crashdump-format`
+
+Which format(s) to write on a fatal fault:
+
+| Value | Files written |
+| ----- | ------------- |
+| `"cbor"` | `<path>` (DREAM CBOR, queryable via `dreamvm-cli crashdump`) |
+| `"text"` | `erl_crash.dump` in the same directory (OTP-compatible text) |
+| `"both"` | Both files side-by-side (the default) |
+
+The text file (`erl_crash.dump`) is parsed by `crashdump_viewer:start/1`
+and `:recon` dump tools. The CBOR file is read by `dreamvm-cli crashdump`
+and queryable with `jq`. See `docs/operator-observability.md` (Crashdumps
+section) for the format comparison and `jq` workflow.
 
 ## `[scheduler]` table
 
@@ -245,6 +268,7 @@ config error, not a silently-ignored setting.
 | `tls_verify` set without cert/key/CA | `ConfigError::IncompleteTls` |
 | `tls_verify` value other than `"mutual"` or `"server"` | `ConfigError::BadTlsVerify` |
 | `[dist] epmd` not a valid `host:port` address | `ConfigError::BadEpmdAddress` |
+| `[crashdump] format` not one of `text`/`cbor`/`both` | warning on stderr; falls back to `both` |
 
 ## Full example
 
@@ -264,6 +288,7 @@ config error, not a silently-ignored setting.
     [crashdump]
     enabled = true
     path = "/var/log/dream/n1.dump"
+    format = "both"   # text | cbor | both (default: both)
 
     [scheduler]
     schedulers = 4
