@@ -146,7 +146,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, Repr, ResourceRef, Term};
@@ -996,49 +996,23 @@ pub fn bif_erts_internal_is_system_process(_pid: Term) -> Result<Term, Exception
 }
 
 // ---------------------------------------------------------------------------
-// Trace session stubs (OTP 27+, kernel:trace)
+// Trace session management (OTP 27+, kernel:trace)  -- task #106
 // ---------------------------------------------------------------------------
 //
-// These BIFs back the OTP 27+ `kernel:trace` module and the new session-based
-// tracing API. Full trace semantics is Chain B substrate (a separate large
-// chunk). For now: honest stubs so the modules load and callers don't crash.
+// `TraceSessionHandle` and the session allocator now live in `crate::trace`
+// so that the session-scoped `erts_internal:trace/4` and
+// `erts_internal:trace_pattern/4` BIFs can downcast the handle and route
+// to the correct per-session `TraceRegistry` inside `SessionMap`.
 //
 // OTP source: `erts/preloaded/src/erts_internal.erl` (NIF stubs).
 
-/// Trace session handle resource. Opaque to Erlang callers.
-///
-/// The `id` field is stored for future use when trace session lookup is
-/// implemented (Chain B substrate). Currently the session is opaque.
-struct TraceSessionHandle {
-    /// Monotonically increasing session ID.
-    #[allow(dead_code)]
-    id: u64,
-}
-
-impl ErasedResource for TraceSessionHandle {
-    fn is_closed(&self) -> bool {
-        false
-    }
-
-    fn force_close(&self) {}
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// Allocate the next trace session ID.
-fn next_trace_session_id() -> u64 {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    COUNTER.fetch_add(1, Ordering::Relaxed)
-}
-
 /// `erts_internal:trace_session_create(Name, Tracer, Opts) -> session()`.
+///
+/// Allocates a new entry in the VM's per-session `SessionMap` and returns
+/// an opaque `TraceSessionHandle` resource as the Erlang session term.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl` NIF stub.
 /// `kernel/src/trace.erl:1431` -> `erts_internal:trace_session_create(...)`.
-///
-/// DREAM stub: allocates an opaque session resource. No tracing occurs.
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "trace_session_create",
@@ -1050,27 +1024,28 @@ pub fn bif_erts_internal_trace_session_create(
     _tracer: Term,
     _opts: Term,
 ) -> Result<Term, Exception> {
-    let handle = Arc::new(TraceSessionHandle {
-        id: next_trace_session_id(),
-    });
-    let erased: Arc<dyn ErasedResource> = handle;
-    let res = ResourceRef::from_erased(erased, std::any::type_name::<TraceSessionHandle>());
-    Ok(Term(Repr::Resource(res)))
+    Ok(crate::trace::trace_session_allocate())
 }
 
-/// `erts_internal:trace_session_destroy(Session) -> true`.
+/// `erts_internal:trace_session_destroy(Session) -> true | false`.
+///
+/// Removes the per-session registry entry for `Session`.  Returns `true` when
+/// the session is a valid `TraceSessionHandle` and the entry was removed;
+/// `false` when the term is not a session handle (OTP contract).
 ///
 /// OTP source: `kernel/src/trace.erl:1452` -> `erts_internal:trace_session_destroy(S)`.
-///
-/// DREAM stub: accepts any term and returns `true`.
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "trace_session_destroy",
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_trace_session_destroy(_session: Term) -> Result<Term, Exception> {
-    Ok(atom_true())
+pub fn bif_erts_internal_trace_session_destroy(session: Term) -> Result<Term, Exception> {
+    if crate::trace::trace_session_free(&session) {
+        Ok(atom_true())
+    } else {
+        Ok(atom_false())
+    }
 }
 
 // NOTE: `erts_internal:trace/4` and `erts_internal:trace_pattern/4`
@@ -1536,7 +1511,7 @@ mod tests {
         );
     }
 
-    // ---- trace session stubs ----
+    // ---- trace session lifecycle (task #106) ----
 
     #[test]
     fn trace_session_create_returns_resource() {
@@ -1544,10 +1519,19 @@ mod tests {
         assert!(matches!(r.0, Repr::Resource(_)));
     }
 
+    /// `session_destroy` returns `true` when given a real session handle.
     #[test]
-    fn trace_session_destroy_returns_true() {
+    fn trace_session_destroy_returns_true_for_real_handle() {
+        let handle = bif_erts_internal_trace_session_create_inner(nil(), nil(), nil()).unwrap();
+        let r = bif_erts_internal_trace_session_destroy_inner(handle).unwrap();
+        assert_eq!(r, atom_true(), "destroy a valid session must return true");
+    }
+
+    /// `session_destroy` returns `false` when given a non-session term (nil).
+    #[test]
+    fn trace_session_destroy_returns_false_for_invalid_term() {
         let r = bif_erts_internal_trace_session_destroy_inner(nil()).unwrap();
-        assert_eq!(r, atom_true());
+        assert_eq!(r, atom_false(), "destroy nil must return false");
     }
 
     // trace/4 is now a real implementation in crate::trace (wants_process = true);

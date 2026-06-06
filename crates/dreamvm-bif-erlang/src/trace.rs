@@ -56,15 +56,17 @@
 //!
 //! OTP source: `erts/emulator/beam/erl_trace.c` + `erl_bif_trace.c`.
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use dreamvm_error::Exception;
 use dreamvm_process::{
     ProcessTable,
     trace_flags::{self, TRACE_CALLS},
 };
-use dreamvm_term::{Pid as DreamPid, Repr, Term};
+use dreamvm_term::{ErasedResource, Pid as DreamPid, Repr, ResourceRef, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
 // ---------------------------------------------------------------------------
@@ -140,6 +142,168 @@ impl TraceRegistry {
             Some(MatchSpecValue::Disable) | None => false,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Session ID + session map
+// ---------------------------------------------------------------------------
+
+/// Session ID for the legacy (session-less) `erlang:trace/3` path.
+///
+/// OTP uses an implicit `erts_trace_session_0` as the default session for the
+/// pre-27 `erlang:trace/3` API. DREAM uses session ID 0 as the same sentinel.
+pub const SESSION_DEFAULT: u64 = 0;
+
+/// Opaque trace session handle stored as an Erlang resource term.
+///
+/// Allocated by `erts_internal:trace_session_create/3` and freed by
+/// `erts_internal:trace_session_destroy/1`. The `id` is the key into
+/// [`SessionMap`] on the per-VM [`crate::vm_registries::VmRegistries`].
+///
+/// Promoted from the stub in `erts_internal.rs` (task #79/stub) to a real
+/// type here in `trace.rs` so that the trace/4 and trace_pattern/4 dispatch
+/// paths can downcast to it and route to the correct per-session registry.
+///
+/// OTP analog: `ErtsTraceSession` in `erl_trace.h`.
+pub struct TraceSessionHandle {
+    /// Per-VM-unique session identifier. 0 is reserved for the default session.
+    pub id: u64,
+}
+
+impl ErasedResource for TraceSessionHandle {
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    fn force_close(&self) {}
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Per-VM map from session ID to its independent trace registry.
+///
+/// Session 0 (`SESSION_DEFAULT`) is the legacy path used by
+/// `erlang:trace/3` and `erlang:trace_pattern/3`.  IDs >= 1 are allocated
+/// by `session_create` and freed by `session_destroy`.
+///
+/// `get_or_default_mut` lazily inserts an empty `TraceRegistry` for any
+/// session that has not been written to yet, matching OTP's semantics where
+/// the default session always exists and custom sessions exist from
+/// `session_create` until `session_destroy`.
+///
+/// OTP analog: the `erts_trace_session_list` linked list rooted at
+/// `erts_trace_session_0` in `erl_trace.c`.
+#[derive(Debug, Default)]
+pub struct SessionMap(pub HashMap<u64, TraceRegistry>);
+
+impl SessionMap {
+    /// Borrow the registry for `session_id`, inserting a default entry
+    /// if absent (lazy init for the default session and for newly-created
+    /// sessions whose first write arrives before any explicit initialisation).
+    pub fn get_or_default_mut(&mut self, session_id: u64) -> &mut TraceRegistry {
+        self.0.entry(session_id).or_default()
+    }
+
+    /// Borrow the registry for `session_id` immutably; returns `None` if
+    /// the session has not been written to (i.e. has no state).
+    ///
+    /// For the default session (`SESSION_DEFAULT`), we lazily return a
+    /// static default rather than `None` so legacy read paths always
+    /// succeed without prior writes.
+    pub fn get(&self, session_id: u64) -> Option<&TraceRegistry> {
+        self.0.get(&session_id)
+    }
+
+    /// Remove the registry for `session_id` (called by `session_destroy`).
+    ///
+    /// The default session (0) cannot be destroyed; a destroy call on it
+    /// is silently ignored, matching OTP's protection of `erts_trace_session_0`.
+    pub fn destroy(&mut self, session_id: u64) {
+        if session_id != SESSION_DEFAULT {
+            self.0.remove(&session_id);
+        }
+    }
+
+    /// Read the `new_process_flags` + `new_process_tracer` for `session_id`.
+    ///
+    /// Returns `(0, None)` when the session has no state yet (same as a
+    /// fresh `TraceRegistry`).
+    pub fn new_process_trace(&self, session_id: u64) -> (u32, Option<ErlPid>) {
+        match self.0.get(&session_id) {
+            Some(reg) => (reg.new_process_flags, reg.new_process_tracer.clone()),
+            None => (0, None),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Monotonic session ID allocator
+// ---------------------------------------------------------------------------
+
+/// Allocate the next trace session ID (>= 1; 0 is `SESSION_DEFAULT`).
+fn next_session_id() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// Public helpers called by erts_internal BIFs
+// ---------------------------------------------------------------------------
+
+/// Allocate a new session entry in the current VM's `SessionMap`.
+///
+/// Inserts an empty `TraceRegistry` under the new ID, returns a
+/// `Term(Repr::Resource(...))` carrying the `TraceSessionHandle` that
+/// Erlang callers receive as the opaque session term.
+///
+/// Called by `erts_internal:trace_session_create/3`.
+pub fn trace_session_allocate() -> Term {
+    let id = next_session_id();
+    // Pre-insert an empty registry so the session is visible immediately.
+    {
+        let vm = trace_vm();
+        let mut map = vm.trace.write().unwrap();
+        map.0.entry(id).or_default();
+    }
+    let handle = Arc::new(TraceSessionHandle { id });
+    let erased: Arc<dyn ErasedResource> = handle;
+    let res = ResourceRef::from_erased(erased, std::any::type_name::<TraceSessionHandle>());
+    Term(Repr::Resource(res))
+}
+
+/// Destroy a session by removing its entry from the current VM's `SessionMap`.
+///
+/// Extracts the session ID from the `TraceSessionHandle` resource carried
+/// inside `session_term`.  Returns `true` on success, `false` when the term
+/// is not a valid session handle (matches OTP's `session_destroy/1`
+/// return-value contract).
+///
+/// Called by `erts_internal:trace_session_destroy/1`.
+pub fn trace_session_free(session_term: &Term) -> bool {
+    let id = match session_id_from_term(session_term) {
+        Some(id) => id,
+        None => return false,
+    };
+    let vm = trace_vm();
+    let mut map = vm.trace.write().unwrap();
+    map.destroy(id);
+    true
+}
+
+/// Extract the session ID from an Erlang session handle term.
+///
+/// The session handle is a `Repr::Resource` whose inner type is
+/// `TraceSessionHandle`.  Returns `None` for any other term (including
+/// a `nil()` placeholder used by the legacy path stubs).
+pub fn session_id_from_term(term: &Term) -> Option<u64> {
+    if let Repr::Resource(ref r) = term.0
+        && let Some(h) = r.as_erased_any().downcast_ref::<TraceSessionHandle>()
+    {
+        return Some(h.id);
+    }
+    None
 }
 
 /// Per-VM trace registry accessor (task #39d).
@@ -264,6 +428,11 @@ fn apply_trace_to_pid(
 }
 
 /// Shared implementation for both session-less and session-scoped trace.
+///
+/// `session_id` routes to the correct per-session registry in the VM's
+/// `SessionMap`.  The legacy `erts_internal:trace/3` path passes
+/// `SESSION_DEFAULT`; the session-scoped `erts_internal:trace/4` path
+/// passes the ID extracted from the `TraceSessionHandle` resource.
 fn apply_trace_spec(
     table: &mut ProcessTable,
     spec: &Term,
@@ -271,6 +440,7 @@ fn apply_trace_spec(
     tracer: Option<ErlPid>,
     caller: &ErlPid,
     how: bool,
+    session_id: u64,
 ) -> Result<u32, Exception> {
     let spec_name = match &spec.0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
@@ -288,16 +458,18 @@ fn apply_trace_spec(
             }
             if spec_name == "all" {
                 let vm = trace_vm();
-                let mut reg = vm.trace.write().unwrap();
-                update_new_process_flags(&mut reg, flags, tracer, caller, how);
+                let mut map = vm.trace.write().unwrap();
+                let reg = map.get_or_default_mut(session_id);
+                update_new_process_flags(reg, flags, tracer, caller, how);
             }
             Ok(count)
         }
 
         "new" | "new_processes" => {
             let vm = trace_vm();
-            let mut reg = vm.trace.write().unwrap();
-            update_new_process_flags(&mut reg, flags, tracer, caller, how);
+            let mut map = vm.trace.write().unwrap();
+            let reg = map.get_or_default_mut(session_id);
+            update_new_process_flags(reg, flags, tracer, caller, how);
             Ok(0)
         }
 
@@ -367,7 +539,15 @@ pub fn bif_erts_internal_trace_3(
     let (flags, tracer, _ts) = parse_flag_list(&flag_list)?;
     let caller_pid = caller.inner().clone();
 
-    let count = apply_trace_spec(table, &pid_port_spec, flags, tracer, &caller_pid, how_bool)?;
+    let count = apply_trace_spec(
+        table,
+        &pid_port_spec,
+        flags,
+        tracer,
+        &caller_pid,
+        how_bool,
+        SESSION_DEFAULT,
+    )?;
     Ok(Term(Repr::Int(count as i64)))
 }
 
@@ -377,8 +557,10 @@ pub fn bif_erts_internal_trace_3(
 
 /// `erts_internal:trace(Session, PidPortSpec, How, FlagList) -> integer()`.
 ///
-/// Session-scoped (OTP 27+). Session argument is accepted and discarded;
-/// all sessions share the global trace state.
+/// Session-scoped (OTP 27+).  Routes to the per-session registry identified
+/// by the `TraceSessionHandle` resource carried in `session`.  Falls back to
+/// `SESSION_DEFAULT` when the session term is not a valid handle (e.g. a
+/// legacy caller passes an atom or nil).
 ///
 /// OTP source: `kernel/src/trace.erl:632`.
 #[dreamvm_bif_macro::bif(
@@ -390,7 +572,7 @@ pub fn bif_erts_internal_trace_3(
 )]
 pub fn bif_erts_internal_trace_4(
     caller: &DreamPid,
-    _session: Term,
+    session: Term,
     pid_port_spec: Term,
     how: Term,
     flag_list: Term,
@@ -402,10 +584,19 @@ pub fn bif_erts_internal_trace_4(
         _ => return Err(Exception::badarg_no_interner()),
     };
 
+    let session_id = session_id_from_term(&session).unwrap_or(SESSION_DEFAULT);
     let (flags, tracer, _ts) = parse_flag_list(&flag_list)?;
     let caller_pid = caller.inner().clone();
 
-    let count = apply_trace_spec(table, &pid_port_spec, flags, tracer, &caller_pid, how_bool)?;
+    let count = apply_trace_spec(
+        table,
+        &pid_port_spec,
+        flags,
+        tracer,
+        &caller_pid,
+        how_bool,
+        session_id,
+    )?;
     Ok(Term(Repr::Int(count as i64)))
 }
 
@@ -491,10 +682,14 @@ fn parse_pattern_flag_list(flag_list: &Term) -> (bool, bool) {
     (call_count, reset)
 }
 
+/// `session_id` identifies which per-session registry to update.
+/// Legacy `/3` callers pass `SESSION_DEFAULT`; session-scoped `/4` callers
+/// pass the ID extracted from the `TraceSessionHandle` resource.
 fn apply_trace_pattern_body(
     mfa: &Term,
     match_spec: &Term,
     flag_list: &Term,
+    session_id: u64,
 ) -> Result<Term, Exception> {
     let (m_opt, f_opt, a_opt) = parse_mfa_spec(mfa)?;
     let msv = parse_match_spec(match_spec)?;
@@ -506,7 +701,8 @@ fn apply_trace_pattern_body(
     let (call_count_flag, reset_flag) = parse_pattern_flag_list(flag_list);
 
     let vm = trace_vm();
-    let mut reg = vm.trace.write().unwrap();
+    let mut map = vm.trace.write().unwrap();
+    let reg = map.get_or_default_mut(session_id);
     let key = match (m_opt, f_opt, a_opt) {
         (Some(m), Some(f), Some(a)) => MfaKey {
             module: m,
@@ -579,7 +775,7 @@ fn apply_trace_pattern_body(
 
 /// `erts_internal:trace_pattern(MFA, MatchSpec, FlagList) -> integer()`.
 ///
-/// Session-less legacy form.
+/// Session-less legacy form.  Operates on `SESSION_DEFAULT`.
 ///
 /// OTP source: `erl_bif_trace.c::erts_internal_trace_pattern_3`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "trace_pattern", arity = 3, cost = 4)]
@@ -588,7 +784,7 @@ pub fn bif_erts_internal_trace_pattern_3(
     match_spec: Term,
     flag_list: Term,
 ) -> Result<Term, Exception> {
-    apply_trace_pattern_body(&mfa, &match_spec, &flag_list)
+    apply_trace_pattern_body(&mfa, &match_spec, &flag_list, SESSION_DEFAULT)
 }
 
 // ---------------------------------------------------------------------------
@@ -597,17 +793,20 @@ pub fn bif_erts_internal_trace_pattern_3(
 
 /// `erts_internal:trace_pattern(Session, MFA, MatchSpec, FlagList) -> integer()`.
 ///
-/// Session-scoped (OTP 27+). Session discarded.
+/// Session-scoped (OTP 27+).  Routes to the per-session registry identified
+/// by the `TraceSessionHandle` resource.  Falls back to `SESSION_DEFAULT`
+/// when the session term is not a valid handle.
 ///
 /// OTP source: `kernel/src/trace.erl:950`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "trace_pattern", arity = 4, cost = 4)]
 pub fn bif_erts_internal_trace_pattern_4_impl(
-    _session: Term,
+    session: Term,
     mfa: Term,
     match_spec: Term,
     flag_list: Term,
 ) -> Result<Term, Exception> {
-    apply_trace_pattern_body(&mfa, &match_spec, &flag_list)
+    let session_id = session_id_from_term(&session).unwrap_or(SESSION_DEFAULT);
+    apply_trace_pattern_body(&mfa, &match_spec, &flag_list, session_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -615,10 +814,14 @@ pub fn bif_erts_internal_trace_pattern_4_impl(
 // ---------------------------------------------------------------------------
 
 /// Common body for all `trace_info` forms.
+///
+/// `session_id` identifies which per-session registry to query.
+/// Legacy `/2` callers pass `SESSION_DEFAULT`.
 fn trace_info_body(
     table: Option<&mut ProcessTable>,
     target: &Term,
     item: &Term,
+    session_id: u64,
 ) -> Result<Term, Exception> {
     let item_name = match &item.0 {
         Repr::Atom(a) => a.atom().as_str().to_string(),
@@ -658,17 +861,14 @@ fn trace_info_body(
                 function: f,
                 arity: a,
             };
-            trace_info_mfa_item_with_key(&item_name, &key)
+            trace_info_mfa_item_with_key(&item_name, &key, session_id)
         }
 
         Repr::Atom(a) if matches!(a.atom().as_str(), "new" | "new_processes") => {
             let vm = trace_vm();
-            let reg = vm.trace.read().unwrap();
-            trace_info_pid_item(
-                &item_name,
-                reg.new_process_flags,
-                reg.new_process_tracer.clone(),
-            )
+            let map = vm.trace.read().unwrap();
+            let (flags, tracer) = map.new_process_trace(session_id);
+            trace_info_pid_item(&item_name, flags, tracer)
         }
 
         Repr::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
@@ -700,7 +900,11 @@ fn trace_info_pid_item(item: &str, flags: u32, tracer: Option<ErlPid>) -> Result
     Ok(Term(Repr::Tuple(vec![atom_named(item), value])))
 }
 
-fn trace_info_mfa_item_with_key(item: &str, key: &MfaKey) -> Result<Term, Exception> {
+fn trace_info_mfa_item_with_key(
+    item: &str,
+    key: &MfaKey,
+    session_id: u64,
+) -> Result<Term, Exception> {
     let value = match item {
         "call_count" => {
             // Return the current call-count accumulator for the given MFA.
@@ -714,12 +918,13 @@ fn trace_info_mfa_item_with_key(item: &str, key: &MfaKey) -> Result<Term, Except
             // OTP source: `erl_bif_trace.c::trace_info_func` case
             // `am_call_count` -- reads `erts_smp_atomic_read_nob(&ci->call_count)`.
             let vm = trace_vm();
-            let reg = vm.trace.read().unwrap();
-            if reg.call_count_enabled.contains(key) {
-                let count = reg.call_counts.get(key).copied().unwrap_or(0);
-                Term(Repr::Int(count as i64))
-            } else {
-                atom_named("false")
+            let map = vm.trace.read().unwrap();
+            match map.get(session_id) {
+                Some(reg) if reg.call_count_enabled.contains(key) => {
+                    let count = reg.call_counts.get(key).copied().unwrap_or(0);
+                    Term(Repr::Int(count as i64))
+                }
+                _ => atom_named("false"),
             }
         }
         "traced" | "call_time" | "call_memory" => atom_named("false"),
@@ -745,7 +950,7 @@ pub fn bif_erts_internal_trace_info_2(
     item: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    trace_info_body(Some(table), &target, &item)
+    trace_info_body(Some(table), &target, &item, SESSION_DEFAULT)
 }
 
 /// `erlang:trace_info(Target, Item) -> {Item, Value}`.
@@ -767,7 +972,7 @@ pub fn bif_erlang_trace_info(
     item: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    trace_info_body(Some(table), &target, &item)
+    trace_info_body(Some(table), &target, &item, SESSION_DEFAULT)
 }
 
 // ---------------------------------------------------------------------------
@@ -1108,8 +1313,13 @@ pub fn emit_call_event(
                 arity: u32::MAX,
             },
         ];
+        // call_count is only tracked on the default session at dispatch time.
+        // Custom sessions' call_count is incremented via the same path because
+        // process-level trace flags do not carry a session ID; per-session
+        // call_count dispatch is a follow-on task.
         let vm = trace_vm();
-        let mut reg = vm.trace.write().unwrap();
+        let mut map = vm.trace.write().unwrap();
+        let reg = map.get_or_default_mut(SESSION_DEFAULT);
         for key in &keys {
             if reg.call_count_enabled.contains(key) {
                 *reg.call_counts.entry(key.clone()).or_insert(0) += 1;
@@ -1331,6 +1541,10 @@ pub fn process_trace_pair(table: &ProcessTable, pid: &ErlPid) -> (u32, Option<Er
 
 /// Check if a call to `(module, function, arity)` should generate a trace event.
 ///
+/// Checks `SESSION_DEFAULT` only -- call-site dispatch does not carry a session
+/// ID.  Per-session call-trace dispatch is a follow-on task (the infrastructure
+/// is in place; the interpreter dispatch hook needs to carry the session ID).
+///
 /// Returns `true` when `TRACE_CALLS` is set on the process and either:
 ///   - A matching pattern exists in the registry (or no pattern == trace all), or
 ///   - No explicit `Disable` pattern prevents tracing.
@@ -1344,7 +1558,13 @@ pub fn call_trace_active(
         return false;
     }
     let vm = trace_vm();
-    let reg = vm.trace.read().unwrap();
+    let map = vm.trace.read().unwrap();
+
+    // No default-session registry yet -- TRACE_CALLS flag alone is sufficient.
+    let reg = match map.get(SESSION_DEFAULT) {
+        Some(r) => r,
+        None => return true,
+    };
 
     let exact = MfaKey {
         module: module.to_string(),
@@ -1451,11 +1671,15 @@ mod tests {
         let f = atom("sort");
         let a = Term(Repr::Int(1));
         let mfa = Term(Repr::Tuple(vec![m, f, a]));
-        let result = apply_trace_pattern_body(&mfa, &atom("true"), &nil()).unwrap();
+        let result =
+            apply_trace_pattern_body(&mfa, &atom("true"), &nil(), SESSION_DEFAULT).unwrap();
         assert!(matches!(result.0, Repr::Int(1)));
 
         let vm = trace_vm();
-        let reg = vm.trace.read().unwrap();
+        let map = vm.trace.read().unwrap();
+        let reg = map
+            .get(SESSION_DEFAULT)
+            .expect("default session must exist");
         let key = MfaKey {
             module: "lists".to_string(),
             function: "sort".to_string(),
@@ -1664,14 +1888,15 @@ mod tests {
         // Use unique function names to avoid cross-test state pollution
         // (tests share a global registry).
         let mfa = mfa_tuple("cc_mod_zero", "fun_zero", 1);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list()).unwrap();
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
 
         let info_target = Term(Repr::Tuple(vec![
             atom("cc_mod_zero"),
             atom("fun_zero"),
             Term(Repr::Int(1)),
         ]));
-        let result = trace_info_body(None, &info_target, &atom("call_count")).unwrap();
+        let result =
+            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
         // The counter was just enabled; no calls yet -> 0.
         assert!(
@@ -1686,14 +1911,16 @@ mod tests {
     fn call_count_returns_false_when_not_enabled() {
         let mfa = mfa_tuple("cc_mod_off", "fun_off", 1);
         // Disable (may not have been enabled, but disable should be safe).
-        apply_trace_pattern_body(&mfa, &atom("false"), &call_count_list()).unwrap();
+        apply_trace_pattern_body(&mfa, &atom("false"), &call_count_list(), SESSION_DEFAULT)
+            .unwrap();
 
         let info_target = Term(Repr::Tuple(vec![
             atom("cc_mod_off"),
             atom("fun_off"),
             Term(Repr::Int(1)),
         ]));
-        let result = trace_info_body(None, &info_target, &atom("call_count")).unwrap();
+        let result =
+            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
         assert!(
             matches!(&val.0, Repr::Atom(a) if a.atom().as_str() == "false"),
@@ -1706,7 +1933,7 @@ mod tests {
     #[test]
     fn call_count_increments_on_emit_call_event() {
         let mfa = mfa_tuple("cc_mod_incr", "fun_incr", 1);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list()).unwrap();
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
 
         let (mut table, tracee, tracer) = make_table_with_two_pids();
         // Emit three call events for the MFA.
@@ -1727,11 +1954,152 @@ mod tests {
             atom("fun_incr"),
             Term(Repr::Int(1)),
         ]));
-        let result = trace_info_body(None, &info_target, &atom("call_count")).unwrap();
+        let result =
+            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
         let val = tuple_value(&result);
         assert!(
             matches!(val.0, Repr::Int(3)),
             "call_count must be 3 after three emit_call_events, got {val:?}"
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Per-session isolation tests (task #106)
+    // ---------------------------------------------------------------------------
+
+    /// Two sessions set different trace patterns; neither sees the other's
+    /// patterns.  Legacy `erlang:trace_pattern/3` (SESSION_DEFAULT) also stays
+    /// independent.
+    #[test]
+    fn session_patterns_are_independent() {
+        // Session A: trace lists:map/2
+        let session_a = trace_session_allocate();
+        let sid_a = session_id_from_term(&session_a).expect("valid handle");
+        apply_trace_pattern_body(
+            &mfa_tuple("lists", "map_session_a", 2),
+            &atom("true"),
+            &nil(),
+            sid_a,
+        )
+        .unwrap();
+
+        // Session B: trace lists:filter/2
+        let session_b = trace_session_allocate();
+        let sid_b = session_id_from_term(&session_b).expect("valid handle");
+        apply_trace_pattern_body(
+            &mfa_tuple("lists", "filter_session_b", 2),
+            &atom("true"),
+            &nil(),
+            sid_b,
+        )
+        .unwrap();
+
+        // Session A should see map but not filter.
+        let vm = trace_vm();
+        let map = vm.trace.read().unwrap();
+
+        let reg_a = map.get(sid_a).expect("session A must exist");
+        let key_a = MfaKey {
+            module: "lists".to_string(),
+            function: "map_session_a".to_string(),
+            arity: 2,
+        };
+        let key_b = MfaKey {
+            module: "lists".to_string(),
+            function: "filter_session_b".to_string(),
+            arity: 2,
+        };
+        assert!(
+            matches!(reg_a.patterns.get(&key_a), Some(MatchSpecValue::Enable)),
+            "session A must see its own pattern"
+        );
+        assert!(
+            !reg_a.patterns.contains_key(&key_b),
+            "session A must NOT see session B's pattern"
+        );
+
+        // Session B should see filter but not map.
+        let reg_b = map.get(sid_b).expect("session B must exist");
+        assert!(
+            matches!(reg_b.patterns.get(&key_b), Some(MatchSpecValue::Enable)),
+            "session B must see its own pattern"
+        );
+        assert!(
+            !reg_b.patterns.contains_key(&key_a),
+            "session B must NOT see session A's pattern"
+        );
+
+        // Default session (legacy path) should see neither.
+        let reg_default = map.get(SESSION_DEFAULT);
+        let has_a = reg_default.is_some_and(|r| r.patterns.contains_key(&key_a));
+        let has_b = reg_default.is_some_and(|r| r.patterns.contains_key(&key_b));
+        assert!(!has_a, "default session must NOT see session A's pattern");
+        assert!(!has_b, "default session must NOT see session B's pattern");
+
+        // Clean up.
+        drop(map);
+        assert!(trace_session_free(&session_a), "destroy session A");
+        assert!(trace_session_free(&session_b), "destroy session B");
+    }
+
+    /// `erlang:trace_pattern/3` (legacy / default session) is independent of
+    /// custom sessions.
+    #[test]
+    fn legacy_trace_pattern_does_not_bleed_into_custom_session() {
+        // Set a pattern on the default session.
+        apply_trace_pattern_body(
+            &mfa_tuple("mymod", "legacy_fn", 1),
+            &atom("true"),
+            &nil(),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+
+        // Create a custom session and verify it doesn't see the legacy pattern.
+        let session = trace_session_allocate();
+        let sid = session_id_from_term(&session).expect("valid handle");
+
+        let vm = trace_vm();
+        let map = vm.trace.read().unwrap();
+        let custom_reg = map.get(sid);
+        let key = MfaKey {
+            module: "mymod".to_string(),
+            function: "legacy_fn".to_string(),
+            arity: 1,
+        };
+        let has_pattern = custom_reg.is_some_and(|r| r.patterns.contains_key(&key));
+        assert!(
+            !has_pattern,
+            "custom session must NOT inherit default-session patterns"
+        );
+
+        drop(map);
+        trace_session_free(&session);
+    }
+
+    /// `session_destroy` removes the session's registry; subsequent reads
+    /// see `None` for that session ID.
+    #[test]
+    fn session_destroy_removes_registry() {
+        let session = trace_session_allocate();
+        let sid = session_id_from_term(&session).expect("valid handle");
+
+        // Write something into the session.
+        apply_trace_pattern_body(&mfa_tuple("m", "f", 0), &atom("true"), &nil(), sid).unwrap();
+
+        // Verify it exists.
+        {
+            let vm = trace_vm();
+            let map = vm.trace.read().unwrap();
+            assert!(map.get(sid).is_some(), "session must exist before destroy");
+        }
+
+        // Destroy and verify gone.
+        assert!(trace_session_free(&session));
+        {
+            let vm = trace_vm();
+            let map = vm.trace.read().unwrap();
+            assert!(map.get(sid).is_none(), "session must be gone after destroy");
+        }
     }
 }

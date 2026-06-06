@@ -57,7 +57,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use crate::trace::TraceRegistry;
+use crate::trace::SessionMap;
 
 /// Cookie store: VM-wide default + per-node overrides.
 ///
@@ -91,10 +91,17 @@ pub struct VmRegistries {
     /// the local-node helpers in `lifecycle.rs`. Replaces
     /// `lifecycle.rs`'s `static LIVE_NODE_ATOM: OnceLock<Atom>`.
     pub live_node: RwLock<Option<erly_symbols::Atom>>,
-    /// Trace pattern registry consulted by the interpreter's call hook
-    /// and written by `erlang:trace_pattern/{3,4}`. Replaces
-    /// `trace.rs`'s `static TRACE_REGISTRY: OnceLock<RwLock<TraceRegistry>>`.
-    pub trace: RwLock<TraceRegistry>,
+    /// Per-session trace registries (task #106: per-session isolation).
+    ///
+    /// `SessionMap` is a `HashMap<u64, TraceRegistry>`.  Session 0
+    /// (`SESSION_DEFAULT`) is the legacy path for `erlang:trace/3` and
+    /// `erlang:trace_pattern/3`; IDs >= 1 are allocated by
+    /// `erts_internal:trace_session_create/3` and freed by
+    /// `erts_internal:trace_session_destroy/1`.
+    ///
+    /// Replaces `trace.rs`'s `static TRACE_REGISTRY: OnceLock<RwLock<TraceRegistry>>`
+    /// and the previous flat `RwLock<TraceRegistry>` field.
+    pub trace: RwLock<SessionMap>,
     /// The EPMD-assigned node creation counter.
     ///
     /// `0` for non-distributed nodes (`nonode@nohost`). Set to the EPMD-assigned
@@ -114,7 +121,7 @@ impl VmRegistries {
             cookies: RwLock::new(CookieStore::default()),
             is_alive: std::sync::atomic::AtomicBool::new(false),
             live_node: RwLock::new(None),
-            trace: RwLock::new(TraceRegistry::default()),
+            trace: RwLock::new(SessionMap::default()),
             node_creation: std::sync::atomic::AtomicU32::new(0),
         }
     }

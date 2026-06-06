@@ -21,7 +21,7 @@ use dreamvm_bif_erlang::{
     VmRegistries, clear_current_vm,
     lifecycle::{get_default_cookie, seed_default_cookie, seed_live_node, seed_node_alive},
     set_current_vm,
-    trace::{MatchSpecValue, MfaKey},
+    trace::{MatchSpecValue, MfaKey, SESSION_DEFAULT},
 };
 
 #[test]
@@ -115,30 +115,39 @@ fn trace_registry_isolates_per_vm() {
         arity: 2,
     };
 
+    // Insert patterns via the default session in each VM's SessionMap.
     vm_a.trace
         .write()
         .unwrap()
+        .get_or_default_mut(SESSION_DEFAULT)
         .patterns
         .insert(key_a.clone(), MatchSpecValue::Enable);
     vm_b.trace
         .write()
         .unwrap()
+        .get_or_default_mut(SESSION_DEFAULT)
         .patterns
         .insert(key_b.clone(), MatchSpecValue::Enable);
 
     // VM A sees only A's pattern; VM B sees only B's pattern.
     let a_view = vm_a.trace.read().unwrap();
-    assert!(a_view.patterns.contains_key(&key_a));
+    let a_reg = a_view
+        .get(SESSION_DEFAULT)
+        .expect("VM A default session must exist");
+    assert!(a_reg.patterns.contains_key(&key_a));
     assert!(
-        !a_view.patterns.contains_key(&key_b),
+        !a_reg.patterns.contains_key(&key_b),
         "VM A must not see VM B's trace pattern"
     );
     drop(a_view);
 
     let b_view = vm_b.trace.read().unwrap();
-    assert!(b_view.patterns.contains_key(&key_b));
+    let b_reg = b_view
+        .get(SESSION_DEFAULT)
+        .expect("VM B default session must exist");
+    assert!(b_reg.patterns.contains_key(&key_b));
     assert!(
-        !b_view.patterns.contains_key(&key_a),
+        !b_reg.patterns.contains_key(&key_a),
         "VM B must not see VM A's trace pattern"
     );
 }
