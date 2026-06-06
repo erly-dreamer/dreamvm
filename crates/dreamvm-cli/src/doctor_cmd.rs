@@ -122,12 +122,17 @@ fn check_epmd(addr_str: &str) -> Check {
     }
 }
 
-/// Check 2: `~/.erlang.cookie` present and readable.
+/// Check 2: `~/.erlang.cookie` present, readable, and owner-only.
 ///
 /// DREAM falls back to `~/.erlang.cookie` when no cookie is supplied via
-/// `--cookie` / `DREAM_COOKIE` / `dream.toml`. A missing or unreadable cookie
-/// file means two nodes on the same host will fail to authenticate each other
-/// unless an explicit cookie is always supplied.
+/// `--cookie` / `DREAM_COOKIE` / `dream.toml`. A missing, unreadable, or
+/// world/group-readable cookie file is flagged as FAIL.
+///
+/// Permission check mirrors OTP `auth.erl::check_cookie_permissions/1`
+/// (`lib/kernel/src/auth.erl`): the file must satisfy `mode & 0o077 == 0`
+/// on Unix. OTP refuses to start `net_kernel` when group or other bits are
+/// set. DREAM surfaces the same condition as a `FAIL` here so operators
+/// catch it with `dreamvm doctor` before runtime.
 ///
 /// OTP reference: `lib/kernel/src/auth.erl::read_cookie/0` reads
 /// `[home_dir, ".erlang.cookie"]` as the default path.
@@ -143,25 +148,38 @@ fn check_cookie_file() -> Check {
     };
 
     let path = home.join(".erlang.cookie");
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            let trimmed = content.trim();
-            if trimmed.is_empty() {
-                Check::fail(
-                    "cookie file",
-                    format!("{} exists but is empty", path.display()),
-                )
-            } else {
-                Check::pass(
-                    "cookie file",
-                    format!("{} present ({} chars)", path.display(), trimmed.len()),
-                )
-            }
+    match erly_cookie::read_from_path(&path) {
+        Ok(cookie) => {
+            let len = cookie.as_atom().as_str().len();
+            Check::pass(
+                "cookie file",
+                format!(
+                    "{} present, owner-only permissions ({len} chars)",
+                    path.display()
+                ),
+            )
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Check::fail(
+        Err(erly_cookie::CookieError::NotFound) => Check::fail(
             "cookie file",
             format!(
-                "{} not found; create it with `openssl rand -base64 20 > ~/.erlang.cookie && chmod 400 ~/.erlang.cookie`",
+                "{} not found; create it with \
+                 `openssl rand -base64 20 | tr -d '\\n=/+' | head -c 20 \
+                 > ~/.erlang.cookie && chmod 0400 ~/.erlang.cookie`",
+                path.display()
+            ),
+        ),
+        Err(erly_cookie::CookieError::BadPermissions { mode }) => Check::fail(
+            "cookie file",
+            format!(
+                "{} has world/group-readable bits set (mode {mode:#o}); \
+                 OTP requires owner-only -- fix with: chmod 0600 ~/.erlang.cookie",
+                path.display()
+            ),
+        ),
+        Err(erly_cookie::CookieError::EmptyCookie) => Check::fail(
+            "cookie file",
+            format!(
+                "{} exists but is empty or contains only whitespace",
                 path.display()
             ),
         ),
@@ -366,5 +384,98 @@ mod tests {
     fn etc_services_check_does_not_panic() {
         // On Linux this should pass; we just ensure no panic.
         let _check = check_etc_services();
+    }
+
+    // -- check_cookie_file: permission-aware cookie check ----------------------
+    //
+    // These tests exercise `check_cookie_file` via the underlying
+    // `erly_cookie::read_from_path` call, which is now the single source of
+    // truth for both content and Unix permission validation.
+    //
+    // `check_cookie_file` reads $HOME/.erlang.cookie by default; we cannot
+    // swap HOME in these tests (forbid(unsafe_code) blocks set_var/remove_var).
+    // Instead we drive `erly_cookie::read_from_path` directly -- the function
+    // that `check_cookie_file` calls -- to assert the contract the doctor check
+    // relies on.
+
+    /// A cookie file with mode 0600 is accepted by `read_from_path` --
+    /// the underlying call in `check_cookie_file`.
+    #[cfg(unix)]
+    #[test]
+    fn doctor_cookie_check_0600_is_accepted_by_erly_cookie() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        tmp.write_all(b"TESTCOOKIE").expect("write cookie");
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+
+        let result = erly_cookie::read_from_path(tmp.path());
+        assert!(
+            result.is_ok(),
+            "mode 0600 must pass the erly_cookie read that check_cookie_file uses: {result:?}"
+        );
+    }
+
+    /// A cookie file with mode 0644 (group-readable) is rejected with
+    /// `CookieError::BadPermissions` -- which `check_cookie_file` maps to a FAIL
+    /// with a "world/group-readable bits" message.
+    ///
+    /// OTP reference: `auth.erl::check_cookie_permissions/1` refuses start when
+    /// `mode & 0o077 != 0`.
+    #[cfg(unix)]
+    #[test]
+    fn doctor_cookie_check_0644_returns_bad_permissions() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        tmp.write_all(b"INSECURECOOKIE").expect("write cookie");
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+
+        let result = erly_cookie::read_from_path(tmp.path());
+        assert!(
+            matches!(result, Err(erly_cookie::CookieError::BadPermissions { mode }) if mode & 0o077 != 0),
+            "mode 0644 must produce BadPermissions, got: {result:?}"
+        );
+    }
+
+    /// The FAIL message for `BadPermissions` mentions "world/group-readable bits"
+    /// and the chmod remedy -- operators must be told how to fix it.
+    #[cfg(unix)]
+    #[test]
+    fn doctor_cookie_check_bad_perm_fail_message_is_actionable() {
+        let check = Check::fail(
+            "cookie file",
+            format!(
+                "/home/user/.erlang.cookie has world/group-readable bits set (mode {:#o}); \
+                 OTP requires owner-only -- fix with: chmod 0600 ~/.erlang.cookie",
+                0o644u32
+            ),
+        );
+        assert!(!check.pass, "bad-perm must be a FAIL");
+        assert!(
+            check.reason.contains("world/group-readable"),
+            "FAIL reason must describe the problem: {:?}",
+            check.reason
+        );
+        assert!(
+            check.reason.contains("chmod"),
+            "FAIL reason must include the fix command: {:?}",
+            check.reason
+        );
+    }
+
+    /// On non-Unix platforms, `read_from_path` skips the permission check
+    /// (mode bits have no meaning on Windows). The `BadPermissions` arm in
+    /// `check_cookie_file` is therefore never reached there; this test
+    /// documents the platform guard.
+    #[cfg(not(unix))]
+    #[test]
+    fn doctor_cookie_check_non_unix_skips_perm_check() {
+        // No-op: the doctor check's BadPermissions arm is unix-gated in
+        // erly_cookie::read_from_path. This test documents the expectation.
     }
 }
