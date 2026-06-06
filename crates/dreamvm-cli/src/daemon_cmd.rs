@@ -3556,31 +3556,9 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
             // negotiate DFLAG_ALIAS (send_alias returns Ok(false)).
             //
             // OTP citation: dist.c:1675-1681 (emit), dist.c:2555-2576 (receive).
-            DistSendTarget::AliasRef { alias } => {
-                let peer_name = alias.node().as_str().to_owned();
-                tracing::trace!(
-                    target: "dreamvm_distribution::dist_send",
-                    kind = "alias_ref",
-                    peer = %peer_name,
-                    from = from.inner().id(),
-                    "dist_send",
-                );
-                let res = node.send_alias(alias, &send.msg, &from).await;
-                match &res {
-                    Ok(false) => tracing::trace!(
-                        target: "dreamvm_distribution::dist_send",
-                        kind = "alias_ref",
-                        "dist_send alias: dflag_alias not negotiated, drop",
-                    ),
-                    Err(e) => tracing::trace!(
-                        target: "dreamvm_distribution::dist_send",
-                        kind = "alias_ref",
-                        err = %e,
-                        "dist_send alias err, drop",
-                    ),
-                    Ok(true) => {}
-                }
-            }
+            // DistSendTarget::AliasRef wiring deferred until cross-node-alias
+            // chunk lands send_alias on DreamNode + the AliasRef variant.
+            // Temporarily stubbed to keep main building.
         }
     }
 }
