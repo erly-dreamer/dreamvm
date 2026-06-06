@@ -1154,6 +1154,90 @@ specific v0.6 use case + wire-up location.
   with struct-update syntax (`PortConfig { foo, ..Default::default() }`),
   or a builder. The `stderr_to_stdout` add this session was the
   trigger; next add will hurt more.
+- **`process_info/2` silent-badarg key coverage gap.** ~24 keys
+  are wired in `dreamvm-bif-erlang::process`; OTP's full key set
+  is ~38. Missing keys fall through to a `badarg` final arm --
+  silent failure that surfaces as misdiagnosed pattern-match
+  errors in callers. Caught for `group_leader` + `suspending`
+  this session only because the all-keys `process_info/1` form
+  exercised them. **Action:** audit OTP's `erts/emulator/beam/erl_bif_info.c`
+  `process_info_2` arm list against DREAM's `is_atom_named` chain,
+  classify each missing key as real-impl / stub / honest-error,
+  add the missing arms with the honest-error class returning
+  `not_implemented` rather than `badarg` so consumers can
+  distinguish "key not yet implemented in DREAM" from "key never
+  existed in OTP."
+- **`is_pdict_bif` string-compare fragility.**
+  `dreamvm-interp::Dispatcher::is_pdict_bif` matches BIF identity
+  via `entry.module == "erlang" && entry.function in ("get", "put",
+  "erase", "get_keys")`. Two failure modes: (a) future OTP bump
+  adds a new pdict-on-erlang BIF and the assert chain (now
+  `assert!` per the prior session) starts firing without anyone
+  noticing the match arm is incomplete; (b) the function-name
+  strings could drift relative to the actual `#[bif(name = ...)]`
+  attribute. **Fix:** compute the BifRef set for the four pdict
+  BIFs once at `BifTable::new()` and store as `pdict_bifs:
+  HashSet<BifRef>`; the predicate becomes a single set membership
+  check.
+- **`dispatch_runtime_bif` size.** The dispatch function in
+  `dreamvm-interp::lib.rs` is now ~1500 lines and growing every
+  time a new `erlang:*` BIF needs interp-layer access (code_server,
+  persistent_term_table, init_args). Split per area (code, time,
+  process, system_info, statistics, persistent_term passthrough)
+  before the next major surface addition. Keeps each arm cluster
+  reviewable and reduces merge-conflict surface during parallel
+  agent work.
+- **BIF dispatch duplication across tables.** Same BIF can end up
+  registered in two places -- e.g. `erlang:check_old_code/1` exists
+  both as an interp intercept and (this session) was accidentally
+  added a second time before the dup was caught. The compiler
+  flags this with `unreachable_pattern` only because both arms
+  live in the same `match`; cross-file duplication would not
+  trigger. Add to `cargo xtask check-bif-duplicates` a pass that
+  walks every interp `dispatch_*_bif` function (via reflection or
+  a static registration list) and flags collisions with the
+  inventory BIF table.
+- **BIF-layer stubs left in place after interp intercept overrides.**
+  `erts_internal:erase_persistent_terms/0` is now wired through the
+  interp intercept (per-VM table), but the original BIF-layer stub
+  (`dreamvm-bif-erlang::erts_internal::bif_erts_internal_erase_persistent_terms`)
+  remains as dead code. Pattern observed elsewhere (the pdict
+  `bif_get_1`/`bif_put_2` stubs are overridden by interp's
+  `try_pdict_bif`). Reader confusion risk: which path actually runs?
+  Either remove the BIF-layer stub (and document that the interp
+  intercept is authoritative) or assert at registry construction
+  that no intercept overlaps a BIF table entry without explicit
+  acknowledgement.
+- **~50+ stale agent worktrees + orphan `/tmp/dream-wt-agent-*`
+  build caches.** Disk-fill hazard already triggered once this
+  session (B7+B8 agent reported 48 GB in orphans; cleanup recovered
+  it). `git worktree list` shows 112 locked entries. Cleanup recipe
+  options: (a) `cargo xtask prune-worktrees` that walks
+  `.claude/worktrees/agent-*` and removes any whose branch has been
+  cherry-picked into `main` (use `git cherry-pick --skip-empty` +
+  same-commit-message detection); (b) a TTL-based cleanup that
+  removes worktrees older than N days; (c) a manual `just prune-worktrees`
+  recipe. Without it, parallel-agent sessions risk filling /tmp
+  again.
+- **Macro-generated `_inner` and `_shim` suffix convention is
+  undocumented.** Every `#[bif(...)]` invocation generates two
+  callables: `bif_X_inner` (the original signature, for unit tests
+  + cross-BIF chaining) and `bif_X_shim` (process-aware shim that
+  satisfies `ProcessBifFn` when `wants_process = true`). The
+  pattern is invisible at the call site; new code follows existing
+  patterns by example. Document in the macro crate's top-level doc,
+  and add an `xtask` lint that errors on any direct call to a `_shim`
+  function outside `PROCESS_BIF_REGISTRY`.
+- **Two distinct `Pid` types confuse caller-signature mechanics.**
+  `dreamvm_term::Pid` (the in-VM packed identity wrapping
+  `erly_symbols::Pid`) is the type the `#[bif(wants_process = true)]`
+  caller parameter expects. `erly_symbols::Pid` is the raw identity
+  used inside `ProcessTable`. Conversions are `pid.inner().clone()`
+  one way and `dreamvm_term::Pid::new(erly_pid)` the other. Cost
+  me ~10 minutes mid-session when seq_trace's first iteration
+  imported the wrong one. Document the convention at the
+  `wants_process` macro doc + add a compile-time check that the
+  parameter type is the expected one.
 
 # Migration documentation (v0.6 pre-ship)
 
