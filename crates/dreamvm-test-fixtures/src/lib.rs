@@ -395,6 +395,16 @@ static MAX_HEAP_SIZE_MONITOR_DOWN_BEAM: &[u8] =
 static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam");
 
 // ---------------------------------------------------------------------------
+// gen_event verification probe (v0.6 investigation).
+//
+// Exercises the full gen_event lifecycle: start, add_handler, which_handlers,
+// notify, sync_notify, call, swap_handler, delete_handler, stop.
+// Source: sources/gen_event_probe.erl.
+// Compiled against OTP 29.0.1 (mise-pinned).
+// ---------------------------------------------------------------------------
+static GEN_EVENT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gen_event_probe.beam");
+
+// ---------------------------------------------------------------------------
 // #80 logger_olp probe: exercises the BIF primitives logger_olp's overload
 // detection depends on (process_info mql, monotonic_time, persistent_term
 // mode storage, process_flag priority/message_queue_data).
@@ -455,6 +465,7 @@ static G4_MAX_RESTART_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g4_max_re
 
 static OTP_GEN_SERVER_BEAM: &[u8] = include_bytes!("../fixtures/otp/gen_server.beam");
 static OTP_GEN_BEAM: &[u8] = include_bytes!("../fixtures/otp/gen.beam");
+static OTP_GEN_EVENT_BEAM: &[u8] = include_bytes!("../fixtures/otp/gen_event.beam");
 static OTP_GEN_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/otp/gen_statem.beam");
 static OTP_PROC_LIB_BEAM: &[u8] = include_bytes!("../fixtures/otp/proc_lib.beam");
 static OTP_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/otp/supervisor.beam");
@@ -604,12 +615,15 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "try_catch_test" => TRY_CATCH_TEST_BEAM,
         "update_record_test" => UPDATE_RECORD_TEST_BEAM,
         "wait_timeout_test" => WAIT_TIMEOUT_TEST_BEAM,
+        // gen_event verification probe.
+        "gen_event_probe" => GEN_EVENT_PROBE_BEAM,
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
         "trace_events" => TRACE_EVENTS_BEAM,
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
         "ho_bif_oracle" => HO_BIF_ORACLE_BEAM,
         "otp/gen_server" => OTP_GEN_SERVER_BEAM,
         "otp/gen" => OTP_GEN_BEAM,
+        "otp/gen_event" => OTP_GEN_EVENT_BEAM,
         "otp/gen_statem" => OTP_GEN_STATEM_BEAM,
         "otp/proc_lib" => OTP_PROC_LIB_BEAM,
         "otp/supervisor" => OTP_SUPERVISOR_BEAM,
@@ -720,6 +734,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g4_max_restart_driver",
         "g4_max_restart_sup",
         "gc_stress",
+        "gen_event_probe",
         "guards",
         "ho_bif_oracle",
         "jump_test",
@@ -737,6 +752,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/code",
         "otp/error_logger",
         "otp/gen",
+        "otp/gen_event",
         "otp/gen_server",
         "otp/gen_statem",
         "otp/io",
@@ -776,6 +792,7 @@ pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
     match name {
         "gen_server" => Some(OTP_GEN_SERVER_BEAM),
         "gen" => Some(OTP_GEN_BEAM),
+        "gen_event" => Some(OTP_GEN_EVENT_BEAM),
         "gen_statem" => Some(OTP_GEN_STATEM_BEAM),
         "proc_lib" => Some(OTP_PROC_LIB_BEAM),
         "supervisor" => Some(OTP_SUPERVISOR_BEAM),
@@ -807,6 +824,7 @@ pub fn list_otp_fixtures() -> &'static [&'static str] {
         "code",
         "error_logger",
         "gen",
+        "gen_event",
         "gen_server",
         "gen_statem",
         "io",
@@ -868,7 +886,7 @@ mod tests {
     #[test]
     fn list_otp_fixtures_returns_names_in_sorted_order() {
         let names = list_otp_fixtures();
-        assert_eq!(names.len(), 19, "expected 19 OTP fixtures; got {names:?}");
+        assert_eq!(names.len(), 20, "expected 20 OTP fixtures; got {names:?}");
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
         assert_eq!(
@@ -959,6 +977,7 @@ mod tests {
             "g4_max_restart_driver",
             "g4_max_restart_sup",
             "gc_stress",
+            "gen_event_probe",
             "guards",
             "ho_bif_oracle",
             "jump_test",

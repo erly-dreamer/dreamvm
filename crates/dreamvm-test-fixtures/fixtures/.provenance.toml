@@ -5,13 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-<<<<<<< HEAD
-generated_at = "2026-06-06T16:25:00Z"
-git_commit   = "ff533f39cd275f91313280e6a136f4b10eff32ab"
-=======
-generated_at = "2026-06-06T14:24:47Z"
-git_commit   = "f24e0caea5c6c3e00ce3b2f0c9e5c323714c5867"
->>>>>>> 8941791f (interp: implement BEAM opcode 121 bs_test_tail2)
+generated_at = "2026-06-06T14:45:51Z"
+git_commit   = "9163f1202ed9985598f7bffa3b5a8d3536dc57d9"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -28,11 +23,8 @@ bignum_inline = "501051172dd357c6e90d7b8a87c7c59c2d8f1917e2e658be3509099483591f5
 bignum_literal = "79c50a79588ee073b762e3436b4f8366e998c6cae9fd9ada937b31dcc8f8fbfe"
 bin_construct = "d4c8ad292862de8afc466ef8a4dd27a60257bd1dbf9b2332cc4a7016a1f967b7"
 bin_match = "f8daaf0fabd7ac94c784fb0ce50540ca6b4271790adef3ff1cc9e1646ee31c5d"
-<<<<<<< HEAD
 bs_skip_utf_test = "53adccb76bb754fabccf64aee84ed736f3e8dd95d47cc3cd2d7c6a889ce65f11"
-=======
 bs_test_tail2_fixture = "8a69891fbd16d351685607d37dd1318900d63826bc0dee19f3b6bad068748019"
->>>>>>> 8941791f (interp: implement BEAM opcode 121 bs_test_tail2)
 cfg_reload_cb = "1e702703f12277c61cedeba9cb760878b11cfb05ebece32c8065206afe97df6a"
 cfg_reload_cb_v2 = "6e1c5a1ad44c7daefcee1e0413e52d3ac6a2c70ccb00ae615791a49ec517e11a"
 cfg_reload_driver = "9686b68dee120eb4adac070cb6ec6fa130a5eb3dc157569a82e7d8b9912c9424"
@@ -71,6 +63,7 @@ g3_statem_cc_test = "5b7235faf618a2c2d93cc8f5c57cf9da225d93edc84af695aca1d76dadb
 g4_max_restart_driver = "334b76136378f158a0b89e4d815be97fd2417951053e66563f7f8617741acdfb"
 g4_max_restart_sup = "28b421f06d125dc5e5425a3235a5f9e7277bb3fdd63a30b6aaaa9c091329458e"
 gc_stress = "0093ca377626ebe2ef4ff94fe17470a321b5640797939ac991f0aaaccac5d360"
+gen_event_probe = "2b84b48b0e60fe976d3bb8cb8bba5cbbbc7a9daad9f9baa4f3f502b6aba08218"
 guards = "78930d2b025fa984430df35db3445ef01d8db987b7b106b24f4dd1acb88e563a"
 ho_bif_oracle = "90ed51ba029cd12699dd0be640eba446f1012089fbe92ec060a91c7709381e8f"
 jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
