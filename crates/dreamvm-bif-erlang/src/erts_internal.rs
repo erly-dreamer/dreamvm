@@ -124,7 +124,7 @@
 //! | `erts_internal:gather_microstate_accounting_result/2` | Microstate accounting |
 //! | `erts_internal:trace/3` | WIRED -- `crate::trace::bif_erts_internal_trace_3` (Chain B) |
 //! | `erts_internal:trace_pattern/3` | WIRED -- `crate::trace::bif_erts_internal_trace_pattern_3` (Chain B) |
-//! | `erts_internal:dist_ctrl_put_data/2` | Distribution control; dist-layer |
+//! | `erts_internal:dist_ctrl_put_data/2` | BYPASS | Pure Erlang in OTP (`erts_internal.erl:687`): iolist-to-binary trampoline that restarts `erlang:dist_ctrl_put_data/2`; runs as bytecode; no NIF needed. `erlang:dist_ctrl_put_data/2` is already a `badarg` honest-error stub in `crate::dist_ctrl`. |
 //! | `erts_internal:new_connection/1` | WIRED (task #118) -- v0.6 stub: returns `{1, dist_handle_placeholder}` for any remote node; local node raises badarg |
 //! | `erts_internal:abort_pending_connection/2` | WIRED (task #118) -- v0.6 noop stub: returns `ok` |
 //! | `erts_internal:create_dist_channel/3` | WIRED (task #126) -- v0.6 stub: returns `{ok, dist_channel_placeholder}` for any well-formed call; full impl needs DistEntry state machine |
@@ -167,6 +167,9 @@
 //! - BYPASS (task #128): await_result/1 (pure Erlang receive in OTP),
 //!   dist_spawn_init/1 (pure Erlang in OTP), is_process_alive/1 (pure Erlang
 //!   wrapper over /2 in OTP) -- 3 additional bypass entries.
+//! - BYPASS: dist_ctrl_put_data/2 (pure Erlang iolist trampoline in OTP,
+//!   `erts_internal.erl:687`; bottoms out at `erlang:dist_ctrl_put_data/2`
+//!   which is already a `badarg` stub in `crate::dist_ctrl`) -- 1 additional.
 //! - MISSING (deferred with reason):  ~18
 //!
 //! The 27 landed here cover all BIFs called by auto-loaded OTP modules that
