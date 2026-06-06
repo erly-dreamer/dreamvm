@@ -10397,10 +10397,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// the compiler should not emit `gc_bif{1,2}` for them; an
     /// assertion catches any future OTP bump or IR-lowering bug that
     /// silently misroutes a pdict call to the stub. Defensive.
+    ///
+    /// The predicate is a single `HashSet::contains` against the set
+    /// pre-computed at `BifTable::new` time; no per-call string comparison.
     fn is_pdict_bif(&self, bif: BifRef) -> bool {
-        self.bif_table.entry_view(bif).is_some_and(|e| {
-            e.module == "erlang" && matches!(e.function, "get" | "put" | "erase" | "get_keys")
-        })
+        self.bif_table.is_pdict_bif(bif)
     }
 
     /// Float-arithmetic family (v0.5 A3).

@@ -14,7 +14,7 @@
 //! BIF no longer needs a hand-written registry entry -- the `#[bif]` macro
 //! is now the single authoring surface for the whole MFA wiring.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use dreamvm_error::{BifRegistration, Exception};
@@ -204,6 +204,20 @@ pub struct BifTable {
     /// [`BifTable::resolve_bif`] (IR lowering). Indices are in the sentinel
     /// range starting at [`PROCESS_BIF_SENTINEL_BASE`].
     process_resolver: HashMap<(String, String, u32), BifRef>,
+    /// Pre-computed set of [`BifRef`] handles for the process-dictionary BIFs.
+    ///
+    /// Populated at construction time from the inventory-registered pdict
+    /// MFAs: `erlang:get/{0,1}`, `erlang:put/2`, `erlang:erase/{0,1}`,
+    /// `erlang:get_keys/{0,1}`. Only arities that appear in the BIF registry
+    /// (i.e. have a `#[bif]` registration) are included; unregistered arities
+    /// are skipped with a `tracing::warn!` at startup so a future OTP bump
+    /// that adds a registration surfaces immediately.
+    ///
+    /// Used by [`BifTable::is_pdict_bif`], which the interpreter's
+    /// `gc_bif{1,2,3}` paths query to assert that no pdict op ever arrives
+    /// via a gc_bif opcode (OTP's `bif.tab` classifies none of them as
+    /// `gcbif`; misrouting here is a latent correctness bug).
+    pdict_bifs: HashSet<BifRef>,
 }
 
 impl BifTable {
@@ -216,6 +230,12 @@ impl BifTable {
     ///
     /// Panics (always-on, not debug-only) if the same MFA appears twice in the
     /// inventory: a duplicate registration is a build-time invariant violation.
+    ///
+    /// Also pre-computes [`BifTable::pdict_bifs`] by looking up each of the
+    /// known pdict MFAs. Arities not present in the registry are skipped with a
+    /// `tracing::warn!` so a future OTP bump that adds a new pdict BIF
+    /// registration surfaces at startup rather than silently passing the
+    /// `is_pdict_bif` check as false.
     pub fn new() -> Self {
         let raw: Vec<&'static BifRegistration> = inventory::iter::<BifRegistration>().collect();
         let mut by_mfa = HashMap::with_capacity(raw.len());
@@ -237,12 +257,64 @@ impl BifTable {
                 func: reg.func,
             });
         }
+
+        // Pre-compute the pdict BifRef set. These are the MFAs that the
+        // interpreter intercepts via its pdict path; gc_bif{1,2,3} assert
+        // none of them arrive via a gc_bif opcode.
+        //
+        // Not every arity has a #[bif] registration (some arities are
+        // handled entirely by the interp intercept with no BIF-table stub).
+        // Warn for any missing registration so a future OTP bump is visible.
+        let pdict_mfas: &[(&str, &str, u32)] = &[
+            ("erlang", "get", 0),
+            ("erlang", "get", 1),
+            ("erlang", "put", 2),
+            ("erlang", "erase", 0),
+            ("erlang", "erase", 1),
+            ("erlang", "get_keys", 0),
+            ("erlang", "get_keys", 1),
+        ];
+        let mut pdict_bifs = HashSet::with_capacity(pdict_mfas.len());
+        for &(module, function, arity) in pdict_mfas {
+            let key = (module.to_string(), function.to_string(), arity);
+            match by_mfa.get(&key) {
+                Some(&bif_ref) => {
+                    pdict_bifs.insert(bif_ref);
+                }
+                None => {
+                    tracing::warn!(
+                        module,
+                        function,
+                        arity,
+                        "pdict BIF {module}:{function}/{arity} is not registered in the \
+                         inventory; is_pdict_bif will return false for it -- check for a \
+                         missing #[bif] registration or a future OTP-version bump"
+                    );
+                }
+            }
+        }
+
         Self {
             by_mfa,
             entries,
             ext: Vec::new(),
             process_resolver: HashMap::new(),
+            pdict_bifs,
         }
+    }
+
+    /// Return `true` if `bif` is one of the process-dictionary BIFs.
+    ///
+    /// The set is computed once at [`BifTable::new`] from the known pdict MFAs
+    /// (`erlang:get/{0,1}`, `erlang:put/2`, `erlang:erase/{0,1}`,
+    /// `erlang:get_keys/{0,1}`). Only BIF-table-registered arities are
+    /// included; unregistered arities emit a startup warning.
+    ///
+    /// Used by the interpreter's `gc_bif{1,2,3}` paths to assert that no
+    /// pdict operation arrives via a `gc_bif` opcode (OTP's `bif.tab`
+    /// classifies none of them as `gcbif`; misrouting is a correctness bug).
+    pub fn is_pdict_bif(&self, bif: BifRef) -> bool {
+        self.pdict_bifs.contains(&bif)
     }
 
     /// The number of inventory-collected entries (assigned at `new()` time).
@@ -832,6 +904,67 @@ mod tests {
         assert_eq!(
             before, after,
             "total_len must not change after extend_process_bif_resolver (resolver-only)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // is_pdict_bif: HashSet membership check replaces per-call string compare.
+    //
+    // The set is pre-computed at BifTable::new() from the registered pdict
+    // MFAs. Only BIF-table-registered arities are included; arities handled
+    // purely by the interp intercept with no #[bif] stub are absent (and
+    // produce a startup tracing::warn!).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn is_pdict_bif_returns_true_for_erlang_get_1() {
+        // erlang:get/1 has a #[bif] registration (IR-lowering BifRef +
+        // erlang:is_builtin/3 compat). It must be in the pdict set.
+        let table = BifTable::new();
+        let bif_ref = table
+            .lookup("erlang", "get", 1)
+            .expect("erlang:get/1 must be registered");
+        assert!(
+            table.is_pdict_bif(bif_ref),
+            "is_pdict_bif must return true for erlang:get/1"
+        );
+    }
+
+    #[test]
+    fn is_pdict_bif_returns_true_for_erlang_put_2() {
+        // erlang:put/2 has a #[bif] registration (erlang:is_builtin/3 compat).
+        let table = BifTable::new();
+        let bif_ref = table
+            .lookup("erlang", "put", 2)
+            .expect("erlang:put/2 must be registered");
+        assert!(
+            table.is_pdict_bif(bif_ref),
+            "is_pdict_bif must return true for erlang:put/2"
+        );
+    }
+
+    #[test]
+    fn is_pdict_bif_returns_false_for_non_pdict_bif() {
+        // erlang:+/2 is a normal arithmetic BIF, not a pdict op.
+        // It is registered in every test binary that links dreamvm-bif-erlang.
+        let table = BifTable::new();
+        let bif_ref = table
+            .lookup("erlang", "+", 2)
+            .expect("erlang:+/2 must be registered");
+        assert!(
+            !table.is_pdict_bif(bif_ref),
+            "is_pdict_bif must return false for erlang:+/2"
+        );
+    }
+
+    #[test]
+    fn is_pdict_bif_returns_false_for_unregistered_bifref() {
+        // A BifRef well past the end of the inventory is not in the pdict set.
+        let table = BifTable::new();
+        let out_of_range = BifRef::new(table.inventory_len() as u32 + 9999);
+        assert!(
+            !table.is_pdict_bif(out_of_range),
+            "is_pdict_bif must return false for an out-of-range BifRef"
         );
     }
 }
