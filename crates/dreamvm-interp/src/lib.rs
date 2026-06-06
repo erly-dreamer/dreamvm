@@ -5593,6 +5593,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::BsSkipUtf8 { fail, ms } => self.op_bs_skip_utf8(fail, ms, module),
 
+            Instruction::BsSkipUtf16 { fail, ms, flags } => {
+                self.op_bs_skip_utf16(fail, ms, flags, module)
+            }
+
+            Instruction::BsSkipUtf32 { fail, ms, flags } => {
+                self.op_bs_skip_utf32(fail, ms, flags, module)
+            }
+
             Instruction::BsGetUtf16 {
                 fail,
                 ms,
@@ -11968,6 +11976,41 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         dispatch::binary::skip_utf8(self.process, &self.cur_module, *fail, ms)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_skip_utf16 {fail, ms, flags} -- decode and discard one UTF-16 code
+    /// point from the match context in `ms`. Endianness comes from `flags`.
+    /// The OTP rewrite at `ops.tab:1292` routes through `bs_get_utf16` with
+    /// the scratch X register as the destination; DREAM models the skip
+    /// explicitly without a scratch-register convention.
+    /// Opcode helper for [`Instruction::BsSkipUtf16`].
+    fn op_bs_skip_utf16(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        flags: &BsFieldFlags,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::skip_utf16(self.process, &self.cur_module, *fail, ms, *flags)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// bs_skip_utf32 {fail, ms, flags} -- decode and discard one UTF-32 code
+    /// point from the match context in `ms`. Endianness comes from `flags`.
+    /// The OTP rewrite at `ops.tab:1305` uses a two-step read + validate;
+    /// DREAM folds both into one commit-on-success step (same as BsGetUtf32).
+    /// Opcode helper for [`Instruction::BsSkipUtf32`].
+    fn op_bs_skip_utf32(
+        &mut self,
+        fail: &Label,
+        ms: &Operand,
+        flags: &BsFieldFlags,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        dispatch::binary::skip_utf32(self.process, &self.cur_module, *fail, ms, *flags)?;
         Ok(DispatchStep::Continue)
     }
 

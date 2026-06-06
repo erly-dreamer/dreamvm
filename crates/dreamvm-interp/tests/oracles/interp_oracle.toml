@@ -1577,3 +1577,128 @@ fixture = "writable_binary"
 function = "greet"
 args = ["<<\"world\">>"]
 expected_value = "<<104,101,108,108,111,44,32,119,111,114,108,100>>"
+
+# ---------------------------------------------------------------------------
+# bs_skip_utf_test fixture: bs_skip_utf16 (opcode 141) + bs_skip_utf32 (opcode 143).
+#
+# v0.6 opcode-coverage: the skip (discard-without-binding) forms of the UTF-16
+# and UTF-32 match opcodes. OTP emits bs_skip_utf16 for <<_/utf16, Rest/binary>>
+# patterns and bs_skip_utf32 for <<_/utf32, Rest/binary>>.
+#
+# Verified against OTP 29.0.1 (erl -noshell, bs_skip_utf_test.beam):
+#   bs_skip_utf_test:skip_utf16(<<0,65>>).          = <<>>
+#   bs_skip_utf_test:skip_utf16(<<32,172,1,2>>).    = <<1,2>>
+#   bs_skip_utf_test:skip_utf16(<<216,61,222,0,9,10>>). = <<9,10>>  (surrogate pair U+1F61D)
+#   bs_skip_utf_test:skip_utf16(<<0>>).             = nomatch  (truncated)
+#   bs_skip_utf_test:skip_utf16_little(<<172,32,3,4>>). = <<3,4>>
+#   bs_skip_utf_test:skip_utf16_little(<<0,216,0,222,9,10>>). = <<9,10>>  (LE surrogate pair)
+#   bs_skip_utf_test:skip_utf32(<<0,0,32,172,7,8>>). = <<7,8>>
+#   bs_skip_utf_test:skip_utf32(<<0,0,0,65,9,10>>). = <<9,10>>
+#   bs_skip_utf_test:skip_utf32(<<0,0,255,255,9,10>>). = <<9,10>>  (U+FFFF, valid)
+#   bs_skip_utf_test:skip_utf32(<<0,0,0>>).         = nomatch  (truncated)
+#   bs_skip_utf_test:skip_utf32(<<0,0,216,0>>).     = nomatch  (surrogate U+D800, invalid)
+#   bs_skip_utf_test:skip_utf32_little(<<172,32,0,0,11,12>>). = <<11,12>>
+#   bs_skip_utf_test:skip_utf32_little(<<65,0,0,0,13,14>>).   = <<13,14>>
+#
+# OTP source: emu/ops.tab:1292 (bs_skip_utf16 rewrite), emu/ops.tab:1305
+# (bs_skip_utf32 rewrite), erl_bits.c:2210 (erts_bs_get_utf16 body).
+# ---------------------------------------------------------------------------
+
+# --- skip_utf16 (big-endian) ---
+
+[[entries]]
+name = "bs_skip_utf16_bmp_ascii_only"
+fixture = "bs_skip_utf_test"
+function = "skip_utf16"
+args = ["<<0,65>>"]
+expected_value = "<<>>"
+
+[[entries]]
+name = "bs_skip_utf16_bmp_euro_with_tail"
+fixture = "bs_skip_utf_test"
+function = "skip_utf16"
+args = ["<<32,172,1,2>>"]
+expected_value = "<<1,2>>"
+
+[[entries]]
+name = "bs_skip_utf16_surrogate_pair_with_tail"
+fixture = "bs_skip_utf_test"
+function = "skip_utf16"
+args = ["<<216,61,222,0,9,10>>"]
+expected_value = "<<9,10>>"
+
+[[entries]]
+name = "bs_skip_utf16_truncated"
+fixture = "bs_skip_utf_test"
+function = "skip_utf16"
+args = ["<<0>>"]
+expected_value = "nomatch"
+
+# --- skip_utf16_little (little-endian) ---
+
+[[entries]]
+name = "bs_skip_utf16_little_bmp_euro_with_tail"
+fixture = "bs_skip_utf_test"
+function = "skip_utf16_little"
+args = ["<<172,32,3,4>>"]
+expected_value = "<<3,4>>"
+
+[[entries]]
+name = "bs_skip_utf16_little_surrogate_pair_with_tail"
+fixture = "bs_skip_utf_test"
+function = "skip_utf16_little"
+args = ["<<0,216,0,222,9,10>>"]
+expected_value = "<<9,10>>"
+
+# --- skip_utf32 (big-endian) ---
+
+[[entries]]
+name = "bs_skip_utf32_bmp_euro_with_tail"
+fixture = "bs_skip_utf_test"
+function = "skip_utf32"
+args = ["<<0,0,32,172,7,8>>"]
+expected_value = "<<7,8>>"
+
+[[entries]]
+name = "bs_skip_utf32_bmp_ascii_with_tail"
+fixture = "bs_skip_utf_test"
+function = "skip_utf32"
+args = ["<<0,0,0,65,9,10>>"]
+expected_value = "<<9,10>>"
+
+[[entries]]
+name = "bs_skip_utf32_bmp_ffff_with_tail"
+fixture = "bs_skip_utf_test"
+function = "skip_utf32"
+args = ["<<0,0,255,255,9,10>>"]
+expected_value = "<<9,10>>"
+
+[[entries]]
+name = "bs_skip_utf32_truncated"
+fixture = "bs_skip_utf_test"
+function = "skip_utf32"
+args = ["<<0,0,0>>"]
+expected_value = "nomatch"
+
+[[entries]]
+name = "bs_skip_utf32_surrogate_invalid"
+fixture = "bs_skip_utf_test"
+function = "skip_utf32"
+args = ["<<0,0,216,0>>"]
+expected_value = "nomatch"
+
+# --- skip_utf32_little (little-endian) ---
+
+[[entries]]
+name = "bs_skip_utf32_little_bmp_euro_with_tail"
+fixture = "bs_skip_utf_test"
+function = "skip_utf32_little"
+args = ["<<172,32,0,0,11,12>>"]
+expected_value = "<<11,12>>"
+
+[[entries]]
+name = "bs_skip_utf32_little_bmp_ascii_with_tail"
+fixture = "bs_skip_utf_test"
+function = "skip_utf32_little"
+args = ["<<65,0,0,0,13,14>>"]
+expected_value = "<<13,14>>"

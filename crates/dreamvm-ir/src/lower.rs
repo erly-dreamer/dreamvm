@@ -2149,6 +2149,50 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // bs_skip_utf16/4 -- decode + discard one UTF-16 code point.
+        //
+        // Operands: Fail Ms Unit Flags. OTP's `emu/ops.tab:1292` rewrites
+        // this to `bs_get_utf16 Fail Ms Unit Flags x`, routing through the
+        // same `erts_bs_get_utf16` body with the scratch X register as the
+        // destination. DREAM models the skip explicitly to avoid a
+        // scratch-register convention -- the handler decodes, commits the
+        // context advance on success, and never writes a destination.
+        // Flags carry the endianness choice (BSF_LITTLE); Unit is always 8
+        // for UTF-16 and is dropped.
+        //
+        // OTP source: `erts/emulator/beam/emu/ops.tab:1292`.
+        // ------------------------------------------------------------------
+        "bs_skip_utf16" => {
+            expect_arg_count(op, args, 4)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ms = lower_operand(op, args, 1, "ms", atom_table)?;
+            // args[2] = Unit (always 8 for UTF-16), dropped.
+            let flags = bs_flags(op, args, 3, "flags")?;
+            out.push(Instruction::BsSkipUtf16 { fail, ms, flags });
+        }
+
+        // ------------------------------------------------------------------
+        // bs_skip_utf32/4 -- decode + discard one UTF-32 code point.
+        //
+        // Operands: Fail Ms Live Flags. OTP's `emu/ops.tab:1305` rewrites
+        // this to a `bs_get_integer2 + i_bs_validate_unicode_retract` pair
+        // (speculative 32-bit read + codepoint validation with retract on
+        // failure). DREAM folds the read + validate into a single IR variant
+        // with commit-on-success semantics (same strategy as BsGetUtf32).
+        // Live is the GC hint, dropped.
+        //
+        // OTP source: `erts/emulator/beam/emu/ops.tab:1305`.
+        // ------------------------------------------------------------------
+        "bs_skip_utf32" => {
+            expect_arg_count(op, args, 4)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let ms = lower_operand(op, args, 1, "ms", atom_table)?;
+            // args[2] = Live (GC hint), dropped.
+            let flags = bs_flags(op, args, 3, "flags")?;
+            out.push(Instruction::BsSkipUtf32 { fail, ms, flags });
+        }
+
+        // ------------------------------------------------------------------
         // bs_init_writable/0 -- initialise a writable binary in X(0).
         //
         // Zero-arity opcode; the size source and destination wrapper moves

@@ -2593,6 +2593,150 @@ fn bs_get_utf32_little_flag_is_carried() {
     assert!(little, "BSF_LITTLE must lower to flags.little = true");
 }
 
+// ---------------------------------------------------------------------------
+// bs_skip_utf16/4 -- OTP operands: Fail Ms Unit Flags. Unit is dropped;
+// Flags carries the endianness choice. No Dst (skip, not get). Pin both
+// the BE default and the BSF_LITTLE flip.
+// ---------------------------------------------------------------------------
+
+fn bs_skip_utf16_module(flags_bits: u64) -> dreamvm_loader::ModuleRepr {
+    use std::str::FromStr;
+    one_function_module(
+        "m",
+        "f",
+        1,
+        1,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_skip_utf16", 141, 4),
+                vec![
+                    DisasmOperand::Label(1),      // Fail
+                    DisasmOperand::XReg(0),       // Ms
+                    DisasmOperand::U(8),          // Unit (always 8 for UTF-16; dropped)
+                    DisasmOperand::U(flags_bits), // Flags
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    )
+}
+
+#[test]
+fn bs_skip_utf16_default_flags_is_big_endian() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = bs_skip_utf16_module(0);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let flags = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsSkipUtf16 { flags, .. } => Some(*flags),
+            _ => None,
+        })
+        .expect("BsSkipUtf16 emitted");
+    assert!(!flags.little, "default flags must be big-endian");
+}
+
+#[test]
+fn bs_skip_utf16_little_flag_is_carried() {
+    // BSF_LITTLE = 0x02 per erl_bits.h:461.
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = bs_skip_utf16_module(0x02);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let little = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsSkipUtf16 { flags, .. } => Some(flags.little),
+            _ => None,
+        })
+        .expect("BsSkipUtf16 emitted");
+    assert!(little, "BSF_LITTLE must lower to flags.little = true");
+}
+
+// ---------------------------------------------------------------------------
+// bs_skip_utf32/4 -- OTP operands: Fail Ms Live Flags. Live is the GC hint
+// (dropped); Flags carries the endianness choice. No Dst (skip, not get).
+// ---------------------------------------------------------------------------
+
+fn bs_skip_utf32_module(flags_bits: u64) -> dreamvm_loader::ModuleRepr {
+    use std::str::FromStr;
+    one_function_module(
+        "m",
+        "f",
+        1,
+        1,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("bs_skip_utf32", 143, 4),
+                vec![
+                    DisasmOperand::Label(1),      // Fail
+                    DisasmOperand::XReg(0),       // Ms
+                    DisasmOperand::U(1),          // Live (GC hint; dropped)
+                    DisasmOperand::U(flags_bits), // Flags
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    )
+}
+
+#[test]
+fn bs_skip_utf32_default_flags_is_big_endian() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = bs_skip_utf32_module(0);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let flags = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsSkipUtf32 { flags, .. } => Some(*flags),
+            _ => None,
+        })
+        .expect("BsSkipUtf32 emitted");
+    assert!(!flags.little, "default flags must be big-endian");
+}
+
+#[test]
+fn bs_skip_utf32_little_flag_is_carried() {
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+    let module = bs_skip_utf32_module(0x02);
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let little = dm
+        .instructions
+        .iter()
+        .find_map(|i| match i {
+            Instruction::BsSkipUtf32 { flags, .. } => Some(flags.little),
+            _ => None,
+        })
+        .expect("BsSkipUtf32 emitted");
+    assert!(little, "BSF_LITTLE must lower to flags.little = true");
+}
+
 #[test]
 fn bs_init_writable_rejects_extra_operand() {
     // A miscompiled bs_init_writable carrying an operand must be rejected --

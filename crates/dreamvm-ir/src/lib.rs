@@ -1696,6 +1696,57 @@ pub enum Instruction {
         ms: Operand,
     },
 
+    /// `bs_skip_utf16 {fail, ms, flags}` -- decode one UTF-16 code point from
+    /// the match context in `ms` and discard the value; advance the context on
+    /// success, branch to `fail` on truncation or an invalid sequence.
+    ///
+    /// OTP's `emu/ops.tab:1292` rewrites `bs_skip_utf16 Fail Ms Unit Flags`
+    /// into `bs_get_utf16 Fail Ms Unit Flags x` -- i.e. it routes through the
+    /// same `erts_bs_get_utf16` body as `bs_get_utf16` but binds the result
+    /// into the scratch X register. DREAM models the skip explicitly (same
+    /// pattern as `BsSkipUtf8`) so the IR does not need a scratch-register
+    /// convention.
+    ///
+    /// Endianness comes from `flags.little`/`native` (the same axis as
+    /// `BsGetUtf16`). The Unit operand is dropped (always 8 for UTF-16).
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1292` and the
+    /// `erts_bs_get_utf16` body at `erts/emulator/beam/erl_bits.c:2210`.
+    BsSkipUtf16 {
+        /// Failure label.
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+        /// Endianness flags (only `little`/`native` carry meaning).
+        flags: BsFieldFlags,
+    },
+
+    /// `bs_skip_utf32 {fail, ms, flags}` -- decode one UTF-32 code point from
+    /// the match context in `ms` and discard the value; advance the context on
+    /// success, branch to `fail` on truncation or an invalid codepoint.
+    ///
+    /// OTP's `emu/ops.tab:1305` rewrites `bs_skip_utf32 Fail Ms Live Flags`
+    /// into `bs_get_integer2 Fail Ms Live i=32 u=1 Flags x |
+    /// i_bs_validate_unicode_retract Fail x Ms` -- a speculative 32-bit read
+    /// followed by a codepoint validation that retracts on failure. DREAM folds
+    /// the read + validate into one variant with commit-on-success semantics
+    /// (same strategy as `BsGetUtf32`).
+    ///
+    /// Endianness comes from `flags.little`/`native`. Validity is
+    /// `0 <= cp <= 0x10FFFF` and not in the surrogate range `0xD800..=0xDFFF`.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab:1305` and the
+    /// `erts_bs_get_utf32`/`validate_unicode_retract` bodies at
+    /// `erts/emulator/beam/erl_bits.c`.
+    BsSkipUtf32 {
+        /// Failure label.
+        fail: Label,
+        /// Match-context register operand.
+        ms: Operand,
+        /// Endianness flags (only `little`/`native` carry meaning).
+        flags: BsFieldFlags,
+    },
+
     /// `bs_init_writable` -- initialise a writable binary in X(0).
     ///
     /// Zero-operand opcode. On entry X(0) holds the desired initial capacity

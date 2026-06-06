@@ -5,7 +5,7 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-06T14:05:27Z"
+generated_at = "2026-06-06T16:25:00Z"
 git_commit   = "ff533f39cd275f91313280e6a136f4b10eff32ab"
 
 [sources]
@@ -23,6 +23,7 @@ bignum_inline = "501051172dd357c6e90d7b8a87c7c59c2d8f1917e2e658be3509099483591f5
 bignum_literal = "79c50a79588ee073b762e3436b4f8366e998c6cae9fd9ada937b31dcc8f8fbfe"
 bin_construct = "d4c8ad292862de8afc466ef8a4dd27a60257bd1dbf9b2332cc4a7016a1f967b7"
 bin_match = "f8daaf0fabd7ac94c784fb0ce50540ca6b4271790adef3ff1cc9e1646ee31c5d"
+bs_skip_utf_test = "53adccb76bb754fabccf64aee84ed736f3e8dd95d47cc3cd2d7c6a889ce65f11"
 cfg_reload_cb = "1e702703f12277c61cedeba9cb760878b11cfb05ebece32c8065206afe97df6a"
 cfg_reload_cb_v2 = "6e1c5a1ad44c7daefcee1e0413e52d3ac6a2c70ccb00ae615791a49ec517e11a"
 cfg_reload_driver = "9686b68dee120eb4adac070cb6ec6fa130a5eb3dc157569a82e7d8b9912c9424"

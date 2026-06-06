@@ -878,6 +878,100 @@ pub(crate) fn skip_utf8<P: SchedulingPolicy>(
     }
 }
 
+/// `bs_skip_utf16 {fail, ms, flags}` -- decode and discard one UTF-16 code
+/// point from the match context in `ms`. The decoded value is dropped; on
+/// success the advanced context is written back to its register, on truncation
+/// or an invalid sequence control branches to `fail` without committing.
+///
+/// Mirrors `get_utf16` but does not store a destination -- the OTP rewrite
+/// at `ops.tab:1292` is `bs_get_utf16 Fail Ms Unit Flags x` (scratch X
+/// destination). Endianness comes from `flags.little`/`native`.
+///
+/// OTP source: `erts/emulator/beam/emu/ops.tab:1292` and the
+/// `erts_bs_get_utf16` body at `erts/emulator/beam/erl_bits.c:2210`.
+pub(crate) fn skip_utf16<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+    flags: BsFieldFlags,
+) -> Result<(), InterpError> {
+    let ms_reg = ctx_register(ms)?;
+    let mut ctx_term = eval_operand(ms, process)?;
+    let ctx = ctx_term
+        .as_match_context_mut()
+        .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 141, // bs_skip_utf16
+            name: "bs_skip_utf16: source register did not hold a match context",
+        })?;
+
+    match ctx.get_utf16(term_flags(flags)) {
+        Ok(_cp) => {
+            store_register(ms_reg, ctx_term, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
+            branch_fail(process, module, fail)
+        }
+        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            opcode: 141, // bs_skip_utf16
+            name: "bs_skip_utf16: unexpected Unaligned (UTF-16 reads are whole-byte)",
+        }),
+        Err(BitExtractError::InvalidFloatSize) => {
+            unreachable!("skip_utf16 never returns InvalidFloatSize")
+        }
+    }
+}
+
+/// `bs_skip_utf32 {fail, ms, flags}` -- decode and discard one UTF-32 code
+/// point from the match context in `ms`. The decoded value is dropped; on
+/// success the advanced context is written back to its register, on truncation
+/// or an invalid codepoint control branches to `fail` without committing.
+///
+/// Mirrors `get_utf32` but does not store a destination -- the OTP rewrite
+/// at `ops.tab:1305` is a two-step `bs_get_integer2 + i_bs_validate_unicode_retract`
+/// pair. DREAM folds read + validate into one commit-on-success step (same
+/// as `BsGetUtf32`). Endianness comes from `flags.little`/`native`.
+///
+/// OTP source: `erts/emulator/beam/emu/ops.tab:1305` and the
+/// `erts_bs_get_utf32`/`validate_unicode_retract` bodies at
+/// `erts/emulator/beam/erl_bits.c`.
+pub(crate) fn skip_utf32<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    ms: &Operand,
+    flags: BsFieldFlags,
+) -> Result<(), InterpError> {
+    let ms_reg = ctx_register(ms)?;
+    let mut ctx_term = eval_operand(ms, process)?;
+    let ctx = ctx_term
+        .as_match_context_mut()
+        .ok_or(InterpError::UnsupportedInstruction {
+            opcode: 143, // bs_skip_utf32
+            name: "bs_skip_utf32: source register did not hold a match context",
+        })?;
+
+    match ctx.get_utf32(term_flags(flags)) {
+        Ok(_cp) => {
+            store_register(ms_reg, ctx_term, process)?;
+            process.ip += 1;
+            Ok(())
+        }
+        Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
+            branch_fail(process, module, fail)
+        }
+        Err(BitExtractError::Unaligned) => Err(InterpError::UnsupportedInstruction {
+            opcode: 143, // bs_skip_utf32
+            name: "bs_skip_utf32: unexpected Unaligned (UTF-32 reads are whole-byte)",
+        }),
+        Err(BitExtractError::InvalidFloatSize) => {
+            unreachable!("skip_utf32 never returns InvalidFloatSize")
+        }
+    }
+}
+
 /// `bs_get_utf16 {fail, ms, flags, dst}` -- decode one UTF-16 code point
 /// (one 16-bit code unit, or a surrogate pair) and bind it as a small
 /// integer in `dst`. The endianness comes from `flags.little`/`native`.

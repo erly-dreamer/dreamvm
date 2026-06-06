@@ -289,6 +289,15 @@ static BIN_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bin_match.beam");
 static BIN_CONSTRUCT_BEAM: &[u8] = include_bytes!("../fixtures/bin_construct.beam");
 
 // ---------------------------------------------------------------------------
+// v0.6 opcode-coverage: bs_skip_utf16 (opcode 141) + bs_skip_utf32 (opcode 143).
+// Exercises the skip (discard-without-binding) forms of the UTF-16 and UTF-32
+// match opcodes across big-endian and little-endian variants, BMP and
+// supplementary codepoints, and truncation / invalid-codepoint rejection.
+// OTP source: emu/ops.tab:1292 (bs_skip_utf16), emu/ops.tab:1305 (bs_skip_utf32).
+// ---------------------------------------------------------------------------
+static BS_SKIP_UTF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/bs_skip_utf_test.beam");
+
+// ---------------------------------------------------------------------------
 // bs_init_writable + private_append performance fixture.
 // Exercises the buffer-coalescing fast path: bs_init_writable pre-allocates
 // a Vec<u8>, and each bs_create_bin with private_append TAKES the Vec from
@@ -543,6 +552,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bin_match" => BIN_MATCH_BEAM,
         // v0.5 A2 binary construction.
         "bin_construct" => BIN_CONSTRUCT_BEAM,
+        // v0.6 opcode-coverage: bs_skip_utf16 + bs_skip_utf32.
+        "bs_skip_utf_test" => BS_SKIP_UTF_TEST_BEAM,
         // bs_init_writable + private_append fast path.
         "writable_binary" => WRITABLE_BINARY_BEAM,
         "bignum_literal" => BIGNUM_LITERAL_BEAM,
@@ -654,6 +665,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bignum_literal",
         "bin_construct",
         "bin_match",
+        "bs_skip_utf_test",
         "cfg_reload_cb",
         "cfg_reload_cb_v2",
         "cfg_reload_driver",
