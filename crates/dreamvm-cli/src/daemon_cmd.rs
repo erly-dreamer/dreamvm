@@ -1630,6 +1630,16 @@ fn configure_init_args(
 
     let mut heart_seen = false;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
+    // Plain arguments from `-extra` occurrences, accumulated in source order.
+    //
+    // OTP semantics (`init.erl:parse_boot_args/1`): when `-extra` is
+    // encountered, all remaining tokens (from that occurrence onward) become
+    // plain args. Multiple `-extra` occurrences accumulate their tokens in
+    // order (init.erl docs :115-139). DREAM mirrors this: each `-extra`
+    // flag's `args` vector is appended to `plain_args`; the flag itself is
+    // NOT placed into `pairs` (it is not a named argument -- `init.erl:824`
+    // shows it maps to `Args`, not `Flags`).
+    let mut plain_args: Vec<String> = Vec::new();
 
     if let Some(path) = effective_vm_args {
         // read_vm_args expands nested -args_file chains so init:get_argument/1
@@ -1638,6 +1648,8 @@ fn configure_init_args(
         for flag in &parsed.flags {
             if flag.name == "-heart" {
                 heart_seen = true;
+            } else if flag.name == "-extra" {
+                plain_args.extend(flag.args.iter().cloned());
             } else {
                 pairs.push((flag.name.clone(), flag.args.clone()));
             }
@@ -1650,6 +1662,8 @@ fn configure_init_args(
         for flag in &parsed.flags {
             if flag.name == "-heart" {
                 heart_seen = true;
+            } else if flag.name == "-extra" {
+                plain_args.extend(flag.args.iter().cloned());
             } else {
                 pairs.push((flag.name.clone(), flag.args.clone()));
             }
@@ -1716,7 +1730,7 @@ fn configure_init_args(
         pairs.insert(0, ("-progname".to_string(), vec![progname]));
     }
 
-    let init_args = dreamvm_sched::InitArgs::from_pairs(pairs);
+    let init_args = dreamvm_sched::InitArgs::from_pairs(pairs).with_plain_arguments(plain_args);
     scheduler.set_init_args(init_args);
     Ok(())
 }
@@ -5364,6 +5378,61 @@ mod tests {
             occurrences[0],
             vec!["my_runner".to_string()],
             "operator-supplied progname value must be preserved"
+        );
+    }
+
+    // -- configure_init_args: -extra / plain_arguments routing ------------------
+    //
+    // OTP: `-extra token...` causes all following tokens to become plain
+    // arguments returned by `init:get_plain_arguments/0`.  The flag itself is
+    // NOT stored as a named flag in `init_args.flags`; its tokens are stored
+    // in `init_args.plain_arguments` instead.
+    //
+    // These tests guard the `configure_init_args` routing so the B1 intercept
+    // in `dispatch_init` always finds the right data.
+
+    /// `-extra /path/script arg1` stored in `erl_flags` routes to
+    /// `plain_arguments`, not to the named-flags map.
+    #[test]
+    fn configure_init_args_routes_extra_to_plain_arguments() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = vec![
+            "-extra".to_string(),
+            "/path/to/script.escript".to_string(),
+            "arg1".to_string(),
+        ];
+        let mut sched = test_scheduler();
+        configure_init_args(&mut sched, &args, None)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        let init_args = sched.init_args();
+
+        // Must appear in plain_arguments.
+        assert_eq!(
+            init_args.plain_arguments,
+            vec!["/path/to/script.escript".to_string(), "arg1".to_string()],
+            "-extra tokens must be stored in plain_arguments in source order"
+        );
+
+        // Must NOT appear as a named flag.
+        assert!(
+            init_args.get("extra").is_none(),
+            "-extra must not appear as a named flag in init_args.flags"
+        );
+    }
+
+    /// When no `-extra` flag is given, `plain_arguments` must be empty.
+    #[test]
+    fn configure_init_args_plain_arguments_empty_when_no_extra_flag() {
+        let args = bare_daemon_args();
+        let mut sched = test_scheduler();
+        configure_init_args(&mut sched, &args, None)
+            .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
+
+        let init_args = sched.init_args();
+        assert!(
+            init_args.plain_arguments.is_empty(),
+            "plain_arguments must be empty when -extra was not supplied"
         );
     }
 

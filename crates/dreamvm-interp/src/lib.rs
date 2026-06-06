@@ -106,6 +106,12 @@ fn maybe_emit_call_trace(
 /// since OTP's `init:get_argument(progname)` looks up `progname`, not
 /// `-progname`.
 ///
+/// Also carries the plain arguments populated by `-extra` on the command
+/// line. OTP semantics: everything after the first `-extra` token is
+/// treated as a plain argument; multiple `-extra` occurrences accumulate
+/// their tokens in order; the full list is what `init:get_plain_arguments/0`
+/// returns (`erts/preloaded/src/init.erl:344-347`, `parse_boot_args/1`).
+///
 /// Constructed by the CLI from the parsed `erly_config::VmArgs` and
 /// threaded through the scheduler into each slot's [`ProcessBifCtx`]. A
 /// missing flag is represented by absence from the map -- the lookup site
@@ -114,6 +120,14 @@ fn maybe_emit_call_trace(
 pub struct InitArgs {
     /// Flag name (without leading `-`/`+`) -> per-occurrence value lists.
     pub flags: HashMap<String, Vec<Vec<String>>>,
+    /// Plain arguments from `-extra` on the command line.
+    ///
+    /// OTP: everything after `-extra` is plain args; multiple `-extra`
+    /// occurrences accumulate in order (see `init.erl:parse_boot_args/1`
+    /// and the `-extra` docs at `init.erl:115-139`). Empty when no
+    /// `-extra` flag was present. Returned as-is by
+    /// `init:get_plain_arguments/0`.
+    pub plain_arguments: Vec<String>,
 }
 
 impl InitArgs {
@@ -142,7 +156,20 @@ impl InitArgs {
                 .to_owned();
             flags.entry(key).or_default().push(args);
         }
-        Self { flags }
+        Self {
+            flags,
+            plain_arguments: Vec::new(),
+        }
+    }
+
+    /// Attach plain arguments (the `-extra` tail) to this `InitArgs`.
+    ///
+    /// Returns `self` with `plain_arguments` set to `args`, enabling a
+    /// builder-style call at construction sites that have both flag pairs and
+    /// plain args to record.
+    pub fn with_plain_arguments(mut self, args: Vec<String>) -> Self {
+        self.plain_arguments = args;
+        self
     }
 
     /// Lookup a flag by name. Returns the list of per-occurrence value
@@ -1731,6 +1758,42 @@ fn dispatch_init<P: SchedulingPolicy>(
             root.as_deref(),
             ctx.init_args,
         ))),
+        // init:get_plain_arguments() -> [string()]
+        //
+        // OTP: `erts/preloaded/src/init.erl:344-347`. The init process
+        // returns the `Args` accumulator from `parse_boot_args/1` -- the
+        // flat list of all tokens that appeared after any `-extra` flag on
+        // the command line (multiple `-extra` occurrences accumulate in
+        // source order; see init.erl:1673 and the docs at :115-139).
+        //
+        // Each element of the returned list is itself a charlist (OTP type:
+        // `[char()]`), matching `bs2ss/1`'s byte-string -> string conversion
+        // (`init.erl:347`: `bs2ss(request(get_plain_arguments))`).
+        //
+        // DREAM intercept: `InitArgs::plain_arguments` carries the tokens the
+        // CLI parsed after `-extra`; when empty (no `-extra` given) we return
+        // `[]` -- the same empty list OTP returns when the flag is absent
+        // (`init.erl:808`, `{From, get_plain_arguments} -> From ! {init, Args}`
+        // where Args is `[]` when nothing was accumulated by `parse_boot_args`).
+        //
+        // Without this intercept the call falls through to `init.beam`, which
+        // sends `{self(), get_plain_arguments}` to the registered `init` process
+        // (`init.erl:347`). DREAM has no `init` process, so the call hangs or
+        // raises `noproc`. The intercept is required for `escript:start/1`,
+        // rebar3, mix, and any BEAM CLI tool that reads its script path from
+        // the `-extra` tail.
+        ("get_plain_arguments", 0) => {
+            let plain = ctx
+                .init_args
+                .map(|a| a.plain_arguments.as_slice())
+                .unwrap_or(&[]);
+            // Build [[char()]] -- a list of charlists.
+            let mut list = Term(Repr::Nil);
+            for s in plain.iter().rev() {
+                list = Term(Repr::Cons(Box::new((charlist_from_str(s), list))));
+            }
+            Some(Ok(list))
+        }
         // init:fetch_loaded() -> [{Mod, File}]
         ("fetch_loaded", 0) => Some(Ok(init_fetch_loaded_answer())),
         // init:code_path_choice() -> strict | relaxed
@@ -14493,6 +14556,141 @@ mod tests {
             }
         }
         chars.into_iter().collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // init:get_plain_arguments/0 -- dispatch_init unit tests.
+    //
+    // OTP contract (`erts/preloaded/src/init.erl:344-347`):
+    //   - Returns `[]` when no `-extra` flag was given.
+    //   - Returns a list of charlists (strings) when `-extra` was present.
+    //
+    // The intercept reads `InitArgs::plain_arguments` and builds
+    // `[[char()]]`. The `call_dispatch_init_with_init_args` helper below
+    // mirrors `call_dispatch_init_with_halt` but accepts an explicit
+    // `InitArgs` so tests can supply different plain_args.
+    // -----------------------------------------------------------------------
+
+    fn call_dispatch_init_with_init_args(
+        func_name: &str,
+        init_args: &InitArgs,
+    ) -> Option<Result<Term, Exception>> {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let arity = 0u32;
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+        let mut halt: Option<i32> = None;
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.init_args = Some(init_args);
+        ctx.halt_request = Some(&mut halt);
+
+        dispatch_init(&mut process, &mut ctx, func_name, arity)
+    }
+
+    /// Walk a `[[char()]]` Term and convert to a `Vec<String>`.
+    fn plain_args_list_to_vec(term: Term) -> Vec<String> {
+        let mut result = Vec::new();
+        let mut cur = term;
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (head, tail) = *cell;
+                    result.push(charlist_to_string(head));
+                    cur = tail;
+                }
+                other => panic!("expected proper list, got {other:?}"),
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn get_plain_arguments_returns_empty_list_when_no_extra_flag() {
+        // OTP: when `-extra` was not given, `init:get_plain_arguments/0`
+        // returns `[]` (the empty plain-args accumulator from `parse_boot_args`).
+        let init_args = InitArgs::new();
+        let result =
+            call_dispatch_init_with_init_args("get_plain_arguments", &init_args).expect("Some");
+        let term = result.expect("Ok(term)");
+        assert!(
+            matches!(term.0, Repr::Nil),
+            "get_plain_arguments/0 must return [] when no -extra was given, got {term:?}"
+        );
+    }
+
+    #[test]
+    fn get_plain_arguments_returns_charlist_list_for_single_extra_token() {
+        // `-extra /path/to/script.escript` -> ["/path/to/script.escript"]
+        // This is the minimal escript case: escript:start/1 takes the first
+        // element as the script file path.
+        let init_args =
+            InitArgs::new().with_plain_arguments(vec!["/path/to/script.escript".to_string()]);
+        let result =
+            call_dispatch_init_with_init_args("get_plain_arguments", &init_args).expect("Some");
+        let term = result.expect("Ok(term)");
+        let strings = plain_args_list_to_vec(term);
+        assert_eq!(
+            strings,
+            vec!["/path/to/script.escript"],
+            "single -extra token must be returned as a one-element list of charlists"
+        );
+    }
+
+    #[test]
+    fn get_plain_arguments_returns_all_extra_tokens_in_order() {
+        // `-extra /path/to/script.escript arg1 arg2` ->
+        //   ["/path/to/script.escript", "arg1", "arg2"]
+        // escript:start/1 splits [File | Args] from this list.
+        let init_args = InitArgs::new().with_plain_arguments(vec![
+            "/path/to/script.escript".to_string(),
+            "arg1".to_string(),
+            "arg2".to_string(),
+        ]);
+        let result =
+            call_dispatch_init_with_init_args("get_plain_arguments", &init_args).expect("Some");
+        let term = result.expect("Ok(term)");
+        let strings = plain_args_list_to_vec(term);
+        assert_eq!(
+            strings,
+            vec!["/path/to/script.escript", "arg1", "arg2"],
+            "multiple -extra tokens must be returned in source order"
+        );
+    }
+
+    #[test]
+    fn get_plain_arguments_returns_empty_list_when_none_init_args() {
+        // When init_args is None (unit-test paths with no CLI context),
+        // the intercept must return [] rather than panicking -- the same
+        // empty list OTP returns when -extra was absent.
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+        let mut halt: Option<i32> = None;
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.init_args = None; // explicitly None
+        ctx.halt_request = Some(&mut halt);
+
+        let result = dispatch_init(&mut process, &mut ctx, "get_plain_arguments", 0).expect("Some");
+        let term = result.expect("Ok(term)");
+        assert!(
+            matches!(term.0, Repr::Nil),
+            "get_plain_arguments/0 must return [] when init_args is None, got {term:?}"
+        );
     }
 
     fn get_arguments_contains_key(answer: Term, key: &str) -> bool {
