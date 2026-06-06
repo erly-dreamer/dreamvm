@@ -811,6 +811,19 @@ pub fn bif_erts_internal_beamfile_module_md5(beam_binary: Term) -> Result<Term, 
 ///
 /// OTP source: `erts/preloaded/src/erl_init.erl:53`;
 /// `erts/emulator/beam/erl_bif_persistent.c` `erase_persistent_terms_0`.
+///
+/// ## Dispatch note: interp intercept takes priority
+///
+/// When called from a BEAM process with an active scheduler context, the
+/// interpreter fires `dispatch_erts_internal_bif("erase_persistent_terms", 0,
+/// ...)` BEFORE consulting the BIF table.  That intercept clears the per-VM
+/// `PersistentTermTable` via `ProcessBifCtx`.  This BIF table entry is the
+/// off-slot fallback: when there is no `ProcessBifCtx` (e.g. direct
+/// `BifTable::dispatch` in unit tests), no table is reachable and returning
+/// `ok` is the correct no-op.  The two bodies complement each other across
+/// distinct dispatch paths.  See `dispatch_erts_internal_bif` in
+/// `dreamvm-interp` for the primary implementation.
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "erase_persistent_terms",
