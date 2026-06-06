@@ -305,9 +305,9 @@ pub fn bif_prim_tty_tty_create(ofd: Term) -> Result<Term, Exception> {
 ///
 /// Snapshots the current termios into `saved_termios` and applies raw
 /// mode when `Options#{ input := raw }`. For non-raw input we do not
-/// touch termios. The OTP NIF additionally enforces the output
-/// processing mode -- we leave OPOST untouched (matching the
-/// `cfmakeraw` + re-enable-OPOST sequence in the C NIF).
+/// touch termios. The OTP NIF disables output processing (`OPOST`)
+/// explicitly and applies the new termios with `TCSANOW` (immediate)
+/// rather than waiting for the output queue to drain (v6 F2 + F3).
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_init", arity = 2, cost = 1)]
 pub fn bif_prim_tty_tty_init(tty: Term, options: Term) -> Result<Term, Exception> {
     // Extract `input` mode from the options map. OTP options is a map
@@ -334,14 +334,19 @@ pub fn bif_prim_tty_tty_init(tty: Term, options: Term) -> Result<Term, Exception
         if input_mode == "raw" {
             let mut new_termios = current.clone();
             // cfmakeraw equivalent: turn off input processing, signals,
-            // canonical mode, echo. Output processing (OPOST) is then
-            // re-enabled so newlines map correctly.
+            // canonical mode, echo. OTP's tty_init_nif clears OPOST
+            // explicitly (so `\n` writes do NOT get translated to `\r\n`);
+            // DREAM mirrors that. With OPOST left on, cursor positioning
+            // in an interactive REPL would be misaligned (v6 F2).
             new_termios.make_raw();
-            new_termios.output_modes |= rustix::termios::OutputModes::OPOST;
+            new_termios.output_modes &= !rustix::termios::OutputModes::OPOST;
             new_termios.special_codes[rustix::termios::SpecialCodeIndex::VMIN] = 1;
             new_termios.special_codes[rustix::termios::SpecialCodeIndex::VTIME] = 0;
 
-            if termios::tcsetattr(state.fd_out(), OptionalActions::Drain, &new_termios).is_err() {
+            // TCSANOW: apply immediately. OTP uses TCSANOW here; Drain
+            // would wait for pending output to flush, observable as
+            // startup delay when the tty buffer is non-empty (v6 F3).
+            if termios::tcsetattr(state.fd_out(), OptionalActions::Now, &new_termios).is_err() {
                 return Ok(err_tuple(atom_enotsup()));
             }
             // Make the input fd non-blocking so the Phase 1b `read_nif`
@@ -353,10 +358,8 @@ pub fn bif_prim_tty_tty_init(tty: Term, options: Term) -> Result<Term, Exception
             // existing flags, which matches the `tty_init` enotsup branch
             // entered above on tcgetattr failure.
             if let Ok(flags) = rustix::fs::fcntl_getfl(state.fd_in()) {
-                let _ = rustix::fs::fcntl_setfl(
-                    state.fd_in(),
-                    flags | rustix::fs::OFlags::NONBLOCK,
-                );
+                let _ =
+                    rustix::fs::fcntl_setfl(state.fd_in(), flags | rustix::fs::OFlags::NONBLOCK);
             }
             *state.raw_active.lock().unwrap_or_else(|p| p.into_inner()) = true;
         }
@@ -385,14 +388,47 @@ fn map_get_atom(m: &SortedMap, key: &str) -> Option<String> {
 
 /// `prim_tty:tty_is_open(TTY, Fd) -> boolean()`.
 ///
-/// OTP source: `erts/emulator/nifs/common/prim_tty_nif.c::tty_is_open`.
+/// OTP source: `erts/emulator/nifs/common/prim_tty_nif.c::tty_is_open`
+/// -- polls the fd for `POLLHUP` with a 0ms timeout and returns the
+/// negation of that bit (open = NOT hung-up).
 ///
-/// DREAM treats the resource itself as the liveness signal: as long as
-/// the resource is alive, we say the fd is open. An explicit `force_close`
-/// or GC reclaim flips this to false implicitly (the term is gone).
+/// DREAM mirrors the OTP semantics: `poll(fd, POLLHUP, 0)` via rustix
+/// and returns `false` only when the kernel reports the hang-up bit.
+/// `Fd` selects which of the resource's fds to test (0 -> fd_in, else
+/// fd_out) per the OTP convention. v6 F1 fix: previously this ignored
+/// the fd argument and always returned `true`, which would cause
+/// prim_tty.erl to loop forever on a hung-up tty.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_is_open", arity = 2, cost = 1)]
-pub fn bif_prim_tty_tty_is_open(tty: Term, _fd: Term) -> Result<Term, Exception> {
-    with_state(&tty, |_state| Ok(atom_true()))
+pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let fd_select = match &fd.0 {
+        Repr::Int(0) => 0,
+        Repr::Int(_) => 1,
+        _ => return Err(badarg()),
+    };
+
+    with_state(&tty, |state| {
+        let borrowed = if fd_select == 0 {
+            state.fd_in()
+        } else {
+            state.fd_out()
+        };
+        let mut pollfds = [PollFd::new(&borrowed, PollFlags::HUP)];
+        // 0s timeout = "did the hang-up bit get set right now". A non-tty
+        // fd (CI sandbox) returns no events -- treat that as open, since a
+        // real hang-up requires the kernel to surface POLLHUP.
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let _ = poll(&mut pollfds, Some(&zero));
+        if pollfds[0].revents().contains(PollFlags::HUP) {
+            Ok(atom_false())
+        } else {
+            Ok(atom_true())
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -569,11 +605,7 @@ fn flatten_iovec(term: &Term) -> Result<Vec<u8>, Exception> {
 /// `tty_init/2` so the read never blocks. We treat `EAGAIN` / `EINTR`
 /// as `{ok, <<>>}`, matching the OTP NIF's `res = 0` fall-through.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "read_nif", arity = 3, cost = 1)]
-pub fn bif_prim_tty_read_nif(
-    tty: Term,
-    _ref: Term,
-    n: Term,
-) -> Result<BifReturn, Exception> {
+pub fn bif_prim_tty_read_nif(tty: Term, _ref: Term, n: Term) -> Result<BifReturn, Exception> {
     // Match OTP's cap: `n = n > 1024 ? 1024 : n;` (prim_tty_nif.c).
     let n_req = match &n.0 {
         Repr::Int(i) if *i >= 0 => (*i as usize).min(1024),
@@ -1192,11 +1224,7 @@ mod tests {
             // First trap: no data yet -> the future is parked on
             // `readable().await`. Drop it by letting the timeout fire.
             let read_fut = read_nif_via_async_fd(slave.as_fd(), 1024);
-            let timed = tokio::time::timeout(
-                std::time::Duration::from_millis(20),
-                read_fut,
-            )
-            .await;
+            let timed = tokio::time::timeout(std::time::Duration::from_millis(20), read_fut).await;
             assert!(
                 timed.is_err(),
                 "expected the first trap to time out (no data yet)"
@@ -1207,8 +1235,12 @@ mod tests {
             // cleaned up.
             rustix::io::write(master.as_fd(), b"after_drop").expect("master write");
             let result = read_nif_via_async_fd(slave.as_fd(), 1024).await;
-            let Repr::Tuple(elems) = &result.0 else { panic!() };
-            let Repr::Binary(bytes) = &elems[1].0 else { panic!() };
+            let Repr::Tuple(elems) = &result.0 else {
+                panic!()
+            };
+            let Repr::Binary(bytes) = &elems[1].0 else {
+                panic!()
+            };
             assert_eq!(bytes.as_slice(), b"after_drop");
         });
 
