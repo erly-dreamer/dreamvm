@@ -2414,20 +2414,12 @@ fn dispatch_erl_prim_loader(
                 }
                 Some(Term(Repr::Tuple(vec![atom("ok"), list])))
             } else {
-                // No code path configured -- still return the ebin dirs from
-                // the zip so the caller can use them (e.g. in unit-test paths
-                // that don't wire up a code path).
-                let mut tmp = dreamvm_code_server::CodePath::new();
-                tmp.set_primary_archive(
-                    std::path::PathBuf::new(), // archive path not needed for enumeration only
-                    archive_bytes,
-                );
-                let ebin_dirs = tmp.enumerate_archive_ebin_dirs();
-                let mut list = Term(Repr::Nil);
-                for dir in ebin_dirs.into_iter().rev() {
-                    list = Term(Repr::Cons(Box::new((charlist(&dir), list))));
-                }
-                Some(Term(Repr::Tuple(vec![atom("ok"), list])))
+                // No code path configured: the registration would be silently
+                // discarded, leaving subsequent archive lookups empty. Real
+                // boot always supplies a code path; any caller that omits it
+                // and expects a useful registration is misconfigured. Return
+                // an error so the problem surfaces loudly rather than silently.
+                Some(Term(Repr::Tuple(vec![atom("error"), atom("no_code_path")])))
             }
         }
         _ => None,
