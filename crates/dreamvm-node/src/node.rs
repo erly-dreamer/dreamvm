@@ -723,11 +723,16 @@ impl DreamNode {
         }
         let listener = server.bind(listen_addr).await?;
         let port = listener.epmd_registered_port();
+        let epmd_creation = listener.creation();
         // Cache the registered identity (node name + EPMD-assigned creation) so
         // it survives a detach/reattach of the listener during the off-tick
         // accept (C8). `local_identity` reads this, not the listener directly.
-        self.registered_identity =
-            LocalNodeIdentity::new(self.local_name.as_str(), listener.creation());
+        self.registered_identity = LocalNodeIdentity::new(self.local_name.as_str(), epmd_creation);
+        // Propagate the EPMD-assigned creation to the dialer so that outbound
+        // `PeerConnection`s carry the correct `local_creation` for stale-pid
+        // detection (task #92). The dialer was built with a placeholder
+        // creation=1 before EPMD registration.
+        self.dialer.set_creation(epmd_creation);
         self.acceptor = Some(server);
         self.listener = Some(listener);
         Ok(port)

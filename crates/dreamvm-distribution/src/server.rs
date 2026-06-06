@@ -334,8 +334,9 @@ impl DistServer {
         &mut self,
         listener: &mut DistListenerHandle,
     ) -> Result<String, DistError> {
+        let local_creation = listener.creation();
         let conn = listener.accept().await?;
-        Ok(self.register(conn))
+        Ok(self.register_with_creation(conn, local_creation))
     }
 
     /// Accept one inbound connection, waiting at most `timeout`.
@@ -346,8 +347,9 @@ impl DistServer {
         listener: &mut DistListenerHandle,
         timeout: Duration,
     ) -> Result<Option<String>, DistError> {
+        let local_creation = listener.creation();
         match listener.accept_with_timeout(timeout).await? {
-            Some(conn) => Ok(Some(self.register(conn))),
+            Some(conn) => Ok(Some(self.register_with_creation(conn, local_creation))),
             None => Ok(None),
         }
     }
@@ -368,8 +370,13 @@ impl DistServer {
         &mut self,
         listener: &mut DistListenerHandle,
     ) -> Result<(String, PeerConnection), DistError> {
+        // Use the listener's EPMD-assigned creation, not `self.identity.creation()`.
+        // `bind` updates the creation inside erly's `HandshakeIdentity` but not the
+        // `DistServer.identity` field (which retains the pre-registration placeholder
+        // `1`). The authoritative creation for this incarnation is on the listener.
+        let local_creation = listener.creation();
         let conn = listener.accept().await?;
-        Ok(Self::build_peer(conn))
+        Ok(Self::build_peer(conn, local_creation))
     }
 
     /// Accept one inbound connection (returning the established `PeerConnection`),
@@ -383,8 +390,10 @@ impl DistServer {
         listener: &mut DistListenerHandle,
         timeout: Duration,
     ) -> Result<Option<(String, PeerConnection)>, DistError> {
+        // Same rationale as `accept_peer`: listener.creation() is authoritative.
+        let local_creation = listener.creation();
         match listener.accept_with_timeout(timeout).await? {
-            Some(conn) => Ok(Some(Self::build_peer(conn))),
+            Some(conn) => Ok(Some(Self::build_peer(conn, local_creation))),
             None => Ok(None),
         }
     }
@@ -392,7 +401,12 @@ impl DistServer {
     /// Build a `PeerConnection` from an established transport, returning the
     /// peer's node-name key alongside it. Transport-blind: an accepted TLS
     /// connection and a plaintext one produce the identical `PeerConnection`.
-    fn build_peer(conn: DistTransport) -> (String, PeerConnection) {
+    ///
+    /// `local_creation` is the EPMD-assigned creation for the local node's
+    /// current incarnation (from `HandshakeIdentity::creation`); passed
+    /// through to `PeerConnection` for stale-pid detection in
+    /// `route_events_to_inbox` (task #92).
+    fn build_peer(conn: DistTransport, local_creation: u32) -> (String, PeerConnection) {
         let peer_creation = conn.peer_creation();
         let negotiated_flags = conn.negotiated_flags();
         let node_str = conn.peer_name();
@@ -402,6 +416,7 @@ impl DistServer {
             PeerConnection {
                 conn,
                 peer_creation,
+                local_creation,
                 negotiated_flags,
                 dist_links: DistLinkTable::new(),
                 dist_monitors: DistMonitorTable::new(),
@@ -412,8 +427,12 @@ impl DistServer {
 
     /// Wrap an established connection in a `PeerConnection` and record it in this
     /// server's own `accepted` map, returning the peer's node-name key.
-    fn register(&mut self, conn: DistTransport) -> String {
-        let (node_str, peer) = Self::build_peer(conn);
+    ///
+    /// `local_creation` must be sourced from `DistListenerHandle::creation()` (the
+    /// EPMD-assigned creation for this incarnation), not from `self.identity.creation()`
+    /// (which retains the pre-registration placeholder until the server is rebuilt).
+    fn register_with_creation(&mut self, conn: DistTransport, local_creation: u32) -> String {
+        let (node_str, peer) = Self::build_peer(conn, local_creation);
         self.accepted.insert(node_str.clone(), peer);
         node_str
     }

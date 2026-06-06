@@ -243,6 +243,15 @@ pub struct PeerConnection {
     pub conn: DistTransport,
     /// The peer's creation number, negotiated in the handshake.
     pub peer_creation: u32,
+    /// The local node's EPMD-assigned creation for the current incarnation.
+    ///
+    /// Used by [`PeerConnection::route_events`] and
+    /// [`PeerConnection::route_events_to_inbox`] to call
+    /// [`collect_dist_events`] with real stale-pid detection (task #92).
+    /// `0` means the local node has not yet registered with EPMD (client-only
+    /// mode before the first connect, or a non-distributed VM); in that case
+    /// `normalize_inbound_pid` falls back to accepting all non-zero creations.
+    pub local_creation: u32,
     /// The capability flags negotiated during the handshake.
     pub negotiated_flags: DFlags,
     /// Distribution-level link table for this connection: `(local_pid,
@@ -389,7 +398,8 @@ impl PeerConnection {
                     // produces at most one DreamDistEvent; using the inbox here is
                     // the structural precursor to the persistent inbox in chunk 3.
                     let (tx, rx) = DistInbox::new();
-                    let pushed = collect_dist_events(msg.as_ref(), atom_table, &tx);
+                    let pushed =
+                        collect_dist_events(msg.as_ref(), atom_table, &tx, self.local_creation);
                     drop(tx);
 
                     if pushed {
@@ -570,7 +580,8 @@ impl PeerConnection {
                     // `collect_dist_events` pushes at most one event per wire
                     // message. Returns `true` when pushed, `false` for skipped
                     // / unsupported variants.
-                    let pushed = collect_dist_events(msg.as_ref(), atom_table, inbox);
+                    let pushed =
+                        collect_dist_events(msg.as_ref(), atom_table, inbox, self.local_creation);
 
                     if pushed {
                         routed += 1;
@@ -1065,6 +1076,28 @@ impl DistClient {
         );
     }
 
+    /// Update the local node creation (the EPMD-assigned incarnation counter)
+    /// used in inbound-signal stale-pid detection.
+    ///
+    /// The dialer is constructed with a placeholder creation (`1`) before the
+    /// node registers with EPMD. Call this after `DreamNode::listen` obtains
+    /// the EPMD-assigned creation (`DistListenerHandle::creation`) so that
+    /// every `PeerConnection` produced by subsequent `connect_peer` calls
+    /// carries the correct `local_creation` for `normalize_inbound_pid`.
+    ///
+    /// This also updates the advertised creation in the initiator handshake so
+    /// the remote peer sees the correct incarnation counter in the DIST header.
+    pub fn set_creation(&mut self, creation: u32) {
+        let node_name = self.identity.node_name.clone();
+        let published = self.identity.dflags.contains(DFlag::Published);
+        self.identity = HandshakeIdentity::new(
+            node_name,
+            creation,
+            HandshakeRole::Initiator,
+            default_dflags(published),
+        );
+    }
+
     /// Connect to the named remote node.
     ///
     /// Performs:
@@ -1132,10 +1165,12 @@ impl DistClient {
 
         let peer_creation = conn.peer_creation();
         let negotiated_flags = conn.negotiated_flags();
+        let local_creation = self.identity.creation();
 
         Ok(PeerConnection {
             conn,
             peer_creation,
+            local_creation,
             negotiated_flags,
             dist_links: DistLinkTable::new(),
             dist_monitors: DistMonitorTable::new(),

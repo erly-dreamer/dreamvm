@@ -41,53 +41,97 @@ use crate::term_conv::etf_to_dream;
 // Local-pid creation normalization
 // ---------------------------------------------------------------------------
 
-/// Normalize an inbound-from-dist pid for local process-table lookup.
+/// Normalize an inbound-from-dist local pid for process-table lookup,
+/// with real stale-incarnation detection.
 ///
-/// DREAM's `PidGenerator` mints local pids with `creation = 0`. When a peer
+/// DREAM's `PidGenerator` mints local pids with `creation = 0`.  When a peer
 /// node receives one of those pids (after `LocalNodeIdentity::resolve` has
 /// stamped the EPMD creation onto it) and later sends a message *back* to
 /// that pid, the `to` field in the SEND / SEND_SENDER control tuple carries
-/// the EPMD-assigned creation (e.g. `creation = 4`). DREAM's process table
-/// stores the canonical key with `creation = 0`, so the HashMap lookup
-/// misses and the message is silently dropped.
+/// the EPMD-assigned creation (e.g. `creation = 4`).  DREAM's process table
+/// stores the canonical key with `creation = 0`, so the HashMap lookup must
+/// strip the wire creation before consulting the table.
 ///
-/// OTP avoids this entirely: OTP's internal pid representation omits
-/// `creation` -- it lives only in the external (wire) format for node-
-/// incarnation disambiguation. `erts_pid2proc` ignores creation for any pid
-/// whose node matches the local node.
+/// `local_creation` is the EPMD-assigned creation for the *current* node
+/// incarnation (from `LocalNodeIdentity::creation`).  Pass `0` when the node
+/// has not yet registered with EPMD (non-distributed VM, or client-only mode
+/// before the first `connect`).
 ///
-/// DREAM v0.5 uses `ErlPid` (which includes `creation`) as the process-table
-/// key, so we mirror OTP's behaviour here: zero the `creation` of any
-/// locally-destined pid before the table lookup.
+/// # Return value
 ///
-/// # Stale-pid detection
+/// - `Some(stripped)` -- the pid is from the current (or pre-registration)
+///   incarnation; `stripped` has `creation = 0` and is safe to use as a
+///   process-table key.
+/// - `None` -- the pid carries a creation that does not match the current
+///   node incarnation.  The pid refers to a process on a *previous* (or
+///   future) restart of this node.  The caller must treat it as dead
+///   (drop the signal, or reply `noproc` for monitors).
 ///
-/// A strictly correct implementation would compare `pid.creation()` against
-/// the local node's EPMD-assigned creation: if the creations differ AND the
-/// inbound creation is non-zero, the pid is from a previous incarnation of
-/// this node and should be treated as dead (return `None`).  This prevents a
-/// peer that holds a pre-restart pid from messaging a newly-spawned process
-/// that happened to get the same id+serial.
+/// # Stale-pid rules
 ///
-/// The zero-creation zeroing done here is safe because:
-/// - SEND / SEND_SENDER are only delivered from a peer that has already
-///   resolved we are the correct node via the dist handshake.
-/// - If a stale-creation pid arrives, the zeroed-creation lookup will
-///   succeed only if a process with the same id+serial was re-used -- an
-///   improbable but theoretically possible collision.  For single-tenant
-///   DREAM v0.6 the collision risk is negligible; for multi-tenant (v0.6-OUT)
-///   the honest creation check is mandatory.
+/// | pid.creation() | local_creation | outcome |
+/// |---|---|---|
+/// | 0 | any | accept -- pre-EPMD or already-stripped pid |
+/// | N > 0 | 0 | accept -- node not yet EPMD-registered; cannot tell stale from live |
+/// | N > 0 | N (match) | accept -- current incarnation |
+/// | N > 0 | M != N | **reject** -- stale incarnation |
 ///
-/// The honest check requires the local node creation (from
-/// `LocalNodeIdentity`), which is not threaded into `collect_dist_events` or
-/// `apply_events_to_table` today.  The v0.6 follow-up is to thread the local
-/// creation through the call chain and replace this function with
-/// `normalize_inbound_pid(pid, local_creation) -> Option<ErlPid>`.
+/// This mirrors `erts_this_node` comparison in OTP's `dec_is_this_node`
+/// (`external.c`): a pid whose sysname matches the local node but whose
+/// creation differs from `erts_this_node->creation` is treated as an
+/// *external* (stale) pid, never routed to an internal process slot.
 ///
-/// OTP source: `erts_pid2proc` in `erl_process.c` -- internal pids have no
-/// creation in the process-slot key; external creation is only checked for
-/// remote pids. `erts_proc_lookup` (dist.c fast path) follows the same
-/// route: `is_internal_pid` + slot lookup, no creation comparison.
+/// # OTP source
+///
+/// `external.c::dec_is_this_node` -- accepts only when `creation ==
+/// erts_this_node->creation` (or the INTERNAL_LOCAL_SYSNAME sentinel for
+/// legacy pids with creation `0`).  `erts_proc_lookup` (dist.c fast path):
+/// `is_internal_pid` + slot lookup; the internal representation carries no
+/// creation, so all post-handshake internal lookups ignore it.
+pub(crate) fn normalize_inbound_pid(pid: ErlPid, local_creation: u32) -> Option<ErlPid> {
+    let creation = pid.creation();
+
+    // creation=0: pre-EPMD / already-stripped; always accept.
+    if creation == 0 {
+        return Some(pid); // already has the canonical key form
+    }
+
+    // local_creation=0: node not yet registered with EPMD; accept any non-zero
+    // creation rather than treating everything as stale.
+    if local_creation == 0 {
+        return Some(ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0));
+    }
+
+    // Both non-zero: compare incarnations.
+    if creation == local_creation {
+        Some(ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0))
+    } else {
+        // Stale incarnation: previous or future node restart.
+        None
+    }
+}
+
+/// Normalize an inbound-from-dist local pid without stale detection.
+///
+/// Strips the creation field unconditionally, regardless of whether the
+/// incoming creation matches the current node incarnation.  Use this only
+/// where:
+/// - The local-creation is unavailable (connection-level bookkeeping that
+///   pre-dates creation threading), OR
+/// - The operation is idempotent with respect to stale pids (e.g. removing
+///   a monitor entry: the worst case is a no-op, not a message misdirected
+///   to the wrong process).
+///
+/// Prefer [`normalize_inbound_pid`] at all signal-delivery call sites where
+/// `local_creation` is in scope.
+///
+/// # OTP source
+///
+/// See `normalize_inbound_pid` for the authoritative OTP reference.
+/// `strip_creation` is the v0.5-era precursor to that function; it lives on
+/// to serve callers that do not yet have creation context (the Q2
+/// connection-level bookkeeping in `client.rs`) and tests that do not want
+/// to exercise stale detection.
 pub(crate) fn strip_creation(pid: ErlPid) -> ErlPid {
     ErlPid::new(pid.node().clone(), pid.id(), pid.serial(), 0)
 }
@@ -248,9 +292,26 @@ fn pids_from_etf(t: &erly_etf::Term) -> Vec<String> {
 /// [`DistEvent`], without touching `ProcessTable`.
 ///
 /// This is the dist-coordinator half of the task-#5 decoupling: all ETF->DREAM
-/// term conversion and `strip_creation` normalization happen here; the
-/// scheduler receives ready-to-apply values via the inbox and performs all
-/// `ProcessTable` mutations itself at slot entry.
+/// term conversion and pid normalization happen here; the scheduler receives
+/// ready-to-apply values via the inbox and performs all `ProcessTable`
+/// mutations itself at slot entry.
+///
+/// # Stale-pid detection (task #92)
+///
+/// `local_creation` is the EPMD-assigned creation for the current node
+/// incarnation (from `LocalNodeIdentity`).  Pass `0` for a non-distributed
+/// VM or when the node has not yet registered.  For each locally-destined
+/// pid field (`to` on SEND/EXIT/LINK/UNLINK/MONITOR_P/MONITOR_P_EXIT),
+/// `normalize_inbound_pid(to, local_creation)` is called:
+///
+/// - `Some(stripped)`: valid pid for the current incarnation; `stripped` has
+///   `creation = 0`, safe for process-table lookup.
+/// - `None`: stale pid from a previous node incarnation.  Most event types
+///   are silently dropped (mirrors OTP's silent drop for a send to an old
+///   pid: the process does not exist in this incarnation).  `MONITOR_P` with
+///   a stale pid is forwarded to the apply path, which synthesises the
+///   correct `noproc` reply -- dropping it here would leave the remote
+///   watcher's `monitor/2` hanging.
 ///
 /// # Connection-level recording (Q2)
 ///
@@ -262,8 +323,8 @@ fn pids_from_etf(t: &erly_etf::Term) -> Vec<String> {
 ///
 /// # Noproc MONITOR_P (Q1)
 ///
-/// `collect_dist_events` always pushes `DistEvent::MonitorP` without checking
-/// pid liveness -- no `ProcessTable` is available here. The
+/// `collect_dist_events` pushes `DistEvent::MonitorP` without checking pid
+/// liveness (no `ProcessTable` here) -- even for stale pids (see above). The
 /// [`apply_events_to_table`] function handles the noproc case by synthesising
 /// a `MONITOR_P_EXIT noproc` reply. `Scheduler::apply_dist_events` (layer 7)
 /// queues the noproc reply onto `ProcessTable::pending_dist_sends` for the
@@ -288,26 +349,31 @@ fn pids_from_etf(t: &erly_etf::Term) -> Vec<String> {
 /// # Return value
 ///
 /// `true` when at least one `DistEvent` was pushed; `false` for messages that
-/// are skipped entirely (deferred ops, unsupported variants, conversion errors).
+/// are skipped entirely (deferred ops, unsupported variants, conversion errors,
+/// or stale-pid drops for non-monitor events).
 pub fn collect_dist_events(
     msg: &DistMessage,
     atom_table: &Arc<AtomTable>,
     inbox: &DistInboxSender,
+    local_creation: u32,
 ) -> bool {
     // `DistEvent` pids/refs use `dreamvm_term` wrappers (ADR 0004); `DistMessage`
     // uses `erly_symbols` types directly. `.into()` converts via the From impls
-    // in `dreamvm_term::identity`. `strip_creation` operates on `erly_symbols::Pid`
-    // and the result is wrapped for the `DistEvent` field.
+    // in `dreamvm_term::identity`. `normalize_inbound_pid` checks the creation
+    // and strips it for the `DistEvent` field.
     match msg {
         // -------------------------------------------------------------------
         // SEND -- deliver a message to a local pid by pid.
         // -------------------------------------------------------------------
         DistMessage::Send { to, message, .. } => {
             trace_pg_payload(message, "SEND", to.node().as_str(), to.id());
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: drop silently
+            };
             match etf_to_dream(message, atom_table) {
                 Ok(dream_msg) => {
                     inbox.push(DistEvent::Send {
-                        to: strip_creation(to.clone()).into(),
+                        to: normalized_to.into(),
                         msg: dream_msg,
                     });
                     true
@@ -321,10 +387,13 @@ pub fn collect_dist_events(
         // -------------------------------------------------------------------
         DistMessage::SendSender { to, message, .. } => {
             trace_pg_payload(message, "SEND_SENDER", to.node().as_str(), to.id());
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: drop silently
+            };
             match etf_to_dream(message, atom_table) {
                 Ok(dream_msg) => {
                     inbox.push(DistEvent::Send {
-                        to: strip_creation(to.clone()).into(),
+                        to: normalized_to.into(),
                         msg: dream_msg,
                     });
                     true
@@ -384,10 +453,13 @@ pub fn collect_dist_events(
         DistMessage::Exit {
             from, to, reason, ..
         } => {
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: drop silently
+            };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
             inbox.push(DistEvent::Exit {
-                to: strip_creation(to.clone()).into(),
+                to: normalized_to.into(),
                 from: from.clone().into(),
                 reason: reason_term,
                 link_exit: true,
@@ -401,10 +473,13 @@ pub fn collect_dist_events(
         DistMessage::Exit2 {
             from, to, reason, ..
         } => {
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: drop silently
+            };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
             inbox.push(DistEvent::Exit {
-                to: strip_creation(to.clone()).into(),
+                to: normalized_to.into(),
                 from: from.clone().into(),
                 reason: reason_term,
                 link_exit: false,
@@ -418,10 +493,13 @@ pub fn collect_dist_events(
         DistMessage::PayloadExit {
             from, to, reason, ..
         } => {
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: drop silently
+            };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
             inbox.push(DistEvent::Exit {
-                to: strip_creation(to.clone()).into(),
+                to: normalized_to.into(),
                 from: from.clone().into(),
                 reason: reason_term,
                 link_exit: true,
@@ -432,10 +510,13 @@ pub fn collect_dist_events(
         DistMessage::PayloadExit2 {
             from, to, reason, ..
         } => {
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: drop silently
+            };
             let reason_term = etf_to_dream(reason, atom_table)
                 .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
             inbox.push(DistEvent::Exit {
-                to: strip_creation(to.clone()).into(),
+                to: normalized_to.into(),
                 from: from.clone().into(),
                 reason: reason_term,
                 link_exit: false,
@@ -447,8 +528,11 @@ pub fn collect_dist_events(
         // LINK -- remote process establishes a link to a local one.
         // -------------------------------------------------------------------
         DistMessage::Link { from, to } => {
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: drop silently
+            };
             inbox.push(DistEvent::Link {
-                to: strip_creation(to.clone()).into(),
+                to: normalized_to.into(),
                 from: from.clone().into(),
             });
             true
@@ -461,8 +545,13 @@ pub fn collect_dist_events(
         // -------------------------------------------------------------------
         DistMessage::MonitorP { from, to, ref_ } => match to {
             MonitorTarget::Pid(target_pid) => {
+                // Stale pids are forwarded with creation=0 so the apply path
+                // synthesises the correct `noproc` reply. Dropping here would
+                // leave the remote watcher's monitor/2 call hanging forever.
+                let normalized_to = normalize_inbound_pid(target_pid.clone(), local_creation)
+                    .unwrap_or_else(|| strip_creation(target_pid.clone()));
                 inbox.push(DistEvent::MonitorP {
-                    to: strip_creation(target_pid.clone()).into(),
+                    to: normalized_to.into(),
                     ref_: ref_.clone().into(),
                     by: from.clone().into(),
                 });
@@ -489,6 +578,11 @@ pub fn collect_dist_events(
         // -------------------------------------------------------------------
         DistMessage::DemonitorP { to, ref_, .. } => match to {
             MonitorTarget::Pid(watched) => {
+                // Use strip_creation here: a stale DEMONITOR_P for a pid we
+                // no longer own is a no-op at apply time (the process is not
+                // found), which is correct. Rejecting it here would leave a
+                // stale monitors_in entry on the apply side if the process
+                // happened to be re-spawned with the same id+serial.
                 inbox.push(DistEvent::DemonitorP {
                     to: strip_creation(watched.clone()).into(),
                     ref_: ref_.clone().into(),
@@ -511,10 +605,13 @@ pub fn collect_dist_events(
                 MonitorTarget::Pid(p) => p.clone(),
                 MonitorTarget::Name(_) => return false,
             };
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: watcher is on a previous incarnation, drop
+            };
             match etf_to_dream(reason, atom_table) {
                 Ok(reason_term) => {
                     inbox.push(DistEvent::MonitorPExit {
-                        to: strip_creation(to.clone()).into(),
+                        to: normalized_to.into(),
                         ref_: ref_.clone().into(),
                         from: from_pid.into(),
                         reason: reason_term,
@@ -538,10 +635,13 @@ pub fn collect_dist_events(
                 MonitorTarget::Pid(p) => p.clone(),
                 MonitorTarget::Name(_) => return false,
             };
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: watcher is on a previous incarnation, drop
+            };
             match etf_to_dream(reason, atom_table) {
                 Ok(reason_term) => {
                     inbox.push(DistEvent::MonitorPExit {
-                        to: strip_creation(to.clone()).into(),
+                        to: normalized_to.into(),
                         ref_: ref_.clone().into(),
                         from: from_pid.into(),
                         reason: reason_term,
@@ -556,8 +656,11 @@ pub fn collect_dist_events(
         // UNLINK_ID -- OTP-23 unlink protocol.
         // -------------------------------------------------------------------
         DistMessage::UnlinkId { id, from, to } => {
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: drop silently
+            };
             inbox.push(DistEvent::Unlink {
-                to: strip_creation(to.clone()).into(),
+                to: normalized_to.into(),
                 from: from.clone().into(),
                 id: *id,
             });
@@ -572,8 +675,11 @@ pub fn collect_dist_events(
         // `to = tuple[3]` is the member process.
         // -------------------------------------------------------------------
         DistMessage::GroupLeader { from, to } => {
+            let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
+                return false; // stale pid: drop silently
+            };
             inbox.push(DistEvent::SetGroupLeader {
-                to: strip_creation(to.clone()).into(),
+                to: normalized_to.into(),
                 leader: from.clone().into(),
             });
             true
@@ -2774,7 +2880,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0);
         drop(tx);
 
         assert!(pushed, "SEND must push a DistEvent");
@@ -2823,7 +2929,7 @@ mod tests {
             trace_token: None,
         };
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg_link, &at, &tx);
+        let pushed = collect_dist_events(&msg_link, &at, &tx, 0);
         drop(tx);
         assert!(pushed);
         let events = rx.drain();
@@ -2850,7 +2956,7 @@ mod tests {
             trace_token: None,
         };
         let (tx2, rx2) = DistInbox::new();
-        collect_dist_events(&msg_direct, &at, &tx2);
+        collect_dist_events(&msg_direct, &at, &tx2, 0);
         drop(tx2);
         let events2 = rx2.drain();
         assert!(
@@ -2960,7 +3066,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0);
         drop(tx);
 
         // The event must be dropped (name not in atom table -> can't resolve).
@@ -3211,7 +3317,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0);
         drop(tx);
 
         assert!(pushed, "REG_SEND with known name must push a DistEvent");
@@ -3254,7 +3360,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0);
         drop(tx);
 
         assert!(pushed, "LINK must push a DistEvent");
@@ -3298,7 +3404,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0);
         drop(tx);
 
         assert!(pushed, "UNLINK_ID must push a DistEvent");
@@ -3343,7 +3449,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0);
         drop(tx);
 
         assert!(pushed, "MONITOR_P with pid target must push a DistEvent");
@@ -3385,7 +3491,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0);
         drop(tx);
 
         assert!(pushed, "MONITOR_P with name target must push a DistEvent");
@@ -3425,7 +3531,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0);
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P with pid target must push a DistEvent");
@@ -3465,7 +3571,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0);
         drop(tx);
 
         assert!(
@@ -3502,7 +3608,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0);
         drop(tx);
 
         assert!(pushed, "MONITOR_P_EXIT must push a DistEvent");
@@ -3582,7 +3688,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx);
+        let pushed = collect_dist_events(&msg, &at, &tx, 0);
         drop(tx);
 
         assert!(pushed, "GROUP_LEADER must push a DistEvent");
@@ -3615,5 +3721,266 @@ mod tests {
             matches!(outcome, RouteOutcome::Dropped),
             "GROUP_LEADER to dead pid must be Dropped; got {outcome:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task #92: normalize_inbound_pid / stale-pid detection
+    // -----------------------------------------------------------------------
+
+    /// `normalize_inbound_pid` with `creation = 0` always accepts (pre-EPMD
+    /// or already-stripped pid). The returned pid has creation = 0.
+    #[test]
+    fn normalize_inbound_pid_creation_zero_always_accepts() {
+        let pid = ErlPid::new("dream@host".parse().unwrap(), 5, 0, 0);
+        let result = normalize_inbound_pid(pid.clone(), 4);
+        assert!(result.is_some(), "creation=0 must always be accepted");
+        assert_eq!(
+            result.unwrap().creation(),
+            0,
+            "already creation=0, unchanged"
+        );
+    }
+
+    /// `normalize_inbound_pid` with `local_creation = 0` (unregistered VM)
+    /// accepts any non-zero creation and strips it to 0.
+    #[test]
+    fn normalize_inbound_pid_local_creation_zero_accepts_any() {
+        let pid = ErlPid::new("dream@host".parse().unwrap(), 5, 0, 7);
+        let result = normalize_inbound_pid(pid.clone(), 0);
+        assert!(
+            result.is_some(),
+            "unregistered VM (local_creation=0) must accept any incoming creation"
+        );
+        assert_eq!(
+            result.unwrap().creation(),
+            0,
+            "accepted pid must have creation stripped to 0"
+        );
+    }
+
+    /// `normalize_inbound_pid` accepts a pid whose creation matches the
+    /// current local creation, stripping it to 0.
+    ///
+    /// This is the normal live case: the remote peer received a pid with
+    /// the EPMD-assigned creation and is sending it back.
+    #[test]
+    fn normalize_inbound_pid_matching_creation_accepted_and_stripped() {
+        let pid = ErlPid::new("dream@host".parse().unwrap(), 3, 1, 4);
+        let result = normalize_inbound_pid(pid.clone(), 4);
+        assert!(
+            result.is_some(),
+            "pid with creation matching local_creation must be accepted"
+        );
+        let stripped = result.unwrap();
+        assert_eq!(stripped.creation(), 0, "accepted pid must be stripped to 0");
+        assert_eq!(stripped.id(), pid.id(), "id preserved");
+        assert_eq!(stripped.serial(), pid.serial(), "serial preserved");
+    }
+
+    /// `normalize_inbound_pid` rejects a pid whose creation differs from the
+    /// current local creation. This is the stale-incarnation case: the peer
+    /// holds a pid from before the last node restart.
+    ///
+    /// OTP analogue: `dec_is_this_node` in `external.c` treats a pid with the
+    /// local sysname but a different creation as an *external* pid, never
+    /// routing it to an internal process slot.
+    #[test]
+    fn normalize_inbound_pid_stale_creation_rejected() {
+        // Current incarnation is creation=4; peer sends a pid with creation=3
+        // (from the previous node incarnation).
+        let stale_pid = ErlPid::new("dream@host".parse().unwrap(), 1, 0, 3);
+        let result = normalize_inbound_pid(stale_pid, 4);
+        assert!(
+            result.is_none(),
+            "pid with creation != local_creation must be rejected (stale incarnation)"
+        );
+    }
+
+    /// A `SEND` for a stale pid is silently dropped at collect time.
+    ///
+    /// The stale pid (creation=1) arrives on a VM whose current incarnation
+    /// is creation=2.  The message must not be delivered -- if it were, it
+    /// could reach a newly-spawned process that coincidentally recycled the
+    /// same id+serial as the pre-restart process.
+    #[test]
+    fn collect_send_to_stale_pid_is_dropped() {
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let raw = spawn_pid(&mut table);
+
+        // Build a pid for this node with creation=1 (stale incarnation).
+        // The VM's current incarnation is local_creation=2.
+        let stale_pid = ErlPid::new(raw.node().clone(), raw.id(), raw.serial(), 1);
+
+        let msg = DistMessage::Send {
+            to: stale_pid,
+            message: EtfTerm::Integer(42),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, 2); // local_creation=2
+        drop(tx);
+
+        assert!(
+            !pushed,
+            "SEND to a stale pid (creation=1, local=2) must not push a DistEvent"
+        );
+        assert!(
+            rx.drain().is_empty(),
+            "inbox must remain empty for stale pid"
+        );
+    }
+
+    /// A `SEND` for a live pid (matching creation) IS delivered.
+    ///
+    /// Symmetric counter-test to `collect_send_to_stale_pid_is_dropped`:
+    /// the same id+serial with the CORRECT creation must be accepted.
+    #[test]
+    fn collect_send_to_live_pid_matching_creation_is_accepted() {
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let raw = spawn_pid(&mut table);
+
+        // Build a pid stamped with the current EPMD creation (=2).
+        let live_pid = ErlPid::new(raw.node().clone(), raw.id(), raw.serial(), 2);
+
+        let msg = DistMessage::Send {
+            to: live_pid.clone(),
+            message: EtfTerm::Integer(77),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, 2); // local_creation=2
+        drop(tx);
+
+        assert!(pushed, "SEND with matching creation must push a DistEvent");
+        let events = rx.drain();
+        assert_eq!(events.len(), 1, "one event expected");
+        match &events[0] {
+            dreamvm_resources::DistEvent::Send { to, .. } => {
+                assert_eq!(
+                    to.inner().creation(),
+                    0,
+                    "accepted pid must have creation stripped to 0"
+                );
+                assert_eq!(to.inner().id(), raw.id(), "pid id preserved");
+            }
+            other => panic!("expected DistEvent::Send; got {other:?}"),
+        }
+    }
+
+    /// After a node restart (creation bumped from 1 to 2), pids from the
+    /// previous incarnation (creation=1) are rejected while pids from the
+    /// new incarnation (creation=2) are accepted.
+    ///
+    /// This is the core stale-pid invariant the task requires.
+    #[test]
+    fn collect_rejects_pre_restart_pids_and_accepts_post_restart_pids() {
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let raw = spawn_pid(&mut table);
+
+        let node = raw.node().clone();
+
+        // Pre-restart pid (creation=1) -- stale after the VM restarted with creation=2.
+        let pre_restart = ErlPid::new(node.clone(), raw.id(), raw.serial(), 1);
+        // Post-restart pid (creation=2) -- the live incarnation.
+        let post_restart = ErlPid::new(node.clone(), raw.id(), raw.serial(), 2);
+
+        let local_creation = 2u32;
+
+        // Pre-restart: must be dropped.
+        {
+            let msg = DistMessage::Send {
+                to: pre_restart,
+                message: EtfTerm::Integer(99),
+                trace_token: None,
+            };
+            let (tx, rx) = DistInbox::new();
+            let pushed = collect_dist_events(&msg, &at, &tx, local_creation);
+            drop(tx);
+            assert!(
+                !pushed,
+                "pre-restart pid (creation=1) must be dropped on a creation=2 VM"
+            );
+            assert!(rx.drain().is_empty());
+        }
+
+        // Post-restart: must be accepted.
+        {
+            let msg = DistMessage::Send {
+                to: post_restart,
+                message: EtfTerm::Integer(99),
+                trace_token: None,
+            };
+            let (tx, rx) = DistInbox::new();
+            let pushed = collect_dist_events(&msg, &at, &tx, local_creation);
+            drop(tx);
+            assert!(
+                pushed,
+                "post-restart pid (creation=2) must be accepted on a creation=2 VM"
+            );
+            let events = rx.drain();
+            assert_eq!(events.len(), 1);
+        }
+    }
+
+    /// `MONITOR_P` for a stale pid is forwarded to the apply path (not dropped)
+    /// so the apply path can synthesise the correct `noproc` reply.
+    ///
+    /// Dropping at collect time would leave the remote watcher's `monitor/2`
+    /// call hanging indefinitely, which is worse than `noproc`.
+    #[test]
+    fn collect_monitor_p_stale_pid_is_forwarded_for_noproc() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let raw = spawn_pid(&mut table);
+
+        // Stale pid: creation=1, VM is creation=2.
+        let stale_target = ErlPid::new(raw.node().clone(), raw.id(), raw.serial(), 1);
+        let watcher = make_erl_pid("watcher@host");
+        let ref_ = make_erl_ref(42);
+
+        let msg = DistMessage::MonitorP {
+            from: watcher.clone(),
+            to: MonitorTarget::Pid(stale_target.clone()),
+            ref_: ref_.clone(),
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, 2); // local_creation=2
+        drop(tx);
+
+        assert!(
+            pushed,
+            "MONITOR_P with stale pid must be forwarded (not dropped) so apply \
+             can synthesise noproc"
+        );
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::MonitorP { to, ref_: r, by } => {
+                // The stale pid was normalised to creation=0 so the apply path
+                // can do the table lookup (which will miss, producing noproc).
+                assert_eq!(
+                    to.inner().creation(),
+                    0,
+                    "stale MonitorP target must be normalised to creation=0 for apply lookup"
+                );
+                assert_eq!(r.inner(), &ref_, "monitor ref preserved");
+                assert_eq!(by.inner(), &watcher, "watcher preserved");
+            }
+            other => panic!("expected DistEvent::MonitorP; got {other:?}"),
+        }
     }
 }
