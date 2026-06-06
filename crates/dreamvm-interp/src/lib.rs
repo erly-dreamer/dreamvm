@@ -2231,6 +2231,13 @@ fn init_get_argument_answer(
 ///   `code:get_path/0` returns. `code_server.erl:104-114` (the embedded
 ///   Mode init path) and a few sibling boot paths read this.
 ///
+/// - `set_primary_archive/4` -> `{ok, [EbinDirCharlist...]}` -- registers
+///   the escript ZIP archive in the code path, enumerates `*/ebin/`
+///   directories inside it, and returns the list.  The caller (`escript.erl`
+///   / the rebar3 startup sequence) then calls `code:add_pathsa/2` with the
+///   virtual paths `<archive_file>/<ebin_dir>` to make the archive's modules
+///   loadable.  OTP: `erl_prim_loader.erl::prim_set_primary_archive/5`.
+///
 /// Future additions land here as the empirical loop surfaces them.
 fn dispatch_erl_prim_loader(
     args: &[Term],
@@ -2307,6 +2314,81 @@ fn dispatch_erl_prim_loader(
         //
         // Same delegation pattern as read_file_info.
         ("list_dir", 1) => delegate_to_prim_file("list_dir", &[args[0].clone()]),
+
+        // erl_prim_loader:set_primary_archive(File, ArchiveBin, FileInfo, ParserFun)
+        //     -> {ok, [EbinDirCharlist...]}
+        //
+        // OTP: `erl_prim_loader.erl::set_primary_archive/4` (line 363-373):
+        //   set_primary_archive(File, ArchiveBin, FileInfo, ParserFun) ->
+        //       request({set_primary_archive, File, ArchiveBin, FileInfo, ParserFun}).
+        //
+        // The request handler (`prim_set_primary_archive/5`, line 1075-1102) does:
+        //   1. Normalise the archive path (real_path(absname(File))).
+        //   2. Open the ZIP via `prim_zip:open/2`, fold over entries to find
+        //      `<app>/ebin/` paths, return `{ok, EbinDirs}` where each EbinDir
+        //      is a charlist like `"rebar/ebin"`.
+        //
+        // DREAM: the archive file is read into `ArchiveBin` by the caller
+        // (step 2 of the rebar3 probe / escript:start/1); the ZIP bytes are
+        // already in memory.  We register the bytes in `CodePath` (which stores
+        // them alongside the archive path so `which`/`read_module_bytes` can
+        // serve virtual paths of the form `<archive_path>/<in_archive_ebin>`).
+        //
+        // The `undefined` form (clearing the primary archive) is also handled:
+        //   set_primary_archive(undefined, undefined, undefined, ParserFun)
+        // returns `{ok, []}` (OTP line 369-370).
+        ("set_primary_archive", 4) => {
+            // Arg 0: File -- charlist path or atom `undefined`.
+            let file_str = match &args[0].0 {
+                Repr::Atom(a) if a.atom().as_str() == "undefined" => None,
+                _ => term_to_path_string(&args[0]),
+            };
+
+            // Clear form: set_primary_archive(undefined, undefined, undefined, _).
+            if file_str.is_none() {
+                if let Some(cp) = ctx.code_path.as_deref_mut() {
+                    cp.clear_primary_archive();
+                }
+                let empty_list = Term(Repr::Nil);
+                return Some(Term(Repr::Tuple(vec![atom("ok"), empty_list])));
+            }
+
+            // Arg 1: ArchiveBin -- Repr::Binary carrying the zip bytes.
+            let archive_bytes = match &args[1].0 {
+                Repr::Binary(b) => b.clone(),
+                _ => return Some(atom("error")),
+            };
+
+            let archive_path = std::path::PathBuf::from(file_str.unwrap());
+
+            // Register in the code path so `which`/`read_module_bytes` can
+            // resolve modules from virtual paths under the archive root.
+            if let Some(cp) = ctx.code_path.as_deref_mut() {
+                cp.set_primary_archive(archive_path, archive_bytes.clone());
+                let ebin_dirs = cp.enumerate_archive_ebin_dirs();
+                // Build {ok, [Charlist...]} from the ebin dir list.
+                let mut list = Term(Repr::Nil);
+                for dir in ebin_dirs.into_iter().rev() {
+                    list = Term(Repr::Cons(Box::new((charlist(&dir), list))));
+                }
+                Some(Term(Repr::Tuple(vec![atom("ok"), list])))
+            } else {
+                // No code path configured -- still return the ebin dirs from
+                // the zip so the caller can use them (e.g. in unit-test paths
+                // that don't wire up a code path).
+                let mut tmp = dreamvm_code_server::CodePath::new();
+                tmp.set_primary_archive(
+                    std::path::PathBuf::new(), // archive path not needed for enumeration only
+                    archive_bytes,
+                );
+                let ebin_dirs = tmp.enumerate_archive_ebin_dirs();
+                let mut list = Term(Repr::Nil);
+                for dir in ebin_dirs.into_iter().rev() {
+                    list = Term(Repr::Cons(Box::new((charlist(&dir), list))));
+                }
+                Some(Term(Repr::Tuple(vec![atom("ok"), list])))
+            }
+        }
         _ => None,
     }
 }
@@ -3035,7 +3117,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             Some(Ok(atom("true")))
         }
         // code:add_paths/1 / add_pathsz/1 / add_pathsa/1 -> ok
-        ("add_paths", 1) | ("add_pathsz", 1) | ("add_pathsa", 1) => {
+        // code:add_pathsa/2 (OTP 27+: second arg is `cache` flag, ignored here)
+        ("add_paths", 1) | ("add_pathsz", 1) | ("add_pathsa", 1) | ("add_pathsa", 2) => {
             let dirs: Vec<std::path::PathBuf> = proper_list_iter(&args[0])
                 .filter_map(|d| term_to_path_string(&d))
                 .map(std::path::PathBuf::from)

@@ -55,6 +55,7 @@
 //! not layer 7, so synchronous `std::fs` lookups here are fine; the async
 //! file-read step for the actual load lives in [`crate::async_loader`].
 
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use erly_symbols::Atom;
@@ -71,10 +72,28 @@ pub const OBJFILE_EXTENSION: &str = ".beam";
 ///
 /// Module resolution walks the list front-to-back; the first directory that
 /// holds `<module>.beam` wins. Order encodes precedence (see module docs).
+///
+/// Optionally holds a *primary archive*: the bytes of an escript ZIP file,
+/// together with the escript's absolute filesystem path. When set, any code
+/// path entry that starts with that path is resolved by reading from the
+/// in-memory zip rather than the filesystem.  This is the DREAM equivalent
+/// of `erl_prim_loader`'s `primary_archive` state.
+///
+/// OTP: `erl_prim_loader.erl::prim_set_primary_archive/5` stores the open
+/// `PrimZip` handle and the escript path in process dictionary; DREAM stores
+/// the raw bytes (the archive is small enough to hold in memory -- rebar3 is
+/// ~7 MB) and re-opens the zip reader per lookup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodePath {
     /// `ebin` directories in precedence order (front = highest precedence).
     dirs: Vec<PathBuf>,
+    /// The escript primary archive, if one has been registered via
+    /// `erl_prim_loader:set_primary_archive/4`.
+    ///
+    /// `fst` is the absolute path to the escript file (used to recognise
+    /// virtual code-path entries that start with this prefix).
+    /// `snd` is the raw ZIP bytes read from the file.
+    primary_archive: Option<(PathBuf, Vec<u8>)>,
 }
 
 /// The set of path sources that feed [`CodePath::from_sources`].
@@ -112,6 +131,7 @@ impl CodePath {
     pub fn from_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
             dirs: dirs.into_iter().collect(),
+            primary_archive: None,
         }
     }
 
@@ -142,7 +162,78 @@ impl CodePath {
         // 5. -pz: append (lowest precedence), in given order.
         dirs.extend(sources.pz.iter().cloned());
 
-        Self { dirs }
+        Self {
+            dirs,
+            primary_archive: None,
+        }
+    }
+
+    /// Register an escript primary archive.
+    ///
+    /// `archive_path` is the absolute path to the escript file; `bytes` is the
+    /// raw file content (which is a valid ZIP from the first `PK` signature
+    /// onward, preceded by the escript header).  The caller is responsible for
+    /// locating the ZIP start; this function stores the bytes as given.
+    ///
+    /// OTP: `erl_prim_loader.erl::prim_set_primary_archive/5` -- stores the
+    /// open `PrimZip` handle keyed by the archive file path.
+    pub fn set_primary_archive(&mut self, archive_path: PathBuf, bytes: Vec<u8>) {
+        self.primary_archive = Some((archive_path, bytes));
+    }
+
+    /// Clear the primary archive (undo a previous `set_primary_archive`).
+    ///
+    /// OTP: `prim_set_primary_archive/5` with `undefined` args closes the open
+    /// `PrimZip` and sets `primary_archive` to `undefined`.
+    pub fn clear_primary_archive(&mut self) {
+        self.primary_archive = None;
+    }
+
+    /// Return the absolute path of the registered primary archive, if any.
+    pub fn primary_archive_path(&self) -> Option<&Path> {
+        self.primary_archive.as_ref().map(|(p, _)| p.as_path())
+    }
+
+    /// Enumerate the `<app>/ebin` directory names inside the primary archive.
+    ///
+    /// Scans the ZIP central directory for entries of the form `<app>/ebin/`
+    /// (or `<app>/ebin/<anything>`) and collects the unique `<app>/ebin`
+    /// prefix strings.  The list is returned in sorted order (deterministic).
+    ///
+    /// OTP: `erl_prim_loader.erl::load_prim_archive/3` uses a fold over the
+    /// zip with `["", "nibe", RevApp]` component matching (reversed "ebin").
+    /// DREAM uses a forward string scan -- same semantics, different surface.
+    pub fn enumerate_archive_ebin_dirs(&self) -> Vec<String> {
+        let Some((_, bytes)) = &self.primary_archive else {
+            return Vec::new();
+        };
+        collect_ebin_dirs_from_zip(bytes)
+    }
+
+    /// Try to read a `.beam` file from the primary archive.
+    ///
+    /// `dir` is a code-path entry (may be a virtual path under the archive
+    /// root); `module` is the bare module name.  Returns `None` if there is
+    /// no primary archive, if `dir` does not live under the archive path, or
+    /// if the entry is not found inside the ZIP.
+    ///
+    /// The virtual path convention matches `erl_prim_loader`'s primary archive
+    /// resolution: `<archive_file>/<in_archive_ebin_dir>` is the virtual path
+    /// stored in `CodePath::dirs`; DREAM splits at the archive boundary and
+    /// reads the remainder from the ZIP.
+    fn read_from_primary_archive(&self, dir: &Path, module: &str) -> Option<Vec<u8>> {
+        let (archive_path, bytes) = self.primary_archive.as_ref()?;
+        // `dir` must start with the archive path for it to be a virtual entry.
+        let suffix = dir.strip_prefix(archive_path).ok()?;
+        let suffix_str = suffix.to_string_lossy();
+        // Build the in-archive entry path: <suffix>/<module>.beam
+        // suffix is e.g. "rebar/ebin" when the virtual dir is "<archive>/rebar/ebin".
+        let entry = if suffix_str.is_empty() {
+            format!("{module}.beam")
+        } else {
+            format!("{}/{module}.beam", suffix_str.trim_end_matches('/'))
+        };
+        read_entry_from_zip(bytes, &entry)
     }
 
     /// The current code path as an ordered slice (front = highest precedence).
@@ -223,7 +314,8 @@ impl CodePath {
     /// that exists. For regular directories this is a real filesystem path. For
     /// `.ez` archive entries (see `ez_archive`) the path may be a virtual path
     /// like `/lib/app-1.0.ez/app-1.0/ebin` -- the archive is real, the
-    /// remainder is the in-archive prefix.
+    /// remainder is the in-archive prefix.  For primary-archive entries (escript
+    /// ZIP), the path is a virtual path under the escript file.
     ///
     /// To read the bytes of the resolved module, call [`CodePath::read_module_bytes`]
     /// instead of `std::fs::read`, as the latter will not handle archive entries.
@@ -248,15 +340,24 @@ impl CodePath {
                 // Callers that need bytes must use read_module_bytes.
                 return Some(dir.join(&filename));
             }
+            // Case 3: primary-archive virtual path (escript ZIP).
+            // The virtual path is <archive_file>/<in_archive_ebin_dir>.
+            if self
+                .read_from_primary_archive(dir, module.as_str())
+                .is_some()
+            {
+                return Some(dir.join(&filename));
+            }
         }
         None
     }
 
     /// Read the raw `.beam` bytes for a module resolved via [`CodePath::which`].
     ///
-    /// Handles both regular file paths and `.ez` archive paths transparently.
-    /// Callers should use this rather than `std::fs::read` on the path returned
-    /// by `which`, because `which` may return a virtual path for archive entries.
+    /// Handles both regular file paths, `.ez` archive paths, and primary-archive
+    /// virtual paths transparently.  Callers should use this rather than
+    /// `std::fs::read` on the path returned by `which`, because `which` may
+    /// return a virtual path for archive entries.
     ///
     /// Returns `None` if the module cannot be found on any path entry. Returns
     /// `Some(bytes)` on success.
@@ -273,6 +374,10 @@ impl CodePath {
                 && let Some(bytes) =
                     ez_archive::try_resolve_from_archive_entry(dir, module.as_str())
             {
+                return Some(bytes);
+            }
+            // Case 3: primary-archive virtual path (escript ZIP).
+            if let Some(bytes) = self.read_from_primary_archive(dir, module.as_str()) {
                 return Some(bytes);
             }
         }
@@ -375,6 +480,64 @@ fn expand_erl_libs(erl_libs: &str) -> Vec<PathBuf> {
         out.extend(app_ebins);
     }
     out
+}
+
+/// Enumerate unique `<app>/ebin` directory names inside a ZIP archive.
+///
+/// Scans the ZIP central directory for entries whose path has `ebin` as the
+/// second component: `<app>/ebin/...`.  Returns the set of `<app>/ebin`
+/// strings in sorted order.
+///
+/// This is the Rust equivalent of OTP's `load_prim_archive/3` fold which
+/// matches `["", "nibe", RevApp]` (reversed component path) to collect ebin
+/// directories.  OTP source: `erl_prim_loader.erl::load_prim_archive/3`.
+fn collect_ebin_dirs_from_zip(bytes: &[u8]) -> Vec<String> {
+    // Locate the ZIP signature -- escript files have a header before the ZIP.
+    let start = find_zip_start(bytes).unwrap_or(0);
+    let cursor = Cursor::new(&bytes[start..]);
+    let zip = match zip::ZipArchive::new(cursor) {
+        Ok(z) => z,
+        Err(_) => return Vec::new(),
+    };
+    let mut ebin_dirs = std::collections::BTreeSet::new();
+    for name in zip.file_names() {
+        // Match entries of the form `<app>/ebin/` or `<app>/ebin/<file>`.
+        // Split on '/' and check that the second component is "ebin".
+        let parts: Vec<&str> = name.splitn(3, '/').collect();
+        if parts.len() >= 2 && parts[1] == "ebin" && !parts[0].is_empty() {
+            ebin_dirs.insert(format!("{}/ebin", parts[0]));
+        }
+    }
+    ebin_dirs.into_iter().collect()
+}
+
+/// Read a named entry from a ZIP archive byte slice.
+///
+/// `entry_path` is the path inside the archive (e.g. `"rebar/ebin/rebar3.beam"`).
+/// Returns `None` if the archive cannot be parsed or the entry is absent.
+fn read_entry_from_zip(bytes: &[u8], entry_path: &str) -> Option<Vec<u8>> {
+    let start = find_zip_start(bytes).unwrap_or(0);
+    let cursor = Cursor::new(&bytes[start..]);
+    let mut zip = zip::ZipArchive::new(cursor).ok()?;
+    let mut file = zip.by_name(entry_path).ok()?;
+    let mut buf = Vec::with_capacity(file.size() as usize);
+    file.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Locate the start of the ZIP data within a byte slice.
+///
+/// Escript files are self-contained executables: the escript header (shebang
+/// line + Erlang section) appears before the ZIP.  The ZIP local-file header
+/// magic bytes `PK\x03\x04` mark the start of the first ZIP entry, which is
+/// always at or very near the actual ZIP data.  We scan for the first
+/// occurrence of the magic to skip the escript preamble.
+///
+/// Returns `None` only if the magic is not present (non-ZIP input).
+fn find_zip_start(bytes: &[u8]) -> Option<usize> {
+    // ZIP local-file header magic: PK\x03\x04
+    let magic = b"PK\x03\x04";
+    bytes.windows(magic.len()).position(|w| w == magic)
 }
 
 #[cfg(test)]
@@ -623,5 +786,115 @@ mod tests {
 
     fn cleanup(p: &Path) {
         let _ = fs::remove_dir_all(p);
+    }
+
+    // -----------------------------------------------------------------------
+    // Primary archive (escript ZIP) support
+    // -----------------------------------------------------------------------
+
+    /// Build a minimal ZIP archive in memory containing a fake `.beam` at
+    /// `<app>/ebin/<module>.beam`.  Not a valid BEAM binary; only exercises
+    /// archive read-back and directory enumeration.
+    fn make_zip_bytes(entries: &[(&str, &str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let cursor = std::io::Cursor::new(&mut buf);
+            let mut zip = zip::ZipWriter::new(cursor);
+            let opts = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (app, module, content) in entries {
+                zip.add_directory(format!("{}/ebin/", app), Default::default())
+                    .expect("add_directory");
+                zip.start_file(format!("{}/ebin/{}.beam", app, module), opts)
+                    .expect("start_file");
+                zip.write_all(content).expect("write_all");
+            }
+            zip.finish().expect("finish");
+        }
+        buf
+    }
+
+    #[test]
+    fn collect_ebin_dirs_from_zip_finds_app_ebin_dirs() {
+        let zip_bytes = make_zip_bytes(&[
+            ("rebar", "rebar3", b"FAKE"),
+            ("bbmustache", "bbmustache", b"FAKE2"),
+        ]);
+        let dirs = collect_ebin_dirs_from_zip(&zip_bytes);
+        assert_eq!(dirs, vec!["bbmustache/ebin", "rebar/ebin"]);
+    }
+
+    #[test]
+    fn read_entry_from_zip_returns_bytes_for_known_entry() {
+        let content = b"REBAR3_BEAM";
+        let zip_bytes = make_zip_bytes(&[("rebar", "rebar3", content)]);
+        let result = read_entry_from_zip(&zip_bytes, "rebar/ebin/rebar3.beam");
+        assert_eq!(result.as_deref(), Some(content as &[u8]));
+    }
+
+    #[test]
+    fn read_entry_from_zip_returns_none_for_missing_entry() {
+        let zip_bytes = make_zip_bytes(&[("rebar", "rebar3", b"X")]);
+        let result = read_entry_from_zip(&zip_bytes, "rebar/ebin/ghost.beam");
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn set_primary_archive_enables_which_and_read_module_bytes() {
+        let fake_beam = b"BEAM_CONTENT_FOR_MYMOD";
+        let zip_bytes = make_zip_bytes(&[("myapp", "mymod", fake_beam)]);
+
+        // Simulate an escript at "/fake/escript/myscript".
+        let archive_path = PathBuf::from("/fake/escript/myscript");
+        let mut code_path = CodePath::new();
+        code_path.set_primary_archive(archive_path.clone(), zip_bytes);
+
+        // Step 4 in the probe: add the virtual ebin path to the code path.
+        let virtual_ebin = archive_path.join("myapp/ebin");
+        code_path.add_pathz(virtual_ebin);
+
+        // `which` should resolve the module via the primary archive.
+        let m = atom("mymod");
+        let resolved = code_path.which(&m);
+        assert!(
+            resolved.is_some(),
+            "which() must resolve module from primary archive"
+        );
+        assert!(
+            resolved.unwrap().to_string_lossy().contains("mymod.beam"),
+            "resolved path must contain module filename"
+        );
+
+        // `read_module_bytes` must return the actual bytes.
+        let bytes = code_path.read_module_bytes(&m);
+        assert_eq!(
+            bytes.as_deref(),
+            Some(fake_beam as &[u8]),
+            "read_module_bytes must return archive bytes"
+        );
+    }
+
+    #[test]
+    fn primary_archive_with_escript_preamble_header() {
+        // Simulate an escript: a text preamble followed by a ZIP.
+        let preamble = b"#!/usr/bin/env escript\n%%!\n";
+        let fake_beam = b"PREAMBLE_TEST";
+        let zip_bytes = make_zip_bytes(&[("app", "mod", fake_beam)]);
+        let mut escript = preamble.to_vec();
+        escript.extend_from_slice(&zip_bytes);
+
+        let archive_path = PathBuf::from("/tmp/test_script");
+        let mut code_path = CodePath::new();
+        code_path.set_primary_archive(archive_path.clone(), escript);
+        code_path.add_pathz(archive_path.join("app/ebin"));
+
+        let m = atom("mod");
+        let bytes = code_path.read_module_bytes(&m);
+        assert_eq!(
+            bytes.as_deref(),
+            Some(fake_beam as &[u8]),
+            "escript preamble must be skipped when reading from primary archive"
+        );
     }
 }
