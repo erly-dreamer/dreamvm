@@ -174,13 +174,22 @@ The two unblock together.
 
 `recon_trace` (the `recon` hex.pm package) traces function calls in
 production using `erlang:trace/3` with a rate-limiter. It is a popular
-alternative to `dbg` for production diagnosis.
+alternative to `dbg` for production diagnosis. `redbug` is a similar
+community front-end with a slightly different API.
+
+**Packages:**
+
+- `recon`: https://hex.pm/packages/recon
+- `redbug`: https://hex.pm/packages/redbug
+
+Neither is OTP-bundled; both require a rebar3 or mix project to fetch.
 
 **Substrate:** `erlang:trace/3` has landed. `recon` itself is a pure-
-Erlang library that auto-loads.
+Erlang library that auto-loads from fetched `.beam` files.
 
-**What works:** setting up a call trace with a rate limit and printing
-to the shell. Basic usage:
+**What works:** `recon_trace:calls/2` completes without error. The
+rate-limiter setup, the argument parsing, and the `erlang:trace_pattern/3`
+call all succeed. Basic usage (once the delivery gap is resolved):
 
     :recon_trace.calls({MyModule, :my_fun, :_}, 100)
 
@@ -191,7 +200,22 @@ to the shell. Basic usage:
   DREAM's trace infrastructure uses an in-process sink rather than
   per-process tracer delivery. Trace messages will not arrive at the
   `recon_trace` receiver, so the printout will be empty.
-- `recon_trace.calls/3` with a custom formatter has the same problem.
+- `recon_trace:calls/3` with a custom formatter has the same problem.
+- `redbug:start/2` has the same gap for the same reason.
+
+**CI probe:** `crates/dreamvm/tests/recon_probe.rs` -- permanently
+`#[ignore]`d because fetching `recon` from hex.pm requires rebar3 +
+network access, neither of which is available in the standard `cargo
+test` environment. Run manually:
+
+    bash scripts/recon_probe.sh
+
+The script fetches `recon 2.5.6`, compiles it in a scratch rebar3
+project, and runs a probe module that calls `recon_trace:calls/2`.
+Currently it confirms the setup half succeeds and prints a "no output =
+delivery not wired" notice. When process-tracer delivery lands,
+re-run the script and verify at least one trace line is printed, then
+drop the `#[ignore]` from the test and wire the Scheduler harness.
 
 **Workaround:** use DREAM's substrate trace variables for production
 call tracing:
@@ -206,8 +230,8 @@ status as `recon_trace` for the same reason. Use `DREAMVM_TRACE_DISPATCH`
 until process-tracer delivery is wired.
 
 **Timeline:** process-tracer delivery in `erlang:trace/3` is the unlock
-for both `recon_trace` and `:dbg`. It is in the observability backlog
-alongside the IP-tracer port work.
+for `recon_trace`, `redbug`, and `:dbg`. It is in the observability
+backlog alongside the IP-tracer port work.
 
 ---
 

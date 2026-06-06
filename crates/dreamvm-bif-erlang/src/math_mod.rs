@@ -422,8 +422,6 @@ mod tests {
         // OTP: `math:pi() -> 3.1415926535897932` (stdlib/src/math.erl).
         let v = unwrap_float(bif_math_pi_0_inner().unwrap());
         assert_eq!(v, std::f64::consts::PI);
-        // Sanity: matches the OTP literal to full f64 precision.
-        assert_eq!(v, 3.141_592_653_589_793_f64);
     }
 
     #[test]
@@ -431,8 +429,6 @@ mod tests {
         // OTP: `math:tau() -> 6.2831853071795864` (stdlib/src/math.erl).
         let v = unwrap_float(bif_math_tau_0_inner().unwrap());
         assert_eq!(v, std::f64::consts::TAU);
-        // Sanity: matches the OTP literal to full f64 precision.
-        assert_eq!(v, 6.283_185_307_179_586_f64);
     }
 
     #[test]

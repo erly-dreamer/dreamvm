@@ -210,15 +210,17 @@ fn write_temp_pem(prefix: &str, pem: &[u8]) -> String {
 fn gen_self_signed() -> (Vec<u8>, Vec<u8>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
         .expect("rcgen self-signed");
-    (cert.cert.pem().into_bytes(), cert.key_pair.serialize_pem().into_bytes())
+    (
+        cert.cert.pem().into_bytes(),
+        cert.key_pair.serialize_pem().into_bytes(),
+    )
 }
 
 /// Generate a CA cert + server cert signed by that CA.
 /// Returns `(ca_cert_pem, server_cert_pem, server_key_pem)`.
 fn gen_ca_signed() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let ca_kp = KeyPair::generate().expect("CA KeyPair");
-    let mut ca_params =
-        CertificateParams::new(vec!["test-ca".to_string()]).expect("CA params");
+    let mut ca_params = CertificateParams::new(vec!["test-ca".to_string()]).expect("CA params");
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca_cert = ca_params.self_signed(&ca_kp).expect("CA self-sign");
 
@@ -300,18 +302,17 @@ struct ServerHandle {
 /// silently dropped (expected for the version-mismatch and untrusted-CA
 /// scenarios).
 fn spawn_server(server_cfg_name: &str) -> ServerHandle {
-    let (cert_pem, key_pem, ca_pem): (Vec<u8>, Vec<u8>, Option<Vec<u8>>) =
-        match server_cfg_name {
-            "self_signed" | "tls13_only" | "tls12_allowed" | "alpn_h2" => {
-                let (c, k) = gen_self_signed();
-                (c, k, None)
-            }
-            "ca_signed" => {
-                let (ca, c, k) = gen_ca_signed();
-                (c, k, Some(ca))
-            }
-            other => panic!("unknown server_config: {other:?}"),
-        };
+    let (cert_pem, key_pem, ca_pem): (Vec<u8>, Vec<u8>, Option<Vec<u8>>) = match server_cfg_name {
+        "self_signed" | "tls13_only" | "tls12_allowed" | "alpn_h2" => {
+            let (c, k) = gen_self_signed();
+            (c, k, None)
+        }
+        "ca_signed" => {
+            let (ca, c, k) = gen_ca_signed();
+            (c, k, Some(ca))
+        }
+        other => panic!("unknown server_config: {other:?}"),
+    };
 
     let server_config: ServerConfig = match server_cfg_name {
         "self_signed" | "ca_signed" | "tls12_allowed" => {
@@ -324,11 +325,9 @@ fn spawn_server(server_cfg_name: &str) -> ServerHandle {
 
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
-    let std_listener = std::net::TcpListener::bind(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        0,
-    ))
-    .expect("bind ephemeral");
+    let std_listener =
+        std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .expect("bind ephemeral");
     std_listener.set_nonblocking(true).expect("nonblocking");
     let port = std_listener.local_addr().expect("local_addr").port();
 
@@ -340,7 +339,10 @@ fn spawn_server(server_cfg_name: &str) -> ServerHandle {
         }
     });
 
-    ServerHandle { port, ca_cert_pem: ca_pem }
+    ServerHandle {
+        port,
+        ca_cert_pem: ca_pem,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -460,7 +462,9 @@ fn find_proplist_value(proplist: &Term, key_name: &str) -> Option<Term> {
 fn map_get<'a>(map: &'a Term, key: &str) -> Option<&'a Term> {
     match &map.0 {
         Repr::Map(pairs) => pairs.iter().find_map(|(k, v)| {
-            if let Repr::Atom(a) = &k.0 && a.atom().as_str() == key {
+            if let Repr::Atom(a) = &k.0
+                && a.atom().as_str() == key
+            {
                 Some(v)
             } else {
                 None
@@ -504,20 +508,23 @@ fn tls_handshake_oracle_passes() {
         let server = spawn_server(&entry.server_config);
 
         // Resolve CA cert path for the verify_peer_trusted_ca scenario.
-        let ca_path_storage: Option<String> =
-            if entry.connect_opts == "verify_peer_trusted_ca" {
-                let ca_pem = server
-                    .ca_cert_pem
-                    .as_deref()
-                    .expect("ca_signed server must provide CA cert pem");
-                Some(write_temp_pem("trusted-ca", ca_pem))
-            } else {
-                None
-            };
+        let ca_path_storage: Option<String> = if entry.connect_opts == "verify_peer_trusted_ca" {
+            let ca_pem = server
+                .ca_cert_pem
+                .as_deref()
+                .expect("ca_signed server must provide CA cert pem");
+            Some(write_temp_pem("trusted-ca", ca_pem))
+        } else {
+            None
+        };
         let ca_cert_path: Option<&str> = ca_path_storage.as_deref();
 
         let opts = build_connect_opts(&entry.connect_opts, ca_cert_path);
-        let args = &[binary(entry.connect_host.as_bytes()), int(server.port as i64), opts];
+        let args = &[
+            binary(entry.connect_host.as_bytes()),
+            int(server.port as i64),
+            opts,
+        ];
         let result = dispatch(&table, "ssl", "connect", args);
 
         match entry.expected_outcome.as_str() {
@@ -571,12 +578,12 @@ fn tls_handshake_oracle_passes() {
                             "entry {:?}: selected_cipher_suite missing from connection_information",
                             entry.name
                         ));
-                    let cipher = atom_str(
-                        map_get(&cs_map, "cipher").unwrap_or_else(|| panic!(
+                    let cipher = atom_str(map_get(&cs_map, "cipher").unwrap_or_else(|| {
+                        panic!(
                             "entry {:?}: cipher key missing from cipher suite map: {cs_map:?}",
                             entry.name
-                        )),
-                    );
+                        )
+                    }));
                     // expected_cipher_family is a substring: "aes_gcm" matches
                     // "aes_128_gcm" and "aes_256_gcm".
                     let family_match = match expected_family.as_str() {
@@ -640,7 +647,8 @@ fn tls_handshake_oracle_passes() {
                         Repr::Binary(b) => {
                             let got = std::str::from_utf8(b).unwrap_or("<non-utf8>");
                             assert_eq!(
-                                got, expected_alpn.as_str(),
+                                got,
+                                expected_alpn.as_str(),
                                 "entry {:?}: ALPN mismatch",
                                 entry.name
                             );

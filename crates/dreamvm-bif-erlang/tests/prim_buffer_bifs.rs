@@ -63,7 +63,10 @@ fn new_buf(t: &BifTable) -> Term {
 
 /// Read the `size` of the buffer as a Rust `usize`.
 fn buf_size(t: &BifTable, buf: &Term) -> usize {
-    match call(t, "size", &[buf.clone()]).expect("size").into_repr() {
+    match call(t, "size", std::slice::from_ref(buf))
+        .expect("size")
+        .into_repr()
+    {
         Repr::Int(n) => n as usize,
         other => panic!("size returned non-int: {other:?}"),
     }
@@ -165,7 +168,11 @@ fn copying_read_zero_bytes_returns_empty_binary() {
     call(&t, "write", &[buf.clone(), binary(b"data")]).expect("write");
     let result = call(&t, "copying_read", &[buf.clone(), int(0)]).expect("copying_read 0");
     assert_eq!(result, binary(b""), "copying_read(0) must return <<>>");
-    assert_eq!(buf_size(&t, &buf), 4, "size must be unchanged after reading 0");
+    assert_eq!(
+        buf_size(&t, &buf),
+        4,
+        "size must be unchanged after reading 0"
+    );
 }
 
 #[test]
@@ -175,7 +182,11 @@ fn copying_read_full_content_leaves_empty_buffer() {
     call(&t, "write", &[buf.clone(), binary(b"abc")]).expect("write");
     let result = call(&t, "copying_read", &[buf.clone(), int(3)]).expect("copying_read all");
     assert_eq!(result, binary(b"abc"), "must read all bytes");
-    assert_eq!(buf_size(&t, &buf), 0, "buffer must be empty after reading all");
+    assert_eq!(
+        buf_size(&t, &buf),
+        0,
+        "buffer must be empty after reading all"
+    );
 }
 
 #[test]
@@ -238,7 +249,7 @@ fn wipe_clears_buffer() {
     let buf = new_buf(&t);
     call(&t, "write", &[buf.clone(), binary(b"some data")]).expect("write");
     assert_eq!(buf_size(&t, &buf), 9, "9 bytes before wipe");
-    let result = call(&t, "wipe", &[buf.clone()]).expect("wipe");
+    let result = call(&t, "wipe", std::slice::from_ref(&buf)).expect("wipe");
     assert_eq!(result, atom_term("ok"), "wipe must return ok");
     assert_eq!(buf_size(&t, &buf), 0, "buffer must be empty after wipe");
 }
@@ -247,8 +258,12 @@ fn wipe_clears_buffer() {
 fn wipe_on_empty_buffer_is_ok() {
     let t = BifTable::new();
     let buf = new_buf(&t);
-    let result = call(&t, "wipe", &[buf.clone()]).expect("wipe empty");
-    assert_eq!(result, atom_term("ok"), "wipe on empty buffer must return ok");
+    let result = call(&t, "wipe", std::slice::from_ref(&buf)).expect("wipe empty");
+    assert_eq!(
+        result,
+        atom_term("ok"),
+        "wipe on empty buffer must return ok"
+    );
     assert_eq!(buf_size(&t, &buf), 0, "size still 0");
 }
 
@@ -257,10 +272,14 @@ fn write_after_wipe_works() {
     let t = BifTable::new();
     let buf = new_buf(&t);
     call(&t, "write", &[buf.clone(), binary(b"stale")]).expect("write 1");
-    call(&t, "wipe", &[buf.clone()]).expect("wipe");
+    call(&t, "wipe", std::slice::from_ref(&buf)).expect("wipe");
     call(&t, "write", &[buf.clone(), binary(b"fresh")]).expect("write 2");
     let result = call(&t, "copying_read", &[buf.clone(), int(5)]).expect("read after wipe+write");
-    assert_eq!(result, binary(b"fresh"), "post-wipe write must give fresh data");
+    assert_eq!(
+        result,
+        binary(b"fresh"),
+        "post-wipe write must give fresh data"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -273,8 +292,8 @@ fn find_byte_index_finds_first_occurrence() {
     let buf = new_buf(&t);
     call(&t, "write", &[buf.clone(), binary(b"hello\nworld\n")]).expect("write");
     // OTP: find_byte_index(Buf, $\n) -> {ok, 5}
-    let result = call(&t, "find_byte_index", &[buf.clone(), int(b'\n' as i64)])
-        .expect("find_byte_index");
+    let result =
+        call(&t, "find_byte_index", &[buf.clone(), int(b'\n' as i64)]).expect("find_byte_index");
     assert_eq!(
         result,
         Term(Repr::Tuple(vec![atom_term("ok"), int(5)])),
@@ -289,7 +308,11 @@ fn find_byte_index_returns_not_found_on_miss() {
     call(&t, "write", &[buf.clone(), binary(b"no newlines here")]).expect("write");
     let result = call(&t, "find_byte_index", &[buf.clone(), int(b'\n' as i64)])
         .expect("find_byte_index miss");
-    assert_eq!(result, atom_term("not_found"), "absent byte must return not_found");
+    assert_eq!(
+        result,
+        atom_term("not_found"),
+        "absent byte must return not_found"
+    );
 }
 
 #[test]
@@ -310,8 +333,8 @@ fn find_byte_index_finds_first_of_repeated_byte() {
 fn find_byte_index_on_empty_buffer_returns_not_found() {
     let t = BifTable::new();
     let buf = new_buf(&t);
-    let result = call(&t, "find_byte_index", &[buf.clone(), int(b'x' as i64)])
-        .expect("find on empty");
+    let result =
+        call(&t, "find_byte_index", &[buf.clone(), int(b'x' as i64)]).expect("find on empty");
     assert_eq!(result, atom_term("not_found"), "empty buffer -> not_found");
 }
 
@@ -380,9 +403,6 @@ fn all_prim_buffer_bifs_registered_with_cost_one() {
             .lookup("prim_buffer", func, arity)
             .unwrap_or_else(|| panic!("prim_buffer:{func}/{arity} must be registered"));
         let view = t.entry_view(bif_ref).expect("entry_view");
-        assert_eq!(
-            view.cost, 1,
-            "prim_buffer:{func}/{arity} cost must be 1"
-        );
+        assert_eq!(view.cost, 1, "prim_buffer:{func}/{arity} cost must be 1");
     }
 }

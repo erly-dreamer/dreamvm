@@ -265,7 +265,7 @@ fn emit_text_from_live_scheduler_produces_valid_otp_format() {
     // `erl_crash_dump.c::do_crash_dump` line ~693:
     //   erts_cbprintf(to, to_arg, "=end\n");
     // `crashdump_viewer.erl` tag_to_atom("end") -> ?ende.
-    let last = text.lines().filter(|l| !l.is_empty()).last().unwrap_or("");
+    let last = text.lines().rfind(|l| !l.is_empty()).unwrap_or("");
     assert_eq!(
         last, "=end",
         "last non-empty line must be `=end`; got: {last:?}"
@@ -296,5 +296,8 @@ fn emit_text_from_live_scheduler_produces_valid_otp_format() {
 
     // Slogan and system version must appear in the header block.
     assert!(text.contains("Slogan: test text emit"), "{text}");
-    assert!(text.contains("System version: DREAM test [64-bit]"), "{text}");
+    assert!(
+        text.contains("System version: DREAM test [64-bit]"),
+        "{text}"
+    );
 }

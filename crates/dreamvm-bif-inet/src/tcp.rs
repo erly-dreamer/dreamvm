@@ -4637,8 +4637,7 @@ mod tests {
         let udp_socket = rref_term(&open_result);
 
         // Close via inet:close/1 (unified close path).
-        let r =
-            bif_inet_close_1_inner(udp_socket).expect("inet:close/1 on UDP must not raise");
+        let r = bif_inet_close_1_inner(udp_socket).expect("inet:close/1 on UDP must not raise");
         assert!(
             is_ok_atom(&r),
             "inet:close/1 on a UDP socket must return ok, got {r:?}"
@@ -4650,7 +4649,10 @@ mod tests {
         let rt = rt();
         let _g = rt.enter();
         let r = bif_inet_close_1_inner(atom_term("not_a_socket"));
-        assert!(r.is_err(), "inet:close/1 on a non-resource must raise badarg");
+        assert!(
+            r.is_err(),
+            "inet:close/1 on a non-resource must raise badarg"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4667,8 +4669,7 @@ mod tests {
 
         let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
         let listener_rref = rref_term(&listen_result);
-        let port =
-            expect_ok_int(bif_port_1_inner(listener_rref.clone()).expect("port")) as u16;
+        let port = expect_ok_int(bif_port_1_inner(listener_rref.clone()).expect("port")) as u16;
 
         let client_rref = raw_connect_and_register(port);
         let accept_result = t_accept_1(listener_rref.clone()).expect("accept must succeed");
@@ -4703,16 +4704,14 @@ mod tests {
 
         let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
         let listener_rref = rref_term(&listen_result);
-        let port =
-            expect_ok_int(bif_port_1_inner(listener_rref.clone()).expect("port")) as u16;
+        let port = expect_ok_int(bif_port_1_inner(listener_rref.clone()).expect("port")) as u16;
 
         let client_rref = raw_connect_and_register(port);
         let accept_result = t_accept_1(listener_rref.clone()).expect("accept must succeed");
         let server_rref = rref_term(&accept_result);
 
         // Verify the term shape: {ok, {{A, B, C, D}, Port}}.
-        let peername =
-            bif_peername_1_inner(server_rref.clone()).expect("peername must not raise");
+        let peername = bif_peername_1_inner(server_rref.clone()).expect("peername must not raise");
         match &peername.0 {
             Repr::Tuple(outer) if outer.len() == 2 => {
                 assert!(
@@ -4763,16 +4762,14 @@ mod tests {
 
         let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
         let listener_rref = rref_term(&listen_result);
-        let port =
-            expect_ok_int(bif_port_1_inner(listener_rref.clone()).expect("port")) as u16;
+        let port = expect_ok_int(bif_port_1_inner(listener_rref.clone()).expect("port")) as u16;
 
         let client_rref = raw_connect_and_register(port);
         let accept_result = t_accept_1(listener_rref.clone()).expect("accept must succeed");
         let server_rref = rref_term(&accept_result);
 
         // setopts({active, false}) must return ok.
-        let active_false_opt =
-            Term(Repr::Tuple(vec![atom_term("active"), atom_term("false")]));
+        let active_false_opt = Term(Repr::Tuple(vec![atom_term("active"), atom_term("false")]));
         let so = bif_setopts_2_inner(server_rref.clone(), list(vec![active_false_opt]))
             .expect("setopts must not raise");
         assert!(is_ok_atom(&so), "setopts({{active, false}}) must return ok");
@@ -4787,21 +4784,20 @@ mod tests {
             Repr::Tuple(outer) if outer.len() == 2 => {
                 assert!(matches!(&outer[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"));
                 match &outer[1].0 {
-                    Repr::Cons(cell) => {
-                        match &cell.0.0 {
-                            Repr::Tuple(pair) if pair.len() == 2 => {
-                                assert!(
-                                    matches!(&pair[0].0, Repr::Atom(a) if a.atom().as_str() == "active"),
-                                    "key must be active"
-                                );
-                                assert!(
-                                    matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "false"),
-                                    "value must be false, got {:?}", pair[1]
-                                );
-                            }
-                            other => panic!("expected {{active, false}} pair, got {other:?}"),
+                    Repr::Cons(cell) => match &cell.0.0 {
+                        Repr::Tuple(pair) if pair.len() == 2 => {
+                            assert!(
+                                matches!(&pair[0].0, Repr::Atom(a) if a.atom().as_str() == "active"),
+                                "key must be active"
+                            );
+                            assert!(
+                                matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "false"),
+                                "value must be false, got {:?}",
+                                pair[1]
+                            );
                         }
-                    }
+                        other => panic!("expected {{active, false}} pair, got {other:?}"),
+                    },
                     other => panic!("expected non-empty list, got {other:?}"),
                 }
             }

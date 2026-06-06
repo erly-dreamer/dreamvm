@@ -1238,7 +1238,7 @@ mod tests {
         let big = NumBigInt::from(1u64) << 64u32;
         let result = bif_binary_encode_unsigned_1_inner(Term::bigint_or_int(big)).unwrap();
         let expected: Vec<u8> = std::iter::once(1u8)
-            .chain(std::iter::repeat(0u8).take(8))
+            .chain(std::iter::repeat_n(0u8, 8))
             .collect();
         assert_eq!(result, bin(&expected));
     }

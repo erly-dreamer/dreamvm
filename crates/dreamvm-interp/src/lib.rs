@@ -3246,12 +3246,12 @@ fn resolve_dream_root(code_path: Option<&dreamvm_code_server::CodePath>) -> Stri
 /// Returns a `&'static str` naming the status atom:
 ///
 /// - `"not_loaded"` -- no `curr` generation in the registry.
-/// - `"loaded"`     -- module is loaded and the on-disk file (if any) has the
-///                     same MD5 checksum as the loaded generation.
-/// - `"removed"`    -- module is loaded but no `.beam` file can be found on the
-///                     current code path.
-/// - `"modified"`   -- module is loaded, a `.beam` file exists on the path, but
-///                     its MD5 differs from the loaded generation's MD5.
+/// - `"loaded"` -- module is loaded and the on-disk file (if any) has the
+///   same MD5 checksum as the loaded generation.
+/// - `"removed"` -- module is loaded but no `.beam` file can be found on the
+///   current code path.
+/// - `"modified"` -- module is loaded, a `.beam` file exists on the path, but
+///   its MD5 differs from the loaded generation's MD5.
 ///
 /// OTP source: `lib/kernel/src/code.erl:2093-2119` (`module_status/2`, the
 /// inner 2-arg helper called by both `module_status/0` and `module_status/1`).

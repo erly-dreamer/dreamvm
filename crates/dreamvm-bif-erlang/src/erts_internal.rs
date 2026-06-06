@@ -524,7 +524,8 @@ pub fn bif_atomics_new(arity: Term, opts: Term) -> Result<Term, Exception> {
                     Repr::Tuple(elems) if elems.len() == 2 => {
                         let key = &elems[0];
                         let val = &elems[1];
-                        let is_signed_key = matches!(&key.0, Repr::Atom(a) if a.atom().as_str() == "signed");
+                        let is_signed_key =
+                            matches!(&key.0, Repr::Atom(a) if a.atom().as_str() == "signed");
                         if !is_signed_key {
                             return Err(Exception::badarg_no_interner());
                         }

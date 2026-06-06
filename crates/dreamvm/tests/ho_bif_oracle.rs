@@ -173,11 +173,7 @@ fn lists_foldl_empty() {
 fn lists_foldl_product() {
     let mut vm = build_vm();
     let result = run(&mut vm, "lists_foldl_product");
-    assert_eq!(
-        as_int(&result),
-        120,
-        "lists:foldl/3 must compute 5! = 120"
-    );
+    assert_eq!(as_int(&result), 120, "lists:foldl/3 must compute 5! = 120");
 }
 
 // ---------------------------------------------------------------------------
@@ -409,11 +405,7 @@ fn maps_filter_empty_result() {
 fn maps_fold_sum_values() {
     let mut vm = build_vm();
     let result = run(&mut vm, "maps_fold_sum_values");
-    assert_eq!(
-        as_int(&result),
-        60,
-        "maps:fold/3 must sum all values to 60"
-    );
+    assert_eq!(as_int(&result), 60, "maps:fold/3 must sum all values to 60");
 }
 
 /// maps:fold(fun(_K, V, Acc) -> Acc + V end, 42, #{}) = 42

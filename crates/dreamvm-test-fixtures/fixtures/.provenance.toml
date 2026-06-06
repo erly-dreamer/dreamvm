@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-06T11:51:34Z"
-git_commit   = "c8a7e448e833d9db925d3f6e18115fa5d01433e6"
+generated_at = "2026-06-06T12:25:22Z"
+git_commit   = "22404846186cf3d1620b4cd0abc7e19e00c4f0df"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -60,6 +60,7 @@ g4_max_restart_driver = "334b76136378f158a0b89e4d815be97fd2417951053e66563f7f861
 g4_max_restart_sup = "28b421f06d125dc5e5425a3235a5f9e7277bb3fdd63a30b6aaaa9c091329458e"
 gc_stress = "0093ca377626ebe2ef4ff94fe17470a321b5640797939ac991f0aaaccac5d360"
 guards = "78930d2b025fa984430df35db3445ef01d8db987b7b106b24f4dd1acb88e563a"
+ho_bif_oracle = "90ed51ba029cd12699dd0be640eba446f1012089fbe92ec060a91c7709381e8f"
 jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
 logger_calls = "c73d6a0eae8fe41d861abca97b93ba54377961e15947ee7e80cf88ef98531c22"
 logger_olp_probe = "96c254663e9c15dd2be144cc7438f475a04037dcc08642231b01376c974116e1"

@@ -316,33 +316,23 @@ pub fn bif_prim_buffer_wipe(buf: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `prim_buffer_nif.c` `find_nif` --
 /// `memchr` across the iovec segments.
-#[dreamvm_bif_macro::bif(
-    module = "prim_buffer",
-    name = "find_byte_index",
-    arity = 2,
-    cost = 1
-)]
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "find_byte_index", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_find_byte_index(buf: Term, needle: Term) -> Result<Term, Exception> {
     let byte = match &needle.0 {
         Repr::Int(n) if (0..=255).contains(n) => *n as u8,
         _ => return Err(badarg()),
     };
-    with_buf(&buf, |v| {
-        match v.iter().position(|&b| b == byte) {
-            Some(idx) => Ok(Term(Repr::Tuple(vec![
-                {
-                    static OK: std::sync::OnceLock<erly_symbols::Atom> =
-                        std::sync::OnceLock::new();
-                    let a = OK
-                        .get_or_init(|| {
-                            erly_symbols::Atom::from_utf8(b"ok").expect("ok atom")
-                        })
-                        .clone();
-                    Term::atom(a)
-                },
-                Term(Repr::Int(idx as i64)),
-            ]))),
-            None => Ok(atom_not_found()),
-        }
+    with_buf(&buf, |v| match v.iter().position(|&b| b == byte) {
+        Some(idx) => Ok(Term(Repr::Tuple(vec![
+            {
+                static OK: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+                let a = OK
+                    .get_or_init(|| erly_symbols::Atom::from_utf8(b"ok").expect("ok atom"))
+                    .clone();
+                Term::atom(a)
+            },
+            Term(Repr::Int(idx as i64)),
+        ]))),
+        None => Ok(atom_not_found()),
     })
 }

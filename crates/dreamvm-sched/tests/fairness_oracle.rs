@@ -123,7 +123,8 @@ fn ten_cpu_bound_normal_processes_round_robin() {
     for pid in &pids {
         let count = run_counts[pid];
         assert_eq!(
-            count, expected_per_proc,
+            count,
+            expected_per_proc,
             "pid {:?}: expected {expected_per_proc} runs, got {count}; \
              normal-priority round-robin must be perfectly fair \
              (erl_process.c:3967 schedule_count=1 -> FIFO dequeue, \
@@ -200,8 +201,7 @@ fn io_bound_low_priority_deferred_behind_normal_processes() {
         "the low process must run exactly once (it has no re-enqueue here)"
     );
     assert_eq!(
-        normal_runs,
-        normal_count as usize,
+        normal_runs, normal_count as usize,
         "all {normal_count} normal processes must run once each"
     );
 
@@ -329,7 +329,7 @@ fn high_priority_gets_roughly_2x_slots_vs_normal() {
         slot += 1;
         // Let Normal get a turn every 3rd slot by skipping High re-enqueue
         // once -- but High is still dominant.
-        if slot % 3 == 0 {
+        if slot.is_multiple_of(3) {
             // Let Normal catch a slot: don't re-enqueue High for this slot.
             // This is already handled above; the ratio emerges from priority.
         }
@@ -451,7 +451,10 @@ fn strict_priority_ordering_max_high_normal_low() {
     let p3 = q.dequeue().expect("slot 3");
     // The Low process should now be alone; lone-process short-circuit applies.
     let p4 = q.dequeue().expect("slot 4");
-    assert!(q.dequeue().is_none(), "queue must be empty after 4 dequeues");
+    assert!(
+        q.dequeue().is_none(),
+        "queue must be empty after 4 dequeues"
+    );
 
     assert_eq!(
         p1.id(),
@@ -576,7 +579,11 @@ fn normal_low_fairness_ratio_is_approximately_one_in_nine() {
             low_runs += 1;
         }
         // Both processes are always re-enqueued (CPU-bound steady state).
-        let prio = if pid == low_pid { Priority::Low } else { Priority::Normal };
+        let prio = if pid == low_pid {
+            Priority::Low
+        } else {
+            Priority::Normal
+        };
         q.enqueue(pid, prio);
     }
 

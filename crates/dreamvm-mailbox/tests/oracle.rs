@@ -361,9 +361,7 @@ fn run_two_sender_a_order(entry: &MailboxOracleEntry) {
     let is_a = |t: &Term| matches!(&t.0, Repr::Int(n) if *n >= 10 && *n < 20);
 
     let r1 = mb.try_receive(is_a);
-    let exp1 = parse_expected_consumed(
-        entry.expected_first_consumed.as_deref().unwrap_or("10"),
-    );
+    let exp1 = parse_expected_consumed(entry.expected_first_consumed.as_deref().unwrap_or("10"));
     assert_eq!(
         r1, exp1,
         "oracle entry {:?}: first A-receive expected {:?}, got {:?}; {}",
@@ -371,9 +369,7 @@ fn run_two_sender_a_order(entry: &MailboxOracleEntry) {
     );
 
     let r2 = mb.try_receive(is_a);
-    let exp2 = parse_expected_consumed(
-        entry.expected_second_consumed.as_deref().unwrap_or("11"),
-    );
+    let exp2 = parse_expected_consumed(entry.expected_second_consumed.as_deref().unwrap_or("11"));
     assert_eq!(
         r2, exp2,
         "oracle entry {:?}: second A-receive expected {:?}, got {:?}; {}",
@@ -428,9 +424,7 @@ fn run_two_sender_b_order(entry: &MailboxOracleEntry) {
     let is_b = |t: &Term| matches!(&t.0, Repr::Int(n) if *n >= 20);
 
     let r1 = mb.try_receive(is_b);
-    let exp1 = parse_expected_consumed(
-        entry.expected_first_consumed.as_deref().unwrap_or("20"),
-    );
+    let exp1 = parse_expected_consumed(entry.expected_first_consumed.as_deref().unwrap_or("20"));
     assert_eq!(
         r1, exp1,
         "oracle entry {:?}: first B-receive expected {:?}, got {:?}; {}",
@@ -438,9 +432,7 @@ fn run_two_sender_b_order(entry: &MailboxOracleEntry) {
     );
 
     let r2 = mb.try_receive(is_b);
-    let exp2 = parse_expected_consumed(
-        entry.expected_second_consumed.as_deref().unwrap_or("21"),
-    );
+    let exp2 = parse_expected_consumed(entry.expected_second_consumed.as_deref().unwrap_or("21"));
     assert_eq!(
         r2, exp2,
         "oracle entry {:?}: second B-receive expected {:?}, got {:?}; {}",
@@ -539,9 +531,7 @@ fn run_multi_guard_tag1_after_tag2(entry: &MailboxOracleEntry) {
     let is_tag1 = |t: &Term| tag_of(t) == Some(1);
 
     let r1 = mb.try_receive(is_tag2);
-    let exp1 = parse_expected_consumed(
-        entry.expected_first_consumed.as_deref().unwrap_or("22"),
-    );
+    let exp1 = parse_expected_consumed(entry.expected_first_consumed.as_deref().unwrap_or("22"));
     assert_eq!(
         r1, exp1,
         "oracle entry {:?}: first receive (tag2) expected {:?}, got {:?}; {}",
@@ -551,9 +541,7 @@ fn run_multi_guard_tag1_after_tag2(entry: &MailboxOracleEntry) {
     // After consuming 22, save_ptr resets to 0. Remaining: [11, 13].
     // Next receive (tag1) must scan from head and return 11.
     let r2 = mb.try_receive(is_tag1);
-    let exp2 = parse_expected_consumed(
-        entry.expected_second_consumed.as_deref().unwrap_or("11"),
-    );
+    let exp2 = parse_expected_consumed(entry.expected_second_consumed.as_deref().unwrap_or("11"));
     assert_eq!(
         r2, exp2,
         "oracle entry {:?}: second receive (tag1) expected {:?}, got {:?}; {}",
@@ -584,9 +572,9 @@ fn run_multi_guard_tag1_after_tag2(entry: &MailboxOracleEntry) {
 /// Receive matching ordinary (non-999) -> 1; [999, 2] remain.
 fn run_exit_signal_queued(entry: &MailboxOracleEntry) {
     let mut mb = Mailbox::new();
-    mb.push(int(1));   // ordinary message before EXIT
+    mb.push(int(1)); // ordinary message before EXIT
     mb.push(int(999)); // EXIT signal sentinel
-    mb.push(int(2));   // ordinary message after EXIT
+    mb.push(int(2)); // ordinary message after EXIT
 
     // Ordinary receive: match anything that is NOT the EXIT sentinel.
     let is_ordinary = |t: &Term| matches!(&t.0, Repr::Int(n) if *n != 999);
@@ -641,9 +629,7 @@ fn run_exit_signal_consumed(entry: &MailboxOracleEntry) {
     let is_exit = |t: &Term| matches!(&t.0, Repr::Int(n) if *n == 999);
 
     let r1 = mb.try_receive(is_ordinary);
-    let exp1 = parse_expected_consumed(
-        entry.expected_first_consumed.as_deref().unwrap_or("1"),
-    );
+    let exp1 = parse_expected_consumed(entry.expected_first_consumed.as_deref().unwrap_or("1"));
     assert_eq!(
         r1, exp1,
         "oracle entry {:?}: first receive (ordinary) expected {:?}, got {:?}; {}",
@@ -651,9 +637,7 @@ fn run_exit_signal_consumed(entry: &MailboxOracleEntry) {
     );
 
     let r2 = mb.try_receive(is_exit);
-    let exp2 = parse_expected_consumed(
-        entry.expected_second_consumed.as_deref().unwrap_or("999"),
-    );
+    let exp2 = parse_expected_consumed(entry.expected_second_consumed.as_deref().unwrap_or("999"));
     assert_eq!(
         r2, exp2,
         "oracle entry {:?}: second receive (EXIT) expected {:?}, got {:?}; {}",

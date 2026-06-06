@@ -2432,21 +2432,19 @@ pub fn route_message(
         } => {
             match (is_exit, to) {
                 // ---- message signals (is_exit = false) --------------------
-                (false, AltactTarget::Pid(pid)) => {
-                    match etf_to_dream(&payload, atom_table) {
-                        Ok(dream_msg) => {
-                            let target = strip_creation(pid.clone());
-                            if table.deliver_external(&target, dream_msg) {
-                                RouteOutcome::Delivered { to: target }
-                            } else {
-                                RouteOutcome::Dropped
-                            }
+                (false, AltactTarget::Pid(pid)) => match etf_to_dream(&payload, atom_table) {
+                    Ok(dream_msg) => {
+                        let target = strip_creation(pid.clone());
+                        if table.deliver_external(&target, dream_msg) {
+                            RouteOutcome::Delivered { to: target }
+                        } else {
+                            RouteOutcome::Dropped
                         }
-                        Err(_) => RouteOutcome::Skipped {
-                            reason: "ALTACT_SIG_SEND pid-message payload contains unsupported ETF shape",
-                        },
                     }
-                }
+                    Err(_) => RouteOutcome::Skipped {
+                        reason: "ALTACT_SIG_SEND pid-message payload contains unsupported ETF shape",
+                    },
+                },
                 (false, AltactTarget::Name(name)) => {
                     let Some(name_idx) = atom_table.by_name(name.as_str()) else {
                         return RouteOutcome::Dropped;
@@ -2573,9 +2571,7 @@ fn etf_term_depth_and_size(term: &erly_etf::Term) -> (usize, usize) {
                     let (d, s) = walk(elem, self_depth);
                     max_d = max_d.max(d);
                     total_sz = total_sz.saturating_add(s);
-                    if max_d > MAX_EXIT_REASON_DEPTH
-                        || total_sz > MAX_EXIT_REASON_SIZE_BYTES
-                    {
+                    if max_d > MAX_EXIT_REASON_DEPTH || total_sz > MAX_EXIT_REASON_SIZE_BYTES {
                         return (max_d, total_sz);
                     }
                 }
@@ -2588,9 +2584,7 @@ fn etf_term_depth_and_size(term: &erly_etf::Term) -> (usize, usize) {
                     let (d, s) = walk(elem, self_depth);
                     max_d = max_d.max(d);
                     total_sz = total_sz.saturating_add(s);
-                    if max_d > MAX_EXIT_REASON_DEPTH
-                        || total_sz > MAX_EXIT_REASON_SIZE_BYTES
-                    {
+                    if max_d > MAX_EXIT_REASON_DEPTH || total_sz > MAX_EXIT_REASON_SIZE_BYTES {
                         return (max_d, total_sz);
                     }
                 }
@@ -2605,9 +2599,7 @@ fn etf_term_depth_and_size(term: &erly_etf::Term) -> (usize, usize) {
                         let (d, s) = walk(t, self_depth);
                         max_d = max_d.max(d);
                         total_sz = total_sz.saturating_add(s);
-                        if max_d > MAX_EXIT_REASON_DEPTH
-                            || total_sz > MAX_EXIT_REASON_SIZE_BYTES
-                        {
+                        if max_d > MAX_EXIT_REASON_DEPTH || total_sz > MAX_EXIT_REASON_SIZE_BYTES {
                             return (max_d, total_sz);
                         }
                     }
@@ -2622,9 +2614,7 @@ fn etf_term_depth_and_size(term: &erly_etf::Term) -> (usize, usize) {
                     let (d, s) = walk(fv, self_depth);
                     max_d = max_d.max(d);
                     total_sz = total_sz.saturating_add(s);
-                    if max_d > MAX_EXIT_REASON_DEPTH
-                        || total_sz > MAX_EXIT_REASON_SIZE_BYTES
-                    {
+                    if max_d > MAX_EXIT_REASON_DEPTH || total_sz > MAX_EXIT_REASON_SIZE_BYTES {
                         return (max_d, total_sz);
                     }
                 }
@@ -2638,9 +2628,7 @@ fn etf_term_depth_and_size(term: &erly_etf::Term) -> (usize, usize) {
                     let (d, s) = walk(val, self_depth);
                     max_d = max_d.max(d);
                     total_sz = total_sz.saturating_add(s);
-                    if max_d > MAX_EXIT_REASON_DEPTH
-                        || total_sz > MAX_EXIT_REASON_SIZE_BYTES
-                    {
+                    if max_d > MAX_EXIT_REASON_DEPTH || total_sz > MAX_EXIT_REASON_SIZE_BYTES {
                         return (max_d, total_sz);
                     }
                 }

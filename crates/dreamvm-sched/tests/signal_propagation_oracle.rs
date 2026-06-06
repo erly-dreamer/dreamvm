@@ -303,9 +303,10 @@ fn linked_abnormal_exit_kills_non_trapping_partner() {
     sched.process_table_mut().link(&pid_a, &pid_b);
 
     let boom_idx = sched.atom_table().intern("boom").expect("intern");
-    sched
-        .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Abnormal(Term(Repr::Atom(boom_idx.clone()))));
+    sched.process_table_mut().exit_process(
+        &pid_b,
+        ExitReason::Abnormal(Term(Repr::Atom(boom_idx.clone()))),
+    );
 
     // A is woken, drains the linked exit, dies (non-trapping + abnormal).
     let result = drive_to_exit(&mut sched, &pid_a, 20);
@@ -401,9 +402,10 @@ fn monitor_down_delivered_when_target_exits() {
         .expect("monitor must succeed for two live processes");
 
     let oops_idx = sched.atom_table().intern("oops").expect("intern");
-    sched
-        .process_table_mut()
-        .exit_process(&pid_b, ExitReason::Abnormal(Term(Repr::Atom(oops_idx.clone()))));
+    sched.process_table_mut().exit_process(
+        &pid_b,
+        ExitReason::Abnormal(Term(Repr::Atom(oops_idx.clone()))),
+    );
 
     // A is woken (exit_process wakes Waiting observers), drains Signal::Down
     // -> {'DOWN', R, process, B, oops} in mailbox, then LoopRec delivers it.
@@ -742,6 +744,12 @@ fn multiple_monitors_all_receive_down() {
         }
     }
 
-    assert!(a_exited, "observer A must have received and matched the DOWN from B");
-    assert!(c_exited, "observer C must have received and matched the DOWN from B");
+    assert!(
+        a_exited,
+        "observer A must have received and matched the DOWN from B"
+    );
+    assert!(
+        c_exited,
+        "observer C must have received and matched the DOWN from B"
+    );
 }

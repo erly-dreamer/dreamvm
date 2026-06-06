@@ -2017,7 +2017,7 @@ fn private_key_der_from_otp(
 #[derive(Default)]
 enum VersionFilter {
     #[default]
-    Both,  // TLS 1.2 + 1.3 (rustls default)
+    Both, // TLS 1.2 + 1.3 (rustls default)
     Tls13Only,
     Tls12Only,
 }

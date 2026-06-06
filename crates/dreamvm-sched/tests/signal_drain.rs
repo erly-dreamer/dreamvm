@@ -795,9 +795,7 @@ fn signal_drain_kill_bypasses_trap_exit() {
                 exc.value
             );
         }
-        other => panic!(
-            "trap_exit process must still die on a Kill signal; got: {other:?}"
-        ),
+        other => panic!("trap_exit process must still die on a Kill signal; got: {other:?}"),
     }
 
     assert!(
