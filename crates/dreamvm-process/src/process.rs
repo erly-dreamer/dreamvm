@@ -551,17 +551,23 @@ pub struct SeqTraceToken {
     /// is accepted and stored as 0 with a deferred-shape note.
     pub label: i64,
 
-    /// `serial` -- `{Previous, Current}` pair maintained by the runtime when
-    /// the token is propagated. At v0.6 we let callers set/read it but the
-    /// runtime does not increment it on send/receive (propagation not wired).
+    /// Previous serial value in the `{Previous, Current}` pair. At v0.6 the
+    /// runtime does not auto-increment on send/receive (propagation deferred).
     pub serial_prev: i64,
+    /// Current serial value in the `{Previous, Current}` pair.
     pub serial_curr: i64,
 
+    /// `send` flag: when set, send operations emit a seq_trace SEND event.
     pub send: bool,
+    /// `receive` flag: when set, receive operations emit a seq_trace RECV event.
     pub recv: bool,
+    /// `print` flag: when set, `seq_trace_print/{1,2}` would emit a PRINT event.
     pub print: bool,
+    /// `timestamp` flag: include monotonic timestamp in events.
     pub timestamp: bool,
+    /// `monotonic_timestamp` flag: emit monotonic timestamps explicitly.
     pub monotonic_timestamp: bool,
+    /// `strict_monotonic_timestamp` flag: emit strict monotonic timestamps.
     pub strict_monotonic_timestamp: bool,
 }
 

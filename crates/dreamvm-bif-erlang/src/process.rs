@@ -4697,9 +4697,7 @@ fn bif_processes_next_1(
     iter: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let none_atom = || {
-        Term::atom(erly_symbols::Atom::from_utf8(b"none").expect("static atom"))
-    };
+    let none_atom = || Term::atom(erly_symbols::Atom::from_utf8(b"none").expect("static atom"));
     // Match `{IterRef, [Pid|Pids]}` or `{IterRef, []}`.
     let (iter_ref_term, pids_list) = match &iter.0 {
         Repr::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),

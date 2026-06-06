@@ -480,8 +480,7 @@ mod tests {
 
     #[test]
     fn replace_path_appends_when_no_match() {
-        let mut path =
-            CodePath::from_dirs([PathBuf::from("/lib/stdlib-6.2/ebin")]);
+        let mut path = CodePath::from_dirs([PathBuf::from("/lib/stdlib-6.2/ebin")]);
         path.replace_path("newapp", "/lib/newapp-1.0/ebin");
         assert_eq!(
             path.get_path(),

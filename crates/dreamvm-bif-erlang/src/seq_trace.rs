@@ -60,7 +60,10 @@ fn term_to_label(t: &Term) -> i64 {
 
 /// Encode a `serial` value as `{Prev, Curr}` tuple.
 fn serial_tuple(prev: i64, curr: i64) -> Term {
-    Term(Repr::Tuple(vec![Term(Repr::Int(prev)), Term(Repr::Int(curr))]))
+    Term(Repr::Tuple(vec![
+        Term(Repr::Int(prev)),
+        Term(Repr::Int(curr)),
+    ]))
 }
 
 /// `erlang:seq_trace/2(Component, Val)` -- set a seq_trace token component
@@ -103,7 +106,11 @@ fn bif_seq_trace_2(
 
     let prior: Term = match comp_str.as_str() {
         "label" => {
-            let prev = if had_token { Term(Repr::Int(token.label)) } else { nil() };
+            let prev = if had_token {
+                Term(Repr::Int(token.label))
+            } else {
+                nil()
+            };
             token.label = term_to_label(&value);
             prev
         }
@@ -130,7 +137,11 @@ fn bif_seq_trace_2(
             let Some(v) = term_to_bool(&value) else {
                 return Err(Exception::badarg_no_interner());
             };
-            let prev = if had_token { bool_term(token.send) } else { nil() };
+            let prev = if had_token {
+                bool_term(token.send)
+            } else {
+                nil()
+            };
             token.send = v;
             prev
         }
@@ -138,7 +149,11 @@ fn bif_seq_trace_2(
             let Some(v) = term_to_bool(&value) else {
                 return Err(Exception::badarg_no_interner());
             };
-            let prev = if had_token { bool_term(token.recv) } else { nil() };
+            let prev = if had_token {
+                bool_term(token.recv)
+            } else {
+                nil()
+            };
             token.recv = v;
             prev
         }
@@ -146,7 +161,11 @@ fn bif_seq_trace_2(
             let Some(v) = term_to_bool(&value) else {
                 return Err(Exception::badarg_no_interner());
             };
-            let prev = if had_token { bool_term(token.print) } else { nil() };
+            let prev = if had_token {
+                bool_term(token.print)
+            } else {
+                nil()
+            };
             token.print = v;
             prev
         }
@@ -154,7 +173,11 @@ fn bif_seq_trace_2(
             let Some(v) = term_to_bool(&value) else {
                 return Err(Exception::badarg_no_interner());
             };
-            let prev = if had_token { bool_term(token.timestamp) } else { nil() };
+            let prev = if had_token {
+                bool_term(token.timestamp)
+            } else {
+                nil()
+            };
             token.timestamp = v;
             prev
         }
@@ -321,8 +344,7 @@ mod tests {
             bif_seq_trace_2_inner(&caller, atom("label"), Term(Repr::Int(42)), &mut table).unwrap();
         // Previously no token, so [] is returned.
         assert!(matches!(prev.0, Repr::Nil));
-        let info =
-            bif_seq_trace_info_1_inner(&caller, atom("label"), &mut table).unwrap();
+        let info = bif_seq_trace_info_1_inner(&caller, atom("label"), &mut table).unwrap();
         match &info.0 {
             Repr::Tuple(elems) => {
                 assert_eq!(elems.len(), 2);
@@ -337,12 +359,10 @@ mod tests {
         let (mut table, pid) = setup();
         let caller = Pid::new(pid);
         // No print flag set yet -- seq_trace_print/1 must return false.
-        let fires =
-            bif_seq_trace_print_1_inner(&caller, atom("anything"), &mut table).unwrap();
+        let fires = bif_seq_trace_print_1_inner(&caller, atom("anything"), &mut table).unwrap();
         assert!(matches!(&fires.0, Repr::Atom(a) if a.atom().as_str() == "false"));
         bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
-        let fires =
-            bif_seq_trace_print_1_inner(&caller, atom("anything"), &mut table).unwrap();
+        let fires = bif_seq_trace_print_1_inner(&caller, atom("anything"), &mut table).unwrap();
         assert!(matches!(&fires.0, Repr::Atom(a) if a.atom().as_str() == "true"));
     }
 
@@ -352,8 +372,7 @@ mod tests {
         let caller = Pid::new(pid);
         let serial = serial_tuple(0, 7);
         bif_seq_trace_2_inner(&caller, atom("serial"), serial, &mut table).unwrap();
-        let info =
-            bif_seq_trace_info_1_inner(&caller, atom("serial"), &mut table).unwrap();
+        let info = bif_seq_trace_info_1_inner(&caller, atom("serial"), &mut table).unwrap();
         match &info.0 {
             Repr::Tuple(outer) => {
                 assert_eq!(outer.len(), 2);
@@ -374,8 +393,7 @@ mod tests {
     fn seq_trace_unknown_component_returns_badarg() {
         let (mut table, pid) = setup();
         let caller = Pid::new(pid);
-        let res =
-            bif_seq_trace_2_inner(&caller, atom("nope"), atom("true"), &mut table);
+        let res = bif_seq_trace_2_inner(&caller, atom("nope"), atom("true"), &mut table);
         assert!(res.is_err());
     }
 
@@ -387,8 +405,7 @@ mod tests {
         bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
         // Mismatched label -> false.
         let res =
-            bif_seq_trace_print_2_inner(&caller, Term(Repr::Int(99)), nil(), &mut table)
-                .unwrap();
+            bif_seq_trace_print_2_inner(&caller, Term(Repr::Int(99)), nil(), &mut table).unwrap();
         assert!(matches!(&res.0, Repr::Atom(a) if a.atom().as_str() == "false"));
         // Matching label -> true.
         let res =

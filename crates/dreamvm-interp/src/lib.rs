@@ -2741,10 +2741,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             if let Some(dm) = server.lookup_current(&module_atom_val) {
                 splice_and_track_loaded(ctx, dm);
             }
-            Some(Ok(tuple(vec![
-                atom("module"),
-                Term::atom(module_atom_val),
-            ])))
+            Some(Ok(tuple(vec![atom("module"), Term::atom(module_atom_val)])))
         }
 
         // code:replace_path(Name, Dir) -> true | {error, bad_name | bad_directory | _}

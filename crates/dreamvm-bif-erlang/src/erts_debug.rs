@@ -50,16 +50,23 @@ fn term_word_size(t: &Term) -> i64 {
         }
         Repr::Map(sm) => {
             // Header + flatmap arity + keys arity + body sizes.
-            let body: i64 = sm.as_slice().iter().map(|(k, v)| term_word_size(k) + term_word_size(v)).sum();
+            let body: i64 = sm
+                .as_slice()
+                .iter()
+                .map(|(k, v)| term_word_size(k) + term_word_size(v))
+                .sum();
             4 + body
         }
         Repr::HamtMap(hm) => {
-            let body: i64 = hm.iter().map(|(k, v)| term_word_size(k) + term_word_size(v)).sum();
+            let body: i64 = hm
+                .iter()
+                .map(|(k, v)| term_word_size(k) + term_word_size(v))
+                .sum();
             4 + body
         }
         Repr::Binary(b) => {
             // Header + data words.
-            4 + (b.len() as i64).checked_add(7).unwrap_or(i64::MAX) / 8
+            4 + (b.len() as i64).saturating_add(7) / 8
         }
         Repr::Resource(_) => 3,
         // BEAM-internal transient terms (in-progress bs_match contexts,
@@ -72,7 +79,7 @@ fn term_word_size(t: &Term) -> i64 {
 /// Words to encode a bignum: rough approximation of BEAM's layout.
 fn bigint_word_size(b: &NumBigInt) -> i64 {
     let bits = b.abs().bits().max(1);
-    3 + ((bits as i64).checked_add(63).unwrap_or(i64::MAX)) / 64
+    3 + (bits as i64).saturating_add(63) / 64
 }
 
 /// `erts_debug:flat_size/1(Term)` -- size in heap words as if not shared.
@@ -126,10 +133,7 @@ mod tests {
             Term(Repr::Int(1)),
             Term(Repr::Cons(Box::new((
                 Term(Repr::Int(2)),
-                Term(Repr::Cons(Box::new((
-                    Term(Repr::Int(3)),
-                    Term(Repr::Nil),
-                )))),
+                Term(Repr::Cons(Box::new((Term(Repr::Int(3)), Term(Repr::Nil))))),
             )))),
         ))));
         let res = bif_erts_debug_flat_size_1_inner(l).unwrap();

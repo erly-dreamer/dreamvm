@@ -41,12 +41,7 @@ pub fn bif_dist_ctrl_input_handler_2(_dhandle: Term, _handler: Term) -> Result<T
     Err(badarg())
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "dist_ctrl_put_data",
-    arity = 2,
-    cost = 1
-)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dist_ctrl_put_data", arity = 2, cost = 1)]
 pub fn bif_dist_ctrl_put_data_2(_dhandle: Term, _data: Term) -> Result<Term, Exception> {
     Err(badarg())
 }
@@ -66,27 +61,13 @@ pub fn bif_dist_ctrl_get_data_notification_1(_dhandle: Term) -> Result<Term, Exc
     Err(badarg())
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "dist_ctrl_get_opt",
-    arity = 2,
-    cost = 1
-)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dist_ctrl_get_opt", arity = 2, cost = 1)]
 pub fn bif_dist_ctrl_get_opt_2(_dhandle: Term, _opt: Term) -> Result<Term, Exception> {
     Err(badarg())
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "dist_ctrl_set_opt",
-    arity = 3,
-    cost = 1
-)]
-pub fn bif_dist_ctrl_set_opt_3(
-    _dhandle: Term,
-    _opt: Term,
-    _val: Term,
-) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dist_ctrl_set_opt", arity = 3, cost = 1)]
+pub fn bif_dist_ctrl_set_opt_3(_dhandle: Term, _opt: Term, _val: Term) -> Result<Term, Exception> {
     Err(badarg())
 }
 
