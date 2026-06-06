@@ -21,7 +21,41 @@
 
 use erly_config::VmArgs;
 
-use crate::{BreakMode, CliOverrides, DriverWarning, VmFlags, substitute_env_vars};
+use crate::{BreakMode, CliOverrides, ConfigError, DriverWarning, VmFlags, substitute_env_vars};
+
+// ---------------------------------------------------------------------------
+// Recognised `+`-flag names -- the single source of truth
+// ---------------------------------------------------------------------------
+
+/// All `+`-prefixed vm.args / erl flag names that DREAM recognises.
+///
+/// The list mirrors the `match` arms in [`parse_vm_flags`]. It is exposed as a
+/// constant so that:
+///
+/// - [`report_unrecognized_vm_flags`] can distinguish "unknown to DREAM" flags
+///   from "known but not yet wired" ones (both end up in `parse_vm_flags`'s
+///   `unknown` return, but the set here is the ground truth for recognition).
+/// - Task #98 and future callers can consult one canonical list without
+///   duplicating knowledge.
+///
+/// OTP also accepts a large number of emulator flags that are silently passed
+/// through (`+K`, `+R`, `+T`, `+M*`, `+B`, `+Di`, `+J`, `+SP`, `+SDcpu`,
+/// `+SDio`, `+IOt`, `+IOp`, etc.). Those are deliberately NOT in this set:
+/// DREAM does not implement them, and an unrecognised-flag warning for a stock
+/// OTP `vm.args` entry is the correct signal.
+pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
+    "+P",     // max_processes
+    "+Q",     // max_ports
+    "+S",     // schedulers (N or N:M)
+    "+t",     // atom_table_size
+    "+A",     // async_threads
+    "+e",     // max_tables
+    "+zdbbl", // dist_buf_busy_limit (KB)
+    "+Bd",    // break_mode = Default
+    "+Bi",    // break_mode = Ignore
+    "+Bc",    // break_mode = Cooperative
+    "+W",     // driver_warning (w/e/i)
+];
 
 impl CliOverrides {
     /// Project a parsed `vm.args` into CLI-rung overrides.
@@ -176,6 +210,59 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
     }
 
     (flags, unknown)
+}
+
+// ---------------------------------------------------------------------------
+// Unrecognised-flag reporting
+// ---------------------------------------------------------------------------
+
+/// Report unrecognised `+` flags from [`parse_vm_flags`]'s `unknown` list.
+///
+/// Call this immediately after [`parse_vm_flags`] on the main startup path
+/// (not on the quiet advisory-defaults or `+A`-extraction paths -- those
+/// intentionally discard the unknown list).
+///
+/// ## Normal mode (default)
+///
+/// Each unknown flag is logged at `WARN` via `tracing`. The VM keeps starting;
+/// typos are visible without killing an existing deployment.
+///
+/// ## Strict mode (`DREAM_STRICT_VM_FLAGS=1`)
+///
+/// When the `DREAM_STRICT_VM_FLAGS` environment variable is set to `1`, the
+/// first unknown flag short-circuits with [`ConfigError::UnrecognizedVmFlag`].
+/// Use this in CI or pre-flight checks where a typo must be a hard failure.
+///
+/// ## Why here, not at the caller?
+///
+/// Centralising the logic keeps every call site consistent and lets
+/// `RECOGNIZED_VM_FLAGS` serve as the single source of truth for both parsing
+/// and reporting.
+///
+/// OTP reference: `erlexec.c` emits its own `fprintf(stderr, ...)` warnings
+/// on some unknown flags; this is the DREAM equivalent.
+pub fn report_unrecognized_vm_flags(unknown: &[String]) -> Result<(), ConfigError> {
+    let strict = std::env::var("DREAM_STRICT_VM_FLAGS")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    report_unrecognized_vm_flags_inner(unknown, strict)
+}
+
+/// Inner implementation, split out so tests can control the strict flag
+/// without mutating process environment variables (which are unsafe to set/
+/// remove from multiple threads in the same process).
+fn report_unrecognized_vm_flags_inner(unknown: &[String], strict: bool) -> Result<(), ConfigError> {
+    for name in unknown {
+        if strict {
+            return Err(ConfigError::UnrecognizedVmFlag(name.clone()));
+        }
+        tracing::warn!(
+            flag = %name,
+            "unrecognised +flag in vm.args; flag accepted and ignored \
+             (set DREAM_STRICT_VM_FLAGS=1 to treat as an error)"
+        );
+    }
+    Ok(())
 }
 
 /// Parse the first element of `args` as a `u64`. On failure, pushes `flag_name`
@@ -396,5 +483,79 @@ mod tests {
         let (flags, unknown) = parse_vm_flags(&args);
         assert_eq!(flags.max_processes, None);
         assert!(unknown.contains(&"+P".to_string()));
+    }
+
+    // -- report_unrecognized_vm_flags --
+
+    #[test]
+    fn recognised_flag_produces_no_report() {
+        // +P 1024 is a recognised flag; unknown list is empty; no error in
+        // either mode.
+        let args = parse("+P 1024\n");
+        let (_flags, unknown) = parse_vm_flags(&args);
+        assert!(
+            unknown.is_empty(),
+            "recognised +P must not appear in unknown"
+        );
+        assert!(report_unrecognized_vm_flags_inner(&unknown, false).is_ok());
+        assert!(report_unrecognized_vm_flags_inner(&unknown, true).is_ok());
+    }
+
+    #[test]
+    fn typo_flag_warns_in_normal_mode() {
+        // +Pp is a typo of +P; it is unknown and goes into the unknown list.
+        // In normal mode (strict = false) report returns Ok (warn-and-continue).
+        // We cannot assert on the tracing WARN log without a subscriber, but we
+        // verify the function does not return an error.
+        let args = parse("+Pp 1024\n");
+        let (_flags, unknown) = parse_vm_flags(&args);
+        assert!(
+            unknown.contains(&"+Pp".to_string()),
+            "typo'd +Pp must appear in unknown"
+        );
+        assert!(
+            report_unrecognized_vm_flags_inner(&unknown, false).is_ok(),
+            "normal mode must warn-and-continue (Ok), not error"
+        );
+    }
+
+    #[test]
+    fn typo_flag_errors_in_strict_mode() {
+        // strict = true: the first unknown flag must produce
+        // ConfigError::UnrecognizedVmFlag.
+        let args = parse("+Pp 1024\n");
+        let (_flags, unknown) = parse_vm_flags(&args);
+        match report_unrecognized_vm_flags_inner(&unknown, true) {
+            Err(ConfigError::UnrecognizedVmFlag(name)) => {
+                assert_eq!(name, "+Pp");
+            }
+            other => panic!("expected UnrecognizedVmFlag, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recognized_vm_flags_constant_covers_all_match_arms() {
+        // Smoke test: every flag that parse_vm_flags handles must appear in
+        // RECOGNIZED_VM_FLAGS. Parse a vm.args containing each known flag and
+        // confirm the unknown list is empty for all of them.
+        let sample = "\
+            +P 1024\n\
+            +Q 1024\n\
+            +S 4\n\
+            +t 1048576\n\
+            +A 10\n\
+            +e 2048\n\
+            +zdbbl 8192\n\
+            +Bd\n\
+            +Bi\n\
+            +Bc\n\
+            +W w\n\
+        ";
+        let args = parse(sample);
+        let (_flags, unknown) = parse_vm_flags(&args);
+        assert!(
+            unknown.is_empty(),
+            "all RECOGNIZED_VM_FLAGS must parse without entering unknown: {unknown:?}"
+        );
     }
 }

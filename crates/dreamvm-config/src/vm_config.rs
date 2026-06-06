@@ -761,6 +761,17 @@ pub enum ConfigError {
          \"auto_mint\", \"warn_if_missing\", or \"fail_if_missing\", got {0:?}"
     )]
     BadCookieMode(String),
+    /// A `+`-prefixed vm.args / erl flag was not recognised, and
+    /// `DREAM_STRICT_VM_FLAGS=1` is set.
+    ///
+    /// In normal (non-strict) mode the flag is logged at WARN and ignored.
+    /// In strict mode (`DREAM_STRICT_VM_FLAGS=1`) this error is returned so
+    /// the operator catches typos before the node starts.
+    #[error(
+        "unrecognised vm.args +flag: {0:?} \
+         (hint: set DREAM_STRICT_VM_FLAGS=1 to turn any unrecognised flag into an error)"
+    )]
+    UnrecognizedVmFlag(String),
 }
 
 impl DreamToml {

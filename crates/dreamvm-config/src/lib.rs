@@ -94,7 +94,9 @@ pub use cgroup::{
 pub use hosts_erlang::{HostsErlangError, parse_hosts_erlang, read_hosts_erlang};
 pub use seed::{LoadAppError, SeedError, extract_kernel_sync_nodes, seed_app_env, seed_sys_config};
 pub use sys_config_include::{SysConfigIncludeError, load_sys_config};
-pub use vm_args::{parse_vm_flags, vm_arg_value};
+pub use vm_args::{
+    RECOGNIZED_VM_FLAGS, parse_vm_flags, report_unrecognized_vm_flags, vm_arg_value,
+};
 pub use vm_config::{
     BootConfig, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CookieMode,
     CrashdumpConfig, CrashdumpTable, DistConfig, DistTable, DistTlsParams, DistTlsVerify,

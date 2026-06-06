@@ -1635,7 +1635,7 @@ fn extract_async_threads(args: &DaemonArgs) -> Option<u32> {
 /// | `+Bd/i/c`  | No. Logged; Ctrl-C handler shape fixed at v0.5.            |
 /// | `+W`       | No. Logged; port warning mode not yet wired.               |
 fn configure_vm_flags(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<(), DaemonError> {
-    use dreamvm_config::parse_vm_flags;
+    use dreamvm_config::{parse_vm_flags, report_unrecognized_vm_flags};
     use erly_config::parse_vm_args;
 
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
@@ -1659,15 +1659,11 @@ fn configure_vm_flags(scheduler: &mut Scheduler, args: &DaemonArgs) -> Result<()
     };
     let (vm_flags, unknown) = parse_vm_flags(&synthetic);
 
-    // Warn on unrecognised `+` flags before applying: the operator should see
-    // their flags were received even if they are not (yet) wired. This is the
-    // correct posture per the backlog Chain C unrecognised-flag policy.
-    for name in &unknown {
-        tracing::warn!(
-            flag = %name,
-            "unrecognised +flag in vm.args; accepted and ignored (not yet wired or unsupported)"
-        );
-    }
+    // Warn (or fail in strict mode) on unrecognised `+` flags before applying.
+    // In normal mode each unknown flag is logged at WARN and the node keeps
+    // starting; with DREAM_STRICT_VM_FLAGS=1 the first unknown flag is a hard
+    // error so operator typos are caught before the node starts.
+    report_unrecognized_vm_flags(&unknown).map_err(|e| DaemonError::usage(e.to_string()))?;
 
     // `+S`: scheduler count wins over `dream.toml [scheduler] schedulers` when
     // supplied on the command line (the highest-precedence source). The
