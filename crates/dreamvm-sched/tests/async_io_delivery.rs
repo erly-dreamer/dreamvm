@@ -372,6 +372,7 @@ fn port_stdout_delivered_to_owner_mailbox() {
         eof: false,
         exit_status: false,
         packet: dreamvm_port::PacketMode::Raw,
+        env: vec![],
     };
     let handle = tokio::runtime::Handle::current();
     sched

@@ -270,6 +270,7 @@ mod tests {
             eof: false,
             exit_status: false,
             packet: PacketMode::Raw,
+            env: vec![],
         }
     }
 
@@ -282,6 +283,7 @@ mod tests {
             eof: false,
             exit_status: false,
             packet: PacketMode::Raw,
+            env: vec![],
         }
     }
 

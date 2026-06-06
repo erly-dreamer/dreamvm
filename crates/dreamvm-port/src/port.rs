@@ -136,6 +136,16 @@ pub struct PortConfig {
     ///
     /// OTP: `erts/emulator/beam/io.c` packet-mode read path.
     pub packet: PacketMode,
+
+    /// Environment variables to set or remove in the child process.
+    ///
+    /// Each entry is `(key, Some(value))` to set, or `(key, None)` to remove
+    /// the variable from the inherited environment.
+    ///
+    /// OTP: `{env, [{Key, Val | false}]}` open_port option --
+    /// `erts/preloaded/src/erlang.erl` line 7960 `env` option;
+    /// `erts/emulator/sys/unix/sys_drivers.c` `open_driver` env-handling path.
+    pub env: Vec<(String, Option<String>)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -251,6 +261,22 @@ impl Port {
 
         if let Some(cd) = &config.cd {
             cmd.current_dir(cd);
+        }
+
+        // Apply environment overrides from the `{env, [...]}` option.
+        //
+        // OTP: `erts/emulator/sys/unix/sys_drivers.c` `open_driver` passes
+        // each `{Key, Val}` pair to the child's environment; `{Key, false}`
+        // removes the variable from the inherited set.
+        for (key, val) in &config.env {
+            match val {
+                Some(v) => {
+                    cmd.env(key, v);
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
+            }
         }
 
         // `tokio::process::Command::spawn` is synchronous (it calls
@@ -628,6 +654,7 @@ mod tests {
             eof: false,
             exit_status: false,
             packet: PacketMode::Raw,
+            env: vec![],
         }
     }
 
@@ -733,6 +760,7 @@ mod tests {
             eof: false,
             exit_status: true,
             packet: PacketMode::Raw,
+            env: vec![],
         };
         let id = make_port_id(4);
         let notify = Arc::new(Notify::new());

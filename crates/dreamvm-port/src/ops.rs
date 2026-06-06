@@ -206,6 +206,7 @@ fn parse_port_opts(
     let mut eof = false;
     let mut exit_status = false;
     let mut packet: Option<PacketMode> = None;
+    let mut env: Vec<(String, Option<String>)> = Vec::new();
 
     // Walk the proper list.
     let mut cur = opts;
@@ -223,6 +224,7 @@ fn parse_port_opts(
                     &mut eof,
                     &mut exit_status,
                     &mut packet,
+                    &mut env,
                 )?;
                 cur = tail;
             }
@@ -238,6 +240,7 @@ fn parse_port_opts(
         eof,
         exit_status,
         packet: packet.unwrap_or(PacketMode::Raw),
+        env,
     })
 }
 
@@ -251,6 +254,7 @@ fn parse_one_opt(
     eof: &mut bool,
     exit_status: &mut bool,
     packet: &mut Option<PacketMode>,
+    env: &mut Vec<(String, Option<String>)>,
 ) -> Result<(), Exception> {
     match &opt.0 {
         // Recognised atom options.
@@ -258,6 +262,13 @@ fn parse_one_opt(
             "binary" => *binary_mode = true,
             "eof" => *eof = true,
             "exit_status" => *exit_status = true,
+            // `hide` is a Windows-only option that suppresses the console window.
+            // On Linux it is a documented no-op.
+            //
+            // OTP: `erts/preloaded/src/erlang.erl` line 7960 `hide` option:
+            // "On MS Windows, this option will hide the window of the next
+            //  created process. On other platforms, the option is ignored."
+            "hide" => {}
             // OTP raises badarg on unknown options
             // (`erts/preloaded/src/erlang.erl` line 7960).
             _ => return Err(badarg()),
@@ -283,6 +294,17 @@ fn parse_one_opt(
                 "packet" => {
                     *packet = Some(parse_packet_mode(&elems[1])?);
                 }
+                "env" => {
+                    // `{env, [{Key, Val | false}]}` -- set or remove environment
+                    // variables in the child process.
+                    //
+                    // OTP: `erts/preloaded/src/erlang.erl` line 7960 `env` option:
+                    // "A list of two-tuples, where the first element is the variable
+                    //  name and the second is the value to set it to, or false if the
+                    //  variable is to be unset."
+                    // `erts/emulator/sys/unix/sys_drivers.c` `open_driver` env path.
+                    *env = parse_env_list(&elems[1])?;
+                }
                 // Unknown tuple option -- badarg per OTP.
                 _ => return Err(badarg()),
             }
@@ -291,6 +313,46 @@ fn parse_one_opt(
         _ => return Err(badarg()),
     }
     Ok(())
+}
+
+/// Parse the `{env, KVList}` option value.
+///
+/// `KVList` is a proper list of `{Key, Val}` or `{Key, false}` pairs where
+/// `Key` is a string (binary or charlist) and `Val` is a string or the atom
+/// `false` (which removes the variable from the inherited environment).
+///
+/// Returns a `Vec<(String, Option<String>)>` where `None` means "remove".
+///
+/// OTP: `erts/preloaded/src/erlang.erl` line 7960 `env` option;
+/// `erts/emulator/sys/unix/sys_drivers.c` `open_driver` env-handling path.
+fn parse_env_list(t: &Term) -> Result<Vec<(String, Option<String>)>, Exception> {
+    let mut out = Vec::new();
+    let mut cur = t.clone();
+    loop {
+        match cur.into_repr() {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let (head, tail) = *cell;
+                // Each element must be a 2-tuple `{Key, Val | false}`.
+                let Repr::Tuple(pair) = head.into_repr() else {
+                    return Err(badarg());
+                };
+                if pair.len() != 2 {
+                    return Err(badarg());
+                }
+                let key = term_to_string(&pair[0])?;
+                // Val is either a string (charlist/binary) or the atom `false`.
+                let val = match &pair[1].0 {
+                    Repr::Atom(a) if a.atom().as_str() == "false" => None,
+                    _ => Some(term_to_string(&pair[1])?),
+                };
+                out.push((key, val));
+                cur = tail;
+            }
+            _ => return Err(badarg()), // improper list
+        }
+    }
+    Ok(out)
 }
 
 /// Parse the `{packet, N}` option value.
@@ -796,6 +858,148 @@ mod tests {
             result.is_err(),
             "{{args, [...]}} with spawn must raise badarg"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // hide option
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn open_port_hide_option_is_accepted() {
+        // `hide` is a Windows-only option; on Linux it must be silently accepted
+        // (no badarg).
+        //
+        // OTP: "On other platforms, the option is ignored."
+        // `erts/preloaded/src/erlang.erl` line 7960 `hide` option docs.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term(Repr::Tuple(vec![
+            atom_term("spawn_executable"),
+            Term(Repr::Binary(b"/bin/sh".to_vec())),
+        ]));
+        let hide_opt = atom_term("hide");
+        let opts = Term(Repr::Cons(Box::new((hide_opt, Term(Repr::Nil)))));
+        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        assert!(
+            result.is_ok(),
+            "open_port with hide option must not raise badarg on Linux"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // {env, [...]} option
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn open_port_env_set_var_visible_to_child() {
+        // `open_port({spawn_executable, "/usr/bin/env"}, [{env, [{"DREAM_TEST_VAR", "bar"}]}, {args, []}])`
+        // The child (/usr/bin/env) prints all env vars; we look for DREAM_TEST_VAR=bar.
+        //
+        // OTP: `{env, [{Key, Val}]}` sets environment variables in the child.
+        // `erts/preloaded/src/erlang.erl` line 7960 `env` option.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term(Repr::Tuple(vec![
+            atom_term("spawn_executable"),
+            Term(Repr::Binary(b"/usr/bin/env".to_vec())),
+        ]));
+        // Build [{env, [{"DREAM_TEST_VAR", "bar"}]}]
+        let kv_pair = Term(Repr::Tuple(vec![
+            Term(Repr::Binary(b"DREAM_TEST_VAR".to_vec())),
+            Term(Repr::Binary(b"bar".to_vec())),
+        ]));
+        let kv_list = Term(Repr::Cons(Box::new((kv_pair, Term(Repr::Nil)))));
+        let env_opt = Term(Repr::Tuple(vec![atom_term("env"), kv_list]));
+        let opts = Term(Repr::Cons(Box::new((env_opt, Term(Repr::Nil)))));
+
+        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+            .expect("open_port with env option must succeed");
+
+        // Give the child time to run and produce output.
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let port_id = match &port_term.0 {
+            Repr::Port(p) => p.inner().id(),
+            _ => panic!("expected port"),
+        };
+        let msgs = table.drain_port_messages();
+        let output: Vec<u8> = msgs
+            .into_iter()
+            .filter(|(id, _, _)| id.id() == port_id)
+            .filter_map(|(_, _, m)| {
+                if let crate::port::PortMessage::Data(b) = m {
+                    Some(b)
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .collect();
+        let output_str = String::from_utf8_lossy(&output);
+        assert!(
+            output_str.contains("DREAM_TEST_VAR=bar"),
+            "child env must contain DREAM_TEST_VAR=bar; got: {output_str:?}"
+        );
+        table.close_port(port_id, &handle);
+    }
+
+    #[test]
+    fn open_port_env_false_removes_var() {
+        // PATH is always set in the test-process environment.  Pass
+        // `{env, [{"PATH", false}]}` to remove it from the child's env.
+        // /usr/bin/env prints all vars; PATH must not appear in the output.
+        //
+        // OTP: `{env, [{Key, false}]}` removes the variable from the inherited
+        // environment.  `erts/preloaded/src/erlang.erl` line 7960 `env` option.
+        assert!(
+            std::env::var("PATH").is_ok(),
+            "test precondition: PATH must be set in the test process env"
+        );
+
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term(Repr::Tuple(vec![
+            atom_term("spawn_executable"),
+            Term(Repr::Binary(b"/usr/bin/env".to_vec())),
+        ]));
+        // Build [{env, [{"PATH", false}]}]
+        let kv_pair = Term(Repr::Tuple(vec![
+            Term(Repr::Binary(b"PATH".to_vec())),
+            atom_term("false"),
+        ]));
+        let kv_list = Term(Repr::Cons(Box::new((kv_pair, Term(Repr::Nil)))));
+        let env_opt = Term(Repr::Tuple(vec![atom_term("env"), kv_list]));
+        let opts = Term(Repr::Cons(Box::new((env_opt, Term(Repr::Nil)))));
+
+        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+            .expect("open_port with env false must succeed");
+
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let port_id = match &port_term.0 {
+            Repr::Port(p) => p.inner().id(),
+            _ => panic!("expected port"),
+        };
+        let msgs = table.drain_port_messages();
+        let output: Vec<u8> = msgs
+            .into_iter()
+            .filter(|(id, _, _)| id.id() == port_id)
+            .filter_map(|(_, _, m)| {
+                if let crate::port::PortMessage::Data(b) = m {
+                    Some(b)
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .collect();
+        let output_str = String::from_utf8_lossy(&output);
+        // Each line from /usr/bin/env is "KEY=VALUE"; PATH must not appear.
+        assert!(
+            !output_str.lines().any(|l| l.starts_with("PATH=")),
+            "PATH must not appear in child env after removal; got: {output_str:?}"
+        );
+        table.close_port(port_id, &handle);
     }
 
     // ------------------------------------------------------------------

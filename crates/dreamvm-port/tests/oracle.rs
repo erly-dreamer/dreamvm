@@ -68,6 +68,7 @@ fn make_cat_table() -> (PortTable, erly_symbols::Port, tokio::runtime::Handle) {
         eof: false,
         exit_status: false,
         packet: PacketMode::Raw,
+        env: vec![],
     };
     let port_id = table
         .open_port(&cfg, owner_pid, &handle)
@@ -185,6 +186,7 @@ fn dispatch_tag(tag: &str) -> String {
                 eof: false,
                 exit_status: false,
                 packet: PacketMode::Raw,
+                env: vec![],
             };
             let _port_id = table
                 .open_port(&cfg, owner_pid, &handle)
@@ -289,6 +291,7 @@ fn integration_cat_echo() {
         eof: false,
         exit_status: false,
         packet: dreamvm_port::PacketMode::Raw,
+        env: vec![],
     };
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
     let owner_pid = erly_symbols::Pid::new(node, 42, 0, 0);
