@@ -52,6 +52,7 @@
 //! - Growth table and the 1.3MW inflection -- `erts/emulator/beam/erl_gc.c:265-291`.
 //! - `erts_next_heap_size` binary search -- `erts/emulator/beam/erl_gc.c:310-337`.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use dreamvm_term::Term;
@@ -324,8 +325,15 @@ impl ProcessHeap {
         let mut kept = 0usize;
         let mut dropped = 0usize;
 
+        // Build a HashSet over root references once (O(R)) so each per-term
+        // liveness check is O(1) average rather than O(R) linear scan.
+        // `Term` implements `Hash` + `Eq` under `=:=` semantics; reference
+        // equality is not used here -- structural equality against the root
+        // set is the correct liveness predicate.
+        let live: HashSet<&Term> = roots.iter().collect();
+
         for term in drained {
-            if is_live(&term, roots) {
+            if live.contains(&term) {
                 self.old.push(term);
                 kept += 1;
             } else {
@@ -407,9 +415,13 @@ impl ProcessHeap {
         let mut old_kept = 0usize;
         let mut old_dropped = 0usize;
 
+        // Build the live-set once (O(R)) before the candidate scan so each
+        // per-term lookup is O(1) average rather than O(R).
+        let live: HashSet<&Term> = roots.iter().collect();
+
         for (i, term) in candidates.into_iter().enumerate() {
             let was_young = i < young_before;
-            if is_live(&term, roots) {
+            if live.contains(&term) {
                 new_old.push(term);
                 if was_young {
                     young_kept += 1;
@@ -494,29 +506,6 @@ impl Default for ProcessHeap {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Determine whether `term` is reachable from `roots`.
-///
-/// At v0.2 the root set is a flat slice of `Term` values that the
-/// interpreter passes to the GC. A heap term is live if it equals any
-/// root under `Term::eq` (`=:=` semantics).
-///
-/// ## v0.2 limitation
-///
-/// This is a flat equality check, not a full recursive reachability walk.
-/// It is correct when heap terms are *top-level* (i.e., the interpreter
-/// always hands the GC the exact term values it allocated, not sub-terms
-/// of larger structures). This holds at v0.2 because `ProcessHeap::alloc`
-/// receives whole `Term` values. Sub-term sharing (e.g., pointing into the
-/// interior of a tuple) requires a real tracing GC with forwarding pointers,
-/// which is the `unsafe` question surfaced in the scope doc.
-///
-/// When `dreamvm-process` (B1) is built, the root set will be constructed
-/// from the interpreter's register file and stack slots -- all of which
-/// are whole `Term` values -- so this flat check remains correct.
-fn is_live(term: &Term, roots: &[Term]) -> bool {
-    roots.iter().any(|r| r == term)
-}
 
 /// Find the next heap size equal to or greater than `size`.
 ///

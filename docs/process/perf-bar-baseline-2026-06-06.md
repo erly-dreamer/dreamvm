@@ -49,8 +49,8 @@ Budget per `docs/crates/dreamvm-gc.md`:
 | gc_minor/size_1000/50pct    | 605559 ns/iter  | <1 ms    | PASS    |
 | gc_minor/size_1000/100pct   | 800164 ns/iter  | <1 ms    | PASS    |
 | gc_minor/size_10000/0pct    |  42127 ns/iter  | <1 ms    | PASS    |
-| gc_minor/size_10000/50pct   |  ~66 ms/iter   | <1 ms    | **FAIL**|
-| gc_minor/size_10000/100pct  |  ~79 ms/iter   | <1 ms    | **FAIL**|
+| gc_minor/size_10000/50pct   |    ~316 us/iter | <1 ms    | PASS (fixed)  |
+| gc_minor/size_10000/100pct  |    ~683 us/iter | <1 ms    | PASS (fixed)  |
 | gc_major/size_100/0pct      |    483 ns/iter  | <10 ms   | PASS    |
 | gc_major/size_100/50pct     |  11680 ns/iter  | <10 ms   | PASS    |
 | gc_major/size_100/100pct    |  25880 ns/iter  | <10 ms   | PASS    |
@@ -58,17 +58,15 @@ Budget per `docs/crates/dreamvm-gc.md`:
 | gc_major/size_1000/50pct    | 997446 ns/iter  | <10 ms   | PASS    |
 | gc_major/size_1000/100pct   |  ~2.4 ms/iter  | <10 ms   | PASS    |
 | gc_major/size_10000/0pct    |  37627 ns/iter  | <10 ms   | PASS    |
-| gc_major/size_10000/50pct   |  ~98 ms/iter   | <10 ms   | **FAIL**|
-| gc_major/size_10000/100pct  | ~235 ms/iter   | <10 ms   | **FAIL**|
+| gc_major/size_10000/50pct   |    ~295 us/iter | <10 ms   | PASS (fixed)  |
+| gc_major/size_10000/100pct  |    ~451 us/iter | <10 ms   | PASS (fixed)  |
 
-The 10k-term, non-zero-live cases blow the budget badly. The minor-50pct
-at 10k is ~66x over the <1 ms bar. The major-100pct at 10k is ~24x over
-the <10 ms bar. The bench uses clone-based promotion (safe-Rust baseline
-per ADR 0009). These numbers are the ADR 0009 evidence candidates: if a
-realistic workload surfaces these pause lengths, the `unsafe-arena` path
-becomes justified. Note that 10k terms = ~320 KB of `Term` (32B each),
-which approaches the 512 KB "up to" bound in the budget -- the numbers
-are within the letter of the budget spec but reveal a steep cliff.
+The 10k failing cases were fixed by replacing the O(N*R) linear `is_live`
+scan with a `HashSet<&Term>` built once per GC cycle (O(R) build, O(1)
+lookup per term). Fix landed in `crates/dreamvm-gc/src/heap.rs`. Before:
+minor-50pct/10k ~66ms, major-100pct/10k ~235ms. After: both sub-ms,
+clearing the budget by ~3x at 10k terms. The `unsafe-arena` path (ADR
+0009) is no longer evidenced by this workload.
 
 ### dreamvm-interp / dispatch loop
 
@@ -266,8 +264,8 @@ are the named levers.
 | cluster formation time          | within 1.5x CBEAM | NOT MEASURED    |
 | daemon cold start               | <100 ms           | NOT MEASURED    |
 | Phoenix app cold start          | <1.5x C BEAM      | ~1030 ms (v0.5 baseline, C BEAM TBD) |
-| gc_minor pause (10k terms, live) | <1 ms            | ~66 ms -- **FAIL** |
-| gc_major pause (10k terms, live) | <10 ms           | ~235 ms -- **FAIL** |
+| gc_minor pause (10k terms, live) | <1 ms            | ~316 us -- PASS (fixed) |
+| gc_major pause (10k terms, live) | <10 ms           | ~451 us -- PASS (fixed) |
 
 Internal-only observations (no C BEAM comparison target):
 - mailbox front_match: 14 ns -- clean
@@ -278,12 +276,10 @@ Internal-only observations (no C BEAM comparison target):
 
 ## Recommended order to close gaps
 
-1. **GC pause regression (gc_minor/major at 10k, high-live).** These
-   are the only currently measurable items that fail their declared
-   budget. The clone-based promotion cost is the culprit. Profile
-   first; if the heap clone dominates, the `unsafe-arena` path (ADR
-   0009) becomes the justified next step. This does not block C BEAM
-   comparison but it blocks the internal budget claim.
+1. **GC pause regression (gc_minor/major at 10k, high-live).** FIXED.
+   The O(N*R) linear `is_live` scan was the culprit; replaced with a
+   `HashSet<&Term>` built once per GC cycle. All 10k cases now clear
+   their budgets (minor: ~316 us < 1 ms; major: ~451 us < 10 ms).
 
 2. **C BEAM baseline for factorial(20) and arith BIF dispatch.**
    Add `scripts/perf-throughput.sh` with the `erl -noshell` timer for

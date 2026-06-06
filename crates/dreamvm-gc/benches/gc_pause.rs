@@ -4,8 +4,8 @@
 //
 //   gc_minor  -- Minor GC (young-gen promotion) across young heap sizes of
 //                100, 1000, and 10000 terms, at 0%, 50%, and 100% live.
-//                Measures the clone-based promotion cost and the linear root-set
-//                scan that is the v0.2 liveness oracle.
+//                Measures the clone-based promotion cost; the liveness check
+//                is a HashSet lookup (O(1) per term, O(R) one-time build).
 //
 //   gc_major  -- Major (full) GC: both young and old generations collected.
 //                Same heap sizes and live fractions as above.
