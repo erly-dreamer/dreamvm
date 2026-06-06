@@ -164,7 +164,7 @@ pub fn calendar_to_posix(y: i64, m: u32, d: u32, h: u32, mi: u32, s: u32) -> i64
 // ---------------------------------------------------------------------------
 
 /// Current OS wall-clock time in microseconds since Unix epoch.
-fn os_system_time_us() -> i64 {
+pub(crate) fn os_system_time_us() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -177,7 +177,9 @@ fn os_system_time_us() -> i64 {
 ///
 /// OTP `bif.c` `time_to_timeval`: `tv.tv_sec = Time / 1000000`,
 /// `tv.tv_usec = Time % 1000000`. Same for `now/0` and `timestamp/0`.
-fn us_to_triple(us: i64) -> (i64, i64, i64) {
+///
+/// Used by `os:timestamp/0` in `stdlib.rs` via `crate::time_calendar`.
+pub(crate) fn us_to_triple(us: i64) -> (i64, i64, i64) {
     let mega = us / 1_000_000_000_000;
     let rest = us % 1_000_000_000_000;
     let secs = rest / 1_000_000;

@@ -4085,6 +4085,35 @@ pub fn bif_os_type_0() -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// os:timestamp/0 -- wall-clock {MegaSecs, Secs, MicroSecs}
+// ---------------------------------------------------------------------------
+
+/// `os:timestamp/0` -- current wall-clock as `{MegaSecs, Secs, MicroSecs}`.
+///
+/// `os:timestamp/0` is defined in OTP as a NIF stub
+/// (`lib/kernel/src/os.erl:284`: `timestamp() -> erlang:nif_error(undef).`)
+/// backed by the same POSIX `clock_gettime` path as `erlang:timestamp/0`.
+/// OTP docs: "equivalent to `erlang:timestamp/0`; the return value is the
+/// same type and has the same resolution."
+///
+/// DREAM has no NIF runtime; calling `os.beam`'s stub would crash with
+/// `error:undef`. This native BIF intercepts the call and returns the same
+/// `{MegaSecs, Secs, MicroSecs}` triple `erlang:timestamp/0` produces.
+///
+/// OTP source: `lib/kernel/src/os.erl:281-284` (spec + NIF stub).
+/// Same shape: `erlang:timestamp/0` in `erts/preloaded/src/erlang.erl`.
+#[dreamvm_bif_macro::bif(module = "os", name = "timestamp", arity = 0, cost = 2)]
+pub fn bif_os_timestamp_0() -> Result<Term, Exception> {
+    let us = crate::time_calendar::os_system_time_us();
+    let (mega, secs, micros) = crate::time_calendar::us_to_triple(us);
+    Ok(Term(Repr::Tuple(vec![
+        Term(Repr::Int(mega)),
+        Term(Repr::Int(secs)),
+        Term(Repr::Int(micros)),
+    ])))
+}
+
+// ---------------------------------------------------------------------------
 // os:getpid/0 -- OS process identifier as a charlist
 // ---------------------------------------------------------------------------
 
@@ -6170,5 +6199,37 @@ mod phase4_iter_tests {
         let digits: Vec<i64> = "Base36IsFun".bytes().map(|b| b as i64).collect();
         let r = bif_list_to_integer_2_inner(list_of_ints(&digits), Term::int(36)).unwrap();
         assert_eq!(r, Term::int(41313437507787071i64));
+    }
+
+    // ---- os:timestamp/0 ----
+
+    #[test]
+    fn os_timestamp_0_returns_three_int_tuple() {
+        // os:timestamp/0 must return the same {MegaSecs, Secs, MicroSecs}
+        // 3-tuple shape as erlang:timestamp/0.
+        // OTP source: lib/kernel/src/os.erl:281-284 (NIF stub spec).
+        let t = bif_os_timestamp_0_inner().expect("os:timestamp/0 must not fail");
+        let Repr::Tuple(elems) = &t.0 else {
+            panic!("os:timestamp/0 must return a tuple, got {:?}", t);
+        };
+        assert_eq!(elems.len(), 3, "os:timestamp/0 must be a 3-tuple");
+        for e in elems {
+            assert!(
+                matches!(e.0, Repr::Int(_)),
+                "each element of os:timestamp/0 must be an integer, got {:?}",
+                e
+            );
+        }
+    }
+
+    #[test]
+    fn os_timestamp_0_megasecs_positive() {
+        // We are well past year 2000; MegaSecs >= 1.
+        let t = bif_os_timestamp_0_inner().expect("os:timestamp/0 ok");
+        let Repr::Tuple(elems) = &t.0 else { panic!() };
+        let Repr::Int(mega) = &elems[0].0 else {
+            panic!("MegaSecs not Int")
+        };
+        assert!(*mega >= 1, "os:timestamp/0 MegaSecs must be >= 1 post-2000");
     }
 }
