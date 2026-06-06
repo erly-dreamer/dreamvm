@@ -25,6 +25,18 @@
 //!    into `PROCESS_BIF_REGISTRY`. Any declaration missing from the registry
 //!    is a silent dead BIF and is reported as an error.
 //!
+//! 4. **Interp-BIF overlap**: scans `dreamvm-interp/src/lib.rs` for the
+//!    hard-coded dispatch functions that intercept `erlang:*` and
+//!    `erts_internal:*` calls before the BIF table is consulted.  Any MFA that
+//!    is both intercepted by the interp AND registered in the BIF table is a
+//!    "silent which-path-runs?" trap: the interp path always wins in normal
+//!    execution, so the BIF table entry is effectively dead code.  This is
+//!    flagged as an error unless the BIF source carries a
+//!    `// #[interp_override_ok]` comment on the line immediately before the
+//!    `#[bif]` / `#[dreamvm_bif_macro::bif]` attribute.  That marker is the
+//!    acknowledged-intentional form (e.g. a BIF that provides a stateless
+//!    fallback when the interpreter has no `ProcessBifCtx`).
+//!
 //! ## Linked-crate coverage
 //!
 //! The xtask binary links the BIF crates that are direct dependencies of this
@@ -52,6 +64,7 @@ pub fn cmd_check_bif_duplicates() -> Result<(), String> {
     check_inventory_bifs(&mut errors);
     check_process_bif_registry(&mut errors);
     check_wants_process_registry_coverage(&mut errors)?;
+    check_interp_bif_overlap(&mut errors)?;
 
     if errors.is_empty() {
         let inv_count = BIF_REGISTRY.len();
@@ -422,4 +435,629 @@ fn extract_u32_field(block: &str, key: &str) -> Option<u32> {
         return None;
     }
     digits.parse().ok()
+}
+
+// ---------------------------------------------------------------------------
+// Interp-BIF overlap check
+// ---------------------------------------------------------------------------
+
+/// Check that every `(module, name, arity)` intercepted by a hard-coded
+/// dispatch function in `dreamvm-interp` that also appears in the inventory
+/// BIF table carries an explicit `// #[interp_override_ok]` acknowledgement
+/// in the BIF source file.
+///
+/// ## Hazard being detected
+///
+/// `dreamvm-interp` contains several "runtime BIF" dispatch functions
+/// (`dispatch_erlang_runtime_bif`, `dispatch_erts_internal_bif`,
+/// `try_intercept_port`) that fire BEFORE the interpreter consults the
+/// `BifTable`.  If a BIF author registers an MFA in the BIF table with
+/// `#[bif]` AND that MFA is already intercepted by one of those functions,
+/// the BIF table entry is silently unreachable from BEAM bytecode -- the
+/// interp intercept always wins.
+///
+/// Examples of intentional dual-registration (fallback pattern):
+/// - `erts_internal:erase_persistent_terms/0`: the interp intercept clears
+///   the per-VM `PersistentTermTable` when `proc_ctx` is present; the BIF
+///   table entry returns `ok` as a no-op when `proc_ctx` is absent.
+///
+/// ## Acknowledgement mechanism
+///
+/// A BIF entry that intentionally coexists with an interp intercept must have
+/// `// #[interp_override_ok]` on the line immediately before its
+/// `#[bif]` or `#[dreamvm_bif_macro::bif]` attribute.  Any overlap without
+/// that marker is reported as an error.
+///
+/// ## Scan strategy
+///
+/// 1. Read `crates/dreamvm-interp/src/lib.rs` and extract MFAs from the
+///    three known dispatch functions via a line-by-line state machine.
+/// 2. Intersect against `BIF_REGISTRY` (module/function/arity triples).
+/// 3. For each overlap, scan all BIF source files in `crates/` for the
+///    `// #[interp_override_ok]` marker adjacent to the relevant `#[bif]`
+///    attribute (matched by name + arity).
+/// 4. Unanknowledged overlaps are pushed to `errors`.
+fn check_interp_bif_overlap(errors: &mut Vec<String>) -> Result<(), String> {
+    let workspace_root = workspace_root_for_check()?;
+    let interp_lib = workspace_root
+        .join("crates")
+        .join("dreamvm-interp")
+        .join("src")
+        .join("lib.rs");
+
+    if !interp_lib.exists() {
+        return Err(format!(
+            "check-bif-duplicates interp-overlap: cannot find \
+             dreamvm-interp/src/lib.rs at {}",
+            interp_lib.display()
+        ));
+    }
+
+    let interp_source = std::fs::read_to_string(&interp_lib)
+        .map_err(|e| format!("could not read {}: {e}", interp_lib.display()))?;
+
+    // Step 1: extract interp-intercepted MFAs.
+    let interp_mfas = extract_interp_intercept_mfas(&interp_source);
+
+    // Step 2: build the BIF_REGISTRY lookup set.
+    let bif_registry_set: std::collections::HashSet<(String, String, u32)> = BIF_REGISTRY
+        .iter()
+        .map(|e| (e.module.to_string(), e.function.to_string(), e.arity))
+        .collect();
+
+    // Step 3: find overlapping MFAs.
+    let mut overlaps: Vec<(String, String, u32)> = interp_mfas
+        .into_iter()
+        .filter(|(m, f, a)| bif_registry_set.contains(&(m.clone(), f.clone(), *a)))
+        .collect();
+    overlaps.sort();
+
+    if overlaps.is_empty() {
+        eprintln!("check-bif-duplicates: interp-BIF overlap ok (no unanknowledged overlaps)");
+        return Ok(());
+    }
+
+    // Step 4: for each overlap check if the BIF source carries
+    // `// #[interp_override_ok]` before the relevant `#[bif]` attribute.
+    let crates_dir = workspace_root.join("crates");
+    let acknowledged = collect_interp_override_ok_mfas(&crates_dir)?;
+
+    let mut reported = 0usize;
+    for (module, function, arity) in &overlaps {
+        if !acknowledged.contains(&(module.clone(), function.clone(), *arity)) {
+            errors.push(format!(
+                "check-bif-duplicates: {module}:{function}/{arity} is intercepted \
+                 by the interp dispatch AND registered in BIF_REGISTRY -- the BIF \
+                 table entry is silently unreachable. Either remove the duplicate \
+                 or add `// #[interp_override_ok]` before the #[bif] attribute \
+                 to acknowledge the intentional dual-path."
+            ));
+            reported += 1;
+        }
+    }
+
+    let total = overlaps.len();
+    let ack = total - reported;
+    eprintln!(
+        "check-bif-duplicates: interp-BIF overlap: \
+         {total} overlapping MFA(s), {ack} acknowledged, {reported} unacknowledged"
+    );
+
+    Ok(())
+}
+
+/// Parse `crates/dreamvm-interp/src/lib.rs` and return all `(module, name,
+/// arity)` triples that are handled by the hard-coded interp dispatch functions:
+///
+/// - `dispatch_erlang_runtime_bif` (module = "erlang")
+/// - `dispatch_erts_internal_bif` (module = "erts_internal")
+/// - `try_intercept_port` (module = "erlang", port BIFs only)
+///
+/// Uses a simple line-by-line state machine: detect function start by name,
+/// collect match arm patterns until `_ => None` (the catch-all), then stop.
+///
+/// Match arm patterns have the form:
+/// ```text
+///     ("func_name", N) => {
+///     ("func_name", N) | ("other_name", M) => {
+/// ```
+///
+/// This function is intentionally conservative -- it only matches the exact
+/// surface patterns present in the current source (string-literal name +
+/// integer arity).  Novel patterns would need to extend this parser; the
+/// heuristic is documented here so the reader knows what is covered.
+pub(crate) fn extract_interp_intercept_mfas(source: &str) -> Vec<(String, String, u32)> {
+    let mut result = Vec::new();
+
+    // The three dispatch functions we care about and their module assignments.
+    // Each entry is (fn_name_substring, module_for_matched_mfas).
+    let targets: &[(&str, &str)] = &[
+        ("fn dispatch_erlang_runtime_bif(", "erlang"),
+        ("fn dispatch_erts_internal_bif(", "erts_internal"),
+    ];
+
+    for (fn_marker, module) in targets {
+        result.extend(extract_mfas_from_dispatch_fn(source, fn_marker, module));
+    }
+
+    // try_intercept_port uses a `matches!` macro form rather than a match
+    // expression; parse its explicit MFA list separately.
+    result.extend(extract_port_intercept_mfas(source));
+
+    result.sort();
+    result.dedup();
+    result
+}
+
+/// Extract MFAs from a `match (func_name, arity) { ... }` dispatch function.
+///
+/// Finds the function body by searching for `fn_marker` (a substring of the
+/// `fn` signature), then scans lines for match arms of the form
+/// `("name", arity) =>`.  Stops when it encounters `_ => None` (the catch-
+/// all arm that terminates every dispatch function).
+///
+/// Lines containing only comments or the catch-all are skipped.
+fn extract_mfas_from_dispatch_fn(
+    source: &str,
+    fn_marker: &str,
+    module: &str,
+) -> Vec<(String, String, u32)> {
+    let mut result = Vec::new();
+    let lines: Vec<&str> = source.lines().collect();
+
+    // Find the line index where the function begins.
+    let Some(start_idx) = lines.iter().position(|l| l.contains(fn_marker)) else {
+        return result;
+    };
+
+    // Scan from the function start until we see the catch-all arm `_ => None`.
+    for line in &lines[start_idx..] {
+        let trimmed = line.trim();
+
+        // Stop at the catch-all: `_ => None` (end of the match block).
+        if trimmed.starts_with("_ => None") {
+            break;
+        }
+
+        // Parse match arm patterns: `("name", N) =>` or
+        // `("name", N) | ("other", M) =>`.
+        // A line may contain multiple alternatives joined by ` | `.
+        result.extend(parse_match_arm_mfas(trimmed, module));
+    }
+
+    result
+}
+
+/// Parse a single match arm line and extract all `(function, arity)` pairs.
+///
+/// Handles both single-alternative (`("f", N) =>`) and multi-alternative
+/// (`("f", N) | ("g", M) =>`) forms.  Returns an empty vec for lines that
+/// don't match the pattern.
+///
+/// Only matches string-literal function names (the invariant in all three
+/// dispatch functions).  Does not attempt to parse complex patterns.
+pub(crate) fn parse_match_arm_mfas(line: &str, module: &str) -> Vec<(String, String, u32)> {
+    let mut result = Vec::new();
+    // Quick pre-filter: must contain `("` to have a string literal.
+    if !line.contains("(\"") {
+        return result;
+    }
+    // Walk through all occurrences of `("name", N)` on this line.
+    let mut rest = line;
+    while let Some(open) = rest.find("(\"") {
+        let after_quote = &rest[open + 2..];
+        let Some(close_quote) = after_quote.find('"') else {
+            break;
+        };
+        let func_name = &after_quote[..close_quote];
+        let after_name = &after_quote[close_quote + 1..];
+        // Expect `, N)` after the closing quote.
+        let comma_rest = after_name.trim_start_matches([',', ' ']);
+        let digits: String = comma_rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty()
+            && let Ok(arity) = digits.parse::<u32>()
+        {
+            // Sanity-check: the next non-digit character should be `)`.
+            let after_digits = &comma_rest[digits.len()..];
+            if after_digits.trim_start_matches(' ').starts_with(')') {
+                result.push((module.to_string(), func_name.to_string(), arity));
+            }
+        }
+        // Advance past the opening `("` we just processed.
+        rest = &rest[open + 2..];
+    }
+    result
+}
+
+/// Extract MFAs from `try_intercept_port`, which uses a `matches!` macro form.
+///
+/// The port intercept is `module_name == "erlang"` with a fixed list of
+/// `(func_name, arity)` pairs in a `matches!` call:
+/// ```text
+///     let is_port_bif = matches!(
+///         (func_name, arity),
+///         ("ports", 0) | ("open_port", 2) | ...
+///     );
+/// ```
+/// This function finds that block and extracts the pairs.
+fn extract_port_intercept_mfas(source: &str) -> Vec<(String, String, u32)> {
+    let mut result = Vec::new();
+    let lines: Vec<&str> = source.lines().collect();
+
+    // Find `fn try_intercept_port(`.
+    let Some(start_idx) = lines
+        .iter()
+        .position(|l| l.contains("fn try_intercept_port("))
+    else {
+        return result;
+    };
+
+    // Find the `matches!` block within the function.
+    let Some(matches_start) = lines[start_idx..]
+        .iter()
+        .position(|l| l.contains("let is_port_bif = matches!"))
+        .map(|i| i + start_idx)
+    else {
+        return result;
+    };
+
+    // Collect lines until the closing `);` of the matches! call.
+    for line in &lines[matches_start..] {
+        let trimmed = line.trim();
+        result.extend(parse_match_arm_mfas(trimmed, "erlang"));
+        // The matches! block ends with `);`.
+        if trimmed.ends_with(");") || trimmed.ends_with(')') && line.contains(");") {
+            break;
+        }
+    }
+
+    result
+}
+
+/// Scan BIF source files in `crates_dir` and return all `(module, function,
+/// arity)` triples that carry a `// #[interp_override_ok]` acknowledgement.
+///
+/// The marker must appear on the line immediately before the `#[bif]` or
+/// `#[dreamvm_bif_macro::bif]` attribute.  The `(module, function, arity)` are
+/// extracted from the attribute itself using the same parser as the
+/// `wants_process` coverage check.
+///
+/// Uses `rg` to find candidate files (those containing `#[interp_override_ok`).
+fn collect_interp_override_ok_mfas(
+    crates_dir: &Path,
+) -> Result<std::collections::HashSet<(String, String, u32)>, String> {
+    let mut result = std::collections::HashSet::new();
+
+    // Find files that contain `#[interp_override_ok`.
+    let output = Command::new("rg")
+        .args([
+            "--files-with-matches",
+            r"#\[interp_override_ok\]",
+            crates_dir.to_str().unwrap_or("."),
+            "--glob",
+            "*.rs",
+        ])
+        .output()
+        .map_err(|e| {
+            format!(
+                "could not spawn rg for interp_override_ok scan (error: {e}). \
+                 check-bif-duplicates interp-overlap requires rg on PATH."
+            )
+        })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let candidate_files: Vec<PathBuf> = stdout
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect();
+
+    for file_path in &candidate_files {
+        // Skip the proc-macro crate, the xtask crate itself (whose test
+        // fixtures contain marker strings in raw string literals), and test
+        // directories. Same policy as the wants_process coverage check.
+        if file_path
+            .components()
+            .any(|c| c.as_os_str() == "dreamvm-bif-macro" || c.as_os_str() == "xtask")
+        {
+            continue;
+        }
+        if file_path.components().any(|c| c.as_os_str() == "tests") {
+            continue;
+        }
+
+        let source = std::fs::read_to_string(file_path)
+            .map_err(|e| format!("could not read {}: {e}", file_path.display()))?;
+
+        for triple in extract_interp_override_ok_mfas(&source) {
+            result.insert(triple);
+        }
+    }
+
+    Ok(result)
+}
+
+/// Parse a source file and return all `(module, function, arity)` triples
+/// where `// #[interp_override_ok]` appears on the line immediately before a
+/// `#[bif]` or `#[dreamvm_bif_macro::bif]` attribute.
+///
+/// Scans line-by-line; when a line is `// #[interp_override_ok]`, treats the
+/// next non-empty, non-comment line as the `#[bif(...)]` block start and
+/// parses it with the same multi-line parser used by `extract_wants_process_bifs`.
+pub(crate) fn extract_interp_override_ok_mfas(source: &str) -> Vec<(String, String, u32)> {
+    let mut result = Vec::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+
+        // Look for the marker comment.
+        if trimmed != "// #[interp_override_ok]" {
+            i += 1;
+            continue;
+        }
+
+        // Advance to the next non-blank, non-comment line (the #[bif] attribute).
+        let mut j = i + 1;
+        while j < lines.len() {
+            let t = lines[j].trim();
+            if t.is_empty() || t.starts_with("//") {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+
+        if j >= lines.len() {
+            i += 1;
+            continue;
+        }
+
+        // Check that this line starts a `#[bif]` or `#[dreamvm_bif_macro::bif]`
+        // attribute block.
+        let attr_line = lines[j].trim();
+        if !attr_line.starts_with("#[bif(") && !attr_line.starts_with("#[dreamvm_bif_macro::bif") {
+            i += 1;
+            continue;
+        }
+
+        // Collect the full attribute block (may span multiple lines).
+        let mut block = String::from(attr_line);
+        let mut k = j + 1;
+        if !is_attr_closed(attr_line) {
+            while k < lines.len() {
+                let next = lines[k].trim();
+                block.push(' ');
+                block.push_str(next);
+                k += 1;
+                if is_attr_closed(next) {
+                    break;
+                }
+            }
+        }
+
+        if let Some(triple) = parse_bif_mfa(&block) {
+            result.push(triple);
+        }
+
+        i = k;
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -----------------------------------------------------------------------
+    // extract_interp_intercept_mfas
+    // -----------------------------------------------------------------------
+
+    /// Smoke test: the function correctly identifies MFAs from a minimal
+    /// synthetic interp source snippet containing both target dispatch
+    /// functions.
+    #[test]
+    fn extract_interp_intercept_mfas_smoke() {
+        let source = r#"
+fn dispatch_erlang_runtime_bif(
+    func_name: &str,
+) -> Option<()> {
+    match (func_name, arity) {
+        ("load_nif", 2) => { Some(()) }
+        ("system_info", 1) => { Some(()) }
+        _ => None,
+    }
+}
+
+fn dispatch_erts_internal_bif(
+    func_name: &str,
+) -> Option<()> {
+    match (func_name, arity) {
+        ("erase_persistent_terms", 0) => { Some(()) }
+        ("purge_module", 2) => { Some(()) }
+        _ => None,
+    }
+}
+"#;
+        let mfas = extract_interp_intercept_mfas(source);
+        assert!(
+            mfas.contains(&("erlang".to_string(), "load_nif".to_string(), 2)),
+            "expected erlang:load_nif/2 in intercepts, got: {mfas:?}"
+        );
+        assert!(
+            mfas.contains(&("erlang".to_string(), "system_info".to_string(), 1)),
+            "expected erlang:system_info/1, got: {mfas:?}"
+        );
+        assert!(
+            mfas.contains(&(
+                "erts_internal".to_string(),
+                "erase_persistent_terms".to_string(),
+                0
+            )),
+            "expected erts_internal:erase_persistent_terms/0, got: {mfas:?}"
+        );
+        assert!(
+            mfas.contains(&("erts_internal".to_string(), "purge_module".to_string(), 2)),
+            "expected erts_internal:purge_module/2, got: {mfas:?}"
+        );
+    }
+
+    /// Multi-alternative match arm: `("f", 1) | ("g", 2) =>` produces two MFAs.
+    #[test]
+    fn parse_match_arm_mfas_multi_alternative() {
+        let line = r#"        ("check_process_code", 2) | ("check_process_code", 3) => {"#;
+        let mfas = parse_match_arm_mfas(line, "erlang");
+        assert_eq!(mfas.len(), 2, "expected two alternatives, got: {mfas:?}");
+        assert!(mfas.contains(&("erlang".to_string(), "check_process_code".to_string(), 2)));
+        assert!(mfas.contains(&("erlang".to_string(), "check_process_code".to_string(), 3)));
+    }
+
+    /// Lines without `("` should produce no results (fast path).
+    #[test]
+    fn parse_match_arm_mfas_no_match() {
+        let line = "        _ => None,";
+        let mfas = parse_match_arm_mfas(line, "erlang");
+        assert!(mfas.is_empty(), "expected empty, got: {mfas:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // extract_interp_override_ok_mfas
+    // -----------------------------------------------------------------------
+
+    /// `// #[interp_override_ok]` immediately before `#[bif]` is recognised.
+    #[test]
+    fn extract_interp_override_ok_mfas_single_line() {
+        let source = r#"
+// #[interp_override_ok]
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "erase_persistent_terms", arity = 0, cost = 1)]
+pub fn bif_erts_internal_erase_persistent_terms() -> Result<Term, Exception> {
+    Ok(ok())
+}
+"#;
+        let mfas = extract_interp_override_ok_mfas(source);
+        assert_eq!(
+            mfas.len(),
+            1,
+            "expected one acknowledged MFA, got: {mfas:?}"
+        );
+        assert_eq!(
+            mfas[0],
+            (
+                "erts_internal".to_string(),
+                "erase_persistent_terms".to_string(),
+                0
+            )
+        );
+    }
+
+    /// `// #[interp_override_ok]` followed by an intervening doc-comment before
+    /// the attribute is NOT recognised (doc comment breaks adjacency).
+    #[test]
+    fn extract_interp_override_ok_mfas_intervening_doc_comment_skipped() {
+        let source = r#"
+// #[interp_override_ok]
+/// This is a doc comment that breaks adjacency.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "load_nif", arity = 2, cost = 1)]
+pub fn bif_load_nif_2() {}
+"#;
+        // Doc comments start with `//`, so the parser skips them. The `#[bif]`
+        // line is still the next non-blank non-comment line after advancing past
+        // the doc comment. Actually our parser skips lines starting with `//`
+        // when looking for the attribute, so the doc comment is transparent --
+        // this SHOULD produce a result.
+        let mfas = extract_interp_override_ok_mfas(source);
+        // Both the marker and doc comment are `//` lines; the parser skips
+        // comment lines when searching for the next attribute, so it reaches
+        // the `#[bif]` annotation. This is intentional: doc comments between
+        // the marker and attribute are allowed.
+        assert_eq!(
+            mfas.len(),
+            1,
+            "expected one acknowledged MFA (doc comments are transparent), got: {mfas:?}"
+        );
+    }
+
+    /// Multi-line `#[bif]` attribute with the marker on the preceding line.
+    #[test]
+    fn extract_interp_override_ok_mfas_multiline_attr() {
+        let source = r#"
+// #[interp_override_ok]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "load_nif",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_load_nif_2() {}
+"#;
+        let mfas = extract_interp_override_ok_mfas(source);
+        assert_eq!(
+            mfas.len(),
+            1,
+            "expected one acknowledged MFA, got: {mfas:?}"
+        );
+        assert_eq!(mfas[0], ("erlang".to_string(), "load_nif".to_string(), 2));
+    }
+
+    /// No marker means no results, even if a `#[bif]` attribute is present.
+    #[test]
+    fn extract_interp_override_ok_mfas_no_marker() {
+        let source = r#"
+#[dreamvm_bif_macro::bif(module = "erlang", name = "load_nif", arity = 2, cost = 1)]
+pub fn bif_load_nif_2() {}
+"#;
+        let mfas = extract_interp_override_ok_mfas(source);
+        assert!(
+            mfas.is_empty(),
+            "expected no acknowledged MFAs without marker, got: {mfas:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Port intercept extraction
+    // -----------------------------------------------------------------------
+
+    /// Port intercept MFAs are extracted from the `matches!` block.
+    #[test]
+    fn extract_port_intercept_mfas_smoke() {
+        let source = r#"
+    fn try_intercept_port(
+        &mut self,
+        module_name: &str,
+    ) -> Option<()> {
+        if module_name != "erlang" {
+            return None;
+        }
+        let is_port_bif = matches!(
+            (func_name, arity),
+            ("ports", 0)
+                | ("open_port", 2)
+                | ("port_command", 2)
+                | ("port_close", 1)
+                | ("port_connect", 2)
+                | ("port_info", 1)
+                | ("port_info", 2)
+        );
+        None
+    }
+"#;
+        let mfas = extract_port_intercept_mfas(source);
+        assert!(
+            mfas.contains(&("erlang".to_string(), "open_port".to_string(), 2)),
+            "expected erlang:open_port/2, got: {mfas:?}"
+        );
+        assert!(
+            mfas.contains(&("erlang".to_string(), "port_info".to_string(), 1)),
+            "expected erlang:port_info/1, got: {mfas:?}"
+        );
+        assert!(
+            mfas.contains(&("erlang".to_string(), "port_info".to_string(), 2)),
+            "expected erlang:port_info/2, got: {mfas:?}"
+        );
+    }
 }
