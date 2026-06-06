@@ -38,3 +38,4 @@ cached_atom!(atom_etimedout, "etimedout");
 cached_atom!(atom_enotconn, "enotconn");
 cached_atom!(atom_eacces, "eacces");
 cached_atom!(atom_infinity, "infinity");
+cached_atom!(atom_inet_async, "inet_async");

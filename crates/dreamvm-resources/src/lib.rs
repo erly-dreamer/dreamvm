@@ -47,6 +47,7 @@ pub mod async_bif;
 pub mod dist_inbox;
 mod erased;
 mod error;
+pub mod inet_async_inbox;
 mod resource;
 mod resource_ref;
 pub mod socket_delivery;
@@ -56,6 +57,7 @@ pub use dist_inbox::{
     DistInboxSender,
 };
 pub use error::ResourceError;
+pub use inet_async_inbox::InetAsyncCompletion;
 pub use resource::{Resource, ResourceState};
 // ResourceRef lives in dreamvm-term since v0.4 P1; re-exported here for
 // backwards-compat of any code that imports it from dreamvm-resources.

@@ -16,8 +16,8 @@ use erly_symbols::Atom;
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim,
     bif_controlling_process_2_shim, bif_getopts_2_shim, bif_listen_2_shim, bif_peername_1_shim,
-    bif_port_1_shim, bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim,
-    bif_sockname_1_shim,
+    bif_port_1_shim, bif_prim_inet_async_accept_2_shim, bif_recv_2_shim, bif_recv_3_shim,
+    bif_send_2_shim, bif_setopts_2_shim, bif_sockname_1_shim,
 };
 use crate::udp::{
     bif_gethostbyname_1_shim, bif_gethostbyname_2_shim, bif_udp_close_1_shim,
@@ -257,6 +257,26 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 4,
         cost: 5,
         func: bif_prim_inet_open_4_shim,
+    },
+    // task #90 -- peer.erl TCP connection path.
+    //
+    // `prim_inet:async_accept/2` is the async counterpart of the C driver's
+    // `INET_REQ_ACCEPT` ioctl.  It returns `{ok, Ref}` immediately and later
+    // delivers `{inet_async, ListenSocket, Ref, {ok, Socket}}` to the caller's
+    // mailbox when a connection arrives (or `{error, ...}` on timeout/failure).
+    //
+    // peer.erl call site:
+    //   `_ = prim_inet:async_accept(ListenSocket, ?ACCEPT_TIMEOUT)` (60 000 ms)
+    // followed by `handle_info({inet_async, LSock, _Ref, {ok, CliSocket}}, ...)`.
+    //
+    // OTP source: `erts/preloaded/src/prim_inet.erl` `async_accept/2`;
+    // `erts/emulator/drivers/common/inet_drv.c` `tcp_inet_async_accept`.
+    BifEntry {
+        module: "prim_inet",
+        function: "async_accept",
+        arity: 2,
+        cost: 10,
+        func: bif_prim_inet_async_accept_2_shim,
     },
     // Note: `rand:seed/{1,2}` and `rand:uniform/{0,1}` previously lived
     // here as iter-46 boot-path stubs. They moved to

@@ -1,0 +1,73 @@
+//! Async-accept completion inbox for `prim_inet:async_accept/2`.
+//!
+//! # What this is
+//!
+//! A process-global MPSC buffer that async accept tasks push
+//! `{inet_async, ListenSocket, Ref, Result}` completions onto, and the
+//! scheduler drains at slot entry to deliver them to the waiting caller's
+//! mailbox.
+//!
+//! # Why it lives here (layer placement)
+//!
+//! The producer is a tokio task spawned inside `dreamvm-bif-inet` (layer 6)
+//! when `prim_inet:async_accept/2` is called. The consumer is the scheduler
+//! (`dreamvm-sched`, layer 7). Both sides already depend on
+//! `dreamvm-resources` (layer 5); placing this module here avoids any
+//! inverted edge, matching the same rationale as [`crate::socket_delivery`]
+//! and [`crate::dist_inbox`].
+//!
+//! # Sans-IO
+//!
+//! No async, no I/O. Only `std::sync::Mutex` and `Arc`. Per ADR 0002 the
+//! layer-5 crates are foundation tier.
+//!
+//! # OTP shape
+//!
+//! `prim_inet:async_accept/2` calls `ctl_cmd(L, ?INET_REQ_ACCEPT, ...)`.
+//! The C driver posts `{inet_async, ListenSocket, Ref, {ok, AcceptedSocket}}`
+//! (on success) or `{inet_async, ListenSocket, Ref, {error, Reason}}` (on
+//! failure) to the caller's mailbox (`async_reply` in `inet_drv.c`).
+//!
+//! OTP source: `erts/emulator/drivers/common/inet_drv.c` `async_reply`;
+//! `erts/preloaded/src/prim_inet.erl` `async_accept/2`.
+
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
+use dreamvm_term::{Pid, Term};
+
+/// One completed `async_accept` result pending delivery to the caller.
+#[derive(Debug, Clone)]
+pub struct InetAsyncCompletion {
+    /// The process that called `prim_inet:async_accept/2` and awaits the
+    /// `{inet_async, ...}` message.
+    pub to: Pid,
+    /// The fully-formed `{inet_async, ListenSocket, Ref, Result}` term ready
+    /// for insertion into the caller's mailbox.
+    pub msg: Term,
+}
+
+/// Process-global inbox backed by `Arc<Mutex<Vec>>`.
+fn inbox() -> &'static Mutex<Vec<InetAsyncCompletion>> {
+    static INBOX: OnceLock<Mutex<Vec<InetAsyncCompletion>>> = OnceLock::new();
+    INBOX.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Push one completed `async_accept` result.
+///
+/// Called from a tokio worker task after the accept future resolves.
+/// Never blocks beyond the time to acquire the mutex (no I/O, no `.await`).
+pub fn push(to: Pid, msg: Term) {
+    inbox()
+        .lock()
+        .expect("inet_async_inbox poisoned")
+        .push(InetAsyncCompletion { to, msg });
+}
+
+/// Drain all pending completions in one lock acquisition.
+///
+/// Returns the full buffer (empty `Vec` if nothing is queued). Called by
+/// the scheduler at slot entry, never in async context.
+pub fn drain() -> Vec<InetAsyncCompletion> {
+    std::mem::take(&mut inbox().lock().expect("inet_async_inbox poisoned"))
+}

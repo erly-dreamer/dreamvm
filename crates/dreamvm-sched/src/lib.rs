@@ -130,7 +130,8 @@ use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::{PortMessage, PortTable};
 use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, ProcessTable};
 use dreamvm_resources::{
-    DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, socket_delivery,
+    DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, inet_async_inbox,
+    socket_delivery,
 };
 use dreamvm_term::{AtomIndex, Repr, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
@@ -3131,6 +3132,24 @@ impl Scheduler {
                     socket_delivery::passive_term(&delivery, |name| self.intern_atom(name));
                 self.deliver_to_mailbox(&owner, passive);
             }
+        }
+
+        // --- inet_async completions (task #90: prim_inet:async_accept/2) ---
+        //
+        // Each `InetAsyncCompletion` carries a fully-formed
+        // `{inet_async, ListenSocket, Ref, Result}` term and the destination
+        // pid. Deliver it the same way as active-mode socket messages: push
+        // into the mailbox and wake a parked owner. Dead-pid delivery is
+        // silently skipped (same policy as sockets and ports).
+        //
+        // OTP shape: `inet_drv.c` `async_reply` ->
+        // `{inet_async, ListenSocket, Ref, {ok, AcceptedSocket} | {error, Reason}}`.
+        for completion in inet_async_inbox::drain() {
+            let owner: ErlPid = completion.to.into_inner();
+            if self.table.get(&owner).is_none() {
+                continue; // owner exited before completion; drop silently
+            }
+            self.deliver_to_mailbox(&owner, completion.msg);
         }
 
         // --- Ports (fix: drain_port_messages was never called) ---
