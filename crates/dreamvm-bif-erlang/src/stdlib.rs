@@ -7,6 +7,7 @@
 //! ## OTP sources
 //!
 //! - `erts/emulator/beam/bif.c` -- hd/1, tl/1, length/1, element/2,
+//!   tuple_size/1, delete_element/2, insert_element/3,
 //!   max/2, min/2, and/2, or/2, get/1, put/2, raise/2, node/1.
 //! - `erts/emulator/beam/erl_map.c` -- map_size/1, map_get/2, is_map_key/2.
 //!
@@ -177,6 +178,75 @@ pub fn bif_element(index: Term, tuple: Term) -> Result<Term, Exception> {
 pub fn bif_tuple_size(tuple: Term) -> Result<Term, Exception> {
     match &tuple.0 {
         Repr::Tuple(elems) => Ok(Term::from(elems.len() as i64)),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:delete_element/2
+// ---------------------------------------------------------------------------
+
+/// `erlang:delete_element/2` -- return a new tuple with the Nth element removed.
+///
+/// `N` is 1-indexed.  Raises `error:badarg` if:
+///   - `N` is not a positive integer,
+///   - `N` > `tuple_size(Tuple)`, or
+///   - the second argument is not a tuple.
+///
+/// OTP source: `bif.c` `delete_element_2` (line 3134).
+/// Deleting the only element returns the empty tuple `{}`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "delete_element", arity = 2, cost = 1)]
+pub fn bif_delete_element(index: Term, tuple: Term) -> Result<Term, Exception> {
+    let n = match &index.0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    match &tuple.0 {
+        Repr::Tuple(elems) => {
+            let arity = elems.len() as i64;
+            if n < 1 || n > arity {
+                return Err(Exception::badarg_no_interner());
+            }
+            let idx = (n - 1) as usize;
+            let mut new_elems = elems.clone();
+            new_elems.remove(idx);
+            Ok(Term(Repr::Tuple(new_elems)))
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:insert_element/3
+// ---------------------------------------------------------------------------
+
+/// `erlang:insert_element/3` -- return a new tuple with `Term` inserted before
+/// position `N` (1-indexed).
+///
+/// Valid range for `N` is `1..=tuple_size(Tuple)+1`; inserting at
+/// `size+1` appends.  Raises `error:badarg` if:
+///   - `N` is not a positive integer,
+///   - `N` > `tuple_size(Tuple)+1`, or
+///   - the second argument is not a tuple.
+///
+/// OTP source: `bif.c` `insert_element_3` (line 3100).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "insert_element", arity = 3, cost = 1)]
+pub fn bif_insert_element(index: Term, tuple: Term, term: Term) -> Result<Term, Exception> {
+    let n = match &index.0 {
+        Repr::Int(n) => *n,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    match &tuple.0 {
+        Repr::Tuple(elems) => {
+            let arity = elems.len() as i64;
+            if n < 1 || n > arity + 1 {
+                return Err(Exception::badarg_no_interner());
+            }
+            let idx = (n - 1) as usize;
+            let mut new_elems = elems.clone();
+            new_elems.insert(idx, term);
+            Ok(Term(Repr::Tuple(new_elems)))
+        }
         _ => Err(Exception::badarg_no_interner()),
     }
 }
@@ -5356,5 +5426,144 @@ mod phase4_iter_tests {
         // Flag must be an atom; an integer flag raises badarg.
         let r = bif_system_flag_2_inner(Term::int(42), Term::int(0));
         assert!(r.is_err(), "integer flag must be badarg");
+    }
+
+    // ---- erlang:delete_element/2 ----
+
+    fn tuple(elems: Vec<Term>) -> Term {
+        Term(Repr::Tuple(elems))
+    }
+
+    #[test]
+    fn delete_element_removes_middle_element() {
+        // delete_element(2, {a, b, c}) -> {a, c}
+        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
+        let atom_c = Term::atom(erly_symbols::Atom::from_utf8(b"c").unwrap());
+        let t = tuple(vec![atom_a.clone(), atom_b, atom_c.clone()]);
+        let r = bif_delete_element_inner(Term::int(2), t).unwrap();
+        assert_eq!(r, tuple(vec![atom_a, atom_c]));
+    }
+
+    #[test]
+    fn delete_element_removes_first() {
+        // delete_element(1, {a, b}) -> {b}
+        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
+        let t = tuple(vec![atom_a, atom_b.clone()]);
+        let r = bif_delete_element_inner(Term::int(1), t).unwrap();
+        assert_eq!(r, tuple(vec![atom_b]));
+    }
+
+    #[test]
+    fn delete_element_removes_last() {
+        // delete_element(2, {a, b}) -> {a}
+        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
+        let t = tuple(vec![atom_a.clone(), atom_b]);
+        let r = bif_delete_element_inner(Term::int(2), t).unwrap();
+        assert_eq!(r, tuple(vec![atom_a]));
+    }
+
+    #[test]
+    fn delete_element_single_element_yields_empty_tuple() {
+        // delete_element(1, {x}) -> {}
+        let atom_x = Term::atom(erly_symbols::Atom::from_utf8(b"x").unwrap());
+        let t = tuple(vec![atom_x]);
+        let r = bif_delete_element_inner(Term::int(1), t).unwrap();
+        assert_eq!(r, tuple(vec![]));
+    }
+
+    #[test]
+    fn delete_element_index_zero_is_badarg() {
+        let t = tuple(vec![Term::int(1)]);
+        assert!(bif_delete_element_inner(Term::int(0), t).is_err());
+    }
+
+    #[test]
+    fn delete_element_index_out_of_range_is_badarg() {
+        let t = tuple(vec![Term::int(1), Term::int(2)]);
+        assert!(bif_delete_element_inner(Term::int(3), t).is_err());
+    }
+
+    #[test]
+    fn delete_element_non_integer_index_is_badarg() {
+        let t = tuple(vec![Term::int(1)]);
+        let a = Term::atom(erly_symbols::Atom::from_utf8(b"wat").unwrap());
+        assert!(bif_delete_element_inner(a, t).is_err());
+    }
+
+    #[test]
+    fn delete_element_non_tuple_second_arg_is_badarg() {
+        assert!(bif_delete_element_inner(Term::int(1), Term::int(99)).is_err());
+    }
+
+    // ---- erlang:insert_element/3 ----
+
+    #[test]
+    fn insert_element_inserts_at_front() {
+        // insert_element(1, {b, c}, a) -> {a, b, c}
+        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
+        let atom_c = Term::atom(erly_symbols::Atom::from_utf8(b"c").unwrap());
+        let t = tuple(vec![atom_b.clone(), atom_c.clone()]);
+        let r = bif_insert_element_inner(Term::int(1), t, atom_a.clone()).unwrap();
+        assert_eq!(r, tuple(vec![atom_a, atom_b, atom_c]));
+    }
+
+    #[test]
+    fn insert_element_inserts_in_middle() {
+        // insert_element(2, {a, c}, b) -> {a, b, c}
+        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
+        let atom_c = Term::atom(erly_symbols::Atom::from_utf8(b"c").unwrap());
+        let t = tuple(vec![atom_a.clone(), atom_c.clone()]);
+        let r = bif_insert_element_inner(Term::int(2), t, atom_b.clone()).unwrap();
+        assert_eq!(r, tuple(vec![atom_a, atom_b, atom_c]));
+    }
+
+    #[test]
+    fn insert_element_appends_at_size_plus_one() {
+        // insert_element(3, {a, b}, c) -> {a, b, c}
+        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
+        let atom_c = Term::atom(erly_symbols::Atom::from_utf8(b"c").unwrap());
+        let t = tuple(vec![atom_a.clone(), atom_b.clone()]);
+        let r = bif_insert_element_inner(Term::int(3), t, atom_c.clone()).unwrap();
+        assert_eq!(r, tuple(vec![atom_a, atom_b, atom_c]));
+    }
+
+    #[test]
+    fn insert_element_into_empty_tuple() {
+        // insert_element(1, {}, x) -> {x}
+        let atom_x = Term::atom(erly_symbols::Atom::from_utf8(b"x").unwrap());
+        let t = tuple(vec![]);
+        let r = bif_insert_element_inner(Term::int(1), t, atom_x.clone()).unwrap();
+        assert_eq!(r, tuple(vec![atom_x]));
+    }
+
+    #[test]
+    fn insert_element_index_zero_is_badarg() {
+        let t = tuple(vec![Term::int(1)]);
+        assert!(bif_insert_element_inner(Term::int(0), t, Term::int(99)).is_err());
+    }
+
+    #[test]
+    fn insert_element_index_beyond_size_plus_one_is_badarg() {
+        // Size is 2; index 4 is out of range.
+        let t = tuple(vec![Term::int(1), Term::int(2)]);
+        assert!(bif_insert_element_inner(Term::int(4), t, Term::int(99)).is_err());
+    }
+
+    #[test]
+    fn insert_element_non_integer_index_is_badarg() {
+        let t = tuple(vec![Term::int(1)]);
+        let a = Term::atom(erly_symbols::Atom::from_utf8(b"oops").unwrap());
+        assert!(bif_insert_element_inner(a, t, Term::int(0)).is_err());
+    }
+
+    #[test]
+    fn insert_element_non_tuple_second_arg_is_badarg() {
+        assert!(bif_insert_element_inner(Term::int(1), Term::int(42), Term::int(0)).is_err());
     }
 }
