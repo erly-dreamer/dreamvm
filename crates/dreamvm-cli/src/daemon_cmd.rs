@@ -2383,7 +2383,12 @@ fn run_start_apps(
     ));
 
     for app in &apps {
-        let app_atom = Atom::from_utf8(app.as_bytes()).expect("app name must be valid UTF-8 bytes");
+        let app_atom = Atom::from_utf8(app.as_bytes()).map_err(|e| {
+            DaemonError::usage(format!(
+                "invalid application name {app:?}: {e} \
+                 (OTP atom names must be valid UTF-8 and at most 255 bytes)"
+            ))
+        })?;
         instructions.push(BootInstruction::Apply(ApplyEntry {
             module: Atom::from_utf8(b"application").expect("static atom"),
             function: Atom::from_utf8(b"ensure_all_started").expect("static atom"),
@@ -5052,6 +5057,47 @@ mod tests {
         assert!(
             msg.contains(missing.to_str().unwrap()),
             "error message must name the missing path; got: {msg}"
+        );
+    }
+
+    // -- run_start_apps: user-supplied app name validation --------------------
+    //
+    // OTP atom names must be valid UTF-8 and at most 255 bytes. A user-supplied
+    // `--start <app>` or `dream.toml [boot] start_apps` entry that violates
+    // either constraint must produce a loud usage error instead of panicking.
+
+    /// A `--start` app name that exceeds OTP's 255-byte atom limit must produce
+    /// a `DaemonError` with a descriptive message -- not a panic.
+    ///
+    /// OTP reference: `erts/emulator/beam/atom.c::erts_atom_put` rejects atoms
+    /// longer than 255 bytes (MAX_ATOM_CHARACTERS). DREAM mirrors this via
+    /// `erly_symbols::Atom::from_utf8`.
+    #[test]
+    fn run_start_apps_too_long_app_name_returns_usage_error() {
+        let mut args = bare_daemon_args();
+        // 256-byte name: one byte over the OTP atom limit.
+        let long_name = "a".repeat(256);
+        args.start = vec![long_name.clone()];
+
+        let mut sched = test_scheduler();
+        let config = dreamvm_config::VmConfig::default();
+
+        let result = run_start_apps(&mut sched, &args, &config, false);
+
+        assert!(
+            result.is_err(),
+            "run_start_apps must return an error for a 256-byte app name, not panic"
+        );
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.code,
+            crate::EXIT_USAGE,
+            "too-long app name must produce a usage error (EXIT_USAGE)"
+        );
+        assert!(
+            err.message.contains(&long_name) || err.message.contains("256"),
+            "error message must identify the bad app name; got: {:?}",
+            err.message
         );
     }
 
