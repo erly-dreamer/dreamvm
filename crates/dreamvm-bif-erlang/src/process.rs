@@ -3526,6 +3526,173 @@ fn bif_process_info(
         //
         // OTP source: `erl_bif_info.c:1903` `ERTS_PI_IX_SUSPENDING`.
         Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
+    // --- Keys added in the OTP-parity audit (erl_bif_info.c ERTS_PI_IX_* 19-40) ---
+    } else if is_atom_named(&key, "trace") {
+        // OTP: `{trace, N}` -- integer bitmask of active trace flags for the
+        // process.  OTP source: `erl_bif_info.c:2131`
+        // `ERTS_PI_IX_TRACE` -- `make_small(ERTS_IS_P_TRACED_FL(...))`.
+        // DREAM stores the raw trace-flag word on `Process::flags.trace_flags`.
+        // Real-impl: returns the current trace_flags bitmask.
+        let flags = proc.flags.trace_flags as i64;
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(flags))])))
+    } else if is_atom_named(&key, "binary") {
+        // OTP: `{binary, [{Ptr, Size, RefCount}]}` -- list of off-heap binaries
+        // referenced by this process.  OTP source: `erl_bif_info.c:2135`
+        // `ERTS_PI_IX_BINARY` -- walks `MSO(rp)` and `rp->wrt_bins`.
+        // DREAM does not have a separate off-heap binary allocator; all binaries
+        // are stored inline in `Repr::Binary`.  Return `[]`: a process with no
+        // off-heap binary references is a valid state.
+        // Stub: callers (observer, crashdump) treat this as opaque list metadata.
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
+    } else if is_atom_named(&key, "sequential_trace_token") {
+        // OTP: `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`
+        // -- the active sequential trace token or `[]` when none is set.
+        // OTP source: `erl_bif_info.c:2161` `ERTS_PI_IX_SEQUENTIAL_TRACE_TOKEN`.
+        // DREAM tracks `SeqTraceToken` on the process, but reconstructing the
+        // full 5-tuple (which includes the sender Pid, not stored in
+        // `SeqTraceToken`) is not possible from layer 6 alone.
+        // Honest-error: return `not_implemented` so callers can distinguish
+        // "DREAM does not expose this yet" from a real `[]` absence.
+        // (The atom `not_implemented` is unlikely to be confused with an OTP
+        // seq-trace token value by any stdlib code.)
+        Ok(Term(Repr::Tuple(vec![
+            key,
+            cached_atom!("not_implemented"),
+        ])))
+    } else if is_atom_named(&key, "catchlevel") {
+        // OTP: `{catchlevel, N}` -- depth of active `catch` expressions on the
+        // process stack.  OTP source: `erl_bif_info.c:2168`
+        // `ERTS_PI_IX_CATCHLEVEL` -- `make_small(catchlevel(rp))`.
+        // DREAM's catch depth is a stack frame attribute inside `ProcessImpl`
+        // (layer 7), not accessible from this layer.
+        // Honest-error: return `not_implemented`.
+        Ok(Term(Repr::Tuple(vec![
+            key,
+            cached_atom!("not_implemented"),
+        ])))
+    } else if is_atom_named(&key, "min_heap_size") {
+        // OTP: `{min_heap_size, N}` -- minimum heap size in words.
+        // OTP source: `erl_bif_info.c:1998` `ERTS_PI_IX_MIN_HEAP_SIZE`.
+        // Real-impl: `flags.min_heap_size` is set by `process_flag(min_heap_size, N)`.
+        let n = proc.flags.min_heap_size as i64;
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(n))])))
+    } else if is_atom_named(&key, "min_bin_vheap_size") {
+        // OTP: `{min_bin_vheap_size, N}` -- minimum binary virtual heap size.
+        // OTP source: `erl_bif_info.c:2006` `ERTS_PI_IX_MIN_BIN_VHEAP_SIZE`.
+        // Real-impl: `flags.min_bin_vheap_size` is tracked for process_flag
+        // read-back; DREAM has no separate binary vheap at v0.6.
+        let n = proc.flags.min_bin_vheap_size as i64;
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(n))])))
+    } else if is_atom_named(&key, "max_heap_size") {
+        // OTP: `{max_heap_size, #{size => N, kill => Bool, error_logger => Bool}}`
+        // or the integer 0 when unset.  OTP source: `erl_bif_info.c:2014`
+        // `ERTS_PI_IX_MAX_HEAP_SIZE` -- `erts_max_heap_size_map(...)`.
+        // Real-impl: return the integer size (0 = unset) -- a subset of the
+        // full map that is sufficient for `observer_cli` and crash reports.
+        // Full map form requires building an Erlang map, deferred to v0.6.
+        let n = proc.flags.max_heap_size.map(|s| s as i64).unwrap_or(0);
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(n))])))
+    } else if is_atom_named(&key, "message_queue_data") {
+        // OTP: `{message_queue_data, off_heap | on_heap}` -- the mailbox storage
+        // policy set by `process_flag(message_queue_data, Mode)`.
+        // OTP source: `erl_bif_info.c:2241` `ERTS_PI_IX_MESSAGE_QUEUE_DATA`.
+        // Real-impl: `flags.message_queue_data_off_heap` matches the flag.
+        let mode = if proc.flags.message_queue_data_off_heap {
+            cached_atom!("off_heap")
+        } else {
+            cached_atom!("on_heap")
+        };
+        Ok(Term(Repr::Tuple(vec![key, mode])))
+    } else if is_atom_named(&key, "garbage_collection_info") {
+        // OTP: `{garbage_collection_info, [{atom(), non_neg_integer()}]}` --
+        // detailed GC counters (heap_block_size, old_heap_block_size,
+        // mbuf_size, recent_size, ...).  OTP source: `erl_bif_info.c:2096`
+        // `ERTS_PI_IX_GARBAGE_COLLECTION_INFO` -- calls `erts_process_gc_info`.
+        // DREAM's `ProcessHeap` does not track the full set of OTP GC counters.
+        // Honest-error: return `not_implemented`.  Callers are crash-dump
+        // tooling and observer; neither crashes on a non-list value.
+        Ok(Term(Repr::Tuple(vec![
+            key,
+            cached_atom!("not_implemented"),
+        ])))
+    } else if is_atom_named(&key, "magic_ref") {
+        // OTP: `{magic_ref, [Ref]}` -- list of NIF magic reference binaries held
+        // by this process.  OTP source: `erl_bif_info.c:2274`
+        // `ERTS_PI_IX_MAGIC_REF` -- walks `MSO(rp)` for `ERL_MAGIC_REF_THING`.
+        // DREAM does not have a NIF magic-ref layer; return `[]`.
+        // Stub: same contract as `binary` -- an empty list is a valid state.
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Nil)])))
+    } else if is_atom_named(&key, "fullsweep_after") {
+        // OTP: `{fullsweep_after, N}` -- maximum minor GC count before a forced
+        // full sweep.  OTP source: `erl_bif_info.c:1990`
+        // `ERTS_PI_IX_FULLSWEEP_AFTER` -- reads `MAX_GEN_GCS(rp)`.
+        // Real-impl: `proc.heap.max_minor_gcs()` maps to the same concept.
+        let n = proc.heap.max_minor_gcs() as i64;
+        Ok(Term(Repr::Tuple(vec![key, Term(Repr::Int(n))])))
+    } else if is_atom_named(&key, "parent") {
+        // OTP: `{parent, Pid | undefined}` -- the spawning process.
+        // OTP source: `erl_bif_info.c:2256` `ERTS_PI_IX_PARENT`.
+        // Real-impl: `proc.parent` is set at spawn time.
+        let parent_term = match &proc.parent {
+            Some(p) => Term(Repr::Pid(Pid::new(p.clone()))),
+            None => cached_atom!("undefined"),
+        };
+        Ok(Term(Repr::Tuple(vec![key, parent_term])))
+    } else if is_atom_named(&key, "async_dist") {
+        // OTP: `{async_dist, Bool}` -- the per-process async-distribution flag.
+        // OTP source: `erl_bif_info.c:2270` `ERTS_PI_IX_ASYNC_DIST`.
+        // Real-impl: `flags.async_dist` is tracked for process_flag read-back.
+        let val = if proc.flags.async_dist {
+            cached_atom!("true")
+        } else {
+            cached_atom!("false")
+        };
+        Ok(Term(Repr::Tuple(vec![key, val])))
+    } else if is_atom_named(&key, "label") {
+        // OTP: `{label, Term | undefined}` -- the process label set by
+        // `proc_lib:set_label/1`, stored as `'$process_label'` in the process
+        // dictionary.  OTP source: `erl_bif_info.c:2304`
+        // `ERTS_PI_IX_LABEL` -- `erts_pd_hash_get(rp, am_DollarProcessLabel)`.
+        // DREAM's process dictionary is part of `ProcessImpl` (layer 7) and is
+        // not accessible from this layer.
+        // Honest-error: return `not_implemented`.  `proc_lib:get_label/1` wraps
+        // the call in a `catch` and returns `undefined` for any non-matching
+        // result, so this will not crash callers.
+        Ok(Term(Repr::Tuple(vec![
+            key,
+            cached_atom!("not_implemented"),
+        ])))
+    } else if is_atom_named(&key, "priority_messages") {
+        // OTP: `{priority_messages, Bool}` -- whether the process has a
+        // priority message queue enabled (OTP 28+).
+        // OTP source: `erl_bif_info.c:2320` `ERTS_PI_IX_PRIORITY_MESSAGES` --
+        // `rp->sig_qs.flags & FS_PRIO_MQ ? am_true : am_false`.
+        // DREAM does not implement a priority message queue at v0.6.
+        // Stub: return `false` (the default OTP state for all standard processes).
+        Ok(Term(Repr::Tuple(vec![key, cached_atom!("false")])))
+    } else if matches!(&key.0, Repr::Tuple(elems) if elems.len() == 2) {
+        // Tuple-key form: OTP `process_info/2` accepts `{dictionary, Key}` to
+        // look up a single entry in the process dictionary.
+        // OTP source: `erl_bif_info.c:907` `pi_arg2ix` default arm --
+        //   `is_tuple_arity(arg, 2) && tpl[1] == am_dictionary` ->
+        //   `ERTS_PI_IX_DICTIONARY_LOOKUP`.
+        // DREAM's process dictionary lives in `ProcessImpl` (layer 7) and is
+        // not accessible from this layer.  Return `{Key, not_implemented}` so
+        // callers (e.g. `proc_lib:get_label/1` which matches
+        // `{{dictionary, '$process_label'}, Value}`) fall through to their
+        // catch-all / catch branch rather than crashing on badarg.
+        let is_dict_lookup = match &key.0 {
+            Repr::Tuple(elems) => is_atom_named(&elems[0], "dictionary"),
+            _ => false,
+        };
+        if is_dict_lookup {
+            Ok(Term(Repr::Tuple(vec![
+                key,
+                cached_atom!("not_implemented"),
+            ])))
+        } else {
+            Err(Exception::badarg_no_interner())
+        }
     } else if let Repr::Cons(_) | Repr::Nil = &key.0 {
         // List-of-keys form: `process_info(Pid, [K1, K2, ...])` returns
         // `[{K1, V1}, {K2, V2}, ...]`. Iterate over the proper list,
@@ -7913,6 +8080,128 @@ mod tests {
         assert!(
             format!("{err:?}").contains("badarg"),
             "expected badarg, got {err:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:process_info/2 -- OTP-parity audit keys (Phase 10)
+    // Pins the contract for keys added in the ERTS_PI_IX_* coverage pass.
+    // OTP source: erts/emulator/beam/erl_bif_info.c ERTS_PI_IX_* (indices 19-40)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn process_info_otp_parity_real_impl_keys() {
+        // parent, async_dist, message_queue_data, min_heap_size,
+        // min_bin_vheap_size, max_heap_size, fullsweep_after, trace
+        // all have real-impl arms; verify they return {Key, Value} tuples
+        // without raising badarg.
+        let mut pt = make_table();
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        for key_name in &[
+            "parent",
+            "async_dist",
+            "message_queue_data",
+            "min_heap_size",
+            "min_bin_vheap_size",
+            "max_heap_size",
+            "fullsweep_after",
+            "trace",
+        ] {
+            let key = cached_atom_dyn(key_name);
+            let result = bif_process_info_inner(&caller, target.clone(), key.clone(), &mut pt)
+                .unwrap_or_else(|e| panic!("process_info key `{key_name}` must not raise: {e:?}"));
+            assert!(
+                matches!(&result.0, Repr::Tuple(elems) if elems.len() == 2
+                    && is_atom_named(&elems[0], key_name)),
+                "process_info `{key_name}` must return {{key, value}}, got: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn process_info_otp_parity_parent_is_undefined_for_root() {
+        // Root process has no parent -- `parent` arm returns `{parent, undefined}`.
+        // OTP source: erl_bif_info.c ERTS_PI_IX_PARENT -- `rp->parent` is
+        // `am_undefined` for processes spawned without an ancestor PID.
+        let mut pt = make_table();
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let key = cached_atom_dyn("parent");
+
+        let result = bif_process_info_inner(&caller, target, key, &mut pt).unwrap();
+        if let Repr::Tuple(elems) = &result.0 {
+            assert_eq!(elems.len(), 2);
+            assert!(
+                is_atom_named(&elems[1], "undefined"),
+                "root process parent must be `undefined`, got: {:?}",
+                elems[1]
+            );
+        } else {
+            panic!("process_info(parent) must return a tuple, got: {result:?}");
+        }
+    }
+
+    #[test]
+    fn process_info_otp_parity_honest_error_keys_return_not_implemented() {
+        // sequential_trace_token, catchlevel, garbage_collection_info, label
+        // all return `{Key, not_implemented}` rather than raising badarg.
+        // This pins the "honest-error, not silent badarg" contract.
+        let mut pt = make_table();
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        for key_name in &[
+            "sequential_trace_token",
+            "catchlevel",
+            "garbage_collection_info",
+            "label",
+        ] {
+            let key = cached_atom_dyn(key_name);
+            let result = bif_process_info_inner(&caller, target.clone(), key.clone(), &mut pt)
+                .unwrap_or_else(|e| {
+                    panic!("honest-error key `{key_name}` must not raise badarg: {e:?}")
+                });
+            if let Repr::Tuple(elems) = &result.0 {
+                assert_eq!(elems.len(), 2);
+                assert!(
+                    is_atom_named(&elems[1], "not_implemented"),
+                    "key `{key_name}` must return `not_implemented`, got: {:?}",
+                    elems[1]
+                );
+            } else {
+                panic!("process_info `{key_name}` must return a tuple, got: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn process_info_otp_parity_dict_tuple_key_returns_not_implemented() {
+        // `{dictionary, Key}` -- the ERTS_PI_IX_DICTIONARY_LOOKUP tuple-key form.
+        // DREAM's process dict is in layer 7 (ProcessImpl); return
+        // `{{dictionary, Key}, not_implemented}` so callers do not get badarg.
+        // OTP source: erl_bif_info.c:907 pi_arg2ix default arm.
+        let mut pt = make_table();
+        let caller = make_pid();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let target = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        let dict_atom = cached_atom_dyn("dictionary");
+        let lookup_key = cached_atom_dyn("some_key");
+        let tuple_key = Term(Repr::Tuple(vec![dict_atom, lookup_key]));
+
+        let result = bif_process_info_inner(&caller, target, tuple_key, &mut pt)
+            .expect("{dictionary, Key} form must not raise badarg");
+        assert!(
+            matches!(&result.0, Repr::Tuple(elems) if elems.len() == 2
+                && matches!(&elems[0].0, Repr::Tuple(inner) if inner.len() == 2
+                    && is_atom_named(&inner[0], "dictionary"))
+                && is_atom_named(&elems[1], "not_implemented")),
+            "{{dictionary, Key}} form must return {{{{dictionary, Key}}, not_implemented}}, got: {result:?}"
         );
     }
 
