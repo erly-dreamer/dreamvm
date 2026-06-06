@@ -60,7 +60,7 @@ use std::sync::Arc;
 
 use dreamvm_code_server::{BootInstruction, BootScript, BootScriptError};
 use dreamvm_etf::etf_to_dream;
-use dreamvm_process::{ExitReason, SpawnOpts};
+use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_term::{Repr, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -466,7 +466,34 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
             RunResult::HaltRequested(code) => {
                 return DriveOutcome::Crashed(format!("halt requested (code={code}) during boot"));
             }
-            RunResult::Drained => return DriveOutcome::Wedged(scheduler.render_process_snapshot()),
+            RunResult::Drained => {
+                // When the run queue is empty, check whether any processes are
+                // `TrapWaiting` (parked on a `BifReturn::Trap` async I/O BIF).
+                // If so, sleep briefly to let the tokio blocking thread
+                // complete and then retry -- `resume_completed_traps` fires
+                // at the top of the next `run_one` call and wakes the process.
+                //
+                // Without this retry a boot script that does async file I/O
+                // (e.g. `dets:open_file`) wedges: all processes wait on the
+                // trap result; the pool is empty; `Drained` exits the loop
+                // before tokio delivers the result.
+                //
+                // A 1 ms sleep is sufficient: `spawn_blocking` tasks on local
+                // SSDs complete in microseconds; the sleep just yields the
+                // thread so the tokio thread-pool can do its work.
+                let has_trap_waiting = scheduler.process_table().iter_pids().any(|pid| {
+                    scheduler
+                        .process_table()
+                        .get(&pid)
+                        .map(|p| p.status == ProcessStatus::TrapWaiting)
+                        .unwrap_or(false)
+                });
+                if has_trap_waiting {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
+                return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+            }
             // Yielded / Waiting / other process's Exited|Exception -- keep
             // driving.
             _ => continue,
