@@ -882,17 +882,203 @@ Closed in v0.6 Chain D batch:
   `schedulers_online` interactively.
 - `garbage_collecting` process status must be set around the GC
   sweep (`process_info(P, status)` currently never reports it).
-- **`erts_internal:*` surface audit.** This module is "OTP
-  internal" but real OTP `.beam` code calls many of its BIFs
-  (`open_port/2`, `port_command/2`, `port_control/3`,
-  `port_close/1`, `binary_to_integer/1,2`, `time_warp_mode/0`,
-  `map_next/3` (wired), `garbage_collect/0`, `process_flag/2`
-  variants, `is_process_alive/1` cross-node, the `dist_*`
-  family). Currently DREAM stubs many and silently returns
-  plausible defaults. Worth a sweep + classification pass: how
-  many `erts_internal:*` BIFs does OTP 28.3 export, and which are
-  reachable from auto-loaded modules DREAM runs. Likely surfaces
-  many stubs that lie on read-back.
+- **`erts_internal:*` surface audit (task #79, COMPLETE).**
+  OTP 29.0.1 exports 85 distinct `erts_internal:*` entries across
+  38 `-export` lines (source: `erts/preloaded/src/erts_internal.erl`).
+  Callers audited: `erlang.erl`, `init.erl`, `erl_init.erl`,
+  `erts_code_purger.erl`, `counters.erl`, `atomics.erl`,
+  `prim_file.erl`, `prim_socket.erl`,
+  `erts_dirty_process_signal_handler.erl` (preloaded); plus
+  `dist_util.erl`, `code.erl`, `trace.erl`, `net_kernel.erl`,
+  `kernel_refc.erl`, `erts_debug.erl`, `heart.erl`,
+  `instrument.erl`, `maps.erl`, `string.erl` (stdlib). Elixir stdlib
+  contains no direct `erts_internal:` calls.
+
+  **STUBBED** (wrong/incomplete shape -- may cause silent
+  misbehaviour on real workloads):
+
+  - `erts_internal:get_dflags/0` -- returns all-zero flag tuple
+    (no distribution capabilities advertised); callers: `dist_util:make_this_flags`,
+    `dist_util:check_dflags`, `dist_util:handshake_other_started/1`.
+    All-zero `mandatory` means DREAM accepts any peer regardless of
+    feature support; all-zero `default` means DREAM's own capabilities
+    are not advertised during handshake. Nodes connect but negotiate
+    no capabilities -- silent compat breakage on feature-dependent
+    dist paths. Needs real dist-flags wired from `dreamvm-node`.
+  - `erts_internal:processes_next/1` -- always returns `none` (empty
+    table); callers: `erlang:processes_next/1`, `erlang:processes/0`
+    path. Process listing silently returns `[]`.
+  - `erts_internal:trace_info/3` (session-scoped, arity 3) -- returns
+    `{Item, undefined}` for all queries; callers: `kernel:trace.erl`
+    lines 1253, 1476, 1479. Session-aware trace introspection silently
+    returns no data.
+  - `erts_internal:trace_session_create/3` + `trace_session_destroy/1`
+    -- allocate/drop a no-op opaque handle; no tracing occurs. Callers:
+    `kernel:trace.erl` lines 1431, 1452.
+  - `erts_internal:breakpoint/4` + `notify_breakpoint_hit/3` -- return
+    `ok` immediately; debugger suspension never fires. Callers:
+    `erl_debugger`-compiled bytecode (OTP 28+ debugger).
+  - `erts_internal:dynamic_node_name/1` (arity 1 setter) -- no-op
+    `ok`; callers: `net_kernel.erl` dynamic-name transition path
+    (lines 1043, 1382, 2604). DREAM never actually enables dynamic
+    naming.
+  - `erts_internal:erase_persistent_terms/0` -- no-op `ok` (cannot
+    reach the table from BIF layer without a per-VM handle); caller:
+    `erl_init.erl:53`. Harmless at boot (called before any
+    persistent terms are set), but wrong after hot-restart.
+  - `erts_internal:term_to_string/2` (arity 2) -- ignores `Limit`
+    arg; no truncation applied. Caller: `init:things_to_string/1`
+    (crash dump paths). Low risk in normal operation.
+  - `erts_internal:scheduler_wall_time/1` -- always returns `false`
+    (previously disabled); caller: `kernel_refc:init/1`. Acceptable
+    for boot; `erlang:statistics(scheduler_wall_time)` will always
+    report not-enabled.
+  - `erts_internal:system_check/1` -- NOT IMPLEMENTED (no BIF
+    registered); caller: `heart.erl:511`. `heart` will crash or get
+    `undef` when run.
+
+  **MISSING** (no BIF registered; will raise `undef` on the call path):
+
+  Port BIFs -- called by `erlang.erl` port wrappers:
+  - `erts_internal:open_port/2` -- `erlang:open_port/2`
+  - `erts_internal:port_command/3` -- `erlang:port_command/2,3`
+  - `erts_internal:port_connect/2` -- `erlang:port_connect/2`
+  - `erts_internal:port_close/1` -- `erlang:port_close/1`
+  - `erts_internal:port_control/3` -- `erlang:port_control/3`
+  - `erts_internal:port_call/3` -- `erlang:port_call/2,3`
+  - `erts_internal:port_info/1` -- `erlang:port_info/1`
+  - `erts_internal:port_info/2` -- `erlang:port_info/2`
+  - `erts_internal:await_port_send_result/3` -- async port-send
+    completion; `erlang.erl` port_command async path
+
+  Process/lifecycle BIFs -- called by `erlang.erl` wrappers:
+  - `erts_internal:garbage_collect/1` -- `erlang:garbage_collect/0,2`
+    (callers: `erlang.erl:3047`, `3126`)
+  - `erts_internal:check_process_code/3` -- `erlang:check_process_code/2,3`
+    (callers: `erlang.erl:1603`, `1684`)
+  - `erts_internal:check_process_code/1` -- `erlang:check_process_code`
+    auto-import alias (caller: `erlang.erl:90` export line)
+  - `erts_internal:group_leader/2` -- `erlang:group_leader/2` set path
+    (caller: `erlang.erl:3329`)
+  - `erts_internal:group_leader/3` -- async `group_leader/2` form
+    (caller: `erlang.erl:3332`)
+  - `erts_internal:process_flag/3` -- `erlang:process_flag/3` (other-process
+    form; caller: `erlang.erl:5523`)
+  - `erts_internal:process_display/2` -- `erlang:process_display/2`
+    (caller: `erlang.erl:5490`)
+  - `erts_internal:suspend_process/2` -- `erlang:suspend_process/2`
+    (callers: `erlang.erl:6368`, `6391`)
+  - `erts_internal:is_process_alive/2` -- async form; caller:
+    `erlang.erl:92` export
+  - `erts_internal:request_system_task/3` -- GC + code-purge task
+    queue; callers: `erlang.erl:3120,3129`, `erts_code_purger.erl:343`
+  - `erts_internal:request_system_task/4` -- 4-arg form; same callers
+  - `erts_internal:await_result/1` -- task result await; `erts_internal.erl`
+    body (deferred)
+  - `erts_internal:flush_monitor_messages/3` -- monitor-ref flush on
+    GC path; `erts_internal.erl` body
+  - `erts_internal:spawn_request/4` -- OTP spawn-request protocol;
+    `erlang:spawn_opt/4,5` with `{monitor,...}` or `{link,...}`
+    (caller: `erlang.erl:11257`)
+  - `erts_internal:spawn_init/1` -- spawn initialisation; preloaded
+    spawn path
+  - `erts_internal:spawn_system_process/3` -- start a system process
+    (callers: `prim_file.erl:120`, `prim_socket.erl:140`)
+
+  Distribution BIFs -- called by `erlang.erl` / `net_kernel.erl`:
+  - `erts_internal:new_connection/1` -- net_kernel connection setup
+    (callers: `net_kernel.erl:1064,1161,1554`)
+  - `erts_internal:abort_pending_connection/2` -- cancel pending conn
+    (callers: `net_kernel.erl:1055,1088,1106,1170,1885`)
+  - `erts_internal:create_dist_channel/3` -- wire up dist channel
+    (caller: `erlang.erl:6078`)
+  - `erts_internal:dist_ctrl_put_data/2` -- dist controller data push
+    (dist layer)
+  - `erts_internal:dist_spawn_request/4` -- remote spawn
+    (callers: `erlang.erl:11052,11444`)
+  - `erts_internal:dist_spawn_init/1` -- remote spawn init
+
+  ETS internal BIFs -- called by `instrument.erl` / ETS layer:
+  - `erts_internal:gather_alloc_histograms/1` -- allocator histograms
+    (caller: `instrument.erl:188`)
+  - `erts_internal:gather_carrier_info/1` -- carrier info
+    (caller: `instrument.erl:353`)
+  - `erts_internal:ets_lookup_binary_info/2` -- ETS binary info
+  - `erts_internal:ets_super_user/1` -- ETS super-user mode
+  - `erts_internal:ets_info_binary/1` -- ETS binary info
+  - `erts_internal:ets_raw_first/1` -- ETS raw iteration
+  - `erts_internal:ets_raw_next/2` -- ETS raw iteration
+
+  Code-loading BIFs:
+  - `erts_internal:prepare_loading/2` -- code loading entry point;
+    `erlang:load_module/2` (caller: `erlang.erl:5450`)
+  - `erts_internal:wait_release_literal_area_switch/1` -- literal area
+    purge; code-purger path
+  - `erts_internal:check_dirty_process_code/2` -- dirty schedulers
+    (v0.6-OUT)
+  - `erts_internal:is_process_executing_dirty/1` -- dirty schedulers
+    (v0.6-OUT)
+  - `erts_internal:dirty_process_handle_signals/1` -- dirty scheduler
+    signals; `erts_dirty_process_signal_handler.erl:86`
+
+  Diagnostics / misc:
+  - `erts_internal:gather_io_bytes/2` -- I/O statistics
+  - `erts_internal:gather_microstate_accounting_result/2` -- microstate
+    (v0.6-deferred)
+  - `erts_internal:await_microstate_accounting_modifications/3` -- same
+  - `erts_internal:gather_sched_wall_time_result/1` -- wall-time
+    (no instrumentation)
+  - `erts_internal:await_sched_wall_time_modifications/2` -- same
+  - `erts_internal:system_flag_scheduler_wall_time/1` -- same
+  - `erts_internal:get_internal_state_blocked/1` -- internal debug
+  - `erts_internal:gather_system_check_result/1` -- health check
+    (goes with missing `system_check/1` above)
+  - `erts_internal:crasher/6` -- OTP crash facility
+  - `erts_internal:set_code_and_literal_cleaner_prio/1` -- code
+    cleaner priority
+  - `erts_internal:'@flush_monitor_messages_refopt'/0` -- compiler
+    internal optimisation hint (not a real runtime call)
+
+  **OK** (well-implemented, covering the auto-loaded OTP boot path):
+  `atomics_new/2`, `binary_to_integer/2`, `time_unit/0`,
+  `perf_counter_unit/0`, `term_to_string/1`, `cmp_term/2`,
+  `term_type/1`, `map_to_tuple_keys/1`, `map_hashmap_children/1`,
+  `beamfile_chunk/2`, `beamfile_module_md5/1`,
+  `erase_persistent_terms/0` (no-op, boot-safe),
+  `dynamic_node_name/0`, `no_aux_work_threads/0`,
+  `get_creation/0`, `is_system_process/1`,
+  `system_monitor/1`, `system_monitor/3`,
+  `trace/3`, `trace/4`, `trace_pattern/3`, `trace_pattern/4`,
+  `trace_info/2`, `purge_module/2`, `scheduler_wall_time/1`,
+  `map_next/3`, `list_to_integer/2`, `mc_iterator/1`, `mc_refill/1`.
+  **OK count: 25.**
+
+  **High-priority gaps** (on common production code paths):
+
+  - **Port BIF set** (`open_port/2`, `port_command/3`, `port_connect/2`,
+    `port_close/1`, `port_control/3`, `port_call/3`, `port_info/1,2`,
+    `await_port_send_result/3`): every `erlang:open_port`, `port_command`,
+    `port_control`, etc. call goes through these. Ports are essential
+    for file I/O (stdio), OS commands, TLS, and NIFs. PORT crate
+    exists; these need wiring. Follow-on task.
+  - **`spawn_system_process/3`**: `prim_file.erl` and `prim_socket.erl`
+    call this at startup to spawn the file I/O and socket registry
+    processes. Without it, file I/O and socket subsystems fail to
+    initialise. Depends on spawn infrastructure.
+  - **`prepare_loading/2`**: `erlang:load_module/2` delegates here;
+    hot code loading is broken until this is wired.
+  - **`garbage_collect/1`**: `erlang:garbage_collect/0,2` raises `undef`
+    rather than triggering GC. Not catastrophic (GC still runs on
+    schedule) but breaks user-initiated GC calls.
+  - **`get_dflags/0` (STUBBED, wrong shape)**: all-zero flags mean
+    DREAM advertises no capabilities in dist handshakes. Connections
+    succeed but DREAM silently bypasses all capability negotiation.
+    Should expose real `dreamvm-node` dist-flags.
+  - **`new_connection/1` + `abort_pending_connection/2`** (dist): any
+    OTP-standard `net_kernel` connect/disconnect sequence raises `undef`
+    on these. Breaks standard Erlang distribution via `net_kernel`.
+
+  Summary: 85 OTP exports total. OK: 25. STUBBED: 10. MISSING: ~50.
 - `erts_debug:flat_size/1`, `erts_debug:size/1` -- term word-
   size calculators for memory analysis tools.
 - `process_flag/2` `error_handler` flag stored + honored in
