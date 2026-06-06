@@ -380,6 +380,39 @@ static DREAMVM_ROLLING_SENTINEL_V2_BEAM: &[u8] =
 static G3_STATEM_CC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_statem_cc_test.beam");
 
 // ---------------------------------------------------------------------------
+// G6 gen_statem callback-mode + feature probes.
+//
+// Five probes cover the two callback modes and four advanced features that
+// often break independently:
+//   g6_statem_hef          -- handle_event_function mode (single handle_event/4
+//                             dispatcher; state can be any term).
+//   g6_statem_state_enter  -- state_enter callbacks ([state_functions, state_enter]
+//                             mode; enter event fires on every state entry).
+//   g6_statem_postpone     -- postpone action (deferred event retried on next
+//                             state transition).
+//   g6_statem_next_event   -- next_event action (synthetic internal events
+//                             injected before queued external events).
+//   g6_statem_timeouts     -- three timeout types: event_timeout (integer
+//                             shorthand), state_timeout, generic_timeout;
+//                             all use Time=0 for deterministic immediate firing.
+//
+// Each probe exports run/0 -> pass | <crash>.
+//
+// OTP citations:
+//   handle_event_function   -- gen_statem.erl:723
+//   state_enter flag        -- gen_statem.erl:728
+//   postpone action         -- gen_statem.erl:851
+//   next_event action       -- gen_statem.erl:1103
+//   timeout action shapes   -- gen_statem.erl:1180, 1188, 1196
+// ---------------------------------------------------------------------------
+
+static G6_STATEM_HEF_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem_hef.beam");
+static G6_STATEM_STATE_ENTER_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem_state_enter.beam");
+static G6_STATEM_POSTPONE_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem_postpone.beam");
+static G6_STATEM_NEXT_EVENT_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem_next_event.beam");
+static G6_STATEM_TIMEOUTS_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem_timeouts.beam");
+
+// ---------------------------------------------------------------------------
 // v0.6 process-model fixtures: async unlink protocol, error_handler flag,
 // max_heap_size flag.
 // ---------------------------------------------------------------------------
@@ -655,6 +688,12 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g3_code_change_test" => G3_CODE_CHANGE_TEST_BEAM,
         // G3 gen_statem code_change/4 fixture.
         "g3_statem_cc_test" => G3_STATEM_CC_TEST_BEAM,
+        // G6 gen_statem callback-mode + feature probes.
+        "g6_statem_hef" => G6_STATEM_HEF_BEAM,
+        "g6_statem_state_enter" => G6_STATEM_STATE_ENTER_BEAM,
+        "g6_statem_postpone" => G6_STATEM_POSTPONE_BEAM,
+        "g6_statem_next_event" => G6_STATEM_NEXT_EVENT_BEAM,
+        "g6_statem_timeouts" => G6_STATEM_TIMEOUTS_BEAM,
         // Scenario 1 (DREAM 2PC) rolling-upgrade sentinel.
         // v1: `which/0 -> v1`. v2: same module name, `which/0 -> v2`.
         "dreamvm_rolling_sentinel" => DREAMVM_ROLLING_SENTINEL_BEAM,
@@ -762,6 +801,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cons_ops_test",
         "cross_module_try_callee",
         "cross_module_try_caller",
+        "dets_probe",
         "dreamvm_rolling_sentinel",
         // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().
         // It shares the module name `dreamvm_rolling_sentinel` with the v1 fixture;
@@ -800,7 +840,11 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g5_rest_for_one_sup",
         "g5_simple_one_for_one_driver",
         "g5_simple_one_for_one_sup",
-        "dets_probe",
+        "g6_statem_hef",
+        "g6_statem_next_event",
+        "g6_statem_postpone",
+        "g6_statem_state_enter",
+        "g6_statem_timeouts",
         "gc_stress",
         "gen_event_probe",
         "guards",

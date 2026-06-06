@@ -2215,6 +2215,213 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // G6: gen_statem callback-mode + feature probes.
+    //
+    // Five probes cover the two callback modes and four advanced features:
+    //
+    //   handle_event_function mode  -- single handle_event/4 dispatcher with
+    //     state as any term; contrasts with state_functions per-state callbacks.
+    //   state_enter callbacks       -- [state_functions, state_enter] mode;
+    //     enter event fires on every state entry including init.
+    //   postpone action             -- deferred event retried when the next
+    //     state is entered.
+    //   next_event action           -- synthetic internal event injected before
+    //     any queued external event.
+    //   timeout actions             -- event_timeout (integer shorthand),
+    //     state_timeout, generic_timeout; Time=0 fires immediately.
+    //
+    // Each probe exports run/0 -> pass, verified below.
+    //
+    // OTP citations:
+    //   handle_event_function mode  -- gen_statem.erl:723
+    //   state_enter flag            -- gen_statem.erl:728
+    //   postpone action             -- gen_statem.erl:851
+    //   next_event action           -- gen_statem.erl:1103
+    //   timeout action shapes       -- gen_statem.erl:1180, 1188, 1196
+    // -----------------------------------------------------------------------
+
+    /// Build the shared VM for G6 gen_statem probes.
+    ///
+    /// The G6 probes depend on the full OTP gen_statem behaviour stack (gen,
+    /// proc_lib, sys, logger, lists, maps, gen_statem) but do not need any
+    /// G3b-specific fixture; each probe loads its own beam independently.
+    fn build_g6_statem_vm(probe_name: &str) -> Vm {
+        let mut vm = build_gen_server_vm();
+        vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("gen_statem").unwrap())
+            .expect("otp/gen_statem.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(probe_name))
+            .unwrap_or_else(|_| panic!("{probe_name}.beam must load"));
+        vm
+    }
+
+    /// Assert the `run/0` function of a named module returns atom `pass`.
+    fn assert_probe_returns_pass(vm: &Vm, module: &str) {
+        let result = vm
+            .run_scheduled(module, "run", &[])
+            .unwrap_or_else(|e| panic!("{module}:run/0 must complete without error: {e}"));
+        if let Repr::Atom(idx) = &result.0 {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "{module}:run/0 must return `pass`"
+            );
+        } else {
+            panic!("{module}:run/0 must return atom `pass`, got: {:?}", result);
+        }
+    }
+
+    #[test]
+    fn g6_statem_hef_fixture_lowers_to_ir() {
+        // Structural sanity: g6_statem_hef.beam must parse + lower to IR.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g6_statem_hef"))
+            .expect("g6_statem_hef.beam must parse and lower to IR");
+    }
+
+    #[test]
+    fn g6_statem_hef_handle_event_function_mode() {
+        // G6: handle_event_function callback mode.
+        //
+        // Verifies the handle_event_function mode where a single handle_event/4
+        // dispatcher receives all events with state as the third argument.
+        //
+        // g6_statem_hef:run/0 drives:
+        //   1. gen_statem:start_link/3 -> {ok, Pid}  (state=off, data=0)
+        //   2. call(get_state) -> off
+        //   3. cast(toggle)    -> on, data=1
+        //   4. call(get_state) -> on
+        //   5. call(get_count) -> 1
+        //   6. cast(toggle)    -> off, data=2
+        //   7. call(get_count) -> 2
+        //   8. stop -> ok
+        //   returns: pass
+        //
+        // OTP: gen_statem.erl:723 -- callback_mode() -> handle_event_function.
+        let vm = build_g6_statem_vm("g6_statem_hef");
+        assert_probe_returns_pass(&vm, "g6_statem_hef");
+    }
+
+    #[test]
+    fn g6_statem_state_enter_fixture_lowers_to_ir() {
+        // Structural sanity: g6_statem_state_enter.beam must parse + lower to IR.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "g6_statem_state_enter",
+        ))
+        .expect("g6_statem_state_enter.beam must parse and lower to IR");
+    }
+
+    #[test]
+    fn g6_statem_state_enter_callbacks_fire_on_entry() {
+        // G6: state_enter callbacks.
+        //
+        // Verifies that state enter calls fire when entering each state,
+        // including the initial state from init.
+        //
+        // g6_statem_state_enter:run/0 drives:
+        //   1. start_link -> {ok, Pid}  (state=idle, enter fires -> enters=1)
+        //   2. call(get_enters) -> 1
+        //   3. call(go) -> ok  (idle -> active; enter fires -> enters=2)
+        //   4. call(get_enters) -> 2
+        //   5. stop -> ok
+        //   returns: pass
+        //
+        // OTP: gen_statem.erl:728 -- [state_functions, state_enter] callback mode.
+        let vm = build_g6_statem_vm("g6_statem_state_enter");
+        assert_probe_returns_pass(&vm, "g6_statem_state_enter");
+    }
+
+    #[test]
+    fn g6_statem_postpone_fixture_lowers_to_ir() {
+        // Structural sanity: g6_statem_postpone.beam must parse + lower to IR.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g6_statem_postpone"))
+            .expect("g6_statem_postpone.beam must parse and lower to IR");
+    }
+
+    #[test]
+    fn g6_statem_postpone_retried_on_state_transition() {
+        // G6: postpone action.
+        //
+        // Verifies that a postponed event is retried when the next state is
+        // entered. The probe sends `process` in `collecting` (postponed), then
+        // `done` (transitions to `ready`); gen_statem retries `process` in
+        // `ready`, incrementing the counter.
+        //
+        // g6_statem_postpone:run/0 drives:
+        //   1. start_link -> {ok, Pid}  (state=collecting, data=0)
+        //   2. cast(process)   -- postponed in collecting
+        //   3. cast(done)      -- collecting -> ready; postponed `process` retried
+        //   4. call(get_count) -> 1
+        //   5. stop -> ok
+        //   returns: pass
+        //
+        // OTP: gen_statem.erl:851 -- postpone action atom.
+        let vm = build_g6_statem_vm("g6_statem_postpone");
+        assert_probe_returns_pass(&vm, "g6_statem_postpone");
+    }
+
+    #[test]
+    fn g6_statem_next_event_fixture_lowers_to_ir() {
+        // Structural sanity: g6_statem_next_event.beam must parse + lower to IR.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g6_statem_next_event"))
+            .expect("g6_statem_next_event.beam must parse and lower to IR");
+    }
+
+    #[test]
+    fn g6_statem_next_event_internal_event_injected() {
+        // G6: next_event action (synthetic internal events).
+        //
+        // Verifies that a {next_event, internal, Content} action injects a
+        // synthetic internal event processed before any queued external event.
+        //
+        // g6_statem_next_event:run/0 drives:
+        //   1. start_link -> {ok, Pid}  (state=init_state, data=0)
+        //   2. cast(start)
+        //      -> {next_event, internal, bootstrap} injected
+        //      -> init_state(internal, bootstrap, Data) fires
+        //      -> {next_state, running, 1}
+        //   3. call(get_count) -> 1
+        //   4. call(get_state_name) -> running
+        //   5. stop -> ok
+        //   returns: pass
+        //
+        // OTP: gen_statem.erl:1103 -- {next_event, EventType, EventContent}.
+        let vm = build_g6_statem_vm("g6_statem_next_event");
+        assert_probe_returns_pass(&vm, "g6_statem_next_event");
+    }
+
+    #[test]
+    fn g6_statem_timeouts_fixture_lowers_to_ir() {
+        // Structural sanity: g6_statem_timeouts.beam must parse + lower to IR.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g6_statem_timeouts"))
+            .expect("g6_statem_timeouts.beam must parse and lower to IR");
+    }
+
+    #[test]
+    fn g6_statem_timeouts_all_three_fire() {
+        // G6: event_timeout, state_timeout, generic_timeout.
+        //
+        // Verifies that all three timeout action types fire correctly with
+        // Time=0 (enqueued immediately, deterministic, no real timer wait).
+        //
+        // g6_statem_timeouts:run/0 drives three sub-probes:
+        //   test_event_timeout():   arm via integer 0 shorthand -> `timeout` fires
+        //   test_state_timeout():   arm via {state_timeout, 0, fired} -> fires
+        //   test_generic_timeout(): arm via {{timeout, my_timer}, 0, fired} -> fires
+        //   Each sub-probe: start -> arm -> call(get_count) -> 1 -> stop.
+        //   run/0 returns: pass
+        //
+        // OTP: gen_statem.erl:1180 (event_timeout shorthand),
+        //      gen_statem.erl:1196 (state_timeout action),
+        //      gen_statem.erl:1188 (generic_timeout action).
+        let vm = build_g6_statem_vm("g6_statem_timeouts");
+        assert_probe_returns_pass(&vm, "g6_statem_timeouts");
+    }
+
+    // -----------------------------------------------------------------------
     // A.4: receive-after timeout fires through the idle scheduler.
     //
     // `wait_timeout_test:block/0` enters `receive _Any -> got_message after 10

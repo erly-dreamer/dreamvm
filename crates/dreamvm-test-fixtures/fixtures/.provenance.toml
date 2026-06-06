@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-06T14:56:26Z"
-git_commit   = "ba22346f4093a70444597fba682e5d0d976e213f"
+generated_at = "2026-06-06T15:30:36Z"
+git_commit   = "862ff47b8cbfeadce1f38858f581d66512d7485b"
 
 [sources]
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
@@ -33,6 +33,7 @@ compare = "af05f3ccf4222eefe1279f9201c7bd0797a762da5c7f84f75987ed57e44c4ada"
 cons_ops_test = "adf4f6247abd68212ed0c739949838dfe87557ad924e00740c1398cffe97ec7c"
 cross_module_try_callee = "ef5723713934145039cdb6649866d91230e9660e3c309332ccb83be34692d608"
 cross_module_try_caller = "c0df2e278c67a0654f0343a4090f2113a34d35f3bf76c5fe1271699570564f7e"
+dets_probe = "893078589ac95ce80031e20a56e96cb59be6ec208d20afc74571dd447bdf6fa0"
 dreamvm_rolling_sentinel = "74b9f531f9d1fb897aae5b672ac8f5b22fdbc6837136d709765942936258b52c"
 dreamvm_rolling_sentinel_v2 = "5a40321eb75976942bf7c0ade32c5975121928007ad56c9cfa8f7b56169f46c7"
 error_handler_flag = "227db90a67a6945796f537182b812f4f50bb363cdb356081014f0512e813ff3e"
@@ -68,7 +69,11 @@ g5_rest_for_one_driver = "69dd0b7b84af2a681fb91220840f5b7777b373164162ea19d83eca
 g5_rest_for_one_sup = "f99a9dc70c13e9e776bd0b36698cd2ce913523bf7296f4d6a7e9d36b896b1904"
 g5_simple_one_for_one_driver = "a69e372283beb7a0874ecc6d8bf80d5ae198f0b63b933c91893d5ea4018de6bd"
 g5_simple_one_for_one_sup = "3d1ff5339e87f8b7cb17d66c41cc0d37e1d39f21490a0af3f16cec4b5413f680"
-dets_probe = "893078589ac95ce80031e20a56e96cb59be6ec208d20afc74571dd447bdf6fa0"
+g6_statem_hef = "4ef0fe6c0885b3d818e1456f0397a54f643df7bdd6e880a3ffd4d27acc7726e6"
+g6_statem_next_event = "53f842cb09d838857180b635fd600ecdd90bcd144475d3b1ee38e8c7c036ec25"
+g6_statem_postpone = "9cc04d6edf69678c86e6c7ad54ea6c4448e81d30f0c6ceb5f4a632ca5f15ce13"
+g6_statem_state_enter = "1ab9e519bfc7b759ebafa93df4a160b71d346a9eea5d378136816abae67ada63"
+g6_statem_timeouts = "41980c7207c5f555c579f30794950e076da22bf17a19d53fd7cb2cd7b041b200"
 gc_stress = "0093ca377626ebe2ef4ff94fe17470a321b5640797939ac991f0aaaccac5d360"
 gen_event_probe = "2b84b48b0e60fe976d3bb8cb8bba5cbbbc7a9daad9f9baa4f3f502b6aba08218"
 guards = "78930d2b025fa984430df35db3445ef01d8db987b7b106b24f4dd1acb88e563a"
