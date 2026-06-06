@@ -485,7 +485,7 @@ mod tests {
     fn enqueue_front_places_pid_ahead_of_existing_normal_entry() {
         let mut q = PriorityQueue::new();
         let existing = make_pid(1); // was already in the queue
-        let child = make_pid(2);   // freshly spawned via drain_spawn_intents
+        let child = make_pid(2); // freshly spawned via drain_spawn_intents
 
         q.enqueue(existing.clone(), Priority::Normal);
         // Child arrives via enqueue_front -- simulates drain_spawn_intents.
@@ -518,7 +518,11 @@ mod tests {
         q.enqueue_front(child_b.clone(), Priority::Normal);
 
         // child_b was pushed to front last, so it is at the very front.
-        assert_eq!(q.dequeue(), Some(child_b), "last front-enqueue is first out");
+        assert_eq!(
+            q.dequeue(),
+            Some(child_b),
+            "last front-enqueue is first out"
+        );
         assert_eq!(q.dequeue(), Some(child_a));
         assert_eq!(
             q.dequeue(),

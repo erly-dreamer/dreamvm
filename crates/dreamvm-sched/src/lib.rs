@@ -7568,13 +7568,11 @@ mod tests {
         // `drain_spawn_intents` can resolve it by name via `module_table`.
         // `trivial_module` hardcodes the function name as "run".
         let child_mod_name = "child_mod";
-        let (child_module, child_fn_idx) =
-            trivial_module(&atom_table, child_mod_name, 0);
+        let (child_module, child_fn_idx) = trivial_module(&atom_table, child_mod_name, 0);
         let child_mod_name_idx = atom_table.intern(child_mod_name).unwrap();
 
         // Build a trivial module for the two observers.
-        let (observer_module, _obs_fn_idx) =
-            trivial_module(&atom_table, "observer_mod", 1);
+        let (observer_module, _obs_fn_idx) = trivial_module(&atom_table, "observer_mod", 1);
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
 

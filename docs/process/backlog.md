@@ -686,19 +686,7 @@ exists, these need wiring):
 - **Headless `:int` / `:debugger`** -- gated on
   `erlang:suspend_process/1` + `erlang:load_binary/3`. wx GUI
   remains v0.6-OUT; headless breakpoint sessions are v0.6-IN.
-- **kernel:trace session isolation.** Sessions accepted-and-
-  discarded; all sessions share global `TRACE_REGISTRY`. Single-
-  session works; multi-tracer scenarios interfere.
-
 ## Test discipline / oracles
-
-- **`two_sessions_with_different_patterns_each_receive_own_events`
-  is flaky** under parallel test execution; trace registry global
-  state contention. Passes in isolation. Root fix is per-VM
-  isolation Phase 2 (TRACE_REGISTRY is on the per-VM struct now,
-  but the test harness shares VmRegistries across tests). Workaround:
-  `cargo test ... -- --test-threads=1` for trace tests, or serialize
-  via `serial_test` per-binary mutex.
 - HO BIF differential oracle (lists + maps; 16 others).
 - Atom-table differential oracle.
 - Standalone `gen-exception-oracle` xtask.

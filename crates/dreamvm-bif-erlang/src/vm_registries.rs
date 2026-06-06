@@ -149,6 +149,30 @@ pub struct VmRegistries {
     /// Microseconds spent in dispatched scheduler slots (active + any future
     /// idle-spin time) since measurement was enabled.
     pub total_us: AtomicU64,
+
+    // -----------------------------------------------------------------------
+    // Trace fast-path counters (task #106 / session isolation)
+    // -----------------------------------------------------------------------
+    //
+    // Previously process-wide static `AtomicU64`s in `trace.rs`.  Moved to
+    // per-VM so that unit tests using different `VmRegistries` instances never
+    // contaminate each other's fast-path state.
+    //
+    // OTP analog: OTP's fast-path uses per-session breakpoint bits on the
+    // code pointer (`ERTS_PAT_META_FLAGS` in `beam_bp.h`); DREAM uses VM-
+    // level counters because DREAM does not embed breakpoint bits in the code
+    // layout.
+    /// Number of sessions that currently have at least one call trace pattern.
+    ///
+    /// Read by `call_trace_active` with `Ordering::Relaxed` to skip the full
+    /// registry scan in the common case where no pattern has been set.
+    pub sessions_with_patterns: AtomicU64,
+    /// Number of sessions that currently have at least one MFA in
+    /// `call_count_enabled`.
+    ///
+    /// Read by `maybe_increment_call_count` with `Ordering::Relaxed` to skip
+    /// the write-lock acquisition when no session has call_count tracking.
+    pub sessions_with_call_count: AtomicU64,
 }
 
 impl VmRegistries {
@@ -163,6 +187,8 @@ impl VmRegistries {
             wall_time_enabled: AtomicBool::new(false),
             active_us: AtomicU64::new(0),
             total_us: AtomicU64::new(0),
+            sessions_with_patterns: AtomicU64::new(0),
+            sessions_with_call_count: AtomicU64::new(0),
         }
     }
 }

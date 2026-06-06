@@ -265,55 +265,53 @@ fn next_session_id() -> u64 {
 // ---------------------------------------------------------------------------
 // Fast-path: count of sessions that have at least one trace pattern set
 // ---------------------------------------------------------------------------
-
-/// Number of sessions that currently have at least one call trace pattern.
-///
-/// Incremented when the first pattern is inserted into a session's registry;
-/// decremented when the last pattern is removed.  Read with
-/// `Ordering::Relaxed` in the `call_trace_active` fast-path: a stale zero
-/// avoids acquiring the `SessionMap` read lock for the common case where no
-/// pattern has been set by any session.
-///
-/// A process with `TRACE_CALLS` set but no session with any pattern still
-/// gets traced (the flag alone is sufficient -- OTP semantics), so this
-/// counter tracks "is there any pattern-gated tracing?" rather than "is any
-/// tracing active at all?".
-static SESSIONS_WITH_PATTERNS: AtomicU64 = AtomicU64::new(0);
-
-/// Count of sessions that have at least one MFA in `call_count_enabled`.
-///
-/// Zero means no session has any call_count tracking active, so the interpreter
-/// can skip the call_count increment entirely without acquiring the registry lock.
-///
-/// OTP analog: the `call_count` breakpoint bit on `ErtsCodeInfo` -- DREAM uses a
-/// session-level counter because DREAM does not embed counters in the code layout.
-///
-/// OTP source: `erts/emulator/beam/beam_bp.c` -- `erts_atomic_inc_nob(&bp->count->acount)`
-/// is incremented unconditionally at the breakpoint site for every call when the
-/// `call_count` breakpoint flag is set, regardless of per-process trace flags.
-static SESSIONS_WITH_CALL_COUNT: AtomicU64 = AtomicU64::new(0);
+//
+// These counters moved from process-wide static `AtomicU64`s to per-VM fields
+// on `VmRegistries` (task #106 fix: per-session isolation).  Using per-VM
+// state means two schedulers (or two unit-test VmRegistries instances) never
+// contaminate each other's fast-path reads.
+//
+// Accessor helpers read through `trace_vm()` with `Ordering::Relaxed` --
+// the same ordering used by the old statics; the semantics are unchanged.
+//
+// OTP analog: OTP's fast-path uses per-session breakpoint bits on the code
+// pointer (`ERTS_PAT_META_FLAGS` in `beam_bp.h`); DREAM uses VM-level
+// counters because DREAM does not embed breakpoint bits in the code layout.
+// OTP source: `erts/emulator/beam/beam_bp.c` -- `erts_generic_breakpoint`.
 
 /// Notify that a session's `call_count_enabled` set just became non-empty (delta=+1)
 /// or empty (delta=-1).
+///
+/// Writes through to the current VM's `sessions_with_call_count` counter.
 fn call_count_session_delta(delta: i64) {
+    let vm = trace_vm();
     if delta > 0 {
-        SESSIONS_WITH_CALL_COUNT.fetch_add(delta as u64, Ordering::Relaxed);
+        vm.sessions_with_call_count
+            .fetch_add(delta as u64, Ordering::Relaxed);
     } else {
-        let _ = SESSIONS_WITH_CALL_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            Some(v.saturating_sub((-delta) as u64))
-        });
+        let _ =
+            vm.sessions_with_call_count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub((-delta) as u64))
+                });
     }
 }
 
 /// Notify that a session just got its first pattern (or its last was removed).
+///
+/// Writes through to the current VM's `sessions_with_patterns` counter.
 pub fn session_pattern_count_delta(delta: i64) {
+    let vm = trace_vm();
     if delta > 0 {
-        SESSIONS_WITH_PATTERNS.fetch_add(delta as u64, Ordering::Relaxed);
+        vm.sessions_with_patterns
+            .fetch_add(delta as u64, Ordering::Relaxed);
     } else {
         // Saturating subtract to avoid underflow on double-remove races.
-        let _ = SESSIONS_WITH_PATTERNS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            Some(v.saturating_sub((-delta) as u64))
-        });
+        let _ = vm
+            .sessions_with_patterns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub((-delta) as u64))
+            });
     }
 }
 
@@ -1497,7 +1495,9 @@ pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Ex
 /// OTP source: `erts/emulator/beam/beam_bp.c` -- `erts_atomic_inc_nob(&bp->count->acount)`.
 pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
     // Fast-path: no session has call_count tracking active.
-    if SESSIONS_WITH_CALL_COUNT.load(Ordering::Relaxed) == 0 {
+    // Reads the per-VM counter; returns immediately when zero without acquiring
+    // the SessionMap write lock.
+    if trace_vm().sessions_with_call_count.load(Ordering::Relaxed) == 0 {
         return;
     }
 
@@ -1882,7 +1882,9 @@ pub fn call_trace_active(
 
     // Fast-path: if no session has any pattern registered, the TRACE_CALLS
     // flag alone means "trace all calls" -- no pattern check needed.
-    if SESSIONS_WITH_PATTERNS.load(Ordering::Relaxed) == 0 {
+    // Reads the per-VM counter; avoids acquiring the SessionMap read lock
+    // in the common case where no pattern has been set.
+    if trace_vm().sessions_with_patterns.load(Ordering::Relaxed) == 0 {
         return true;
     }
 
@@ -2001,6 +2003,37 @@ mod tests {
         Term(Repr::Cons(Box::new((a, list1(b)))))
     }
 
+    /// RAII guard that installs a fresh `VmRegistries` for the current test
+    /// thread and clears it on drop.
+    ///
+    /// Every test that writes to the trace registry (pattern or session state)
+    /// must obtain one of these before any registry access to prevent cross-test
+    /// contamination through the shared fallback `VmRegistries`.  Tests that
+    /// only parse flag/match-spec terms without touching the registry are exempt.
+    ///
+    /// The guard is safe for `#[test]` because Rust's test runner runs each
+    /// test fn on its own thread; `CURRENT_VM` is a thread-local, so installing
+    /// it here is private to this test's thread.
+    ///
+    /// OTP analog: OTP test suites spin up a fresh node per test case to
+    /// achieve the same isolation.  DREAM's single-process unit tests approximate
+    /// this by swapping the per-thread VM registry.
+    struct VmGuard;
+
+    impl VmGuard {
+        fn new() -> Self {
+            let fresh = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+            crate::vm_registries::set_current_vm(fresh);
+            VmGuard
+        }
+    }
+
+    impl Drop for VmGuard {
+        fn drop(&mut self) {
+            crate::vm_registries::clear_current_vm();
+        }
+    }
+
     #[test]
     fn parse_empty_flag_list_returns_zero() {
         let (flags, tracer, _ts) = parse_flag_list(&nil()).unwrap();
@@ -2056,6 +2089,7 @@ mod tests {
     /// without touching the pattern registry (no-op stub).
     #[test]
     fn apply_trace_pattern_body_on_load_is_noop() {
+        let _vm = VmGuard::new();
         let result =
             apply_trace_pattern_body(&atom("on_load"), &atom("true"), &nil(), SESSION_DEFAULT)
                 .unwrap();
@@ -2064,6 +2098,7 @@ mod tests {
 
     #[test]
     fn apply_trace_pattern_body_registers_enable() {
+        let _vm = VmGuard::new();
         let m = atom("lists");
         let f = atom("sort");
         let a = Term(Repr::Int(1));
@@ -2088,11 +2123,22 @@ mod tests {
         ));
     }
 
+    /// `call_trace_active` with no pattern and TRACE_CALLS returns true (trace-all
+    /// semantics); without TRACE_CALLS always returns false.
+    ///
+    /// OTP: `erts_call_trace_enabled` -- when no call trace pattern is installed
+    /// for a session that has the process registered, the process-level TRACE_CALLS
+    /// flag alone is sufficient to generate call trace events.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_trace.c:erts_call_trace`.
     #[test]
     fn call_trace_active_no_pattern_needs_call_flag() {
+        // Fresh VM: no patterns in any session, so sessions_with_patterns == 0.
+        let _vm = VmGuard::new();
         // Without the TRACE_CALLS flag, nothing is traced.
         assert!(!call_trace_active(0, "lists", "reverse_test_unique", 1));
-        // With TRACE_CALLS and no pattern, all calls are traced.
+        // With TRACE_CALLS and no pattern anywhere, all calls are traced
+        // (flag alone is sufficient -- OTP semantics).
         assert!(call_trace_active(
             TRACE_CALLS,
             "lists",
@@ -2282,8 +2328,7 @@ mod tests {
     /// Before any calls have been counted the counter is 0 (just enabled).
     #[test]
     fn call_count_starts_at_zero_after_enable() {
-        // Use unique function names to avoid cross-test state pollution
-        // (tests share a global registry).
+        let _vm = VmGuard::new();
         let mfa = mfa_tuple("cc_mod_zero", "fun_zero", 1);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
 
@@ -2306,6 +2351,7 @@ mod tests {
     /// `trace_info({M,F,A}, call_count)` returns `{call_count, false}`.
     #[test]
     fn call_count_returns_false_when_not_enabled() {
+        let _vm = VmGuard::new();
         let mfa = mfa_tuple("cc_mod_off", "fun_off", 1);
         // Disable (may not have been enabled, but disable should be safe).
         apply_trace_pattern_body(&mfa, &atom("false"), &call_count_list(), SESSION_DEFAULT)
@@ -2336,7 +2382,7 @@ mod tests {
     /// OTP source: `erts/emulator/beam/beam_bp.c`, `erts_generic_breakpoint`.
     #[test]
     fn call_count_increments_via_maybe_increment_call_count() {
-        // Use unique function names to avoid cross-test state pollution.
+        let _vm = VmGuard::new();
         let mfa = mfa_tuple("cc_mod_incr2", "fun_incr2", 2);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
 
@@ -2366,6 +2412,7 @@ mod tests {
     /// This verifies the separation of concerns: event delivery vs. counting.
     #[test]
     fn call_count_not_incremented_by_emit_call_event() {
+        let _vm = VmGuard::new();
         let mfa = mfa_tuple("cc_mod_emit_sep", "fun_emit_sep", 1);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
 
@@ -2396,11 +2443,13 @@ mod tests {
     }
 
     /// The fast-path: when no session has call_count enabled,
-    /// `maybe_increment_call_count` returns immediately (SESSIONS_WITH_CALL_COUNT == 0)
+    /// `maybe_increment_call_count` returns immediately (sessions_with_call_count == 0)
     /// and the disabled MFA counter stays absent (no entry, not zero).
     #[test]
     fn call_count_fast_path_skips_disabled_mfa() {
-        // Ensure this MFA is never enabled in any session (unique name).
+        let _vm = VmGuard::new();
+        // Fresh VM: sessions_with_call_count == 0, so maybe_increment_call_count
+        // returns immediately without touching the registry.
         maybe_increment_call_count("cc_mod_fast_path", "fun_fast_path", 0);
         // No assertion needed -- the point is it does not panic and writes nothing.
         let info_target = Term(Repr::Tuple(vec![
@@ -2425,6 +2474,7 @@ mod tests {
     /// with `maybe_increment_call_count` which is process-agnostic.
     #[test]
     fn call_count_accumulates_across_processes() {
+        let _vm = VmGuard::new();
         let mfa = mfa_tuple("cc_mod_multi_proc", "fun_multi_proc", 3);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
 
@@ -2457,6 +2507,7 @@ mod tests {
     /// independent.
     #[test]
     fn session_patterns_are_independent() {
+        let _vm = VmGuard::new();
         // Session A: trace lists:map/2
         let session_a = trace_session_allocate();
         let sid_a = session_id_from_term(&session_a).expect("valid handle");
@@ -2531,6 +2582,7 @@ mod tests {
     /// custom sessions.
     #[test]
     fn legacy_trace_pattern_does_not_bleed_into_custom_session() {
+        let _vm = VmGuard::new();
         // Set a pattern on the default session.
         apply_trace_pattern_body(
             &mfa_tuple("mymod", "legacy_fn", 1),
@@ -2566,6 +2618,7 @@ mod tests {
     /// see `None` for that session ID.
     #[test]
     fn session_destroy_removes_registry() {
+        let _vm = VmGuard::new();
         let session = trace_session_allocate();
         let sid = session_id_from_term(&session).expect("valid handle");
 
@@ -2620,8 +2673,19 @@ mod tests {
     /// Session A traces `multi_s::fn_a/1`; Session B traces `multi_s::fn_b/1`.
     /// Calling `multi_s:fn_a/1` fires only Session A's tracer.
     /// Calling `multi_s:fn_b/1` fires only Session B's tracer.
+    ///
+    /// Previously flaky under parallel `cargo test` because `sessions_with_patterns`
+    /// was a process-wide static that accumulated state from other concurrent tests,
+    /// causing `emit_call_event`'s session walk to find stale patterns.  Now fixed
+    /// by moving the counter to per-VM `VmRegistries` and installing a fresh VM
+    /// for each test via `VmGuard`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_trace.c:erts_call_trace` -- iterates
+    /// the per-process `ErtsTracerRef` list and checks each session's breakpoint
+    /// state independently.
     #[test]
     fn two_sessions_with_different_patterns_each_receive_own_events() {
+        let _vm = VmGuard::new();
         use dreamvm_atom_table::AtomTable;
         use dreamvm_process::SpawnOpts;
         use std::sync::Arc;
@@ -2708,6 +2772,7 @@ mod tests {
     /// when their respective patterns match.
     #[test]
     fn default_and_custom_session_both_fire_when_patterns_match() {
+        let _vm = VmGuard::new();
         use dreamvm_atom_table::AtomTable;
         use dreamvm_process::SpawnOpts;
         use std::sync::Arc;
@@ -2781,6 +2846,7 @@ mod tests {
     /// pattern, even if SESSION_DEFAULT has no pattern.
     #[test]
     fn call_trace_active_fires_for_custom_session_pattern() {
+        let _vm = VmGuard::new();
         // Register a pattern only on a fresh custom session.
         let session = trace_session_allocate();
         let sid = session_id_from_term(&session).expect("valid handle");
@@ -2822,6 +2888,7 @@ mod tests {
     /// per-session tracer ref chain, not the raw PCB flags.
     #[test]
     fn trace_info_3_pid_flags_returns_session_specific_flags() {
+        let _vm = VmGuard::new();
         use dreamvm_atom_table::AtomTable;
         use dreamvm_process::SpawnOpts;
         use std::sync::Arc;
@@ -2883,6 +2950,7 @@ mod tests {
     /// per-session `call_count` accumulator.
     #[test]
     fn trace_info_3_mfa_call_count_returns_session_count() {
+        let _vm = VmGuard::new();
         // Allocate a fresh session and register a call_count pattern on it.
         let session = trace_session_allocate();
         let sid = session_id_from_term(&session).expect("valid handle");
@@ -2937,6 +3005,7 @@ mod tests {
     /// `trace_info_body`.
     #[test]
     fn trace_info_3_destroyed_session_returns_undefined() {
+        let _vm = VmGuard::new();
         use dreamvm_atom_table::AtomTable;
         use dreamvm_process::SpawnOpts;
         use std::sync::Arc;
