@@ -265,6 +265,15 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     // `erts_debug:*` term-size calculators (flat_size/1,
                     // size/1); see `crate::erts_debug`.
                     | "erts_debug"
+                    // OTP 27+ native coverage BIFs (code:get_coverage/2,
+                    // code:set_coverage_mode/1, code:reset_coverage/1); the
+                    // OTP code.erl declares these as NIF stubs. See
+                    // `crate::code_coverage`.
+                    | "code"
+                    // prim_buffer NIF surface (prim_buffer:new/0 etc.); OTP's
+                    // prim_buffer.erl declares these as NIF stubs. See
+                    // `crate::prim_buffer`.
+                    | "prim_buffer"
             ),
             "unexpected module on entry {}:{}/{}",
             entry.module,
