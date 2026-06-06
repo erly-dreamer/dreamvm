@@ -19617,7 +19617,7 @@ mod tests {
                 loaded_modules: Vec::new(),
                 init_args: None,
                 port_table: None,
-                    halt_request: None,
+                halt_request: None,
                 persistent_term_table: None,
                 scheduler_info: None,
             };
@@ -19978,7 +19978,7 @@ mod tests {
                 loaded_modules: Vec::new(),
                 init_args: None,
                 port_table: None,
-                    halt_request: None,
+                halt_request: None,
                 persistent_term_table: None,
                 scheduler_info: None,
             };
@@ -21395,7 +21395,7 @@ mod tests {
                 loaded_modules: Vec::new(),
                 init_args: None,
                 port_table: None,
-                    halt_request: None,
+                halt_request: None,
                 persistent_term_table: None,
                 scheduler_info: None,
             };
@@ -21449,7 +21449,7 @@ mod tests {
                 loaded_modules: Vec::new(),
                 init_args: None,
                 port_table: None,
-                    halt_request: None,
+                halt_request: None,
                 persistent_term_table: None,
                 scheduler_info: None,
             };
