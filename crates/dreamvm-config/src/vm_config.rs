@@ -1341,6 +1341,11 @@ pub struct CliOverrides {
     /// a typed field so the code-loading gate can consult it without re-parsing
     /// `init_args` strings at dispatch time.
     pub boot_mode: Option<BootMode>,
+    /// `--healthz-addr <host:port>` -> health probe bind address. Highest
+    /// precedence for the health probe (beats `DREAM_HEALTH_BIND` and
+    /// `dream.toml [health] bind`). `None` means the flag was absent.
+    /// When set, the health probe is implicitly enabled.
+    pub health_bind: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1533,26 +1538,32 @@ pub fn resolve(
         boot_mode: cli.boot_mode.unwrap_or_default(),
     };
 
-    // Health probe: env rung (`DREAM_HEALTH_BIND`) > file rung
-    // (`[health] enabled` + `[health] bind`). The env var implies enabled.
+    // Health probe: cli rung (`--healthz-addr`) > env rung (`DREAM_HEALTH_BIND`)
+    // > file rung (`[health] enabled` + `[health] bind`).
     //
     // Bind-address precedence (highest first):
-    //   env (DREAM_HEALTH_BIND) > file ([health] bind) > default (127.0.0.1:9090)
+    //   cli (--healthz-addr) > env (DREAM_HEALTH_BIND) > file ([health] bind)
+    //   > default (127.0.0.1:9090)
     //
-    // A malformed bind address in the env var is silently dropped (matching
-    // the EPMD env-rung posture: a typo must not crash the daemon). The file
-    // rung is already validated by `DreamToml::parse`. The probe is still
-    // enabled if the env value was malformed but `[health] enabled = true` is
-    // set in the file; the file bind (or the default) is used in that case.
+    // Any of the three sources implicitly enables the probe. A malformed bind
+    // address in the env var is silently dropped (matching the EPMD env-rung
+    // posture: a typo must not crash the daemon). The file rung is already
+    // validated by `DreamToml::parse`. The probe is still enabled if the env
+    // value was malformed but `[health] enabled = true` is set in the file;
+    // the file bind (or the default) is used in that case.
     let health = {
         let default_bind: SocketAddr = "127.0.0.1:9090".parse().expect("static default");
+        let cli_bind: Option<SocketAddr> =
+            cli.health_bind.as_deref().and_then(|s| s.parse().ok());
         let env_bind: Option<SocketAddr> = env.health_bind.as_deref().and_then(|s| s.parse().ok());
         let file_bind: Option<SocketAddr> =
             file.health.bind.as_deref().and_then(|s| s.parse().ok());
-        // Enabled when any of: DREAM_HEALTH_BIND set, [health] enabled = true.
-        let enabled = env.health_bind.is_some() || file.health.enabled.unwrap_or(false);
+        // Enabled when any of: --healthz-addr set, DREAM_HEALTH_BIND set,
+        // [health] enabled = true.
+        let enabled =
+            cli.health_bind.is_some() || env.health_bind.is_some() || file.health.enabled.unwrap_or(false);
         let bind = if enabled {
-            Some(env_bind.or(file_bind).unwrap_or(default_bind))
+            Some(cli_bind.or(env_bind).or(file_bind).unwrap_or(default_bind))
         } else {
             None
         };
@@ -2342,6 +2353,60 @@ mod tests {
             Some("0.0.0.0:9091".parse::<SocketAddr>().unwrap()),
             "env DREAM_HEALTH_BIND must beat the file bind"
         );
+    }
+
+    #[test]
+    fn health_bind_cli_implies_enabled() {
+        // --healthz-addr alone is enough to enable the probe.
+        let cli = CliOverrides {
+            health_bind: Some("127.0.0.1:9092".to_owned()),
+            ..CliOverrides::default()
+        };
+        let cfg = resolve(
+            &cli,
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert!(cfg.health.enabled, "--healthz-addr must imply enabled");
+        assert_eq!(
+            cfg.health.bind,
+            Some("127.0.0.1:9092".parse::<SocketAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn health_bind_cli_beats_env_and_file() {
+        // CLI rung is highest-precedence for the health probe bind address.
+        let cli = CliOverrides {
+            health_bind: Some("127.0.0.1:9999".to_owned()),
+            ..CliOverrides::default()
+        };
+        let env = EnvOverrides {
+            health_bind: Some("0.0.0.0:9091".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let file = DreamToml::parse("[health]\nenabled = true\nbind = \"0.0.0.0:8080\"\n")
+            .expect("parses");
+        let cfg = resolve(&cli, &env, &file, &VmFlags::default());
+        assert_eq!(
+            cfg.health.bind,
+            Some("127.0.0.1:9999".parse::<SocketAddr>().unwrap()),
+            "--healthz-addr (CLI) must beat DREAM_HEALTH_BIND and [health] bind"
+        );
+    }
+
+    #[test]
+    fn health_probe_disabled_when_no_source_set() {
+        // No CLI flag, no env var, no file config -> probe is off.
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert!(!cfg.health.enabled);
+        assert_eq!(cfg.health.bind, None);
     }
 
     // -- [security] cookie_mode (#69) ----------------------------------------

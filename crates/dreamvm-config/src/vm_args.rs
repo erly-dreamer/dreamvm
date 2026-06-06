@@ -106,6 +106,10 @@ impl CliOverrides {
             // the daemon's `--epmd-address` is the explicit CLI rung.
             epmd_address: None,
             boot_mode,
+            // No `vm.args` flag projects to the health probe bind address; it
+            // is a DREAM-only knob (no OTP equivalent). The daemon's
+            // `--healthz-addr` is the explicit CLI rung.
+            health_bind: None,
         }
     }
 
@@ -120,6 +124,7 @@ impl CliOverrides {
             log_level: self.log_level.or(lower.log_level),
             epmd_address: self.epmd_address.or(lower.epmd_address),
             boot_mode: self.boot_mode.or(lower.boot_mode),
+            health_bind: self.health_bind.or(lower.health_bind),
         }
     }
 }
