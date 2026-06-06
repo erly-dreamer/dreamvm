@@ -3911,6 +3911,109 @@ pub fn bif_dt_append_vm_tag_data_1(iodata: Term) -> Result<Term, Exception> {
     Ok(iodata)
 }
 
+// ---------------------------------------------------------------------------
+// OTP 27+ native coverage BIFs -- code:* stubs
+//
+// These are registered in the BIF table so that IR lowering resolves the MFAs
+// when BEAM bytecode compiled against OTP 27+ emits `bif0`/`gc_bif` opcodes
+// for them (they appear in `bif.tab` as real C BIFs in ERTS).  The
+// `dispatch_code_bif` intercept in `dreamvm-interp` handles the common
+// `call_ext` path; these stubs cover the `bif0` fast path.
+//
+// DREAM has no native coverage substrate, so all six arms are stubs returning
+// the same values as `dispatch_code_bif`.  The bodies here are also the
+// canonical truth for what these BIFs return without a scheduler context
+// (e.g. in unit tests that dispatch directly against the BIF table).
+//
+// OTP source: `erts/emulator/beam/erl_bif_coverage.c` (OTP 27+);
+// `lib/kernel/src/code.erl:2220-2361` (specs).
+// ---------------------------------------------------------------------------
+
+/// `code:coverage_support/0` -> `false`.
+///
+/// CRITICAL: must return `false` so that `cover.erl:has_native_coverage/0`
+/// routes to the existing form-patch code path instead of assuming a native
+/// coverage substrate that DREAM does not provide.
+///
+/// In OTP's C BEAM this returns `true` on BEAMASM builds and `false` on
+/// non-BEAMASM builds.  DREAM has no BEAMASM substrate, so it always returns
+/// `false`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_coverage.c:40-47`.
+#[dreamvm_bif_macro::bif(module = "code", name = "coverage_support", arity = 0, cost = 1)]
+pub fn bif_code_coverage_support_0() -> Result<Term, Exception> {
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(b"false").expect("false atom"),
+    ))
+}
+
+/// `code:get_coverage_mode/0` -> `none`.
+///
+/// Returns the current global coverage mode.  DREAM has no coverage substrate,
+/// so the mode is always `none`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_coverage.c:100-120`.
+#[dreamvm_bif_macro::bif(module = "code", name = "get_coverage_mode", arity = 0, cost = 1)]
+pub fn bif_code_get_coverage_mode_0() -> Result<Term, Exception> {
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(b"none").expect("none atom"),
+    ))
+}
+
+/// `code:get_coverage_mode/1` -> `none`.
+///
+/// Returns the per-module coverage mode.  DREAM has no coverage substrate, so
+/// the mode is always `none` regardless of which module is queried.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_coverage.c:123-159`.
+#[dreamvm_bif_macro::bif(module = "code", name = "get_coverage_mode", arity = 1, cost = 1)]
+pub fn bif_code_get_coverage_mode_1(_module: Term) -> Result<Term, Exception> {
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(b"none").expect("none atom"),
+    ))
+}
+
+/// `code:get_coverage/2` -> `[]`.
+///
+/// Returns coverage data for the given level and module.  DREAM has no
+/// coverage substrate, so the result is always an empty list.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_coverage.c`; spec
+/// `lib/kernel/src/code.erl:2220-2232`.
+#[dreamvm_bif_macro::bif(module = "code", name = "get_coverage", arity = 2, cost = 1)]
+pub fn bif_code_get_coverage_2(_level: Term, _module: Term) -> Result<Term, Exception> {
+    Ok(Term(Repr::Nil))
+}
+
+/// `code:reset_coverage/1` -> `ok`.
+///
+/// Resets coverage data for the given module.  DREAM has no coverage
+/// substrate, so this is a no-op returning `ok`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_coverage.c:444`; spec
+/// `lib/kernel/src/code.erl:2347-2350`.
+#[dreamvm_bif_macro::bif(module = "code", name = "reset_coverage", arity = 1, cost = 1)]
+pub fn bif_code_reset_coverage_1(_module: Term) -> Result<Term, Exception> {
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(b"ok").expect("ok atom"),
+    ))
+}
+
+/// `code:set_coverage_mode/1` -> `none` (previous mode).
+///
+/// Sets the global coverage mode for subsequently loaded modules and returns
+/// the previous mode.  DREAM has no coverage substrate, so the mode is always
+/// `none`; this call is a no-op and the previous mode is always `none`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_coverage.c:50-97`; spec
+/// `lib/kernel/src/code.erl:2318-2322`.
+#[dreamvm_bif_macro::bif(module = "code", name = "set_coverage_mode", arity = 1, cost = 1)]
+pub fn bif_code_set_coverage_mode_1(_mode: Term) -> Result<Term, Exception> {
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(b"none").expect("none atom"),
+    ))
+}
+
 #[cfg(test)]
 mod phase4_iter_tests {
     use super::*;
@@ -4793,4 +4896,104 @@ mod phase4_iter_tests {
     // ref_to_list / pid_to_list / port_to_list moved to process.rs and
     // are now process-BIFs reading the local node atom from
     // ProcessTable. Their tests live alongside in process.rs.
+
+    // -----------------------------------------------------------------------
+    // OTP 27+ code:* coverage BIF stubs
+    //
+    // These tests pin the return values of the six coverage stubs at the
+    // BIF-body level (without a scheduler or interpreter).  The critical
+    // invariant is `coverage_support/0 -> false`; the remaining five tests
+    // ensure the other stubs agree with `dispatch_code_bif`.
+    // -----------------------------------------------------------------------
+
+    /// `code:coverage_support/0` MUST return the atom `false`.
+    ///
+    /// This is the gate that routes `cover.erl:has_native_coverage/0` to the
+    /// existing form-patch path.  A regression here -- returning `true` -- would
+    /// cause `cover.erl` to assume a native substrate that DREAM does not have,
+    /// breaking the entire coverage tool.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_coverage.c:40-47`.
+    #[test]
+    fn coverage_support_0_returns_false_atom() {
+        let result = bif_code_coverage_support_0_inner().unwrap();
+        match &result.0 {
+            Repr::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "false",
+                "code:coverage_support/0 must return the atom `false` to route \
+                 cover.erl to its form-patch fallback path"
+            ),
+            other => panic!("code:coverage_support/0 must return atom `false`, got {other:?}"),
+        }
+    }
+
+    /// `code:get_coverage_mode/0` returns the atom `none`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_coverage.c:100-120`.
+    #[test]
+    fn get_coverage_mode_0_returns_none() {
+        let result = bif_code_get_coverage_mode_0_inner().unwrap();
+        match &result.0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "none"),
+            other => panic!("expected atom `none`, got {other:?}"),
+        }
+    }
+
+    /// `code:get_coverage_mode/1` returns `none` for any module argument.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_coverage.c:123-159`.
+    #[test]
+    fn get_coverage_mode_1_returns_none() {
+        let module_arg = atom("kernel");
+        let result = bif_code_get_coverage_mode_1_inner(module_arg).unwrap();
+        match &result.0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "none"),
+            other => panic!("expected atom `none`, got {other:?}"),
+        }
+    }
+
+    /// `code:get_coverage/2` returns an empty list.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_coverage.c`; spec
+    /// `lib/kernel/src/code.erl:2220-2232`.
+    #[test]
+    fn get_coverage_2_returns_empty_list() {
+        let level = atom("function");
+        let module_arg = atom("kernel");
+        let result = bif_code_get_coverage_2_inner(level, module_arg).unwrap();
+        assert!(
+            matches!(result.0, Repr::Nil),
+            "code:get_coverage/2 must return [] (empty list), got {:?}",
+            result
+        );
+    }
+
+    /// `code:reset_coverage/1` returns `ok`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_coverage.c:444`; spec
+    /// `lib/kernel/src/code.erl:2347-2350`.
+    #[test]
+    fn reset_coverage_1_returns_ok() {
+        let module_arg = atom("kernel");
+        let result = bif_code_reset_coverage_1_inner(module_arg).unwrap();
+        match &result.0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+            other => panic!("expected atom `ok`, got {other:?}"),
+        }
+    }
+
+    /// `code:set_coverage_mode/1` returns `none` (previous mode).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_coverage.c:50-97`; spec
+    /// `lib/kernel/src/code.erl:2318-2322`.
+    #[test]
+    fn set_coverage_mode_1_returns_none_previous_mode() {
+        let mode = atom("function");
+        let result = bif_code_set_coverage_mode_1_inner(mode).unwrap();
+        match &result.0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "none"),
+            other => panic!("expected atom `none` (previous mode), got {other:?}"),
+        }
+    }
 }

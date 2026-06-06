@@ -2986,6 +2986,77 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             Some(Ok(atom("ok")))
         }
 
+        // -----------------------------------------------------------------------
+        // OTP 27+ native coverage BIFs (code:coverage_support/{0,1}, etc.)
+        //
+        // These are real C BIFs in OTP 27+'s ERTS
+        // (erts/emulator/beam/erl_bif_coverage.c), gated on the `BEAMASM` flag.
+        // DREAM has no native coverage substrate, so:
+        //
+        //   - `code:coverage_support/0` returns `false` -- the critical gate that
+        //     routes `cover.erl:has_native_coverage/0` to the existing form-patch
+        //     path instead of the native substrate path.
+        //     OTP source: `erl_bif_coverage.c:40-47` (BEAMASM gate, no-BEAMASM
+        //     branch returns `am_false`).
+        //
+        //   - `code:get_coverage_mode/0` -> `none` (no mode set; DREAM never
+        //     instruments at load time).
+        //     OTP source: `erl_bif_coverage.c:100-120` (BEAMASM-only; badarg
+        //     on non-BEAMASM runtimes -- we return `none` instead to keep
+        //     callers that check the mode non-crashing).
+        //
+        //   - `code:get_coverage_mode/1` -> `none` (per-module mode, same
+        //     rationale).
+        //     OTP source: `erl_bif_coverage.c:123-159`.
+        //
+        //   - `code:get_coverage/2` -> `[]` (empty result list; no counters).
+        //     OTP source: `erl_bif_coverage.c`; spec
+        //     `lib/kernel/src/code.erl:2220-2232`.
+        //
+        //   - `code:reset_coverage/1` -> `ok` (no-op; nothing to reset).
+        //     OTP source: `erl_bif_coverage.c:444`; spec
+        //     `lib/kernel/src/code.erl:2347-2350`.
+        //
+        //   - `code:set_coverage_mode/1` -> `none` (previous mode; no-op).
+        //     OTP source: `erl_bif_coverage.c:50-97`; spec
+        //     `lib/kernel/src/code.erl:2318-2322`.
+        //
+        // Classification: all six arms are stubs. The critical correctness
+        // invariant is `coverage_support/0 -> false`; the other five arms are
+        // safe no-ops that keep callers from crashing when they probe the mode
+        // or attempt to reset/set coverage.
+        // -----------------------------------------------------------------------
+
+        // code:coverage_support/0 -> false
+        // CRITICAL: must return `false` so cover.erl:has_native_coverage/0
+        // routes to its existing form-patch path rather than assuming a native
+        // substrate that DREAM does not have.
+        // OTP source: erts/emulator/beam/erl_bif_coverage.c:40-47.
+        ("coverage_support", 0) => Some(Ok(atom("false"))),
+
+        // code:get_coverage_mode/0 -> none
+        // OTP source: erts/emulator/beam/erl_bif_coverage.c:100-120.
+        ("get_coverage_mode", 0) => Some(Ok(atom("none"))),
+
+        // code:get_coverage_mode/1 -> none
+        // OTP source: erts/emulator/beam/erl_bif_coverage.c:123-159.
+        ("get_coverage_mode", 1) => Some(Ok(atom("none"))),
+
+        // code:get_coverage/2 -> []
+        // OTP source: erts/emulator/beam/erl_bif_coverage.c; spec
+        // lib/kernel/src/code.erl:2220-2232.
+        ("get_coverage", 2) => Some(Ok(Term(Repr::Nil))),
+
+        // code:reset_coverage/1 -> ok
+        // OTP source: erts/emulator/beam/erl_bif_coverage.c:444; spec
+        // lib/kernel/src/code.erl:2347-2350.
+        ("reset_coverage", 1) => Some(Ok(atom("ok"))),
+
+        // code:set_coverage_mode/1 -> none (previous mode; no-op)
+        // OTP source: erts/emulator/beam/erl_bif_coverage.c:50-97; spec
+        // lib/kernel/src/code.erl:2318-2322.
+        ("set_coverage_mode", 1) => Some(Ok(atom("none"))),
+
         _ => None,
     }
 }

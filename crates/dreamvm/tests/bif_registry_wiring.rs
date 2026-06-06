@@ -147,3 +147,27 @@ fn task_126_create_dist_channel_is_registered() {
     let t = table();
     assert_resolves(&t, "erts_internal", "create_dist_channel", 3);
 }
+
+#[test]
+fn otp27_coverage_bifs_resolve() {
+    // OTP 27+ added six native coverage BIFs in bif.tab.  DREAM stubs them
+    // via `#[bif]` entries in `dreamvm-bif-erlang` so that:
+    //   (a) IR lowering resolves the MFAs when bytecode compiled against OTP
+    //       27+ emits `bif0`/`gc_bif` opcodes for them.
+    //   (b) The `bif0` fast path in the interpreter dispatches them correctly.
+    // The `dispatch_code_bif` intercept in `dreamvm-interp` covers the
+    // common `call_ext` path; this test pins the registry wiring.
+    //
+    // OTP source: erts/emulator/beam/bif.tab:792-797.
+    let t = table();
+    for (m, f, a) in [
+        ("code", "coverage_support", 0),
+        ("code", "get_coverage_mode", 0),
+        ("code", "get_coverage_mode", 1),
+        ("code", "get_coverage", 2),
+        ("code", "reset_coverage", 1),
+        ("code", "set_coverage_mode", 1),
+    ] {
+        assert_resolves(&t, m, f, a);
+    }
+}

@@ -2300,12 +2300,7 @@ pub fn bif_erts_internal_open_port(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:186` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:11949,12008` (calling wrappers).
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "port_command",
-    arity = 3,
-    cost = 3
-)]
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_command", arity = 3, cost = 3)]
 pub fn bif_erts_internal_port_command(
     _port: Term,
     _data: Term,
@@ -2438,12 +2433,7 @@ pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, E
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:208` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12150` (calling wrapper).
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "port_control",
-    arity = 3,
-    cost = 1
-)]
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_control", arity = 3, cost = 1)]
 pub fn bif_erts_internal_port_control(
     _port: Term,
     _operation: Term,
@@ -3815,8 +3805,9 @@ mod tests {
         );
         let port_term = Term(Repr::Port(dreamvm_term::Port::new(fake_erl_port)));
         let n: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        let pid_term =
-            Term(Repr::Pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(n, 1, 0, 0))));
+        let pid_term = Term(Repr::Pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
+            n, 1, 0, 0,
+        ))));
         let result = bif_erts_internal_port_connect_inner(port_term, pid_term);
         assert!(
             result.is_err(),

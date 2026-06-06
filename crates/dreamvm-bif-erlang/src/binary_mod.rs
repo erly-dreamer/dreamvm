@@ -288,8 +288,8 @@ fn normalise_compile_pattern_arg(
             Ok(("bm", vec![b.clone()]))
         }
         Repr::Cons(_) => {
-            let pats = extract_raw_pattern_list(pattern)
-                .ok_or_else(Exception::badarg_no_interner)?;
+            let pats =
+                extract_raw_pattern_list(pattern).ok_or_else(Exception::badarg_no_interner)?;
             if pats.is_empty() {
                 return Err(Exception::badarg_no_interner());
             }
@@ -396,11 +396,7 @@ pub fn bif_binary_match_2(subject: Term, pattern: Term) -> Result<Term, Exceptio
 }
 
 #[dreamvm_bif_macro::bif(module = "binary", name = "match", arity = 3, cost = 1)]
-pub fn bif_binary_match_3(
-    subject: Term,
-    pattern: Term,
-    _options: Term,
-) -> Result<Term, Exception> {
+pub fn bif_binary_match_3(subject: Term, pattern: Term, _options: Term) -> Result<Term, Exception> {
     match_inner(&subject, &pattern)
 }
 
@@ -764,10 +760,7 @@ mod tests {
     fn compiled_single_match_found() {
         let cp = bif_binary_compile_pattern_1_inner(bin(b"rain")).unwrap();
         let result = bif_binary_match_2_inner(bin(b"the rain in Spain"), cp).unwrap();
-        assert_eq!(
-            result,
-            Term(Repr::Tuple(vec![Term::int(4), Term::int(4)]))
-        );
+        assert_eq!(result, Term(Repr::Tuple(vec![Term::int(4), Term::int(4)])));
     }
 
     /// Single-pattern compiled search: not found.
@@ -822,10 +815,7 @@ mod tests {
     fn compiled_pattern_found_in_input() {
         let cp = bif_binary_compile_pattern_1_inner(bin(b"ell")).unwrap();
         let result = bif_binary_match_2_inner(bin(b"hello"), cp).unwrap();
-        assert_eq!(
-            result,
-            Term(Repr::Tuple(vec![Term::int(1), Term::int(3)]))
-        );
+        assert_eq!(result, Term(Repr::Tuple(vec![Term::int(1), Term::int(3)])));
     }
 
     /// Pattern not present in input.
@@ -858,8 +848,7 @@ mod tests {
     #[test]
     fn replace_4_global() {
         let result =
-            bif_binary_replace_4_inner(bin(b"ababab"), bin(b"a"), bin(b"X"), global_opt())
-                .unwrap();
+            bif_binary_replace_4_inner(bin(b"ababab"), bin(b"a"), bin(b"X"), global_opt()).unwrap();
         assert_eq!(result, bin(b"XbXbXb"));
     }
 
@@ -904,8 +893,7 @@ mod tests {
     /// `binary:split(<<"a,b,c">>, <<",">>, [global])` -> `[<<"a">>,<<"b">>,<<"c">>]`.
     #[test]
     fn split_3_global() {
-        let result =
-            bif_binary_split_3_inner(bin(b"a,b,c"), bin(b","), global_opt()).unwrap();
+        let result = bif_binary_split_3_inner(bin(b"a,b,c"), bin(b","), global_opt()).unwrap();
         let expected = build_list(vec![bin(b"a"), bin(b"b"), bin(b"c")]);
         assert_eq!(result, expected);
     }

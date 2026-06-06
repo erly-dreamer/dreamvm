@@ -205,9 +205,9 @@ struct CompileFlags {
     unicode: bool,
     swap_greed: bool,
     // Pattern rewrites (applied before handing the string to RegexBuilder)
-    anchored: bool,       // prepend `\A`
+    anchored: bool,        // prepend `\A`
     no_auto_capture: bool, // rewrite unnamed `(` to `(?:`
-    firstline: bool,      // prepend `(?m)\A` (first-line-only anchor)
+    firstline: bool,       // prepend `(?m)\A` (first-line-only anchor)
 }
 
 /// Parse `re:compile/2` options into [`CompileFlags`].
@@ -996,12 +996,10 @@ mod tests {
     fn compile_with_opts(pat: &str, opts: Vec<Term>) -> Term {
         let mp_result = bif_re_compile_2_inner(bin(pat), list(opts)).unwrap();
         match &mp_result.0 {
-            Repr::Tuple(elems) if elems.len() == 2 => {
-                match &elems[0].0 {
-                    Repr::Atom(a) if a.atom().as_str() == "ok" => elems[1].clone(),
-                    _ => panic!("compile returned non-ok: {:?}", mp_result),
-                }
-            }
+            Repr::Tuple(elems) if elems.len() == 2 => match &elems[0].0 {
+                Repr::Atom(a) if a.atom().as_str() == "ok" => elems[1].clone(),
+                _ => panic!("compile returned non-ok: {:?}", mp_result),
+            },
             _ => panic!("unexpected compile result shape: {:?}", mp_result),
         }
     }
@@ -1119,7 +1117,7 @@ mod tests {
                 Repr::Tuple(elems) if elems.len() == 2 => {
                     let cur = elems[1].clone();
                     if let Repr::Cons(cell) = cur.into_repr()
-                        && let Repr::Binary(b) = &cell.0 .0
+                        && let Repr::Binary(b) = &cell.0.0
                     {
                         return b.len();
                     }
