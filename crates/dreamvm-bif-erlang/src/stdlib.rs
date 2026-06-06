@@ -6115,28 +6115,21 @@ mod phase4_iter_tests {
 
     #[test]
     fn list_to_integer_1_basic_positive() {
-        let r = bif_list_to_integer_1_inner(
-            list_of_ints(&[b'1' as i64, b'2' as i64, b'3' as i64]),
-        )
-        .unwrap();
+        let r = bif_list_to_integer_1_inner(list_of_ints(&[b'1' as i64, b'2' as i64, b'3' as i64]))
+            .unwrap();
         assert_eq!(r, Term::int(123));
     }
 
     #[test]
     fn list_to_integer_1_negative() {
-        let r = bif_list_to_integer_1_inner(
-            list_of_ints(&[b'-' as i64, b'4' as i64, b'2' as i64]),
-        )
-        .unwrap();
+        let r = bif_list_to_integer_1_inner(list_of_ints(&[b'-' as i64, b'4' as i64, b'2' as i64]))
+            .unwrap();
         assert_eq!(r, Term::int(-42));
     }
 
     #[test]
     fn list_to_integer_1_explicit_plus() {
-        let r = bif_list_to_integer_1_inner(
-            list_of_ints(&[b'+' as i64, b'7' as i64]),
-        )
-        .unwrap();
+        let r = bif_list_to_integer_1_inner(list_of_ints(&[b'+' as i64, b'7' as i64])).unwrap();
         assert_eq!(r, Term::int(7));
     }
 
@@ -6154,9 +6147,7 @@ mod phase4_iter_tests {
     #[test]
     fn list_to_integer_1_non_digit_is_badarg() {
         // "12a" -- 'a' is not a decimal digit.
-        let r = bif_list_to_integer_1_inner(
-            list_of_ints(&[b'1' as i64, b'2' as i64, b'a' as i64]),
-        );
+        let r = bif_list_to_integer_1_inner(list_of_ints(&[b'1' as i64, b'2' as i64, b'a' as i64]));
         assert!(r.is_err());
     }
 

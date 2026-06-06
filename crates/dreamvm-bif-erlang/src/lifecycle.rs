@@ -350,7 +350,7 @@ pub(crate) fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> 
                 return Err(Exception::badarg_no_interner());
             }
             // Mask to i32 range, matching OTP's `(int)(code & INT_MAX)`.
-            let exit_code = (c as i64 & i32::MAX as i64) as i32;
+            let exit_code = (c & i32::MAX as i64) as i32;
             Ok(HaltAction::ExitCode(exit_code))
         }
         Repr::BigInt(big) => {
@@ -1111,12 +1111,10 @@ fn collect_halt_charlist(term: &Term) -> Result<String, Exception> {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 match &cell.0.0 {
-                    Repr::Int(cp) if *cp >= 0 => {
-                        match char::from_u32(*cp as u32) {
-                            Some(ch) => buf.push(ch),
-                            None => return Err(Exception::badarg_no_interner()),
-                        }
-                    }
+                    Repr::Int(cp) if *cp >= 0 => match char::from_u32(*cp as u32) {
+                        Some(ch) => buf.push(ch),
+                        None => return Err(Exception::badarg_no_interner()),
+                    },
                     _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = &cell.1;
@@ -1488,7 +1486,10 @@ mod tests {
             Term(Repr::Nil),
         ))));
         let result = parse_halt_status(&list);
-        assert!(result.is_err(), "non-integer charlist element must be badarg");
+        assert!(
+            result.is_err(),
+            "non-integer charlist element must be badarg"
+        );
     }
 
     #[test]

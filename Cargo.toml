@@ -257,7 +257,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ciborium = "0.2"
 # zlib compression for `term_to_binary/2 [compressed]`. Matches OTP's
 # COMPRESSED_EXT (131 prefix -> zlib deflate wrapper -> raw ETF bytes).
-flate2 = "1"
+# zlib-rs: pure-Rust zlib backend that unlocks `Compress::set_dictionary` /
+# `Decompress::set_dictionary` (used by zlib:deflateSetDictionary/2 and
+# zlib:inflateSetDictionary/2 BIFs). Default miniz_oxide backend does not
+# expose the preset-dictionary API.
+flate2 = { version = "1", features = ["zlib-rs"] }
 # Persistent HAMT-backed HashMap for large maps (>32 entries, Repr::HamtMap).
 # `imbl` is the actively maintained fork of the archived `im` 15.x crate;
 # the public API is identical (same HashMap, same insert/get/contains_key/iter
