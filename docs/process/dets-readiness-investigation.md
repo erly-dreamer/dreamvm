@@ -1,14 +1,35 @@
 # dets readiness investigation
 
-Date: 2026-06-06
+Date: 2026-06-06 (initial); updated 2026-06-06 (re-probe after B2 + new blockers)
 
 ## Summary
 
-dets is not usable on DREAM. The first failure is `noproc` on
-`kernel_safe_sup` -- the supervisor that `dets_server:ensure_started/0`
-tries to register children under. `kernel_safe_sup` is a child of
-`kernel_sup`, which requires the full Chain A AC boot (file_server_2
-phases B1+B2). No dets operation can succeed until those phases land.
+dets:open_file now succeeds (kernel_safe_sup is registered and file I/O works).
+dets:insert fails with `{file_error, Filename, badarg}` inside dets_v9's
+write_cache -> eval_work_list -> slot_position path.  The badarg comes from
+slot_position calling `get_arrpart/1` (which reads the process dictionary) and
+then doing arithmetic on the result.
+
+Suspected root cause: `erlang:is_integer/1` guard check failing inside
+slot_position or related macro expansions, causing arithmetic to be applied to
+a non-integer term.  Investigation is ongoing.
+
+---
+
+## Re-probe after B2 landing
+
+Commit a8a9061c ("interp+sched: wire init:run_on_load_handlers/0; assert
+file_server_2 registered after kernel boot") marked B2 green -- it verified that
+file_server_2 registers after ensure_all_started(kernel).  However, the original
+dets_probe only called dets_probe:run/0 without first booting the OTP kernel, so
+kernel_safe_sup was never registered in that probe's context.
+
+Fix applied: dets_probe now runs the full AC boot sequence (same as
+phase3_otp_ac_kernelprocess_boot) before calling dets_probe:run/0.  This brings
+up kernel_safe_sup as a side-effect of kernel_sup startup.
+
+phase3_otp_ac_kernelprocess_boot was extended with Assertion 6: verifies that
+kernel_safe_sup is registered after ensure_all_started(kernel).  It passes.
 
 ---
 
@@ -39,134 +60,171 @@ cargo test -p dreamvm --test dets_probe dets_open_insert_lookup_close -- --ignor
 
 ---
 
-## First failure
+## Infrastructure fixes landed during this investigation
 
-Observed output (reformatted from the raw error term):
+The following BIFs and infrastructure gaps were discovered and fixed:
 
-```
-{exit,
-  {noproc,
-    {gen_server, call,
-      [kernel_safe_sup,
-       {start_child,
-         {dets_sup,
-           {dets_sup, start_link, []},
-           permanent, 1000, supervisor, [dets_sup]}},
-       infinity]}},
-  [
-    {gen_server, call, 3, []},
-    {dets_server, ensure_started, 0, []},
-    {dets_server, call, 1, []},
-    {dets, open_file, 2, []},
-    {dets_probe, run, 0, []},
-    ...
-  ]}
-```
+### BIFs added to dreamvm-bif-erlang
 
-The exit is `noproc` because `kernel_safe_sup` is not registered.
+| BIF | Module | Notes |
+|-----|--------|-------|
+| `make_tuple/2` | erlang | Creates tuple of N elements all set to InitialValue |
+| `make_tuple/3` | erlang | Creates tuple with positional overrides from InitList |
+| `setelement/3` | erlang | Returns copy of tuple with element N replaced |
+| `external_size/1` | erlang | Returns ETF encoding size (= byte_size(term_to_binary(T))) |
+| `external_size/2` | erlang | Same with options |
+
+`erlang:monotonic_time/1` was also fixed to accept `pos_integer()` units
+(e.g. 1000000 for microseconds) in addition to named atom units.
+
+### Interpreter fixes
+
+`file:pwrite/2`, `file:pwrite/3`, `file:pread/2`, `file:pread/3` now have
+an async-aware intercept in `try_intercept_file` that dispatches to the
+corresponding `prim_file:*` BIFs and handles `BifReturn::Trap` correctly.
+Previously these fell through to `file.beam` which could not handle DREAM's
+`Repr::Resource` fd descriptor.
+
+### BootExecutor fix
+
+`drive_until_exit` now retries with a 1 ms sleep when `Drained` is returned
+but `TrapWaiting` processes exist.  Without this, async file I/O during boot
+(pwrite/pread traps) would cause the scheduler to wedge.
+
+### dets_probe test restructure
+
+The probe boot script now includes the full OTP AC boot sequence before calling
+`dets_probe:run/0`, matching real OTP boot order and ensuring kernel_safe_sup
+is up.  A tokio multi-thread runtime is created for the probe thread so async
+BIF traps can spawn their blocking tasks.
+
+### phase3_otp_ac_kernelprocess_boot extension
+
+Assertion 6 added: verifies kernel_safe_sup is registered after
+ensure_all_started(kernel).  Passes green.
 
 ---
 
-## OTP call chain
+## Current failure (after all above fixes)
+
+```
+dets:insert(my_dets, {k, v})
+  -> finsert(Head, [{k,v}])
+     -> catch update_cache(Head, [{k,v}], insert)
+        -> update_cache(Head, [{insert, [{k,v}]}])
+           RAISES error:badarg  (BIF invisible in stack trace)
+        -> caught as {'EXIT', {badarg, [{dets, update_cache, 2, []}...]}}
+  -> bug_found: {error, {dets_bug, my_dets, {insert, [{k,v}]},
+                          {'EXIT', {badarg, ...}}}}
+```
+
+The error propagates as:
+```
+{error, {file_error, "/tmp/dream_dets_probe.dets", badarg}}
+```
+
+This comes from `corrupt_file` being called after `file:pwrite` or `file:pread`
+returns `{error, badarg}` as a value (not an exception).  The `{error, badarg}`
+return value means `file.beam`'s catch-all pattern `pwrite(_, _) -> {error,
+badarg}` fired, which means the fd or bins argument didn't match the
+`#file_descriptor{module=Module}` pattern.
+
+---
+
+## Analysis of current blocker
+
+The insert path calls `write_cache` which calls `eval_work_list` which calls
+`dets_utils:pread(SlotPositions, Head)`.  `SlotPositions` comes from
+`slot_position(S)` which reads the process dictionary:
+
+```erlang
+slot_position(S) ->
+    SegNo = ?SLOT2SEG(S),
+    PartPos = ?SEGARRADDR(?SEG2SEGARRPART(SegNo)),
+    Part = get_arrpart(PartPos),      % <- get(PartPos)
+    Pos = ?SEGPARTADDR(Part, SegNo),  % <- arithmetic on Part
+    get_segp(Pos) + (?SEGOBJSZ * ?REM2(S, ?SEGSZP)).
+```
+
+If `get_arrpart(PartPos) = get(PartPos)` returns `undefined` (key not in
+the process dictionary), then `?SEGPARTADDR(undefined, SegNo)` does
+arithmetic on an atom, raising `badarg`.
+
+The process dictionary is populated by `dets_v9:initiate_file` (for a new
+file) during `init_parts` -> `alloc_part` -> `arrpart_cache` and
+`init_segments` -> `alloc_seg` -> `segp_cache`.  For a new file,
+`cache_segps` is NOT called from `fopen_init_file`; the init-time
+`arrpart_cache`/`segp_cache` calls must be sufficient.
+
+Hypothesis: the process dictionary entries set by `arrpart_cache`/`segp_cache`
+during `initiate_file` are either:
+  (a) not persisting across the `pwrite` async trap-resume cycles in
+      `initiate_file`, OR
+  (b) being cleared by `erase()` after the segment allocation.
+
+The `erase()` in `initiate_file` (OTP: `dets_v9.erl` around line 375) clears
+the dictionary and restores only entries where at least one of K or V is
+NOT an integer.  It intentionally discards all integer-keyed entries from
+BEFORE the alloc calls, but the `arrpart_cache`/`segp_cache` calls come AFTER
+`erase()`, so they should survive.
+
+The trap-resume path: DREAM's scheduler preserves `ProcessImpl::pdict` when a
+process parks on a `BifReturn::Trap` future.  The pdict is part of the task
+state.  There should be no loss across the async file write.
+
+Remaining suspect: the dets gen_server process that runs `initiate_file` also
+runs subsequent `insert` calls.  If `initiate_file` runs in a DIFFERENT process
+from subsequent operations (e.g. due to a `spawn` or `proc_lib:start_link`
+interaction), the pdict would not carry over.
+
+---
+
+## Investigation needed
+
+1. Verify whether the badarg is from `slot_position` (pdict miss) or
+   from a different BIF in the `update_cache` path.
+
+2. Check if the dets gen_server process that executed `initiate_file` is the
+   SAME process that handles the insert gen_server call.  In OTP, the dets
+   table process is spawned via `proc_lib:start_link` and keeps its state
+   across handle_call invocations.  Confirm DREAM's gen_server implementation
+   preserves pdict between calls.
+
+3. Check whether `file:pwrite/2` (called during the insert's write_cache path)
+   is going through the DREAM async intercept or falling through to `file.beam`
+   and hitting the catch-all.  The {file_error, ..., badarg} form suggests
+   the catch-all fires, meaning the fd isn't matching the
+   `#file_descriptor{module=Module}` pattern.
+
+4. Add targeted trace logging (temporarily) to `try_intercept_file` to confirm
+   whether `file:pwrite/2` is being intercepted.
+
+---
+
+## OTP call chain (original)
 
 ```
 dets:open_file(my_dets, [{file, "/tmp/..."}])
   -> dets_server:call({open, my_dets, OpenArgs})
      -> dets_server:ensure_started()
-        -> whereis(dets) == undefined  (dets server not running)
-        -> supervisor:start_child(kernel_safe_sup, DetsSupSpec)
-           FAILS: {exit, noproc, ...}
-           kernel_safe_sup is not registered
+        -> supervisor:start_child(kernel_safe_sup, DetsSupSpec)   [now works]
+        -> supervisor:start_child(kernel_safe_sup, DetsServerSpec)
+  -> dets:istart_link/1
+  -> dets:internal_open/3
+  -> dets_utils:open/2
+  -> file:open(File, [raw, binary, read, write])
+  -> dets_v9:initiate_file/11                               [works: file written]
+  -> [returns {ok, Head}]
+
+dets:insert(my_dets, {k, v})                                [FAILS]
+  -> gen_server:call(my_dets, {insert, [{k,v}]})
+  -> dets:finsert/2
+  -> dets:update_cache/3 -> update_cache/2
+  -> dets_v9:write_cache/1  (cache threshold crossed)
+  -> dets_v9:eval_work_list/2
+  -> dets_utils:pread/2     (or slot_position badarg)
+  -> FAILS with badarg
 ```
-
-`dets_server:ensure_started/0` (OTP source: `lib/stdlib/src/dets_server.erl:238`)
-starts two children under `kernel_safe_sup`:
-
-```erlang
-ensure_started() ->
-    case whereis(?SERVER_NAME) of
-        undefined ->
-            DetsSup = {dets_sup, {dets_sup, start_link, []}, permanent,
-                       1000, supervisor, [dets_sup]},
-            _ = supervisor:start_child(kernel_safe_sup, DetsSup),
-            DetsServer = {?SERVER_NAME, {?MODULE, start_link, []},
-                          permanent, 2000, worker, [?MODULE]},
-            _ = supervisor:start_child(kernel_safe_sup, DetsServer),
-            ok;
-        _ -> ok
-    end.
-```
-
-`kernel_safe_sup` is registered by `kernel:init/1` as part of `kernel_sup`
-startup (OTP source: `lib/kernel/src/kernel.erl:155`). It does not exist
-until the full OTP AC boot, including the `file_server_2` phase, completes.
-
----
-
-## Dependency chain to file_server_2 B3
-
-The dependency chain is linear; each layer blocks the next.
-
-### 1. B1 -- prim_file/prim_buffer on_load intercept [OPEN]
-
-`prim_file:on_load/0` calls `erlang:load_nif/2`, which DREAM returns
-`{error, {load, not_supported}}` for. The bare `ok = erlang:load_nif(...)`
-match fails, the on_load process crashes, and `prim_file` is rolled back.
-This cascades into `kernel_sup`'s `on_load` child crashing (because
-`init:run_on_load_handlers/0` runs pending on_load handlers), which
-collapses `kernel_sup` via `one_for_all` with `intensity => 0`.
-
-Fix: short-circuit `prim_file:on_load/0` and `prim_buffer:on_load/0` in
-the scheduler's `run_on_load_for_module` before spawning the on_load
-process (DREAM's native BIFs supersede the NIF surface; the Erlang
-on_load body is redundant and cannot succeed).
-
-Implementation site: `dreamvm-sched::lib` (`run_on_load_for_module`).
-Estimated: 1 commit, ~1 day. Details in `file-server-2-investigation.md`.
-
-### 2. B2 -- file_server_2 registered under kernel_safe_sup [OPEN]
-
-After B1 lands, the kernel_sup on_load child completes cleanly, the
-supervisor's `one_for_all` stabilises, and `file_server_2` starts.
-`kernel_safe_sup` becomes registered as a side-effect of `kernel_sup`
-startup (it is a sibling child in `kernel:init/1`).
-
-Once `kernel_safe_sup` is registered, `dets_server:ensure_started/0`
-can start its children successfully.
-
-Implementation site: probe (`phase3_otp_ac_kernelprocess_boot.rs`) +
-possible `init:run_on_load_handlers/0` stub in
-`dreamvm-interp::dispatch_init_bif`.
-Estimated: 1-2 days after B1. Details in `file-server-2-investigation.md`.
-
-### 3. B3 -- file_io_server Pid-based IoDevice [OPEN, not on dets path]
-
-B3 is **not on the dets critical path**. dets opens files with the `raw`
-flag (`[raw, binary, read, write]` -- OTP source: `dets.erl:3374`):
-
-```erlang
-open_args(Access, RamFile) ->
-    A1 = case Access of read -> []; read_write -> [write] end,
-    A2 = case RamFile of true -> [ram]; false -> [raw] end,
-    A1 ++ A2 ++ [binary, read].
-```
-
-`raw` mode goes through `prim_file:*` BIFs directly, bypassing
-`file_server_2` and `file_io_server` entirely. DREAM has the `prim_file:*`
-BIFs wired in `dreamvm-bif-file`. So once `kernel_safe_sup` is up (B1+B2),
-dets file I/O should work through the existing native BIF path.
-
-B3 (file_io_server Pid-based IoDevice) blocks `:io.format(Fd, ...)`,
-`:disk_log`, and anything that sends `io_request` messages to a Pid device.
-dets is not in that set.
-
----
-
-## NIF absence (not a blocker for dets)
-
-dets does not use any NIFs directly. Its file I/O goes through `file:open`
-with `raw` mode (prim_file BIFs, wired in DREAM). `dets_v9.erl` uses only
-standard Erlang operations. No NIF surface to worry about here.
 
 ---
 
@@ -174,18 +232,23 @@ standard Erlang operations. No NIF surface to worry about here.
 
 | # | Blocker | Status | Notes |
 |---|---------|--------|-------|
-| B1 | `prim_file`+`prim_buffer` on_load intercept | OPEN | Short-circuit in sched run_on_load_for_module |
-| B2 | `file_server_2` + `kernel_safe_sup` registered | OPEN | Blocked on B1 |
-| B3 | `file_io_server` Pid-based IoDevice | OPEN | **NOT on dets path** |
+| B1 | `prim_file`+`prim_buffer` on_load intercept | RESOLVED | Was a no-op for OTP 29 (uses -nifs not -on_load) |
+| B2 | `file_server_2` + `kernel_safe_sup` registered | RESOLVED | Verified: both register after ensure_all_started(kernel) |
+| B3 | `file_io_server` Pid-based IoDevice | OPEN | NOT on dets path (dets uses raw mode) |
+| B4 | Probe missing AC boot sequence | RESOLVED | Probe now boots AC+kernel before calling dets |
+| B5 | tokio runtime missing in probe thread | RESOLVED | Probe creates multi-thread runtime; thread enters it |
+| B6 | `file:pwrite/2` async intercept | RESOLVED | Added async-aware intercept in try_intercept_file |
+| B7 | `make_tuple/2`, `setelement/3`, `external_size/1` | RESOLVED | Added BIFs |
+| B8 | `monotonic_time/1` integer unit | RESOLVED | Added pos_integer() unit handling |
+| B9 | BootExecutor `Drained` with TrapWaiting | RESOLVED | Added 1ms sleep-retry in drive_until_exit |
+| B10 | dets:insert write_cache path | OPEN | `{file_error, Filename, badarg}` from pread/pwrite |
 
-dets unblocks after B1+B2. B3 is not required.
+The dets:insert failure is the only remaining blocker.  Root cause is not yet
+pinpointed but is narrowed to the write_cache -> eval_work_list -> slot_position
+or pread/pwrite path during the actual bucket update.
 
-After B1+B2 land, re-run:
+Run probe explicitly:
 
 ```
 cargo test -p dreamvm --test dets_probe dets_open_insert_lookup_close -- --ignored
 ```
-
-The expected next failure would be inside `dets:internal_open/3` if any
-`prim_file:*` BIF is not handling the mode flags correctly (unlikely -- the
-BIFs are wired -- but worth capturing if it surfaces).

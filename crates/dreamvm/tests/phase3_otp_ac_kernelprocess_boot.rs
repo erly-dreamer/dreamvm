@@ -228,4 +228,26 @@ fn phase3_otp_ac_kernelprocess_boot() {
              file_server_2 or file_server:start_link/0 failed."
         ),
     }
+
+    // Assertion 6: `kernel_safe_sup` is registered.
+    // kernel_safe_sup is a child of kernel_sup in the child list
+    // (OTP source: lib/kernel/src/kernel.erl:155-157):
+    //   SafeSup = #{id => kernel_safe_sup,
+    //               start => {supervisor, start_link,
+    //                          [{local, kernel_safe_sup}, ?MODULE, safe]}, ...}
+    // It is the last item in the non-minimal child list.
+    // If this fires, kernel_sup's child list did not reach SafeSup, or
+    // supervisor:start_link/{local, kernel_safe_sup} failed.
+    let kss_name = atoms.intern("kernel_safe_sup").expect("atom");
+    match sched.process_table().whereis_name(&kss_name) {
+        Some(RegName::Pid(_)) => {
+            // kernel_safe_sup is registered: dets path is unblocked.
+        }
+        other => panic!(
+            "kernel_safe_sup must be registered after ensure_all_started(kernel); \
+             got {other:?}. kernel_safe_sup is a child of kernel_sup in the normal \
+             (non-minimal) child list; it starts after erl_signal_server, user, \
+             logger_sup, config, refc. See lib/kernel/src/kernel.erl:155-157."
+        ),
+    }
 }

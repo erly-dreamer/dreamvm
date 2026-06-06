@@ -3,33 +3,31 @@
 //! Exercises the minimal dets path through DREAM:
 //!   open_file -> insert -> lookup -> close
 //!
-//! The probe is `#[ignore]`d; it exists to capture the first failure mode when
-//! run explicitly.  The investigation document records the observed failure.
+//! The probe requires the full OTP AC boot (same sequence as
+//! `phase3_otp_ac_kernelprocess_boot`) to bring up `kernel_safe_sup` before
+//! calling `dets:open_file/2`.  Without `kernel_safe_sup`, `dets_server:
+//! ensure_started/0` raises `noproc` and every dets operation fails.
 //!
-//! ## OTP call chain under the probe
+//! ## Boot sequence
 //!
 //! ```text
-//! dets:open_file/2
-//!   -> dets_server:open_file/2     (gen_server:call to 'dets' process)
-//!   -> dets_server:ensure_started()
-//!      -> supervisor:start_child(kernel_safe_sup, DetsSupSpec)
-//!      -> supervisor:start_child(kernel_safe_sup, DetsServerSpec)
-//!   -> dets:istart_link/1          (table-per-process gen_server)
-//!   -> dets:internal_open/3
-//!   -> dets_utils:open/2
-//!   -> file:open(File, [raw, binary, read, write])
-//!      NOTE: raw mode goes through prim_file directly, not file_server_2
+//! kernelProcess application_controller:start([PackedKernel])
+//! kernelProcess logger_server:start_link([])
+//! apply application:ensure_all_started(kernel)
+//!   -> kernel_sup starts -> kernel_safe_sup registered
+//! apply dets_probe:run/0
+//!   -> dets:open_file/2
+//!      -> dets_server:ensure_started()
+//!         -> supervisor:start_child(kernel_safe_sup, DetsSupSpec)   <- now works
+//!         -> supervisor:start_child(kernel_safe_sup, DetsServerSpec)
+//!      -> dets:istart_link/1
+//!      -> dets:internal_open/3
+//!      -> file:open(File, [raw, binary, read, write])
+//!         NOTE: raw mode goes through prim_file directly
 //! dets:insert/2  -> gen_server:call to table pid
 //! dets:lookup/2  -> gen_server:call to table pid
 //! dets:close/1   -> dets_server:close/1
 //! ```
-//!
-//! ## Expected failure on DREAM (as of investigation date)
-//!
-//! `kernel_safe_sup` is not registered -- it is a child of `kernel_sup` which
-//! requires the full Chain A AC boot (file_server_2 phase B1+B2).
-//! `supervisor:start_child(kernel_safe_sup, ...)` raises `noproc` because
-//! `kernel_safe_sup` does not exist, aborting `dets_server:ensure_started/0`.
 //!
 //! ## See also
 //!
@@ -40,10 +38,23 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{AtomLowerer, DreamModule};
-use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, BootExecutor, Scheduler};
+use dreamvm_sched::{
+    BEAM_INTERP_STACK_SIZE, BootExecutor, Scheduler, kernel_app_keys_from_code_path,
+    pack_app_descriptor_etf,
+};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
+
+// Tokio is required: `prim_file:pwrite` and `prim_file:pread` are async BIFs
+// that use `BifReturn::Trap(future)`.  The trap mechanism spawns a blocking
+// task via `tokio::task::spawn_blocking`; without a live runtime on the
+// calling thread `trap_io` falls into its `Err(_) -> badarg` arm and the
+// BIF raises immediately.  We build a multi-thread runtime and enter it so
+// every scheduler thread (including the boot-executor thread) can find it
+// via `Handle::try_current()`.
+use tokio::runtime::Builder as TokioBuilder;
 
 // ---------------------------------------------------------------------------
 // Helpers (shared pattern with gen_event_probe.rs)
@@ -91,17 +102,28 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 // Probe
 // ---------------------------------------------------------------------------
 
-/// dets readiness probe: open_file -> insert -> lookup -> close.
+/// dets readiness probe: full OTP AC boot -> open_file -> insert -> lookup -> close.
 ///
-/// Marked `#[ignore]` because it will fail until kernel_safe_sup and
-/// file_server_2 are running under the real OTP AC boot (Chain A B1+B2).
+/// The full AC boot sequence brings up `kernel_safe_sup` (a child of
+/// `kernel_sup`) which is required by `dets_server:ensure_started/0`.
+/// Once `kernel_safe_sup` is registered, dets can start its own children
+/// (`dets_sup` + `dets` server) under it and proceed with file operations.
+///
+/// ## Current status (2026-06-06)
+///
+/// `dets:open_file` succeeds (kernel_safe_sup up, file I/O wired).
+/// `dets:insert` fails with `{file_error, Filename, badarg}` inside
+/// dets_v9's write_cache -> eval_work_list path.  Root cause: suspected
+/// pread/pwrite intercept gap or slot_position pdict miss.
+/// See `docs/process/dets-readiness-investigation.md` B10.
+///
 /// Run explicitly with:
 ///
 ///   cargo test -p dreamvm --test dets_probe dets_open_insert_lookup_close -- --ignored
 ///
-/// to capture the exact first failure mode.
+/// to capture the exact failure mode.
 #[test]
-#[ignore = "dets blocked on kernel_safe_sup (Chain A B1+B2); see dets-readiness-investigation.md"]
+#[ignore = "dets:insert blocked on write_cache path (B10); see dets-readiness-investigation.md"]
 fn dets_open_insert_lookup_close() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
@@ -127,21 +149,67 @@ fn dets_open_insert_lookup_close() {
     let probe_bytes = dreamvm_test_fixtures::fixture_bytes("dets_probe");
     preload_bytes(&mut sched, "dets_probe", probe_bytes);
 
+    // Build the packed kernel descriptor off the code path.  The same shape
+    // that `daemon_cmd::run_start_apps` synthesizes at boot.
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(sched.code_path(), &atoms)
+        .expect("kernel.app must be on the code path for the dets probe");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+
+    // Full boot sequence:
+    //   1. Start application_controller (real OTP gen_server -- registers
+    //      itself as `application_controller`, creates `ac_tab`).
+    //   2. Start logger_server (kernel_safe_sup needs logger up).
+    //   3. ensure_all_started(kernel) -- starts kernel_sup, which starts
+    //      kernel_safe_sup as its last normal-mode child.
+    //   4. dets_probe:run/0 -- exercises open_file/insert/lookup/close.
     let script = BootScript {
         name: "dets_probe".into(),
         version: "1.0".into(),
-        instructions: vec![BootInstruction::Apply(ApplyEntry {
-            module: atom("dets_probe"),
-            function: atom("run"),
-            args: vec![],
-        })],
+        instructions: vec![
+            BootInstruction::KernelProcess(KernelProcessEntry {
+                name: atom("application_controller"),
+                module: atom("application_controller"),
+                function: atom("start"),
+                args: vec![packed_kernel],
+            }),
+            BootInstruction::KernelProcess(KernelProcessEntry {
+                name: atom("logger"),
+                module: atom("logger_server"),
+                function: atom("start_link"),
+                args: vec![],
+            }),
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("application"),
+                function: atom("ensure_all_started"),
+                args: vec![EtfTerm::Atom(atom("kernel"))],
+            }),
+            BootInstruction::Apply(ApplyEntry {
+                module: atom("dets_probe"),
+                function: atom("run"),
+                args: vec![],
+            }),
+        ],
     };
+
+    // Build a multi-thread tokio runtime so `prim_file:pwrite` and
+    // `prim_file:pread` async BIFs can spawn their blocking tasks.
+    // The boot-executor thread enters the runtime handle so
+    // `Handle::try_current()` succeeds inside `trap_io`.
+    let runtime = TokioBuilder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime for dets probe");
+    let handle = runtime.handle().clone();
 
     let outcome = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("dets-probe-bootexec".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
-            .spawn_scoped(s, || BootExecutor::new(&mut sched).run(&script))
+            .spawn_scoped(s, || {
+                let _guard = handle.enter();
+                BootExecutor::new(&mut sched).run(&script)
+            })
             .expect("spawn dets probe thread")
             .join()
             .expect("dets probe thread panicked")
@@ -150,7 +218,7 @@ fn dets_open_insert_lookup_close() {
     if let Err(e) = outcome {
         panic!(
             "dets_open_insert_lookup_close: probe failed.\n\
-             Steps: open_file / insert / lookup / close\n\
+             Steps: AC boot / open_file / insert / lookup / close\n\
              First failure:\n  {e}\n\n\
              Hint: run with DREAMVM_TRACE_DISPATCH=1 for a full dispatch trace.\n\
              See docs/process/dets-readiness-investigation.md for the dependency chain."
