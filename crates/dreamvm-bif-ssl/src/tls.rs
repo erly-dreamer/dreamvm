@@ -1725,6 +1725,16 @@ struct TlsConnectOpts {
     alpn_protocols: Vec<Vec<u8>>,
     /// Client certificate credential for mTLS.  `None` = no client auth.
     client_cert: Option<ClientCert>,
+    /// Requested TLS protocol versions from `{versions, [AtomVersion]}`.
+    ///
+    /// OTP atoms: `'tlsv1.3'`, `'tlsv1.2'`.  `None` means "use rustls
+    /// defaults" (TLS 1.2 + 1.3).  An empty vec means no recognised version
+    /// was found in the list -- treated as defaults rather than an error so
+    /// future OTP version atoms don't break existing option lists.
+    ///
+    /// OTP: `{versions, Versions}` in `ssl:connect/3,4` option processing.
+    /// `lib/ssl/src/ssl.erl` `tls_option()` type (line ~600+).
+    versions: Option<Vec<String>>,
     /// Whether the caller requested OCSP stapling via `{stapling, staple}`
     /// or `{stapling, true}`.
     ///
@@ -1870,6 +1880,35 @@ fn parse_connect_opts(opts: &Term) -> TlsConnectOpts {
                         "stapling" => {
                             result.stapling = parse_stapling_value(&elems[1]);
                         }
+                        // `{versions, [AtomVersion]}` -- restrict TLS protocol versions.
+                        //
+                        // Accepted atoms: `'tlsv1.3'`, `'tlsv1.2'`. Unrecognised atoms are
+                        // silently skipped so that future OTP version atoms do not break
+                        // option lists. An empty result list (no recognised atoms) falls back
+                        // to rustls defaults (TLS 1.2 + 1.3) rather than crashing.
+                        //
+                        // OTP: `{versions, Versions :: [tls_version()]}` option.
+                        // `lib/ssl/src/ssl.erl` `tls_option()` type.
+                        "versions" => {
+                            let mut vers = Vec::new();
+                            let mut cur = &elems[1];
+                            loop {
+                                match &cur.0 {
+                                    Repr::Nil => break,
+                                    Repr::Cons(c) => {
+                                        if let Repr::Atom(a) = &c.0.0 {
+                                            let s = a.atom().as_str();
+                                            if s == "tlsv1.3" || s == "tlsv1.2" {
+                                                vers.push(s.to_string());
+                                            }
+                                        }
+                                        cur = &c.1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            result.versions = Some(vers);
+                        }
                         _ => {}
                     }
                 }
@@ -1974,6 +2013,49 @@ fn private_key_der_from_otp(
     }
 }
 
+/// Which TLS versions to restrict the client to.
+#[derive(Default)]
+enum VersionFilter {
+    #[default]
+    Both,  // TLS 1.2 + 1.3 (rustls default)
+    Tls13Only,
+    Tls12Only,
+}
+
+/// Parse the `{versions, [...]}` atom list into a `VersionFilter`.
+fn parse_version_filter(versions: &[String]) -> VersionFilter {
+    let has_13 = versions.iter().any(|v| v == "tlsv1.3");
+    let has_12 = versions.iter().any(|v| v == "tlsv1.2");
+    match (has_13, has_12) {
+        (true, false) => VersionFilter::Tls13Only,
+        (false, true) => VersionFilter::Tls12Only,
+        _ => VersionFilter::Both, // both set, or none recognised -> use defaults
+    }
+}
+
+/// Build a `rustls::ClientConfig::builder()` for the given version filter and root store.
+///
+/// Using the protocol-versions builder when a constraint is requested, falling
+/// back to the default builder otherwise.
+fn versioned_client_builder_with_roots(
+    filter: &VersionFilter,
+    root_store: rustls::RootCertStore,
+) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert> {
+    match filter {
+        VersionFilter::Tls13Only => {
+            static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+            rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY)
+                .with_root_certificates(root_store)
+        }
+        VersionFilter::Tls12Only => {
+            static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+            rustls::ClientConfig::builder_with_protocol_versions(TLS12_ONLY)
+                .with_root_certificates(root_store)
+        }
+        VersionFilter::Both => rustls::ClientConfig::builder().with_root_certificates(root_store),
+    }
+}
+
 /// Build a `rustls::ClientConfig`.
 ///
 /// When `opts.client_cert` is `Some`, the config uses
@@ -2057,7 +2139,29 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
                     .supported_schemes()
             }
         }
-        let builder = rustls::ClientConfig::builder()
+        // Apply optional `{versions, [...]}` constraint.
+        // The dangerous() builder does not have a builder_with_protocol_versions
+        // equivalent, so we select the right base builder first, then chain
+        // dangerous().with_custom_certificate_verifier().
+        let version_filter = opts
+            .versions
+            .as_deref()
+            .map(parse_version_filter)
+            .unwrap_or_default();
+        let base_builder = match version_filter {
+            VersionFilter::Tls13Only => {
+                static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] =
+                    &[&rustls::version::TLS13];
+                rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY)
+            }
+            VersionFilter::Tls12Only => {
+                static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] =
+                    &[&rustls::version::TLS12];
+                rustls::ClientConfig::builder_with_protocol_versions(TLS12_ONLY)
+            }
+            VersionFilter::Both => rustls::ClientConfig::builder(),
+        };
+        let builder = base_builder
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(VerifyNone));
         let mut cfg = match client_cert_material {
@@ -2086,7 +2190,13 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
             }
         }
     }
-    let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+    // Apply optional `{versions, [...]}` constraint.
+    let version_filter_vp = opts
+        .versions
+        .as_deref()
+        .map(parse_version_filter)
+        .unwrap_or_default();
+    let builder = versioned_client_builder_with_roots(&version_filter_vp, root_store);
     let mut cfg = match client_cert_material {
         None => builder.with_no_client_auth(),
         Some((certs, key)) => builder

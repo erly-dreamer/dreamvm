@@ -1,0 +1,194 @@
+# TLS handshake differential oracle for dreamvm-bif-ssl.
+#
+# Captures OTP-observable handshake outcomes for representative client/server
+# configurations and asserts DREAM matches them (ADR 0008).
+#
+# The OBSERVABLE under test is not the wire format (rustls proves that via
+# interop); it is the Erlang-visible result:
+#   - success vs failure (ok-tuple vs error-tuple)
+#   - negotiated TLS version (`{protocol, Atom}` from connection_information/1)
+#   - negotiated cipher family (`{selected_cipher_suite, Map}` cipher atom)
+#   - peer cert presence (DER binary vs undefined)
+#   - handshake failure reason atom/tag from the error tuple
+#
+# OTP provenance: shapes read from lib/ssl/src/ssl.erl in the pinned OTP tree.
+# The pinned OTP version is in mise.toml; see also ADR 0008.
+#
+# IMPORTANT: do not hand-edit expected values to make DREAM pass. If DREAM
+# diverges, fix DREAM. If OTP behaviour changed (version bump), re-verify
+# against OTP source and review the diff (ADR 0008).
+#
+# How to regenerate OTP reference values (offline):
+#   1. Ensure `mise current` shows the pinned OTP.
+#   2. Run:
+#        erl -noshell -eval '
+#          ssl:start(),
+#          {ok, L} = ssl:listen(0, [{certfile, "cert.pem"}, {keyfile, "key.pem"}]),
+#          {ok, {_, Port}} = ssl:sockname(L),
+#          spawn(fun() ->
+#            {ok, S} = ssl:transport_accept(L),
+#            {ok, _} = ssl:handshake(S)
+#          end),
+#          {ok, C} = ssl:connect("localhost", Port, [{verify, verify_none}]),
+#          {ok, Info} = ssl:connection_information(C, [protocol, selected_cipher_suite]),
+#          io:format("~p~n", [Info]),
+#          ssl:close(C)
+#        ' -s init stop
+#   3. Update provenance below.
+#
+# Each entry drives `tests/tls_handshake_oracle.rs`, which:
+#   - Spins up a local in-process rustls server matching `server_config`.
+#   - Calls ssl:connect/3,4 (DREAM's BIF) with the named `connect_opts`.
+#   - Checks the result against `expected_outcome` + optional detail fields.
+
+[provenance]
+otp_version = "29.0.1"
+generated_at = "2026-06-06T00:00:00Z"
+xtask_command = "manual -- shapes verified against lib/ssl/src/ssl.erl + ssl_gen_statem.erl"
+
+# ---------------------------------------------------------------------------
+# H-0001: verify_none -- default config, no cert checking
+#
+# OTP: ssl:connect(Host, Port, [{verify, verify_none}]) succeeds regardless
+# of the server cert chain. Rustls negotiates TLS 1.3 by default.
+# OTP: lib/ssl/src/ssl.erl:connect/3.
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "H-0001-verify_none_tls13_default"
+server_config = "self_signed"
+connect_opts = "verify_none"
+expected_outcome = "ok"
+expected_protocol = "tlsv1.3"
+# AES-128-GCM is rustls's preferred TLS 1.3 suite (TLS_AES_128_GCM_SHA256).
+# OTP: ssl_cipher_format:suite_bin_to_map/1 -> cipher atom `aes_128_gcm`.
+expected_cipher_family = "aes_gcm"
+
+# ---------------------------------------------------------------------------
+# H-0002: verify_peer + trusted CA -- chain validates, handshake succeeds
+#
+# OTP: ssl:connect(Host, Port, [{verify, verify_peer}, {cacertfile, CA}])
+# succeeds when the server's cert is signed by the CA in cacertfile.
+# OTP: lib/ssl/src/ssl.erl -- verify_peer path, lib/ssl/src/ssl_handshake.erl.
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "H-0002-verify_peer_trusted_ca"
+server_config = "ca_signed"
+connect_opts = "verify_peer_trusted_ca"
+# Use "localhost" so the DNS SAN in the CA-signed cert ("localhost") matches
+# the TLS server name. "127.0.0.1" would require an IP SAN in the cert.
+# OTP clients connecting with {verify, verify_peer} check both DNS and IP SANs.
+connect_host = "localhost"
+expected_outcome = "ok"
+expected_protocol = "tlsv1.3"
+expected_cipher_family = "aes_gcm"
+
+# ---------------------------------------------------------------------------
+# H-0003: verify_peer + untrusted CA -- chain fails, tls_alert returned
+#
+# OTP: ssl:connect with verify_peer and a CA cert that did NOT sign the server
+# cert returns {error, {tls_alert, {unknown_ca, Description}}}.
+# OTP: lib/ssl/src/ssl.erl:3824 -- error_alert() type; the `unknown_ca` alert
+# fires when the peer cert chain cannot be verified.
+# DREAM: returns {error, {tls_alert, BinaryDescription}} on handshake failure.
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "H-0003-verify_peer_untrusted_ca"
+server_config = "self_signed"
+connect_opts = "verify_peer_wrong_ca"
+expected_outcome = "error"
+# DREAM surfaces the alert as {error, {tls_alert, Description::binary()}}.
+# OTP surfaces it as {error, {tls_alert, {unknown_ca, Description::string()}}}.
+# The common invariant is: error tag is `tls_alert`.
+expected_error_tag = "tls_alert"
+
+# ---------------------------------------------------------------------------
+# H-0004: verify_peer + no cacertfile -- empty root store, fails
+#
+# OTP: ssl:connect with {verify, verify_peer} and no {cacertfile, _} uses an
+# empty root store. Self-signed server certs are rejected immediately.
+# OTP: lib/ssl/src/ssl.erl verify_peer + empty CAs -> unknown_ca alert.
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "H-0004-verify_peer_no_cacertfile"
+server_config = "self_signed"
+connect_opts = "verify_peer_no_ca"
+expected_outcome = "error"
+expected_error_tag = "tls_alert"
+
+# ---------------------------------------------------------------------------
+# H-0005: version constraint tlsv1.3 only -- succeeds, negotiates TLS 1.3
+#
+# OTP: ssl:connect(Host, Port, [{verify, verify_none}, {versions, ['tlsv1.3']}])
+# restricts the ClientHello to TLS 1.3 only. When the server supports TLS 1.3
+# (which DREAM's default server config does) the handshake succeeds and
+# connection_information/1 returns {protocol, 'tlsv1.3'}.
+# OTP: lib/ssl/src/ssl.erl `tls_option()` type; versions option.
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "H-0005-versions_tls13_only_succeeds"
+server_config = "self_signed"
+connect_opts = "verify_none_tls13_only"
+expected_outcome = "ok"
+expected_protocol = "tlsv1.3"
+
+# ---------------------------------------------------------------------------
+# H-0006: version constraint tlsv1.2 only + server allows TLS 1.2 -- succeeds
+#
+# OTP: ssl:connect with {versions, ['tlsv1.2']} against a server that accepts
+# TLS 1.2 succeeds. connection_information/1 returns {protocol, 'tlsv1.2'}.
+# OTP: lib/ssl/src/ssl.erl versions option; TLS 1.2 ServerHello.
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "H-0006-versions_tls12_only_succeeds"
+server_config = "tls12_allowed"
+connect_opts = "verify_none_tls12_only"
+expected_outcome = "ok"
+expected_protocol = "tlsv1.2"
+expected_cipher_family = "aes_gcm"
+
+# ---------------------------------------------------------------------------
+# H-0007: version constraint tlsv1.2 only + TLS-1.3-only server -- fails
+#
+# OTP: ssl:connect with {versions, ['tlsv1.2']} against a server that only
+# accepts TLS 1.3 returns {error, {tls_alert, {protocol_version, Description}}}.
+# The server rejects a TLS 1.2 ClientHello with a protocol_version alert.
+# OTP: lib/ssl/src/ssl.erl error_alert() type; `protocol_version` alert.
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "H-0007-versions_tls12_vs_tls13_server_fails"
+server_config = "tls13_only"
+connect_opts = "verify_none_tls12_only"
+expected_outcome = "error"
+expected_error_tag = "tls_alert"
+
+# ---------------------------------------------------------------------------
+# H-0008: peer cert captured for server -- peercert available after connect
+#
+# OTP: ssl:peercert(Socket) returns {ok, DerBinary} for a connected TLS socket
+# when the server sent its certificate. For a server-side socket (accepted
+# connection), the peer cert is the client's cert (only available with mTLS).
+# For a client-side socket, the peer cert is the server's cert.
+# OTP: lib/ssl/src/ssl.erl:peercert/1; lib/ssl/src/ssl_gen_statem.erl.
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "H-0008-peercert_present_after_connect"
+server_config = "self_signed"
+connect_opts = "verify_none"
+expected_outcome = "ok"
+# The server presented a cert; peercert must return {ok, NonEmptyBinary}.
+expected_peercert = "present"
+
+# ---------------------------------------------------------------------------
+# H-0009: ALPN negotiation -- server advertises h2, client requests h2
+#
+# OTP: ssl:connect with {alpn_preferred_protocols, [<<"h2">>]} against a server
+# that advertises <<"h2">> via {alpn_preferred_protocols, [<<"h2">>]} results
+# in ssl:negotiated_protocol(Socket) -> {ok, <<"h2">>}.
+# OTP: lib/ssl/src/ssl.erl:negotiated_protocol/1.
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "H-0009-alpn_h2_negotiated"
+server_config = "alpn_h2"
+connect_opts = "alpn_h2"
+expected_outcome = "ok"
+expected_alpn = "h2"
