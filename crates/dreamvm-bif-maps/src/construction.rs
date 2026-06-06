@@ -5,8 +5,8 @@ use dreamvm_error::Exception;
 use dreamvm_term::{Repr, Term};
 
 use crate::helpers::{
-    as_map, badarg, badmap, list_to_vec, make_map_from_unsorted, make_map_sorted, map_contains_key,
-    vec_to_list,
+    as_map, badarg, badmap, list_to_vec, make_map_from_unsorted, make_map_sorted, map_repr,
+    map_repr_contains, map_repr_len, vec_to_list,
 };
 
 // ---------------------------------------------------------------------------
@@ -104,10 +104,12 @@ pub fn maps_from_keys(keys_list: Term, value: Term) -> Result<Term, Exception> {
 /// read in `erts/emulator/beam/erl_map.c` via `flatmap_get_size`.
 /// Note: `erlang:map_size/1` is a separate BIF that does the same thing;
 /// `maps:size/1` is defined in the stdlib module.
+///
+/// Uses `map_repr` -- O(1) `len()` on both representations; no sort.
 #[dreamvm_bif_macro::bif(module = "maps", name = "size", arity = 1, cost = 1)]
 pub fn maps_size(map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    Ok(Term::from(pairs.len() as i64))
+    let repr = map_repr(&map).ok_or_else(|| badmap(map.clone()))?;
+    Ok(Term::from(map_repr_len(&repr) as i64))
 }
 
 // ---------------------------------------------------------------------------
@@ -120,10 +122,12 @@ pub fn maps_size(map: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `erts/emulator/beam/erl_map.c` `maps_is_key_2` (line ~230):
 /// `erts_maps_get(key, map) != NULL` ? am_true : am_false.
+///
+/// Uses `map_repr` -- O(log n) for both representations; no sort on HamtMap.
 #[dreamvm_bif_macro::bif(module = "maps", name = "is_key", arity = 2, cost = 1)]
 pub fn maps_is_key(key: Term, map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    let found = map_contains_key(&pairs, &key);
+    let repr = map_repr(&map).ok_or_else(|| badmap(map.clone()))?;
+    let found = map_repr_contains(&repr, &key);
     Ok(bool_term(found))
 }
 
@@ -149,5 +153,65 @@ pub(crate) fn bool_term(b: bool) -> Term {
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"false").expect("valid"))
             .clone();
         Term::atom(atom)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests -- HamtMap path for size/1 and is_key/2 (F1 regression)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::Repr;
+
+    fn large_hamt(n: i64) -> Term {
+        assert!(n > 32);
+        let pairs: Vec<(Term, Term)> = (0..n)
+            .map(|i| (Term::from(i), Term::from(i * 10)))
+            .collect();
+        Term::map_from_pairs(pairs)
+    }
+
+    fn int(n: i64) -> Term {
+        Term::from(n)
+    }
+
+    /// `size/1` on a 50-entry HamtMap returns 50 via O(1) `len()` -- no sort.
+    /// Regression test for F1.
+    #[test]
+    fn size_hamt_returns_correct_count() {
+        let m = large_hamt(50);
+        assert!(matches!(m.0, Repr::HamtMap(_)), "must be HamtMap");
+        let result = maps_size_inner(m).expect("size must not raise");
+        assert_eq!(result, int(50));
+    }
+
+    #[test]
+    fn size_hamt_non_map_raises_badmap() {
+        let err = maps_size_inner(int(42)).expect_err("non-map must raise");
+        assert!(matches!(err, dreamvm_error::Exception { .. }));
+    }
+
+    /// `is_key/2` on a 50-entry HamtMap uses O(log n) HAMT contains_key --
+    /// no sort.  Regression test for F1.
+    #[test]
+    fn is_key_hamt_present_returns_true() {
+        let m = large_hamt(50);
+        let result = maps_is_key_inner(int(25), m).expect("is_key must not raise");
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "true"),
+            "present key must return true"
+        );
+    }
+
+    #[test]
+    fn is_key_hamt_absent_returns_false() {
+        let m = large_hamt(50);
+        let result = maps_is_key_inner(int(999), m).expect("is_key must not raise");
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "false"),
+            "absent key must return false"
+        );
     }
 }

@@ -1242,6 +1242,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "erly-symbols",
+ "imbl",
  "inventory",
  "serde",
  "toml 0.8.23",

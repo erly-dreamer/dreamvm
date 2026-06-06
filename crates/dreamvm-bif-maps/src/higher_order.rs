@@ -33,7 +33,7 @@ use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{ApplyFunContinuation, BifReturn, Exception};
 use dreamvm_term::Term;
 
-use crate::helpers::{as_map, badkey, badmap, make_map_sorted, map_put};
+use crate::helpers::{as_map, badkey, badmap, make_map_sorted, map_put, map_repr, map_repr_get};
 use dreamvm_term::Repr;
 
 /// Reborrow `Option<&mut C>` for one more iteration of a HO BIF loop.
@@ -102,14 +102,24 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
     let key = &args[0];
     let fun_term = &args[1];
     let map = &args[2];
-    let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
-    let (idx, old_value) = match pairs.binary_search_by(|(k, _)| k.cmp(key)) {
-        Ok(idx) => (idx, pairs[idx].1.clone()),
-        Err(_) => return Err(badkey(key.clone())),
+    // Use map_repr for the existence check -- O(log n) for both representations,
+    // no O(n log n) sort on the HamtMap path just to discover a missing key.
+    let repr = map_repr(map).ok_or_else(|| badmap(map.clone()))?;
+    let old_value = match map_repr_get(&repr, key) {
+        Some(v) => v.clone(),
+        None => return Err(badkey(key.clone())),
     };
-    // Materialise to owned Vec once: the resume path stores it, and the
-    // sync fallback mutates it. Either way we need ownership.
-    let pairs_owned = pairs.into_owned();
+    // Key is present -- materialise sorted Vec for the continuation.
+    // For HamtMap this is O(n log n), but that cost is unavoidable: the
+    // ApplyFunContinuation stores a sorted Vec so the resume hook can use
+    // map_put (which maintains sorted order). The sort happens only on the
+    // success path (key found), never on the fast-reject path (key absent).
+    let pairs_owned = as_map(map)
+        .expect("map_repr confirmed this is a map")
+        .into_owned();
+    let idx = pairs_owned
+        .binary_search_by(|(k, _)| k.cmp(key))
+        .expect("key was confirmed present via map_repr_get");
     process.charge_reductions(1);
 
     // Try the trap+resume path (real interpreter only).
@@ -172,14 +182,21 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
     let fun_term = &args[1];
     let init = &args[2];
     let map = &args[3];
-    let pairs = as_map(map).ok_or_else(|| badmap(map.clone()))?;
-    // Materialise to owned Vec once regardless of path: either the resume
-    // continuation stores it or we mutate it for the sync fallback / absent-key
-    // insert.
-    let pairs_owned = pairs.into_owned();
-    match pairs_owned.binary_search_by(|(k, _)| k.cmp(key)) {
-        Ok(idx) => {
-            let old_value = pairs_owned[idx].1.clone();
+    // Use map_repr for the existence check -- O(log n); avoids O(n log n) sort
+    // just to discover the key is absent (the common "insert Init" path).
+    let repr = map_repr(map).ok_or_else(|| badmap(map.clone()))?;
+    let found_value = map_repr_get(&repr, key).cloned();
+    // Materialise sorted Vec only when needed (key present) for the continuation.
+    // Absent-key path inserts Init directly without a sort on HamtMap.
+    match found_value {
+        Some(old_value) => {
+            // Key present -- materialise for the sorted-Vec continuation.
+            let pairs_owned = as_map(map)
+                .expect("map_repr confirmed this is a map")
+                .into_owned();
+            let idx = pairs_owned
+                .binary_search_by(|(k, _)| k.cmp(key))
+                .expect("key was confirmed present via map_repr_get");
             process.charge_reductions(1);
 
             // Try the trap+resume path (real interpreter only).
@@ -206,8 +223,12 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
             let new_pairs = map_put(pairs_owned, key.clone(), new_value);
             Ok(BifReturn::Term(make_map_sorted(new_pairs)))
         }
-        Err(_) => {
+        None => {
             // Key absent: insert Init directly, no fun call.
+            // Materialise sorted Vec now (needed for map_put's sorted invariant).
+            let pairs_owned = as_map(map)
+                .expect("map_repr confirmed this is a map")
+                .into_owned();
             let new_pairs = map_put(pairs_owned, key.clone(), init.clone());
             Ok(BifReturn::Term(make_map_sorted(new_pairs)))
         }

@@ -6,18 +6,28 @@
 //! ## Two-representation maps
 //!
 //! Small maps (<=32 entries) are `Repr::Map(SortedMap)`; large maps
-//! (>32 entries) are `Repr::HamtMap(imbl::HashMap)`. The `as_map` helper
-//! returns a `Cow<'_, [(Term, Term)]>`:
+//! (>32 entries) are `Repr::HamtMap(imbl::HashMap)`. Two helpers give
+//! callers access to map internals:
 //!
-//! - `Repr::Map(SortedMap)` -- `Cow::Borrowed` over the existing slice.
-//!   Zero allocation; the sorted invariant is already held by `SortedMap`.
-//! - `Repr::HamtMap` -- `Cow::Owned` over a freshly-collected, sorted Vec.
-//!   Allocation is unavoidable: the HAMT has no contiguous sorted slice.
+//! ### `map_repr(t)` -- zero-cost dispatch helper (preferred for read-only BIFs)
 //!
-//! Read-only callers (`.iter()`, binary-search, `.len()`) use the `Deref`
-//! impl on `Cow` at zero cost for the common small-map path. Callers that
-//! pass the pairs to mutating helpers (`map_put`, `map_remove`, `map_update`)
-//! call `.into_owned()` to materialise the Vec only when needed.
+//! Returns `Some(MapRepr::Small(&[...]))` or `Some(MapRepr::Large(&HashMap))`
+//! without any allocation or sort. Callers match on the variant and use the
+//! right access pattern:
+//!
+//! - `MapRepr::Small` -- binary_search on sorted slice, O(log n).
+//! - `MapRepr::Large` -- `HashMap::get` / `contains_key`, O(log n) HAMT.
+//!
+//! Use this for single-key read BIFs (`get/2`, `find/2`, `is_key/2`, etc.) --
+//! they do NOT need to sort the full HAMT for a point lookup.
+//!
+//! ### `as_map(t)` -- sorted-pairs materialiser (needed for bulk/ordered BIFs)
+//!
+//! Returns `Cow::Borrowed` for small maps (zero cost) and `Cow::Owned` with a
+//! freshly-collected, sorted Vec for large maps (O(n log n) allocation).
+//! Use this only when the caller genuinely needs sorted pairs: `to_list/1`,
+//! `keys/1`, `values/1`, `merge/2`, `without/2`, `with/2`, iterator BIFs,
+//! and multi-pair mutation helpers.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -30,15 +40,80 @@ use dreamvm_term::{Repr, Term};
 // Map representation helpers
 // ---------------------------------------------------------------------------
 
+/// Zero-cost view of a map's internal representation.
+///
+/// Returned by [`map_repr`]; allows callers to dispatch directly to the
+/// appropriate data structure without a sort allocation for HAMT maps.
+///
+/// - `Small` wraps a sorted `&[(Term, Term)]` slice from `SortedMap`.
+/// - `Large` wraps a `&imbl::HashMap<Term, Term>` from `HamtMap`.
+pub enum MapRepr<'a> {
+    /// Small map (<=32 entries): sorted key-value slice. Binary-search is O(log n).
+    Small(&'a [(Term, Term)]),
+    /// Large map (>32 entries): persistent HAMT. `.get()` / `.contains_key()` are O(log n).
+    Large(&'a imbl::HashMap<Term, Term>),
+}
+
+/// Return the zero-cost map representation, or `None` if `t` is not a map.
+///
+/// Prefer this over [`as_map`] for single-key read operations (`get/2`,
+/// `find/2`, `is_key/2`, `size/1`, `take/2`).  For `MapRepr::Large`, callers
+/// use `hamt.get(key)` and `hamt.contains_key(key)` directly at O(log n),
+/// avoiding the O(n log n) full-sort that `as_map` pays for `Repr::HamtMap`.
+#[inline]
+pub fn map_repr(t: &Term) -> Option<MapRepr<'_>> {
+    match &t.0 {
+        Repr::Map(sm) => Some(MapRepr::Small(sm.as_slice())),
+        Repr::HamtMap(hamt) => Some(MapRepr::Large(hamt)),
+        _ => None,
+    }
+}
+
+/// Convenience: look up a key using the zero-cost `MapRepr`.
+///
+/// O(log n) for both small (binary_search) and large (HAMT get) maps.
+/// Returns `Some(&value)` if found.
+#[inline]
+pub fn map_repr_get<'a>(repr: &'a MapRepr<'_>, key: &Term) -> Option<&'a Term> {
+    match repr {
+        MapRepr::Small(pairs) => map_get(pairs, key),
+        MapRepr::Large(hamt) => hamt.get(key),
+    }
+}
+
+/// Convenience: test key presence using the zero-cost `MapRepr`.
+///
+/// O(log n) for both representations; no allocation.
+#[inline]
+pub fn map_repr_contains(repr: &MapRepr<'_>, key: &Term) -> bool {
+    match repr {
+        MapRepr::Small(pairs) => map_contains_key(pairs, key),
+        MapRepr::Large(hamt) => hamt.contains_key(key),
+    }
+}
+
+/// Length of the map, via `MapRepr`.
+#[inline]
+pub fn map_repr_len(repr: &MapRepr<'_>) -> usize {
+    match repr {
+        MapRepr::Small(pairs) => pairs.len(),
+        MapRepr::Large(hamt) => hamt.len(),
+    }
+}
+
 /// Extract map pairs as a sorted slice-or-vec, or return `None` if not a map.
 ///
 /// For `Repr::Map(SortedMap)`: returns `Cow::Borrowed` over the existing
 /// sorted slice -- zero allocation on the small-map (common) path.
-/// For `Repr::HamtMap`: collects, sorts, and returns `Cow::Owned`.
+/// For `Repr::HamtMap`: collects, sorts, and returns `Cow::Owned` -- O(n log n).
+///
+/// **When to use this**: bulk callers that need sorted iteration order
+/// (`to_list/1`, `keys/1`, `values/1`, `merge/2`, `without/2`, `with/2`,
+/// iterator BIFs, mutation helpers). For single-key lookups, use [`map_repr`]
+/// instead to avoid the O(n log n) sort on large maps.
 ///
 /// The returned pairs are always in strictly-ascending BEAM term order.
-/// Read-only callers use the slice via `Deref`. Callers that need an owned
-/// `Vec` for mutation call `.into_owned()` on the returned `Cow`.
+/// Callers that need an owned `Vec` for mutation call `.into_owned()`.
 #[inline]
 pub fn as_map(t: &Term) -> Option<Cow<'_, [(Term, Term)]>> {
     match &t.0 {
@@ -261,5 +336,133 @@ pub fn list_to_vec(t: &Term) -> Option<Vec<Term>> {
             }
             _ => return None,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests for map_repr and helpers
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a large map (>32 entries) so it becomes a HamtMap.
+    ///
+    /// Each entry is `(i, i*10)` for `i` in `0..n`. `n` must be > 32.
+    fn large_hamt(n: i64) -> Term {
+        assert!(n > 32, "must exceed MAP_SMALL_MAP_LIMIT to get HamtMap");
+        let pairs: Vec<(Term, Term)> = (0..n)
+            .map(|i| (Term::from(i), Term::from(i * 10)))
+            .collect();
+        Term::map_from_pairs(pairs)
+    }
+
+    fn small_map(pairs: Vec<(i64, i64)>) -> Term {
+        Term::map_from_pairs(
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Term::from(k), Term::from(v)))
+                .collect(),
+        )
+    }
+
+    // --- map_repr: small map --------------------------------------------------
+
+    /// Small maps yield `MapRepr::Small` -- borrowed over the existing sorted
+    /// slice with zero allocation.
+    #[test]
+    fn map_repr_small_borrows_sorted_slice() {
+        let m = small_map(vec![(1, 10), (2, 20), (3, 30)]);
+        let repr = map_repr(&m).expect("small map must produce Some");
+        assert!(matches!(repr, MapRepr::Small(_)));
+        // Verify lookup still works.
+        let v = map_repr_get(&repr, &Term::from(2_i64)).expect("key 2 must be present");
+        assert_eq!(*v, Term::from(20_i64));
+    }
+
+    /// Non-map returns `None` -- no allocation.
+    #[test]
+    fn map_repr_none_for_non_map() {
+        assert!(map_repr(&Term::from(42_i64)).is_none());
+        assert!(map_repr(&Term(Repr::Nil)).is_none());
+    }
+
+    // --- map_repr: large HamtMap ----------------------------------------------
+
+    /// Large maps (>32 entries) yield `MapRepr::Large` -- direct HAMT
+    /// reference with zero allocation (no sort).
+    ///
+    /// This is the regression test for F1: before the fix `as_map` was called
+    /// which paid O(n log n) sort; `map_repr` returns `MapRepr::Large` with
+    /// the HAMT reference directly.
+    #[test]
+    fn map_repr_large_returns_hamt_ref_no_sort() {
+        let m = large_hamt(50);
+        // Verify the input is actually a HamtMap (not a small SortedMap).
+        assert!(
+            matches!(m.0, Repr::HamtMap(_)),
+            "50-entry map must be HamtMap"
+        );
+        let repr = map_repr(&m).expect("HamtMap must produce Some(MapRepr::Large)");
+        assert!(
+            matches!(repr, MapRepr::Large(_)),
+            "HamtMap must yield MapRepr::Large, got Small"
+        );
+    }
+
+    /// Point lookup on a large HamtMap via `map_repr_get` is O(log n)
+    /// with no sort allocation -- the key regression test for F1.
+    #[test]
+    fn map_repr_get_hamt_correct_lookup() {
+        let m = large_hamt(50);
+        let repr = map_repr(&m).unwrap();
+        // Key 7 -> value 70.
+        let v = map_repr_get(&repr, &Term::from(7_i64)).expect("key 7 must be present");
+        assert_eq!(*v, Term::from(70_i64));
+        // Key 0 -> value 0.
+        let v = map_repr_get(&repr, &Term::from(0_i64)).expect("key 0 must be present");
+        assert_eq!(*v, Term::from(0_i64));
+        // Absent key returns None.
+        assert!(map_repr_get(&repr, &Term::from(999_i64)).is_none());
+    }
+
+    /// `map_repr_contains` on a large HamtMap is O(log n); no sort.
+    #[test]
+    fn map_repr_contains_hamt_present_and_absent() {
+        let m = large_hamt(50);
+        let repr = map_repr(&m).unwrap();
+        assert!(map_repr_contains(&repr, &Term::from(25_i64)));
+        assert!(!map_repr_contains(&repr, &Term::from(100_i64)));
+    }
+
+    /// `map_repr_len` on a HamtMap is O(1).
+    #[test]
+    fn map_repr_len_hamt_returns_size() {
+        let m = large_hamt(50);
+        let repr = map_repr(&m).unwrap();
+        assert_eq!(map_repr_len(&repr), 50);
+    }
+
+    // --- as_map still works for bulk callers ----------------------------------
+
+    /// `as_map` on a HamtMap still returns a sorted Vec (needed for bulk ops).
+    /// This test verifies the materialiser is still correct post-refactor.
+    #[test]
+    fn as_map_hamt_returns_sorted_pairs() {
+        let m = large_hamt(40);
+        let pairs = as_map(&m).expect("must be Some");
+        // Must be owned (HamtMap materialises a Vec).
+        assert!(matches!(pairs, std::borrow::Cow::Owned(_)));
+        // Must be sorted.
+        for window in pairs.windows(2) {
+            assert!(
+                window[0].0.cmp(&window[1].0) == std::cmp::Ordering::Less,
+                "pairs must be in ascending key order"
+            );
+        }
+        // Spot-check a value.
+        let v = map_get(&pairs, &Term::from(7_i64)).expect("key 7 must be present");
+        assert_eq!(*v, Term::from(70_i64));
     }
 }
