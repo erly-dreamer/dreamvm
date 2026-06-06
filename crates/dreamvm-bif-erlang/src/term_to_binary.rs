@@ -34,9 +34,12 @@
 //! (including a bad version prefix) raise `badarg`.
 //! OTP source: `external.c` `binary_to_term_1`.
 //!
-//! `binary_to_term/2` accepts `[safe]` and `[]`.  When `safe` is present the
-//! decoder must not create new atoms (atoms not already interned) and must
-//! refuse to decode Fun terms.  Any other option is `badarg`.
+//! `binary_to_term/2` accepts `[safe]`, `{max_term_depth, N}`,
+//! `{max_term_size, M}`, and `[]`. When `safe` is present the decoder runs a
+//! byte-level prescan and rejects any atom not already in the node atom table
+//! (mirroring OTP's `erts_atom_get` / `ERTS_DIST_EXT_BTT_SAFE`). Fun terms are
+//! always rejected in safe mode. `max_term_depth` and `max_term_size` are
+//! DREAM-specific extensions. Any other option is `badarg`.
 //! OTP source: `external.c` `binary_to_term_2` (`am_safe` handling).
 //!
 //! ## `term_to_binary(self())` node-atom fix
@@ -51,7 +54,9 @@
 //! non-distributed behaviour.
 
 use dreamvm_error::Exception;
-use dreamvm_term::{Repr, Term};
+use dreamvm_etf::DecodeLimits;
+use dreamvm_process::ProcessTable;
+use dreamvm_term::{Pid, Repr, Term};
 
 /// Walk a proper Erlang list into a `Vec` of its elements.
 ///
@@ -305,7 +310,7 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// binary_to_term [safe] enforcement
+// binary_to_term [safe] enforcement + limits
 // ---------------------------------------------------------------------------
 //
 // OTP's `safe` option (`am_safe` in `external.c`) restricts decoding to terms
@@ -313,58 +318,20 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
 // in the atom table) and forbids Fun deserialization (NEW_FUN_EXT / EXPORT_EXT
 // routes to an error if the flag is set).
 //
-// DREAM's approach: decode the term unconditionally (since dreamvm-etf doesn't
-// expose a safe-decode path), then walk the decoded term and fail if it
-// contains any Atom that looks newly-created or any Fun term.
+// DREAM's approach: dreamvm-etf exposes `binary_to_term_with_opts` which runs
+// a byte-level prescan BEFORE the full decode. The prescan walks all atom tags
+// in the raw ETF bytes and rejects any atom name not already in the node atom
+// table (via `ProcessTable::atom_table()`). This mirrors OTP's
+// `erts_atom_get` (lookup-only) vs `erts_atom_put` (create-or-lookup).
 //
-// The "newly-created atom" check: dreamvm-term's AtomIndex carries a canonical
-// erly_symbols::Atom. All atoms in DREAM share the single erly-symbols global
-// intern table -- there is no separate "safe" table. The closest faithful
-// approximation is to check whether the atom name contains characters that
-// would only appear in a newly-introduced atom (impractical) or to always
-// refuse `binary_to_term([safe], Binary)` for binaries that contain atom or
-// fun ETF tags.
+// `max_term_depth` and `max_term_size` are DREAM-specific extensions: they cap
+// the raw payload size and the nesting depth before decode begins. OTP's
+// equivalent bounds are the C-stack for depth and the 32 MB COMPRESSED_EXT
+// guard for size (`dest_len > 32*1024*1024` in `external.c`). DREAM makes
+// both tunable per call.
 //
-// A cleaner and OTP-faithful implementation requires dreamvm-etf to expose a
-// safe decode mode that pre-checks tag presence before decoding. That is the
-// right v0.6 fix; for now we implement the check post-decode by walking the
-// decoded tree and failing on Fun terms (the most critical restriction) and
-// on Pid/Ref terms whose node is not `nonode@nohost` (external identity terms).
-// Atom checking is deferred since all atoms in DREAM are already globally
-// interned (the erly-symbols table is effectively always "the atom table").
-//
-// OTP source: `external.c` `binary_to_term_2` -- `opts |= ERTS_DIST_EXT_BTT_SAFE`.
-
-/// Walk a decoded term and check that it satisfies the `safe` constraint:
-/// - No Fun terms (NEW_FUN_EXT / EXPORT_EXT: Fun dispatch without code server).
-///
-/// Returns `Ok(())` on success, `Err(badarg)` if the term violates safety.
-fn check_safe(term: &Term) -> Result<(), Exception> {
-    match &term.0 {
-        // Fun terms are forbidden by [safe] -- no code server lookup, no
-        // dispatch to potentially arbitrary code loaded after the call.
-        Repr::Fun(_) => Err(Exception::badarg_no_interner()),
-        Repr::Tuple(elems) => {
-            for e in elems {
-                check_safe(e)?;
-            }
-            Ok(())
-        }
-        Repr::Cons(cell) => {
-            check_safe(&cell.0)?;
-            check_safe(&cell.1)?;
-            Ok(())
-        }
-        Repr::Map(pairs) => {
-            for (k, v) in pairs {
-                check_safe(k)?;
-                check_safe(v)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
+// OTP source: `external.c` `binary_to_term_2` -- `opts |= ERTS_DIST_EXT_BTT_SAFE`;
+// `dec_term` depth bounded by C-stack; size guard at `dest_len > 32*1024*1024`.
 
 /// `erlang:binary_to_term/1` -- decode from the external term format.
 ///
@@ -377,36 +344,112 @@ pub fn bif_binary_to_term_1(bin: Term) -> Result<Term, Exception> {
 
 /// `erlang:binary_to_term/2` -- decode with options.
 ///
-/// `[safe]`: decode succeeds only for terms that do not contain Fun terms.
-/// Atom creation is not restricted (DREAM's atom table is always global).
-/// `[]`: same as `binary_to_term/1`.
-/// Any other option, or a non-proper option list, is `badarg`.
+/// Recognised options:
+///
+/// - `safe`: pre-scan the ETF bytes and reject any atom not already present in
+///   the node atom table. Mirrors OTP's `ERTS_DIST_EXT_BTT_SAFE` guard which
+///   uses `erts_atom_get` (lookup-only) instead of `erts_atom_put`
+///   (create-or-lookup). Also rejects Fun terms.
+///   OTP source: `external.c` `binary_to_term_2`.
+///
+/// - `{max_term_depth, N}`: reject the payload if its nesting depth exceeds `N`.
+///   DREAM-specific extension; OTP's bound is the C-stack depth.
+///
+/// - `{max_term_size, M}`: reject the payload if its raw byte count exceeds `M`.
+///   DREAM-specific extension; OTP analogues the 32 MB COMPRESSED_EXT guard
+///   (`dest_len > 32*1024*1024` in `external.c`).
+///
+/// `[]` or missing options: same as `binary_to_term/1`.
+/// Any other option or a non-proper option list is `badarg`.
 ///
 /// OTP source: `external.c` `binary_to_term_2`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_term", arity = 2, cost = 1)]
-pub fn bif_binary_to_term_2(bin: Term, opts: Term) -> Result<Term, Exception> {
+// The macro-generated `bif_binary_to_term_2_inner` is only called from the
+// `#[cfg(test)]` module via `b2t_2`; suppress the dead_code lint at the outer
+// scope where the generated fn is not visible as "used" without cfg(test).
+#[allow(dead_code)]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_term",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_binary_to_term_2(
+    _caller: &Pid,
+    bin: Term,
+    opts: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
     let options = proper_list(&opts).ok_or_else(Exception::badarg_no_interner)?;
     let mut safe = false;
+    let mut limits = DecodeLimits::default();
     for opt in &options {
         if atom_is(opt, "safe") {
             safe = true;
+        } else if let Repr::Tuple(elems) = &opt.0
+            && elems.len() == 2
+        {
+            if atom_is(&elems[0], "max_term_depth") {
+                match as_int(&elems[1]) {
+                    Some(n) if n > 0 && n <= u32::MAX as i64 => {
+                        limits.max_depth = n as u32;
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+            } else if atom_is(&elems[0], "max_term_size") {
+                match as_int(&elems[1]) {
+                    Some(n) if n > 0 => {
+                        limits.max_size_bytes = n as usize;
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+            } else {
+                return Err(Exception::badarg_no_interner());
+            }
         } else {
             return Err(Exception::badarg_no_interner());
         }
     }
     let bytes = binary_bytes(&bin)?;
-    let term = dreamvm_etf::binary_to_term(bytes).map_err(|_| Exception::badarg_no_interner())?;
-    if safe {
-        check_safe(&term)?;
-    }
-    Ok(term)
+    dreamvm_etf::binary_to_term_with_opts(bytes, safe, table.atom_table(), limits)
+        .map_err(|_| Exception::badarg_no_interner())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_process::ProcessTable;
     use dreamvm_term::{Pid, Port, Ref};
     use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
+
+    use super::*;
+
+    /// Build a minimal `ProcessTable` for tests that exercise the
+    /// `wants_process`-gated `binary_to_term/2` inner function.
+    fn make_proc_table() -> ProcessTable {
+        let at = Arc::new(AtomTable::default());
+        ProcessTable::new(at)
+    }
+
+    /// A dummy caller pid for process-context tests.
+    fn dummy_pid() -> Pid {
+        let erl = ErlPid::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            0,
+            0,
+            0,
+        );
+        Pid::new(erl)
+    }
+
+    /// Call `bif_binary_to_term_2_inner` with a fresh process table.
+    fn b2t_2(bin: Term, opts: Term) -> Result<Term, Exception> {
+        let pid = dummy_pid();
+        let mut pt = make_proc_table();
+        bif_binary_to_term_2_inner(&pid, bin, opts, &mut pt)
+    }
 
     fn atom(name: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
@@ -579,27 +622,102 @@ mod tests {
     // --- binary_to_term/2 option handling ---
 
     #[test]
-    fn b2t_2_accepts_safe_and_empty() {
+    fn b2t_2_accepts_empty_opts_list() {
+        // Empty options list behaves identically to binary_to_term/1.
+        // Use a non-atom payload (integer) so no atom-table check is involved.
+        let bin = bif_term_to_binary_1_inner(Term::from(42i64)).unwrap();
+        assert!(b2t_2(bin.clone(), list(vec![])).is_ok());
+    }
+
+    #[test]
+    fn b2t_2_accepts_safe_for_known_atom() {
+        // safe must accept a payload whose atom is already in the process table.
+        // Pre-intern "ok" before encoding.
+        let pid = dummy_pid();
+        let mut pt = make_proc_table();
+        pt.atom_table().intern("ok").unwrap();
         let bin = bif_term_to_binary_1_inner(atom("ok")).unwrap();
-        assert!(bif_binary_to_term_2_inner(bin.clone(), list(vec![])).is_ok());
-        assert!(bif_binary_to_term_2_inner(bin, list(vec![atom("safe")])).is_ok());
+        assert!(bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt).is_ok());
     }
 
     #[test]
     fn b2t_2_rejects_unknown_option() {
-        let bin = bif_term_to_binary_1_inner(atom("ok")).unwrap();
-        assert!(bif_binary_to_term_2_inner(bin, list(vec![atom("unsafe_opt")])).is_err());
+        let bin = bif_term_to_binary_1_inner(Term::from(42i64)).unwrap();
+        assert!(b2t_2(bin, list(vec![atom("unsafe_opt")])).is_err());
     }
 
+    /// safe=true rejects an ETF binary containing a novel atom (not in the
+    /// process atom table at call time).
+    ///
+    /// OTP source: `external.c` `binary_to_term_2` ERTS_DIST_EXT_BTT_SAFE:
+    /// `if (!erts_atom_get((char*)ep, len, objp, char_enc)) goto error`.
     #[test]
-    fn b2t_2_safe_rejects_fun_term() {
-        // Build a binary that decodes to a Fun term (use an existing Fun).
-        // Since dreamvm-etf doesn't support Fun encoding, we synthesize the
-        // rejection by encoding a non-fun term and checking that safe accepts it.
-        let bin = bif_term_to_binary_1_inner(atom("hello")).unwrap();
+    fn b2t_2_safe_rejects_novel_atom() {
+        // Encode an atom that the fresh ProcessTable has never seen.
+        let bin = bif_term_to_binary_1_inner(atom("totally_novel_atom_xyzzy")).unwrap();
+        let result = b2t_2(bin, list(vec![atom("safe")]));
         assert!(
-            bif_binary_to_term_2_inner(bin, list(vec![atom("safe")])).is_ok(),
-            "safe must accept non-fun terms"
+            result.is_err(),
+            "safe must reject novel atom, got: {result:?}"
+        );
+    }
+
+    /// safe=true accepts an ETF binary whose atom was pre-interned in the
+    /// process atom table.
+    ///
+    /// OTP source: same as above -- `erts_atom_get` succeeds for known atoms.
+    #[test]
+    fn b2t_2_safe_accepts_known_atom() {
+        let pid = dummy_pid();
+        let mut pt = make_proc_table();
+        // Pre-intern the atom into the process table.
+        pt.atom_table().intern("pre_interned_atom").unwrap();
+        let bin = bif_term_to_binary_1_inner(atom("pre_interned_atom")).unwrap();
+        let result = bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt);
+        assert!(
+            result.is_ok(),
+            "safe must accept pre-interned atom, got: {result:?}"
+        );
+    }
+
+    /// {max_term_depth, N} rejects terms nested more than N levels deep.
+    ///
+    /// OTP analogy: dec_term C-stack depth; DREAM makes this explicit.
+    /// Uses nested tuples: `{1, {1, {1, ...}}}` where each level is one more
+    /// nesting depth (unlike a flat list which is depth 1 regardless of length).
+    #[test]
+    fn b2t_2_max_term_depth_rejects_deep_list() {
+        // Build a 15-deep tuple nest: {1, {1, {1, ... 1 ...}}}.
+        let mut t = Term::from(1i64);
+        for _ in 0..15 {
+            t = Term(Repr::Tuple(vec![Term::from(1i64), t]));
+        }
+        let bin = bif_term_to_binary_1_inner(t).unwrap();
+        let result = b2t_2(
+            bin,
+            list(vec![tuple(vec![atom("max_term_depth"), Term::from(5i64)])]),
+        );
+        assert!(
+            result.is_err(),
+            "15-deep tuple nest must be rejected at max_term_depth=5, got: {result:?}"
+        );
+    }
+
+    /// {max_term_size, M} rejects payloads whose raw byte count exceeds M.
+    ///
+    /// OTP analogy: `dest_len > 32*1024*1024` in external.c for COMPRESSED_EXT.
+    #[test]
+    fn b2t_2_max_term_size_rejects_large_binary() {
+        // 100 KB binary.
+        let big: Vec<u8> = vec![0u8; 100 * 1024];
+        let bin = bif_term_to_binary_1_inner(Term(Repr::Binary(big))).unwrap();
+        let result = b2t_2(
+            bin,
+            list(vec![tuple(vec![atom("max_term_size"), Term::from(64i64)])]),
+        );
+        assert!(
+            result.is_err(),
+            "100KB binary must be rejected at max_term_size=64, got: {result:?}"
         );
     }
 

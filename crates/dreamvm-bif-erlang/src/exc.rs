@@ -143,14 +143,13 @@ fn extract_error_info(options: &Term) -> Option<Term> {
             Repr::Cons(pair) => {
                 let head = &pair.0;
                 // Each element must be a 2-tuple `{error_info, Map}`.
-                if let Repr::Tuple(elems) = &head.0 {
-                    if elems.len() == 2 {
-                        if let Repr::Atom(tag) = &elems[0].0 {
-                            if tag.atom().as_str() == "error_info" && elems[1].is_map() {
-                                result = Some(elems[1].clone());
-                            }
-                        }
-                    }
+                if let Repr::Tuple(elems) = &head.0
+                    && elems.len() == 2
+                    && let Repr::Atom(tag) = &elems[0].0
+                    && tag.atom().as_str() == "error_info"
+                    && elems[1].is_map()
+                {
+                    result = Some(elems[1].clone());
                 }
                 cursor = &pair.1;
             }
@@ -260,9 +259,11 @@ mod tests {
     fn error_3_no_options_behaves_as_error_2() {
         let reason = Term::atom(erly_symbols::Atom::from_utf8(b"badarg").unwrap());
         let args = Term::nil();
-        let exc = bif_error_3_inner(reason, args, Term::nil())
-            .unwrap_err();
-        assert!(exc.top_frame_error_info.is_none(), "no error_info should be set for empty options");
+        let exc = bif_error_3_inner(reason, args, Term::nil()).unwrap_err();
+        assert!(
+            exc.top_frame_error_info.is_none(),
+            "no error_info should be set for empty options"
+        );
         assert!(exc.flags.bits() & dreamvm_error::ExceptionFlags::FLAG_HAS_EXT_INFO == 0);
     }
 
