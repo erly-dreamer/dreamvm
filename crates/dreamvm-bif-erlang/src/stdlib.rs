@@ -3927,6 +3927,252 @@ pub fn bif_os_getenv_2(var_name: Term, default: Term) -> Result<Term, Exception>
 }
 
 // ---------------------------------------------------------------------------
+// os:cmd/{1,2} -- execute a shell command and capture its output
+// ---------------------------------------------------------------------------
+
+/// Decode a command argument (charlist, binary, or atom) into a Rust
+/// `String`. Mirrors OTP's `os_command()` type: `atom() | io_lib:chars()`.
+/// Raises `error:badarg` on anything that is not a valid command string.
+///
+/// OTP source: `lib/kernel/src/os.erl` `validate/1` + `do_cmd/2`; the
+/// emulator normalises atoms to strings before handing off to the shell.
+fn term_to_cmd_string(cmd: &Term) -> Result<String, Exception> {
+    match &cmd.0 {
+        // Atom: convert the atom name to its string representation.
+        Repr::Atom(a) => Ok(a.atom().as_str().to_owned()),
+        // Binary: must be valid UTF-8.
+        Repr::Binary(bytes) => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| Exception::badarg_no_interner()),
+        // Charlist: walk codepoints (same as term_to_env_name but allows empty).
+        Repr::Nil => Ok(String::new()),
+        Repr::Cons(_) => {
+            let mut buf = String::new();
+            let mut cur = cmd.clone();
+            loop {
+                match cur.into_repr() {
+                    Repr::Nil => break,
+                    Repr::Cons(cell) => {
+                        let (head, tail) = *cell;
+                        let cp = match &head.0 {
+                            Repr::Int(n) if *n >= 0 => *n as u32,
+                            _ => return Err(Exception::badarg_no_interner()),
+                        };
+                        let ch = char::from_u32(cp).ok_or_else(Exception::badarg_no_interner)?;
+                        buf.push(ch);
+                        cur = tail;
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+            }
+            Ok(buf)
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Options decoded from the `os:cmd/2` map argument.
+struct CmdOpts {
+    max_size: Option<usize>, // None = infinity
+    return_binary: bool,
+}
+
+/// Parse the `Options` map for `os:cmd/2`.
+///
+/// Accepted keys: `max_size` (non-neg integer or atom `infinity`) and
+/// `return` (atom `list` or `binary`). Any other key is `badarg`.
+///
+/// OTP source: `lib/kernel/src/os.erl` `get_option/3` + `do_cmd/2`.
+fn parse_cmd_opts(opts_term: &Term) -> Result<CmdOpts, Exception> {
+    // os:cmd/2 opts is a map (OTP type os_command_opts/0).
+    // Collect into an owned vec so we can iterate uniformly regardless of
+    // whether the map is a SortedMap or a HamtMap.
+    let pairs: Vec<(Term, Term)> = match &opts_term.0 {
+        Repr::Map(sm) => sm.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Repr::HamtMap(hamt) => {
+            let mut v: Vec<(Term, Term)> =
+                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            v.sort_by(|(a, _), (b, _)| a.cmp(b));
+            v
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
+    let mut max_size: Option<usize> = None; // default: infinity
+    let mut return_binary = false; // default: list
+
+    for (k, v) in &pairs {
+        let key = match &k.0 {
+            Repr::Atom(a) => a.atom().as_str().to_owned(),
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        match key.as_str() {
+            "max_size" => match &v.0 {
+                Repr::Atom(a) if a.atom().as_str() == "infinity" => {
+                    max_size = None;
+                }
+                Repr::Int(n) if *n >= 0 => {
+                    max_size = Some(*n as usize);
+                }
+                _ => return Err(Exception::badarg_no_interner()),
+            },
+            "return" => match &v.0 {
+                Repr::Atom(a) => match a.atom().as_str() {
+                    "list" => return_binary = false,
+                    "binary" => return_binary = true,
+                    _ => return Err(Exception::badarg_no_interner()),
+                },
+                _ => return Err(Exception::badarg_no_interner()),
+            },
+            // OTP's os_command_opts() also has exception_on_failure (OTP 28+),
+            // but that key is not in the task scope. Unknown keys are badarg.
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+
+    Ok(CmdOpts {
+        max_size,
+        return_binary,
+    })
+}
+
+/// Run the shell command, collect stdout+stderr, and return the output
+/// as a `Term`. Enforces `max_size` if set.
+///
+/// OTP source: `lib/kernel/src/os.erl` `do_cmd/2` + `mk_cmd/3`. On Unix,
+/// OTP runs `sh -s unix:cmd` with the command piped to stdin; DREAM uses
+/// `sh -c <cmd>` which is equivalent for the return-value surface.
+/// `stdout` and `stderr` are merged (OTP merges them via `stderr_to_stdout`
+/// in the port driver). The result is a charlist per OTP `do_cmd/2` line 612:
+/// `String = unicode:characters_to_list(Bytes)`.
+fn run_cmd(cmd_str: &str, opts: &CmdOpts) -> Result<Term, Exception> {
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd_str)
+        .output()
+        .map_err(|_| Exception::badarg_no_interner())?;
+
+    // Merge stdout and stderr (OTP: `stderr_to_stdout` port option).
+    let mut bytes = output.stdout;
+    bytes.extend_from_slice(&output.stderr);
+
+    // Apply max_size cap.
+    if let Some(cap) = opts.max_size {
+        bytes.truncate(cap);
+    }
+
+    if opts.return_binary {
+        Ok(Term::binary(bytes))
+    } else {
+        // Convert bytes to a charlist; non-UTF-8 sequences fall back to raw
+        // byte codepoints (same as OTP's `binary_to_list` fallback at line 616).
+        let s = match std::str::from_utf8(&bytes) {
+            Ok(s) => s.chars().collect::<Vec<_>>(),
+            Err(_) => bytes.iter().map(|&b| b as char).collect::<Vec<_>>(),
+        };
+        let mut list = Term(Repr::Nil);
+        for ch in s.iter().rev() {
+            let cp = Term(Repr::Int(*ch as i64));
+            list = Term(Repr::Cons(Box::new((cp, list))));
+        }
+        Ok(list)
+    }
+}
+
+/// `os:cmd/1` -- execute `Cmd` in a shell, return output as a charlist.
+///
+/// `Cmd` may be an atom, a charlist, or a binary (UTF-8). Stdout and stderr
+/// are merged. The return value is always a charlist (proper list of Unicode
+/// codepoints), matching OTP's `do_cmd/2` output.
+///
+/// OTP source: `lib/kernel/src/os.erl:521-529` (`cmd/1` + `do_cmd/2`);
+/// `erts/emulator/beam/erl_process.c` provides the underlying port
+/// infrastructure. DREAM implements the same surface via `std::process::Command`.
+#[dreamvm_bif_macro::bif(module = "os", name = "cmd", arity = 1, cost = 10)]
+pub fn bif_os_cmd_1(cmd: Term) -> Result<Term, Exception> {
+    let cmd_str = term_to_cmd_string(&cmd)?;
+    let opts = CmdOpts {
+        max_size: None,
+        return_binary: false,
+    };
+    run_cmd(&cmd_str, &opts)
+}
+
+/// `os:cmd/2` -- execute `Cmd` with options map, return output as charlist
+/// or binary depending on `{return, list | binary}`.
+///
+/// Accepted options:
+/// - `max_size => infinity | non_neg_integer()` -- cap output length in bytes.
+/// - `return => list | binary` -- control the return type.
+///
+/// OTP source: `lib/kernel/src/os.erl:582-597` (`cmd/2`); OTP 20.2.3+.
+#[dreamvm_bif_macro::bif(module = "os", name = "cmd", arity = 2, cost = 10)]
+pub fn bif_os_cmd_2(cmd: Term, opts_term: Term) -> Result<Term, Exception> {
+    let cmd_str = term_to_cmd_string(&cmd)?;
+    let opts = parse_cmd_opts(&opts_term)?;
+    run_cmd(&cmd_str, &opts)
+}
+
+// ---------------------------------------------------------------------------
+// os:type/0 -- OS family + name tuple
+// ---------------------------------------------------------------------------
+
+/// `os:type/0` -- return `{Osfamily, Osname}` identifying the host OS.
+///
+/// On Unix systems, `Osfamily` is the atom `unix` and `Osname` is the OS name
+/// atom (e.g. `linux`, `darwin`, `freebsd`). On Windows, the result is
+/// `{win32, nt}`.
+///
+/// DREAM runs on Linux and macOS today; the Windows arm is included for
+/// completeness.
+///
+/// OTP source: `lib/kernel/src/os.erl:383-384` (`type/0`): this delegates to
+/// `erlang:system_info(os_type)` which is a NIF backed by
+/// `erts/emulator/beam/erl_bif_info.c::os_type_1` using compile-time
+/// platform macros. DREAM uses `std::env::consts::OS` for the same detection.
+#[dreamvm_bif_macro::bif(module = "os", name = "type", arity = 0, cost = 1)]
+pub fn bif_os_type_0() -> Result<Term, Exception> {
+    let (family, name): (&str, &str) = match std::env::consts::OS {
+        "linux" => ("unix", "linux"),
+        "macos" => ("unix", "darwin"),
+        "freebsd" => ("unix", "freebsd"),
+        "openbsd" => ("unix", "openbsd"),
+        "netbsd" => ("unix", "netbsd"),
+        "solaris" => ("unix", "sunos"),
+        "windows" => ("win32", "nt"),
+        other => ("unix", other), // best-effort for unknown Unix variants
+    };
+    let family_atom = Term::atom(
+        erly_symbols::Atom::from_utf8(family.as_bytes()).expect("os family atom is valid ASCII"),
+    );
+    let name_atom = Term::atom(
+        erly_symbols::Atom::from_utf8(name.as_bytes()).expect("os name atom is valid ASCII"),
+    );
+    Ok(Term(Repr::Tuple(vec![family_atom, name_atom])))
+}
+
+// ---------------------------------------------------------------------------
+// os:getpid/0 -- OS process identifier as a charlist
+// ---------------------------------------------------------------------------
+
+/// `os:getpid/0` -- return the OS PID of the Erlang emulator process as a
+/// charlist (e.g. `"12345"`).
+///
+/// OTP returns a string (charlist), not an integer. This matches OTP's
+/// `getpid/0` spec: `Value :: string()`.
+///
+/// OTP source: `lib/kernel/src/os.erl:153-155` (`getpid/0`): NIF stub backed
+/// by `erts/emulator/beam/erl_bif_info.c::os_getpid_0`, which calls
+/// `getpid(2)` on Unix or `GetCurrentProcessId()` on Windows and formats the
+/// result as a decimal string.
+#[dreamvm_bif_macro::bif(module = "os", name = "getpid", arity = 0, cost = 1)]
+pub fn bif_os_getpid_0() -> Result<Term, Exception> {
+    let pid = std::process::id();
+    let pid_str = pid.to_string();
+    Ok(string_to_charlist(&pid_str))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:binary_part/{2,3} -- extract a substring of a binary
 // ---------------------------------------------------------------------------
 
