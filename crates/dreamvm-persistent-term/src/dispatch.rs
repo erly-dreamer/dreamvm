@@ -1,13 +1,40 @@
 //! Per-VM dispatch for `persistent_term:*` BIFs (Chain S Phase 1).
 //!
-//! [`dispatch`] is the intercept entry point. [`BIF_REGISTRY`]/[`BifTable`] are retained
-//! for MFA-presence lookup; their shim bodies panic if called (wiring bug).
+//! ## Two-path design
+//!
+//! **Path 1 -- proc_ctx present (normal runtime):** `dreamvm-interp`'s
+//! `try_intercept_persistent_term` fires before the BIF table is consulted.
+//! It routes through [`dispatch`], which delegates to the per-VM
+//! `PersistentTermTable` on the `ProcessBifCtx`. All reads and writes land
+//! in the correct per-VM store.
+//!
+//! **Path 2 -- proc_ctx absent (unit tests, direct-Dispatcher fixtures):**
+//! `try_intercept_persistent_term` returns `None` (no table reachable).
+//! The call falls through to `dreamvm_bif_erlang::BifTable::dispatch`, which
+//! calls the `func` in the `ExtBifEntry` registered via
+//! `dreamvm::build_bif_table`. Each BIF in [`BIF_REGISTRY`] carries an
+//! honest empty-table fallback body instead of a panic:
+//!
+//! | BIF                | no-ctx return                   | OTP authority                            |
+//! |--------------------|---------------------------------|------------------------------------------|
+//! | `get/0`            | `[]` (empty list)               | `erl_bif_persistent.c` `get_0`          |
+//! | `get/1`            | `error:badarg`                  | `erl_bif_persistent.c` `get_1`, BADARG  |
+//! | `get/2`            | `Default` (second arg)          | `erl_bif_persistent.c` `get_2`          |
+//! | `erase/0`          | `true`                          | nothing to erase from empty store        |
+//! | `erase/1`          | `false`                         | `erl_bif_persistent.c` `erase_1`, line 548 |
+//! | `info/0`           | `#{count => 0, memory => 0}`    | `erl_bif_persistent.c` `do_info`, MAP2  |
+//! | `put/2`            | `error:badarg`                  | can't persist without a table            |
+//! | `put_new/2`        | `error:badarg`                  | can't persist without a table            |
+//!
+//! The no-ctx path behaves as if `persistent_term` is an empty store rather
+//! than broken. Per `docs/stewardship/resilience.md`: a crashing VM is worse
+//! than a typed error.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{BifRef, BifResolver, Term};
+use dreamvm_term::{BifRef, BifResolver, Repr, Term};
 use erly_symbols::Atom;
 
 use crate::bifs::{
@@ -15,7 +42,77 @@ use crate::bifs::{
     persistent_term_get_1_inner, persistent_term_get_2_inner, persistent_term_info_0_inner,
     persistent_term_put_inner, persistent_term_put_new_2_inner,
 };
+use crate::helpers::{atom_term, badarg};
 use crate::store::PersistentTermTable;
+
+// ---------------------------------------------------------------------------
+// Empty-table fallback shims (Path 2: proc_ctx absent)
+// ---------------------------------------------------------------------------
+//
+// These are invoked when the interpreter has no ProcessBifCtx (unit tests,
+// direct-Dispatcher fixtures). They return honest empty-table values so the
+// no-ctx path behaves as if persistent_term is empty rather than crashing.
+//
+// OTP sources cited in the module-level doc.
+
+fn fallback_get_0(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+    // Empty table -> empty list.
+    Ok(dreamvm_error::BifReturn::Term(Term(Repr::Nil)))
+}
+
+fn fallback_get_1(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+    // Key absent in empty table -> badarg.
+    Err(badarg())
+}
+
+fn fallback_get_2(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+    // Key absent -> return Default (args[1]).
+    Ok(dreamvm_error::BifReturn::Term(args[1].clone()))
+}
+
+fn fallback_erase_0(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+    // Nothing to erase from an empty store -> true.
+    static TRUE_ATOM: OnceLock<Atom> = OnceLock::new();
+    Ok(dreamvm_error::BifReturn::Term(Term::atom(
+        TRUE_ATOM
+            .get_or_init(|| Atom::from_utf8(b"true").expect("atom"))
+            .clone(),
+    )))
+}
+
+fn fallback_erase_1(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+    // Key absent in empty table -> false.
+    static FALSE_ATOM: OnceLock<Atom> = OnceLock::new();
+    Ok(dreamvm_error::BifReturn::Term(Term::atom(
+        FALSE_ATOM
+            .get_or_init(|| Atom::from_utf8(b"false").expect("atom"))
+            .clone(),
+    )))
+}
+
+fn fallback_info_0(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+    // Empty table -> #{count => 0, memory => 0}.
+    // Matches OTP's `do_info` MAP2(count_term, memory_term) with both zeroed.
+    static COUNT_KEY: OnceLock<Atom> = OnceLock::new();
+    static MEMORY_KEY: OnceLock<Atom> = OnceLock::new();
+    let count_key = atom_term("count", &COUNT_KEY);
+    let memory_key = atom_term("memory", &MEMORY_KEY);
+    let map = Term::map_from_sorted(vec![
+        (count_key, Term::from(0i64)),
+        (memory_key, Term::from(0i64)),
+    ]);
+    Ok(dreamvm_error::BifReturn::Term(map))
+}
+
+fn fallback_put_2(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+    // No table reachable without proc_ctx -- honest failure.
+    Err(badarg())
+}
+
+fn fallback_put_new_2(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+    // No table reachable without proc_ctx -- honest failure.
+    Err(badarg())
+}
 
 /// Dispatch a `persistent_term:*` call through the per-VM table.
 ///
@@ -48,12 +145,11 @@ pub fn dispatch(
 /// The BIF function pointer type (mirrors `dreamvm-bif-erlang`).
 pub use dreamvm_error::BifFn;
 
-/// Stub shim: panics if called. Real dispatch happens via [`dispatch`].
-fn stub_shim(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
-    panic!("persistent_term BIF shim called -- wiring bug: interpreter must intercept first")
-}
-
-/// A single BIF registration entry (stub for MFA-lookup; shim body panics).
+/// A single BIF registration entry.
+///
+/// The `func` field carries an honest empty-table fallback body (Path 2).
+/// Real per-VM dispatch happens via [`dispatch`] when `proc_ctx` is present
+/// (Path 1). See module-level doc for the two-path design.
 pub struct BifEntry {
     /// The Erlang module (`"persistent_term"`).
     pub module: &'static str,
@@ -63,64 +159,66 @@ pub struct BifEntry {
     pub arity: u32,
     /// Reduction cost hint (used by `xtask bif-gap-sweep`).
     pub cost: u32,
-    /// Stub BIF body -- panics if called (wiring bug).
+    /// Empty-table fallback BIF body (Path 2: proc_ctx absent).
     pub func: BifFn,
 }
 
-/// Static `persistent_term:` BIF registry (7 entries).
+/// Static `persistent_term:` BIF registry (8 entries).
 ///
-/// The `func` fields are stubs that panic. The registry exists for:
+/// Each `func` is an honest empty-table fallback -- no panics. The registry
+/// exists for:
 /// - `cargo xtask bif-gap-sweep` MFA enumeration.
-/// - `BifTable::extend` in test helpers that check MFA presence.
+/// - `BifTable::extend` in `dreamvm::build_bif_table` and test helpers.
+/// - Path 2 dispatch (proc_ctx absent) via `BifTable::dispatch`.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "persistent_term",
         function: "erase",
         arity: 0,
         cost: 2,
-        func: stub_shim,
+        func: fallback_erase_0,
     },
     BifEntry {
         module: "persistent_term",
         function: "erase",
         arity: 1,
         cost: 2,
-        func: stub_shim,
+        func: fallback_erase_1,
     },
     BifEntry {
         module: "persistent_term",
         function: "get",
         arity: 0,
         cost: 2,
-        func: stub_shim,
+        func: fallback_get_0,
     },
     BifEntry {
         module: "persistent_term",
         function: "get",
         arity: 1,
         cost: 1,
-        func: stub_shim,
+        func: fallback_get_1,
     },
     BifEntry {
         module: "persistent_term",
         function: "get",
         arity: 2,
         cost: 1,
-        func: stub_shim,
+        func: fallback_get_2,
     },
     BifEntry {
         module: "persistent_term",
         function: "info",
         arity: 0,
         cost: 1,
-        func: stub_shim,
+        func: fallback_info_0,
     },
     BifEntry {
         module: "persistent_term",
         function: "put",
         arity: 2,
         cost: 2,
-        func: stub_shim,
+        func: fallback_put_2,
     },
     // --- put_new/2 (OTP 28.4+) -- atomic put-if-absent ---
     BifEntry {
@@ -128,7 +226,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "put_new",
         arity: 2,
         cost: 2,
-        func: stub_shim,
+        func: fallback_put_new_2,
     },
 ];
 
@@ -168,11 +266,12 @@ impl BifTable {
         BIF_REGISTRY.get(bif.index() as usize)
     }
 
-    /// Panics -- use the [`dispatch`] function instead.
+    /// Dispatch a BIF call through the empty-table fallback bodies (Path 2).
     ///
-    /// # Panics
-    ///
-    /// Always panics for persistent_term BIFs; this is a wiring bug.
+    /// Used when `proc_ctx` is absent (unit tests, direct-Dispatcher
+    /// fixtures). Each fallback returns an honest empty-table value.
+    /// Prefer the module-level [`dispatch`] function (Path 1) when a
+    /// `PersistentTermTable` is available.
     pub fn dispatch(
         &self,
         bif: BifRef,
