@@ -3,25 +3,39 @@
 //! ## Ownership boundary (boot path vs `dreamvm-config`)
 //!
 //! This module owns *ingestion*: turning parsed `sys.config` and `.app`
-//! resources into `{{env, App, Key}, Val}` ETS objects written into `ac_tab`
-//! **before** the boot script starts OTP's `application_controller.beam`.
-//! The OTP controller then finds a pre-populated `ac_tab` on first read.
+//! resources into `(app_name, key_name, val)` tuples ([`EnvTuple`]) that the
+//! boot path can emit as `ets:insert(ac_tab, {{env, App, Key}, Val})` Apply
+//! directives after `application_controller` has started and created `ac_tab`
+//! itself.
 //!
-//! With ADR 0012 (Rust-AC sunset) the seeding writes directly to the `ac_tab`
-//! ETS table using the same `{{env, App, Key}, Val}` object shape OTP uses.
-//! The `ApplicationController` intermediary (formerly from `dreamvm-application`)
-//! is replaced with a direct ETS write via `ensure_ac_tab_and_seed`.
+//! ## Why tuples instead of direct ETS writes
+//!
+//! The real OTP `application_controller:init/2` creates `ac_tab` itself
+//! (`ets:new(ac_tab, [set, public, named_table, {read_concurrency,true}])`
+//! at OTP `application_controller.erl:544`). Pre-creating the table before the
+//! AC starts causes the AC's `ets:new` to `badarg` on an already-present named
+//! table. Returning raw tuples from this module keeps `dreamvm-config` free of
+//! ETS writes; the boot wiring in `daemon_cmd.rs` emits one
+//! `BootInstruction::Apply(ets:insert(ac_tab, Object))` per tuple, placed
+//! after the `kernelProcess(application_controller, ...)` instruction so the
+//! AC's `init/2` always runs first.
 //!
 //! ## Boot order and precedence
 //!
 //! 1. **`.app` env** -- the `{env, [...]}` key of the application resource.
-//!    [`seed_app_env`] writes these.
+//!    [`collect_env_tuples_from_app`] extracts these (precedence rung 1).
 //! 2. **`sys.config`** -- the operator's per-deployment overrides.
-//!    [`seed_sys_config`] writes these, overwriting any `.app` value.
+//!    [`collect_env_tuples_from_sys_config`] extracts these (rung 2).
 //! 3. **`set_env/3` at runtime** -- the running code's own writes via the real
 //!    OTP `application_controller` gen_server.
 //!
 //! The net order is `set_env > sys.config > .app env`, matching OTP.
+//!
+//! ## Legacy ETS-write API
+//!
+//! [`seed_app_env`] and [`seed_sys_config`] remain for unit tests in
+//! `dreamvm-config` itself that assert on the ETS shape directly. They are not
+//! called from the daemon boot path.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::etf_to_dream;
@@ -48,6 +62,69 @@ pub enum LoadAppError {
     /// A value did not convert to a DREAM term.
     #[error("term conversion: {0}")]
     Term(#[from] dreamvm_etf::EtfError),
+}
+
+/// A raw `(application_name, key_name, value)` env triple.
+///
+/// These are collected from `.app` env sections and `sys.config` files and
+/// handed to the boot wiring layer, which emits one
+/// `BootInstruction::Apply(ets:insert(ac_tab, {{env, App, Key}, Val}))` per
+/// tuple -- placed **after** the `kernelProcess(application_controller, ...)`
+/// instruction so the AC's `ets:new(ac_tab, ...)` in `init/2` runs first.
+///
+/// The value is kept as an [`erly_etf::Term`] so `dreamvm-config` remains free
+/// of `dreamvm-term` in the collection path (conversion to DREAM terms happens
+/// inside the boot-wiring layer when constructing the Apply arg list).
+///
+/// OTP reference: `application_controller.erl:927` -- `set_env_l/2` writes
+/// `{{env, App, Key}, Val}` into `ac_tab` after AC is running.
+pub type EnvTuple = (String, erly_etf::Term, erly_etf::Term);
+
+/// Collect env tuples from a `.app` resource's `{env, [...]}` section.
+///
+/// Returns one `(app_name, key_atom, val)` entry per key in the env list.
+/// The app name is taken from [`App::name`].
+///
+/// This is the tuple-returning counterpart to [`seed_app_env`]: same data,
+/// no ETS write.
+pub fn collect_env_tuples_from_app(app: &App) -> Vec<EnvTuple> {
+    let app_name = app.name.as_str().to_owned();
+    app.env
+        .iter()
+        .map(|(key, val)| {
+            (
+                app_name.clone(),
+                erly_etf::Term::Atom(
+                    erly_symbols::Atom::from_utf8(key.as_str().as_bytes())
+                        .expect("app env key must be a valid atom"),
+                ),
+                val.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Collect env tuples from a parsed `sys.config`.
+///
+/// Walks the merged per-application env (OTP `merge_env/2` last-wins across
+/// duplicate `App` entries) and returns one `(app_name, key_atom, val)` entry
+/// per `(App, Key)` pair.
+///
+/// This is the tuple-returning counterpart to [`seed_sys_config`]: same data,
+/// no ETS write.
+pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
+    let mut out = Vec::new();
+    for (app, env) in config.merged_env() {
+        let app_name = app.as_str().to_owned();
+        for (key, val) in env {
+            let key_atom = erly_etf::Term::Atom(
+                erly_symbols::Atom::from_utf8(key.as_str().as_bytes())
+                    .expect("sys.config key must be a valid atom"),
+            );
+            out.push((app_name.clone(), key_atom, val));
+        }
+    }
+    out
 }
 
 /// Seed an application's `.app` env section into `ac_tab` (precedence rung 1).

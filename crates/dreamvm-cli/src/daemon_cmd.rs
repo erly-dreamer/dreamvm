@@ -12,7 +12,7 @@
 //! 3. Boots a [`Scheduler`] (the VM substrate: it owns the `ProcessTable` the
 //!    node routes incoming dist messages into, and the `ac_tab` the B2 seeders
 //!    write into) and seeds `sys.config` / `.app` env into that controller at
-//!    boot order via B2's `seed_sys_config` / `seed_app_env`.
+//!    boot order via B2's `collect_daemon_env_tuples`.
 //! 4. Constructs a [`DreamNode`] from the resolved node name + cookie, enabling
 //!    TLS distribution (the C5 seam) when `dream.toml [dist]` carries TLS
 //!    material, and -- when a node name is configured -- `listen`s (binding a
@@ -54,9 +54,9 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use dreamvm_bif_erlang as _;
 use dreamvm_config::{
-    CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides,
-    SyncNodesConfig, VmConfig, VmFlags, extract_kernel_sync_nodes, resolve, seed_app_env,
-    seed_sys_config, validate_mode_flag,
+    CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, EnvTuple,
+    SyncNodesConfig, VmConfig, VmFlags, collect_env_tuples_from_app,
+    collect_env_tuples_from_sys_config, extract_kernel_sync_nodes, resolve, validate_mode_flag,
 };
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::DreamNode;
@@ -996,11 +996,17 @@ async fn run_node(
         .as_deref()
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
 
-    // Seed the application-environment table at boot order (B2 consumer path):
-    // `.app` env first (rung 1), then `sys.config` (rung 2) overriding it.
-    // The release-discovered sys.config (if any) is prepended as a default
-    // below any explicit `--sys-config` flags (CLI flags still override).
-    seed_env_table(&mut scheduler, &args, release_layout.as_ref())?;
+    // Collect application-environment tuples from parsed config (B2 consumer
+    // path): `.app` env first (rung 1), then `sys.config` (rung 2) overriding
+    // it. No ETS writes happen here -- the tuples are passed to `run_start_apps`
+    // which emits them as `BootInstruction::Apply(ets:insert(ac_tab, Object))`
+    // directives placed AFTER the `kernelProcess(application_controller, ...)`
+    // instruction. This avoids the `badarg` that pre-creating `ac_tab` would
+    // cause when the real OTP `application_controller:init/2` calls
+    // `ets:new(ac_tab, ...)` (OTP `application_controller.erl:544`).
+    // The release-discovered sys.config (if any) is included as the lowest-
+    // precedence source; explicit `--sys-config` flags override it.
+    let env_tuples = collect_daemon_env_tuples(&args, release_layout.as_ref())?;
 
     // D1b: assemble the runtime code search path from the BEAM-faithful
     // precedence (`-pa` > `-pz` > `ERL_LIBS` > `dream.toml [code] paths`) and
@@ -1091,7 +1097,10 @@ async fn run_node(
     // the impl prepends a `KernelProcess(logger_server)` to bootstrap the
     // logger before `ensure_all_started(kernel)` can succeed -- the same preamble
     // that `crates/dreamvm/tests/phase5_phoenix_boot.rs` uses.
-    run_start_apps(&mut scheduler, &args, &config, boot_script_ran)?;
+    // `env_tuples` carries the collected env (from `.app` files + sys.config)
+    // as raw ETF data; `run_start_apps` emits one Apply(ets:insert) per tuple
+    // after the kernelProcess(application_controller) directive.
+    run_start_apps(&mut scheduler, &args, &config, boot_script_ran, &env_tuples)?;
 
     // Mark the VM ready for traffic: /readyz now returns 200. Called after
     // all start_apps have been started (or immediately if there are none).
@@ -1388,37 +1397,51 @@ async fn run_node(
 ///    appended after the explicit flags (OTP-faithful: later flags override
 ///    earlier ones; `erl_flags -config` wins over `--sys-config` just as
 ///    `-config b` wins over `-config a` in OTP's erlexec.c processing).
-fn seed_env_table(
-    scheduler: &mut Scheduler,
+/// Collect application-environment tuples from all configured sources.
+///
+/// Returns `Vec<EnvTuple>` in lowest-to-highest precedence order:
+///
+/// 1. `.app` env defaults (rung 1, from `--boot-app` files).
+/// 2. Release-discovered `sys.config` (source 0, lowest sys.config precedence).
+/// 3. Explicit `--sys-config` files (source 1).
+/// 4. `-config` entries from the effective `vm.args` file (source 2a).
+/// 5. `-config` entries from inline `erl_flags` (source 2b, highest overall).
+///
+/// No ETS writes. The tuples are handed to `run_start_apps`, which emits one
+/// `BootInstruction::Apply(ets:insert(ac_tab, {{env, App, Key}, Val}))` per
+/// tuple, placed AFTER the `kernelProcess(application_controller, ...)` boot
+/// instruction so the real OTP AC's `init/2` creates `ac_tab` first.
+///
+/// OTP references:
+/// - `application_controller.erl:544` -- `ets:new(ac_tab, ...)` in `init/2`.
+/// - `application_controller.erl:927` -- `set_env_l/2` writes env after AC starts.
+fn collect_daemon_env_tuples(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
-) -> Result<(), DaemonError> {
+) -> Result<Vec<EnvTuple>, DaemonError> {
     use erly_config::parse_sys_config;
     use erly_config::parse_vm_args;
 
-    let atoms = scheduler.arc_atom_table();
-    let (ctrl, ets) = scheduler.application_env_mut();
-    let controller_pid = ctrl.controller_pid().clone();
+    let mut tuples: Vec<EnvTuple> = Vec::new();
 
-    // Rung 1: `.app` env defaults.
+    // Rung 1: `.app` env defaults (lowest precedence for their app/key).
     for app_path in &args.boot_app {
         let bytes = std::fs::read(app_path)
             .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", app_path.display())))?;
         let app = erly_app_resource::from_source_bytes(&bytes)
             .map_err(|e| DaemonError::usage(format!("{}: {e}", app_path.display())))?;
-        seed_app_env(ets, &atoms, &controller_pid, &app)
-            .map_err(|e| DaemonError::usage(format!("{}: {e}", app_path.display())))?;
+        tuples.extend(collect_env_tuples_from_app(&app));
     }
 
-    // Rung 2: `sys.config` overrides -- all paths in source order.
-    // Collected lowest-to-highest precedence; ETS last-wins means the last
-    // entry in the list wins for any overlapping key.
+    // Rung 2: `sys.config` overrides -- collected in source order.
+    // Later entries in the list override earlier ones for the same (app, key)
+    // because the Apply directives execute in sequence and ets:insert is
+    // last-wins for duplicate keys in a set table.
     let mut sys_paths: Vec<PathBuf> = Vec::new();
 
-    // Source 0 (lowest precedence): release-discovered sys.config. Inserted
-    // at the front so any explicit --sys-config or erl_flags -config overrides
-    // it. Only applied when `--sys-config` is absent (if the operator explicitly
-    // passes --sys-config, that fully replaces the release default at this rung).
+    // Source 0 (lowest sys.config precedence): release-discovered sys.config.
+    // Only applied when `--sys-config` is absent (explicit flag fully replaces
+    // the release default at this rung).
     if args.sys_config.is_empty()
         && let Some(layout) = release_layout
     {
@@ -1428,7 +1451,7 @@ fn seed_env_table(
     // Source 1: explicit --sys-config paths (override the release default).
     sys_paths.extend(args.sys_config.iter().cloned());
 
-    // Source 2: -config entries from the effective vm.args file (includes
+    // Source 2a: -config entries from the effective vm.args file (includes
     // release-discovered vm.args when no --vm-args flag was given).
     let effective_vm_args = args
         .vm_args
@@ -1446,8 +1469,8 @@ fn seed_env_table(
         }
     }
 
-    // Source 2 continued: -config entries from the inline trailing erl_flags
-    // (appended after vm.args -config; last overall, wins over all other sources).
+    // Source 2b: -config entries from inline trailing erl_flags (highest
+    // overall precedence -- appended last).
     if !args.erl_flags.is_empty() {
         let text = erl_flags_to_vm_args_text(&args.erl_flags);
         if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
@@ -1461,18 +1484,16 @@ fn seed_env_table(
         }
     }
 
-    // Seed each file in order: later files override earlier ones per key
-    // (ETS insert is last-wins for the same key).
+    // Parse each sys.config file and collect tuples in order.
     for sys_path in &sys_paths {
         let bytes = std::fs::read(sys_path)
             .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", sys_path.display())))?;
         let cfg = parse_sys_config(&bytes)
             .map_err(|e| DaemonError::usage(format!("{}: {e}", sys_path.display())))?;
-        seed_sys_config(ets, &atoms, &controller_pid, &cfg)
-            .map_err(|e| DaemonError::usage(format!("{}: {e}", sys_path.display())))?;
+        tuples.extend(collect_env_tuples_from_sys_config(&cfg));
     }
 
-    Ok(())
+    Ok(tuples)
 }
 
 /// Assemble the runtime code search path (D1b) and install it on the scheduler.
@@ -2322,6 +2343,7 @@ fn run_start_apps(
     args: &DaemonArgs,
     config: &VmConfig,
     boot_script_ran: bool,
+    env_tuples: &[EnvTuple],
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
     use dreamvm_sched::{BootExecutor, kernel_app_keys_from_code_path, pack_app_descriptor_etf};
@@ -2387,6 +2409,44 @@ fn run_start_apps(
     };
     let _ = prepend_kernel_process;
 
+    // Env-seed Apply directives: emit one `{apply, {ets, insert, [ac_tab, Object]}}`
+    // per tuple, placed AFTER the kernelProcess(application_controller) instruction.
+    //
+    // The real OTP `application_controller:init/2` creates `ac_tab` via
+    // `ets:new(ac_tab, [set, public, named_table, {read_concurrency,true}])`
+    // (OTP `application_controller.erl:544`) and then loads env from the packed
+    // kernel descriptor. Emitting ets:insert AFTER kernelProcess ensures AC's
+    // `init/2` always runs first, which avoids the `badarg` that pre-creating
+    // `ac_tab` would cause.
+    //
+    // When a `.boot` script was already used (`boot_script_ran`), AC is already
+    // running and `ac_tab` already exists as a public named table -- the inserts
+    // still work because `ac_tab` is public. We emit them in both paths so
+    // sys.config env is always applied regardless of whether a boot script ran.
+    //
+    // OTP reference: `application_controller.erl:927` -- `set_env_l/2` writes
+    // `{{env, App, Key}, Val}` into `ac_tab` at runtime. We use the same shape.
+    for (app_name, key_etf, val_etf) in env_tuples {
+        let ac_tab_atom = EtfTerm::Atom(Atom::from_utf8(b"ac_tab").expect("static atom"));
+        // Build `{{env, App, Key}, Val}`.
+        let env_tuple = EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::from_utf8(b"env").expect("static atom")),
+            EtfTerm::Atom(
+                Atom::from_utf8(app_name.as_bytes()).map_err(|e| {
+                    DaemonError::usage(format!("invalid app name in env tuple {app_name:?}: {e}"))
+                })?,
+            ),
+            key_etf.clone(),
+        ]);
+        let object = EtfTerm::Tuple(vec![env_tuple, val_etf.clone()]);
+        // `ets:insert(ac_tab, Object)` -- args are [TableName, Object].
+        instructions.push(BootInstruction::Apply(ApplyEntry {
+            module: Atom::from_utf8(b"ets").expect("static atom"),
+            function: Atom::from_utf8(b"insert").expect("static atom"),
+            args: vec![ac_tab_atom, object],
+        }));
+    }
+
     // Logger preamble: depends on whether AC ran (above) -- when AC is in
     // place, `ac_tab` is owned by the real AC gen_server and a direct
     // `ets:insert(ac_tab, ...)` from the boot script still writes through
@@ -2431,7 +2491,7 @@ fn run_start_apps(
 }
 
 /// Extract the `sync_nodes_*` configuration from the effective `sys.config`
-/// sources (same precedence as `seed_env_table` -- last source wins for
+/// sources (same precedence as `collect_daemon_env_tuples` -- last source wins for
 /// overlapping keys).
 ///
 /// Returns an empty [`SyncNodesConfig`] when no sys.config files are
@@ -2445,7 +2505,7 @@ fn extract_sync_nodes_config(
 ) -> SyncNodesConfig {
     use erly_config::parse_sys_config;
 
-    // Collect sys.config paths in the same order as `seed_env_table`:
+    // Collect sys.config paths in the same order as `collect_daemon_env_tuples`:
     // release-discovered first (lowest precedence), then explicit --sys-config
     // flags, then -config entries from vm.args / erl_flags.
     let mut sys_paths: Vec<std::path::PathBuf> = Vec::new();
@@ -2491,7 +2551,7 @@ fn extract_sync_nodes_config(
     // re-parse each file and call `extract_kernel_sync_nodes` on it, then
     // merge: a non-empty field from a later file overrides the earlier value.
     // An unreadable or unparseable file is silently skipped (resilience.md:
-    // seed_env_table already reported the error; do not double-fault here).
+    // collect_daemon_env_tuples already reported the error; do not double-fault here).
     let mut result = SyncNodesConfig::default();
     for path in &sys_paths {
         let Ok(bytes) = std::fs::read(path) else {
@@ -4985,45 +5045,36 @@ mod tests {
         );
     }
 
-    // -- seed_env_table: multiple --sys-config stacking -----------------------
+    // -- collect_daemon_env_tuples: sys.config stacking and precedence ---------
+    //
+    // These tests verify that `collect_daemon_env_tuples` returns tuples in
+    // source order (lowest-to-highest precedence). The ordering contract is
+    // critical: `run_start_apps` emits one `Apply(ets:insert(ac_tab, ...))`
+    // per tuple in sequence, and `ets:insert` on a set table is last-wins for
+    // duplicate keys, so the final value for an (app, key) pair is whichever
+    // tuple appears *last* in the Vec for that pair.
 
-    /// Look up an env value from the ac_tab via the scheduler's ETS registry.
-    ///
-    /// Mirrors the `get_env_from_ets` helper in `dreamvm-config::seed` tests.
-    fn get_env_via_sched(
-        sched: &mut dreamvm_sched::Scheduler,
-        app: &str,
-        key: &str,
-    ) -> Option<dreamvm_term::Term> {
-        use dreamvm_term::{Repr, Term};
-
-        let atoms = sched.arc_atom_table();
-        let (ctrl, ets) = sched.application_env_mut();
-        let controller_pid = ctrl.controller_pid().clone();
-
-        let tid = Term(Repr::Atom(atoms.intern("ac_tab").ok()?));
-        let env_key = Term(Repr::Tuple(vec![
-            Term(Repr::Atom(atoms.intern("env").ok()?)),
-            Term(Repr::Atom(atoms.intern(app).ok()?)),
-            Term(Repr::Atom(atoms.intern(key).ok()?)),
-        ]));
-
-        let objects = ets.lookup(&tid, &controller_pid, env_key).ok()?;
-        let mut cur = &objects;
-        while let Repr::Cons(pair) = &cur.0 {
-            if let Repr::Tuple(elems) = &pair.0.0
-                && elems.len() >= 2
-            {
-                return Some(elems[1].clone());
-            }
-            cur = &pair.1;
-        }
-        None
+    /// Helper: look up the *last* value for `(app, key)` in the tuple vec,
+    /// extracting the integer value when the val is an ETF SmallInteger.
+    fn last_int_for(tuples: &[EnvTuple], app: &str, key: &str) -> Option<i64> {
+        use erly_etf::Term as EtfTerm;
+        tuples
+            .iter()
+            .rev()
+            .find(|(a, k, _)| {
+                a == app
+                    && matches!(k, EtfTerm::Atom(at) if at.as_str() == key)
+            })
+            .and_then(|(_, _, v)| match v {
+                EtfTerm::SmallInteger(n) => Some(*n as i64),
+                EtfTerm::Integer(n) => Some(*n as i64),
+                _ => None,
+            })
     }
 
-    /// Single --sys-config: existing behaviour is unchanged.
+    /// Single --sys-config: one tuple per key is present.
     #[test]
-    fn seed_env_single_sys_config_seeds_env() {
+    fn collect_env_single_sys_config_produces_tuples() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("a.config");
         std::fs::write(&cfg_path, b"[{myapp, [{port, 8080}]}].").unwrap();
@@ -5031,17 +5082,20 @@ mod tests {
         let mut args = bare_daemon_args();
         args.sys_config = vec![cfg_path];
 
-        let mut sched = test_scheduler();
-        seed_env_table(&mut sched, &args, None)
-            .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
+        let tuples = collect_daemon_env_tuples(&args, None)
+            .unwrap_or_else(|e| panic!("collect_daemon_env_tuples failed: {}", e.message));
 
-        let port = get_env_via_sched(&mut sched, "myapp", "port").expect("port must be seeded");
-        assert_eq!(port, dreamvm_term::Term::int(8080));
+        assert_eq!(
+            last_int_for(&tuples, "myapp", "port"),
+            Some(8080),
+            "expected port=8080 in tuple list"
+        );
     }
 
-    /// Two --sys-config files with overlapping keys: later file wins.
+    /// Two --sys-config files with overlapping keys: later file appears last
+    /// in the tuple list (and will win at ets:insert time).
     #[test]
-    fn seed_env_two_configs_later_wins_on_overlap() {
+    fn collect_env_two_configs_later_appears_last() {
         let dir = tempfile::tempdir().expect("tempdir");
         let first = dir.path().join("first.config");
         let second = dir.path().join("second.config");
@@ -5051,23 +5105,20 @@ mod tests {
         let mut args = bare_daemon_args();
         args.sys_config = vec![first, second];
 
-        let mut sched = test_scheduler();
-        seed_env_table(&mut sched, &args, None)
-            .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
+        let tuples = collect_daemon_env_tuples(&args, None)
+            .unwrap_or_else(|e| panic!("collect_daemon_env_tuples failed: {}", e.message));
 
-        let tick = get_env_via_sched(&mut sched, "kernel", "net_ticktime")
-            .expect("net_ticktime must be seeded");
-        // second.config's value (60) must win.
+        // The last occurrence of (kernel, net_ticktime) must be 60 (from second.config).
         assert_eq!(
-            tick,
-            dreamvm_term::Term::int(60),
-            "later --sys-config must override earlier one for overlapping keys"
+            last_int_for(&tuples, "kernel", "net_ticktime"),
+            Some(60),
+            "later --sys-config must appear last in tuple list for overlapping keys"
         );
     }
 
-    /// Three --sys-config files with disjoint env: all keys present.
+    /// Three --sys-config files with disjoint env: all keys appear.
     #[test]
-    fn seed_env_three_configs_disjoint_all_merged() {
+    fn collect_env_three_configs_disjoint_all_present() {
         let dir = tempfile::tempdir().expect("tempdir");
         let a = dir.path().join("a.config");
         let b = dir.path().join("b.config");
@@ -5079,34 +5130,18 @@ mod tests {
         let mut args = bare_daemon_args();
         args.sys_config = vec![a, b, c];
 
-        let mut sched = test_scheduler();
-        seed_env_table(&mut sched, &args, None)
-            .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
+        let tuples = collect_daemon_env_tuples(&args, None)
+            .unwrap_or_else(|e| panic!("collect_daemon_env_tuples failed: {}", e.message));
 
-        let x = get_env_via_sched(&mut sched, "appa", "x");
-        let y = get_env_via_sched(&mut sched, "appb", "y");
-        let z = get_env_via_sched(&mut sched, "appc", "z");
-
-        assert_eq!(
-            x,
-            Some(dreamvm_term::Term::int(1)),
-            "appa.x from first file must be present"
-        );
-        assert_eq!(
-            y,
-            Some(dreamvm_term::Term::int(2)),
-            "appb.y from second file must be present"
-        );
-        assert_eq!(
-            z,
-            Some(dreamvm_term::Term::int(3)),
-            "appc.z from third file must be present"
-        );
+        assert_eq!(last_int_for(&tuples, "appa", "x"), Some(1), "appa.x from first file");
+        assert_eq!(last_int_for(&tuples, "appb", "y"), Some(2), "appb.y from second file");
+        assert_eq!(last_int_for(&tuples, "appc", "z"), Some(3), "appc.z from third file");
     }
 
-    /// -config in erl_flags is extracted and applied after --sys-config.
+    /// -config in erl_flags is appended after --sys-config, so its tuples
+    /// appear later in the list (last-wins at ets:insert time).
     #[test]
-    fn seed_env_erl_flags_config_appended_after_sys_config() {
+    fn collect_env_erl_flags_config_appended_after_sys_config() {
         let dir = tempfile::tempdir().expect("tempdir");
         let explicit = dir.path().join("explicit.config");
         let via_flag = dir.path().join("via_flag.config");
@@ -5121,22 +5156,19 @@ mod tests {
             via_flag.to_str().unwrap().to_string(),
         ];
 
-        let mut sched = test_scheduler();
-        seed_env_table(&mut sched, &args, None)
-            .unwrap_or_else(|e| panic!("seed_env_table failed: {}", e.message));
+        let tuples = collect_daemon_env_tuples(&args, None)
+            .unwrap_or_else(|e| panic!("collect_daemon_env_tuples failed: {}", e.message));
 
-        let port = get_env_via_sched(&mut sched, "myapp", "port").expect("port must be seeded");
-        // via_flag is applied after explicit, so 2000 wins.
+        // The -config via erl_flags is appended last, so its value (2000) appears
+        // last in the tuple list and wins at ets:insert time.
         assert_eq!(
-            port,
-            dreamvm_term::Term::int(2000),
-            "-config via erl_flags must override --sys-config for overlapping keys"
+            last_int_for(&tuples, "myapp", "port"),
+            Some(2000),
+            "-config via erl_flags must appear last in tuple list for overlapping keys"
         );
     }
 
-    /// A missing path in the middle of a stack is a loud usage error -- the
-    /// entire seed_env_table call fails immediately (fail-fast, operator-facing
-    /// startup).
+    /// A missing path in the middle of a stack is a loud usage error.
     ///
     /// OTP note: `application_controller:check_conf_sys/4` accumulates file
     /// errors and logs them without halting (kernel/src/application_controller.erl
@@ -5146,7 +5178,7 @@ mod tests {
     /// node.  The error message includes the missing path so the operator can
     /// identify the problem immediately.
     #[test]
-    fn seed_env_missing_middle_path_is_loud_error() {
+    fn collect_env_missing_middle_path_is_loud_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let first = dir.path().join("first.config");
         let missing = dir.path().join("does_not_exist.config");
@@ -5158,12 +5190,11 @@ mod tests {
         let mut args = bare_daemon_args();
         args.sys_config = vec![first, missing.clone(), third];
 
-        let mut sched = test_scheduler();
-        let result = seed_env_table(&mut sched, &args, None);
+        let result = collect_daemon_env_tuples(&args, None);
 
         assert!(
             result.is_err(),
-            "seed_env_table must return an error when a path in the stack does not exist"
+            "collect_daemon_env_tuples must return an error when a path does not exist"
         );
         let msg = result.unwrap_err().message;
         assert!(
@@ -5194,7 +5225,7 @@ mod tests {
         let mut sched = test_scheduler();
         let config = dreamvm_config::VmConfig::default();
 
-        let result = run_start_apps(&mut sched, &args, &config, false);
+        let result = run_start_apps(&mut sched, &args, &config, false, &[]);
 
         assert!(
             result.is_err(),

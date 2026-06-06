@@ -93,7 +93,10 @@ pub use cgroup::{
     MemoryLimit, advisory_atom_table_size, advisory_max_processes, read_memory_limit,
 };
 pub use hosts_erlang::{HostsErlangError, parse_hosts_erlang, read_hosts_erlang};
-pub use seed::{LoadAppError, SeedError, extract_kernel_sync_nodes, seed_app_env, seed_sys_config};
+pub use seed::{
+    EnvTuple, LoadAppError, SeedError, collect_env_tuples_from_app,
+    collect_env_tuples_from_sys_config, extract_kernel_sync_nodes, seed_app_env, seed_sys_config,
+};
 pub use sys_config_include::{SysConfigIncludeError, load_sys_config};
 pub use vm_args::{
     RECOGNIZED_VM_FLAGS, parse_vm_flags, report_unrecognized_vm_flags, validate_mode_flag,
