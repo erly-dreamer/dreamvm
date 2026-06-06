@@ -662,6 +662,12 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cons_ops_test",
         "cross_module_try_callee",
         "cross_module_try_caller",
+        "dreamvm_rolling_sentinel",
+        // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().
+        // It shares the module name `dreamvm_rolling_sentinel` with the v1 fixture;
+        // including it would cause registry_iter_is_deterministic_and_complete in
+        // dreamvm-loader to fail (two fixtures, one module name -> registry count < list
+        // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
         "ets_basic_test",
         "ets_foldl_receive_park_test",
         "exceptions",
@@ -681,12 +687,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g1d_sup_driver",
         "g1d_sup_probe",
         "g1d_sup_smoke",
-        "dreamvm_rolling_sentinel",
-        // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().
-        // It shares the module name `dreamvm_rolling_sentinel` with the v1 fixture;
-        // including it would cause registry_iter_is_deterministic_and_complete in
-        // dreamvm-loader to fail (two fixtures, one module name -> registry count < list
-        // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
         "g3_cc_error_test",
         "g3_cc_exception_test",
         "g3_cc_undef_test",
