@@ -83,6 +83,7 @@
 
 mod cgroup;
 mod hosts_erlang;
+mod releases;
 mod seed;
 mod sys_config_include;
 mod vm_args;
@@ -97,6 +98,7 @@ pub use seed::{
     EnvTuple, LoadAppError, SeedError, collect_env_tuples_from_app,
     collect_env_tuples_from_sys_config, extract_kernel_sync_nodes, seed_app_env, seed_sys_config,
 };
+pub use releases::{AppEntry, ReleaseEntry, ReleaseStatus, Releases, ReleasesError};
 pub use sys_config_include::{SysConfigIncludeError, load_sys_config};
 pub use vm_args::{
     RECOGNIZED_VM_FLAGS, parse_vm_flags, report_unrecognized_vm_flags, validate_mode_flag,
