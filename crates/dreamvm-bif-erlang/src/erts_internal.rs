@@ -89,7 +89,7 @@
 //! | `erts_internal:flush_monitor_messages/3` | Monitor flush; interp-layer |
 //! | `erts_internal:await_result/1` | Async task result; interp-layer |
 //! | `erts_internal:gather_io_bytes/2` | I/O statistics; not tracked |
-//! | `erts_internal:request_system_task/3,4` | System task queue; interp-layer |
+//! | `erts_internal:request_system_task/3,4` | WIRED (task #116) -- `crate::process` (`wants_process = true`); v0.6 stub delivers `{RequestId, ok}` to requester without performing the real task |
 //! | `erts_internal:process_display/2` | Process stack display; interp-layer |
 //! | `erts_internal:process_flag/3` | 3-arg form needs process table |
 //! | `erts_internal:suspend_process/2` | Needs process table; interp-layer |

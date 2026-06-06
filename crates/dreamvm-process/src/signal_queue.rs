@@ -82,6 +82,43 @@ use erly_symbols::Ref as ErlRef;
 use crate::signals::ExitReason;
 
 // ---------------------------------------------------------------------------
+// SystemTaskKind
+// ---------------------------------------------------------------------------
+
+/// The kind of system task carried by `Signal::SystemTask`.
+///
+/// Maps to the OTP request tuple shapes recognised by
+/// `erts_internal:request_system_task/3,4` and dispatched by the C BEAM's
+/// `handle_rpc_request` function in `erl_proc_sig_queue.c`.
+///
+/// v0.6 note: all variants are stubbed; the handler delivers `{RequestId, ok}`
+/// to the requester without performing the real work. Real wiring is a
+/// follow-up per the task #116 design note.
+///
+/// OTP source: `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`;
+/// request tuple shapes from `erts/preloaded/src/erts_internal.erl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemTaskKind {
+    /// `{garbage_collect, RequestId}` -- force a GC on the target process.
+    ///
+    /// OTP: `erts/preloaded/src/erts_internal.erl:304` (`garbage_collect/1`).
+    GarbageCollect,
+
+    /// `{check_process_code, RequestId, Module, Opts}` -- check whether the
+    /// target process has stack frames in the old-code version of `Module`.
+    ///
+    /// OTP: `erts/emulator/beam/erl_bif_code.c::request_system_task_3` routes this
+    /// through the system-task mechanism. DREAM has no old-code tracking so the
+    /// stub returns `false`.
+    CheckProcessCode,
+
+    /// Any other system task not yet specifically handled.
+    ///
+    /// Carries the raw request tuple so it can be surfaced in logs or traces.
+    Other(dreamvm_term::Term),
+}
+
+// ---------------------------------------------------------------------------
 // Signal
 // ---------------------------------------------------------------------------
 
@@ -214,6 +251,29 @@ pub enum Signal {
     SetGroupLeader {
         /// The new group leader pid.
         new_leader: Pid,
+    },
+
+    /// A cross-process system task request from `erts_internal:request_system_task/3,4`.
+    ///
+    /// OTP uses this mechanism for GC, code-purge checks, and similar VM-level
+    /// tasks that must run inside the target process's slot. The signal is
+    /// enqueued into the target's signal queue; when drained, the handler
+    /// performs the requested action (or a stub) and delivers the reply tuple
+    /// `{RequestId, ok}` to the requester's mailbox.
+    ///
+    /// v0.6 placeholder: the handler stubs all tasks to `ok` and delivers the
+    /// reply immediately without performing the real work. Real action wiring is
+    /// a follow-up task.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`;
+    /// `erts/preloaded/src/erts_internal.erl` `request_system_task/3,4`.
+    SystemTask {
+        /// The request identifier (an opaque term, usually a `Ref`).
+        request_id: Term,
+        /// The PID that should receive the reply `{RequestId, ok}`.
+        requester: Pid,
+        /// The kind of system task being requested.
+        kind: SystemTaskKind,
     },
 }
 
@@ -598,6 +658,11 @@ mod tests {
             Signal::UnlinkAck {
                 from: pid.clone(),
                 id: 1,
+            },
+            Signal::SystemTask {
+                request_id: Term(Repr::Int(1)),
+                requester: pid.clone(),
+                kind: SystemTaskKind::GarbageCollect,
             },
         ];
         for sig in &signals {

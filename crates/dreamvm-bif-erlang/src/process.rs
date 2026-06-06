@@ -4819,6 +4819,171 @@ fn deliver_immediate_down_term(
 }
 
 // ---------------------------------------------------------------------------
+// erts_internal:request_system_task/3,4  (task #116)
+// ---------------------------------------------------------------------------
+//
+// `erts_internal:request_system_task(Pid, Prio, Request)` -> `ok`
+// `erts_internal:request_system_task(RequesterPid, Pid, Prio, Request)` -> `ok`
+//
+// Generic cross-process system-task mechanism. The target process enqueues a
+// `Signal::SystemTask`; on drain, the target performs the requested action
+// (stubbed for v0.6) and replies `{RequestId, ok}` to the requester.
+//
+// OTP source:
+//   `erts/preloaded/src/erts_internal.erl` `request_system_task/{3,4}`;
+//   `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`.
+//
+// BEAM semantics:
+//   - If the target pid is alive, enqueue the signal and return `ok`.
+//   - If the target pid is dead (not in the table), return `ok` with no signal
+//     (the OTP contract: a system task to a dead process is silently ignored).
+//   - The priority argument is accepted but not used at v0.6 (DREAM is
+//     single-scheduler; all system tasks are FIFO in the normal signal queue).
+//   - `Request` is a tuple: `{garbage_collect, RequestId}` or
+//     `{check_process_code, RequestId, Mod, Opts}`. Unknown shapes enqueue
+//     a `SystemTaskKind::Other(request)` which stubs to `ok`.
+
+/// Reduction cost for `erts_internal:request_system_task/3,4`.
+pub const REQUEST_SYSTEM_TASK_COST: u32 = 2;
+
+/// Parse a `Request` tuple into a `SystemTaskKind` and extract the `RequestId`.
+///
+/// OTP shapes:
+///   - `{garbage_collect, RequestId}` -> `(GarbageCollect, RequestId)`
+///   - `{check_process_code, RequestId, Mod, Opts}` -> `(CheckProcessCode, RequestId)`
+///   - `{Tag, RequestId, ...}` (anything else) -> `(Other(request), RequestId)`
+///   - Non-tuple -> `badarg`
+///
+/// Returns `Err(Exception)` only when the term is not a tuple at all or when
+/// the first element is not an atom (caller then raises `badarg`).
+fn parse_system_task_request(
+    request: &Term,
+) -> Result<(dreamvm_process::SystemTaskKind, Term), Exception> {
+    use dreamvm_process::SystemTaskKind;
+
+    let Repr::Tuple(elems) = &request.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if elems.is_empty() {
+        return Err(Exception::badarg_no_interner());
+    }
+    // First element must be an atom tag.
+    let Repr::Atom(tag) = &elems[0].0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    // Second element is always the RequestId (by OTP convention).
+    let request_id = elems.get(1).cloned().unwrap_or_else(Term::nil);
+
+    let kind = match tag.atom().as_str() {
+        "garbage_collect" => SystemTaskKind::GarbageCollect,
+        "check_process_code" => SystemTaskKind::CheckProcessCode,
+        _ => SystemTaskKind::Other(request.clone()),
+    };
+    Ok((kind, request_id))
+}
+
+/// `erts_internal:request_system_task(Pid, Prio, Request)` -> `ok`.
+///
+/// 3-argument form: the caller itself is the requester (receives the reply).
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl` line 285-306.
+/// `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`.
+#[bif(
+    module = "erts_internal",
+    name = "request_system_task",
+    arity = 3,
+    cost = REQUEST_SYSTEM_TASK_COST,
+    wants_process = true
+)]
+fn bif_erts_internal_request_system_task_3(
+    caller: &Pid,
+    pid_term: Term,
+    _prio: Term,
+    request: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let (kind, request_id) = parse_system_task_request(&request)?;
+
+    // Target must be a Pid term. Non-pid -> badarg.
+    let Repr::Pid(target_pid_term) = &pid_term.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let target = target_pid_term.inner().clone();
+
+    // Dead target: return ok immediately (OTP no-op semantics).
+    if let Some(proc) = table.get_mut(&target) {
+        proc.signal_queue.push(dreamvm_process::Signal::SystemTask {
+            request_id,
+            requester: caller.clone(),
+            kind,
+        });
+        // Wake a Waiting target so it drains the signal at its next slot.
+        if proc.status == ProcessStatus::Waiting {
+            proc.status = ProcessStatus::Runnable;
+            table.pending_wakeups.push(target);
+        }
+    }
+
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(b"ok").expect("ok atom"),
+    ))
+}
+
+/// `erts_internal:request_system_task(RequesterPid, Pid, Prio, Request)` -> `ok`.
+///
+/// 4-argument form: allows specifying a separate requester pid (the process that
+/// will receive the reply `{RequestId, ok}`).
+///
+/// OTP source: `erts/preloaded/src/erts_internal.erl` line 308-319.
+#[bif(
+    module = "erts_internal",
+    name = "request_system_task",
+    arity = 4,
+    cost = REQUEST_SYSTEM_TASK_COST,
+    wants_process = true
+)]
+fn bif_erts_internal_request_system_task_4(
+    _caller: &Pid,
+    requester_term: Term,
+    pid_term: Term,
+    _prio: Term,
+    request: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let (kind, request_id) = parse_system_task_request(&request)?;
+
+    // Requester must be a Pid.
+    let Repr::Pid(req_pid_term) = &requester_term.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let requester = Pid::new(req_pid_term.inner().clone());
+
+    // Target must be a Pid.
+    let Repr::Pid(target_pid_term) = &pid_term.0 else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let target = target_pid_term.inner().clone();
+
+    // Dead target: return ok immediately (OTP no-op semantics).
+    if let Some(proc) = table.get_mut(&target) {
+        proc.signal_queue.push(dreamvm_process::Signal::SystemTask {
+            request_id,
+            requester,
+            kind,
+        });
+        // Wake a Waiting target so it drains the signal at its next slot.
+        if proc.status == ProcessStatus::Waiting {
+            proc.status = ProcessStatus::Runnable;
+            table.pending_wakeups.push(target);
+        }
+    }
+
+    Ok(Term::atom(
+        erly_symbols::Atom::from_utf8(b"ok").expect("ok atom"),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // ProcessBifFn type (preserved for backward compat with dreamvm-interp)
 // ---------------------------------------------------------------------------
 
@@ -5761,6 +5926,28 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: 1,
         func: bif_erts_internal_is_system_process_shim,
+    },
+    // --- erts_internal:request_system_task/3,4 ---
+    //
+    // Enqueues a `Signal::SystemTask` into the target process's signal queue.
+    // On drain the target performs the requested action (v0.6 stub) and delivers
+    // `{RequestId, ok}` to the requester. Dead targets are a no-op (OTP contract).
+    //
+    // OTP source: `erts/preloaded/src/erts_internal.erl:285-319`;
+    //             `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`.
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "request_system_task",
+        arity: 3,
+        cost: REQUEST_SYSTEM_TASK_COST,
+        func: bif_erts_internal_request_system_task_3_shim,
+    },
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "request_system_task",
+        arity: 4,
+        cost: REQUEST_SYSTEM_TASK_COST,
+        func: bif_erts_internal_request_system_task_4_shim,
     },
 ];
 
@@ -9117,6 +9304,173 @@ mod tests {
             is_sys,
             Term::atom(erly_symbols::Atom::from_utf8(b"false").unwrap()),
             "is_system_process must return false for a dead/unknown pid"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erts_internal:request_system_task/3,4  (task #116)
+    // -----------------------------------------------------------------------
+
+    /// Helper: build a `{garbage_collect, RequestId}` request tuple where
+    /// `RequestId` is a small integer for easy assertion.
+    fn make_gc_request(req_id: i64) -> Term {
+        Term(Repr::Tuple(vec![
+            Term::atom(erly_symbols::Atom::from_utf8(b"garbage_collect").unwrap()),
+            Term(Repr::Int(req_id)),
+        ]))
+    }
+
+    /// Helper: build a `normal` priority atom term.
+    fn normal_prio() -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(b"normal").unwrap())
+    }
+
+    /// `request_system_task/3` on an alive Pid enqueues a `SystemTask` signal
+    /// in the target's signal queue and returns `ok`.
+    ///
+    /// This is a BIF-level test; reply delivery (the drain) is covered by the
+    /// scheduler-level test in `dreamvm-sched/tests/`.
+    #[test]
+    fn request_system_task_3_alive_target_enqueues_signal_and_returns_ok() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        let request = make_gc_request(42);
+        let result = bif_erts_internal_request_system_task_3_inner(
+            &caller,
+            target_term,
+            normal_prio(),
+            request,
+            &mut pt,
+        )
+        .unwrap();
+
+        // Must return `ok`.
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            "request_system_task/3 must return ok, got {result:?}"
+        );
+
+        // The target's signal queue must have exactly one pending signal.
+        let target_proc = pt.get(&target_erl).unwrap();
+        assert_eq!(
+            target_proc.signal_queue.len(),
+            1,
+            "target must have exactly one pending SystemTask signal"
+        );
+    }
+
+    /// `request_system_task/3` on a dead (unknown) Pid returns `ok` without
+    /// enqueueing anything (OTP no-op semantics for dead targets).
+    #[test]
+    fn request_system_task_3_dead_target_returns_ok_noop() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+
+        let dead_pid = erly_symbols::Pid::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
+            9999,
+            0,
+            0,
+        );
+        let dead_term = Term(Repr::Pid(Pid::new(dead_pid)));
+        let request = make_gc_request(1);
+
+        let result = bif_erts_internal_request_system_task_3_inner(
+            &caller,
+            dead_term,
+            normal_prio(),
+            request,
+            &mut pt,
+        )
+        .unwrap();
+
+        // Must return `ok` even for a dead target.
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            "request_system_task/3 on a dead pid must return ok, got {result:?}"
+        );
+    }
+
+    /// `request_system_task/3` with a non-Pid target raises `badarg`.
+    #[test]
+    fn request_system_task_3_non_pid_target_is_badarg() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+
+        let non_pid = Term(Repr::Int(99));
+        let request = make_gc_request(1);
+
+        let err = bif_erts_internal_request_system_task_3_inner(
+            &caller,
+            non_pid,
+            normal_prio(),
+            request,
+            &mut pt,
+        );
+        assert!(err.is_err(), "non-Pid target must raise badarg");
+    }
+
+    /// `request_system_task/3` with a non-tuple request raises `badarg`.
+    #[test]
+    fn request_system_task_3_non_tuple_request_is_badarg() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+
+        // A bare atom is not a valid request tuple.
+        let bad_request = Term::atom(erly_symbols::Atom::from_utf8(b"garbage_collect").unwrap());
+
+        let err = bif_erts_internal_request_system_task_3_inner(
+            &caller,
+            target_term,
+            normal_prio(),
+            bad_request,
+            &mut pt,
+        );
+        assert!(err.is_err(), "non-tuple request must raise badarg");
+    }
+
+    /// `request_system_task/4` (explicit requester form) enqueues the signal
+    /// on the target and returns `ok`. The requester pid in the signal matches
+    /// the supplied first argument.
+    #[test]
+    fn request_system_task_4_alive_target_enqueues_signal() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let requester_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let requester_term = Term(Repr::Pid(Pid::new(requester_erl.clone())));
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+
+        let request = make_gc_request(7);
+        let result = bif_erts_internal_request_system_task_4_inner(
+            &caller,
+            requester_term,
+            target_term,
+            normal_prio(),
+            request,
+            &mut pt,
+        )
+        .unwrap();
+
+        assert!(
+            matches!(&result.0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            "request_system_task/4 must return ok"
+        );
+        // Target has the signal.
+        assert_eq!(
+            pt.get(&target_erl).unwrap().signal_queue.len(),
+            1,
+            "target must have one pending SystemTask signal"
         );
     }
 }

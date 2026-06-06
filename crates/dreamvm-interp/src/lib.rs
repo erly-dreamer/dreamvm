@@ -26,7 +26,7 @@ use dreamvm_ir::{
     Label, Operand, Register,
 };
 use dreamvm_persistent_term::PersistentTermTable;
-use dreamvm_process::{DebugFuture, ProcessTable, Signal, SignalDispatch};
+use dreamvm_process::{DebugFuture, ProcessTable, Signal, SignalDispatch, SystemTaskKind};
 use dreamvm_term::{AtomIndex, BifRef, FunClosure, Pid, Repr, Term};
 use thiserror::Error;
 
@@ -13339,6 +13339,49 @@ fn drain_signals(
                 // NIL ref from `dist.c:2882`), so no ack is generated here.
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     proc.group_leader = Some(new_leader.into_inner());
+                }
+            }
+            Some(Signal::SystemTask {
+                request_id,
+                requester,
+                kind,
+            }) => {
+                // v0.6 stub: deliver {RequestId, ok} to the requester without
+                // performing the real task.  Real action wiring is a follow-up.
+                //
+                // OTP: `erts_proc_sig_handle_rpc_call` in `erl_proc_sig_queue.c`
+                // executes the task body and then sends the reply.  DREAM stubs
+                // the body to `ok` for all task kinds at v0.6; once GC and
+                // check_process_code are fully wired the match below can be
+                // extended.
+                //
+                // The `SystemTaskKind` is matched only to suppress an unused-
+                // variable warning; the stub result is `ok` regardless of kind.
+                let _kind_tag = match &kind {
+                    SystemTaskKind::GarbageCollect => "garbage_collect",
+                    SystemTaskKind::CheckProcessCode => "check_process_code",
+                    SystemTaskKind::Other(_) => "other",
+                };
+
+                // Build the reply tuple `{RequestId, ok}` and push it into
+                // the requester's mailbox.  Use the `cached_atom` macro pattern
+                // for the `ok` atom via AtomTable to stay consistent with the
+                // rest of the signal drain.
+                let ok_atom_idx = ctx
+                    .atom_table
+                    .intern("ok")
+                    .expect("atom table cap exceeded");
+                let ok_term = Term(Repr::Atom(ok_atom_idx));
+                let reply = Term(Repr::Tuple(vec![request_id, ok_term]));
+
+                let requester_erl = requester.inner().clone();
+                if let Some(req_proc) = ctx.table.get_mut(&requester_erl) {
+                    req_proc.mailbox.push(reply);
+                    // Wake a parked requester so it can receive the reply.
+                    if req_proc.status == dreamvm_process::ProcessStatus::Waiting {
+                        req_proc.status = dreamvm_process::ProcessStatus::Runnable;
+                        ctx.signal_wakeups.push(requester_erl);
+                    }
                 }
             }
         }

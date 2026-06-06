@@ -65,7 +65,7 @@ pub use process::{
     CodePin, DebugFuture, ExitStatusReason, PendingApplyFun, Process, ProcessFlags,
     ProcessPriority, ProcessStatus, SpawnDefaults, SpawnIntent, SpawnOpts, TrapFuture, WaitSignal,
 };
-pub use signal_queue::{Signal, SignalQueue};
+pub use signal_queue::{Signal, SignalQueue, SystemTaskKind};
 pub use signals::{ExitReason, MonitorRef, SignalDispatch};
 pub use table::{
     DistSendTarget, NameRegError, PendingDistDemonitor, PendingDistMonitor, PendingDistSend,

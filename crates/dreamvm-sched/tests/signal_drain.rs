@@ -32,9 +32,9 @@ use std::collections::HashMap;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
-use dreamvm_process::{ExitReason, ProcessStatus, Signal, SpawnOpts};
+use dreamvm_process::{ExitReason, ProcessStatus, Signal, SpawnOpts, SystemTaskKind};
 use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Repr, Term};
+use dreamvm_term::{AtomIndex, Pid, Repr, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -493,5 +493,221 @@ fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
     assert!(
         sched.process_table().contains(&pid),
         "process must still be alive after a normal-reason exit signal"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 5 (task #116): Signal::SystemTask drain delivers {RequestId, ok} to
+// the requester's mailbox.
+//
+// Scenario:
+//   1. Spawn a "requester" process running `receive _ -> ok end` (parks when
+//      empty mailbox).
+//   2. Spawn a "target" process running `receive _ -> ok end` (parks too).
+//   3. Run both once: both park (Waiting).
+//   4. Inject a `Signal::SystemTask { request_id: 42, requester: requester_pid,
+//      kind: GarbageCollect }` into the target's signal queue.
+//   5. Wake the target via `wake_for_signal`.
+//   6. Run the target one more slot: LoopRec drains the SystemTask signal,
+//      delivers {42, ok} to the requester's mailbox, and wakes the requester.
+//   7. Run the requester: it matches the {42, ok} message and exits normally.
+//
+// OTP source: `erts_proc_sig_handle_rpc_call` in `erl_proc_sig_queue.c`
+// delivers a reply to the requester after performing the requested task.
+// DREAM stubs the task body to `ok` at v0.6; the reply delivery path is real.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_task_signal_drain_delivers_reply_to_requester() {
+    let mut sched = make_scheduler();
+
+    // Build the shared receive-any module (used for both processes).
+    let (module, func_idx) = receive_any_module(sched.atom_table());
+    let _ok_idx = sched.atom_table().intern("ok").unwrap();
+
+    // Spawn the requester: waits for a message.
+    let requester_pid = sched.spawn(
+        module.clone(),
+        EntryPoint {
+            function: func_idx.clone(),
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Spawn the target: also waits for a message (so the signal lands on a
+    // parked process that needs to be woken).
+    let target_pid = sched.spawn(
+        module.clone(),
+        EntryPoint {
+            function: func_idx.clone(),
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Run both processes once to let them park at Wait.
+    for _ in 0..2 {
+        sched.run_one();
+    }
+
+    // Both must now be Waiting.
+    assert!(
+        matches!(
+            sched.process_table().get(&requester_pid).map(|p| &p.status),
+            Some(dreamvm_process::ProcessStatus::Waiting)
+        ),
+        "requester must be parked (Waiting) before signal injection"
+    );
+    assert!(
+        matches!(
+            sched.process_table().get(&target_pid).map(|p| &p.status),
+            Some(dreamvm_process::ProcessStatus::Waiting)
+        ),
+        "target must be parked (Waiting) before signal injection"
+    );
+
+    // Inject a SystemTask signal into the target's queue.
+    // RequestId = the integer 42 (easy to verify in the reply).
+    let request_id = Term(Repr::Int(42));
+    let requester_term_pid = Pid::new(requester_pid.clone());
+    sched
+        .process_table_mut()
+        .get_mut(&target_pid)
+        .expect("target must be in table")
+        .push_signal(Signal::SystemTask {
+            request_id: request_id.clone(),
+            requester: requester_term_pid,
+            kind: SystemTaskKind::GarbageCollect,
+        });
+
+    // Wake the target so it picks up the signal at its next LoopRec.
+    sched.wake_for_signal(target_pid.clone());
+
+    // Drive until the target finishes (its receive gets no message; the signal
+    // drain delivers the reply to the requester but the target stays parked).
+    // We just need the drain to run -- one slot is enough.
+    // The target stays Waiting (no message for it); that is fine.
+    sched.run_one();
+
+    // The requester must now have {42, ok} in its mailbox (delivered by the
+    // signal drain on the target's LoopRec iteration).
+    let requester_proc = sched
+        .process_table()
+        .get(&requester_pid)
+        .expect("requester must still be alive");
+
+    let msg_count = requester_proc.mailbox.len();
+    assert_eq!(
+        msg_count, 1,
+        "requester must have exactly one pending message ({{42, ok}}), got {msg_count}"
+    );
+
+    // Verify the shape of the reply: must be {42, ok}.
+    let all_msgs = requester_proc.mailbox.peek_all();
+    let reply = all_msgs.into_iter().next().unwrap();
+    if let Repr::Tuple(elems) = &reply.0 {
+        assert_eq!(elems.len(), 2, "reply tuple must have 2 elements");
+        assert_eq!(
+            elems[0],
+            Term(Repr::Int(42)),
+            "reply[0] must be the RequestId (42)"
+        );
+        assert!(
+            matches!(&elems[1].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+            "reply[1] must be the atom `ok`"
+        );
+    } else {
+        panic!("reply must be a 2-tuple {{RequestId, ok}}, got {reply:?}");
+    }
+
+    // Now wake the requester (it has a message) and run it to completion.
+    sched.wake_for_signal(requester_pid.clone());
+    let mut requester_exited = false;
+    for _ in 0..10 {
+        match sched.run_one() {
+            RunResult::Exited(ref p, _, _) if p == &requester_pid => {
+                requester_exited = true;
+                break;
+            }
+            _ => continue,
+        }
+    }
+    assert!(
+        requester_exited,
+        "requester must exit after receiving the {{RequestId, ok}} reply"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 6 (task #116): System task to a dead target is a no-op.
+//
+// Validates the dead-pid path: injecting a SystemTask signal onto a process
+// that is no longer in the table (simulating what would happen if the target
+// died between BIF call and signal delivery) does not crash and leaves the
+// requester mailbox empty.
+//
+// This test directly injects a SystemTask into the requester's OWN signal
+// queue with a dead target pid as the `requester` field (which is ignored by
+// the drain since it's the one receiving the task).  A simpler proxy: spawn
+// a target, let it exit, then push a task targeted at the dead pid -- but
+// since ProcessTable::get_mut returns None for a dead target, the BIF body
+// itself is a no-op.  We verify this by checking the requester mailbox stays
+// empty after running.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_task_dead_target_produces_no_reply() {
+    let mut sched = make_scheduler();
+
+    // Spawn a requester that waits for a message.
+    let (module, func_idx) = receive_any_module(sched.atom_table());
+    let requester_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func_idx,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Park the requester.
+    sched.run_one();
+
+    // Manually push a SystemTask onto the requester's own queue where the
+    // *requester* field points to a dead pid that no longer exists.  When
+    // drained, `ctx.table.get_mut(&requester_erl)` returns None and the
+    // delivery is silently skipped -- no message lands anywhere.
+    let dead_node: Atom = "nonode@nohost".parse().expect("valid node atom");
+    let dead_erl = erly_symbols::Pid::new(dead_node, 9999, 0, 0);
+    let dead_requester = Pid::new(dead_erl);
+
+    sched
+        .process_table_mut()
+        .get_mut(&requester_pid)
+        .expect("requester must be in table")
+        .push_signal(Signal::SystemTask {
+            request_id: Term(Repr::Int(99)),
+            requester: dead_requester,
+            kind: SystemTaskKind::GarbageCollect,
+        });
+
+    // Wake the requester so it drains the signal at LoopRec.
+    sched.wake_for_signal(requester_pid.clone());
+
+    // Run the requester: it drains the SystemTask and tries to deliver the
+    // reply to the dead requester -- delivery is silently skipped.  The
+    // requester itself has no message, so it parks again.
+    sched.run_one();
+
+    // The requester's mailbox must remain empty (no self-delivery).
+    let req_proc = sched
+        .process_table()
+        .get(&requester_pid)
+        .expect("requester still alive");
+    assert_eq!(
+        req_proc.mailbox.len(),
+        0,
+        "dead-requester system task must not put any message in the requester's mailbox"
     );
 }
