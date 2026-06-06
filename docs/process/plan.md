@@ -76,22 +76,28 @@ chunks 1-3 landed this session need 4-9 next).
 
 ## Last completed
 
-**Phase 9 parallel-agent fan-out -- ~37 backlog items + Chain A
-partial.** This session: per-VM isolation Phase 1.5 #39a-d landed
-(lifecycle::STORE, IS_ALIVE_OVERRIDE, LIVE_NODE_ATOM,
-trace::TRACE_REGISTRY -- single VmRegistries struct on Scheduler,
-slot-scoped CURRENT_VM thread-local, four-global two-VM probe);
-Chain A #36 partial (fixture embedded, pack_app_descriptor_term
-helper, docs); erts_internal audit #79 (10 stubbed + 50 missing
-documented) + 3 stub fixes #82 (get_dflags / processes_next /
-term_to_string); ssl cipher_suites + connection_information; DOP_FRAG
-send-side (erly); ref_to_list shape fix; match_spec unbound-Var
-compile error; atom-key map ordering OTP-faithful; strip_creation
-real stale-pid detection; peer module 5-blocker investigation +
-fixes for 3 (open_port hide/env, -progname synth, -user precedence,
-net_kernel:longnames, prim_inet:async_accept); per-VM Phase 1.5
-substrate; ~37 closures total. `#97` declined for BEAM-compat
-divergence; documented in backlog.
+**Phase 10 backlog grooming + BIF top-up.** Major backlog cleanup
+(3551 -> ~1450 lines: removed CLOSED/DECLINED/DONE tombstones, the
+"Phoenix-boot session" / "Phase 9 session" / "Phase 8b session"
+historical note sections, and stale "X is missing" entries verified
+against the codebase). New BIF surface this session: `erlang:dist_ctrl_*`
+honest-error stubs (6 BIFs); `code:load_abs/1` + `code:replace_path/2`;
+`port` accepts `stderr_to_stdout` open_port option (peer.erl blocker);
+`erlang:seq_trace/2` + `seq_trace_print/{1,2}` + `seq_trace_info/1`
+with per-process SeqTraceToken state; `erlang:processes_iterator/0`
++ `processes_next/1`; `erts_debug:flat_size/1` + `size/1`;
+`erlang:ports/0` + `process_info/1` + `link/2` (B1 agent);
+`erlang:check_process_code/{2,3}`; `erlang:monitor(time_offset,
+clock_service)` no-time-warp stub; `erts_internal:check_process_code/1`
+self-form; `erts_internal:erase_persistent_terms/0` wired through
+per-VM PersistentTermTable. Promoted silent-corruption `debug_assert!`
+to hard `assert!` in interp gc_bif1/2/3 + sched ApplyFun Q5 + bif-erlang
+duplicate-resolver guard. Many "missing" backlog entries verified as
+already-landed during the grooming (cookie auto-read, progname synth,
+-user peer wiring, longnames intercept, alias_table cleanup, time/date
+BIF set, md5/crc32/adler32 + combine forms, system_info time-keys,
+purge_module, monitor_node opts, term_to_string Limit). Preflight green
+throughout.
 
 **`#36` Chain A keystone -- substrate chunks 1+2 (partial).** OTP
 29.0.1 `application_controller.beam` embedded as a `dreamvm-test-
