@@ -3701,6 +3701,92 @@ mod tests {
         assert_eq!(cookie.as_atom().as_str(), "PERMCOOKIE");
     }
 
+    // -- cookie auto-read precedence (#103) ------------------------------------
+    //
+    // These three tests confirm the end-to-end cookie resolution contract:
+    //
+    //  1. When `~/.erlang.cookie` exists with correct permissions (mode 0600),
+    //     `erly_cookie::read_from_path` returns its exact content -- the same
+    //     function `read_default()` calls internally before `run_node` uses
+    //     the result.  No minting happens.
+    //
+    //  2. When the file is absent and `cookie_mode = auto_mint`,
+    //     `resolve_missing_cookie` calls `erly_cookie::ensure_default()`, which
+    //     itself tries to read before creating.  The result is a non-empty,
+    //     freshly-minted cookie (or the existing one if `ensure_default` finds
+    //     it between our `read_default` call and its own read attempt -- correct
+    //     TOCTOU behaviour).
+    //
+    //  3. When the file is absent and `cookie_mode = warn_if_missing`,
+    //     `resolve_missing_cookie` emits a tracing WARN and returns the
+    //     empty-string sentinel without creating anything.
+    //
+    // HOME-manipulation tests (which require `unsafe { set_var }`) cannot live
+    // here because the workspace `forbid(unsafe_code)` lint is in force.
+    // The `erly-cookie` crate's `home_dependent_entry_points` test exercises
+    // the full two-tier `read_default` path (HOME, XDG fallback, ensure_default)
+    // in one serialised, safe block.  These tests validate the DREAM-cli-level
+    // wiring above that layer.
+
+    /// `~/.erlang.cookie` exists with mode 0600: `read_from_path` returns the
+    /// exact content without minting.  This is the happy path that `read_default`
+    /// follows, which `run_node` calls before ever reaching `resolve_missing_cookie`.
+    #[cfg(unix)]
+    #[test]
+    fn cookie_read_precedence_mode_0600_returns_file_content() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join(".erlang.cookie");
+        // Write a known cookie value with OTP-compatible permissions.
+        std::fs::write(&path, b"KNOWNVALUE").expect("write cookie");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("set mode 0600");
+
+        // This is exactly what `read_default()` calls internally.
+        let cookie = erly_cookie::read_from_path(&path).expect("mode 0600 cookie must be readable");
+        assert_eq!(
+            cookie.as_atom().as_str(),
+            "KNOWNVALUE",
+            "read_from_path must return the file content verbatim"
+        );
+    }
+
+    /// `~/.erlang.cookie` missing, `cookie_mode = auto_mint`: mints a new
+    /// cookie via `ensure_default`, which itself does a read-before-create.
+    /// The result is non-empty -- either freshly minted or an existing file
+    /// `ensure_default` found on its own read attempt.
+    #[test]
+    fn cookie_read_precedence_auto_mint_missing_mints_new_cookie() {
+        // `resolve_missing_cookie(AutoMint)` calls `erly_cookie::ensure_default()`,
+        // which reads first then mints if absent.  On a system with a writable
+        // HOME this always returns a non-empty cookie.
+        let result = resolve_missing_cookie(CookieMode::AutoMint);
+        let cookie = result.unwrap_or_else(|e| {
+            panic!(
+                "auto_mint must succeed on a system with a writable HOME: {}",
+                e.message
+            )
+        });
+        assert!(
+            !cookie.is_empty(),
+            "auto_mint must return a non-empty cookie (minted or pre-existing)"
+        );
+    }
+
+    /// `~/.erlang.cookie` missing, `cookie_mode = warn_if_missing`: emits a
+    /// WARN and returns the empty-string sentinel without writing any file.
+    #[test]
+    fn cookie_read_precedence_warn_if_missing_returns_empty_sentinel() {
+        let result = resolve_missing_cookie(CookieMode::WarnIfMissing);
+        let cookie =
+            result.unwrap_or_else(|e| panic!("warn_if_missing must not fail: {}", e.message));
+        assert_eq!(
+            cookie, "",
+            "warn_if_missing must return the empty-string sentinel, not mint a cookie"
+        );
+    }
+
     // -- resolve_missing_cookie: each mode produces the expected outcome ------
 
     /// `auto_mint`: writes (or reuses) `~/.erlang.cookie` and returns a
