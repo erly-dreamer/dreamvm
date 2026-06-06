@@ -154,6 +154,10 @@ fn check_label_refs(
             | Instruction::IsList { fail, .. }
             | Instruction::IsNil { fail, .. }
             | Instruction::IsAnyNativeRecord { fail, .. }
+            | Instruction::IsNativeRecord { fail, .. }
+            | Instruction::GetRecordElements { fail, .. }
+            | Instruction::IsRecordAccessible { fail, .. }
+            | Instruction::GetRecordField { fail, .. }
             | Instruction::IsTaggedTuple { fail, .. }
             | Instruction::IsMap { fail, .. }
             | Instruction::IsTuple { fail, .. }
@@ -768,6 +772,81 @@ fn lower_instruction_into(
             let fail = require_label(op, args, 0, "fail")?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;
             out.push(Instruction::IsAnyNativeRecord { fail, src });
+        }
+
+        // ------------------------------------------------------------------
+        // is_native_record/4 -- OTP-29 named native-record type-test (opcode 187).
+        //
+        // Checks whether `rec` is the native record `name` from `module`.
+        // DREAM has no native records so this always branches to `fail`.
+        // Operands: Lbl Rec Module Name
+        // ------------------------------------------------------------------
+        "is_native_record" => {
+            expect_arg_count(op, args, 4)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let rec = lower_operand(op, args, 1, "rec", atom_table)?;
+            let module = lower_operand(op, args, 2, "module", atom_table)?;
+            let name = lower_operand(op, args, 3, "name", atom_table)?;
+            out.push(Instruction::IsNativeRecord {
+                fail,
+                rec,
+                module,
+                name,
+            });
+        }
+
+        // ------------------------------------------------------------------
+        // get_record_elements/3 -- OTP-29 native-record field extraction
+        // (opcode 188).
+        //
+        // Extracts named fields from a native record into registers.
+        // DREAM has no native records so this always branches to `fail`.
+        // Operands: Lbl Rec Elements=[FieldName, Register]
+        // ------------------------------------------------------------------
+        "get_record_elements" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let rec = lower_operand(op, args, 1, "rec", atom_table)?;
+            // arg 2 is the field-name/register list; consume for shape
+            // validation but not stored (DREAM always branches to fail).
+            let _ = args.get(2);
+            out.push(Instruction::GetRecordElements { fail, rec });
+        }
+
+        // ------------------------------------------------------------------
+        // is_record_accessible/3 -- OTP-29 native-record visibility guard
+        // (opcode 190).
+        //
+        // Checks export visibility of a native record's fields.
+        // DREAM has no native records so this always branches to `fail`.
+        // Operands: Lbl Rec Scope
+        // ------------------------------------------------------------------
+        "is_record_accessible" => {
+            expect_arg_count(op, args, 3)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let rec = lower_operand(op, args, 1, "rec", atom_table)?;
+            let scope = lower_operand(op, args, 2, "scope", atom_table)?;
+            out.push(Instruction::IsRecordAccessible { fail, rec, scope });
+        }
+
+        // ------------------------------------------------------------------
+        // get_record_field/5 -- OTP-29 single-field native-record read
+        // (opcode 191).
+        //
+        // Gets a single named field from a native record.
+        // DREAM has no native records so this always branches to `fail`.
+        // Operands: Lbl Rec Id Field Dst
+        // ------------------------------------------------------------------
+        "get_record_field" => {
+            expect_arg_count(op, args, 5)?;
+            let fail = require_label(op, args, 0, "fail")?;
+            let rec = lower_operand(op, args, 1, "rec", atom_table)?;
+            // args 2 (Id) and 3 (Field) are record-identity/field descriptors;
+            // consumed for shape validation only (DREAM always branches).
+            let _ = args.get(2);
+            let _ = args.get(3);
+            let dst = require_dst_reg(op, args, 4, "dst")?;
+            out.push(Instruction::GetRecordField { fail, rec, dst });
         }
 
         // ------------------------------------------------------------------

@@ -564,6 +564,82 @@ pub enum Instruction {
         src: Operand,
     },
 
+    /// `is_native_record {fail, rec, module, name}` -- OTP-29 native-record
+    /// type-test guard (opcode 187).
+    ///
+    /// Checks whether `rec` is the specific native record `name` defined in
+    /// `module`. DREAM has no native-record representation; no term can satisfy
+    /// the test, so this instruction **always branches to `fail`**. The
+    /// degradation is identical to `is_any_native_record`: the else-branch
+    /// (the ordinary-tuple or non-record arm) is always taken.
+    ///
+    /// OTP source: `lib/compiler/src/genop.tab` opcode 187.
+    IsNativeRecord {
+        /// Branch target on failure (always taken in DREAM).
+        fail: Label,
+        /// The term to test (evaluated but always fails the check).
+        rec: Operand,
+        /// The module atom the record must be defined in (unused in DREAM).
+        module: Operand,
+        /// The record name atom (unused in DREAM).
+        name: Operand,
+    },
+
+    /// `get_record_elements {fail, rec, elements}` -- OTP-29 native-record
+    /// field extraction (opcode 188).
+    ///
+    /// Extracts the values of named fields from a native record into registers.
+    /// DREAM has no native-record representation; this instruction **always
+    /// branches to `fail`**. In well-compiled OTP-29 code, `get_record_elements`
+    /// is only reachable past a successful `is_native_record` guard, which
+    /// DREAM never passes -- so the always-branch is unreachable in practice,
+    /// but the variant is required so modules with these opcodes load cleanly.
+    ///
+    /// OTP source: `lib/compiler/src/genop.tab` opcode 188.
+    GetRecordElements {
+        /// Branch target on failure (always taken in DREAM).
+        fail: Label,
+        /// The native record term (evaluated but always fails the check).
+        rec: Operand,
+    },
+
+    /// `is_record_accessible {fail, rec, scope}` -- OTP-29 native-record
+    /// visibility guard (opcode 190).
+    ///
+    /// Checks whether the fields of `rec` are accessible from the current
+    /// module (export-visibility guard). DREAM has no native-record
+    /// representation; this instruction **always branches to `fail`**.
+    ///
+    /// OTP source: `lib/compiler/src/genop.tab` opcode 190.
+    IsRecordAccessible {
+        /// Branch target on failure (always taken in DREAM).
+        fail: Label,
+        /// The native record term (evaluated but always fails the check).
+        rec: Operand,
+        /// The scope atom (`external` or `auto_local`; unused in DREAM).
+        scope: Operand,
+    },
+
+    /// `get_record_field {fail, rec, id, field, dst}` -- OTP-29 single-field
+    /// native-record read (opcode 191).
+    ///
+    /// Extracts a single named field from a native record by field name and
+    /// record identity. DREAM has no native-record representation; this
+    /// instruction **always branches to `fail`** (or, if `fail` is `NO_FAIL`,
+    /// branches to `fail` which surfaces as `GuardFailedNoBranch`). In
+    /// well-compiled OTP-29 code this is only reachable past a successful
+    /// `is_native_record` guard.
+    ///
+    /// OTP source: `lib/compiler/src/genop.tab` opcode 191.
+    GetRecordField {
+        /// Branch target on failure (always taken in DREAM; may be NO_FAIL).
+        fail: Label,
+        /// The native record term (evaluated but always fails the check).
+        rec: Operand,
+        /// The destination register (never written in DREAM).
+        dst: Register,
+    },
+
     /// `swap {a, b}` -- swap the contents of two registers.
     Swap {
         /// First register.

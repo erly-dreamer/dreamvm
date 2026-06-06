@@ -523,6 +523,10 @@ impl CostModel for StandardCost {
             | Instruction::IsList { .. }
             | Instruction::IsNil { .. }
             | Instruction::IsAnyNativeRecord { .. }
+            | Instruction::IsNativeRecord { .. }
+            | Instruction::GetRecordElements { .. }
+            | Instruction::IsRecordAccessible { .. }
+            | Instruction::GetRecordField { .. }
             | Instruction::IsTuple { .. }
             | Instruction::IsFloat { .. }
             | Instruction::IsNumber { .. }
@@ -5374,6 +5378,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.op_is_any_native_record(fail, src, module)
             }
 
+            Instruction::IsNativeRecord { fail, rec, .. } => {
+                self.op_is_native_record(fail, rec, module)
+            }
+
+            Instruction::GetRecordElements { fail, rec } => {
+                self.op_get_record_elements(fail, rec, module)
+            }
+
+            Instruction::IsRecordAccessible { fail, rec, .. } => {
+                self.op_is_record_accessible(fail, rec, module)
+            }
+
+            Instruction::GetRecordField { fail, rec, .. } => {
+                self.op_get_record_field(fail, rec, module)
+            }
+
             Instruction::Swap { a, b } => self.op_swap(a, b, module),
 
             Instruction::TestHeap { .. } => self.op_test_heap(module),
@@ -9633,6 +9653,100 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Evaluate src so any register-read errors surface faithfully.
         let _ = eval_operand(src, self.process)?;
         // DREAM has no native records: always branch to fail.
+        if *fail == Label::NO_FAIL {
+            return Err(InterpError::GuardFailedNoBranch);
+        }
+        self.process.ip = resolve_label(&self.cur_module, *fail)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_native_record {fail, rec, module, name} -- OTP-29 named native-record
+    /// type-test guard (opcode 187).
+    ///
+    /// DREAM has no native-record representation; this always branches to
+    /// `fail`. The `module` and `name` operands are dropped; `rec` is evaluated
+    /// so any register-read errors surface faithfully.
+    ///
+    /// OTP source: `lib/compiler/src/genop.tab` opcode 187.
+    /// See [`dreamvm_ir::Instruction::IsNativeRecord`].
+    fn op_is_native_record(
+        &mut self,
+        fail: &Label,
+        rec: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let _ = eval_operand(rec, self.process)?;
+        if *fail == Label::NO_FAIL {
+            return Err(InterpError::GuardFailedNoBranch);
+        }
+        self.process.ip = resolve_label(&self.cur_module, *fail)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// get_record_elements {fail, rec, elements} -- OTP-29 native-record field
+    /// extraction (opcode 188).
+    ///
+    /// DREAM has no native-record representation; this always branches to
+    /// `fail`. In well-compiled OTP-29 code this is only reachable past a
+    /// successful `is_native_record` guard, which DREAM never passes.
+    ///
+    /// OTP source: `lib/compiler/src/genop.tab` opcode 188.
+    /// See [`dreamvm_ir::Instruction::GetRecordElements`].
+    fn op_get_record_elements(
+        &mut self,
+        fail: &Label,
+        rec: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let _ = eval_operand(rec, self.process)?;
+        if *fail == Label::NO_FAIL {
+            return Err(InterpError::GuardFailedNoBranch);
+        }
+        self.process.ip = resolve_label(&self.cur_module, *fail)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// is_record_accessible {fail, rec, scope} -- OTP-29 native-record
+    /// visibility guard (opcode 190).
+    ///
+    /// DREAM has no native-record representation; this always branches to
+    /// `fail`. The `scope` operand is dropped.
+    ///
+    /// OTP source: `lib/compiler/src/genop.tab` opcode 190.
+    /// See [`dreamvm_ir::Instruction::IsRecordAccessible`].
+    fn op_is_record_accessible(
+        &mut self,
+        fail: &Label,
+        rec: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let _ = eval_operand(rec, self.process)?;
+        if *fail == Label::NO_FAIL {
+            return Err(InterpError::GuardFailedNoBranch);
+        }
+        self.process.ip = resolve_label(&self.cur_module, *fail)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// get_record_field {fail, rec, id, field, dst} -- OTP-29 single-field
+    /// native-record read (opcode 191).
+    ///
+    /// DREAM has no native-record representation; this always branches to
+    /// `fail`. The `id`, `field`, and `dst` operands are not used.
+    ///
+    /// OTP source: `lib/compiler/src/genop.tab` opcode 191.
+    /// See [`dreamvm_ir::Instruction::GetRecordField`].
+    fn op_get_record_field(
+        &mut self,
+        fail: &Label,
+        rec: &Operand,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let _ = eval_operand(rec, self.process)?;
         if *fail == Label::NO_FAIL {
             return Err(InterpError::GuardFailedNoBranch);
         }

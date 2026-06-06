@@ -2727,6 +2727,212 @@ fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
 }
 
 // ---------------------------------------------------------------------------
+// OTP-29 native-record opcode stubs (opcodes 187, 188, 190, 191)
+//
+// The OTP 28.3 compiler (mise-pinned) does not emit native-record opcodes.
+// Constructed-input tests verify the IR lowering arm and the always-branch
+// semantics without relying on the toolchain version. A real .beam fixture
+// would require an OTP 29+ compiler, which is not yet part of the pinned
+// toolchain; that fixture test should be added when the toolchain is bumped.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn is_native_record_lowers_as_always_branch_stub() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            // is_native_record/4: Lbl Rec Module Name
+            instr(
+                opcode("is_native_record", 187, 4),
+                vec![
+                    DisasmOperand::Label(4),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::Atom(Some(Atom::from_str("my_mod").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("my_rec").unwrap())),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(4)]),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::IsNativeRecord { .. }))
+        .unwrap();
+    if let Instruction::IsNativeRecord { fail, rec, .. } = found {
+        assert_eq!(*fail, Label(4));
+        assert_eq!(*rec, Operand::Register(Register::X(0)));
+    }
+}
+
+#[test]
+fn get_record_elements_lowers_as_always_branch_stub() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            // get_record_elements/3: Lbl Rec Elements
+            instr(
+                opcode("get_record_elements", 188, 3),
+                vec![
+                    DisasmOperand::Label(4),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::List(vec![]),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(4)]),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::GetRecordElements { .. }))
+        .unwrap();
+    if let Instruction::GetRecordElements { fail, rec } = found {
+        assert_eq!(*fail, Label(4));
+        assert_eq!(*rec, Operand::Register(Register::X(0)));
+    }
+}
+
+#[test]
+fn is_record_accessible_lowers_as_always_branch_stub() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            // is_record_accessible/3: Lbl Rec Scope
+            instr(
+                opcode("is_record_accessible", 190, 3),
+                vec![
+                    DisasmOperand::Label(4),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::Atom(Some(Atom::from_str("external").unwrap())),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(4)]),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::IsRecordAccessible { .. }))
+        .unwrap();
+    if let Instruction::IsRecordAccessible { fail, rec, .. } = found {
+        assert_eq!(*fail, Label(4));
+        assert_eq!(*rec, Operand::Register(Register::X(0)));
+    }
+}
+
+#[test]
+fn get_record_field_lowers_as_always_branch_stub() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            // get_record_field/5: Lbl Rec Id Field Dst
+            instr(
+                opcode("get_record_field", 191, 5),
+                vec![
+                    DisasmOperand::Label(4),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::U(1),
+                    DisasmOperand::Atom(Some(Atom::from_str("name").unwrap())),
+                    DisasmOperand::XReg(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(4)]),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::GetRecordField { .. }))
+        .unwrap();
+    if let Instruction::GetRecordField { fail, rec, dst } = found {
+        assert_eq!(*fail, Label(4));
+        assert_eq!(*rec, Operand::Register(Register::X(0)));
+        assert_eq!(*dst, Register::X(1));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // user_drv.beam lowers without error (bs_skip_utf8 / opcode 139)
 //
 // user_drv is a kernel stdlib module that uses bs_skip_utf8 (genop.tab:139)
