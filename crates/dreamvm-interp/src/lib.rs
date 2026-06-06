@@ -6424,6 +6424,70 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args: Vec<Term> = (0..arity as usize)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
+
+        // Async file BIFs (pread/pwrite) return `BifReturn::Trap` and cannot
+        // go through the sync-only `dispatch_file_bif` → `finish_intercept_value`
+        // path.  We intercept them here and handle Trap correctly.
+        //
+        // `file:pwrite/2` -- delegates to `prim_file:pwrite/2`.
+        // `file:pwrite/3` -- delegates to `prim_file:pwrite/3`.
+        // `file:pread/3`  -- delegates to `prim_file:pread/3`.
+        // `file:pread/2`  -- delegates to `prim_file:pread/2`.
+        //
+        // All four are async because positioned I/O can block; we route them
+        // through the BIF table so the scheduler's trap/resume machinery
+        // handles them correctly.
+        let async_prim_name = match (func_name, arity) {
+            ("pwrite", 2) | ("pwrite", 3) => Some("pwrite"),
+            ("pread", 2) | ("pread", 3) => Some("pread"),
+            _ => None,
+        };
+        if let Some(prim_fn) = async_prim_name {
+            // Delegate to `prim_file:fn/arity` via the BIF table.
+            // The fd arg (args[0]) is already a `{file_descriptor, prim_file, Resource}`
+            // from `file:open/2`; prim_file BIFs accept this shape directly.
+            let bif_ref = bif_table.lookup("prim_file", prim_fn, arity)?;
+            trace_dispatch(
+                if is_tail { "CallExtOnly" } else { "CallExt" },
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            return Some(match bif_table.dispatch(bif_ref, &args) {
+                Ok(BifReturn::Term(v)) => self.finish_intercept_value(v, is_tail),
+                Ok(BifReturn::Trap(future)) => {
+                    let resume_ip = if is_tail {
+                        // Tail call: pop the caller's frame; resume there.
+                        match self.process.call_stack.pop() {
+                            Some(frame) => {
+                                if let Some(cm) = frame.return_module {
+                                    self.cur_module = cm;
+                                }
+                                frame.return_ip
+                            }
+                            None => {
+                                return Some(Err(InterpError::UnsupportedInstruction {
+                                    opcode: 0,
+                                    name: "file_async_bif_trap_from_top_level_tail",
+                                }));
+                            }
+                        }
+                    } else {
+                        self.process.ip + 1
+                    };
+                    Err(InterpError::Trapped {
+                        resume_ip,
+                        future: DebugFuture(future),
+                    })
+                }
+                Ok(BifReturn::ApplyFunCall { .. }) => {
+                    unreachable!("file:pread/pwrite BIFs are not HO BIFs")
+                }
+                Err(exc) => Err(InterpError::Exception(exc)),
+            });
+        }
+
         let file_result = dispatch_file_bif(&args, bif_table, func_name, arity)?;
         trace_dispatch(
             if is_tail { "CallExtOnly" } else { "CallExt" },
