@@ -13,6 +13,7 @@ crc32fast = { workspace = true }
 erly-beam-format = { workspace = true }
 flate2 = { workspace = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 inventory = { workspace = true }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
@@ -40,6 +41,7 @@ dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 futures-util = { workspace = true }
 serde = { workspace = true }
+tempfile = { workspace = true }
 toml = { workspace = true }
 
 [[bench]]

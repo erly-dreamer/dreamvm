@@ -81,3 +81,59 @@ mod sendfile;
 mod sync_datasync;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry};
+
+/// Write `bytes` to a `{file_descriptor, prim_file, <Resource>}` fd term.
+///
+/// This is the write path used by `io:format/3` when the device argument is a
+/// prim_file fd tuple: formatted output is routed directly to the underlying
+/// `std::fs::File` via the `PrimFileHandle` resource, bypassing the I/O server
+/// protocol entirely.
+///
+/// Returns `ok` on success, `{error, Posix}` on I/O failure, or
+/// `error:badarg` if `fd_term` is not a valid prim_file fd tuple.
+///
+/// OTP source: `erts/preloaded/src/prim_file.erl::write/2` (NIF stub);
+/// `erts/emulator/nifs/common/prim_file_nif.c::write_nif`.
+pub fn write_prim_file_fd(
+    fd_term: &dreamvm_term::Term,
+    bytes: &[u8],
+) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+    let data_term = dreamvm_term::Term(dreamvm_term::Repr::Binary(bytes.to_vec()));
+    handles::write(fd_term, &data_term)
+}
+
+/// Open a file at `path` for writing, returning the
+/// `{file_descriptor, prim_file, <Resource>}` fd term (unwrapped from the
+/// `{ok, Fd}` envelope).
+///
+/// Exposed for use in cross-crate tests (e.g. `dreamvm-bif-erlang` testing
+/// the `io:format` -> prim_file fd write path without duplicating the
+/// open/resource logic).
+///
+/// Returns `Err(badarg)` on path-encoding failure; propagates I/O errors
+/// as `{error, Posix}` terms (following the same convention as the BIF).
+///
+/// OTP source: `erts/preloaded/src/prim_file.erl::open/2` (NIF stub).
+pub fn open_prim_file_fd_for_write(
+    path: &std::path::Path,
+) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+    use dreamvm_term::{Repr, Term};
+    // Build modes list: [write]
+    let write_atom = Term::atom(erly_symbols::Atom::from_utf8(b"write").expect("static atom"));
+    let modes = Term(Repr::Cons(Box::new((write_atom, Term(Repr::Nil)))));
+    let result = handles::open(path, &modes)?;
+    // handles::open returns {ok, Fd} or {error, Posix}; unwrap the ok tuple.
+    match result.0 {
+        Repr::Tuple(ref elems) if elems.len() == 2 => {
+            if let Repr::Atom(tag) = &elems[0].0
+                && tag.atom().as_str() == "ok"
+            {
+                Ok(elems[1].clone())
+            } else {
+                // {error, Posix} -- propagate as badarg (open failure).
+                Err(dreamvm_error::Exception::badarg_no_interner())
+            }
+        }
+        _ => Err(dreamvm_error::Exception::badarg_no_interner()),
+    }
+}

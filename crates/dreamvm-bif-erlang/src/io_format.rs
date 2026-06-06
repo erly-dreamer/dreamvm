@@ -95,8 +95,10 @@ fn atom_ok() -> Term {
 /// Where a formatted string is written.
 ///
 /// `standard_error` routes to stderr. `IoServer` carries the GL pid and
-/// triggers a best-effort `{io_request, ...}` send. Everything else
-/// (`standard_io`, `user`, pids, atoms) routes to stdout via the fast path.
+/// triggers a best-effort `{io_request, ...}` send. `PrimFileFd` carries the
+/// `{file_descriptor, prim_file, <Resource>}` tuple and writes directly to the
+/// underlying file via `prim_file:write/2`. Everything else (`standard_io`,
+/// `user`, pids, atoms) routes to stdout via the fast path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Device {
     Stdout,
@@ -106,18 +108,52 @@ enum Device {
     /// For local GLs: ReplyAs is a fresh ref; the BIF traps on
     /// `{io_reply, ReplyAs, _}`. For remote GLs: fire-and-forget (no trap).
     IoServer(ErlPid),
+    /// A `{file_descriptor, prim_file, <Resource>}` fd tuple opened via
+    /// `prim_file:open/2`. Formatted output is written directly to the
+    /// underlying `std::fs::File` via `dreamvm_bif_file::write_prim_file_fd`,
+    /// bypassing the I/O server protocol.
+    ///
+    /// OTP context: `file:open/2` without the `raw` flag is supposed to start
+    /// a `file_io_server` process and return its pid as the IoDevice; DREAM
+    /// bypasses this and returns a prim_file tuple instead. Until the full
+    /// `file_io_server` is wired (Chain A), `io:format` to a prim_file fd
+    /// must write through the handle directly.
+    PrimFileFd(Term),
 }
 
 /// Classify an `io:format/3` device argument (no process context).
 ///
-/// Only distinguishes `standard_error`; all other devices fall through to
-/// stdout. Use [`classify_device_with_gl`] for the arity-1/2 forms where the
-/// caller's group leader must be resolved.
+/// Distinguishes:
+/// - `standard_error` -> `Device::Stderr`
+/// - `{file_descriptor, prim_file, _}` -> `Device::PrimFileFd`
+/// - Everything else -> `Device::Stdout`
+///
+/// Use [`classify_device_3`] for the arity-3 form (which also handles the
+/// `standard_io`/`user` -> GL alias) and `resolve_gl_device` for arity-1/2.
 fn classify_device(device: &Term) -> Device {
     if let Repr::Atom(a) = &device.0
         && a.atom().as_str() == "standard_error"
     {
         return Device::Stderr;
+    }
+    // Detect {file_descriptor, prim_file, _}: the tuple shape returned by
+    // DREAM's prim_file:open/2 BIF. Route writes directly to the underlying
+    // file handle rather than stdout (which was the silent mis-routing bug).
+    //
+    // OTP: file:open/2 without `raw` returns a file_io_server pid; DREAM
+    // returns a prim_file fd tuple instead. io:format routing must recognise
+    // the tuple and delegate to prim_file:write/2 semantics.
+    //
+    // OTP source: erts/preloaded/src/prim_file.erl -- the fd record shape is
+    // {file_descriptor, Module, Data} where Module == prim_file.
+    if let Repr::Tuple(elems) = &device.0
+        && elems.len() == 3
+        && let Repr::Atom(tag) = &elems[0].0
+        && tag.atom().as_str() == "file_descriptor"
+        && let Repr::Atom(module) = &elems[1].0
+        && module.atom().as_str() == "prim_file"
+    {
+        return Device::PrimFileFd(device.clone());
     }
     Device::Stdout
 }
@@ -275,6 +311,18 @@ fn format_and_write(
         }
         Device::Stderr => {
             let _ = std::io::stderr().write_all(s.as_bytes());
+            Ok(BifReturn::Term(atom_ok()))
+        }
+        Device::PrimFileFd(fd_term) => {
+            // Write directly to the underlying prim_file handle.
+            // write_prim_file_fd returns Err(badarg) only if the fd_term is
+            // not a valid prim_file fd (should not occur here since classify_device
+            // only produces PrimFileFd for structurally-valid tuples, but
+            // propagate badarg defensively). I/O errors are returned as
+            // {error, Posix} terms -- we discard them and return ok, matching
+            // OTP's io:format semantics: the function always returns ok and does
+            // not propagate I/O errors via its return value.
+            dreamvm_bif_file::write_prim_file_fd(&fd_term, s.as_bytes())?;
             Ok(BifReturn::Term(atom_ok()))
         }
         Device::IoServer(gl_pid) => {
@@ -696,6 +744,9 @@ fn put_chars_to(device: Device, chars: &Term) -> Result<Term, Exception> {
         Device::Stderr => {
             let _ = std::io::stderr().write_all(&bytes);
         }
+        Device::PrimFileFd(fd_term) => {
+            dreamvm_bif_file::write_prim_file_fd(&fd_term, &bytes)?;
+        }
     }
     Ok(atom_ok())
 }
@@ -1081,7 +1132,12 @@ fn send_input_request(
     let device = resolve_gl_device(caller, table);
     match device {
         // No custom GL -> headless: eof immediately.
-        Device::Stdout | Device::Stderr => Ok(BifReturn::Term(term_atom("eof"))),
+        // PrimFileFd is never produced by resolve_gl_device (only by
+        // classify_device for explicit device args), so it is treated as
+        // the headless fast path here.
+        Device::Stdout | Device::Stderr | Device::PrimFileFd(_) => {
+            Ok(BifReturn::Term(term_atom("eof")))
+        }
         Device::IoServer(gl_pid) => {
             let is_local_gl = gl_pid.node() == table.local_node();
 
@@ -2562,5 +2618,219 @@ mod get_line_get_chars_tests {
         assert_eq!(inner[1], atom("unicode"));
         assert_eq!(inner[2], atom("read:"), "prompt must be forwarded as-is");
         assert_eq!(inner[3], Term::int(8), "count must be forwarded as-is");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_file fd routing tests (B4)
+// ---------------------------------------------------------------------------
+//
+// B4 from ct-run-empirical-investigation.md: io:format/3 with a
+// `{file_descriptor, prim_file, _}` device argument was silently routing to
+// stdout. classify_device now detects the prim_file fd shape and produces
+// Device::PrimFileFd; format_and_write routes the formatted output through
+// prim_file:write/2 directly.
+//
+// OTP context: prim_file:open/2 returns {file_descriptor, prim_file, Data}
+// (erts/preloaded/src/prim_file.erl). io:format writes through the fd by
+// sending an io_request to the file_io_server (a per-fd gen_server process).
+// DREAM bypasses the io_server entirely and writes to the underlying File.
+
+#[cfg(test)]
+mod prim_file_fd_routing_tests {
+    use std::sync::Arc;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_error::BifReturn;
+    use dreamvm_process::{ProcessTable, SpawnOpts};
+    use dreamvm_term::{Repr, Term};
+
+    use super::*;
+
+    fn atom(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    fn estr(s: &str) -> Term {
+        let mut acc = Term(Repr::Nil);
+        for c in s.chars().rev() {
+            acc = Term(Repr::Cons(Box::new((Term::from(c as i64), acc))));
+        }
+        acc
+    }
+
+    fn elist(items: Vec<Term>) -> Term {
+        let mut acc = Term(Repr::Nil);
+        for it in items.into_iter().rev() {
+            acc = Term(Repr::Cons(Box::new((it, acc))));
+        }
+        acc
+    }
+
+    fn make_table_with_caller() -> (ProcessTable, Pid) {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        (table, caller)
+    }
+
+    // --- classify_device detects the prim_file fd shape ----------------------
+
+    #[test]
+    fn classify_device_detects_prim_file_fd_tuple() {
+        // A well-formed {file_descriptor, prim_file, _} tuple must classify as
+        // PrimFileFd, not Stdout. The resource element is opaque; use an integer
+        // placeholder since classify_device only inspects the first two elements.
+        //
+        // OTP source: erts/preloaded/src/prim_file.erl -- fd record shape.
+        let fd_term = Term(Repr::Tuple(vec![
+            atom("file_descriptor"),
+            atom("prim_file"),
+            Term::int(0), // placeholder; real usage has Repr::Resource here
+        ]));
+        let dev = classify_device(&fd_term);
+        assert!(
+            matches!(dev, Device::PrimFileFd(_)),
+            "classify_device must return PrimFileFd for {{file_descriptor, prim_file, _}}, got {dev:?}"
+        );
+    }
+
+    #[test]
+    fn classify_device_does_not_match_wrong_module() {
+        // {file_descriptor, raw_file_io, _} -- a different module -- must not
+        // classify as PrimFileFd; fall through to Stdout.
+        let fd_term = Term(Repr::Tuple(vec![
+            atom("file_descriptor"),
+            atom("raw_file_io"),
+            Term::int(0),
+        ]));
+        let dev = classify_device(&fd_term);
+        assert!(
+            matches!(dev, Device::Stdout),
+            "non-prim_file fd must fall through to Stdout, got {dev:?}"
+        );
+    }
+
+    #[test]
+    fn classify_device_does_not_match_wrong_tag() {
+        // {file_handle, prim_file, _} -- wrong tag atom.
+        let fd_term = Term(Repr::Tuple(vec![
+            atom("file_handle"),
+            atom("prim_file"),
+            Term::int(0),
+        ]));
+        let dev = classify_device(&fd_term);
+        assert!(
+            matches!(dev, Device::Stdout),
+            "wrong-tag tuple must fall through to Stdout, got {dev:?}"
+        );
+    }
+
+    #[test]
+    fn classify_device_does_not_match_two_element_tuple() {
+        // A 2-element tuple is not a valid fd shape.
+        let fd_term = Term(Repr::Tuple(vec![
+            atom("file_descriptor"),
+            atom("prim_file"),
+        ]));
+        let dev = classify_device(&fd_term);
+        assert!(matches!(dev, Device::Stdout));
+    }
+
+    #[test]
+    fn classify_device_3_prim_file_fd_classifies_correctly() {
+        // classify_device_3 delegates to classify_device for non-standard_io atoms.
+        // A prim_file fd in position 1 of io:format/3 must produce PrimFileFd.
+        let (table, caller) = make_table_with_caller();
+        let fd_term = Term(Repr::Tuple(vec![
+            atom("file_descriptor"),
+            atom("prim_file"),
+            Term::int(0),
+        ]));
+        let dev = classify_device_3(&fd_term, &caller, &table);
+        assert!(
+            matches!(dev, Device::PrimFileFd(_)),
+            "classify_device_3 must route prim_file fd as PrimFileFd, got {dev:?}"
+        );
+    }
+
+    // --- io:format/3 writes through a real prim_file fd ----------------------
+
+    #[test]
+    fn io_format_3_prim_file_fd_writes_to_file_not_stdout() {
+        // Open a real temp file via prim_file:open/2, call io:format/3 with
+        // the resulting fd term, and verify the formatted output reached the
+        // file (not stdout).
+        //
+        // This is the CT log file scenario: ct_logs calls
+        //   io:format(CtLogFd, int_header()++int_footer(), [...])
+        // where CtLogFd is a {file_descriptor, prim_file, Resource} tuple.
+        // Before the fix, all output silently went to stdout and the log files
+        // remained empty.
+        //
+        // OTP source: lib/common_test/src/ct_logs.erl:780 -- logger/4 writes
+        // to CtLogFd using io:format/3.
+        let tmp = tempfile::NamedTempFile::new().expect("create temp file");
+        let path = tmp.path().to_owned();
+
+        // Open the temp file for writing via the prim_file handle abstraction.
+        let fd_term = dreamvm_bif_file::open_prim_file_fd_for_write(&path)
+            .expect("prim_file open must succeed for a valid temp path");
+
+        // io:format(CtLogFd, "hello ~w~n", [42]) via the BIF inner function.
+        let (mut table, caller) = make_table_with_caller();
+        let r = bif_io_format_3_inner(
+            &caller,
+            fd_term,
+            estr("hello ~w~n"),
+            elist(vec![Term::from(42i64)]),
+            &mut table,
+        )
+        .expect("io:format/3 must not raise on a valid prim_file fd");
+
+        assert_eq!(
+            r,
+            BifReturn::Term(atom("ok")),
+            "io:format/3 to prim_file fd must return ok immediately (not Trap)"
+        );
+
+        // Read back the file and verify the formatted content.
+        let written = std::fs::read_to_string(&path).expect("read temp file");
+        assert_eq!(
+            written, "hello 42\n",
+            "io:format/3 to prim_file fd must write formatted output to the file"
+        );
+    }
+
+    #[test]
+    fn io_format_3_prim_file_fd_multiple_writes_accumulate() {
+        // Verify that successive io:format/3 calls to the same fd accumulate
+        // content (the file position is not reset between calls).
+        let tmp = tempfile::NamedTempFile::new().expect("create temp file");
+        let path = tmp.path().to_owned();
+        let fd_term = dreamvm_bif_file::open_prim_file_fd_for_write(&path)
+            .expect("prim_file open must succeed");
+
+        let (mut table, caller) = make_table_with_caller();
+
+        // First write.
+        bif_io_format_3_inner(
+            &caller,
+            fd_term.clone(),
+            estr("line1~n"),
+            elist(vec![]),
+            &mut table,
+        )
+        .expect("first write must succeed");
+
+        // Second write to the same fd.
+        bif_io_format_3_inner(&caller, fd_term, estr("line2~n"), elist(vec![]), &mut table)
+            .expect("second write must succeed");
+
+        let written = std::fs::read_to_string(&path).expect("read temp file");
+        assert_eq!(
+            written, "line1\nline2\n",
+            "successive writes must accumulate"
+        );
     }
 }

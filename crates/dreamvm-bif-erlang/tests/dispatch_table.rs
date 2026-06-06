@@ -274,6 +274,19 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     // prim_buffer.erl declares these as NIF stubs. See
                     // `crate::prim_buffer`.
                     | "prim_buffer"
+                    // dreamvm-bif-file BIFs (prim_file:*, file:*, erl_prim_loader:*)
+                    // and its transitive dependency dreamvm-bif-inet (gen_tcp:*,
+                    // gen_udp:*, inet:*, prim_inet:*) are now linked into this crate
+                    // via the dreamvm-bif-file dependency added for the B4 prim_file
+                    // fd routing fix. inventory collects their BIF registrations
+                    // across the whole linked binary.
+                    | "prim_file"
+                    | "file"
+                    | "erl_prim_loader"
+                    | "gen_tcp"
+                    | "gen_udp"
+                    | "inet"
+                    | "prim_inet"
             ),
             "unexpected module on entry {}:{}/{}",
             entry.module,
