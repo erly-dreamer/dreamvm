@@ -705,6 +705,36 @@ pub fn bif_prim_file_pwrite_2_shim(args: &[Term]) -> Result<BifReturn, Exception
 }
 
 // ---------------------------------------------------------------------------
+// prim_file:sync/1
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:sync/1`.
+///
+/// `prim_file:sync(Fd) -> ok | {error, Reason}`.
+/// OTP reference: `erts/preloaded/src/prim_file.erl:290`.
+pub fn bif_prim_file_sync_1_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 1 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::sync_datasync::sync(&args[0])
+}
+
+// ---------------------------------------------------------------------------
+// prim_file:datasync/1
+// ---------------------------------------------------------------------------
+
+/// Shim for `prim_file:datasync/1`.
+///
+/// `prim_file:datasync(Fd) -> ok | {error, Reason}`.
+/// OTP reference: `erts/preloaded/src/prim_file.erl:298`.
+pub fn bif_prim_file_datasync_1_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+    if args.len() != 1 {
+        return Err(Exception::badarg_no_interner());
+    }
+    crate::sync_datasync::datasync(&args[0])
+}
+
+// ---------------------------------------------------------------------------
 // prim_file:copy/3
 // ---------------------------------------------------------------------------
 

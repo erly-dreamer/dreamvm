@@ -139,8 +139,7 @@ fn read_dst_bytes(dir: &TempDir, name: &str) -> Vec<u8> {
 /// Call `prim_file:copy(Src, Dst, Length)` and return the `BifReturn`.
 fn call_copy(src: &Term, dst: &Term, length: Term) -> BifReturn {
     let copy_bif = lookup_bif("prim_file", "copy", 3);
-    (copy_bif.func)(&[src.clone(), dst.clone(), length])
-        .expect("copy BIF body should not raise")
+    (copy_bif.func)(&[src.clone(), dst.clone(), length]).expect("copy BIF body should not raise")
 }
 
 /// Call `prim_file:copy` and return `{ok, N}` -> `N` or panic.
@@ -161,7 +160,11 @@ fn copy_err(src: &Term, dst: &Term, length: Term) -> String {
     let reply = expect_bif_term(call_copy(src, dst, length));
     if let Repr::Tuple(elems) = &reply.0 {
         assert_eq!(elems.len(), 2, "expected 2-tuple, got {reply:?}");
-        assert_eq!(elems[0], atom_term("error"), "expected error, got {reply:?}");
+        assert_eq!(
+            elems[0],
+            atom_term("error"),
+            "expected error, got {reply:?}"
+        );
         if let Repr::Atom(a) = &elems[1].0 {
             return a.atom().as_str().to_owned();
         }

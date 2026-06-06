@@ -78,5 +78,6 @@ mod pread_pwrite;
 mod read_pos;
 mod reply;
 mod sendfile;
+mod sync_datasync;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry};
