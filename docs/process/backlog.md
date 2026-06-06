@@ -109,9 +109,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
   (466 slots); BEAM starts at 0. Subtle but observable.
 - **GC reduction-count differential oracle.** Scaffold landed;
   required to guard the K3 items above against regression.
-- **`fullsweep_after` process flag wire to
-  `ProcessHeap::set_max_minor_gcs`.** Mechanism exists in GC; wire
-  from flag storage is absent.
 - **`max_heap_size` kill path structural gap.** The enforcement
   (`kill=true`) and `error_logger` warning (`kill=false`) are wired.
   What remains: GC has no process-table reference to deliver the
@@ -182,10 +179,6 @@ Per `docs/stewardship/scope-and-completeness.md`:
   per-MFA accumulator (`:eprof` substrate). DEFERRED.
 - `erlang:port_info/{1,2}` extended keys: full key coverage now
   matches OTP 29; verify any new keys on OTP bump.
-- `erlang:system_info` missing keys: `start_time`, `end_time`,
-  `time_warp_mode`, `time_correction`, `time_offset`,
-  `os_monotonic_time_source`, `os_system_time_source` (needed for
-  `start_timer/4 {abs, true}`).
 - **OTP 28+ `kernel:erl_debugger`** BIFs: `erts_internal:breakpoint/4`
   now returns `ok` (OTP-faithful stub). `erts_internal:notify_breakpoint_hit/3`
   stub is in place. Full debugger attach (live breakpoint suspension + resume)
@@ -198,36 +191,11 @@ Per `docs/stewardship/scope-and-completeness.md`:
 - `erlang:statistics/1` keys: coverage now matches OTP 29 for the
   main keys; `exact_reductions` coverage should be confirmed on
   OTP version bump.
-- `erlang:system_flag/2` remaining surface: `cpu_topology`,
-  `schedulers_online` (currently only `system_logger`,
-  `fullsweep_after`, `min_heap_size`, `min_bin_vheap_size`,
-  `backtrace_depth`, `microstate_accounting` handled).
-  `observer` writes `schedulers_online` interactively.
-
-### `erts_internal:*` surface gaps
-
-OTP 29.0.1 exports 85 distinct `erts_internal:*` entries. The
-high-priority missing/stubbed entries that block real workloads:
-
-**Process/lifecycle**:
-
-- `erts_internal:await_result/1` -- task result await
-- `erts_internal:dist_spawn_request/4` -- remote spawn
-  (`erlang.erl:11052,11444`)
-- `erts_internal:dist_spawn_init/1` -- remote spawn init
-
-**ETS internal** (called by `instrument.erl` / ETS layer):
-
-- `erts_internal:gather_alloc_histograms/1` -- stub returning `[]`
-  acceptable; promote when allocator histograms become required
-- `erts_internal:gather_carrier_info/1` -- same
-- `erts_internal:ets_super_user/1` -- ETS super-user mode
-- `erts_internal:ets_info_binary/1` -- ETS binary info
-
-**Code-loading**:
-
-- `erts_internal:wait_release_literal_area_switch/1` -- literal
-  area purge; code-purger path
+- `erlang:system_flag/2` remaining surface: `schedulers_online`
+  (currently only `system_logger`, `fullsweep_after`, `min_heap_size`,
+  `min_bin_vheap_size`, `backtrace_depth`, `microstate_accounting`,
+  `cpu_topology` handled). `observer` writes `schedulers_online`
+  interactively; substrate gap is single-scheduler.
 
 ## Stdlib BIFs
 
@@ -255,14 +223,11 @@ high-priority missing/stubbed entries that block real workloads:
   backreferences). `anchored`, `no_auto_capture`, `ungreedy`,
   `firstline` options now honored; PCRE2-only options are discarded
   with a warning.
-- `rand:seed_s/*` + `rand:uniform_s/*` state-passing API.
-- `rand:` pdict `rand_seed` key written.
-- `io:format` group-leader routing + Phase B sync io_request
-  round-trip + Phase C `io:get_line/{1,2}` + `io:get_chars/{2,3}`
-  all landed. Phase D (`-remsh` CLI flag) is *Now* in plan.md.
-  Remaining after D: real `io_server` protocol replacing the full
-  set of `put_chars` / `setopts` / `getopts` intercepts that shadow
-  OTP `io.beam`.
+- **Real `io_server` protocol replacing intercepts.** Phases A-D
+  landed (user registration, sync io_request round-trip,
+  `io:get_line/get_chars`, `-remsh` passthrough). Remaining: retire
+  the `put_chars`/`setopts`/`getopts` intercepts that shadow OTP
+  `io.beam` once the substrate is solid.
 - `prim_tty:isatty/1`: intercept in place; real check deferred.
 - `zlib:*` native NIF surface: `compress`, `uncompress`, `zip`,
   `unzip`, `deflate`, `inflate`, `open`, `close`, `deflateInit`,
@@ -271,9 +236,6 @@ high-priority missing/stubbed entries that block real workloads:
   coverage on next consumer touch.
 - `erlang:statistics(wall_clock)` + `statistics(runtime)` -- landed
   in the statistics/1 parity sweep.
-- `tprof` (OTP 26+ profiler). Gap 1 (`on_load` arm in
-  `parse_mfa_spec`) landed. Remaining gaps documented in the tprof
-  probe (`tests/tprof_probe.rs`).
 - **`peer` module substrate.** Blockers 1-4 closed (hide / env /
   stderr_to_stdout port opts, progname synthesis, -user peer
   init_args check, net_kernel:longnames intercept). Remaining:
@@ -326,27 +288,13 @@ high-priority missing/stubbed entries that block real workloads:
   `code:reset_coverage/1`, `code:set_coverage_mode/1` -- stubs
   landed; `coverage_support/0` returns `false` so `cover.erl` falls
   back to form-patch path without crashing.
-- `compile:forms/2` auto-load chain -- gates `meck` (mock
-  generation) and `cover` form-patch fallback. Compiler is pure
-  Erlang; blockers are bit-binary repr + HAMT maps + ~30 compiler
-  module auto-load chain.
 - `beam_lib:chunks/2` streaming-file-I/O dep -- cover form-patch
   needs `beam_lib:chunks` which needs streaming file reads.
-- `code:root_dir/0` BIF -- probe added (verified against OTP 29.0.1
-  fixture); BIF implementation still needed. Widely called by
-  rebar3, mix, dialyzer, `ct_run`.
 - `OTP_VERSION` file at install root for release tooling (`mix`,
   `kerl`, `mise`, `asdf` read it).
 
 ## Network / TLS
 
-- **`erlang:decode_packet/3`** -- HTTP/1.1 line parser used by
-  `cowboy_http`. Not in current BIF surface. Cowboy dependency on top
-  of ranch; ranch echo round-trip probe succeeds once B1+B2 land,
-  but cowboy HTTP round-trip requires this. Check compat matrix first.
-- **`crypto:exor/2`** -- binary XOR for cowboy WebSocket frame
-  masking. Not in current crypto BIF surface (DREAM has hash + HMAC +
-  CSPRNG). Required for cowboy WebSocket upgrade path.
 - **Ranch echo round-trip probe** -- static investigation complete;
   B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
   ordered blockers. Once both land, un-ignore the ranch probe and
@@ -385,10 +333,6 @@ high-priority missing/stubbed entries that block real workloads:
 
 - `file_server_2` registered process. Deferred to Chain A (needs
   OTP AC boot to spawn `file_server.beam` as a registered process).
-- `file_io_server` Pid-based IoDevice (`file:open/2` returning a
-  Pid rather than `#file_descriptor{}`). Blocks `:io.format(Fd, ...)`,
-  `:dets`, `:disk_log`, and anything that treats the file device
-  as a gen_server. Gated on real `file_server_2` running.
 - Async file I/O off scheduler thread (currently blocks). Trigger:
   profiler shows file I/O blocking a scheduler thread.
 
@@ -400,14 +344,6 @@ high-priority missing/stubbed entries that block real workloads:
   fail).
 - Cover-compiled module support.
 - Module-table cache + concurrent registry safety.
-
-## ETS
-
-- **`Expr::Var(n)` returns `Nil` for unbound `$N`** -- now raises
-  `badarg` per OTP (landed). Close if confirmed by the test suite.
-- ETS BIF surface (select_count, rename, take, safe_fixtable,
-  setopts, match_spec_compile, match_spec_run, repair_continuation)
-  -- all landed.
 
 ## Application / OTP
 
@@ -887,24 +823,13 @@ specific v0.6 use case + wire-up location.
 # Concrete v0.6-IN items with known fix locations
 
 - **`put_record/6` (opcode 189) -- OTP 29+ native-record creation.**
-  Opcodes 187/188/190/191 are stubbed as always-branch. Opcode 189
-  is the construction/update path: `put_record Src, Dst, RecordId,
-  {field_name_1, Val_1, ...}`. Requires a new `Repr::NativeRecord`
-  or map-based runtime shape. Rated Large (1-2 days) in the opcode
-  coverage audit. Needed before OTP 29 native-record adoption widens.
-  See `docs/process/opcode-coverage-audit-2026-06-06.md`.
-- **`erlang:list_to_existing_atom/1`** -- landed (surfaced by
-  `proc_lib` crash report path).
-- **`cargo xtask check-compat-matrix` lint** -- landed; wired into
-  `just gate`. Monitor for drift on each BIF surface addition.
-- **`cargo xtask check-bif-duplicates`** -- extended to flag interp-BIF
-  overlap. **`cargo xtask check-shim-callers`** -- flags direct
-  `_shim` calls outside `PROCESS_BIF_REGISTRY`. Both wired into
-  `just gate`.
-- **`cargo xtask prune-worktrees`** -- landed; prunes merged worktree
-  branches.
-- **`cargo xtask check-fixture-provenance`** -- landed; wired into
-  gate. Monitor for silent stale fixtures on OTP bumps.
+  Stub landed: modules with opcode 189 load cleanly and a stale call
+  raises `error:{badrecord, Id}`. Full impl rated XL: requires
+  `Repr::NativeRecord` in `dreamvm-term`, GC integration, per-VM
+  `ErtsRecordEntry` table staged across code loads, module-load-time
+  registration. Trigger: a real OTP 29 consumer compiles with native
+  records (`is_native_record` always branches away in current OTP
+  stdlib). See `docs/process/opcode-coverage-audit-2026-06-06.md`.
 
 # Cross-cutting design observations
 
