@@ -65,6 +65,14 @@ members = [
     # and test-only crates are exempt via the `excluded` set in xtask.
 ]
 
+# cargo-fuzz targets require nightly Rust; exclude them from the stable
+# workspace build so `cargo build --workspace` does not fail on stable.
+# They are run explicitly via: cargo +nightly fuzz run load_bytes
+# from crates/dreamvm-loader/fuzz/.
+exclude = [
+    "crates/dreamvm-loader/fuzz",
+]
+
 [workspace.package]
 version = "0.4.0"
 edition = "2024"
