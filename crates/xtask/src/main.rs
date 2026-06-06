@@ -58,6 +58,13 @@
 //!   the pinned OTP. Verifies the reason term and class for all ten known
 //!   exception-raising scenarios (badarg, badarith, badmatch, function_clause,
 //!   case_clause, if_clause, undef, badfun, badarity, system_limit). See ADR 0008.
+//! - `gen-jiffy-oracle`   -- spot-check the committed jiffy oracle against a
+//!   real jiffy NIF compiled from source (git clone + cc). Verifies the encode/
+//!   decode entries that DREAM implements correctly and cross-checks the 6
+//!   documented divergences (EJSON vs map decode format, function_clause vs
+//!   invalid_argument, invalid_literal vs invalid_json, integer key stringify,
+//!   improper-list truncation, BigInt encode format). Skips gracefully when git
+//!   or cc are unavailable.
 //! - `gen-all-oracles`    -- run every individual gen-X-oracle spot-check and
 //!   aggregate results into a single pass/fail report. All OTP-backed oracles
 //!   are attempted regardless of earlier failures. Useful for pre-tag
@@ -148,6 +155,7 @@ fn main() {
         Some("gen-distribution-oracle") => exit_on_err(oracle::gen_distribution_oracle()),
         Some("gen-exception-oracle") => exit_on_err(oracle::gen_exception_oracle()),
         Some("gen-zlib-oracle") => exit_on_err(oracle::gen_zlib_oracle()),
+        Some("gen-jiffy-oracle") => exit_on_err(oracle::gen_jiffy_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
         Some("bif-gap-sweep") => exit_on_err(bif_gap_sweep::cmd_bif_gap_sweep()),
         Some("check-bif-duplicates") => {
@@ -222,6 +230,10 @@ fn usage() {
          known exception scenarios against pinned OTP (ADR 0008)"
     );
     eprintln!("  gen-zlib-oracle    spot-check the zlib:* oracle against pinned OTP");
+    eprintln!(
+        "  gen-jiffy-oracle   spot-check jiffy oracle vs real jiffy NIF (git clone + cc; \
+         skips gracefully if build env unavailable)"
+    );
     eprintln!("  gen-all-oracles    run every gen-X-oracle and aggregate results");
     eprintln!("  bif-gap-sweep      enumerate BIF MFAs DREAM doesn't yet implement vs OTP modules");
     eprintln!(

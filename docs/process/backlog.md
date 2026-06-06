@@ -702,7 +702,26 @@ exists, these need wiring):
 - HO BIF differential oracle (lists + maps; 16 others).
 - Atom-table differential oracle.
 - Standalone `gen-exception-oracle` xtask.
-- jiffy oracle (vs real jiffy NIF).
+- jiffy oracle (vs real jiffy NIF). DONE: `gen-jiffy-oracle` xtask lands
+  in oracle/jiffy.rs; spot-checks encode/decode basics + documents 6
+  divergences below.
+- **jiffy EJSON vs map divergence**: real jiffy decodes JSON objects as
+  `{[{K,V}]}` EJSON tuples; DREAM decodes to Erlang maps. Closing requires
+  implementing jiffy's default (EJSON) decode path and adding `return_maps`
+  option to `decode/2`. Tracked for the jiffy option-matrix sub-chunk.
+- **jiffy decode non-binary arg**: real jiffy raises `error:function_clause`;
+  DREAM raises `error:invalid_argument`. Close by matching jiffy's head-clause
+  guard pattern.
+- **jiffy invalid JSON error atom**: real jiffy raises `{Pos, invalid_literal}`
+  (among other atoms); DREAM uses `{Pos, invalid_json}`. Close by mapping
+  serde_json error categories to jiffy's error atoms.
+- **jiffy integer map key**: real jiffy stringifies integer keys
+  (e.g. `#{1 => 2}` -> `<<"{\"1\":2}">>`); DREAM raises an error. Close by
+  matching jiffy's lenient key encoding.
+- **jiffy improper list**: real jiffy truncates at the improper tail, producing
+  a valid array; DREAM raises an error. Close by matching jiffy's behavior.
+- **jiffy BigInt encode**: real jiffy returns `[<<"N">>]` (decimal string in a
+  list); DREAM raises an error. Close by matching jiffy's bignum encoding.
 - TLS handshake differential oracle (currently excluded).
 - Mailbox-ordering oracle.
 - Signal-propagation oracle.

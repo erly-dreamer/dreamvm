@@ -126,12 +126,19 @@ on; the position value is best-effort and the oracle pins only the shape.
   integer decode); and the encode/decode error paths, each pinning the exception class
   (`error`) and -- where deterministic -- the reason term. The oracle harness in
   `tests/oracle.rs` asserts the class and reason, not merely that an error occurred.
-- **Oracle gap**: `gen-jiffy-oracle` xtask spot-check is deferred to v0.4. jiffy is a
-  community NIF, not OTP-bundled; generating the oracle against a real jiffy install
-  requires building jiffy as part of the OTP toolchain (via rebar3 or mix), which is
-  out of scope for v0.3. The hand-curated oracle covers the full v0.3 BIF surface
-  (encode/1 and decode/1); the xtask live-oracle pattern would only add CI reproducibility
-  confirmation, not new functional coverage.
+- **Oracle spot-check**: `gen-jiffy-oracle` xtask in `crates/xtask/src/oracle/jiffy.rs`
+  builds jiffy from source (git clone + cc, depth-1 from davisp/jiffy) and spot-checks
+  the encode/decode entries that DREAM implements correctly. The xtask also cross-checks
+  6 documented divergences (see below) to confirm they remain stable. Skips gracefully
+  when git or cc is unavailable.
+- **Known divergences from real jiffy** (tracked in backlog for the jiffy option-matrix
+  sub-chunk):
+  1. JSON object decode: real jiffy -> `{[{K,V}]}` (EJSON); DREAM -> Erlang map.
+  2. Non-binary decode arg: real jiffy -> `error:function_clause`; DREAM -> `error:invalid_argument`.
+  3. Invalid JSON error atom: real jiffy -> `{Pos, invalid_literal}`; DREAM -> `{Pos, invalid_json}`.
+  4. Integer map key encode: real jiffy stringifies; DREAM raises an error.
+  5. Improper list encode: real jiffy truncates; DREAM raises an error.
+  6. BigInt encode: real jiffy -> `[<<"N">>]`; DREAM raises an error.
 - All oracle entries are verified in `tests/oracle.rs`.
 
 ## Runtime stance

@@ -46,10 +46,13 @@
 //!                             if_clause / undef / badfun / badarity /
 //!                             system_limit; see ADR 0008)
 //!
-//! Hand-curated oracles (no OTP spot-check generator; documented reason):
-//!   dreamvm-bif-jiffy      -- jiffy_oracle.toml   (jiffy is a community NIF,
-//!                             not OTP-bundled; live oracle generation requires
-//!                             building jiffy against OTP, deferred to v0.4)
+//! Conditionally-live oracles (require external build; skip gracefully when unavailable):
+//!   dreamvm-bif-jiffy      -- gen-jiffy-oracle     (jiffy_oracle.toml; jiffy is a
+//!                             community NIF, not OTP-bundled; builds jiffy from
+//!                             source via git clone + cc; skips gracefully when build
+//!                             toolchain unavailable; 6 documented DREAM divergences)
+//!
+//! Hand-curated oracles (no spot-check generator):
 //!   dreamvm-distribution   -- no static oracle file; conformance tested via
 //!                             live-node round-trip integration tests (C2+)
 //!   dreamvm-node           -- no static oracle file; same rationale as above
@@ -59,8 +62,8 @@
 use super::{
     gen_application_oracle, gen_asn1_oracle, gen_bif_oracle, gen_code_server_oracle,
     gen_counters_oracle, gen_crypto_oracle, gen_ets_oracle, gen_exception_oracle, gen_gc_oracle,
-    gen_interp_oracle, gen_lists_oracle, gen_logger_oracle, gen_mailbox_oracle, gen_maps_oracle,
-    gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle, gen_zlib_oracle,
+    gen_interp_oracle, gen_jiffy_oracle, gen_lists_oracle, gen_logger_oracle, gen_mailbox_oracle,
+    gen_maps_oracle, gen_persistent_term_oracle, gen_pg_oracle, gen_process_oracle, gen_zlib_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -123,6 +126,10 @@ pub fn gen_all_oracles() -> Result<(), String> {
             "dreamvm-error",
             gen_exception_oracle,
         ),
+        // gen-jiffy-oracle: conditionally-live; skips gracefully when build
+        // toolchain (git + cc) is unavailable. Included here so it surfaces in
+        // the summary report when the tools are present.
+        ("gen-jiffy-oracle", "dreamvm-bif-jiffy", gen_jiffy_oracle),
     ];
 
     let mut runs: Vec<OracleRun> = Vec::with_capacity(generators.len());
@@ -155,11 +162,7 @@ pub fn gen_all_oracles() -> Result<(), String> {
     eprintln!();
 
     // Hand-curated / deferred oracles -- informational only.
-    eprintln!("Hand-curated oracles (no OTP spot-check; see ADR 0008):");
-    eprintln!(
-        "  dreamvm-bif-jiffy     -- jiffy_oracle.toml (22 entries; \
-         gen-jiffy-oracle deferred to v0.4: jiffy is not OTP-bundled)"
-    );
+    eprintln!("Hand-curated oracles (no spot-check generator; see ADR 0008):");
     eprintln!(
         "  dreamvm-distribution  -- no static oracle; \
          conformance via live-node round-trip (C2+)"
@@ -168,6 +171,10 @@ pub fn gen_all_oracles() -> Result<(), String> {
         "  dreamvm-node          -- no static oracle; \
          same rationale as dreamvm-distribution"
     );
+    eprintln!(
+        "  dreamvm-bif-jiffy     -- gen-jiffy-oracle included in the table above; \
+         skips gracefully when git/cc unavailable (see jiffy.rs for 6 divergences)"
+    );
     eprintln!();
 
     let pass_count = runs.iter().filter(|r| r.result.is_ok()).count();
@@ -175,8 +182,9 @@ pub fn gen_all_oracles() -> Result<(), String> {
 
     if fail_count == 0 {
         eprintln!(
-            "gen-all-oracles: all {pass_count} OTP-backed oracles PASS; \
-             3 hand-curated oracles documented above"
+            "gen-all-oracles: all {pass_count} oracles PASS \
+             (gen-jiffy-oracle skips gracefully when build env unavailable); \
+             2 fully hand-curated oracles documented above"
         );
         Ok(())
     } else {
