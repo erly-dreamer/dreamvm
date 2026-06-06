@@ -1,41 +1,28 @@
-%% inets boot + httpd listen probe (v0.6 re-probe, steps 1-3).
+%% inets boot + httpd listen + httpc round-trip probe (v0.6 re-probe, steps 1-4).
 %%
 %% Steps covered:
-%%   1. application:ensure_all_started(inets) -- supervisor tree:
-%%         inets_sup -> httpc_sup -> httpc_profile_sup -> httpc_manager
-%%         httpd_sup (empty at start).
-%%   2. inets:start(httpd, Config) -- start an httpd instance on port 0
-%%         (OS assigns a free port).
+%%   1. application:ensure_all_started(inets) -- supervisor tree.
+%%   2. inets:start(httpd, Config) -- httpd instance on port 0.
 %%   3. httpd:info(Pid, [port]) -- read back the bound port.
-%%   4. gen_tcp:connect to the port -- confirm httpd is accepting connections.
-%%   5. application:stop(inets) -- clean teardown.
+%%   4. httpc:request/4 -- full HTTP client round-trip to the local httpd.
 %%
-%% Step 4 (full httpc round-trip) is blocked; see the investigation doc.
+%% Step 4 uses an explicit ssl option to bypass public_key:cacerts_get().
+%% The probe target is http:// (not https://), so ssl options are ignored by
+%% httpc_handler when connecting -- this is correct BEAM semantics.
 %%
-%% Prerequisites (satisfied by the Rust harness):
-%%   - kernel already started (application_controller + kernel_sup running).
-%%   - ssl NOT required: application:start/1 skips ensure_all_started(ssl).
-%%
-%% Config discipline (avoids file_server_2 on the critical path during start):
-%%   - {server_name, "dream-probe"}: avoids net_adm:localhost() -> /etc/resolv.conf.
-%%   - {mime_types, [{"html","text/html"}]}: avoids filelib:is_file(MimePath).
-%%   - {document_root, "/tmp"}: exists, not read during init.
-%%   - {server_root, "/tmp"}: same.
+%% Root blockers resolved by this commit:
+%%   - erlang:alias/0,1 dispatch (intercepted in dispatch_runtime_bif)
+%%   - gen_tcp:connect/4 missing native BIF (added; httpc_handler uses the 4-arg form)
 %%
 %% OTP source authority: ~/github/erlang/otp/lib/inets/ (OTP 29.0.1 / inets-9.7).
 -module(inets_probe).
 -export([run/0]).
 
 run() ->
-    %% Step 1: start the inets application (supervisor tree only; no httpd yet).
-    %% Use ensure_all_started/1 so stdlib (inets's declared dependency) is
-    %% started first.  This does NOT pull in ssl because inets:start/1 (with an
-    %% argument) is the one that calls ensure_all_started(ssl); the .app file's
-    %% dependency list does not include ssl.
+    %% Step 1: start inets supervisor tree.
     {ok, _Started} = application:ensure_all_started(inets),
 
-    %% Step 2: start an httpd instance on a free port.
-    %% {port, 0} -> OS assigns; read back via httpd:info/2.
+    %% Step 2: start httpd on a free port.
     {ok, Pid} = inets:start(httpd, [
         {port, 0},
         {server_name, "dream-probe"},
@@ -46,21 +33,31 @@ run() ->
     ]),
 
     %% Step 3: read back the OS-assigned port.
-    %% httpd:info(Pid, [port]) returns a proplist [{port, N}], not {ok, [{port, N}]}.
-    %% OTP source: httpd.erl:1123 -> httpd_conf:get_config/4.
     [{port, Port}] = httpd:info(Pid, [port]),
     true = is_integer(Port),
     true = Port > 0,
 
-    %% Steps 1-3 pass: inets boots, httpd starts, and the OS-assigned port is
-    %% readable.  Port > 0 proves gen_tcp:listen/2 succeeded inside httpd.
+    %% Step 4: httpc:request/4 with explicit ssl option to skip cacerts loading.
+    %% httpc:request/1 triggers public_key:cacerts_get() via the lazy ssl default.
+    %% For an http:// URL, ssl options are ignored during the actual TCP connection;
+    %% providing {ssl, [{verify, verify_none}]} avoids the cacerts codepath while
+    %% preserving correct BEAM semantics for the probe target (plain HTTP).
     %%
-    %% Step 4 (httpc:request round-trip) is blocked by error:undefined from
-    %% httpc:handle_request; see docs/process/inets-probe-investigation.md.
-    %%
-    %% Note: application:stop(inets) is omitted -- httpd_acceptor processes block
-    %% on gen_tcp:accept/2, and async teardown in DREAM may stall the boot driver.
-    %% The probe asserts the green-state contract: inets starts and httpd listens.
-
-    io:format("inets_probe: PASS (inets started, httpd listening, port=~w)~n", [Port]),
-    ok.
+    %% OTP: httpc:http_options_default/0 uses {value_lazy, SslOptsLazyFn} for the
+    %% ssl option; when the user provides {ssl, Opts} in HttpOptions, the lazy
+    %% evaluator is NOT called (httpc.erl:1393-1420, httpc.erl:1487).
+    Url = lists:flatten(io_lib:format("http://127.0.0.1:~w/", [Port])),
+    io:format("inets_probe: step 4 httpc:request ~p~n", [Url]),
+    HttpOptions = [{ssl, [{verify, verify_none}]}],
+    Result = httpc:request(get, {Url, []}, HttpOptions, []),
+    io:format("inets_probe: httpc result: ~p~n", [Result]),
+    case Result of
+        {ok, {{_Version, Code, _Reason}, _Headers, _Body}} when Code >= 200, Code < 500 ->
+            io:format("inets_probe: PASS (inets started, httpd listening, port=~w, HTTP ~w)~n",
+                      [Port, Code]),
+            ok;
+        {ok, Other} ->
+            error({httpc_unexpected_ok, Other});
+        {error, Reason} ->
+            error({httpc_error, Reason})
+    end.

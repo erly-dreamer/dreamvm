@@ -14,7 +14,7 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::tcp::{
-    bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim,
+    bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
     bif_controlling_process_2_shim, bif_getopts_2_shim, bif_inet_close_1_shim, bif_listen_2_shim,
     bif_peername_1_shim, bif_port_1_shim, bif_prim_inet_async_accept_2_shim, bif_recv_2_shim,
     bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_sockname_1_shim,
@@ -110,11 +110,12 @@ pub struct BifEntry {
 
 /// The v0.4 static BIF registry for `gen_tcp:*` and `inet:*`.
 ///
-/// BIFs shipped at v0.4:
+/// BIFs shipped at v0.4 / added in v0.6 inets probe work:
 /// - `gen_tcp:listen/2`   -- bind + listen.
 /// - `gen_tcp:accept/1`   -- accept (blocks; v0.4 synchronous stance).
 /// - `gen_tcp:accept/2`   -- accept with timeout.
 /// - `gen_tcp:connect/3`  -- outbound connect.
+/// - `gen_tcp:connect/4`  -- outbound connect with timeout (added v0.6: httpc_handler uses the 4-arg form).
 /// - `gen_tcp:send/2`     -- send bytes.
 /// - `gen_tcp:recv/2`     -- receive bytes.
 /// - `gen_tcp:recv/3`     -- receive bytes with timeout.
@@ -128,10 +129,7 @@ pub struct BifEntry {
 /// - `inet:port/1`        -- local port number.
 /// - `inet:close/1`       -- close any inet socket (TCP, TCP listener, or UDP).
 ///
-/// Deferred from v0.4:
-/// - `gen_tcp:connect/4`  -- outbound connect with timeout. Engineering reason:
-///   the timeout path requires the same async-timeout machinery as accept/2;
-///   deferred to keep connect/3 simple at v0.4.
+/// Deferred:
 /// - `gen_udp:*`          -- UDP sockets. Not required for Phoenix HTTP/WS.
 /// - `gen_sctp:*`         -- SCTP. Out of v0.4 domain.
 /// - `:socket` API        -- lower-level NIF socket API; not required for
@@ -166,6 +164,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: 30,
         func: bif_connect_3_shim,
+    },
+    BifEntry {
+        module: "gen_tcp",
+        function: "connect",
+        arity: 4,
+        cost: 30,
+        func: bif_connect_4_shim,
     },
     BifEntry {
         module: "gen_tcp",

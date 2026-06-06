@@ -466,7 +466,9 @@ first real gap so we can measure it precisely.
 | `dets:*` | NOT on critical path for default profile |
 | `error_logger:error_report/1` | GREEN -- auto-load handles it |
 | `erlang:alias/0,1` dispatch | FIXED: intercepted in `dispatch_runtime_bif` |
-| `httpc:handle_request/9` `error:undefined` | OPEN: root cause under investigation |
+| `gen_tcp:connect/4` native BIF | FIXED: added alongside connect/3 (httpc_handler uses 4-arg form) |
+| `public_key:cacerts_get()` / `pubkey_os_cacerts` | BLOCKED: `failed_load_cacerts, enoent`; separate from httpc HTTP round-trip (only needed for HTTPS). Probe bypasses via explicit `{ssl, [{verify, verify_none}]}` option. |
+| `httpc:handle_request/9` round-trip | IN-PROGRESS: connect/4 fix landed; scheduler slot budget may limit probe in debug mode |
 
 ---
 
@@ -495,35 +497,69 @@ The re-probe after `file_server_2` landed confirmed:
 `crates/dreamvm/tests/inets_probe.rs` covers steps 1-3 and runs on the
 regular gate (`just preflight`).
 
-### Remaining blocker: httpc round-trip
+### Blocker sequence (2026-06-06 debugging session)
 
-`httpc:request(Url)` raises `error:undefined` from within `httpc:handle_request/9`.
-Investigation:
+The probe was instrumented step-by-step to identify the chain:
 
-- `erlang:alias/0` is called from `httpc.erl:request_options_defaults/0`
-  (line 1567 OTP 29). DREAM's PROCESS_BIF_REGISTRY lookup is NOT reached for
-  this call (root cause unclear -- autoload of `erlang.beam` may intercept
-  before the PROCESS_BIF_REGISTRY fallback).
-- `erlang:nif_error(undefined)` (the C-BIF stub in `erlang.beam`) raises
-  `error:undefined` from within `erlang:alias/0`.
-- A partial fix was added: `dispatch_runtime_bif` intercepts `alias/0,1` and
-  `unalias/1` before the module-table fallback. From the `inets_probe` process
-  directly, `erlang:alias([])` now works correctly.
-- Despite the intercept, `httpc:handle_request` still raises `error:undefined`.
-  The intercept may not fire for calls from within `erlang.beam`'s own body
-  (the stub calls `nif_error` internally -- an intra-module call, not `call_ext`).
-- Root cause is still under investigation. See backlog.
+#### B1 (FIXED): `erlang:alias/0,1` nif_error stub (alias intercept)
 
-### Next step for httpc
+The `erlang:alias/0` stub in `erlang.beam` calls `alias/1` via `call_ext_only`,
+which calls `nif_error(undefined)`. The `dispatch_runtime_bif` intercept landed
+in #212 fires for external calls to `erlang:alias/0,1`, bypassing the stub.
+After the fix, `httpc:request/1` progresses past the alias step.
 
-Identify why `error:undefined` persists after the alias intercept. The
-stacktrace `[{httpc, handle_request, 9, []}]` truncates to a single frame,
-making it difficult to pinpoint the exact call site. Options:
-1. Add Erlang-level `try-catch` at each step of `handle_request` to narrow.
-2. Check if another function besides `alias()` calls `nif_error(undefined)`.
-3. Verify that `proc_lib:start_link` correctly sets `$ancestors` for
-   `httpc_manager` so `is_inets_manager()` returns `true` (avoiding the
-   `httpc_handler_sup:start_child` path that needs `whereis` to succeed).
+#### B2: `{failed_load_cacerts, enoent}` from `httpc:handle_request`
+
+The real blocker after the alias fix: `httpc:request/1` with no explicit ssl
+option evaluates the lazy ssl default `ssl_verify_host_options(true)` which
+calls `public_key:cacerts_get()` -> `pubkey_os_cacerts:get/0` -> `load()` ->
+tries each path in `linux_paths()`. Although `/etc/ssl/certs/ca-certificates.crt`
+exists and `file:read_file_info` returns `{ok, #file_info{}}` from the boot
+process, `pubkey_os_cacerts:load_from_file` returns `{error, enoent}`. The
+catch-all in `load_from_file/1` hides the actual sub-failure (likely in
+`pubkey_pem:decode` or `public_key:pkix_decode_cert`).
+
+**Probe bypass:** Use `httpc:request/4` with explicit `[{ssl, [{verify,
+verify_none}]}]` to skip the cacerts loading. For HTTP (not HTTPS) targets,
+ssl options are ignored during the actual connection. This is correct BEAM
+semantics for plain HTTP.
+
+**TODO (separate item):** Debug `pubkey_os_cacerts` failure. The catch-all in
+`load_from_file` hides the root cause. Options: add DREAM-level tracing for
+the pubkey/asn1 decode path; or check if `persistent_term:put` fails for the
+`pubkey_os_cacerts` module key.
+
+#### B3 (FIXED): `gen_tcp:connect/4` missing native BIF
+
+After bypassing the cacerts step, `httpc_handler:init/1` calls:
+```
+http_transport:connect(ip_comm, {"127.0.0.1", Port}, Opts, Timeout)
+  gen_tcp:connect("127.0.0.1", Port, Opts, Timeout)   -- 4-arg form
+```
+
+`gen_tcp:connect/4` was NOT wired as a DREAM native BIF. The 4-arg form
+falls through to auto-loaded `gen_tcp.beam`, which calls `inet:gen_tcp_module`,
+`inet:start_timer`, then `gen_tcp:connect1` which goes through `inet:getaddr`
+-> `gethostbyname_tm` -> `inet_gethost_native`. The `inet_gethost_native`
+server tries to open a port to the `inet_gethost` binary via
+`init:get_argument(bindir)` which is not set in DREAM's boot environment.
+Result: `{badmatch, error}` crash in `inet_gethost_native:do_open_port/2`.
+
+**Fix:** Implement `gen_tcp:connect/4` as a native BIF with timeout support
+(via `tokio::time::timeout`), identical to `connect/3` but with an additional
+milliseconds-or-infinity timeout argument. Added to `dreamvm-bif-inet::tcp`
+and registered in `dreamvm-bif-inet::dispatch`.
+
+#### Current state (after connect/4 fix)
+
+The probe reaches `httpc:request/4` and connects successfully. The httpd
+acceptor wakes from its `gen_tcp:accept` trap, processes the HTTP request, and
+sends a response. The probe is now in the scheduler loop waiting for the
+`{AliasRef, {http, ...}}` reply from `httpc_handler`.
+
+The probe may be slow (debug BEAM, many OTP gen_server message-passing steps)
+or may have a remaining scheduler issue. The test has a large slot budget
+(100M slots) to accommodate the complexity.
 
 ---
 
@@ -533,6 +569,13 @@ making it difficult to pinpoint the exact call site. Options:
 
 2. **DONE -- Steps 1-3** green. Acceptance test in `inets_probe.rs`.
 
-3. **Next -- httpc round-trip**. Root cause: `error:undefined` from
-   `httpc:handle_request`. See "Remaining blocker" above for the investigation
-   state.
+3. **DONE -- `erlang:alias/0,1`** intercepted. Fixed in #212.
+
+4. **DONE -- `gen_tcp:connect/4`** native BIF added. httpc_handler can connect.
+
+5. **Next -- httpc round-trip completes.** The probe reaches the TCP connect
+   step. Monitor whether the full round-trip completes in the expanded slot
+   budget. If it times out, profile which process consumes the most slots.
+
+6. **Deferred -- `pubkey_os_cacerts` cacerts loading.** Required for HTTPS
+   but not for the HTTP probe. Debug `load_from_file` failure separately.

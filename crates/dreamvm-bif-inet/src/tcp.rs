@@ -879,16 +879,121 @@ pub fn bif_connect_3(
                 ok_tuple(Term::resource(rref))
             }
             Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
+            // connect/3 has no timeout: this arm is unreachable but required for exhaustiveness.
+            Err(ConnectError::Timeout) => error_tuple(Term::atom(atom_timeout())),
             Err(ConnectError::Io(e)) => error_tuple(io_error_term(&e)),
         }
     })
 }
 
-/// Outcome of a `connect/3` attempt: either an I/O error from the OS connect or
-/// a DNS resolution miss (mapped to `nxdomain`).
+/// `gen_tcp:connect(Host, Port, Opts, Timeout) -> {ok, Socket} | {error, Reason}`
+///
+/// The 4-arg form is identical to `connect/3` except for an explicit timeout.
+/// `Timeout` is a non-negative integer (milliseconds) or the atom `infinity`.
+///
+/// OTP: `lib/kernel/src/gen_tcp.erl:connect/4` (lines 576-598).
+/// The OTP implementation calls `inet:start_timer/1`, `gen_tcp:connect1/4`,
+/// and `inet:stop_timer/1` -- all of which go through `inet_gethost_native`
+/// for hostname resolution. DREAM replaces the full chain with a native
+/// tokio-backed connect (same as `connect/3`) plus an optional
+/// `tokio::time::timeout` wrapper for the millisecond form.
+///
+/// OTP source: `lib/kernel/src/gen_tcp.erl:connect/3,4`.
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "connect", arity = 4, cost = 30)]
+pub fn bif_connect_4(
+    host_term: Term,
+    port_term: Term,
+    _opts: Term,
+    timeout_term: Term,
+) -> Result<BifReturn, Exception> {
+    let host = parse_connect_host(&host_term)?;
+
+    let port: u16 = match &port_term.0 {
+        Repr::Int(n) if (1..=65535).contains(n) => *n as u16,
+        _ => return Err(badarg()),
+    };
+
+    // Timeout: `infinity` or non-negative integer milliseconds.
+    // OTP: `lib/kernel/src/inet.erl:start_timer/1` -- infinity stays as-is;
+    // integer ms is a deadline for the entire connect operation.
+    let timeout_ms: Option<u64> = match &timeout_term.0 {
+        Repr::Atom(a) if a.atom().as_str() == "infinity" => None,
+        Repr::Int(n) if *n >= 0 => Some(*n as u64),
+        _ => return Err(badarg()),
+    };
+
+    let owner = async_bif::owning_pid_attribution();
+
+    trap_io(async move {
+        let connect_fut = async {
+            match host {
+                ConnectHost::Ip(ip) => tokio::net::TcpStream::connect(SocketAddr::new(ip, port))
+                    .await
+                    .map_err(ConnectError::Io),
+                ConnectHost::Name(name) => {
+                    match tokio::net::lookup_host((name.as_str(), port)).await {
+                        Ok(it) => {
+                            let addrs: Vec<SocketAddr> = it.collect();
+                            if addrs.is_empty() {
+                                Err(ConnectError::NxDomain)
+                            } else {
+                                let mut last_err = None;
+                                let mut connected = None;
+                                for addr in addrs {
+                                    match tokio::net::TcpStream::connect(addr).await {
+                                        Ok(s) => {
+                                            connected = Some(s);
+                                            break;
+                                        }
+                                        Err(e) => last_err = Some(e),
+                                    }
+                                }
+                                match connected {
+                                    Some(s) => Ok(s),
+                                    None => Err(ConnectError::Io(
+                                        last_err.expect("non-empty addr list had an error"),
+                                    )),
+                                }
+                            }
+                        }
+                        Err(_) => Err(ConnectError::NxDomain),
+                    }
+                }
+            }
+        };
+
+        let result: Result<tokio::net::TcpStream, ConnectError> = match timeout_ms {
+            None => connect_fut.await,
+            Some(ms) => {
+                match tokio::time::timeout(std::time::Duration::from_millis(ms), connect_fut).await
+                {
+                    Ok(r) => r,
+                    Err(_elapsed) => Err(ConnectError::Timeout),
+                }
+            }
+        };
+
+        match result {
+            Ok(stream) => {
+                let state = Resource::new(SocketState::new(stream, owner));
+                let (_key, rref) = register_socket(state);
+                ok_tuple(Term::resource(rref))
+            }
+            Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
+            Err(ConnectError::Timeout) => error_tuple(Term::atom(atom_timeout())),
+            Err(ConnectError::Io(e)) => error_tuple(io_error_term(&e)),
+        }
+    })
+}
+
+/// Outcome of a `connect/3,4` attempt.
 enum ConnectError {
+    /// OS-level I/O error.
     Io(std::io::Error),
+    /// DNS resolution returned no addresses.
     NxDomain,
+    /// `connect/4` timeout elapsed before the connection was established.
+    Timeout,
 }
 
 /// A parsed `connect/3` host: either a concrete IP literal (no DNS needed) or a
