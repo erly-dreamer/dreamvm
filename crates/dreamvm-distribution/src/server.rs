@@ -79,8 +79,12 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::ProcessTable;
-use erly_erldist_tls_tokio::{TlsAcceptOptions, bind as tls_bind};
-use erly_erldist_tokio::{AcceptOptions, HandshakeIdentity, HandshakeRole, bind};
+use erly_erldist_tls_tokio::{
+    TlsAcceptOptions, bind as tls_bind, bind_without_epmd as tls_bind_without_epmd,
+};
+use erly_erldist_tokio::{
+    AcceptOptions, HandshakeIdentity, HandshakeRole, bind, bind_without_epmd,
+};
 use erly_symbols::NodeName;
 
 use crate::client::{PeerConnection, default_dflags, poll_peer};
@@ -308,6 +312,53 @@ impl DistServer {
                     ..TlsAcceptOptions::default()
                 };
                 let listener = tls_bind(&self.identity, &self.cookie, listen_addr, options).await?;
+                Ok(listener.into())
+            }
+        }
+    }
+
+    /// Bind a distribution listener on `listen_addr` **without** EPMD registration.
+    ///
+    /// Used in `ERL_DIST_PORT` mode: the node binds the fixed port and accepts
+    /// inbound connections directly, without registering with EPMD. Peers that
+    /// also know the port can connect without an EPMD lookup; cluster discovery
+    /// happens via DNS headless-service or a side-channel (not EPMD).
+    ///
+    /// The returned `DistListenerHandle` wraps a `DistListenerNoEpmd` (no
+    /// `EpmdRegistration`), so dropping it closes only the bound socket; EPMD is
+    /// not contacted.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl::start_protos_no_epmd/1` (OTP 23+):
+    /// when `ERL_DIST_PORT` is set the node calls `inet_tcp_dist:listen/2` without
+    /// following up with `erl_epmd:register_node/2`.
+    pub async fn bind_without_epmd(
+        &self,
+        listen_addr: SocketAddr,
+    ) -> Result<DistListenerHandle, DistError> {
+        match &self.tls {
+            None => {
+                let options = AcceptOptions {
+                    // epmd_address is not used for bind_without_epmd but keep a
+                    // coherent value in case AcceptOptions is inspected.
+                    epmd_address: self.epmd_addr,
+                    ..AcceptOptions::default()
+                };
+                let listener =
+                    bind_without_epmd(&self.identity, &self.cookie, listen_addr, options).await?;
+                Ok(listener.into())
+            }
+            Some(tls) => {
+                let options = TlsAcceptOptions {
+                    epmd_address: self.epmd_addr,
+                    tls: tls.build_server()?,
+                    ..TlsAcceptOptions::default()
+                };
+                let listener =
+                    tls_bind_without_epmd(&self.identity, &self.cookie, listen_addr, options)
+                        .await
+                        .map_err(DistError::from)?;
                 Ok(listener.into())
             }
         }

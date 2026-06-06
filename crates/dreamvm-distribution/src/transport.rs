@@ -46,9 +46,9 @@
 
 use std::time::Duration;
 
-use erly_erldist_tls_tokio::{TlsDistConnection, TlsDistListener};
+use erly_erldist_tls_tokio::{TlsDistConnection, TlsDistListener, TlsDistListenerNoEpmd};
 use erly_erldist_tokio::{
-    AsyncAdapter, DFlags, DistConnection, DistEvent, DistListener, DistMessage,
+    AsyncAdapter, DFlags, DistConnection, DistEvent, DistListener, DistListenerNoEpmd, DistMessage,
 };
 
 use crate::error::DistError;
@@ -172,39 +172,63 @@ impl From<TlsDistConnection> for DistTransport {
     }
 }
 
-/// A bound, EPMD-registered distribution listener: plaintext or TLS.
+/// A bound distribution listener: EPMD-registered (plaintext or TLS) or
+/// ERL_DIST_PORT no-EPMD (plaintext or TLS).
 ///
-/// The acceptor-side analogue of [`DistTransport`]: it wraps either erly
-/// listener type and exposes the transport-blind accept surface the node
+/// The acceptor-side analogue of [`DistTransport`]: it wraps one of four erly
+/// listener types and exposes a transport-blind accept surface the node
 /// coordinator drives. Each `accept` yields a [`DistTransport`] whose arm
 /// matches the listener's, so an accepted TLS peer and an accepted plaintext
-/// peer both flow into the same `PeerConnection`. Like the erly listeners, this
-/// *holds* the EPMD registration for its lifetime; dropping it deregisters the
-/// node.
+/// peer both flow into the same `PeerConnection`.
+///
+/// The EPMD-registered variants (`Plain`/`Tls`) *hold* the EPMD registration
+/// for their lifetime; dropping them deregisters the node. The no-EPMD variants
+/// (`PlainNoEpmd`/`TlsNoEpmd`) hold only the bound TCP socket; EPMD is not
+/// contacted at all.
+///
+/// The `creation` accessor returns the EPMD-assigned creation for the
+/// EPMD-registered arms, and a fixed placeholder (`1`) for the no-EPMD arms
+/// (no external service assigns a creation in that mode; OTP's `ERL_DIST_PORT`
+/// path also uses creation `1` as the static value). The fixed creation is
+/// correct for a single-incarnation k8s container: creation distinguishes node
+/// restarts, and a fixed-port container is replaced, not restarted in place.
 pub enum DistListenerHandle {
-    /// A plaintext TCP listener (C1/C2).
+    /// A plaintext TCP listener, EPMD-registered (C1/C2).
     Plain(Box<DistListener>),
-    /// A TLS listener (C5).
+    /// A TLS listener, EPMD-registered (C5).
     Tls(Box<TlsDistListener>),
+    /// A plaintext TCP listener, no EPMD registration (ERL_DIST_PORT mode).
+    PlainNoEpmd(Box<DistListenerNoEpmd>),
+    /// A TLS listener, no EPMD registration (ERL_DIST_PORT + TLS).
+    TlsNoEpmd(Box<TlsDistListenerNoEpmd>),
 }
 
 impl DistListenerHandle {
-    /// The port registered with EPMD.
+    /// The listen port (EPMD-registered or directly bound).
+    ///
+    /// For EPMD-registered listeners this is the port EPMD recorded; for no-EPMD
+    /// listeners it is the actual bound port.
     pub fn epmd_registered_port(&self) -> u16 {
         match self {
             DistListenerHandle::Plain(l) => l.epmd_registered_port(),
             DistListenerHandle::Tls(l) => l.epmd_registered_port(),
+            DistListenerHandle::PlainNoEpmd(l) => l.listen_port(),
+            DistListenerHandle::TlsNoEpmd(l) => l.listen_port(),
         }
     }
 
-    /// The creation value EPMD assigned to this node at registration.
+    /// The node creation for this listener.
     ///
-    /// `bind` adopts the EPMD-assigned creation into the listener's handshake
-    /// identity (so accepted connections advertise it); this accessor surfaces
-    /// the same value to the node coordinator (`dreamvm-node`). It is the
-    /// creation a peer embeds in pids/ports/refs minted for this node, so the
-    /// peer can tell a reference from this incarnation apart from one minted by a
-    /// prior incarnation of the same node name.
+    /// For EPMD-registered listeners this is the creation value EPMD assigned in
+    /// the `ALIVE2_X_RESP`. `bind` adopts that value into the acceptor's handshake
+    /// identity so accepted connections advertise it; it is the creation a peer
+    /// embeds in pids/ports/refs minted for this node.
+    ///
+    /// For no-EPMD listeners (ERL_DIST_PORT mode) there is no external service to
+    /// assign a creation; this returns the fixed placeholder `1`. OTP's own
+    /// `ERL_DIST_PORT` path uses creation `1` for the same reason: a
+    /// fixed-port container is typically replaced rather than restarted in place,
+    /// so a static creation is the correct single-incarnation value.
     ///
     /// # OTP citation
     ///
@@ -217,12 +241,26 @@ impl DistListenerHandle {
         match self {
             DistListenerHandle::Plain(l) => l.creation(),
             DistListenerHandle::Tls(l) => l.creation(),
+            // No EPMD to assign a creation; use the static placeholder that OTP
+            // uses for ERL_DIST_PORT nodes (creation=1, single incarnation).
+            DistListenerHandle::PlainNoEpmd(_) | DistListenerHandle::TlsNoEpmd(_) => 1,
         }
     }
 
     /// Whether this listener accepts TLS connections.
     pub fn is_tls(&self) -> bool {
-        matches!(self, DistListenerHandle::Tls(_))
+        matches!(
+            self,
+            DistListenerHandle::Tls(_) | DistListenerHandle::TlsNoEpmd(_)
+        )
+    }
+
+    /// Whether this listener was bound without EPMD registration.
+    pub fn is_epmd_bypassed(&self) -> bool {
+        matches!(
+            self,
+            DistListenerHandle::PlainNoEpmd(_) | DistListenerHandle::TlsNoEpmd(_)
+        )
     }
 
     /// Accept and fully establish the next inbound connection (TLS handshake,
@@ -231,6 +269,8 @@ impl DistListenerHandle {
         match self {
             DistListenerHandle::Plain(l) => Ok(l.accept().await?.into()),
             DistListenerHandle::Tls(l) => Ok(l.accept().await?.into()),
+            DistListenerHandle::PlainNoEpmd(l) => Ok(l.accept().await?.into()),
+            DistListenerHandle::TlsNoEpmd(l) => Ok(l.accept().await?.into()),
         }
     }
 
@@ -246,6 +286,21 @@ impl DistListenerHandle {
                 Ok(l.accept_with_timeout(timeout).await?.map(Into::into))
             }
             DistListenerHandle::Tls(l) => Ok(l.accept_with_timeout(timeout).await?.map(Into::into)),
+            DistListenerHandle::PlainNoEpmd(l) => {
+                Ok(l.accept_with_timeout(timeout).await?.map(Into::into))
+            }
+            // TlsDistListenerNoEpmd does not expose `accept_with_timeout`;
+            // wrap the accept in a tokio timeout, the same pattern used in
+            // `DistTransport::poll_with_timeout` for the TLS poll path.
+            // The `accept` future is cancel-safe (no bytes are consumed until
+            // the full accept completes) so dropping an in-progress accept on
+            // timeout loses nothing.
+            DistListenerHandle::TlsNoEpmd(l) => {
+                match tokio::time::timeout(timeout, l.accept()).await {
+                    Ok(res) => Ok(Some(res.map_err(DistError::from)?.into())),
+                    Err(_elapsed) => Ok(None),
+                }
+            }
         }
     }
 }
@@ -259,5 +314,17 @@ impl From<DistListener> for DistListenerHandle {
 impl From<TlsDistListener> for DistListenerHandle {
     fn from(l: TlsDistListener) -> Self {
         DistListenerHandle::Tls(Box::new(l))
+    }
+}
+
+impl From<DistListenerNoEpmd> for DistListenerHandle {
+    fn from(l: DistListenerNoEpmd) -> Self {
+        DistListenerHandle::PlainNoEpmd(Box::new(l))
+    }
+}
+
+impl From<TlsDistListenerNoEpmd> for DistListenerHandle {
+    fn from(l: TlsDistListenerNoEpmd) -> Self {
+        DistListenerHandle::TlsNoEpmd(Box::new(l))
     }
 }

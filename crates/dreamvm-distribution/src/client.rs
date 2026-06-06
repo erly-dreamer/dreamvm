@@ -30,10 +30,12 @@ use dreamvm_process::ProcessTable;
 // `DistEvent` from `erly_erldist_tokio` is the wire-level event (Message / Closed / Tick).
 use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Term};
-use erly_erldist_tls_tokio::{TlsConnectOptions, connect as tls_connect};
+use erly_erldist_tls_tokio::{
+    TlsConnectOptions, connect as tls_connect, connect_at as tls_connect_at,
+};
 use erly_erldist_tokio::{
     ConnectOptions, DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole,
-    MonitorTarget, connect,
+    MonitorTarget, connect, connect_at,
 };
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
@@ -1160,6 +1162,78 @@ impl DistClient {
                 tls_connect(&self.identity, &peer_name, &self.cookie, &options)
                     .await?
                     .into()
+            }
+        };
+
+        let peer_creation = conn.peer_creation();
+        let negotiated_flags = conn.negotiated_flags();
+        let local_creation = self.identity.creation();
+
+        Ok(PeerConnection {
+            conn,
+            peer_creation,
+            local_creation,
+            negotiated_flags,
+            dist_links: DistLinkTable::new(),
+            dist_monitors: DistMonitorTable::new(),
+            local_monitors: DistLocalMonitorTable::new(),
+        })
+    }
+
+    /// Dial a remote node by connecting directly to a known address, bypassing EPMD.
+    ///
+    /// Like [`connect_peer`](Self::connect_peer) but skips the EPMD `port_please`
+    /// lookup and connects directly to `peer_addr`. Used in `ERL_DIST_PORT` mode,
+    /// where every node in the cluster listens on a fixed port: the caller
+    /// constructs `peer_addr` as `peer_host:ERL_DIST_PORT` and dials directly.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl::setup_connection/3` (OTP 23+): when
+    /// `ERL_DIST_PORT` is set, `inet_tcp_dist:setup/5` is called with a
+    /// pre-computed `{Ip, Port}` pair rather than asking EPMD for the port.
+    pub async fn connect_peer_at(
+        &self,
+        peer_node: &str,
+        peer_addr: SocketAddr,
+    ) -> Result<PeerConnection, DistError> {
+        let peer_name = NodeName::parse(peer_node).map_err(|_| {
+            DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
+                name: peer_node.to_string(),
+            })
+        })?;
+
+        let options_no_epmd = ConnectOptions {
+            epmd_address: self.epmd_addr,
+            ..ConnectOptions::default()
+        };
+
+        let conn: DistTransport = match &self.tls {
+            None => connect_at(
+                peer_addr,
+                &self.identity,
+                &peer_name,
+                &self.cookie,
+                &options_no_epmd,
+            )
+            .await?
+            .into(),
+            Some(tls) => {
+                let tls_options = TlsConnectOptions {
+                    epmd_address: self.epmd_addr,
+                    tls: tls.build_client()?,
+                    ..TlsConnectOptions::default()
+                };
+                tls_connect_at(
+                    peer_addr,
+                    &self.identity,
+                    &peer_name,
+                    &self.cookie,
+                    &tls_options,
+                )
+                .await
+                .map_err(DistError::from)?
+                .into()
             }
         };
 

@@ -1067,18 +1067,17 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
     let mut node = DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
         .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
-        .with_visibility(true);
+        .with_visibility(true)
+        .with_erl_dist_port(config.dist.erl_dist_port);
 
     // C5: enable TLS distribution when dream.toml [dist] carried TLS material.
     if let Some(tls_params) = &config.dist.tls {
         node = node.with_tls(build_tls_config(tls_params));
     }
 
-    // Bind the dist listener + register with EPMD. Port precedence (highest
-    // first):
-    //   1. `ERL_DIST_PORT` env var (container deployments -- fixed port,
-    //      logged so the operator can see EPMD is still attempted at v0.6;
-    //      full EPMD-bypass is a follow-on chunk).
+    // Bind the dist listener. Port precedence (highest first):
+    //   1. `ERL_DIST_PORT` env var (container deployments -- fixed port; EPMD
+    //      registration is skipped; outbound connections bypass EPMD lookup too).
     //   2. `--listen-port` CLI flag.
     //   3. `dream.toml [dist] port_min`.
     //   4. Ephemeral (0).
@@ -1088,25 +1087,26 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
         .or(args.listen_port)
         .or(config.dist.port_range.map(|(lo, _hi)| lo))
         .unwrap_or(0);
-    if config.dist.erl_dist_port.is_some() {
-        println!(
-            "dreamvm daemon: ERL_DIST_PORT={port} (fixed dist port; EPMD registration \
-             still attempted -- full EPMD-bypass is a v0.6 follow-on)"
-        );
-    }
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
     let bound = node
         .listen(listen_addr)
         .await
-        .map_err(|e| DaemonError::load(format!("dist listen/EPMD registration failed: {e}")))?;
-    // Record the EPMD-assigned creation so `erlang:system_info(creation)` and
+        .map_err(|e| DaemonError::load(format!("dist listen failed: {e}")))?;
+    // Record the creation so `erlang:system_info(creation)` and
     // `erts_internal:get_creation/0` return the live value (task #95).
     // Must happen after `listen()` -- before that, `node_creation()` returns 0.
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
-    println!(
-        "dreamvm daemon: {node_name} listening on dist port {bound}, \
-         registered with EPMD at {epmd_addr}"
-    );
+    if config.dist.erl_dist_port.is_some() {
+        println!(
+            "dreamvm daemon: {node_name} listening on dist port {bound} \
+             (ERL_DIST_PORT={port}; EPMD bypassed -- peers connect directly)"
+        );
+    } else {
+        println!(
+            "dreamvm daemon: {node_name} listening on dist port {bound}, \
+             registered with EPMD at {epmd_addr}"
+        );
+    }
 
     // C9: the seed nodes the daemon dials on boot + reconnects to on drop.
     let seeds = config.cluster.seed_nodes.clone();
@@ -1115,14 +1115,20 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
     }
 
     // Run the accept + poll + seed-dial loop until a shutdown signal arrives,
-    // then tear the node down cleanly (unregister EPMD, drop peer connections).
+    // then tear the node down cleanly (drop peer connections; EPMD is not
+    // registered in ERL_DIST_PORT mode, so no deregistration needed there).
     let exit_code = run_until_signal(&mut node, &mut scheduler, &seeds, args.shutdown_time).await;
 
     node.stop_listening();
     for peer in node.nodes_connected() {
         node.disconnect(&peer).await;
     }
-    println!("dreamvm daemon: shutdown complete (EPMD unregistered, peers closed)");
+    let shutdown_msg = if config.dist.erl_dist_port.is_some() {
+        "dreamvm daemon: shutdown complete (peers closed)"
+    } else {
+        "dreamvm daemon: shutdown complete (EPMD unregistered, peers closed)"
+    };
+    println!("{shutdown_msg}");
     Ok(exit_code)
 }
 

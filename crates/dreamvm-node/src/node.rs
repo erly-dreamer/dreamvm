@@ -420,6 +420,22 @@ pub struct DreamNode {
     /// (fast enough to heal a flapping node within seconds, slow enough not
     /// to spam EPMD on a permanently-dead peer).
     dropped_peers: std::collections::HashSet<String>,
+
+    /// The `ERL_DIST_PORT` value (task #108): when `Some`, the node binds on
+    /// this exact port without registering with EPMD, and dials peers by
+    /// connecting directly to `peer_host:erl_dist_port` instead of doing an
+    /// EPMD `port_please` lookup.
+    ///
+    /// `None` (the default): EPMD-based registration and discovery.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl::start_protos_no_epmd/1` (OTP 23+): when
+    /// `ERL_DIST_PORT` is set in the environment, `net_kernel` calls the dist
+    /// module's `listen/2` without following up with `erl_epmd:register_node/2`,
+    /// and `setup_connection/3` uses the pre-computed `{Ip, ErlDistPort}` pair
+    /// rather than resolving via EPMD.
+    erl_dist_port: Option<u16>,
 }
 
 impl DreamNode {
@@ -487,6 +503,7 @@ impl DreamNode {
             pg_host: None,
             pg_outbound: None,
             dropped_peers: std::collections::HashSet::new(),
+            erl_dist_port: None,
         })
     }
 
@@ -579,6 +596,38 @@ impl DreamNode {
     pub fn with_visibility_mut(&mut self, published: bool) {
         self.published = published;
         self.dialer.set_visibility(published);
+    }
+
+    /// Enable ERL_DIST_PORT mode: bind without EPMD and dial peers directly.
+    ///
+    /// When `port` is `Some(p)`:
+    ///
+    /// - [`listen`](Self::listen) binds on `p` and skips the EPMD `ALIVE2_REQ`
+    ///   registration (no EPMD interaction at all).
+    /// - [`connect`](Self::connect) / [`connect_peer`](Self::connect_peer) bypass
+    ///   the EPMD `port_please` lookup and connect directly to
+    ///   `peer_host:p` (the peer must be listening on the same fixed port).
+    ///
+    /// `None` (the default) restores standard EPMD-based operation.
+    ///
+    /// This must be set before `listen` / `connect` to take effect. Builder-style;
+    /// returns `self`. Call from the daemon after reading `VmConfig::dist::erl_dist_port`.
+    ///
+    /// # Cluster topology constraint
+    ///
+    /// When `ERL_DIST_PORT` is active, every node in the cluster must listen on
+    /// the same port. Cross-VM / cross-cluster node discovery must use DNS (e.g.
+    /// k8s headless services), not EPMD. This is the standard single-container
+    /// k8s pattern.
+    ///
+    /// # OTP citation
+    ///
+    /// `lib/kernel/src/net_kernel.erl::start_protos_no_epmd/1` (OTP 23+):
+    /// when `ERL_DIST_PORT` is set the node skips `erl_epmd:register_node/2`
+    /// and uses the pre-computed `{Ip, Port}` in `setup_connection/3`.
+    pub fn with_erl_dist_port(mut self, port: Option<u16>) -> Self {
+        self.erl_dist_port = port;
+        self
     }
 
     /// Attach a supervised pg host so the coordinator drives its cross-node
@@ -721,18 +770,26 @@ impl DreamNode {
         if let Some(tls) = &self.tls {
             server = server.with_tls(tls.clone());
         }
-        let listener = server.bind(listen_addr).await?;
+
+        // ERL_DIST_PORT mode: bind on the fixed port without EPMD registration.
+        // Standard EPMD mode: bind + register (ALIVE2_REQ).
+        let listener = if self.erl_dist_port.is_some() {
+            server.bind_without_epmd(listen_addr).await?
+        } else {
+            server.bind(listen_addr).await?
+        };
+
         let port = listener.epmd_registered_port();
-        let epmd_creation = listener.creation();
-        // Cache the registered identity (node name + EPMD-assigned creation) so
-        // it survives a detach/reattach of the listener during the off-tick
-        // accept (C8). `local_identity` reads this, not the listener directly.
-        self.registered_identity = LocalNodeIdentity::new(self.local_name.as_str(), epmd_creation);
-        // Propagate the EPMD-assigned creation to the dialer so that outbound
-        // `PeerConnection`s carry the correct `local_creation` for stale-pid
-        // detection (task #92). The dialer was built with a placeholder
-        // creation=1 before EPMD registration.
-        self.dialer.set_creation(epmd_creation);
+        let creation = listener.creation();
+        // Cache the registered identity (node name + creation) so it survives a
+        // detach/reattach of the listener during the off-tick accept (C8).
+        // `local_identity` reads this, not the listener directly.
+        // For EPMD-registered nodes: the EPMD-assigned creation.
+        // For ERL_DIST_PORT nodes: creation=1 (fixed; no EPMD to assign one).
+        self.registered_identity = LocalNodeIdentity::new(self.local_name.as_str(), creation);
+        // Propagate the creation to the dialer so outbound `PeerConnection`s
+        // carry the correct `local_creation` for stale-pid detection (task #92).
+        self.dialer.set_creation(creation);
         self.acceptor = Some(server);
         self.listener = Some(listener);
         Ok(port)
@@ -1117,11 +1174,36 @@ impl DreamNode {
     /// `lib/kernel/src/dist_util.erl::handshake_we_started/1` -- initiator
     /// side of the dist handshake.
     pub async fn connect(&mut self, peer_node: &str) -> Result<(), NodeCoordError> {
-        let conn = self.dialer.connect_peer(peer_node).await.map_err(|e| {
-            NodeCoordError::ConnectFailed {
-                peer: peer_node.to_owned(),
-                reason: e.to_string(),
+        // ERL_DIST_PORT mode: skip EPMD and connect directly to peer_host:port.
+        // Standard mode: EPMD port_please lookup + TCP connect.
+        let conn = match self.erl_dist_port {
+            Some(fixed_port) => {
+                // Parse the host from the peer node name (`name@host`).
+                let peer_host = peer_node.rsplit('@').next().unwrap_or("127.0.0.1");
+                // Resolve `peer_host:fixed_port` to a `SocketAddr`. The `host` may
+                // be an IP literal or a DNS name; try the literal path first, then
+                // fall back to a blocking-compatible resolution. `connect_peer_at`
+                // itself also resolves, but we need a concrete `SocketAddr` for it.
+                let peer_addr: std::net::SocketAddr = format!("{peer_host}:{fixed_port}")
+                    .parse()
+                    .unwrap_or_else(|_| {
+                        // Host is a name, not an IP literal; use blocking ToSocketAddrs.
+                        use std::net::ToSocketAddrs;
+                        (peer_host, fixed_port)
+                            .to_socket_addrs()
+                            .ok()
+                            .and_then(|mut it| it.next())
+                            .unwrap_or_else(|| {
+                                std::net::SocketAddr::from(([127, 0, 0, 1], fixed_port))
+                            })
+                    });
+                self.dialer.connect_peer_at(peer_node, peer_addr).await
             }
+            None => self.dialer.connect_peer(peer_node).await,
+        }
+        .map_err(|e| NodeCoordError::ConnectFailed {
+            peer: peer_node.to_owned(),
+            reason: e.to_string(),
         })?;
 
         if self.fold_peer(peer_node.to_owned(), conn, PeerDirection::Outbound) {
