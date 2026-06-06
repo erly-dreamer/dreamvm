@@ -2042,7 +2042,7 @@ pub fn route_message(
         DistMessage::Exit {
             from, to, reason, ..
         } => {
-            let exit_reason = etf_term_to_exit_reason(&reason, atom_table);
+            let exit_reason = etf_term_to_exit_reason(&reason, atom_table, &from);
             // DOP_EXIT is link-propagated: OTP routes it through
             // `erts_proc_sig_send_dist_link_exit` (`dist.c:2800`), which uses
             // `ERTS_SIG_Q_OP_EXIT_LINKED`.  The drain removes the link.
@@ -2059,7 +2059,7 @@ pub fn route_message(
         DistMessage::Exit2 {
             from, to, reason, ..
         } => {
-            let exit_reason = etf_term_to_exit_reason(&reason, atom_table);
+            let exit_reason = etf_term_to_exit_reason(&reason, atom_table, &from);
             push_exit_signal(table, &to, from, exit_reason, false)
         }
 
@@ -2072,7 +2072,7 @@ pub fn route_message(
         DistMessage::PayloadExit {
             from, to, reason, ..
         } => {
-            let exit_reason = etf_term_to_exit_reason(&reason, atom_table);
+            let exit_reason = etf_term_to_exit_reason(&reason, atom_table, &from);
             push_exit_signal(table, &to, from, exit_reason, true)
         }
 
@@ -2082,7 +2082,7 @@ pub fn route_message(
         DistMessage::PayloadExit2 {
             from, to, reason, ..
         } => {
-            let exit_reason = etf_term_to_exit_reason(&reason, atom_table);
+            let exit_reason = etf_term_to_exit_reason(&reason, atom_table, &from);
             push_exit_signal(table, &to, from, exit_reason, false)
         }
 
@@ -2488,7 +2488,7 @@ pub fn route_message(
                 // ALTACT_SIG exit is a direct exit/2 (not link-propagated),
                 // matching EXIT2 semantics. OTP: dist.c:2628.
                 (true, AltactTarget::Pid(pid)) => {
-                    let exit_reason = etf_term_to_exit_reason(&payload, atom_table);
+                    let exit_reason = etf_term_to_exit_reason(&payload, atom_table, &from);
                     push_exit_signal(table, &pid, from.clone(), exit_reason, false)
                 }
                 (true, AltactTarget::Name(name)) => {
@@ -2498,7 +2498,7 @@ pub fn route_message(
                     let Some(RegName::Pid(target)) = table.whereis_name(&name_idx) else {
                         return RouteOutcome::Dropped;
                     };
-                    let exit_reason = etf_term_to_exit_reason(&payload, atom_table);
+                    let exit_reason = etf_term_to_exit_reason(&payload, atom_table, &from);
                     push_exit_signal(table, &target, from.clone(), exit_reason, false)
                 }
                 // Alias-targeted exit or future AltactTarget variant: silently drop.
@@ -2518,6 +2518,140 @@ pub fn route_message(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+/// Maximum nesting depth allowed for an inbound dist exit-reason term.
+///
+/// Mirrors the depth cap applied to `binary_to_term/2` with `[safe]` in OTP.
+/// A malicious peer could send a deeply-nested tuple/list tree; bounding depth
+/// prevents pathological stack use in `etf_to_dream`.
+const MAX_EXIT_REASON_DEPTH: usize = 32;
+
+/// Maximum byte footprint allowed for an inbound dist exit-reason term.
+///
+/// Counts atoms by their name length, integers by their digit bytes, binaries
+/// by their content, and recurses into compound terms.  A 4 KiB ceiling is
+/// generous for any legitimate exit reason while blocking payloads designed to
+/// OOM the receiver.
+const MAX_EXIT_REASON_SIZE_BYTES: usize = 4096;
+
+/// Walk an `erly_etf::Term` and return `(depth, byte_size)`.
+///
+/// `byte_size` counts the logical content size of each node:
+/// - Atoms: name length in bytes.
+/// - SmallInteger: 1 byte; Integer: 4 bytes; BigInt: digit slice length.
+/// - Float: 8 bytes.
+/// - Binary / BitBinary: byte buffer length.
+/// - Compound (Tuple, List, Map, NewFun free-vars, NativeRecord fields):
+///   sum of their children, depth capped by recursion.
+/// - Pid / Port / Ref: 8 bytes each (identity reference, not full wire bytes).
+/// - Export: 3 atom name bytes (module + function + 1 for arity).
+/// - Nil / AtomCacheRef: 1 byte.
+///
+/// Returns as soon as either limit is exceeded so the walk is O(min(n, cap)).
+fn etf_term_depth_and_size(term: &erly_etf::Term) -> (usize, usize) {
+    use erly_etf::Term as T;
+
+    fn walk(t: &T, depth: usize) -> (usize, usize) {
+        let self_depth = depth + 1;
+        match t {
+            T::Nil | T::AtomCacheRef(_) => (self_depth, 1),
+            T::SmallInteger(_) => (self_depth, 1),
+            T::Integer(_) => (self_depth, 4),
+            T::BigInt(b) => (self_depth, b.digits.len().max(1)),
+            T::Float(_) => (self_depth, 8),
+            T::Atom(a) => (self_depth, a.as_str().len().max(1)),
+            T::Binary(b) => (self_depth, b.len().max(1)),
+            T::BitBinary(b) => (self_depth, b.bytes().len().max(1)),
+            T::Pid(_) | T::Port(_) | T::Reference(_) => (self_depth, 8),
+            T::Export(e) => {
+                let sz = e.module.as_str().len() + e.function.as_str().len() + 1;
+                (self_depth, sz)
+            }
+            T::Tuple(elems) => {
+                let mut max_d = self_depth;
+                let mut total_sz = 0usize;
+                for elem in elems {
+                    let (d, s) = walk(elem, self_depth);
+                    max_d = max_d.max(d);
+                    total_sz = total_sz.saturating_add(s);
+                    if max_d > MAX_EXIT_REASON_DEPTH
+                        || total_sz > MAX_EXIT_REASON_SIZE_BYTES
+                    {
+                        return (max_d, total_sz);
+                    }
+                }
+                (max_d, total_sz)
+            }
+            T::List { elements, tail } => {
+                let mut max_d = self_depth;
+                let mut total_sz = 0usize;
+                for elem in elements {
+                    let (d, s) = walk(elem, self_depth);
+                    max_d = max_d.max(d);
+                    total_sz = total_sz.saturating_add(s);
+                    if max_d > MAX_EXIT_REASON_DEPTH
+                        || total_sz > MAX_EXIT_REASON_SIZE_BYTES
+                    {
+                        return (max_d, total_sz);
+                    }
+                }
+                let (td, ts) = walk(tail, self_depth);
+                (max_d.max(td), total_sz.saturating_add(ts))
+            }
+            T::Map(pairs) => {
+                let mut max_d = self_depth;
+                let mut total_sz = 0usize;
+                for (k, v) in pairs {
+                    for t in [k, v] {
+                        let (d, s) = walk(t, self_depth);
+                        max_d = max_d.max(d);
+                        total_sz = total_sz.saturating_add(s);
+                        if max_d > MAX_EXIT_REASON_DEPTH
+                            || total_sz > MAX_EXIT_REASON_SIZE_BYTES
+                        {
+                            return (max_d, total_sz);
+                        }
+                    }
+                }
+                (max_d, total_sz)
+            }
+            T::NewFun(f) => {
+                let base = f.module.as_str().len() + 16 + 8; // uniq + pid
+                let mut max_d = self_depth;
+                let mut total_sz = base;
+                for fv in &f.free_vars {
+                    let (d, s) = walk(fv, self_depth);
+                    max_d = max_d.max(d);
+                    total_sz = total_sz.saturating_add(s);
+                    if max_d > MAX_EXIT_REASON_DEPTH
+                        || total_sz > MAX_EXIT_REASON_SIZE_BYTES
+                    {
+                        return (max_d, total_sz);
+                    }
+                }
+                (max_d, total_sz)
+            }
+            T::NativeRecord(r) => {
+                let base = r.module.as_str().len() + r.name.as_str().len();
+                let mut max_d = self_depth;
+                let mut total_sz = base;
+                for (_field_name, val) in &r.fields {
+                    let (d, s) = walk(val, self_depth);
+                    max_d = max_d.max(d);
+                    total_sz = total_sz.saturating_add(s);
+                    if max_d > MAX_EXIT_REASON_DEPTH
+                        || total_sz > MAX_EXIT_REASON_SIZE_BYTES
+                    {
+                        return (max_d, total_sz);
+                    }
+                }
+                (max_d, total_sz)
+            }
+        }
+    }
+
+    walk(term, 0)
+}
+
 /// Convert an ETF term carrying an exit reason to `ExitReason`.
 ///
 /// OTP representation: the atom `kill` from `erlang:exit(Pid, kill)` is
@@ -2533,27 +2667,75 @@ pub fn route_message(
 /// exit that a trapping receiver can pattern-match on, rather than a
 /// silent drop or a meaningless atom.
 ///
-/// OTP citation: `erl_proc_sig_queue.c::handle_exit_signal` (line 4633).
-fn etf_term_to_exit_reason(reason: &erly_etf::Term, atom_table: &Arc<AtomTable>) -> ExitReason {
+/// # Depth + size cap (resilience)
+///
+/// An exit-reason term that exceeds `MAX_EXIT_REASON_DEPTH` (32) or
+/// `MAX_EXIT_REASON_SIZE_BYTES` (4 096) is replaced by the atom
+/// `oversized_exit_reason` and logged at WARN level naming the peer.  The exit
+/// signal is still delivered -- the semantics are preserved; only the reason
+/// is sanitised.
+///
+/// OTP wire spec: `dist.c case DOP_EXIT` (line 2747);
+/// `erl_proc_sig_queue.c::handle_exit_signal` (line 4633).
+///
+/// ERTS does not impose an explicit size cap on dist exit reasons (it trusts
+/// the authenticated peer); this cap is a DREAM resilience extension for
+/// single-tenant deployments that want defense-in-depth against an unexpected
+/// misbehaving peer.
+fn etf_term_to_exit_reason(
+    reason: &erly_etf::Term,
+    atom_table: &Arc<AtomTable>,
+    peer: &ErlPid,
+) -> ExitReason {
     use erly_etf::Term as EtfTerm;
     match reason {
         EtfTerm::Atom(a) if a.as_str() == "kill" => ExitReason::Kill,
         EtfTerm::Atom(a) if a.as_str() == "normal" => ExitReason::Normal,
-        other => match etf_to_dream(other, atom_table) {
-            Ok(t) => ExitReason::Abnormal(t),
-            Err(_) => {
-                // Malformed peer reason: substitute {error, malformed_reason}.
-                // A trapping receiver observes this rather than an opaque
-                // internal state; the `error` tag signals the substitution.
-                tracing::debug!(
+        other => {
+            // Depth + size guard: walk the ETF tree before decoding.
+            let (depth, size) = etf_term_depth_and_size(other);
+            if depth > MAX_EXIT_REASON_DEPTH || size > MAX_EXIT_REASON_SIZE_BYTES {
+                tracing::warn!(
                     target: "dreamvm_distribution::exit_reason",
-                    "dist exit reason could not be decoded from ETF; substituting \
-                     {{error, malformed_reason}}"
+                    peer = %peer,
+                    depth,
+                    size,
+                    max_depth = MAX_EXIT_REASON_DEPTH,
+                    max_size = MAX_EXIT_REASON_SIZE_BYTES,
+                    "dist exit reason from peer exceeds size/depth cap; \
+                     substituting oversized_exit_reason atom"
                 );
-                malformed_reason_term(atom_table)
+                return oversized_exit_reason_term(atom_table);
             }
-        },
+            match etf_to_dream(other, atom_table) {
+                Ok(t) => ExitReason::Abnormal(t),
+                Err(_) => {
+                    // Malformed peer reason: substitute {error, malformed_reason}.
+                    // A trapping receiver observes this rather than an opaque
+                    // internal state; the `error` tag signals the substitution.
+                    tracing::debug!(
+                        target: "dreamvm_distribution::exit_reason",
+                        "dist exit reason could not be decoded from ETF; substituting \
+                         {{error, malformed_reason}}"
+                    );
+                    malformed_reason_term(atom_table)
+                }
+            }
+        }
     }
+}
+
+/// Build the `oversized_exit_reason` atom substitution for exit-reason terms
+/// that exceed the depth or size cap.
+///
+/// Returns an `ExitReason::Abnormal` carrying a single atom so a trapping
+/// receiver can observe the substitution via pattern-match on
+/// `oversized_exit_reason`.
+fn oversized_exit_reason_term(atom_table: &Arc<AtomTable>) -> ExitReason {
+    let idx = atom_table
+        .intern("oversized_exit_reason")
+        .unwrap_or_else(|_| atom_table.intern("undefined").expect("atom table cap"));
+    ExitReason::Abnormal(Term(Repr::Atom(idx)))
 }
 
 /// Build the `{error, malformed_reason}` substitution term for undecipherable
@@ -3869,8 +4051,9 @@ mod tests {
             EtfTerm::Integer(42),
         ];
 
+        let peer = make_erl_pid("nonode@nohost");
         for case in cases {
-            let etf_reason = etf_term_to_exit_reason(&case, &at);
+            let etf_reason = etf_term_to_exit_reason(&case, &at, &peer);
             let dream_term = etf_to_dream(&case, &at).expect("representative shapes decode");
             let term_reason = term_to_exit_reason(dream_term);
             // The Kill / Normal arms have no payload; Abnormal carries the
@@ -4916,5 +5099,168 @@ mod tests {
         // Owner mailbox and signal queue must be untouched.
         let proc = table.get(&owner).unwrap();
         assert_eq!(proc.signal_queue.len(), 0, "no signals pushed");
+    }
+
+    // -----------------------------------------------------------------------
+    // Exit-reason depth + size cap
+    //
+    // OTP wire spec: dist.c case DOP_EXIT (line 2747).
+    // DREAM extension: depth/size caps guard against OOM from a misbehaving
+    // peer; the exit signal is still delivered with a sanitised reason atom.
+    // -----------------------------------------------------------------------
+
+    /// A normal-sized exit reason (a plain atom) is preserved unmodified.
+    ///
+    /// Verifies that the cap check does not interfere with legitimate reasons.
+    #[test]
+    fn exit_reason_normal_size_preserved() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let pid = spawn_pid(&mut table);
+        let from = make_erl_pid("peer@host");
+
+        // A simple atom reason: "shutdown".  Well within depth and size limits.
+        let msg = Box::new(DistMessage::Exit {
+            from: from.clone(),
+            to: pid.clone(),
+            reason: EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap()),
+            trace_token: None,
+        });
+
+        route_message(msg, &mut table, &at);
+
+        let proc = table.get_mut(&pid).unwrap();
+        let sig = proc.next_signal().unwrap();
+        match sig {
+            Signal::Exit {
+                reason: ExitReason::Abnormal(t),
+                ..
+            } => {
+                // Must be the interned `shutdown` atom, not the substitution.
+                let dreamvm_term::Repr::Atom(ref idx) = t.0 else {
+                    panic!("expected Atom repr for shutdown reason; got {t:?}");
+                };
+                let name = at.by_index(idx.clone()).unwrap();
+                assert_eq!(
+                    name.as_ref(),
+                    "shutdown",
+                    "normal-size reason must pass through unchanged"
+                );
+            }
+            other => panic!("expected Signal::Exit with Abnormal reason; got {other:?}"),
+        }
+    }
+
+    /// An exit reason that exceeds `MAX_EXIT_REASON_SIZE_BYTES` is replaced by
+    /// the atom `oversized_exit_reason`.
+    ///
+    /// The exit signal is still delivered (signal semantics preserved); only
+    /// the reason term is sanitised.
+    #[test]
+    fn exit_reason_oversized_binary_substituted() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let pid = spawn_pid(&mut table);
+        let from = make_erl_pid("hostile@peer");
+
+        // A binary blob well over MAX_EXIT_REASON_SIZE_BYTES (4096).
+        let big_bytes = vec![0xFFu8; MAX_EXIT_REASON_SIZE_BYTES + 1];
+        let msg = Box::new(DistMessage::Exit {
+            from: from.clone(),
+            to: pid.clone(),
+            reason: EtfTerm::Binary(big_bytes),
+            trace_token: None,
+        });
+
+        route_message(msg, &mut table, &at);
+
+        let proc = table.get_mut(&pid).unwrap();
+        let sig = proc.next_signal().unwrap();
+        match sig {
+            Signal::Exit {
+                reason: ExitReason::Abnormal(t),
+                ..
+            } => {
+                let dreamvm_term::Repr::Atom(ref idx) = t.0 else {
+                    panic!("expected Atom repr for substituted reason; got {t:?}");
+                };
+                let name = at.by_index(idx.clone()).unwrap();
+                assert_eq!(
+                    name.as_ref(),
+                    "oversized_exit_reason",
+                    "oversized binary reason must be replaced by oversized_exit_reason atom"
+                );
+            }
+            other => panic!("expected Signal::Exit with Abnormal reason; got {other:?}"),
+        }
+    }
+
+    /// An exit reason with nesting depth exceeding `MAX_EXIT_REASON_DEPTH` is
+    /// replaced by the atom `oversized_exit_reason`.
+    ///
+    /// Constructs a chain of single-element tuples deep enough to exceed the
+    /// cap and verifies the substitution fires via EXIT2 (DOP_EXIT2 path).
+    #[test]
+    fn exit_reason_deep_tuple_substituted() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let pid = spawn_pid(&mut table);
+        let from = make_erl_pid("hostile@peer");
+
+        // Build a term nested MAX_EXIT_REASON_DEPTH + 2 levels deep.
+        let mut deep: EtfTerm = EtfTerm::Atom(ErlAtom::from_utf8(b"leaf").unwrap());
+        for _ in 0..(MAX_EXIT_REASON_DEPTH + 2) {
+            deep = EtfTerm::Tuple(vec![deep]);
+        }
+
+        let msg = Box::new(DistMessage::Exit2 {
+            from: from.clone(),
+            to: pid.clone(),
+            reason: deep,
+            trace_token: None,
+        });
+
+        route_message(msg, &mut table, &at);
+
+        let proc = table.get_mut(&pid).unwrap();
+        let sig = proc.next_signal().unwrap();
+        match sig {
+            Signal::Exit {
+                reason: ExitReason::Abnormal(t),
+                ..
+            } => {
+                let dreamvm_term::Repr::Atom(ref idx) = t.0 else {
+                    panic!("expected Atom repr for substituted reason; got {t:?}");
+                };
+                let name = at.by_index(idx.clone()).unwrap();
+                assert_eq!(
+                    name.as_ref(),
+                    "oversized_exit_reason",
+                    "deeply-nested reason must be replaced by oversized_exit_reason atom"
+                );
+            }
+            other => panic!("expected Signal::Exit with Abnormal reason; got {other:?}"),
+        }
+    }
+
+    /// `etf_term_depth_and_size` correctly measures a flat atom term.
+    #[test]
+    fn depth_and_size_atom() {
+        let t = EtfTerm::Atom(ErlAtom::from_utf8(b"hello").unwrap());
+        let (depth, size) = etf_term_depth_and_size(&t);
+        assert_eq!(depth, 1, "atom has depth 1");
+        assert_eq!(size, 5, "atom 'hello' has 5 bytes");
+    }
+
+    /// `etf_term_depth_and_size` tracks nesting depth through a tuple chain.
+    #[test]
+    fn depth_and_size_nested_tuple() {
+        // {{{ok}}} -- 4 levels of tuple, innermost is atom `ok` (2 bytes).
+        let inner = EtfTerm::Atom(ErlAtom::from_utf8(b"ok").unwrap());
+        let mid = EtfTerm::Tuple(vec![inner]);
+        let outer = EtfTerm::Tuple(vec![EtfTerm::Tuple(vec![mid])]);
+        let (depth, size) = etf_term_depth_and_size(&outer);
+        assert_eq!(depth, 4, "{{{{ok}}}} must have depth 4");
+        assert_eq!(size, 2, "size is the leaf atom 'ok' (2 bytes)");
     }
 }
