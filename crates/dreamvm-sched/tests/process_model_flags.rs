@@ -309,3 +309,30 @@ fn max_heap_size_log_only_does_not_kill_process() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// F2 regression: max_heap_size kill reason propagated to monitor DOWN messages
+// ---------------------------------------------------------------------------
+
+/// Regression test for F2 (fresh-eyes-v2 finding): a process killed by
+/// max_heap_size enforcement MUST deliver a DOWN message to its monitor
+/// observer with reason `killed`.
+///
+/// The bug: `max_heap_size_do_kill` set `ProcessStatus::Exiting` but never
+/// called `ProcessTable::exit_process`. The subsequent `match result` arm
+/// (e.g. `Err(Yielded)`) overwrote the `Exiting` status with `Runnable` and
+/// re-enqueued the process, silently undoing the kill. Monitor DOWN messages
+/// were never sent.
+///
+/// OTP: `erl_gc.c::reached_max_heap_size` returns `MAX_HEAP_SIZE_KILL`;
+/// the caller at line 1177 invokes `erts_set_self_exiting(c_p, am_killed)`.
+/// OTP gc_SUITE.erl:202 asserts `{'DOWN', Ref, process, Pid, killed}`.
+///
+/// This test runs the `max_heap_size_monitor_down` fixture end-to-end through
+/// DREAM's full VM stack (loader -> IR -> interp -> sched) and asserts the
+/// fixture returns `pass`.
+#[test]
+fn max_heap_size_monitor_down_reason_is_killed() {
+    let result = run_fixture("max_heap_size_monitor_down");
+    assert_pass(&result, "max_heap_size_monitor_down");
+}

@@ -1884,6 +1884,11 @@ impl Scheduler {
         // This wiring exercises the GC path under real workloads (e.g. the
         // gc_stress.beam fixture) so correctness is validated by the differential
         // oracle rather than only by constructed-input unit tests.
+        //
+        // Set by max_heap_size_do_kill inside the GC block below. Declared here
+        // (outside the block) so the max_heap_size kill intercept after the block
+        // can read it and drive the exit cascade with reason `killed`.
+        let mut max_heap_killed = false;
         {
             // Collect live register values as roots. x_regs and y_stack are the
             // interpreter's register file and frame stack. C BEAM passes only the
@@ -2054,16 +2059,16 @@ impl Scheduler {
                             );
                         }
                         if should_kill {
-                            // Kill the process. Sets status to Exiting so the
-                            // scheduler's result-handling arm runs the standard
-                            // cleanup path.
+                            // Kill the process. Sets ProcessStatus::Exiting so
+                            // that the post-GC intercept below drives the full
+                            // exit cascade before normal result handling. The
+                            // returned `true` arms `max_heap_killed` so we know
+                            // to intercept even if the interpreter returned Ok.
                             //
                             // OTP: `erl_gc.c::reached_max_heap_size` returns
                             // `MAX_HEAP_SIZE_KILL`; the caller at line 1175
-                            // calls `erts_set_self_exiting`. DREAM transitions
-                            // via `max_heap_size_do_kill` which sets
-                            // `ProcessStatus::Exiting(is_normal=false)`.
-                            max_heap_size_do_kill(proc, limit, &self.atom_table);
+                            // invokes `erts_set_self_exiting(c_p, am_killed)`.
+                            max_heap_killed = max_heap_size_do_kill(proc, limit, &self.atom_table);
                         }
                     }
                 }
@@ -2163,6 +2168,39 @@ impl Scheduler {
 
         // Drain spawn intents: create Tasks for all newly-spawned processes.
         self.drain_spawn_intents();
+
+        // max_heap_size kill intercept.
+        //
+        // When the post-slot GC detected a heap-limit breach and set
+        // `max_heap_killed = true`, the `proc.status` is already
+        // `ProcessStatus::Exiting`. The `result` below is whatever the
+        // interpreter returned THIS slot (e.g. `Err(Yielded)`, `Ok(value)`,
+        // `Err(WaitingForMessage)`). If we let `match result` proceed normally
+        // the wrong handler fires: a `Yielded` arm would set status back to
+        // `Runnable` and re-enqueue the process, silently undoing the kill.
+        //
+        // Intercept here: drive the exit cascade immediately with reason
+        // `killed` (OTP: `erts_set_self_exiting(c_p, am_killed)` at
+        // erl_gc.c:1177; gc_SUITE.erl:202 confirms the DOWN reason is `killed`).
+        // The exit cascade (ProcessTable::exit_process) pushes DOWN signals to
+        // monitors and EXIT signals to linked processes, so observers receive
+        // the correct reason rather than never receiving anything.
+        if max_heap_killed {
+            let killed_atom = Term(dreamvm_term::Repr::Atom(
+                self.atom_table.intern("killed").expect("atom table cap"),
+            ));
+            self.pool.remove_task(&erl_pid);
+            self.close_owned_ports(&erl_pid);
+            self.cleanup_owned_ets_tables(&erl_pid);
+            let node_down = self.apply_app_master_exit_policy(&erl_pid, &killed_atom);
+            maybe_emit_exit_trace(&mut self.table, &erl_pid, killed_atom.clone());
+            self.table
+                .exit_process(&erl_pid, ExitReason::Abnormal(killed_atom.clone()));
+            if let Some(reason) = node_down {
+                return RunResult::NodeTerminated(reason);
+            }
+            return RunResult::Exited(erl_pid, ExitReason::Abnormal(killed_atom), Term::from(0i64));
+        }
 
         match result {
             Ok(return_value) => {
@@ -4812,45 +4850,34 @@ impl Scheduler {
 
 /// Kill a process for exceeding its `max_heap_size` limit.
 ///
-/// Transitions the process to `ProcessStatus::Exiting(is_normal=false)`.
-/// The exit reason is conceptually
-/// `{max_heap_size, #{size => Limit, kill => true, ...}}` but is not stored
-/// explicitly in `ExitStatusReason` (which only tracks `is_normal`); the
-/// richer reason is observable via `trap_exit` message delivery, which the
-/// exit cascade builds from the `Exiting` state.
+/// Transitions the process to `ProcessStatus::Exiting(is_normal=false)` and
+/// returns `true` to signal that the kill fired. The caller must follow up by
+/// calling `ProcessTable::exit_process` with `ExitReason::Abnormal(killed_atom)`
+/// so that monitor DOWN messages and linked-process EXIT signals carry the
+/// correct `killed` reason.
 ///
-/// OTP: `erl_gc.c::reached_max_heap_size` line 3768 -- when
-/// `MAX_HEAP_SIZE_KILL` is set, returns non-zero so the GC caller invokes
-/// `erts_set_self_exiting(c_p, am_max_heap_size)`. Unlike the `kill` signal
-/// (which bypasses trap_exit), a max_heap_size kill IS trappable (OTP uses
-/// `am_max_heap_size` as a normal exit signal, not `kill`).
+/// OTP: `erl_gc.c::reached_max_heap_size` line 3771 -- when `MAX_HEAP_SIZE_KILL`
+/// is set, returns non-zero so the GC caller invokes
+/// `erts_set_self_exiting(c_p, am_killed)` (erl_gc.c:1177). The reason term is
+/// the atom `killed`, NOT `{max_heap_size, N}` and NOT the `kill` signal.
+/// Unlike `exit(Pid, kill)`, a max_heap_size kill IS trappable by observers
+/// (the reason atom `killed` is delivered, not the bypass-trap_exit sentinel).
+/// OTP gc_SUITE.erl:230 asserts: `{'DOWN', Ref, process, Pid, killed}`.
 fn max_heap_size_do_kill(
     proc: &mut dreamvm_process::Process,
-    limit: usize,
-    atom_table: &AtomTable,
-) {
+    _limit: usize,
+    _atom_table: &AtomTable,
+) -> bool {
     use dreamvm_process::ProcessStatus;
-    use dreamvm_term::Repr;
 
-    // Build `{max_heap_size, Limit}` as the exit reason.
-    let max_heap_atom = atom_table.intern("max_heap_size").expect("atom table cap");
-    let reason = Term(Repr::Tuple(vec![
-        Term(Repr::Atom(max_heap_atom)),
-        Term::from(limit as i64),
-    ]));
-
-    // Transition immediately to Exiting so the scheduler's slot-result path
-    // sees the abnormal exit. We also clear any pending trap future so the
-    // tokio driver task is cancelled immediately.
-    let is_normal = false;
-    proc.status = ProcessStatus::Exiting(dreamvm_process::ExitStatusReason { is_normal });
+    // Transition immediately to Exiting. The caller (run_one) is responsible
+    // for driving the exit cascade via ProcessTable::exit_process once the
+    // `proc` borrow is released.
+    proc.status = ProcessStatus::Exiting(dreamvm_process::ExitStatusReason { is_normal: false });
+    // Cancel any blocking-I/O trap so the driver task is not left dangling.
     proc.pending_trap = None;
 
-    // Also deliver the exit reason to any monitors_in observers and to
-    // linked processes by pushing through the signal queue.
-    // (Actual propagation is deferred to `exit_process` which the scheduler
-    // calls when it observes the Exiting status after the slot completes.)
-    let _ = reason; // reason is stored in the Exiting status implicitly
+    true
 }
 
 // ---------------------------------------------------------------------------

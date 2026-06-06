@@ -326,6 +326,12 @@ static ERROR_HANDLER_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/error_handle
 /// OTP `bif.c::process_flag_2` am_max_heap_size arm; `erl_gc.c` kill path.
 static MAX_HEAP_SIZE_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/max_heap_size_flag.beam");
 
+/// max_heap_size monitor DOWN reason regression (F2): monitor a process killed
+/// by max_heap_size enforcement; assert DOWN reason = `killed`.
+/// OTP `erl_gc.c:1177` `erts_set_self_exiting(c_p, am_killed)`; gc_SUITE:202.
+static MAX_HEAP_SIZE_MONITOR_DOWN_BEAM: &[u8] =
+    include_bytes!("../fixtures/max_heap_size_monitor_down.beam");
+
 // Chain B trace hooks: emit_return_to, emit_send, emit_recv, emit_spawn, emit_exit, emit_gc.
 static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam");
 
@@ -508,6 +514,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
         "max_heap_size_flag" => MAX_HEAP_SIZE_FLAG_BEAM,
+        "max_heap_size_monitor_down" => MAX_HEAP_SIZE_MONITOR_DOWN_BEAM,
         // v0.6 system_monitor production hooks.
         "system_monitor_large_heap" => SYSTEM_MONITOR_LARGE_HEAP_BEAM,
         "system_monitor_long_gc" => SYSTEM_MONITOR_LONG_GC_BEAM,
