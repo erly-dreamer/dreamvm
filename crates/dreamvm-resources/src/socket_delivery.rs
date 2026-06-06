@@ -69,11 +69,22 @@
 //! each delivered data message; `INET_ONCE`/`INET_MULTI`/`INET_ACTIVE` constants
 //! at `inet_drv.c:786-789`.
 
+#[cfg(not(loom))]
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
+
+// Under `cfg(loom)` the Mutex is replaced by loom's model-checked equivalent
+// so the concurrency harness can explore all interleavings of `register` /
+// `drain` / `arm` calls from concurrent threads. In normal builds this is
+// the standard `std::sync` primitives with zero overhead.
+#[cfg(not(loom))]
+use std::sync::{Arc, Mutex};
+// Under loom, Arc is only used in the external test crate (tests/loom_*.rs)
+// via `loom::sync::Arc`; the production module only needs the loom Mutex to
+// instrument the RegistryInner lock for model-checking.
+#[cfg(loom)]
+use loom::sync::Mutex;
 
 use dreamvm_term::{Pid, Term};
 
@@ -401,6 +412,11 @@ impl Default for SocketDeliveryRegistry {
     }
 }
 
+// The thread-local scheduler-slot shims and their free-function wrappers use
+// `std::cell::RefCell` which is not instrumented by loom. Under `cfg(loom)`
+// the harness tests the `SocketDeliveryRegistry` struct directly; the shim
+// layer is excluded to keep the loom model well-formed.
+#[cfg(not(loom))]
 thread_local! {
     /// The per-VM socket-delivery registry installed by the Scheduler driving
     /// the current slot. `None` outside a slot (unit tests, daemon pre-slot
@@ -414,18 +430,21 @@ thread_local! {
 /// scheduler slot. Paired with [`clear_current_registry`] at slot end. The
 /// `Arc` is cheap to clone; each Scheduler holds its own and installs the same
 /// `Arc` every slot.
+#[cfg(not(loom))]
 pub fn set_current_registry(registry: Arc<SocketDeliveryRegistry>) {
     CURRENT_REGISTRY.with(|c| *c.borrow_mut() = Some(registry));
 }
 
 /// Remove the per-VM socket-delivery registry from the slot-scoped
 /// thread-local. Paired with [`set_current_registry`] at slot start.
+#[cfg(not(loom))]
 pub fn clear_current_registry() {
     CURRENT_REGISTRY.with(|c| *c.borrow_mut() = None);
 }
 
 /// The slot-scoped per-VM registry, if a scheduler slot is currently active on
 /// this thread.
+#[cfg(not(loom))]
 pub fn current_registry() -> Option<Arc<SocketDeliveryRegistry>> {
     CURRENT_REGISTRY.with(|c| c.borrow().clone())
 }
@@ -440,6 +459,7 @@ pub fn current_registry() -> Option<Arc<SocketDeliveryRegistry>> {
 /// state -- preserving the implicit isolation `cargo test` parallelism
 /// requires.  Pre-1.0 we accept that off-slot callers on the *same* thread
 /// share state; multi-tenant is explicitly v0.6-OUT (CLAUDE.md trust model).
+#[cfg(not(loom))]
 pub fn fallback_registry() -> Arc<SocketDeliveryRegistry> {
     thread_local! {
         static THREAD_FALLBACK: Arc<SocketDeliveryRegistry> =
@@ -449,6 +469,7 @@ pub fn fallback_registry() -> Arc<SocketDeliveryRegistry> {
 }
 
 /// The slot-scoped current registry, or the per-thread fallback when off-slot.
+#[cfg(not(loom))]
 pub fn current_or_fallback() -> Arc<SocketDeliveryRegistry> {
     current_registry().unwrap_or_else(fallback_registry)
 }
@@ -456,6 +477,7 @@ pub fn current_or_fallback() -> Arc<SocketDeliveryRegistry> {
 /// Register a socket on the currently-installed per-VM registry.
 ///
 /// See [`SocketDeliveryRegistry::register`].
+#[cfg(not(loom))]
 pub fn register(owner: Pid, socket_term: Term, kind: SocketKind) -> u64 {
     current_or_fallback().register(owner, socket_term, kind)
 }
@@ -463,6 +485,7 @@ pub fn register(owner: Pid, socket_term: Term, kind: SocketKind) -> u64 {
 /// Arm (or re-arm) active-mode delivery on a registered socket.
 ///
 /// See [`SocketDeliveryRegistry::arm`].
+#[cfg(not(loom))]
 pub fn arm(id: u64, active: ActiveMode, owner: Pid, rx: Option<Receiver<SocketMessage>>) -> bool {
     current_or_fallback().arm(id, active, owner, rx)
 }
@@ -470,6 +493,7 @@ pub fn arm(id: u64, active: ActiveMode, owner: Pid, rx: Option<Receiver<SocketMe
 /// Read the current active mode of a registration, if it exists.
 ///
 /// See [`SocketDeliveryRegistry::active_mode`].
+#[cfg(not(loom))]
 pub fn active_mode(id: u64) -> Option<ActiveMode> {
     current_or_fallback().active_mode(id)
 }
@@ -477,6 +501,7 @@ pub fn active_mode(id: u64) -> Option<ActiveMode> {
 /// Refresh just the owner pid (called by `controlling_process/2`).
 ///
 /// See [`SocketDeliveryRegistry::set_owner`].
+#[cfg(not(loom))]
 pub fn set_owner(id: u64, owner: Pid) -> bool {
     current_or_fallback().set_owner(id, owner)
 }
@@ -484,6 +509,7 @@ pub fn set_owner(id: u64, owner: Pid) -> bool {
 /// Remove a socket from the registry (on close / owner exit).
 ///
 /// See [`SocketDeliveryRegistry::deregister`].
+#[cfg(not(loom))]
 pub fn deregister(id: u64) {
     current_or_fallback().deregister(id);
 }
@@ -506,6 +532,7 @@ pub fn deregister(id: u64) {
 /// [`SocketDeliveryRegistry::drain`] on its owned `Arc` to skip the
 /// thread-local lookup on the hot path; this free-function form is for callers
 /// that don't carry the Arc directly.
+#[cfg(not(loom))]
 pub fn drain() -> Vec<PendingDelivery> {
     current_or_fallback().drain()
 }

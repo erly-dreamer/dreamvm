@@ -172,6 +172,42 @@ concerns up earlier than the empirical loop does. Apply the
 discipline at substrate-decision time, not just at milestone
 acceptance.
 
+## Model-checking with loom
+
+`loom` is the concurrency model-checking harness for DREAM's multi-scheduler
+substrate. It replaces `std::sync::Mutex` and `std::sync::Arc` with
+instrumented equivalents that explore every possible interleaving of lock
+acquire/release and reference-count operations across threads.
+
+Loom tests live in `tests/loom_*.rs` in the crates they exercise, gated on
+`#[cfg(loom)]`. The run command is:
+
+```text
+RUSTFLAGS="--cfg loom" cargo test -p <crate> --test loom_<name>
+```
+
+Loom complements cargo-fuzz (which exercises single-threaded format inputs).
+Use loom for any concurrent primitive that DREAM owns:
+
+- `SocketDeliveryRegistry` concurrent `register` + `drain` (v0.5 Phase 2).
+- MPSC signal queue (v0.6 multi-scheduler substrate).
+- `DistInboxRouter` sharding (v0.6-CONTINGENT).
+- `PortTable` `Send + Sync` guarantees (v0.6-CONTINGENT).
+
+Production source files wire the cfg gate in their import block:
+
+```rust
+#[cfg(not(loom))]
+use std::sync::{Arc, Mutex};
+#[cfg(loom)]
+use loom::sync::{Arc, Mutex};
+```
+
+Thread-local slot machinery (`set_current_registry`, the scheduler-slot
+`thread_local!` shims) is excluded from loom compilation with
+`#[cfg(not(loom))]`; loom tests exercise the concurrent data structure
+directly via `Arc<Registry>`.
+
 ## Single-scheduler assumptions accrete silently
 
 DREAM ships a single-scheduler VM with K1 trapping; multi-scheduler

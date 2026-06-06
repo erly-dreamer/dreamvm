@@ -290,6 +290,14 @@ pkcs8 = "0.10"
 # DREAM unifies on AC for both arms -- same observable semantics, simpler code.
 # OTP reference: erts/emulator/beam/erl_bif_binary.c do_binary_match_compile().
 aho-corasick = "1"
+# Loom: model-checking concurrency harness. Explores all atomic / mutex
+# interleavings in annotated tests to surface data races and invariant
+# violations. Enabled by `RUSTFLAGS="--cfg loom" cargo test --test loom_*`.
+# Complements cargo-fuzz (which exercises single-threaded format inputs);
+# loom targets the multi-scheduler substrate (MPSC signal queue,
+# SocketDeliveryRegistry concurrent slot installs, PortTable, etc.).
+# See docs/stewardship/resilience.md for the model-checking discipline.
+loom = "0.7"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -298,4 +306,4 @@ missing_docs = "warn"
 # (`dreamvm-acceptance`) so the default `cargo test` never spawns OS processes
 # or binds the EPMD port. Register it workspace-wide so `clippy -D warnings`
 # does not flag it as an unexpected cfg.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(acceptance_strict_perf)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(acceptance_strict_perf)', 'cfg(loom)'] }
