@@ -1,0 +1,4 @@
+# The root .gitignore excludes *.beam workspace-wide (OTP build artifacts).
+# This override re-tracks the seed corpus files so the baseline inputs for
+# the fuzz harness are committed alongside the target.
+!*.beam
