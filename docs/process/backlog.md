@@ -217,11 +217,7 @@ Per `docs/stewardship/scope-and-completeness.md`:
   `erts_internal:breakpoint/4`, `erts_internal:notify_breakpoint_hit/3`.
   Back the `erl_debugger` kernel module (OTP 28+ process-level
   debugger).
-- `erts_internal:term_to_string/{1,2}` (internal pretty-print for
-  error messages).
 - `erts_internal:purge_module/2` -- backend for `code:purge/1`.
-- `erlang:check_old_code/1` -- queries two-version registry.
-  Required by `release_handler_1` pre-flight scan.
 - `erts_internal:check_process_code/1` async self-check form.
   Required by `release_handler` and safe `code:purge` paths.
 - `erlang:monitor_node/3` `[allow_passive_connect]` option arm.

@@ -2127,8 +2127,21 @@ fn bif_monitor_2(
     target: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    // Only `process` type is supported at v0.3.
-    // OTP also supports `port` and `time_offset`.
+    // Supported types: `process` (full), `time_offset` (no-time-warp stub).
+    // OTP also supports `port` (deferred -- requires PortTable wiring).
+    //
+    // `monitor(time_offset, clock_service)`: OTP delivers a CHANGE message
+    // when the time offset changes. DREAM runs in no_time_warp mode (the
+    // system_info(time_warp_mode) key returns `no_time_warp`), so the
+    // monitor is benign and never fires. Return a fresh reference so
+    // OTel / telemetry's monitor-then-demonitor pattern works.
+    if is_atom_named(&monitor_type, "time_offset") {
+        if !is_atom_named(&target, "clock_service") {
+            return Err(Exception::badarg_no_interner());
+        }
+        let mref = fresh_ref();
+        return Ok(Term(Repr::Ref(Ref::new(mref))));
+    }
     if !is_atom_named(&monitor_type, "process") {
         return Err(Exception::badarg_no_interner());
     }
