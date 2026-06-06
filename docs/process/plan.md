@@ -52,77 +52,68 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Scheduler decomposition Phase 3: `Environment` struct.** Phase 1
-(ModuleRegistry) and Phase 2 (embedded fixtures → `controllers/fixtures.rs`)
-landed; lib.rs down from 8063 → 7862. Phase 3 moves the 17 VM-state
-fields off `Scheduler` into one `env: Environment` field — biggest
-mechanical commit in the arc. Then Phases 4 (ControllerSet) and 5
-(SchedulerIo + run-loop split). Prerequisite for the multi-scheduler
-chunk that converges on v0.6. See `docs/design/sched-decomposition.md`
-and `dreamvm-sched.md`.
+**Interactive Erlang shell -- Phase 2 (lift `-nouser` injection + CLI flag).**
+Phase 1 + 1b landed the `prim_tty` NIF surface (termios + window_size +
+async `read_nif` via tokio AsyncFd) and a 5-phase design doc
+(`docs/design/interactive-erl-shell.md`). Phase 2: introduce an
+interactive-shell CLI flag that suppresses DREAM's `-user dreamvm_user_io`
+injection in `init_get_argument_answer`, so `user_drv:start/0` runs and
+drives `prim_tty:init/1`. After Phase 2 a `dream erl` invocation can
+boot `user_drv`; Phase 3 is the smoke (`1+1.` → `2.`); Phase 4 polish
+(tab completion, history). The path is the load-bearer for `iex`,
+`mix`, `gleam` interactive shells (all wrap `erl` per
+`docs/process/backlog.md` *Compat-binary tree*).
 
 ## Up next
 
-1. **Scheduler decomposition Phase 4 (ControllerSet)** -- move
-   `application_controller.rs` → `controllers/application.rs` and
-   `boot_executor.rs` → `controllers/boot_executor.rs` under a new
-   `ControllerSet` struct. Pure relocation behind Phase 3's seam.
+1. **prim_tty Phase 1b open question** -- the two pty round-trip tests
+   are `#[ignore]`d due to a current_thread-runtime / AsyncFd readable
+   race. Resolve via multi-thread runtime in tests OR explicit fdtable
+   poll, then un-ignore. See `docs/design/interactive-erl-shell.md`
+   Phase 1b open question.
 
-2. **Scheduler decomposition Phase 5 (SchedulerIo + run-loop split)**
-   -- extract port table + dist inbox + pending halt into `SchedulerIo`;
-   split run-loop methods into `run_loop/{mod,drain,exit_policy,
-   module_load}.rs`. lib.rs drops to ~500 lines.
+2. **inets step 4 (HTTP round-trip)** -- two prior agents thrashed
+   with debug-trace eprintlns without converging. Next attempt:
+   disciplined read of OTP `httpc -> request -> connect` flow vs
+   DREAM's gen_tcp:connect/4 implementation BEFORE running the probe.
+   Hypothesis-driven, not trace-driven.
 
-3. **inets step 4 (HTTP round-trip)** -- gen_tcp:connect/4 landed;
-   probe reaches TCP connect step but is `#[ignore]`d. Prior agent
-   ran out of context with only debug-trace eprintlns. Triage cold:
-   time one run, identify hot-spot or wedge, then fix.
+3. **erts_debug remaining surface audit** -- auto-loads but mostly
+   undefs; `flat_size` + `size` landed; remaining surface unaudited.
 
-4. **v5 nits sweep** -- 12 nits from fresh-eyes v5. F2/F9/F12 are
-   defensive-cleanup smells; F4/F6/F7/F8 are doc-comment drift; F10
-   is a perf carry-over; F14 (external_size compressed shape) is the
-   only one with real divergence risk. Address opportunistically.
+4. **prim_tty Phase 2-5** -- per the design doc: terminfo crate
+   decision (Phase 2), CLI flag (Phase 4), `dream erl` smoke test
+   (Phase 3), tab-completion + history (Phase 5).
 
-5. **GC live-tagged x_reg root subset narrowing.** Root set scan
-   uses HashSet (O(N+R)); narrowing to the BEAM `live` operand is
-   the remaining item. K3 cluster.
+5. **`mix release` embedded mode** -- `VmConfig::boot.boot_mode` stored
+   + `Scheduler::run_one` autoload gate wired per integration tests.
+   Verify with a real `mix release --mode embedded` flow once Chain A
+   AC lands.
 
-**Phase 14 -- v0.6 sweep + scheduler decomp kickoff.** ~25 functional
-commits closed multiple Chain A / OTP-tool gates and started the
-scheduler decomposition. **Substrate fixes:** HO BIF tail-call
-ApplyFunCall frame leak in `op_call_ext_only` (closed mnesia
-`create_table` cliff; was the root of pdict/rand/tail-call divergences);
-`pending_pdict_writes` drain wired at all 7 process-BIF dispatch sites
-(v5 F1, with discard-at-start + discard-on-error invariants);
-`send_with_token` io_reply mailbox dedup (no more "Epp: unknown" noise);
-`byte_size/bit_size/binary_to_list` accept `MatchContext` (closed
-`io:get_line` Pid residue + many bit-syntax consumers); Cons Debug
-iterative (v4 F15). **File I/O:** `file:copy/2` with Pid falls through
-to `file.beam`; `file:copy/3` with integer ByteCount slices via
-shared helper (v4 F2/F3/F4); `set_primary_archive` errors loudly on
-no-code-path (v4 F9); `io:setopts`/`getopts` forward to Pid io_servers
-(rebar3 cliff). **BIF surface:** `decode_packet/3` honours http vs
-http_bin (v4 F13); `external_size/2 [{compressed,_}]` runs real
-compression (v4 F14); `system_info` time-key shape corrections +
-`cpu_topology` as N cores × 1 thread (v5 F5); `byte_size` MatchContext
-rounds up (v5 F3); `init:script_id` charlist (v4 F5); `lists:keyfind/
-keysearch/keymember` skip non-tuple list elements (rebar3 cliff);
-`rand`: exsplus + `normal_s/{1,3}` + `normal/{0,2}` + pdict `rand_seed`
-write queue; `fullsweep_after` spawn-default wired to `ProcessHeap`.
-**Probes green:** mnesia full cycle (start → create_table → write →
-read); `compile:forms/2` + `compile:file/2` (rebar3 cliff #3);
-file_io_server extended with `io:get_line` round-trip;
-`put_record_test.beam` loads with stubbed opcode 189.
-**Code-loading:** `CodePath::where_is_file` archive scan fallback
-(v4 F8 -- closes silent escript app-load failure). **Sched
-decomposition:** design doc + Phases 1 (ModuleRegistry extract) +
-2 (embedded fixtures → controllers/fixtures.rs); lib.rs 8063 → 7862;
-Phase 3 in flight on the new agent pool. **Tooling:** 4-slot
-persistent agent worktree pool (replaces ephemeral pattern;
-incremental compile preserved between dispatches). **Fresh eyes:**
-v4 fully closed (F2/F3/F4/F5/F8/F9/F11/F13/F14/F15 applied); v5
-review landed -- 15 findings (0 critical, 3 important, 12 nit);
-F1/F3/F5 applied; 12 nits queued.
+## Last completed
+
+**Phase 14 -- v0.6 sweep + scheduler decomp + interactive shell groundwork.**
+~50 functional commits across mnesia, rebar3-compile chain, scheduler
+decomposition (lib.rs 8063 → 4022 across Phases 1-5), prim_tty NIF
+surface with async `read_nif`, GC live-register narrowing, plus three
+fresh-eyes rounds (v4/v5/v6). Substrate fixes: HO BIF tail-call frame
+leak; `pending_pdict_writes` drain at all 7 dispatch sites; io_reply
+mailbox dedup; `byte_size/bit_size/binary_to_list` accept MatchContext;
+GC root scan narrowed to BEAM `live` extent. File I/O: `file:copy`
+Pid fallthrough + integer ByteCount; `set_primary_archive` loud errors;
+`io:setopts/getopts` forward to Pid io_servers. BIF surface: `decode_packet`
+http vs http_bin; `external_size` compressed; `system_info` time keys +
+flat `cpu_topology` shape; `lists:keyfind/keysearch/keymember` skip
+non-tuples; `rand` exsplus + normal_s + pdict; `fullsweep_after` spawn-default
+wire. Probes green: mnesia full cycle, compile:forms/2 + compile:file/2,
+file_io_server io:get_line, put_record_test.beam loads (stub for opcode 189).
+prim_tty: 14 NIFs (termios + window_size + read_nif async via tokio AsyncFd),
+ShellState resource with Drop-restore termios; F1/F2/F3 (tty_is_open POLLHUP,
+tty_init OPOST off + TCSANOW) applied. Sched decomposition: 5 phases all
+landed; `Environment`, `ControllerSet`, `SchedulerIo`, `run_loop/*` split.
+Tooling: 4-slot persistent agent pool (dreamvm + erly), `target-dir`
+preserved across reset. Fresh eyes: v4 fully closed; v5 important closed
+(F1/F3/F5); v6 critical + important closed (F1/F2/F3/F6/F11) + 12 nits done.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
