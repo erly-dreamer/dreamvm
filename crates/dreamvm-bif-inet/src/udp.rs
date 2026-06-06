@@ -620,6 +620,44 @@ fn udp_socket_close(inner: &UdpInner) {
     // The socket Arc drops when the last UdpInner clone releases.
 }
 
+/// Close a UDP socket identified by a resource term.
+///
+/// Returns `Some(ok)` if the term resolved to a live UDP socket and it was
+/// closed. Returns `None` if the resource ref is not a UDP socket (caller
+/// should try the TCP/listener path).
+///
+/// Used by `bif_inet_close_1` in `tcp.rs` to implement `inet:close/1` with
+/// unified TCP+UDP dispatch without duplicating the UDP table walk.
+///
+/// OTP: `lib/kernel/src/inet.erl:close/1` delegates to `prim_inet:close`,
+/// which routes by socket type internally.
+pub(crate) fn try_udp_close(socket_term: &Term) -> Option<Term> {
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => return None,
+    };
+
+    let key = rref.as_ptr() as usize;
+
+    let handles = udp_table()
+        .lock()
+        .expect("udp table poisoned")
+        .get(&key)
+        .and_then(|res| {
+            res.with_value(|us| (us.clone_inner(), us.delivery_id()))
+                .ok()
+        })?;
+
+    let (inner, delivery_id) = handles;
+    if let Some(id) = delivery_id {
+        socket_delivery::deregister(id);
+    }
+    udp_socket_close(&inner);
+    udp_table().lock().expect("udp table poisoned").remove(&key);
+
+    Some(Term::atom(atom_ok()))
+}
+
 // ---------------------------------------------------------------------------
 // Owner-EOL sweep
 // ---------------------------------------------------------------------------

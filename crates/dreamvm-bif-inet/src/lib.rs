@@ -56,6 +56,7 @@
 //! - `inet:peername/1`:     `lib/kernel/src/inet.erl:peername/1`
 //! - `inet:sockname/1`:     `lib/kernel/src/inet.erl:sockname/1`
 //! - `inet:port/1`:         `lib/kernel/src/inet.erl:port/1`
+//! - `inet:close/1`:        `lib/kernel/src/inet.erl:close/1`
 //!
 //! ## Scope doc
 //!

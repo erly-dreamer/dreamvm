@@ -1223,6 +1223,91 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// inet:close/1
+// ---------------------------------------------------------------------------
+
+/// `inet:close(Socket) -> ok`
+///
+/// Close any inet socket -- TCP connected socket, TCP listener, or UDP socket.
+/// Always returns `ok`, matching OTP's `inet:close/1` which returns `ok` even
+/// if the socket was already closed.
+///
+/// Dispatch order: UDP table first (via `try_udp_close`), then TCP socket
+/// table, then listener table. This mirrors the unified-close semantics of
+/// OTP's `prim_inet:close` which routes by socket type internally.
+///
+/// OTP: `lib/kernel/src/inet.erl:close/1`
+#[dreamvm_bif_macro::bif(module = "inet", name = "close", arity = 1, cost = 5)]
+pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
+    match &socket_term.0 {
+        Repr::Resource(_) => {}
+        _ => return Err(badarg()),
+    }
+
+    // UDP path first -- try_udp_close returns Some(ok) if handled.
+    if let Some(result) = crate::udp::try_udp_close(&socket_term) {
+        return Ok(result);
+    }
+
+    // TCP socket and listener path -- identical to gen_tcp:close/1.
+    let rref = match &socket_term.0 {
+        Repr::Resource(r) => r.clone(),
+        _ => unreachable!("already checked above"),
+    };
+
+    let key = rref.as_ptr() as usize;
+
+    let socket_handles = socket_table()
+        .lock()
+        .expect("socket table poisoned")
+        .get(&key)
+        .and_then(|res| {
+            res.with_value(|ss| (ss.clone_inner(), ss.delivery_id()))
+                .ok()
+        });
+
+    if let Some((inner, delivery_id)) = socket_handles {
+        if let Some(id) = delivery_id {
+            socket_delivery::deregister(id);
+        }
+        socket_close(&inner);
+        socket_table()
+            .lock()
+            .expect("socket table poisoned")
+            .remove(&key);
+        return Ok(Term::atom(atom_ok()));
+    }
+
+    let listener_info = listener_table()
+        .lock()
+        .expect("listener table poisoned")
+        .get(&key)
+        .and_then(|res| {
+            res.with_value(|ls| (ls.clone_inner(), ls.owner(), ls.local_addr()))
+                .ok()
+        });
+
+    if let Some((cell, owner, local_addr)) = listener_info {
+        tracing::trace!(
+            target: "dreamvm_bif_inet::listener_close",
+            pid = ?owner,
+            port = local_addr.port(),
+            kind = "tcp",
+            site = "bif_inet_close",
+            "listener_close",
+        );
+        listener_close(&cell);
+        listener_table()
+            .lock()
+            .expect("listener table poisoned")
+            .remove(&key);
+    }
+
+    // OTP always returns ok, even for unknown/already-closed handles.
+    Ok(Term::atom(atom_ok()))
+}
+
+// ---------------------------------------------------------------------------
 // Owner-EOL cleanup (process exit)
 // ---------------------------------------------------------------------------
 
@@ -4489,5 +4574,254 @@ mod tests {
 
         let _ = bif_close_1_inner(server_rref);
         let _ = bif_close_1_inner(lrref);
+    }
+
+    // -----------------------------------------------------------------------
+    // inet:close/1 tests  (BL-STDLIB-11)
+    // -----------------------------------------------------------------------
+    //
+    // inet:close/1 is a unified-close BIF that handles TCP sockets, TCP
+    // listeners, and UDP sockets. OTP: lib/kernel/src/inet.erl:close/1.
+
+    #[test]
+    fn inet_close_tcp_listener_returns_ok() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref = rref_term(&listen_result);
+
+        let result = bif_inet_close_1_inner(listener_rref).expect("inet_close must not raise");
+        assert!(
+            is_ok_atom(&result),
+            "inet:close/1 on a listener must return ok, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn inet_close_tcp_connected_socket_returns_ok() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref = rref_term(&listen_result);
+        let port = expect_ok_int(bif_port_1_inner(listener_rref.clone()).expect("port")) as u16;
+
+        let client_rref = raw_connect_and_register(port);
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&accept_result);
+
+        // Close client via inet:close/1.
+        let r = bif_inet_close_1_inner(client_rref).expect("inet_close client must not raise");
+        assert!(is_ok_atom(&r), "inet:close/1 on client must return ok");
+
+        // Close server via inet:close/1.
+        let r = bif_inet_close_1_inner(server_rref).expect("inet_close server must not raise");
+        assert!(is_ok_atom(&r), "inet:close/1 on server must return ok");
+
+        let _ = bif_close_1_inner(listener_rref);
+    }
+
+    #[test]
+    fn inet_close_udp_socket_returns_ok() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // Open a UDP socket via the public inner function (accessible across modules).
+        let open_result =
+            crate::udp::bif_udp_open_1_inner(int(0)).expect("gen_udp:open/1 must not raise");
+        assert!(
+            is_ok_atom_or_ok_tuple(&open_result),
+            "gen_udp:open/1 must return {{ok, Socket}}: {open_result:?}"
+        );
+        let udp_socket = rref_term(&open_result);
+
+        // Close via inet:close/1 (unified close path).
+        let r =
+            bif_inet_close_1_inner(udp_socket).expect("inet:close/1 on UDP must not raise");
+        assert!(
+            is_ok_atom(&r),
+            "inet:close/1 on a UDP socket must return ok, got {r:?}"
+        );
+    }
+
+    #[test]
+    fn inet_close_on_non_resource_raises_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+        let r = bif_inet_close_1_inner(atom_term("not_a_socket"));
+        assert!(r.is_err(), "inet:close/1 on a non-resource must raise badarg");
+    }
+
+    // -----------------------------------------------------------------------
+    // inet:port/1 -- connected socket path
+    // -----------------------------------------------------------------------
+    //
+    // The listener path is covered by port_of_listener_is_nonzero above.
+    // This test exercises the connected-socket branch.
+
+    #[test]
+    fn inet_port_of_connected_socket_is_nonzero() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref.clone()).expect("port")) as u16;
+
+        let client_rref = raw_connect_and_register(port);
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&accept_result);
+
+        // inet:port/1 on the server side (accepted socket, local port = listener port).
+        let p = expect_ok_int(bif_port_1_inner(server_rref.clone()).expect("port must succeed"));
+        assert!(p > 0 && p <= 65535, "server port must be in range, got {p}");
+
+        // inet:port/1 on the client side (ephemeral port).
+        let p = expect_ok_int(bif_port_1_inner(client_rref.clone()).expect("port must succeed"));
+        assert!(p > 0 && p <= 65535, "client port must be in range, got {p}");
+
+        let _ = bif_close_1_inner(client_rref);
+        let _ = bif_close_1_inner(server_rref);
+        let _ = bif_close_1_inner(listener_rref);
+    }
+
+    // -----------------------------------------------------------------------
+    // inet:peername/1 -- address tuple shape
+    // -----------------------------------------------------------------------
+    //
+    // Verifies that the returned address is `{ok, {{A,B,C,D}, Port}}` for an
+    // IPv4 loopback-connected socket.  The deeper peername/sockname round-trip
+    // test lives at `peername_and_sockname_return_addresses` above; this test
+    // focuses on the term shape without asserting specific addresses.
+
+    #[test]
+    fn inet_peername_returns_ipv4_tuple_shape() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref.clone()).expect("port")) as u16;
+
+        let client_rref = raw_connect_and_register(port);
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&accept_result);
+
+        // Verify the term shape: {ok, {{A, B, C, D}, Port}}.
+        let peername =
+            bif_peername_1_inner(server_rref.clone()).expect("peername must not raise");
+        match &peername.0 {
+            Repr::Tuple(outer) if outer.len() == 2 => {
+                assert!(
+                    matches!(&outer[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"),
+                    "peername outer tag must be ok"
+                );
+                match &outer[1].0 {
+                    Repr::Tuple(addr_port) if addr_port.len() == 2 => {
+                        match &addr_port[0].0 {
+                            Repr::Tuple(ip) if ip.len() == 4 => {
+                                for octet in ip {
+                                    assert!(
+                                        matches!(octet.0, Repr::Int(_)),
+                                        "each IPv4 octet must be an int"
+                                    );
+                                }
+                            }
+                            other => panic!("expected 4-tuple IPv4 addr, got {other:?}"),
+                        }
+                        assert!(
+                            matches!(addr_port[1].0, Repr::Int(p) if p > 0),
+                            "peer port must be a positive int"
+                        );
+                    }
+                    other => panic!("expected {{Addr, Port}} inner tuple, got {other:?}"),
+                }
+            }
+            other => panic!("expected {{ok, {{Addr, Port}}}}, got {other:?}"),
+        }
+
+        let _ = bif_close_1_inner(client_rref);
+        let _ = bif_close_1_inner(server_rref);
+        let _ = bif_close_1_inner(listener_rref);
+    }
+
+    // -----------------------------------------------------------------------
+    // inet:setopts/2 + inet:getopts/2 -- active option round-trip
+    // -----------------------------------------------------------------------
+    //
+    // The broader setopts suite lives above; this test focuses specifically on
+    // the `{active, false}` -> getopts round-trip to confirm setopts+getopts
+    // compose correctly on a connected socket.
+
+    #[test]
+    fn inet_setopts_active_false_round_trips_via_getopts() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref.clone()).expect("port")) as u16;
+
+        let client_rref = raw_connect_and_register(port);
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept must succeed");
+        let server_rref = rref_term(&accept_result);
+
+        // setopts({active, false}) must return ok.
+        let active_false_opt =
+            Term(Repr::Tuple(vec![atom_term("active"), atom_term("false")]));
+        let so = bif_setopts_2_inner(server_rref.clone(), list(vec![active_false_opt]))
+            .expect("setopts must not raise");
+        assert!(is_ok_atom(&so), "setopts({{active, false}}) must return ok");
+
+        // getopts([active]) must return {ok, [{active, false}]}.
+        let getopts_result =
+            bif_getopts_2_inner(server_rref.clone(), list(vec![atom_term("active")]))
+                .expect("getopts must not raise");
+
+        // Unwrap {ok, [{active, false}]}.
+        match &getopts_result.0 {
+            Repr::Tuple(outer) if outer.len() == 2 => {
+                assert!(matches!(&outer[0].0, Repr::Atom(a) if a.atom().as_str() == "ok"));
+                match &outer[1].0 {
+                    Repr::Cons(cell) => {
+                        match &cell.0.0 {
+                            Repr::Tuple(pair) if pair.len() == 2 => {
+                                assert!(
+                                    matches!(&pair[0].0, Repr::Atom(a) if a.atom().as_str() == "active"),
+                                    "key must be active"
+                                );
+                                assert!(
+                                    matches!(&pair[1].0, Repr::Atom(a) if a.atom().as_str() == "false"),
+                                    "value must be false, got {:?}", pair[1]
+                                );
+                            }
+                            other => panic!("expected {{active, false}} pair, got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected non-empty list, got {other:?}"),
+                }
+            }
+            other => panic!("expected {{ok, List}}, got {other:?}"),
+        }
+
+        let _ = bif_close_1_inner(client_rref);
+        let _ = bif_close_1_inner(server_rref);
+        let _ = bif_close_1_inner(listener_rref);
+    }
+
+    /// Helper used by inet:close UDP test -- checks term is either the `ok`
+    /// atom or a `{ok, _}` tuple (gen_udp:open returns `{ok, Socket}`).
+    fn is_ok_atom_or_ok_tuple(t: &Term) -> bool {
+        match &t.0 {
+            Repr::Atom(a) => a.atom().as_str() == "ok",
+            Repr::Tuple(elems) if !elems.is_empty() => {
+                matches!(&elems[0].0, Repr::Atom(a) if a.atom().as_str() == "ok")
+            }
+            _ => false,
+        }
     }
 }

@@ -15,9 +15,9 @@ use erly_symbols::Atom;
 
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim,
-    bif_controlling_process_2_shim, bif_getopts_2_shim, bif_listen_2_shim, bif_peername_1_shim,
-    bif_port_1_shim, bif_prim_inet_async_accept_2_shim, bif_recv_2_shim, bif_recv_3_shim,
-    bif_send_2_shim, bif_setopts_2_shim, bif_sockname_1_shim,
+    bif_controlling_process_2_shim, bif_getopts_2_shim, bif_inet_close_1_shim, bif_listen_2_shim,
+    bif_peername_1_shim, bif_port_1_shim, bif_prim_inet_async_accept_2_shim, bif_recv_2_shim,
+    bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_sockname_1_shim,
 };
 use crate::udp::{
     bif_gethostbyname_1_shim, bif_gethostbyname_2_shim, bif_udp_close_1_shim,
@@ -126,6 +126,7 @@ pub struct BifEntry {
 /// - `inet:peername/1`    -- remote address.
 /// - `inet:sockname/1`    -- local address.
 /// - `inet:port/1`        -- local port number.
+/// - `inet:close/1`       -- close any inet socket (TCP, TCP listener, or UDP).
 ///
 /// Deferred from v0.4:
 /// - `gen_tcp:connect/4`  -- outbound connect with timeout. Engineering reason:
@@ -235,6 +236,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 2,
         func: bif_port_1_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "close",
+        arity: 1,
+        cost: 5,
+        func: bif_inet_close_1_shim,
     },
     // v0.5 Phase 3 (iter 44): minimal stub to unblock the kernel
     // on_load chain's downstream child boot via inet_db. Returns
