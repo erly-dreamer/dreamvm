@@ -57,7 +57,7 @@ use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 use crate::pid_gen::PidGenerator;
-use crate::process::{Process, ProcessStatus, SpawnOpts};
+use crate::process::{Process, ProcessStatus, SeqTraceToken, SpawnOpts};
 use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
@@ -826,21 +826,38 @@ impl ProcessTable {
         wake_target_on_success: bool,
     ) -> Result<Option<ErlPid>, SendError> {
         trace_send(caller, to, self.local_node());
+
+        // Extract and update the sender's seq_trace token *before* delivering
+        // the message. OTP does this in `erts_send_message` -> `seq_trace_update_serial`
+        // (`erl_message.c:753`): the sender's serial is incremented, then a copy of
+        // the updated token is embedded in the message envelope.
+        //
+        // We only propagate for local targets; remote sends push None (cross-node
+        // token embedding via DOP_SEQ_TRACE_TOKEN is a follow-on backlog entry).
+        let sender_token: Option<SeqTraceToken> = self
+            .processes
+            .get_mut(caller)
+            .and_then(|p| p.flags.seq_trace_token.as_mut())
+            .map(|t| {
+                t.update_serial_for_send();
+                t.clone()
+            });
+
         match &to.0 {
             Repr::Pid(p) => {
-                let target = p.inner();
+                let target = p.inner().clone();
                 if target.node() == self.local_node() {
-                    if self.send(target, msg) {
+                    if self.send_with_token(&target, msg, sender_token) {
                         if wake_target_on_success {
                             self.pending_wakeups.push(target.clone());
                         }
-                        Ok(Some(target.clone()))
+                        Ok(Some(target))
                     } else {
                         Ok(None)
                     }
                 } else {
                     self.pending_dist_sends.push(PendingDistSend {
-                        target: DistSendTarget::Pid(target.clone()),
+                        target: DistSendTarget::Pid(target),
                         from: caller.clone(),
                         msg,
                     });
@@ -849,7 +866,7 @@ impl ProcessTable {
             }
             Repr::Atom(name_idx) => {
                 if let Some(RegName::Pid(target_pid)) = self.whereis_name(name_idx)
-                    && self.send(&target_pid, msg)
+                    && self.send_with_token(&target_pid, msg, sender_token)
                 {
                     if wake_target_on_success {
                         self.pending_wakeups.push(target_pid.clone());
@@ -866,7 +883,7 @@ impl ProcessTable {
                 let local_node_idx = self.atom_table.by_name(self.local_node().as_str());
                 if Some(node_idx) == local_node_idx.as_ref() {
                     if let Some(RegName::Pid(target_pid)) = self.whereis_name(name_idx)
-                        && self.send(&target_pid, msg)
+                        && self.send_with_token(&target_pid, msg, sender_token)
                     {
                         if wake_target_on_success {
                             self.pending_wakeups.push(target_pid.clone());
@@ -888,7 +905,7 @@ impl ProcessTable {
             Repr::Ref(r) => {
                 let inner = r.inner().clone();
                 if let Some(owner_pid) = self.alias_table.get(&inner).cloned()
-                    && self.send(&owner_pid, msg)
+                    && self.send_with_token(&owner_pid, msg, sender_token)
                 {
                     if wake_target_on_success {
                         self.pending_wakeups.push(owner_pid.clone());
@@ -1138,7 +1155,8 @@ impl ProcessTable {
     // Send
     // -----------------------------------------------------------------------
 
-    /// Enqueue a message into the target process's mailbox.
+    /// Enqueue a message into the target process's mailbox with no seq_trace
+    /// token (system messages, timer messages, internal delivery).
     ///
     /// Returns `false` if the target PID is not in the table (process has
     /// already exited; the message is silently dropped per BEAM semantics --
@@ -1149,9 +1167,34 @@ impl ProcessTable {
     /// inspects `ctx.wakeups` after each slot and calls `pool.wake` for any
     /// `Waiting` process that has a pending message. This keeps `ProcessTable`
     /// free of scheduler coupling.
+    ///
+    /// Use [`Self::send_with_token`] when the caller has a live seq_trace token
+    /// (i.e. from `deliver_send` / `bif_send` paths).
     pub fn send(&mut self, target: &ErlPid, msg: Term) -> bool {
         if let Some(proc) = self.processes.get_mut(target) {
-            proc.mailbox.push(msg);
+            proc.push_with_token(msg, None);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Enqueue a message into the target process's mailbox, attaching the
+    /// provided seq_trace token to the message envelope.
+    ///
+    /// `token` should be `Some` only for local sends from a process with an
+    /// active `seq_trace_token`; it should already have had
+    /// `SeqTraceToken::update_serial_for_send` applied to it by the caller
+    /// (i.e. the sender's serial is incremented first, then the post-increment
+    /// snapshot is passed here).
+    ///
+    /// Returns `false` if the target PID is unknown (dead/already exited).
+    ///
+    /// OTP analogue: `erts_queue_message` with `ERL_MESSAGE_TOKEN(mp)` set to
+    /// the sender's token copy (`erl_message.c:802`).
+    pub fn send_with_token(&mut self, target: &ErlPid, msg: Term, token: Option<SeqTraceToken>) -> bool {
+        if let Some(proc) = self.processes.get_mut(target) {
+            proc.push_with_token(msg, token);
             true
         } else {
             false
@@ -1333,7 +1376,7 @@ impl ProcessTable {
             let monitor_ref = &mref.0;
             observer.monitors_out.remove(monitor_ref);
             if flush {
-                crate::signals::flush_down_message(&mut observer.mailbox, monitor_ref);
+                crate::signals::flush_down_message(&mut observer, monitor_ref);
                 observer.signal_queue.flush_down_signal(monitor_ref);
             }
         }

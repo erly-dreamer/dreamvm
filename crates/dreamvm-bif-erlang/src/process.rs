@@ -5552,7 +5552,7 @@ fn deliver_immediate_down_term(
             target.clone(),
             reason_term,
         ]));
-        caller_proc.mailbox.push(down);
+        caller_proc.push_with_token(down, None);
         if caller_proc.status == ProcessStatus::Waiting {
             caller_proc.status = ProcessStatus::Runnable;
         }
@@ -6426,7 +6426,7 @@ fn bif_erts_internal_is_process_alive_2(
     let reply = Term(Repr::Tuple(vec![ref_term, result_atom]));
     let caller_erl = caller.inner().clone();
     if let Some(proc) = table.get_mut(&caller_erl) {
-        proc.mailbox.push(reply);
+        proc.push_with_token(reply, None);
         // The caller is Running (it is executing this BIF), so no wakeup needed.
     }
 
@@ -7032,7 +7032,8 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
     // --- erlang:seq_trace/2 + seq_trace_print/{1,2} + seq_trace_info/1 ---
     //
     // Sequential-trace BIFs. Per-process token storage on
-    // `ProcessFlags::seq_trace_token`; cross-process propagation deferred.
+    // `ProcessFlags::seq_trace_token`; local-node cross-process propagation
+    // wired at v0.6. Cross-node propagation (DOP_SEQ_TRACE_TOKEN) deferred.
     //
     // OTP source: `bif.c::seq_trace_2`, `seq_trace_info_1`,
     // `seq_trace_print_1`, `seq_trace_print_2`.

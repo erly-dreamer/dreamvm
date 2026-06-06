@@ -9613,6 +9613,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
                 proc.mailbox.consume_current();
+                // Seq_trace token propagation: pop the token slot that was
+                // attached to the consumed message and, if non-None, install it
+                // on this process.
+                //
+                // OTP `emu/msg_instrs.tab:179`:
+                //   `SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp);`
+                // followed by `seq_trace_clock` / `seq_trace_lastcnt` update
+                // (lines 195-198). DREAM mirrors this via
+                // `Process::apply_inbound_seq_trace_token`.
+                let inbound_token = proc.pop_mailbox_token();
+                if let Some(token) = inbound_token {
+                    proc.apply_inbound_seq_trace_token(token);
+                }
             }
             // The receive matched a message: cancel any armed
             // `after`-timer so a later sweep does not resume this
@@ -12108,7 +12121,7 @@ fn drain_signals(
                     ctx.atom_table,
                 );
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    proc.mailbox.push(msg);
+                    proc.push_with_token(msg, None);
                     // Down is a one-shot; clear monitors_out so a later
                     // demonitor on the same ref correctly returns "already
                     // cancelled" rather than walking a stale entry.
@@ -12244,7 +12257,7 @@ fn drain_signals(
 
                 let requester_erl = requester.inner().clone();
                 if let Some(req_proc) = ctx.table.get_mut(&requester_erl) {
-                    req_proc.mailbox.push(reply);
+                    req_proc.push_with_token(reply, None);
                     // Wake a parked requester so it can receive the reply.
                     if req_proc.status == dreamvm_process::ProcessStatus::Waiting {
                         req_proc.status = dreamvm_process::ProcessStatus::Runnable;
@@ -18139,7 +18152,7 @@ mod tests {
 
         // Pre-load a user message into the mailbox.
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
-            proc.mailbox.push(Term::from(99i64));
+            proc.push_with_token(Term::from(99i64), None);
         }
 
         // Pre-load a Kill signal into the signal queue.
@@ -18477,7 +18490,7 @@ mod tests {
 
         // Push a user message first (already in mailbox before LoopRec).
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
-            proc.mailbox.push(Term::from(1i64));
+            proc.push_with_token(Term::from(1i64), None);
         }
 
         // Queue an Exit signal with abnormal reason 99.
@@ -20387,10 +20400,10 @@ mod tests {
         // followed by the atom `go`.
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             for i in 0..NON_MATCHING {
-                proc.mailbox.push(Term::from(i as i64));
+                proc.push_with_token(Term::from(i as i64), None);
             }
             let go = atom_table.intern("go").unwrap();
-            proc.mailbox.push(Term(Repr::Atom(go)));
+            proc.push_with_token(Term(Repr::Atom(go)), None);
         }
 
         let mut process = Process::new(dreamvm_term::Pid::new(caller_erl_pid.clone()));
