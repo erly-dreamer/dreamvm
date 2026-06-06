@@ -104,7 +104,7 @@ use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Term};
-use erly_symbols::{NodeName, Pid as ErlPid};
+use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 use futures_util::future::join_all;
 
 use crate::error::NodeCoordError;
@@ -1835,6 +1835,46 @@ impl DreamNode {
             })?;
         peer.conn
             .send_reg(to_name, from, msg, local_id.as_ref(), &atom_table)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Send a DREAM `Term` to a remote process alias (`DOP_ALIAS_SEND`, op 33).
+    ///
+    /// Called by the daemon's `flush_pending_dist_sends` when it drains a
+    /// `DistSendTarget::AliasRef` entry. Resolves the peer connection from
+    /// `alias.node()` and delegates to [`PeerConnection::send_alias`].
+    ///
+    /// Returns `Ok(false)` without a wire send when the peer has not negotiated
+    /// `DFLAG_ALIAS` (dead-letter the message, matching the silent-drop OTP
+    /// semantics for an alias that doesn't exist). Returns
+    /// `Err(NoConnection)` when there is no established connection to the
+    /// peer node; callers should treat both as silent drops (BEAM `!` on an
+    /// unreachable node is fire-and-forget).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c:1675-1681` (`erts_dsig_send_alias_msg`):
+    /// `{DOP_ALIAS_SEND, FromPid, AliasRef}` control tuple + ETF payload.
+    /// `dist.c:2555-2576` (receive handler): resolves `AliasRef` in the
+    /// receiving node's `alias_table`; silent drop when absent.
+    pub async fn send_alias(
+        &mut self,
+        alias: ErlRef,
+        msg: &Term,
+        from: &DreamPid,
+    ) -> Result<bool, NodeCoordError> {
+        let peer_name = alias.node().as_str().to_owned();
+        let atom_table = Arc::clone(&self.atom_table);
+        let local_id = self.local_identity();
+        let peer = self
+            .pool
+            .get_mut(&peer_name)
+            .ok_or_else(|| NodeCoordError::NoConnection {
+                peer: peer_name.clone(),
+            })?;
+        peer.conn
+            .send_alias(alias, msg, from, local_id.as_ref(), &atom_table)
             .await
             .map_err(Into::into)
     }

@@ -1467,7 +1467,13 @@ impl Process {
 
         // OTP `msg_instrs.tab:196-198`: advance clock if the arriving serial
         // exceeds our current clock (serial_curr in DREAM terms).
-        if arriving_serial > self.flags.seq_trace_token.as_ref().map_or(0, |t| t.serial_curr) {
+        if arriving_serial
+            > self
+                .flags
+                .seq_trace_token
+                .as_ref()
+                .map_or(0, |t| t.serial_curr)
+        {
             token.serial_curr = arriving_serial;
         }
 

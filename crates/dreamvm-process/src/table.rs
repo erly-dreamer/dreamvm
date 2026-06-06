@@ -224,7 +224,7 @@ pub enum RegName {
 /// [`ProcessTable::pending_dist_sends`] whenever the BEAM-side target lives
 /// on a remote node. The scheduler drains the queue at slot end and the
 /// daemon routes each entry through [`dreamvm_node::DreamNode::send`] /
-/// `send_reg`.
+/// `send_reg` / `send_alias`.
 ///
 /// The BIF body only knows term-level identities (`AtomIndex` for atoms,
 /// `ErlPid` for pids). Atom-to-name resolution happens at drain time on
@@ -242,6 +242,20 @@ pub enum DistSendTarget {
         name: AtomIndex,
         /// The remote node name.
         node: AtomIndex,
+    },
+    /// A remote process alias ref: route via `DreamNode::send_alias`
+    /// (emits `DOP_ALIAS_SEND`, op 33).
+    ///
+    /// Created by `deliver_send` when the `Repr::Ref` target's node differs
+    /// from the local node -- the alias ref was minted by a process on a
+    /// remote node and sent here for later reply. The daemon resolves
+    /// `alias.node()` to the peer name at drain time.
+    ///
+    /// OTP citation: `erts/emulator/beam/dist.c:1675-1681`
+    /// (`erts_dsig_send_alias_msg` emit path).
+    AliasRef {
+        /// The remote alias reference (owns its node name).
+        alias: ErlRef,
     },
 }
 
@@ -904,6 +918,27 @@ impl ProcessTable {
             }
             Repr::Ref(r) => {
                 let inner = r.inner().clone();
+                // Check whether this is a local alias or a remote one.
+                //
+                // A ref minted on this node has `inner.node() == local_node()`.
+                // If the ref was minted on a remote node (e.g. the caller
+                // passed an alias it received from a peer), route via
+                // DOP_ALIAS_SEND so the remote side can resolve it in its
+                // own alias_table.
+                //
+                // OTP citation: `dist.c:1675-1681` (erts_dsig_send_alias_msg
+                // emit path selects DOP_ALIAS_SEND when the target is an alias
+                // ref whose node differs from the local node).
+                if inner.node() != self.local_node() {
+                    // Remote alias: queue an outbound DOP_ALIAS_SEND.
+                    self.pending_dist_sends.push(PendingDistSend {
+                        target: DistSendTarget::AliasRef { alias: inner },
+                        from: caller.clone(),
+                        msg,
+                    });
+                    return Ok(None);
+                }
+                // Local alias: resolve via alias_table.
                 if let Some(owner_pid) = self.alias_table.get(&inner).cloned()
                     && self.send_with_token(&owner_pid, msg, sender_token)
                 {
@@ -1192,7 +1227,12 @@ impl ProcessTable {
     ///
     /// OTP analogue: `erts_queue_message` with `ERL_MESSAGE_TOKEN(mp)` set to
     /// the sender's token copy (`erl_message.c:802`).
-    pub fn send_with_token(&mut self, target: &ErlPid, msg: Term, token: Option<SeqTraceToken>) -> bool {
+    pub fn send_with_token(
+        &mut self,
+        target: &ErlPid,
+        msg: Term,
+        token: Option<SeqTraceToken>,
+    ) -> bool {
         if let Some(proc) = self.processes.get_mut(target) {
             proc.push_with_token(msg, token);
             true
@@ -2248,6 +2288,131 @@ mod tests {
         let ghost = ErlPid::new(node, 9999, 9999, 0);
         let ok = t.send(&ghost, Term::from(1i64));
         assert!(!ok, "send to dead PID must return false");
+    }
+
+    // -----------------------------------------------------------------------
+    // deliver_send: remote alias ref -> DistSendTarget::AliasRef
+    //
+    // When `Alias ! Msg` targets a ref minted on a remote node, deliver_send
+    // must queue a DistSendTarget::AliasRef in pending_dist_sends rather than
+    // silently dropping the message.  The local alias_table is not consulted
+    // because the ref belongs to a different node.
+    //
+    // OTP citation: dist.c:1675-1681 (erts_dsig_send_alias_msg emit path).
+    // -----------------------------------------------------------------------
+
+    /// A remote alias ref (node != local) is queued as `DistSendTarget::AliasRef`
+    /// in `pending_dist_sends`, not dropped silently.
+    #[test]
+    fn deliver_send_remote_alias_ref_queues_dist_send() {
+        use dreamvm_term::Ref as DreamRef;
+        use dreamvm_term::Repr;
+
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+
+        // Craft a ref whose node differs from the local node ("nonode@nohost").
+        // This simulates a ref minted on a peer that was handed to this node.
+        let remote_node = "peer@host".parse::<Atom>().expect("valid atom");
+        let remote_ref =
+            ErlRef::new(remote_node.clone(), 1, &[42, 0, 0]).expect("valid remote ref");
+
+        let to = Term(Repr::Ref(DreamRef::new(remote_ref.clone())));
+        let msg = Term::from(99i64);
+
+        let result = t.deliver_send(&caller, &to, msg.clone(), false);
+        assert!(result.is_ok(), "remote alias must not raise badarg");
+        assert_eq!(
+            result.unwrap(),
+            None,
+            "remote alias: no local delivery, returns None"
+        );
+
+        let pending = t.take_pending_dist_sends();
+        assert_eq!(
+            pending.len(),
+            1,
+            "one DistSendTarget::AliasRef must be queued"
+        );
+        let entry = &pending[0];
+        match &entry.target {
+            DistSendTarget::AliasRef { alias } => {
+                assert_eq!(
+                    alias, &remote_ref,
+                    "queued alias ref must match the target ref"
+                );
+            }
+            other => panic!("expected AliasRef, got {other:?}"),
+        }
+        assert_eq!(&entry.from, &caller, "from must be the caller pid");
+    }
+
+    /// A local alias ref (node == local "nonode@nohost") resolves via
+    /// alias_table and delivers directly -- NOT via the dist queue.
+    #[test]
+    fn deliver_send_local_alias_ref_delivers_locally() {
+        use dreamvm_term::Ref as DreamRef;
+        use dreamvm_term::Repr;
+
+        let mut t = table();
+        let owner = t.spawn(SpawnOpts::default());
+        let caller = t.spawn(SpawnOpts::default());
+
+        // Mint a local ref and register it in alias_table.
+        let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
+        let erl_ref = ErlRef::new(local_node, 0, &[7, 0, 0]).expect("valid ref");
+        t.alias_table.insert(erl_ref.clone(), owner.clone());
+
+        let to = Term(Repr::Ref(DreamRef::new(erl_ref)));
+        let msg = Term::from(77i64);
+
+        let result = t.deliver_send(&caller, &to, msg, false);
+        assert!(result.is_ok());
+        // Local delivery succeeded: returned Some(owner).
+        assert_eq!(result.unwrap(), Some(owner.clone()));
+        // No dist send was queued.
+        assert!(
+            t.take_pending_dist_sends().is_empty(),
+            "local alias must not queue a dist send"
+        );
+        // Message is in the owner's mailbox.
+        let owner_proc = t.get(&owner).expect("owner must still exist");
+        assert_eq!(
+            owner_proc.mailbox.len(),
+            1,
+            "message must arrive in mailbox"
+        );
+    }
+
+    /// Sending to a dead local alias (alias_table has no entry for the ref)
+    /// silently drops -- same as OTP's expired-alias behaviour. No dist send.
+    #[test]
+    fn deliver_send_dead_local_alias_drops_silently() {
+        use dreamvm_term::Ref as DreamRef;
+        use dreamvm_term::Repr;
+
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+
+        // Ref is local (nonode@nohost) but NOT in alias_table.
+        let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
+        let erl_ref = ErlRef::new(local_node, 0, &[55, 0, 0]).expect("valid ref");
+
+        let to = Term(Repr::Ref(DreamRef::new(erl_ref)));
+        let msg = Term::from(0i64);
+
+        let result = t.deliver_send(&caller, &to, msg, false);
+        // Silent drop: Ok(None), no badarg.
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap(),
+            None,
+            "dead alias must return None (silent drop)"
+        );
+        assert!(
+            t.take_pending_dist_sends().is_empty(),
+            "no dist send for dead local alias"
+        );
     }
 
     // -----------------------------------------------------------------------

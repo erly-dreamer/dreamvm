@@ -63,7 +63,10 @@ use crate::transport::DistTransport;
 ///
 /// We also advertise `DFLAG_DIST_HDR_ATOM_CACHE` (the atom-cache distribution
 /// header), `DFLAG_EXIT_PAYLOAD` (separate ETF payload for EXIT signals),
-/// `DFLAG_SEND_SENDER`, `DFLAG_FRAGMENTS` (send-side fragmentation of
+/// `DFLAG_SEND_SENDER`, `DFLAG_ALIAS` (process-alias delivery via
+/// `DOP_ALIAS_SEND`, op 33 -- required for `gen_server:call` / `rpc:call`
+/// replies when the caller uses an alias-tagged `From`; see OTP's
+/// `gen.erl:549-550`), and `DFLAG_FRAGMENTS` (send-side fragmentation of
 /// payloads exceeding 64 KiB into `DIST_FRAG_HEADER`/`DIST_FRAG_CONT` frames
 /// and inbound reassembly), and `DFLAG_ALTACT_SIG` (the OTP-28+ unified signal
 /// op 37 that replaces `ALIAS_SEND` for alias-targeted and priority signals)
@@ -151,6 +154,7 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
         | DFlag::ExitPayload.bits()
         | DFlag::UnlinkId.bits()
         | DFlag::SendSender.bits()
+        | DFlag::Alias.bits() // DOP_ALIAS_SEND (op 33): cross-node alias delivery (v0.6)
         | DFlag::Spawn.bits() // enable DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY (v0.6)
         | DFlag::Fragments.bits() // send-side frag + inbound reassembly (v0.6)
         | DFlag::AltactSig.bits(); // OTP-28+ unified signal (op 37, v0.6)
@@ -1113,6 +1117,50 @@ impl PeerConnection {
             .await?;
         Ok(true)
     }
+
+    /// Send a DREAM `Term` to a remote process alias (`DOP_ALIAS_SEND`, op 33).
+    ///
+    /// Used when a BEAM process on this node does `Alias ! Msg` and `Alias` is a
+    /// ref minted on a remote node (its `node()` field names the peer). The peer's
+    /// dist receive handler looks the alias up in its local `alias_table` and
+    /// delivers to the owning pid. If the alias has been deregistered the peer
+    /// silently drops the message (OTP semantics: expired alias = no-op).
+    ///
+    /// Returns `Ok(false)` and no wire send when `DFLAG_ALIAS` was not negotiated
+    /// with this peer (caller should treat the send as a silently-dropped
+    /// no-connection delivery, not an error).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c:1675-1681` (`erts_dsig_send_alias_msg`):
+    /// builds `{DOP_ALIAS_SEND, FromPid, AliasRef}` control tuple + ETF payload.
+    /// `dist.c:2555-2576` (receive handler, `DOP_ALIAS_SEND`): resolves the ref
+    /// in the receiver's `alias_table`.
+    pub async fn send_alias(
+        &mut self,
+        alias: ErlRef,
+        msg: &Term,
+        from: &DreamPid,
+        local_id: Option<&LocalNodeIdentity>,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<bool, DistError> {
+        if !self.negotiated_flags.contains(DFlag::Alias) {
+            return Ok(false);
+        }
+
+        let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
+        let from_resolved = resolve_local_pid(from.inner().clone(), local_id);
+
+        self.conn
+            .send(DistMessage::AliasSend {
+                from: from_resolved,
+                alias,
+                message: etf_msg,
+                trace_token: None,
+            })
+            .await?;
+        Ok(true)
+    }
 }
 
 /// DREAM's initiator-only Erlang distribution client (v0.3).
@@ -1874,5 +1922,116 @@ mod tests {
             "two large messages must have distinct seq_ids; \
              both were {seq_a}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // DFLAG_ALIAS (op 33 / DOP_ALIAS_SEND)
+    //
+    // Verify that:
+    //   1. DFLAG_ALIAS is present in default_dflags (both hidden and visible).
+    //   2. AliasSend round-trips through erly's Connection codec.
+    //
+    // OTP citation: dist.h DFLAG_ALIAS = 0x8_0000_0000 (bit 35);
+    //   dist.c:1675-1681 (erts_dsig_send_alias_msg emit path).
+    // -----------------------------------------------------------------------
+
+    /// `DFLAG_ALIAS` must appear in the advertised handshake flags.
+    ///
+    /// Without it, an OTP-24+ peer will not recognise the `DOP_ALIAS_SEND`
+    /// (op 33) opcode path and `gen_server:call` / `rpc:call` alias-based
+    /// replies from BEAM peers will be silently lost.
+    ///
+    /// OTP reference: `dist.h: DFLAG_ALIAS = 0x8_0000_0000`.
+    #[test]
+    fn default_dflags_includes_alias() {
+        let hidden = default_dflags(false);
+        assert!(
+            hidden.contains(DFlag::Alias),
+            "DFLAG_ALIAS must be advertised (hidden) -- \
+             required for DOP_ALIAS_SEND delivery (gen_server:call replies)"
+        );
+        let visible = default_dflags(true);
+        assert!(
+            visible.contains(DFlag::Alias),
+            "DFLAG_ALIAS must be advertised (visible) -- \
+             toggling Published must not drop the Alias flag"
+        );
+    }
+
+    /// `AliasSend` encodes to a single frame and decodes back to the same
+    /// `DistMessage::AliasSend` with the original alias ref and payload intact.
+    ///
+    /// This verifies the erly wire codec is correctly wired: DistMessage::AliasSend
+    /// round-trips through Connection::send + Connection::feed_bytes without mutation.
+    ///
+    /// OTP wire shape (op 33): `{33, FromPid, AliasRef}` + ETF payload.
+    /// Reference: `erts/emulator/beam/dist.c:1675-1681` (emit).
+    #[test]
+    fn alias_send_encodes_and_decodes() {
+        use erly_erldist::{Connection, DFlags, DistEvent, DistMessage};
+        use erly_symbols::{Atom, Pid, Ref};
+
+        // Both sides must negotiate DFLAG_ALIAS for the codec to accept op 33.
+        let flags = DFlags::default();
+        assert!(
+            flags.contains(DFlag::Alias),
+            "DFlags::default() must include DFLAG_ALIAS for this test"
+        );
+
+        let mut sender = Connection::establish(flags, 1, 1);
+        let mut receiver = Connection::establish(flags, 1, 1);
+
+        let node = Atom::from_utf8(b"dream@host").unwrap();
+        let from_pid = Pid::new(node.clone(), 1, 0, 1);
+        let alias_ref = Ref::new(node.clone(), 1, &[42, 7, 3]).expect("valid ref");
+        let payload = erly_etf::Term::Atom(Atom::from_utf8(b"hello").unwrap());
+
+        let wire = sender
+            .send(DistMessage::AliasSend {
+                from: from_pid.clone(),
+                alias: alias_ref.clone(),
+                message: payload.clone(),
+                trace_token: None,
+            })
+            .expect("AliasSend encode must succeed");
+
+        // Feed the wire bytes to the receiver.
+        let events = receiver.feed_bytes(&wire);
+        let messages: Vec<DistMessage> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                DistEvent::Message(m) => Some(*m),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            messages.len(),
+            1,
+            "exactly one DistMessage::AliasSend expected"
+        );
+        match &messages[0] {
+            DistMessage::AliasSend {
+                from,
+                alias,
+                message,
+                trace_token,
+            } => {
+                assert_eq!(from.id(), from_pid.id(), "from pid id must survive codec");
+                assert_eq!(
+                    alias.ids(),
+                    alias_ref.ids(),
+                    "alias ref ids must survive codec"
+                );
+                assert_eq!(trace_token, &None, "no trace token in op-33 variant");
+                match message {
+                    erly_etf::Term::Atom(a) => {
+                        assert_eq!(a.as_str(), "hello", "payload atom must survive codec")
+                    }
+                    other => panic!("expected Atom payload; got {other:?}"),
+                }
+            }
+            other => panic!("expected DistMessage::AliasSend; got {other:?}"),
+        }
     }
 }

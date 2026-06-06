@@ -2806,6 +2806,20 @@ async fn drive_scheduler_until_signal(
     let stop_drive = Arc::clone(&stop);
     let handle = tokio::runtime::Handle::current();
 
+    // The drive thread may override the deadline via the `kernel` env's
+    // `shutdown_timeout` key (read inside `apply_kernel_shutdown_hooks`).
+    // It communicates the effective deadline back to the async waiter via
+    // this atomic: `u64::MAX` means "no override yet / use CLI value".
+    //
+    // OTP: `application_controller:terminate/2` reads
+    // `application:get_env(kernel, shutdown_timeout)` and uses it as the
+    // per-app drain timeout (`application_controller.erl:1271`).  DREAM
+    // applies it here to the overall drain deadline when no `-shutdown_time`
+    // CLI value was provided, giving operators equivalent control via the
+    // kernel env.
+    let effective_timeout_ms = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let effective_timeout_ms_drive = Arc::clone(&effective_timeout_ms);
+
     // 32 MiB stack: debug-build interpreter recursion through apply_fun
     // on the Rust stack (Phoenix.Logger / Inspect.Algebra path) exhausts
     // the default 2 MiB tokio worker stack. Same workaround as the
@@ -2836,9 +2850,20 @@ async fn drive_scheduler_until_signal(
                     finish(None);
                     return;
                 }
-                // Teardown phase: deliver shutdown signals to app masters once,
-                // then keep draining until the pool empties or a halt fires.
+                // Teardown phase: apply kernel env hooks once, then deliver
+                // shutdown signals to app masters.  Hooks run before
+                // `begin_shutdown_drain` so `shutdown_func` fires first (OTP
+                // `application_controller:terminate/2` order) and the
+                // effective deadline is published before the outer async
+                // waiter reads it.
                 if begin_teardown_drive.load(Ordering::Relaxed) && !teardown_started {
+                    let mut effective_ms = shutdown_time_ms;
+                    scheduler.apply_kernel_shutdown_hooks(&mut effective_ms);
+                    // Publish the (possibly overridden) deadline so the async
+                    // waiter can enforce it.  Use `u64::MAX - 1` to distinguish
+                    // "infinity explicitly confirmed" from "not yet written".
+                    let published = effective_ms.unwrap_or(u64::MAX - 1);
+                    effective_timeout_ms_drive.store(published, Ordering::Release);
                     scheduler.begin_shutdown_drain();
                     teardown_started = true;
                 }
@@ -2883,13 +2908,37 @@ async fn drive_scheduler_until_signal(
     begin_teardown.store(true, Ordering::Relaxed);
 
     // Wait for the drive thread to complete the teardown drain, bounded by
-    // the `-shutdown_time` deadline.
+    // the effective deadline (CLI `-shutdown_time` or kernel env
+    // `shutdown_timeout`, whichever the drive thread publishes first).
     //
     // OTP reference: `init.erl:shutdown_timer/1` reads the `-shutdown_time`
     // flag (defaulting to `infinity` when absent) and delivers `{Timer, timeout}`
     // to force-kill apps that did not respond to the shutdown signal in time.
     // When unset we wait indefinitely (matching the OTP `infinity` default).
-    let timeout_ms = shutdown_time_ms.unwrap_or(0);
+
+    // Poll briefly for the drive thread to publish its effective deadline (set
+    // inside `apply_kernel_shutdown_hooks`).  In practice this is
+    // near-instantaneous; the poll is a backstop for the tiny window where
+    // the async side wakes before the drive thread has written it.
+    let effective_deadline_ms: Option<u64> = {
+        let mut published = u64::MAX;
+        for _ in 0..100 {
+            published = effective_timeout_ms.load(Ordering::Acquire);
+            if published != u64::MAX {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // `u64::MAX` = not yet written (drive thread hasn't hit teardown yet,
+        // unlikely given signal ordering, so fall back to CLI value).
+        // `u64::MAX - 1` = "infinity" (no deadline from either source).
+        match published {
+            u64::MAX => shutdown_time_ms,
+            x if x == u64::MAX - 1 => None,
+            x => Some(x),
+        }
+    };
+    let timeout_ms = effective_deadline_ms.unwrap_or(0);
     if timeout_ms > 0 {
         let deadline = tokio::time::Duration::from_millis(timeout_ms);
         let timed_out = tokio::time::timeout(deadline, async {
@@ -2974,9 +3023,19 @@ fn halt_code_for_exit(code: i32) -> u8 {
 /// `{'EXIT', Pid, _}`.  When `{Timer, timeout}` fires instead, `throw(timeout)`
 /// propagates and `kill_all_pids` force-kills every surviving process.
 /// (`init.erl:981-987`, `1043-1050`).
-fn drain_on_signal_shutdown(scheduler: &mut Scheduler, shutdown_time_ms: Option<u64>) {
+fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Option<u64>) {
     use dreamvm_sched::RunResult;
     use std::time::{Duration, Instant};
+
+    // Apply kernel env hooks: run shutdown_func (if configured) and update the
+    // deadline from shutdown_timeout (if set and no CLI value was provided).
+    //
+    // OTP reference: `application_controller:terminate/2` (lines 1264-1280,
+    // `lib/kernel/src/application_controller.erl`) reads
+    // `application:get_env(kernel, shutdown_func)` and calls `catch M:F(Reason)`,
+    // then reads `application:get_env(kernel, shutdown_timeout)` and uses it
+    // as the per-app drain timeout.
+    scheduler.apply_kernel_shutdown_hooks(&mut shutdown_time_ms);
 
     // Enqueue shutdown signals to all running application masters.  This is a
     // no-op when no applications are running (e.g. non-distributed mode with
@@ -3556,9 +3615,31 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
             // negotiate DFLAG_ALIAS (send_alias returns Ok(false)).
             //
             // OTP citation: dist.c:1675-1681 (emit), dist.c:2555-2576 (receive).
-            // DistSendTarget::AliasRef wiring deferred until cross-node-alias
-            // chunk lands send_alias on DreamNode + the AliasRef variant.
-            // Temporarily stubbed to keep main building.
+            DistSendTarget::AliasRef { alias } => {
+                let peer_name = alias.node().as_str().to_owned();
+                tracing::trace!(
+                    target: "dreamvm_distribution::dist_send",
+                    kind = "alias_ref",
+                    peer = %peer_name,
+                    from = from.inner().id(),
+                    "dist_send",
+                );
+                let res = node.send_alias(alias, &send.msg, &from).await;
+                match &res {
+                    Ok(false) => tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        kind = "alias_ref",
+                        "dist_send alias: dflag_alias not negotiated, drop",
+                    ),
+                    Err(e) => tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        kind = "alias_ref",
+                        err = %e,
+                        "dist_send alias err, drop",
+                    ),
+                    Ok(true) => {}
+                }
+            }
         }
     }
 }
