@@ -154,3 +154,14 @@ The milestone arc (full detail in `docs/design/02-roadmap.md`):
 - **v1.0**: stability commitment per ADR 0007 (triggers after v0.6
   ships + ~3 months API soak + at least one external production
   consumer).
+
+## Design docs in this directory
+
+- `docs/design/00-overview.md` -- this file.
+- `docs/design/01-architecture.md` -- crate map and layer tiers.
+- `docs/design/02-roadmap.md` -- milestone arc, v0.6 scope detail.
+- `docs/design/03-concurrency-run-loop.md` -- the K1 unified run loop:
+  BIF trap-and-resume, reduction accounting, combined node drive.
+- `docs/design/cluster-atomic-load.md` -- `code:atomic_load/1` single-
+  node semantics, cross-node atomicity options (OTP `release_handler`
+  vs DREAM 2PC), `restart_emulator` / `restart_new_emulator` handling.
