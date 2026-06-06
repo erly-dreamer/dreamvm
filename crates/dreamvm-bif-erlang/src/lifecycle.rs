@@ -303,6 +303,145 @@ fn atom(s: &'static [u8]) -> Term {
 }
 
 // ---------------------------------------------------------------------------
+// erlang:halt/{0,1,2} -- supporting types and helpers
+// ---------------------------------------------------------------------------
+
+/// The action to take when a halt BIF call is validated.
+///
+/// Separates *validation* from *execution* so unit tests can exercise the
+/// argument-parsing logic without terminating the process.
+///
+/// Produced by [`parse_halt_status`]; consumed by the BIF bodies.
+#[derive(Debug, PartialEq)]
+pub(crate) enum HaltAction {
+    /// Call `std::process::exit(code)`. Code is already masked to i32 range.
+    ExitCode(i32),
+    /// Call `std::process::abort()` (atom `abort`).
+    Abort,
+    /// Print slogan to stderr and exit with code 1 (charlist form).
+    ///
+    /// Per OTP `bif.c:4376`: the crash-dump slogan form calls
+    /// `erts_exit(ERTS_DUMP_EXIT, ...)` which exits with 1 after writing a
+    /// crash dump. DREAM has no crash-dump writer; we log and exit(1).
+    SloganExit(String),
+}
+
+/// Parse and validate the `Status` argument to `erlang:halt/{1,2}`.
+///
+/// Implements OTP's `halt_2` argument semantics from
+/// `erts/emulator/beam/bif.c:4299`:
+///
+/// - Non-negative integer (small or bignum): accepted. Exit code is
+///   `(status & i32::MAX as u64) as i32`, matching OTP's
+///   `(int)(code & INT_MAX)` at bif.c:4340.
+/// - Atom `abort`: triggers `std::process::abort()`.
+/// - Charlist (list of valid Unicode scalar values): slogan form. OTP calls
+///   `erts_unicode_list_to_buf`; DREAM collects and encodes as UTF-8.
+///   Non-integer elements or invalid Unicode scalar values raise `badarg`.
+/// - Empty list `[]`: valid empty charlist, exits with code 1.
+/// - Anything else: `badarg`.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `halt_2`, lines 4339-4379.
+pub(crate) fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
+    match &status.0 {
+        Repr::Int(code) => {
+            let c = *code;
+            if c < 0 {
+                return Err(Exception::badarg_no_interner());
+            }
+            // Mask to i32 range, matching OTP's `(int)(code & INT_MAX)`.
+            let exit_code = (c as i64 & i32::MAX as i64) as i32;
+            Ok(HaltAction::ExitCode(exit_code))
+        }
+        Repr::BigInt(big) => {
+            // Positive bignum: take the value modulo 2^64 then mask to i32::MAX,
+            // matching OTP's `term_to_Uint_mask` (picks first digit) followed by
+            // `(int)(code & INT_MAX)`. Negative bignums raise badarg.
+            //
+            // OTP source: big.c:2352 `term_to_Uint_mask` + bif.c:4340.
+            use num_bigint::Sign;
+            if big.sign() == Sign::Minus {
+                return Err(Exception::badarg_no_interner());
+            }
+            // Extract the low 8 bytes of the bignum as little-endian.
+            let (_, bytes) = big.to_bytes_le();
+            let mut le8 = [0u8; 8];
+            let copy_len = bytes.len().min(8);
+            le8[..copy_len].copy_from_slice(&bytes[..copy_len]);
+            let low_word = u64::from_le_bytes(le8);
+            let exit_code = (low_word & i32::MAX as u64) as i32;
+            Ok(HaltAction::ExitCode(exit_code))
+        }
+        Repr::Atom(a) if a.atom().as_str() == "abort" => Ok(HaltAction::Abort),
+        Repr::Cons(_) | Repr::Nil => {
+            // Charlist slogan. OTP uses erts_unicode_list_to_buf which accepts
+            // any valid Unicode scalar value (0..=0x10FFFF excluding surrogates).
+            // Non-integer elements or invalid codepoints -> badarg.
+            //
+            // OTP source: bif.c:4363-4377 (halt_2 charlist branch).
+            let slogan = collect_halt_charlist(status)?;
+            Ok(HaltAction::SloganExit(slogan))
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Parse `erlang:halt/2` options list.
+///
+/// Accepts:
+/// - `[]` -- no options.
+/// - `[{flush, true | false}]` -- flush flag (no-op in DREAM; accepted for
+///   OTP compat). Value must be exactly `true` or `false`.
+/// - `[{flush_timeout, T}]` where T is `0..=2_147_483_647` or `infinity`.
+///   No-op in DREAM; validated for OTP compat.
+///
+/// Unknown keys or malformed values raise `badarg`, matching OTP's
+/// `bad_options` label in `bif.c:4299`.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `halt_2` option-parsing loop,
+/// lines 4305-4336.
+pub(crate) fn parse_halt_options(options: &Term) -> Result<(), Exception> {
+    let mut cur = options;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let opt = &cell.0;
+                match &opt.0 {
+                    Repr::Tuple(elems) if elems.len() == 2 => {
+                        match &elems[0].0 {
+                            Repr::Atom(a) if a.atom().as_str() == "flush" => {
+                                // Value must be exactly `true` or `false`.
+                                match &elems[1].0 {
+                                    Repr::Atom(b)
+                                        if matches!(b.atom().as_str(), "true" | "false") => {}
+                                    _ => return Err(Exception::badarg_no_interner()),
+                                }
+                            }
+                            Repr::Atom(a) if a.atom().as_str() == "flush_timeout" => {
+                                // Value must be 0..=2_147_483_647 or `infinity`.
+                                // OTP: term_to_Uint32 (0..=4294967295). Erlang spec
+                                // says 0..2147483647; DREAM follows the spec.
+                                match &elems[1].0 {
+                                    Repr::Int(n) if *n >= 0 && *n <= 2_147_483_647 => {}
+                                    Repr::Atom(a) if a.atom().as_str() == "infinity" => {}
+                                    _ => return Err(Exception::badarg_no_interner()),
+                                }
+                            }
+                            _ => return Err(Exception::badarg_no_interner()),
+                        }
+                        cur = &cell.1;
+                    }
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // erlang:halt/0
 // ---------------------------------------------------------------------------
 
@@ -325,37 +464,26 @@ pub fn bif_halt_0() -> Result<Term, Exception> {
 /// `erlang:halt/1` -- terminate the VM.
 ///
 /// Accepts:
-/// - An integer status code (0..=255 per POSIX).
-/// - The atom `abort` -- produces a core dump via `std::process::abort()`.
-/// - A string / charlist "crash dump slogan" (written to `erl_crash.dump`
-///   as-is; DREAM does not maintain a crash dump writer, so the string is
-///   logged and exit(1) is used).
+/// - A non-negative integer status code: exits with `(status & i32::MAX)`.
+///   OTP does not restrict to 0-255; the OS truncates high bits at the
+///   platform level (OTP `bif.c:4340`: `(int)(code & INT_MAX)`).
+/// - The atom `abort`: produces a core dump via `std::process::abort()`.
+/// - A charlist of valid Unicode scalar values: "crash dump slogan".
+///   DREAM has no crash dump writer; the slogan is logged and exit code 1
+///   is used, matching OTP's `ERTS_DUMP_EXIT` path (`bif.c:4376`).
+/// - Empty list `[]`: valid empty slogan; exits with code 1.
 ///
-/// Raises `badarg` for any other input.
+/// Raises `badarg` for negative integers, invalid charlists, or any other
+/// term type (including binaries -- OTP does not accept them here).
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl` `halt/1`, which tail-calls
-/// `erlang:halt(HaltType, [])`. The real ERTS BIF is `erts_halt` in
-/// `erl_init.c`.
+/// OTP source: `erts/preloaded/src/erlang.erl` `halt/1` (tail-calls
+/// `halt/2`); real ERTS BIF is `halt_2` in `erts/emulator/beam/bif.c`.
 #[bif(module = "erlang", name = "halt", arity = 1, cost = 1)]
 pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
-    match &status.0 {
-        Repr::Int(code) => {
-            let c = *code;
-            if !(0..=255).contains(&c) {
-                return Err(Exception::badarg_no_interner());
-            }
-            std::process::exit(c as i32)
-        }
-        Repr::BigInt(_) => {
-            // bignum status: OTP raises badarg for negative; positive
-            // out-of-i32 range would wrap. Treat as badarg.
-            Err(Exception::badarg_no_interner())
-        }
-        Repr::Atom(a) if a.atom().as_str() == "abort" => std::process::abort(),
-        Repr::Cons(_) | Repr::Nil => {
-            // Charlist slogan: collect, log, exit(1).
-            // DREAM has no crash dump writer; log the slogan and exit.
-            let slogan = collect_charlist(&status);
+    match parse_halt_status(&status)? {
+        HaltAction::ExitCode(code) => std::process::exit(code),
+        HaltAction::Abort => std::process::abort(),
+        HaltAction::SloganExit(slogan) => {
             tracing::warn!(
                 slogan = %slogan,
                 "erlang:halt/1 called with crash dump slogan -- \
@@ -363,17 +491,6 @@ pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
             );
             std::process::exit(1)
         }
-        Repr::Binary(b) => {
-            // Binary slogan (OTP also accepts binaries for the slogan form).
-            let slogan = String::from_utf8_lossy(b.as_ref()).to_string();
-            tracing::warn!(
-                slogan = %slogan,
-                "erlang:halt/1 called with crash dump slogan (binary) -- \
-                 DREAM does not write erl_crash.dump; exiting with code 1"
-            );
-            std::process::exit(1)
-        }
-        _ => Err(Exception::badarg_no_interner()),
     }
 }
 
@@ -383,38 +500,34 @@ pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
 
 /// `erlang:halt/2` -- terminate the VM with options.
 ///
-/// Status forms are the same as `halt/1`. Options is a keyword list
-/// accepting `[{flush, boolean()}]`. DREAM has no port flush machinery, so
-/// `{flush, true}` is accepted and silently treated as `{flush, false}` --
-/// the exit is immediate in both cases.
+/// Status forms are the same as `halt/1`. Options is a proplist that may
+/// contain:
+/// - `{flush, true | false}`: port/NIF flush before exit. DREAM has no port
+///   flush machinery; validated and accepted as a no-op.
+/// - `{flush_timeout, T}`: flush timeout (0..2147483647 or `infinity`).
+///   Also a no-op in DREAM; validated for OTP compat.
 ///
-/// Raises `badarg` for unknown options or non-list `Options`.
+/// Unknown keys or malformed values raise `badarg`, matching OTP's
+/// `bad_options` label in `bif.c:4299`.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl` `halt/2`.
+/// OTP source: `erts/emulator/beam/bif.c` `halt_2`.
 #[bif(module = "erlang", name = "halt", arity = 2, cost = 1)]
 pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
-    // Validate options list: accept [], [{flush, Bool}], [{flush_timeout, _}].
-    // Unknown keys -> badarg.
-    let mut cur = &options;
-    loop {
-        match &cur.0 {
-            Repr::Nil => break,
-            Repr::Cons(cell) => {
-                match &cell.0.0 {
-                    Repr::Tuple(elems) if elems.len() == 2 => match &elems[0].0 {
-                        Repr::Atom(a) if matches!(a.atom().as_str(), "flush" | "flush_timeout") => {
-                        }
-                        _ => return Err(Exception::badarg_no_interner()),
-                    },
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = &cell.1;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
+    // Validate options before dispatching on status (OTP order).
+    parse_halt_options(&options)?;
+    // Flush options are no-ops in DREAM; delegate to halt/1 semantics.
+    match parse_halt_status(&status)? {
+        HaltAction::ExitCode(code) => std::process::exit(code),
+        HaltAction::Abort => std::process::abort(),
+        HaltAction::SloganExit(slogan) => {
+            tracing::warn!(
+                slogan = %slogan,
+                "erlang:halt/2 called with crash dump slogan -- \
+                 DREAM does not write erl_crash.dump; exiting with code 1"
+            );
+            std::process::exit(1)
         }
     }
-    // Delegate to halt/1 semantics (flush is a no-op).
-    bif_halt_1_inner(status)
 }
 
 // ---------------------------------------------------------------------------
@@ -976,12 +1089,21 @@ pub fn bif_get_cookie_1(node: Term) -> Result<Term, Exception> {
 // Charlist helper
 // ---------------------------------------------------------------------------
 
-/// Walk a proper charlist term and collect it as a Rust `String`.
+/// Walk a proper charlist and collect it as a Rust `String`.
 ///
-/// Non-printable codepoints and integers outside the Unicode range are
-/// substituted with `U+FFFD` (replacement character) to produce a valid
-/// UTF-8 string. Used for the halt/1 crash dump slogan.
-fn collect_charlist(term: &Term) -> String {
+/// Returns `Err(badarg)` for:
+/// - Non-integer list elements.
+/// - Negative integers.
+/// - Codepoints that are not valid Unicode scalar values (surrogates
+///   0xD800..=0xDFFF, or values > 0x10FFFF).
+/// - Improper list tails (non-nil terminator).
+///
+/// Mirrors OTP's `erts_unicode_list_to_buf` used in the `erlang:halt` charlist
+/// path (`bif.c:4363`). Binaries are not accepted -- OTP halt only takes
+/// charlists, not binaries.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `halt_2`, lines 4363-4377.
+fn collect_halt_charlist(term: &Term) -> Result<String, Exception> {
     let mut buf = String::new();
     let mut cur = term;
     loop {
@@ -989,25 +1111,21 @@ fn collect_charlist(term: &Term) -> String {
             Repr::Nil => break,
             Repr::Cons(cell) => {
                 match &cell.0.0 {
-                    Repr::Int(cp) => {
-                        let cp = *cp as u32;
-                        let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
-                        buf.push(ch);
+                    Repr::Int(cp) if *cp >= 0 => {
+                        match char::from_u32(*cp as u32) {
+                            Some(ch) => buf.push(ch),
+                            None => return Err(Exception::badarg_no_interner()),
+                        }
                     }
-                    _ => {
-                        buf.push('\u{FFFD}');
-                    }
+                    _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = &cell.1;
             }
-            Repr::Binary(b) => {
-                buf.push_str(&String::from_utf8_lossy(b.as_ref()));
-                break;
-            }
-            _ => break,
+            // Improper list tail.
+            _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    buf
+    Ok(buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -1263,48 +1381,203 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn halt_1_rejects_negative() {
-        let neg = Term::from(-1i64);
-        let result = bif_halt_1_inner(neg);
-        assert!(result.is_err());
+    // ---- parse_halt_status ----
+
+    fn charlist_term(s: &str) -> Term {
+        // Build a proper charlist from the string's Unicode codepoints.
+        let mut acc = Term(Repr::Nil);
+        for ch in s.chars().rev() {
+            acc = Term(Repr::Cons(Box::new((Term::from(ch as i64), acc))));
+        }
+        acc
     }
 
     #[test]
-    fn halt_1_rejects_out_of_range() {
-        let big = Term::from(256i64);
-        let result = bif_halt_1_inner(big);
-        assert!(result.is_err());
+    fn parse_halt_status_exit_code_zero() {
+        // halt(0) -> ExitCode(0). OTP: erlang:halt(0) exits with code 0.
+        let result = parse_halt_status(&Term::from(0i64));
+        assert_eq!(result.unwrap(), HaltAction::ExitCode(0));
     }
 
     #[test]
-    fn halt_1_rejects_float() {
-        // A Float is not a valid halt status (not integer, atom, or charlist).
-        let bad = Term(Repr::Float(1.5));
-        let result = bif_halt_1_inner(bad);
-        assert!(result.is_err());
+    fn parse_halt_status_exit_code_255() {
+        // halt(255) -> ExitCode(255). Common POSIX max (OS honors low 8 bits).
+        let result = parse_halt_status(&Term::from(255i64));
+        assert_eq!(result.unwrap(), HaltAction::ExitCode(255));
     }
 
     #[test]
-    fn halt_2_rejects_out_of_range_status_with_empty_opts() {
-        // Status 999 is out of range -- should fail option parsing early
-        // (options are checked before status dispatch, but status check happens
-        // on delegate to halt/1).
-        let bad_status = Term::from(999i64);
-        let opts = Term(Repr::Nil);
-        let result = bif_halt_2_inner(bad_status, opts);
-        assert!(result.is_err());
+    fn parse_halt_status_accepts_large_int() {
+        // OTP accepts integers > 255 (bif.c:4340 masks with INT_MAX).
+        // halt(256) is valid per OTP; the OS truncates at the platform level.
+        let result = parse_halt_status(&Term::from(256i64));
+        assert_eq!(result.unwrap(), HaltAction::ExitCode(256));
     }
 
     #[test]
-    fn halt_2_rejects_unknown_option_key() {
-        let status = Term::from(0i64);
-        let bad_key = atom_term("unknown_opt");
-        let bad_val = atom_term("true");
-        let opt = Term(Repr::Tuple(vec![bad_key, bad_val]));
+    fn parse_halt_status_masks_to_i32_max() {
+        // Any non-negative integer is accepted; masked with i32::MAX.
+        // (i32::MAX + 1) & i32::MAX == 0.
+        let result = parse_halt_status(&Term::from(i32::MAX as i64 + 1));
+        assert_eq!(result.unwrap(), HaltAction::ExitCode(0));
+    }
+
+    #[test]
+    fn parse_halt_status_rejects_negative() {
+        // halt(-1) -> badarg. OTP: term_to_Uint_mask returns 0 for negatives.
+        let result = parse_halt_status(&Term::from(-1i64));
+        assert!(result.is_err(), "negative integer must be badarg");
+    }
+
+    #[test]
+    fn parse_halt_status_abort_atom() {
+        // halt(abort) -> Abort.
+        let result = parse_halt_status(&atom_term("abort"));
+        assert_eq!(result.unwrap(), HaltAction::Abort);
+    }
+
+    #[test]
+    fn parse_halt_status_rejects_non_abort_atom() {
+        // Only `abort` is a valid atom for halt; other atoms are badarg.
+        let result = parse_halt_status(&atom_term("stop"));
+        assert!(result.is_err(), "non-abort atom must be badarg");
+    }
+
+    #[test]
+    fn parse_halt_status_charlist_slogan() {
+        // halt("oops") -> SloganExit("oops"), exits with code 1.
+        // OTP: erts_exit(ERTS_DUMP_EXIT, ...) -> exit(1) after crash dump.
+        let result = parse_halt_status(&charlist_term("oops"));
+        assert_eq!(result.unwrap(), HaltAction::SloganExit("oops".to_owned()));
+    }
+
+    #[test]
+    fn parse_halt_status_empty_charlist() {
+        // halt([]) -> SloganExit(""). Empty list is a valid charlist in OTP.
+        let result = parse_halt_status(&Term(Repr::Nil));
+        assert_eq!(result.unwrap(), HaltAction::SloganExit(String::new()));
+    }
+
+    #[test]
+    fn parse_halt_status_unicode_charlist() {
+        // OTP's erts_unicode_list_to_buf accepts any valid Unicode scalar value.
+        let result = parse_halt_status(&charlist_term("\u{263A}"));
+        assert_eq!(
+            result.unwrap(),
+            HaltAction::SloganExit("\u{263A}".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_halt_status_rejects_surrogate_codepoint() {
+        // Surrogates (0xD800..=0xDFFF) are not valid Unicode scalar values.
+        // OTP's erts_unicode_list_to_buf rejects them; DREAM must too.
+        let surrogate = Term(Repr::Cons(Box::new((
+            Term::from(0xD800_i64),
+            Term(Repr::Nil),
+        ))));
+        let result = parse_halt_status(&surrogate);
+        assert!(result.is_err(), "surrogate codepoint must be badarg");
+    }
+
+    #[test]
+    fn parse_halt_status_rejects_non_integer_in_charlist() {
+        // A non-integer element in the charlist -> badarg.
+        let list = Term(Repr::Cons(Box::new((
+            atom_term("not_an_int"),
+            Term(Repr::Nil),
+        ))));
+        let result = parse_halt_status(&list);
+        assert!(result.is_err(), "non-integer charlist element must be badarg");
+    }
+
+    #[test]
+    fn parse_halt_status_rejects_binary() {
+        // OTP halt_2 does not accept binaries -- only charlists and integers.
+        let result = parse_halt_status(&Term(Repr::Binary(b"msg".to_vec())));
+        assert!(result.is_err(), "binary must be badarg for halt status");
+    }
+
+    #[test]
+    fn parse_halt_status_rejects_float() {
+        let result = parse_halt_status(&Term(Repr::Float(1.5)));
+        assert!(result.is_err(), "float must be badarg");
+    }
+
+    // ---- parse_halt_options ----
+
+    #[test]
+    fn parse_halt_options_empty_list_is_ok() {
+        assert!(parse_halt_options(&Term(Repr::Nil)).is_ok());
+    }
+
+    #[test]
+    fn parse_halt_options_flush_true_is_ok() {
+        let opt = Term(Repr::Tuple(vec![atom_term("flush"), atom_term("true")]));
         let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
-        let result = bif_halt_2_inner(status, opts);
-        assert!(result.is_err());
+        assert!(parse_halt_options(&opts).is_ok());
+    }
+
+    #[test]
+    fn parse_halt_options_flush_false_is_ok() {
+        let opt = Term(Repr::Tuple(vec![atom_term("flush"), atom_term("false")]));
+        let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
+        assert!(parse_halt_options(&opts).is_ok());
+    }
+
+    #[test]
+    fn parse_halt_options_flush_timeout_integer_is_ok() {
+        let opt = Term(Repr::Tuple(vec![
+            atom_term("flush_timeout"),
+            Term::from(5000i64),
+        ]));
+        let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
+        assert!(parse_halt_options(&opts).is_ok());
+    }
+
+    #[test]
+    fn parse_halt_options_flush_timeout_infinity_is_ok() {
+        let opt = Term(Repr::Tuple(vec![
+            atom_term("flush_timeout"),
+            atom_term("infinity"),
+        ]));
+        let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
+        assert!(parse_halt_options(&opts).is_ok());
+    }
+
+    #[test]
+    fn parse_halt_options_rejects_flush_with_non_bool_value() {
+        // {flush, 42} -- value must be true or false.
+        let opt = Term(Repr::Tuple(vec![atom_term("flush"), Term::from(42i64)]));
+        let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
+        assert!(parse_halt_options(&opts).is_err());
+    }
+
+    #[test]
+    fn parse_halt_options_rejects_unknown_key() {
+        let opt = Term(Repr::Tuple(vec![
+            atom_term("unknown_opt"),
+            atom_term("true"),
+        ]));
+        let opts = Term(Repr::Cons(Box::new((opt, Term(Repr::Nil)))));
+        assert!(
+            parse_halt_options(&opts).is_err(),
+            "unknown option key must be badarg"
+        );
+    }
+
+    #[test]
+    fn parse_halt_options_rejects_non_tuple_element() {
+        let opts = Term(Repr::Cons(Box::new((
+            atom_term("not_a_tuple"),
+            Term(Repr::Nil),
+        ))));
+        assert!(parse_halt_options(&opts).is_err());
+    }
+
+    #[test]
+    fn parse_halt_options_rejects_non_list() {
+        assert!(parse_halt_options(&atom_term("flush")).is_err());
     }
 
     // ---- set_node_flag/2 + get_node_flag/1 ----
