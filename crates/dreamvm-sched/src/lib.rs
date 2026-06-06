@@ -48,7 +48,10 @@ mod pool;
 mod queue;
 mod task;
 
-pub use application_controller::{ApplicationController, StartType, StartedApp};
+pub use application_controller::{
+    AppCallback, AppKeys, ApplicationController, MaxLimit, StartType, StartedApp,
+    pack_app_descriptor_term,
+};
 pub use boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
 pub use pool::Pool;
 pub use queue::Priority;

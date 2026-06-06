@@ -849,6 +849,101 @@ fn intern_app(atoms: &AtomTable, app: &str) -> Term {
     Term(Repr::Atom(atoms.intern(app).expect("atom cap")))
 }
 
+/// Build the `{application, Name, [{Key, Val}, ...]}` term shape that the real
+/// OTP `application_controller:start/1` takes as its single argument
+/// (the *packed* kernel app descriptor).
+///
+/// This is the term `systools_make:pack_app/1` emits at
+/// `~/github/erlang/otp/lib/sasl/src/systools_make.erl:1515` and that
+/// `reltool_target:kernel_processes/1` (`reltool_target.erl:58`) hands to
+/// the `kernelProcess(application_controller, application_controller, start,
+/// [KernelApp])` boot directive. The receiving AC `start/1` -> `init/2`
+/// (`application_controller.erl:198+529`) immediately calls
+/// `make_appl/1` on the term to construct its internal `#appl{}` record,
+/// then enters its `gen_server:enter_loop/4` after acking the caller.
+///
+/// The key list mirrors `pack_app`'s output verbatim:
+///   description, vsn, id, modules, registered, applications,
+///   optional_applications, included_applications, env, maxT, maxP,
+///   start_phases (when defined), mod (when defined).
+///
+/// `pack_app` filters `mod=[]` and `start_phases=undefined` out via its
+/// `behave/1` helper; this builder mirrors that: `start_phases` is omitted
+/// when `keys.start_phases` is `None`, and `mod` is omitted when
+/// `keys.callback` is `None` (library application).
+///
+/// The chunk #36 boot-wiring work uses this to build the kernel descriptor
+/// term that the `kernelProcess(application_controller, ...)` directive
+/// passes to `application_controller:start/1`. The kernel `AppKeys` come
+/// from `dreamvm-config`'s `.app` parse of `kernel-VSN/ebin/kernel.app`
+/// from the runtime code path.
+pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -> Term {
+    let atom = |s: &str| Term(Repr::Atom(atoms.intern(s).expect("atom cap")));
+    let max_term = |m: MaxLimit| match m {
+        MaxLimit::Infinity => atom("infinity"),
+        MaxLimit::Limit(n) => Term::from(n as i64),
+    };
+    let atom_list = |xs: &[String]| -> Term {
+        list_from_vec(xs.iter().map(|s| intern_app(atoms, s)).collect())
+    };
+    let pair = |k: &str, v: Term| Term(Repr::Tuple(vec![atom(k), v]));
+
+    let env_term = list_from_vec(
+        keys.env
+            .iter()
+            .map(|(k, v)| Term(Repr::Tuple(vec![k.clone(), v.clone()])))
+            .collect(),
+    );
+
+    let mut props: Vec<Term> = vec![
+        pair(
+            "description",
+            charlist(keys.description.as_deref().unwrap_or_default()),
+        ),
+        pair("vsn", charlist(keys.vsn.as_deref().unwrap_or_default())),
+        pair("id", charlist(keys.id.as_deref().unwrap_or_default())),
+        pair("modules", atom_list(&keys.modules)),
+        pair("registered", atom_list(&keys.registered)),
+        pair("applications", atom_list(&keys.dependencies)),
+        pair(
+            "optional_applications",
+            atom_list(&keys.optional_applications),
+        ),
+        pair(
+            "included_applications",
+            atom_list(&keys.included_applications),
+        ),
+        pair("env", env_term),
+        pair("maxT", max_term(keys.max_t)),
+        pair("maxP", max_term(keys.max_p)),
+    ];
+
+    // OTP `behave/1` (systools_make.erl:1532) filters `start_phases=undefined`
+    // and `mod=[]` out of the proplist. Mirror that filter.
+    if let Some(phases) = &keys.start_phases {
+        let phases_term = list_from_vec(
+            phases
+                .iter()
+                .map(|(p, args)| Term(Repr::Tuple(vec![intern_app(atoms, p), args.clone()])))
+                .collect(),
+        );
+        props.push(pair("start_phases", phases_term));
+    }
+    if let Some(cb) = &keys.callback {
+        let mod_term = Term(Repr::Tuple(vec![
+            Term(Repr::Atom(cb.module.clone())),
+            cb.start_args.clone(),
+        ]));
+        props.push(pair("mod", mod_term));
+    }
+
+    Term(Repr::Tuple(vec![
+        atom("application"),
+        intern_app(atoms, name),
+        list_from_vec(props),
+    ]))
+}
+
 /// Build an Erlang charlist (a proper list of small-integer codepoints) from
 /// `s`. OTP carries `.app` `description`/`vsn` as `string()` (charlists), and
 /// `which_applications`/`loaded_applications` return them unchanged
@@ -2044,5 +2139,162 @@ mod tests {
         let removed = ctrl.stop_application("a").expect("was running");
         assert_eq!(removed.name, "a");
         assert!(!ctrl.is_running("a"));
+    }
+
+    // ----- pack_app_descriptor_term -----
+
+    /// Walk a packed descriptor's proplist looking for a `{key, val}` pair.
+    fn pack_lookup(packed: &Term, key: &str) -> Option<Term> {
+        let elems = match &packed.0 {
+            Repr::Tuple(t) => t,
+            _ => return None,
+        };
+        if elems.len() != 3 {
+            return None;
+        }
+        let proplist = &elems[2];
+        for item in iter_list(proplist) {
+            if let Repr::Tuple(pair) = &item.0
+                && pair.len() == 2
+                && let Repr::Atom(a) = &pair[0].0
+                && a.atom().as_str() == key
+            {
+                return Some(pair[1].clone());
+            }
+        }
+        None
+    }
+
+    /// Read the application name (the 2nd tuple element) from a packed term.
+    fn pack_name(packed: &Term) -> Option<String> {
+        let elems = match &packed.0 {
+            Repr::Tuple(t) => t,
+            _ => return None,
+        };
+        if elems.len() != 3 {
+            return None;
+        }
+        match &elems[1].0 {
+            Repr::Atom(a) => Some(a.atom().as_str().to_owned()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn pack_app_descriptor_term_emits_application_tag_and_name() {
+        let atoms = AtomTable::default();
+        let packed = pack_app_descriptor_term("kernel", &AppKeys::default(), &atoms);
+        // Shape: {application, kernel, [...]}
+        let elems = match &packed.0 {
+            Repr::Tuple(t) => t,
+            _ => panic!("expected tuple, got {packed:?}"),
+        };
+        assert_eq!(elems.len(), 3);
+        match &elems[0].0 {
+            Repr::Atom(a) => assert_eq!(a.atom().as_str(), "application"),
+            _ => panic!("first element must be the atom `application`"),
+        }
+        assert_eq!(pack_name(&packed).as_deref(), Some("kernel"));
+    }
+
+    #[test]
+    fn pack_app_descriptor_term_includes_required_keys() {
+        let atoms = AtomTable::default();
+        let packed = pack_app_descriptor_term("kernel", &AppKeys::default(), &atoms);
+        // Per OTP `pack_app/1` the proplist always includes these keys:
+        for k in [
+            "description",
+            "vsn",
+            "id",
+            "modules",
+            "registered",
+            "applications",
+            "optional_applications",
+            "included_applications",
+            "env",
+            "maxT",
+            "maxP",
+        ] {
+            assert!(
+                pack_lookup(&packed, k).is_some(),
+                "missing required key {k:?} in packed descriptor"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_app_descriptor_term_omits_mod_when_no_callback() {
+        let atoms = AtomTable::default();
+        let packed = pack_app_descriptor_term("kernel", &AppKeys::default(), &atoms);
+        // OTP `behave/1` filters `mod=[]`; the library-app case omits the key.
+        assert!(pack_lookup(&packed, "mod").is_none());
+    }
+
+    #[test]
+    fn pack_app_descriptor_term_omits_start_phases_when_undefined() {
+        let atoms = AtomTable::default();
+        let packed = pack_app_descriptor_term("kernel", &AppKeys::default(), &atoms);
+        assert!(pack_lookup(&packed, "start_phases").is_none());
+    }
+
+    #[test]
+    fn pack_app_descriptor_term_includes_mod_when_callback_present() {
+        let atoms = AtomTable::default();
+        let module_idx = atoms.intern("kernel").unwrap();
+        let keys = AppKeys {
+            callback: Some(AppCallback {
+                module: module_idx.clone(),
+                start_args: Term::nil(),
+            }),
+            ..AppKeys::default()
+        };
+        let packed = pack_app_descriptor_term("kernel", &keys, &atoms);
+        let mod_val = pack_lookup(&packed, "mod").expect("mod must be present when callback set");
+        // {Module, StartArgs}
+        let pair = match &mod_val.0 {
+            Repr::Tuple(t) => t,
+            _ => panic!("mod must be a 2-tuple"),
+        };
+        assert_eq!(pair.len(), 2);
+        match &pair[0].0 {
+            Repr::Atom(a) => assert_eq!(a, &module_idx),
+            _ => panic!("mod[0] must be an atom"),
+        }
+        assert!(matches!(pair[1].0, Repr::Nil));
+    }
+
+    #[test]
+    fn pack_app_descriptor_term_env_is_proplist_of_pairs() {
+        let atoms = AtomTable::default();
+        let key = Term(Repr::Atom(atoms.intern("logger").unwrap()));
+        let val = Term(Repr::Atom(atoms.intern("undefined").unwrap()));
+        let keys = AppKeys {
+            env: vec![(key.clone(), val.clone())],
+            ..AppKeys::default()
+        };
+        let packed = pack_app_descriptor_term("kernel", &keys, &atoms);
+        let env_term = pack_lookup(&packed, "env").expect("env present");
+        let entries = iter_list(&env_term);
+        assert_eq!(entries.len(), 1);
+        let pair = match &entries[0].0 {
+            Repr::Tuple(t) => t,
+            _ => panic!("env entry must be a tuple"),
+        };
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0], key);
+        assert_eq!(pair[1], val);
+    }
+
+    #[test]
+    fn pack_app_descriptor_term_max_p_max_t_default_to_infinity_atom() {
+        let atoms = AtomTable::default();
+        let packed = pack_app_descriptor_term("kernel", &AppKeys::default(), &atoms);
+        for k in ["maxP", "maxT"] {
+            let v = pack_lookup(&packed, k).expect("present");
+            match &v.0 {
+                Repr::Atom(a) => assert_eq!(a.atom().as_str(), "infinity"),
+                _ => panic!("{k:?} default must be atom `infinity`, got {v:?}"),
+            }
+        }
     }
 }
