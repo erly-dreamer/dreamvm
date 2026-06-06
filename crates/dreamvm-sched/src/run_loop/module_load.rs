@@ -9,7 +9,8 @@ use dreamvm_interp::InterpError;
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_term::{AtomIndex, Repr};
 
-use crate::{EntryPoint, OnLoadOutcome, RunResult, SchedAtomLowerer, Scheduler};
+use super::helpers::SchedAtomLowerer;
+use crate::{EntryPoint, OnLoadOutcome, RunResult, Scheduler};
 
 impl Scheduler {
     /// On-demand code loading (D1b): resolve `module` on the code path, read +

@@ -5,6 +5,7 @@
 
 pub(crate) mod drain;
 pub(crate) mod exit_policy;
+pub(crate) mod helpers;
 pub(crate) mod module_load;
 
 use std::sync::Arc;
@@ -22,10 +23,10 @@ use dreamvm_resources::{async_bif, socket_delivery};
 use dreamvm_term::{Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
-use crate::{
-    EntryPoint, Priority, RunResult, Scheduler, Task, atom_undefined_from_table,
-    build_long_schedule_msg, emit_gc_monitor_messages, max_heap_size_do_kill,
-    maybe_emit_exit_trace, mfa_term_at_ip,
+use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
+use helpers::{
+    atom_undefined_from_table, build_long_schedule_msg, emit_gc_monitor_messages,
+    max_heap_size_do_kill, maybe_emit_exit_trace, mfa_term_at_ip,
 };
 
 impl Scheduler {

@@ -14,10 +14,11 @@ use dreamvm_resources::{DistEvent, inet_async_inbox, socket_delivery};
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_symbols::Pid as ErlPid;
 
-use crate::{
-    NoprocReply, Priority, Scheduler, Task, apply_nodedown_to_table, apply_nodeup_to_subscribers,
-    collect_list_terms, term_to_exit_reason_sched,
+use super::helpers::{
+    apply_nodedown_to_table, apply_nodeup_to_subscribers, collect_list_terms,
+    term_to_exit_reason_sched,
 };
+use crate::{NoprocReply, Priority, Scheduler, Task};
 
 impl Scheduler {
     /// Drain pending wakeups from `ProcessTable` into the run pool.

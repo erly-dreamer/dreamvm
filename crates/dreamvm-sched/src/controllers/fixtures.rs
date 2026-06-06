@@ -31,7 +31,7 @@ use dreamvm_bif_erlang::{BifTable, ExportRegistry};
 use dreamvm_ir::DreamModule;
 use dreamvm_term::AtomIndex;
 
-use crate::SchedAtomLowerer;
+use crate::run_loop::helpers::SchedAtomLowerer;
 
 // ---------------------------------------------------------------------------
 // Embedded fixture bytes
