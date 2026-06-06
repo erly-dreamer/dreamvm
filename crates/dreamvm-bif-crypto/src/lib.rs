@@ -27,6 +27,10 @@
 //!
 //! - `crypto:strong_rand_bytes/1` -- fills N bytes via `ring::rand::SystemRandom`.
 //!
+//! - `crypto:exor/2` -- pairwise XOR of two equal-length binaries. Used by
+//!   WebSocket mask handling and general crypto utilities.
+//!   OTP source: `lib/crypto/c_src/math.c:do_exor`.
+//!
 //! ## OTP citations
 //!
 //! - `crypto:hash/2`: `lib/crypto/src/crypto.erl:hash/2`, C NIF `lib/crypto/c_src/hash.c`.
@@ -44,6 +48,7 @@
 
 mod cipher;
 mod dispatch;
+mod exor;
 mod generate_key;
 mod hash;
 mod mac;
