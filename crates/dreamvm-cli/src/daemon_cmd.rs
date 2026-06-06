@@ -974,6 +974,10 @@ async fn run_node(args: DaemonArgs, config: VmConfig) -> Result<u8, DaemonError>
         .listen(listen_addr)
         .await
         .map_err(|e| DaemonError::load(format!("dist listen/EPMD registration failed: {e}")))?;
+    // Record the EPMD-assigned creation so `erlang:system_info(creation)` and
+    // `erts_internal:get_creation/0` return the live value (task #95).
+    // Must happen after `listen()` -- before that, `node_creation()` returns 0.
+    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
     println!(
         "dreamvm daemon: {node_name} listening on dist port {bound}, \
          registered with EPMD at {epmd_addr}"

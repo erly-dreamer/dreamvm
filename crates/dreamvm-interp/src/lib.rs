@@ -4423,6 +4423,23 @@ fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
             Some(Term::from(limit as i64))
         }
 
+        // `creation` -- the node's EPMD-assigned incarnation counter.
+        //
+        // `0` for non-distributed nodes (`nonode@nohost`).  Set to the
+        // EPMD-assigned value after `DreamNode::listen()` via
+        // `seed_node_creation`.  Used by `global:inform_connection_loss/2`
+        // (and any other OTP code that needs to distinguish node incarnations)
+        // when `prevent_overlapping_partitions=true` is in effect.
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `am_creation` ->
+        // `erts_bld_uint(&hp, NULL, erts_this_node->creation)`.
+        // OTP init: `erts_set_this_node(am_Noname, 0)` for non-distributed;
+        // `erts_set_this_node(name, creation)` in `dist.c:5036` after EPMD.
+        "creation" => {
+            let creation = dreamvm_bif_erlang::lifecycle::node_creation_value();
+            Some(Term::from(creation as i64))
+        }
+
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
         // empirical Phase 3 loop will surface specific keys to add.)

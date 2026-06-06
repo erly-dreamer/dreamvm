@@ -999,6 +999,130 @@ fn system_flag_error_logger_round_trips() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---------------------------------------------------------------------------
+// #si-creation: erlang:system_info(creation) (task #95)
+// ---------------------------------------------------------------------------
+
+/// `erlang:system_info(creation)` on a non-distributed node returns `0`.
+///
+/// OTP behaviour: `erts_this_node->creation` is initialised to `0` via
+/// `erts_set_this_node(am_Noname, 0)` for non-distributed nodes
+/// (`dist.c::init_this_node`).  DREAM mirrors this by not calling
+/// `seed_node_creation` until after `DreamNode::listen()` succeeds.
+///
+/// OTP source: `erl_bif_info.c::system_info_1` `am_creation`.
+#[test]
+fn system_info_creation_non_distributed_is_zero() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("si-creation-zero");
+
+    compile(
+        &erlc,
+        &dir,
+        "si_creation_zero",
+        "-module(si_creation_zero).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             erlang:system_info(creation).\n",
+    );
+
+    let value = drive_caller(&dir, "si_creation_zero");
+    match &value.0 {
+        Repr::Int(n) => assert_eq!(
+            *n, 0,
+            "system_info(creation) on a non-distributed node must be 0"
+        ),
+        other => panic!("system_info(creation) must return an integer, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:system_info(creation)` after `seed_node_creation` returns the seeded value.
+///
+/// In production the daemon calls `seed_node_creation` immediately after
+/// `DreamNode::listen()` returns the EPMD-assigned creation (a value >= 1).
+/// This test seeds a fixed creation (42) to confirm the BIF reads the per-VM
+/// registry and returns the correct value.
+///
+/// OTP source: `erl_bif_info.c::system_info_1` `am_creation`.
+#[test]
+fn system_info_creation_distributed_returns_seeded_value() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("si-creation-dist");
+
+    compile(
+        &erlc,
+        &dir,
+        "si_creation_dist",
+        "-module(si_creation_dist).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             erlang:system_info(creation).\n",
+    );
+
+    // Build a scheduler, seed creation=42 (simulating a post-EPMD daemon),
+    // then run the BEAM code to confirm the BIF reads the seeded value.
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let vm_regs = sched.vm_registries();
+    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, 42);
+
+    let bytes = std::fs::read(dir.join("si_creation_dist.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(std::sync::Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let value = {
+        let mut result = None;
+        for _ in 0..2_000 {
+            match sched.run_one() {
+                RunResult::Exited(pid, _, v) if pid == entry => {
+                    result = Some(v);
+                    break;
+                }
+                RunResult::Exception(pid, err) if pid == entry => {
+                    panic!("entry raised: {err:?}")
+                }
+                RunResult::Drained => panic!("scheduler drained with no exit"),
+                _ => {}
+            }
+        }
+        result.expect("entry did not reach a terminal state in 2000 slots")
+    };
+
+    match &value.0 {
+        Repr::Int(n) => assert_eq!(
+            *n, 42,
+            "system_info(creation) after seed_node_creation(42) must return 42"
+        ),
+        other => panic!("system_info(creation) must return an integer, got {other:?}"),
+    }
+
+    // Restore creation to 0 so other tests in this process are unaffected.
+    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `erlang:system_flag(fullsweep_after, -1)` raises `badarg`.
 ///
 /// OTP source: `bif.c::system_flag_2` validates non-negative integer.

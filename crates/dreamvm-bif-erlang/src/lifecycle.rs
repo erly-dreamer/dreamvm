@@ -537,6 +537,43 @@ pub(crate) fn live_node_atom() -> Option<erly_symbols::Atom> {
 }
 
 // ---------------------------------------------------------------------------
+// Node creation (EPMD-assigned incarnation counter)
+//
+// OTP: `erts_this_node->creation` in `erl_node_tables.c`. Initialised to
+// `0` for `nonode@nohost`; set to the EPMD-assigned value on `setnode/2`.
+// Surfaced by `erlang:system_info(creation)` and `erts_internal:get_creation/0`.
+//
+// Task #95: lives on the per-VM `VmRegistries`; follows the `is_alive` /
+// `live_node` ownership pattern.
+// ---------------------------------------------------------------------------
+
+/// Record the EPMD-assigned creation on the per-VM registries.
+///
+/// Called by `dreamvm-cli::daemon_cmd` immediately after
+/// `DreamNode::listen()` returns the bound address and the EPMD
+/// registration completes. After this call, `erlang:system_info(creation)`
+/// and `erts_internal:get_creation/0` return the assigned value.
+///
+/// OTP analogue: `erts_set_this_node(name, creation)` in `dist.c:5036`.
+pub fn seed_node_creation(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>, creation: u32) {
+    vm.node_creation
+        .store(creation, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Return the node creation for `erlang:system_info(creation)`.
+///
+/// `0` for non-distributed nodes (matches OTP: `nonode@nohost` has
+/// `erts_this_node->creation == 0`). Returns the EPMD-assigned value
+/// after `seed_node_creation` has been called.
+///
+/// Also called from `dreamvm-interp` for the `erlang:system_info(creation)`
+/// arm and from `dreamvm-bif-erlang` for `erts_internal:get_creation/0`.
+pub fn node_creation_value() -> u32 {
+    let vm = current_or_fallback();
+    vm.node_creation.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
 // erlang:disconnect_node/1
 // ---------------------------------------------------------------------------
 

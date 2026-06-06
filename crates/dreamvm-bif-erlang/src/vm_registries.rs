@@ -73,7 +73,7 @@ pub struct CookieStore {
     pub per_node: HashMap<String, String>,
 }
 
-/// The four per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
+/// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
 /// to per-Scheduler ownership.
 pub struct VmRegistries {
     /// Cookie store consulted by `erlang:get_cookie/{0,1}` and written by
@@ -95,6 +95,16 @@ pub struct VmRegistries {
     /// and written by `erlang:trace_pattern/{3,4}`. Replaces
     /// `trace.rs`'s `static TRACE_REGISTRY: OnceLock<RwLock<TraceRegistry>>`.
     pub trace: RwLock<TraceRegistry>,
+    /// The EPMD-assigned node creation counter.
+    ///
+    /// `0` for non-distributed nodes (`nonode@nohost`). Set to the EPMD-assigned
+    /// value after `DreamNode::listen()` via `seed_node_creation`. Read by
+    /// `erlang:system_info(creation)` and `erts_internal:get_creation/0`.
+    ///
+    /// OTP source: `erts_this_node->creation` in `erl_node_tables.c`;
+    /// initialised to `0` for `nonode@nohost`, set to the EPMD-assigned
+    /// value by `setnode/2` (`dist.c:5036`).
+    pub node_creation: std::sync::atomic::AtomicU32,
 }
 
 impl VmRegistries {
@@ -105,6 +115,7 @@ impl VmRegistries {
             is_alive: std::sync::atomic::AtomicBool::new(false),
             live_node: RwLock::new(None),
             trace: RwLock::new(TraceRegistry::default()),
+            node_creation: std::sync::atomic::AtomicU32::new(0),
         }
     }
 }

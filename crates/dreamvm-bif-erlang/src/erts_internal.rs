@@ -957,13 +957,22 @@ pub fn bif_erts_internal_get_dflags() -> Result<Term, Exception> {
 ///
 /// Returns the node's creation number (a counter incremented each time a
 /// new connection is created; prevents stale pids from old incarnations of
-/// this node from being accepted as live). DREAM always returns 1 (static).
+/// this node from being accepted as live).
+///
+/// Returns the EPMD-assigned creation after `DreamNode::listen()` completes.
+/// Returns `1` on a non-distributed node (pre-EPMD placeholder) to satisfy
+/// the `pos_integer()` spec; `dist_util.erl` only calls this on live dist
+/// connections, at which point the real creation is always >= 1.
 ///
 /// OTP source: `erts/preloaded/src/dist_util.erl:697` ->
 /// `erts_internal:get_creation()`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "get_creation", arity = 0, cost = 1)]
 pub fn bif_erts_internal_get_creation() -> Result<Term, Exception> {
-    Ok(Term(Repr::Int(1)))
+    let creation = crate::lifecycle::node_creation_value();
+    // Spec: pos_integer(). On a non-distributed node creation=0; return 1
+    // as the pre-EPMD placeholder (dist_util only calls this on live dist).
+    let value = if creation == 0 { 1 } else { creation };
+    Ok(Term(Repr::Int(value as i64)))
 }
 
 // ---------------------------------------------------------------------------
