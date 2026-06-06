@@ -11,6 +11,7 @@ defmodule DreamAcceptanceWeb.Endpoint do
   use Phoenix.Endpoint, otp_app: :dream_acceptance
 
   socket "/live", Phoenix.LiveView.Socket
+  socket "/socket", DreamAcceptanceWeb.UserSocket, websocket: true, longpoll: false
 
   plug DreamAcceptanceWeb.Router
 end
