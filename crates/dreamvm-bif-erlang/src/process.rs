@@ -227,6 +227,8 @@ pub const SELF_COST: u32 = 1;
 pub const SPAWN_LINK_COST: u32 = 5;
 /// Reduction cost for `erlang:link/1`.
 pub const LINK_COST: u32 = 2;
+/// Reduction cost for `erlang:link/2` (OTP 28+ options form).
+pub const LINK2_COST: u32 = 2;
 /// Reduction cost for `erlang:unlink/1`.
 pub const UNLINK_COST: u32 = 2;
 /// Reduction cost for `erlang:exit/2`.
@@ -1773,6 +1775,71 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
     }
 
     Ok(cached_atom!("true"))
+}
+
+// ---------------------------------------------------------------------------
+// erlang:link/2  (OTP 28+)
+// ---------------------------------------------------------------------------
+
+/// `erlang:link/2` -- establish a bidirectional link, with options.
+///
+/// The only recognised option in OTP 28 is the atom `priority` (not a tuple;
+/// the bare atom flag `priority` in the list enables priority propagation on
+/// the link).  An empty list `[]` is also valid.  Any unknown option or a
+/// malformed list raises `badarg` with reason `badopt`.
+///
+/// This implementation accepts the options list, validates it (matching OTP's
+/// `erts_link_opts` in `bif.c:670`), and delegates to `bif_link_inner` for
+/// the actual link establishment.  The `priority` flag itself is accepted but
+/// has no observable effect in DREAM's single-scheduler model (there is no
+/// priority-based exit-signal preemption yet).
+///
+/// OTP source: `erts/emulator/beam/bif.c:429` `link_2` -- calls `link_opt`.
+/// `erts_link_opts` at `bif.c:670`.
+#[bif(
+    module = "erlang",
+    name = "link",
+    arity = 2,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_link_2(
+    caller: &Pid,
+    target: Term,
+    opts: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    // Validate the options list.  OTP's `erts_link_opts` accepts:
+    //   [] (empty list, no options)  ->  OK
+    //   [priority | ...]             ->  OK (`priority` atom, not a tuple)
+    //   anything else                ->  badarg with reason `badopt`
+    //
+    // OTP source: `bif.c:670` `erts_link_opts` -- loops over the list;
+    // each element must be the atom `am_priority`; anything else returns
+    // the sentinel `(Uint32)~0` which the caller maps to `badarg | EXF_HAS_EXT_INFO`.
+    let mut cur = &opts;
+    loop {
+        match &cur.0 {
+            Repr::Nil => break,
+            Repr::Cons(cell) => {
+                let head = &cell.0;
+                // Only `priority` is a valid option atom in OTP 28.
+                if !is_atom_named(head, "priority") {
+                    // OTP sets `c_p->fvalue = am_badopt` before the error.
+                    // DREAM raises a plain badarg; callers checking the fvalue
+                    // reason specifically are rare -- the full EXF_HAS_EXT_INFO
+                    // path is deferred.
+                    return Err(Exception::badarg_no_interner());
+                }
+                cur = &cell.1;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+
+    // Delegate to the /1 body: link establishment is identical regardless of
+    // the `priority` flag (DREAM does not yet implement priority-ML on links).
+    bif_link_inner(caller, target, table)
 }
 
 // ---------------------------------------------------------------------------
@@ -5809,6 +5876,17 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 1,
         cost: LINK_COST,
         func: bif_link_shim,
+    },
+    // erlang:link/2 (OTP 28+) -- link with options list.
+    // Options: [] or [priority].  Priority flag is validated but has no
+    // observable effect in DREAM's single-scheduler model.
+    // OTP source: bif.c:429 link_2 / bif.c:670 erts_link_opts.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "link",
+        arity: 2,
+        cost: LINK2_COST,
+        func: bif_link_2_shim,
     },
     ProcessBifEntry {
         module: "erlang",
@@ -10007,6 +10085,78 @@ mod tests {
         assert!(
             found,
             "process_info/1 result must include a trap_exit entry"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:link/2  (OTP 28+ options form)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn link_2_empty_opts_establishes_link() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        let empty_opts = Term(Repr::Nil);
+
+        let result = bif_link_2_inner(&caller, target_term, empty_opts, &mut pt).unwrap();
+        assert!(is_atom_named(&result, "true"), "link/2 must return true");
+
+        // Bidirectional link must be established.
+        let caller_proc = pt.get(&caller_erl).unwrap();
+        assert!(
+            caller_proc.links.contains(&target_erl),
+            "caller must have target in links"
+        );
+    }
+
+    #[test]
+    fn link_2_priority_opt_establishes_link() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let target_term = Term(Repr::Pid(Pid::new(target_erl.clone())));
+        // opts = [priority]
+        let opts = Term(Repr::Cons(Box::new((
+            cached_atom!("priority"),
+            Term(Repr::Nil),
+        ))));
+
+        let result = bif_link_2_inner(&caller, target_term, opts, &mut pt).unwrap();
+        assert!(
+            is_atom_named(&result, "true"),
+            "link/2 with [priority] must return true"
+        );
+
+        let caller_proc = pt.get(&caller_erl).unwrap();
+        assert!(
+            caller_proc.links.contains(&target_erl),
+            "caller must have target in links after link/2 with priority"
+        );
+    }
+
+    #[test]
+    fn link_2_unknown_opt_raises_badarg() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let target_term = Term(Repr::Pid(Pid::new(target_erl)));
+        // opts = [unknown_option]
+        let opts = Term(Repr::Cons(Box::new((
+            cached_atom!("unknown_option"),
+            Term(Repr::Nil),
+        ))));
+
+        let err = bif_link_2_inner(&caller, target_term, opts, &mut pt)
+            .expect_err("unknown option must raise badarg");
+        assert!(
+            matches!(err.class, dreamvm_error::Class::Error),
+            "expected error class, got {:?}",
+            err.class
         );
     }
 }
