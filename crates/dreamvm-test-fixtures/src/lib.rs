@@ -518,6 +518,14 @@ static CT_UTIL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/ct_util_probe.bea
 static INETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/inets_probe.beam");
 
 // ---------------------------------------------------------------------------
+// inets_with_active_check: active-mode delivery within the inets boot context.
+// Starts inets+httpd then does a direct TCP active-mode round-trip (not httpc).
+// Source: sources/inets_with_active_check.erl.
+// ---------------------------------------------------------------------------
+static INETS_WITH_ACTIVE_CHECK_BEAM: &[u8] =
+    include_bytes!("../fixtures/inets_with_active_check.beam");
+
+// ---------------------------------------------------------------------------
 // tcp_active_once_probe: isolated active-mode socket delivery probe.
 // Tests: listen + spawn-writer + connect + {active, once} + receive {tcp,...}.
 // Source: sources/tcp_active_once_probe.erl.
@@ -846,6 +854,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "dets_probe" => DETS_PROBE_BEAM,
         // inets boot + httpd round-trip probe (v0.6 investigation / acceptance).
         "inets_probe" => INETS_PROBE_BEAM,
+        // Active-mode delivery check within the inets boot context.
+        "inets_with_active_check" => INETS_WITH_ACTIVE_CHECK_BEAM,
         // Isolated active-mode socket delivery probe.
         "tcp_active_once_probe" => TCP_ACTIVE_ONCE_PROBE_BEAM,
         // controlling_process + active-mode probe.
@@ -992,6 +1002,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "guards",
         "ho_bif_oracle",
         "inets_probe",
+        "inets_with_active_check",
         "jump_test",
         "tcp_active_controlling_process_probe",
         "tcp_active_once_probe",
