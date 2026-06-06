@@ -3808,21 +3808,27 @@ fn dispatch_erlang_runtime_bif(
         // `badarg` (BEAM-compat: OTP `statistics_1` in `bif.c` ends with
         // `BIF_ERROR(BIF_P, BADARG)`).
         //
-        // DREAM coverage (v0.6 batch):
-        //   - `wall_clock`          -> {TotalMs, DeltaMs} since epoch / last call
-        //   - `runtime`             -> {TotalMs, DeltaMs} (alias for wall_clock at
-        //                             single-scheduler; no separate CPU clock yet)
-        //   - `reductions`          -> {Total, Delta} based on elapsed monotonic ns
-        //   - `exact_reductions`    -> same as reductions (no high-resolution counter)
-        //   - `context_switches`    -> {N, 0} -- process count as a proxy
-        //   - `garbage_collection`  -> {0, 0, 0} -- GC stats not yet aggregated
-        //   - `io`                  -> {{input,0},{output,0}} -- no byte counters yet
-        //   - `run_queue`           -> process count
-        //   - `total_active_tasks`  -> process count
-        //   - `total_run_queue_lengths` -> 1 (single scheduler)
-        //   - `scheduler_wall_time` -> `undefined` (not enabled by default)
-        //   - `microstate_accounting` -> `undefined` (not implemented)
-        //   - `process_count`       -> live process count (non-OTP key but useful)
+        // DREAM coverage (v0.6 batch) -- all OTP statistics/1 keys handled:
+        //   - `wall_clock`              -> {TotalMs, DeltaMs} since epoch / last call
+        //   - `runtime`                 -> {TotalMs, DeltaMs} (alias for wall_clock;
+        //                                no separate CPU clock yet at v0.6)
+        //   - `reductions`              -> {Total, Delta} based on elapsed monotonic ns
+        //   - `exact_reductions`        -> same as reductions (no hi-res counter)
+        //   - `context_switches`        -> {N, 0} -- process count as proxy
+        //   - `garbage_collection`      -> {0, 0, 0} -- GC aggregate not tracked yet
+        //   - `io`                      -> {{input,0},{output,0}} -- no byte counters
+        //   - `run_queue`               -> process count (scalar)
+        //   - `run_queue_lengths`       -> [process_count] (one-element list)
+        //   - `run_queue_lengths_all`   -> same incl. dirty (same list; no dirty sched)
+        //   - `active_tasks`            -> [process_count] (one-element list)
+        //   - `active_tasks_all`        -> same incl. dirty
+        //   - `total_active_tasks`      -> process count (scalar)
+        //   - `total_active_tasks_all`  -> same
+        //   - `total_run_queue_lengths` -> process count (scalar sum of lengths)
+        //   - `total_run_queue_lengths_all` -> same
+        //   - `scheduler_wall_time`     -> `undefined` or [{1, Active, Total}]
+        //   - `scheduler_wall_time_all` -> same
+        //   - `microstate_accounting`   -> `undefined` (not implemented)
         ("statistics", 1) => {
             let key = match &args[0].0 {
                 Repr::Atom(a) => a.atom().as_str().to_string(),
@@ -4231,13 +4237,30 @@ fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
             let list = Term(Repr::Cons(Box::new((int(n), Term(Repr::Nil)))));
             Some(list)
         }
-        // `ActiveTasks` -- proxy: process table length.
-        "total_active_tasks" | "total_active_tasks_all" | "active_tasks" | "active_tasks_all" => {
+        // `[ActiveTasks]` per scheduler -- single scheduler: one-element list.
+        // OTP spec: `statistics(active_tasks) -> [non_neg_integer()]`.
+        // Proxy: process table length (every live process is potentially active).
+        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec line 9372.
+        "active_tasks" | "active_tasks_all" => {
+            let n = ctx.table.len() as i64;
+            let list = Term(Repr::Cons(Box::new((int(n), Term(Repr::Nil)))));
+            Some(list)
+        }
+        // `ActiveTasks` total (scalar) -- proxy: process table length.
+        // OTP spec: `statistics(total_active_tasks) -> non_neg_integer()`.
+        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec line 9419.
+        "total_active_tasks" | "total_active_tasks_all" => {
             let n = ctx.table.len() as i64;
             Some(int(n))
         }
-        // `TotalRunQueueLengths` -- single scheduler: always 1.
-        "total_run_queue_lengths" | "total_run_queue_lengths_all" => Some(int(1)),
+        // `TotalRunQueueLengths` -- sum of per-scheduler queue lengths.
+        // Single scheduler: equals `run_queue` proxy (process table length).
+        // OTP spec: `statistics(total_run_queue_lengths) -> non_neg_integer()`.
+        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec line 9423.
+        "total_run_queue_lengths" | "total_run_queue_lengths_all" => {
+            let n = ctx.table.len() as i64;
+            Some(int(n))
+        }
         // `[{SchedId, ActiveUs, TotalUs}]` when measurement is enabled;
         // `undefined` otherwise.
         //
@@ -13946,8 +13969,7 @@ fn build_stacktrace_term(
     let top_extra: Option<Term> = if let Some(map) = top_frame_error_info {
         static EI_ATOM: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
         let ei_atom = EI_ATOM.get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"error_info")
-                .expect("error_info is a valid ASCII atom")
+            erly_symbols::Atom::from_utf8(b"error_info").expect("error_info is a valid ASCII atom")
         });
         let ei_term = Term::atom(ei_atom.clone());
         Some(Term(Repr::Cons(Box::new((
@@ -13992,13 +14014,7 @@ fn build_stacktrace_term(
     // Raise-site frame. error/2 supplies the arglist here. When a
     // `synthetic_top_frame` is present, this is the SECOND frame (the
     // actual code that triggered the failed dispatch).
-    push_frame(
-        cur_module,
-        cur_ip,
-        top_frame_args,
-        top_extra,
-        &mut frames,
-    );
+    push_frame(cur_module, cur_ip, top_frame_args, top_extra, &mut frames);
 
     // Walk the call stack from top (most recent caller) to bottom.
     // `call_stack` is ordered bottom-to-top (index 0 = outermost), so we
@@ -14074,7 +14090,8 @@ fn process_info_self_exec_state(
             // process_info reads the live trace as a BEAM term -- callers
             // pattern-match `[{M, F, A, []} | _]` per OTP -- so the location
             // slot stays empty (no `with_ip_diagnostic`).
-            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack, None, None, false, None);
+            let trace =
+                build_stacktrace_term(cur_module, cur_ip, call_stack, None, None, false, None);
             Some(Term(Repr::Tuple(vec![key.clone(), trace])))
         }
         "current_function" | "current_location" => {
@@ -16903,7 +16920,8 @@ mod tests {
             Term(Repr::Cons(Box::new((Term::from(2i64), Term(Repr::Nil))))),
         ))));
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None, false, None);
+        let trace =
+            build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None, false, None);
 
         // Innermost (head) frame must carry the Args LIST as its 3rd element,
         // not the integer arity 2.
@@ -16993,15 +17011,7 @@ mod tests {
         // The error_info map: an empty map #{} is a valid EEP-54 map term.
         let map = Term(Repr::Map(SortedMap::new(vec![])));
 
-        let trace = build_stacktrace_term(
-            &module,
-            0,
-            &call_stack,
-            None,
-            None,
-            false,
-            Some(&map),
-        );
+        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, false, Some(&map));
 
         // Top (head) frame: Extra must be `[{error_info, #{}}]`.
         let head = match &trace.0 {
@@ -17027,7 +17037,11 @@ mod tests {
                             }
                             other => panic!("expected 2-tuple in Extra list; got {other:?}"),
                         }
-                        assert_eq!(pair.1, Term(Repr::Nil), "Extra list must have exactly one entry");
+                        assert_eq!(
+                            pair.1,
+                            Term(Repr::Nil),
+                            "Extra list must have exactly one entry"
+                        );
                     }
                     other => panic!("top frame Extra must be a Cons list; got {other:?}"),
                 }

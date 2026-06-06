@@ -344,10 +344,8 @@ mod tests {
     use dreamvm_ir::{DreamModule, Label, Operand, Register};
     use dreamvm_term::{AtomIndex, Repr, Term};
 
-    use crate::dispatch::maps::{
-        get_map_elements, has_map_fields, put_map_assoc, put_map_exact,
-    };
     use crate::Process;
+    use crate::dispatch::maps::{get_map_elements, has_map_fields, put_map_assoc, put_map_exact};
 
     /// Build a minimal `DreamModule` with no instructions and no label offsets.
     /// Sufficient for the happy-path tests (which never call `resolve_label`).
@@ -369,9 +367,7 @@ mod tests {
     /// `(i, i*10)` for `i` in `0..n`. `n` must be > 32 to guarantee HamtMap.
     fn large_hamt(n: i64) -> Term {
         assert!(n > 32, "must exceed MAP_SMALL_MAP_LIMIT");
-        let pairs: Vec<(Term, Term)> = (0..n)
-            .map(|i| (Term::int(i), Term::int(i * 10)))
-            .collect();
+        let pairs: Vec<(Term, Term)> = (0..n).map(|i| (Term::int(i), Term::int(i * 10))).collect();
         Term::map_from_pairs(pairs)
     }
 
@@ -437,9 +433,8 @@ mod tests {
         let src_op = Operand::Literal(src);
         let mut proc = make_proc();
         let module = empty_module();
-        let err =
-            get_map_elements(&mut proc, &module, Label::NO_FAIL, &src_op, &pairs)
-                .expect_err("missing key with NO_FAIL should raise");
+        let err = get_map_elements(&mut proc, &module, Label::NO_FAIL, &src_op, &pairs)
+            .expect_err("missing key with NO_FAIL should raise");
         assert!(
             matches!(err, crate::InterpError::Exception(_)),
             "expected Exception, got {:?}",
@@ -491,8 +486,10 @@ mod tests {
     #[test]
     fn hamt_put_assoc_insert_new_key() {
         let src = large_hamt(50);
-        let pairs =
-            vec![(Operand::Literal(Term::int(100)), Operand::Literal(Term::int(999)))];
+        let pairs = vec![(
+            Operand::Literal(Term::int(100)),
+            Operand::Literal(Term::int(999)),
+        )];
         let src_op = Operand::Literal(src);
         let dst = Register::X(0);
         let mut proc = make_proc();
@@ -512,8 +509,10 @@ mod tests {
     #[test]
     fn hamt_put_assoc_update_existing_key() {
         let src = large_hamt(50);
-        let pairs =
-            vec![(Operand::Literal(Term::int(5)), Operand::Literal(Term::int(555)))];
+        let pairs = vec![(
+            Operand::Literal(Term::int(5)),
+            Operand::Literal(Term::int(555)),
+        )];
         let src_op = Operand::Literal(src);
         let dst = Register::X(0);
         let mut proc = make_proc();
@@ -534,8 +533,10 @@ mod tests {
     #[test]
     fn hamt_put_exact_update_existing_key() {
         let src = large_hamt(50);
-        let pairs =
-            vec![(Operand::Literal(Term::int(10)), Operand::Literal(Term::int(777)))];
+        let pairs = vec![(
+            Operand::Literal(Term::int(10)),
+            Operand::Literal(Term::int(777)),
+        )];
         let src_op = Operand::Literal(src);
         let dst = Register::X(0);
         let mut proc = make_proc();
@@ -554,15 +555,16 @@ mod tests {
     fn hamt_put_exact_missing_key_raises_badkey() {
         let src = large_hamt(50);
         // Key 999 does not exist in a 50-entry map keyed 0..49.
-        let pairs =
-            vec![(Operand::Literal(Term::int(999)), Operand::Literal(Term::int(1)))];
+        let pairs = vec![(
+            Operand::Literal(Term::int(999)),
+            Operand::Literal(Term::int(1)),
+        )];
         let src_op = Operand::Literal(src);
         let dst = Register::X(0);
         let mut proc = make_proc();
         let module = empty_module();
-        let err =
-            put_map_exact(&mut proc, &module, Label::NO_FAIL, &src_op, dst, &pairs)
-                .expect_err("put_map_exact on missing key should fail");
+        let err = put_map_exact(&mut proc, &module, Label::NO_FAIL, &src_op, dst, &pairs)
+            .expect_err("put_map_exact on missing key should fail");
         assert!(
             matches!(err, crate::InterpError::Exception(_)),
             "expected InterpError::Exception, got {:?}",
