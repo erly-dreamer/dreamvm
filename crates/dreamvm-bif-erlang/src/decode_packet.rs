@@ -57,7 +57,7 @@
 //!
 //! In both forms, well-known method names (OPTIONS GET HEAD POST PUT DELETE
 //! TRACE, from `http_meth_strings[]` in `packet_parser.c:126-133`) are emitted
-//! as **atoms**. Well-known header field names (the 32 entries in
+//! as **atoms**. Well-known header field names (the 52 entries in
 //! `http_hdr_strings[]` at `packet_parser.c:64-122`) are also always emitted as
 //! atoms; for unknown header names the encoding follows `string_as_bin`.
 //!
@@ -369,12 +369,15 @@ fn bytes_to_charlist(bytes: &[u8]) -> Term {
     tail
 }
 
-/// Look up a header field name (case-sensitive match against the canonical
-/// `KNOWN_HTTP_HEADERS` table). Returns `Some((1-based index, canonical name))`
-/// on a match, `None` otherwise.
+/// Look up a header field name in the canonical `KNOWN_HTTP_HEADERS` table
+/// using a case-insensitive ASCII comparison. Returns `Some((1-based index,
+/// canonical name))` on a match, `None` otherwise.
 ///
-/// OTP's packet_parser.c normalises the header name to Title-Case before
-/// hashing; callers of this function should pass the already-normalised bytes.
+/// OTP's `packet_parser.c` normalises the header name to Title-Case before
+/// hashing, but DREAM uses `eq_ignore_ascii_case` on the raw wire bytes
+/// directly -- the result is the same for any input casing. The caller emits
+/// `oname` from the raw wire bytes (matching OTP's `oname_ptr` argument), not
+/// from the canonical table entry.
 fn lookup_known_header(name: &[u8]) -> Option<(usize, &'static str)> {
     KNOWN_HTTP_HEADERS
         .iter()
