@@ -518,6 +518,53 @@ static CT_UTIL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/ct_util_probe.bea
 static INETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/inets_probe.beam");
 
 // ---------------------------------------------------------------------------
+// tcp_active_once_probe: isolated active-mode socket delivery probe.
+// Tests: listen + spawn-writer + connect + {active, once} + receive {tcp,...}.
+// Source: sources/tcp_active_once_probe.erl.
+// ---------------------------------------------------------------------------
+static TCP_ACTIVE_ONCE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/tcp_active_once_probe.beam");
+
+// ---------------------------------------------------------------------------
+// tcp_active_controlling_process_probe: controlling_process + active-mode.
+// Tests the acceptor -> handler ownership transfer + {active, once} path.
+// Source: sources/tcp_active_controlling_process_probe.erl.
+// ---------------------------------------------------------------------------
+static TCP_ACTIVE_CONTROLLING_PROCESS_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/tcp_active_controlling_process_probe.beam");
+
+// ---------------------------------------------------------------------------
+// tcp_client_active_probe: connect/4 + send + {active, once} + receive.
+// Mirrors the httpc_handler scenario in inets step 4.
+// Source: sources/tcp_client_active_probe.erl.
+// ---------------------------------------------------------------------------
+static TCP_CLIENT_ACTIVE_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/tcp_client_active_probe.beam");
+
+// ---------------------------------------------------------------------------
+// tcp_active_wait_infinity_probe: tests {active, once} with 'after infinity'.
+// Mirrors the gen_server loop's 'after infinity' receive path.
+// Source: sources/tcp_active_wait_infinity_probe.erl.
+// ---------------------------------------------------------------------------
+static TCP_ACTIVE_WAIT_INFINITY_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/tcp_active_wait_infinity_probe.beam");
+
+// ---------------------------------------------------------------------------
+// tcp_two_active_sockets_probe: two simultaneous active-mode sockets.
+// Tests the httpc_handler (client) + httpd_request_handler (server) scenario.
+// Source: sources/tcp_two_active_sockets_probe.erl.
+// ---------------------------------------------------------------------------
+static TCP_TWO_ACTIVE_SOCKETS_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/tcp_two_active_sockets_probe.beam");
+
+// ---------------------------------------------------------------------------
+// tcp_active_with_trap_waiting: active-mode delivery with a TrapWaiting bg process.
+// Tests that socket delivery still works when another process is TrapWaiting.
+// Source: sources/tcp_active_with_trap_waiting.erl.
+// ---------------------------------------------------------------------------
+static TCP_ACTIVE_WITH_TRAP_WAITING_BEAM: &[u8] =
+    include_bytes!("../fixtures/tcp_active_with_trap_waiting.beam");
+
+// ---------------------------------------------------------------------------
 // #80 logger_olp probe: exercises the BIF primitives logger_olp's overload
 // detection depends on (process_info mql, monotonic_time, persistent_term
 // mode storage, process_flag priority/message_queue_data).
@@ -799,6 +846,18 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "dets_probe" => DETS_PROBE_BEAM,
         // inets boot + httpd round-trip probe (v0.6 investigation / acceptance).
         "inets_probe" => INETS_PROBE_BEAM,
+        // Isolated active-mode socket delivery probe.
+        "tcp_active_once_probe" => TCP_ACTIVE_ONCE_PROBE_BEAM,
+        // controlling_process + active-mode probe.
+        "tcp_active_controlling_process_probe" => TCP_ACTIVE_CONTROLLING_PROCESS_PROBE_BEAM,
+        // connect/4 + send + {active, once} + receive probe (httpc_handler scenario).
+        "tcp_client_active_probe" => TCP_CLIENT_ACTIVE_PROBE_BEAM,
+        // {active, once} with 'after infinity' receive (gen_server loop scenario).
+        "tcp_active_wait_infinity_probe" => TCP_ACTIVE_WAIT_INFINITY_PROBE_BEAM,
+        // Two simultaneous active-mode sockets (httpc_handler + httpd_request_handler).
+        "tcp_two_active_sockets_probe" => TCP_TWO_ACTIVE_SOCKETS_PROBE_BEAM,
+        // Active-mode delivery with background TrapWaiting process.
+        "tcp_active_with_trap_waiting" => TCP_ACTIVE_WITH_TRAP_WAITING_BEAM,
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
         "trace_events" => TRACE_EVENTS_BEAM,
         "logger_olp_probe" => LOGGER_OLP_PROBE_BEAM,
@@ -934,6 +993,12 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ho_bif_oracle",
         "inets_probe",
         "jump_test",
+        "tcp_active_controlling_process_probe",
+        "tcp_active_once_probe",
+        "tcp_active_wait_infinity_probe",
+        "tcp_active_with_trap_waiting",
+        "tcp_client_active_probe",
+        "tcp_two_active_sockets_probe",
         "logger_calls",
         "logger_olp_probe",
         "map_compare",

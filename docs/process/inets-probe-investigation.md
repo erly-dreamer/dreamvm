@@ -563,6 +563,84 @@ or may have a remaining scheduler issue. The test has a large slot budget
 
 ---
 
+## Session 3 findings (2026-06-07)
+
+After the `connect/4` fix, the probe runs for 34 seconds (30s retry budget) then
+exits with `Wedged`. The live process state at exit:
+
+```
+pid=50  kind=task  status=Waiting  module=gen_server  ip=1476  mbox=0
+pid=51  kind=task  status=Waiting  module=gen_server  ip=1476  mbox=0
+pid=49  kind=task  status=TrapWaiting  module=httpd_acceptor  ip=217  mbox=0
+```
+
+pid=50 = `httpc_handler` (gen_server receive loop, empty mailbox)
+pid=51 = `httpd_request_handler` (gen_server receive loop, empty mailbox)
+pid=49 = `httpd_acceptor` (TrapWaiting on next `gen_tcp:accept`)
+
+The httpd_acceptor is TrapWaiting because it accepted pid=50's connection and
+looped back to wait for the next one. This confirms:
+
+1. pid=50 connected to httpd successfully.
+2. httpd accepted the connection, spawning pid=51.
+3. Both pid=50 and pid=51 set up `{active, once}` on their respective sockets.
+4. Neither socket ever delivered `{tcp, Socket, Data}` to its process.
+
+The driver tries 30,000 sleep-retry iterations (1ms each) during which
+`deliver_async_io_messages` drains the socket_delivery_registry. The drain
+finds no pending deliveries in 30,000 attempts.
+
+### Isolation results
+
+A systematic set of probes was built to narrow the failure:
+
+| Probe | Passes? |
+|-------|---------|
+| `tcp_active_once_probe` -- basic accept + {active,once} + recv | YES |
+| `tcp_active_controlling_process_probe` -- controlling_process + {active,once} | YES |
+| `tcp_client_active_probe` -- connect/4 + send + {active,once} | YES |
+| `tcp_active_wait_infinity_probe` -- {active,once} with `after infinity` receive | YES |
+| `tcp_two_active_sockets_probe` -- two simultaneous active sockets | YES |
+| `tcp_active_with_trap_waiting` -- active sockets + background TrapWaiting | YES |
+| `tcp_active_with_otp_path` -- active sockets with OTP ebin dirs on code path | YES |
+| **Full inets probe** -- kernel boot + inets + httpc round-trip | **NO** |
+
+All isolated scenarios pass. The failure is specific to the full inets probe
+which runs the OTP kernel supervisor tree (~52 processes), inets supervisor tree,
+httpd, and uses OTP gen_server.beam code for the round-trip.
+
+### Hypothesis
+
+The socket_delivery_registry entries for pid=50's client socket and pid=51's
+server socket are either:
+a. Never registered (apply_active_mode returned early due to lookup_socket miss)
+b. Registered but `active = Passive` (arm was called without rx)
+c. Registered with rx but the tokio reader task never pushes data
+
+All code paths were traced and appear correct. The failure mode cannot be
+determined by reading alone; direct instrumentation is needed.
+
+### Next investigation steps
+
+1. Add a targeted metric: count socket_delivery_registry entries at the time
+   `deliver_async_io_messages` runs in the inets probe. If the count is 0,
+   the sockets were never registered (path A).
+
+2. If entries exist but no deliveries happen, verify that the tokio reader tasks
+   are actually reading from the sockets. The reader task for the SERVER socket
+   (pid=51's socket) should immediately find data (HTTP request bytes already
+   in the kernel buffer from pid=50's send).
+
+3. Check if there's a bug in how `apply_active_mode` is reached from OTP's
+   http_transport.erl (compiled BEAM path) vs simple Erlang probes.
+
+4. Potential path: `http_transport:setopts` calls `inet:setopts` but due to
+   module loading/dispatch, the call might go to a DIFFERENT setopts
+   implementation. Verify at the BEAM dispatch level that DREAM's
+   `bif_setopts_2` is actually invoked (not OTP's `inet.beam` wrapper).
+
+---
+
 ## Order of attack (revised)
 
 1. **DONE -- `file_server_2`** landed. Chain A green.
@@ -573,9 +651,10 @@ or may have a remaining scheduler issue. The test has a large slot budget
 
 4. **DONE -- `gen_tcp:connect/4`** native BIF added. httpc_handler can connect.
 
-5. **Next -- httpc round-trip completes.** The probe reaches the TCP connect
-   step. Monitor whether the full round-trip completes in the expanded slot
-   budget. If it times out, profile which process consumes the most slots.
+5. **OPEN -- `{active, once}` delivery in inets context.** Socket reader tasks
+   are spawned but never deliver. Isolation confirmed: simple probes work,
+   full inets boot does not. Root cause: unknown -- requires direct
+   instrumentation of `socket_delivery_registry` at drain time.
 
 6. **Deferred -- `pubkey_os_cacerts` cacerts loading.** Required for HTTPS
    but not for the HTTP probe. Debug `load_from_file` failure separately.
