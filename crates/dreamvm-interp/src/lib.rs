@@ -2672,6 +2672,126 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             }
             Some(Ok(atom("ok")))
         }
+        // code:load_abs(Filename) -> {module, Module} | {error, Reason}
+        //
+        // OTP: loads a module from the given absolute (or relative-to-cwd)
+        // filename. `Filename` must NOT include the `.beam` suffix -- it is
+        // appended internally. The module name in the binary must match the
+        // basename of `Filename` (after stripping `.beam`).
+        //
+        // OTP source: `lib/kernel/src/code.erl::load_abs/1` ->
+        // `code_server.erl::do_load_binary` after reading the file with
+        // `erl_prim_loader`. Reasons: `nofile`, `badfile`, `not_purged`,
+        // `on_load_failure`, `sticky_directory`.
+        //
+        // DREAM: read the file from disk, parse the .beam, verify the module
+        // name matches the filename basename, then run the same lower-and-load
+        // path as `load_binary/3`. `on_load_failure` and `sticky_directory`
+        // are not yet relevant at v0.6 (no sticky dir tracking; on_load is
+        // executed by the scheduler hook on first dispatch, not at load time).
+        ("load_abs", 1) => {
+            let Some(filename) = term_to_path_string(&args[0]) else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            let base = std::path::PathBuf::from(&filename);
+            let beam_path = if base.extension().and_then(|s| s.to_str()) == Some("beam") {
+                base.clone()
+            } else {
+                let mut p = base.clone();
+                let new_name = match p.file_name() {
+                    Some(n) => format!("{}.beam", n.to_string_lossy()),
+                    None => return Some(Err(Exception::badarg_no_interner())),
+                };
+                p.set_file_name(new_name);
+                p
+            };
+            let module_basename = match beam_path.file_stem() {
+                Some(s) => s.to_string_lossy().to_string(),
+                None => return Some(Err(Exception::badarg_no_interner())),
+            };
+            let module_atom_val = match erly_symbols::Atom::from_utf8(module_basename.as_bytes()) {
+                Ok(a) => a,
+                Err(_) => return Some(Err(Exception::badarg_no_interner())),
+            };
+            let beam_bytes = match std::fs::read(&beam_path) {
+                Ok(b) => b,
+                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("nofile")]))),
+            };
+            let repr = match dreamvm_loader::parse_beam(&beam_bytes) {
+                Ok(r) => r,
+                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
+            };
+            if repr.name.as_str() != module_atom_val.as_str() {
+                return Some(Ok(tuple(vec![atom("error"), atom("badfile")])));
+            }
+            let atom_table = ctx.atom_table;
+            let lower = |r: &dreamvm_loader::ModuleRepr| {
+                dreamvm_ir::lower(r, &AtomTableLowerer(atom_table), bif_resolver)
+            };
+            let dream_module = match lower(&repr) {
+                Ok(dm) => dm,
+                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
+            };
+            let server = ctx.code_server.as_deref_mut().unwrap();
+            if server.load_module(std::sync::Arc::new(dream_module), std::sync::Arc::new(repr))
+                == dreamvm_code_server::LoadResult::NotPurged
+            {
+                return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
+            }
+            if let Some(dm) = server.lookup_current(&module_atom_val) {
+                splice_and_track_loaded(ctx, dm);
+            }
+            Some(Ok(tuple(vec![
+                atom("module"),
+                Term::atom(module_atom_val),
+            ])))
+        }
+
+        // code:replace_path(Name, Dir) -> true | {error, bad_name | bad_directory | _}
+        //
+        // OTP: replace the directory of application `Name` in the path with
+        // `Dir`. The new directory's basename must (when stripped of any
+        // version suffix) equal `Name`, and `Dir` must exist. If no entry
+        // matches `Name`, append the new directory.
+        //
+        // OTP source: `lib/kernel/src/code_server.erl::replace_path/6` +
+        // `check_pars/2` + `get_name/1`.
+        ("replace_path", 2) => {
+            let Some(name_atom) = module_atom(&args[0]) else {
+                return Some(Ok(tuple(vec![atom("error"), atom("bad_name")])));
+            };
+            let Some(dir_str) = term_to_path_string(&args[1]) else {
+                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
+            };
+            let dir = std::path::PathBuf::from(&dir_str);
+            // OTP `check_pars`: the new dir's app-name (from its basename) must
+            // match `Name`.
+            let dir_app_name: String = {
+                let basename = dir.file_name().map(|s| s.to_string_lossy().to_string());
+                let raw = match basename.as_deref() {
+                    Some("ebin") => dir
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                raw.split_once('-')
+                    .map(|(prefix, _)| prefix.to_string())
+                    .unwrap_or(raw)
+            };
+            if dir_app_name != name_atom.as_str() {
+                return Some(Ok(tuple(vec![atom("error"), atom("bad_name")])));
+            }
+            if !dir.is_dir() {
+                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
+            }
+            let path = ctx.code_path.as_deref_mut().unwrap();
+            path.replace_path(name_atom.as_str(), dir);
+            Some(Ok(atom("true")))
+        }
+
         // code:lib_dir(App) -> Dir | {error, bad_name}
         // Resolve via the app's ebin on the path: <App>/ebin -> strip /ebin.
         // OTP returns the application's lib directory (the parent of ebin).

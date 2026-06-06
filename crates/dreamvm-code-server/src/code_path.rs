@@ -194,6 +194,29 @@ impl CodePath {
         self.dirs = dirs.into_iter().collect();
     }
 
+    /// Replace the directory of application `name` in the path with `new_dir`.
+    ///
+    /// OTP's heuristic (`code_server.erl::replace_path1` + `get_name`): extract
+    /// the app name from each existing entry by taking the last directory
+    /// component (or its parent if the basename is `ebin`) and discarding
+    /// everything from the first hyphen onward. Replace the first matching
+    /// entry; if none match, append the new directory.
+    ///
+    /// Returns `true` once the call is applied (matching OTP). Callers should
+    /// validate `new_dir` exists before calling.
+    ///
+    /// OTP source: `lib/kernel/src/code_server.erl::replace_path1/7`.
+    pub fn replace_path(&mut self, name: &str, new_dir: impl Into<PathBuf>) {
+        let new_dir = new_dir.into();
+        for entry in self.dirs.iter_mut() {
+            if entry_app_name(entry) == name {
+                *entry = new_dir;
+                return;
+            }
+        }
+        self.dirs.push(new_dir);
+    }
+
     /// Resolve a module name to the `.beam` file that would be loaded.
     ///
     /// Walks the path front-to-back; returns the first `<dir>/<module>.beam`
@@ -285,6 +308,30 @@ impl CodePath {
     pub fn is_empty(&self) -> bool {
         self.dirs.is_empty()
     }
+}
+
+/// Extract an application name from a code-path entry, matching OTP's
+/// `code_server.erl::get_name/1`.
+///
+/// The heuristic: if the basename is `ebin`, take the parent's basename;
+/// otherwise take the entry's own basename. Then discard everything from
+/// the first hyphen onward (so `kernel-9.2` -> `kernel`).
+///
+/// Returns an empty string if the entry has no recognisable name component.
+fn entry_app_name(entry: &Path) -> String {
+    let basename = entry.file_name().map(|s| s.to_string_lossy().to_string());
+    let raw = match basename.as_deref() {
+        Some("ebin") => entry
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    };
+    raw.split_once('-')
+        .map(|(prefix, _)| prefix.to_string())
+        .unwrap_or(raw)
 }
 
 /// True if `dir` either is a `.ez` file directly or contains a `.ez` component
@@ -401,6 +448,47 @@ mod tests {
         assert_eq!(
             path.get_path(),
             &[PathBuf::from("/new1"), PathBuf::from("/new2")]
+        );
+    }
+
+    #[test]
+    fn entry_app_name_strips_version_and_ebin() {
+        assert_eq!(entry_app_name(Path::new("/lib/kernel-9.2/ebin")), "kernel");
+        assert_eq!(entry_app_name(Path::new("/lib/kernel-9.2")), "kernel");
+        assert_eq!(entry_app_name(Path::new("/lib/kernel")), "kernel");
+        assert_eq!(entry_app_name(Path::new("/lib/stdlib-6.2/ebin")), "stdlib");
+        assert_eq!(entry_app_name(Path::new("")), "");
+    }
+
+    #[test]
+    fn replace_path_swaps_matching_app_entry() {
+        let mut path = CodePath::from_dirs([
+            PathBuf::from("/lib/stdlib-6.2/ebin"),
+            PathBuf::from("/lib/kernel-9.2/ebin"),
+            PathBuf::from("/lib/sasl-4.0/ebin"),
+        ]);
+        path.replace_path("kernel", "/lib/kernel-9.3/ebin");
+        assert_eq!(
+            path.get_path(),
+            &[
+                PathBuf::from("/lib/stdlib-6.2/ebin"),
+                PathBuf::from("/lib/kernel-9.3/ebin"),
+                PathBuf::from("/lib/sasl-4.0/ebin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_path_appends_when_no_match() {
+        let mut path =
+            CodePath::from_dirs([PathBuf::from("/lib/stdlib-6.2/ebin")]);
+        path.replace_path("newapp", "/lib/newapp-1.0/ebin");
+        assert_eq!(
+            path.get_path(),
+            &[
+                PathBuf::from("/lib/stdlib-6.2/ebin"),
+                PathBuf::from("/lib/newapp-1.0/ebin"),
+            ]
         );
     }
 
