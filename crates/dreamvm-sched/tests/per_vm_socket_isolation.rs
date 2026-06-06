@@ -63,12 +63,20 @@ fn two_schedulers_have_disjoint_socket_registries() {
     let drained_a = reg_a.drain();
     let drained_b = reg_b.drain();
 
-    assert_eq!(drained_a.len(), 1, "sched_a's registry returns its own message");
+    assert_eq!(
+        drained_a.len(),
+        1,
+        "sched_a's registry returns its own message"
+    );
     assert!(
         matches!(&drained_a[0].message, SocketMessage::Data(b) if b == b"alpha"),
         "sched_a sees `alpha`, never `beta`"
     );
-    assert_eq!(drained_b.len(), 1, "sched_b's registry returns its own message");
+    assert_eq!(
+        drained_b.len(),
+        1,
+        "sched_b's registry returns its own message"
+    );
     assert!(
         matches!(&drained_b[0].message, SocketMessage::Data(b) if b == b"beta"),
         "sched_b sees `beta`, never `alpha`"

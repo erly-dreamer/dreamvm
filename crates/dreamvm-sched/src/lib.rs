@@ -134,12 +134,12 @@ use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::{PortMessage, PortTable};
 use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, ProcessTable};
+use dreamvm_resources::async_bif::AsyncBifVmState;
+use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 use dreamvm_resources::{
     DistEvent, DistInbox, DistInboxReceiver, DistInboxSender, async_bif, inet_async_inbox,
     socket_delivery,
 };
-use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
-use dreamvm_resources::async_bif::AsyncBifVmState;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Repr, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 

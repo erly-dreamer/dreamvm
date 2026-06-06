@@ -648,7 +648,10 @@ mod tests {
 
         let first = reg.drain();
         assert_eq!(first.len(), 1, "active:once delivers exactly one");
-        assert!(!first[0].emit_passive, "once does not emit a passive notice");
+        assert!(
+            !first[0].emit_passive,
+            "once does not emit a passive notice"
+        );
 
         // Second drain: socket is now passive, second message stays buffered.
         let second = reg.drain();
