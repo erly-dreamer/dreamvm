@@ -131,6 +131,29 @@ pub struct Exception {
     /// `Exception` hot path pointer-sized; the stack list itself is the
     /// only large allocation here.
     pub captured_stack: Option<Box<Term>>,
+
+    /// EEP-54 `error_info` map carried by `erlang:error/3`.
+    ///
+    /// When set, `build_stacktrace` prepends `{error_info, Map}` to the
+    /// Extra proplist of the *top* stacktrace frame, producing
+    /// `{M, F, Args, [{error_info, Map}]}` instead of `{M, F, Args, []}`.
+    ///
+    /// OTP stores this in `c_p->fvalue` as `{Reason, Args, error_info}` under
+    /// `EXC_ERROR_3 = EXC_ERROR | EXF_ARGLIST | EXF_HAS_EXT_INFO`
+    /// (`error.h:126`). `save_stacktrace` (`beam_common.c:1030-1051`) lifts
+    /// it into `c_p->ftrace` as `{StackBig, Args, [{error_info, Map}]}`.
+    /// `build_stacktrace` (`beam_common.c:1253,1285`) passes it to
+    /// `erts_build_mfa_item` as the `loc` argument for the top frame only;
+    /// deeper frames always receive `NIL`.
+    ///
+    /// DREAM keeps the split apart: `value` is `Reason`, `top_frame_args`
+    /// is `Args`, and this field is `Some(Map)` when the options list
+    /// contained a valid `{error_info, #{...}}` entry. `None` for every
+    /// other exception.
+    ///
+    /// Boxed so the common-case `None` keeps `Exception` pointer-sized,
+    /// matching the same trade-off as `top_frame_args`.
+    pub top_frame_error_info: Option<Box<Term>>,
 }
 
 impl Exception {
@@ -157,6 +180,7 @@ impl Exception {
             top_frame_args: None,
             synthetic_top_frame: None,
             captured_stack: None,
+            top_frame_error_info: None,
         }
     }
 
@@ -286,6 +310,7 @@ impl Exception {
             top_frame_args: None,
             synthetic_top_frame: None,
             captured_stack: None,
+            top_frame_error_info: None,
         }
     }
 
@@ -521,6 +546,7 @@ impl Exception {
             top_frame_args: None,
             synthetic_top_frame: None,
             captured_stack: None,
+            top_frame_error_info: None,
         }
     }
 
@@ -600,6 +626,7 @@ impl Exception {
             top_frame_args: None,
             synthetic_top_frame: None,
             captured_stack: None,
+            top_frame_error_info: None,
         }
     }
 
@@ -639,6 +666,7 @@ impl Exception {
             top_frame_args: None,
             synthetic_top_frame: None,
             captured_stack: None,
+            top_frame_error_info: None,
         }
     }
 
@@ -669,6 +697,45 @@ impl Exception {
             top_frame_args: Some(Box::new(args)),
             synthetic_top_frame: None,
             captured_stack: None,
+            top_frame_error_info: None,
+        }
+    }
+
+    /// `error:Reason` with an EEP-54 `error_info` map for the top stacktrace frame.
+    ///
+    /// Like [`Self::error_2`], but additionally records the `error_info` map
+    /// extracted from the `Options` list of `erlang:error/3`. The map is
+    /// prepended to the Extra proplist of the top frame as `{error_info, Map}`
+    /// when the stacktrace is materialised by `build_stacktrace`.
+    ///
+    /// OTP source: `bif.c:1452-1492` (`error_3`) stores `{Reason, Args, Map}`
+    /// in `fvalue` and raises `EXC_ERROR_3 = EXC_ERROR | EXF_ARGLIST |
+    /// EXF_HAS_EXT_INFO` (`error.h:126`). `save_stacktrace`
+    /// (`beam_common.c:1030-1051`) repackages this as
+    /// `c_p->ftrace = {StackBig, Args, [{error_info, Map}]}`.
+    /// `build_stacktrace` (`beam_common.c:1253,1285`) feeds the resulting
+    /// proplist to `erts_build_mfa_item` as the `loc` argument for the top
+    /// frame only; deeper frames always receive `NIL`.
+    ///
+    /// If the options list does not contain a valid `{error_info, #{...}}`
+    /// entry, the caller falls back to `error_2` and this constructor is
+    /// never called.
+    pub fn error_3(reason: Term, args: Term, error_info_map: Term) -> Self {
+        let flags = ExceptionFlags::new().with_bits(
+            ExceptionFlags::FLAG_SAVETRACE
+                | ExceptionFlags::FLAG_LOG
+                | ExceptionFlags::FLAG_ARGLIST
+                | ExceptionFlags::FLAG_HAS_EXT_INFO,
+        );
+        Self {
+            class: Class::Error,
+            flags,
+            value: reason,
+            stack_trace: StackTrace::empty(),
+            top_frame_args: Some(Box::new(args)),
+            synthetic_top_frame: None,
+            captured_stack: None,
+            top_frame_error_info: Some(Box::new(error_info_map)),
         }
     }
 
@@ -686,6 +753,7 @@ impl Exception {
             top_frame_args: None,
             synthetic_top_frame: None,
             captured_stack: None,
+            top_frame_error_info: None,
         }
     }
 
@@ -705,6 +773,7 @@ impl Exception {
             top_frame_args: None,
             synthetic_top_frame: None,
             captured_stack: None,
+            top_frame_error_info: None,
         }
     }
 
@@ -802,5 +871,52 @@ mod tests {
         let exc = Exception::error(Term(Repr::Int(7)));
         assert_eq!(exc.top_frame_args, None);
         assert!(!exc.flags.is_arglist());
+    }
+
+    /// `error_3` carries both the Args list and the EEP-54 error_info map.
+    ///
+    /// OTP: `error_3` (`bif.c:1452-1492`) raises `EXC_ERROR_3 =
+    /// EXC_ERROR | EXF_ARGLIST | EXF_HAS_EXT_INFO` (`error.h:126`). DREAM's
+    /// `Exception::error_3` must set both flags and capture the map separately
+    /// from the reason and args.
+    #[test]
+    fn error_3_captures_error_info_and_sets_ext_info_flag() {
+        use erly_symbols::Atom;
+        let reason = Term::atom(Atom::from_utf8(b"badarg").unwrap());
+        let args = Term(Repr::Cons(Box::new((Term(Repr::Int(1)), Term(Repr::Nil)))));
+        // A minimal map term: an empty map `#{}`. `dreamvm-error` has no map
+        // builder, but `Repr::Map(SortedMap)` with an empty sorted vec is a
+        // valid, is_map()-true term. `SortedMap` has no `Default` impl so we
+        // use a Tuple as a stand-in that is structurally distinguishable.
+        // Actually Repr::Tuple with a tag is fine for round-trip identity.
+        let map = Term(Repr::Tuple(vec![
+            Term(Repr::Int(99)),
+            Term(Repr::Int(42)),
+        ]));
+
+        let exc = Exception::error_3(reason.clone(), args.clone(), map.clone());
+
+        assert_eq!(exc.class, Class::Error);
+        assert_eq!(exc.value, reason, "caught reason must be Reason, not the triple");
+        assert_eq!(
+            exc.top_frame_args,
+            Some(Box::new(args)),
+            "Args must be captured in top_frame_args"
+        );
+        assert_eq!(
+            exc.top_frame_error_info,
+            Some(Box::new(map)),
+            "error_info map must be captured in top_frame_error_info"
+        );
+        assert!(exc.flags.is_arglist(), "EXF_ARGLIST must be set");
+        assert!(
+            exc.flags.bits() & ExceptionFlags::FLAG_HAS_EXT_INFO != 0,
+            "EXF_HAS_EXT_INFO must be set"
+        );
+        assert!(exc.flags.is_savetrace());
+        assert!(exc.flags.is_log());
+        // error_1/2 never set top_frame_error_info.
+        let exc2 = Exception::error_2(Term(Repr::Int(0)), Term(Repr::Nil));
+        assert_eq!(exc2.top_frame_error_info, None);
     }
 }
