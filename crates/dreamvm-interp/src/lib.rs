@@ -1804,6 +1804,26 @@ fn dispatch_init<P: SchedulingPolicy>(
             }
             Some(Ok(ok_atom()))
         }
+        // init:script_id() -> {ScriptName, OtpRelease}
+        //
+        // OTP: `erts/preloaded/src/init.erl:400-403` (`script_id/0`).
+        // In C BEAM, `request(script_id)` sends `{self(), script_id}` to
+        // the `init` process and waits for `{init, Sid}`. The `Sid` comes
+        // from the parsed boot script header: `{script, {Name, Vsn}, _}`,
+        // so the live value is typically `{"Erlang/OTP", "29"}`.
+        //
+        // DREAM has no init process; the call would hang on the receive.
+        // We synthesise the same `{Name, OtpRelease}` shape. Callers that
+        // pattern-match on `{_, OtpRelease}` (e.g. `test_server.erl:69`)
+        // get the OTP release string they need.
+        //
+        // OTP source: `erts/preloaded/src/init.erl:400-403`, `822-823`,
+        //             `1292` (boot-script header `{script, Id, _}`).
+        ("script_id", 0) => {
+            let name_term = Term::atom(erly_symbols::Atom::from_utf8(b"dream").expect("atom"));
+            let rel_term = charlist_from_str("29");
+            Some(Ok(Term(Repr::Tuple(vec![name_term, rel_term]))))
+        }
         _ => None,
     }
 }
@@ -3176,6 +3196,24 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             }
             Some(Ok(acc))
         }
+
+        // code:objfile_extension/0 -> ".beam"  (charlist)
+        //
+        // OTP: `lib/kernel/src/code.erl:541-542` delegates to
+        // `init:objfile_extension/0`; `erts/preloaded/src/init.erl:1843-1845`
+        // is a pure function that returns `".beam"` directly.
+        //
+        // DREAM has no init process; `code.erl` auto-loading would fall
+        // through to `init.erl`'s function which can block at the
+        // `request(objfile_extension)` path in older code. We intercept
+        // here and return the only valid value for a BEAM-compatible runtime.
+        //
+        // OTP source: `erts/preloaded/src/init.erl:1843-1845`.
+        //
+        // Used by `test_server:init_target_info/0` at `test_server.erl:68`:
+        //   `[$.|Emu] = code:objfile_extension()`
+        // where `Emu` ends up as the emulator string in target info.
+        ("objfile_extension", 0) => Some(Ok(charlist_from_str(".beam"))),
 
         // code:module_status/1 -> Status
         //
@@ -14142,6 +14180,47 @@ mod tests {
         assert_eq!(halt, Some(-1), "init:reboot/0 must set halt sentinel -1");
     }
 
+    // init:script_id/0 -- CT startup unblock (B2).
+    //
+    // Verifies that `dispatch_init` intercepts `script_id/0` and returns
+    // `{dream, "29"}`, matching the `{_, OtpRelease}` shape that
+    // `test_server:init_target_info/0` pattern-matches on.
+    //
+    // OTP source: `erts/preloaded/src/init.erl:400-403` (script_id/0 spec).
+    // Boot script shape: `{script, {"Erlang/OTP", "29"}, [...]}` from
+    // `erts/preloaded/src/init.erl:1292`.
+    #[test]
+    fn init_script_id_returns_two_tuple_with_otp_release_charlist() {
+        let (result, _halt) = call_dispatch_init_with_halt("script_id", &[]);
+        let Some(Ok(term)) = result else {
+            panic!("init:script_id/0 must be intercepted and return Ok, got {result:?}");
+        };
+        let Repr::Tuple(elems) = &term.0 else {
+            panic!("init:script_id/0 must return a 2-tuple, got {term:?}");
+        };
+        assert_eq!(
+            elems.len(),
+            2,
+            "init:script_id/0 must return a 2-element tuple"
+        );
+        // First element: an atom (the script name -- DREAM uses `dream`).
+        assert!(
+            matches!(&elems[0].0, Repr::Atom(_)),
+            "init:script_id/0 first element must be an atom, got {:?}",
+            elems[0]
+        );
+        // Second element: a charlist containing the OTP release string.
+        let release = charlist_to_string(elems[1].clone());
+        assert!(
+            !release.is_empty(),
+            "init:script_id/0 OTP release charlist must be non-empty"
+        );
+        assert_eq!(
+            release, "29",
+            "init:script_id/0 OTP release must be \"29\" (pinned OTP 29.0.1)"
+        );
+    }
+
     fn charlist_to_string(term: Term) -> String {
         let mut chars: Vec<char> = Vec::new();
         let mut cur = term;
@@ -21297,5 +21376,96 @@ mod tests {
                 "differing MD5 must report modified"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // code:objfile_extension/0 -- CT startup unblock (B3).
+    //
+    // Verifies that `dispatch_code_bif` intercepts `objfile_extension/0` and
+    // returns the charlist `".beam"`.  The charlist is what
+    // `test_server:init_target_info/0` pattern-matches on:
+    //   `[$.|Emu] = code:objfile_extension()`
+    // so the first character must be `$.` (46) and the rest is `"beam"`.
+    //
+    // OTP source: `erts/preloaded/src/init.erl:1843-1845`
+    //   `objfile_extension() -> ".beam".`
+    // `lib/kernel/src/code.erl:541-542` delegates to `init:objfile_extension/0`.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn dispatch_code_bif_objfile_extension_returns_dot_beam_charlist() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let mut code_server = CodeServer::new();
+        let mut code_path = CodePath::new();
+        let bif_resolver = BifTable::new();
+        let init_args = InitArgs::new();
+
+        let mut ctx = ProcessBifCtx {
+            table: &mut process_table,
+            process_bif_table: &process_bif_table,
+            atom_table: &atom_table,
+            spawn_requests: Vec::new(),
+            wakeups: Vec::new(),
+            signal_wakeups: Vec::new(),
+            lists_ho_bif_table: None,
+            maps_ho_bif_table: None,
+            ets_bif_table: None,
+            ets_registry: None,
+            port_table: None,
+            ets_ho_bif_table: None,
+            module_table: None,
+            code_server: Some(&mut code_server),
+            code_path: Some(&mut code_path),
+            loaded_modules: Vec::new(),
+            init_args: Some(&init_args),
+            halt_request: None,
+            persistent_term_table: None,
+            scheduler_info: None,
+        };
+
+        let result = dispatch_code_bif(
+            &mut process,
+            &mut ctx,
+            "objfile_extension",
+            0,
+            &bif_resolver,
+        );
+
+        let Some(Ok(term)) = result else {
+            panic!("dispatch_code_bif must intercept objfile_extension/0, got {result:?}");
+        };
+
+        // Collect the charlist into a Rust String.
+        let mut chars = Vec::new();
+        let mut cur = term;
+        loop {
+            match cur.into_repr() {
+                Repr::Nil => break,
+                Repr::Cons(cell) => {
+                    let (h, t) = *cell;
+                    let Repr::Int(codepoint) = h.into_repr() else {
+                        panic!("charlist element must be Int");
+                    };
+                    chars.push(codepoint as u8 as char);
+                    cur = t;
+                }
+                other => panic!("unexpected repr in charlist: {other:?}"),
+            }
+        }
+        let s: String = chars.into_iter().collect();
+        assert_eq!(
+            s, ".beam",
+            "code:objfile_extension/0 must return charlist \".beam\""
+        );
     }
 }
