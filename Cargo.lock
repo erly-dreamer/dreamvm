@@ -983,6 +983,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-logging",
  "dreamvm-persistent-term",
+ "dreamvm-process",
  "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-fixtures",

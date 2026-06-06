@@ -41,6 +41,9 @@ dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 # fixture to a tempdir on the scheduler's code path so the start-application
 # redirect auto-resolves it through the normal ensure_module_loaded path.
 dreamvm-code-server = { path = "../dreamvm-code-server" }
+# Chain A #36 OTP-AC kernelProcess probe needs `RegName` from dreamvm-process
+# to verify the real OTP `register/2` wired the AC pid into the registry.
+dreamvm-process = { path = "../dreamvm-process" }
 erly-etf = { workspace = true }
 tempfile = { workspace = true }
 # Phase 6.2 HTTPS probe (crates/dreamvm/tests/phase6_endpoint_bind_https.rs):
